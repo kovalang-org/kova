@@ -3,13 +3,15 @@
 
 import std
 import std::hex
-import kova_selfhost::abi
+import std::mem
 import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::image
+import kova_selfhost::link
 import kova_selfhost::mir
 import kova_selfhost::opt
 import kova_selfhost::std_assets
+import kova_selfhost::target
 
 pub struct NativeSettings {
     pub plan: core::PlanSettings,
@@ -107,6 +109,9 @@ struct ImageBuild {
     system_link: bool = false,
     optimise: ?core::Config = null,
     demand: ReleaseDemand,
+    collecting_operators: bool = false,
+    operators: Map<u32, opt::VariantId> = Map<u32, opt::VariantId>.new(),
+    operator_store: opt::Store,
     release_entries: u32 = 0,
     producers: Set<u32> = Set<u32>.new(),
     no_splice: Set<u32> = Set<u32>.new(),
@@ -178,7 +183,7 @@ pub fn (w: mut NativePipeline)->written_startup(
     w.native->bind_private(w.plan, m.text(name), shape, 0)
     w.native.inputs.entry_count = 1
     w.native.inputs->bind_runtime_abis()
-    var out: ImageBuild = new_image(false)
+    var out: ImageBuild = new_image(settings.plan)
     try w.native->emit_startup(w.plan, m, settings, true, mut out)
     return out.out
 }
@@ -200,7 +205,7 @@ pub fn (w: mut NativePipeline)->written_cleanup(
     w.native->bind_cleanups(w.plan)
     let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     w.native->name_cleanups(w.plan)
-    var out: ImageBuild = new_image(false)
+    var out: ImageBuild = new_image(settings.plan)
     try w.native->emit_cleanups(w.plan, m, targets, step, null, mut out)
     return out.out
 }
@@ -208,6 +213,7 @@ pub fn (w: mut NativePipeline)->written_cleanup(
 // Freshly emit a written x86-64 program. There is no replay or cache.
 // Receipts can request release selection without optimising the graph.
 // When checking used an installed pack, pass that same pack here.
+// zig: src/core/build.zig:bodies
 pub fn (w: mut NativePipeline)->written(
     m: checked::Module,
     settings: NativeSettings,
@@ -240,21 +246,32 @@ pub fn (w: mut NativePipeline)->written(
     let count: u32 = u32(w.plan.entry_rows().len())
     w.native->bind_cleanups(w.plan)
     let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
-    for i, job in w.plan.entry_rows() {
+    for i, job in w.plan.checked_entries() {
         let f: checked::Function = planned_function(w.plan, m, job.function)
         try private_admission(f, job, u32(i), pack != null, targets.get(job.function))
     }
     w.native->name_cleanups(w.plan)
     w.native->bind_keys(w.plan)
-    w.native->bind_displays(displays[0..])
+    w.native->bind_recipe_walks(w.plan, displays[0..])
     w.native->bind_closures(w.plan)
     w.native->bind_tasks(m, w.plan)
+    w.plan.bind_c_imports(m, mut w.native.bindings, mut w.native.inputs)
     w.native.inputs->bind_runtime_abis()
-    var result: ImageBuild = new_image(settings.plan.release)
+    var result: ImageBuild = new_image(settings.plan)
     result.optimise = settings.optimise
     try w.native->emit_startup(w.plan, m, settings, false, mut result)
-    // The closure run follows startup (and any earlier operator or C
-    // entries, which this route refuses) and precedes displays and jobs.
+    result.collecting_operators = true
+    for row in 0..<count {
+        let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
+        if job.dev_operator {
+            let f: checked::Function = planned_function(w.plan, m, job.function)
+            try w->compile_private(m, settings, targets, row, job, f, mut result)
+        }
+    }
+    result->finish_operators(m, w.plan)
+    for i in 0..<w.plan.callback_rows().len() {
+        try w->compile_callback(m, i, mut result)
+    }
     for i in 0..<w.plan.closure_count() {
         if (
             pack != null
@@ -283,14 +300,15 @@ pub fn (w: mut NativePipeline)->written(
         }
         try w->compile_key(m, settings, targets, k, mut result)
     }
-    for job in displays {
-        try w->compile_display(m, settings, targets, job, mut result)
-    }
+    try w->compile_value_recipes(m, settings, targets, pack, displays[0..], mut result)
     for k in 0..<w.plan.witness_count() {
         try w->compile_witness(m, settings, k, mut result)
     }
     for row in 0..<count {
         let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
+        if job.dev_operator {
+            continue
+        }
         let f: checked::Function = planned_function(w.plan, m, job.function)
         if pack != null {
             let hit: bool = w.native->request_pack(
@@ -314,6 +332,13 @@ pub fn (w: mut NativePipeline)->written(
     try w.native->emit_cleanups(w.plan, m, targets, null, pack, mut result)
     try result->finish(pack)
     return result.out
+}
+
+fn (out: mut ImageBuild)->finish_operators(m: checked::Module, plan: core::Plan) {
+    out.collecting_operators = false
+    if out.operators.len() != 0 {
+        out.demand.layouts->include_operator_arrays(m, plan)
+    }
 }
 
 fn (result: mut ImageBuild)->finish(pack: ?std_assets::Pack) !NativeFault {
@@ -340,9 +365,6 @@ fn private_admission(
 ) !NativeFault {
     if job.shape == null || f.identity == null {
         return NativeFault.Refused{ row: row, reason: "no private prototype or identity" }
-    }
-    if job.dev_operator {
-        return NativeFault.Refused{ row: row, reason: "development operator optimisation disabled" }
     }
     if target == null {
         return NativeFault.Refused{ row: row, reason: "unported result home or place convention" }
@@ -384,33 +406,39 @@ fn (w: mut NativePipeline)->compile_private(
     }
     let shape: core::Shape = w.plan.shapes.shape(logical)
     let recipe: ?core::EntryRecipe = core::entry_recipe(m, f)
-    let lowered: !core::LowerFault
-    if job.dispatch_slot != null {
-        lowered = w.lower->lower_dispatch(job, w.plan.shapes, settings.plan.sanitizer)
-    } else if recipe != null {
-        let entry = core::RecipeEntry{
-            inputs: w.plan.shapes.entry_inputs(shape),
-            result: shape.result,
-        }
-        lowered = w.lower->lower_recipe(
-            recipe,
-            entry,
-            core::RecipeSettings{
-                checked: settings.plan.checks,
-                sanitizer: settings.plan.sanitizer,
-            },
-        )
-    } else if f.runtime != null {
-        return NativeFault.Refused{ row: row, reason: "no native entry recipe" }
-    } else {
-        let target: ?core::CallTarget = targets.get(job.function)
-        if target == null {
-            panic("an admitted body lost its call target")
-        }
-        lowered = w->lower_written(m, settings, targets, job.function, f, shape, target)
+    let generated: bool!core::LowerFault = w.lower->handoff_body(w.plan, job)
+    if generated.error != null {
+        return NativeFault.Lower{ row: row, fault: generated.error }
     }
-    if lowered.error != null {
-        return NativeFault.Lower{ row: row, fault: lowered.error }
+    if !generated {
+        let lowered: !core::LowerFault
+        if job.dispatch_slot != null {
+            lowered = w.lower->lower_dispatch(job, w.plan.shapes, settings.plan.sanitizer)
+        } else if recipe != null {
+            let entry = core::RecipeEntry{
+                inputs: w.plan.shapes.entry_inputs(shape),
+                result: shape.result,
+            }
+            lowered = w.lower->lower_recipe(
+                recipe,
+                entry,
+                core::RecipeSettings{
+                    checked: settings.plan.checks,
+                    sanitizer: settings.plan.sanitizer,
+                },
+            )
+        } else if f.runtime != null {
+            return NativeFault.Refused{ row: row, reason: "no native entry recipe" }
+        } else {
+            let target: ?core::CallTarget = targets.get(job.function)
+            if target == null {
+                panic("an admitted body lost its call target")
+            }
+            lowered = w->lower_written(m, settings, targets, job.function, f, shape, target)
+        }
+        if lowered.error != null {
+            return NativeFault.Lower{ row: row, fault: lowered.error }
+        }
     }
     if !w.lower.has_graph() {
         return NativeFault.Refused{ row: row, reason: "no materialised checked body" }
@@ -528,13 +556,21 @@ fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Funct
     return result
 }
 
-fn new_image(release: bool) ImageBuild {
+fn new_image(plan: core::PlanSettings) ImageBuild {
+    let machine: link::Machine
+    if plan.system_link {
+        machine = link::Machine{ target: target::LINUX_X86_64, libc: target::Libc.Gnu }
+    } else {
+        machine = link::X86_64_LINUX_MUSL
+    }
     return ImageBuild{
         out: image::Packet<image::Image>.new(image::Image.new()),
-        pool: mir::Constants.new(abi::X86Fixup.Abs64.tag()),
+        pool: mir::Constants.new(machine.pointer_fixup()),
         pack_link: std_assets::PackLink.new(),
-        release: release,
+        release: plan.release,
+        system_link: plan.system_link,
         demand: ReleaseDemand.new(),
+        operator_store: opt::Store.new(0),
         ..
     }
 }
@@ -580,20 +616,21 @@ fn (b: mut NativeBackend)->bind_private_targets(
             b.bindings->add(core::BindingSpace.Private, "", "")
             continue
         }
-        b->bind_private(p, m.text(name), shape, row)
-        let home: ?checked::ValueType = types->written_result_home(m, f, job)
-        if f.place != checked::ResultPlace.None || (job.result_home && home == null) {
+        let blocking: ?String = job.blocking_name(m.text(name))
+        if blocking != null {
+            let id: u32 = b.inputs.shapes->copy_shape(p.shapes, p.physical_shape(shape))
+            b.inputs.entries->put(row, id)
+            b.bindings->add(core::BindingSpace.Private, core::BLOCKING_SCOPE, blocking)
             continue
         }
-        // Translate using the logical ABI. Transport rewrites both sides later.
+        b->bind_private(p, m.text(name), shape, row)
+        let home: ?checked::ValueType = types->written_result_home(m, f, job)
+        if job.result_home && home == null {
+            continue
+        }
         targets->put(
             job.function,
-            core::CallTarget{
-                entry: row,
-                result: p.shapes.shape(shape).result,
-                result_home: home,
-                ..
-            },
+            core::CallTarget.direct(m, f, row, p.shapes.shape(shape).result, home),
         )
     }
     return targets
@@ -758,8 +795,109 @@ fn (b: mut NativeBackend)->compile(
             try b->release_recipe(own saved, layouts, space, optimise, mut out)
         }
     } else {
+        if out.collecting_operators {
+            let kept: ?opt::VariantId = out.operator_store->keep_operator(
+                g,
+                payloads,
+                b.index,
+                sig,
+                b.inputs.shapes.result_lanes(shape),
+                shape,
+                b.inputs,
+            )
+            if kept != null {
+                out.operators->put(row, kept)
+            }
+        } else if (
+            opt::has_operator_candidate(g, payloads, shape.foreign, out.operators)
+            && opt::pipeline_frame_fits(g)
+        ) {
+            var work: ReleaseJob = release_job(g, payloads, b.inputs, id, row, key)
+            let edited: bool = try b->inline_operators(mut work, shape, sig, mut out)
+            if edited {
+                try b->emit_verified_core(work.graph, work.payloads, id, space, row, key, mut out)
+                return
+            }
+        }
         try b->emit_verified_core(g, payloads, id, space, row, key, mut out)
     }
+}
+
+// The development pass set is fixed. Only a splice enables the two cleanup
+// passes, and only an edit invalidates the current index.
+// zig: src/core/opt/pipeline.zig:Driver.run
+fn (b: mut NativeBackend)->inline_operators(
+    job: mut ReleaseJob,
+    shape: core::Shape,
+    sig: core::Signature,
+    out: mut ImageBuild,
+) bool!NativeFault {
+    let caller = opt::Caller{ inputs: sig.inputs, formals: shape.params.count, .. }
+    var next = core::Graph.new()
+    var splice = opt::Inline.new()
+    var graft = opt::InlineCounts{ .. }
+    if (
+        !splice->operators(
+            job.graph,
+            mut job.payloads,
+            b.index,
+            caller,
+            job.calls,
+            out.operators,
+            out.operator_store,
+            mut out.demand,
+            mut next,
+            mut graft,
+        )
+    ) {
+        return false
+    }
+    mem::swap(mut job.graph, mut next)
+    try job.index(sig.inputs, mut b.index)
+    var promote = opt::Promotion.new()
+    var promoted = opt::PromoteCounts{ .. }
+    if promote->run(
+        job.graph,
+        mut job.payloads,
+        mut b.index,
+        sig.inputs,
+        false,
+        out.demand,
+        mut next,
+        mut promoted,
+    ) {
+        mem::swap(mut job.graph, mut next)
+        try job.index(sig.inputs, mut b.index)
+    }
+    var simplify = opt::Simplify.new()
+    var simplified = opt::Counts{ .. }
+    if simplify->run(
+        job.graph,
+        mut job.payloads,
+        mut b.index,
+        sig.inputs,
+        core::SimplifyParts{ .. },
+        true,
+        mut next,
+        mut simplified,
+    ) {
+        mem::swap(mut job.graph, mut next)
+    }
+    let previous: bool = b.inputs.rules.after_pass
+    b.inputs.rules.after_pass = true
+    let verified: !core::Fault = job.graph.verify(
+        job.payloads,
+        sig,
+        b.inputs.shapes.result_lanes(shape),
+        b.inputs,
+        out.demand.layouts,
+        mut b.index,
+    )
+    b.inputs.rules.after_pass = previous
+    if verified.error != null {
+        return NativeFault.Verify{ row: job.row, fault: verified.error }
+    }
+    return true
 }
 
 fn (b: mut NativeBackend)->emit_verified_core(
@@ -868,4 +1006,34 @@ fn has_call_parts(g: core::Graph) bool {
         }
     }
     return false
+}
+
+// zig: build.zig:bodies (C callbacks)
+fn (w: mut NativePipeline)->compile_callback(
+    m: checked::Module,
+    i: usize,
+    result: mut ImageBuild,
+) !NativeFault {
+    let callback: core::ForeignCallbackPlan = w.plan.callback_rows()[i]
+    let target: ?u32 = callback.forward
+    if target == null {
+        return NativeFault.Refused{ row: u32(i), reason: "zig:build.zig:adapter" }
+    }
+    let lowered: !core::LowerFault = w.lower->forwarder(w.plan, target, callback.shape)
+    if lowered.error != null {
+        return NativeFault.Lower{ row: u32(i), fault: lowered.error }
+    }
+    let id: u32 = w.native.inputs.shapes->copy_shape(w.plan.shapes, callback.shape)
+    let graph: core::Graph = w.lower.verified_graph()
+    try w.native->compile_body(
+        graph,
+        w.lower.payload_rows(),
+        w.lower.call_prototypes(),
+        core::SlotArrayLayouts.for_graph(m, w.plan, graph),
+        id,
+        core::BindingSpace.Callbacks,
+        u32(i),
+        null,
+        mut result,
+    )
 }

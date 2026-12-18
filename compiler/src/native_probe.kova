@@ -1,7 +1,8 @@
-//! Cold written emission with named holes. The normal build still refuses an
+//! Cold native emission with named holes. The normal build still refuses an
 //! incomplete image. This route keeps compiling so the emitted run, and the
 //! slots it could not fill, can be compared without supplying reference bytes.
 
+import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::image
@@ -22,23 +23,60 @@ pub struct NativeHole {
     pub fault: NativeFault,
 }
 
+fn unported(reason: own String) NativeFault {
+    return NativeFault.Refused{ row: STARTUP, reason: own reason }
+}
+
 pub fn (w: mut NativePipeline)->probe_fragments(
     m: checked::Module,
     settings: NativeSettings,
     pack: ?std_assets::Pack,
     cleanup: ?String,
 ) NativeProbe!NativeFault {
-    if (
-        (settings.plan.sanitizer == 0 && settings.plan.release != (settings.optimise != null))
-        || settings.plan.system_link != (settings.plan.sanitizer != 0)
-        || (settings.plan.system_link && (settings.optimise != null || pack != null))
-        || (settings.plan.transport && !settings.plan.release)
-        || (pack != null && (settings.checked_heap || settings.plan.release))
-        || (cleanup != null && settings.plan.release)
-    ) {
-        return NativeFault.Refused{ row: STARTUP, reason: "unsupported cold native probe settings" }
+    return try w->probe_with_c(m, settings, pack, cleanup, [])
+}
+
+// zig: core/build.zig:fragments
+pub fn (w: mut NativePipeline)->probe_with_c(
+    m: checked::Module,
+    settings: NativeSettings,
+    pack: ?std_assets::Pack,
+    cleanup: ?String,
+    tables: []c_table::Table,
+) NativeProbe!NativeFault {
+    let plan: core::PlanSettings = settings.plan
+    if plan.sanitizer != 0 && !plan.system_link {
+        return unported("zig:core/build.zig:fragments: sanitizer without a system link")
     }
-    try w->plan_image(m, settings.plan)
+    if plan.system_link && (pack != null || plan.std_packs) {
+        return unported("zig:core/build.zig:fragments: system link with a std pack")
+    }
+    if plan.system_link && settings.optimise != null {
+        return unported("zig:core/build.zig:fragments: optimised system link")
+    }
+    if plan.sanitizer == 0 && plan.release != (settings.optimise != null) {
+        return unported("zig:core/build.zig:fragments: release and optimiser settings disagree")
+    }
+    if plan.transport && !plan.release {
+        return unported("zig:core/build.zig:fragments: development lane transport")
+    }
+    if pack != null && plan.release {
+        return unported("zig:core/build.zig:fragments: release with a std pack")
+    }
+    if pack != null && settings.checked_heap {
+        return unported("zig:core/build.zig:fragments: checked heap with a std pack")
+    }
+    if cleanup != null && plan.release {
+        return unported("zig:core/build.zig:fragments: release with a cleanup seed")
+    }
+    if tables.len() == 0 {
+        try w->plan_image(m, plan)
+    } else {
+        let planned: !core::PlanFault = w.plan->program_with_c(m, plan, tables)
+        if planned.error != null {
+            return NativeFault.Plan{ fault: planned.error }
+        }
+    }
     var gaps = Map<u32, core::PlanGap>.new()
     for gap in w.plan.gap_rows() {
         let slot: ?u32 = gap.function
@@ -51,19 +89,19 @@ pub fn (w: mut NativePipeline)->probe_fragments(
     }
     w.transported->clear()
     w.native->begin_image(false, settings.verify_trace_lines)
-    w.native.bindings.pic = settings.plan.system_link
+    w.native.bindings.pic = plan.system_link
     w.native->bind_cleanups(w.plan)
     let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     w.native->name_cleanups(w.plan)
     w.native->bind_keys(w.plan)
     let displays: List<core::DisplayJob> = w.plan.display_jobs()
-    w.native->bind_displays(displays[0..])
+    w.native->bind_recipe_walks(w.plan, displays[0..])
     w.native->bind_closures(w.plan)
     w.native->bind_tasks(m, w.plan)
+    w.plan.bind_c_imports(m, mut w.native.bindings, mut w.native.inputs)
     w.native.inputs->bind_runtime_abis()
-    var out: ImageBuild = new_image(settings.plan.release)
+    var out: ImageBuild = new_image(plan)
     out.optimise = settings.optimise
-    out.system_link = settings.plan.system_link
     out->begin_release(w.plan, m, w.native.bindings, settings.out_of_line)
     var holes = List<NativeHole>.new()
     if !w.native.inputs.entries.contains(0) {
@@ -89,20 +127,18 @@ pub fn (w: mut NativePipeline)->probe_fragments(
             )
         }
     }
-    let count: u32 = u32(w.plan.entry_rows().len())
-    for row in 0..<count {
-        let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
-        if job.dev_operator {
-            let f: checked::Function = planned_function(w.plan, m, job.function)
-            note_hole(
-                mut holes,
-                out,
-                private_key(m, f),
-                NativeFault.Refused{
-                    row: row,
-                    reason: "development operator optimisation disabled",
-                },
+    out.collecting_operators = true
+    try w->probe_entries(m, settings, pack, targets, gaps, mut holes, mut out)
+    out->finish_operators(m, w.plan)
+    for i in 0..<w.plan.callback_rows().len() {
+        let compiled: !NativeFault = w->compile_callback(m, i, mut out)
+        if compiled.error != null {
+            let name: core::BindingName = w.native.bindings.name(
+                core::BindingSpace.Callbacks,
+                u32(i),
             )
+            let key = "${core::CALLBACK_SCOPE}\t${String.over(w.native.bindings.text_of(name.spelling))}"
+            note_hole(mut holes, out, own key, compiled.error.clone())
         }
     }
     let closures: List<core::ColdClosureSlot> = w.plan.cold_closure_slots()
@@ -151,13 +187,27 @@ pub fn (w: mut NativePipeline)->probe_fragments(
             note_hole(mut holes, out, "${core::KEY_SCOPE}\t${name}", compiled.error.clone())
         }
     }
-    for job in displays {
-        if pack != null && out->request_probe_pack(pack, job.scope, job.name) {
-            continue
+    let walks: [2]u32 = w.plan.walk_range()
+    var display: usize = 0
+    let first: u32 = w.plan.clone_base()
+    let count: usize = w.plan.clone_count() + displays.len() + usize(walks[1] - walks[0])
+    for row in first..<(first + u32(count)) {
+        let name: core::BindingName = w.native.bindings.name(core::BindingSpace.Private, row)
+        let compiled: !NativeFault
+        if display < displays.len() && displays[display].row == row {
+            let job: core::DisplayJob = displays[display]
+            display += 1
+            if pack != null && out->request_probe_pack(pack, job.scope, job.name) {
+                continue
+            }
+            compiled = w->compile_display(m, settings, targets, job, mut out)
+        } else {
+            compiled = w->compile_value_recipe(m, settings, targets, pack, row, mut out)
         }
-        let compiled: !NativeFault = w->compile_display(m, settings, targets, job, mut out)
         if compiled.error != null {
-            note_hole(mut holes, out, "${job.scope}\t${job.name}", compiled.error.clone())
+            let scope: String = String.over(w.native.bindings.text_of(name.scope))
+            let spelling: String = String.over(w.native.bindings.text_of(name.spelling))
+            note_hole(mut holes, out, "${scope}\t${spelling}", compiled.error.clone())
         }
     }
     for k in 0..<w.plan.witness_count() {
@@ -167,14 +217,49 @@ pub fn (w: mut NativePipeline)->probe_fragments(
             note_hole(mut holes, out, own key, compiled.error.clone())
         }
     }
+    try w->probe_entries(m, settings, pack, targets, gaps, mut holes, mut out)
+    if out.optimise == null || holes.len() == 0 {
+        try w.native->finish_release(w.plan, mut out)
+        try w.native->emit_cleanups(w.plan, m, targets, cleanup, pack, mut out)
+        out->drop_spliced()
+        try out->finish(pack)
+    }
+    let link_gap: ?String
+    if plan.system_link {
+        link_gap = "zig:driver/native_build.zig:compileWith: system link"
+    } else if cleanup != null {
+        link_gap = "cleanup seeded outside the image's own reach"
+    } else {
+        link_gap = w.plan.cold_image_gap().clone()
+    }
+    return NativeProbe{
+        emitted: own out.out,
+        holes: own holes,
+        link_gap: own link_gap,
+        checked_heap: settings.checked_heap,
+        release: settings.plan.release,
+    }
+}
+
+// zig: src/core/build.zig:bodies
+fn (w: mut NativePipeline)->probe_entries(
+    m: checked::Module,
+    settings: NativeSettings,
+    pack: ?std_assets::Pack,
+    targets: core::CallTargets,
+    gaps: Map<u32, core::PlanGap>,
+    holes: mut List<NativeHole>,
+    out: mut ImageBuild,
+) !NativeFault {
+    let count: u32 = u32(w.plan.entry_rows().len())
     for row in 0..<count {
         let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
-        if job.dev_operator {
+        if job.dev_operator != out.collecting_operators {
             continue
         }
         let f: checked::Function = planned_function(w.plan, m, job.function)
         let name: ?checked::Text = f.identity
-        if pack != null && row != 0 && name != null {
+        if !job.dev_operator && pack != null && row != 0 && name != null {
             let spelling: []u8 = m.text(name)
             if out->request_probe_pack(pack, "kova", spelling) {
                 continue
@@ -209,27 +294,8 @@ pub fn (w: mut NativePipeline)->probe_fragments(
             if f.identity == null {
                 return failure.clone()
             }
-            note_hole(mut holes, out, private_key(m, f), failure.clone())
+            note_hole(mut holes, out, private_key(m, f, job), failure.clone())
         }
-    }
-    if out.optimise == null || holes.len() == 0 {
-        try w.native->finish_release(w.plan, mut out)
-        try w.native->emit_cleanups(w.plan, m, targets, cleanup, pack, mut out)
-        out->drop_spliced()
-        try out->finish(pack)
-    }
-    let link_gap: ?String
-    if cleanup != null {
-        link_gap = "cleanup seeded outside the image's own reach"
-    } else {
-        link_gap = w.plan.cold_image_gap().clone()
-    }
-    return NativeProbe{
-        emitted: own out.out,
-        holes: own holes,
-        link_gap: own link_gap,
-        checked_heap: settings.checked_heap,
-        release: settings.plan.release,
     }
 }
 
@@ -238,10 +304,14 @@ fn (out: mut ImageBuild)->request_probe_pack(pack: std_assets::Pack, scope: []u8
     return out.pack_link->request(pack, scope, name, image::spelling_hash(name))
 }
 
-fn private_key(m: checked::Module, f: checked::Function) String {
+fn private_key(m: checked::Module, f: checked::Function, job: core::PlanEntry) String {
     let name: ?checked::Text = f.identity
     if name == null {
         panic("a planned body has no identity for a named hole")
+    }
+    let blocking: ?String = job.blocking_name(m.text(name))
+    if blocking != null {
+        return "${core::BLOCKING_SCOPE}\t${blocking}"
     }
     return "kova\t${String.over(m.text(name))}"
 }

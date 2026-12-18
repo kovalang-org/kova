@@ -123,6 +123,37 @@ fn (w: mut BodyLowering)->reserve_binding_cells(
         }
         w.cells->push(cell)
     }
+    // A selected address may refer to a separately owned value. Reserve
+    // all such homes after the binding cells and before the live flags.
+    for i in 0..<body.bindings {
+        let owner: ?checked::BindingOwner = (
+            m.bodies
+            .fact_rows()
+            .owner_at(body.facts, checked::BindingId{ index: i })
+        )
+        if owner == null {
+            continue
+        }
+        let cell: Cell = w.cells[usize(i)]
+        let layout: ?Layout = w->value_layout(m, plan, cell.stored.source, owner.mode)
+        if layout == null {
+            return Form.Layout.unsupported()
+        }
+        if layout != cell.layout {
+            let extent: Extent = layout.extent()
+            let home: ValueId = w.graph->slot_address(
+                SlotRow{
+                    size: extent.size,
+                    alignment: extent.alignment,
+                    source: true,
+                    stored: cell.stored.source.word(),
+                    mode: mode_index(owner.mode),
+                    ..
+                },
+            )
+            w.cells[usize(i)].home = home
+        }
+    }
     try w->reserve_drop_flags(m, body, plan)
 }
 
@@ -406,50 +437,56 @@ fn (w: mut BodyLowering)->copy_object(
     ty: checked::Type,
     extent: Extent,
 ) !LowerFault {
-    try w->copy_object_with_padding(m, dest, source, ty, extent, Padding.Preserve)
+    try w->copy_object_with_padding(
+        m,
+        dest,
+        source,
+        checked::ValueType{ source: ty, .. },
+        extent,
+        Padding.Preserve,
+    )
 }
 
 // Small sums copy their shared payload bytes and the typed tag, not the
 // inactive padding beside the tag. Fresh homes must also clear that gap.
+// zig: values.zig:copyObject
 fn (w: mut BodyLowering)->copy_object_with_padding(
     m: checked::Module,
     dest: ValueId,
     source: ValueId,
-    ty: checked::Type,
+    value: checked::ValueType,
     extent: Extent,
     padding: Padding,
 ) !LowerFault {
-    if ty.is_optional() {
-        let item: checked::Type = ty.item()
-        let lane: ?Lane = scalar_lane(item)
-        if lane != null {
-            w->copy_lane(dest, source, 0, lane)
-            w->copy_tag(dest, source, u32(lane.bytes()), extent, Lane.Bool, padding)
-        } else if item == checked::STRING || extent.size > INLINE_BYTES {
-            w->copy_bytes(dest, source, extent)
-        } else {
-            let payload: ?Extent = w.types->tagged_optional_payload(m, item)
-            if payload == null {
-                return Form.Layout.unsupported()
-            }
-            try w->copy_non_optional_object(m, dest, source, item, payload, padding)
-            w->copy_tag(dest, source, payload.size, extent, Lane.Bool, padding)
-        }
-        return
-    }
-    try w->copy_non_optional_object(m, dest, source, ty, extent, padding)
-}
-
-fn (w: mut BodyLowering)->copy_non_optional_object(
-    m: checked::Module,
-    dest: ValueId,
-    source: ValueId,
-    ty: checked::Type,
-    extent: Extent,
-    padding: Padding,
-) !LowerFault {
+    let ty: checked::Type = value.source
     if extent.size > INLINE_BYTES {
         w->copy_bytes(dest, source, extent)
+        return
+    }
+    if ty.is_optional() {
+        let payload = checked::ValueType{ source: ty.item(), mode: value.mode }
+        let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
+        let layout: ?Layout = w.types->layout(m, payload.source, payload.mode)
+        if niche.error != null || layout == null {
+            return LowerFault.BadPlan
+        }
+        if niche == Niche.NullPtr {
+            w->copy_bytes(dest, source, extent)
+            return
+        }
+        let bytes: Extent = layout.extent()
+        match layout {
+            Layout.Unit => {}
+            Layout.Lane => w->copy_lane(dest, source, 0, layout.lane)
+            Layout.Address => w->copy_lane(dest, source, 0, Lane.Ptr)
+            Layout.Callback => w->copy_bytes(dest, source, bytes)
+            Layout.Object => {
+                try w->copy_object_with_padding(m, dest, source, payload, bytes, padding)
+            }
+        }
+        if niche == Niche.None {
+            w->copy_tag(dest, source, bytes.size, extent, Lane.Bool, padding)
+        }
         return
     }
     if ty.is_union() {
@@ -475,95 +512,86 @@ fn (w: mut BodyLowering)->copy_non_optional_object(
         w->copy_tag(dest, source, offset, extent, ENUM_TAG, padding)
         return
     }
-    if w.graph.compact_copies || decl == null || !field_wise(m, decl) {
-        w->copy_bytes(dest, source, extent)
+    try w->copy_record(m, dest, source, value, extent, padding)
+}
+
+// zig: values.zig:RecordLanes.member
+fn (w: mut BodyLowering)->record_lanes(
+    m: checked::Module,
+    ty: checked::ValueType,
+    base: u32,
+    bounds: mut [65]bool,
+    covered: mut [65]bool,
+) !LowerFault {
+    let layout: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, ty)
+    if layout.error != null {
+        return LowerFault.BadPlan
+    }
+    if layout == null {
         return
     }
-    try w->copy_record(m, dest, source, ty, extent, padding)
+    if ty.source.is_optional() {
+        let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
+        let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
+        if niche.error != null {
+            return LowerFault.BadPlan
+        }
+        if niche != Niche.NullPtr {
+            try w->record_lanes(m, payload, base, mut bounds, mut covered)
+            if niche == Niche.None {
+                let inner: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, payload)
+                if inner.error != null || inner == null {
+                    return LowerFault.BadPlan
+                }
+                mark_lane(mut bounds, mut covered, base + u32(inner.extent().size), 1)
+            }
+            return
+        }
+    }
+    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    if layout.is_home() && decl != null && decl.slice == null && field_wise(m, decl) {
+        let view: bool = ty.mode == checked::Mode.ReadView || ty.mode == checked::Mode.WriteView
+        for i in 0..<decl.fields.count {
+            let member: ?Member = w.types->field(m, ty.source, i)
+            if member == null {
+                return LowerFault.BadPlan
+            }
+            if member.boxed {
+                mark_lane(mut bounds, mut covered, base + member.offset, 8)
+            } else {
+                var field = checked::ValueType{ source: member.type, .. }
+                if view {
+                    field.mode = checked::Mode.ReadView
+                }
+                try w->record_lanes(m, field, base + member.offset, mut bounds, mut covered)
+            }
+        }
+        return
+    }
+    mark_extent(mut bounds, mut covered, base, layout.extent())
 }
 
 // A release copy of a record: each field read at its own width and
 // written widened over the padding after it, as construction writes it,
 // so no copy reads a word that two narrower stores wrote. A word its
 // fields fill stays whole; padding is not copied.
+// zig: values.zig:copyRecord
 fn (w: mut BodyLowering)->copy_record(
     m: checked::Module,
     dest: ValueId,
     source: ValueId,
-    ty: checked::Type,
+    ty: checked::ValueType,
     extent: Extent,
     padding: Padding,
 ) !LowerFault {
-    // Where a lane starts or ends, and which bytes a lane covers.
+    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    if w.graph.compact_copies || decl == null || !field_wise(m, decl) {
+        w->copy_bytes(dest, source, extent)
+        return
+    }
     var bounds = [65]bool.filled(false)
     var covered = [65]bool.filled(false)
-    var work = List<Member>.new()
-    work->push(Member{ type: ty, offset: 0, end: extent.size, boxed: false })
-    for work.len() != 0 {
-        let popped: ?Member = work->pop()
-        if popped == null {
-            break
-        }
-        let at: Member = popped
-        let decl: ?checked::TypeDecl = declaration(m, at.type)
-        let lane: ?Lane = scalar_lane(at.type)
-        if at.boxed {
-            mark_lane(mut bounds, mut covered, at.offset, 8)
-        } else if at.type.is_optional() {
-            let payload = checked::ValueType{ source: at.type.item(), .. }
-            let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
-            let layout: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, payload)
-            if niche.error != null || layout.error != null || layout == null {
-                return Form.Aggregate.unsupported()
-            }
-            let bytes: checked::Layout = layout.extent()
-            match niche {
-                Niche.NullPtr => {
-                    // A null-niche optional has the payload's full extent.
-                    mark_extent(mut bounds, mut covered, at.offset, bytes)
-                }
-                Niche.None, Niche.ZeroField => {
-                    if niche == Niche.None {
-                        mark_lane(mut bounds, mut covered, at.offset + u32(bytes.size), 1)
-                    }
-                    work->push(
-                        Member{ type: payload.source, offset: at.offset, end: 0, boxed: false },
-                    )
-                }
-            }
-        } else if (
-            lane == null
-            && decl != null
-            && decl.slice == null
-            && decl.pointee == null
-            && field_wise(m, decl)
-        ) {
-            // A record's fields, nested records included, as its own lanes.
-            var k: u32 = decl.fields.count
-            for k > 0 {
-                k -= 1
-                let member: ?Member = w.types->field(m, at.type, k)
-                if member == null {
-                    return Form.Aggregate.unsupported()
-                }
-                work->push(
-                    Member{
-                        type: member.type,
-                        offset: at.offset + member.offset,
-                        end: 0,
-                        boxed: member.boxed,
-                    },
-                )
-            }
-        } else {
-            let field_ty = checked::ValueType{ source: at.type, .. }
-            let layout: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, field_ty)
-            if layout.error != null || layout == null {
-                return Form.Aggregate.unsupported()
-            }
-            mark_extent(mut bounds, mut covered, at.offset, layout.extent())
-        }
-    }
+    try w->record_lanes(m, ty, 0, mut bounds, mut covered)
     var word: u32 = extent.alignment
     if word > 8 {
         word = 8
@@ -685,7 +713,7 @@ fn (w: mut BodyLowering)->snapshot(
                     Op.MemCopy{ dest: home, source: source, bytes: extent.size, snapshot: true },
                 )
             } else {
-                try w->copy_object(m, home, source, ty.source, extent)
+                try w->copy_object_with_padding(m, home, source, ty, extent, Padding.Preserve)
             }
             return Repr.Object{ address: home, reusable: reusable, snapshot: reusable }
         }
@@ -708,6 +736,9 @@ fn (w: mut BodyLowering)->selected(i: u32) ValueId!LowerFault {
     let address: ?ValueId = cell.address
     if address == null {
         return LowerFault.BadFacts
+    }
+    if nullable_layout(cell.stored, cell.layout) {
+        return address
     }
     match cell.layout {
         Layout.Address => return w->read(Lane.Ptr, address)
@@ -742,6 +773,7 @@ fn (w: mut BodyLowering)->read_local(
     return try w->read_binding(m, body, plan, fact, layout, place, i)
 }
 
+// zig: values.zig:readBinding
 fn (w: mut BodyLowering)->read_binding(
     m: checked::Module,
     body: Lowered,
@@ -754,57 +786,77 @@ fn (w: mut BodyLowering)->read_binding(
     if i >= body.bindings {
         return LowerFault.BadFacts
     }
-    let source: ValueId = try w->selected(i)
-    let stored: checked::ValueType = w.cells[usize(i)].stored
-    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-    if stored.source.is_optional() && stored.source.item() == fact.source {
-        return try w->project_optional(m, plan, ty, layout, source, place)
-    }
-    if fact.source.is_optional() && layout == Layout.Address{ stored: fact.source.item() } {
-        if stored.source != fact.source || place {
-            return Form.Layout.unsupported()
-        }
-        let address: ValueId
-        if w.cells[usize(i)].layout == layout {
-            address = source
-        } else {
-            address = try w->borrow_tagged_optional(m, fact.source, source)
-        }
-        return Repr.Place{ address: address }
+    let cell: Cell = w.cells[usize(i)]
+    let source: ?ValueId = cell.address
+    if source == null {
+        return LowerFault.BadFacts
     }
     if place {
-        return Repr.Place{ address: source }
+        return Repr.Place{ address: try w->selected(i) }
     }
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    if w.graph.snapshot_copies && try w->same_repr(m, plan, ty, cell.stored) {
+        return try w->snapshot(m, plan, ty, layout, source, true)
+    }
+    return try w->read_stored(m, plan, ty, cell.stored, source)
+}
+
+// zig: translate.zig:projectionBase
+fn (w: mut BodyLowering)->projection_base(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    projection: checked::OccId,
+    next: u32,
+    result: Layout,
+    place: bool,
+    run: ?RunLayout,
+) bool!LowerFault {
+    let id = checked::OccId{ index: next }
+    let input: checked::ValueRow = try value_of(m.bodies, body, id)
+    if input.backing == checked::Backing.RawSource {
+        let projected: checked::ValueRow = try value_of(m.bodies, body, projection)
+        if projected.backing != checked::Backing.RawSource {
+            return false
+        }
+    }
+    if run != null && run.inline_count == null {
+        return false
+    }
+    let layout: ?Layout = w->value_layout(m, plan, input.source, input.mode)
+    if layout == null || layout.is_address() {
+        return false
+    }
+    if place && input.backing != checked::Backing.None {
+        return true
+    }
+    match result {
+        Layout.Lane, Layout.Object => {
+            return try w->scalar_base_type(m, body, plan, id, input.source, layout, run != null)
+        }
+        _ => return false
+    }
+}
+
+// zig: values.zig:scalarBaseType
+fn (w: mut BodyLowering)->scalar_base_type(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    id: checked::OccId,
+    source: checked::Type,
+    layout: Layout,
+    item: bool,
+) bool!LowerFault {
     match layout {
-        Layout.Address => {
-            // `selected` already follows the cell's address, if it stores
-            // one. A read of that view must not follow the referent again.
-            if stored.source != fact.source {
-                return Form.Aggregate.unsupported()
-            }
-            return Repr.Place{ address: source }
-        }
-        _ => {}
+        Layout.Object => {}
+        _ => return false
     }
-    if layout != w.cells[usize(i)].layout {
-        // A place binding holds its value's address, which `selected`
-        // followed: a read of the value is a snapshot of those bytes.
-        let held: ?Layout = w->value_layout(m, plan, fact.source, checked::Mode.Value)
-        if (
-            (stored.mode == checked::Mode.ReadPlace || stored.mode == checked::Mode.WritePlace)
-            && w.cells[usize(i)].layout == Layout.Address{ stored: fact.source }
-            && held == layout
-        ) {
-            return try w->snapshot(m, plan, ty, layout, source, false)
-        }
-        let cell: Cell = w.cells[usize(i)]
-        let address: ?ValueId = cell.address
-        if address == null {
-            return LowerFault.BadFacts
-        }
-        return try w->read_stored(m, plan, ty, stored, address)
+    let decl: ?checked::TypeDecl = declaration(m, source)
+    if item != (decl != null && decl.array != null) {
+        return false
     }
-    return try w->snapshot(m, plan, ty, layout, source, true)
+    return try w->place_read(m, body, plan, id) || try raw_field_base(m.bodies, body, id)
 }
 
 // Whether the operand at `id` of a field read is read where it lies: a
@@ -830,7 +882,7 @@ fn (w: mut BodyLowering)->place_read(
             Layout.Address => return layout.stored == input.source
             _ => {}
         }
-        if input.backing != checked::Backing.Place {
+        if input.backing == checked::Backing.None {
             return false
         }
         let place: checked::Place = rows.place(body.facts, input.place)
@@ -845,6 +897,19 @@ fn (w: mut BodyLowering)->place_read(
                 }
                 let step: checked::Step = p.step
                 match step {
+                    checked::Step.Indirection, checked::Step.RawItem => return true
+                    checked::Step.Payload => {
+                        let parent: checked::ValueRow = try value_of(
+                            m.bodies,
+                            body,
+                            checked::OccId{ index: id.index + 1 },
+                        )
+                        if (
+                            !plan.narrow_result_place || !try w->wide_tagged(m, plan, parent.source)
+                        ) {
+                            return false
+                        }
+                    }
                     checked::Step.Field => {}
                     checked::Step.VariantField => {}
                     checked::Step.Item => {}
@@ -863,7 +928,7 @@ fn (w: mut BodyLowering)->place_read(
                 let from: checked::ProjectionBase = p.base
                 match from {
                     checked::ProjectionBase.Place => {
-                        if base.backing != checked::Backing.Place || from.place != base.place {
+                        if base.backing == checked::Backing.None || from.place != base.place {
                             return false
                         }
                     }
@@ -919,6 +984,50 @@ fn member_stored(
     return checked::ValueType{ source: member, mode: checked::Mode.Value }
 }
 
+// zig: values.zig:field
+fn (w: mut BodyLowering)->aggregate_member(
+    m: checked::Module,
+    source: checked::Type,
+    arm: ?u32,
+    index: u32,
+) ?Member {
+    if arm == null {
+        let member: ?Member = slice_member(m, source, index)
+        if member != null {
+            return member
+        }
+    }
+    return w.types->aggregate_field(m, source, arm, index)
+}
+
+// zig: translate.zig:fieldLocation
+fn (w: mut BodyLowering)->field_location(
+    m: checked::Module,
+    base: ValueId,
+    source: checked::Type,
+    arm: ?u32,
+    index: u32,
+) Written!LowerFault {
+    let member: ?Member = w->aggregate_member(m, source, arm, index)
+    if member == null {
+        return LowerFault.BadPlan
+    }
+    let cell: ValueId = w->field_address(base, member.offset, index, arm)
+    var store: ?Lane = null
+    if arm == null && !w.graph.compact_copies && !member.boxed {
+        let decl: ?checked::TypeDecl = declaration(m, source)
+        let lane: ?Lane = scalar_lane(member.type)
+        let extent: ?Extent = w.types->extent(m, source)
+        if decl != null && field_wise(m, decl) && lane != null && extent != null {
+            let stored: Lane = lane.widened(member.offset, member.end, extent.alignment)
+            if stored != lane {
+                store = stored
+            }
+        }
+    }
+    return Written{ cell: cell, source: member.type, boxed: member.boxed, store: store }
+}
+
 // A field read, once its record or descriptor is lowered.
 fn (w: mut BodyLowering)->field_read(
     m: checked::Module,
@@ -941,25 +1050,16 @@ fn (w: mut BodyLowering)->field_read(
         body,
         checked::OccId{ index: id.index + 1 },
     )
-    var member: ?Member = null
-    if arm == null {
-        member = slice_member(m, record.source, index)
-    }
+    let member: ?Member = w->aggregate_member(m, record.source, arm, index)
     if member == null {
-        member = w.types->aggregate_field(m, record.source, arm, index)
-    }
-    if member == null {
-        return Form.Aggregate.unsupported()
+        return LowerFault.BadPlan
     }
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     if layout == null {
-        return Form.Layout.unsupported()
+        return LowerFault.BadPlan
     }
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     let nullable: bool = nullable_layout(ty, layout)
-    if place && nullable {
-        return Form.Layout.unsupported()
-    }
     // A view of the field is its projected place; a nullable one tests the
     // stored presence first.
     let cell: ValueId
@@ -984,10 +1084,11 @@ fn (w: mut BodyLowering)->field_read(
         && inline_place(m.bodies.fact_rows(), body.facts, fact.place)
     )
     let v: Repr
-    if forward && try w->same_repr(m, plan, ty, stored) {
+    let output: ?ValueId = w.result_arm_target(id)
+    if output == null && forward && try w->same_repr(m, plan, ty, stored) {
         v = try w->snapshot(m, plan, ty, layout, at, true)
     } else {
-        v = try w->read_stored(m, plan, ty, stored, at)
+        v = try w->read_stored_into(m, plan, ty, stored, at, output)
     }
     return try w->finish_expression(m, body, mut cursor, id, plan, v)
 }
@@ -1001,6 +1102,7 @@ fn (v: Repr).lane() ValueId!LowerFault {
 }
 
 // A record literal's next field, or the record once every field has a value.
+// zig: translate.zig:aggregate
 fn (w: mut BodyLowering)->record_field(
     m: checked::Module,
     body: Lowered,
@@ -1025,6 +1127,9 @@ fn (w: mut BodyLowering)->record_field(
     }
     let items: []checked::ExprId = m.bodies.item_run(fields)
     if usize(next) < items.len() {
+        w.ownership.records[w.ownership.records.len() - 1].child = checked::OccId{
+            index: cursor.next,
+        }
         w.frames->push(
             LowerFrame.Record{
                 occurrence: occurrence,
@@ -1037,29 +1142,26 @@ fn (w: mut BodyLowering)->record_field(
         w.frames->push(LowerFrame.Expr{ expr: items[usize(next)], place: false })
         return null
     }
+    let inputs: ?RecordInputs = w.ownership.records->pop()
+    if inputs == null {
+        return LowerFault.BadFacts
+    }
     let fact: checked::ValueRow = try value_of(m.bodies, body, occurrence)
     var ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     var layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if layout == null {
-        return Form.Layout.unsupported()
+        return LowerFault.BadPlan
     }
     // A borrowed literal constructs a fresh backing object; a view of it
     // is that object's address.
     let data: bool = ty.mode == checked::Mode.Value || ty.mode == checked::Mode.Copy
     let backing: bool = layout.is_address()
     if backing {
-        if layout != Layout.Address{ stored: ty.source } {
-            return Form.Aggregate.unsupported()
-        }
         ty = value_mode(ty)
         layout = w->value_layout(m, plan, ty.source, ty.mode)
         if layout == null {
-            return Form.Layout.unsupported()
+            return LowerFault.BadPlan
         }
-    }
-    match layout {
-        Layout.Object => {}
-        _ => return Form.Aggregate.unsupported()
     }
     let output: ?ValueId
     if data {
@@ -1089,23 +1191,50 @@ fn (w: mut BodyLowering)->record_field(
     }
     var cleared: u32 = 0
     for k in 0..<items.len() {
-        let member: ?Member = w.types->aggregate_field(m, ty.source, arm, u32(k))
+        let member: ?Member = w->aggregate_member(m, ty.source, arm, u32(k))
         if member == null {
-            return Form.Aggregate.unsupported()
-        }
-        if member.boxed {
-            return Form.Aggregate.unsupported()
+            return LowerFault.BadPlan
         }
         let field_layout: ?Layout = w->value_layout(m, plan, member.type, checked::Mode.Value)
         if field_layout == null {
-            return Form.Layout.unsupported()
+            return LowerFault.BadPlan
         }
         if split {
             w->zero_padding(home, cleared, member.offset, extent.alignment)
         }
-        cleared = member.offset + field_layout.extent().size
+        if member.boxed {
+            cleared = member.offset + 8
+        } else {
+            cleared = member.offset + field_layout.extent().size
+        }
         let input: Repr = w.fields[usize(base) + k]
-        let lane: ?Lane = scalar_lane(member.type)
+        if member.boxed {
+            let origin: ?checked::LocId = inputs.origin
+            var site = ValueId{ index: u32(plan.inputs.len() - 1) }
+            if origin != null {
+                site = w->pointer_site(m.bodies, plan, m.bodies.loc(origin))
+            }
+            let cell: ValueId = w->item_address(home, member.offset)
+            let nil: ValueId = w.graph->null_address()
+            let one: ValueId = w.graph->integer(1)
+            let box: ValueId = try w->resize_items(nil, one, field_layout.extent(), site)
+            w->write(cell, box)
+            try w->install(
+                m,
+                checked::ValueType{ source: member.type, .. },
+                field_layout,
+                box,
+                input,
+            )
+            continue
+        }
+        let lane: ?Lane!PlanFault = w.types.plan.entry_lane(
+            m,
+            checked::ValueType{ source: member.type, .. },
+        )
+        if lane.error != null {
+            return LowerFault.BadPlan
+        }
         if lane != null && (wide_record || (arm != null && lane.widens_arm())) {
             let value: ValueId = try w->lane_of(lane, input)
             if split {
@@ -1290,13 +1419,58 @@ fn (w: mut BodyLowering)->widen(value: ValueId, lane: Lane, to: Lane) ValueId {
     return w.graph->emit(to, Op.Convert{ value: unsigned })
 }
 
-// A field value held until the record is built: one read through a place
-// would be copied now, since a later field could change that place.
-fn (v: Repr).at_turn() Repr!LowerFault {
+// The record frame retains the field values; keep the literal's source
+// site and the current child's occurrence alongside it until installation.
+struct RecordInputs {
+    origin: ?checked::LocId,
+    child: checked::OccId = checked::OccId{ index: 0 },
+}
+
+fn (w: mut BodyLowering)->start_record(origin: ?checked::LocId) u32 {
+    w.ownership.records->push(RecordInputs{ origin: origin, .. })
+    return u32(w.fields.len())
+}
+
+// zig: values.zig:copyAtTurn
+fn (w: mut BodyLowering)->copy_at_turn(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    v: Repr,
+    last: bool,
+) Repr!LowerFault {
+    if last {
+        return v
+    }
+    let address: ValueId
     match v {
-        Repr.Place => return Form.Aggregate.unsupported()
+        Repr.Place => address = v.address
         _ => return v
     }
+    let input: RecordInputs = w.ownership.records[w.ownership.records.len() - 1]
+    let fact: checked::ValueRow = try value_of(m.bodies, body, input.child)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let stored: ?checked::ValueType!PlanFault = w.types.plan.stored_at_turn(m, ty)
+    if stored.error != null {
+        return LowerFault.BadPlan
+    }
+    if stored == null {
+        return v
+    }
+    let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+    if layout == null {
+        return v
+    }
+    match layout {
+        Layout.Lane => return Repr.Lane{ value: w->read(layout.lane, address) }
+        Layout.Object => {
+            if !try w.owning_drop_type(m, stored) {
+                return try w->snapshot(m, plan, stored, layout, address, false)
+            }
+        }
+        _ => {}
+    }
+    return v
 }
 
 // Install `v` in `home`, which holds a `ty` laid out as `layout`.
@@ -1338,6 +1512,7 @@ fn (w: mut BodyLowering)->install_with_padding(
         }
         Layout.Address => {
             match v {
+                Repr.Absent => w->write(home, w.graph->null_address())
                 Repr.Place => w->write(home, v.address)
                 _ => return LowerFault.BadFacts
             }
@@ -1367,14 +1542,7 @@ fn (w: mut BodyLowering)->install_with_padding(
                 }
                 try w->install_copy_view(m, ty, view, ViewCopy{ dest: home, source: source })
             } else {
-                try w->copy_object_with_padding(
-                    m,
-                    home,
-                    source,
-                    ty.source,
-                    layout.extent(),
-                    padding,
-                )
+                try w->copy_object_with_padding(m, home, source, ty, layout.extent(), padding)
             }
         }
     }
@@ -1420,24 +1588,56 @@ fn (w: mut BodyLowering)->declare(
         }
         w.cells[usize(i)].address = w->reserve(cell.stored, cell.layout)
     }
-    try w->define(m, row, i, input)
+    try w->define(m, body, plan, row, i, input)
 }
 
-// A binding's new value, installed in its cell.
+// zig: translate.zig:homeCell
+fn (w: BodyLowering).home_cell(i: u32) ValueId!LowerFault {
+    let cell: Cell = w.cells[usize(i)]
+    if cell.home != null {
+        return cell.home
+    }
+    if cell.address == null {
+        return LowerFault.BadFacts
+    }
+    return cell.address
+}
+
+// zig: translate.zig:define
 fn (w: mut BodyLowering)->define(
     m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
     row: checked::Boundary,
     i: u32,
     v: Repr,
 ) !LowerFault {
-    let select: ?checked::Select = row.select
-    if select != null && select != checked::Select.Operand {
-        return Form.Ownership.unsupported()
-    }
     let cell: Cell = w.cells[usize(i)]
     let address: ?ValueId = cell.address
     if address == null {
         return LowerFault.BadFacts
+    }
+    if row.select == checked::Select.Home {
+        let owner: ?checked::BindingOwner = (
+            m.bodies
+            .fact_rows()
+            .owner_at(body.facts, checked::BindingId{ index: i })
+        )
+        if owner == null {
+            return LowerFault.BadFacts
+        }
+        let ty = checked::ValueType{ source: cell.stored.source, mode: owner.mode }
+        let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+        if layout == null {
+            return Form.Layout.unsupported()
+        }
+        let home: ValueId = try w.home_cell(i)
+        try w->install(m, ty, layout, home, v)
+        if cell.home != null {
+            let selected: Repr = try w->read_stored(m, plan, cell.stored, ty, home)
+            try w->install(m, cell.stored, cell.layout, address, selected)
+        }
+        return
     }
     try w->install(m, cell.stored, cell.layout, address, v)
 }
@@ -1475,25 +1675,50 @@ fn (w: mut BodyLowering)->follow_field(cell: ValueId, boxed: bool) ValueId {
 enum StoreStep {
     Field {
         index: u32,
+        arm: ?u32,
     },
     Item {
         at: checked::Index,
         occurrence: checked::OccId,
     },
-    // What an optional or a result's ok arm holds.
-    Payload,
+    Payload {
+        failed: bool,
+        nullable: bool,
+    },
 }
 
-// Collect a destination's checked path in reverse, without emitting code.
-// Bindings, fields and checked indices describe the supported stores.
+enum StoreRoot {
+    Binding {
+        index: u32,
+    },
+    Temporary {
+        place: Written,
+    },
+}
+
+fn (w: BodyLowering).store_temporary(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+) StoreRoot!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, site)
+    let point = DropPoint{ site: site, role: checked::PointRole.BeforeReplace, .. }
+    let place = Written{ cell: try w.saved_address(point, site), source: fact.source, .. }
+    return StoreRoot.Temporary{ place: place }
+}
+
+// zig: translate.zig:resolvePlace
+// Collect the path in reverse. The store evaluates the indices in source order.
 fn (w: mut BodyLowering)->write_path(
     m: checked::Module,
     body: Lowered,
+    plan: BodyPlan,
     target: checked::PlaceId,
     path: checked::Run<checked::PathStep>,
-) u32!LowerFault {
+) StoreRoot!LowerFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
     let steps: []checked::PathStep = m.bodies.step_run(path)
+    var rest: usize = steps.len()
     w.path->clear()
     var at: checked::PlaceId = target
     for {
@@ -1502,151 +1727,130 @@ fn (w: mut BodyLowering)->write_path(
         match place {
             checked::Place.Binding => root = place.binding.index
             checked::Place.Selection => root = place.binding.index
+            checked::Place.Synthetic => return try w.store_temporary(m, body, place.synthetic.value)
             checked::Place.Projected => {
                 let p: checked::Projection = place.projection
                 let from: checked::ProjectionBase = p.base
-                if w.path.len() >= steps.len() {
-                    return Form.PlaceAssignment.unsupported()
-                }
-                let step: checked::PathStep = steps[steps.len() - 1 - w.path.len()]
+                // Facts describe the storage. Only the index expressions
+                // and their check locations come from the written path.
                 let part: checked::Step = p.step
                 match part {
                     checked::Step.Field => {
-                        match step {
-                            checked::PathStep.Field => {
-                                if step.field != part.field {
-                                    return LowerFault.BadFacts
-                                }
-                                w.path->push(StoreStep.Field{ index: part.field })
-                            }
-                            _ => return LowerFault.BadFacts
-                        }
+                        w.path->push(StoreStep.Field{ index: part.field, arm: null })
                     }
-                    checked::Step.Item => {
-                        match step {
-                            checked::PathStep.Item => {
-                                w.path->push(StoreStep.Item{ at: step.at, occurrence: part.index })
-                            }
-                            _ => return LowerFault.BadFacts
-                        }
+                    checked::Step.VariantField => {
+                        w.path->push(StoreStep.Field{ index: part.at.field, arm: part.at.variant })
                     }
                     checked::Step.Payload => {
-                        match step {
-                            checked::PathStep.Payload => w.path->push(StoreStep.Payload)
-                            _ => return LowerFault.BadFacts
+                        var nullable = false
+                        match from {
+                            checked::ProjectionBase.Place => {
+                                let held: ?checked::ValueType = try w->held_type(
+                                    m,
+                                    body,
+                                    from.place,
+                                )
+                                nullable = held != null && w->nullable_value(m, plan, held)
+                            }
+                            checked::ProjectionBase.Operand => {}
+                        }
+                        w.path->push(StoreStep.Payload{ failed: false, nullable: nullable })
+                    }
+                    checked::Step.ErrorArm => {
+                        w.path->push(StoreStep.Payload{ failed: true, nullable: false })
+                    }
+                    checked::Step.Item => {
+                        for {
+                            if rest == 0 {
+                                return LowerFault.BadFacts
+                            }
+                            rest -= 1
+                            let step: checked::PathStep = steps[rest]
+                            match step {
+                                checked::PathStep.Item => {
+                                    w.path->push(
+                                        StoreStep.Item{ at: step.at, occurrence: part.index },
+                                    )
+                                    break
+                                }
+                                _ => {}
+                            }
                         }
                     }
-                    // Lowering has no store through a variant field or an error arm yet.
-                    _ => return Form.PlaceAssignment.unsupported()
+                    _ => return LowerFault.BadFacts
                 }
                 match from {
                     checked::ProjectionBase.Place => at = from.place
-                    // Lowering has no store into a temporary's projection yet.
-                    _ => return Form.PlaceAssignment.unsupported()
+                    checked::ProjectionBase.Operand => {
+                        return try w.store_temporary(m, body, from.operand)
+                    }
                 }
                 continue
             }
-            _ => return Form.PlaceAssignment.unsupported()
         }
-        if root >= body.bindings || w.path.len() != steps.len() {
+        if root >= body.bindings {
             return LowerFault.BadFacts
         }
-        return root
+        match place {
+            checked::Place.Binding => {
+                let cell: Cell = w.cells[usize(root)]
+                if cell.home != null {
+                    return StoreRoot.Temporary{
+                        place: Written{ cell: cell.home, source: cell.stored.source, .. },
+                    }
+                }
+            }
+            _ => {}
+        }
+        return StoreRoot.Binding{ index: root }
     }
 }
 
-// What the optional or result at `base` holds (Zig `resolvePlace`'s
-// payload step): a nullable view's cell already holds the payload's
-// address (`selected` read it), an optional holds it at its start, and a
-// result in its ok arm.
+// A nullable view holds an address, not inline payload bytes.
 fn (w: mut BodyLowering)->write_payload(
     m: checked::Module,
     plan: BodyPlan,
     base: Written,
+    failed: bool,
+    nullable: bool,
 ) Written!LowerFault {
     let wrapper: checked::Type = base.source
     let address: ValueId = w->follow_field(base.cell, base.boxed)
+    if nullable {
+        return Written{ cell: w->read(Lane.Ptr, address), source: wrapper.item(), .. }
+    }
     if wrapper.is_optional() {
         return Written{ cell: address, source: wrapper.item(), .. }
     }
     if !wrapper.is_union() {
         return LowerFault.BadFacts
     }
-    let ok = checked::ValueType{ source: wrapper.union_value(), .. }
-    let cell: ValueId = try w->stored_arm_address(m, plan, ok, address, false)
-    return Written{ cell: cell, source: ok.source, .. }
+    let arm: checked::ValueType = result_leaf(checked::ValueType{ source: wrapper, .. }, failed)
+    let cell: ValueId = try w->stored_arm_address(m, plan, arm, address, failed)
+    return Written{ cell: cell, source: arm.source, .. }
 }
 
-fn (w: BodyLowering).store_step(index: usize) StoreStep {
-    return w.path[w.path.len() - 1 - index]
-}
-
-// A writable reference borrows the original cell. A field path has no
-// index expressions to evaluate.
-fn (w: mut BodyLowering)->reference(
-    m: checked::Module,
-    body: Lowered,
-    plan: BodyPlan,
-    fact: checked::ValueRow,
-    local: u32,
-    path: checked::Run<checked::PathStep>,
-    copied: bool,
-) Repr!LowerFault {
-    if (
-        plan.sanitizer != 0
-        || copied
-        || fact.mode != checked::Mode.WritePlace
-        || fact.backing != checked::Backing.Place
-    ) {
-        return Form.CallOperand.unsupported()
-    }
-    let root: u32 = try w->write_path(m, body, fact.place, path)
-    if root != local {
-        return LowerFault.BadFacts
-    }
-    var cell: Written = try w->write_root(root)
-    for i in 0..<w.path.len() {
-        let step: StoreStep = w.store_step(i)
-        match step {
-            StoreStep.Field => cell = try w->write_field(m, plan, cell, step.index)
-            _ => return Form.CallOperand.unsupported()
+fn (w: mut BodyLowering)->write_root(root: StoreRoot) Written!LowerFault {
+    match root {
+        StoreRoot.Temporary => return root.place
+        StoreRoot.Binding => {
+            return Written{
+                cell: try w->selected(root.index),
+                source: w.cells[usize(root.index)].stored.source,
+                ..
+            }
         }
     }
-    if cell.source != fact.source {
-        return LowerFault.BadFacts
-    }
-    return Repr.Place{ address: w->follow_field(cell.cell, cell.boxed) }
-}
-
-fn (w: mut BodyLowering)->write_root(root: u32) Written!LowerFault {
-    return Written{ cell: try w->selected(root), source: w.cells[usize(root)].stored.source, .. }
 }
 
 fn (w: mut BodyLowering)->write_field(
     m: checked::Module,
-    plan: BodyPlan,
     base: Written,
+    arm: ?u32,
     index: u32,
 ) Written!LowerFault {
-    let member: ?Member = w.types->field(m, base.source, index)
-    if member == null {
-        return Form.Aggregate.unsupported()
-    }
     let address: ValueId = w->follow_field(base.cell, base.boxed)
-    let cell: ValueId = w->field_address(address, member.offset, index, null)
-    var store: ?Lane = null
-    if !member.boxed && !plan.compact_copies {
-        let decl: ?checked::TypeDecl = declaration(m, base.source)
-        let lane: ?Lane = scalar_lane(member.type)
-        let extent: ?Extent = w.types->extent(m, base.source)
-        if decl != null && field_wise(m, decl) && lane != null && extent != null {
-            let stored: Lane = lane.widened(member.offset, member.end, extent.alignment)
-            if stored != lane {
-                store = stored
-            }
-        }
-    }
-    return Written{ cell: cell, source: member.type, boxed: member.boxed, store: store }
+    return try w->field_location(m, address, base.source, arm, index)
 }
 
 fn (w: mut BodyLowering)->write_item(
@@ -1657,16 +1861,268 @@ fn (w: mut BodyLowering)->write_item(
     loc: checked::Loc,
 ) Written!LowerFault {
     let run: ?RunLayout = w.types->lower_run(m, base.source, checked::Mode.Value)
-    if run == null || base.source == checked::STRING {
-        return Form.PlaceAssignment.unsupported()
+    if run == null {
+        return LowerFault.BadPlan
     }
     let layout: ?Layout = w->value_layout(m, plan, run.item.source, checked::Mode.Value)
-    if (
-        layout == null || layout.extent().size != run.stride || run.item.mode != checked::Mode.Value
-    ) {
-        return Form.PlaceAssignment.unsupported()
+    if layout == null || layout.extent().size != run.stride {
+        return LowerFault.BadPlan
     }
     let address: ValueId = w->follow_field(base.cell, base.boxed)
     let cell: ValueId = try w->checked_item(m.bodies, run, address, index, loc)
     return Written{ cell: cell, source: run.item.source, .. }
+}
+
+// A cleanup can name a checked projection long after its evaluation. Keep
+// only the temporary or checked pointer that starts each such path.
+fn (o: mut BodyOwnership)->keep_projection(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    id: checked::PlaceId,
+) {
+    var at: checked::PlaceId = id
+    var site = checked::OccId{ index: 0 }
+    for {
+        let place: checked::Place = rows.place(facts, at)
+        match place {
+            checked::Place.Synthetic => {
+                site = place.synthetic.value
+                break
+            }
+            checked::Place.Projected => {
+                let p: checked::Projection = place.projection
+                match p.step {
+                    checked::Step.Item, checked::Step.Indirection, checked::Step.RawItem => {
+                        if p.result == null {
+                            return
+                        }
+                        site = p.result
+                        break
+                    }
+                    _ => {}
+                }
+                match p.base {
+                    checked::ProjectionBase.Place => at = p.base.place
+                    checked::ProjectionBase.Operand => {
+                        site = p.base.operand
+                        break
+                    }
+                }
+            }
+            _ => return
+        }
+    }
+    if o.pending.get(site.index) == null {
+        o.pending->put(site.index, PendingDrop{ .. })
+    }
+}
+
+fn (w: BodyLowering).saved_address(point: DropPoint, site: checked::OccId) ValueId!LowerFault {
+    let operand: ?DropOperand = point.operand
+    if operand != null && operand.site == site {
+        return operand.address
+    }
+    let row: ?PendingDrop = w.ownership.pending.get(site.index)
+    if row == null || row.address == null {
+        return LowerFault.BadFacts
+    }
+    return row.address
+}
+
+// zig: translate.zig:valueHeld
+fn (w: mut BodyLowering)->value_held(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+) ?checked::ValueType!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, site)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let layout: ?Layout = w.types->layout(m, ty.source, ty.mode)
+    match layout {
+        null => return LowerFault.BadPlan
+        Layout.Object => return ty
+        Layout.Address => {
+            if !nullable_layout(ty, layout) {
+                return checked::ValueType{ source: layout.stored, .. }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// zig: translate.zig:heldType
+fn (w: mut BodyLowering)->held_type(
+    m: checked::Module,
+    body: Lowered,
+    id: checked::PlaceId,
+) ?checked::ValueType!LowerFault {
+    let place: checked::Place = m.bodies.fact_rows().place(body.facts, id)
+    match place {
+        checked::Place.Binding => {
+            if w.cells[usize(place.binding.index)].home != null {
+                return null
+            }
+            return w.selected_type(place.binding.index)
+        }
+        checked::Place.Selection => return w.selected_type(place.binding.index)
+        checked::Place.Synthetic => return try w->value_held(m, body, place.synthetic.value)
+        checked::Place.Projected => {
+            let p: checked::Projection = place.projection
+            match p.step {
+                checked::Step.Payload => {}
+                _ => return null
+            }
+            let base: ?checked::ValueType
+            match p.base {
+                checked::ProjectionBase.Place => base = try w->held_type(m, body, p.base.place)
+                checked::ProjectionBase.Operand => base = try w->value_held(m, body, p.base.operand)
+            }
+            if base == null {
+                return null
+            }
+            return try w->payload_held(m, base)
+        }
+    }
+}
+
+// zig: translate.zig:selectedType
+fn (w: BodyLowering).selected_type(i: u32) checked::ValueType {
+    let cell: Cell = w.cells[usize(i)]
+    match cell.layout {
+        Layout.Address => {
+            if !nullable_layout(cell.stored, cell.layout) {
+                return checked::ValueType{ source: cell.layout.stored, .. }
+            }
+        }
+        _ => {}
+    }
+    return cell.stored
+}
+
+// zig: translate.zig:payloadHeld
+fn (w: mut BodyLowering)->payload_held(
+    m: checked::Module,
+    base: checked::ValueType,
+) checked::ValueType!LowerFault {
+    if base.source.is_union() {
+        return result_leaf(base, false)
+    }
+    let payload = checked::ValueType{ source: base.source.item(), mode: base.mode }
+    let layout: ?Layout = w.types->layout(m, base.source, base.mode)
+    if layout == null {
+        return LowerFault.BadPlan
+    }
+    if nullable_layout(base, layout) {
+        return value_mode(payload)
+    }
+    return payload
+}
+
+// zig: translate.zig:placeAddress
+fn (w: mut BodyLowering)->place_address(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    point: DropPoint,
+    id: checked::PlaceId,
+) ValueId!LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let place: checked::Place = rows.place(body.facts, id)
+    match place {
+        checked::Place.Binding => {
+            let home: ?ValueId = w.cells[usize(place.binding.index)].home
+            if home != null {
+                return home
+            }
+            return try w->selected(place.binding.index)
+        }
+        checked::Place.Selection => return try w->selected(place.binding.index)
+        checked::Place.Synthetic => return try w.saved_address(point, place.synthetic.value)
+        checked::Place.Projected => {
+            let p: checked::Projection = place.projection
+            match p.step {
+                checked::Step.Item, checked::Step.RawItem, checked::Step.Indirection => {
+                    let site: ?checked::OccId = p.result
+                    if site == null {
+                        return LowerFault.BadFacts
+                    }
+                    let saved: ?PendingDrop = w.ownership.pending.get(site.index)
+                    if saved != null && saved.pointee != null {
+                        return saved.pointee
+                    }
+                    return try w.saved_address(point, site)
+                }
+                _ => {}
+            }
+            let base: ValueId
+            let ty: checked::ValueType
+            match p.base {
+                checked::ProjectionBase.Place => {
+                    base = try w->place_address(m, body, plan, point, p.base.place)
+                    let source: ?checked::Type!PlanFault = w.types.plan.place_type(
+                        m,
+                        body.facts,
+                        p.base.place,
+                    )
+                    if source.error != null || source == null {
+                        return LowerFault.BadFacts
+                    }
+                    ty = checked::ValueType{ source: source, .. }
+                }
+                checked::ProjectionBase.Operand => {
+                    base = try w.saved_address(point, p.base.operand)
+                    let fact: checked::ValueRow = try value_of(m.bodies, body, p.base.operand)
+                    ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+                }
+            }
+            let loc: Written
+            match p.step {
+                checked::Step.Field => {
+                    loc = try w->field_location(m, base, ty.source, null, p.step.field)
+                }
+                checked::Step.VariantField => {
+                    loc = try w->field_location(
+                        m,
+                        base,
+                        ty.source,
+                        p.step.at.variant,
+                        p.step.at.field,
+                    )
+                }
+                checked::Step.Payload => {
+                    match p.base {
+                        checked::ProjectionBase.Place => {
+                            let held: ?checked::ValueType = try w->held_type(m, body, p.base.place)
+                            if held != null && w->nullable_value(m, plan, held) {
+                                return w->read(Lane.Ptr, base)
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !ty.source.is_union() {
+                        return base
+                    }
+                    return try w->stored_arm_address(m, plan, result_leaf(ty, false), base, false)
+                }
+                checked::Step.ErrorArm => {
+                    return try w->stored_arm_address(m, plan, result_leaf(ty, true), base, true)
+                }
+                _ => return LowerFault.BadFacts
+            }
+            return w->follow_field(loc.cell, loc.boxed)
+        }
+    }
+}
+
+fn (w: mut BodyLowering)->raw_item_read(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    at: checked::OccId,
+    item: checked::Type,
+    address: ValueId,
+) Repr!LowerFault {
+    w->remember_pointee(at, address)
+    return try w->pointer_load(m, body, plan, at, item, address, false)
 }

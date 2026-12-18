@@ -2,33 +2,32 @@
 
 import kova_selfhost::checked
 
-// A copy the callee can borrow only within the enclosing full expression.
+// Per-call scratch is keyed by occurrence: an operand may itself call a
+// function before the enclosing call activates its aligned copies.
 struct CallHome {
     site: checked::OccId,
-    slot: SlotId,
+    kind: CallStorage,
+}
+
+enum CallStorage {
+    Bounded {
+        slot: SlotId,
+    },
+    WriteBack {
+        place: ValueId,
+        copy: ValueId,
+        extent: Extent,
+    },
+    Reversed {
+        first: usize,
+    },
 }
 
 // Smaller copies do not pay for lifetime markers in the graph.
 const BOUNDED_COPY_BYTES: u32 = 32
 
-// A pointer result read as an addressed view other than a record view
-// (a nullable view of an operand): no lowered result convention yet.
-fn (w: mut BodyLowering)->other_view_result(
-    m: checked::Module,
-    body: Lowered,
-    plan: BodyPlan,
-    c: CallTurn,
-) bool!LowerFault {
-    let at: ?checked::OccId = c.value
-    if at == null || c.target.result != Lane.Ptr || c.target.result_home != null {
-        return false
-    }
-    let value: checked::ValueRow = try value_of(m.bodies, body, at)
-    let layout: ?Layout = w->value_layout(m, plan, value.source, value.mode)
-    return layout != null && layout.is_address()
-}
-
 // Start a direct call. Only a call in an expression has a value receiver.
+// zig: translate.zig:callInto
 fn (w: mut BodyLowering)->call(
     m: checked::Module,
     body: Lowered,
@@ -41,12 +40,9 @@ fn (w: mut BodyLowering)->call(
     let b: checked::Bodies = m.bodies
     let site: checked::OccId = try cursor->take(b, body, checked::Role.Call)
     let through: ?checked::ExprId = c.through
-    if through != null && !c.reversed {
+    if through != null {
         try w->start_indirect(m, body, mut cursor, value, site, c, through)
         return
-    }
-    if c.reversed {
-        return Form.Call.unsupported()
     }
     let target: ?CallTarget = targets.get(c.func)
     if target == null {
@@ -64,6 +60,11 @@ fn (w: mut BodyLowering)->call(
         forwarded = null
     }
     let home: ?Repr = try w->call_result_home(m, body, plan, ty, site, forwarded, true)
+    if c.reversed {
+        w.call_homes->push(
+            CallHome{ site: site, kind: CallStorage.Reversed{ first: w.operands.len() } },
+        )
+    }
     let turn = CallTurn{
         value: value,
         site: site,
@@ -78,14 +79,11 @@ fn (w: mut BodyLowering)->call(
 }
 
 // Why a planned callee has no call target. Every entry with a prototype
-// and a result layout has one, as in Zig, except a place result.
+// and a result layout has one, as in Zig.
 fn (w: BodyLowering).missing_target(m: checked::Module, function: u32) LowerFault {
     let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
     if f.error != null {
         return Form.Call.unsupported()
-    }
-    if f.place != checked::ResultPlace.None {
-        return Form.PlaceResult.unsupported()
     }
     if m.bodies.body(f.body).facts == null {
         return Form.CalleeFacts.unsupported()
@@ -101,6 +99,7 @@ fn (w: BodyLowering).missing_target(m: checked::Module, function: u32) LowerFaul
 // Install the result address first for either ABI, before context and
 // operands. For an indirect call the callee expression has already run.
 // Only a direct call can donate a wide owning result home to a binding.
+// zig: translate.zig:resultHome
 fn (w: mut BodyLowering)->call_result_home(
     m: checked::Module,
     body: Lowered,
@@ -155,17 +154,8 @@ fn (w: mut BodyLowering)->call_turn(
             return LowerFault.BadFacts
         }
         let row: checked::Boundary = rows[usize(next)]
-        if (
-            row.role != checked::BoundaryRole.Argument
-            || (row.items != null && c.through != null)
-            || row.select != null
-            || row.foreign != null
-            || row.input.index != cursor.next
-        ) {
-            return Form.CallOperand.unsupported()
-        }
-        if row.write_back {
-            return Form.WriteBack.unsupported()
+        if row.role != checked::BoundaryRole.Argument || row.input.index != cursor.next {
+            return LowerFault.BadFacts
         }
         let arg: checked::ExprId = args[usize(next)]
         let place: bool = try w->address_argument(m, body, row, c, plan)
@@ -184,6 +174,7 @@ fn (w: mut BodyLowering)->call_turn(
         try w->invoke_iterator(m, body, mut cursor, c, base, plan)
         return null
     }
+    w->activate_write_backs(c.site)
     try w->acquire_list_backing(m, body, c.site)
     try w->actions(m, body, c.site, checked::PointRole.CallInvoke, plan, null)
     try cursor->finish(b, body, c.site)
@@ -222,13 +213,11 @@ fn (w: mut BodyLowering)->call_turn(
             site = null
         }
         out = w->emit_callable_call(c.target.entry, values, site, code, prototype, result, out)
-        if w->call_record_view(m, body, plan, c) {
+        if w->address_result(m, body, plan, c) {
             out = Repr.Place{ address: try w->lane_of(Lane.Ptr, out ?? Repr.Unit) }
-        } else if try w->other_view_result(m, body, plan, c) {
-            // An operand lent to the call comes back as another view.
-            return Form.InFormal.unsupported()
         }
     }
+    w->write_back(c.site)
     w.operands->keep_first(usize(base))
     try w->actions(m, body, c.site, checked::PointRole.CallReturn, plan, null)
     if result == null {
@@ -243,29 +232,45 @@ fn (w: mut BodyLowering)->call_turn(
     return try w->finish_expression(m, body, mut cursor, value, plan, out ?? Repr.Unit)
 }
 
-// The destination of an indirect operand is the callable's formal. The
-// boundary still supplies the adjustment and its checked lifetime facts.
+// Boundary rows are in evaluation order. Only a commuted operator
+// selects the two formals in reverse order.
+// zig: translate.zig:callOperand
 fn (w: BodyLowering).call_formal(
+    m: checked::Module,
     call: CallTurn,
     row: checked::Boundary,
     source: checked::Type,
 ) checked::ValueType!LowerFault {
-    let dest: checked::Destination = row.destination
-    match dest {
-        checked::Destination.Mode => {
-            let through: ?IndirectTurn = call.through
-            if through == null {
-                return checked::ValueType{ source: source, mode: dest.mode }
-            }
-            let ty: checked::ValueType = (
-                w.types.plan.closures.formals[usize(through.formals.start + row.ordinal)]
-            )
-            if ty.source != source {
-                return Form.CallOperand.unsupported()
-            }
-            return ty
+    let through: ?IndirectTurn = call.through
+    if through != null {
+        return w.types.plan.closures.formals[usize(through.formals.start + row.ordinal)]
+    }
+    let function: ?u32 = call.direct
+    if function != null && w.image_planned {
+        let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
+        if f.error != null {
+            return LowerFault.BadPlan
         }
-        _ => return Form.CallOperand.unsupported()
+        let sig: ?NamedSignature = named_signature(m, f)
+        if sig == null {
+            return Form.CalleeFacts.unsupported()
+        }
+        for home in w.call_homes {
+            if home.site == row.site {
+                match home.kind {
+                    CallStorage.Reversed => return sig.formal(m, 1 - row.ordinal)
+                    _ => {}
+                }
+            }
+        }
+        return sig.formal(m, row.ordinal)
+    }
+    // Standalone body receipts have no image plan.
+    match row.destination {
+        checked::Destination.Mode => {
+            return checked::ValueType{ source: source, mode: row.destination.mode }
+        }
+        _ => return LowerFault.BadFacts
     }
 }
 
@@ -278,31 +283,27 @@ fn (w: mut BodyLowering)->address_argument(
     call: CallTurn,
     plan: BodyPlan,
 ) bool!LowerFault {
-    if row.adjustment != checked::Adjustment.Borrow || row.materialize_argument {
+    if row.adjustment != checked::Adjustment.Borrow || row.write_back || row.items != null {
         return false
     }
     let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
-    let ty: checked::ValueType = try w.call_formal(call, row, input.source)
+    let ty: checked::ValueType = try w.call_formal(m, call, row, input.source)
     // A primitive copied at its turn is read as a value (Zig
     // `copiedArgumentType` requests no backing).
     if try w.copied_argument_type(m, row, ty) != null {
         return false
     }
-    if (
-        ty.mode == checked::Mode.WritePlace
-        && (input.mode != checked::Mode.WritePlace || plan.sanitizer != 0)
-    ) {
-        return false
-    }
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    if layout == Layout.Address{ stored: ty.source } {
-        return try w->place_read(m, body, plan, row.input)
+    if layout == Layout.Address{ stored: ty.source } && ty.source == input.source {
+        let given: ?Layout = w->value_layout(m, plan, input.source, input.mode)
+        return given != layout && try w.argument_place(m, body, row.input)
     }
     return false
 }
 
 // A plain by-value operand travels in a lane or in the caller's copy. A
 // detached read already made that copy; literals and call results did not.
+// zig: translate.zig:callArgument
 fn (w: mut BodyLowering)->push_call_operand(
     m: checked::Module,
     body: Lowered,
@@ -315,7 +316,7 @@ fn (w: mut BodyLowering)->push_call_operand(
     let b: checked::Bodies = m.bodies
     let row: checked::Boundary = b.fact_rows().boundaries_at(body.facts, call.site)[usize(ordinal)]
     let input: checked::ValueRow = try value_of(b, body, row.input)
-    var ty: checked::ValueType = try w.call_formal(call, row, input.source)
+    let ty: checked::ValueType = try w.call_formal(m, call, row, input.source)
     if row.items != null {
         let items: checked::ItemAdaptation = row.items
         let carrier: ValueId
@@ -330,7 +331,10 @@ fn (w: mut BodyLowering)->push_call_operand(
     }
     if address {
         match v {
-            Repr.Place => w.operands->push(v.address)
+            Repr.Place => {
+                w.graph->expose(v.address)
+                w.operands->push(v.address)
+            }
             _ => return LowerFault.BadFacts
         }
         return
@@ -342,10 +346,6 @@ fn (w: mut BodyLowering)->push_call_operand(
     if interface_pair(m, ty.source) {
         w.operands->push(try v.pair_address())
         return
-    }
-    let function: ?u32 = call.direct
-    if ty.mode == checked::Mode.Copy && function != null && w.image_planned {
-        ty.mode = try w.copy_formal_mode(m, function, ordinal, ty.source)
     }
     // Copies made for an operand only the call itself borrows end with the
     // call's full expression (Zig `callScoped`). A task's or an iterator's
@@ -362,52 +362,86 @@ fn (w: mut BodyLowering)->push_call_operand(
     w.graph.bounding = false
     for i in first..<w.graph.slots.len() {
         if w.graph.slots[i].bounded {
-            w.call_homes->push(CallHome{ site: row.site, slot: SlotId{ index: u32(i) } })
+            w.call_homes->push(
+                CallHome{
+                    site: row.site,
+                    kind: CallStorage.Bounded{ slot: SlotId{ index: u32(i) } },
+                },
+            )
         }
     }
     if operand.error != null {
         return operand.error
     }
-    w.operands->push(operand)
+    if row.write_back {
+        w.operands->push(try w->write_back_copy(m, plan, row.site, operand, ty))
+    } else {
+        w.operands->push(operand)
+    }
 }
 
-// A boundary may describe a copy into a value formal. The typed home
-// records the formal's storage mode, not the boundary's copy mode.
-fn (w: BodyLowering).copy_formal_mode(
+// Reserve aligned storage now, but do not read the field until every
+// operand has run. A later operand can still modify the field.
+// zig: translate.zig:writeBackCopy
+fn (w: mut BodyLowering)->write_back_copy(
     m: checked::Module,
-    function: u32,
-    ordinal: u32,
-    source: checked::Type,
-) checked::Mode!LowerFault {
-    let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
-    if f.error != null {
+    plan: BodyPlan,
+    site: checked::OccId,
+    place: ValueId,
+    ty: checked::ValueType,
+) ValueId!LowerFault {
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, checked::Mode.Value)
+    if layout == null {
         return LowerFault.BadPlan
     }
-    let dispatch: ?checked::DispatchSignature = f.dispatch_signature
-    if dispatch != null {
-        // An interface method's formals are its dispatch signature's.
-        return try dispatch_formal_mode(m, dispatch, ordinal, source)
-    }
-    let b: checked::Bodies = m.bodies
-    let key: ?checked::FactsId = b.body(f.body).facts
-    if key == null {
-        return Form.CallOperand.unsupported()
-    }
-    let facts: checked::FactRows = b.fact_rows()
-    let packet: checked::Facts = facts.facts(key)
-    let formals: checked::Range = facts.template(packet.template).signature.formals
-    if ordinal >= formals.len {
-        return LowerFault.BadPlan
-    }
-    let formal: ?checked::ValueRow = facts.value(
-        packet,
-        binding_occurrence(formals.start + ordinal),
+    let extent: Extent = layout.extent()
+    let copy: ValueId = w.graph->storage(extent.size, extent.alignment)
+    w.graph->expose(copy)
+    w.call_homes->push(
+        CallHome{
+            site: site,
+            kind: CallStorage.WriteBack{ place: place, copy: copy, extent: extent },
+        },
     )
-    if formal == null || formal.source != source {
-        return Form.CallOperand.unsupported()
+    return copy
+}
+
+// zig: translate.zig:activateWriteBacks
+fn (w: mut BodyLowering)->activate_write_backs(site: checked::OccId) {
+    for i in 0..<w.call_homes.len() {
+        let home: CallHome = w.call_homes[i]
+        if home.site != site {
+            continue
+        }
+        match home.kind {
+            CallStorage.WriteBack => {
+                w->copy_bytes(home.kind.copy, home.kind.place, home.kind.extent)
+            }
+            CallStorage.Reversed => {
+                // A commuted multiplication has two single-lane operands.
+                let first: usize = home.kind.first
+                let left: ValueId = w.operands[first]
+                w.operands[first] = w.operands[first + 1]
+                w.operands[first + 1] = left
+            }
+            CallStorage.Bounded => {}
+        }
     }
-    // The formal takes the copy in its own representation (Zig `formalType`).
-    return formal.mode
+}
+
+// zig: translate.zig:writeBack
+fn (w: mut BodyLowering)->write_back(site: checked::OccId) {
+    for i in 0..<w.call_homes.len() {
+        let home: CallHome = w.call_homes[i]
+        if home.site == site {
+            match home.kind {
+                CallStorage.WriteBack => {
+                    w->copy_bytes(home.kind.place, home.kind.copy, home.kind.extent)
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn (w: mut BodyLowering)->call_home(
@@ -428,7 +462,7 @@ fn (w: mut BodyLowering)->call_home(
     )
     if bounded {
         w.graph->effect(Op.Lifetime{ slot: slot, live: true })
-        w.call_homes->push(CallHome{ site: site, slot: slot })
+        w.call_homes->push(CallHome{ site: site, kind: CallStorage.Bounded{ slot: slot } })
     }
     return w.graph->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
 }
@@ -447,7 +481,12 @@ fn (w: mut BodyLowering)->end_call_homes(
         }
         w.call_homes->pop()
         if w.graph.current != null {
-            w.graph->effect(Op.Lifetime{ slot: home.slot, live: false })
+            match home.kind {
+                CallStorage.Bounded => {
+                    w.graph->effect(Op.Lifetime{ slot: home.kind.slot, live: false })
+                }
+                _ => {}
+            }
         }
     }
 }

@@ -25,26 +25,31 @@ struct PassContext {
     offset: u32 = 0,
 }
 
+// zig: translate.zig:field
 fn (w: mut BodyLowering)->context_field(c: mut PassContext) ValueId {
     let at: ValueId = w->item_address(c.base, c.offset)
     c.offset += 8
     return at
 }
 
+// zig: translate.zig:store
 fn (w: mut BodyLowering)->context_store(c: mut PassContext, value: ValueId) {
     let at: ValueId = w->context_field(mut c)
     w->write(at, value)
 }
 
+// zig: translate.zig:load
 fn (w: mut BodyLowering)->context_load(c: mut PassContext) ValueId {
     let at: ValueId = w->context_field(mut c)
     return w->read(Lane.Ptr, at)
 }
 
+// zig: translate.zig:status
 fn (w: mut BodyLowering)->status(n: u64) ValueId {
     return w.graph->emit(STATUS, Op.Iconst{ bits: n })
 }
 
+// zig: translate.zig:endStatus
 fn (w: mut BodyLowering)->end_status(n: u64) {
     let value: ValueId = w->status(n)
     w.graph->end(Term.Ret{ value: value })
@@ -62,7 +67,7 @@ fn is_producer(m: checked::Module, body: Lowered) bool {
 }
 
 // The consumer's code and context follow a producer's formals.
-fn (w: BodyLowering).producer_lanes(m: checked::Module, body: Lowered) usize {
+fn (_: BodyLowering).producer_lanes(m: checked::Module, body: Lowered) usize {
     if is_producer(m, body) {
         return 2
     }
@@ -100,6 +105,10 @@ fn (w: mut BodyLowering)->end_fallthrough() {
 
 // Leave the body after a return's drops (Zig `finishReturn`).
 fn (w: mut BodyLowering)->finish_return(lane: ?ValueId) {
+    let buf: ?ReaderBuffer = w.reader_buffer
+    if buf != null {
+        w->check_reader_result(w.result_output(), buf)
+    }
     w->return_loop_text()
     if w.in_pass != null {
         w->end_status(2)
@@ -213,6 +222,7 @@ fn (w: mut BodyLowering)->transfer_lane(
 
 // `yield`: call the consumer with the item; a status other than 0 stops
 // this producer (Zig `yieldValue`).
+// zig: translate.zig:yieldValue
 fn (w: mut BodyLowering)->yield_value(
     m: checked::Module,
     body: Lowered,
@@ -282,6 +292,7 @@ fn (w: BodyLowering).pass_at(plan: BodyPlan, site: checked::OccId) ?u32 {
 
 // `for x in producer(..)`: lower the call's operands as any direct call's,
 // then call with the outline and its context (`invoke_iterator`).
+// zig: translate.zig:iterate
 fn (w: mut BodyLowering)->iterate(
     m: checked::Module,
     body: Lowered,
@@ -379,9 +390,11 @@ fn (w: mut BodyLowering)->invoke_iterator(
     }
     for cap in captures {
         let i: u32 = try capture_binding(cap)
-        try w->no_owner_home(m, body, i)
         words += 1
-        if w.cells[usize(i)].flag != null {
+        if w.cells[usize(i)].home != null {
+            words += 1
+        }
+        if w.capture_flag(i) != null {
             words += 1
         }
         words += w.part_flag_count(i)
@@ -427,8 +440,14 @@ fn (w: mut BodyLowering)->invoke_iterator(
             }
             _ => return LowerFault.BadPlan
         }
+        w.graph->expose(cell)
         w->context_store(mut env, cell)
-        let flag: ?ValueId = w.cells[usize(i)].flag
+        let owner: ?ValueId = w.cells[usize(i)].home
+        if owner != null {
+            w.graph->expose(owner)
+            w->context_store(mut env, owner)
+        }
+        let flag: ?ValueId = w.capture_flag(i)
         if flag != null {
             w->context_store(mut env, flag)
         }
@@ -458,7 +477,9 @@ fn (w: mut BodyLowering)->invoke_iterator(
     } else {
         site = null
     }
+    w->activate_write_backs(c.site)
     let call: ?Repr = w->emit_callable_call(c.target.entry, values, site, null, null, STATUS, null)
+    w->write_back(c.site)
     let out: ValueId = try w->lane_of(STATUS, call ?? Repr.Unit)
     try w->actions(m, body, c.site, checked::PointRole.CallReturn, plan, null)
     let two: ValueId = w->status(2)
@@ -515,6 +536,11 @@ fn (w: mut BodyLowering)->return_result(
         return LowerFault.BadPlan
     }
     w->finish_return(try w->returned_lane(m, body, plan, lane, v))
+}
+
+// zig: translate.zig:captureFlag
+fn (w: BodyLowering).capture_flag(binding: u32) ?ValueId {
+    return w.cells[usize(binding)].flag
 }
 
 fn capture_binding(cap: checked::Capture) u32!LowerFault {
@@ -615,6 +641,7 @@ pub fn (w: mut BodyLowering)->lower_pass(
     return lowered
 }
 
+// zig: translate.zig:outline
 fn (w: mut BodyLowering)->pass_body(
     m: checked::Module,
     k: u32,
@@ -627,18 +654,13 @@ fn (w: mut BodyLowering)->pass_body(
         return Form.Sanitizer.unsupported()
     }
     let pass: checked::IteratorPass = outline.pass
-    let f: checked::Function!PlanFault = w.types.plan.function_row(m, outline.function)
-    if f.error != null {
-        return LowerFault.BadPlan
-    }
-    var plan: BodyPlan = own settings
-    // A pass in a scoped closure reads the closure's facts and returns
-    // from it.
-    let source: checked::BodyId
     let entry: ?u32 = outline.lexical
-    if entry == null {
-        source = f.body
-    } else {
+    let body: Lowered = try w->sub_body(m, outline.function, entry)
+    let rows: checked::FactRows = b.fact_rows()
+    let facts: checked::Facts = body.facts
+    let template: checked::Template = rows.template(facts.template)
+    var plan: BodyPlan = own settings
+    if entry != null {
         let closure: PlannedClosure = w.types.plan.closures.rows[usize(entry)]
         let lexical: ?LexicalClosure = closure.lexical
         let proto: ?CallablePlan = closure.prototype
@@ -646,8 +668,6 @@ fn (w: mut BodyLowering)->pass_body(
         if lexical == null || proto == null || shape == null {
             return LowerFault.BadPlan
         }
-        source = checked::BodyId{ index: lexical.anon.body.index }
-        w.lexical = entry
         plan.result_home = proto.result_home()
         plan.result = w.types.plan.shapes.shape(shape).result
         plan.own_lines = !lexical.anon.in_std || lexical.anon.own_lines
@@ -655,24 +675,6 @@ fn (w: mut BodyLowering)->pass_body(
         if plan.own_lines {
             plan.trace_name = "anonymous function"
         }
-    }
-    let row: checked::Body = b.body(source)
-    let at: ?checked::FactsId = row.facts
-    if row.erred || at == null {
-        return LowerFault.BadPlan
-    }
-    let rows: checked::FactRows = b.fact_rows()
-    let facts: checked::Facts = rows.facts(at)
-    let template: checked::Template = rows.template(facts.template)
-    let body = Lowered{
-        stmts: row.stmts,
-        bindings: template.binding_count,
-        formals: template.signature.formals,
-        facts: facts,
-        facts_id: at,
-        end: row.end,
-        occurrences: template.occurrences.count,
-        anons: row.anons,
     }
     let st: checked::Stmt = b.stmt(outline.stmt)
     var loop: ?checked::Iterate = null
@@ -698,7 +700,11 @@ fn (w: mut BodyLowering)->pass_body(
         plan.result = target.result
         plan.result_home = target.result_home
     }
-    if template.signature.in_formal != null && !producer && !w->borrowing_result(m, plan, at) {
+    if (
+        template.signature.in_formal != null
+        && !producer
+        && !w->borrowing_result(m, plan, body.facts_id)
+    ) {
         return Form.InFormal.unsupported()
     }
     w.graph->start(plan.inputs[0..])
@@ -738,8 +744,10 @@ fn (w: mut BodyLowering)->pass_body(
             item: template.signature.result,
         }
     }
-    let call: checked::ValueRow = try value_of(b, body, pass.call)
-    let item_type = checked::ValueType{ source: call.source, mode: pass.item_mode }
+    let item_type: ?checked::ValueType = iterator_item_type(rows, facts, pass)
+    if item_type == null {
+        return LowerFault.BadFacts
+    }
     let item: ?checked::BindingId = pass.item
     if item != null {
         let i = usize(item.index)
@@ -784,17 +792,7 @@ fn (w: mut BodyLowering)->pass_body(
     }
     for cap in capture_entries(rows, template, pass.site) {
         let i: u32 = try capture_binding(cap)
-        try w->no_owner_home(m, body, i)
-        w.cells[usize(i)].address = w->context_load(mut env)
-        if w.cells[usize(i)].flag != null {
-            w.cells[usize(i)].flag = w->context_load(mut env)
-        }
-        let parts: ?Run<ValueId> = w.ownership.part_flags.get(i)
-        if parts != null {
-            for p in 0..<parts.count {
-                w.ownership.flags[usize(parts.start + p)] = w->context_load(mut env)
-            }
-        }
+        try w->restore_binding(mut env, i, false)
     }
     let incoming: ValueId = entry_input(1)
     if item != null {
@@ -828,20 +826,7 @@ fn (w: mut BodyLowering)->pass_body(
     var cursor = Cursor{ next: pass.scope.index + 1 }
     let base: usize = w.frames.len()
     w.frames->push(LowerFrame.Stmts{ run: loop.body, next: 0 })
-    var value: ?Repr = null
-    for w.frames.len() > base {
-        let frame: LowerFrame = w.frames->pop(base)
-        if value != null {
-            let v: Repr = value
-            value = null
-            value = try w->resume(m, body, mut cursor, frame, v, plan, targets)
-            continue
-        }
-        value = try w->turn(m, body, mut cursor, frame, plan, targets)
-    }
-    if value != null {
-        panic("a lowered value outlived its pass")
-    }
+    try w->run_sub_body(m, body, mut cursor, plan, targets, base)
     let end: ?checked::LocId = loop.body_end
     if end != null {
         w.drop_site = b.loc(end)
@@ -855,4 +840,104 @@ fn (w: mut BodyLowering)->pass_body(
     let sig = Signature{ inputs: 3, result: STATUS }
     try w->verify_recipe(sig)
     return sig
+}
+
+// A Reader may return only a nonempty prefix of the buffer it received.
+// Preserve the input descriptor before the body can change it. Plan checks
+// that the payload has the same slice type and a separate presence flag.
+struct ReaderBuffer {
+    items: ValueId,
+    count: ValueId,
+    run: RunLayout,
+    failed: u32,
+    present: u32,
+    site: SiteId,
+    empty: Run<u8>,
+    not_prefix: Run<u8>,
+}
+
+fn (w: mut BodyLowering)->reader_input(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+) ?ReaderBuffer!LowerFault {
+    let function: ?u32 = plan.function
+    if function == null || w.lexical != null || !w.image_planned {
+        return null
+    }
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
+    if f.error != null {
+        return LowerFault.BadPlan
+    }
+    let reader: ?checked::ReaderRead = f.reader_read
+    if reader == null {
+        return null
+    }
+    let dest: ?checked::ValueType = plan.result_home
+    if dest == null || body.formals.len != 3 {
+        return LowerFault.BadPlan
+    }
+    let buf: checked::ValueType = binding_type(
+        m.bodies.fact_rows(),
+        body.facts,
+        checked::BindingId{ index: body.formals.start + 1 },
+    )
+    let run: ?RunLayout!PlanFault = w.types.plan.run_layout(m, buf)
+    let result: checked::Layout!PlanFault = w.types.plan.held_extent(m, dest)
+    let ok: checked::ValueType = result_leaf(dest, false)
+    let payload = checked::ValueType{ source: ok.source.item(), mode: ok.mode }
+    let extent: checked::Layout!PlanFault = w.types.plan.held_extent(m, payload)
+    if run.error != null || run == null || result.error != null || extent.error != null {
+        return LowerFault.BadPlan
+    }
+    let name = String.over(m.text(reader.name))
+    let base: ValueId = entry_input(2)
+    return ReaderBuffer{
+        items: w->run_items(run, base),
+        count: w->run_count(run, base),
+        run: run,
+        failed: sum_tag_offset(result),
+        present: u32(extent.size),
+        site: w->site(m.bodies, reader.loc),
+        empty: w.payloads->add_data("${name}: std::Reader.read gave an empty piece"),
+        not_prefix: w.payloads->add_data(
+            "${name}: std::Reader.read gave a piece that is not a prefix of buf",
+        ),
+    }
+}
+
+// zig: translate.zig:checkReaderResult
+fn (w: mut BodyLowering)->check_reader_result(home: ValueId, buf: ReaderBuffer) {
+    let done: BlockId = w.graph->block([])
+    let success: BlockId = w.graph->block([])
+    let present: BlockId = w.graph->block([])
+    let failed: ValueId = w->read(Lane.Bool, w->item_address(home, buf.failed))
+    w.graph->end(Term.Branch{ cond: failed, yes: done, no: success })
+    w.graph->begin(success)
+    let some: ValueId = w->read(Lane.Bool, w->item_address(home, buf.present))
+    w.graph->end(Term.Branch{ cond: some, yes: present, no: done })
+    w.graph->begin(present)
+    let items: ValueId = w->run_items(buf.run, home)
+    let count: ValueId = w->run_count(buf.run, home)
+    let zero: ValueId = w.graph->constant(WORD, 0)
+    let nonempty: ValueId = w.graph->compare(Comparison.Ne, count, zero)
+    w->reader_requires(nonempty, buf.site, buf.empty)
+    let start: ValueId = w.graph->compare(Comparison.Eq, items, buf.items)
+    let fits: ValueId = w.graph->compare(Comparison.Le, count, buf.count)
+    w->reader_requires(start, buf.site, buf.not_prefix)
+    w->reader_requires(fits, buf.site, buf.not_prefix)
+    w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+    w.graph->begin(done)
+}
+
+// zig: translate.zig:readerRequires
+fn (w: mut BodyLowering)->reader_requires(condition: ValueId, site: SiteId, text: Run<u8>) {
+    let pass: BlockId = w.graph->block([])
+    let fail: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: condition, yes: pass, no: fail })
+    w.graph->begin(fail)
+    let reason = PanicReason.Message{ text: text }
+    let row: PanicId = w.payloads->add_panic(PanicRow{ site: site, reason: reason })
+    w.graph->end(Term.Panic{ payload: row })
+    w.graph->begin(pass)
 }

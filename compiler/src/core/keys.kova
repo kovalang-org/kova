@@ -1,0 +1,989 @@
+//! Recursive keys use the same storage operations as a direct entry. A
+//! recursive child pushes a continuation instead of calling another stub.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+// zig: values.zig:KeyKind.walk
+fn (op: KeyOp).runner() RecipeRunner {
+    if op == KeyOp.Hash {
+        return RecipeRunner.Hash
+    }
+    return RecipeRunner.Equal
+}
+
+// zig: build.zig:bodies (key entries)
+pub fn (w: mut BodyLowering)->key_entry_body(
+    m: checked::Module,
+    plan: Plan,
+    k: usize,
+    targets: CallTargets,
+    sanitizer: u8,
+) Signature!LowerFault {
+    let op: KeyOp = plan.keys.recipes[k].op
+    let runner: RecipeRunner = op.runner()
+    let visit: ?u32 = plan.recipe_visit(runner, u32(k))
+    w->clear_job()
+    let sig: Signature = op.key_signature()
+    w.graph->start(KEY_INPUTS[0..<usize(sig.inputs)])
+    w.graph.sanitizer = sanitizer_from_tag(sanitizer)
+    w.graph.checked = plan.settings.checks
+    w.types.plan.settings.trace = plan.settings.trace
+    if visit != null {
+        let result: ?ValueId = w->recipe_stub(plan.runner_entry(runner), visit, sig)
+        try w->finish_recipe(sig, result)
+    } else {
+        try w->key_body(m, plan, plan.keys.recipes[k], targets)
+        try w->verify_recipe(sig)
+    }
+    return sig
+}
+
+// zig: values.zig:KeyBody.emit
+fn (w: mut BodyLowering)->key_body(
+    m: checked::Module,
+    plan: Plan,
+    recipe: KeyRecipe,
+    targets: CallTargets,
+) !LowerFault {
+    let right: ?ValueId
+    if recipe.op == KeyOp.Equal {
+        right = entry_input(1)
+    } else {
+        right = null
+    }
+    var walk = WalkVisit{ .. }
+    let v = KeyVisit{ turn: null, op: recipe.op, left: entry_input(0), right: right }
+    try w->key_into(m, plan, recipe.type, targets, mut walk, v)
+}
+
+struct KeyVisit {
+    turn: ?VisitTurn,
+    op: KeyOp,
+    left: ValueId,
+    right: ?ValueId,
+}
+
+// zig: values.zig:KeyBody.visit
+fn (w: mut BodyLowering)->key_visit(
+    m: checked::Module,
+    plan: Plan,
+    k: u32,
+    targets: CallTargets,
+    walk: mut WalkVisit,
+) !LowerFault {
+    let recipe: KeyRecipe = plan.keys.recipes[usize(k)]
+    let turn: ?VisitTurn = walk.turn
+    if turn == null {
+        return LowerFault.BadPlan
+    }
+    let right: ?ValueId
+    if turn.equal {
+        right = entry_input(2)
+    } else {
+        right = null
+    }
+    let v = KeyVisit{ turn: turn, op: recipe.op, left: entry_input(1), right: right }
+    try w->key_into(m, plan, recipe.type, targets, mut walk, v)
+}
+
+// zig: values.zig:KeyBody.emitInto
+fn (w: mut BodyLowering)->key_into(
+    m: checked::Module,
+    plan: Plan,
+    type: checked::Type,
+    targets: CallTargets,
+    walk: mut WalkVisit,
+    v: KeyVisit,
+) !LowerFault {
+    let stored = checked::ValueType{ source: type, .. }
+    let right: ?ValueId = v.right
+    if type.is_optional() || type.is_union() {
+        let optional: bool = type.is_optional()
+        let has: ValueId
+        if optional {
+            has = try w->key_present(plan, m, stored, v.left)
+        } else {
+            has = try w->key_tag(plan, m, stored, v.left, Lane.Bool)
+        }
+        let miss: ?BlockId
+        if right != null {
+            let block: BlockId = w.graph->block([])
+            let other: ValueId
+            if optional {
+                other = try w->key_present(plan, m, stored, right)
+            } else {
+                other = try w->key_tag(plan, m, stored, right, Lane.Bool)
+            }
+            w->require_equal(w->equal_key_lanes(has, other), block)
+            miss = block
+        } else {
+            miss = null
+        }
+        let no: BlockId = w.graph->block([])
+        w->require_equal(has, no)
+        let payload: checked::Type
+        if optional {
+            payload = type.item()
+        } else {
+            payload = type.union_error()
+        }
+        let child: KeyApply = try plan.key_apply(m, v.op, payload, targets)
+        let first: ValueId = try w->walked_at(
+            m,
+            plan,
+            mut walk,
+            v.turn,
+            child,
+            payload,
+            v.left,
+            right,
+            0,
+        )
+        w->key_exit(v.turn, first)
+        w.graph->begin(no)
+        if optional {
+            if right != null {
+                w->key_exit(v.turn, w.graph->constant(Lane.Bool, 1))
+            } else {
+                w->key_exit(v.turn, w.graph->integer(ABSENT_HASH))
+            }
+        } else {
+            let ok: checked::Type = type.union_value()
+            let op: KeyApply = try plan.key_apply(m, v.op, ok, targets)
+            let second: ValueId = try w->walked_at(
+                m,
+                plan,
+                mut walk,
+                v.turn,
+                op,
+                ok,
+                v.left,
+                right,
+                0,
+            )
+            w->key_exit(v.turn, second)
+        }
+        if miss != null {
+            w->return_bool(miss, false)
+        }
+        return
+    }
+    let decl: ?checked::TypeDecl = plan.key_decl(m, type)
+    if decl == null {
+        return LowerFault.BadPlan
+    }
+    if decl.array == 0 {
+        try w->key_fields(m, plan, targets, mut walk, v, [], null, null)
+        return
+    }
+    if decl.array != null || decl.slice != null || try plan.key_list_item(m, decl) != null {
+        try w->key_run(m, plan, targets, mut walk, v, stored, decl)
+        return
+    }
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    if variants == null {
+        try w->key_fields(m, plan, targets, mut walk, v, m.field_run(decl.fields), null, null)
+        return
+    }
+    let tag: ValueId = try w->key_tag(plan, m, stored, v.left, ENUM_TAG)
+    let miss: ?BlockId
+    if right != null {
+        let block: BlockId = w.graph->block([])
+        let other: ValueId = try w->key_tag(plan, m, stored, right, ENUM_TAG)
+        w->require_equal(w->equal_key_lanes(tag, other), block)
+        miss = block
+    } else {
+        miss = null
+    }
+    let arms: []checked::Variant = m.variant_run(variants)
+    for i, arm in arms {
+        let next: ?BlockId
+        if i + 1 < arms.len() {
+            let block: BlockId = w.graph->block([])
+            w->require_equal(w->equal_key_lanes(tag, w.graph->constant(ENUM_TAG, u64(i))), block)
+            next = block
+        } else {
+            next = null
+        }
+        try w->key_fields(m, plan, targets, mut walk, v, m.field_run(arm.fields), u32(i), miss)
+        if next != null {
+            w.graph->begin(next)
+        }
+    }
+    if miss != null {
+        w->return_bool(miss, false)
+    }
+}
+
+// zig: values.zig:KeyBody.fields
+fn (w: mut BodyLowering)->key_fields(
+    m: checked::Module,
+    plan: Plan,
+    targets: CallTargets,
+    walk: mut WalkVisit,
+    v: KeyVisit,
+    fields: []checked::Field,
+    tag: ?u32,
+    variant_miss: ?BlockId,
+) !LowerFault {
+    let right: ?ValueId = v.right
+    let miss: ?BlockId
+    if right != null && fields.len() != 0 && variant_miss == null {
+        miss = w.graph->block([])
+    } else {
+        miss = variant_miss
+    }
+    let mix: ?u32 = try BodyLowering.hash_helper(m, v.op, targets, fields.len() != 0, false)
+    var acc: ?ValueId = null
+    if right == null {
+        let start: ValueId = w.graph->integer(u64(tag ?? 0))
+        if tag == null {
+            acc = start
+        } else {
+            let int: ?u32 = try BodyLowering.hash_helper(m, v.op, targets, true, true)
+            if int == null {
+                return LowerFault.BadPlan
+            }
+            acc = w->key_call(int, [start], WORD)
+        }
+    }
+    var end: u64 = 0
+    for field in fields {
+        let layout: ?checked::Layout = try plan.key_field_extent(m, field)
+        if layout == null {
+            return LowerFault.BadPlan
+        }
+        let offset: u64 = align_to(end, layout.align)
+        end = offset + layout.size
+        let child: KeyApply = try plan.key_apply(m, v.op, field.type, targets)
+        let l: ValueId = w->member_at(v.left, u32(offset), field.indirect_)
+        if right != null {
+            if miss == null {
+                return LowerFault.BadPlan
+            }
+            let r: ValueId = w->member_at(right, u32(offset), field.indirect_)
+            let same: ValueId = try w->walked_at(
+                m,
+                plan,
+                mut walk,
+                v.turn,
+                child,
+                field.type,
+                l,
+                r,
+                0,
+            )
+            w->require_equal(same, miss)
+        } else {
+            let old: ?ValueId = acc
+            if mix == null || old == null {
+                return LowerFault.BadPlan
+            }
+            let h: [2]ValueId = try w->hashed_at(
+                m,
+                plan,
+                mut walk,
+                v.turn,
+                child,
+                field.type,
+                l,
+                old,
+            )
+            acc = w->key_call(mix, h, WORD)
+        }
+    }
+    w->key_exit(v.turn, acc ?? w.graph->constant(Lane.Bool, 1))
+    if variant_miss == null && miss != null {
+        w->return_bool(miss, false)
+    }
+}
+
+// zig: values.zig:exit
+fn (w: mut BodyLowering)->key_exit(turn: ?VisitTurn, value: ValueId) {
+    if turn == null || turn.equal {
+        w.graph->end(Term.Ret{ value: value })
+    } else {
+        w->give_hash(turn, value)
+    }
+}
+
+// zig: walk.zig:Visit.give
+fn (w: mut BodyLowering)->give_hash(turn: VisitTurn, value: ValueId) {
+    w->write(turn.state, value)
+    w->jump_if_open(turn.done)
+}
+
+fn (op: KeyApply).key_child(plan: Plan, kind: RecipeRunner) ?u32 {
+    match op {
+        KeyApply.Generated => return plan.recipe_visit(kind, op.entry - plan.key_base())
+        _ => return null
+    }
+}
+
+// zig: values.zig:walkedAt
+fn (w: mut BodyLowering)->walked_at(
+    m: checked::Module,
+    plan: Plan,
+    walk: mut WalkVisit,
+    turn: ?VisitTurn,
+    op: KeyApply,
+    stored: checked::Type,
+    left: ValueId,
+    right: ?ValueId,
+    hidden: u32,
+) ValueId!LowerFault {
+    if right == null {
+        let h: [2]ValueId = try w->hashed_at(
+            m,
+            plan,
+            mut walk,
+            turn,
+            op,
+            stored,
+            left,
+            w.graph->integer(0),
+        )
+        return h[1]
+    }
+    let child: ?u32 = op.key_child(plan, RecipeRunner.Equal)
+    if turn != null && child != null {
+        w.graph->visit_descend(mut walk, turn, child, left, right)
+        return w.graph->constant(Lane.Bool, 1)
+    }
+    let link: ?ValueId
+    match op {
+        KeyApply.Generated, KeyApply.Written => link = w->link_std(turn, hidden)
+        _ => link = null
+    }
+    let result: ValueId = try w->key_at_storage(m, op, stored, left, right)
+    w->unlink_std(link)
+    return result
+}
+
+// zig: values.zig:hashedAt
+fn (w: mut BodyLowering)->hashed_at(
+    m: checked::Module,
+    plan: Plan,
+    walk: mut WalkVisit,
+    turn: ?VisitTurn,
+    op: KeyApply,
+    stored: checked::Type,
+    at: ValueId,
+    acc: ValueId,
+) [2]ValueId!LowerFault {
+    let child: ?u32 = op.key_child(plan, RecipeRunner.Hash)
+    if turn != null && child != null {
+        return w.graph->fold_child(mut walk, turn, child, at, acc)
+    }
+    return [acc, try w->key_at_storage(m, op, stored, at, null)]
+}
+
+// zig: walk.zig:Visit.fold
+fn (g: mut Graph)->fold_child(
+    walk: mut WalkVisit,
+    turn: VisitTurn,
+    child: u32,
+    at: ValueId,
+    acc: ValueId,
+) [2]ValueId {
+    g->suspend_for(mut walk, turn, child, at, g->integer(0), acc)
+    return [entry_input(2), g->read(WORD, turn.state)]
+}
+
+fn (w: mut BodyLowering)->key_run(
+    m: checked::Module,
+    plan: Plan,
+    targets: CallTargets,
+    walk: mut WalkVisit,
+    v: KeyVisit,
+    stored: checked::ValueType,
+    decl: checked::TypeDecl,
+) !LowerFault {
+    let run: ?RunLayout = try plan.key_run_layout(m, stored)
+    if run == null {
+        return LowerFault.BadPlan
+    }
+    let stride: ?u32 = run.stride
+    if v.op == KeyOp.Hash && run.inline_count != null && try plan.key_packed(m, stored.source) {
+        // An array of numbers hashes its bytes as one String view.
+        let whole: ?Layout = w.types->layout(m, stored.source, checked::Mode.Value)
+        if whole == null {
+            return LowerFault.BadPlan
+        }
+        let view: ValueId = w.graph->storage(STRING_EXTENT.size, STRING_EXTENT.alignment)
+        w->zero_bytes(view, STRING_EXTENT)
+        w->write(view, v.left)
+        let length: ValueId = w->item_address(view, 8)
+        w->write(length, w.graph->integer(u64(whole.extent().size)))
+        let string: KeyApply = try plan.key_apply(m, KeyOp.Hash, checked::STRING, targets)
+        let hashed: ValueId = try w->key_at_storage(m, string, checked::STRING, view, null)
+        w->key_exit(v.turn, hashed)
+        return
+    }
+    let op: KeyApply = try plan.key_apply(m, v.op, run.item.source, targets)
+    let child: ?u32 = op.key_child(plan, v.op.runner())
+    if stride == null {
+        return LowerFault.BadPlan
+    }
+    let right: ?ValueId = v.right
+    let miss: ?BlockId
+    let acc: ?ValueId
+    if right != null {
+        miss = w.graph->block([])
+        acc = null
+    } else {
+        miss = null
+        let cell: ValueId = w.graph->storage(8, 8)
+        w->write(cell, w.graph->integer(0))
+        acc = cell
+    }
+    let fixed: ?u64 = run.inline_count
+    let hidden: u32
+    let count: ValueId
+    let left: ValueId
+    let other: ?ValueId
+    if fixed != null {
+        count = w.graph->integer(fixed)
+        left = v.left
+        other = right
+        hidden = 0
+    } else {
+        left = w.graph->load(Lane.Ptr, v.left, run.items_offset)
+        count = w.graph->load(WORD, v.left, run.count_offset)
+        if right != null && miss != null {
+            other = w.graph->load(Lane.Ptr, right, run.items_offset)
+            let n: ValueId = w.graph->load(WORD, right, run.count_offset)
+            w->require_equal(w->equal_key_lanes(count, n), miss)
+        } else {
+            other = null
+        }
+        if decl.slice != null {
+            hidden = 1
+        } else {
+            hidden = 2
+        }
+    }
+    let turn: ?VisitTurn = v.turn
+    if turn == null || child == null {
+        let loop: RunLoop = w->begin_run(count)
+        let offset: ValueId = w.graph->run_offset(loop.index, stride)
+        let l: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [left, offset] })
+        let r: ?ValueId
+        if other != null {
+            r = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [other, offset] })
+        } else {
+            r = null
+        }
+        let depth: u32
+        if plan.settings.trace {
+            depth = hidden
+        } else {
+            depth = 0
+        }
+        let result: ValueId = try w->walked_at(
+            m,
+            plan,
+            mut walk,
+            turn,
+            op,
+            run.item.source,
+            l,
+            r,
+            depth,
+        )
+        if miss != null {
+            w->require_equal(result, miss)
+        } else if acc != null {
+            let mix: ?u32 = try BodyLowering.hash_helper(m, v.op, targets, true, false)
+            if mix == null {
+                return LowerFault.BadPlan
+            }
+            w->write(acc, w->key_call(mix, [w->read(WORD, acc), result], WORD))
+        }
+        w->finish_run(loop)
+        if acc != null {
+            w->key_exit(turn, w->read(WORD, acc))
+        } else {
+            w->key_exit(turn, w.graph->constant(Lane.Bool, 1))
+        }
+        if miss != null {
+            w->return_bool(miss, false)
+        }
+        return
+    }
+    w.graph->visit_run(turn, hidden)
+    let i: ValueId = entry_input(3)
+    if acc != null {
+        let mix: ?u32 = try BodyLowering.hash_helper(m, v.op, targets, true, false)
+        if mix == null {
+            return LowerFault.BadPlan
+        }
+        let mixing: BlockId = w.graph->block([])
+        let ready: BlockId = w.graph->block([])
+        let start: ValueId = w->equal_key_lanes(i, w.graph->integer(0))
+        w.graph->end(Term.Branch{ cond: start, yes: ready, no: mixing })
+        w.graph->begin(mixing)
+        w->write(acc, w->key_call(mix, [entry_input(2), w->read(WORD, turn.state)], WORD))
+        w.graph->close(ready)
+    }
+    let more: BlockId = w.graph->block([])
+    let done: BlockId
+    if acc != null {
+        done = w.graph->block([])
+    } else {
+        done = turn.done
+    }
+    w.graph->end(
+        Term.Branch{ cond: w.graph->compare(Comparison.Lt, i, count), yes: more, no: done },
+    )
+    w.graph->begin(more)
+    let offset: ValueId = w.graph->run_offset(i, stride)
+    let next: ValueId = w.graph->arith(Arithmetic.Add, i, w.graph->integer(1))
+    let item: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [left, offset] })
+    if acc != null {
+        let keep: ValueId = w->read(WORD, acc)
+        w.graph->visit_item(turn, child, item, w.graph->integer(0), next, keep, hidden)
+        w.graph->begin(done)
+        w->key_exit(v.turn, w->read(WORD, acc))
+    } else {
+        if other == null || miss == null {
+            return LowerFault.BadPlan
+        }
+        let r: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [other, offset] })
+        w.graph->visit_item(turn, child, item, r, next, entry_input(2), hidden)
+        if fixed == null {
+            w->return_bool(miss, false)
+        }
+    }
+}
+
+struct KeyInput {
+    ty: checked::ValueType,
+    value: Repr,
+    home: bool = false,
+}
+
+struct KeyTurn {
+    at: checked::OccId,
+    operand: checked::OccId,
+    op: ast::BinOp,
+    order: ?u32,
+    right: checked::ExprId,
+    loc: checked::Loc,
+    left: ?KeyInput = null,
+}
+
+// zig: translate.zig:keyInput
+fn key_input(
+    m: checked::Module,
+    body: Lowered,
+    at: checked::OccId,
+    value: Repr,
+) KeyInput!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    return KeyInput{
+        ty: ty,
+        value: value,
+        home: m.bodies.fact_rows().temporary_home(body.facts, at) != null,
+    }
+}
+
+// zig: translate.zig:operandAtTurn
+fn (w: mut BodyLowering)->key_at_turn(
+    m: checked::Module,
+    plan: BodyPlan,
+    input: KeyInput,
+    copy: bool,
+) KeyInput!LowerFault {
+    let v: Repr = input.value
+    match v {
+        Repr.Place => {
+            let stored: ?checked::ValueType!PlanFault = w.types.plan.stored_at_turn(m, input.ty)
+            if stored.error != null {
+                return LowerFault.BadPlan
+            }
+            if stored == null {
+                return input
+            }
+            let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+            match layout {
+                Layout.Lane => {
+                    return KeyInput{
+                        ty: stored,
+                        value: Repr.Lane{ value: w->read(layout.lane, v.address) },
+                        home: input.home,
+                    }
+                }
+                Layout.Object => {
+                    let primitive: bool!PlanFault = w.types.plan.primitive(m, stored.source)
+                    if primitive.error != null {
+                        return LowerFault.BadPlan
+                    }
+                    let taken: Repr
+                    if copy && primitive {
+                        taken = try w->snapshot(m, plan, stored, layout, v.address, false)
+                    } else {
+                        taken = Repr.Object{ address: v.address, reusable: false, snapshot: false }
+                    }
+                    return KeyInput{ ty: stored, value: taken, home: true }
+                }
+                null, _ => return input
+            }
+        }
+        _ => return input
+    }
+}
+
+// zig: translate.zig:binaryExpr (key comparisons)
+fn (w: mut BodyLowering)->key_compare(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    turn: KeyTurn,
+    value: Repr,
+) ?Repr!LowerFault {
+    let left: ?KeyInput = turn.left
+    let input: KeyInput = try key_input(m, body, turn.operand, value)
+    let right: KeyInput = try w->key_at_turn(m, plan, input, left == null)
+    if left == null {
+        var next: KeyTurn = turn
+        next.left = right
+        next.operand = checked::OccId{ index: cursor.next }
+        w.frames->push(LowerFrame.KeyCompare{ turn: next })
+        w.frames->push(LowerFrame.Expr{ expr: turn.right, place: false })
+        return null
+    }
+    let result: ValueId
+    let order: ?u32 = turn.order
+    let equal: bool = turn.op == ast::BinOp.Eq
+    if order != null {
+        result = try w->written_order(m, plan, order, left, right, turn.op, turn.loc)
+    } else if left.ty.source.is_optional() {
+        let l: ValueId = try w->input_present(m, left)
+        let r: ValueId = try w->input_present(m, right)
+        let cmp: Comparison
+        if equal {
+            cmp = Comparison.Eq
+        } else {
+            cmp = Comparison.Ne
+        }
+        let presence: ValueId = w.graph->compare(cmp, l, r)
+        let boundary: ?checked::Boundary = boundary_at(m.bodies.fact_rows(), body.facts, turn.at, 0)
+        if (
+            left.value.is_absent()
+            || right.value.is_absent()
+            || (boundary != null && boundary.role == checked::BoundaryRole.NullTest)
+        ) {
+            result = presence
+        } else {
+            let present: BlockId = w.graph->block([])
+            let compare: BlockId = w.graph->block([])
+            let absent: BlockId = w.graph->block([])
+            let done: BlockId = w.graph->block([Lane.Bool])
+            w.graph->end(Term.Branch{ cond: l, yes: present, no: absent })
+            w.graph->begin(present)
+            w.graph->end(Term.Branch{ cond: r, yes: compare, no: absent })
+            w.graph->begin(absent)
+            w->jump_with(done, presence)
+            w.graph->begin(compare)
+            let key: KeyApply = try w.types.plan.key_apply(
+                m,
+                KeyOp.Equal,
+                left.ty.source.item(),
+                targets,
+            )
+            let a: KeyInput = try w->active_input(m, plan, key, left)
+            let b: KeyInput = try w->active_input(m, plan, key, right)
+            w->jump_with(done, try w->equal_values(m, plan, key, a, b, equal, turn.loc))
+            w.graph->begin(done)
+            result = ValueId{ index: w.graph.basic(done).params.start }
+        }
+    } else {
+        let key: KeyApply = try w.types.plan.key_apply(m, KeyOp.Equal, left.ty.source, targets)
+        result = try w->equal_values(m, plan, key, left, right, equal, turn.loc)
+    }
+    return try w->finish_expression(m, body, mut cursor, turn.at, plan, Repr.Lane{ value: result })
+}
+
+fn (w: mut BodyLowering)->input_present(m: checked::Module, input: KeyInput) ValueId!LowerFault {
+    if input.value.is_absent() {
+        return w.graph->constant(Lane.Bool, 0)
+    }
+    let address: ?ValueId = input.value.address()
+    if address == null {
+        return LowerFault.BadFacts
+    }
+    let layout: ?ValueLayout = try w.types.plan.key_layout(m, input.ty)
+    if layout == ValueLayout.NullableAddress {
+        return w.graph->compare(Comparison.Ne, address, w.graph->null_address())
+    }
+    if layout == null {
+        return LowerFault.BadPlan
+    }
+    let has: ValueId!PlanFault = w.graph->present(w.types.plan, m, input.ty, address)
+    if has.error != null {
+        return LowerFault.BadPlan
+    }
+    return has
+}
+
+// zig: values.zig:KeyOp.activeInput
+fn (w: mut BodyLowering)->active_input(
+    m: checked::Module,
+    plan: BodyPlan,
+    op: KeyApply,
+    input: KeyInput,
+) KeyInput!LowerFault {
+    let stored = checked::ValueType{ source: input.ty.source.item(), mode: input.ty.mode }
+    var dest: checked::ValueType = stored
+    match op {
+        KeyApply.Written => {
+            if input.home && try w.types.plan.key_layout(m, op.formal) == ValueLayout.Address {
+                dest = op.formal
+            }
+        }
+        _ => {}
+    }
+    let at: ?ValueId = input.value.address()
+    if at == null {
+        return LowerFault.BadFacts
+    }
+    if try w.types.plan.key_layout(m, input.ty) == ValueLayout.NullableAddress {
+        return KeyInput{ ty: dest, value: input.value, .. }
+    }
+    return KeyInput{ ty: dest, value: try w->read_stored(m, plan, dest, stored, at), .. }
+}
+
+// zig: translate.zig:equalValues
+fn (w: mut BodyLowering)->equal_values(
+    m: checked::Module,
+    plan: BodyPlan,
+    op: KeyApply,
+    left: KeyInput,
+    right: KeyInput,
+    equal: bool,
+    loc: ?checked::Loc,
+) ValueId!LowerFault {
+    if !equal {
+        match op {
+            KeyApply.Lane => {
+                if (
+                    op.lane.is_float()
+                    && left.value.address() == null
+                    && right.value.address() == null
+                ) {
+                    return w.graph->compare(
+                        Comparison.Ne,
+                        try left.value.lane(),
+                        try right.value.lane(),
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+    let same: ValueId = try w->apply_key(m, plan, op, left, right, loc)
+    if equal {
+        return same
+    }
+    return w->equal_key_lanes(same, w.graph->constant(Lane.Bool, 0))
+}
+
+// zig: values.zig:readArgument
+fn (w: mut BodyLowering)->read_argument(
+    m: checked::Module,
+    plan: BodyPlan,
+    formal: checked::ValueType,
+    input: KeyInput,
+) ValueId!LowerFault {
+    let layout: ?Layout = w->value_layout(m, plan, formal.source, formal.mode)
+    if layout == null {
+        return LowerFault.BadPlan
+    }
+    match layout {
+        Layout.Address => {
+            let address: ?ValueId = input.value.address()
+            if address == null {
+                return LowerFault.BadFacts
+            }
+            w.graph->expose(address)
+            return address
+        }
+        _ => {}
+    }
+    match input.value {
+        Repr.Place => w.graph->expose(input.value.address)
+        _ => {}
+    }
+    return try w->call_operand(m, plan, formal, input.ty, layout, input.value)
+}
+
+// zig: values.zig:KeyOp.apply
+fn (w: mut BodyLowering)->apply_key(
+    m: checked::Module,
+    plan: BodyPlan,
+    op: KeyApply,
+    left: KeyInput,
+    right: ?KeyInput,
+    loc: ?checked::Loc,
+) ValueId!LowerFault {
+    match op {
+        KeyApply.Written => {
+            let l: ValueId = try w->read_argument(m, plan, op.formal, left)
+            if right != null {
+                let r: ValueId = try w->read_argument(m, plan, op.formal, right)
+                return w->invoke_key_at(op.entry, [l, r], Lane.Bool, w->key_site(m, loc))
+            }
+            return w->invoke_key_at(op.entry, [l], WORD, w->key_site(m, loc))
+        }
+        KeyApply.Unit => return w.graph->constant(Lane.Bool, 1)
+        _ => {}
+    }
+    let l: ValueId = try w->operation_input(m, plan, op, left)
+    let r: ?ValueId
+    if right == null {
+        r = null
+    } else {
+        r = try w->operation_input(m, plan, op, right)
+    }
+    return try w->key_operands(m, op, l, r, loc)
+}
+
+// zig: values.zig:KeyOp.input
+fn (w: mut BodyLowering)->operation_input(
+    m: checked::Module,
+    plan: BodyPlan,
+    op: KeyApply,
+    input: KeyInput,
+) ValueId!LowerFault {
+    let lane: ?Lane
+    match op {
+        KeyApply.Generated => {
+            let dest = checked::ValueType{ source: op.stored, .. }
+            let layout: ?Layout = w->value_layout(m, plan, dest.source, dest.mode)
+            if layout == null {
+                return LowerFault.BadPlan
+            }
+            return try w->key_storage(m, plan, dest, layout, input.ty, input.value)
+        }
+        KeyApply.Lane => lane = op.lane
+        KeyApply.HashBuiltin => lane = op.lane
+        KeyApply.Bytes => lane = null
+        _ => return LowerFault.BadPlan
+    }
+    let at: ?ValueId = input.value.address()
+    if at == null {
+        return try input.value.lane()
+    }
+    if lane == null {
+        return at
+    }
+    return w->read(lane, at)
+}
+
+// zig: values.zig:KeyOp.operands
+fn (w: mut BodyLowering)->key_operands(
+    m: checked::Module,
+    op: KeyApply,
+    left: ValueId,
+    right: ?ValueId,
+    loc: ?checked::Loc,
+) ValueId!LowerFault {
+    match op {
+        KeyApply.HashBuiltin => {
+            let arg: ValueId
+            if op.lane == null {
+                arg = w.graph->storage(STRING_EXTENT.size, STRING_EXTENT.alignment)
+                w->copy_bytes(arg, left, STRING_EXTENT)
+            } else {
+                arg = w.graph->emit(WORD, Op.Convert{ value: left })
+            }
+            return w->invoke_key_at(op.entry, [arg], WORD, w->key_site(m, loc))
+        }
+        KeyApply.Generated => {
+            if right == null {
+                return w->invoke_key_at(op.entry, [left], WORD, w->key_site(m, loc))
+            }
+            return w->invoke_key_at(op.entry, [left, right], Lane.Bool, w->key_site(m, loc))
+        }
+        KeyApply.Lane, KeyApply.Bytes => {
+            if right == null {
+                return LowerFault.BadFacts
+            }
+            match op {
+                KeyApply.Lane => return w->equal_key_lanes(left, right)
+                _ => return w->equal_key_bytes(left, right)
+            }
+        }
+        _ => return LowerFault.BadPlan
+    }
+}
+
+fn (w: mut BodyLowering)->key_site(m: checked::Module, loc: ?checked::Loc) ?SiteId {
+    if loc == null {
+        return null
+    }
+    return w->site(m.bodies, loc)
+}
+
+// zig: values.zig:invokeKeyAt
+fn (w: mut BodyLowering)->invoke_key_at(
+    entry: u32,
+    args: []ValueId,
+    result: Lane,
+    site: ?SiteId,
+) ValueId {
+    let call: CallId = w.payloads->add_call(
+        CallRow{ callee: entry, args: w.payloads->add_values(args), site: site, .. },
+    )
+    return w.graph->emit(result, Op.Call{ call: call })
+}
+
+// zig: translate.zig:writtenOrder
+fn (w: mut BodyLowering)->written_order(
+    m: checked::Module,
+    plan: BodyPlan,
+    slot: u32,
+    left: KeyInput,
+    right: KeyInput,
+    op: ast::BinOp,
+    loc: checked::Loc,
+) ValueId!LowerFault {
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, slot)
+    if f.error != null {
+        return LowerFault.BadPlan
+    }
+    let id: ?checked::FactsId = m.bodies.body(f.body).facts
+    let entry: ?u32 = w.types.plan.entry_of(slot)
+    if id == null || entry == null {
+        return LowerFault.BadPlan
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(id)
+    let sig: checked::Signature = rows.template(facts.template).signature
+    let reversed: bool = op == ast::BinOp.Gt || op == ast::BinOp.Le
+    var args = [2]ValueId.filled(entry_input(0))
+    for i in 0..<u32(2) {
+        let input: KeyInput
+        if (i == 1) != reversed {
+            input = right
+        } else {
+            input = left
+        }
+        let row: ?checked::ValueRow = rows.value(facts, binding_occurrence(sig.formals.start + i))
+        if row == null {
+            return LowerFault.BadPlan
+        }
+        let formal = checked::ValueType{ source: row.source, mode: row.mode }
+        args[usize(i)] = try w->read_argument(m, plan, formal, input)
+    }
+    let less: ValueId = w->invoke_key_at(entry, args, Lane.Bool, w->site(m.bodies, loc))
+    if op != ast::BinOp.Le && op != ast::BinOp.Ge {
+        return less
+    }
+    return w->equal_key_lanes(less, w.graph->constant(Lane.Bool, 0))
+}

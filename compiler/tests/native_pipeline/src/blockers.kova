@@ -4,6 +4,7 @@
 import std
 import std::stdout
 import kova_selfhost
+import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::image
@@ -43,6 +44,7 @@ struct CensusControl {
 fn blocker_census(
     w: mut kova_selfhost::NativePipeline,
     module: checked::Module,
+    tables: []c_table::Table,
     settings: kova_selfhost::NativeSettings,
     cleanup: ?String,
     mode: CensusMode,
@@ -70,22 +72,21 @@ fn blocker_census(
             required = LIST_MEMORY_WITNESSES[0..]
         }
     }
-    let bodies: kova_selfhost::NativeProbe!kova_selfhost::NativeFault = w->probe_fragments(
+    let bodies: kova_selfhost::NativeProbe!kova_selfhost::NativeFault = w->probe_with_c(
         module,
         settings,
         null,
         cleanup,
+        tables,
     )
     if bodies.error != null {
         if settings.plan.system_link {
-            match bodies.error {
-                kova_selfhost::NativeFault.Refused => {
-                    let file: String = try load("${dir}/fragments-0.kfr", io)
-                    let n: u32 = fragment_count(file, dir)
-                    try stdout::print("image-refused\t${n}\t${bodies.error.reason}\n", io)
-                    return
-                }
-                _ => {}
+            let reason: ?String = image_refusal(bodies.error)
+            if reason != null {
+                let file: String = try load("${dir}/fragments-0.kfr", io)
+                let n: u32 = fragment_count(file, dir)
+                try stdout::print("image-refused\t${n}\t${reason}\n", io)
+                return
             }
         }
         panic("${dir}: fragment probe refused: ${bodies.error}")
@@ -115,6 +116,28 @@ fn blocker_census(
             panic("${dir}: missing witness controls")
         }
         try check_census_controls(probe, file, required, tally, dir, io)
+    }
+}
+
+// A stopped scan leaves later entry ordinals unknown. Never treat an
+// inconsistent checked image or a backend failure as an unported form.
+fn image_refusal(fault: kova_selfhost::NativeFault) ?String {
+    match fault {
+        kova_selfhost::NativeFault.Refused => return fault.reason.clone()
+        kova_selfhost::NativeFault.Plan => {
+            let plan: core::PlanFault = fault.fault
+            match plan {
+                core::PlanFault.Unported => {
+                    let slot: ?u32 = plan.function
+                    if slot == null {
+                        return plan.form.text()
+                    }
+                    return "${plan.form.text()} (function ${slot})"
+                }
+                _ => return null
+            }
+        }
+        _ => return null
     }
 }
 

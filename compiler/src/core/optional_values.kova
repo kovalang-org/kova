@@ -1,5 +1,4 @@
-//! Optional homes for tagged payloads or a String whose null pointer denotes
-//! absence. An absent literal reserves storage only when installed.
+//! Optional homes use the payload’s niche or a trailing presence flag.
 
 import kova_selfhost::checked
 
@@ -8,33 +7,17 @@ fn (t: mut Types)->optional_home(
     source: checked::Type,
     mode: checked::Mode,
 ) ?Layout {
-    match mode {
-        checked::Mode.Value,
-        checked::Mode.Copy,
-        checked::Mode.ReadView,
-        checked::Mode.WriteView => {}
-        _ => return null
-    }
     let item: checked::Type = source.item()
-    let record: bool = scalar_lane(item) == null && item != checked::STRING
-    if record {
-        if (
-            (
-                mode != checked::Mode.Value
-                && mode != checked::Mode.Copy
-                && mode != checked::Mode.ReadView
-            )
-            || t->tagged_optional_payload(m, item) == null
-        ) {
-            return null
-        }
+    // Realise a named payload before the plan asks for its extent.
+    if t->layout(m, item, mode) == null {
+        return null
     }
     let payload = checked::ValueType{ source: item, mode: mode }
     let layout: ?ValueLayout!PlanFault = t.plan.optional_layout(m, payload)
     if layout.error != null || layout == null {
         return null
     }
-    if layout == ValueLayout.NullableAddress && mode == checked::Mode.ReadView {
+    if layout == ValueLayout.NullableAddress {
         return Layout.Address{ stored: item }
     }
     // A read view of a record that views copy is a tagged home like its
@@ -46,23 +29,64 @@ fn (t: mut Types)->optional_home(
     return Layout.Object{ extent: Extent{ size: u32(extent.size), alignment: u32(extent.align) } }
 }
 
-// A nullable borrow names the payload of a tagged home, not the tag or a
-// copy. The caller keeps its ownership of the home unchanged.
-fn (w: mut BodyLowering)->borrow_tagged_optional(
+// zig: values.zig:optionalOfNullable
+fn (w: mut BodyLowering)->optional_of_nullable(
     m: checked::Module,
-    source: checked::Type,
-    address: ValueId,
-) ValueId!LowerFault {
-    let extent: ?Extent = w.types->tagged_optional_payload(m, source.item())
-    if extent == null {
-        return Form.Layout.unsupported()
+    ty: checked::ValueType,
+    home: ValueId,
+    extent: Extent,
+    pointer: ValueId,
+) !LowerFault {
+    let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
+    let layout: ?Layout = w.types->layout(m, payload.source, payload.mode)
+    let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
+    if layout == null || niche.error != null {
+        return LowerFault.BadPlan
+    }
+    let size: u32 = layout.extent().size
+    let decl: ?checked::TypeDecl = declaration(m, payload.source)
+    let split: bool = (
+        niche == Niche.None
+        && size > INLINE_BYTES
+        && decl != null
+        && decl.array == null
+        && !decl.needs_drop
+        && !layout.is_address()
+    )
+    if !split {
+        w->zero_bytes(home, extent)
     }
     let nil: ValueId = w.graph->null_address()
-    let flag: ValueId = w->item_address(address, extent.size)
-    let present: ValueId = w->read(Lane.Bool, flag)
-    return w.graph->emit(Lane.Ptr, Op.Select{ cond: present, yes: address, no: nil })
+    let some: ValueId = w.graph->compare(Comparison.Ne, pointer, nil)
+    let yes: BlockId = w.graph->block([])
+    let no: ?BlockId
+    if split {
+        no = w.graph->block([])
+    } else {
+        no = null
+    }
+    let done: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: some, yes: yes, no: no ?? done })
+    w.graph->begin(yes)
+    try w->install(m, payload, layout, home, Repr.Place{ address: pointer })
+    if niche == Niche.None {
+        let tag: ValueId = w.graph->constant(Lane.Bool, 1)
+        if split {
+            w->write_zero_padded_lane(home, size, extent.size, extent.alignment, tag, Lane.Bool)
+        } else {
+            w->write(w->item_address(home, size), tag)
+        }
+    }
+    w->jump_if_open(done)
+    if no != null {
+        w.graph->begin(no)
+        w->zero_bytes(home, extent)
+        w->jump_if_open(done)
+    }
+    w.graph->begin(done)
 }
 
+// zig: values.zig:optionalSome
 fn (w: mut BodyLowering)->optional_some(
     m: checked::Module,
     plan: BodyPlan,
@@ -71,50 +95,40 @@ fn (w: mut BodyLowering)->optional_some(
 ) Repr!LowerFault {
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if layout == null {
-        return Form.Layout.unsupported()
+        return LowerFault.BadPlan
     }
-    let item: checked::Type = ty.source.item()
-    match layout {
-        Layout.Object => {}
-        _ => return Form.Layout.unsupported()
+    if nullable_layout(ty, layout) {
+        return value
     }
-    let payload: ?Layout = w->value_layout(m, plan, item, ty.mode)
-    if payload == null {
-        return Form.Layout.unsupported()
-    }
-    let home: ValueId = w->reserve(ty, layout)
-    try w->install(m, checked::ValueType{ source: item, mode: ty.mode }, payload, home, value)
-    if item != checked::STRING {
-        w->set_optional_tag(home, payload.extent().size)
-    }
-    return Repr.Object{ address: home, reusable: false, snapshot: false }
+    return try w->optional_some_at(m, plan, ty, w->reserve(ty, layout), value)
 }
 
-// Tag an inline record or enum payload; records with boxed fields still
-// need their own optional copy and take path.
-fn (t: mut Types)->tagged_optional_payload(m: checked::Module, ty: checked::Type) ?Extent {
-    let decl: ?checked::TypeDecl = declaration(m, ty)
-    if ty.is_optional() || decl == null || decl.slice != null || decl.array != null {
-        return null
+// zig: values.zig:optionalSomeAt
+fn (w: mut BodyLowering)->optional_some_at(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    home: ValueId,
+    value: Repr,
+) Repr!LowerFault {
+    let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
+    let layout: ?Layout = w->value_layout(m, plan, payload.source, payload.mode)
+    let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
+    if layout == null || niche.error != null {
+        return LowerFault.BadPlan
     }
-    for field in m.field_run(decl.fields) {
-        if field.indirect_ {
-            return null
+    match value {
+        Repr.Object => {
+            if value.address != home {
+                try w->install(m, payload, layout, home, value)
+            }
         }
+        _ => try w->install(m, payload, layout, home, value)
     }
-    let payload: ?Layout = t->layout(m, ty, checked::Mode.Value)
-    if payload == null {
-        return null
+    if niche == Niche.None {
+        w->set_optional_tag(home, layout.extent().size)
     }
-    match payload {
-        Layout.Object => {}
-        _ => return null
-    }
-    let niche: Niche!PlanFault = t.plan.niche(m, checked::ValueType{ source: ty, .. })
-    if niche.error != null || niche != Niche.None {
-        return null
-    }
-    return payload.extent()
+    return Repr.Object{ address: home, reusable: false, snapshot: false }
 }
 
 // A checked conversion leaves the zeroed optional absent on failure. The
@@ -200,6 +214,7 @@ fn (v: Repr).is_absent() bool {
     }
 }
 
+// zig: values.zig:present
 fn (w: mut BodyLowering)->optional_present(
     m: checked::Module,
     source: checked::Type,
@@ -213,29 +228,18 @@ fn (w: mut BodyLowering)->optional_present(
     if base == null || !source.is_optional() {
         return LowerFault.BadFacts
     }
-    let item: checked::Type = source.item()
-    if item == checked::STRING {
-        let nil: ValueId = w.graph->emit(Lane.Ptr, Op.Pnull)
-        let ptr: ValueId = w->read(Lane.Ptr, base)
-        return w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Ne, pair: [ptr, nil] })
-    }
-    if w.types->layout(m, source, mode) == Layout.Address{ stored: item } {
+    let layout: ?Layout = w.types->layout(m, source, mode)
+    let ty = checked::ValueType{ source: source, mode: mode }
+    if layout != null && nullable_layout(ty, layout) {
         let nil: ValueId = w.graph->null_address()
         return w.graph->compare(Comparison.Ne, base, nil)
     }
-    let lane: ?Lane = scalar_lane(item)
-    let offset: u32
-    if lane != null {
-        offset = lane.bytes()
-    } else {
-        let extent: ?Extent = w.types->tagged_optional_payload(m, item)
-        if extent == null {
-            return Form.Layout.unsupported()
-        }
-        offset = extent.size
+    // The cleanup emitter tests the same null pointer, zero field or tag.
+    let present: ValueId!PlanFault = w.graph->present(w.types.plan, m, ty, base)
+    if present.error != null {
+        return LowerFault.BadPlan
     }
-    let tag: ValueId = w->item_address(base, offset)
-    return w->read(Lane.Bool, tag)
+    return present
 }
 
 struct OptionalTest {
@@ -362,6 +366,7 @@ fn (w: mut BodyLowering)->optional_test(
 
 // `optional ?? alternative`: the keep edge reads only an active payload;
 // the fallback expression and its actions run only on absence.
+// zig: translate.zig:defaultValue
 fn (w: mut BodyLowering)->optional_default(
     m: checked::Module,
     body: Lowered,
@@ -372,40 +377,121 @@ fn (w: mut BodyLowering)->optional_default(
     value: Repr,
 ) !LowerFault {
     let fact: checked::ValueRow = try value_of(m.bodies, body, at)
-    let lane: ?Lane = scalar_lane(fact.source)
-    if lane == null || !optional.is_optional() || optional.item() != fact.source {
-        return Form.Expression.unsupported()
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    let input: checked::ValueRow = try value_of(
+        m.bodies,
+        body,
+        checked::OccId{ index: at.index + 1 },
+    )
+    let wrapper = checked::ValueType{ source: optional, mode: input.mode }
+    let held: checked::ValueType!PlanFault = w.types.plan.type_at_turn(m, wrapper)
+    if layout == null || held.error != null {
+        return LowerFault.BadPlan
     }
-    let present: ValueId = try w->optional_present(m, optional, checked::Mode.Value, value)
+    let present: ValueId = try w->optional_present(m, optional, held.mode, value)
     let keep: BlockId = w.graph->block([])
     let absent: BlockId = w.graph->block([])
+    let lane: ?Lane
+    match layout {
+        Layout.Lane => lane = layout.lane
+        _ => lane = null
+    }
     let home: ?ValueId
     let done: BlockId
-    if value.is_absent() {
-        let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-        home = w->reserve(ty, Layout.Lane{ lane: lane })
-        done = w.graph->block([])
-    } else {
+    if lane != null && !value.is_absent() {
         home = null
         done = w.graph->block([lane])
+    } else {
+        home = w->reserve(ty, layout)
+        done = w.graph->block([])
     }
     w.graph->end(Term.Branch{ cond: present, yes: keep, no: absent })
     w.graph->begin(keep)
-    let base: ?ValueId = value.address()
-    let payload: ?ValueId
-    if home == null && base != null {
-        payload = w->read(lane, base)
-    } else {
-        payload = null
+    var scalar: ?ValueId = null
+    if !value.is_absent() {
+        let base: ?ValueId = value.address()
+        if base == null {
+            return LowerFault.BadFacts
+        }
+        let payload = checked::ValueType{ source: optional.item(), mode: held.mode }
+        let shape: ?Layout = w->value_layout(m, plan, optional, held.mode)
+        let projected: Repr
+        if shape != null && nullable_layout(held, shape) {
+            projected = value
+        } else {
+            projected = try w->read_stored(m, plan, payload, payload, base)
+        }
+        if home != null {
+            try w->install(m, ty, layout, home, projected)
+        } else if lane != null {
+            scalar = try w->lane_of(lane, projected)
+        }
     }
     try w->actions(m, body, at, checked::PointRole.Present, plan, null)
-    if payload == null {
+    if scalar == null {
         w->jump_if_open(done)
     } else {
-        w->jump_with(done, payload)
+        w->jump_with(done, scalar)
     }
     w.graph->begin(absent)
     try w->actions(m, body, at, checked::PointRole.Absent, plan, null)
-    w.frames->push(LowerFrame.OptionalJoin{ occurrence: at, done: done, lane: lane, home: home })
+    w.frames->push(
+        LowerFrame.OptionalJoin{ occurrence: at, done: done, lane: lane ?? Lane.Ptr, home: home },
+    )
     w.frames->push(LowerFrame.Expr{ expr: fallback, place: false })
+}
+
+fn (w: mut BodyLowering)->optional_join(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    frame: LowerFrame,
+    alt: Repr,
+) Repr!LowerFault {
+    match frame {
+        LowerFrame.OptionalJoin => {
+            let home: ?ValueId = frame.home
+            let at: checked::OccId = frame.occurrence
+            let result: Repr
+            if home == null {
+                w->jump_with(frame.done, try w->lane_of(frame.lane, alt))
+                w.graph->begin(frame.done)
+                result = Repr.Lane{
+                    value: ValueId{ index: w.graph.basic(frame.done).params.start },
+                }
+            } else {
+                let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+                let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+                let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+                if layout == null {
+                    return LowerFault.BadPlan
+                }
+                if layout != Layout.Unit {
+                    try w->install(m, ty, layout, home, alt)
+                }
+                w->jump_if_open(frame.done)
+                w.graph->begin(frame.done)
+                result = try w->snapshot(m, plan, ty, layout, home, false)
+            }
+            return try w->finish_expression(m, body, mut cursor, at, plan, result)
+        }
+        _ => return LowerFault.BadFacts
+    }
+}
+
+fn (w: mut BodyLowering)->transfer_nullable(
+    m: checked::Module,
+    ty: checked::ValueType,
+    layout: Layout,
+    value: Repr,
+) ValueId!LowerFault {
+    let home: ValueId = w->reserve(ty, layout)
+    let pointer: ?ValueId = value.address()
+    if pointer == null {
+        return LowerFault.BadFacts
+    }
+    try w->optional_of_nullable(m, ty, home, layout.extent(), pointer)
+    return home
 }

@@ -5,9 +5,8 @@
 //! words a `graphs.rows` frame of kind 2 holds; the digest itself is left
 //! out, since only the existing compiler's encoder makes it.
 
-import std::path
+import kova_selfhost::abi
 import kova_selfhost::checked
-import kova_selfhost::image
 
 // One tape row: its text without the digest, and the digested value's
 // neutral words when the row has one.
@@ -66,7 +65,30 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
     for k, e in p.entries {
         var w = Words{ .. }
         w->entry_shape(p, e.shape)
-        w->word(0)  // no blocking handoff
+        let h: ?Handoff = e.handoff
+        let variant: String
+        w->flag(h != null)
+        if h == null {
+            variant = "base"
+        } else {
+            match h {
+                Handoff.Wrapper => {
+                    variant = "wrapper"
+                    w->word(0)
+                    w->word(h.body)
+                    w->word(h.run)
+                }
+                Handoff.Run => {
+                    variant = "run"
+                    w->word(1)
+                    w->word(h.body)
+                }
+                Handoff.Body => {
+                    variant = "body"
+                    w->word(2)
+                }
+            }
+        }
         w->flag(e.covered)
         w->flag(false)  // no replayed summary
         w->flag(e.result_home)
@@ -75,7 +97,7 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         w->flag(e.referenced)
         out->push(
             PlanRow{
-                text: "entry\t${lane}\t${n}\t${k}\t${p.body_key(m, e.function)}\t",
+                text: "entry\t${lane}\t${n}\t${k}\t${p.body_key(m, e, variant)}\t",
                 frame: own w.bytes,
                 ..
             },
@@ -169,7 +191,16 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
     if p.gaps.len() != 0 {
         let g: PlanGap = p.gaps[0]
         var w = Words{ .. }
-        w->word(0)  // no C record
+        let record: ?checked::Type
+        match g.reason {
+            GapReason.Foreign => record = g.reason.record
+            _ => record = null
+        }
+        w->flag(record != null)
+        if record != null {
+            w->word(u32(record.word() & 0xffffffff))
+            w->word(u32(record.word() >> 32))
+        }
         w->word(0)  // no C location
         let at: ?checked::OccId = g.occurrence
         let occurrence: String
@@ -190,10 +221,20 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         var w = Words{ .. }
         let bound: Shape = p.shapes.shape(p.physical_shape(shape))
         w->shape_fields(bound, p.shapes.param_lanes(bound), p.shapes.result_lanes(bound), null, [])
-        let identity: String = String.over(p.identity(m, e.function))
+        let identity: []u8 = p.identity(m, e.function)
+        let blocking: ?String = e.blocking_name(identity)
+        let scope: String
+        let spelling: String
+        if blocking != null {
+            scope = BLOCKING_SCOPE
+            spelling = blocking
+        } else {
+            scope = "kova"
+            spelling = String.over(identity)
+        }
         out->push(
             PlanRow{
-                text: "binding\t${lane}\t${n}\t(${k},(\"kova\",${quoted(identity)}),",
+                text: "binding\t${lane}\t${n}\t(${k},(${quoted(scope)},${quoted(spelling)}),",
                 frame: own w.bytes,
                 ..
             },
@@ -316,15 +357,8 @@ fn (p: Plan).c_tape(m: checked::Module, lane: u32, first: u32, out: mut List<Pla
     var n: u32 = first
     for i, id in p.foreign.imports {
         let row: ForeignImportPlan = p.foreign.declarations[usize(id)]
-        let header: ?checked::Text = row.std_header
-        let scope: String
-        if header == null {
-            scope = image::FOREIGN_SCOPE.clone()
-        } else {
-            let shown = String.over(m.text(header))
-            scope = "${image::STD_C_PREFIX}${path::basename(path::dirname(shown))}"
-        }
-        let spelling = String.from(image::foreign_binding_key(m.text(row.symbol), row.bridge))
+        let scope: String = row.scope(m)
+        let spelling: String = row.spelling()
         let shape: ?u32 = row.shape
         if shape == null {
             panic("a planned C import has no prototype")
@@ -355,7 +389,7 @@ fn (p: Plan).c_tape(m: checked::Module, lane: u32, first: u32, out: mut List<Pla
 fn (p: Plan).c_prototype_row(text: own String, id: u32, out: mut List<PlanRow>) {
     var w = Words{ .. }
     let shape: Shape = p.shapes.shape(id)
-    w->shape_fields(shape, p.shapes.param_lanes(shape), [], null, [])
+    w->bound_shape(p.shapes, shape)
     out->push(PlanRow{ text: own text, frame: own w.bytes, .. })
 }
 
@@ -369,9 +403,9 @@ fn (p: Plan).task_recipes(m: checked::Module, lane: u32, first: u32, out: mut Li
             w->value_type(arg.formal)
             w->value_type(arg.stored)
             w->word(arg.offset)
-            w->word(0)  // value transport
+            w->task_transport(arg)
             w->flag(arg.discard)
-            w->flag(false)  // no retained owner
+            w->flag(arg.retain)
         }
         w->value_type(task.result)
         w->word(task.error_tag)
@@ -525,16 +559,22 @@ fn internal_binding(
 
 // The checked-body key of `function`'s entry, as the receipt names a body;
 // a function without a source key keeps its link name instead of a variant.
-fn (p: Plan).body_key(m: checked::Module, function: u32) String {
+fn (p: Plan).body_key(m: checked::Module, e: PlanEntry, variant: String) String {
+    let function: u32 = e.function
     let f: checked::Function!PlanFault = p.function_row(m, function)
     if f.error != null {
         panic("a planned entry has no function row")
     }
     let key: ?checked::BodyKey = f.key
     if key != null {
-        return "${String.over(m.text(key.text))}\tbase"
+        return "${String.over(m.text(key.text))}\t${variant}"
     }
-    return "-\t-\t0\t0\tgenerated\tordinary\t${hex("kova")}:${hex(p.identity(m, function))}"
+    let identity: []u8 = p.identity(m, function)
+    let blocking: ?String = e.blocking_name(identity)
+    if blocking != null {
+        return "-\t-\t0\t0\tgenerated\tordinary\t${hex(BLOCKING_SCOPE)}:${hex(blocking)}"
+    }
+    return "-\t-\t0\t0\tgenerated\tordinary\t${hex("kova")}:${hex(identity)}"
 }
 
 fn (p: Plan).identity(m: checked::Module, function: u32) []u8 in m {
@@ -578,6 +618,7 @@ pub fn (r: GapReason).text() String {
         GapReason.CallbackCaptureFacts => return "scoped callback capture facts"
         GapReason.CallbackCaptureLayout => return "scoped callback capture layout"
         GapReason.CallbackOperandLayout => return "scoped callback operand layout"
+        GapReason.Foreign => return r.problem.text()
         GapReason.IndirectPrototype => return "indirect call prototype"
         GapReason.EntryRecipe => return "entry recipe"
         GapReason.EntrySignature => return "entry signature"
@@ -610,6 +651,8 @@ pub fn (r: GapReason).text() String {
         GapReason.CloneOperandLayout => return "clone operand layout"
         GapReason.StartupParameter => return "startup parameter"
         GapReason.StartupErrorDisplay => return "startup error display"
+        GapReason.TaskResultCleanup => return "task result cleanup"
+        GapReason.MixedTaskErrors => return "taskgroup with mixed error types"
         GapReason.TestErrorDisplay => return "test error display"
         GapReason.ItemRunPrefixLayout => return "item-run prefix layout"
         GapReason.CleanupAction => {
@@ -644,6 +687,7 @@ pub fn (r: GapReason).text() String {
         GapReason.ByteListOwnerTransfer => return "byte List owner transfer"
         GapReason.ContiguousRunLayout => return "contiguous run layout"
         GapReason.ContiguousRunItemLayout => return "contiguous run item layout"
+        GapReason.CopyItemLayout => return "ptr::copy item layout"
         GapReason.DescriptorElementType => return "descriptor element type"
         GapReason.BuiltInIterationLayout => return "built-in iteration layout"
         GapReason.IterationItemLayout => return "iteration item layout"
@@ -885,6 +929,68 @@ fn (w: mut Words)->shape_fields(
     transport: ?PlannedTransport,
     homes: []?TransportHome,
 ) {
+    w->write_shape(s, params, results, transport, homes, [], null, [])
+}
+
+fn (w: mut Words)->bound_shape(shapes: Prototypes, s: Shape) {
+    let records: ?Run<?abi::Value> = s.records
+    let values: []?abi::Value
+    if records == null {
+        values = []
+    } else {
+        values = shapes.records[usize(records.start)..<records.end()]
+    }
+    w->write_shape(
+        s,
+        shapes.param_lanes(s),
+        shapes.result_lanes(s),
+        null,
+        [],
+        values,
+        s.record_result,
+        shapes.leaves[0..],
+    )
+}
+
+fn (w: mut Words)->record_value(v: ?abi::Value, leaves: []abi::Leaf) {
+    w->flag(v != null)
+    if v == null {
+        return
+    }
+    let kinds: [6]abi::LeafKind = [
+        abi::LeafKind.Signed,
+        abi::LeafKind.Unsigned,
+        abi::LeafKind.Float,
+        abi::LeafKind.Vector,
+        abi::LeafKind.Bits,
+        abi::LeafKind.Unnamed,
+    ]
+    w->word(v.leaves.count)
+    for leaf in leaves[usize(v.leaves.start)..<v.leaves.end()] {
+        w->word(leaf.offset)
+        w->word(u32(leaf.size))
+        w->word(u32(checked::tag_of(kinds[0..], leaf.kind)))
+    }
+    w->word(v.size)
+    w->word(v.alignment)
+    w->flag(v.record)
+    let natural: ?u32 = v.natural_alignment
+    w->flag(natural != null)
+    if natural != null {
+        w->word(natural)
+    }
+}
+
+fn (w: mut Words)->write_shape(
+    s: Shape,
+    params: []Lane,
+    results: []Lane,
+    transport: ?PlannedTransport,
+    homes: []?TransportHome,
+    records: []?abi::Value,
+    record_result: ?abi::Value,
+    leaves: []abi::Leaf,
+) {
     let at: usize = w.bytes.len()
     w->word(0)
     w->word(u32(params.len()))
@@ -910,7 +1016,15 @@ fn (w: mut Words)->shape_fields(
     }
     w->flag(s.foreign)
     w->flag(s.variadic)
-    w->word(0)  // no records
+    let has_records: bool = records.len() != 0 || record_result != null
+    w->flag(has_records)
+    if has_records {
+        w->word(u32(records.len()))
+        for record in records {
+            w->record_value(record, leaves)
+        }
+        w->record_value(record_result, leaves)
+    }
     let size = u32(w.bytes.len() - at - 4)
     w.bytes[at] = u8(size & 0xff)
     w.bytes[at + 1] = u8((size >> 8) & 0xff)
@@ -930,5 +1044,50 @@ fn (w: mut Words)->transport_home(home: ?TransportHome) {
         let leaf: TransportLeaf = home.parts.leaves[k]
         w->word(leaf.offset)
         w->lane(leaf.lane)
+    }
+}
+
+// The transport union's discriminant and payload in task-recipe rows.
+fn (w: mut Words)->task_transport(arg: PlanTaskArgument) {
+    match arg.transport {
+        TaskTransport.Value => w->word(0)
+        TaskTransport.ListOwner => {
+            let list: ?checked::ListItems = arg.list
+            if list == null || list.record == null {
+                panic("missing task List storage")
+            }
+            w->word(1)
+            w->word(arg.owner.index)
+            w->word(list.record.index)
+            w->word(list.backing.index)
+        }
+        TaskTransport.Array => {
+            w->word(2)
+            w->word(arg.owner.index)
+        }
+        TaskTransport.Forward => w->word(3)
+        TaskTransport.Address, TaskTransport.Run, TaskTransport.Retained => {
+            w->word(4)
+            if arg.transport == TaskTransport.Address {
+                w->word(0)
+            } else if arg.transport == TaskTransport.Run {
+                w->word(1)
+            } else {
+                w->word(2)
+            }
+        }
+        TaskTransport.Item, TaskTransport.Receiver => {
+            let copy: ?TaskCopy = arg.copy
+            if copy == null {
+                panic("missing task record copy")
+            }
+            if arg.transport == TaskTransport.Item {
+                w->word(5)
+            } else {
+                w->word(6)
+            }
+            w->value_type(copy.type)
+            w->word(copy.offset)
+        }
     }
 }

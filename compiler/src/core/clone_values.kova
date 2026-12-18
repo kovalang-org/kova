@@ -1,8 +1,8 @@
-//! Clone a String through the runtime from its storage, or copy plain data.
-//! Other owning clone inputs need their own home and recipe rules.
+//! A clone borrows the evaluated input and initializes a distinct owner.
 
 import kova_selfhost::checked
 
+// zig: translate.zig:exprWithOutput (clone)
 fn (w: mut BodyLowering)->plain_clone(
     m: checked::Module,
     body: Lowered,
@@ -12,57 +12,138 @@ fn (w: mut BodyLowering)->plain_clone(
     value: Repr,
 ) Repr!LowerFault {
     let fact: checked::ValueRow = try value_of(m.bodies, body, id)
-    let from: checked::ValueRow = try value_of(
-        m.bodies,
-        body,
-        checked::OccId{ index: id.index + 1 },
-    )
+    let input: KeyInput = try key_input(m, body, checked::OccId{ index: id.index + 1 }, value)
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    if layout == null || ty.source != from.source {
-        return Form.Expression.unsupported()
+    if layout == null {
+        return LowerFault.BadPlan
     }
     match layout {
+        Layout.Unit => return Repr.Unit
         Layout.Lane => {
             match value {
-                Repr.Lane => {
-                    if w.graph.lane(value.value) == layout.lane {
-                        return value
-                    }
-                }
+                Repr.Lane => return value
                 _ => {}
-            }
-        }
-        Layout.Object => {
-            if ty.source == checked::STRING && ty.mode == checked::Mode.Value {
-                let home: ValueId = w->reserve(ty, layout)
-                let at: ValueId = w->pointer_site(m.bodies, plan, loc)
-                let source = checked::ValueType{ source: from.source, mode: from.mode }
-                let address: ValueId = try w->key_storage(m, plan, ty, layout, source, value)
-                w->runtime_value(null, runtime("clone_string"), [home, address, at])
-                return Repr.Object{ address: home, reusable: false, snapshot: false }
-            }
-            if (
-                plain_object(m, plan, ty, layout)
-                && !ty.source.is_optional()
-                && !ty.source.is_union()
-            ) {
-                let home: ValueId = w->reserve(ty, layout)
-                // A clone site is evaluated even when the copy path does not
-                // pass it on to a recipe call.
-                w->pointer_site(m.bodies, plan, loc)
-                try w->install(m, ty, layout, home, value)
-                return Repr.Object{ address: home, reusable: false, snapshot: false }
             }
         }
         _ => {}
     }
-    return Form.Expression.unsupported()
+    let op: CloneApply = try w.types.plan.clone_op(m, ty.source)
+    let home: ValueId = w->reserve(ty, layout)
+    match op {
+        CloneApply.Generated => w->zero_bytes(home, layout.extent())
+        _ => {}
+    }
+    let site: ValueId = w->pointer_site(m.bodies, plan, loc)
+    try w->apply_clone(m, plan, op, ty, layout, home, input, w->site(m.bodies, loc), site)
+    match layout {
+        Layout.Lane => return Repr.Lane{ value: w->read(layout.lane, home) }
+        _ => return Repr.Object{ address: home, reusable: false, snapshot: false }
+    }
 }
 
-// The storage a recipe reads `value` (of type `from`) through as `dest`:
-// its own address when it lies there in `dest`'s representation, else a
-// home `dest` is installed into.
+enum CloneApply {
+    Copy,
+    Text,
+    Written {
+        entry: u32,
+        formal: checked::ValueType,
+    },
+    Generated {
+        entry: u32,
+    },
+}
+
+// zig: plan.zig:cloneOp
+fn (p: Plan).clone_op(m: checked::Module, ty: checked::Type) CloneApply!LowerFault {
+    let op: ?ClonePlan = p.clones.known.ops.get(ty.word())
+    match op {
+        ClonePlan.Storage => {
+            if ty == checked::STRING {
+                return CloneApply.Text
+            }
+            return CloneApply.Copy
+        }
+        ClonePlan.Generated => return CloneApply.Generated{ entry: p.clone_base() + op.index }
+        ClonePlan.Written => {
+            let decl: ?checked::TypeDecl = p.key_decl(m, ty)
+            if decl == null {
+                return LowerFault.BadPlan
+            }
+            let slot: ?u32 = decl.clone
+            if slot == null {
+                return LowerFault.BadPlan
+            }
+            let entry: ?u32 = p.entry_of(slot)
+            if entry == null {
+                return LowerFault.BadPlan
+            }
+            return CloneApply.Written{ entry: entry, formal: op.formal }
+        }
+        null, ClonePlan.Missing => return LowerFault.BadPlan
+    }
+}
+
+// zig: clone.zig:Op.apply
+fn (w: mut BodyLowering)->apply_clone(
+    m: checked::Module,
+    plan: BodyPlan,
+    op: CloneApply,
+    dest: checked::ValueType,
+    layout: Layout,
+    out: ValueId,
+    input: KeyInput,
+    loc: SiteId,
+    site: ValueId,
+) !LowerFault {
+    match op {
+        CloneApply.Written => {
+            let arg: ValueId = try w->read_argument(m, plan, op.formal, input)
+            w->clone_call(op.entry, out, arg, loc)
+        }
+        CloneApply.Copy => try w->install(m, dest, layout, out, input.value)
+        CloneApply.Generated, CloneApply.Text => {
+            let at: ValueId = try w->key_storage(m, plan, dest, layout, input.ty, input.value)
+            try w->clone_from_storage(m, op, dest, layout.extent(), out, at, loc, site)
+        }
+    }
+}
+
+// zig: clone.zig:Op.fromStorage
+fn (w: mut BodyLowering)->clone_from_storage(
+    m: checked::Module,
+    op: CloneApply,
+    ty: checked::ValueType,
+    extent: Extent,
+    out: ValueId,
+    source: ValueId,
+    loc: ?SiteId,
+    site: ValueId,
+) !LowerFault {
+    match op {
+        CloneApply.Copy => w->copy_bytes(out, source, extent)
+        CloneApply.Text => w->runtime_value(null, runtime("clone_string"), [out, source, site])
+        CloneApply.Generated => w->clone_call(op.entry, out, source, loc)
+        CloneApply.Written => {
+            let body: BodyPlan = recipe_plan()
+            let v: Repr = try w->read_stored(m, body, op.formal, ty, source)
+            let returned: ValueId = w.graph->storage(extent.size, extent.alignment)
+            let input = KeyInput{ ty: op.formal, value: v, .. }
+            let arg: ValueId = try w->read_argument(m, body, op.formal, input)
+            w->clone_call(op.entry, returned, arg, loc)
+            w->copy_bytes(out, returned, extent)
+        }
+    }
+}
+
+// zig: clone.zig:call
+fn (w: mut BodyLowering)->clone_call(entry: u32, out: ValueId, source: ValueId, loc: ?SiteId) {
+    let args: Run<ValueId> = w.payloads->add_values([out, source])
+    let call: CallId = w.payloads->add_call(CallRow{ callee: entry, args: args, site: loc, .. })
+    w.graph->effect(Op.Call{ call: call })
+}
+
+// zig: values.zig:keyStorage
 fn (w: mut BodyLowering)->key_storage(
     m: checked::Module,
     plan: BodyPlan,
@@ -73,32 +154,31 @@ fn (w: mut BodyLowering)->key_storage(
 ) ValueId!LowerFault {
     let have: ?Layout = w->value_layout(m, plan, from.source, from.mode)
     if have == null {
-        return Form.Layout.unsupported()
+        return LowerFault.BadPlan
     }
-    var same: bool = have == layout
-    var addressed: bool = false
+    let stored: checked::ValueType
     match have {
-        Layout.Address => {
-            same = have.stored == dest.source
-            addressed = true
-        }
-        _ => {}
+        Layout.Address => stored = checked::ValueType{ source: have.stored, .. }
+        _ => stored = from
     }
-    let address: ?ValueId = value.address()
     match value {
         Repr.Object => {
-            if same && address != null {
-                return address
+            if try w->same_repr(m, plan, dest, stored) {
+                return value.address
             }
         }
         Repr.Place => {
-            if addressed && same && address != null {
-                return address
+            match have {
+                Layout.Address => {
+                    if try w->same_repr(m, plan, dest, stored) {
+                        return value.address
+                    }
+                }
+                _ => {}
             }
         }
         _ => {}
     }
-    // An untyped home, as Zig's `keyStorage` reserves.
     let x: Extent = layout.extent()
     let home: ValueId = w.graph->storage(x.size, x.alignment)
     try w->install(m, dest, layout, home, value)

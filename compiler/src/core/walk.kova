@@ -2,8 +2,11 @@
 //! visit's code, two operands and a cursor. A visit pushes at most two
 //! frames, so one capacity check before popping covers every push.
 
+import kova_selfhost::checked
+
 const WALK_INPUTS: [4]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, Lane.Ptr]
 const VISIT_INPUTS: [5]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr]
+const HASH_VISIT: [5]Lane = [Lane.Ptr, Lane.Ptr, WORD, WORD, Lane.Ptr]
 const WALK_FRAME: u32 = 32
 const WALK_INLINE: u32 = 16
 const WALK_COUNT: u32 = 8
@@ -11,18 +14,40 @@ const WALK_CAPACITY: u32 = 16
 const WALK_STATE: u32 = 24
 
 fn (w: mut BodyLowering)->walk_stub(runner: u32, visit: u32) {
+    w->recipe_stub(runner, visit, display_signature())
+}
+
+// zig: walk.zig:stub
+fn (w: mut BodyLowering)->recipe_stub(runner: u32, visit: u32, sig: Signature) ?ValueId {
     let code: ValueId = w.graph->emit(Lane.Ptr, Op.EntryAddr{ ordinal: visit })
+    let args: [3]ValueId = [code, entry_input(0), entry_input(1)]
     let call: CallId = w.payloads->add_call(
-        CallRow{
-            callee: runner,
-            args: w.payloads->add_values([code, entry_input(0), entry_input(1)]),
-            ..
-        },
+        CallRow{ callee: runner, args: w.payloads->add_values(args[0..<usize(sig.inputs)]), .. },
     )
+    let result: ?Lane = sig.result
+    if result != null {
+        return w.graph->emit(result, Op.Call{ call: call })
+    }
     w.graph->effect(Op.Call{ call: call })
+    return null
 }
 
 fn (w: mut BodyLowering)->walk_runner(prototype: u32) {
+    w->runner_graph(RecipeRunner.Display, prototype)
+}
+
+// zig: walk.zig:runnerGraph
+fn (w: mut BodyLowering)->runner_graph(kind: RecipeRunner, prototype: u32) ?ValueId {
+    var second: ValueId = entry_input(2)
+    var site: ValueId = entry_input(3)
+    let lane: Lane
+    if kind == RecipeRunner.Hash {
+        second = w.graph->integer(0)
+        site = entry_input(2)
+        lane = WORD
+    } else {
+        lane = Lane.Ptr
+    }
     let stack: ValueId = w.graph->storage(32, 8)
     let local: ValueId = w.graph->storage(WALK_INLINE * WALK_FRAME, 8)
     let head: BlockId = w.graph->block([])
@@ -31,7 +56,7 @@ fn (w: mut BodyLowering)->walk_runner(prototype: u32) {
     w.graph->walk_write(stack, 0, local)
     w.graph->walk_write_word(stack, WALK_COUNT, 0)
     w.graph->walk_write_word(stack, WALK_CAPACITY, u64(WALK_INLINE))
-    w.graph->walk_push(stack, [entry_input(0), entry_input(1), entry_input(2), w.graph->integer(0)])
+    w.graph->walk_push(stack, [entry_input(0), entry_input(1), second, w.graph->integer(0)])
     w.graph->close(head)
     let n: ValueId = w.graph->load(WORD, stack, WALK_COUNT)
     let pop: BlockId = w.graph->block([])
@@ -43,7 +68,7 @@ fn (w: mut BodyLowering)->walk_runner(prototype: u32) {
     let ready: BlockId = w.graph->block([])
     w.graph->end(Term.Branch{ cond: w.graph->compare(Comparison.Eq, n, cap), yes: grow, no: ready })
     w.graph->begin(grow)
-    w->walk_grow(stack, local, cap, ready)
+    w->walk_grow(stack, local, cap, ready, site)
     w.graph->begin(ready)
     let tail: ValueId = w.graph->arith(Arithmetic.Sub, n, w.graph->integer(1))
     w.graph->walk_write(stack, WALK_COUNT, tail)
@@ -52,13 +77,35 @@ fn (w: mut BodyLowering)->walk_runner(prototype: u32) {
     let args: Run<ValueId> = w.payloads->add_values([
         stack,
         w.graph->load(Lane.Ptr, frame, 8),
-        w.graph->load(Lane.Ptr, frame, 16),
+        w.graph->load(lane, frame, 16),
         w.graph->load(WORD, frame, 24),
     ])
     let call: CallId = w.payloads->add_call(CallRow{ args: args, prototype: prototype, .. })
-    w.graph->effect(Op.CallIndirect{ code: code, call: call })
-    w.graph->end(Term.Jump{ to: head, args: Run<ValueId>{ .. } })
+    let invoke = Op.CallIndirect{ code: code, call: call }
+    if kind == RecipeRunner.Equal {
+        let equal: ValueId = w.graph->emit(Lane.Bool, invoke)
+        let mismatch: BlockId = w.graph->block([])
+        w.graph->end(Term.Branch{ cond: equal, yes: head, no: mismatch })
+        w.graph->begin(mismatch)
+        w->walk_release(stack, local)
+        w.graph->end(Term.Ret{ value: equal })
+    } else {
+        w.graph->effect(invoke)
+        w.graph->end(Term.Jump{ to: head, args: Run<ValueId>{ .. } })
+    }
     w.graph->begin(done)
+    w->walk_release(stack, local)
+    if kind == RecipeRunner.Hash {
+        return w.graph->load(WORD, stack, WALK_STATE)
+    }
+    if kind == RecipeRunner.Equal {
+        return w.graph->constant(Lane.Bool, 1)
+    }
+    return null
+}
+
+// zig: walk.zig:release
+fn (w: mut BodyLowering)->walk_release(stack: ValueId, local: ValueId) {
     let buffer: ValueId = w.graph->read(Lane.Ptr, stack)
     let heap: BlockId = w.graph->block([])
     let after: BlockId = w.graph->block([])
@@ -71,7 +118,13 @@ fn (w: mut BodyLowering)->walk_runner(prototype: u32) {
 
 // The inline storage isn't a realloc operand; copy it only on the first
 // spill. Every later growth resizes the existing heap buffer.
-fn (w: mut BodyLowering)->walk_grow(stack: ValueId, local: ValueId, cap: ValueId, ready: BlockId) {
+fn (w: mut BodyLowering)->walk_grow(
+    stack: ValueId,
+    local: ValueId,
+    cap: ValueId,
+    ready: BlockId,
+    site: ValueId,
+) {
     let current: ValueId = w.graph->read(Lane.Ptr, stack)
     let next: ValueId = w.graph->arith(Arithmetic.Mul, cap, w.graph->integer(2))
     w.graph->walk_write(stack, WALK_CAPACITY, next)
@@ -80,22 +133,23 @@ fn (w: mut BodyLowering)->walk_grow(stack: ValueId, local: ValueId, cap: ValueId
     let inline_: ValueId = w.graph->compare(Comparison.Eq, current, local)
     w.graph->end(Term.Branch{ cond: inline_, yes: first, no: resize })
     w.graph->begin(first)
-    let memory: ValueId = w->walk_resize(w.graph->null_address(), next)
+    let memory: ValueId = w->walk_resize(w.graph->null_address(), next, site)
     let bytes: ValueId = w.graph->integer(u64(WALK_INLINE * WALK_FRAME))
     w->runtime_value(null, RUNTIME_MEMMOVE, [memory, current, bytes])
     w.graph->walk_write(stack, 0, memory)
     w.graph->end(Term.Jump{ to: ready, args: Run<ValueId>{ .. } })
     w.graph->begin(resize)
-    w.graph->walk_write(stack, 0, w->walk_resize(current, next))
+    w.graph->walk_write(stack, 0, w->walk_resize(current, next, site))
     w.graph->end(Term.Jump{ to: ready, args: Run<ValueId>{ .. } })
 }
 
-fn (w: mut BodyLowering)->walk_resize(heap: ValueId, n: ValueId) ValueId {
+// zig: walk.zig:resizeStack
+fn (w: mut BodyLowering)->walk_resize(heap: ValueId, n: ValueId, site: ValueId) ValueId {
     let stride: ValueId = w.graph->integer(u64(WALK_FRAME))
     let moved: ?ValueId = w->runtime_value(
         Lane.Ptr,
         runtime("walk_stack_resize"),
-        [heap, n, stride, entry_input(3)],
+        [heap, n, stride, site],
     )
     if moved == null {
         panic("a stack resize returned no pointer")
@@ -116,6 +170,7 @@ fn (g: mut Graph)->walk_frame(stack: ValueId, index: ValueId) ValueId {
     return g->offset(g->read(Lane.Ptr, stack), index, WALK_FRAME)
 }
 
+// zig: walk.zig:push
 fn (g: mut Graph)->walk_push(stack: ValueId, words: [4]ValueId) {
     let n: ValueId = g->load(WORD, stack, WALK_COUNT)
     let frame: ValueId = g->walk_frame(stack, n)
@@ -129,6 +184,9 @@ fn (g: mut Graph)->walk_push(stack: ValueId, words: [4]ValueId) {
 
 struct VisitTurn {
     entry: u32,
+    state: ValueId,
+    equal: bool = false,
+    depth: ?ValueId = null,
     start: BlockId,
     dispatch: BlockId,
     done: BlockId,
@@ -139,14 +197,17 @@ struct WalkVisit {
     resumes: List<BlockId> = List<BlockId>.new(),
 }
 
+// zig: walk.zig:Visit.begin
 fn (g: mut Graph)->start_visit(entry: u32) VisitTurn {
     // All visits compute the shared state address; display leaves it unused.
-    g->byte_address(entry_input(0), WALK_STATE)
+    let state: ValueId = g->byte_address(entry_input(0), WALK_STATE)
     let turn = VisitTurn{
         entry: entry,
+        state: state,
         start: g->block([]),
         dispatch: g->block([]),
         done: g->block([]),
+        ..
     }
     g->end(Term.Jump{ to: turn.dispatch, args: Run<ValueId>{ .. } })
     g->begin(turn.start)
@@ -171,6 +232,17 @@ fn (g: mut Graph)->visit_push(
     second: ValueId,
     next: WalkCursor,
 ) {
+    g->visit_keep(turn, visit, first, second, next, entry_input(2))
+}
+
+fn (g: mut Graph)->visit_keep(
+    turn: VisitTurn,
+    visit: u32,
+    first: ValueId,
+    second: ValueId,
+    next: WalkCursor,
+    keep: ValueId,
+) {
     let stack: ValueId = entry_input(0)
     let self: ValueId = g->emit(Lane.Ptr, Op.EntryAddr{ ordinal: turn.entry })
     let cursor: ValueId
@@ -178,12 +250,13 @@ fn (g: mut Graph)->visit_push(
         WalkCursor.Point => cursor = g->integer(next.number)
         WalkCursor.Item => cursor = next.index
     }
-    g->walk_push(stack, [self, entry_input(1), entry_input(2), cursor])
+    g->walk_push(stack, [self, entry_input(1), keep, cursor])
     let child: ValueId = g->emit(Lane.Ptr, Op.EntryAddr{ ordinal: visit })
     g->walk_push(stack, [child, first, second, g->integer(0)])
     g->end(Term.Jump{ to: turn.done, args: Run<ValueId>{ .. } })
 }
 
+// zig: walk.zig:Visit.descend
 fn (g: mut Graph)->visit_descend(
     v: mut WalkVisit,
     turn: VisitTurn,
@@ -191,15 +264,44 @@ fn (g: mut Graph)->visit_descend(
     first: ValueId,
     second: ValueId,
 ) {
+    g->suspend_for(mut v, turn, visit, first, second, entry_input(2))
+}
+
+// zig: walk.zig:Visit.suspendFor
+fn (g: mut Graph)->suspend_for(
+    v: mut WalkVisit,
+    turn: VisitTurn,
+    visit: u32,
+    first: ValueId,
+    second: ValueId,
+    keep: ValueId,
+) {
     let after: BlockId = g->block([])
     v.resumes->push(after)
-    g->visit_push(turn, visit, first, second, WalkCursor.Point{ number: u64(v.resumes.len()) })
+    g->visit_keep(
+        turn,
+        visit,
+        first,
+        second,
+        WalkCursor.Point{ number: u64(v.resumes.len()) },
+        keep,
+    )
     g->begin(after)
 }
 
+// zig: walk.zig:Visit.end
 fn (g: mut Graph)->finish_visit(v: WalkVisit, turn: VisitTurn) {
-    g->close(turn.done)
-    g->end(Term.Ret{ value: null })
+    if g.current != null {
+        g->end(Term.Jump{ to: turn.done, args: Run<ValueId>{ .. } })
+    }
+    g->begin(turn.done)
+    let result: ?ValueId
+    if turn.equal {
+        result = g->constant(Lane.Bool, 1)
+    } else {
+        result = null
+    }
+    g->end(Term.Ret{ value: result })
     g->begin(turn.dispatch)
     for i, after in v.resumes {
         let no: BlockId = g->block([])
@@ -208,4 +310,249 @@ fn (g: mut Graph)->finish_visit(v: WalkVisit, turn: VisitTurn) {
         g->begin(no)
     }
     g->end(Term.Jump{ to: turn.start, args: Run<ValueId>{ .. } })
+}
+
+// zig: walk.zig:Visit.run
+fn (g: mut Graph)->visit_run(turn: VisitTurn, hidden: u32) {
+    let depth: ?ValueId = turn.depth
+    if depth == null || hidden == 0 {
+        return
+    }
+    let resumed: ValueId = g->compare(Comparison.Ne, entry_input(3), g->integer(0))
+    let n: ValueId = g->emit(WORD, Op.Convert{ value: resumed })
+    let old: ValueId = g->read(WORD, depth)
+    let count: ValueId = g->arith(Arithmetic.Mul, n, g->integer(u64(hidden)))
+    g->walk_write(depth, 0, g->arith(Arithmetic.Sub, old, count))
+}
+
+// zig: walk.zig:Visit.itemKeeping
+fn (g: mut Graph)->visit_item(
+    turn: VisitTurn,
+    child: u32,
+    a: ValueId,
+    b: ValueId,
+    next: ValueId,
+    keep: ValueId,
+    hidden: u32,
+) {
+    let depth: ?ValueId = turn.depth
+    if depth != null && hidden != 0 {
+        let old: ValueId = g->read(WORD, depth)
+        g->walk_write(depth, 0, g->arith(Arithmetic.Add, old, g->integer(u64(hidden))))
+    }
+    g->visit_keep(turn, child, a, b, WalkCursor.Item{ index: next }, keep)
+}
+
+// zig: walk.zig:linkStd
+fn (w: mut BodyLowering)->link_std(turn: ?VisitTurn, hidden: u32) ?ValueId {
+    let depth: ?ValueId
+    if turn != null {
+        depth = turn.depth
+    } else {
+        depth = null
+    }
+    if depth == null && hidden == 0 {
+        return null
+    }
+    let at: ValueId = w.graph->storage(TRACE_RUN_BYTES, 8)
+    var n: ValueId = w.graph->integer(u64(hidden))
+    if depth != null {
+        n = w.graph->arith(Arithmetic.Add, w->read(WORD, depth), n)
+    }
+    w->runtime_value(null, runtime("trace_enter_run"), [at, n])
+    return at
+}
+
+// zig: walk.zig:unlinkStd
+fn (w: mut BodyLowering)->unlink_std(link: ?ValueId) {
+    if link != null {
+        w->runtime_value(null, runtime("trace_leave"), [link])
+    }
+}
+
+struct RunLoop {
+    head: BlockId,
+    done: BlockId,
+    index: ValueId,
+}
+
+// zig: values.zig:RunLoop.begin
+fn (w: mut BodyLowering)->begin_run(count: ValueId) RunLoop {
+    let head: BlockId = w.graph->block([WORD])
+    let body: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w->jump_with(head, w.graph->integer(0))
+    w.graph->begin(head)
+    let i = ValueId{ index: w.graph.basic(head).params.start }
+    w.graph->end(
+        Term.Branch{ cond: w.graph->compare(Comparison.Lt, i, count), yes: body, no: done },
+    )
+    w.graph->begin(body)
+    return RunLoop{ head: head, done: done, index: i }
+}
+
+// zig: values.zig:RunLoop.offset
+fn (g: mut Graph)->run_offset(index: ValueId, stride: u32) ValueId {
+    return g->arith(Arithmetic.Mul, index, g->integer(u64(stride)))
+}
+
+// zig: values.zig:RunLoop.finish
+fn (w: mut BodyLowering)->finish_run(loop: RunLoop) {
+    w->jump_with(loop.head, w.graph->arith(Arithmetic.Add, loop.index, w.graph->integer(1)))
+    w.graph->begin(loop.done)
+}
+
+// zig: plan.zig:walkEntry
+fn (p: Plan).runner_entry(kind: RecipeRunner) u32 {
+    var row: u32 = p.walk_base()
+    for runner in RUNNER_ORDER {
+        if runner == kind {
+            return row
+        }
+        if p.runners[runner.index()] {
+            row += 1
+        }
+    }
+    panic("no walk kind")
+}
+
+// zig: walk.zig:Book.entry
+fn (p: Plan).recipe_visit(kind: RecipeRunner, recipe: u32) ?u32 {
+    if !p.runners[kind.index()] {
+        return null
+    }
+    for i, visit in p.visits {
+        if visit.runner == kind && visit.recipe == recipe {
+            return p.visit_base() + u32(i)
+        }
+    }
+    return null
+}
+
+// A hash visit gives its answer to the parent through the stack, while
+// its runner returns that answer directly to the stub.
+// zig: walk.zig:visitShape
+fn (runner: RecipeRunner).visit_inputs() [5]Lane {
+    if runner == RecipeRunner.Hash {
+        return HASH_VISIT
+    }
+    return VISIT_INPUTS
+}
+
+// zig: build.zig:walkShape
+fn (runner: RecipeRunner).entry_signature() Signature {
+    match runner {
+        RecipeRunner.Hash => return KeyOp.Hash.key_signature()
+        RecipeRunner.Equal => return KeyOp.Equal.key_signature()
+        RecipeRunner.Clone, RecipeRunner.Display => return display_signature()
+    }
+}
+
+// zig: walk.zig:runnerShape
+fn (runner: RecipeRunner).runner_signature() Signature {
+    let sig: Signature = runner.entry_signature()
+    return Signature{ inputs: sig.inputs + 1, result: sig.result }
+}
+
+pub fn (v: mut VerifyInputs)->bind_clones(p: Plan, names: mut Bindings) {
+    if p.clone_count() == 0 {
+        return
+    }
+    for recipe in p.clones.recipes {
+        names->add(BindingSpace.Private, "core clone", recipe.name)
+    }
+    v->bind_display_entries(p.clone_base(), u32(p.clone_count()))
+}
+
+pub fn (p: Plan).walk_range() [2]u32 {
+    let first: u32 = p.runner_entry(RecipeRunner.Equal)
+    var end: u32 = p.visit_base()
+    for visit in p.visits {
+        if visit.runner == RecipeRunner.Display {
+            break
+        }
+        end += 1
+    }
+    return [first, end]
+}
+
+pub fn (v: mut VerifyInputs)->bind_value_walks(p: Plan, names: mut Bindings) {
+    for runner in RUNNER_ORDER {
+        if runner == RecipeRunner.Display || !p.runners[runner.index()] {
+            continue
+        }
+        names->add(BindingSpace.Private, WALK_SCOPE, runner.text())
+        let sig: Signature = runner.runner_signature()
+        let id: u32 = v.shapes->scalar_prototype(
+            WALK_INPUTS[0..<usize(sig.inputs - 1)],
+            sig.result,
+            false,
+        )
+        let row: u32 = p.runner_entry(runner)
+        v.entries->put(row, id)
+        v.entry_count = row + 1
+        v->bind_runtime("walk_stack_resize", [Lane.Ptr, WORD, WORD, Lane.Ptr], Lane.Ptr)
+    }
+    for i, visit in p.visits {
+        if visit.runner == RecipeRunner.Display {
+            break
+        }
+        names->add(BindingSpace.Private, VISIT_SCOPE, visit.name)
+        let inputs: [5]Lane = visit.runner.visit_inputs()
+        let id: u32 = v.shapes->scalar_prototype(inputs[0..<4], visit.runner.walk_result(), false)
+        let row: u32 = p.visit_base() + u32(i)
+        v.entries->put(row, id)
+        v.entry_count = row + 1
+    }
+}
+
+// zig: build.zig:bodies (runners and visits)
+pub fn (w: mut BodyLowering)->lower_value_walk(
+    m: checked::Module,
+    p: Plan,
+    targets: CallTargets,
+    row: u32,
+    calls: mut Prototypes,
+) Signature!LowerFault {
+    w->clear_job()
+    w.types.plan.settings.trace = p.settings.trace
+    if row < p.visit_base() {
+        for runner in RUNNER_ORDER {
+            if !p.runners[runner.index()] || p.runner_entry(runner) != row {
+                continue
+            }
+            let sig: Signature = runner.runner_signature()
+            let lanes: [5]Lane = runner.visit_inputs()
+            let proto: u32 = calls->scalar_prototype(lanes[0..<4], runner.walk_result(), false)
+            w.graph->start(WALK_INPUTS[0..<usize(sig.inputs)])
+            w.graph.sanitizer = sanitizer_from_tag(p.settings.sanitizer)
+            let result: ?ValueId = w->runner_graph(runner, proto)
+            try w->finish_recipe(sig, result)
+            return sig
+        }
+        return LowerFault.BadPlan
+    }
+    let visit: RecipeVisit = p.visits[usize(row - p.visit_base())]
+    let kind: RecipeRunner = visit.runner
+    let lanes: [5]Lane = kind.visit_inputs()
+    let sig = Signature{ inputs: 5, result: kind.walk_result() }
+    w.graph->start(lanes)
+    w.graph.sanitizer = sanitizer_from_tag(p.settings.sanitizer)
+    w.graph.checked = p.settings.checks
+    var turn: VisitTurn = w.graph->start_visit(row)
+    turn.equal = kind == RecipeRunner.Equal
+    if p.settings.trace && (turn.equal || kind == RecipeRunner.Clone) {
+        turn.depth = turn.state
+    }
+    var walk = WalkVisit{ turn: turn, .. }
+    match kind {
+        RecipeRunner.Equal, RecipeRunner.Hash => {
+            try w->key_visit(m, p, visit.recipe, targets, mut walk)
+        }
+        RecipeRunner.Clone => try w->clone_visit(m, p, visit.recipe, mut walk)
+        RecipeRunner.Display => return LowerFault.BadPlan
+    }
+    w.graph->finish_visit(walk, turn)
+    try w->verify_recipe(sig)
+    return sig
 }

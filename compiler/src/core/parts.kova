@@ -12,9 +12,13 @@ struct PendingDrop {
 }
 
 struct BodyOwnership {
+    records: List<RecordInputs> = List<RecordInputs>.new(),
     part_flags: Map<u32, Run<ValueId>> = Map<u32, Run<ValueId>>.new(),
     flags: List<ValueId> = List<ValueId>.new(),
     pending: Map<u32, PendingDrop> = Map<u32, PendingDrop>.new(),
+    causes: Map<u32, ErrorCause> = Map<u32, ErrorCause>.new(),
+    builders: Map<u32, ValueId> = Map<u32, ValueId>.new(),
+    progress: Map<u32, ValueId> = Map<u32, ValueId>.new(),
     run_backing: Map<u32, RunBacking> = Map<u32, RunBacking>.new(),
 }
 
@@ -26,9 +30,13 @@ fn (o: mut BodyOwnership)->reset() {
     ) {
         o.* = BodyOwnership{ .. }
     } else {
+        o.records->clear()
         o.part_flags->clear()
         o.flags->clear()
         o.pending->clear()
+        o.causes->clear()
+        o.builders->clear()
+        o.progress->clear()
         o.run_backing->clear()
     }
 }
@@ -57,6 +65,9 @@ fn (w: mut BodyLowering)->reserve_drop_flags(
     for action in rows.action_rows(template) {
         let target: checked::Target = action.target
         match target {
+            checked::Target.Projection => {
+                w.ownership->keep_projection(rows, body.facts, target.place)
+            }
             checked::Target.Binding => {
                 if action.guard == checked::Guard.Live {
                     let k = usize(target.binding.index)
@@ -117,7 +128,17 @@ fn (w: mut BodyLowering)->reserve_drop_flags(
     for effect in rows.run_effect_rows(template) {
         match effect.effect {
             checked::RunEffectKind.Adopt => {}
-            _ => return Form.Ownership.unsupported()
+            checked::RunEffectKind.TakePrefix => {
+                let index: u32 = effect.run.index
+                if (
+                    rows.occurrence(body.facts, effect.point.site) != null
+                    && w.ownership.progress.get(index) == null
+                ) {
+                    let progress: ValueId = w.graph->storage(8, 8)
+                    w->write(progress, w.graph->integer(0))
+                    w.ownership.progress->put(index, progress)
+                }
+            }
         }
     }
 }
@@ -153,24 +174,31 @@ struct PartScope {
     next_arm: ?BlockId = null,
 }
 
+// zig: translate.zig:dropTracked
 fn (w: mut BodyLowering)->drop_tracked(
     m: checked::Module,
     plan: BodyPlan,
     key: PartialKey,
-    split: bool,
     ty: checked::ValueType,
     base: ValueId,
     at: ?checked::Loc,
 ) !LowerFault {
-    if !split {
-        try w->drop_home(m, plan, ty, base, at)
-        return
-    }
     let run: ?Run<PartOp> = w.types.plan.partial_index.get(key)
     if run == null {
-        // Replaying the whole-type cleanup book does not supply a split.
-        return Form.Cleanup.unsupported()
+        return try w->drop_home(m, plan, ty, base, at)
     }
+    try w->emit_parts(m, plan, key.root, run, base, at)
+}
+
+// zig: parts.zig:emit
+fn (w: mut BodyLowering)->emit_parts(
+    m: checked::Module,
+    plan: BodyPlan,
+    root: u32,
+    run: Run<PartOp>,
+    base: ValueId,
+    at: ?checked::Loc,
+) !LowerFault {
     var stack = List<PartScope>.new()
     var address: ValueId = base
     for i in 0..<run.count {
@@ -182,7 +210,7 @@ fn (w: mut BodyLowering)->drop_tracked(
                 let flag: ?u32 = op.flag
                 if flag != null {
                     let cell: ValueId = try w.ownership.part_flag(
-                        checked::PartId{ root: checked::PlaceId{ index: key.root }, ordinal: flag },
+                        checked::PartId{ root: checked::PlaceId{ index: root }, ordinal: flag },
                     )
                     done = w.graph->when(w->read(Lane.Bool, cell))
                 } else {
@@ -273,6 +301,38 @@ fn (w: mut BodyLowering)->part_tag(
     return w->read(lane, cell)
 }
 
+// zig: translate.zig:partLocation
+fn (w: mut BodyLowering)->part_location(
+    m: checked::Module,
+    plan: BodyPlan,
+    root: checked::Type,
+    base: ValueId,
+    path: []checked::Part,
+) Written!LowerFault {
+    var loc = Written{ cell: base, source: root, .. }
+    for step in path {
+        var source: checked::Type = loc.source
+        var address: ValueId = w->follow_field(loc.cell, loc.boxed)
+        for source.is_optional() || source.is_union() {
+            if source.is_union() {
+                source = source.union_value()
+                address = try w->stored_arm_address(
+                    m,
+                    plan,
+                    checked::ValueType{ source: source, .. },
+                    address,
+                    false,
+                )
+            } else {
+                source = source.item()
+            }
+        }
+        loc = try w->field_location(m, address, source, step.variant, step.field)
+    }
+    return loc
+}
+
+// zig: translate.zig:takePart
 fn (w: mut BodyLowering)->take_part(
     m: checked::Module,
     body: Lowered,
@@ -301,14 +361,12 @@ fn (w: mut BodyLowering)->take_part(
                 return LowerFault.BadFacts
             }
             let cell: Cell = w.cells[usize(binding)]
-            if (
-                rows.owner_at(body.facts, root.binding) == null
-                || cell.stored.mode != checked::Mode.Value
-            ) {
-                return Form.Ownership.unsupported()
+            let owner: ?checked::ValueType = binding_drop_type(m, body, root.binding, cell)
+            if owner == null {
+                return LowerFault.BadFacts
             }
-            address = cell.address
-            root_type = cell.stored.source
+            address = try w.home_cell(binding)
+            root_type = owner.source
         }
         checked::Place.Synthetic => {
             let from: checked::OccId = root.synthetic.value
@@ -318,43 +376,32 @@ fn (w: mut BodyLowering)->take_part(
             }
             root_type = (try value_of(m.bodies, body, from)).source
         }
-        _ => return Form.Ownership.unsupported()
+        _ => return LowerFault.BadFacts
     }
     if address == null {
-        return Form.Ownership.unsupported()
-    }
-    var source: checked::Type = root_type
-    var cell: ValueId = address
-    var boxed: bool = false
-    let steps: []checked::Part = rows.part_rows(rows.template(body.facts.template))
-    for step in steps[usize(path.start)..<usize(path.start + path.len)] {
-        for source.is_optional() || source.is_union() {
-            if source.is_union() {
-                // A result-arm read can carry typed projection metadata.
-                return Form.ResultHome.unsupported()
-            }
-            source = source.item()
-        }
-        let member: ?Member = w.types->aggregate_field(m, source, step.variant, step.field)
-        if member == null {
-            return Form.Layout.unsupported()
-        }
-        cell = w->field_address(cell, member.offset, step.field, step.variant)
-        boxed = member.boxed
-        if boxed {
-            cell = w->read(Lane.Ptr, cell)
-        }
-        source = member.type
+        return LowerFault.BadFacts
     }
     let fact: checked::ValueRow = try value_of(m.bodies, body, site)
+    if path.len == 0 && root_type.is_union() && fact.source == root_type.union_error() {
+        try w->capture_cause(m, body, plan, checked::ValueType{ source: root_type, .. }, address)
+    }
+    let steps: []checked::Part = rows.part_rows(rows.template(body.facts.template))
+    let loc: Written = try w->part_location(
+        m,
+        plan,
+        root_type,
+        address,
+        steps[usize(path.start)..<usize(path.start + path.len)],
+    )
+    let cell: ValueId = w->follow_field(loc.cell, loc.boxed)
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if layout == null {
-        return Form.Layout.unsupported()
+        return LowerFault.BadPlan
     }
     let value: Repr = try w->snapshot(m, plan, ty, layout, cell, false)
     let taken_box: ?ValueId
-    if boxed {
+    if loc.boxed {
         taken_box = cell
     } else {
         taken_box = null
@@ -412,4 +459,140 @@ fn (w: mut BodyLowering)->rebuild_box(
     let box: ValueId = w.graph->emit(Lane.Ptr, Op.RuntimeCall{ call: call })
     w->write(place.cell, box)
     w.graph->close(ready)
+}
+
+// A failed operand can leave a partially constructed string to release.
+fn (w: mut BodyLowering)->builder_home(site: checked::OccId) ValueId {
+    let home: ValueId = w->text_home("")
+    w.ownership.builders->put(site.index, home)
+    return home
+}
+
+// A failed return takes provenance only through optionals and fields named
+// `cause`. The expression stack records exactly those enclosing operands.
+struct ErrorCause {
+    tag: ValueId,
+    wrapped: bool,
+}
+
+fn (w: mut BodyLowering)->capture_cause(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    base: ValueId,
+) !LowerFault {
+    if !plan.trace {
+        return
+    }
+    var i: usize = w.frames.len()
+    var wrapped = false
+    for i > 0 {
+        i -= 1
+        let frame: LowerFrame = w.frames.items()[i]
+        match frame {
+            LowerFrame.OptionalSome, LowerFrame.OptionalPayload, LowerFrame.ResultPayload => {}
+            LowerFrame.Record => {
+                let fact: checked::ValueRow = try value_of(m.bodies, body, frame.occurrence)
+                let decl: ?checked::TypeDecl = declaration(m, fact.source)
+                if decl == null {
+                    return LowerFault.BadFacts
+                }
+                let fields: checked::Run<checked::Field>
+                let arm: ?u32 = frame.arm
+                if arm != null {
+                    let variants: ?checked::Run<checked::Variant> = decl.variants
+                    if variants == null {
+                        return LowerFault.BadFacts
+                    }
+                    fields = m.variant_run(variants)[usize(arm)].fields
+                } else {
+                    fields = decl.fields
+                }
+                let field: checked::Field = m.field_run(fields)[usize(frame.next)]
+                if m.text(field.name) != "cause".bytes() {
+                    return
+                }
+                wrapped = true
+            }
+            LowerFrame.Result => {
+                if frame.turn.failed {
+                    let fail: u32 = frame.turn.occurrence.index
+                    let tag: ValueId = try w->part_tag(m, ty, base, ENUM_TAG)
+                    w.ownership.causes->put(fail, ErrorCause{ tag: tag, wrapped: wrapped })
+                }
+                return
+            }
+            _ => return
+        }
+    }
+}
+
+fn (w: mut BodyLowering)->error_view_block(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    base: ValueId,
+) BlockId!LowerFault {
+    try w->capture_cause(m, body, plan, ty, base)
+    w.graph->expose(base)
+    return w.graph->block([])
+}
+
+fn (w: mut BodyLowering)->error_home(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    input: checked::ValueRow,
+    base: ValueId,
+    ty: checked::ValueType,
+    layout: Layout,
+) ValueId!LowerFault {
+    let home: ValueId = w->reserve(ty, layout)
+    try w->capture_cause(
+        m,
+        body,
+        plan,
+        checked::ValueType{ source: input.source, mode: input.mode },
+        base,
+    )
+    return home
+}
+
+fn (w: mut BodyLowering)->failure_trace(
+    b: checked::Bodies,
+    plan: BodyPlan,
+    turn: ResultTurn,
+) ValueId!LowerFault {
+    let cause: ?ErrorCause = w.ownership.causes.get(turn.occurrence.index)
+    if cause == null {
+        return try w->result_trace(b, plan, turn.loc, null)
+    }
+    if !cause.wrapped {
+        return cause.tag
+    }
+    var loc: ?checked::Loc = turn.loc
+    if loc == null {
+        loc = plan.entry_loc
+    }
+    let name: ?String = plan.trace_name
+    if loc == null || name == null {
+        return LowerFault.BadPlan
+    }
+    let path: String = trace_escape(b.text(loc.file))
+    let symbol: String = trace_escape(name)
+    let prefix = "  ${path}:${loc.line}:${loc.col} in ${symbol}"
+    let wrapped: Run<u8> = w.payloads->add_data("${prefix} (wrapped)\n")
+    let yes: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: wrapped })
+    let zero: ValueId = w.graph->constant(ENUM_TAG, 0)
+    let cond: ValueId = w.graph->compare(Comparison.Ne, cause.tag, zero)
+    let returned: Run<u8> = w.payloads->add_data("${prefix} (returned)\n")
+    let no: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: returned })
+    let site: ValueId = w.graph->emit(Lane.Ptr, Op.Select{ cond: cond, yes: yes, no: no })
+    let step: ?ValueId = w->runtime_value(ENUM_TAG, runtime("error_trace_step"), [cause.tag, site])
+    if step == null {
+        return LowerFault.BadPlan
+    }
+    return step
 }

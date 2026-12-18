@@ -8,6 +8,7 @@ import kova_selfhost::checked
 
 // A borrow or copy that the callee keeps only until it returns: no `in`
 // result, task group, item run or write-back (Zig `callScoped`).
+// zig: translate.zig:callScoped
 fn call_scoped(row: checked::Boundary, ty: checked::ValueType) bool {
     return (
         (row.adjustment == checked::Adjustment.Borrow || row.adjustment == checked::Adjustment.Copy)
@@ -20,6 +21,7 @@ fn call_scoped(row: checked::Boundary, ty: checked::ValueType) bool {
     )
 }
 
+// zig: translate.zig:argument
 fn (w: mut BodyLowering)->argument(
     m: checked::Module,
     body: Lowered,
@@ -38,35 +40,32 @@ fn (w: mut BodyLowering)->argument(
     if layout == null {
         return Form.Layout.unsupported()
     }
+    match v {
+        Repr.Place => w.graph->expose(v.address)
+        _ => {}
+    }
     match layout {
         Layout.Address => {
+            let nullable: bool = nullable_layout(ty, layout)
             match v {
-                Repr.Place => return v.address
-                Repr.Absent => {
-                    if nullable_layout(ty, layout) {
-                        return w.graph->emit(Lane.Ptr, Op.Pnull)
-                    }
-                }
+                Repr.Place, Repr.Absent => return try w->transfer(m, plan, ty, from, layout, v)
                 _ => {}
             }
-            // A nullable view formal is lent no optional object here: Zig
-            // evaluates a covered operand as its payload's place, and
-            // converts the rest as a read does.
-            if nullable_layout(ty, layout) {
-                return Form.ArgumentPlace.unsupported()
+            let owner: ?checked::PlaceId = try w.owner_home(m, body, row, ty)
+            if nullable && (ty.mode != checked::Mode.ReadPlaceLeaf || owner != null) {
+                return try w->call_operand(m, plan, ty, from, layout, v)
             }
-            // A place-less value: the copy the facts authorize. A value
-            // read from a place, or a pending owner's home, would lend
-            // that place instead.
-            let rows: checked::FactRows = m.bodies.fact_rows()
-            if (
-                input.backing == checked::Backing.Place
-                || try w.owner_home(m, body, row, ty)
-                || !materializes_argument(rows, body.facts, row)
-            ) {
-                return Form.ArgumentPlace.unsupported()
+            let backing: ValueId
+            let point = DropPoint{ site: row.site, role: checked::PointRole.CallInvoke, .. }
+            if !nullable && input.backing == checked::Backing.Place {
+                backing = try w->place_address(m, body, plan, point, input.place)
+            } else if !nullable && owner != null {
+                backing = try w->place_address(m, body, plan, point, owner)
+            } else {
+                backing = try w->materialize_argument(m, plan, ty, layout.stored, from, v)
             }
-            return try w->materialize_argument(m, plan, layout.stored, from, v)
+            w.graph->expose(backing)
+            return backing
         }
         _ => return try w->call_operand(m, plan, ty, from, layout, v)
     }
@@ -74,6 +73,7 @@ fn (w: mut BodyLowering)->argument(
 
 // A by-value operand needs storage of the caller's own. A detached plain
 // read already is that copy: it keeps its evaluation point.
+// zig: values.zig:callOperand
 fn (w: mut BodyLowering)->call_operand(
     m: checked::Module,
     plan: BodyPlan,
@@ -99,6 +99,7 @@ fn (w: mut BodyLowering)->call_operand(
 }
 
 // A lane is read, an object installed in a fresh home of the formal's type.
+// zig: values.zig:transfer
 fn (w: mut BodyLowering)->transfer(
     m: checked::Module,
     plan: BodyPlan,
@@ -107,24 +108,31 @@ fn (w: mut BodyLowering)->transfer(
     layout: Layout,
     v: Repr,
 ) ValueId!LowerFault {
-    if try w.converts_wrapper(m, ty, from) {
-        // The read is already a fresh home of the formal's type.
-        let source: ?ValueId = v.address()
-        if source == null {
-            return LowerFault.BadFacts
+    match v {
+        Repr.Object => {
+            if try w.converts_wrapper(m, ty, from) {
+                let view: Repr = try w->read_stored(m, plan, ty, from, v.address)
+                match view {
+                    Repr.Object => return view.address
+                    _ => return try w->transfer(m, plan, ty, ty, layout, view)
+                }
+            }
         }
-        let view: Repr = try w->read_stored(m, plan, ty, from, source)
-        match view {
-            Repr.Object => return view.address
-            _ => return try w->transfer(m, plan, ty, ty, layout, view)
-        }
+        _ => {}
     }
     match layout {
+        Layout.Address => {
+            match v {
+                Repr.Place => return v.address
+                Repr.Absent => return w.graph->null_address()
+                _ => return LowerFault.BadFacts
+            }
+        }
         Layout.Lane => return try w->lane_of(layout.lane, v)
         Layout.Object => {
             if from.source.is_optional() && w->nullable_value(m, plan, from) {
                 // An optional made from a nullable view copies its payload.
-                return Form.ArgumentPlace.unsupported()
+                return try w->transfer_nullable(m, ty, layout, v)
             }
             let home: ValueId = w->reserve(ty, layout)
             try w->install(m, ty, layout, home, v)
@@ -137,13 +145,30 @@ fn (w: mut BodyLowering)->transfer(
 // The copy the facts authorize for an addressed formal: the callee borrows
 // it, while the operand keeps its owner. A detached plain read already is
 // that copy. A String is copied as a view: its bytes stay the owner's.
+// zig: values.zig:materializeArgument
 fn (w: mut BodyLowering)->materialize_argument(
     m: checked::Module,
     plan: BodyPlan,
+    dest: checked::ValueType,
     source: checked::Type,
     from: checked::ValueType,
     v: Repr,
 ) ValueId!LowerFault {
+    if dest.source != source {
+        let original: ?Layout = w->value_layout(m, plan, from.source, from.mode)
+        if original == null {
+            return LowerFault.BadPlan
+        }
+        let bytes: Extent = original.extent()
+        let home: ValueId = w.graph->storage(bytes.size, bytes.alignment)
+        try w->install(m, from, original, home, v)
+        let read: Repr = try w->read_stored(m, plan, dest, from, home)
+        let address: ?ValueId = read.address()
+        if address == null {
+            return LowerFault.BadFacts
+        }
+        return address
+    }
     let stored = checked::ValueType{ source: source, .. }
     match v {
         Repr.Object => {
@@ -174,6 +199,7 @@ fn (w: mut BodyLowering)->materialize_argument(
 
 // A primitive read through a place that a later operand may change, copied
 // now into a home of its own type, which the view formal reads.
+// zig: translate.zig:copiedArgument
 fn (w: mut BodyLowering)->copied_argument(
     m: checked::Module,
     plan: BodyPlan,
@@ -187,8 +213,13 @@ fn (w: mut BodyLowering)->copied_argument(
     if layout == null || formal == null {
         return Form.Layout.unsupported()
     }
+    match v {
+        Repr.Place => w.graph->expose(v.address)
+        _ => {}
+    }
     let home: ValueId = try w->transfer(m, plan, stored, from, layout, v)
-    if formal.is_address() {
+    w.graph->expose(home)
+    if formal.is_address() && !nullable_layout(ty, formal) {
         return home
     }
     let copy = Repr.Object{ address: home, reusable: false, snapshot: false }
@@ -214,12 +245,12 @@ fn (w: BodyLowering).owner_home(
     body: Lowered,
     row: checked::Boundary,
     ty: checked::ValueType,
-) bool!LowerFault {
+) ?checked::PlaceId!LowerFault {
     let home: ?checked::PlaceId!PlanFault = w.types.plan.argument_owner_home(m, body.facts, row, ty)
     if home.error != null {
         return LowerFault.BadPlan
     }
-    return home != null
+    return home
 }
 
 // An optional or result object whose leaves differ from the formal's in
@@ -244,4 +275,19 @@ fn (w: mut BodyLowering)->nullable_value(
 ) bool {
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     return layout != null && nullable_layout(ty, layout)
+}
+
+// Unlike a scalar projection, a borrow follows a narrowed payload even
+// when the wrapper is small. A descriptor's items live outside its copy.
+// zig: values.zig:placeRead
+fn (w: BodyLowering).argument_place(
+    m: checked::Module,
+    body: Lowered,
+    first: checked::OccId,
+) bool!LowerFault {
+    let readable: bool!PlanFault = w.types.plan.place_read(m, body.facts, first, ReadRoute.Argument)
+    if readable.error != null {
+        return LowerFault.BadPlan
+    }
+    return readable
 }

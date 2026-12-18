@@ -1,64 +1,23 @@
-//! Calls whose result is a read-only view: a pointer and a length borrowed
-//! from what an argument lies in. The callee writes the pair into the
-//! caller's result home like any other home result; the pair owns nothing,
-//! so neither side drops it.
+//! A result's layout distinguishes a pointer value from the address of
+//! borrowed storage. A nullable address denotes the payload, not its tag.
 
 import kova_selfhost::checked
 
-// A result home an argument may lend to. As in Zig, any home does: its
-// bytes carry whatever address of the argument the callee wrote there.
-fn borrowing_result_home(home: ?checked::ValueType) bool {
-    return home != null
-}
-
-// A record read through a view that is not copied: its value is the address
-// of where it lies (Zig's `.address` shape), a pointer lane in a call's ABI.
-fn (w: mut BodyLowering)->record_view(
-    m: checked::Module,
-    plan: BodyPlan,
-    ty: checked::ValueType,
-) bool {
-    return (
-        ty.mode == checked::Mode.ReadView
-        && w->value_layout(m, plan, ty.source, ty.mode) == Layout.Address{ stored: ty.source }
-    )
-}
-
-// The body of `facts` returns a record view: the address of the place it
-// read, as it lies in the argument named by `in`. The entry's declaration
-// names the concrete result of a specialized body.
-fn (w: mut BodyLowering)->returns_record_view(
-    m: checked::Module,
-    plan: BodyPlan,
-    facts: checked::FactsId,
-) bool {
-    let function: ?u32 = plan.function
-    if function == null || plan.result != Lane.Ptr || plan.result_home != null {
-        return false
-    }
-    let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
-    if f.error != null || f.ret == null || m.bodies.body(f.body).facts != facts {
-        return false
-    }
-    let rows: checked::FactRows = m.bodies.fact_rows()
-    let sig: checked::Signature = rows.template(rows.facts(facts).template).signature
-    if sig.in_formal == null {
-        return false
-    }
-    return w->record_view(m, plan, checked::ValueType{ source: f.ret, mode: sig.result.mode })
-}
-
-// A result an `in` formal's argument may lend to, as the callee lowers it.
 fn (w: mut BodyLowering)->borrowing_result(
     m: checked::Module,
     plan: BodyPlan,
     facts: checked::FactsId,
 ) bool {
-    return borrowing_result_home(plan.result_home) || w->returns_record_view(m, plan, facts)
+    if plan.result_home != null {
+        return true
+    }
+    let ty: checked::ValueType!LowerFault = w.return_type(m, facts, plan)
+    if ty.error != null {
+        return false
+    }
+    return plan.result != null && w->value_layout(m, plan, ty.source, ty.mode) != null
 }
 
-// The lane a return statement hands back: a record view's address, or the
-// value's own lane.
 fn (w: mut BodyLowering)->returned_lane(
     m: checked::Module,
     body: Lowered,
@@ -66,36 +25,53 @@ fn (w: mut BodyLowering)->returned_lane(
     lane: Lane,
     v: Repr,
 ) ValueId!LowerFault {
-    if !w->returns_record_view(m, plan, body.facts_id) {
+    match v {
+        Repr.Place => w.graph->expose(v.address)
+        _ => {}
+    }
+    if lane != Lane.Ptr {
         return try w->lane_of(lane, v)
     }
-    match v {
-        Repr.Place => return v.address
-        _ => return Form.InFormal.unsupported()
+    let ty: checked::ValueType = try w.return_type(m, body.facts_id, plan)
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return LowerFault.BadPlan
     }
+    return try w->transfer(m, plan, ty, ty, layout, v)
 }
 
-// A direct call whose result is a record view reads it as the place it
-// names: the pointer lane the callee returned.
-fn (w: mut BodyLowering)->call_record_view(
+fn (w: mut BodyLowering)->address_result(
     m: checked::Module,
     body: Lowered,
     plan: BodyPlan,
     c: CallTurn,
 ) bool {
-    // A call statement's discarded result has no value row to read.
     let at: ?checked::OccId = c.value
-    if (
-        at == null
-        || c.through != null
-        || c.target.result != Lane.Ptr
-        || c.target.result_home != null
-    ) {
+    if at == null || c.target.result != Lane.Ptr || c.target.result_home != null {
         return false
     }
     let value: ?checked::ValueRow = m.bodies.fact_rows().value(body.facts, at)
     if value == null {
         return false
     }
-    return w->record_view(m, plan, checked::ValueType{ source: value.source, mode: value.mode })
+    let layout: ?Layout = w->value_layout(m, plan, value.source, value.mode)
+    return layout != null && layout.is_address()
+}
+
+fn (w: BodyLowering).return_type(
+    m: checked::Module,
+    facts: checked::FactsId,
+    plan: BodyPlan,
+) checked::ValueType!LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var ty: checked::ValueType = rows.template(rows.facts(facts).template).signature.result
+    let function: ?u32 = plan.function
+    if function != null && w.image_planned && w.lexical == null {
+        let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
+        if f.error != null {
+            return LowerFault.BadPlan
+        }
+        ty.source = f.ret ?? ty.source
+    }
+    return ty
 }

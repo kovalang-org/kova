@@ -2,7 +2,6 @@
 //! read therefore happens at its operand turn, but a formatter call happens
 //! at its writing turn. Nested interpolations share the body's frame stack.
 
-import kova_selfhost::ast
 import kova_selfhost::checked
 
 struct TextTurn {
@@ -23,6 +22,7 @@ struct TextInput {
     places: ?ValueId = null,
 }
 
+// zig: src/core/translate.zig:interpolate
 fn (w: mut BodyLowering)->interpolate_start(
     m: checked::Module,
     body: Lowered,
@@ -35,22 +35,23 @@ fn (w: mut BodyLowering)->interpolate_start(
 ) ?Repr!LowerFault {
     var turn = TextTurn{ site: site, pieces: pieces, base: w.text_inputs.len(), .. }
     if out != null {
-        try text_output(m.bodies, body, cursor)
         w.frames->push(LowerFrame.TextOutput{ turn: turn })
         w.frames->push(LowerFrame.Expr{ expr: out, place: false })
         return null
     }
-    if w.loop != null && !w.loop_text_known(plan) {
-        return Form.TextLoop.unsupported()
+    let scratch: ?ValueId
+    if w.loop_text_known(plan) {
+        scratch = w.loop_text_buffer(site)
+    } else {
+        scratch = null
     }
-    let scratch: ?ValueId = w.loop_text_buffer(site)
     if scratch != null {
         let start: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
         let none: ValueId = w.graph->null_address()
         w->runtime_value(null, runtime("string_keep_first"), [scratch, start, none])
         turn.output = scratch
     } else {
-        turn.output = w->text_home("")
+        turn.output = w->builder_home(site)
     }
     turn.fresh = true
     return try w->interpolate_piece(m, body, mut cursor, plan, targets, turn, 0)
@@ -83,6 +84,7 @@ fn (w: mut BodyLowering)->resume_text(
                         let input: TextInput = try w->text_input(
                             m,
                             body,
+                            plan,
                             frame.operand,
                             value,
                             piece.spec,
@@ -149,6 +151,7 @@ fn (w: mut BodyLowering)->resume_text(
             let input: TextInput = try w->text_input(
                 m,
                 body,
+                plan,
                 frame.operand,
                 value,
                 checked::Spec{ .. },
@@ -156,7 +159,6 @@ fn (w: mut BodyLowering)->resume_text(
                 false,
                 false,
             )
-            try text_output(b, body, cursor)
             w.frames->push(
                 LowerFrame.ExplicitTextOutput{ site: frame.site, input: input, loc: frame.loc },
             )
@@ -184,13 +186,6 @@ fn later_piece(pieces: []checked::Piece, next: u32) bool {
         }
     }
     return false
-}
-
-fn text_output(b: checked::Bodies, body: Lowered, cursor: Cursor) !LowerFault {
-    let row: checked::ValueRow = try value_of(b, body, checked::OccId{ index: cursor.next })
-    if !is_output(row.source, row.mode) {
-        return Form.Display.unsupported()
-    }
 }
 
 fn (w: mut BodyLowering)->interpolate_piece(
@@ -248,9 +243,11 @@ fn (w: mut BodyLowering)->interpolate_piece(
 
 // Match Plan's recipe selection, including its read-at-turn rule for
 // primitive pieces but not for the receiver of a written format method.
+// zig: src/core/translate.zig:pieceAtTurn
 fn (w: mut BodyLowering)->text_input(
     m: checked::Module,
     body: Lowered,
+    plan: BodyPlan,
     operand: checked::OccId,
     input: Repr,
     spec: checked::Spec,
@@ -276,43 +273,45 @@ fn (w: mut BodyLowering)->text_input(
                     if taken.error != null {
                         return LowerFault.BadPlan
                     }
-                    if taken.mode != ty.mode {
-                        let lane: ?Lane = scalar_lane(taken.source)
-                        var retype: bool = true
-                        if lane != null {
-                            value = Repr.Lane{ value: try w->lane_of(lane, input) }
-                        } else if taken.source != checked::STRING {
-                            // An aggregate read through a place is written where
-                            // it lies; any other value keeps its type. A later
-                            // piece could need an eager snapshot of a primitive.
-                            match input {
-                                Repr.Place => {
-                                    if later {
-                                        return Form.Display.unsupported()
-                                    }
+                    match input {
+                        Repr.Place => {
+                            if taken.mode != ty.mode {
+                                ty = taken
+                                let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+                                if layout == null {
+                                    return LowerFault.BadPlan
+                                }
+                                let primitive: bool!PlanFault = w.types.plan.primitive(m, ty.source)
+                                if primitive.error != null {
+                                    return LowerFault.BadPlan
+                                }
+                                if layout.is_lane() || (later && primitive) {
+                                    value = try w->snapshot(
+                                        m,
+                                        plan,
+                                        ty,
+                                        layout,
+                                        input.address,
+                                        false,
+                                    )
+                                } else {
                                     value = Repr.Object{
                                         address: input.address,
                                         reusable: false,
                                         snapshot: false,
                                     }
                                 }
-                                _ => retype = false
                             }
                         }
-                        if retype {
-                            ty = taken
-                        }
+                        _ => {}
                     }
                 }
             }
         }
     }
     let recipe: ?TextRecipe!PlanFault = w.types.plan.text_recipe(m, ty, style, dynamic_places)
-    if recipe.error != null {
+    if recipe.error != null || recipe == null {
         return LowerFault.BadPlan
-    }
-    if recipe == null {
-        return Form.Display.unsupported()
     }
     return TextInput{
         ty: ty,
@@ -323,6 +322,7 @@ fn (w: mut BodyLowering)->text_input(
     }
 }
 
+// zig: src/core/translate.zig:formatValue
 fn (w: mut BodyLowering)->write_text(
     m: checked::Module,
     plan: BodyPlan,
@@ -359,42 +359,34 @@ fn (w: mut BodyLowering)->write_text(
         TextRecipe.LiteralInteger => try w->append_integer(out, try input.value.lane(), true)
         TextRecipe.Custom => {
             let target: ?CallTarget = targets.get(input.recipe.function)
-            if target == null || target.result != null || target.result_home != null {
-                return Form.Call.unsupported()
-            }
-            if target.transported {
-                return Form.Transport.unsupported()
+            if target == null {
+                return LowerFault.BadPlan
             }
             let formal: ?checked::ValueType!PlanFault = w.types.plan.display_formal(
                 m,
                 input.recipe.function,
                 input.ty,
             )
-            if formal.error != null {
+            if formal.error != null || formal == null {
                 return LowerFault.BadPlan
             }
-            if formal == null {
-                return Form.Display.unsupported()
-            }
-            let self_arg: ValueId = try w->format_receiver(m, formal, input)
+            let self_arg: ValueId = try w->format_receiver(m, plan, formal, input)
+            w.graph->expose(out)
             w->text_call(m.bodies, target.entry, [self_arg, out], loc)
         }
         TextRecipe.Optional, TextRecipe.AggregateLiteral => {
-            if !w.image_planned {
-                return Form.Display.unsupported()
-            }
             match input.value {
                 Repr.Absent => w->append_text(out, "null")
                 _ => {
                     let book: DisplayBook = w.types.plan.display
                     let id: ?u32 = book.index.get(display_key(input.ty, spec.literal))
-                    if id == null || book.entries[usize(id)].step == null {
-                        return Form.Display.unsupported()
+                    if id == null {
+                        return LowerFault.BadPlan
                     }
                     let entry: u32 = w.types.plan.display_base() + id
                     let layout: ?Layout = w.types->layout(m, input.ty.source, input.ty.mode)
                     if layout == null {
-                        return Form.Layout.unsupported()
+                        return LowerFault.BadPlan
                     }
                     let address: ValueId
                     match layout {
@@ -410,6 +402,8 @@ fn (w: mut BodyLowering)->write_text(
                             try w->install(m, input.ty, layout, address, input.value)
                         }
                     }
+                    w.graph->expose(out)
+                    w.graph->expose(address)
                     w->text_call(m.bodies, entry, [out, address], loc)
                 }
             }
@@ -418,8 +412,10 @@ fn (w: mut BodyLowering)->write_text(
     }
 }
 
+// zig: src/core/values.zig:readArgument
 fn (w: mut BodyLowering)->format_receiver(
     m: checked::Module,
+    plan: BodyPlan,
     formal: checked::ValueType,
     input: TextInput,
 ) ValueId!LowerFault {
@@ -429,53 +425,23 @@ fn (w: mut BodyLowering)->format_receiver(
         input.ty,
         input.semantic_home,
     )
-    if covered.error != null {
+    let layout: ?Layout = w->value_layout(m, plan, formal.source, formal.mode)
+    if covered.error != null || !covered || layout == null {
         return LowerFault.BadPlan
     }
-    if !covered {
-        return Form.Display.unsupported()
-    }
-    let layout: ?Layout = w.types->layout(m, formal.source, formal.mode)
-    if layout == null {
-        return Form.Layout.unsupported()
-    }
-    match layout {
-        Layout.Lane => return try w->lane_of(layout.lane, input.value)
-        Layout.Address => {
-            let address: ?ValueId = input.value.address()
-            if address == null {
-                return LowerFault.BadFacts
-            }
-            return address
+    if layout.is_address() {
+        let address: ?ValueId = input.value.address()
+        if address == null {
+            return LowerFault.BadFacts
         }
-        Layout.Object => {
-            let ty: checked::ValueType = input.ty
-            let present: ?Layout = w.types->layout(m, ty.source, ty.mode)
-            let decl: ?checked::TypeDecl = declaration(m, formal.source)
-            if (
-                present != layout
-                || ty.source != formal.source
-                || decl == null
-                || (decl.needs_drop && !copy_view_operand(m, formal))
-                || decl.slice != null
-            ) {
-                return Form.Display.unsupported()
-            }
-            let value: Repr = input.value
-            match value {
-                Repr.Object => {
-                    if value.snapshot && !decl.needs_drop {
-                        return value.address
-                    }
-                }
-                _ => {}
-            }
-            let home: ValueId = w->reserve(formal, layout)
-            try w->install(m, formal, layout, home, value)
-            return home
-        }
-        _ => return Form.Display.unsupported()
+        w.graph->expose(address)
+        return address
     }
+    match input.value {
+        Repr.Place => w.graph->expose(input.value.address)
+        _ => {}
+    }
+    return try w->call_operand(m, plan, formal, input.ty, layout, input.value)
 }
 
 fn (w: mut BodyLowering)->text_call(

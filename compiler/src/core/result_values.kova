@@ -20,69 +20,31 @@ fn (t: mut Types)->tagged_layout(m: checked::Module, ty: checked::ValueType) ?La
     return Layout.Object{ extent: Extent{ size: u32(bytes.size), alignment: u32(bytes.align) } }
 }
 
-// A tagged scalar optional carries no address, even in a read-view mode.
-fn scalar_optional(source: checked::Type) bool {
-    return source.is_optional() && scalar_lane(source.item()) != null
-}
-
-// The result home of an entry Plan gives one, as Zig's `privateResultOutput`
-// takes it: the result's own layout, whatever its type and mode. Both sides
-// of a call use the same result type from the declaration and the checked
-// signature. Null where it has none, or where the result is a place (the
-// address-result convention is not lowered yet).
+// The plan decides which entries have an output. Dispatch entries carry
+// their own signatures and specializations carry a concrete result type.
 pub fn (types: mut Types)->written_result_home(
     m: checked::Module,
     f: checked::Function,
     planned: PlanEntry,
 ) ?checked::ValueType {
-    let ret: ?checked::Type = f.ret
-    if !planned.result_home || ret == null || f.place != checked::ResultPlace.None {
+    if !planned.result_home {
         return null
     }
-    let facts_id: ?checked::FactsId = m.bodies.body(f.body).facts
-    if facts_id == null {
+    let sig: ?NamedSignature = named_signature(m, f)
+    if sig == null {
         return null
     }
-    let rows: checked::FactRows = m.bodies.fact_rows()
-    let sig: checked::Signature = rows.template(rows.facts(facts_id).template).signature
-    // The entry declaration carries the concrete type of a specialized
-    // body. Its checked template supplies the result's mode.
-    let ty = checked::ValueType{ source: ret, mode: sig.result.mode }
+    let ty: checked::ValueType = sig.signature.result
     if types->layout(m, ty.source, ty.mode) == null {
         return null
     }
     return ty
 }
 
-// Value and copy optionals share storage, including literal absence. A
-// copied String literal (including in a success arm) has zero capacity.
+// Plan has checked the transfer. The destination layout, not equality of
+// the modes, determines how install writes a copy or a view.
 fn same_result_bytes(from: checked::ValueRow, to: checked::ValueType) bool {
-    if from.source != to.source {
-        return false
-    }
-    if from.mode == to.mode {
-        return true
-    }
-    let source: checked::Type = to.source
-    if scalar_optional(source) {
-        return (
-            (to.mode == checked::Mode.Value || to.mode == checked::Mode.ReadView)
-            && (
-                from.mode == checked::Mode.Value
-                || from.mode == checked::Mode.Copy
-                || from.mode == checked::Mode.ReadView
-            )
-        )
-    }
-    return (
-        from.mode == checked::Mode.Copy
-        && to.mode == checked::Mode.Value
-        && (
-            source.is_optional()
-            || source == checked::STRING
-            || (source.is_union() && source.union_value() == checked::STRING)
-        )
-    )
+    return from.source == to.source
 }
 
 // Only the parent expression can hold the call result as a pending owner.
@@ -152,6 +114,7 @@ fn (w: BodyLowering).result_target(
     // Freeing loop text is work on the return edge.
     if (
         !plan.builds_tagged_home()
+        || w.reader_buffer != null
         || w.loop_text_open()
         || ty.mode != checked::Mode.Value
         || dest == null
@@ -249,7 +212,7 @@ fn (w: mut BodyLowering)->result_turn(
 ) ?Repr!LowerFault {
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     if !ty.source.is_union() || w->value_layout(m, plan, ty.source, ty.mode) == null {
-        return Form.ResultHome.unsupported()
+        return LowerFault.BadFacts
     }
     let operand: ?checked::ExprId
     let failed: bool
@@ -275,7 +238,7 @@ fn (w: mut BodyLowering)->result_turn(
     let leaf: checked::ValueType = result_leaf(ty, failed)
     let input: checked::ValueRow = try value_of(b, body, id)
     if !same_result_bytes(input, leaf) {
-        return Form.ResultHome.unsupported()
+        return LowerFault.BadFacts
     }
     if failed && plan.trace {
         turn.loc = error_operand_loc(b, operand)
@@ -289,7 +252,7 @@ fn (w: mut BodyLowering)->result_turn(
         turn.output = target
         let payload: ?Layout = w->value_layout(m, plan, leaf.source, leaf.mode)
         if payload == null {
-            return Form.ResultHome.unsupported()
+            return LowerFault.BadFacts
         }
         match payload {
             Layout.Object => {
@@ -432,7 +395,7 @@ fn (w: mut BodyLowering)->finish_result(
     }
     let trace: ?ValueId
     if plan.trace && turn.failed {
-        trace = try w->result_trace(m.bodies, plan, turn.loc, null)
+        trace = try w->failure_trace(m.bodies, plan, turn)
     } else {
         trace = null
     }
@@ -440,6 +403,7 @@ fn (w: mut BodyLowering)->finish_result(
     return try w->finish_expression(m, body, mut cursor, turn.occurrence, plan, result)
 }
 
+// zig: translate.zig:sum
 fn (w: mut BodyLowering)->build_result(
     m: checked::Module,
     plan: BodyPlan,
@@ -452,40 +416,44 @@ fn (w: mut BodyLowering)->build_result(
     let leaf: checked::ValueType = result_leaf(ty, turn.failed)
     let payload: ?Layout = w->value_layout(m, plan, leaf.source, leaf.mode)
     if layout == null || payload == null {
-        return Form.ResultHome.unsupported()
+        return LowerFault.BadFacts
     }
     let extent: Extent = layout.extent()
     let tag: u32 = extent.tag_offset()
     let out: ValueId = turn.output ?? w->reserve(ty, layout)
-    if turn.output != null || (plan.builds_tagged_home() && extent.size <= INLINE_BYTES) {
+    if (
+        turn.output != null
+        || (
+            plan.builds_tagged_home()
+            && extent.size <= INLINE_BYTES
+            && owner_view_fields(m, leaf) == null
+        )
+    ) {
         var written: u32 = payload.extent().size
         match payload {
             Layout.Lane => {
                 let lane: ValueId = try w->lane_of(payload.lane, value)
                 written = w->write_widened_lane(out, 0, tag, extent.alignment, lane, payload.lane)
             }
-            Layout.Object => {
+            Layout.Unit => {}
+            _ => {
                 if turn.payload == null || turn.payload != value.address() {
                     try w->install_with_padding(m, leaf, payload, out, value, Padding.Clear)
+                }
+                var width: u32 = extent.alignment
+                if width > 8 {
+                    width = 8
                 }
                 if (
                     extent.size <= INLINE_BYTES
                     && written != 0
-                    && written <= extent.alignment
-                    && payload.extent().alignment < extent.alignment
+                    && written <= width
+                    && payload.extent().alignment < width
                 ) {
-                    // The other arm can raise alignment beyond this arm's
-                    // tag. Pack a tag-only enum into the shared payload word.
-                    let decl: ?checked::TypeDecl = declaration(m, leaf.source)
-                    if decl == null || decl.variants == null || written != 4 {
-                        return Form.ResultHome.unsupported()
-                    }
-                    let bits: ValueId = w->read(ENUM_TAG, out)
-                    written = w->write_widened_lane(out, 0, tag, extent.alignment, bits, ENUM_TAG)
+                    try w->pack_result_word(m, out, leaf, written, width)
+                    written = width
                 }
             }
-            Layout.Unit => {}
-            _ => return Form.ResultHome.unsupported()
         }
         w->zero_padding(out, written, tag, extent.alignment)
         let flag: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: u64(turn.failed) })
@@ -507,12 +475,54 @@ fn (w: mut BodyLowering)->build_result(
     return result_object(out)
 }
 
+// The other arm can raise alignment. Assemble the shared word from the
+// installed fields at their own widths, never reading uninitialized padding.
+// zig: values.zig:packResultWord
+fn (w: mut BodyLowering)->pack_result_word(
+    m: checked::Module,
+    out: ValueId,
+    leaf: checked::ValueType,
+    size: u32,
+    width: u32,
+) !LowerFault {
+    var bounds = [65]bool.filled(false)
+    var covered = [65]bool.filled(false)
+    try w->record_lanes(m, leaf, 0, mut bounds, mut covered)
+    let word = Lane.Int{ bits: u8(width * 8), signed: false }
+    var bits: ?ValueId = null
+    var at: u32 = 0
+    for at < size {
+        if !covered[usize(at)] {
+            at += 1
+            continue
+        }
+        var end: u32 = at + 1
+        for !bounds[usize(end)] {
+            end += 1
+        }
+        let lane = Lane.Int{ bits: u8((end - at) * 8), signed: false }
+        let value: ValueId = w->read(lane, w->item_address(out, at))
+        var part: ValueId = w->widen(value, lane, word)
+        if at != 0 {
+            let scale: ValueId = w.graph->constant(word, u64(1) << u64(at * 8))
+            part = w->arithmetic(word, Arithmetic.Mul, [part, scale])
+        }
+        if bits != null {
+            part = w->arithmetic(word, Arithmetic.BitOr, [bits, part])
+        }
+        bits = part
+        at = end
+    }
+    w->write(out, bits ?? w.graph->constant(word, 0))
+}
+
 struct TryTurn {
     occurrence: checked::OccId,
     operand: checked::OccId,
     input: checked::ValueType,
     result: ?checked::ValueType,
     loc: checked::Loc,
+    group: bool = false,
     cleanup: ?checked::Loc = null,
     output: ?ValueId = null,
 }
@@ -530,10 +540,10 @@ fn (w: mut BodyLowering)->try_start(
     let result: ?checked::ValueType = plan.result_home
     if ret == null {
         if !w.types.plan.is_test_body(m, plan.function) || result != null || plan.result != null {
-            return Form.ResultHome.unsupported()
+            return LowerFault.BadFacts
         }
     } else if result == null || result.source != ret || !ret.is_union() {
-        return Form.ResultHome.unsupported()
+        return LowerFault.BadFacts
     }
     let fact: checked::ValueRow = try value_of(m.bodies, body, at)
     let child_id = checked::OccId{ index: next }
@@ -547,7 +557,7 @@ fn (w: mut BodyLowering)->try_start(
         || (result != null && input.source.union_error() != result.source.union_error())
         || w->value_layout(m, plan, input.source, input.mode) == null
     ) {
-        return Form.ResultHome.unsupported()
+        return LowerFault.BadFacts
     }
     var output: ?ValueId = null
     var cleanup: ?checked::Loc = null
@@ -585,6 +595,7 @@ fn (w: mut BodyLowering)->try_start(
                 loc: loc,
                 cleanup: cleanup,
                 output: output,
+                ..
             },
         },
     )
@@ -638,12 +649,11 @@ fn (w: mut BodyLowering)->read_result_arm(
 ) Repr!LowerFault {
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if layout == null {
-        return Form.ResultHome.unsupported()
+        return LowerFault.BadFacts
     }
     let address: ValueId
     match layout {
         Layout.Object => address = w->result_arm_address(base, failed)
-        Layout.Address => return Form.ResultHome.unsupported()
         _ => address = base
     }
     return try w->snapshot(m, plan, ty, layout, address, false)
@@ -664,7 +674,7 @@ fn (w: mut BodyLowering)->try_finish(
     let home: ?ValueId = value.address()
     let layout: ?Layout = w->value_layout(m, plan, turn.input.source, turn.input.mode)
     if home == null || layout == null {
-        return Form.ResultHome.unsupported()
+        return LowerFault.BadFacts
     }
     let offset: u32 = layout.extent().tag_offset()
     let tag: ValueId = w->item_address(home, offset)
@@ -678,7 +688,11 @@ fn (w: mut BodyLowering)->try_finish(
     if plan.trace {
         let address: ValueId = w->item_address(home, offset)
         let previous: ValueId = w->read(ENUM_TAG, address)
-        trace = try w->result_trace(m.bodies, plan, turn.loc, previous)
+        if turn.group {
+            trace = try w->group_trace(m.bodies, plan, turn.loc, previous)
+        } else {
+            trace = try w->result_trace(m.bodies, plan, turn.loc, previous)
+        }
     } else {
         trace = null
     }
@@ -698,7 +712,7 @@ fn (w: mut BodyLowering)->try_finish(
         try w->actions(m, body, turn.occurrence, checked::PointRole.FailedTry, plan, turn.cleanup)
         let dest_layout: ?Layout = w->value_layout(m, plan, dest.source, dest.mode)
         if dest_layout == null {
-            return Form.ResultHome.unsupported()
+            return LowerFault.BadFacts
         }
         try w->install(m, dest, dest_layout, w.result_output(), result)
     }
@@ -727,6 +741,7 @@ fn (w: BodyLowering).try_return_tail(
         || dest.mode != checked::Mode.Value
         || !dest.source.is_union()
         || w.in_pass != null
+        || w.reader_buffer != null
         || w.producer != null
         || w.loop_text_open()
     ) {

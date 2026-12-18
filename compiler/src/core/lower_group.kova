@@ -1,5 +1,5 @@
 // A group opens before its body and uses the checked edge actions to join
-// or cancel it. Fallible joins are not lowered here.
+// or cancel it. A fallible join waits before it chooses the outcome.
 
 import kova_selfhost::checked
 
@@ -27,7 +27,7 @@ fn (w: mut BodyLowering)->open_group(
     }
     w->write(home, handle)
     let scope: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Block)
-    w.frames->push(LowerFrame.GroupEnd{ at: at, scope: scope, end: group.end })
+    w.frames->push(LowerFrame.GroupEnd{ at: at, scope: scope, group: group, handle: handle })
     w.frames->push(LowerFrame.Stmts{ run: group.body, next: 0 })
 }
 
@@ -43,9 +43,6 @@ fn (w: BodyLowering).group_home(binding: u32) ValueId!LowerFault {
 }
 
 fn (w: mut BodyLowering)->group_cleanup(action: checked::Action) !LowerFault {
-    if action.guard != checked::Guard.Always {
-        return Form.Cleanup.unsupported()
-    }
     let target: checked::Target = action.target
     match target {
         checked::Target.Binding => {
@@ -77,4 +74,411 @@ fn (w: mut BodyLowering)->group_backing(pair: ValueId) ValueId {
     let backing: ValueId = w->read(Lane.Ptr, pair)
     w.graph->expose(backing)
     return backing
+}
+
+// The failure branch takes the payload before the group closes. For a test
+// with several error types the checked `try` names just the first type;
+// keep the actual type's index alongside the copied payload until display.
+struct SelectedError {
+    types: checked::Run<checked::Type>,
+    home: ValueId,
+    index: ValueId,
+    trace: ?ValueId,
+}
+
+enum GroupFailure {
+    Single {
+        value: Repr,
+    },
+    Selected {
+        selected: SelectedError,
+    },
+}
+
+// zig: translate.zig:takeGroupError
+fn (w: mut BodyLowering)->take_group_error(
+    m: checked::Module,
+    plan: BodyPlan,
+    site: checked::OccId,
+    group: checked::Group,
+    handle: ValueId,
+) GroupFailure!LowerFault {
+    let payload: ?ValueId = w->runtime_value(Lane.Ptr, runtime("group_take_error"), [handle])
+    if payload == null || group.errors.count == 0 {
+        return LowerFault.BadFacts
+    }
+    let trace: ?ValueId
+    if plan.trace {
+        trace = w->runtime_value(ENUM_TAG, runtime("error_trace_take"), [handle])
+    } else {
+        trace = null
+    }
+    if group.errors.count > 1 {
+        let selected: SelectedError = try w->take_selected_error(
+            m,
+            plan,
+            group,
+            handle,
+            payload,
+            trace,
+        )
+        return GroupFailure.Selected{ selected: selected }
+    }
+    let err: checked::Type = m.bodies.type_run(group.errors)[0]
+    let dest = checked::ValueType{ source: checked::VOID.error_union(err), .. }
+    let ty: checked::ValueType = result_leaf(dest, true)
+    let value: Repr = try w->read_stored(m, plan, ty, ty, payload)
+    let turn = ResultTurn{ occurrence: site, type: dest, failed: true, .. }
+    return GroupFailure.Single{ value: try w->build_result(m, plan, turn, value, trace) }
+}
+
+fn (w: mut BodyLowering)->group_failed(handle: ValueId, tag: u64) ValueId!LowerFault {
+    let failed: ?ValueId = w->runtime_value(
+        WORD,
+        runtime("group_failed"),
+        [handle, w.graph->constant(WORD, tag)],
+    )
+    if failed == null {
+        return LowerFault.BadPlan
+    }
+    return failed
+}
+
+// zig: translate.zig:takeSelectedError
+fn (w: mut BodyLowering)->take_selected_error(
+    m: checked::Module,
+    plan: BodyPlan,
+    group: checked::Group,
+    handle: ValueId,
+    payload: ValueId,
+    trace: ?ValueId,
+) SelectedError!LowerFault {
+    let types: []checked::Type = m.bodies.type_run(group.errors)
+    var size: u32 = 1
+    var alignment: u32 = 1
+    for source in types {
+        let layout: ?Layout = w->value_layout(m, plan, source, checked::Mode.Value)
+        if layout == null {
+            return LowerFault.BadPlan
+        }
+        let bytes: Extent = layout.extent()
+        if bytes.size > size {
+            size = bytes.size
+        }
+        if bytes.alignment > alignment {
+            alignment = bytes.alignment
+        }
+    }
+    let home: ValueId = w.graph->storage(size, alignment)
+    let index: ValueId = w.graph->storage(8, 8)
+    let join: BlockId = w.graph->block([])
+    for i, source in types {
+        let yes: BlockId = w.graph->block([])
+        let no: BlockId = w.graph->block([])
+        let failed: ValueId = try w->group_failed(handle, u64(i) + 1)
+        let cond: ValueId = w.graph->compare(Comparison.Ne, failed, w.graph->constant(WORD, 0))
+        w.graph->end(Term.Branch{ cond: cond, yes: yes, no: no })
+        w.graph->begin(yes)
+        let layout: ?Layout = w->value_layout(m, plan, source, checked::Mode.Value)
+        if layout == null {
+            return LowerFault.BadPlan
+        }
+        w->copy_bytes(home, payload, layout.extent())
+        w->write(index, w.graph->constant(WORD, u64(i)))
+        w->jump_if_open(join)
+        w.graph->begin(no)
+    }
+    let message: Run<u8> = w.payloads->add_data("missing task error tag")
+    w->end_panic(m.bodies, group.loc, PanicReason.Message{ text: message })
+    w.graph->begin(join)
+    return SelectedError{ types: group.errors, home: home, index: index, trace: trace }
+}
+
+// zig: translate.zig:selectedFailure
+fn (w: mut BodyLowering)->selected_failure(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    at: checked::OccId,
+    loc: checked::Loc,
+    selected: SelectedError,
+) Repr!LowerFault {
+    let operand: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Expression)
+    try cursor->finish(m.bodies, body, operand)
+    let trace: ?ValueId
+    if plan.trace {
+        let previous: ?ValueId = selected.trace
+        if previous == null {
+            return LowerFault.BadPlan
+        }
+        trace = try w->group_trace(m.bodies, plan, loc, previous)
+    } else {
+        trace = null
+    }
+    let index: ValueId = w->read(WORD, selected.index)
+    let join: BlockId = w.graph->block([])
+    let miss: BlockId = w.graph->block([])
+    let types: []checked::Type = m.bodies.type_run(selected.types)
+    for i, source in types {
+        let yes: BlockId = w.graph->block([])
+        let no: BlockId
+        if i + 1 < types.len() {
+            no = w.graph->block([])
+        } else {
+            no = miss
+        }
+        let cond: ValueId = w.graph->compare(Comparison.Eq, index, w.graph->constant(WORD, u64(i)))
+        w.graph->end(Term.Branch{ cond: cond, yes: yes, no: no })
+        w.graph->begin(yes)
+        try w->report_selected(
+            m,
+            plan,
+            checked::ValueType{ source: source, .. },
+            selected.home,
+            loc,
+            trace,
+        )
+        w->jump_if_open(join)
+        if no != miss {
+            w.graph->begin(no)
+        }
+    }
+    w.graph->begin(join)
+    try w->group_outcome(m, body, plan, at, null, checked::PointRole.FailedTry)
+    w->finish_return(null)
+    w.graph->begin(miss)
+    return Repr.Unit
+}
+
+fn (w: mut BodyLowering)->group_trace(
+    b: checked::Bodies,
+    plan: BodyPlan,
+    loc: checked::Loc,
+    previous: ValueId,
+) ValueId!LowerFault {
+    let name: ?String = plan.trace_name
+    if name == null {
+        return LowerFault.BadPlan
+    }
+    let path: String = trace_escape(b.text(loc.file))
+    let symbol: String = trace_escape(name)
+    let bytes: Run<u8> = w.payloads->add_data(
+        "  ${path}:${loc.line}:${loc.col} in ${symbol} (task group)\n",
+    )
+    let site: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: bytes })
+    let step: ?ValueId = w->runtime_value(ENUM_TAG, runtime("error_trace_step"), [previous, site])
+    if step == null {
+        return LowerFault.BadPlan
+    }
+    return step
+}
+
+// zig: translate.zig:reportSelected
+fn (w: mut BodyLowering)->report_selected(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    home: ValueId,
+    loc: checked::Loc,
+    trace: ?ValueId,
+) !LowerFault {
+    let value: Repr = try w->read_stored(m, plan, ty, ty, home)
+    let where: ValueId = w->pointer_site(m.bodies, plan, loc)
+    let display: ?u32 = w.types.plan.display.index.get(display_key(ty, true))
+    if display == null {
+        return LowerFault.BadPlan
+    }
+    if trace != null {
+        w->runtime_value(null, runtime("error_trace_capture"), [trace])
+    }
+    let text: ValueId = w->text_home("")
+    let input: ValueId
+    let address: ?ValueId = value.address()
+    if address != null {
+        input = address
+    } else {
+        let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+        if layout == null {
+            return LowerFault.BadPlan
+        }
+        let size: Extent = layout.extent()
+        input = w.graph->storage(size.size, size.alignment)
+        try w->install(m, ty, layout, input, value)
+    }
+    w.graph->expose(text)
+    w.graph->expose(input)
+    let args: Run<ValueId> = w.payloads->add_values([text, input])
+    let callee: u32 = w.types.plan.display_base() + display
+    let call: CallId = w.payloads->add_call(
+        CallRow{ callee: callee, args: args, site: w->site(m.bodies, loc), .. },
+    )
+    w.graph->effect(Op.Call{ call: call })
+    w->runtime_value(null, runtime("record_test_error"), [text, where])
+    try w->drop_home(m, plan, ty, home, null)
+}
+
+// zig: translate.zig:group
+fn (w: mut BodyLowering)->finish_group(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    site: checked::OccId,
+    group: checked::Group,
+    handle: ValueId,
+    plan: BodyPlan,
+) !LowerFault {
+    if w.graph.current == null {
+        return
+    }
+    if group.end != null {
+        w.drop_site = group.end
+    }
+    let fail: ?checked::ExprId = group.fail
+    if fail == null {
+        try w->actions(m, body, site, checked::PointRole.GroupSuccess, plan, null)
+        return
+    }
+    w->runtime_value(Lane.Ptr, runtime("group_wait"), [handle])
+    let failed: ValueId = try w->group_failed(handle, 0)
+    let bad: BlockId = w.graph->block([])
+    let good: BlockId = w.graph->block([])
+    let cond: ValueId = w.graph->compare(Comparison.Ne, failed, w.graph->constant(WORD, 0))
+    w.graph->end(Term.Branch{ cond: cond, yes: bad, no: good })
+    w.graph->begin(bad)
+    let failure: ?GroupFailure = try w->group_outcome(
+        m,
+        body,
+        plan,
+        site,
+        group,
+        checked::PointRole.GroupFailure,
+    )
+    if failure == null {
+        return LowerFault.BadFacts
+    }
+    // A group's failure is always the checker's synthetic `try group_error`.
+    let at: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Expression)
+    let op: checked::ExprKind = m.bodies.expr(fail).kind
+    match op {
+        checked::ExprKind.Try => {
+            match failure {
+                GroupFailure.Single => {
+                    let operand: checked::OccId = try cursor->take(
+                        m.bodies,
+                        body,
+                        checked::Role.Expression,
+                    )
+                    match m.bodies.expr(op.operand).kind {
+                        checked::ExprKind.GroupError => {}
+                        _ => return LowerFault.BadFacts
+                    }
+                    let value: Repr = try w->finish_expression(
+                        m,
+                        body,
+                        mut cursor,
+                        operand,
+                        plan,
+                        failure.value,
+                    )
+                    let fact: checked::ValueRow = try value_of(m.bodies, body, operand)
+                    let turn = TryTurn{
+                        occurrence: at,
+                        operand: operand,
+                        input: checked::ValueType{ source: fact.source, mode: fact.mode },
+                        result: plan.result_home,
+                        loc: op.loc,
+                        group: true,
+                        ..
+                    }
+                    try w->try_finish(m, body, mut cursor, plan, turn, value)
+                }
+                GroupFailure.Selected => {
+                    if op.ret != null {
+                        return LowerFault.BadFacts
+                    }
+                    let result: Repr = try w->selected_failure(
+                        m,
+                        body,
+                        mut cursor,
+                        plan,
+                        at,
+                        op.loc,
+                        failure.selected,
+                    )
+                    try w->finish_expression(m, body, mut cursor, at, plan, result)
+                }
+            }
+        }
+        _ => return LowerFault.BadFacts
+    }
+    let message: Run<u8> = w.payloads->add_data("missing selected task error")
+    w->end_panic(m.bodies, group.loc, PanicReason.Message{ text: message })
+    w.graph->begin(good)
+    try w->group_outcome(m, body, plan, site, group, checked::PointRole.GroupSuccess)
+}
+
+// A fallible group has already waited. The next action, before the body's
+// cleanup tail and close, publishes or moves the selected error out.
+fn (w: mut BodyLowering)->group_outcome(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    group: ?checked::Group,
+    role: checked::PointRole,
+) ?GroupFailure!LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let point = DropPoint{ site: site, role: role, .. }
+    for found in rows.points_at(body.facts, site) {
+        if found.point.role != role || found.point.ordinal != 0 {
+            continue
+        }
+        let row: ?checked::Cleanup = w.pass_exit(m.bodies, body, found)
+        if row == null {
+            return null
+        }
+        var failure: ?GroupFailure = null
+        let actions: []checked::Action = rows.action_run(body.facts, row.actions)
+        for i, action in actions {
+            if group == null {
+                // Each selected arm has already dropped its own payload. The
+                // checked drop names the first error type in its place.
+                match action.target {
+                    checked::Target.Projection => {
+                        if (
+                            action.kind == checked::ActionKind.Drop
+                            && action.guard == checked::Guard.Always
+                        ) {
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+                try w->run_actions(m, body, actions[i..<(i + 1)], plan, point)
+                continue
+            }
+            match action.kind {
+                checked::ActionKind.Wait => {}
+                checked::ActionKind.TakeError => {
+                    let handle: ValueId = w->read(Lane.Ptr, try w.group_home(group.local))
+                    failure = try w->take_group_error(m, plan, site, group, handle)
+                }
+                checked::ActionKind.Publish => try w->group_cleanup(action)
+                _ => return LowerFault.BadFacts
+            }
+        }
+        var next: ?checked::TailId = row.head
+        for next != row.stop {
+            if next == null {
+                return LowerFault.BadFacts
+            }
+            let tail: checked::Tail = rows.tail(body.facts, next)
+            try w->run_actions(m, body, rows.action_run(body.facts, tail.actions), plan, point)
+            next = tail.parent
+        }
+        try w->run_actions(m, body, rows.action_run(body.facts, row.after), plan, point)
+        return failure
+    }
+    return LowerFault.BadFacts
 }

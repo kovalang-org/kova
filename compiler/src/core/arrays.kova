@@ -38,15 +38,12 @@ fn (t: mut Types)->lower_run(
 
 // Resolve an inline run's original backing. The eventual item addresses
 // must not point into a detached copy of a projected array.
+// zig: values.zig:inlineArrayPlaceType
 fn (w: mut BodyLowering)->run_place(
     m: checked::Module,
     body: Lowered,
     first: checked::OccId,
 ) bool!LowerFault {
-    let input: checked::ValueRow = try value_of(m.bodies, body, first)
-    if input.backing != checked::Backing.Place {
-        return false
-    }
     // The body's layouts are lazy: realise the typed projection spine so
     // the same route query used by Plan can follow it.
     let rows: checked::FactRows = m.bodies.fact_rows()
@@ -69,10 +66,10 @@ fn (w: mut BodyLowering)->run_place(
         }
     }
     let addressed: bool!PlanFault = w.types.plan.place_read(m, body.facts, first, ReadRoute.Run)
-    if addressed.error != null || !addressed {
+    if addressed.error != null {
         return Form.Array.unsupported()
     }
-    return true
+    return addressed
 }
 
 struct ArrayInit {
@@ -87,6 +84,35 @@ struct ArrayInit {
     reusable: bool,
 }
 
+// zig: values.zig:borrowedItem
+fn (w: mut BodyLowering)->array_element(
+    m: checked::Module,
+    plan: BodyPlan,
+    item: checked::ValueType,
+    borrowed: bool,
+) checked::ValueType!LowerFault {
+    let full: ?Layout = w->value_layout(m, plan, item.source, item.mode)
+    if full == null {
+        return item
+    }
+    return try w->literal_item(m, plan, item, full, borrowed)
+}
+
+// Owning items can have a same-sized copy view too. An addressed view
+// never replaces the bytes of a literal's inline item.
+fn borrowed_owner(
+    item: checked::ValueType,
+    view: checked::ValueType,
+    copied: ?Layout,
+    layout: Layout,
+) checked::ValueType {
+    if copied != null && !copied.is_address() && copied.extent() == layout.extent() {
+        return view
+    }
+    return item
+}
+
+// zig: translate.zig:arrayLiteral
 fn (w: mut BodyLowering)->array_literal(
     m: checked::Module,
     body: Lowered,
@@ -113,23 +139,15 @@ fn (w: mut BodyLowering)->array_literal(
         _ => return LowerFault.BadFacts
     }
     let run: ?RunLayout = w.types->lower_run(m, fact.source, fact.mode)
-    if run == null || run.inline_count == null || run.stride == null {
-        return Form.Array.unsupported()
+    if run == null || run.stride == null {
+        return LowerFault.BadPlan
     }
-    if run.inline_count != u64(items.count) {
-        return LowerFault.BadFacts
-    }
-    var addressed: bool = place
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if layout == null {
-        return Form.Array.unsupported()
+        return LowerFault.BadPlan
     }
-    match layout {
-        Layout.Address => addressed = true
-        Layout.Object => {}
-        _ => return Form.Array.unsupported()
-    }
+    let addressed: bool = place || layout.is_address()
     if node.constant_array {
         let static_data: StaticId = try w->array_constant(m, ty, expr, items)
         let home: ValueId = w.graph->emit(Lane.Ptr, Op.StaticAddr{ data: static_data })
@@ -142,18 +160,19 @@ fn (w: mut BodyLowering)->array_literal(
             array_repr(home, addressed, false),
         )
     }
-    let element: ?Layout = w->value_layout(m, plan, run.item.source, run.item.mode)
+    let item: checked::ValueType = try w->array_element(m, plan, run.item, borrowed)
+    let element: ?Layout = w->value_layout(m, plan, item.source, item.mode)
     if element == null {
-        return Form.Array.unsupported()
+        return LowerFault.BadPlan
     }
     let home: ValueId
     if addressed {
         let stored: checked::ValueType = value_mode(ty)
-        let bytes: ?Extent = w.types->extent(m, ty.source)
-        if bytes == null {
-            return Form.Array.unsupported()
+        let shape: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+        if shape == null {
+            return LowerFault.BadPlan
         }
-        home = w->reserve(stored, Layout.Object{ extent: bytes })
+        home = w->reserve(stored, shape)
     } else {
         home = w->reserve(ty, layout)
     }
@@ -169,7 +188,7 @@ fn (w: mut BodyLowering)->array_literal(
             home: home,
             stride: run.stride,
             element: element,
-            stored: try w->literal_item(m, plan, run.item, element, borrowed),
+            stored: item,
             place: addressed,
             reusable: plain_object(m, plan, ty, layout),
         },
@@ -251,6 +270,7 @@ fn (w: mut BodyLowering)->array_next(
     return null
 }
 
+// zig: translate.zig:fillArray
 fn (w: mut BodyLowering)->array_fill(
     m: checked::Module,
     body: Lowered,
@@ -258,12 +278,13 @@ fn (w: mut BodyLowering)->array_fill(
     plan: BodyPlan,
     at: checked::OccId,
     seed: Repr,
+    loc: checked::Loc,
 ) Repr!LowerFault {
     let fact: checked::ValueRow = try value_of(m.bodies, body, at)
     let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     let run: ?RunLayout = w.types->lower_run(m, ty.source, ty.mode)
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    if run == null || layout == null || !plain_object(m, plan, ty, layout) {
+    if run == null || layout == null {
         return Form.Array.unsupported()
     }
     let element: ?Layout = w->value_layout(m, plan, run.item.source, run.item.mode)
@@ -272,11 +293,18 @@ fn (w: mut BodyLowering)->array_fill(
     if element == null || count == null || stride == null {
         return Form.Array.unsupported()
     }
+    let input: KeyInput = try key_input(m, body, checked::OccId{ index: at.index + 1 }, seed)
     let home: ValueId = w->reserve(ty, layout)
+    let site: ?ValueId
+    if count != 0 && needs_drop(m, plan, run.item) {
+        site = w->pointer_site(m.bodies, plan, loc)
+    } else {
+        site = null
+    }
     if count <= 8 {
         for i in 0..<u32(count) {
             let address: ValueId = w->item_address(home, i * stride)
-            try w->install(m, run.item, element, address, seed)
+            try w->fill_item(m, plan, address, run.item, element, input, site, loc)
         }
     } else if stride == 1 && element.is_lane() {
         let value: ValueId = try seed.lane()
@@ -293,7 +321,7 @@ fn (w: mut BodyLowering)->array_fill(
         w.graph->begin(head)
         let index = ValueId{ index: w.graph.basic(head).params.start }
         let address: ValueId = w->offset_item(home, index, stride)
-        try w->install(m, run.item, element, address, seed)
+        try w->fill_item(m, plan, address, run.item, element, input, site, loc)
         let next: ValueId = w->arithmetic(WORD, Arithmetic.Add, [index, one])
         let more: ValueId = w.graph->emit(
             Lane.Bool,
@@ -305,6 +333,75 @@ fn (w: mut BodyLowering)->array_fill(
         w.graph->begin(done)
     }
     return try w->finish_expression(m, body, mut cursor, at, plan, array_repr(home, false, true))
+}
+
+// zig: translate.zig:fillItem
+fn (w: mut BodyLowering)->fill_item(
+    m: checked::Module,
+    plan: BodyPlan,
+    dest: ValueId,
+    ty: checked::ValueType,
+    layout: Layout,
+    seed: KeyInput,
+    site: ?ValueId,
+    loc: checked::Loc,
+) !LowerFault {
+    if site == null {
+        try w->install(m, ty, layout, dest, seed.value)
+        return
+    }
+    if ty.source.base() == checked::STRING {
+        try w->fill_string(m, plan, dest, ty, layout, seed, site)
+        return
+    }
+    let op: CloneApply = try w.types.plan.clone_op(m, ty.source)
+    match op {
+        CloneApply.Generated => w->zero_bytes(dest, layout.extent())
+        _ => {}
+    }
+    try w->apply_clone(m, plan, op, ty, layout, dest, seed, w->site(m.bodies, loc), site)
+}
+
+// zig: translate.zig:fillString
+fn (w: mut BodyLowering)->fill_string(
+    m: checked::Module,
+    plan: BodyPlan,
+    dest: ValueId,
+    ty: checked::ValueType,
+    layout: Layout,
+    seed: KeyInput,
+    site: ValueId,
+) !LowerFault {
+    if ty.source == checked::STRING {
+        let source: ?ValueId = seed.value.address()
+        if source == null {
+            return LowerFault.BadFacts
+        }
+        w->runtime_value(null, runtime("clone_string"), [dest, source, site])
+        return
+    }
+    let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
+    let inner: ?Layout = w->value_layout(m, plan, payload.source, payload.mode)
+    let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
+    if inner == null || niche.error != null {
+        return LowerFault.BadPlan
+    }
+    w->zero_bytes(dest, layout.extent())
+    if seed.value.is_absent() {
+        return
+    }
+    let copy: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    let present: ValueId = try w->optional_present(m, seed.ty.source, seed.ty.mode, seed.value)
+    w.graph->end(Term.Branch{ cond: present, yes: copy, no: done })
+    w.graph->begin(copy)
+    let input: KeyInput = try w->active_input(m, plan, KeyApply.Bytes, seed)
+    try w->fill_string(m, plan, dest, payload, inner, input, site)
+    if niche == Niche.None {
+        let tag: ValueId = w->item_address(dest, inner.extent().size)
+        w->write(tag, w.graph->constant(Lane.Bool, 1))
+    }
+    w.graph->close(done)
 }
 
 fn (w: mut BodyLowering)->offset_item(base: ValueId, index: ValueId, stride: u32) ValueId {
@@ -384,6 +481,7 @@ fn (w: mut BodyLowering)->array_item(
                 index,
                 frame.index.loc,
             )
+            w->remember_pointee(frame.occurrence, pointer)
             let fact: checked::ValueRow = try value_of(m.bodies, body, frame.occurrence)
             let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
             let v: Repr
@@ -412,32 +510,32 @@ fn (w: mut BodyLowering)->read_item(
     if forward && try w->same_repr(m, plan, wanted, item) {
         let layout: ?Layout = w->value_layout(m, plan, wanted.source, wanted.mode)
         if layout == null {
-            return Form.Layout.unsupported()
+            return LowerFault.BadPlan
         }
         return try w->snapshot(m, plan, wanted, layout, pointer, true)
     }
     return try w->read_stored(m, plan, wanted, item, pointer)
 }
 
+// zig: translate.zig:each
 fn (w: mut BodyLowering)->each_body(
     m: checked::Module,
     body: Lowered,
-    cursor: mut Cursor,
     plan: BodyPlan,
     site: checked::OccId,
     each: checked::Each,
-    run: RunLayout,
-    value: Repr,
+    source: ProjectedRun,
+    scope: checked::OccId,
+    zero: ValueId,
+    width: ?ValueId,
 ) !LowerFault {
+    let run: RunLayout = source.layout
     let stride: ?u32 = run.stride
-    let base: ?ValueId = value.address()
-    if stride == null || base == null {
-        return LowerFault.BadFacts
+    if stride == null {
+        return LowerFault.BadPlan
     }
-    let items: ValueId = w->run_items(run, base)
-    let limit: ValueId = w->run_count(run, base)
-    let scope: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Block)
-    let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+    let items: ValueId = source.items
+    let limit: ValueId = source.count
     w->open_loop_text(plan, site)
     let head: BlockId = w.graph->block([WORD])
     let pass: BlockId = w.graph->block([])
@@ -468,7 +566,12 @@ fn (w: mut BodyLowering)->each_body(
     } else {
         index = counter
     }
-    let amount: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
+    let amount: ValueId
+    if width != null {
+        amount = w->chunk_length(limit, index, width)
+    } else {
+        amount = w.graph->integer(1)
+    }
     let pointer: ?ValueId
     if each.item != null {
         pointer = w->offset_item(items, index, stride)
@@ -506,7 +609,10 @@ fn (w: mut BodyLowering)->each_body(
             if address == null {
                 return LowerFault.BadFacts
             }
-            if (
+            if width != null {
+                let view: Repr = try w->descriptor_view(m, plan, cell.stored, run, pointer, amount)
+                try w->install(m, cell.stored, cell.layout, address, view)
+            } else if (
                 w.graph.snapshot_copies
                 && plain_object(m, plan, cell.stored, cell.layout)
                 && cell.stored.source == run.item.source

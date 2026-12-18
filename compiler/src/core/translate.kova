@@ -96,10 +96,7 @@ pub enum Form implements std::Equality {
     Transport,
     Statement,
     Array,
-    Each,
     Expression,
-    // A cleanup action other than a scope's live flag and drop.
-    Cleanup,
     // Moved-out parts, owner homes, run cursors or conditional temporaries.
     Ownership,
     Sanitizer,
@@ -112,19 +109,11 @@ pub enum Form implements std::Equality {
     Capture,
     // Reads through an `in` formal.
     InFormal,
-    // Assignment through a call's place, a std operator function, a variant
-    // field or an error arm.
-    PlaceAssignment,
-    // A match subject without a lowered dispatch.
-    Match,
     // A call through a value, with reversed operands, or to a callee without a lane entry.
     Call,
     // A call to a callee whose checked body has no facts, so Plan gave it no
     // prototype (the checker's fact gap names why).
     CalleeFacts,
-    // A call to a callee that returns a place: its address-result convention
-    // is not lowered yet.
-    PlaceResult,
     // A call operand passed other than by value.
     CallOperand,
     // A call operand written back through an unaligned place.
@@ -135,23 +124,12 @@ pub enum Form implements std::Equality {
     Callback,
     // A text recipe or its operand ABI is not lowered here.
     Display,
-    // Fresh text in a loop that can keep a scratch buffer across passes.
-    TextLoop,
     // A detached read view with owning fields that must be normalised.
     CopyViewInstall,
-    // An item binding that must be set to its address on each pass.
-    WritableItem,
     // A task record with a propagated error, an owner it drops, a home
     // argument, or a deferred write with saved operands or part flags.
     Task,
-    // A generated equality or hash recipe that runs on a walk.
-    Key,
-    // A written equality hook on an optional's payload, which Zig reads in
-    // place when the operand has a semantic home.
-    KeyHome,
-    // Two optionals of a tag-only enum, which Zig reads at the operator's
-    // turn (`V.atTurn`, a narrowed result's wide tag place).
-    KeyTag,
+    WideTagPlace,
 }
 
 pub fn (f: Form).text() String {
@@ -161,14 +139,9 @@ pub fn (f: Form).text() String {
         Form.TryReturnTail => return "zig:translate.zig:tryReturnTail"
         Form.ResultHome => return "a result returned through the caller's home"
         Form.Transport => return "a home passed in lanes"
-        Form.Statement => {
-            return "a run copy or a range taking an item-run prefix: lowering has none yet"
-        }
+        Form.Statement => return "zig:translate.zig:statement"
         Form.Array => return "an array or slice form not lowered here"
-        Form.Each => return "a chunked loop or a run without a supported item layout"
-        Form.WritableItem => return "a writable loop item binding"
         Form.Expression => return "an expression form not lowered here"
-        Form.Cleanup => return "a cleanup action not lowered here"
         Form.Ownership => return "moved parts, owner homes or conditional temporaries"
         Form.Sanitizer => return "sanitizer instrumentation for a generated entry"
         Form.Capture => return "a capture with an unported binding representation"
@@ -177,15 +150,8 @@ pub fn (f: Form).text() String {
             return "an iterator producer or loop without an image plan (its consumer lanes and pass outline)"
         }
         Form.InFormal => return "an `in` formal"
-        Form.PlaceAssignment => {
-            return "an assignment through a call's place, a std operator function, a variant field or an error arm: lowering has none yet"
-        }
-        Form.Match => return "a `match` on an optional or unsupported subject"
         Form.Call => return "a call through a value or to a callee without a lane entry"
         Form.CalleeFacts => return "a call to a callee with no checked body facts"
-        Form.PlaceResult => {
-            return "a call to a callee returning a place (address result not lowered yet)"
-        }
         Form.CallOperand => return "a call operand with an unsupported adaptation"
         Form.WriteBack => {
             return "a call operand in an unaligned place (needs the write-back copy, Zig `writeBackCopy`)"
@@ -195,16 +161,7 @@ pub fn (f: Form).text() String {
         }
         Form.Callback => return "a function value as a formal"
         Form.Display => return "a display recipe not lowered here"
-        Form.TextLoop => return "fresh interpolation with loop text reuse enabled"
-        Form.Key => {
-            return "a recursive equality or hash recipe (needs the key walk runner and visits)"
-        }
-        Form.KeyTag => {
-            return "an optional enum compared by tag (needs Zig's operand-at-turn reads of a narrowed result's tag place)"
-        }
-        Form.KeyHome => {
-            return "a written equality hook reading an optional's payload in place (needs the operand's semantic-home fact)"
-        }
+        Form.WideTagPlace => return "zig:values.zig:wideTagPlace"
         Form.CopyViewInstall => return "an owning record installed into a detached read view"
         Form.Task => return "a task record form not lowered here"
     }
@@ -229,6 +186,7 @@ struct Lowered {
 
 // A binding's home and what it holds.
 struct Cell {
+    home: ?ValueId = null,
     // Null until the binding's declaration chooses its home.
     address: ?ValueId = null,
     flag: ?ValueId = null,
@@ -325,6 +283,27 @@ struct CallTurn {
 }
 
 enum LowerFrame {
+    Select {
+        site: checked::OccId,
+        yes: checked::ExprId,
+        no: checked::ExprId,
+        mask: ?ValueId,
+        first: ?ValueId,
+    },
+    Forward {
+        site: checked::OccId,
+    },
+    ListString {
+        site: checked::OccId,
+    },
+    ParseFloat {
+        site: checked::OccId,
+    },
+    BindPlace {
+        site: checked::OccId,
+        local: u32,
+        then: checked::ExprId,
+    },
     PointerRetype {
         occurrence: checked::OccId,
     },
@@ -409,7 +388,8 @@ enum LowerFrame {
     GroupEnd {
         at: checked::OccId,
         scope: checked::OccId,
-        end: ?checked::Loc,
+        group: checked::Group,
+        handle: ValueId,
     },
     PlainClone {
         occurrence: checked::OccId,
@@ -423,12 +403,6 @@ enum LowerFrame {
     },
     PointerOf {
         occurrence: checked::OccId,
-    },
-    PointerRead {
-        occurrence: checked::OccId,
-        item: checked::Type,
-        loc: ?checked::LocId,
-        place: bool,
     },
     Try {
         turn: TryTurn,
@@ -452,6 +426,7 @@ enum LowerFrame {
     },
     OptionalPayload {
         occurrence: checked::OccId,
+        origin: ?checked::ValueType,
         place: bool,
     },
     ResultPayload {
@@ -472,13 +447,10 @@ enum LowerFrame {
         lane: Lane,
         home: ?ValueId,
     },
-    BuiltinHash {
+    KeyHash {
         occurrence: checked::OccId,
-        callee: u32,
-        lane: ?Lane,
+        input: checked::OccId,
         loc: checked::Loc,
-        // A generated entry or written hook instead of a std builtin.
-        apply: ?KeyApply,
     },
     // A binary operator: its left operand, then its right.
     Binary {
@@ -488,11 +460,8 @@ enum LowerFrame {
         loc: checked::Loc,
         left: ?ValueId,
     },
-    TagCompare {
-        occurrence: checked::OccId,
-        equal: bool,
-        right: checked::ExprId,
-        left: ?ValueId,
+    KeyCompare {
+        turn: KeyTurn,
     },
     StringCompare {
         occurrence: checked::OccId,
@@ -564,7 +533,7 @@ enum LowerFrame {
     EachInput {
         site: checked::OccId,
         each: checked::Each,
-        run: RunLayout,
+        source: checked::OccId,
     },
     EachEnd {
         site: checked::OccId,
@@ -640,6 +609,7 @@ enum LowerFrame {
         operand: checked::OccId,
     },
     ArrayFill {
+        loc: checked::Loc,
         occurrence: checked::OccId,
     },
     Item {
@@ -669,6 +639,7 @@ const CELL_BYTES: usize = 48
 // One lowering work area, reusable after the consumer is done with its graph.
 // Only a successfully verified graph is observable through the read API.
 pub struct BodyLowering {
+    reader_buffer: ?ReaderBuffer = null,
     graph: Graph,
     payloads: Payloads,
     index: Index,
@@ -856,6 +827,7 @@ fn (w: mut BodyLowering)->lower_prepared(
 
 // Forget the last job: its graph, payloads and walk state.
 fn (w: mut BodyLowering)->clear_job() {
+    w.reader_buffer = null
     w.verified = false
     w.lexical = null
     w.payloads->reset()
@@ -952,6 +924,7 @@ fn (w: mut BodyLowering)->lower_body(
     }
     w.types.plan.settings.trace = plan.trace
     try w->reserve_cells(m, body, plan)
+    w.reader_buffer = try w->reader_input(m, body, plan)
     try w->begin_producer(m, body, site)
     let lexical: ?u32 = w.lexical
     if lexical != null {
@@ -1064,10 +1037,7 @@ fn (w: mut BodyLowering)->turn(
         LowerFrame.LockEnd => try w->lock_end(m, body, plan, frame.site)
         LowerFrame.GroupEnd => {
             try cursor->finish(b, body, frame.scope)
-            if w.graph.current != null {
-                w.drop_site = frame.end
-                try w->actions(m, body, frame.at, checked::PointRole.GroupSuccess, plan, frame.end)
-            }
+            try w->finish_group(m, body, mut cursor, frame.at, frame.group, frame.handle, plan)
         }
         LowerFrame.EndStmt => {
             if w.graph.current != null {
@@ -1118,6 +1088,71 @@ fn (w: mut BodyLowering)->resume(
 ) ?Repr!LowerFault {
     let b: checked::Bodies = m.bodies
     match frame {
+        LowerFrame.Select => {
+            let site: checked::OccId = frame.site
+            let result: checked::ValueRow = try value_of(b, body, site)
+            let bits: checked::ValueRow = try value_of(
+                b,
+                body,
+                checked::OccId{ index: site.index + 1 },
+            )
+            let mask: ?ValueId = frame.mask
+            let first: ?ValueId = frame.first
+            if mask == null {
+                let saved: ValueId = try w->select_operand(m, plan, bits.source, v)
+                w.frames->push(
+                    LowerFrame.Select{
+                        site: site,
+                        yes: frame.yes,
+                        no: frame.no,
+                        mask: saved,
+                        first: null,
+                    },
+                )
+                w.frames->push(LowerFrame.Expr{ expr: frame.yes, place: false })
+            } else if first == null {
+                let saved: ValueId = try w->select_operand(m, plan, result.source, v)
+                w.frames->push(
+                    LowerFrame.Select{
+                        site: site,
+                        yes: frame.yes,
+                        no: frame.no,
+                        mask: mask,
+                        first: saved,
+                    },
+                )
+                w.frames->push(LowerFrame.Expr{ expr: frame.no, place: false })
+            } else {
+                let last: ?ValueId = v.address()
+                if last == null {
+                    return LowerFault.BadFacts
+                }
+                let value: Repr = try w->vector_select(result, bits.source, mask, first, last)
+                return try w->finish_expression(m, body, mut cursor, site, plan, value)
+            }
+        }
+        LowerFrame.Forward => {
+            return try w->finish_expression(m, body, mut cursor, frame.site, plan, v)
+        }
+        LowerFrame.BindPlace => {
+            let child = checked::OccId{ index: frame.site.index + 1 }
+            try w->returned_place(m, body, plan, frame.local, child, v)
+            w.frames->push(LowerFrame.Forward{ site: frame.site })
+            w.frames->push(LowerFrame.Expr{ expr: frame.then, place: false })
+        }
+        LowerFrame.ListString => {
+            let result: Repr = try w->string_from_list(
+                m,
+                plan,
+                try value_of(b, body, frame.site),
+                v,
+            )
+            return try w->finish_expression(m, body, mut cursor, frame.site, plan, result)
+        }
+        LowerFrame.ParseFloat => {
+            let result: Repr = try w->parse_float(m, plan, try value_of(b, body, frame.site), v)
+            return try w->finish_expression(m, body, mut cursor, frame.site, plan, result)
+        }
         LowerFrame.TextOutput,
         LowerFrame.TextPiece,
         LowerFrame.ExplicitTextInput,
@@ -1191,7 +1226,7 @@ fn (w: mut BodyLowering)->resume(
                 _ => return Form.Expression.unsupported()
             }
         }
-        LowerFrame.PointerOffset, LowerFrame.PointerRead => {
+        LowerFrame.PointerOffset => {
             return try w->pointer_resume(m, body, mut cursor, plan, frame, v)
         }
         LowerFrame.Try => return try w->try_finish(m, body, mut cursor, plan, frame.turn, v)
@@ -1240,6 +1275,15 @@ fn (w: mut BodyLowering)->resume(
                 return Form.Layout.unsupported()
             }
             let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+            let origin: ?checked::ValueType = frame.origin
+            if origin != null {
+                let want = checked::ValueType{
+                    source: origin.source,
+                    mode: checked::Mode.ReadPlaceLeaf,
+                }
+                let read: Repr = try w->read_stored(m, plan, want, origin, base)
+                return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, read)
+            }
             let value: Repr = try w->project_optional(m, plan, ty, layout, base, frame.place)
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, value)
         }
@@ -1257,31 +1301,7 @@ fn (w: mut BodyLowering)->resume(
                 v,
             )
         }
-        LowerFrame.OptionalJoin => {
-            let lane: ValueId = try w->lane_of(frame.lane, v)
-            let home: ?ValueId = frame.home
-            if home == null {
-                w->jump_with(frame.done, lane)
-            } else {
-                w->write(home, lane)
-                w->jump_if_open(frame.done)
-            }
-            w.graph->begin(frame.done)
-            let value: ValueId
-            if home == null {
-                value = ValueId{ index: w.graph.basic(frame.done).params.start }
-            } else {
-                value = w->read(frame.lane, home)
-            }
-            return try w->finish_expression(
-                m,
-                body,
-                mut cursor,
-                frame.occurrence,
-                plan,
-                Repr.Lane{ value: value },
-            )
-        }
+        LowerFrame.OptionalJoin => return try w->optional_join(m, body, mut cursor, plan, frame, v)
         LowerFrame.Binary => {
             let lane: ValueId = try v.lane()
             let left: ?ValueId = frame.left
@@ -1326,38 +1346,8 @@ fn (w: mut BodyLowering)->resume(
             )
             w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
         }
-        LowerFrame.TagCompare => {
-            // Operands must have been evaluated into stable homes: the
-            // right operand runs before either tag is read.
-            let address: ValueId
-            match v {
-                Repr.Object => address = v.address
-                _ => return Form.Expression.unsupported()
-            }
-            let left: ?ValueId = frame.left
-            if left == null {
-                w.frames->push(
-                    LowerFrame.TagCompare{
-                        occurrence: frame.occurrence,
-                        equal: frame.equal,
-                        right: frame.right,
-                        left: address,
-                    },
-                )
-                w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
-                return null
-            }
-            let first: ValueId = w->read(ENUM_TAG, left)
-            let second: ValueId = w->read(ENUM_TAG, address)
-            let out: ValueId = w->equal_lanes([first, second], frame.equal)
-            return try w->finish_expression(
-                m,
-                body,
-                mut cursor,
-                frame.occurrence,
-                plan,
-                Repr.Lane{ value: out },
-            )
+        LowerFrame.KeyCompare => {
+            return try w->key_compare(m, body, mut cursor, plan, targets, frame.turn, v)
         }
         LowerFrame.StringCompare => {
             let home: ?ValueId = v.address()
@@ -1429,42 +1419,17 @@ fn (w: mut BodyLowering)->resume(
                 Repr.Lane{ value: out },
             )
         }
-        LowerFrame.BuiltinHash => {
-            let apply: ?KeyApply = frame.apply
-            if apply != null {
-                let hashed: Repr = try w->hash_key_value(m, plan, apply, frame.loc, v)
-                return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, hashed)
-            }
-            let lane: ?Lane = frame.lane
-            let address: ?ValueId = v.address()
-            let arg: ValueId
-            if lane == null {
-                if address == null {
-                    return Form.Call.unsupported()
-                }
-                // A string hash calls the builtin with its own descriptor.
-                let extent: Extent = STRING_EXTENT
-                arg = w.graph->storage(extent.size, extent.alignment)
-                w->copy_bytes(arg, address, extent)
-            } else {
-                let bits: ValueId
-                if address == null {
-                    bits = try v.lane()
-                } else {
-                    bits = w->read(lane, address)
-                }
-                arg = w.graph->emit(WORD, Op.Convert{ value: bits })
-            }
-            let args: Run<ValueId> = w.payloads->add_values([arg])
-            let site: SiteId = w->site(b, frame.loc)
-            let out: ?Repr = w->emit_callable_call(frame.callee, args, site, null, null, WORD, null)
+        LowerFrame.KeyHash => {
+            let input: KeyInput = try key_input(m, body, frame.input, v)
+            let op: KeyApply = try w.types.plan.key_apply(m, KeyOp.Hash, input.ty.source, targets)
+            let hashed: ValueId = try w->apply_key(m, plan, op, input, null, frame.loc)
             return try w->finish_expression(
                 m,
                 body,
                 mut cursor,
                 frame.occurrence,
                 plan,
-                out ?? Repr.Unit,
+                Repr.Lane{ value: hashed },
             )
         }
         LowerFrame.Callee => {
@@ -1504,7 +1469,13 @@ fn (w: mut BodyLowering)->resume(
         LowerFrame.Record => {
             // A field read through a place is copied at its turn: a later
             // field could change that place.
-            let held: Repr = try v.at_turn()
+            let held: Repr = try w->copy_at_turn(
+                m,
+                body,
+                plan,
+                v,
+                frame.next + 1 == frame.fields.count,
+            )
             w.fields->push(held)
             w.frames->push(
                 LowerFrame.Record{
@@ -1537,7 +1508,7 @@ fn (w: mut BodyLowering)->resume(
             return try w->run_view(m, body, mut cursor, plan, frame.occurrence, frame.run, v)
         }
         LowerFrame.ArrayFill => {
-            return try w->array_fill(m, body, mut cursor, plan, frame.occurrence, v)
+            return try w->array_fill(m, body, mut cursor, plan, frame.occurrence, v, frame.loc)
         }
         LowerFrame.Erase => return try w->erase_finish(m, body, mut cursor, plan, frame.turn, v)
         LowerFrame.Upcast => {
@@ -1553,7 +1524,19 @@ fn (w: mut BodyLowering)->resume(
         }
         LowerFrame.Item => return try w->array_item(m, body, mut cursor, plan, frame, v)
         LowerFrame.EachInput => {
-            try w->each_body(m, body, mut cursor, plan, frame.site, frame.each, frame.run, v)
+            let run: ProjectedRun = try w->run_of(m, body, plan, frame.source, v)
+            let scope: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Block)
+            try w->each_body(
+                m,
+                body,
+                plan,
+                frame.site,
+                frame.each,
+                run,
+                scope,
+                w.graph->integer(0),
+                null,
+            )
         }
         LowerFrame.IfTest => try w->if_test(m, mut cursor, frame.chain, v)
         LowerFrame.LoopTest => {
@@ -1568,7 +1551,7 @@ fn (w: mut BodyLowering)->resume(
         LowerFrame.RangeBounds => try w->range_bounds(m, body, mut cursor, frame, v, plan)
         LowerFrame.MatchSubject => try w->match_subject(m, body, frame.site, frame.state, v, plan)
         LowerFrame.Deliver => try w->deliver(m, body, frame.site, frame.output, frame.at, v, plan)
-        LowerFrame.StoreIndex => try w->store_turn(m, body, cursor, plan, frame.turn, v)
+        LowerFrame.StoreIndex => return try w->store_turn(m, body, mut cursor, plan, frame.turn, v)
         LowerFrame.Assign => {
             try w->assign_value(m, body, mut cursor, frame.site, frame.assign, frame.prior, v, plan)
         }
@@ -1579,6 +1562,7 @@ fn (w: mut BodyLowering)->resume(
 
 // One node: a leaf's value is returned; an operator pushes its turns and
 // returns null.
+// zig: src/core/translate.zig:exprWithOutput
 fn (w: mut BodyLowering)->expression(
     m: checked::Module,
     body: Lowered,
@@ -1601,56 +1585,11 @@ fn (w: mut BodyLowering)->expression(
             return try w->task_slot(m, body, mut cursor, at, fact, node.kind.slot, plan)
         }
         checked::ExprKind.Hash => {
-            let operand = checked::OccId{ index: cursor.next }
-            let input: checked::ValueRow = try value_of(b, body, operand)
-            let lane: ?Lane = scalar_lane(input.source)
-            if (
-                input.source != checked::STRING
-                && (lane == null || (!input.source.is_int() && input.source != checked::BOOL))
-            ) {
-                let apply: KeyApply = try w.types.plan.key_apply(
-                    m,
-                    KeyOp.Hash,
-                    input.source,
-                    targets,
-                )
-                w.frames->push(
-                    LowerFrame.BuiltinHash{
-                        occurrence: at,
-                        callee: 0,
-                        lane: null,
-                        loc: node.kind.loc,
-                        apply: apply,
-                    },
-                )
-                w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
-                return null
-            }
-            let image: ?checked::Image = m.image
-            if image == null {
-                return Form.Expression.unsupported()
-            }
-            let hashing: ?checked::Hashing = image.hashing
-            if hashing == null {
-                return LowerFault.BadPlan
-            }
-            let slot: u32
-            if input.source == checked::STRING {
-                slot = hashing.string
-            } else {
-                slot = hashing.int
-            }
-            let target: ?CallTarget = targets.get(slot)
-            if target == null || target.result != WORD || target.result_home != null {
-                return Form.Call.unsupported()
-            }
             w.frames->push(
-                LowerFrame.BuiltinHash{
+                LowerFrame.KeyHash{
                     occurrence: at,
-                    callee: target.entry,
-                    lane: lane,
+                    input: checked::OccId{ index: cursor.next },
                     loc: node.kind.loc,
-                    apply: null,
                 },
             )
             w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
@@ -1750,7 +1689,62 @@ fn (w: mut BodyLowering)->expression(
             if layout == null {
                 return Form.Layout.unsupported()
             }
-            w.frames->push(LowerFrame.OptionalSome{ occurrence: at })
+            if place {
+                w.frames->push(LowerFrame.Forward{ site: at })
+            } else {
+                w.frames->push(LowerFrame.OptionalSome{ occurrence: at })
+            }
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: place })
+            return null
+        }
+        checked::ExprKind.Select => {
+            w.frames->push(
+                LowerFrame.Select{
+                    site: at,
+                    yes: node.kind.a,
+                    no: node.kind.b,
+                    mask: null,
+                    first: null,
+                },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.mask, place: false })
+            return null
+        }
+        checked::ExprKind.PtrCopyItems => {
+            return try w->copy_items(
+                m,
+                body,
+                mut cursor,
+                plan,
+                ItemCopy{
+                    site: at,
+                    loc: node.kind.loc,
+                    args: node.kind.args,
+                    operand: checked::OccId{ index: cursor.next },
+                    ..
+                },
+                null,
+            )
+        }
+        checked::ExprKind.PlaceBound => {
+            w.frames->push(
+                LowerFrame.BindPlace{ site: at, local: node.kind.local, then: node.kind.then },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.call, place: false })
+            return null
+        }
+        checked::ExprKind.BorrowedSlice => {
+            w.frames->push(LowerFrame.Forward{ site: at })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            return null
+        }
+        checked::ExprKind.ListStr => {
+            w.frames->push(LowerFrame.ListString{ site: at })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            return null
+        }
+        checked::ExprKind.Parse => {
+            w.frames->push(LowerFrame.ParseFloat{ site: at })
             w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
             return null
         }
@@ -1777,20 +1771,28 @@ fn (w: mut BodyLowering)->expression(
             if narrowed == null {
                 return Form.Expression.unsupported()
             }
+            // A payload already read as its address requests no place of
+            // its base (Zig `outputType`). Otherwise read the optional in
+            // read-origin mode before projecting its payload.
+            let requested: bool = (
+                place
+                && layout != Layout.Address{ stored: fact.source }
+                && child.backing == checked::Backing.Place
+            )
             if result {
                 w.frames->push(LowerFrame.ResultPayload{ occurrence: at, place: place })
             } else {
-                w.frames->push(LowerFrame.OptionalPayload{ occurrence: at, place: place })
+                let origin: ?checked::ValueType
+                if requested && !narrowed {
+                    origin = checked::ValueType{ source: child.source, mode: child.mode }
+                } else {
+                    origin = null
+                }
+                w.frames->push(
+                    LowerFrame.OptionalPayload{ occurrence: at, origin: origin, place: place },
+                )
             }
-            // A payload already read as its address requests no place of
-            // its base (Zig `outputType`).
-            let requested: bool = place && layout != Layout.Address{ stored: fact.source }
-            w.frames->push(
-                LowerFrame.Expr{
-                    expr: node.kind.operand,
-                    place: narrowed || (requested && child.backing == checked::Backing.Place),
-                },
-            )
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: narrowed || requested })
             return null
         }
         checked::ExprKind.Default => {
@@ -1833,6 +1835,24 @@ fn (w: mut BodyLowering)->expression(
             w.frames->push(LowerFrame.Expr{ expr: node.kind.value, place: false })
             return null
         }
+        checked::ExprKind.ForeignCall,
+        checked::ExprKind.PointerCall,
+        checked::ExprKind.Prototype,
+        checked::ExprKind.ZeroRecord,
+        checked::ExprKind.PtrReadString,
+        checked::ExprKind.PtrReadBytes => {
+            let value: Repr = try w->foreign_expression(
+                m,
+                body,
+                mut cursor,
+                plan,
+                targets,
+                at,
+                fact,
+                node,
+            )
+            return try w->finish_expression(m, body, mut cursor, at, plan, value)
+        }
         checked::ExprKind.Call => {
             try w->call(m, body, mut cursor, at, node.kind.call, plan, targets)
             return null
@@ -1869,16 +1889,18 @@ fn (w: mut BodyLowering)->expression(
             if layout == null {
                 return Form.Layout.unsupported()
             }
-            let v: Repr = try w->reference(
-                m,
-                body,
-                plan,
-                fact,
-                node.kind.local,
-                node.kind.path,
-                node.kind.copied,
-            )
-            return try w->finish_expression(m, body, mut cursor, at, plan, v)
+            let root: StoreRoot = try w->write_path(m, body, plan, fact.place, node.kind.path)
+            let turn = StoreTurn{
+                site: at,
+                action: StoreAction.Reference,
+                destination: at,
+                root: root,
+                location: try w->write_root(root),
+                input: null,
+                path: w.path.clone(),
+                ..
+            }
+            return try w->store_turn(m, body, mut cursor, plan, turn, null)
         }
         checked::ExprKind.Field => {
             if layout == null {
@@ -1894,25 +1916,16 @@ fn (w: mut BodyLowering)->expression(
             w.frames->push(
                 LowerFrame.Field{ occurrence: at, index: node.kind.index, arm: arm, place: place },
             )
-            // A lane or a home of a member reads its own bytes where they
-            // lie: copying the whole record first would copy every member.
-            var in_place: bool = false
-            match layout {
-                Layout.Lane => in_place = true
-                Layout.Object => in_place = true
-                _ => {}
-            }
-            let child = checked::OccId{ index: cursor.next }
-            if place {
-                let base: checked::ValueRow = try value_of(b, body, child)
-                in_place = (
-                    base.backing == checked::Backing.Place || try raw_field_base(b, body, child)
-                )
-            } else if in_place {
-                in_place = (
-                    try w->place_read(m, body, plan, child) || try raw_field_base(b, body, child)
-                )
-            }
+            let in_place: bool = try w->projection_base(
+                m,
+                body,
+                plan,
+                at,
+                cursor.next,
+                layout,
+                place,
+                null,
+            )
             w.frames->push(LowerFrame.Expr{ expr: node.kind.object, place: in_place })
             return null
         }
@@ -2026,7 +2039,7 @@ fn (w: mut BodyLowering)->expression(
             return null
         }
         checked::ExprKind.ArrayFilled => {
-            w.frames->push(LowerFrame.ArrayFill{ occurrence: at })
+            w.frames->push(LowerFrame.ArrayFill{ loc: node.kind.loc, occurrence: at })
             w.frames->push(LowerFrame.Expr{ expr: node.kind.value, place: false })
             return null
         }
@@ -2037,14 +2050,16 @@ fn (w: mut BodyLowering)->expression(
             if run == null || layout == null {
                 return Form.Array.unsupported()
             }
-            var in_place: bool = false
-            if run.inline_count != null {
-                match layout {
-                    Layout.Lane => in_place = try w->place_read(m, body, plan, child)
-                    Layout.Object => in_place = try w->place_read(m, body, plan, child)
-                    _ => {}
-                }
-            }
+            let in_place: bool = try w->projection_base(
+                m,
+                body,
+                plan,
+                at,
+                cursor.next,
+                layout,
+                place,
+                run,
+            )
             w.frames->push(
                 LowerFrame.Item{
                     occurrence: at,
@@ -2064,7 +2079,7 @@ fn (w: mut BodyLowering)->expression(
                     fields: node.kind.fields,
                     arm: null,
                     next: 0,
-                    base: u32(w.fields.len()),
+                    base: w->start_record(node.origin),
                 },
             )
             return null
@@ -2076,7 +2091,7 @@ fn (w: mut BodyLowering)->expression(
                     fields: node.kind.fields,
                     arm: node.kind.index,
                     next: 0,
-                    base: u32(w.fields.len()),
+                    base: w->start_record(node.origin),
                 },
             )
             return null
@@ -2122,38 +2137,49 @@ fn (w: mut BodyLowering)->expression(
                     w->text_compare_turn(b, plan, at, kind, node.kind.lhs, node.kind.rhs)
                     return null
                 }
-                let decl: ?checked::TypeDecl = declaration(m, child.source)
-                if (
-                    (kind == Comparison.Eq || kind == Comparison.Ne)
-                    && !child.source.is_optional()
-                    && !child.source.is_union()
-                    && decl != null
-                    && decl.equality
-                    && decl.eq == null
-                    && tag_only(m, decl)
-                ) {
-                    w.frames->push(
-                        LowerFrame.TagCompare{
-                            occurrence: at,
-                            equal: kind == Comparison.Eq,
-                            right: node.kind.rhs,
-                            left: null,
-                        },
-                    )
+                let op: ast::BinOp = node.kind.op
+                let equal: bool = kind == Comparison.Eq || kind == Comparison.Ne
+                let order: ?u32!PlanFault = w.types.plan.written_order(
+                    m,
+                    op,
+                    checked::ValueType{ source: child.source, mode: child.mode },
+                )
+                if order.error != null {
+                    return LowerFault.BadPlan
+                }
+                if equal && child.source.is_optional() && scalar_lane(child.source.item()) != null {
+                    let key = OptionalTest{
+                        at: at,
+                        type: checked::ValueType{ source: child.source, mode: child.mode },
+                        equal: kind == Comparison.Eq,
+                        right: node.kind.rhs,
+                        loc: node.kind.loc,
+                        ..
+                    }
+                    w.frames->push(LowerFrame.OptionalTest{ turn: key })
                     w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
                     return null
                 }
-                let key: ?OptionalTest = w.types.plan.key_test(
-                    m,
-                    at,
-                    child,
-                    node.kind.op,
-                    node.kind.rhs,
-                    node.kind.loc,
-                    targets,
-                )
-                if key != null {
-                    w.frames->push(LowerFrame.OptionalTest{ turn: key })
+                if order != null || (equal && scalar_lane(child.source) == null) {
+                    if equal && plan.narrow_result_place {
+                        let row: ?checked::Boundary = boundary_at(b.fact_rows(), body.facts, at, 0)
+                        if row != null && row.role == checked::BoundaryRole.NullTest {
+                            let input: checked::ValueRow = try value_of(b, body, row.input)
+                            if try w->wide_tagged(m, plan, input.source) {
+                                return Form.WideTagPlace.unsupported()
+                            }
+                        }
+                    }
+                    let turn = KeyTurn{
+                        at: at,
+                        operand: checked::OccId{ index: cursor.next },
+                        op: op,
+                        order: order,
+                        right: node.kind.rhs,
+                        loc: node.kind.loc,
+                        ..
+                    }
+                    w.frames->push(LowerFrame.KeyCompare{ turn: turn })
                     w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
                     return null
                 }
@@ -2256,9 +2282,6 @@ fn (w: mut BodyLowering)->statement(
     match stmt {
         checked::Stmt.Group => {
             let group: checked::Group = stmt.group
-            if group.fail != null {
-                return Form.Statement.unsupported()
-            }
             w.frames->push(LowerFrame.GroupCap{ at: at, group: group })
             w.frames->push(LowerFrame.Expr{ expr: group.cap, place: false })
         }
@@ -2376,4 +2399,82 @@ fn (w: mut BodyLowering)->actions_at(
         plan,
         DropPoint{ site: site, role: role, ordinal: ordinal, at: at, .. },
     )
+}
+
+// Only the last select operand can still refer to a mutable place.
+fn (w: mut BodyLowering)->select_operand(
+    m: checked::Module,
+    plan: BodyPlan,
+    source: checked::Type,
+    value: Repr,
+) ValueId!LowerFault {
+    match value {
+        Repr.Object => return value.address
+        Repr.Place => {
+            let ty = checked::ValueType{ source: source, .. }
+            let layout: ?Layout = w->value_layout(m, plan, source, ty.mode)
+            if layout == null {
+                return LowerFault.BadPlan
+            }
+            let copy: Repr = try w->snapshot(m, plan, ty, layout, value.address, false)
+            let address: ?ValueId = copy.address()
+            if address == null {
+                return LowerFault.BadFacts
+            }
+            return address
+        }
+        _ => return LowerFault.BadFacts
+    }
+}
+
+// zig: src/core/intrinsic.zig:vectorSelect
+fn (w: mut BodyLowering)->vector_select(
+    result: checked::ValueRow,
+    bits: checked::Type,
+    mask: ValueId,
+    yes: ValueId,
+    no: ValueId,
+) Repr!LowerFault {
+    let lane: ?Lane = scalar_lane(result.source.lane())
+    let bit: ?Lane = scalar_lane(bits.lane())
+    if lane == null || bit == null {
+        return LowerFault.BadFacts
+    }
+    let zero: ValueId = w.graph->constant(bit, 0)
+    let count = u32(result.source.lane_count())
+    let home: ValueId = w.graph->cell(
+        count * lane.bytes(),
+        lane.bytes(),
+        result.source,
+        mode_index(result.mode),
+    )
+    for i in 0..<count {
+        let at: ValueId = w->item_address(mask, i * bit.bytes())
+        let cond: ValueId = w.graph->compare(Comparison.Ne, w->read(bit, at), zero)
+        let offset: u32 = i * lane.bytes()
+        let x: ValueId = w->read(lane, w->item_address(yes, offset))
+        let y: ValueId = w->read(lane, w->item_address(no, offset))
+        let selected: ValueId = w->choose_lane(lane, cond, x, y)
+        w->write(w->item_address(home, offset), selected)
+    }
+    return Repr.Object{ address: home, reusable: false, snapshot: false }
+}
+
+// zig: src/core/intrinsic.zig:choose
+fn (w: mut BodyLowering)->choose_lane(
+    lane: Lane,
+    cond: ValueId,
+    yes: ValueId,
+    no: ValueId,
+) ValueId {
+    let set: BlockId = w.graph->block([])
+    let keep: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([lane])
+    w.graph->end(Term.Branch{ cond: cond, yes: set, no: keep })
+    w.graph->begin(set)
+    w->jump_with(done, yes)
+    w.graph->begin(keep)
+    w->jump_with(done, no)
+    w.graph->begin(done)
+    return ValueId{ index: w.graph.basic(done).params.start }
 }

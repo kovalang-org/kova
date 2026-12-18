@@ -1,0 +1,98 @@
+//! A pass or publication starts a fresh graph over the enclosing function's
+//! facts. Its context restores storage, not a copy of the values in it.
+
+import kova_selfhost::checked
+
+fn (w: mut BodyLowering)->sub_body(
+    m: checked::Module,
+    function: u32,
+    entry: ?u32,
+) Lowered!LowerFault {
+    let b: checked::Bodies = m.bodies
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
+    if f.error != null {
+        return LowerFault.BadPlan
+    }
+    var source: checked::BodyId = f.body
+    w.lexical = entry
+    if entry != null {
+        let lexical: ?LexicalClosure = w.types.plan.closures.rows[usize(entry)].lexical
+        if lexical == null {
+            return LowerFault.BadPlan
+        }
+        source = checked::BodyId{ index: lexical.anon.body.index }
+    }
+    let row: checked::Body = b.body(source)
+    let at: ?checked::FactsId = row.facts
+    if row.erred || at == null {
+        return LowerFault.BadPlan
+    }
+    let rows: checked::FactRows = b.fact_rows()
+    let facts: checked::Facts = rows.facts(at)
+    let template: checked::Template = rows.template(facts.template)
+    return Lowered{
+        stmts: row.stmts,
+        bindings: template.binding_count,
+        formals: template.signature.formals,
+        facts: facts,
+        facts_id: at,
+        end: row.end,
+        occurrences: template.occurrences.count,
+        anons: row.anons,
+    }
+}
+
+// In a pass only present homes and flags follow the cell. A publication instead
+// reserves three words even when the owner home or flag is absent.
+fn (w: mut BodyLowering)->restore_binding(
+    env: mut PassContext,
+    binding: u32,
+    fixed: bool,
+) !LowerFault {
+    let i = usize(binding)
+    if i >= w.cells.len() {
+        return LowerFault.BadFacts
+    }
+    w.cells[i].address = w->context_load(mut env)
+    if w.cells[i].home != null {
+        w.cells[i].home = w->context_load(mut env)
+    } else if fixed {
+        env.offset += 8
+    }
+    if w.capture_flag(binding) != null {
+        w.cells[i].flag = w->context_load(mut env)
+    } else if fixed {
+        env.offset += 8
+    }
+    let parts: ?Run<ValueId> = w.ownership.part_flags.get(binding)
+    if parts != null {
+        for p in 0..<parts.count {
+            w.ownership.flags[usize(parts.start + p)] = w->context_load(mut env)
+        }
+    }
+}
+
+// Run only the frames the sub-body pushed. Its caller owns scope exit.
+fn (w: mut BodyLowering)->run_sub_body(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    base: usize,
+) !LowerFault {
+    var value: ?Repr = null
+    for w.frames.len() > base {
+        let frame: LowerFrame = w.frames->pop(base)
+        if value != null {
+            let v: Repr = value
+            value = null
+            value = try w->resume(m, body, mut cursor, frame, v, plan, targets)
+            continue
+        }
+        value = try w->turn(m, body, mut cursor, frame, plan, targets)
+    }
+    if value != null {
+        panic("a lowered value outlived its sub-body")
+    }
+}

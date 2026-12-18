@@ -397,6 +397,76 @@ fn run_test_image(
     return result
 }
 
+enum WrittenOutcome {
+    Ran {
+        result: host::RunResult,
+    },
+    Failed {
+        why: host::RunError,
+    },
+}
+
+// zig: src/driver/run_tests.zig:runWrittenTest
+fn run_written_test(
+    m: checked::Module,
+    dir: String,
+    i: usize,
+    replay: TestReplay,
+    program_env: []String,
+    slots: own std::Receiver<bool>,
+    cpu: std::Cpu,
+) WrittenOutcome {
+    let row: checked::Test = m.test_rows()[i]
+    let source = String.over(m.text(row.file))
+    let seed: u64 = replay.run.seed ?? test_seed(String.over(m.text(row.name)))
+    var args = List<String>.from(["${dir}/tests", "${i}", "${seed}", "${dir}/panic-${i}"])
+    // A real test runs in its module's directory; a simulated one loads
+    // its world's files from the `testdata` there.
+    var cwd = ""
+    match row.io {
+        checked::TestIo.None => {}
+        checked::TestIo.Real => cwd = package::join(replay.dir, path::dirname(source))
+        checked::TestIo.Simulated => {
+            args->push("${package::join(replay.dir, path::dirname(source))}/testdata")
+        }
+    }
+    let result: host::RunResult!host::RunError = host::run(
+        args,
+        host::RunOptions{ cwd: cwd, env: program_env.clone(), program: true, .. },
+    )
+    slots.receive(cpu)
+    if result.error != null {
+        return WrittenOutcome.Failed{ why: result.error }
+    }
+    return WrittenOutcome.Ran{ result: own result }
+}
+
+// zig: src/driver/run_tests.zig:Runner.work
+fn run_written_tests(
+    m: checked::Module,
+    dir: String,
+    replay: TestReplay,
+    program_env: []String,
+    cpu: std::Cpu,
+) List<WrittenOutcome> {
+    // Each send reserves one CPU until the child exits. A timed watch reaps
+    // all adopted children, so only untimed tests can share this process.
+    let slots = std::Channel<bool>.new(cpu.parallelism())
+    var outcomes = List<WrittenOutcome>.new()
+    taskgroup (cpu) {
+        for i in 0..<m.test_rows().len() {
+            if slots.sender.send(true, cpu).error != null {
+                break
+            }
+            // The group commits results in launch order, not completion order.
+            outcomes->push(
+                spawn run_written_test(m, dir, i, replay, program_env, slots.receiver.clone(), cpu),
+            )
+        }
+    }
+    return outcomes
+}
+
 fn test_temporary(
     m: checked::Module,
     dir: String,
@@ -413,6 +483,11 @@ fn test_temporary(
     var report: String = replay.lead.clone()
     var passes: usize = 0
     let tests: []checked::Test = m.test_rows()
+    let cpu = io.cpu()
+    let outcomes: List<WrittenOutcome> = run_written_tests(m, dir, replay, program_env, cpu)
+    if outcomes.len() != tests.len() {
+        return std::IoError.Cancelled
+    }
     for i, row in tests {
         let name: String = String.over(m.text(row.name))
         let source: String = String.over(m.text(row.file))
@@ -421,32 +496,15 @@ fn test_temporary(
             return print_refusal("test source location", source, io)
         }
         let site = "${source}:${at.line}"
-        let seed: u64 = replay.run.seed ?? test_seed(name)
         let want: ?checked::TestPanics = row.panics
         let note = "${dir}/panic-${i}"
-        var args: List<String> = List<String>.from([file.clone(), "${i}", "${seed}", note.clone()])
-        // A real test runs in its module's directory; a simulated one loads
-        // its world's files from the `testdata` there.
-        var cwd = ""
-        match row.io {
-            checked::TestIo.None => {}
-            checked::TestIo.Real => cwd = package::join(replay.dir, path::dirname(source))
-            checked::TestIo.Simulated => {
-                args->push("${package::join(replay.dir, path::dirname(source))}/testdata")
+        let outcome: WrittenOutcome = outcomes[i]
+        let result: host::RunResult
+        match outcome {
+            WrittenOutcome.Failed => {
+                return print_refusal("written test launch: ${outcome.why}", site, io)
             }
-        }
-        let result: host::RunResult!host::RunError = host::run(
-            args,
-            host::RunOptions{
-                cwd: cwd,
-                env: program_env.clone(),
-                program: true,
-                test_timeout: 60,
-                ..
-            },
-        )
-        if result.error != null {
-            return print_refusal("written test launch: ${result.error}", site, io)
+            WrittenOutcome.Ran => result = outcome.result
         }
         let term: host::Term = result.term
         let success: bool
@@ -500,7 +558,7 @@ fn test_temporary(
             let simulated: bool = row.io == checked::TestIo.Simulated
             let kept: ?u64
             if simulated || replay.run.seed != null {
-                kept = seed
+                kept = replay.run.seed ?? test_seed(name)
             } else {
                 kept = null
             }

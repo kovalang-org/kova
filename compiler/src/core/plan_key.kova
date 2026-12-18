@@ -17,6 +17,7 @@ struct KeyId implements std::Equality, std::Hash {
 enum KeyPlan {
     Direct,
     Generated {
+        index: u32,
         node: u32,
     },
     Written {
@@ -32,8 +33,27 @@ struct KeyRecipe {
     name: String,
 }
 
+// A layout failure ends body planning, but not dependency discovery. The
+// two traversals remember different sets of types for the same image.
+struct RecipeIndex<K: std::Hash & std::Equality, V> {
+    ops: Map<K, V> = Map<K, V>.new(),
+    discovered: Set<K> = Set<K>.new(),
+    unresolved: List<RecipeEdgeGap> = List<RecipeEdgeGap>.new(),
+}
+
+struct RecipeEdgeGap {
+    entry: String,
+    reason: String,
+}
+
+fn (book: mut RecipeIndex<K, V>)->clear() {
+    book.ops->clear()
+    book.discovered->clear()
+    book.unresolved->clear()
+}
+
 struct KeyPlans {
-    known: Map<KeyId, KeyPlan> = Map<KeyId, KeyPlan>.new(),
+    known: RecipeIndex<KeyId, KeyPlan> = RecipeIndex<KeyId, KeyPlan>{ .. },
     recipes: List<KeyRecipe> = List<KeyRecipe>.new(),
 }
 
@@ -42,6 +62,7 @@ enum KeyFrame {
         type: checked::Type,
     },
     Finish {
+        type: checked::Type,
         parent: ?u32,
         tag: bool,
         mix: bool,
@@ -52,12 +73,27 @@ fn (op: KeyOp).key_id(type: checked::Type) KeyId {
     return KeyId{ source: type.word(), hash: op == KeyOp.Hash }
 }
 
+// zig: plan.zig:requireKey
 fn (p: mut Plan)->key_plan(m: checked::Module, op: KeyOp, type: checked::Type) KeyPlan!PlanFault {
+    let result: KeyPlan = try p->intern_key(m, op, type)
+    match result {
+        KeyPlan.Generated => {
+            if !p.recipe_walk->settle(result.node) {
+                return KeyPlan.Missing
+            }
+        }
+        _ => {}
+    }
+    return result
+}
+
+// zig: plan.zig:internKey
+fn (p: mut Plan)->intern_key(m: checked::Module, op: KeyOp, type: checked::Type) KeyPlan!PlanFault {
     if op == KeyOp.Equal && primitive_equality(type) {
         return KeyPlan.Direct
     }
     let id: KeyId = op.key_id(type)
-    let known: ?KeyPlan = p.keys.known.get(id)
+    let known: ?KeyPlan = p.keys.known.ops.get(id)
     if known != null {
         return known
     }
@@ -72,16 +108,20 @@ fn (p: mut Plan)->key_plan(m: checked::Module, op: KeyOp, type: checked::Type) K
     for let frame = work->pop() {
         match frame {
             KeyFrame.Enter => {
+                let current: ?u32 = parent
+                if current != null && !p.recipe_walk.nodes[usize(current)].valid {
+                    continue
+                }
                 let input: checked::Type = frame.type
                 if op == KeyOp.Equal && primitive_equality(input) {
                     continue
                 }
                 let key: KeyId = op.key_id(input)
-                let found: ?KeyPlan = p.keys.known.get(key)
+                let found: ?KeyPlan = p.keys.known.ops.get(key)
                 if found != null {
                     match found {
                         KeyPlan.Generated => p.recipe_walk->link(parent, found.node)
-                        KeyPlan.Missing => return p.unported(PlanForm.Key)
+                        KeyPlan.Missing => p.recipe_walk->missing_child(parent)
                         _ => {}
                     }
                     continue
@@ -93,16 +133,21 @@ fn (p: mut Plan)->key_plan(m: checked::Module, op: KeyOp, type: checked::Type) K
                         parent = next.node
                     }
                     KeyPlan.Missing => {
-                        if key != id {
-                            return p.unported(PlanForm.Key)
-                        }
+                        p.recipe_walk->missing_child(parent)
+                        try p->discover_key(m, op, input, hashing)
                     }
                     _ => {}
                 }
-                p.keys.known->put(key, next)
+                p.keys.known.ops->put(key, next)
             }
             KeyFrame.Finish => {
-                if hashing != null {
+                let current: ?u32 = parent
+                if current == null {
+                    return p.bad()
+                }
+                if !p.recipe_walk.nodes[usize(current)].valid {
+                    try p->discover_key(m, op, frame.type, hashing)
+                } else if hashing != null {
                     if frame.tag {
                         p->request(hashing.int)
                     }
@@ -114,7 +159,7 @@ fn (p: mut Plan)->key_plan(m: checked::Module, op: KeyOp, type: checked::Type) K
             }
         }
     }
-    let result: ?KeyPlan = p.keys.known.get(id)
+    let result: ?KeyPlan = p.keys.known.ops.get(id)
     if result == null {
         return p.bad()
     }
@@ -125,6 +170,7 @@ fn primitive_equality(type: checked::Type) bool {
     return type == checked::STRING || scalar_lane(type) != null
 }
 
+// zig: plan.zig:planKey
 fn (p: mut Plan)->key_operation(
     m: checked::Module,
     op: KeyOp,
@@ -170,12 +216,7 @@ fn (p: mut Plan)->key_operation(
             }
         }
         if run == null {
-            let written: ?u32
-            if hashing_key {
-                written = decl.hash
-            } else {
-                written = decl.eq
-            }
+            let written: ?u32 = op.user_key(decl)
             if written != null {
                 p->request(written)
                 let arity: u32
@@ -242,7 +283,7 @@ fn (p: mut Plan)->key_operation(
             for variant in m.variant_run(variants) {
                 key_fields(m, variant.fields, mut work)
             }
-            if work.len() == children_start && !hashing_key {
+            if !hashing_key && tag_only(m, decl) {
                 return KeyPlan.Direct
             }
             tag = hashing_key
@@ -263,10 +304,11 @@ fn (p: mut Plan)->key_operation(
     var name: String = "${operation}."
     try p.spell_type(m, mut name, type)
     let node: u32 = p.recipe_walk->reserve()
+    let index = u32(p.keys.recipes.len())
     p.keys.recipes->push(KeyRecipe{ node: node, type: type, op: op, name: own name })
-    work->push(KeyFrame.Finish{ parent: parent, tag: tag, mix: mix })
+    work->push(KeyFrame.Finish{ type: type, parent: parent, tag: tag, mix: mix })
     work[children_start..]->reverse()
-    return KeyPlan.Generated{ node: node }
+    return KeyPlan.Generated{ index: index, node: node }
 }
 
 fn derived_key(decl: checked::TypeDecl, op: KeyOp) bool {
@@ -294,6 +336,7 @@ fn (p: Plan).packed_hash_array(m: checked::Module, source: checked::Type) bool!P
     return item.is_int() || item == checked::BOOL
 }
 
+// zig: values.zig:KeyOp.admits
 fn (p: Plan).key_admits(
     m: checked::Module,
     key: KeyPlan,
@@ -304,8 +347,134 @@ fn (p: Plan).key_admits(
         KeyPlan.Direct => return try p.value_layout(m, operand) != null
         KeyPlan.Written => return try p.read_argument_covered(m, key.formal, operand, home)
         KeyPlan.Generated => {
-            return try p.installs(m, checked::ValueType{ source: operand.source, .. }, operand)
+            return (
+                p.recipe_walk.nodes[usize(key.node)].valid
+                && try p.installs(m, checked::ValueType{ source: operand.source, .. }, operand)
+            )
         }
         KeyPlan.Missing => return false
+    }
+}
+
+// zig: plan.zig:discoverKey
+fn (p: mut Plan)->discover_key(
+    m: checked::Module,
+    op: KeyOp,
+    ty: checked::Type,
+    hashes: ?checked::Hashing,
+) !PlanFault {
+    let id: KeyId = op.key_id(ty)
+    if p.keys.known.discovered.contains(id) {
+        return
+    }
+    p.keys.known.discovered->add(id)
+    if op == KeyOp.Hash {
+        if hashes == null {
+            var entry: String = ""
+            try p.key_type(m, mut entry, ty)
+            p.keys.known.unresolved->push(
+                RecipeEdgeGap{ entry: own entry, reason: "std hash bindings absent" },
+            )
+            return
+        }
+        if ty == checked::STRING {
+            p->request(hashes.string)
+            return
+        }
+        if ty.is_int() || ty == checked::BOOL {
+            p->request(hashes.int)
+            return
+        }
+    } else if ty == checked::VOID || primitive_equality(ty) {
+        return
+    }
+    if ty.is_optional() || (op == KeyOp.Equal && ty.is_union()) {
+        try p->discover_key_recipe(m, op, ty)
+        if ty.is_optional() {
+            return try p->discover_key(m, op, ty.item(), hashes)
+        }
+        try p->discover_key(m, op, ty.union_value(), hashes)
+        return try p->discover_key(m, op, ty.union_error(), hashes)
+    }
+    let named: ?u32 = ty.named_index()
+    if named == null {
+        return
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let hook: ?u32 = op.user_key(decl)
+    if hook != null {
+        p->request(hook)
+        return
+    }
+    if op == KeyOp.Equal {
+        let item: ?checked::Type = decl.slice
+        if item != null {
+            return try p->discover_key(m, op, item, hashes)
+        }
+        if (
+            !decl.equality
+            || decl.pointee != null
+            || decl.c_record != null
+            || decl.list != null
+            || decl.c_signature != null
+            || decl.export_fn != null
+        ) {
+            return
+        }
+    } else if !decl.derived_hash {
+        return
+    }
+    try p->discover_key_recipe(m, op, ty)
+    if decl.array == 0 {
+        return
+    }
+    if op == KeyOp.Hash && hashes != null && decl.array != null && try p.packed_hash_array(m, ty) {
+        p->request(hashes.string)
+        return
+    }
+    let arms: ?checked::Run<checked::Variant> = decl.variants
+    if arms != null {
+        if op == KeyOp.Hash && hashes != null && arms.count != 0 {
+            p->request(hashes.int)
+        }
+        for arm in m.variant_run(arms) {
+            try p->discover_key_fields(m, op, arm.fields, hashes)
+        }
+    } else {
+        try p->discover_key_fields(m, op, decl.fields, hashes)
+    }
+}
+
+// zig: plan.zig:userKey
+fn (op: KeyOp).user_key(decl: checked::TypeDecl) ?u32 {
+    if op == KeyOp.Hash {
+        return decl.hash
+    }
+    return decl.eq
+}
+
+fn (p: mut Plan)->discover_key_recipe(m: checked::Module, op: KeyOp, ty: checked::Type) !PlanFault {
+    var entry: String = "key:"
+    if op == KeyOp.Hash {
+        entry->append("hash:")
+    } else {
+        entry->append("equal:")
+    }
+    try p.key_type(m, mut entry, ty)
+    p.discovery->push(own entry)
+}
+
+// zig: plan.zig:discoverKeyFields
+fn (p: mut Plan)->discover_key_fields(
+    m: checked::Module,
+    op: KeyOp,
+    fields: checked::Run<checked::Field>,
+    hashes: ?checked::Hashing,
+) !PlanFault {
+    if op == KeyOp.Hash && hashes != null && fields.count != 0 {
+        p->request(hashes.mix)
+    }
+    for field in m.field_run(fields) {
+        try p->discover_key(m, op, field.type, hashes)
     }
 }

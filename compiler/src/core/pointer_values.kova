@@ -51,11 +51,13 @@ fn (w: mut BodyLowering)->pointer_turn(
                 return Form.Ownership.unsupported()
             }
             w.frames->push(
-                LowerFrame.PointerRead{
-                    occurrence: at,
-                    item: item,
-                    loc: node.origin,
-                    place: place,
+                LowerFrame.PointerMemory{
+                    turn: PointerMemory.Read{
+                        site: at,
+                        item: item,
+                        loc: node.origin,
+                        place: place,
+                    },
                 },
             )
             operand = kind.operand
@@ -120,20 +122,8 @@ fn (w: mut BodyLowering)->pointer_resume(
             } else if turn.place {
                 result = Repr.Place{ address: address }
             } else {
-                result = try w->pointer_load(m, body, plan, at, turn.item, address, false)
+                result = try w->raw_item_read(m, body, plan, at, turn.item, address)
             }
-        }
-        LowerFrame.PointerRead => {
-            at = frame.occurrence
-            w->pointer_access(m.bodies, plan, frame.loc)
-            let address: ValueId = try value.lane()
-            if frame.place {
-                result = Repr.Place{ address: address }
-            } else {
-                result = try w->pointer_load(m, body, plan, at, frame.item, address, true)
-                w->remember_pointee(at, address)
-            }
-            try w->actions(m, body, at, checked::PointRole.Take, plan, null)
         }
         _ => return LowerFault.BadFacts
     }
@@ -158,14 +148,7 @@ fn (w: mut BodyLowering)->pointer_load(
         && fact.source == item
         && w.types->layout(m, fact.source, fact.mode) == Layout.Lane{ lane: Lane.Bool }
     ) {
-        // A raw byte from C need not already be a canonical bool.
-        let byte: ValueId = w->read(STATUS, address)
-        let zero: ValueId = w.graph->emit(STATUS, Op.Iconst{ bits: 0 })
-        let value: ValueId = w.graph->emit(
-            Lane.Bool,
-            Op.Compare{ kind: Comparison.Ne, pair: [byte, zero] },
-        )
-        return Repr.Lane{ value: value }
+        return Repr.Lane{ value: w->read_c_bool(address) }
     }
     // A raw source must be read now: never offer it to snapshot forwarding.
     return try w->read_item(m, plan, wanted, stored, address, false)
@@ -233,4 +216,81 @@ fn (w: mut BodyLowering)->pointer_retype(
 fn raw_pointer(m: checked::Module, ty: checked::Type) bool {
     let decl: ?checked::TypeDecl = declaration(m, ty)
     return !ty.is_optional() && !ty.is_union() && decl != null && decl.pointee != null
+}
+
+// zig: values.zig:readCBool
+fn (w: mut BodyLowering)->read_c_bool(address: ValueId) ValueId {
+    let byte: ValueId = w->read(STATUS, address)
+    let zero: ValueId = w.graph->constant(STATUS, 0)
+    return w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Ne, pair: [byte, zero] })
+}
+
+// zig: values.zig:cPointerLane
+fn (w: mut BodyLowering)->c_pointer_lane(input: Repr) ValueId!LowerFault {
+    match input {
+        Repr.Absent => return w.graph->emit(Lane.Ptr, Op.Pnull)
+        Repr.Lane => return input.value
+        Repr.Object => return w->read(Lane.Ptr, input.address)
+        _ => return LowerFault.BadFacts
+    }
+}
+
+// zig: values.zig:fromCPointer
+fn (w: mut BodyLowering)->from_c_pointer(
+    m: checked::Module,
+    ty: checked::ValueType,
+    pointer: ValueId,
+) Repr!LowerFault {
+    let passing: ?PointerHold!PlanFault = w.types.plan.c_pointer(m, ty)
+    if passing.error != null || passing == null {
+        return LowerFault.BadPlan
+    }
+    if passing == PointerHold.Lane {
+        return Repr.Lane{ value: pointer }
+    }
+    let extent: Extent = try w->pointer_extent(m, ty)
+    let home: ValueId = w.graph->storage(extent.size, extent.alignment)
+    w->write(home, pointer)
+    return Repr.Object{ address: home, reusable: false, snapshot: false }
+}
+
+// zig: values.zig:foreignArgument
+fn (w: mut BodyLowering)->foreign_lane(row: checked::Boundary, input: ?Repr) ValueId!LowerFault {
+    if row.role != checked::BoundaryRole.ForeignArgument || row.write_back {
+        return LowerFault.BadFacts
+    }
+    let how: ?checked::ForeignOperand = row.foreign
+    if how == checked::ForeignOperand.NullPointer {
+        if (
+            row.adjustment != checked::Adjustment.Pass
+            || row.input != checked::ROOT
+            || input != null
+        ) {
+            return LowerFault.BadFacts
+        }
+        return w.graph->emit(Lane.Ptr, Op.Pnull)
+    }
+    if input == null {
+        return LowerFault.BadFacts
+    }
+    if how == checked::ForeignOperand.Value && row.adjustment == checked::Adjustment.Copy {
+        return try input.lane()
+    }
+    if how == checked::ForeignOperand.Pointer && row.adjustment == checked::Adjustment.Pass {
+        return try w->c_pointer_lane(input)
+    }
+    return LowerFault.BadFacts
+}
+
+// zig: values.zig:promote
+fn (w: mut BodyLowering)->promote(value: ValueId) ValueId {
+    let from: Lane = w.graph.lane(value)
+    let to: Lane = from.promoted()
+    if from == to {
+        return value
+    }
+    if to.is_float() {
+        return w.graph->emit(to, Op.NumericConvert{ value: value, checked_at: null })
+    }
+    return w.graph->emit(to, Op.Convert{ value: value })
 }

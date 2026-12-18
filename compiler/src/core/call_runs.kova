@@ -17,6 +17,7 @@ fn (w: mut BodyLowering)->record_run_backing(
     w.ownership.run_backing->put(place.index, RunBacking{ allocation: allocation })
 }
 
+// zig: translate.zig:acquireListBackings
 fn (w: mut BodyLowering)->acquire_list_backing(
     m: checked::Module,
     body: Lowered,
@@ -31,7 +32,7 @@ fn (w: mut BodyLowering)->acquire_list_backing(
         match items {
             checked::ItemAdaptation.List => {
                 let owner: ?checked::OccId = list_backing_owner(rows, body.facts, site, items.items)
-                if owner == null || items.items.record != null {
+                if owner == null {
                     return LowerFault.BadFacts
                 }
                 let value: checked::ValueRow = try value_of(m.bodies, body, owner)
@@ -41,20 +42,22 @@ fn (w: mut BodyLowering)->acquire_list_backing(
                 if home == null || home.address == null {
                     return LowerFault.BadFacts
                 }
-                if decl == null || decl.fields.count != 4 || run == null || run.stride == null {
-                    return Form.Layout.unsupported()
+                if decl == null || run == null || run.stride == null {
+                    return LowerFault.BadPlan
                 }
-                let gap_index: ?u32 = field_named(m, decl, "gap")
-                if gap_index == null {
-                    return Form.Layout.unsupported()
-                }
-                let gap: ?Member = w.types->field(m, value.source, gap_index)
-                if gap == null || gap.type != checked::USIZE || gap.boxed {
-                    return Form.Layout.unsupported()
+                let gap: u32
+                if decl.fields.count == 4 {
+                    let member: ?Member = w.types->field(m, value.source, 3)
+                    if member == null {
+                        return LowerFault.BadPlan
+                    }
+                    gap = member.offset
+                } else {
+                    gap = run.count_offset
                 }
                 // The descriptor can begin in the middle of the allocation.
                 let start: ValueId = w->run_items(run, home.address)
-                let skipped: ValueId = w->read(WORD, w->item_address(home.address, gap.offset))
+                let skipped: ValueId = w->read(WORD, w->item_address(home.address, gap))
                 let zero: ValueId = w.graph->constant(WORD, 0)
                 let back: ValueId = w->arithmetic(WORD, Arithmetic.Sub, [zero, skipped])
                 let allocation: ValueId = w->offset_item(start, back, run.stride)
@@ -65,6 +68,7 @@ fn (w: mut BodyLowering)->acquire_list_backing(
     }
 }
 
+// zig: translate.zig:snapshotRun
 fn (w: mut BodyLowering)->snapshot_run(
     m: checked::Module,
     body: Lowered,
@@ -75,53 +79,25 @@ fn (w: mut BodyLowering)->snapshot_run(
     value: Repr,
     place: checked::PlaceId,
 ) ValueId!LowerFault {
-    let storage: ?checked::Storage = m.bodies.fact_rows().storage_at(body.facts, place)
-    if (
-        storage == null
-        || storage.begin.site != row.input
-        || storage.begin.role != checked::PointRole.Acquisition
-    ) {
-        return LowerFault.BadFacts
-    }
-    let how: checked::Acquisition = storage.acquisition
-    match how {
-        checked::Acquisition.SnapshotBacking => {
-            if how.site != row.input {
-                return LowerFault.BadFacts
-            }
-        }
-        _ => return LowerFault.BadFacts
-    }
     let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
     let home: ?ValueId = value.address()
-    if (
-        row.adjustment != checked::Adjustment.Take
-        || mode != checked::Mode.ItemRun
-        || run == null
-        || run.inline_count != null
-        || home == null
-    ) {
-        return Form.CallOperand.unsupported()
-    }
-    let callee: ?u32 = call.direct
-    if callee == null {
-        return Form.CallOperand.unsupported()
-    }
-    let func: checked::Function!PlanFault = w.types.plan.function_row(m, callee)
-    if func.error != null {
-        return Form.CallOperand.unsupported()
-    }
     let layout: ?Layout = w.types->layout(m, input.source, mode)
-    if layout == null || try w.owning_drop_type(m, run.item) {
-        return Form.Layout.unsupported()
+    if run == null || home == null || layout == null {
+        return LowerFault.BadPlan
     }
     let count: ValueId = w->run_count(run, home)
     let from: ValueId = w->run_items(run, home)
     let to: ValueId
-    if (
-        borrows_text_bytes(m.bodies, body, call, row)
-        || borrows_run(m, func, row.ordinal, run.item.source)
-    ) {
+    var borrow: bool = borrows_text_bytes(m.bodies, body, call, row)
+    let callee: ?u32 = call.direct
+    if !borrow && callee != null && call.iterate == null {
+        let func: checked::Function!PlanFault = w.types.plan.function_row(m, callee)
+        if func.error != null {
+            return LowerFault.BadPlan
+        }
+        borrow = borrows_run(m, func, row.ordinal, run.item.source)
+    }
+    if borrow {
         to = from
         try w->record_run_backing(place, null)
     } else {
@@ -141,6 +117,7 @@ fn (w: mut BodyLowering)->snapshot_run(
 
 // With no later operand and no user callback between reads, these std
 // callees can consume a snapshot in place. The checker excludes overlaps.
+// zig: translate.zig:borrowsRun
 fn borrows_run(m: checked::Module, f: checked::Function, ordinal: u32, item: checked::Type) bool {
     if !f.in_std || ordinal + 1 != f.params {
         return false
@@ -161,6 +138,7 @@ fn borrows_run(m: checked::Module, f: checked::Function, ordinal: u32, item: che
 
 // Literal bytes are static. The checked home of a freshly evaluated String
 // keeps its bytes alive through a synchronous call, including later operands.
+// zig: translate.zig:borrowsText
 fn borrows_text_bytes(
     b: checked::Bodies,
     body: Lowered,
@@ -175,7 +153,11 @@ fn borrows_text_bytes(
                 checked::ExprKind.String => return true
                 _ => {
                     let text = checked::OccId{ index: row.input.index + 1 }
-                    return b.fact_rows().temporary_home(body.facts, text) != null
+                    return (
+                        call.direct != null
+                        && call.iterate == null
+                        && b.fact_rows().temporary_home(body.facts, text) != null
+                    )
                 }
             }
         }

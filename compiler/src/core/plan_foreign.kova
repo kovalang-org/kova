@@ -1,34 +1,51 @@
-//! C entry and import discovery. Scalar and pointer prototypes use the
+//! C entry and import discovery. C prototypes use the
 //! declaration's lanes, including C's signedness and fixed variadic prefix.
 
+import std
+import std::path
+import kova_selfhost::abi
 import kova_selfhost::c_table
 import kova_selfhost::checked
+import kova_selfhost::image
+import kova_selfhost::std_assets
 
 struct ForeignImportPlan {
-    symbol: checked::Text,
+    symbol: String,
     bridge: bool,
     std_header: ?checked::Text,
-    shape: ?u32,
-    used: bool = false,
+    shape: ?u32 = null,
+    ordinal: ?u32 = null,
+    proto: ?ForeignPrototype = null,
+    ambiguous: bool = false,
+    through_pointer: bool = false,
 }
 
-struct ForeignCallbackPlan {
+pub const CALLBACK_SCOPE: String = "core C callback"
+
+pub struct ForeignCallbackPlan {
     symbol: checked::Text,
     function: u32,
-    shape: u32,
+    pub forward: ?u32 = null,
+    pub shape: u32,
 }
 
 struct ForeignPlans {
+    recipes: usize = 0,
     by_name: Map<String, u32> = Map<String, u32>.new(),
     declarations: List<ForeignImportPlan> = List<ForeignImportPlan>.new(),
     imports: List<u32> = List<u32>.new(),
     exports: List<u32> = List<u32>.new(),
     callbacks: List<ForeignCallbackPlan> = List<ForeignCallbackPlan>.new(),
-    addresses: Set<String> = Set<String>.new(),
+    addresses: Map<String, ForeignAddress> = Map<String, ForeignAddress>.new(),
+    bridges: Map<String, ForeignBridge> = Map<String, ForeignBridge>.new(),
+    lanes: List<?Lane> = List<?Lane>.new(),
     callback_targets: Set<u32> = Set<u32>.new(),
 }
 
 fn (f: mut ForeignPlans)->clear() {
+    f.recipes = 0
+    f.bridges->clear()
+    f.lanes->clear()
     f.by_name->clear()
     f.declarations->clear()
     f.imports->clear()
@@ -40,6 +57,7 @@ fn (f: mut ForeignPlans)->clear() {
 
 fn (p: mut Plan)->c_declarations(m: checked::Module, tables: []c_table::Table) !PlanFault {
     for header in m.header_rows() {
+        p->bridges(m, tables, header)
         let std_header: ?checked::Text
         if header.in_std {
             std_header = header.shown
@@ -51,14 +69,14 @@ fn (p: mut Plan)->c_declarations(m: checked::Module, tables: []c_table::Table) !
             let previous: ?u32 = p.foreign.by_name.get(name)
             if previous != null {
                 // A second declaration makes the key ambiguous.
-                p.foreign.declarations[usize(previous)].shape = null
+                p.foreign.declarations[usize(previous)].ambiguous = true
                 continue
             }
             let at = u32(p.foreign.declarations.len())
             p.foreign.by_name->put(name.clone(), at)
             let declared: ?checked::ForeignDeclaration = decl.declaration
             let bridge: bool = decl.wraps != null
-            let shape: ?u32
+            let shape: ?ForeignPrototype
             if (
                 declared == null
                 || (!header.in_std && !p.settings.system_link)
@@ -70,10 +88,10 @@ fn (p: mut Plan)->c_declarations(m: checked::Module, tables: []c_table::Table) !
             }
             p.foreign.declarations->push(
                 ForeignImportPlan{
-                    symbol: decl.symbol,
+                    symbol: String.over(m.text(decl.symbol)).clone(),
                     bridge: bridge,
                     std_header: std_header,
-                    shape: shape,
+                    proto: shape,
                     ..
                 },
             )
@@ -85,7 +103,7 @@ fn (p: mut Plan)->c_declaration_shape(
     m: checked::Module,
     tables: []c_table::Table,
     prototype: checked::PrototypeRef,
-) ?u32!PlanFault {
+) ?ForeignPrototype!PlanFault {
     match prototype {
         checked::PrototypeRef.Row => {
             let decl: checked::Prototype = m.prototype(prototype.id)
@@ -104,68 +122,291 @@ fn (p: mut Plan)->c_declaration_shape(
                 return p.bad()
             }
             let decl: c_table::Function = table.functions()[at].value
-            let sig: c_table::Signature = table.signature(decl.signature)
-            if decl.old_style || sig.convention {
+            if decl.old_style {
                 return null
             }
-            var args = List<Lane>.new()
-            for param in table.parameters(sig.params) {
-                let lane: ?Lane = table_c_lane(table.type_at(param))
-                if lane == null {
-                    return null
-                }
-                args->push(lane)
-            }
-            let result: c_table::Ctype = table.type_at(sig.result)
-            let out: ?Lane = table_c_lane(result)
-            match result {
-                c_table::Ctype.Void => {}
-                _ => {
-                    if out == null {
-                        return null
-                    }
-                }
-            }
-            return p->c_shape(args[0..], out, sig.variadic)
+            return p->table_signature(table, table.signature(decl.signature))
         }
     }
 }
 
-fn (p: mut Plan)->c_signature_shape(m: checked::Module, sig: checked::FnType) ?u32 {
+fn (p: mut Plan)->table_signature(
+    table: c_table::Table,
+    sig: c_table::Signature,
+) ?ForeignPrototype {
     if sig.convention {
         return null
     }
-    var args = List<Lane>.new()
-    for param in m.foreign_type_run(sig.params) {
-        let lane: ?Lane = checked_c_lane(param)
-        if lane == null {
-            return null
+    let start = u32(p.foreign.lanes.len())
+    for param in table.parameters(sig.params) {
+        let ty: c_table::Ctype = table.type_at(param)
+        let lane: ?Lane = table_c_lane(ty)
+        match ty {
+            c_table::Ctype.Record => {}
+            _ => {
+                if lane == null {
+                    return null
+                }
+            }
         }
-        args->push(lane)
+        p.foreign.lanes->push(lane)
     }
-    let result: checked::ForeignType = sig.result
-    let out: ?Lane = checked_c_lane(result)
+    let result: c_table::Ctype = table.type_at(sig.result)
+    let out: ?Lane = table_c_lane(result)
+    var record: bool = false
     match result {
-        checked::ForeignType.Void => {}
+        c_table::Ctype.Void => {}
+        c_table::Ctype.Record => record = true
         _ => {
             if out == null {
                 return null
             }
         }
     }
-    return p->c_shape(args[0..], out, sig.variadic)
+    return ForeignPrototype{
+        params: Run<?Lane>{ start: start, count: u32(p.foreign.lanes.len()) - start },
+        result: out,
+        record_result: record,
+        variadic: sig.variadic,
+    }
 }
 
-fn (p: mut Plan)->c_shape(args: []Lane, result: ?Lane, variadic: bool) u32 {
-    let params = Run<Lane>{ start: u32(p.shapes.lanes.len()), count: u32(args.len()) }
-    p.shapes.lanes->append(args)
+fn (p: mut Plan)->c_signature_shape(m: checked::Module, sig: checked::FnType) ?ForeignPrototype {
+    if sig.convention {
+        return null
+    }
+    let start = u32(p.foreign.lanes.len())
+    for param in m.foreign_type_run(sig.params) {
+        let lane: ?Lane = checked_c_lane(param)
+        match param {
+            checked::ForeignType.Record => {}
+            _ => {
+                if lane == null {
+                    return null
+                }
+            }
+        }
+        p.foreign.lanes->push(lane)
+    }
+    let out: ?Lane = checked_c_lane(sig.result)
+    var record: bool = false
+    match sig.result {
+        checked::ForeignType.Void => {}
+        checked::ForeignType.Record => record = true
+        _ => {
+            if out == null {
+                return null
+            }
+        }
+    }
+    return ForeignPrototype{
+        params: Run<?Lane>{ start: start, count: u32(p.foreign.lanes.len()) - start },
+        result: out,
+        record_result: record,
+        variadic: sig.variadic,
+    }
+}
+
+pub enum ForeignOperand {
+    Scalar {
+        lane: Lane,
+    },
+    Record {
+        source: checked::Type,
+    },
+}
+
+// zig: foreign.zig:prototype
+fn (p: mut Plan)->prototype(
+    m: checked::Module,
+    proto: ?ForeignPrototype,
+    typed: ForeignTypes,
+) ?u32!PlanFault {
+    if proto == null {
+        return null
+    }
+    var operands = List<ForeignOperand>.new()
+    for i, lane in p.foreign.lanes[usize(proto.params.start)..<proto.params.end()] {
+        if lane != null {
+            operands->push(ForeignOperand.Scalar{ lane: lane })
+        } else {
+            if i >= typed.params.len() {
+                return null
+            }
+            let source: ?checked::Type = typed.params[i]
+            if source == null {
+                return null
+            }
+            operands->push(ForeignOperand.Record{ source: source })
+        }
+    }
+    let lane: ?Lane = proto.result
+    let result: ?ForeignOperand
+    if proto.record_result {
+        let t: ?checked::Type = typed.result
+        if t == null {
+            return null
+        }
+        result = ForeignOperand.Record{ source: t }
+    } else if lane != null {
+        result = ForeignOperand.Scalar{ lane: lane }
+    } else {
+        result = null
+    }
+    return try p->c_shape(m, operands[0..], result, proto.variadic)
+}
+
+// zig: foreign.zig:cShape
+fn (p: mut Plan)->c_shape(
+    m: checked::Module,
+    operands: []ForeignOperand,
+    result: ?ForeignOperand,
+    variadic: bool,
+) ?u32!PlanFault {
+    let params = Run<Lane>{ start: u32(p.shapes.lanes.len()), count: u32(operands.len()) }
+    var shape = Shape{ params: params, foreign: true, variadic: variadic, .. }
+    for i, operand in operands {
+        match operand {
+            ForeignOperand.Scalar => p.shapes.lanes->push(operand.lane)
+            ForeignOperand.Record => {
+                let v: ?abi::Value = try p->record_value(m, operand.source)
+                if v == null {
+                    return null
+                }
+                if shape.records == null {
+                    shape.records = Run<?abi::Value>{
+                        start: u32(p.shapes.records.len()),
+                        count: params.count,
+                    }
+                    for _ in 0..<operands.len() {
+                        p.shapes.records->push(null)
+                    }
+                }
+                p.shapes.records[p.shapes.records.len() - operands.len() + i] = v
+                p.shapes.lanes->push(Lane.Ptr)
+            }
+        }
+    }
+    if result != null {
+        match result {
+            ForeignOperand.Scalar => shape.result = result.lane
+            ForeignOperand.Record => {
+                shape.record_result = try p->record_value(m, result.source)
+                if shape.record_result == null {
+                    return null
+                }
+                shape.result = Lane.Ptr
+            }
+        }
+    }
     let id = u32(p.shapes.rows.len())
-    p.shapes.rows->push(
-        Shape{ params: params, result: result, foreign: true, variadic: variadic, .. },
-    )
+    p.shapes.rows->push(shape)
     return id
 }
 
+// zig: foreign.zig:exportShape
+pub fn (p: mut Plan)->export_shape(
+    m: checked::Module,
+    f: checked::Function,
+    private: Shape,
+    result_home: bool,
+    operands: []ForeignOperand,
+) ?u32!PlanFault {
+    let decl: ?checked::Export = f.exported
+    if decl == null {
+        return null
+    }
+    let result: ?ForeignOperand
+    let lane: ?Lane = private.result
+    if decl.ret != checked::ExportRet.Value {
+        result = ForeignOperand.Scalar{ lane: Lane.Ptr }
+    } else if result_home {
+        let t: ?checked::Type = f.ret
+        if t == null {
+            return null
+        }
+        result = ForeignOperand.Record{ source: t }
+    } else if lane != null {
+        result = ForeignOperand.Scalar{ lane: lane }
+    } else {
+        result = null
+    }
+    return try p->c_shape(m, operands, result, false)
+}
+
+// zig: foreign.zig:value
+fn (p: Plan).c_value(m: checked::Module, source: checked::Type) ForeignOperand!PlanFault {
+    let ty = checked::ValueType{ source: source, .. }
+    if try p.c_pointer(m, ty) != null {
+        return ForeignOperand.Scalar{ lane: Lane.Ptr }
+    }
+    let lane: ?Lane = try p.entry_lane(m, ty)
+    if lane != null {
+        return ForeignOperand.Scalar{ lane: lane }
+    }
+    // c_shape validates every record with record_value.
+    return ForeignOperand.Record{ source: source }
+}
+
+// zig: foreign.zig:exportType
+fn (p: mut Plan)->export_type(m: checked::Module, sig: checked::ExportFn) ?u32!PlanFault {
+    if sig.ret_kind != checked::ExportRet.Value {
+        return null
+    }
+    var operands = List<ForeignOperand>.new()
+    let params: []checked::FuncParam = m.func_param_run(sig.params)
+    for i, kind in m.export_param_run(sig.kinds) {
+        match kind.kind {
+            checked::ExportKind.Value => operands->push(try p.c_value(m, params[i].type))
+            checked::ExportKind.Pointer, checked::ExportKind.Handle, checked::ExportKind.Raw => {
+                operands->push(ForeignOperand.Scalar{ lane: Lane.Ptr })
+            }
+            checked::ExportKind.String, checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
+                operands->push(ForeignOperand.Scalar{ lane: Lane.Ptr })
+                operands->push(ForeignOperand.Scalar{ lane: WORD })
+            }
+        }
+    }
+    let t: ?checked::Type = sig.ret
+    let result: ?ForeignOperand
+    if t != null {
+        result = try p.c_value(m, t)
+    } else {
+        result = null
+    }
+    return try p->c_shape(m, operands[0..], result, false)
+}
+
+// zig: plan.zig:pointerPrototype
+fn (p: mut Plan)->pointer_prototype(
+    m: checked::Module,
+    facts: checked::Facts,
+    site: checked::OccId,
+    target: checked::PointerTarget,
+    args: checked::Run<checked::ForeignArg>,
+) ?u32!PlanFault {
+    match target {
+        checked::PointerTarget.ExportFn => return try p->export_type(m, m.export_fn(target.type))
+        checked::PointerTarget.Side => {
+            var found: ?checked::FnTypeId = null
+            for header in m.header_rows() {
+                for call in m.pointer_call_run(header.pointer_calls) {
+                    if m.text(call.symbol) == m.text(target.symbol) {
+                        found = call.type
+                    }
+                }
+            }
+            if found == null {
+                return null
+            }
+            let typed: ForeignTypes = try call_types(m, facts, site, args)
+            let proto: ?ForeignPrototype = p->c_signature_shape(m, m.fn_type(found))
+            return try p->prototype(m, proto, typed)
+        }
+    }
+}
+
+// zig: foreign.zig:lane
 fn table_c_lane(ty: c_table::Ctype) ?Lane {
     match ty {
         c_table::Ctype.Bool => return Lane.Bool
@@ -201,20 +442,266 @@ fn c_float_lane(bits: u16) ?Lane {
     }
 }
 
+// The scan frame carries the declaration until its first argument turn,
+// where both the call's occurrence and its complete argument run are known.
 fn (p: mut Plan)->c_import(name: String) u32!PlanFault {
     let at: ?u32 = p.foreign.by_name.get(name)
     if at == null {
-        return p.unported(PlanForm.ForeignImport)
+        p.foreign.by_name->put(name.clone(), NO_IMPORT)
+        return NO_IMPORT
     }
-    let shape: ?u32 = p.foreign.declarations[usize(at)].shape
-    if shape == null {
-        return p.unported(PlanForm.ForeignImport)
+    return at
+}
+
+const NO_IMPORT: u32 = 0xffffffff
+
+pub enum ForeignProblem implements std::Equality {
+    Ambiguous,
+    SystemLink,
+    StdBridge,
+    Prototype,
+    Disputed,
+    Adapter,
+    Callback,
+    Pointer,
+}
+
+pub fn (problem: ForeignProblem).text() String {
+    match problem {
+        ForeignProblem.Ambiguous => return "ambiguous C declaration"
+        ForeignProblem.SystemLink => return "C import requires a system-linked image"
+        ForeignProblem.StdBridge => return "inline std C import bridge"
+        ForeignProblem.Prototype => return "C import prototype"
+        ForeignProblem.Disputed => return "C record its compilers pass differently"
+        ForeignProblem.Adapter => return "C import adapter"
+        ForeignProblem.Callback => return "C callback prototype"
+        ForeignProblem.Pointer => return "c_pointer_call"
     }
-    if !p.foreign.declarations[usize(at)].used {
-        p.foreign.declarations[usize(at)].used = true
-        p.foreign.imports->push(at)
+}
+
+fn (p: mut Plan)->foreign_gap(
+    s: Scanned,
+    site: checked::OccId,
+    reason: ForeignProblem,
+    record: ?checked::Type,
+    result: ?checked::Type,
+) {
+    p->gap(
+        s,
+        site,
+        GapReason.Foreign{
+            problem: reason,
+            record: record,
+            returned: record != null && record == result,
+        },
+    )
+}
+
+// zig: plan.zig:cGap
+fn (p: mut Plan)->c_gap(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    reason: ForeignProblem,
+    typed: ForeignTypes,
+) !PlanFault {
+    let record: ?checked::Type = try p.disputed(m, typed)
+    if record != null {
+        p->foreign_gap(s, site, ForeignProblem.Disputed, record, typed.result)
+    } else {
+        p->foreign_gap(s, site, reason, null, null)
     }
-    return shape
+}
+
+// zig: plan.zig:imported
+fn (p: mut Plan)->imported(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    at: u32,
+    typed: ForeignTypes,
+) ?u32!PlanFault {
+    if at != NO_IMPORT {
+        let row: ForeignImportPlan = p.foreign.declarations[usize(at)]
+        if row.shape != null {
+            return row.shape
+        }
+        if row.ambiguous {
+            p->foreign_gap(s, site, ForeignProblem.Ambiguous, null, null)
+            return null
+        }
+        if !p.settings.system_link && row.std_header == null {
+            p->foreign_gap(s, site, ForeignProblem.SystemLink, null, null)
+            return null
+        }
+        if row.std_header != null && row.bridge {
+            p->foreign_gap(s, site, ForeignProblem.StdBridge, null, null)
+            return null
+        }
+        let proto: ?ForeignPrototype = row.proto
+        let shape: ?u32 = try p->prototype(m, proto, typed)
+        if shape != null {
+            p.foreign.declarations[usize(at)].shape = shape
+            p.foreign.declarations[usize(at)].ordinal = u32(p.foreign.imports.len())
+            p.foreign.imports->push(at)
+            return shape
+        }
+    }
+    try p->c_gap(m, s, site, ForeignProblem.Prototype, typed)
+    return null
+}
+
+struct ForeignBridge {
+    symbol: String,
+    native: checked::Text,
+    defined: bool,
+    proto: ?ForeignPrototype,
+}
+
+enum ForeignAddress {
+    Symbol {
+        ordinal: u32,
+    },
+    Entry {
+        ordinal: u32,
+    },
+}
+
+fn (p: mut Plan)->bridges(
+    m: checked::Module,
+    tables: []c_table::Table,
+    header: checked::HeaderUse,
+) {
+    if header.in_std || !p.settings.system_link || usize(header.table) >= tables.len() {
+        return
+    }
+    let table: c_table::Table = tables[usize(header.table)]
+    for row in m.pointer_call_run(header.pointer_calls) {
+        let native: ?checked::Text = row.native
+        if native == null {
+            continue
+        }
+        for item in table.functions() {
+            if table.bytes(item.name) != m.text(native) {
+                continue
+            }
+            let decl: c_table::Function = item.value
+            let proto: ?ForeignPrototype = p->table_signature(
+                table,
+                table.signature(decl.signature),
+            )
+            p.foreign.bridges->put(
+                String.over(m.text(row.symbol)).clone(),
+                ForeignBridge{
+                    symbol: String.over(table.bytes(decl.symbol)).clone(),
+                    native: native,
+                    defined: decl.defined,
+                    proto: proto,
+                },
+            )
+            break
+        }
+    }
+}
+
+// zig: plan.zig:importAdapter
+fn (p: mut Plan)->import_adapter(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    symbol: checked::Text,
+    bridge: checked::Text,
+    sig: checked::ExportFn,
+) !PlanFault {
+    let key = String.over(m.text(bridge))
+    p.foreign.recipes += 1
+    p.discovery->push("C bridge:${key}")
+    let found: ?ForeignBridge = p.foreign.bridges.get(key).clone()
+    if found == null {
+        p->foreign_gap(s, site, ForeignProblem.Adapter, null, null)
+        return
+    }
+    let typed: ForeignTypes = signature_types(m, sig)
+    let native = String.over(m.text(found.native))
+    var at: ?u32 = p.foreign.by_name.get(native)
+    if (
+        found.defined
+        || at == null
+        || at == NO_IMPORT
+        || p.foreign.declarations[usize(at)].ordinal == null
+    ) {
+        let shape: ?u32 = try p->prototype(m, found.proto, typed)
+        if shape == null {
+            return try p->c_gap(m, s, site, ForeignProblem.Callback, typed)
+        }
+        let ordinal = u32(p.foreign.imports.len())
+        let index = u32(p.foreign.declarations.len())
+        let name: String
+        if found.defined {
+            name = key.clone()
+            p.foreign.by_name->put("bridge:${key}", index)
+        } else {
+            name = found.symbol.clone()
+            p.foreign.by_name->put(native.clone(), index)
+        }
+        p.foreign.declarations->push(
+            ForeignImportPlan{
+                symbol: own name,
+                bridge: found.defined,
+                std_header: null,
+                shape: shape,
+                ordinal: ordinal,
+                ..
+            },
+        )
+        p.foreign.imports->push(index)
+        if found.defined {
+            p.foreign.addresses->put(
+                String.over(m.text(symbol)).clone(),
+                ForeignAddress.Symbol{ ordinal: ordinal },
+            )
+            return
+        }
+        at = index
+    }
+    let row: ForeignImportPlan = p.foreign.declarations[usize(at)]
+    let target: ?u32 = row.ordinal
+    let shape: ?u32 = row.shape
+    if target == null || shape == null {
+        return p.bad()
+    }
+    let proto: ?u32 = try p->export_type(m, sig)
+    if proto == null || !p.shapes.same_lanes(p.shapes.shape(proto), p.shapes.shape(shape)) {
+        return try p->c_gap(m, s, site, ForeignProblem.Callback, typed)
+    }
+    p.foreign.addresses->put(
+        String.over(m.text(symbol)).clone(),
+        ForeignAddress.Entry{ ordinal: u32(p.foreign.callbacks.len()) },
+    )
+    p.foreign.callbacks->push(
+        ForeignCallbackPlan{ symbol: symbol, function: 0, forward: target, shape: proto },
+    )
+}
+
+fn (p: mut Plan)->c_symbol(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    symbol: String,
+    name: String,
+    typed: ForeignTypes,
+) !PlanFault {
+    p.foreign.recipes += 1
+    p.discovery->push("C binding:${name}")
+    let index: u32 = try p->c_import(name)
+    if try p->imported(m, s, site, index, typed) == null {
+        return
+    }
+    let ordinal: ?u32 = p.foreign.declarations[usize(index)].ordinal
+    if ordinal == null {
+        return p.bad()
+    }
+    p.foreign.addresses->put(symbol.clone(), ForeignAddress.Symbol{ ordinal: ordinal })
 }
 
 // A checked C function address either asks for a header callback or names
@@ -234,7 +721,7 @@ fn (p: mut Plan)->c_address(
         return
     }
     let symbol = String.over(m.text(name))
-    if p.foreign.addresses.contains(symbol) {
+    if p.foreign.addresses.get(symbol) != null {
         return
     }
     for header in m.header_rows() {
@@ -243,7 +730,8 @@ fn (p: mut Plan)->c_address(
                 continue
             }
             let sig: checked::FnType = m.fn_type(row.type)
-            let shape: ?u32 = p->c_signature_shape(m, sig)
+            let f: checked::Function = try p.function_row(m, row.func)
+            let shape: ?u32 = try p->entry_prototype(m, sig, f)
             if shape == null || sig.variadic {
                 return p.unported(PlanForm.ForeignCallback)
             }
@@ -252,9 +740,12 @@ fn (p: mut Plan)->c_address(
                 p.foreign.callback_targets->add(row.func)
                 p.discovery->push("export:${String.over(p.identity(m, row.func))}")
             }
-            p.foreign.addresses->add(symbol.clone())
+            p.foreign.addresses->put(
+                symbol.clone(),
+                ForeignAddress.Entry{ ordinal: u32(p.foreign.callbacks.len()) },
+            )
             p.foreign.callbacks->push(
-                ForeignCallbackPlan{ symbol: row.symbol, function: row.func, shape: shape },
+                ForeignCallbackPlan{ symbol: row.symbol, function: row.func, shape: shape, .. },
             )
             return
         }
@@ -263,15 +754,29 @@ fn (p: mut Plan)->c_address(
     if image != null {
         for entry in m.fn_entry_run(image.fn_entries) {
             if m.text(entry.symbol) == symbol.bytes() {
-                return p.unported(PlanForm.ForeignCallback)
+                let target: checked::FnEntryTarget = entry.target
+                let sig: checked::ExportFn = m.export_fn(entry.type)
+                match target {
+                    checked::FnEntryTarget.Imported => {
+                        return try p->import_adapter(m, s, site, name, target.bridge, sig)
+                    }
+                    checked::FnEntryTarget.ExternAlias => {
+                        return try p->c_symbol(
+                            m,
+                            s,
+                            site,
+                            symbol,
+                            String.over(m.text(target.name)),
+                            signature_types(m, sig),
+                        )
+                    }
+                    checked::FnEntryTarget.Kova => return p.unported(PlanForm.ForeignCallback)
+                }
             }
         }
     }
     if p.foreign.by_name.get(symbol) != null {
-        try p->c_import(symbol)
-        p.discovery->push("C binding:${symbol}")
-        p.foreign.addresses->add(symbol.clone())
-        return
+        return try p->c_symbol(m, s, site, symbol, symbol, ForeignTypes{ .. })
     }
     return p.unported(PlanForm.ForeignCallback)
 }
@@ -364,18 +869,40 @@ fn same_c_lane(want: ?Lane, have: ?Lane) bool {
 
 // Qualify one operand before walking it. Counted runs supply an address and
 // a count; all other operands supply one lane, including null without a child.
+// zig: plan.zig:foreignCall
 fn (p: mut Plan)->c_argument(
     m: checked::Module,
     s: Scanned,
     site: checked::OccId,
     run: checked::Run<checked::ForeignArg>,
-    shape: u32,
+    shape: ?u32,
     i: u32,
     lane: u32,
 ) !PlanFault {
-    let abi: Shape = p.shapes.shape(shape)
+    var id: ?u32 = null
+    if shape != null && shape != NO_IMPORT {
+        id = p.foreign.declarations[usize(shape)].shape
+    }
+    if (
+        shape != null
+        && i == 0
+        && id == null
+        && (shape == NO_IMPORT || !p.foreign.declarations[usize(shape)].through_pointer)
+    ) {
+        let typed: ForeignTypes = try call_types(m, s.facts, site, run)
+        id = try p->imported(m, s, site, shape, typed)
+    }
+    let abi: Shape
+    if id != null {
+        abi = p.shapes.shape(id)
+    } else {
+        abi = Shape{ .. }
+    }
     let rows: checked::FactRows = m.bodies.fact_rows()
     if i == run.count {
+        if id == null {
+            return
+        }
         if lane < abi.params.count || (lane != abi.params.count && !abi.variadic) {
             p->gap(s, site, GapReason.ForeignOperandCount)
         }
@@ -383,7 +910,7 @@ fn (p: mut Plan)->c_argument(
         if value == null {
             return p.bad()
         }
-        if value.source != checked::VOID {
+        if abi.record_result == null && value.source != checked::VOID {
             let ty = checked::ValueType{ source: value.source, mode: value.mode }
             let actual: ?Lane
             if try p.c_pointer(m, ty) != null {
@@ -428,7 +955,8 @@ fn (p: mut Plan)->c_argument(
     ) {
         p->gap(s, site, GapReason.ForeignOperandType)
     }
-    try p->c_operand(m, s, site, i, expr == null, want)
+    let aggregate: ?abi::Value = p.shapes.record_at(abi, usize(lane))
+    try p->c_operand(m, s, site, i, expr == null, want, aggregate)
     var next_lane: u32 = lane + 1
     if counted {
         next_lane += 1
@@ -441,6 +969,7 @@ fn (p: mut Plan)->c_argument(
     }
 }
 
+// zig: plan.zig:foreignOperand
 fn (p: mut Plan)->c_operand(
     m: checked::Module,
     s: Scanned,
@@ -448,6 +977,7 @@ fn (p: mut Plan)->c_operand(
     i: u32,
     absent: bool,
     want: ?Lane,
+    aggregate: ?abi::Value,
 ) !PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
     let row: ?checked::Boundary = boundary_at(rows, s.facts, site, i)
@@ -476,10 +1006,53 @@ fn (p: mut Plan)->c_operand(
             try p->discover_drop(m, ty)
         }
     }
-    let got: ?Lane = try p.c_operand_lane(m, ty, row.adjustment, how, absent)
+    var got: ?Lane = null
+    if aggregate != null && how == checked::ForeignOperand.Value {
+        let layout: ?ValueLayout = try p.value_layout(m, ty)
+        let record: ?ValueLayout = try p.value_layout(
+            m,
+            checked::ValueType{ source: ty.source, .. },
+        )
+        if (
+            row.adjustment == checked::Adjustment.Copy
+            && layout != null
+            && (layout.is_home() || layout == ValueLayout.Address)
+            && record != null
+            && record.is_home()
+            && record.extent().size == u64(aggregate.size)
+        ) {
+            got = Lane.Ptr
+        }
+    } else if how == checked::ForeignOperand.CallbackContext {
+        let layout: ?ValueLayout = try p.value_layout(m, ty)
+        let input: ?checked::ValueRow = rows.value(s.facts, row.input)
+        if input == null {
+            return p.bad()
+        }
+        let place: checked::PlaceId = input.place
+        if (
+            row.adjustment == checked::Adjustment.Borrow
+            && layout != null
+            && (
+                layout == ValueLayout.Address
+                || (
+                    layout.is_home()
+                    && input.backing != checked::Backing.None
+                    && inline_place(rows, s.facts, place)
+                )
+            )
+        ) {
+            got = Lane.Ptr
+        }
+    } else {
+        got = try p.c_operand_lane(m, ty, row.adjustment, how, absent)
+    }
     if got == null || (row.write_back && how != checked::ForeignOperand.PlaceAddress) {
         p->gap(s, site, GapReason.ForeignOperandAdjustment)
-    } else if want != null && !same_c_lane(want, got) {
+    } else if (
+        (aggregate != null && how != checked::ForeignOperand.Value)
+        || (want != null && !same_c_lane(want, got))
+    ) {
         p->gap(s, site, GapReason.ForeignOperandType)
     }
 }
@@ -547,7 +1120,524 @@ fn (p: Plan).c_operand_lane(
                 return Lane.Ptr
             }
         }
-        checked::ForeignOperand.CallbackContext => return p.unported(PlanForm.ForeignCallback)
+        checked::ForeignOperand.CallbackContext => return p.bad()
+    }
+    return null
+}
+
+pub const BLOCKING_SCOPE: String = "core blocking"
+
+// zig: plan.zig:checkedEntries
+pub fn (p: Plan).checked_entries() []PlanEntry in p {
+    return p.entries[0..<p.index.len()]
+}
+
+// zig: plan.zig:cCallee
+pub fn (p: Plan).c_callee(function: u32) ?u32 {
+    let at: ?u32 = p.entry_of(function)
+    if at == null {
+        return null
+    }
+    let h: ?Handoff = p.entries[usize(at)].handoff
+    if h != null {
+        match h {
+            Handoff.Wrapper => return h.body
+            _ => {}
+        }
+    }
+    return at
+}
+
+pub fn (e: PlanEntry).blocking_name(identity: []u8) ?String {
+    let h: ?Handoff = e.handoff
+    if h == null {
+        return null
+    }
+    match h {
+        Handoff.Wrapper => return null
+        Handoff.Body => return "b${String.over(identity)}"
+        Handoff.Run => return "r${String.over(identity)}"
+    }
+}
+
+pub enum Handoff {
+    Wrapper {
+        body: u32,
+        run: u32,
+    },
+    Run {
+        body: u32,
+    },
+    Body,
+}
+
+// The cold Linux program route uses epoll only for real I/O. Eligibility
+// follows the checker's conservative reach, not just the private entries.
+// zig: route.zig:handoffEligible
+fn (p: Plan).handoff_eligible(m: checked::Module) bool {
+    if !p.settings.system_link || p.root_io == null {
+        return false
+    }
+    for f in m.function_rows() {
+        if prevents_handoff(m, f) {
+            return false
+        }
+    }
+    for row in m.prefix_function_rows() {
+        if prevents_handoff(m, row.function) {
+            return false
+        }
+    }
+    return true
+}
+
+fn prevents_handoff(m: checked::Module, f: checked::Function) bool {
+    if !f.reached || f.generic {
+        return false
+    }
+    let flags: ?std_assets::PackFlags = f.pack_flags
+    return (
+        f.c_call_mark == checked::CallMark.ThreadBound
+        || (flags != null && (flags.threaded || flags.simulated))
+        || (f.runtime == checked::Runtime.Os && m.text(f.name) == "sim_new".bytes())
+    )
+}
+
+// zig: plan.zig:planCHandoff
+pub fn (p: mut Plan)->plan_c_handoff(m: checked::Module, eligible: bool) !PlanFault {
+    if !eligible {
+        return
+    }
+    let count: usize = p.entries.len()
+    for i in 0..<count {
+        var entry: PlanEntry = p.entries[i]
+        let f: checked::Function = try p.function_row(m, entry.function)
+        if f.c_call_mark != checked::CallMark.Blocks || entry.shape == null {
+            continue
+        }
+        let id = u32(p.entries.len())
+        entry.handoff = Handoff.Body
+        p.entries->push(entry)
+        let start = u32(p.shapes.lanes.len())
+        p.shapes.lanes->push(Lane.Ptr)
+        let shape: u32 = p->finish_shape(start, null)
+        p.entries->push(
+            PlanEntry{
+                function: entry.function,
+                shape: shape,
+                handoff: Handoff.Run{ body: id },
+                ..
+            },
+        )
+        p.entries[i].handoff = Handoff.Wrapper{ body: id, run: id + 1 }
+    }
+}
+
+// A null parameter lane denotes a by-value record. The header says which
+// operands are records, the checked call says which Kova types hold them.
+struct ForeignPrototype {
+    params: Run<?Lane>,
+    result: ?Lane,
+    record_result: bool,
+    variadic: bool,
+}
+
+struct ForeignTypes {
+    params: List<?checked::Type> = List<?checked::Type>.new(),
+    result: ?checked::Type = null,
+}
+
+// zig: plan.zig:callTypes
+fn call_types(
+    m: checked::Module,
+    facts: checked::Facts,
+    site: checked::OccId,
+    args: checked::Run<checked::ForeignArg>,
+) ForeignTypes!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let result: ?checked::ValueRow = rows.value(facts, site)
+    if result == null {
+        return PlanFault.BadImage{ function: null }
+    }
+    var typed = ForeignTypes{ result: result.source, .. }
+    for i, arg in m.bodies.foreign_arg_run(args) {
+        match arg {
+            checked::ForeignArg.Counted => {
+                typed.params->push(null)
+                typed.params->push(null)
+                continue
+            }
+            _ => {}
+        }
+        let row: ?checked::Boundary = boundary_at(rows, facts, site, u32(i))
+        var source: ?checked::Type = null
+        if row != null && row.input != checked::ROOT {
+            let v: ?checked::ValueRow = rows.value(facts, row.input)
+            if v != null {
+                source = v.source
+            }
+        }
+        typed.params->push(source)
+    }
+    return typed
+}
+
+// zig: foreign.zig:operandTypes
+fn operand_types(
+    kinds: []checked::ExportParam,
+    formals: []checked::Type,
+    result: ?checked::Type,
+) ForeignTypes {
+    var typed = ForeignTypes{ result: result, .. }
+    for i, kind in kinds {
+        match kind.kind {
+            checked::ExportKind.String, checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
+                typed.params->push(null)
+                typed.params->push(null)
+            }
+            _ => typed.params->push(formals[i])
+        }
+    }
+    return typed
+}
+
+// zig: foreign.zig:signatureTypes
+fn signature_types(m: checked::Module, sig: checked::ExportFn) ForeignTypes {
+    var formals = List<checked::Type>.new()
+    for param in m.func_param_run(sig.params) {
+        formals->push(param.type)
+    }
+    return operand_types(m.export_param_run(sig.kinds), formals[0..], sig.ret)
+}
+
+// zig: foreign.zig:entryPrototype
+fn (p: mut Plan)->entry_prototype(
+    m: checked::Module,
+    sig: checked::FnType,
+    f: checked::Function,
+) ?u32!PlanFault {
+    let decl: ?checked::Export = f.exported
+    if decl == null || decl.params.count != f.params {
+        return null
+    }
+    var formals = List<checked::Type>.new()
+    let body: checked::Body = m.bodies.body(f.body)
+    for i in 0..<f.params {
+        formals->push(m.bodies.local(body, i).type)
+    }
+    let typed: ForeignTypes = operand_types(m.export_param_run(decl.params), formals[0..], f.ret)
+    let proto: ?ForeignPrototype = p->c_signature_shape(m, sig)
+    return try p->prototype(m, proto, typed)
+}
+
+// zig: foreign.zig:scalarValue
+fn (lane: Lane).c_scalar_value(sig: mut abi::Signature) abi::Value {
+    let kind: abi::LeafKind
+    if lane.is_float() {
+        kind = abi::LeafKind.Float
+    } else if lane.is_signed_int() {
+        kind = abi::LeafKind.Signed
+    } else {
+        kind = abi::LeafKind.Unsigned
+    }
+    return sig->scalar(kind, u8(lane.bytes()))
+}
+
+// zig: foreign.zig:add
+fn add_leaf(sig: mut abi::Signature, offset: u64, size: u32, kind: abi::LeafKind) {
+    sig.leaves->push(abi::Leaf{ offset: u32(offset), size: u8(size), kind: kind })
+}
+
+// zig: foreign.zig:walk
+fn (p: Plan).walk_leaves(
+    m: checked::Module,
+    sig: mut abi::Signature,
+    t: checked::Type,
+    offset: u64,
+    depth: u32,
+) bool!PlanFault {
+    if depth > 64 {
+        return false
+    }
+    let lane: ?Lane = scalar_lane(t)
+    if lane != null {
+        let scalar: abi::Value = lane.c_scalar_value(mut sig)
+        sig.leaves[usize(scalar.leaves.start)].offset = u32(offset)
+        return true
+    }
+    let ty = checked::ValueType{ source: t, .. }
+    if try p.c_pointer(m, ty) != null || try p.entry_lane(m, ty) == Lane.Ptr {
+        add_leaf(mut sig, offset, 8, abi::LeafKind.Unsigned)
+        return true
+    }
+    let named: ?u32 = t.named_index()
+    if t.is_optional() || named == null {
+        return false
+    }
+    let d: checked::TypeDecl = try p.type_row(m, named)
+    let fields: []checked::Field = m.field_run(d.fields)
+    let foreign: ?checked::ForeignRecordId = d.c_record
+    if foreign != null {
+        let record: checked::ForeignRecord = m.record(foreign)
+        for member in m.member_run(record.members) {
+            let at: u64 = offset + member.offset
+            let bits: ?u32 = member.bits
+            if bits != null {
+                if bits == 0 {
+                    if record.union_ {
+                        add_leaf(mut sig, at, 0, abi::LeafKind.Unnamed)
+                    }
+                    continue
+                }
+                let bytes: u32 = (u32(member.bit_shift) + bits - 1) / 8 + 1
+                let kind: abi::LeafKind
+                if m.text(member.name).len() != 0 {
+                    kind = abi::LeafKind.Bits
+                } else {
+                    kind = abi::LeafKind.Unnamed
+                }
+                add_leaf(mut sig, at, bytes, kind)
+                continue
+            }
+            let ld: ?checked::LongDouble = member.long_double
+            if ld != null {
+                let item = u64(ld.item)
+                if ld.size == 0 || ld.size % item != 0 {
+                    return false
+                }
+                var k: u64 = 0
+                for k < ld.size && (k == 0 || at + k < 64) {
+                    add_leaf(mut sig, at + k, u32(item), abi::LeafKind.Float)
+                    k += item
+                }
+                continue
+            }
+            let field: ?u32 = member.field
+            if (
+                field == null
+                || !try p.walk_leaves(m, mut sig, fields[usize(field)].type, at, depth + 1)
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+    let count: ?u64 = d.array
+    if count != null {
+        let item: checked::Type = fields[0].type
+        let layout: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: item, .. })
+        if layout == null {
+            return false
+        }
+        let stride: u64 = layout.extent().size
+        for i in 0..<count {
+            if !try p.walk_leaves(m, mut sig, item, offset + i * stride, depth + 1) {
+                return false
+            }
+            if offset + (i + 1) * stride >= 64 {
+                break
+            }
+        }
+        return true
+    }
+    if !d.exported {
+        return false
+    }
+    for i, field in fields {
+        if field.indirect_ {
+            return false
+        }
+        let at: u64 = offset + u64(try p.member_offset(m, t, null, u32(i)))
+        if !try p.walk_leaves(m, mut sig, field.type, at, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: foreign.zig:leavesOf
+fn (p: Plan).leaves_of(
+    m: checked::Module,
+    source: checked::Type,
+    sig: mut abi::Signature,
+) ?abi::Value!PlanFault {
+    let layout: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: source, .. })
+    if layout == null || !layout.is_home() {
+        return null
+    }
+    let extent: checked::Layout = layout.extent()
+    if extent.size == 0 || !try p.walk_leaves(m, mut sig, source, 0, 0) {
+        return null
+    }
+    var natural: ?u32 = null
+    let named: ?u32 = source.named_index()
+    if named != null {
+        let id: ?checked::ForeignRecordId = (try p.type_row(m, named)).c_record
+        if id != null && m.record(id).natural_alignment != extent.align {
+            natural = u32(m.record(id).natural_alignment)
+        }
+    }
+    return abi::Value{
+        leaves: abi::Span{ count: u32(sig.leaves.len()), .. },
+        size: u32(extent.size),
+        alignment: u32(extent.align),
+        record: true,
+        natural_alignment: natural,
+    }
+}
+
+fn (p: Plan).classify_record(sig: mut abi::Signature, v: abi::Value) ?abi::PlaceError {
+    sig.params->push(v)
+    sig.result = v
+    var placement = abi::Plan.new()
+    let result: !abi::PlaceError = p.convention.place_call(sig, mut placement)
+    return result.error
+}
+
+// zig: foreign.zig:recordValue
+fn (p: mut Plan)->record_value(m: checked::Module, source: checked::Type) ?abi::Value!PlanFault {
+    var sig = abi::Signature.new()
+    let v: ?abi::Value = try p.leaves_of(m, source, mut sig)
+    if v == null || p.classify_record(mut sig, v) != null {
+        return null
+    }
+    var out: abi::Value = v
+    out.leaves.start = u32(p.shapes.leaves.len())
+    p.shapes.leaves->append(sig.leaves[0..])
+    return out
+}
+
+// zig: foreign.zig:disputed
+fn (p: Plan).disputed(m: checked::Module, typed: ForeignTypes) ?checked::Type!PlanFault {
+    for i in 0..<(typed.params.len() + 1) {
+        let t: ?checked::Type
+        if i == 0 {
+            t = typed.result
+        } else {
+            t = typed.params[i - 1]
+        }
+        if t == null {
+            continue
+        }
+        var sig = abi::Signature.new()
+        let v: ?abi::Value = try p.leaves_of(m, t, mut sig)
+        if v != null && p.classify_record(mut sig, v) == abi::PlaceError.Disputed {
+            return t
+        }
+    }
+    return null
+}
+
+// The callee expression precedes the operands. Keep the indirect prototype
+// with this scan only: it has no name or import ordinal.
+fn (p: mut Plan)->scan_pointer_call(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    site: checked::OccId,
+    k: checked::ExprKind,
+) !PlanFault {
+    match k {
+        checked::ExprKind.PointerCall => {
+            let shape: ?u32 = try p->pointer_prototype(m, s.facts, site, k.target, k.args)
+            let code: ?checked::ValueRow = (
+                m.bodies
+                .fact_rows()
+                .value(s.facts, checked::OccId{ index: c.next })
+            )
+            if code == null {
+                return p.bad()
+            }
+            let ty = checked::ValueType{ source: code.source, mode: code.mode }
+            if shape == null {
+                let target: checked::PointerTarget = k.target
+                let typed: ForeignTypes
+                match target {
+                    checked::PointerTarget.ExportFn => {
+                        typed = signature_types(m, m.export_fn(target.type))
+                    }
+                    checked::PointerTarget.Side => typed = try call_types(m, s.facts, site, k.args)
+                }
+                try p->c_gap(m, s, site, ForeignProblem.Pointer, typed)
+            } else if try p.c_pointer(m, ty) != PointerHold.Lane {
+                p->foreign_gap(s, site, ForeignProblem.Pointer, null, null)
+            }
+            let at = u32(p.foreign.declarations.len())
+            p.foreign.declarations->push(
+                ForeignImportPlan{
+                    symbol: "",
+                    bridge: false,
+                    std_header: null,
+                    shape: shape,
+                    through_pointer: true,
+                    ..
+                },
+            )
+            p.work->push(
+                ScanFrame.ForeignArgs{ site: site, args: k.args, shape: at, next: 0, lane: 0 },
+            )
+            p.work->push(ScanFrame.Expr{ expr: k.through })
+        }
+        _ => return p.bad()
+    }
+}
+
+fn (row: ForeignImportPlan).scope(m: checked::Module) String {
+    let header: ?checked::Text = row.std_header
+    if header == null {
+        return image::FOREIGN_SCOPE.clone()
+    }
+    let shown = String.over(m.text(header))
+    return "${image::STD_C_PREFIX}${path::basename(path::dirname(shown))}"
+}
+
+fn (row: ForeignImportPlan).spelling() String {
+    return String.from(image::foreign_binding_key(row.symbol, row.bridge))
+}
+
+pub fn (p: Plan).bind_c_prototypes(inputs: mut VerifyInputs) {
+    inputs.import_count = u32(p.foreign.imports.len())
+    inputs.callbacks = u32(p.foreign.callbacks.len())
+    for i, id in p.foreign.imports {
+        let shape: ?u32 = p.foreign.declarations[usize(id)].shape
+        if shape == null {
+            panic("a planned C import has no prototype")
+        }
+        let bound: u32 = inputs.shapes->copy_shape(p.shapes, shape)
+        inputs.imports->put(u32(i), bound)
+    }
+}
+
+pub fn (p: Plan).bind_c_imports(m: checked::Module, names: mut Bindings, inputs: mut VerifyInputs) {
+    p.bind_c_prototypes(mut inputs)
+    names.pic = p.settings.system_link
+    names->open(BindingSpace.Imports)
+    for id in p.foreign.imports {
+        let row: ForeignImportPlan = p.foreign.declarations[usize(id)]
+        names->add(BindingSpace.Imports, row.scope(m), row.spelling())
+    }
+    names->open(BindingSpace.Callbacks)
+    for row in p.foreign.callbacks {
+        names->add(BindingSpace.Callbacks, CALLBACK_SCOPE, m.text(row.symbol))
+    }
+}
+
+pub fn (p: Plan).callback_rows() []ForeignCallbackPlan in p {
+    return p.foreign.callbacks[0..]
+}
+
+pub fn (p: Plan).import_forwarder(symbol: String) ?ForeignCallbackPlan {
+    let address: ?ForeignAddress = p.foreign.addresses.get(symbol)
+    if address != null {
+        match address {
+            ForeignAddress.Entry => {
+                let row: ForeignCallbackPlan = p.foreign.callbacks[usize(address.ordinal)]
+                if row.forward != null {
+                    return row
+                }
+            }
+            _ => {}
+        }
     }
     return null
 }

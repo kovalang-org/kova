@@ -1,4 +1,4 @@
-//! Retained variants: compact copies of finished bodies that a release
+//! Retained variants: compact copies of finished bodies that a
 //! caller may splice, each with its own payload store, never the body's
 //! working rows, and what admission reads of it. A `Store` owns them and
 //! charges each copy to a budget in fixed units, so which bodies are kept
@@ -260,6 +260,83 @@ pub fn (s: mut Store)->keep_for_call(
     }
     let limit: u64 = budget_left(s.limit, s.units)
     return s->keep_graph(g, p, ix, sig, results, shape, calls, limit, Account.Budget)
+}
+
+// zig: src/core/code_policy.zig:inlineBulkCopy
+fn inline_bulk_copy(bytes: u32) bool {
+    return bytes >= 16 && bytes <= 16 * 16
+}
+
+// zig: src/core/code_policy.zig:copyNeedsCall
+fn copy_needs_call(bytes: u32) bool {
+    return bytes != 0 && !inline_bulk_copy(bytes)
+}
+
+// Only leaves can defer linking the operator's frame to a panic edge.
+// zig: src/core/opt/variant.zig:Store.keepOperator
+pub fn (s: mut Store)->keep_operator(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    sig: core::Signature,
+    results: []core::Lane,
+    shape: core::Shape,
+    calls: core::VerifyInputs,
+) ?VariantId {
+    let trace: core::Trace = g.trace
+    match trace {
+        core::Trace.Linked => {
+            if trace.name == null {
+                return null
+            }
+        }
+        _ => return null
+    }
+    if !within_small(g) || g.sanitizer != core::Sanitizer.None {
+        return null
+    }
+    for inst in g.inst_rows() {
+        let op: Op = inst.op
+        let invokes: bool
+        match op {
+            Op.MemCopy => invokes = copy_needs_call(op.bytes)
+            Op.MemFill => invokes = op.bytes != 0
+            Op.Lifetime => {
+                let slot: core::SlotRow = g.slot_rows()[usize(op.slot.index)]
+                invokes = !slot.bounded && slot.exposed
+            }
+            _ => invokes = p.effect_of(op) == core::Effect.Call
+        }
+        if invokes {
+            return null
+        }
+    }
+    for b in ix.rpo() {
+        let term: Term = g.term_at(b)
+        match term {
+            Term.Panic => {
+                let row: core::PanicRow = p.panic_payload(term.payload)
+                let reason: core::PanicReason = row.reason
+                match reason {
+                    core::PanicReason.Message => {}
+                    _ => return null
+                }
+                if p.site(row.site).inherited {
+                    return null
+                }
+            }
+            _ => {}
+        }
+        var e: u32 = 0
+        for let to = p.successor(term, e) {
+            if (ix.rank(to) ?? 0) <= (ix.rank(b) ?? 0) {
+                return null
+            }
+            e += 1
+        }
+    }
+    // Unrelated operators must not affect admission, so cap each leaf separately.
+    return s->keep_graph(g, p, ix, sig, results, shape, calls, 32 * 1024, Account.Budget)
 }
 
 // `limit`: the units this variant may charge to `account`.

@@ -1,4 +1,4 @@
-//! inline: splice retained variants into a release caller. Every call is
+//! inline: splice retained variants into a caller. Every call is
 //! priced against the frozen caller, then the cheapest sites draw on the
 //! caller's growth caps first. A claimed call's callee is copied into new
 //! blocks, the call's block continuing in a suffix whose parameters are the
@@ -209,6 +209,9 @@ fn (r: Reason).name() String {
 // after the claim.
 pub enum Cost implements std::Equality {
     None,
+    Remaining {
+        left: Budget,
+    },
     Price {
         insts: i64,
     },
@@ -257,6 +260,7 @@ pub fn (a: Admission).text() String {
     let price: String
     match cost {
         Cost.None => price = "()"
+        Cost.Remaining => price = cost.left.text()
         Cost.Price => price = "${cost.insts}"
         Cost.Ranked => price = "(${cost.class.name()},${cost.rank},${cost.growth})"
         Cost.Claimed => {
@@ -429,6 +433,148 @@ pub fn Inline.new() Inline {
     return Inline{ .. }
 }
 
+fn (s: mut Inline)->reset(calls: core::VerifyInputs) {
+    s.args->clear()
+    s.lanes->clear()
+    s.shapes->clear()
+    s.sites->clear()
+    s.doubtful->clear()
+    s.cuts->clear()
+    s.top = 0
+    s.redirects->clear()
+    s.frames->clear()
+    s.ranks->clear()
+    s.imported = core::Prototypes{ .. }
+    s.base = u32(calls.prototypes.len())
+}
+
+// A later callback without a fresh line could see the spliced call's site.
+// zig: src/core/opt/inline.zig:observesPriorSite
+fn observes_prior_site(p: Payloads, op: Op) bool {
+    let id: core::CallId
+    match op {
+        Op.Call => id = op.call
+        Op.CallIndirect => id = op.call
+        Op.ForeignCall => id = op.call
+        Op.RuntimeCall => {
+            // Runtime ordinals: blocking_call, task_enqueue, group_wait,
+            // group_publish and group_close can re-enter compiled code.
+            match p.call(op.call).callee {
+                247, 185, 178, 180, 182 => return true
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    let site: ?core::SiteId = p.call(id).site
+    if site == null {
+        return true
+    }
+    let row: core::Site = p.site(site)
+    return !explicit(p, site) || row.untraced || row.line == 0
+}
+
+// zig: src/core/opt/inline.zig:hasOperatorCandidate
+pub fn has_operator_candidate(
+    g: core::Graph,
+    p: core::Payloads,
+    foreign: bool,
+    variants: Map<u32, VariantId>,
+) bool {
+    if variants.len() == 0 || foreign || g.sanitizer != core::Sanitizer.None {
+        return false
+    }
+    let trace: core::Trace = g.trace
+    match trace {
+        core::Trace.None => return false
+        _ => {}
+    }
+    var found = false
+    for inst in g.inst_rows() {
+        let op: Op = inst.op
+        if observes_prior_site(p, op) {
+            return false
+        }
+        if !found {
+            match op {
+                Op.Call => found = variants.contains(p.call(op.call).callee)
+                _ => {}
+            }
+        }
+    }
+    return found
+}
+
+// Development spends the caller's budget in reverse postorder, without
+// loop placement, nested calls or callback specialisation.
+// zig: src/core/opt/inline.zig:operators
+pub fn (s: mut Inline)->operators(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: core::Index,
+    caller: Caller,
+    calls: core::VerifyInputs,
+    variants: Map<u32, VariantId>,
+    store: Store,
+    resolver: mut Resolver,
+    out: mut core::Graph,
+    counts: mut InlineCounts,
+) bool {
+    s->reset(calls)
+    s.frames->push(Frame{ variant: VariantId{ index: UNSET }, args: core::Run<ValueId>{ .. } })
+    var budget = Budget{ .. }
+    for b in ix.rpo() {
+        let basic: Basic = g.basic(b)
+        for at in usize(basic.insts.start)..<basic.insts.end() {
+            let op: Op = g.inst_rows()[at].op
+            let callee: ?VariantId
+            match op {
+                Op.Call => callee = variants.get(p.call(op.call).callee)
+                _ => continue
+            }
+            if callee == null {
+                continue
+            }
+            let call: ?Call = s->call_at(g, p, ix, calls, op)
+            if call == null {
+                panic("a direct operator call has no call row")
+            }
+            counts.calls += 1
+            var admission = Admission{
+                at: Where.Call{ block: b, inst: u32(at) },
+                target: call.target,
+                variant: callee,
+                reason: Reason.Arguments,
+                cost: Cost.None,
+            }
+            if !s.fits_arguments(callee, call, g, ix, store, resolver) {
+                resolver->admission(admission)
+                continue
+            }
+            let claimed: bool = budget->claim(store.variant(callee), p, call.site, mut counts)
+            admission.cost = Cost.Remaining{ left: budget }
+            if claimed {
+                admission.reason = Reason.Admitted
+            } else {
+                admission.reason = Reason.Budget
+            }
+            resolver->admission(admission)
+            if !claimed {
+                counts.growth += 1
+                continue
+            }
+            s.cuts->push(Cut{ block: b, inst: u32(at), variant: callee, call: call, .. })
+            counts.spliced += 1
+        }
+    }
+    if s.cuts.len() == 0 {
+        return false
+    }
+    s.top = s.cuts.len()
+    s->emit(g, mut p, ix, caller, store, mut out)
+    return true
+}
+
 // Splice what `resolver` admits into `g`, indexed by `ix`, its payloads
 // in `p` and its calls' prototype rows `calls.prototypes`, writing the
 // result into `out`. Returns whether a call was spliced.
@@ -444,18 +590,7 @@ pub fn (s: mut Inline)->run(
     out: mut core::Graph,
     counts: mut InlineCounts,
 ) bool {
-    s.args->clear()
-    s.lanes->clear()
-    s.shapes->clear()
-    s.sites->clear()
-    s.doubtful->clear()
-    s.cuts->clear()
-    s.top = 0
-    s.redirects->clear()
-    s.frames->clear()
-    s.ranks->clear()
-    s.imported = core::Prototypes{ .. }
-    s.base = u32(calls.prototypes.len())
+    s->reset(calls)
     let trace: core::Trace = g.trace
     match trace {
         core::Trace.None => {}
@@ -1984,6 +2119,7 @@ fn (s: mut Inline)->layout_cut(g: mut Graph, k: usize, result: ?Lane, store: Sto
 // Copy cut `k`'s variant into `g` at the current block, its formals bound
 // to `actuals`, then continue in its suffix. `formals`: the caller's,
 // whose inherited site follows them.
+// zig: src/core/opt/inline.zig:splice
 fn (s: mut Inline)->splice(
     g: mut Graph,
     p: mut Payloads,
@@ -2137,16 +2273,35 @@ fn (s: mut Inline)->splice(
             Term.RetLanes => g->end(Term.Jump{ to: cut.suffix, args: term.values })
             Term.Panic => {
                 let row: core::PanicRow = p.panic_payload(term.payload)
+                var frame: core::PanicRow = row
                 if p.site(row.site).inherited && explicit(p, site) {
-                    g->end(
-                        Term.Panic{
-                            payload: p->add_panic(
-                                core::PanicRow{ site: site ?? row.site, reason: row.reason },
-                            ),
-                        },
-                    )
-                } else {
+                    frame.site = site ?? row.site
+                }
+                let trace: core::Trace = v.g.trace
+                match trace {
+                    core::Trace.Linked => {
+                        let name: ?core::Run<u8> = trace.name
+                        let reason: core::PanicReason = row.reason
+                        if name == null || site == null {
+                            panic("a spliced operator lacks its trace frame")
+                        }
+                        match reason {
+                            core::PanicReason.Message => {
+                                frame.reason = core::PanicReason.InlineMessage{
+                                    text: reason.text,
+                                    name: p->import_data(v.p, name),
+                                    caller: site,
+                                }
+                            }
+                            _ => panic("a spliced operator panic lacks a message")
+                        }
+                    }
+                    _ => {}
+                }
+                if frame.site == row.site && frame.reason == row.reason {
                     g->end(term)
+                } else {
+                    g->end(Term.Panic{ payload: p->add_panic(frame) })
                 }
             }
             _ => g->end(term)

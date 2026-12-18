@@ -4,21 +4,24 @@
 import kova_selfhost::checked
 
 enum ClonePlan {
+    Missing,
     Storage,
     Written {
         formal: checked::ValueType,
     },
     Generated {
+        index: u32,
         node: u32,
     },
 }
 
 struct ClonePlans {
-    known: Map<u64, ClonePlan> = Map<u64, ClonePlan>.new(),
+    known: RecipeIndex<u64, ClonePlan> = RecipeIndex<u64, ClonePlan>{ .. },
     recipes: List<CloneRecipe> = List<CloneRecipe>.new(),
 }
 
 struct CloneRecipe {
+    type: checked::Type,
     node: u32,
     name: String,
 }
@@ -28,12 +31,28 @@ enum CloneFrame {
         type: checked::Type,
     },
     Finish {
+        type: checked::Type,
         parent: ?u32,
     },
 }
 
+// zig: plan.zig:requireClone
 fn (p: mut Plan)->clone_plan(m: checked::Module, type: checked::Type) ClonePlan!PlanFault {
-    let found: ?ClonePlan = p.clones.known.get(type.word())
+    let planned: ClonePlan = try p->intern_clone(m, type)
+    match planned {
+        ClonePlan.Generated => {
+            if !p.recipe_walk->settle(planned.node) {
+                return ClonePlan.Missing
+            }
+        }
+        _ => {}
+    }
+    return planned
+}
+
+// zig: plan.zig:internClone
+fn (p: mut Plan)->intern_clone(m: checked::Module, type: checked::Type) ClonePlan!PlanFault {
+    let found: ?ClonePlan = p.clones.known.ops.get(type.word())
     if found != null {
         return found
     }
@@ -43,34 +62,53 @@ fn (p: mut Plan)->clone_plan(m: checked::Module, type: checked::Type) ClonePlan!
     for let frame = work->pop() {
         match frame {
             CloneFrame.Enter => {
-                let existing: ?ClonePlan = p.clones.known.get(frame.type.word())
+                let current: ?u32 = parent
+                if current != null && !p.recipe_walk.nodes[usize(current)].valid {
+                    continue
+                }
+                let existing: ?ClonePlan = p.clones.known.ops.get(frame.type.word())
                 if existing != null {
                     match existing {
                         ClonePlan.Generated => p.recipe_walk->link(parent, existing.node)
+                        ClonePlan.Missing => p.recipe_walk->missing_child(parent)
                         _ => {}
                     }
                 } else {
                     let op: ClonePlan = try p->clone_type(m, frame.type, parent, mut work)
-                    p.clones.known->put(frame.type.word(), op)
+                    p.clones.known.ops->put(frame.type.word(), op)
                     match op {
                         ClonePlan.Generated => {
                             p.recipe_walk->link(parent, op.node)
                             parent = op.node
                         }
+                        ClonePlan.Missing => {
+                            p.recipe_walk->missing_child(parent)
+                            try p->discover_clone(m, frame.type)
+                        }
                         _ => {}
                     }
                 }
             }
-            CloneFrame.Finish => parent = frame.parent
+            CloneFrame.Finish => {
+                let current: ?u32 = parent
+                if current == null {
+                    return p.bad()
+                }
+                if !p.recipe_walk.nodes[usize(current)].valid {
+                    try p->discover_clone(m, frame.type)
+                }
+                parent = frame.parent
+            }
         }
     }
-    let planned: ?ClonePlan = p.clones.known.get(type.word())
+    let planned: ?ClonePlan = p.clones.known.ops.get(type.word())
     if planned == null {
         return p.bad()
     }
     return planned
 }
 
+// zig: plan.zig:planClone
 fn (p: mut Plan)->clone_type(
     m: checked::Module,
     type: checked::Type,
@@ -80,7 +118,7 @@ fn (p: mut Plan)->clone_type(
     let ty = checked::ValueType{ source: type, .. }
     let layout: ?ValueLayout = try p.value_layout(m, ty)
     if layout == null {
-        return p.unported(PlanForm.Clone)
+        return ClonePlan.Missing
     }
     if type == checked::STRING || !try p.needs_drop(m, ty) {
         return ClonePlan.Storage
@@ -96,22 +134,32 @@ fn (p: mut Plan)->clone_type(
                 p->request(written)
                 let formal: ?checked::ValueType = try p.recipe_formal(m, written, type, 1, type)
                 if formal == null || !layout.is_home() {
-                    return p.unported(PlanForm.Clone)
+                    return ClonePlan.Missing
                 }
                 return ClonePlan.Written{ formal: formal }
             }
             if decl.drops || decl.handle || decl.c_record != null {
-                return p.unported(PlanForm.Clone)
+                return ClonePlan.Missing
             }
         }
     } else {
         list_item = null
     }
+    if at == null && !type.is_optional() && !type.is_union() {
+        return ClonePlan.Missing
+    }
+    if at != null && list_item == null {
+        let arms: ?checked::Run<checked::Variant> = (try p.type_row(m, at)).variants
+        if arms != null && arms.count == 0 {
+            return ClonePlan.Missing
+        }
+    }
     var name: String = "t"
     try p.spell_type(m, mut name, type)
     let node: u32 = p.recipe_walk->reserve()
-    p.clones.recipes->push(CloneRecipe{ node: node, name: own name })
-    work->push(CloneFrame.Finish{ parent: parent })
+    let index = u32(p.clones.recipes.len())
+    p.clones.recipes->push(CloneRecipe{ type: type, node: node, name: own name })
+    work->push(CloneFrame.Finish{ type: type, parent: parent })
     if list_item != null {
         work->push(CloneFrame.Enter{ type: list_item })
     } else if type.is_optional() {
@@ -123,19 +171,14 @@ fn (p: mut Plan)->clone_type(
         let decl: checked::TypeDecl = try p.type_row(m, at)
         let arms: ?checked::Run<checked::Variant> = decl.variants
         if arms != null {
-            if arms.count == 0 {
-                return p.unported(PlanForm.Clone)
-            }
             for arm in m.variant_run(arms).reversed() {
                 clone_fields(m, arm.fields, mut work)
             }
         } else if decl.array != 0 {
             clone_fields(m, decl.fields, mut work)
         }
-    } else {
-        return p.unported(PlanForm.Clone)
     }
-    return ClonePlan.Generated{ node: node }
+    return ClonePlan.Generated{ index: index, node: node }
 }
 
 fn clone_fields(
@@ -196,6 +239,7 @@ fn (p: Plan).recipe_formal(
     return formal
 }
 
+// zig: clone.zig:Op.admits
 fn (p: Plan).clone_admits(
     m: checked::Module,
     op: ClonePlan,
@@ -205,6 +249,77 @@ fn (p: Plan).clone_admits(
 ) bool!PlanFault {
     match op {
         ClonePlan.Written => return try p.read_argument_covered(m, op.formal, source, home)
-        ClonePlan.Storage, ClonePlan.Generated => return try p.installs(m, dest, source)
+        ClonePlan.Missing => return false
+        ClonePlan.Generated => {
+            return p.recipe_walk.nodes[usize(op.node)].valid && try p.installs(m, dest, source)
+        }
+        ClonePlan.Storage => return try p.installs(m, dest, source)
+    }
+}
+
+fn (walk: mut RecipeWalk)->missing_child(parent: ?u32) {
+    if parent != null {
+        walk.nodes[usize(parent)].valid = false
+    }
+}
+
+// zig: plan.zig:cloneBase
+pub fn (p: Plan).clone_base() u32 {
+    return p.key_base() + u32(p.keys.recipes.len())
+}
+
+pub fn (p: Plan).clone_count() usize {
+    return p.clones.recipes.len()
+}
+
+// zig: plan.zig:discoverClone
+fn (p: mut Plan)->discover_clone(m: checked::Module, ty: checked::Type) !PlanFault {
+    if ty == checked::STRING || !try p.needs_drop(m, checked::ValueType{ source: ty, .. }) {
+        return
+    }
+    if p.clones.known.discovered.contains(ty.word()) {
+        return
+    }
+    p.clones.known.discovered->add(ty.word())
+    if ty.is_optional() {
+        return try p->discover_clone(m, ty.item())
+    }
+    if ty.is_union() {
+        try p->discover_clone(m, ty.union_value())
+        return try p->discover_clone(m, ty.union_error())
+    }
+    let named: ?u32 = ty.named_index()
+    if named == null {
+        return p.bad()
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let hook: ?u32 = decl.clone
+    if hook != null {
+        p->request(hook)
+        return
+    }
+    if decl.drops || decl.handle {
+        var entry: String = "clone:"
+        try p.key_type(m, mut entry, ty)
+        let name: String = String.over(m.text(decl.name))
+        p.clones.known.unresolved->push(
+            RecipeEdgeGap{ entry: own entry, reason: "clone of ${name}: no checked hook" },
+        )
+        return
+    }
+    if decl.array == 0 {
+        return
+    }
+    let arms: ?checked::Run<checked::Variant> = decl.variants
+    if arms != null {
+        for arm in m.variant_run(arms) {
+            for field in m.field_run(arm.fields) {
+                try p->discover_clone(m, field.type)
+            }
+        }
+    } else {
+        for field in m.field_run(decl.fields) {
+            try p->discover_clone(m, field.type)
+        }
     }
 }

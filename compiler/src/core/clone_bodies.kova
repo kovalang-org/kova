@@ -1,0 +1,417 @@
+//! Generated owners are initialized in field order. A recursive member's
+//! box is installed before the walk suspends to fill it.
+
+import kova_selfhost::checked
+
+struct CloneCopy {
+    out: ValueId,
+    source: ValueId,
+    site: ValueId,
+}
+
+// zig: clone.zig:Body.emit
+pub fn (w: mut BodyLowering)->lower_clone(
+    m: checked::Module,
+    plan: Plan,
+    k: usize,
+) Signature!LowerFault {
+    w->clear_job()
+    w.types.plan.settings.trace = plan.settings.trace
+    w.graph->start(DISPLAY_INPUTS[0..])
+    w.graph.sanitizer = sanitizer_from_tag(plan.settings.sanitizer)
+    w.graph.checked = plan.settings.checks
+    let sig: Signature = display_signature()
+    let visit: ?u32 = plan.recipe_visit(RecipeRunner.Clone, u32(k))
+    if visit != null {
+        w->recipe_stub(plan.runner_entry(RecipeRunner.Clone), visit, sig)
+        try w->finish_recipe(sig, null)
+    } else {
+        var walk = WalkVisit{ .. }
+        let r = CloneCopy{ out: entry_input(0), source: entry_input(1), site: entry_input(2) }
+        try w->clone_into(m, plan, plan.clones.recipes[k].type, r, mut walk)
+        try w->verify_recipe(sig)
+    }
+    return sig
+}
+
+// zig: clone.zig:Body.visit
+fn (w: mut BodyLowering)->clone_visit(
+    m: checked::Module,
+    plan: Plan,
+    k: u32,
+    walk: mut WalkVisit,
+) !LowerFault {
+    let r = CloneCopy{ out: entry_input(1), source: entry_input(2), site: entry_input(4) }
+    try w->clone_into(m, plan, plan.clones.recipes[usize(k)].type, r, mut walk)
+}
+
+fn (p: Plan).clone_extent(m: checked::Module, ty: checked::ValueType) Extent!LowerFault {
+    let layout: ?ValueLayout = try p.key_layout(m, ty)
+    if layout == null {
+        return LowerFault.BadPlan
+    }
+    return layout.as_extent()
+}
+
+fn (w: mut BodyLowering)->copy_tag_to(
+    plan: Plan,
+    m: checked::Module,
+    ty: checked::ValueType,
+    out: ValueId,
+    tag: ValueId,
+) !LowerFault {
+    let at: ValueId!PlanFault = w.graph->sum_tag(plan, m, ty, out)
+    if at.error != null {
+        return LowerFault.BadPlan
+    }
+    w->write(at, tag)
+}
+
+// zig: clone.zig:Body.emitInto
+fn (w: mut BodyLowering)->clone_into(
+    m: checked::Module,
+    plan: Plan,
+    type: checked::Type,
+    r: CloneCopy,
+    walk: mut WalkVisit,
+) !LowerFault {
+    let ty = checked::ValueType{ source: type, .. }
+    if type.is_optional() {
+        let payload = checked::ValueType{ source: type.item(), .. }
+        let has: ValueId = try w->key_present(plan, m, ty, r.source)
+        let yes: BlockId = w.graph->block([])
+        let no: BlockId = w.graph->block([])
+        w.graph->end(Term.Branch{ cond: has, yes: yes, no: no })
+        w.graph->begin(yes)
+        let niche: Niche!PlanFault = plan.niche(m, payload)
+        if niche.error != null {
+            return LowerFault.BadPlan
+        }
+        if niche == Niche.None {
+            let extent: Extent = try plan.clone_extent(m, payload)
+            w->write(w->item_address(r.out, extent.size), has)
+        }
+        try w->clone_init(m, plan, mut walk, r, payload, 0)
+        w->finish_clone(walk.turn)
+        w.graph->begin(no)
+        w->zero_bytes(r.out, try plan.clone_extent(m, ty))
+    } else if type.is_union() {
+        let tag: ValueId = try w->key_tag(plan, m, ty, r.source, Lane.Bool)
+        let stored: ValueId
+        if w.result_tag_lane() == Lane.Bool {
+            stored = tag
+        } else {
+            stored = try w->key_tag(plan, m, ty, r.source, w.result_tag_lane())
+        }
+        try w->copy_tag_to(plan, m, ty, r.out, stored)
+        let err: BlockId = w.graph->block([])
+        let ok: BlockId = w.graph->block([])
+        w.graph->end(Term.Branch{ cond: tag, yes: err, no: ok })
+        w.graph->begin(err)
+        try w->clone_init(
+            m,
+            plan,
+            mut walk,
+            r,
+            checked::ValueType{ source: type.union_error(), .. },
+            0,
+        )
+        w->finish_clone(walk.turn)
+        w.graph->begin(ok)
+        try w->clone_init(
+            m,
+            plan,
+            mut walk,
+            r,
+            checked::ValueType{ source: type.union_value(), .. },
+            0,
+        )
+    } else {
+        let decl: ?checked::TypeDecl = plan.key_decl(m, type)
+        if decl == null {
+            return LowerFault.BadPlan
+        }
+        let variants: ?checked::Run<checked::Variant> = decl.variants
+        if variants != null {
+            let tag: ValueId = try w->key_tag(plan, m, ty, r.source, ENUM_TAG)
+            try w->copy_tag_to(plan, m, ty, r.out, tag)
+            let arms: []checked::Variant = m.variant_run(variants)
+            for i, arm in arms {
+                let next: ?BlockId
+                if i + 1 < arms.len() {
+                    let no: BlockId = w.graph->block([])
+                    let yes: BlockId = w.graph->block([])
+                    let is_arm: ValueId = w.graph->compare(
+                        Comparison.Eq,
+                        tag,
+                        w.graph->constant(ENUM_TAG, u64(i)),
+                    )
+                    w.graph->end(Term.Branch{ cond: is_arm, yes: yes, no: no })
+                    w.graph->begin(yes)
+                    next = no
+                } else {
+                    next = null
+                }
+                try w->copy_fields(m, plan, mut walk, r, arm.fields)
+                if next != null {
+                    w->finish_clone(walk.turn)
+                    w.graph->begin(next)
+                }
+            }
+        } else if decl.list != null || decl.array != null {
+            if decl.array != 0 {
+                try w->clone_run(m, plan, mut walk, r, ty, decl)
+            }
+        } else {
+            try w->copy_fields(m, plan, mut walk, r, decl.fields)
+        }
+    }
+    w->finish_clone(walk.turn)
+}
+
+// zig: clone.zig:Copy.finish
+fn (w: mut BodyLowering)->finish_clone(turn: ?VisitTurn) {
+    if w.graph.current == null {
+        return
+    }
+    if turn != null {
+        w->jump_if_open(turn.done)
+    } else {
+        w.graph->end(Term.Ret{ value: null })
+    }
+}
+
+fn (op: CloneApply).child_visit(plan: Plan) ?u32 {
+    match op {
+        CloneApply.Generated => {
+            return plan.recipe_visit(RecipeRunner.Clone, op.entry - plan.clone_base())
+        }
+        _ => return null
+    }
+}
+
+// zig: clone.zig:Copy.init
+fn (w: mut BodyLowering)->clone_init(
+    m: checked::Module,
+    plan: Plan,
+    walk: mut WalkVisit,
+    r: CloneCopy,
+    ty: checked::ValueType,
+    hidden: u32,
+) !LowerFault {
+    let op: CloneApply = try plan.clone_op(m, ty.source)
+    let turn: ?VisitTurn = walk.turn
+    if turn != null {
+        let child: ?u32 = op.child_visit(plan)
+        if child != null {
+            w.graph->visit_descend(mut walk, turn, child, r.out, r.source)
+            return
+        }
+    }
+    let link: ?ValueId
+    match op {
+        CloneApply.Written, CloneApply.Generated => link = w->link_std(turn, hidden)
+        _ => link = null
+    }
+    try w->clone_from_storage(
+        m,
+        op,
+        ty,
+        try plan.clone_extent(m, ty),
+        r.out,
+        r.source,
+        null,
+        r.site,
+    )
+    w->unlink_std(link)
+}
+
+// zig: clone.zig:Copy.fields
+fn (w: mut BodyLowering)->copy_fields(
+    m: checked::Module,
+    plan: Plan,
+    walk: mut WalkVisit,
+    r: CloneCopy,
+    fields: checked::Run<checked::Field>,
+) !LowerFault {
+    var end: u64 = 0
+    for field in m.field_run(fields) {
+        let layout: ?checked::Layout = try plan.key_field_extent(m, field)
+        if layout == null {
+            return LowerFault.BadPlan
+        }
+        let offset: u64 = align_to(end, layout.align)
+        end = offset + layout.size
+        let ty = checked::ValueType{ source: field.type, .. }
+        let dest: ValueId = w->item_address(r.out, u32(offset))
+        let source: ValueId = w->member_at(r.source, u32(offset), field.indirect_)
+        let target: ValueId
+        if field.indirect_ {
+            let extent: Extent = try plan.clone_extent(m, ty)
+            target = try w->resize_items(
+                w.graph->null_address(),
+                w.graph->integer(1),
+                extent,
+                r.site,
+            )
+            w->write(dest, target)
+        } else {
+            target = dest
+        }
+        try w->clone_init(
+            m,
+            plan,
+            mut walk,
+            CloneCopy{ out: target, source: source, site: r.site },
+            ty,
+            0,
+        )
+    }
+}
+
+// zig: clone.zig:Copy.header
+fn (w: mut BodyLowering)->clone_header(
+    m: checked::Module,
+    plan: Plan,
+    ty: checked::ValueType,
+    decl: checked::TypeDecl,
+    r: CloneCopy,
+    run: RunLayout,
+    copy: bool,
+) !LowerFault {
+    let capacity: ?u32 = field_named(m, decl, "capacity")
+    if capacity == null {
+        return LowerFault.BadPlan
+    }
+    let cap: u32!PlanFault = plan.member_offset(m, ty.source, null, capacity)
+    let gap: u32!PlanFault = plan.member_offset(m, ty.source, null, 3)
+    if cap.error != null || gap.error != null {
+        return LowerFault.BadPlan
+    }
+    let extent: Extent = try plan.clone_extent(m, run.item)
+    let count: ValueId = w.graph->load(WORD, r.source, run.count_offset)
+    w.graph->walk_write(r.out, run.count_offset, count)
+    w.graph->walk_write(r.out, cap, count)
+    w.graph->walk_write_word(r.out, gap, 0)
+    let items: ValueId = w->item_address(r.out, run.items_offset)
+    w->write(items, w.graph->null_address())
+    let some: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    let nonempty: ValueId = w.graph->compare(Comparison.Ne, count, w.graph->integer(0))
+    w.graph->end(Term.Branch{ cond: nonempty, yes: some, no: done })
+    w.graph->begin(some)
+    let buffer: ValueId = try w->resize_items(w.graph->null_address(), count, extent, r.site)
+    w->write(items, buffer)
+    if copy {
+        let from: ValueId = w.graph->load(Lane.Ptr, r.source, run.items_offset)
+        let bytes: ValueId = w.graph->run_offset(count, extent.size)
+        w->runtime_value(null, RUNTIME_MEMMOVE, [buffer, from, bytes])
+    }
+    w.graph->close(done)
+}
+
+fn (w: mut BodyLowering)->clone_run(
+    m: checked::Module,
+    plan: Plan,
+    walk: mut WalkVisit,
+    r: CloneCopy,
+    ty: checked::ValueType,
+    decl: checked::TypeDecl,
+) !LowerFault {
+    let run: ?RunLayout = try plan.key_run_layout(m, ty)
+    if run == null {
+        return LowerFault.BadPlan
+    }
+    let stride: ?u32 = run.stride
+    if stride == null {
+        return LowerFault.BadPlan
+    }
+    let fixed: ?u64 = run.inline_count
+    let op: CloneApply = try plan.clone_op(m, run.item.source)
+    let from: ValueId
+    let hidden: u32
+    if fixed == null {
+        from = w.graph->load(Lane.Ptr, r.source, run.items_offset)
+        if plan.settings.trace {
+            hidden = 2
+        } else {
+            hidden = 0
+        }
+    } else {
+        from = r.source
+        hidden = 0
+    }
+    let turn: ?VisitTurn = walk.turn
+    let child: ?u32 = op.child_visit(plan)
+    if turn != null && child != null {
+        let i: ValueId = entry_input(3)
+        let count: ValueId
+        let more: BlockId
+        if fixed == null {
+            w.graph->visit_run(turn, hidden)
+            let first: BlockId = w.graph->block([])
+            let items: BlockId = w.graph->block([])
+            let start: ValueId = w.graph->compare(Comparison.Eq, i, w.graph->integer(0))
+            w.graph->end(Term.Branch{ cond: start, yes: first, no: items })
+            w.graph->begin(first)
+            try w->clone_header(m, plan, ty, decl, r, run, false)
+            w.graph->close(items)
+            count = w.graph->load(WORD, r.out, run.count_offset)
+            more = w.graph->block([])
+        } else {
+            more = w.graph->block([])
+            count = w.graph->integer(fixed)
+        }
+        w.graph->end(
+            Term.Branch{
+                cond: w.graph->compare(Comparison.Lt, i, count),
+                yes: more,
+                no: turn.done,
+            },
+        )
+        w.graph->begin(more)
+        let to: ValueId
+        if fixed == null {
+            to = w.graph->load(Lane.Ptr, r.out, run.items_offset)
+        } else {
+            to = r.out
+        }
+        let offset: ValueId = w.graph->run_offset(i, stride)
+        let next: ValueId = w.graph->arith(Arithmetic.Add, i, w.graph->integer(1))
+        let dest: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [to, offset] })
+        let source: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [from, offset] })
+        w.graph->visit_item(turn, child, dest, source, next, entry_input(2), hidden)
+        return
+    }
+    let to: ValueId
+    let count: ValueId
+    if fixed == null {
+        let copy: bool
+        match op {
+            CloneApply.Copy => copy = true
+            _ => copy = false
+        }
+        try w->clone_header(m, plan, ty, decl, r, run, copy)
+        if copy {
+            return
+        }
+        to = w.graph->load(Lane.Ptr, r.out, run.items_offset)
+        count = w.graph->load(WORD, r.out, run.count_offset)
+    } else {
+        to = r.out
+        count = w.graph->integer(fixed)
+    }
+    let loop: RunLoop = w->begin_run(count)
+    let offset: ValueId = w.graph->run_offset(loop.index, stride)
+    let dest: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [to, offset] })
+    let source: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [from, offset] })
+    try w->clone_init(
+        m,
+        plan,
+        mut walk,
+        CloneCopy{ out: dest, source: source, site: r.site },
+        run.item,
+        hidden,
+    )
+    w->finish_run(loop)
+}

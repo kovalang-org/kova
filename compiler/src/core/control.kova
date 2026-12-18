@@ -44,6 +44,8 @@ struct MatchState {
     arms: checked::Run<u32>,
     blocks: checked::Run<checked::Block>,
     strings: checked::Run<checked::Text>,
+    null_block: ?checked::BlockId,
+    absent: ?BlockId = null,
     // The next value to test, or the next arm when dispatch is complete.
     next: u32,
     scalar: ?ValueId = null,
@@ -86,7 +88,21 @@ fn (w: mut BodyLowering)->control(
                 return LowerFault.BadFacts
             }
             w.frames->push(LowerFrame.Deliver{ site: at, output: Output.Return, at: stmt.loc })
-            w.frames->push(LowerFrame.Expr{ expr: returned, place: false })
+            // zig: translate.zig:returnStmt
+            let place: bool
+            if plan.result == Lane.Ptr {
+                let dest: checked::ValueType = try w.return_type(m, body.facts_id, plan)
+                let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
+                let given = checked::ValueType{ source: input.source, mode: input.mode }
+                let backing: bool!PlanFault = w.types.plan.output_needs_backing(m, given, dest)
+                if backing.error != null {
+                    return LowerFault.BadPlan
+                }
+                place = backing
+            } else {
+                place = false
+            }
+            w.frames->push(LowerFrame.Expr{ expr: returned, place: place })
         }
         checked::Stmt.Local => {
             let init: ?checked::ExprId = stmt.value
@@ -133,19 +149,11 @@ fn (w: mut BodyLowering)->control(
         }
         checked::Stmt.Range => {
             let range: checked::RangeLoop = stmt.range
-            // Lowering has no item-run progress cells (Zig `run_progress`,
-            // `checkRunTake`) yet.
-            if range.prefix_run != null {
-                return Form.Statement.unsupported()
-            }
             w.frames->push(LowerFrame.RangeBounds{ site: at, range: range, first: null })
             w.frames->push(LowerFrame.Expr{ expr: range.start, place: false })
         }
         checked::Stmt.Match => {
             let x: checked::Match = stmt.match_
-            if x.null_block != null {
-                return Form.Match.unsupported()
-            }
             if x.blocks.count == 0 {
                 return LowerFault.BadFacts
             }
@@ -157,6 +165,7 @@ fn (w: mut BodyLowering)->control(
                     arms: x.arms,
                     blocks: x.blocks,
                     strings: x.strings,
+                    null_block: x.null_block,
                     next: 0,
                     ..
                 },
@@ -187,27 +196,37 @@ fn (w: mut BodyLowering)->control(
         }
         checked::Stmt.Each => {
             let each: checked::Each = stmt.each
-            if each.item != null {
-                let item: checked::ValueRow = try value_of(
-                    m.bodies,
-                    body,
-                    binding_occurrence(each.item),
-                )
-                if item.mode == checked::Mode.WritePlace {
-                    return Form.WritableItem.unsupported()
-                }
-            }
             let child = checked::OccId{ index: cursor.next }
             let input: checked::ValueRow = try value_of(m.bodies, body, child)
             let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
-            if run == null || each.chunk != null {
-                return Form.Each.unsupported()
+            if run == null {
+                // Only an image plan guarantees the descriptor and item layouts.
+                if !w.image_planned {
+                    return Form.Layout.unsupported()
+                }
+                return LowerFault.BadPlan
             }
             let place: bool = run.inline_count != null && try w->run_place(m, body, child)
-            w.frames->push(LowerFrame.EachInput{ site: at, each: each, run: run })
+            if each.chunk != null {
+                w.frames->push(
+                    LowerFrame.PointerMemory{
+                        turn: PointerMemory.ChunkSource{ site: at, each: each, source: child },
+                    },
+                )
+            } else {
+                w.frames->push(LowerFrame.EachInput{ site: at, each: each, source: child })
+            }
             w.frames->push(LowerFrame.Expr{ expr: each.list, place: place })
         }
-        // Lowering has no run copy (Zig `copyRun`) yet.
+        checked::Stmt.CopyRun => {
+            let source = checked::OccId{ index: cursor.next }
+            w.frames->push(
+                LowerFrame.PointerMemory{
+                    turn: PointerMemory.CopySource{ site: at, source: source, copy: stmt.copy },
+                },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: stmt.copy.src, place: false })
+        }
         _ => return Form.Statement.unsupported()
     }
 }
@@ -505,7 +524,9 @@ fn (w: mut BodyLowering)->range_end(
     w->close_loop_text(site, true)
 }
 
-// Dispatch a string subject, or get the scalar that the arms test.
+// zig: translate.zig:match
+// A place is tested where it lies. Only an optional needs its carrier's
+// mode before dispatch; scalar tests read the lane or tag directly.
 fn (w: mut BodyLowering)->match_subject(
     m: checked::Module,
     body: Lowered,
@@ -514,41 +535,81 @@ fn (w: mut BodyLowering)->match_subject(
     v: Repr,
     plan: BodyPlan,
 ) !LowerFault {
-    let subject: checked::ValueRow = try value_of(
+    let fact: checked::ValueRow = try value_of(
         m.bodies,
         body,
         checked::OccId{ index: site.index + 1 },
     )
-    if subject.source == checked::STRING {
-        let home: ?ValueId = v.address()
+    var source: checked::Type = fact.source
+    var subject: Repr = v
+    if w.matches[usize(state)].null_block != null {
+        let ty = checked::ValueType{ source: source, mode: fact.mode }
+        let held: checked::ValueType!PlanFault = w.types.plan.type_at_turn(m, ty)
+        if held.error != null {
+            return LowerFault.BadPlan
+        }
+        let no: BlockId = w.graph->block([])
+        w.matches[usize(state)].absent = no
+        let present: ValueId = try w->optional_present(m, source, held.mode, v)
+        let yes: BlockId = w.graph->block([])
+        w.graph->end(Term.Branch{ cond: present, yes: yes, no: no })
+        w.graph->begin(yes)
+        source = source.item()
+        let base: ?ValueId = v.address()
+        let layout: ?Layout = w->value_layout(m, plan, held.source, held.mode)
+        if base == null || layout == null {
+            return LowerFault.BadFacts
+        }
+        // A nullable address already points at the payload. An inline
+        // carrier projects by reading the stored payload at offset zero.
+        if !nullable_layout(held, layout) {
+            let payload = checked::ValueType{ source: source, mode: held.mode }
+            subject = try w->read_stored(m, plan, payload, payload, base)
+        }
+    }
+    if source == checked::STRING {
+        let home: ?ValueId = subject.address()
         if home == null {
             return LowerFault.BadFacts
         }
         try w->match_strings(m.bodies, state, home)
-        try w->match_next(m, body, state, false, plan)
-        return
+    } else {
+        try w->match_scalars(m, state, source, subject, plan)
     }
+    try w->match_next(m, body, state, false, plan)
+}
+
+// zig: translate.zig:matchScalars
+fn (w: mut BodyLowering)->match_scalars(
+    m: checked::Module,
+    state: u32,
+    source: checked::Type,
+    subject: Repr,
+    plan: BodyPlan,
+) !LowerFault {
     let tested: ValueId
-    match v {
-        Repr.Lane => tested = v.value
-        Repr.Object => {
-            let lane: ?Lane = scalar_lane(subject.source)
-            let decl: ?checked::TypeDecl = declaration(m, subject.source)
-            if lane != null {
-                tested = w->read(lane, v.address)
-            } else if decl != null && decl.variants != null {
-                let layout: ?Layout = w->value_layout(m, plan, subject.source, subject.mode)
-                if layout == null {
-                    return Form.Layout.unsupported()
+    match subject {
+        Repr.Lane => tested = subject.value
+        _ => {
+            let base: ?ValueId = subject.address()
+            if base == null {
+                return LowerFault.BadFacts
+            }
+            if source.is_int() {
+                let lane: ?Lane = scalar_lane(source)
+                if lane == null {
+                    return LowerFault.BadPlan
                 }
-                let x: Extent = layout.extent()
-                let tag: ValueId = w->item_address(v.address, x.tag_offset())
-                tested = w->read(ENUM_TAG, tag)
+                tested = w->read(lane, base)
             } else {
-                return Form.Match.unsupported()
+                let extent: ?Extent = w.types->extent(m, source)
+                if extent == null {
+                    return LowerFault.BadPlan
+                }
+                let tag: ValueId = w->item_address(base, extent.tag_offset())
+                tested = w->read(ENUM_TAG, tag)
             }
         }
-        _ => return Form.Match.unsupported()
     }
     let lane: Lane = w.graph.lane(tested)
     w.matches[usize(state)].scalar = tested
@@ -560,7 +621,11 @@ fn (w: mut BodyLowering)->match_subject(
         }
         _ => {}
     }
-    try w->match_next(m, body, state, false, plan)
+}
+
+// zig: translate.zig:defaultArm
+fn (st: MatchState).default_arm() u32 {
+    return st.blocks.count - 1
 }
 
 // Whether the arms' tests would be one switch rather than a chain of
@@ -571,7 +636,7 @@ fn (w: BodyLowering).switch_planned(m: checked::Module, state: u32, lane: Lane) 
     let st: MatchState = w.matches[usize(state)]
     let values: []checked::Values = m.bodies.values_run(st.values)
     let arms: []u32 = m.bodies.word_run(st.arms)
-    let last: u32 = st.blocks.count - 1
+    let last: u32 = st.default_arm()
     let bits: u8
     let signed: bool
     match lane {
@@ -644,6 +709,7 @@ fn (w: BodyLowering).switch_planned(m: checked::Module, state: u32, lane: Lane) 
 // Dispatch a `match` through one switch on `tested`: a block per arm but
 // the last, which takes every other key. The keys are in ascending order,
 // each with its arm's block.
+// zig: translate.zig:matchSwitch
 fn (w: mut BodyLowering)->match_switch(
     m: checked::Module,
     state: u32,
@@ -653,7 +719,7 @@ fn (w: mut BodyLowering)->match_switch(
     let st: MatchState = w.matches[usize(state)]
     let values: []checked::Values = m.bodies.values_run(st.values)
     let arms: []u32 = m.bodies.word_run(st.arms)
-    let last: u32 = st.blocks.count - 1
+    let last: u32 = st.default_arm()
     let first = BlockId{ index: u32(w.graph.block_rows().len()) }
     for _ in 0..<last {
         w.graph->block([])
@@ -726,6 +792,19 @@ fn (w: mut BodyLowering)->match_next(
             w.graph->end(Term.Jump{ to: join, args: Run<ValueId>{ .. } })
         }
         if w.matches[k].last {
+            // The facts index the absent arm after every present arm,
+            // even when both turns refer to the same checked block.
+            let absent: ?BlockId = w.matches[k].absent
+            if absent != null {
+                let block: ?checked::BlockId = w.matches[k].null_block
+                if block == null {
+                    return LowerFault.BadFacts
+                }
+                w.matches[k].absent = null
+                w.graph->begin(absent)
+                w->match_arm(state, m.bodies.block(block))
+                return
+            }
             let site: checked::OccId = w.matches[k].site
             let done: ?BlockId = w.matches[k].join
             w.matches->keep_first(k)
@@ -753,12 +832,7 @@ fn (w: mut BodyLowering)->match_next(
             w.matches[k].last = true
         }
         w.matches[k].next = next + 1
-        w.matches[k].chosen = u32(w.chosen.len())
-        let arm_block: checked::Block = m.bodies.block(
-            checked::BlockId{ index: st.blocks.start + next },
-        )
-        w.frames->push(LowerFrame.MatchNext{ state: state, arm: true })
-        w.frames->push(LowerFrame.Block{ stmts: arm_block.stmts, end: arm_block.end })
+        w->match_arm(state, m.bodies.block(checked::BlockId{ index: st.blocks.start + next }))
         return
     }
     let values: []checked::Values = m.bodies.values_run(st.values)
@@ -766,7 +840,7 @@ fn (w: mut BodyLowering)->match_next(
     if values.len() != arms.len() {
         return LowerFault.BadFacts
     }
-    let last: u32 = st.blocks.count - 1
+    let last: u32 = st.default_arm()
     var at = usize(st.next)
     for at < values.len() && arms[at] == last {
         at += 1
@@ -821,10 +895,13 @@ fn (w: mut BodyLowering)->match_next(
         w.matches[k].last = true
     }
     w.matches[k].next = u32(at)
-    w.matches[k].chosen = u32(w.chosen.len())
-    let arm_block: checked::Block = m.bodies.block(
-        checked::BlockId{ index: st.blocks.start + block },
-    )
+    w->match_arm(state, m.bodies.block(checked::BlockId{ index: st.blocks.start + block }))
+}
+
+// zig: translate.zig:matchArm
+// MatchNext restores this mark and joins the arm if its scope falls through.
+fn (w: mut BodyLowering)->match_arm(state: u32, arm_block: checked::Block) {
+    w.matches[usize(state)].chosen = u32(w.chosen.len())
     w.frames->push(LowerFrame.MatchNext{ state: state, arm: true })
     w.frames->push(LowerFrame.Block{ stmts: arm_block.stmts, end: arm_block.end })
 }
@@ -874,8 +951,7 @@ fn (w: mut BodyLowering)->deliver(
                 }
             }
             try w->actions(m, body, site, checked::PointRole.Returned, plan, at)
-            w->return_loop_text()
-            w.graph->end(Term.Ret{ value: lane })
+            w->finish_return(lane)
         }
         Output.Install => {
             try w->declare(m, body, plan, site, v)
@@ -884,8 +960,8 @@ fn (w: mut BodyLowering)->deliver(
     }
 }
 
-// An assignment: a compound one reads its destination first; a plain one
-// evaluates its value first.
+// zig: translate.zig:assign
+// A compound store reads the destination first unless a call supplies it.
 fn (w: mut BodyLowering)->assign_start(
     m: checked::Module,
     body: Lowered,
@@ -894,13 +970,7 @@ fn (w: mut BodyLowering)->assign_start(
     x: checked::Assign,
     plan: BodyPlan,
 ) !LowerFault {
-    // Lowering has no call returning a place (`bind`, Zig `returnedPlace`)
-    // and no compound call of a std operator function (`func`, Zig
-    // `compoundCall`) yet.
-    if x.func != null || x.bind != null {
-        return Form.PlaceAssignment.unsupported()
-    }
-    if x.op == null {
+    if x.op == null || x.bind != null {
         w.frames->push(LowerFrame.Assign{ site: site, assign: x, prior: null })
         w.frames->push(LowerFrame.Expr{ expr: x.value, place: false })
         return
@@ -926,8 +996,8 @@ fn stored_type(fact: checked::ValueRow) checked::ValueType {
 // A compound store's destination, kept with its path and evaluated
 // indices: lowering its operands (a call's receiver) reuses the shared ones.
 struct StorePrior {
-    root: u32,
-    value: ValueId,
+    root: StoreRoot,
+    value: Repr,
     path: List<StoreStep>,
     indices: List<ValueId>,
 }
@@ -935,12 +1005,24 @@ struct StorePrior {
 // With a plain RHS, resolve each projection before moving to the next.
 // Without one, collect only the indices; the compound read and write
 // each resolve the entire destination with those same lanes.
+enum StoreAction {
+    Reference,
+    Assign {
+        x: checked::Assign,
+    },
+    Copy {
+        copy: checked::CopyRun,
+        source: ProjectedRun,
+    },
+}
+
 struct StoreTurn {
     site: checked::OccId,
-    assign: checked::Assign,
+    action: StoreAction,
     destination: checked::OccId,
-    root: u32,
+    root: StoreRoot,
     next: usize = 0,
+    binding: ?checked::OccId = null,
     location: ?Written = null,
     input: ?Repr,
     path: List<StoreStep>,
@@ -965,9 +1047,9 @@ fn (w: mut BodyLowering)->assign_value(
             }
             let dest: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
             try cursor->finish(m.bodies, body, dest)
-            try w->actions(m, body, site, checked::PointRole.BeforeReplace, plan, x.loc)
-            try w->define(m, row, target.binding.index, input)
-            try w->actions(m, body, site, checked::PointRole.Install, plan, x.loc)
+            try w->actions(m, body, site, checked::PointRole.BeforeReplace, plan, null)
+            try w->define(m, body, plan, row, target.binding.index, input)
+            try w->actions(m, body, site, checked::PointRole.Install, plan, null)
         }
         checked::Destination.Place => {
             if prior == null {
@@ -980,22 +1062,7 @@ fn (w: mut BodyLowering)->assign_value(
                     prior.path,
                     prior.indices,
                 )
-                let op: ?ast::BinOp = x.op
-                if op == null {
-                    return LowerFault.BadFacts
-                }
-                let right: ValueId = try input.lane()
-                let value: ValueId = try w->binary(m.bodies, op, [prior.value, right], x.loc)
-                try w->store_value(
-                    m,
-                    body,
-                    plan,
-                    site,
-                    x.loc,
-                    target.site,
-                    place,
-                    Repr.Lane{ value: value },
-                )
+                try w->finish_store(m, body, plan, site, x, target.site, place, prior.value, input)
             }
         }
         _ => return LowerFault.BadFacts
@@ -1016,32 +1083,14 @@ fn (w: mut BodyLowering)->start_store(
     if fact.backing != checked::Backing.Place {
         return LowerFault.BadFacts
     }
-    let root: u32 = try w->write_path(m, body, fact.place, x.path)
-    // Indexed paths must already hold live, non-owning storage. A generic
-    // replacement can still have cleanup rows after specializing to plain
-    // data; store_value runs them with the checked destination in hand.
-    for step in w.path {
-        match step {
-            StoreStep.Field, StoreStep.Payload => continue
-            StoreStep.Item => {}
-        }
-        let rows: checked::FactRows = m.bodies.fact_rows()
-        if needs_drop(m, plan, stored_type(fact)) {
-            return Form.Ownership.unsupported()
-        }
-        let replacement: ?checked::PartialReplacement = replacement_at(rows, body, site)
-        if replacement != null && replacement.rebuild_indirect {
-            return Form.Ownership.unsupported()
-        }
-        break
-    }
+    let root: StoreRoot = try w->write_path(m, body, plan, fact.place, x.path)
     let destination: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
     if destination != target {
         return LowerFault.BadFacts
     }
     var turn = StoreTurn{
         site: site,
-        assign: x,
+        action: StoreAction.Assign{ x: x },
         destination: destination,
         root: root,
         input: input,
@@ -1049,22 +1098,38 @@ fn (w: mut BodyLowering)->start_store(
         ..
     }
     w.store_indices->clear()
+    if x.bind != null {
+        turn.binding = checked::OccId{ index: cursor.next }
+        w.frames->push(LowerFrame.StoreIndex{ turn: own turn })
+        w.frames->push(LowerFrame.Expr{ expr: x.bind, place: false })
+        return
+    }
     if input != null {
         turn.location = try w->write_root(root)
     }
-    try w->store_turn(m, body, cursor, plan, turn, null)
+    try w->store_turn(m, body, mut cursor, plan, turn, null)
 }
 
 fn (w: mut BodyLowering)->store_turn(
     m: checked::Module,
     body: Lowered,
-    cursor: Cursor,
+    cursor: mut Cursor,
     plan: BodyPlan,
     turn: StoreTurn,
     index: ?Repr,
-) !LowerFault {
+) ?Repr!LowerFault {
     var state: StoreTurn = turn.clone()
-    if index != null {
+    let binding: ?checked::OccId = state.binding
+    if binding != null && index != null {
+        match state.root {
+            StoreRoot.Binding => {
+                try w->returned_place(m, body, plan, state.root.index, binding, index)
+            }
+            StoreRoot.Temporary => return LowerFault.BadFacts
+        }
+        state.binding = null
+        state.location = try w->write_root(state.root)
+    } else if index != null {
         let value: ValueId = try index.lane()
         let step: StoreStep = state.path[state.path.len() - 1 - state.next]
         match step {
@@ -1086,12 +1151,18 @@ fn (w: mut BodyLowering)->store_turn(
         match step {
             StoreStep.Field => {
                 if place != null {
-                    state.location = try w->write_field(m, plan, place, step.index)
+                    state.location = try w->write_field(m, place, step.arm, step.index)
                 }
             }
             StoreStep.Payload => {
                 if place != null {
-                    state.location = try w->write_payload(m, plan, place)
+                    state.location = try w->write_payload(
+                        m,
+                        plan,
+                        place,
+                        step.failed,
+                        step.nullable,
+                    )
                 }
             }
             StoreStep.Item => {
@@ -1108,12 +1179,52 @@ fn (w: mut BodyLowering)->store_turn(
                 state.next = k
                 w.frames->push(LowerFrame.StoreIndex{ turn: own state })
                 w.frames->push(LowerFrame.Expr{ expr: step.at.index, place: false })
-                return
+                return null
             }
         }
     }
     if cursor.next != try end_of(m.bodies, body, turn.destination) {
         return LowerFault.BadFacts
+    }
+    let assign: checked::Assign
+    match turn.action {
+        StoreAction.Reference => {
+            let place: ?Written = state.location
+            if place == null {
+                return LowerFault.BadFacts
+            }
+            let address: ValueId = w->follow_field(place.cell, place.boxed)
+            w.graph->expose(address)
+            return try w->finish_expression(
+                m,
+                body,
+                mut cursor,
+                turn.site,
+                plan,
+                Repr.Place{ address: address },
+            )
+        }
+        StoreAction.Copy => {
+            let place: ?Written = state.location
+            if place == null {
+                return LowerFault.BadFacts
+            }
+            let fact: checked::ValueRow = try value_of(m.bodies, body, turn.destination)
+            let run: ?RunLayout = w.types->lower_run(m, fact.source, fact.mode)
+            if run == null {
+                return LowerFault.BadPlan
+            }
+            let bounds = CopyBounds{
+                copy: turn.action.copy,
+                source: turn.action.source,
+                layout: run,
+                base: w->follow_field(place.cell, place.boxed),
+                ..
+            }
+            try w->copy_bounds(m.bodies, plan, bounds, null)
+            return null
+        }
+        StoreAction.Assign => assign = turn.action.x
     }
     let input: ?Repr = state.input
     if input != null {
@@ -1121,48 +1232,28 @@ fn (w: mut BodyLowering)->store_turn(
         if place == null {
             return LowerFault.BadFacts
         }
-        try w->store_value(
-            m,
-            body,
-            plan,
-            turn.site,
-            turn.assign.loc,
-            turn.destination,
-            place,
-            input,
-        )
-        return
+        try w->finish_store(m, body, plan, turn.site, assign, turn.destination, place, null, input)
+        return null
     }
     let indices: List<ValueId> = w.store_indices.clone()
     let place: Written = try w->saved_destination(m, plan, turn.root, state.path, indices)
-    let fact: checked::ValueRow = try value_of(m.bodies, body, turn.destination)
-    let ty: checked::ValueType = stored_type(fact)
-    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    if layout == null || place.source != ty.source {
-        return Form.PlaceAssignment.unsupported()
-    }
-    let old: Repr = try w->snapshot(
-        m,
-        plan,
-        ty,
-        layout,
-        w->follow_field(place.cell, place.boxed),
-        false,
-    )
+    let old: Repr = try w->prior_value(m, body, plan, turn.destination, place)
     let prior = StorePrior{
         root: turn.root,
-        value: try old.lane(),
+        value: old,
         path: own state.path,
         indices: own indices,
     }
-    w.frames->push(LowerFrame.Assign{ site: turn.site, assign: turn.assign, prior: own prior })
-    w.frames->push(LowerFrame.Expr{ expr: turn.assign.value, place: false })
+    w.frames->push(LowerFrame.Assign{ site: turn.site, assign: assign, prior: own prior })
+    w.frames->push(LowerFrame.Expr{ expr: assign.value, place: false })
+    return null
 }
 
+// zig: translate.zig:assignmentLocation
 fn (w: mut BodyLowering)->saved_destination(
     m: checked::Module,
     plan: BodyPlan,
-    root: u32,
+    root: StoreRoot,
     path: []StoreStep,
     indices: []ValueId,
 ) Written!LowerFault {
@@ -1171,8 +1262,10 @@ fn (w: mut BodyLowering)->saved_destination(
     for k in 0..<path.len() {
         let step: StoreStep = path[path.len() - 1 - k]
         match step {
-            StoreStep.Field => place = try w->write_field(m, plan, place, step.index)
-            StoreStep.Payload => place = try w->write_payload(m, plan, place)
+            StoreStep.Field => place = try w->write_field(m, place, step.arm, step.index)
+            StoreStep.Payload => {
+                place = try w->write_payload(m, plan, place, step.failed, step.nullable)
+            }
             StoreStep.Item => {
                 let value: ValueId = indices[next]
                 place = try w->write_item(m, plan, place, value, step.at.loc)
@@ -1207,7 +1300,7 @@ fn (w: mut BodyLowering)->store_value(
         DropPoint{
             site: site,
             role: checked::PointRole.BeforeReplace,
-            at: loc,
+            at: null,
             replacement: DropDestination{
                 place: place,
                 type: checked::ValueType{ source: fact.source, .. },
@@ -1229,5 +1322,238 @@ fn (w: mut BodyLowering)->store_value(
         let address: ValueId = w->follow_field(place.cell, place.boxed)
         try w->install(m, ty, layout, address, v)
     }
-    try w->actions(m, body, site, checked::PointRole.Install, plan, loc)
+    try w->actions(m, body, site, checked::PointRole.Install, plan, null)
+}
+
+// zig: translate.zig:returnedPlace
+fn (w: mut BodyLowering)->returned_place(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    root: u32,
+    at: checked::OccId,
+    value: Repr,
+) !LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null || !layout.is_address() {
+        return LowerFault.BadFacts
+    }
+    let extent: Extent = layout.extent()
+    let address: ValueId = w.graph->storage(extent.size, extent.alignment)
+    w.cells[usize(root)] = Cell{ address: address, stored: ty, layout: layout, .. }
+    try w->install(m, ty, layout, address, value)
+}
+
+fn (w: mut BodyLowering)->prior_value(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    dest: checked::OccId,
+    place: Written,
+) Repr!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, dest)
+    let ty: checked::ValueType = stored_type(fact)
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null || place.source != ty.source {
+        return LowerFault.BadFacts
+    }
+    return try w->snapshot(m, plan, ty, layout, w->follow_field(place.cell, place.boxed), false)
+}
+
+fn (w: mut BodyLowering)->finish_store(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    x: checked::Assign,
+    destination: checked::OccId,
+    place: Written,
+    prior: ?Repr,
+    input: Repr,
+) !LowerFault {
+    let value: Repr
+    let op: ?ast::BinOp = x.op
+    if op == null {
+        value = input
+    } else {
+        let old: Repr = prior ?? try w->prior_value(m, body, plan, destination, place)
+        if x.func != null {
+            let row: checked::Boundary = try binding_boundary(m, body, site)
+            let rhs: checked::ValueRow = try value_of(m.bodies, body, row.input)
+            value = try w->compound_call(m, plan, x.func, [old, input], rhs, x.loc)
+        } else {
+            let result: ValueId = try w->binary(
+                m.bodies,
+                op,
+                [try old.lane(), try input.lane()],
+                x.loc,
+            )
+            value = Repr.Lane{ value: result }
+        }
+    }
+    try w->store_value(m, body, plan, site, x.loc, destination, place, value)
+}
+
+// zig: translate.zig:compoundCall
+fn (w: mut BodyLowering)->compound_call(
+    m: checked::Module,
+    plan: BodyPlan,
+    function: u32,
+    inputs: [2]Repr,
+    rhs: checked::ValueRow,
+    loc: checked::Loc,
+) Repr!LowerFault {
+    let entry: ?u32 = w.types.plan.entry_of(function)
+    if entry == null {
+        return w.missing_target(m, function)
+    }
+    let spec: PlanEntry = w.types.plan.entries[usize(entry)]
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
+    if f.error != null || spec.shape == null {
+        return LowerFault.BadPlan
+    }
+    let id: ?checked::FactsId = m.bodies.body(f.body).facts
+    if id == null || f.ret == null {
+        return LowerFault.BadFacts
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(id)
+    let sig: checked::Signature = rows.template(facts.template).signature
+    let shape: Shape = w.types.plan.shapes.rows[usize(spec.shape)]
+    let result = checked::ValueType{ source: f.ret, mode: sig.result.mode }
+    var args = List<ValueId>.new()
+    let home: ?Repr
+    if spec.result_home {
+        let layout: ?Layout = w->value_layout(m, plan, result.source, result.mode)
+        if layout == null {
+            return LowerFault.BadPlan
+        }
+        let address: ValueId = w->reserve(result, layout)
+        args->push(address)
+        home = Repr.Object{ address: address, reusable: true, snapshot: false }
+    } else {
+        home = null
+    }
+    for i, input in inputs {
+        let ty: checked::ValueType = binding_type(
+            rows,
+            facts,
+            checked::BindingId{ index: sig.formals.start + u32(i) },
+        )
+        let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+        if layout == null {
+            return LowerFault.BadPlan
+        }
+        let from: checked::ValueType
+        if i == 0 {
+            from = checked::ValueType{ source: result.source, .. }
+        } else {
+            from = checked::ValueType{ source: rhs.source, mode: rhs.mode }
+        }
+        args->push(try w->call_operand(m, plan, ty, from, layout, input))
+    }
+    let call: ?Repr = w->emit_callable_call(
+        entry,
+        w.payloads->add_values(args),
+        w->site(m.bodies, loc),
+        null,
+        null,
+        shape.result,
+        home,
+    )
+    if call == null {
+        return LowerFault.BadPlan
+    }
+    return call
+}
+
+struct ChunkLoop {
+    site: checked::OccId,
+    each: checked::Each,
+    run: ProjectedRun,
+    scope: checked::OccId,
+    zero: ValueId,
+}
+
+// zig: translate.zig:each
+// The width follows the body in the facts, but runs before the first pass.
+// EndStmt skips it on the way out after EndBlock finishes the body.
+fn (w: mut BodyLowering)->chunk_source(
+    b: checked::Bodies,
+    body: Lowered,
+    cursor: mut Cursor,
+    site: checked::OccId,
+    each: checked::Each,
+    run: ProjectedRun,
+) !LowerFault {
+    let width: ?checked::ExprId = each.chunk
+    if width == null {
+        return LowerFault.BadFacts
+    }
+    let scope: checked::OccId = try cursor->take(b, body, checked::Role.Block)
+    try cursor->finish(b, body, scope)
+    let loop = ChunkLoop{
+        site: site,
+        each: each,
+        run: run,
+        scope: scope,
+        zero: w.graph->integer(0),
+    }
+    w.frames->push(LowerFrame.PointerMemory{ turn: PointerMemory.ChunkWidth{ loop: loop } })
+    w.frames->push(LowerFrame.Expr{ expr: width, place: false })
+}
+
+fn (w: mut BodyLowering)->chunk_body(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    loop: ChunkLoop,
+    width: ValueId,
+) !LowerFault {
+    let each: checked::Each = loop.each
+    let loc: ?checked::Loc = each.loc
+    if loc == null {
+        return LowerFault.BadFacts
+    }
+    let nonzero: ValueId = w.graph->emit(
+        Lane.Bool,
+        Op.Compare{ kind: Comparison.Ne, pair: [width, loop.zero] },
+    )
+    let ready: BlockId = w.graph->block([])
+    let bad: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: nonzero, yes: ready, no: bad })
+    w.graph->begin(bad)
+    w->end_panic(
+        m.bodies,
+        loc,
+        PanicReason.Message{
+            text: w.payloads->add_data("chunks(0): a run holds at least one item"),
+        },
+    )
+    w.graph->begin(ready)
+    cursor.next = loop.scope.index + 1
+    try w->each_body(m, body, plan, loop.site, each, loop.run, loop.scope, loop.zero, width)
+}
+
+// zig: translate.zig:chunkLength
+fn (w: mut BodyLowering)->chunk_length(count: ValueId, index: ValueId, width: ValueId) ValueId {
+    // Clamp to the remaining count: index + width could wrap.
+    let remaining: ValueId = w->arithmetic(WORD, Arithmetic.Sub, [count, index])
+    let tail: ValueId = w.graph->emit(
+        Lane.Bool,
+        Op.Compare{ kind: Comparison.Lt, pair: [remaining, width] },
+    )
+    let short: BlockId = w.graph->block([])
+    let full: BlockId = w.graph->block([])
+    let join: BlockId = w.graph->block([WORD])
+    w.graph->end(Term.Branch{ cond: tail, yes: short, no: full })
+    w.graph->begin(short)
+    w.graph->end(Term.Jump{ to: join, args: w.payloads->add_values([remaining]) })
+    w.graph->begin(full)
+    w.graph->end(Term.Jump{ to: join, args: w.payloads->add_values([width]) })
+    w.graph->begin(join)
+    return ValueId{ index: w.graph.basic(join).params.start }
 }

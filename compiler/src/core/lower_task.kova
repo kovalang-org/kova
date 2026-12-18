@@ -33,6 +33,7 @@ struct SpawnTurn {
     field: ?ValueId = null,
 }
 
+// zig: translate.zig:spawn
 fn (w: mut BodyLowering)->spawn_start(
     m: checked::Module,
     body: Lowered,
@@ -51,7 +52,6 @@ fn (w: mut BodyLowering)->spawn_start(
     if index == null {
         return LowerFault.BadPlan
     }
-    try w->task_admitted(m, index, targets)
     let task: PlannedTask = w.types.plan.tasks.records[usize(index)]
     let target: ?CallTarget = targets.get(task.worker)
     if target == null {
@@ -86,53 +86,6 @@ fn (w: mut BodyLowering)->spawn_start(
     try w->spawn_turn(m, body, mut cursor, turn, 0, plan)
 }
 
-// The record forms this lowering emits: value transport (Zig
-// `Transport.value`) of any layout, and a publication in a named function.
-fn (w: mut BodyLowering)->task_admitted(
-    m: checked::Module,
-    index: u32,
-    targets: CallTargets,
-) !LowerFault {
-    let task: PlannedTask = w.types.plan.tasks.records[usize(index)]
-    let worker: u32 = task.worker
-    let target: ?CallTarget = targets.get(worker)
-    if target == null || target.sqrt {
-        return Form.Call.unsupported()
-    }
-    // A propagated error fails the group: its `fail` path (group_wait,
-    // group_failed, the error taken out of the record, `GroupError`) isn't
-    // lowered yet; the run callback already reports the result's tag.
-    if task.error_tag != 0 {
-        return Form.Task.unsupported()
-    }
-    // A publication inside an anonymous function saves the cells its
-    // context names (Zig `Record.body`); lowering has no such body yet.
-    if task.publication != null && task.lexical != null {
-        return Form.Task.unsupported()
-    }
-    for arg in w.task_arguments(index) {
-        // The record's copy of a detached interface receiver (Zig
-        // `Transport.receiver`) is planned, but its lowering can't be checked
-        // against Zig until the witness methods of such images lower.
-        if arg.receiver != null {
-            return Form.Task.unsupported()
-        }
-        let formal: ?Layout = w.types->layout(m, arg.formal.source, arg.formal.mode)
-        let stored: ?Layout = w.types->layout(m, arg.stored.source, arg.stored.mode)
-        if formal == null || stored == null {
-            return Form.Layout.unsupported()
-        }
-    }
-}
-
-// A record's arguments, copied out of the plan.
-fn (w: BodyLowering).task_arguments(index: u32) List<PlanTaskArgument> {
-    let run: Run<PlanTaskArgument> = w.types.plan.tasks.records[usize(index)].arguments
-    var out = List<PlanTaskArgument>.new()
-    out->append(w.types.plan.tasks.arguments[usize(run.start)..<run.end()])
-    return out
-}
-
 // Lower operand `next`, or with every operand stored, hand the record over.
 fn (w: mut BodyLowering)->spawn_turn(
     m: checked::Module,
@@ -150,23 +103,19 @@ fn (w: mut BodyLowering)->spawn_turn(
             return LowerFault.BadFacts
         }
         let row: checked::Boundary = rows[usize(next)]
-        if (
-            row.role != checked::BoundaryRole.Argument
-            || row.items != null
-            || row.select != null
-            || row.foreign != null
-            || row.write_back
-            || row.copied_at_turn
-            || row.borrow_result != null
-            || row.input.index != cursor.next
-        ) {
-            return Form.Task.unsupported()
+        if row.role != checked::BoundaryRole.Argument || row.input.index != cursor.next {
+            return LowerFault.BadFacts
         }
         let start: u32 = w.types.plan.tasks.records[usize(turn.task)].arguments.start
-        let offset: u32 = w.types.plan.tasks.arguments[usize(start + next)].offset
+        let arg: PlanTaskArgument = w.types.plan.tasks.arguments[usize(start + next)]
         var held: SpawnTurn = turn
-        held.field = w->item_address(turn.context, offset)
-        let place: bool = try w->address_argument(m, body, row, turn.call, plan)
+        held.field = w->item_address(turn.context, arg.offset)
+        if arg.stores_owner() && w.ownership.pending.get(arg.owner.index) == null {
+            w.ownership.pending->put(arg.owner.index, PendingDrop{ .. })
+        }
+        let place: bool = (
+            !arg.stores_owner() && try w->address_argument(m, body, row, turn.call, plan)
+        )
         w.frames->push(LowerFrame.Spawn{ turn: held, next: next + 1, address: place })
         w.frames->push(LowerFrame.Expr{ expr: args[usize(next)], place: place })
         return
@@ -184,9 +133,9 @@ fn (w: mut BodyLowering)->spawn_turn(
             w.frames->push(LowerFrame.Expr{ expr: slots[0], place: false })
             return
         }
-        try w->save_bindings(m, body, turn.context, publication.bindings)
+        try w->save_bindings(turn.context, publication.bindings)
     }
-    try w->spawn_enqueue(m, turn, plan)
+    try w->spawn_enqueue(m, body, turn, plan)
 }
 
 // Saved operand `next` arrived: store its lane at its record offset, then
@@ -215,34 +164,27 @@ fn (w: mut BodyLowering)->spawn_slot(
         w.frames->push(LowerFrame.Expr{ expr: slots[usize(next + 1)], place: false })
         return
     }
-    try w->save_bindings(m, body, turn.context, publication.bindings)
-    try w->spawn_enqueue(m, turn, plan)
+    try w->save_bindings(turn.context, publication.bindings)
+    try w->spawn_enqueue(m, body, turn, plan)
 }
 
 // Each saved binding's cell, owner home and live flag, as addresses (a null
 // for none), then its part flags, at its record offset. The publication
 // reaches each one from another body.
-fn (w: mut BodyLowering)->save_bindings(
-    m: checked::Module,
-    body: Lowered,
-    context: ValueId,
-    run: Run<PlanTaskBinding>,
-) !LowerFault {
-    var saved = List<PlanTaskBinding>.new()
-    saved->append(w.types.plan.tasks.bindings[usize(run.start)..<run.end()])
+fn (w: mut BodyLowering)->save_bindings(context: ValueId, run: Run<PlanTaskBinding>) !LowerFault {
     let none: ValueId = w.graph->emit(Lane.Ptr, Op.Pnull)
-    for row in saved {
+    for i in usize(run.start)..<run.end() {
+        let row: PlanTaskBinding = w.types.plan.tasks.bindings[i]
         if usize(row.binding) >= w.cells.len() {
             return LowerFault.BadFacts
         }
-        try w->no_owner_home(m, body, row.binding)
         let cell: Cell = w.cells[usize(row.binding)]
         let address: ?ValueId = cell.address
         if address == null {
             return LowerFault.BadFacts
         }
         let flag: ?ValueId = cell.flag
-        let words: [3]?ValueId = [address, null, flag]
+        let words: [3]?ValueId = [address, cell.home, flag]
         for k, word in words {
             if word != null {
                 w.graph->expose(word)
@@ -296,26 +238,6 @@ fn (g: mut Graph)->expose(address: ValueId) {
             Op.PtrAdd => current = inst.op.pair[0]
             _ => return
         }
-    }
-}
-
-// Lowering keeps no owner home apart from a binding's cell: refuse a binding
-// whose owner's layout differs from its own (Zig `ownerHome`).
-fn (w: mut BodyLowering)->no_owner_home(
-    m: checked::Module,
-    body: Lowered,
-    binding: u32,
-) !LowerFault {
-    let rows: checked::FactRows = m.bodies.fact_rows()
-    let id = checked::BindingId{ index: binding }
-    let owner: ?checked::BindingOwner = rows.owner_at(body.facts, id)
-    if owner == null {
-        return
-    }
-    let stored: checked::ValueType = w.cells[usize(binding)].stored
-    let held: ?Layout = w.types->layout(m, stored.source, owner.mode)
-    if held == null || held != w.cells[usize(binding)].layout {
-        return Form.Ownership.unsupported()
     }
 }
 
@@ -383,21 +305,47 @@ fn (w: mut BodyLowering)->spawn_operand(
     plan: BodyPlan,
 ) !LowerFault {
     let ordinal: u32 = next - 1
-    let base: usize = w.operands.len()
-    try w->push_call_operand(m, body, turn.call, ordinal, v, plan, address)
-    var lanes = List<ValueId>.new()
-    lanes->append(w.operands[base..])
-    w.operands->keep_first(base)
     let field: ?ValueId = turn.field
-    if field == null || lanes.len() == 0 {
+    if field == null {
         return LowerFault.BadPlan
     }
     let start: u32 = w.types.plan.tasks.records[usize(turn.task)].arguments.start
     let arg: PlanTaskArgument = w.types.plan.tasks.arguments[usize(start + ordinal)]
-    let formal: ?Layout = w.types->layout(m, arg.formal.source, arg.formal.mode)
     let stored: ?Layout = w.types->layout(m, arg.stored.source, arg.stored.mode)
-    if formal == null || stored == null {
-        return Form.Layout.unsupported()
+    if stored == null {
+        return LowerFault.BadPlan
+    }
+    if arg.stores_owner() {
+        if arg.transport == TaskTransport.Item {
+            let address_of_item: ?ValueId = v.address()
+            if address_of_item == null {
+                return LowerFault.BadFacts
+            }
+            try w->copy_task_field(m, arg, turn.context, address_of_item)
+        }
+        let pending: ?PendingDrop = w.ownership.pending.get(arg.owner.index)
+        if pending == null || pending.address == null {
+            return LowerFault.BadFacts
+        }
+        try w->install(m, arg.stored, stored, field, array_repr(pending.address, false, false))
+        try w->spawn_turn(m, body, mut cursor, turn, next, plan)
+        return
+    }
+    let base: usize = w.operands.len()
+    try w->push_call_operand(m, body, turn.call, ordinal, v, plan, address)
+    let n: usize = w.operands.len() - base
+    if n == 0 || n > 2 {
+        return LowerFault.BadPlan
+    }
+    let first: ValueId = w.operands[base]
+    var lanes: [2]ValueId = [first, first]
+    if n == 2 {
+        lanes[1] = w.operands[base + 1]
+    }
+    w.operands->keep_first(base)
+    let formal: ?Layout = w.types->layout(m, arg.formal.source, arg.formal.mode)
+    if formal == null {
+        return LowerFault.BadPlan
     }
     if arg.stored.source != arg.formal.source || arg.stored.mode != arg.formal.mode {
         // A borrow of plain data: the record keeps a copy of the value it
@@ -414,18 +362,46 @@ fn (w: mut BodyLowering)->spawn_operand(
         match stored {
             Layout.Object => w->copy_bytes(field, lanes[0], stored.extent())
             _ => {
-                for k, lane in lanes {
+                for k, lane in lanes[0..<n] {
                     w->write(w->item_address(field, 8 * u32(k)), lane)
                 }
             }
         }
     }
+    if arg.transport == TaskTransport.Receiver {
+        try w->copy_task_field(m, arg, turn.context, w->read(Lane.Ptr, lanes[0]))
+    }
     try w->spawn_turn(m, body, mut cursor, turn, next, plan)
+}
+
+fn (arg: PlanTaskArgument).stores_owner() bool {
+    match arg.transport {
+        TaskTransport.Value, TaskTransport.Forward, TaskTransport.Receiver => return false
+        _ => return true
+    }
+}
+
+fn (w: mut BodyLowering)->copy_task_field(
+    m: checked::Module,
+    arg: PlanTaskArgument,
+    context: ValueId,
+    address: ValueId,
+) !LowerFault {
+    let copy: ?TaskCopy = arg.copy
+    if copy == null {
+        return LowerFault.BadPlan
+    }
+    let layout: ?Layout = w.types->layout(m, copy.type.source, copy.type.mode)
+    if layout == null {
+        return LowerFault.BadPlan
+    }
+    w->copy_bytes(w->item_address(context, copy.offset), address, layout.extent())
 }
 
 // Prepare the record with the group and enqueue its callbacks.
 fn (w: mut BodyLowering)->spawn_enqueue(
     m: checked::Module,
+    body: Lowered,
     turn: SpawnTurn,
     plan: BodyPlan,
 ) !LowerFault {
@@ -437,7 +413,8 @@ fn (w: mut BodyLowering)->spawn_enqueue(
     let worker: u32 = task.worker
     let result_type: checked::ValueType = task.result
     var narrow = List<u32>.new()
-    for arg in w.task_arguments(turn.task) {
+    for k in usize(task.arguments.start)..<task.arguments.end() {
+        let arg: PlanTaskArgument = w.types.plan.tasks.arguments[k]
         if arg.capture.action == checked::CaptureAction.Narrow {
             narrow->push(arg.offset)
         }
@@ -513,6 +490,12 @@ fn (w: mut BodyLowering)->spawn_enqueue(
     if handle == null {
         return LowerFault.BadPlan
     }
+    for i in 0..<task.arguments.count {
+        let arg: PlanTaskArgument = w.types.plan.tasks.arguments[usize(task.arguments.start + i)]
+        if arg.transport == TaskTransport.ListOwner {
+            try w->actions_at(m, body, turn.site, checked::PointRole.TaskEnqueue, i + 1, plan, null)
+        }
+    }
     let run: ValueId = w->task_address(turn.task, TaskCallback.Run)
     let site: ValueId = w->task_site(m, worker, turn.loc, plan)
     var outlines: [3]ValueId = [nil, nil, nil]
@@ -546,6 +529,7 @@ fn (w: mut BodyLowering)->task_address(task: u32, role: TaskCallback) ValueId {
 
 // In development, the epoll watchdog names a task that holds an I/O thread
 // by its function and spawn site: `struct kova_io_site`.
+// zig: translate.zig:taskSite
 fn (w: mut BodyLowering)->task_site(
     m: checked::Module,
     worker: u32,
@@ -600,6 +584,7 @@ pub fn (w: mut BodyLowering)->lower_task(
     return lowered
 }
 
+// zig: task_emit.zig:emit
 fn (w: mut BodyLowering)->task_body(
     m: checked::Module,
     index: u32,
@@ -607,7 +592,6 @@ fn (w: mut BodyLowering)->task_body(
     settings: own BodyPlan,
     targets: CallTargets,
 ) Signature!LowerFault {
-    try w->task_admitted(m, index, targets)
     if role == TaskCallback.Publish {
         return try w->publication_body(m, index, own settings, targets)
     }
@@ -636,11 +620,95 @@ fn (w: mut BodyLowering)->task_body(
     if target.result_home != null {
         args->push(result)
     }
-    for arg in w.task_arguments(index) {
+    let arguments: Run<PlanTaskArgument> = task.arguments
+    var backing = List<?ValueId>.filled(usize(arguments.count), null)
+    for i in 0..<usize(arguments.count) {
+        let arg: PlanTaskArgument = w.types.plan.tasks.arguments[usize(arguments.start) + i]
         let addr: ValueId = w->item_address(payload, arg.offset)
         let layout: ?Layout = w.types->layout(m, arg.formal.source, arg.formal.mode)
         if layout == null {
             return Form.Layout.unsupported()
+        }
+        match arg.transport {
+            TaskTransport.ListOwner, TaskTransport.Array, TaskTransport.Run => {
+                let run: ?RunLayout = w.types->lower_run(m, arg.stored.source, arg.stored.mode)
+                if run == null {
+                    return LowerFault.BadPlan
+                }
+                let items: ValueId = w->run_items(run, addr)
+                let count: ValueId = w->run_count(run, addr)
+                let view: Repr = try w->descriptor_view(m, settings, arg.formal, run, items, count)
+                let carrier: ?ValueId = view.address()
+                if carrier == null {
+                    return LowerFault.BadPlan
+                }
+                args->push(carrier)
+                if arg.transport == TaskTransport.ListOwner {
+                    let decl: ?checked::TypeDecl = declaration(m, arg.stored.source)
+                    if decl == null || run.stride == null {
+                        return LowerFault.BadPlan
+                    }
+                    let k: ?u32 = field_named(m, decl, "gap")
+                    if k == null {
+                        return LowerFault.BadPlan
+                    }
+                    let member: ?Member = w.types->field(m, arg.stored.source, k)
+                    if member == null {
+                        return LowerFault.BadPlan
+                    }
+                    let gap: ValueId = w->read(WORD, w->item_address(addr, member.offset))
+                    let stride: ValueId = w.graph->constant(WORD, u64(run.stride))
+                    let bytes: ValueId = w->arithmetic(WORD, Arithmetic.Mul, [gap, stride])
+                    let delta: ValueId = w->arithmetic(
+                        WORD,
+                        Arithmetic.Sub,
+                        [w.graph->constant(WORD, 0), bytes],
+                    )
+                    backing[i] = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [items, delta] })
+                }
+                continue
+            }
+            TaskTransport.Address, TaskTransport.Retained, TaskTransport.Item => {
+                var at: ValueId = addr
+                var ty: checked::ValueType = arg.stored
+                if arg.transport == TaskTransport.Item {
+                    let copy: ?TaskCopy = arg.copy
+                    if copy == null {
+                        return LowerFault.BadPlan
+                    }
+                    at = w->item_address(payload, copy.offset)
+                    ty = copy.type
+                }
+                match layout {
+                    Layout.Address => {
+                        w.graph->expose(at)
+                        args->push(at)
+                    }
+                    _ => {
+                        args->push(
+                            try w->call_operand(
+                                m,
+                                settings,
+                                arg.formal,
+                                ty,
+                                layout,
+                                array_repr(at, false, false),
+                            ),
+                        )
+                    }
+                }
+                continue
+            }
+            TaskTransport.Receiver => {
+                let copy: ?TaskCopy = arg.copy
+                if copy == null {
+                    return LowerFault.BadPlan
+                }
+                let table: ValueId = w->read(Lane.Ptr, w->item_address(addr, 8))
+                args->push(w->pack(w->item_address(payload, copy.offset), table))
+                continue
+            }
+            TaskTransport.Value, TaskTransport.Forward => {}
         }
         if arg.stored.source != arg.formal.source || arg.stored.mode != arg.formal.mode {
             // A borrowed snapshot reads the record's own copy.
@@ -674,6 +742,20 @@ fn (w: mut BodyLowering)->task_body(
             null, _ => return LowerFault.BadPlan
         }
     }
+    // A List transfers its items but not its allocation. A retained
+    // argument stays owned by the record for the duration of the call.
+    var i: usize = usize(arguments.count)
+    for i != 0 {
+        i -= 1
+        let allocation: ?ValueId = backing[i]
+        if allocation != null {
+            w.graph->free(mut w.payloads, allocation)
+        }
+        let arg: PlanTaskArgument = w.types.plan.tasks.arguments[usize(arguments.start) + i]
+        if arg.retain {
+            try w->drop_home(m, settings, arg.stored, w->item_address(payload, arg.offset), null)
+        }
+    }
     // A propagated error fails the group: the result's tag says so.
     let failed: ValueId
     if task.error_tag != 0 {
@@ -705,11 +787,12 @@ fn (w: mut BodyLowering)->cleanup_body(
     let payload: ValueId = entry_input(0)
     match role {
         TaskCallback.Discard => {
-            let args: List<PlanTaskArgument> = w.task_arguments(index)
-            var k: usize = args.len()
+            var k: usize = usize(task.arguments.count)
             for k != 0 {
                 k -= 1
-                let arg: PlanTaskArgument = args[k]
+                let arg: PlanTaskArgument = (
+                    w.types.plan.tasks.arguments[usize(task.arguments.start) + k]
+                )
                 if arg.discard {
                     let at: ValueId = w->item_address(payload, arg.offset)
                     try w->drop_home(m, settings, arg.stored, at, null)
@@ -726,6 +809,7 @@ fn (w: mut BodyLowering)->cleanup_body(
 
 // A role's prototype: the payload, then for `run` and `publish` the
 // result, before the inherited site; only `run` gives a value.
+// zig: task_record.zig:shape
 pub fn (v: mut VerifyInputs)->task_shape(role: TaskCallback) u32 {
     let words: [2]Lane = [Lane.Ptr, Lane.Ptr]
     match role {
@@ -738,6 +822,7 @@ pub fn (v: mut VerifyInputs)->task_shape(role: TaskCallback) u32 {
 // The checked publication statement, run at the successful join in spawn
 // order, over the parent's facts: every cell is reserved as the parent's
 // are, then each saved binding's cell and flag are the parent's own.
+// zig: translate.zig:publication
 fn (w: mut BodyLowering)->publication_body(
     m: checked::Module,
     index: u32,
@@ -753,27 +838,7 @@ fn (w: mut BodyLowering)->publication_body(
     }
     let site: checked::OccId = publication.site
     let bindings: Run<PlanTaskBinding> = publication.bindings
-    let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
-    if f.error != null {
-        return LowerFault.BadPlan
-    }
-    let row: checked::Body = b.body(f.body)
-    let at: ?checked::FactsId = row.facts
-    if row.erred || at == null {
-        return LowerFault.BadPlan
-    }
-    let facts: checked::Facts = b.fact_rows().facts(at)
-    let template: checked::Template = b.fact_rows().template(facts.template)
-    let body = Lowered{
-        stmts: row.stmts,
-        bindings: template.binding_count,
-        formals: template.signature.formals,
-        facts: facts,
-        facts_id: at,
-        end: row.end,
-        occurrences: template.occurrences.count,
-        anons: row.anons,
-    }
+    let body: Lowered = try w->sub_body(m, function, task.lexical)
     let trace: bool = settings.trace
     var plan: BodyPlan = own settings
     plan.inputs = List<Lane>.new()
@@ -789,24 +854,10 @@ fn (w: mut BodyLowering)->publication_body(
     w.types.plan.settings.trace = trace
     try w->reserve_binding_cells(m, body, plan)
     let context: ValueId = entry_input(0)
-    var saved = List<PlanTaskBinding>.new()
-    saved->append(w.types.plan.tasks.bindings[usize(bindings.start)..<bindings.end()])
-    for keep in saved {
-        if usize(keep.binding) >= w.cells.len() {
-            return LowerFault.BadFacts
-        }
-        try w->no_owner_home(m, body, keep.binding)
-        let cell: ValueId = w->read(Lane.Ptr, w->item_address(context, keep.offset))
-        w.cells[usize(keep.binding)].address = cell
-        if w.cells[usize(keep.binding)].flag != null {
-            let flag: ValueId = w->read(Lane.Ptr, w->item_address(context, keep.offset + 16))
-            w.cells[usize(keep.binding)].flag = flag
-        }
-        let parts: Run<ValueId> = try w.binding_parts(keep)
-        for k in 0..<parts.count {
-            let word: ValueId = w->item_address(context, keep.offset + 8 * (3 + k))
-            w.ownership.flags[usize(parts.start + k)] = w->read(Lane.Ptr, word)
-        }
+    for k in usize(bindings.start)..<bindings.end() {
+        let keep: PlanTaskBinding = w.types.plan.tasks.bindings[k]
+        var env = PassContext{ base: context, offset: keep.offset }
+        try w->restore_binding(mut env, keep.binding, true)
     }
     w.publishing = TaskPublishing{
         context: context,
@@ -819,23 +870,10 @@ fn (w: mut BodyLowering)->publication_body(
         return LowerFault.BadFacts
     }
     let stmt: checked::Stmt = b.stmt(publication.write)
-    w.drop_site = statement_drop_site(b, stmt)
+    // The callback inherits the spawn site. Only a statement list sets a local drop site.
     let base: usize = w.frames.len()
     try w->statement(m, body, mut cursor, id, stmt, plan, targets)
-    var value: ?Repr = null
-    for w.frames.len() > base {
-        let frame: LowerFrame = w.frames->pop(base)
-        if value != null {
-            let v: Repr = value
-            value = null
-            value = try w->resume(m, body, mut cursor, frame, v, plan, targets)
-            continue
-        }
-        value = try w->turn(m, body, mut cursor, frame, plan, targets)
-    }
-    if value != null {
-        panic("a lowered value outlived its publication")
-    }
+    try w->run_sub_body(m, body, mut cursor, plan, targets, base)
     if w.graph.current != null {
         try w->actions(m, body, id, checked::PointRole.ExpressionEnd, plan, null)
         w.graph->end(Term.Ret{ value: null })

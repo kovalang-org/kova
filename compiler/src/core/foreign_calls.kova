@@ -1,0 +1,672 @@
+//! Calls through the C ABI, including the pool wrapper and runner of a
+//! blocking function. The private body itself lowers as an ordinary entry.
+
+import std::math
+import kova_selfhost::abi
+import kova_selfhost::checked
+
+// zig: handoff.zig:record
+fn (shape: Shape).handoff_record() Extent {
+    return Extent{ size: 8 * (shape.params.count + 1), alignment: 8 }
+}
+
+// zig: handoff.zig:field
+fn (w: mut BodyLowering)->handoff_field(base: ValueId, index: u32) ValueId {
+    return w->item_address(base, 8 * index)
+}
+
+// zig: handoff.zig:body
+pub fn (w: mut BodyLowering)->handoff_body(p: Plan, entry: PlanEntry) bool!LowerFault {
+    let h: ?Handoff = entry.handoff
+    if h == null {
+        return false
+    }
+    match h {
+        Handoff.Body => return false
+        _ => {}
+    }
+    w->clear_job()
+    let id: ?u32 = entry.shape
+    if id == null {
+        return LowerFault.BadPlan
+    }
+    let shape: Shape = p.shapes.shape(id)
+    let inputs: List<Lane> = p.shapes.entry_inputs(shape)
+    w.graph->start(inputs[0..])
+    w.graph.checked = p.settings.checks
+    w.graph.sanitizer = sanitizer_from_tag(p.settings.sanitizer)
+    match h {
+        Handoff.Wrapper => w->blocking_wrapper(shape, h.body, h.run)
+        Handoff.Run => {
+            let target: ?u32 = p.entries[usize(h.body)].shape
+            if target == null {
+                return LowerFault.BadPlan
+            }
+            w->blocking_run(
+                p.shapes.param_lanes(p.shapes.shape(target)),
+                p.shapes.shape(target),
+                h.body,
+            )
+        }
+        Handoff.Body => return LowerFault.BadPlan
+    }
+    try w->verify_recipe(Signature{ inputs: u32(inputs.len()), result: shape.result })
+    return true
+}
+
+fn (w: mut BodyLowering)->blocking_invoke(target: u32, inputs: []ValueId, result: ?Lane) ?ValueId {
+    let args: Run<ValueId> = w.payloads->add_values(inputs)
+    let call: CallId = w.payloads->add_call(CallRow{ callee: target, args: args, .. })
+    let op = Op.Call{ call: call }
+    if result != null {
+        return w.graph->emit(result, op)
+    }
+    w.graph->effect(op)
+    return null
+}
+
+// zig: handoff.zig:wrapper
+fn (w: mut BodyLowering)->blocking_wrapper(shape: Shape, target: u32, runner: u32) {
+    let extent: Extent = shape.handoff_record()
+    let saved: ValueId = w.graph->storage(extent.size, extent.alignment)
+    var inputs = List<ValueId>.new()
+    for i in 0..<shape.params.count {
+        inputs->push(entry_input(i))
+        let at: ValueId = w->handoff_field(saved, i)
+        w->write(at, entry_input(i))
+    }
+    let site: ValueId = entry_input(shape.params.count)
+    let code: ValueId = w.graph->emit(Lane.Ptr, Op.EntryAddr{ ordinal: runner })
+    let call: CallId = w.payloads->runtime_row("blocking_call", [code, saved, site])
+    let moved: ValueId = w.graph->emit(Lane.Bool, Op.RuntimeCall{ call: call })
+    let there: BlockId = w.graph->block([])
+    let here: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: moved, yes: there, no: here })
+    w.graph->begin(there)
+    let result: ?Lane = shape.result
+    let value: ?ValueId
+    if result != null {
+        let at: ValueId = w->handoff_field(saved, shape.params.count)
+        value = w->read(result, at)
+    } else {
+        value = null
+    }
+    w.graph->end(Term.Ret{ value: value })
+    w.graph->begin(here)
+    let local: ?ValueId = w->blocking_invoke(target, inputs[0..], result)
+    w.graph->end(Term.Ret{ value: local })
+}
+
+// zig: handoff.zig:run
+fn (w: mut BodyLowering)->blocking_run(params: []Lane, shape: Shape, target: u32) {
+    let saved: ValueId = entry_input(0)
+    var inputs = List<ValueId>.new()
+    for i, lane in params {
+        let field: ValueId = w->handoff_field(saved, u32(i))
+        inputs->push(w->read(lane, field))
+    }
+    // Emit the output address before the call, just like a stored result.
+    let dest: ?ValueId
+    if shape.result != null {
+        dest = w->handoff_field(saved, shape.params.count)
+    } else {
+        dest = null
+    }
+    let value: ?ValueId = w->blocking_invoke(target, inputs[0..], shape.result)
+    if dest != null && value != null {
+        w->write(dest, value)
+    }
+    w.graph->end(Term.Ret{ value: null })
+}
+
+// zig: build.zig:forwarder
+pub fn (w: mut BodyLowering)->forwarder(p: Plan, callee: u32, id: u32) !LowerFault {
+    w->clear_job()
+    let shape: Shape = p.shapes.shape(id)
+    w.graph->start(p.shapes.param_lanes(shape))
+    let proto: u32 = w.prototypes->copy_shape(p.shapes, id)
+    var args = List<ValueId>.new()
+    let record: ?abi::Value = shape.record_result
+    if record != null {
+        args->push(
+            w.graph->storage(u32(align_to(u64(record.size), 8)), math::max(8, record.alignment)),
+        )
+    }
+    for i in 0..<shape.params.count {
+        args->push(entry_input(i))
+    }
+    let values: Run<ValueId> = w.payloads->add_values(args[0..])
+    let call: CallId = w.payloads->add_call(
+        CallRow{ callee: callee, args: values, prototype: proto, .. },
+    )
+    let op = Op.ForeignCall{ call: call }
+    let result: ?Lane = shape.result
+    let value: ?ValueId
+    if result != null {
+        value = w.graph->emit(result, op)
+    } else {
+        w.graph->effect(op)
+        value = null
+    }
+    let sig = Signature{ inputs: shape.params.count, result: result }
+    if record != null {
+        try w->finish_recipe(sig, args[0])
+    } else {
+        try w->finish_recipe(sig, value)
+    }
+}
+
+// Drive just one operand on the enclosing walk's work stack. In particular,
+// the call cannot evaluate all children first: each adjustment happens
+// before the following operand, which can change the same storage.
+fn (w: mut BodyLowering)->foreign_child(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    expr: checked::ExprId,
+    place: bool,
+) Repr!LowerFault {
+    let base: usize = w.frames.len()
+    w.frames->push(LowerFrame.Expr{ expr: expr, place: place })
+    var value: ?Repr = null
+    for w.frames.len() > base {
+        let frame: LowerFrame = w.frames->pop(base)
+        if value == null {
+            value = try w->turn(m, body, mut cursor, frame, plan, targets)
+        } else {
+            value = try w->resume(m, body, mut cursor, frame, value, plan, targets)
+        }
+    }
+    if value == null {
+        return LowerFault.BadFacts
+    }
+    return value
+}
+
+fn (w: mut BodyLowering)->foreign_expression(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    site: checked::OccId,
+    fact: checked::ValueRow,
+    node: checked::Expr,
+) Repr!LowerFault {
+    let k: checked::ExprKind = node.kind
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    match k {
+        checked::ExprKind.ForeignCall => {
+            let at: ?u32 = w.types.plan.foreign.by_name.get(String.over(m.text(k.name)))
+            if at == null || at == NO_IMPORT {
+                return LowerFault.BadPlan
+            }
+            let row: ForeignImportPlan = w.types.plan.foreign.declarations[usize(at)]
+            let id: ?u32 = row.shape
+            let ordinal: ?u32 = row.ordinal
+            if id == null || ordinal == null {
+                return LowerFault.BadPlan
+            }
+            return try w->foreign_call(
+                m,
+                body,
+                mut cursor,
+                plan,
+                targets,
+                site,
+                ty,
+                node.origin,
+                id,
+                k.args,
+                ordinal,
+                null,
+            )
+        }
+        checked::ExprKind.PointerCall => {
+            let through: Repr = try w->foreign_child(
+                m,
+                body,
+                mut cursor,
+                plan,
+                targets,
+                k.through,
+                false,
+            )
+            let code: Id<ValueKey> = try through.lane()
+            let id: ?u32!PlanFault = w.types.plan->pointer_prototype(
+                m,
+                body.facts,
+                site,
+                k.target,
+                k.args,
+            )
+            if id.error != null || id == null {
+                return LowerFault.BadPlan
+            }
+            return try w->foreign_call(
+                m,
+                body,
+                mut cursor,
+                plan,
+                targets,
+                site,
+                ty,
+                node.origin,
+                id,
+                k.args,
+                0,
+                code,
+            )
+        }
+        checked::ExprKind.Prototype => {
+            let addr: ?ForeignAddress = w.types.plan.foreign.addresses.get(
+                String.over(m.text(k.name)),
+            )
+            if addr == null {
+                return LowerFault.BadPlan
+            }
+            let op: Op
+            match addr {
+                ForeignAddress.Entry => op = Op.SymAddr{ ordinal: addr.ordinal }
+                ForeignAddress.Symbol => op = Op.ImportAddr{ ordinal: addr.ordinal }
+            }
+            let pointer: ValueId = w.graph->emit(Lane.Ptr, op)
+            return try w->from_c_pointer(m, ty, pointer)
+        }
+        checked::ExprKind.ZeroRecord => {
+            let extent: Extent = try w->pointer_extent(m, ty)
+            let layout = Layout.Object{ extent: extent }
+            let home: ValueId = w->reserve(ty, layout)
+            w->zero_bytes(home, extent)
+            return Repr.Object{
+                address: home,
+                reusable: plain_object(m, plan, ty, layout),
+                snapshot: false,
+            }
+        }
+        checked::ExprKind.PtrReadString => {
+            let input: Repr = try w->foreign_child(
+                m,
+                body,
+                mut cursor,
+                plan,
+                targets,
+                k.operand,
+                false,
+            )
+            let pointer: Id<ValueKey> = try w->c_pointer_lane(input)
+            let extent: Extent = try w->pointer_extent(m, ty)
+            let home: ValueId = w.graph->storage(extent.size, extent.alignment)
+            w.graph->runtime_effect(mut w.payloads, "read_c_string", [home, pointer])
+            return Repr.Object{ address: home, reusable: false, snapshot: false }
+        }
+        checked::ExprKind.PtrReadBytes => {
+            let input: Repr = try w->foreign_child(m, body, mut cursor, plan, targets, k.ptr, false)
+            let pointer: Id<ValueKey> = try w->c_pointer_lane(input)
+            let n: Repr = try w->foreign_child(m, body, mut cursor, plan, targets, k.count, false)
+            let count: Id<ValueKey> = try w->lane_of(WORD, n)
+            let extent: Extent = try w->pointer_extent(m, ty)
+            let home: ValueId = w.graph->storage(extent.size, extent.alignment)
+            let at: ValueId = w->pointer_site(m.bodies, plan, k.loc)
+            w.graph->runtime_effect(mut w.payloads, "read_c_bytes", [home, pointer, count, at])
+            return Repr.Object{ address: home, reusable: false, snapshot: false }
+        }
+        _ => return LowerFault.BadFacts
+    }
+}
+
+struct ForeignCopy {
+    place: ValueId,
+    copy: ValueId,
+    extent: Extent,
+}
+
+// zig: translate.zig:foreignCall
+fn (w: mut BodyLowering)->foreign_call(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    site: checked::OccId,
+    ty: checked::ValueType,
+    origin: ?checked::LocId,
+    id: u32,
+    operands: checked::Run<checked::ForeignArg>,
+    callee: u32,
+    code: ?ValueId,
+) Repr!LowerFault {
+    let shape: Shape = w.types.plan.shapes.shape(id)
+    let record: ?abi::Value = shape.record_result
+    var args = List<ValueId>.new()
+    if record != null {
+        args->push(
+            w.graph->cell(
+                u32(align_to(u64(record.size), 8)),
+                math::max(8, record.alignment),
+                ty.source,
+                mode_index(ty.mode),
+            ),
+        )
+    }
+    // A nested call has its own copies. Populate them only after evaluating
+    // every argument; copy back in operand order, including for void calls.
+    var copies = List<ForeignCopy>.new()
+    try w->foreign_arguments(
+        m,
+        body,
+        mut cursor,
+        plan,
+        targets,
+        site,
+        shape,
+        operands,
+        mut args,
+        mut copies,
+    )
+    for wb in copies {
+        w->copy_bytes(wb.copy, wb.place, wb.extent)
+    }
+    for open in w.call_homes {
+        match open.kind {
+            CallStorage.Bounded => w.graph.slots[usize(open.kind.slot.index)].bounded = false
+            _ => {}
+        }
+    }
+    let at: ?SiteId
+    if origin == null {
+        at = null
+    } else {
+        at = w->site(m.bodies, m.bodies.loc(origin))
+    }
+    let prototype: u32 = w.prototypes->copy_shape(w.types.plan.shapes, id)
+    let values: Run<ValueId> = w.payloads->add_values(args[0..])
+    let call: CallId = w.payloads->add_call(
+        CallRow{ callee: callee, args: values, prototype: prototype, site: at },
+    )
+    let op: Op
+    if code == null {
+        op = Op.ForeignCall{ call: call }
+    } else {
+        op = Op.CallIndirect{ code: code, call: call }
+    }
+    let result: Repr
+    if record != null {
+        try w->foreign_op(m, plan, Lane.Ptr, op)
+        let layout = Layout.Object{
+            extent: Extent{ size: record.size, alignment: record.alignment },
+        }
+        result = Repr.Object{
+            address: args[0],
+            reusable: plain_object(m, plan, ty, layout),
+            snapshot: false,
+        }
+    } else {
+        result = try w->foreign_result(m, plan, ty, shape, op)
+    }
+    for wb in copies {
+        w->copy_bytes(wb.place, wb.copy, wb.extent)
+    }
+    return result
+}
+
+// zig: translate.zig:foreignOp
+fn (w: mut BodyLowering)->foreign_op(
+    m: checked::Module,
+    plan: BodyPlan,
+    lane: ?Lane,
+    op: Op,
+) ?ValueId!LowerFault {
+    let slot: ?u32 = plan.function
+    if slot == null {
+        return LowerFault.BadPlan
+    }
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, slot)
+    if f.error != null {
+        return LowerFault.BadPlan
+    }
+    let pauses: bool = (
+        f.c_call_mark == checked::CallMark.Blocks || f.c_call_mark == checked::CallMark.ThreadBound
+    )
+    if pauses {
+        w.graph->runtime_effect(mut w.payloads, "cpu_pause", [])
+    }
+    let value: ?ValueId
+    if lane == null {
+        w.graph->effect(op)
+        value = null
+    } else {
+        value = w.graph->emit(lane, op)
+    }
+    if pauses {
+        w.graph->runtime_effect(mut w.payloads, "cpu_resume", [])
+    }
+    return value
+}
+
+// zig: translate.zig:foreignResult
+fn (w: mut BodyLowering)->foreign_result(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    shape: Shape,
+    op: Op,
+) Repr!LowerFault {
+    let lane: ?Lane = shape.result
+    let value: ?Id<ValueKey> = try w->foreign_op(m, plan, lane, op)
+    if lane == null || ty.source == checked::VOID {
+        return Repr.Unit
+    }
+    if value == null {
+        return LowerFault.BadPlan
+    }
+    let pointer: ?PointerHold!PlanFault = w.types.plan.c_pointer(m, ty)
+    if pointer.error != null {
+        return LowerFault.BadPlan
+    }
+    if lane == Lane.Ptr && pointer != null {
+        return try w->from_c_pointer(m, ty, value)
+    }
+    let out: ?Lane!PlanFault = w.types.plan.entry_lane(m, ty)
+    if out.error != null || out == null {
+        return LowerFault.BadPlan
+    }
+    if lane == out {
+        return Repr.Lane{ value: value }
+    }
+    return Repr.Lane{ value: w.graph->emit(out, Op.Convert{ value: value }) }
+}
+
+struct ForeignRun {
+    items: ValueId,
+    count: ValueId,
+    item: checked::ValueType,
+}
+
+// zig: translate.zig:runOf
+fn (w: mut BodyLowering)->foreign_run(
+    m: checked::Module,
+    ty: checked::ValueType,
+    input: Repr,
+) ForeignRun!LowerFault {
+    let run: ?RunLayout!PlanFault = w.types.plan.run_layout(m, ty)
+    if run.error != null || run == null {
+        return LowerFault.BadPlan
+    }
+    let base: Id<ValueKey> = try input.pair_address()
+    if run.inline_count != null {
+        w.graph->expose(base)
+    }
+    let items: ValueId = w->run_items(run, base)
+    let count: ValueId = w->run_count(run, base)
+    return ForeignRun{ items: items, count: count, item: run.item }
+}
+
+// zig: translate.zig:foreignArguments
+fn (w: mut BodyLowering)->foreign_arguments(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    site: checked::OccId,
+    shape: Shape,
+    operands: checked::Run<checked::ForeignArg>,
+    args: mut List<ValueId>,
+    copies: mut List<ForeignCopy>,
+) !LowerFault {
+    for i, arg in m.bodies.foreign_arg_run(operands) {
+        let row: ?checked::Boundary = boundary_at(m.bodies.fact_rows(), body.facts, site, u32(i))
+        if row == null {
+            return LowerFault.BadFacts
+        }
+        let expr: ?checked::ExprId
+        match arg {
+            checked::ForeignArg.Null => expr = null
+            checked::ForeignArg.Value => expr = arg.value
+            checked::ForeignArg.Pointer => expr = arg.value
+            checked::ForeignArg.Read => expr = arg.value
+            checked::ForeignArg.Borrowed => expr = arg.value
+            checked::ForeignArg.Context => expr = arg.value
+            checked::ForeignArg.Items => expr = arg.value
+            checked::ForeignArg.String => expr = arg.value
+            checked::ForeignArg.Counted => expr = arg.value
+        }
+        let input: ?Repr
+        let ty: checked::ValueType
+        if expr == null {
+            input = null
+            ty = checked::ValueType{ source: checked::VOID, .. }
+        } else {
+            let value: checked::ValueRow = try value_of(m.bodies, body, row.input)
+            ty = checked::ValueType{ source: value.source, mode: value.mode }
+            var place: bool = false
+            if value.backing == checked::Backing.Place {
+                match arg {
+                    checked::ForeignArg.Context => place = true
+                    checked::ForeignArg.Items, checked::ForeignArg.Counted => {
+                        let decl: ?checked::TypeDecl = declaration(m, value.source)
+                        place = decl != null && decl.array != null
+                    }
+                    _ => {}
+                }
+            }
+            input = try w->foreign_child(m, body, mut cursor, plan, targets, expr, place)
+            match arg {
+                checked::ForeignArg.Counted => {
+                    let run: ForeignRun = try w->foreign_run(m, ty, input)
+                    args->push(run.items)
+                    args->push(run.count)
+                    continue
+                }
+                _ => {}
+            }
+        }
+        let at: usize = args.len() - shape.hidden()
+        let record: ?abi::Value = w.types.plan.shapes.record_at(shape, at)
+        if record != null {
+            if input == null {
+                return LowerFault.BadFacts
+            }
+            args->push(try w->record_operand(m, record, ty, input))
+            continue
+        }
+        var lane: Id<ValueKey> = try w->foreign_argument(m, row, ty, input, mut copies)
+        if at >= usize(shape.params.count) {
+            lane = w->promote(lane)
+        } else {
+            let declared: Lane = w.types.plan.shapes.param_lanes(shape)[at]
+            if w.graph.lane(lane) != declared {
+                lane = w.graph->emit(declared, Op.Convert{ value: lane })
+            }
+        }
+        args->push(lane)
+    }
+}
+
+// zig: translate.zig:recordOperand
+fn (w: mut BodyLowering)->record_operand(
+    m: checked::Module,
+    record: abi::Value,
+    ty: checked::ValueType,
+    input: Repr,
+) ValueId!LowerFault {
+    let home: ValueId = w.graph->storage(
+        u32(align_to(u64(record.size), 8)),
+        math::max(16, record.alignment),
+    )
+    let layout = Layout.Object{ extent: Extent{ size: record.size, alignment: record.alignment } }
+    try w->install(m, value_mode(ty), layout, home, input)
+    w.graph->expose(home)
+    return home
+}
+
+// zig: translate.zig:foreignArgument
+fn (w: mut BodyLowering)->foreign_argument(
+    m: checked::Module,
+    row: checked::Boundary,
+    ty: checked::ValueType,
+    input: ?Repr,
+    copies: mut List<ForeignCopy>,
+) ValueId!LowerFault {
+    let how: ?checked::ForeignOperand = row.foreign
+    if how == null {
+        return LowerFault.BadFacts
+    }
+    if (
+        how == checked::ForeignOperand.Value
+        || how == checked::ForeignOperand.Pointer
+        || how == checked::ForeignOperand.NullPointer
+    ) {
+        return try w->foreign_lane(row, input)
+    }
+    if input == null {
+        return LowerFault.BadFacts
+    }
+    match how {
+        checked::ForeignOperand.SnapshotAddress => {
+            let stored: checked::ValueType!PlanFault = w.types.plan.type_at_turn(m, ty)
+            if stored.error != null {
+                return LowerFault.BadPlan
+            }
+            let layout: Layout
+            let ordinary: ?Layout = w.types->layout(m, stored.source, stored.mode)
+            if ordinary != null {
+                layout = ordinary
+            } else {
+                layout = Layout.Object{ extent: try w->pointer_extent(m, stored) }
+            }
+            let home: ValueId = w->reserve(stored, layout)
+            try w->install(m, stored, layout, home, input)
+            w.graph->expose(home)
+            return home
+        }
+        checked::ForeignOperand.PlaceAddress => {
+            let place: Id<ValueKey> = try input.pair_address()
+            if !row.write_back {
+                return place
+            }
+            let extent: Extent = try w->pointer_extent(m, value_mode(ty))
+            let copy: ValueId = w.graph->storage(extent.size, extent.alignment)
+            w.graph->expose(copy)
+            copies->push(ForeignCopy{ place: place, copy: copy, extent: extent })
+            return copy
+        }
+        checked::ForeignOperand.CallbackContext => return try input.pair_address()
+        checked::ForeignOperand.String => return w->read(Lane.Ptr, try input.pair_address())
+        checked::ForeignOperand.Items => {
+            let run: ForeignRun = try w->foreign_run(m, ty, input)
+            let nil: ValueId = w.graph->emit(Lane.Ptr, Op.Pnull)
+            let present: ValueId = w.graph->emit(
+                Lane.Bool,
+                Op.Compare{ kind: Comparison.Ne, pair: [run.items, nil] },
+            )
+            let item: Extent = try w->pointer_extent(m, run.item)
+            let empty: ValueId = w.graph->storage(0, item.alignment)
+            return w.graph->emit(Lane.Ptr, Op.Select{ cond: present, yes: run.items, no: empty })
+        }
+        _ => return LowerFault.BadFacts
+    }
+}

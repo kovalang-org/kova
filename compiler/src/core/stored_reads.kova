@@ -8,6 +8,56 @@
 
 import kova_selfhost::checked
 
+// zig: values.zig:readStoredInto
+fn (w: mut BodyLowering)->read_stored_into(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    stored: checked::ValueType,
+    source: ValueId,
+    output: ?ValueId,
+) Repr!LowerFault {
+    if output != null {
+        let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+        let decl: ?checked::TypeDecl = declaration(m, ty.source)
+        if (
+            layout != null
+            && decl != null
+            && decl.slice == null
+            && decl.array == null
+            && !layout.is_address()
+            && !layout.is_lane()
+            && decl.interface_ == null
+        ) {
+            let extent: Extent = layout.extent()
+            if (
+                (ty.mode == checked::Mode.Value || ty.mode == checked::Mode.Copy)
+                && ty.source == stored.source
+                && ty.mode == stored.mode
+            ) {
+                try w->copy_object_with_padding(m, output, source, ty, extent, Padding.Clear)
+                return Repr.Object{ address: output, reusable: false, snapshot: false }
+            }
+            if (
+                extent.size > INLINE_BYTES
+                && decl.variants == null
+                && !needs_drop(m, plan, ty)
+                && try w->same_repr(m, plan, ty, stored)
+            ) {
+                for field in m.field_run(decl.fields) {
+                    if field.indirect_ || field.c_at != null {
+                        return try w->read_stored(m, plan, ty, stored, source)
+                    }
+                }
+                w->copy_bytes(output, source, extent)
+                return Repr.Object{ address: output, reusable: false, snapshot: false }
+            }
+        }
+    }
+    return try w->read_stored(m, plan, ty, stored, source)
+}
+
+// zig: values.zig:readStored
 fn (w: mut BodyLowering)->read_stored(
     m: checked::Module,
     plan: BodyPlan,
@@ -30,7 +80,7 @@ fn (w: mut BodyLowering)->read_stored(
     let want: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     let have: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
     if want == null || have == null {
-        return Form.Layout.unsupported()
+        return LowerFault.BadPlan
     }
     if try w->same_repr(m, plan, ty, stored) {
         return try w->snapshot(m, plan, ty, want, source, false)
@@ -68,6 +118,7 @@ fn (w: mut BodyLowering)->read_stored(
             if !try w->same_repr(m, plan, held, stored) {
                 return LowerFault.BadFacts
             }
+            w.graph->expose(source)
             return Repr.Place{ address: source }
         }
         Layout.Object => {}
@@ -85,7 +136,7 @@ fn (w: mut BodyLowering)->read_stored(
         let inner = checked::ValueType{ source: stored.source.item(), mode: stored.mode }
         let layout: ?Layout = w->value_layout(m, plan, payload.source, payload.mode)
         if layout == null {
-            return Form.Layout.unsupported()
+            return LowerFault.BadPlan
         }
         let read: Repr = try w->read_stored(m, plan, payload, inner, source)
         try w->install(m, payload, layout, home, read)
@@ -150,7 +201,7 @@ fn (w: mut BodyLowering)->install_stored(
 ) !LowerFault {
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if layout == null {
-        return Form.Layout.unsupported()
+        return LowerFault.BadPlan
     }
     let read: Repr = try w->read_stored(m, plan, ty, stored, source)
     try w->install(m, ty, layout, home, read)
@@ -158,6 +209,7 @@ fn (w: mut BodyLowering)->install_stored(
 
 // Presence of the optional stored at `source`: a nullable view holds its
 // pointer (Zig `storedPresent`).
+// zig: values.zig:storedPresent
 fn (w: mut BodyLowering)->stored_present(
     m: checked::Module,
     stored: checked::ValueType,
@@ -188,7 +240,7 @@ fn (w: mut BodyLowering)->stored_arm_address(
 ) ValueId!LowerFault {
     let layout: ?Layout = w->value_layout(m, plan, arm.source, arm.mode)
     if layout == null {
-        return Form.Layout.unsupported()
+        return LowerFault.BadPlan
     }
     match layout {
         Layout.Object => return w->result_arm_address(base, failed)

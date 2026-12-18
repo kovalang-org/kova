@@ -238,6 +238,7 @@ fn one(
     let m: checked::Module = input.image.module
     let options: seam::OptionsRow = input.options
     let warm: bool = try fs::stat("${dir}/warm-0.ksw", io) != null
+    plan.partial_receipt = true
     let admission: !core::PlanFault
     if options.action == 2 {
         admission = input.admit_test_bodies(mut plan, warm)
@@ -373,6 +374,13 @@ fn one(
     let book: Book = planned_book(plan)
     let dispatches: Map<String, u32> = planned_format_dispatches(m, prefix, plan)
     let owners: List<core::EmptyOwnerLayout> = held_owners(m, plan.cleanup, book.runner)
+    var incomplete = false
+    for job in plan.entry_rows() {
+        if job.refusal != null {
+            incomplete = true
+            break
+        }
+    }
     for frame in frames {
         tally.frames += 1
         let key: ?String = frame.key
@@ -449,6 +457,45 @@ fn one(
             )
             continue
         }
+        if key == null && frame.scope == core::CALLBACK_SCOPE {
+            let forward: ?core::ForeignCallbackPlan = plan.import_forwarder(frame.name)
+            if forward == null {
+                tally.unmatched += 1
+                try stdout::print("${what}: no planned C forwarder\n", io)
+                continue
+            }
+            let callee: ?u32 = forward.forward
+            if callee == null {
+                panic("missing forward target")
+            }
+            let lowered: !core::LowerFault = lower->forwarder(plan, callee, forward.shape)
+            if lowered.error != null {
+                tally.failed += 1
+                try stdout::print("${what} FAILED: ${lowered.error}\n", io)
+                continue
+            }
+            let shape: core::Shape = plan.shapes.shape(forward.shape)
+            let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+            if (
+                receipt
+                && try compare_body(
+                    mut lower,
+                    mut physical,
+                    m,
+                    plan,
+                    null,
+                    sig,
+                    rows,
+                    frame.ordinal,
+                    mut tally,
+                    what,
+                    io,
+                )
+            ) {
+                matched(mut required, "${frame.scope}/${frame.name}")
+            }
+            continue
+        }
         if key == null {
             try tally->skip(
                 what,
@@ -461,7 +508,12 @@ fn one(
             try tally->skip(what, "generated hosted test launcher (no checked body)", io)
             continue
         }
-        if frame.variant != "base" {
+        if (
+            frame.variant != "base"
+            && frame.variant != "wrapper"
+            && frame.variant != "run"
+            && frame.variant != "body"
+        ) {
             try tally->skip(what, "variants of a body", io)
             continue
         }
@@ -483,8 +535,41 @@ fn one(
         if f.error != null {
             panic("${what}: no function row in slot ${slot}")
         }
-        let planned: ?core::PlanEntry = planned_entry(plan, slot)
-        if planned == null || planned.shape == null {
+        var ordinal: ?u32 = plan.entry_of(slot)
+        if ordinal != null && frame.variant != "base" {
+            let h: ?core::Handoff = plan.entry_rows()[usize(ordinal)].handoff
+            if h == null {
+                tally.failed += 1
+                try stdout::print("${what}: no planned blocking call\n", io)
+                continue
+            }
+            match h {
+                core::Handoff.Wrapper => {
+                    if frame.variant == "body" {
+                        ordinal = h.body
+                    } else if frame.variant == "run" {
+                        ordinal = h.run
+                    }
+                }
+                _ => panic("checked entry is a generated blocking body")
+            }
+        }
+        if ordinal == null {
+            if incomplete {
+                try tally->skip(what, "not discovered by partial plan", io)
+            } else {
+                tally.failed += 1
+                try stdout::print("${what}: frame has no planned entry\n", io)
+            }
+            continue
+        }
+        let planned: core::PlanEntry = plan.entry_rows()[usize(ordinal)]
+        let missing: ?core::PlanForm = planned.refusal
+        if missing != null {
+            try tally->skip(what, "planning: ${missing.text()}", io)
+            continue
+        }
+        if planned.shape == null {
             tally.failed += 1
             try stdout::print(
                 "${what}: ${String.over(m.text(f.name))} has a frame but no entry shape in Plan\n",
@@ -493,72 +578,78 @@ fn one(
             continue
         }
         let shape: u32 = planned.shape
-        if f.iterator_ {
-            // A producer's entry takes its consumer's code and context too.
-            try tally->skip(what, "iterator bodies (producer entries not ported)", io)
-            continue
-        }
         // A recipe entry's body is Plan's, not its declaration's.
         let recipe: ?core::EntryRecipe = core::entry_recipe(m, f)
-        let lowered: !core::LowerFault
         let sig: core::Signature
-        if recipe != null {
-            let supported: ?core::RecipeEntry = core::recipe_entry(m, f, recipe)
-            if supported == null {
-                try tally->skip(
-                    what,
-                    "vector intrinsics and results not in one lane (recipe bodies not ported)",
-                    io,
-                )
-                continue
-            }
+        let generated: bool!core::LowerFault = lower->handoff_body(plan, planned)
+        if generated.error != null {
+            tally.failed += 1
+            try stdout::print("${what} FAILED: ${generated.error}\n", io)
+            continue
+        }
+        if generated {
             let entry: core::RecipeEntry = plan_recipe_entry(plan, shape)
             sig = core::Signature{ inputs: u32(entry.inputs.len()), result: entry.result }
-            lowered = lower->lower_recipe(
-                recipe,
-                entry,
-                core::RecipeSettings{ checked: options.checks, sanitizer: options.sanitizer },
-            )
         } else {
-            if f.runtime != null {
-                // Plan has no recipe for it: an entry gap, never lowered.
-                try tally->skip(what, "runtime-bound std functions without a recipe", io)
-                continue
-            }
-            let entry: core::RecipeEntry = plan_recipe_entry(plan, shape)
-            let home: ?checked::ValueType = types->written_result_home(m, f, planned)
-            if (planned.result_home && home == null) || f.place != checked::ResultPlace.None {
-                try tally->skip(what, "result home needs an unported type or place convention", io)
-                continue
-            }
-            var body: core::BodyPlan = body_settings(options, owners)
-            body.function = slot
-            body.inputs = own entry.inputs
-            body.result = entry.result
-            body.result_home = home
-            if options.trace {
-                body.trace_name = core::written_trace_name(m, f)
-            }
-            body.entry_loc = f.loc ?? checked::Loc{ file: f.file, line: 1, col: 1, .. }
-            body.own_lines = !f.in_std || f.own_lines
-            sig = core::Signature{ inputs: u32(body.inputs.len()), result: body.result }
-            lowered = lower->lower_with_plan(m, f.body, body, targets, mut plan)
-        }
-        if lowered.error != null {
-            match lowered.error {
-                core::LowerFault.Unsupported => {
-                    let why: String = "bodies with ${lowered.error.form.text()} (lowering not ported)"
-                    try tally->skip(what, why, io)
-                }
-                _ => {
-                    tally.failed += 1
-                    try stdout::print(
-                        "${what}: ${String.over(m.text(f.name))} FAILED: ${lowered.error}\n",
+            let lowered: !core::LowerFault
+            if recipe != null {
+                let supported: ?core::RecipeEntry = core::recipe_entry(m, f, recipe)
+                if supported == null {
+                    try tally->skip(
+                        what,
+                        "vector intrinsics and results not in one lane (recipe bodies not ported)",
                         io,
                     )
+                    continue
                 }
+                let entry: core::RecipeEntry = plan_recipe_entry(plan, shape)
+                sig = core::Signature{ inputs: u32(entry.inputs.len()), result: entry.result }
+                lowered = lower->lower_recipe(
+                    recipe,
+                    entry,
+                    core::RecipeSettings{ checked: options.checks, sanitizer: options.sanitizer },
+                )
+            } else {
+                if f.runtime != null {
+                    // Plan has no recipe for it: an entry gap, never lowered.
+                    try tally->skip(what, "runtime-bound std functions without a recipe", io)
+                    continue
+                }
+                let entry: core::RecipeEntry = plan_recipe_entry(plan, shape)
+                let home: ?checked::ValueType = types->written_result_home(m, f, planned)
+                if planned.result_home && home == null {
+                    try tally->skip(what, "result home needs an unported type", io)
+                    continue
+                }
+                var body: core::BodyPlan = body_settings(options, owners)
+                body.function = slot
+                body.inputs = own entry.inputs
+                body.result = entry.result
+                body.result_home = home
+                if options.trace {
+                    body.trace_name = core::written_trace_name(m, f)
+                }
+                body.entry_loc = f.loc ?? checked::Loc{ file: f.file, line: 1, col: 1, .. }
+                body.own_lines = !f.in_std || f.own_lines
+                sig = core::Signature{ inputs: u32(body.inputs.len()), result: body.result }
+                lowered = lower->lower_with_plan(m, f.body, body, targets, mut plan)
             }
-            continue
+            if lowered.error != null {
+                match lowered.error {
+                    core::LowerFault.Unsupported => {
+                        let why: String = "bodies with ${lowered.error.form.text()} (lowering not ported)"
+                        try tally->skip(what, why, io)
+                    }
+                    _ => {
+                        tally.failed += 1
+                        try stdout::print(
+                            "${what}: ${String.over(m.text(f.name))} FAILED: ${lowered.error}\n",
+                            io,
+                        )
+                    }
+                }
+                continue
+            }
         }
         if !lower.has_graph() {
             tally.failed += 1
@@ -573,7 +664,7 @@ fn one(
             mut physical,
             m,
             plan,
-            plan.entry_of(slot),
+            ordinal,
             sig,
             rows,
             frame.ordinal,
@@ -830,14 +921,6 @@ fn function_at(m: checked::Module, prefix: u32, slot: u32) checked::Function {
     panic("no function row in slot ${slot}")
 }
 
-fn planned_entry(plan: core::Plan, slot: u32) ?core::PlanEntry {
-    let at: ?u32 = plan.entry_of(slot)
-    if at == null {
-        return null
-    }
-    return plan.entry_rows()[usize(at)]
-}
-
 fn add_function(
     m: checked::Module,
     f: checked::Function,
@@ -858,32 +941,11 @@ fn add_function(
     let planned: core::PlanEntry = plan.entry_rows()[usize(entry)]
     let home: ?checked::ValueType = types->written_result_home(m, f, planned)
     let shape: ?u32 = planned.shape
-    if (
-        shape == null
-        || (planned.result_home && home == null)
-        || f.place != checked::ResultPlace.None
-    ) {
+    if shape == null || (planned.result_home && home == null) {
         return
     }
     let lane: ?core::Lane = plan.shapes.shape(shape).result
-    // Plan's math recipe for a float square root.
-    let sqrt: bool = (
-        f.runtime == checked::Runtime.Math
-        && !f.generic
-        && f.params == 1
-        && m.text(f.name) == "sqrt".bytes()
-        && (lane == core::Lane.F32 || lane == core::Lane.F64)
-    )
-    targets->put(
-        slot,
-        core::CallTarget{
-            entry: entry,
-            result: lane,
-            result_home: home,
-            transported: false,
-            sqrt: sqrt,
-        },
-    )
+    targets->put(slot, core::CallTarget.direct(m, f, entry, lane, home))
 }
 
 // The graph's entry parameters include one more lane than its calls: the

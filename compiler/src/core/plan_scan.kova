@@ -65,7 +65,7 @@ enum ScanFrame {
     ForeignArgs {
         site: checked::OccId,
         args: checked::Run<checked::ForeignArg>,
-        shape: u32,
+        shape: ?u32,
         next: u32,
         lane: u32,
     },
@@ -811,7 +811,12 @@ fn (p: mut Plan)->walk(
                 try p->c_argument(m, s, frame.site, frame.args, frame.shape, frame.next, frame.lane)
             }
             ScanFrame.Bound => {
-                try p->argument(m, s, frame.site, frame.callee, frame.ordinal, frame.operand)
+                if (
+                    c.task_call != frame.site
+                    || !retained_task_argument(rows, s, frame.site, frame.ordinal)
+                ) {
+                    try p->argument(m, s, frame.site, frame.callee, frame.ordinal, frame.operand)
+                }
             }
             ScanFrame.Destination => {
                 let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Destination)
@@ -1056,7 +1061,27 @@ fn (p: mut Plan)->statement(
         checked::Stmt.Group => {
             let group: checked::Group = st.group
             if group.errors.count > 1 {
-                return p.unported(PlanForm.Task)
+                for err in m.bodies.type_run(group.errors) {
+                    let ty = checked::ValueType{ source: err, .. }
+                    if !try p->require_display(m, ty, true) {
+                        p->gap(s, id, GapReason.TestErrorDisplay)
+                    }
+                    if !try p->require_drop(m, ty) {
+                        p->gap(s, id, GapReason.TaskResultCleanup)
+                    }
+                }
+                let fail: ?checked::ExprId = group.fail
+                if fail != null {
+                    let op: checked::ExprKind = m.bodies.expr(fail).kind
+                    match op {
+                        checked::ExprKind.Try => {
+                            if op.ret != null {
+                                p->gap(s, id, GapReason.MixedTaskErrors)
+                            }
+                        }
+                        _ => return p.bad()
+                    }
+                }
             }
             p.work->push(ScanFrame.GroupBody{ stmt: at })
             let limit: ?checked::ExprId = group.limit
@@ -1670,7 +1695,36 @@ fn (p: mut Plan)->expression(
             }
             p->push_pair(k.call, k.then)
         }
-        checked::ExprKind.PointerCall => return p.unported(PlanForm.ForeignIndirect)
+        checked::ExprKind.PointerCall => try p->scan_pointer_call(m, s, c, id, k)
+        checked::ExprKind.Select => {
+            p.work->push(ScanFrame.Expr{ expr: k.b })
+            p->push_pair(k.mask, k.a)
+        }
+        checked::ExprKind.PtrCopyItems => {
+            for i, arg in m.bodies.foreign_arg_run(k.args) {
+                match arg {
+                    checked::ForeignArg.Items => {
+                        let row: ?checked::Boundary = boundary_at(rows, s.facts, id, u32(i))
+                        if row == null {
+                            break
+                        }
+                        let v: ?checked::ValueRow = rows.value(s.facts, row.input)
+                        if v == null {
+                            return p.bad()
+                        }
+                        let ty = checked::ValueType{ source: v.source, mode: v.mode }
+                        let run: ?RunLayout = try p.run_layout(m, ty)
+                        if run == null || run.stride == null {
+                            p->gap(s, id, GapReason.CopyItemLayout)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            p.work->push(
+                ScanFrame.ForeignArgs{ site: id, args: k.args, shape: null, next: 0, lane: 0 },
+            )
+        }
         checked::ExprKind.ForeignCall => {
             let shape: u32 = try p->c_import(String.over(m.text(k.name)))
             p.work->push(
@@ -2429,4 +2483,32 @@ fn (p: Plan).read_argument_covered(
         return true
     }
     return semantic_home && input.source == formal.source && input.mode == checked::Mode.Value
+}
+
+// zig: plan.zig:retainedTaskArgument
+fn retained_task_argument(
+    rows: checked::FactRows,
+    s: Scanned,
+    call: checked::OccId,
+    ordinal: u32,
+) bool {
+    let occ: ?checked::Occurrence = rows.occurrence(s.facts, call)
+    if occ == null {
+        return false
+    }
+    let record: ?checked::TaskRecord = task_record_at(rows, s.template, occ.parent)
+    if record == null || record.call != call {
+        return false
+    }
+    for cap in capture_entries(rows, s.template, record.site) {
+        match cap.role {
+            checked::CaptureRole.Worker => {
+                if cap.role.index == ordinal {
+                    return cap.delivery == checked::Delivery.RetainedByTask
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
 }

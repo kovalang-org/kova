@@ -13,11 +13,12 @@
 //! pointers in `plan_runs`, `plan_text` and `plan_pointers`), std::os
 //! entries (`plan_os`), the cleanup recipes the bodies' facts ask for
 //! (`drop.kova`) and the display of an error `main` returns
-//! (`plan_display.kova`), and the scalar C ABI (`plan_foreign.kova`). A form outside them
-//! stops planning with `PlanFault.Unported`, which names it: the plan of
-//! such an image is not this port's to give, rather than a guess.
+//! (`plan_display.kova`), and the C ABI (`plan_foreign.kova`). An unported
+//! form stops image admission. Graph receipts keep scanning other entries
+//! and report which bodies depend on an incomplete plan.
 
 import std
+import kova_selfhost::abi
 import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::work
@@ -65,6 +66,8 @@ pub struct PlanEntry {
     pub referenced: bool = false,
     // Scanning it found no gap.
     pub covered: bool = true,
+    pub refusal: ?PlanForm = null,
+    pub handoff: ?Handoff = null,
 }
 
 // Why core can't build an image, in the words the build reports.
@@ -110,6 +113,8 @@ pub enum GapReason implements std::Equality {
     // An error `main` returns that startup can't show or clean up.
     StartupErrorDisplay,
     TestErrorDisplay,
+    TaskResultCleanup,
+    MixedTaskErrors,
     ItemRunPrefixLayout,
     // A cleanup action lowering doesn't perform; `target` is the target's
     // kind, in `checked::Target`'s order.
@@ -145,6 +150,7 @@ pub enum GapReason implements std::Equality {
     ByteListOwnerTransfer,
     ItemAdoption,
     ContiguousRunItemLayout,
+    CopyItemLayout,
     DescriptorElementType,
     BuiltInIterationLayout,
     IterationItemLayout,
@@ -199,6 +205,11 @@ pub enum GapReason implements std::Equality {
     CallbackCaptureFacts,
     CallbackCaptureLayout,
     CallbackOperandLayout,
+    Foreign {
+        problem: ForeignProblem,
+        record: ?checked::Type,
+        returned: bool,
+    },
     IndirectPrototype,
 }
 
@@ -218,11 +229,9 @@ pub enum PlanForm implements std::Equality {
     // A library or a build with other roots.
     ImageKind,
     TestCapability,
-    ForeignImport,
     ForeignExport,
     ForeignCallback,
-    ForeignIndirect,
-    ForeignBlocking,
+    Callee,
     // A function the image has no row for: an installed std body.
     PrefixFunction,
     // A named type the image has no row for.
@@ -260,13 +269,9 @@ pub fn (f: PlanForm).text() String {
     match f {
         PlanForm.ImageKind => return "an image kind other than one program"
         PlanForm.TestCapability => return "a test entry with a real or simulated world"
-        PlanForm.ForeignImport => {
-            return "a C import without an admitted scalar prototype and link binding"
-        }
         PlanForm.ForeignExport => return "a C export outside the scalar entry ABI"
-        PlanForm.ForeignCallback => return "a C callback outside the scalar header callback ABI"
-        PlanForm.ForeignIndirect => return "an indirect C call"
-        PlanForm.ForeignBlocking => return "a blocking C handoff"
+        PlanForm.ForeignCallback => return "zig:plan.zig:callback"
+        PlanForm.Callee => return "callee not planned"
         PlanForm.PrefixFunction => return "a std function without a row in the image"
         PlanForm.PrefixType => return "a std type without a row in the image"
         PlanForm.TypeIdentity => {
@@ -303,6 +308,9 @@ pub enum PlanFault implements std::Error {
 
 // The image's plan, reusable from one image to the next.
 pub struct Plan {
+    // Receipts can compare independent entries. An executable needs all of them.
+    pub partial_receipt: bool = false,
+    pub convention: abi::Convention = abi::Convention.Sysv,
     pub settings: PlanSettings = PlanSettings{ .. },
     // The roots, by function slot.
     roots: List<u32> = List<u32>.new(),
@@ -439,11 +447,15 @@ pub fn (p: mut Plan)->program_with_c(
         }
     }
     for row in p.foreign.callbacks {
+        if row.forward != null {
+            continue
+        }
         if !try p.scalar_c_entry(m, row.function, row.shape) {
             return PlanFault.Unported{ form: PlanForm.ForeignCallback, function: row.function }
         }
     }
     p->plan_visits()
+    try p->plan_c_handoff(m, p.handoff_eligible(m))
 }
 
 // Startup shows and cleans up an error `main` returns beside nothing or a
@@ -706,19 +718,41 @@ fn (p: mut Plan)->discover(m: checked::Module) !PlanFault {
     for i < p.entries.len() {
         p.scanning = u32(i)
         let before: usize = p.gaps.len()
-        try p->plan_entry(m, u32(i))
-        p.entries[i].covered = before == p.gaps.len()
+        let planned: !PlanFault = p->plan_entry(m, u32(i))
+        if planned.error != null {
+            match planned.error {
+                PlanFault.BadImage => return planned.error
+                PlanFault.Unported => {
+                    if !p.partial_receipt {
+                        return planned.error
+                    }
+                    p.entries[i].refusal = planned.error.form
+                    p.text_pieces->clear()
+                }
+            }
+        }
+        p.entries[i].covered = before == p.gaps.len() && planned.error == null
         i += 1
     }
     p.scanning = null
+    // A cycle is usable only if every member and outgoing call is planned.
+    var changed: bool = p.partial_receipt
+    for changed {
+        changed = false
+        for edge in p.edges {
+            let caller = usize(edge[0])
+            if p.entries[caller].covered && !p.entries[usize(edge[1])].covered {
+                p.entries[caller].covered = false
+                p.entries[caller].refusal = PlanForm.Callee
+                changed = true
+            }
+        }
+    }
 }
 
 fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
     let slot: u32 = p.entries[usize(e)].function
     let f: checked::Function = try p.function_row(m, slot)
-    if f.c_call_mark == checked::CallMark.Blocks {
-        return p.unported(PlanForm.ForeignBlocking)
-    }
     p.entries[usize(e)].dev_operator = p.settings.dev_operators && f.declared_operator
     if f.runtime == checked::Runtime.Os && !f.generic {
         return try p->os_entry(m, e, f)

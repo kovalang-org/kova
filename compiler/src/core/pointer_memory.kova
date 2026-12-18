@@ -21,7 +21,38 @@ enum PointerMemoryKind {
     },
 }
 
-struct PointerMemory {
+enum PointerMemory {
+    Read {
+        site: checked::OccId,
+        item: checked::Type,
+        loc: ?checked::LocId,
+        place: bool,
+    },
+    Items {
+        copy: ItemCopy,
+    },
+    ChunkSource {
+        site: checked::OccId,
+        each: checked::Each,
+        source: checked::OccId,
+    },
+    ChunkWidth {
+        loop: ChunkLoop,
+    },
+    Raw {
+        op: RawMemory,
+    },
+    CopySource {
+        site: checked::OccId,
+        source: checked::OccId,
+        copy: checked::CopyRun,
+    },
+    Bounds {
+        bounds: CopyBounds,
+    },
+}
+
+struct RawMemory {
     kind: PointerMemoryKind,
     site: checked::OccId,
     item: checked::Type,
@@ -51,7 +82,9 @@ fn (w: mut BodyLowering)->pointer_memory_start(
     let item: checked::Type = try pointer_item(m, body, cursor.next)
     w.frames->push(
         LowerFrame.PointerMemory{
-            turn: PointerMemory{ kind: kind, site: site, item: item, next: next, .. },
+            turn: PointerMemory.Raw{
+                op: RawMemory{ kind: kind, site: site, item: item, next: next, .. },
+            },
         },
     )
     w.frames->push(LowerFrame.Expr{ expr: first, place: false })
@@ -62,14 +95,61 @@ fn (w: mut BodyLowering)->pointer_memory_next(
     body: Lowered,
     cursor: mut Cursor,
     plan: BodyPlan,
-    turn: PointerMemory,
+    pending: PointerMemory,
     value: Repr,
 ) ?Repr!LowerFault {
+    let turn: RawMemory
+    match pending {
+        PointerMemory.Read => {
+            let address: ValueId = try w->lane_of(Lane.Ptr, value)
+            w->remember_pointee(pending.site, address)
+            try w->check_run_take(m, body, pending.site, pending.loc)
+            w->pointer_access(m.bodies, plan, pending.loc)
+            let result: Repr
+            if pending.place {
+                result = Repr.Place{ address: address }
+            } else {
+                result = try w->pointer_load(
+                    m,
+                    body,
+                    plan,
+                    pending.site,
+                    pending.item,
+                    address,
+                    true,
+                )
+            }
+            try w->actions(m, body, pending.site, checked::PointRole.Take, plan, null)
+            return try w->finish_expression(m, body, mut cursor, pending.site, plan, result)
+        }
+        PointerMemory.Items => {
+            return try w->copy_items(m, body, mut cursor, plan, pending.copy, value)
+        }
+        PointerMemory.ChunkSource => {
+            let run: ProjectedRun = try w->run_of(m, body, plan, pending.source, value)
+            try w->chunk_source(m.bodies, body, mut cursor, pending.site, pending.each, run)
+            return null
+        }
+        PointerMemory.ChunkWidth => {
+            try w->chunk_body(m, body, mut cursor, plan, pending.loop, try w->lane_of(WORD, value))
+            return null
+        }
+        PointerMemory.Raw => turn = pending.op
+        PointerMemory.CopySource => {
+            let source: ProjectedRun = try w->run_of(m, body, plan, pending.source, value)
+            try w->copy_run(m, body, mut cursor, plan, pending.site, pending.copy, source)
+            return null
+        }
+        PointerMemory.Bounds => {
+            try w->copy_bounds(m.bodies, plan, pending.bounds, try w->lane_of(WORD, value))
+            return null
+        }
+    }
     let first: ?ValueId = turn.first
     if first == null {
-        var next: PointerMemory = turn
+        var next: RawMemory = turn
         next.first = try w->lane_of(Lane.Ptr, value)
-        w.frames->push(LowerFrame.PointerMemory{ turn: next })
+        w.frames->push(LowerFrame.PointerMemory{ turn: PointerMemory.Raw{ op: next } })
         w.frames->push(LowerFrame.Expr{ expr: turn.next, place: false })
         return null
     }
@@ -93,9 +173,9 @@ fn (w: mut BodyLowering)->pointer_memory_next(
         PointerMemoryKind.Move => {
             let second: ?ValueId = turn.second
             if second == null {
-                var next: PointerMemory = turn
+                var next: RawMemory = turn
                 next.second = try w->lane_of(Lane.Ptr, value)
-                w.frames->push(LowerFrame.PointerMemory{ turn: next })
+                w.frames->push(LowerFrame.PointerMemory{ turn: PointerMemory.Raw{ op: next } })
                 w.frames->push(LowerFrame.Expr{ expr: kind.count, place: false })
                 return null
             }
@@ -115,9 +195,9 @@ fn (w: mut BodyLowering)->pointer_memory_next(
                 if seed.source != turn.item {
                     return LowerFault.BadFacts
                 }
-                var next: PointerMemory = turn
+                var next: RawMemory = turn
                 next.second = try w->lane_of(WORD, value)
-                w.frames->push(LowerFrame.PointerMemory{ turn: next })
+                w.frames->push(LowerFrame.PointerMemory{ turn: PointerMemory.Raw{ op: next } })
                 w.frames->push(LowerFrame.Expr{ expr: kind.seed, place: false })
                 return null
             }
@@ -340,12 +420,344 @@ fn (w: mut BodyLowering)->adopt_run(
 }
 
 fn (w: mut BodyLowering)->pointer_access(b: checked::Bodies, plan: BodyPlan, loc: ?checked::LocId) {
-    if plan.raw_access_lines && plan.trace && loc != null {
-        let at: checked::Loc = b.loc(loc)
-        if !at.in_std {
-            let inst = InstId{ index: u32(w.graph.live_insts) }
-            let site: SiteId = w->site(b, at)
-            w.graph->add_access(AccessLine{ inst: inst, site: site })
+    if loc != null {
+        w->access_line(b, plan, b.loc(loc))
+    }
+}
+
+// zig: translate.zig:accessLine
+fn (w: mut BodyLowering)->access_line(b: checked::Bodies, plan: BodyPlan, at: checked::Loc) {
+    if plan.raw_access_lines && plan.trace && !at.in_std {
+        let inst = InstId{ index: u32(w.graph.live_insts) }
+        let site: SiteId = w->site(b, at)
+        w.graph->add_access(AccessLine{ inst: inst, site: site })
+    }
+}
+
+struct ProjectedRun {
+    items: ValueId,
+    count: ValueId,
+    layout: RunLayout,
+}
+
+// zig: translate.zig:runOf
+fn (w: mut BodyLowering)->run_of(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    at: checked::OccId,
+    value: Repr,
+) ProjectedRun!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+    let layout: ?RunLayout = w.types->lower_run(m, fact.source, fact.mode)
+    var base: ?ValueId = value.address()
+    if layout == null || base == null {
+        return LowerFault.BadFacts
+    }
+    if layout.inline_count != null {
+        match value {
+            Repr.Place => {}
+            _ => {
+                if fact.backing == checked::Backing.Place {
+                    base = try w->place_address(
+                        m,
+                        body,
+                        plan,
+                        DropPoint{ site: at, role: checked::PointRole.Acquisition, .. },
+                        fact.place,
+                    )
+                }
+            }
+        }
+        w.graph->expose(base)
+    }
+    return ProjectedRun{
+        items: w->run_items(layout, base),
+        count: w->run_count(layout, base),
+        layout: layout,
+    }
+}
+
+// zig: translate.zig:copyRun
+fn (w: mut BodyLowering)->copy_run(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    site: checked::OccId,
+    copy: checked::CopyRun,
+    source: ProjectedRun,
+) !LowerFault {
+    let dest: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
+    let fact: checked::ValueRow = try value_of(m.bodies, body, dest)
+    let root: StoreRoot = try w->write_path(m, body, plan, fact.place, copy.path)
+    let turn = StoreTurn{
+        site: site,
+        action: StoreAction.Copy{ copy: copy, source: source },
+        destination: dest,
+        root: root,
+        location: try w->write_root(root),
+        input: null,
+        path: w.path.clone(),
+        ..
+    }
+    try w->store_turn(m, body, mut cursor, plan, turn, null)
+}
+
+struct CopyBounds {
+    copy: checked::CopyRun,
+    source: ProjectedRun,
+    layout: RunLayout,
+    base: ValueId,
+    start: ?ValueId = null,
+}
+
+// Bounds may replace the destination descriptor. Read it from the saved
+// place only after both expressions have run.
+fn (w: mut BodyLowering)->copy_bounds(
+    b: checked::Bodies,
+    plan: BodyPlan,
+    turn: CopyBounds,
+    value: ?ValueId,
+) !LowerFault {
+    var next: CopyBounds = turn
+    let copy: checked::CopyRun = turn.copy
+    var end: ?ValueId = null
+    if copy.start != null && turn.start == null {
+        if value == null {
+            w.frames->push(LowerFrame.PointerMemory{ turn: PointerMemory.Bounds{ bounds: turn } })
+            w.frames->push(LowerFrame.Expr{ expr: copy.start, place: false })
+            return
+        }
+        next.start = value
+    } else {
+        end = value
+    }
+    if copy.end != null && end == null {
+        w.frames->push(LowerFrame.PointerMemory{ turn: PointerMemory.Bounds{ bounds: next } })
+        w.frames->push(LowerFrame.Expr{ expr: copy.end, place: false })
+        return
+    }
+    if turn.layout.inline_count != null {
+        w.graph->expose(turn.base)
+    }
+    let dest = ProjectedRun{
+        items: w->run_items(turn.layout, turn.base),
+        count: w->run_count(turn.layout, turn.base),
+        layout: turn.layout,
+    }
+    let target: ProjectedRun = try w->checked_range(
+        b,
+        dest,
+        next.start,
+        end,
+        copy.inclusive,
+        copy.loc,
+    )
+    let at: ValueId = w->pointer_site(b, plan, copy.at)
+    try w->copy_from(target, turn.source, b.text(copy.fix), at)
+}
+
+// zig: descriptor.zig:checkedRange
+fn (w: mut BodyLowering)->checked_range(
+    b: checked::Bodies,
+    run: ProjectedRun,
+    start: ?ValueId,
+    end: ?ValueId,
+    inclusive: bool,
+    loc: checked::Loc,
+) ProjectedRun!LowerFault {
+    if start == null && end == null {
+        return run
+    }
+    let stop: ValueId
+    if end != null && inclusive {
+        stop = w->arithmetic(WORD, Arithmetic.Add, [end, w.graph->integer(1)])
+    } else {
+        stop = end ?? run.count
+    }
+    let bounds = SliceCheck{
+        count: run.count,
+        start: start,
+        end: end,
+        stop: stop,
+        inclusive: inclusive,
+    }
+    w->check(b, Predicate.Slice{ bounds: bounds }, loc)
+    var target: ProjectedRun = run
+    target.count = stop
+    if start != null {
+        let stride: ?u32 = run.layout.stride
+        if stride == null {
+            return LowerFault.BadPlan
+        }
+        target.count = w->arithmetic(WORD, Arithmetic.Sub, [stop, start])
+        target.items = w->offset_item(run.items, start, stride)
+    }
+    return target
+}
+
+// zig: descriptor.zig:copyFrom
+fn (w: mut BodyLowering)->copy_from(
+    to: ProjectedRun,
+    from: ProjectedRun,
+    fix: []u8,
+    at: ValueId,
+) !LowerFault {
+    let stride: ?u32 = to.layout.stride
+    if (
+        stride == null
+        || to.layout.item.source != from.layout.item.source
+        || to.layout.item.mode != from.layout.item.mode
+    ) {
+        return LowerFault.BadFacts
+    }
+    let size: ValueId = w.graph->integer(u64(stride))
+    let message: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: w.payloads->add_data(fix) })
+    w->runtime_value(
+        null,
+        runtime("copy_run"),
+        [to.items, to.count, from.items, from.count, size, message, at],
+    )
+}
+
+// zig: translate.zig:checkRunTake
+// Validate the item before the raw read. The take action advances progress
+// only after the read has succeeded.
+fn (w: mut BodyLowering)->check_run_take(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    origin: ?checked::LocId,
+) !LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    for effect in rows.run_effect_rows(rows.template(body.facts.template)) {
+        if effect.point.site != site {
+            continue
+        }
+        let kind: checked::RunEffectKind = effect.effect
+        match kind {
+            checked::RunEffectKind.Adopt => continue
+            checked::RunEffectKind.TakePrefix => {
+                let run: Cell = w.cells[usize(effect.run.index)]
+                let layout: ?RunLayout = w.types->lower_run(m, run.stored.source, run.stored.mode)
+                let address: ?ValueId = run.address
+                let counter: ?ValueId = w.cells[usize(kind.take.index.index)].address
+                let saved: ?ValueId = w.ownership.progress.get(effect.run.index)
+                if layout == null || address == null || counter == null || saved == null {
+                    return LowerFault.BadFacts
+                }
+                let count: ValueId = w->run_count(layout, address)
+                let index: ValueId = w->read(WORD, counter)
+                let progress: ValueId = w->read(WORD, saved)
+                let at: checked::Loc
+                if origin != null {
+                    at = m.bodies.loc(origin)
+                } else {
+                    at = checked::Loc{ file: checked::EMPTY_TEXT, line: 0, col: 0, in_std: true }
+                }
+                w->check(m.bodies, Predicate.Index{ pair: [index, count] }, at)
+                let same: ValueId = w.graph->compare(Comparison.Eq, index, progress)
+                let take: BlockId = w.graph->block([])
+                let invalid: BlockId = w.graph->block([])
+                w.graph->end(Term.Branch{ cond: same, yes: take, no: invalid })
+                w.graph->begin(invalid)
+                w->end_panic(
+                    m.bodies,
+                    at,
+                    PanicReason.Message{ text: w.payloads->add_data("invalid item run prefix") },
+                )
+                w.graph->begin(take)
+                return
+            }
         }
     }
+}
+
+struct ItemCopy {
+    site: checked::OccId,
+    loc: checked::Loc,
+    args: checked::Run<checked::ForeignArg>,
+    operand: checked::OccId,
+    run: ?ProjectedRun = null,
+    pointer: ?ValueId = null,
+}
+
+// zig: translate.zig:copyItems
+// Keep the projection at the slice's evaluation turn, even if the second
+// operand changes the descriptor. A zero byte count permits a null pointer.
+fn (w: mut BodyLowering)->copy_items(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    copy: ItemCopy,
+    value: ?Repr,
+) ?Repr!LowerFault {
+    let args: []checked::ForeignArg = m.bodies.foreign_arg_run(copy.args)
+    if args.len() != 2 {
+        return LowerFault.BadFacts
+    }
+    var next: ItemCopy = copy
+    var i: usize = 0
+    if value != null {
+        if copy.run != null || copy.pointer != null {
+            i = 1
+        }
+        match args[i] {
+            checked::ForeignArg.Items => {
+                next.run = try w->run_of(m, body, plan, copy.operand, value)
+            }
+            checked::ForeignArg.Pointer => next.pointer = try w->c_pointer_lane(value)
+            _ => return LowerFault.BadFacts
+        }
+        i += 1
+    }
+    if i < args.len() {
+        let expr: checked::ExprId
+        let arg: checked::ForeignArg = args[i]
+        match arg {
+            checked::ForeignArg.Items => expr = arg.value
+            checked::ForeignArg.Pointer => expr = arg.value
+            _ => return LowerFault.BadFacts
+        }
+        next.operand = checked::OccId{ index: cursor.next }
+        w.frames->push(LowerFrame.PointerMemory{ turn: PointerMemory.Items{ copy: next } })
+        w.frames->push(LowerFrame.Expr{ expr: expr, place: false })
+        return null
+    }
+    let run: ?ProjectedRun = next.run
+    let pointer: ?ValueId = next.pointer
+    if run == null || pointer == null || run.layout.stride == null {
+        return LowerFault.BadFacts
+    }
+    if w.graph.current != null {
+        let bytes: ValueId = w->pointer_bytes(run.count, run.layout.stride)
+        let zero: ValueId = w.graph->integer(0)
+        let empty: ValueId = w.graph->compare(Comparison.Eq, bytes, zero)
+        let work: BlockId = w.graph->block([])
+        let done: BlockId = w.graph->block([])
+        w.graph->end(Term.Branch{ cond: empty, yes: done, no: work })
+        w.graph->begin(work)
+        let missing: ValueId = w.graph->compare(Comparison.Eq, pointer, w.graph->null_address())
+        let fail: BlockId = w.graph->block([])
+        let move: BlockId = w.graph->block([])
+        w.graph->end(Term.Branch{ cond: missing, yes: fail, no: move })
+        w.graph->begin(fail)
+        let message: String
+        let operands: [3]ValueId
+        if copy.run != null {
+            message = "ptr::copy cannot fill a nonempty slice from null"
+            operands = [run.items, pointer, bytes]
+        } else {
+            message = "ptr::copy cannot copy a nonempty slice to null"
+            operands = [pointer, run.items, bytes]
+        }
+        w->end_panic(m.bodies, copy.loc, PanicReason.Message{ text: w.payloads->add_data(message) })
+        w.graph->begin(move)
+        w->access_line(m.bodies, plan, copy.loc)
+        w->runtime_value(null, RUNTIME_MEMMOVE, operands)
+        w.graph->close(done)
+    }
+    return try w->finish_expression(m, body, mut cursor, copy.site, plan, Repr.Unit)
 }

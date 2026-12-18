@@ -7,6 +7,7 @@ import std::env
 import std::fs
 import std::stdout
 import kova_selfhost
+import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::core
@@ -254,7 +255,35 @@ fn run(args: []String, io: std::Io) !std::IoError {
         if source != null && (options.release || pack_open || options.system_link) {
             panic("${dir}: checking from source requires an unpacked cold development program")
         }
-        let module: checked::Module = try input_module(own f, dir, source, io)
+        let module: checked::Module
+        let tables: List<c_table::Table>
+        if system_census {
+            let path: ?String = env::get("KOVA_SELFHOST_STD_PREFIX", io)
+            let std_dir: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
+            if path == null || std_dir == null {
+                panic("system census needs KOVA_SELFHOST_STD_PREFIX and KOVA_SELFHOST_STD_SOURCE")
+            }
+            let prefix: seam::InstalledPrefix = try seam::installed_prefix(path, std_dir, io)
+            let rows: seam::PlanInput!seam::WireError = seam::read_plan_input(
+                try load("${dir}/core-0.ksc", io),
+                prefix,
+            )
+            if rows.error != null {
+                panic("${dir}: invalid system image")
+            }
+            let decoded: List<c_table::Table>!seam::WireError = rows.image.c_tables(
+                c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux },
+            )
+            if decoded.error != null {
+                panic("${dir}: invalid C tables")
+            }
+            tables = own decoded
+            let bound: seam::PlanInput = own rows
+            module = own bound.image.module
+        } else {
+            tables = List<c_table::Table>.new()
+            module = try input_module(own f, dir, source, io)
+        }
         let provenance: String
         if source == null {
             provenance = "recorded checked inputs"
@@ -269,6 +298,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
                 sanitizer: options.sanitizer,
                 dev_operators: (options.settings & (u32(1) << seam::DEV_OPERATORS)) != 0,
                 transport: transport_enabled,
+                loop_text: system_census && (options.settings & (u32(1) << seam::LOOP_TEXT)) != 0,
                 system_link: options.system_link,
                 ..
             },
@@ -362,7 +392,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
             } else {
                 mode = CensusMode.All
             }
-            try blocker_census(mut w, module, settings, step, mode, required, dir, io)
+            try blocker_census(mut w, module, tables, settings, step, mode, required, dir, io)
             continue
         }
         if startup {
