@@ -5,6 +5,35 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
+struct EngineRemovedDiagnostic {
+    at: usize,
+    row: diag::Diagnostic,
+}
+
+struct EngineDiagnosticOrdinal {
+    slot: usize,
+    index: usize,
+}
+
+struct EngineDiagnosticFilter {
+    removed: List<EngineRemovedDiagnostic> = List<EngineRemovedDiagnostic>.new(),
+    flags: List<EngineFixFlag> = List<EngineFixFlag>.new(),
+    indices: List<EngineDiagnosticOrdinal> = List<EngineDiagnosticOrdinal>.new(),
+    taken_over: List<EngineDiagnosticOrdinal> = List<EngineDiagnosticOrdinal>.new(),
+}
+
+struct EngineDiagnosticRemap {
+    first: usize,
+    slots: List<?usize>,
+}
+
+fn (m: EngineDiagnosticRemap).at(ordinal: ?usize) ?usize {
+    if ordinal == null || ordinal < m.first || ordinal - m.first >= m.slots.len() {
+        return ordinal
+    }
+    return m.slots[ordinal - m.first]
+}
+
 enum EnginePatch {
     IfLet {
         ref: ast::Ref<ast::IfLet>,
@@ -51,6 +80,9 @@ enum EnginePatch {
         warning: bool,
         at: usize,
         row: diag::Diagnostic,
+    },
+    DiagnosticFilter {
+        value: EngineDiagnosticFilter,
     },
 }
 
@@ -139,6 +171,155 @@ pub fn (c: mut Engine)->patch_diagnostic(warning: bool, at: usize, row: own diag
     }
 }
 
+fn empty_diagnostic() diag::Diagnostic {
+    return diag::Diagnostic{ name: "", file: "", line: 0, col: 0, message: "", fix: null, .. }
+}
+
+// Only for the slice-colon compaction in habits.zig:handled. The caller has found another error.
+// Captured source lines keep their slots.
+pub fn (c: mut Engine)->engine_filter_diagnostic_suffix(n: usize, code: String) !BodyError {
+    let end: usize = c.diags.items.len()
+    var first: usize = n
+    for first < end && c.diags.items[first].name != code {
+        first += 1
+    }
+    if first == end {
+        return
+    }
+    var undo = EngineDiagnosticFilter{ .. }
+    var slots = List<?usize>.new()
+    var kept: usize = first
+    for i in first..<end {
+        if c.diags.items[i].name == code {
+            slots->push(null)
+            if c.ctx.trial {
+                let row: diag::Diagnostic = mem::replace(mut c.diags.items[i], empty_diagnostic())
+                undo.removed->push(EngineRemovedDiagnostic{ at: i, row: own row })
+            }
+        } else {
+            slots->push(kept)
+            c.diags.items->swap(kept, i)
+            kept += 1
+        }
+    }
+    c.diags.items->keep_first(kept)
+    let remap = EngineDiagnosticRemap{ first: first, slots: own slots }
+    c->engine_remap_fix_ordinals(remap, mut undo)
+    if c.ctx.trial {
+        c.rows.changes->push(EnginePatch.DiagnosticFilter{ value: own undo })
+    }
+}
+
+fn (c: mut Engine)->engine_remap_fix_ordinals(
+    m: EngineDiagnosticRemap,
+    undo: mut EngineDiagnosticFilter,
+) {
+    var flags = List<EngineFixFlag>.new()
+    for flag in c.rows.typed_fixes {
+        var next: EngineFixFlag = flag
+        if !flag.warning {
+            let ordinal: ?usize = m.at(flag.index)
+            if ordinal == null {
+                continue
+            }
+            next.index = ordinal
+        }
+        flags->push(next)
+    }
+    undo.flags = mem::replace(mut c.rows.typed_fixes, own flags)
+    for i in 0..<c.rows.locals.rows.len() {
+        var l: EngineLocal = c.rows.locals.rows[i]
+        let read: ?usize = m.at(l.read_error)
+        let unset: ?usize = m.at(l.unset_error)
+        var changed: bool = read != l.read_error || unset != l.unset_error
+        l.read_error = read
+        l.unset_error = unset
+        let literal: ?EngineLiteral = l.literal
+        if literal != null {
+            let ordinal: ?usize = m.at(literal.diag)
+            if ordinal == null {
+                l.literal = null
+                changed = true
+            } else if ordinal != literal.diag {
+                var p: EngineLiteral = literal
+                p.diag = ordinal
+                l.literal = p
+                changed = true
+            }
+        }
+        let outlives: ?EngineOutlives = l.outlives
+        if outlives != null {
+            let ordinal: ?usize = m.at(outlives.diagnostic)
+            if ordinal == null {
+                l.outlives = null
+                changed = true
+            } else if ordinal != outlives.diagnostic {
+                var p: EngineOutlives = outlives
+                p.diagnostic = ordinal
+                l.outlives = p
+                changed = true
+            }
+        }
+        if changed {
+            c.rows.locals->put(u32(i), l)
+        }
+    }
+    // These runs refer to move/view or string takeover reports, not slice-colon.
+    // Keep the runs themselves stable, including copies in pending calls.
+    for i in 0..<c.rows.indices.len() {
+        let old: usize = c.rows.indices[i]
+        let ordinal: ?usize = m.at(old)
+        if ordinal == null {
+            panic("a suppressed diagnostic has a borrow fix")
+        }
+        if ordinal != old {
+            if c.ctx.trial {
+                undo.indices->push(EngineDiagnosticOrdinal{ slot: i, index: old })
+            }
+            c.rows.indices[i] = ordinal
+        }
+    }
+    for i in 0..<c.rows.taken_over.len() {
+        let old: EngineTakenOver = c.rows.taken_over[i]
+        if old.warning {
+            continue
+        }
+        let ordinal: ?usize = m.at(old.diagnostic)
+        if ordinal == null {
+            panic("a suppressed diagnostic has a takeover fix")
+        }
+        if ordinal != old.diagnostic {
+            if c.ctx.trial {
+                undo.taken_over->push(EngineDiagnosticOrdinal{ slot: i, index: old.diagnostic })
+            }
+            c.rows.taken_over[i].diagnostic = ordinal
+        }
+    }
+}
+
+fn (c: mut Engine)->undo_diagnostic_filter(undo: own EngineDiagnosticFilter) {
+    for restore in undo.indices {
+        c.rows.indices[restore.slot] = restore.index
+    }
+    for restore in undo.taken_over {
+        c.rows.taken_over[restore.slot].diagnostic = restore.index
+    }
+    c.rows.typed_fixes = own undo.flags
+    var removed: List<EngineRemovedDiagnostic> = own undo.removed
+    // Insert in original order, before truncating to the snapshot's diagnostic end.
+    for i in 0..<removed.len() {
+        let item: EngineRemovedDiagnostic = mem::replace(
+            mut removed[i],
+            EngineRemovedDiagnostic{ at: 0, row: empty_diagnostic() },
+        )
+        if item.at > c.diags.items.len() {
+            // The rest of this suffix was already discarded by the walk.
+            break
+        }
+        c.diags.items->insert_at(item.at, own item.row)
+    }
+}
+
 fn (c: mut Engine)->undo_patches(end: usize) {
     for c.rows.changes.len() > end {
         let patch: ?EnginePatch = c.rows.changes->pop()
@@ -164,6 +345,7 @@ fn (c: mut Engine)->undo_patches(end: usize) {
                         c.diags.items[patch.at] = own patch.row
                     }
                 }
+                EnginePatch.DiagnosticFilter => c->undo_diagnostic_filter(own patch.value)
             }
         }
     }

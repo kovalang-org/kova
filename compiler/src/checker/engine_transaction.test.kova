@@ -31,3 +31,45 @@ test "iterator capture baselines use the first displaced write counters" {
     try c->rollback(before)
     testing::expect(c.rows.locals.rows.len() == 2 && c.rows.locals.rows[0].indirect_writes == 2)
 }
+
+test "constant templates and written spellings follow checked row rollback" {
+    var c: Engine = trial_engine()
+    let loc = EngineTypeSite{ src: SourceRef.File{ index: 0 }, start: 6 }
+    let other = EngineTypeSite{ src: SourceRef.File{ index: 1 }, start: 6 }
+    let live: checked::ExprId = c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: true })
+    c->cache_constant_template(9, live)
+    let base: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
+        EngineAliasSpelling{ text: "Original", declaration: 2, .. },
+    )
+    c->set_body_type_spelling(loc, base)
+    c->set_constant_spelling(live, base)
+    let outer: EngineSnapshot = c->snapshot()
+    let inner: EngineSnapshot = c->snapshot()
+    let root: checked::ExprId = c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: false })
+    c->cache_constant_template(10, root)
+    var refs = List<EngineAliasReference>.new()
+    refs->push(EngineAliasReference{ text: "Alias", index: 7, constant: false })
+    let alias: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
+        EngineAliasSpelling{
+            text: "[]Alias",
+            declaration: null,
+            references: own refs,
+            repeatable: false,
+        },
+    )
+    c->set_body_type_spelling(loc, alias)
+    c->set_body_type_spelling(other, base)
+    c->set_constant_spelling(root, alias)
+    c->commit_trial(inner)
+    testing::expect(c.has_body_type_spellings() && c.body_type_spelling(loc) == alias)
+    testing::expect(c.body_type_spelling(other) == base && c.constant_spelling(root) == alias)
+    testing::expect(c.constant_template(9) == live && c.constant_template(10) == root)
+    let row: EngineAliasSpelling = c.alias_spelling_row(alias)
+    testing::expect(row.text == "[]Alias" && row.references[0].index == 7 && !row.repeatable)
+    try c->rollback(outer)
+    let next: checked::ExprId = c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: true })
+    testing::expect(next == root && c.constant_spelling(next) == null)
+    testing::expect(c.constant_template(10) == null && c.constant_template(9) == live)
+    testing::expect(c.body_type_spelling(other) == null && c.body_type_spelling(loc) == base)
+    testing::expect(c.constant_spelling(live) == base && c.rows.alias_spellings.len() == 1)
+}

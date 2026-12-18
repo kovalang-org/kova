@@ -1,5 +1,6 @@
 import std::testing
 import kova_selfhost::ast
+import kova_selfhost::checked
 import kova_selfhost::diag
 
 test "if let recovery edits survive only committed trials" {
@@ -49,4 +50,88 @@ test "counter recovery restores spelling and fit together" {
     c->patch_counter(0, "i: u32 = 0", true)
     try c->rollback(replace)
     testing::expect(c.file.counters[0].written == "i: u8 = 0" && !c.file.counters[0].fits)
+}
+
+test "diagnostic filtering preserves fix ordinals across a nested commit and rollback" {
+    var c: Engine = trial_engine()
+    c.diags = diag::DiagnosticList.capturing_lines()
+    c->engine_report(0, "slice-colon", "earlier slice", null)
+    c->engine_report_fix(
+        0,
+        "slice-colon",
+        "discard me",
+        EngineFix{ text: "slice fix", typed: true, .. },
+    )
+    c->engine_report_fix(
+        0,
+        "untyped-literal",
+        "keep me",
+        EngineFix{ text: "type fix", typed: true, .. },
+    )
+    c->engine_report_fix(
+        0,
+        "slice-colon",
+        "discard me too",
+        EngineFix{ text: "other slice fix", typed: true, .. },
+    )
+    c->engine_report(0, "move-parameter", "keep me too", "borrow fix")
+    c->engine_warn_fix(0, "unused", "keep warnings", EngineFix{ text: "warn fix", typed: true, .. })
+    c.rows.indices->push(4)
+    c.rows.taken_over->push(
+        EngineTakenOver{
+            copy_text: checked::EMPTY_TEXT,
+            copy_edit: checked::Run<diag::Piece>{ .. },
+            diagnostic: 4,
+            warning: false,
+            uses: 0,
+            viewers: checked::Run<[2]u32>{ .. },
+        },
+    )
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: null,
+            type: checked::ERR,
+            start: 0,
+            line: 1,
+            read_error: 4,
+            literal: EngineLiteral{ diag: 2, literal: ast::ExprRef{ index: 0 }, .. },
+            ..
+        },
+    )
+    let outer: EngineSnapshot = c->snapshot()
+    var prior: diag::Diagnostic = c.replacement_diagnostic(false, 2)
+    prior.message = "changed before filtering"
+    c->patch_diagnostic(false, 2, own prior)
+    let inner: EngineSnapshot = c->snapshot()
+    try c->engine_filter_diagnostic_suffix(1, "slice-colon")
+    c->commit_trial(inner)
+    testing::expect(c.diags.items.len() == 3 && c.diags.items[0].message == "earlier slice")
+    testing::expect(c.diags.items[1].message == "changed before filtering")
+    testing::expect(c.diags.items[2].fix == "borrow fix" && c.diags.items[2].source_index == 4)
+    testing::expect(c.rows.typed_fixes.len() == 2 && c.rows.typed_fixes[0].index == 1)
+    testing::expect(c.rows.typed_fixes[1].index == 0 && c.rows.typed_fixes[1].warning)
+    testing::expect(c.warnings.items[0].fix == "warn fix")
+    let shifted: ?EngineLiteral = c.rows.locals.rows[0].literal
+    testing::expect(shifted != null && shifted.diag == 1 && c.rows.locals.rows[0].read_error == 2)
+    testing::expect(c.rows.indices[0] == 2 && c.rows.taken_over[0].diagnostic == 2)
+    var after: diag::Diagnostic = c.replacement_diagnostic(false, 1)
+    after.fix = "changed after filtering"
+    c->patch_diagnostic(false, 1, own after)
+    c->engine_report(0, "extra", "discard on rollback", null)
+    try c->rollback(outer)
+    testing::expect(c.diags.items.len() == 5 && c.diags.items[1].fix == "slice fix")
+    testing::expect(c.diags.items[2].fix == "type fix" && c.diags.items[2].message == "keep me")
+    testing::expect(
+        c.diags.items[3].fix == "other slice fix" && c.diags.items[4].fix == "borrow fix",
+    )
+    let lines: ?List<String> = c.diags.captured_lines
+    testing::expect(lines != null && lines.len() == 5)
+    let restored: ?EngineLiteral = c.rows.locals.rows[0].literal
+    testing::expect(restored != null && restored.diag == 2 && c.rows.locals.rows[0].read_error == 4)
+    testing::expect(c.rows.indices[0] == 4 && c.rows.taken_over[0].diagnostic == 4)
+    testing::expect(c.rows.typed_fixes.len() == 4 && c.rows.typed_fixes[2].index == 3)
+    try c->engine_filter_diagnostic_suffix(1, "slice-colon")
+    testing::expect(c.diags.items.len() == 3 && c.rows.changes.len() == 0)
+    testing::expect(c.rows.typed_fixes.len() == 2 && c.rows.typed_fixes[0].index == 1)
 }
