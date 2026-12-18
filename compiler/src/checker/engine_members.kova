@@ -1,5 +1,6 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::diag
 
 // zig: members.zig:stringMethod
 pub fn (c: mut Engine)->engine_string_method(
@@ -449,12 +450,20 @@ pub fn (c: mut Engine)->engine_type_constant_spelling(
 }
 
 // zig: members.zig:fieldRead
-pub fn (c: mut Engine)->engine_field_read(_: ast::ExprRef) checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:fieldRead")
+pub fn (c: mut Engine)->engine_field_read(e: ast::ExprRef) checked::ExprId!BodyError {
+    var through_pointer = false
+    let r: checked::ExprId = try c->engine_field_read_in(e, mut through_pointer)
+    if !through_pointer {
+        try c->engine_arrow_field(e)
+    }
+    return r
 }
 
 // zig: members.zig:fieldReadIn
-pub fn (c: mut Engine)->engine_field_read_in(_: ast::ExprRef, _: bool) checked::ExprId!BodyError {
+pub fn (c: mut Engine)->engine_field_read_in(
+    _: ast::ExprRef,
+    _: mut bool,
+) checked::ExprId!BodyError {
     return c->unported("zig:members.zig:fieldReadIn")
 }
 
@@ -674,10 +683,248 @@ pub fn (c: mut Engine)->engine_fields_borrowable(
 
 // zig: members.zig:structLitOf
 pub fn (c: mut Engine)->engine_struct_lit_of(
-    _: ast::ExprRef,
-    _: EnginePartsKey,
+    e: ast::ExprRef,
+    parts: EnginePartsKey,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:structLitOf")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let lit: ast::StructLit
+    match node.kind {
+        ast::ExprKind.StructLit => lit = node.kind.value
+        _ => panic("expected struct literal")
+    }
+    let ty: checked::Type = try c->engine_resolve_type(lit.type_name)
+    let s: ?u32 = ty.named_index()
+    let at: u32 = lit.type_name.start
+    if s != null && c.input.types.row(s).c_record != null {
+        try c->engine_check_literal_children(lit)
+        return try c->engine_literal(e, ty)
+    }
+    if s != null && c.input.types.row(s).param {
+        try c->engine_check_literal_children(lit)
+        let name: String = lit.type_name.text(c.src).clone()
+        c->engine_report(
+            at,
+            "type-parameter",
+            "`${name}` is a type parameter, so it has no literal: it may be any type, and a body only gets a value of it from somewhere else",
+            "take the value as a parameter, as in `x: own ${name}`",
+        )
+        return c->engine_err_expr()
+    }
+    if s != null && try c->engine_hidden(s) {
+        try c->engine_check_literal_children(lit)
+        let src: SourceRef = c.input.types.row(s).src
+        let from: ?diag::Source = record_source(c.input.units, src)
+        if !src.in_std() && from == null {
+            return c->unported("zig:tables.zig:ofDep")
+        }
+        let dep: bool = from != null && from.in_dependency()
+        // Functions (including anonymous ones) have signatures; tests and initializers do not.
+        let has_sig: bool = c.ctx.anon || (c.ctx.header != null && !c.input.fact_key.test_)
+        let fix: String
+        if !has_sig && c.input.consts.stack.len() != 0 {
+            if src.in_std() || dep {
+                let made: String = try c->engine_made_by_fix(s)
+                fix = "use a public constant of that type, or build the value in a function: ${made}"
+            } else {
+                let module: String = try c->engine_literal_module(src)
+                fix = "declare the constant in `${module}`, where the literal can see the fields, and give the constant `pub` to use it here"
+            }
+        } else {
+            fix = try c->engine_made_by_fix(s)
+        }
+        let message: String
+        if try c->engine_is_handle(s) {
+            let name: String = try c.engine_type_named_text(s)
+            message = "`${name}` is the handle of a value in a `std::HandleMap`, which only the handle map makes, so it has no literal here"
+        } else if dep {
+            let name: String = try c.engine_type_named_text(s)
+            let module: String = try c->engine_literal_module(src)
+            message = "`${name}` has a field with no `pub`, which only its own module, `${module}`, sees, so a literal of it compiles only there: it is made by a function of its own"
+        } else if src.in_std() {
+            let name: String = try c.engine_type_named_text(s)
+            let what: String
+            if try c.engine_is_std_type(ty, "std::Duration") {
+                what = "struct literal here: a span literal makes one"
+            } else {
+                what = "literal here: it is made by a function of its own"
+            }
+            message = "`${name}` is a type of `std`, whose fields have no `pub`, so only `std` sees them, and it has no ${what}"
+        } else {
+            let name: String = try c.engine_type_named_text(s)
+            let hidden: usize = try c->engine_first_hidden(ty)
+            let field: String = c.input.types.row(s).fields[hidden].name.clone()
+            let module: String = try c->engine_literal_module(src)
+            message = "`${name}` has a field with no `pub`, `${field}`, which only its own module, `${module}`, sees, so a literal of it compiles only there"
+        }
+        c->engine_report(at, "private-field", own message, own fix)
+        return c->engine_err_expr()
+    }
+    if s != null && c.input.types.row(s).iface != null {
+        try c->engine_check_literal_children(lit)
+        let name: String = lit.type_name.text(c.src).clone()
+        c->engine_report(
+            at,
+            "interface-literal",
+            "`${name}` is an interface, which has no literal: a value of it is a value of a type that implements it, borrowed where `${name}` is taken",
+            "write a literal of a struct that implements `${name}`, and pass it where `${name}` is taken",
+        )
+        return c->engine_err_expr()
+    }
+    let v: ?ast::Name = lit.variant
+    if s != null && (c.input.types.row(s).variants != null || v != null) {
+        let name: String = lit.type_name.text(c.src).clone()
+        let variants: ?List<Variant> = c.input.types.row(s).variants
+        let is_enum: bool = variants != null
+        var x: ?u32 = null
+        if variants != null && v != null {
+            for j, variant in variants {
+                if variant.name.text == v.text(c.src) {
+                    if variant.fields.len() > 0 {
+                        x = u32(j)
+                    }
+                    break
+                }
+            }
+        }
+        if x != null {
+            let r = EngineRecordKey{ index: s, variant: x }
+            let use: EnginePartsKey
+            if try c->engine_fields_borrowable(ty, r) {
+                use = parts
+            } else {
+                use = EnginePartsKey.Owned
+            }
+            let values: ?checked::ExprRun = try c->engine_literal_fields(
+                e,
+                lit,
+                ty,
+                r,
+                "a variant's literal",
+                false,
+                use,
+            )
+            if values == null {
+                return c->engine_err_expr()
+            }
+            var borrowed = false
+            match use {
+                EnginePartsKey.Owned => {}
+                _ => {
+                    borrowed = true
+                    let copies: bool = c.input.types.view_copies(ty, 0)
+                    try c->engine_borrow_struct_fields(e, r, values, !copies)
+                }
+            }
+            return c->engine_new(
+                ty,
+                checked::ExprKind.Variant{
+                    index: x,
+                    fields: values,
+                    loc: c.engine_loc(node.start),
+                    borrowed: borrowed,
+                },
+            )
+        }
+        try c->engine_check_literal_children(lit)
+        if !is_enum && v != null {
+            let example: String = try c->engine_literal_example(ty)
+            c->engine_report(
+                v.start,
+                "not-a-struct",
+                "`${name}` is a struct, which has no variants",
+                "write its literal, as in `${example}`",
+            )
+        } else if v != null {
+            if (try c->engine_variant_of(s, v, EngineVariantUse.Literal{ value: lit })) != null {
+                let text = "${name}.${v.text(c.src)}"
+                try c->engine_report_edit(
+                    at,
+                    "enum-literal",
+                    "`${text}` has no fields, so it is written without braces",
+                    EngineEdit.of(node, own text),
+                )
+            }
+        } else {
+            let example: String = try c->engine_literal_example(ty)
+            c->engine_report(
+                at,
+                "enum-literal",
+                "`${name}` is an enum, so a value of it is one of its variants, not a literal",
+                "write a variant, as in `${example}`",
+            )
+        }
+        return c->engine_err_expr()
+    }
+    if s == null {
+        try c->engine_check_literal_children(lit)
+        if ty != checked::ERR {
+            c->engine_report(
+                at,
+                "not-a-struct",
+                "`${lit.type_name.text(c.src)}` is not a struct, so it has no literal",
+                "write a number literal",
+            )
+        }
+        return c->engine_err_expr()
+    }
+    let errors: usize = c.diags.items.len()
+    let r = EngineRecordKey{ index: s, .. }
+    let use: EnginePartsKey
+    if try c->engine_fields_borrowable(ty, r) {
+        use = parts
+    } else {
+        use = EnginePartsKey.Owned
+    }
+    let copies: bool = c.input.types.view_copies(ty, 0)
+    let values: ?checked::ExprRun = try c->engine_literal_fields(
+        e,
+        lit,
+        ty,
+        r,
+        "a struct literal",
+        copies,
+        use,
+    )
+    if values == null {
+        return c->engine_err_expr()
+    }
+    match use {
+        EnginePartsKey.Owned => {}
+        _ => {
+            try c->engine_borrow_struct_fields(e, r, values, !copies)
+            return c->engine_new(
+                ty,
+                checked::ExprKind.StructLit{
+                    fields: values,
+                    loc: c.engine_loc(node.start),
+                    view: false,
+                    borrowed: true,
+                },
+            )
+        }
+    }
+    let view: bool = try c->engine_literal_view(e, ty, values, c.engine_erred_since(errors))
+    return c->engine_new(
+        ty,
+        checked::ExprKind.StructLit{
+            fields: values,
+            loc: c.engine_loc(node.start),
+            view: view,
+            borrowed: false,
+        },
+    )
+}
+
+// The source lies in c.input.units. moduleName needs a read-only projection.
+fn (c: mut Engine)->engine_literal_module(_: SourceRef) String!BodyError {
+    return c->unported("zig:written_types.zig:moduleName")
+}
+
+fn (c: mut Engine)->engine_check_literal_children(lit: ast::StructLit) !BodyError {
+    for i in 0..<lit.fields.len() {
+        let value: ast::ExprRef = c.file.arena.field_inits.get(lit.fields)[i].value
+        try c->engine_expr(value, checked::ERR)
+    }
 }
 
 // zig: members.zig:borrowStructFields
