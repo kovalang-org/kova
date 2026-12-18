@@ -299,7 +299,7 @@ Counts here are **families**, not completed functions. A carried declaration giv
 | `Checker.src`, `file`, `sig` for the current body | `src`, `file`, `decl`, `input.scope`, current parameter and result projection |
 | `Table.by_name`, `type_by_name`, module lookup | `function_names`, `type_names`, `modules`, `packages`, `Names.in_module` over the installed prefix |
 | `Table.list`, `typeAt`, `Types` instance and slice construction | `input.types`, `TypeRow`, nested type jobs |
-| `Table.findAttached`, `findBuiltin`, `operators` for admitted calls | `attached`, `Prefix.builtin_slot`, `operators`, `installed_operators` |
+| `Table.findAttached`, `findBuiltin`, `operators` for admitted calls | `sigs` then `Prefix.attached_slot`, `Prefix.builtin_slot`, `operators`, `installed_operators` |
 | `calls.argsAlone`, `freedBy`, `members.indexStep`, `declared_operators.assignment` | `EngineArgsAlone`, `EngineFreedBy`, `EngineIndexStepResultKey`, `EngineAssignmentResultKey` |
 | `flow.intersect`, `narrowPlace`, `loops.lostAtStart` | `rows.tested`, mutable path list, `EnginePlan` and its lost list |
 | `views` paths, `concurrency.Pass`, `iterator_captures.collect` | `rows.paths`, `EngineDrainPass` and its columns, `checked::Bodies.add_iter_captures` |
@@ -316,7 +316,7 @@ Counts here are **families**, not completed functions. A carried declaration giv
 | Family | Shared storage and remaining work |
 | --- | --- |
 | Signatures | `package_rows.kova`: `BodyInput.sigs`, `written`, `nominal`, `sig_at` over admitted declarations, interface slots and frozen bytes. `prefix_end` comes from `Indexes.written.end` or `Indexes.nominal.end`. Use `written.start` (all installed slots) for signature and method lookup, including generated slots. |
-| Methods | `method_slots.kova`: `methods` holds ordered context candidates, `first_paired` and first non-cleanup value slots. Pair generation and generic receiver binding are separate operations. |
+| Methods | `method_slots.kova`: `methods` holds ordered context candidates, `first_paired` and first non-cleanup value slots. `engine_find_attached` matches the receiver declaration and short name, skipping twins and type requirements. It returns the first function slot, not an `attached` list position. Prefix damage aborts the attempt; lookup publishes no diagnostics or trial rows. Pair generation and generic receiver binding are separate operations. |
 | Package trees | `BodyInput.units` holds a recursive check's source and tree snapshot; `package_file` looks up a local file. `Chain.importsStd` keeps edits per chain. No installed source trees. |
 | Constants | `PackageConsts.values` owns copied folded parts. `engine_constants.kova` reads local and installed roots and logs uses. Early resolution still refuses at `Resolver.constType`; local C provenance is not produced. |
 | Field defaults | `engine_field_defaults.kova` reads source leaves and installed folds into a writable slot. `rows.defaults` rewinds values and uses. Generic specialization, publication and `resolveUses` remain unported. |
