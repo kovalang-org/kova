@@ -533,6 +533,10 @@ def main():
         paths = [p for p in paths if p.relative_to(oracle.CASES).as_posix() in selected]
         if len(paths) != len(selected):
             parser.error('selection names a case that does not exist')
+    # Crash coverage includes every case, not just the ratcheted actions.
+    count = len(health_paths if health_paths is not None else paths)
+    if count > 300 and os.environ.get('KOVA_SELFHOST_SWEEP') != 'train':
+        parser.error(f'{count} cases exceed the limit of 300; narrow the selection with --filter or --cases')
     if not (paths or health_paths) or any(len(group) != len({p.name for p in group}) for group in (paths, health_paths or [])):
         parser.error('select at least one case; case names must be unique')
     if not args.delegated and not os.environ.get('KOVA_HEAVY_TOKEN'):
