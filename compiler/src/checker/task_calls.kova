@@ -1,0 +1,206 @@
+//! The callee of a `spawn` other than a function by its name (Zig
+//! `spawnCall`'s `.path_call` and `.method_call` arms): what its task call
+//! takes as written, the value a method is called on first, and the errors
+//! of a callee that is no call of a declared function.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// `spawn own f(x)`, `give` the `own` before the call: `own` reads as taking
+// the call's result. For a call on a value with `.`, the fix moves the word
+// to the value it is called on.
+fn own_before_task(
+    source: diag::Source,
+    arena: ast::Arena,
+    give: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let g: ast::Expr = arena.expr(give)
+    let value: ast::ExprRef
+    match g.kind {
+        ast::ExprKind.Give => value = g.kind.value
+        _ => panic("an `own` mark that is no `own`")
+    }
+    let call: ast::ExprKind = arena.expr(value.strip_parens(arena)).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if !call.arrow {
+                let object: ast::Expr = arena.expr(call.object)
+                let x: String = source_of(source, arena, call.object)
+                let head: String = source.text[usize(arena.expr(value).start)..<usize(object.start)]
+                let tail: String = source.text[usize(object.end)..<usize(g.end)]
+                let written: String = "${head}(own ${x})${tail}"
+                diagnostics->add_edit(
+                    source,
+                    g.start,
+                    "own-call",
+                    "`own` before a call reads as taking its result, which the task gives to this line; a value the call takes with `own` is marked where it stands, `(own ${x})` for the value it is called on",
+                    "write `${written}`",
+                    List<diag::Piece>.from([
+                        diag::Piece{ start: g.start, end: g.end, text: written.clone(), .. },
+                    ]),
+                )
+                return
+            }
+        }
+        _ => {}
+    }
+    let x: String = owned_text(source, arena, give)
+    diagnostics->add_edit(
+        source,
+        g.start,
+        "own-new",
+        "`own` before a call reads as taking its result, which the task gives to this line, so nothing is given up: `own` stands before a name, a field or a binding whose value is taken",
+        "remove `own`: `${x}`",
+        drop_own(source, arena, give),
+    )
+}
+
+// The task call `node` as written, one expression for each parameter of
+// `target`: the value a method is called on first, then the arguments.
+fn task_written(arena: ast::Arena, node: ast::ExprRef, target: CallRef) List<ast::ExprRef> {
+    var written = List<ast::ExprRef>.new()
+    if target.skipped() != 0 {
+        written->push(receiver_of(arena, node))
+    }
+    for arg in call_args(arena, node) {
+        written->push(arg)
+    }
+    return written
+}
+
+// The value a read-only method of a `spawn` is called on (Zig `Receiver`):
+// the method's call.
+struct TaskReceiver {
+    node: ast::ExprRef,
+    target: CallRef,
+}
+
+// The fix for `arg`, the value the read-only method of `r` is called on, of
+// type `t` before any conversion, which takes no `own`, declared inside `block` in local `owner`, or a value
+// nothing names (Zig `receiverFix`): declare it above the block, or, for a
+// type that holds a `std::Cleanup` value, spawn a method that takes its
+// receiver with `own`, which `moved` moves into.
+fn (input: BodyInput).receiver_fix(
+    source: diag::Source,
+    arena: ast::Arena,
+    r: TaskReceiver,
+    t: checked::Type,
+    arg: String,
+    moved: ?String,
+    owner: ?String,
+    block: String,
+) String {
+    let above: String
+    if owner != null {
+        above = "declare `${owner}` above ${block}, and the task borrows it"
+    } else {
+        above = "make it above ${block}, in a local the task borrows"
+    }
+    if moved == null || !input.holds_cleanup(t) {
+        return above
+    }
+    let callee: ?Callee = input.callee(source, arena, r.node, r.target)
+    if callee == null {
+        panic("a method's receiver with no callee")
+    }
+    let taking: String
+    match r.target {
+        CallRef.Attached => {
+            let etc: String
+            if callee.types.params.len() > 1 {
+                etc = "…"
+            } else {
+                etc = ""
+            }
+            let name: String = input.formal_name(source, arena, r.node, r.target, 0)
+            let ty: String = input.type_text(callee.types.params[0].type)
+            taking = "spawn a method that takes its receiver with `own`, as `fn (${name}: own ${ty}).${callee.short}(${etc})` does"
+        }
+        _ => {
+            taking = "spawn a function of your own that takes it with `own` and calls `${callee.short}` on it"
+        }
+    }
+    if moved == arg {
+        return "${above}; or ${taking}, and `${arg}` moves into the task"
+    }
+    return "${above}; or ${taking}, and a copy, `${moved}`, moves into the task"
+}
+
+// The `spawn` whose call `task.call` gave `v` and no task, `done`: a method the
+// compiler works out, as `s.len()` of a `String`. True when reported.
+fn untasked(
+    out: checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    task: TaskLine,
+    done: ?TaskOut,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) bool {
+    if !task.started || done != null || out.expr(v).type == checked::ERR {
+        return false
+    }
+    let call: ast::ExprKind = arena.expr(task.call).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            diagnostics->add(
+                source,
+                call.name.start,
+                "spawn-callee",
+                "`${source_of(source, arena, task.call)}` is worked out by the compiler, not a call of a declared function, so it can't run as a task",
+                "spawn a call of a declared function, by its name, as `spawn handle(x)`",
+            )
+            return true
+        }
+        _ => return false
+    }
+}
+
+// The receiver of the task call `node` when `k` is the place of the value it
+// is called on.
+fn task_receiver(node: ast::ExprRef, target: CallRef, k: usize) ?TaskReceiver {
+    if k == 0 && target.skipped() != 0 {
+        return TaskReceiver{ node: node, target: target }
+    }
+    return null
+}
+
+// For `call`, the call of a `spawn`, given `b`, only read, at `j`, which
+// lies in a local declared above the block: the fix that copies it before
+// the block, where no task runs (Zig `copyBeforeBlock`). A copy made in the
+// block is no fix: it reads `b` as the task runs. Null for any other call.
+fn (w: BodyWorkspace).copy_before_block(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    b: WrittenCallPlace,
+    j: usize,
+) ?String {
+    let gi: ?u32 = w.inner_group()
+    if !w.is_task(call.node) || gi == null || b.local > usize(gi) {
+        return null
+    }
+    let arg: ast::ExprRef = b.arg.strip_parens(arena)
+    let value: ?String = input.copy_text(source_of(src, arena, arg), b.type)
+    if value == null {
+        return null
+    }
+    var base: String = "copy"
+    let written: ast::ExprKind = arena.expr(arg).kind
+    match written {
+        ast::ExprKind.Name => base = "${src.spelling(written.text)}_copy"
+        _ => {}
+    }
+    let name: String = w.fresh_name(src, input, base)
+    let on: String
+    if j < call.target.skipped() {
+        on = "call it on that"
+    } else {
+        on = "pass that"
+    }
+    let fixed: String = in_call(src, arena.expr(call.node), arena.expr(arg), name)
+    return "bind a copy before ${w.block_name(gi)}, where no task runs, `let ${name}: ${input.type_text(b.type)} = ${value}`, and ${on}: `spawn ${fixed}`"
+}

@@ -76,6 +76,8 @@ struct TaskLine {
 // The task's call, checked, and what it returns.
 struct TaskOut {
     call: checked::Call,
+    // What the call calls.
+    target: CallRef,
     fails: bool,
     given: checked::Run<bool>,
     caps: checked::Run<bool>,
@@ -676,9 +678,9 @@ fn (w: mut BodyWorkspace)->args_then_report(
 ) ?checked::ExprId!BodyError {
     let call: ast::ExprRef = written_call.strip_parens(arena)
     match arena.expr(call).kind {
-        ast::ExprKind.Call => {}
+        ast::ExprKind.Call, ast::ExprKind.PathCall => {}
         _ => {
-            w.refused = "a `spawn` of no call by name"
+            w.refused = "a refused `spawn` of a method or of no call: checking its receiver or operand alone"
             return BodyError.OutsideSlice
         }
     }
@@ -948,7 +950,7 @@ fn (w: mut BodyWorkspace)->spawn_expression(
     out: mut checked::Bodies,
     source: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     e: ast::ExprRef,
     sp: ast::ExprRef,
     diagnostics: mut diag::DiagnosticList,
@@ -980,6 +982,12 @@ fn (w: mut BodyWorkspace)->spawn_expression(
     var started: TaskLine = task
     started.started = true
     w.task = started
+    // `spawn own f(x)`: the call goes unchecked.
+    let marked: ?ast::ExprRef = own_mark(arena, x_call)
+    if marked != null {
+        own_before_task(source, arena, marked, mut diagnostics)
+        return w->err(mut out)
+    }
     let call: ast::ExprRef = x_call.strip_parens(arena)
     let declared_fix: String = "spawn a call of a declared function, by its name, as `spawn handle(x)`"
     let kind: ast::ExprKind = arena.expr(call).kind
@@ -1065,8 +1073,75 @@ fn (w: mut BodyWorkspace)->spawn_expression(
             )
             return w->err(mut out)
         }
+        ast::ExprKind.PathCall => {
+            if is_c_path(source, arena, call) {
+                // No Kova signature says what the task would borrow until the `}`.
+                let name: String = kind.name.text(source)
+                let refusal: diag::Diagnostic = held_error(
+                    source,
+                    arena.expr(call).start,
+                    "spawn-callee",
+                    "`c::${name}` is a C function, and a task runs a function declared in Kova, whose signature says what the task holds until the `}`",
+                    "declare a `fn` marked `#c(…)` whose body makes the C call, `c::${name}(…)`, and spawn a call of it, as `spawn f(…)`; use `#c(thread_bound)` if unsure",
+                )
+                return try w->args_then_report(
+                    mut out,
+                    arena,
+                    call,
+                    own refusal,
+                    true,
+                    mut diagnostics,
+                )
+            }
+            if kind.value || input.ptr_bound == kind.module.text(source) {
+                w.refused = "a `spawn` of a module's value or a `ptr::` call: checking it alone before its error"
+                return BodyError.OutsideSlice
+            }
+            started.call = call
+            w.task = started
+            return try w->path_call(
+                mut out,
+                source,
+                arena,
+                0,
+                mut input,
+                call,
+                null,
+                false,
+                mut diagnostics,
+            )
+        }
+        ast::ExprKind.MethodCall => {
+            if copy_word(kind.name.text(source)) {
+                diagnostics->add(
+                    source,
+                    kind.name.start,
+                    "spawn-callee",
+                    "`${source_of(source, arena, call)}` makes a copy here, and a task is a call of a declared function",
+                    declared_fix.clone(),
+                )
+                return w->err(mut out)
+            }
+            if input.c_type_receiver(source, arena, kind.object) {
+                w.refused = "a `spawn` of a method on a C type's value: no task call path for C methods"
+                return BodyError.OutsideSlice
+            }
+            started.call = call
+            w.task = started
+            return try w->method_call(
+                mut out,
+                source,
+                arena,
+                0,
+                mut input,
+                call,
+                null,
+                false,
+                mut diagnostics,
+            )
+        }
         _ => {
-            w.refused = "a `spawn` of other than a call by name"
+            w.refused = "a `spawn` of no call: checking its operand alone before its error"
             return BodyError.OutsideSlice
         }
     }
@@ -1121,6 +1196,18 @@ fn (w: mut BodyWorkspace)->task_result(
             return BodyError.OutsideSlice
         }
     }
+    let name: String = input.call_name(source, arena, node, target)
+    let callee: ?Callee = input.callee(source, arena, node, target)
+    if callee != null && callee.view != null {
+        diagnostics->add(
+            source,
+            arena.expr(node).start,
+            "spawn-view",
+            "`${name}` returns a view into its argument, which the task's result would outlive",
+            "spawn a function that returns an owner, as one that returns `.clone()` of the view",
+        )
+        return w->err(mut out)
+    }
     let ret: ?checked::Type = input.result_of(source, arena, node, target)
     if ret != null && input.types.capability(ret) != null {
         let cap: String = input.type_text(ret)
@@ -1158,7 +1245,7 @@ fn (w: mut BodyWorkspace)->task_result(
     let tried: bool = is_try_spawn(arena, task.written)
     var gives: checked::Type = ret ?? checked::VOID
     if tried {
-        gives = w->try_task(mut out, source, arena, input, task, gives, mut diagnostics)
+        gives = w->try_task(mut out, source, arena, input, task, name, gives, mut diagnostics)
         if gives == checked::ERR {
             return w->err(mut out)
         }
@@ -1174,7 +1261,7 @@ fn (w: mut BodyWorkspace)->task_result(
             source,
             task.at,
             "spawn-result",
-            "`${input.call_name(source, arena, node, target)}` gives ${what}, so there is no result to write at the `}`",
+            "`${name}` gives ${what}, so there is no result to write at the `}`",
             "write `${source_of(source, arena, task.written)}` on a line of its own",
         )
         return w->err(mut out)
@@ -1187,7 +1274,7 @@ fn (w: mut BodyWorkspace)->task_result(
     }
     var given = List<bool>.new()
     var caps = List<bool>.new()
-    for k, arg in call_args(arena, node) {
+    for k, arg in task_written(arena, node, target) {
         let p: Formal = input.formal(source, arena, node, target, k)
         let v: checked::Expr = out.expr(out.item_run(call.args)[k])
         let retained: bool = task_own(arena, arg) != null && !p.owned
@@ -1199,6 +1286,7 @@ fn (w: mut BodyWorkspace)->task_result(
     }
     w.task_out = TaskOut{
         call: call,
+        target: target,
         fails: tried,
         given: out->add_flags(given),
         caps: out->add_flags(caps),
@@ -1227,19 +1315,20 @@ fn (types: TypeStore).task_error_supported(t: checked::Type) bool {
     return true
 }
 
-// Check the error that leaves at `}`; a delayed write takes only the success.
+// Check the error that leaves at `}`, of the call `callee` names; a delayed
+// write takes only the success.
 fn (w: mut BodyWorkspace)->try_task(
     out: mut checked::Bodies,
     source: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
     task: TaskLine,
+    callee: String,
     gives: checked::Type,
     diagnostics: mut diag::DiagnosticList,
 ) checked::Type {
     let at: u32 = arena.expr(task.written).start
     if !gives.is_union() {
-        let callee: String = callee_text(source, arena, task.call)
         let has: String
         if gives == checked::VOID {
             has = "nothing"
@@ -1292,7 +1381,6 @@ fn (w: mut BodyWorkspace)->try_task(
             "make it return a value or an error, `${input.type_text(ret.base().error_union(err_type))}`; or keep the whole result, ${whole}, in a place declared above the block, without `try`, and test its error after the `}`",
         )
     } else {
-        let callee: String = callee_text(source, arena, task.call)
         diagnostics->add(
             source,
             at,
@@ -1319,7 +1407,10 @@ fn (w: mut BodyWorkspace)->spawned_line(
     let done: ?TaskOut = w.task_out
     w.task = null
     w.task_out = null
-    if task == null || done == null || out.expr(v).type == checked::ERR {
+    if task == null || untasked(out, source, arena, task, done, v, mut diagnostics) {
+        return
+    }
+    if done == null || out.expr(v).type == checked::ERR {
         return
     }
     if task.place == SpawnPlace.Method {
@@ -1334,7 +1425,7 @@ fn (w: mut BodyWorkspace)->spawned_line(
     }
     let t: String = input.type_text(gives)
     let line: String = source_of(source, arena, task.written)
-    let callee: String = callee_text(source, arena, task.call)
+    let callee: String = input.call_name(source, arena, task.call, done.target)
     let message: String
     let fix: String
     if done.fails {
@@ -1399,28 +1490,32 @@ fn (w: mut BodyWorkspace)->spawn_written(
     let done: ?TaskOut = w.task_out
     w.task_out = null
     let dest: ?u32 = task.dest
+    if untasked(out, source, arena, task, done, assign.value, mut diagnostics) {
+        return
+    }
     if done == null || dest == null {
         return
     }
-    if w.gives_its_place(source, arena, task, dest, target, mut diagnostics) {
+    if w.gives_its_place(source, arena, task, done, dest, target, mut diagnostics) {
         return
     }
     let write: checked::StmtId = out->add_stmt(checked::Stmt.Assign{ assign: assign })
     w->spawn_publishes(mut out, source, arena, base, task, done, dest, target, write)
 }
 
-// Whether the task's call is given `dest`, the place `target` its result is
-// written to at the `}`: `x = spawn f(x)`. Reported if so.
+// Whether the task's call `done` is given `dest`, the place `target` its
+// result is written to at the `}`: `x = spawn f(x)`. Reported if so.
 fn (w: BodyWorkspace).gives_its_place(
     source: diag::Source,
     arena: ast::Arena,
     task: TaskLine,
+    done: TaskOut,
     dest: u32,
     target: ast::ExprRef,
     diagnostics: mut diag::DiagnosticList,
 ) bool {
     let place: String = source_of(source, arena, target.strip_parens(arena))
-    for arg in call_args(arena, task.call) {
+    for arg in task_written(arena, task.call, done.target) {
         let operand: ast::ExprRef = borrowed_mut(arena, arg) ?? past_own(arena, arg)
         let inner: ast::Expr = arena.expr(operand.strip_parens(arena))
         match inner.kind {
@@ -1680,7 +1775,7 @@ fn (w: mut BodyWorkspace)->spawn_pushed(
         w.refused = "a `spawn` given to a method that gives a value or doesn't change its receiver"
         return BodyError.OutsideSlice
     }
-    if w.gives_its_place(source, arena, task, dest, object, mut diagnostics) {
+    if w.gives_its_place(source, arena, task, done, dest, object, mut diagnostics) {
         return
     }
     let write: checked::StmtId = out->add_stmt(checked::Stmt.Call{ call: call })
