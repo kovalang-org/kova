@@ -1,0 +1,41 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "sibling reads cannot fill skipped constant declarations" (io: std::Io) {
+    var c: Engine = trial_engine()
+    var src = diag::Source.init(
+        "reader.kova",
+        "const A: u8 = MISSING\nconst B: u8 = 2\nfn read() u8 { return OTHER }\n",
+    )
+    let reader: ast::File = try parser::parse(mut src, mut c.diags, io)
+    var sibling = diag::Source.init("sibling.kova", "const OTHER: u8 = 3\n")
+    let file: ast::File = try parser::parse(mut sibling, mut c.diags, io)
+    var folded = Map<usize, Constants>.new()
+    var values = Constants.of(file, sibling, mut c.input)
+    values.rows[0].state = ConstState.Checked
+    folded->put(1, own values)
+    let files = List<Unit>.from([
+        Unit{ src: own src, file: own reader, .. },
+        Unit{ src: own sibling, file: own file, .. },
+    ])
+    var reads = List<CrossConstant>.new()
+    for d in files[1].file.decls {
+        match d {
+            ast::Decl.Const => {
+                testing::expect(sibling_constant_reads(files, 1, d.value, mut reads) == null)
+            }
+            _ => {}
+        }
+    }
+    share_body_constants(files, reads, mut folded)
+    testing::expect(folded.get(0) != null)
+    try c.input->index_constants(files, folded)
+    let rows: []ConstantRow = c.input.consts.rows
+    testing::expect(rows.len() == 3)
+    testing::expect(rows[0].state == ConstState.Refused && rows[0].value == null)
+    testing::expect(rows[1].state == ConstState.Refused && rows[1].value == null)
+    testing::expect(rows[2].state == ConstState.Checked && rows[2].value != null)
+}
