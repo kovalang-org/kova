@@ -549,8 +549,84 @@ pub fn (c: mut Engine)->engine_last_byte(_: EngineHabitArgs) bool!BodyError {
 }
 
 // zig: habits/containers.zig:getLast
-pub fn (c: mut Engine)->engine_get_last(_: EngineHabitArgs, _: checked::ExprId) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:getLast")
+pub fn (c: mut Engine)->engine_get_last(
+    a: EngineHabitArgs,
+    receiver: checked::ExprId,
+) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(a.e)
+    let call: ast::ExprKind = node.kind
+    let target: ast::ExprRef
+    match call {
+        ast::ExprKind.MethodCall => target = call.object
+        _ => panic("expected method call")
+    }
+    let arg: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
+    let k: ast::ExprKind = c.file.arena.expr(arg.strip_parens(c.file.arena)).kind
+    let len: ast::ExprRef
+    match k {
+        ast::ExprKind.Binary => {
+            if (
+                k.op != ast::BinOp.Sub || c.engine_literal_value(k.rhs) != checked::Int128.of_u64(1)
+            ) {
+                return false
+            }
+            len = k.lhs.strip_parens(c.file.arena)
+        }
+        _ => return false
+    }
+    let len_call: ast::ExprKind = c.file.arena.expr(len).kind
+    let counted_from: ast::ExprRef
+    match len_call {
+        ast::ExprKind.MethodCall => {
+            if len_call.arrow || len_call.args.len() != 0 || len_call.name.text(c.src) != "len" {
+                return false
+            }
+            counted_from = len_call.object
+        }
+        _ => return false
+    }
+    let v: checked::Expr = c.out.expr(receiver)
+    let of_bytes: bool
+    match v.kind {
+        checked::ExprKind.StrBytes => of_bytes = true
+        _ => of_bytes = false
+    }
+    let object: ast::ExprRef
+    if of_bytes {
+        let bytes: ?ast::ExprRef = try c->engine_string_of_bytes(target)
+        if bytes == null {
+            return false
+        }
+        object = bytes
+    } else {
+        object = target
+    }
+    let counted: ast::ExprRef = counted_from.strip_parens(c.file.arena)
+    let counted_place: ast::ExprRef
+    if of_bytes {
+        counted_place = (try c->engine_string_of_bytes(counted)) ?? counted
+    } else {
+        counted_place = counted
+    }
+    if (
+        !try c.engine_is_place(object)
+        || c.engine_source(object.strip_parens(c.file.arena))
+            != c.engine_source(counted_place.strip_parens(c.file.arena))
+    ) {
+        return false
+    }
+    try c->engine_calls_args_alone(a.args)
+    let x: String = c.engine_source(object)
+    let last: String
+    if of_bytes || v.type == checked::STRING {
+        last = "byte"
+    } else {
+        last = "item"
+    }
+    let message = "`${c.engine_source(a.e)}` looks as if it gives null where `${x}` is empty, but there `${x}.len() - 1` is `0 - 1`, which panics first: the last ${last}, or null where there is none, is `get_last`"
+    let edit = EngineEdit.of(node, "${x}.get_last()")
+    try c->engine_report_edit(node.start, "get-last", own message, own edit)
+    return true
 }
 
 // zig: habits/containers.zig:keepNone

@@ -275,13 +275,119 @@ pub fn (c: mut Engine)->engine_ascii_loose() EngineAsciiNamesLenConstU8Key!BodyE
 
 // zig: habits/strings.zig:method
 pub fn (c: mut Engine)->engine_habits_strings_method(
-    _: ast::ExprRef,
-    _: String,
-    _: u32,
-    _: String,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    name: String,
+    at: u32,
+    x: String,
+    args: ast::Run<ast::ExprRef>,
 ) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:method")
+    let missing = "a `String` has no `${name}()`"
+    if try c->engine_append_habit(e, missing) {
+        return true
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let walks: [5][4]String = [
+        ["split_whitespace", "words", "word", "the runs between whitespace"],
+        ["fields", "words", "word", "the runs between whitespace"],
+        ["Fields", "words", "word", "the runs between whitespace"],
+        ["Lines", "lines", "line", "its lines"],
+        ["splitlines", "lines", "line", "its lines"],
+    ]
+    for w in walks {
+        if name != w[0] {
+            continue
+        }
+        let message = "${missing}: ${w[3]} are given by the iterator `${w[1]}()`, written after `in`"
+        let right = "${x}.${w[1]}()"
+        let form: ?EngineLoopForm = c.ctx.form
+        if form != null && form.call == e {
+            try c->engine_report_edit(
+                at,
+                "unknown-function",
+                own message,
+                EngineEdit.of(node, own right),
+            )
+        } else {
+            c->engine_report(
+                at,
+                "unknown-function",
+                own message,
+                "loop over them where they are used: `for ${w[2]} in ${right} {`",
+            )
+        }
+        return true
+    }
+    // Python's `", ".join(xs)`: the items come first. A `String` given is no list of items.
+    if name == "join" && args.len() == 1 {
+        let xs: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let t: checked::Type = c.out.type_run(xs.types)[0]
+        if c.input.types.list_item(t) == null && c.input.types.array_item(t) == null {
+            return false
+        }
+        let items: String = String.over(c.out.text(c.out.text_run(xs.texts)[0]))
+        let edit = EngineEdit.of(node, "${items}.join(${x})")
+        try c->engine_report_edit(
+            at,
+            "unknown-function",
+            "${missing}: a list's items with a separator between are `xs.join(sep)`, called on the items",
+            own edit,
+        )
+        return true
+    }
+    // `s.fold(init, f)` is a reduction, not text folding.
+    let ours: ?String = engine_ascii_name(name)
+    if (
+        ours != null
+        && !ours.starts_with("is_")
+        && !(parser::eql_loose(name, "fold") && args.len() > 0)
+    ) {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let kind: ?String = try c->engine_case_name(name, ours)
+        if kind != null {
+            var texts = List<checked::Text>.new()
+            texts->push(c.out->intern(x))
+            for text in c.out.text_run(a.texts) {
+                texts->push(text)
+            }
+            let run: checked::Run<checked::Text> = c.out->add_text_run(texts)
+            try c->engine_case_fix(e, at, missing, kind, run)
+        } else {
+            var texts = List<String>.new()
+            texts->push(x.clone())
+            for text in c.out.text_run(a.texts) {
+                texts->push(String.over(c.out.text(text)).clone())
+            }
+            let message = "${missing}: ${engine_ascii_what(ours)}"
+            try c->engine_ascii_fix(e, at, message, ours, texts)
+        }
+        return true
+    }
+    // Indexing a string reads a byte, not a character.
+    if (
+        args.len() == 1
+        && parser::is_one_of(
+            name,
+            ["at", "char_at", "charAt", "charCodeAt", "byte_at", "byteAt", "nth"],
+        )
+    ) {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let i: String = c.engine_source(arg)
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "${x}[${i}]",
+            note: ", a `u8`; or `${x}.get(${i})`, null past the end",
+            ..
+        }
+        try c->engine_report_edit(
+            at,
+            "unknown-function",
+            "${missing}: a string holds UTF-8 bytes, one to four a character, so a character has no index; indexing a string reads a byte",
+            own edit,
+        )
+        return true
+    }
+    return try c->engine_habits_strings_named(e, missing, name, at, x, args)
 }
 
 // zig: habits/strings.zig:named

@@ -678,8 +678,145 @@ pub fn (c: mut Engine)->engine_because(_: String, _: String) String!BodyError {
 }
 
 // zig: habits/math.zig:constantCall
-pub fn (c: mut Engine)->engine_constant_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/math.zig:constantCall")
+pub fn (c: mut Engine)->engine_constant_call(s: HabitShape) bool!BodyError {
+    let narrow: bool = c.ctx.type_hint == checked::TYPE_F32
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    let node: ast::Expr = c.file.arena.expr(s.node)
+    // Python's `float("inf")`: the text names the constant.
+    if s.form == HabitForm.Bare && s.name == "float" && args.len() == 1 {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let kind: ast::ExprKind = c.file.arena.expr(arg).kind
+        match kind {
+            ast::ExprKind.String => {
+                let value: String = c.src.spelling(kind.bytes).clone()
+                let k: ?EngineConstantKey = try c->engine_named_constant(value)
+                if k == null {
+                    return false
+                }
+                let at: u32 = try c->engine_shape_missing_at(s)
+                let missing: String = try c->engine_shape_missing(s)
+                let way: String = try c->engine_constant_way(k)
+                let text: String = try c->engine_constant_text(k, narrow)
+                try c->engine_report_edit(
+                    at,
+                    "unknown-function",
+                    "${missing}: ${way}",
+                    EngineEdit.of(node, own text),
+                )
+                return true
+            }
+            _ => {}
+        }
+    }
+    if s.form == HabitForm.Bare {
+        return false
+    }
+    if parser::eql_loose(s.name, "inf") && args.len() <= 1 {
+        let sign: ?bool
+        if args.len() == 1 {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+            let kind: ast::ExprKind = c.file.arena.expr(arg.strip_parens(c.file.arena)).kind
+            match kind {
+                ast::ExprKind.Int => sign = kind.negative
+                ast::ExprKind.Float => sign = kind.negative
+                _ => sign = null
+            }
+            if !parser::needs_context(arg, c.file.arena) {
+                try c->engine_arg_alone(arg)
+            }
+        } else {
+            sign = false
+        }
+        let missing: String = try c->engine_shape_missing(s)
+        let way: String = try c->engine_constant_way(EngineConstantKey.Inf)
+        let message = "${missing}: ${way}"
+        let at: u32 = try c->engine_shape_missing_at(s)
+        if sign != null {
+            let k: EngineConstantKey
+            if sign {
+                k = EngineConstantKey.NegInf
+            } else {
+                k = EngineConstantKey.Inf
+            }
+            let text: String = try c->engine_constant_text(k, narrow)
+            try c->engine_report_edit(
+                at,
+                "unknown-function",
+                own message,
+                EngineEdit.of(node, own text),
+            )
+        } else {
+            c->engine_report(
+                at,
+                "unknown-function",
+                own message,
+                "write `f64.INF` where the sign isn't below 0, else `-f64.INF`",
+            )
+        }
+        return true
+    }
+    if parser::eql_loose(s.name, "nan") && args.len() == 0 {
+        let at: u32 = try c->engine_shape_missing_at(s)
+        let missing: String = try c->engine_shape_missing(s)
+        let way: String = try c->engine_constant_way(EngineConstantKey.Nan)
+        let text: String = try c->engine_constant_text(EngineConstantKey.Nan, narrow)
+        try c->engine_report_edit(
+            at,
+            "unknown-function",
+            "${missing}: ${way}",
+            EngineEdit.of(node, own text),
+        )
+        return true
+    }
+    if parser::eql_loose(s.name, "isinf") && args.len() == 2 {
+        let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let x: EngineArgKey = try c->engine_arg_of(first)
+        let second: ast::ExprRef = c.file.arena.operands.get(args)[1]
+        let kind: ast::ExprKind = c.file.arena.expr(second.strip_parens(c.file.arena)).kind
+        let sign: ?i8
+        match kind {
+            ast::ExprKind.Int => {
+                if kind.magnitude == 0 {
+                    sign = 0
+                } else if kind.negative {
+                    sign = -1
+                } else {
+                    sign = 1
+                }
+            }
+            _ => sign = null
+        }
+        if !parser::needs_context(second, c.file.arena) {
+            try c->engine_arg_alone(second)
+        }
+        let missing: String = try c->engine_shape_missing(s)
+        let message = "${missing}: an infinity of one sign is tested with `==`, `x == f64.INF` or `x == -f64.INF`, and of either with `math::is_inf(x)`"
+        let xt: checked::Type = x.t ?? checked::TYPE_F64
+        let v: String = try c->engine_operand_text(x.e)
+        let fix: EngineFix
+        if sign == null {
+            fix = EngineFix{
+                text: "write `${v} == f64.INF` for a sign above 0, `${v} == -f64.INF` below, and `math::is_inf(${c.engine_source(x.e)})` for 0",
+                ..
+            }
+        } else if sign == 0 {
+            let result: EngineFixedKey = try c->engine_habits_math_call_fix(s.node, "is_inf", [x])
+            fix = own result.fix
+        } else {
+            let k: EngineConstantKey
+            if sign < 0 {
+                k = EngineConstantKey.NegInf
+            } else {
+                k = EngineConstantKey.Inf
+            }
+            let text: String = try c->engine_constant_text(k, xt == checked::TYPE_F32)
+            fix = try c->fix_of(EngineEdit.of(node, "${v} == ${text}"))
+        }
+        let at: u32 = try c->engine_shape_missing_at(s)
+        c->engine_report_fix(at, "unknown-function", own message, own fix)
+        return true
+    }
+    return false
 }
 
 // zig: habits/math.zig:namedConstant
@@ -919,13 +1056,82 @@ pub fn (c: mut Engine)->engine_vector_arg(
 
 // zig: habits/math.zig:unmet
 pub fn (c: mut Engine)->engine_habits_math_unmet(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::ExprRun,
-    _: checked::Run<checked::Type>,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    args: ast::Run<ast::ExprRef>,
+    out: checked::ExprRun,
+    type_args: checked::Run<checked::Type>,
 ) bool!BodyError {
-    return c->unported("zig:habits/math.zig:unmet")
+    try c->project_signature(sig)
+    for i in 0..<usize(type_args.count) {
+        let signature: ?Callee = c.signature_callee(sig)
+        if signature == null {
+            return c->missing_callee(sig)
+        }
+        let p: checked::Type = signature.type_params[i]
+        let a: checked::Type = c.out.type_run(type_args)[i]
+        if a.is_vector() {
+            var k: usize = 0
+            for n, x in c.file.arena.operands.get(args) {
+                let id: checked::ExprId = c.rows.outputs.rows[usize(out.start) + n]
+                if (
+                    signature.types.params[n].type == p
+                    && !parser::needs_context(x, c.file.arena)
+                    && c.out.expr(id).type == a
+                ) {
+                    k = n
+                    break
+                }
+            }
+            let short: String = signature.short.clone()
+            try c->engine_vector_arg(e, short, args, k, a)
+            return true
+        }
+        let s: u8 = try c->engine_set_of(p)
+        if s == 0 || !a.is_number() || c.engine_admits(s, a) {
+            continue
+        }
+        let numeric_sig: ?Callee = c.signature_callee(sig)
+        if numeric_sig == null {
+            return c->missing_callee(sig)
+        }
+        var k: usize = 0
+        for n, x in c.file.arena.operands.get(args) {
+            if numeric_sig.types.params[n].type == p && !parser::needs_context(x, c.file.arena) {
+                k = n
+                break
+            }
+        }
+        var xs = List<EngineArgKey>.new()
+        for n, x in c.file.arena.operands.get(args) {
+            let t: ?checked::Type
+            if parser::needs_context(x, c.file.arena) {
+                t = null
+            } else {
+                let id: checked::ExprId = c.rows.outputs.rows[usize(out.start) + n]
+                t = c.out.expr(id).type
+            }
+            xs->push(EngineArgKey{ e: x, t: t, .. })
+        }
+        let short: String = numeric_sig.short.clone()
+        let param: String = numeric_sig.types.params[k].name.clone()
+        let f: EngineFixedKey = try c->engine_habits_math_call_fix(e, short, xs)
+        let kind: String
+        if (s & FLOAT_BOUND) != 0 {
+            kind = "a float, `f32` or `f64`,"
+        } else if (s & INTEGER_BOUND) != 0 {
+            kind = "an integer"
+        } else {
+            kind = "a signed integer or a float"
+        }
+        let lead = "`math::${short}` takes ${kind} for `${param}`, but this is ${diag::an(c.engine_tn(a))}"
+        let message: String = try c->engine_because(lead, f.why)
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        let at: u32 = c.file.arena.expr(arg).start
+        c->engine_report_fix(at, "unmet-constraint", own message, own f.fix)
+        return true
+    }
+    return false
 }
 
 // zig: habits/math.zig:namedConstantOf
@@ -977,8 +1183,10 @@ struct EngineArgWordsArg2Key {
 }
 
 // Constant
-struct EngineConstantKey {
-    index: u32,
+enum EngineConstantKey {
+    Inf,
+    NegInf,
+    Nan,
 }
 
 // struct { fields: []const TypeInfo.Field, float: bool }
