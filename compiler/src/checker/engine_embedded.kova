@@ -3,12 +3,58 @@ import kova_selfhost::checked
 
 // zig: embedded.zig:tryFix
 pub fn (c: mut Engine)->engine_try_fix(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: checked::Type,
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
+    value: checked::ExprId,
+    to: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:embedded.zig:tryFix")
+    let from: checked::Type = c.out.expr(value).type.union_error()
+    if (
+        !try c.engine_is_std_type(from, "serde::DocumentError")
+        || !try c.engine_is_std_type(to, "serde::DeserializeError")
+    ) {
+        return false
+    }
+    let message = "a separate document's `${c.engine_tn(from)}` has its own path and byte; `try` cannot pass it up as `${c.engine_tn(to)}`"
+    let m: ?u32 = c.input.modules.engine_modules_find("std::serde")
+    if m == null {
+        panic("a document error without the serde module")
+    }
+    let alias: ?String = c.input.scope.binds[usize(m)].clone()
+    let start: u32 = c.file.arena.expr(e).start
+    if alias != null || try c->engine_name_free("serde", checked::Run<checked::Text>{ .. }) {
+        let kind: checked::ExprKind = c.out.expr(value).kind
+        let call: checked::Call
+        match kind {
+            checked::ExprKind.Call => call = kind.call
+            _ => panic("tryFix expects a call")
+        }
+        let arg: ast::ExprRef = operand.strip_parens(c.file.arena)
+        var fix: ?EngineEdit = try c->engine_replacement(e, arg, call, alias.clone() ?? "serde")
+        if fix != null {
+            if !c.engine_imported(m) {
+                fix.import_ = "std::serde"
+            }
+            try c->engine_report_edit(start, "try-wrap", own message, own fix)
+            return true
+        }
+    }
+    let helper: String
+    let invalid: String
+    if alias != null {
+        helper = "`${alias}::read_embedded`"
+        invalid = "`${alias}::invalid(…)`"
+    } else {
+        helper = "`read_embedded` from `std::serde`"
+        invalid = "`invalid` from `std::serde`"
+    }
+    c->engine_report(
+        start,
+        "try-wrap",
+        own message,
+        "for a document stored as text, use ${helper} to read and decode it together; otherwise test the decode's error and return ${invalid} with its details at the outer location",
+    )
+    return true
 }
 
 // zig: embedded.zig:replacement
