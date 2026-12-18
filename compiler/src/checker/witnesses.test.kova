@@ -1,0 +1,80 @@
+import std::testing
+import kova_selfhost::checked
+
+test "specialization reaches C callbacks in a newly reached body" {
+    var m = checked::Module.new()
+    let side: checked::Text = m->intern("side_callback")
+    let entry: checked::Text = m->intern("export_entry")
+    let alias: checked::Text = m->intern("imported_entry")
+    let dead: checked::Text = m->intern("dead_callback")
+    let file: checked::Text = m->intern("c.h")
+    let callbacks: checked::Run<checked::Callback> = m->add_callbacks([
+        checked::Callback{ func: 1, type: checked::FnTypeId{ index: 0 }, symbol: side },
+        checked::Callback{ func: 4, type: checked::FnTypeId{ index: 0 }, symbol: dead },
+    ])
+    m->add_header(
+        checked::HeaderUse{
+            path: file,
+            shown: file,
+            dep: null,
+            asked: checked::Where{ file: file, line: 1, col: 1, text: checked::EMPTY_TEXT },
+            table: 0,
+            names: checked::Run<checked::Text>{ .. },
+            externs: checked::Run<checked::Extern>{ .. },
+            macro_fields: checked::Run<checked::MacroField>{ .. },
+            callbacks: callbacks,
+            pointer_calls: checked::Run<checked::PointerCall>{ .. },
+            ..
+        },
+    )
+    let entries: checked::Run<checked::FnEntry> = m->add_fn_entries([
+        checked::FnEntry{
+            target: checked::FnEntryTarget.Kova{ func: 2 },
+            symbol: entry,
+            type: checked::ExportFnId{ index: 0 },
+        },
+        checked::FnEntry{
+            target: checked::FnEntryTarget.ExternAlias{ name: alias, symbol: alias },
+            symbol: alias,
+            type: checked::ExportFnId{ index: 0 },
+        },
+    ])
+    m.image = checked::Image{
+        std_link: checked::Run<checked::Text>{ .. },
+        snapshot: [16]u8.filled(0),
+        prefix_functions: 0,
+        prefix_types: 0,
+        main: null,
+        tables: checked::Run<checked::Table>{ .. },
+        thunks: checked::Run<checked::Thunk>{ .. },
+        fn_entries: entries,
+        hashing: null,
+        constants: checked::Run<checked::ExportConst>{ .. },
+    }
+    let signatures = [5]PublishedSignature.filled(PublishedSignature{ name: "f", short: "f", .. })
+    var walk = WitnessReplay.new(0, signatures.len())
+    walk->note_c_addresses(m)
+    for i, symbol in [side, entry, alias, dead] {
+        let address: checked::ExprId = m.bodies->add_expr(
+            checked::Expr{
+                type: checked::USIZE,
+                kind: checked::ExprKind.Prototype{ name: symbol },
+                ..
+            },
+        )
+        let stmts: checked::Run<checked::Stmt> = m.bodies->add_stmts([
+            checked::Stmt.Eval{ value: address },
+        ])
+        let body: checked::BodyId = m.bodies->add_body(
+            checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: stmts, .. },
+        )
+        walk->add_body(i, m.bodies, body, true)
+    }
+    // Queue the method after closing ordinary calls, as witness admission does.
+    walk->close_calls([])
+    walk->reach(0)
+    var types = TypeStore.new(null)
+    walk->drain(mut m.bodies, mut types, signatures)
+    walk->resolve_rest(mut m.bodies, mut types, signatures)
+    testing::expect(walk.reached(1) && walk.reached(2) && !walk.reached(4))
+}

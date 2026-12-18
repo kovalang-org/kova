@@ -142,6 +142,7 @@ fn Specialize(comptime Ctx: type, comptime emit: bool) type {
 
         pub fn kind(s: Self, walk: Walk, k: C.Expr.Kind, t: Type) Error!Walk.Output(C.Expr.Kind) {
             if (k == .hash) s.ctx.hashed();
+            if (@hasDecl(Context, "observeCAddress") and k == .c_function) try s.ctx.observeCAddress(k.c_function);
             // A literal of a type parameter under a numeric constraint, rounded once to
             // the float its type argument is, and a constant of it.
             if (emit) switch (k) {

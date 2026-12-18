@@ -849,6 +849,22 @@ noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *co
             return types.diags.print("{s}<{s}>", .{ name, try typeArgsText(m.arena, types.typeSlice(), own_args, reader) });
         }
 
+        /// A body first reached here (for example through a witness) did not
+        /// contribute its callback edges to the checker's initial reach walk.
+        pub fn observeCAddress(m: *@This(), symbol: []const u8) error{OutOfMemory}!void {
+            if (!m.reached) return;
+            const types = m.table.list;
+            for (types.files) |file| {
+                const header = file.c orelse continue;
+                for (header.callbacks.items) |cb| {
+                    if (std.mem.eql(u8, cb.symbol, symbol)) return m.reach(cb.func);
+                }
+            }
+            for (types.fn_entries.items) |entry| {
+                if (entry.target == .kova and std.mem.eql(u8, entry.symbol, symbol)) return m.reach(entry.target.kova);
+            }
+        }
+
         /// The function a function value names, of type `t`: of a generic one, the instance
         /// for its type arguments, and of one a constraint grants, the type argument's own.
         /// Where `t` takes with `own` a value the function borrows, the value is the
@@ -1211,6 +1227,10 @@ noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *co
                 t.sync();
                 if (t.live()) _ = try t.events.funcValue(x, ft);
                 return t.m.funcValue(x, ft);
+            }
+            pub fn observeCAddress(t: *Tee, symbol: []const u8) error{OutOfMemory}!void {
+                try t.events.observeCAddress(symbol);
+                try t.m.observeCAddress(symbol);
             }
             pub fn tableOf(t: *Tee, impl: Type, iface: u32) error{OutOfMemory}!u32 {
                 t.sync();

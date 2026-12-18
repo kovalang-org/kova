@@ -564,6 +564,10 @@ pub const Encoder = struct {
     pub fn observeIndirect(e: *Encoder) Allocator.Error!void {
         try e.event(.indirect);
     }
+    pub fn observeCAddress(e: *Encoder, _: []const u8) Allocator.Error!void {
+        // Replay does not restore the address or its callback registration.
+        e.failed = true;
+    }
     pub fn hashed(e: *Encoder) void {
         e.hash = true;
     }
