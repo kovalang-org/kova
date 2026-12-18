@@ -2268,6 +2268,8 @@ const Scan = struct {
                     else => {},
                 },
                 .argument, .returned, .yielded => if (row.adjustment == .take) return true,
+                // An owning join takes the selected input, including the fallback of `??`.
+                .join_input => if (facts.destinationType(row).needsDrop(types)) return true,
                 .projection => {
                     const target = facts.value(parent).?.type;
                     const arm = switch (row.adjustment) {
