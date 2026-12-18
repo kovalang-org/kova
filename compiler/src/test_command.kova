@@ -21,6 +21,7 @@ import kova_selfhost::link
 import kova_selfhost::package
 import kova_selfhost::seam
 import kova_selfhost::std_assets
+import kova_selfhost::store
 import kova_selfhost::target
 
 struct TestOptions {
@@ -383,7 +384,10 @@ fn execute_test_image(
         }
     }
     let temp: host::Temp = try host::Temp.make(started.program_env, "kova-test", io)
+    // Close after the worker group has ended, including on a failed launch or report.
+    var cache: ?TestCache = null
     let result: u8!std::IoError = pipeline->run_with_core(
+        mut cache,
         m,
         settings,
         own probe,
@@ -401,6 +405,9 @@ fn execute_test_image(
         opts,
         io,
     )
+    if cache != null {
+        (own cache).close(io)
+    }
     (own temp).finish(io)
     if result.error != null {
         return result.error
@@ -470,6 +477,7 @@ fn (b: mut NativeBackend)->hosted_tests(
 
 // zig: driver/run_tests.zig:runWithCore
 fn (pipeline: mut NativePipeline)->run_with_core(
+    cache: mut ?TestCache,
     m: checked::Module,
     settings: NativeSettings,
     probe: own NativeProbe,
@@ -515,9 +523,6 @@ fn (pipeline: mut NativePipeline)->run_with_core(
         }
         run.code = own code
         run.graph = hosted::TestGraph.of(run.code)
-        if !opts.fresh && !replay.release && timeout == null && !opts.fragments {
-            return unported("zig:driver/test_cache.zig:Cache.open", io)
-        }
     } else {
         let file = "${dir}/tests"
         if replay.sanitizer != core::Sanitizer.None {
@@ -577,8 +582,37 @@ fn (pipeline: mut NativePipeline)->run_with_core(
             fragments: fragments,
         }
     }
+    let tests: []checked::Test = m.test_rows()
+    let graph: ?hosted::TestGraph = run.graph
+    var shipper: ?hosted::Shipper = null
+    // Fresh also covers seed, checked heap, sanitizers and internal reports.
+    if (
+        graph != null
+        && run.entries == null
+        && !opts.fresh
+        && !replay.release
+        && timeout == null
+        && !opts.fragments
+    ) {
+        let build: ?store::Key = bootstrap_runtime_digest(io)
+        if build != null {
+            let package_name: ?String
+            if manifest != null {
+                package_name = manifest.name
+            } else {
+                package_name = null
+            }
+            cache.* = TestCache.open(build, package_name, tests, run.code, graph, backend, io)
+            if cache != null {
+                run.options.runtime_file = cache.runtime_file.descriptor()
+                shipper = hosted::Shipper.new(graph)
+            }
+        }
+    }
+    var keys = List<?store::Key>.filled(tests.len(), null)
+    var hits = List<bool>.filled(tests.len(), false)
     var order = List<usize>.new()
-    for i, row in m.test_rows() {
+    for i, row in tests {
         let seed: u64 = replay.run.seed ?? test_seed(String.over(m.text(row.name)))
         let capability: image::TestIo!image::WireError = test_io(
             mut run.code,
@@ -590,20 +624,34 @@ fn (pipeline: mut NativePipeline)->run_with_core(
             return unported("zig:driver/run_tests.zig:testIo", io)
         }
         var launch = image::Test{ seed: seed, capability: capability, backend: backend, .. }
+        let expected: ?String
         if row.panics != null {
+            expected = String.over(m.text(row.panics.text))
             let note: image::Span!image::WireError = run.code->append_bytes("${dir}/panic-${i}")
             if note.error != null {
                 return unported("zig:driver/run_tests.zig:runWithCore", io)
             }
             launch.note = note
+        } else {
+            expected = null
         }
-        run.jobs->push(hosted::TestJob{ launch: launch, .. })
-        order->push(i)
+        if cache != null && shipper != null && graph != null {
+            let entry = image::Ref{ fragment: u32(i), symbol: 0 }
+            let part: []u32 = shipper->image_of(graph, entry)
+            let key: ?store::Key = cache->key(run.code, part, 0, expected, mut launch, io)
+            if key != null {
+                keys[i] = key
+                hits[i] = cache->has(key)
+            }
+        }
+        run.jobs->push(hosted::TestJob{ launch: launch, keyed: keys[i] != null })
+        if !hits[i] {
+            order->push(i)
+        }
     }
     let os = hosted::LinuxHost{}
     let cpu = io.cpu()
     let workers: usize = hosted::worker_count(order.len(), timeout, cpu)
-    let graph: ?hosted::TestGraph = run.graph
     let plain: bool = !replay.run.checked_heap && replay.sanitizer == core::Sanitizer.None
     if (
         order.len() != 0
@@ -617,7 +665,7 @@ fn (pipeline: mut NativePipeline)->run_with_core(
             run.entries,
             graph,
             order,
-            options,
+            run.options,
             backend,
             workers,
         )
@@ -634,17 +682,25 @@ fn (pipeline: mut NativePipeline)->run_with_core(
     (own queue.sender).close()
     let events = std::Channel<hosted::TestEvent>.new(workers)
     var notices = LongTests.of(workers, io)
-    var results = List<?hosted::TestEvent>.filled(order.len(), null)
+    var results = List<?hosted::TestEvent>.filled(tests.len(), null)
     var report: String = replay.lead.clone()
     var passes: usize = 0
     var emitted: usize = 0
-    let tests: []checked::Test = m.test_rows()
+    var cached: usize = 0
     taskgroup (io) {
         for worker in 0..<workers {
             spawn test_worker(run, worker, queue.receiver, events.sender.clone(), io)
         }
         (own events.sender).close()
         for i, row in tests {
+            let name: String = String.over(m.text(row.name))
+            let source: String = String.over(m.text(row.file))
+            if hits[i] {
+                report->append("cached  ${source} \"${name}\"\n")
+                cached += 1
+                passes += 1
+                continue
+            }
             try notices->wait(i, events.receiver, mut results, m, io)
             let event: ?hosted::TestEvent = results[i]
             if event == null {
@@ -658,8 +714,6 @@ fn (pipeline: mut NativePipeline)->run_with_core(
                 }
                 _ => panic("missing test outcome")
             }
-            let name: String = String.over(m.text(row.name))
-            let source: String = String.over(m.text(row.file))
             let simulated: bool = row.io == checked::TestIo.Simulated
             let kept: ?u64
             if simulated || replay.run.seed != null {
@@ -713,7 +767,17 @@ fn (pipeline: mut NativePipeline)->run_with_core(
             ) {
                 passes += 1
                 report->append("pass  ${source} \"${name}\"\n")
+                let before: usize = report.len()
                 test_output(mut report, result.stderr, TestOutput.DebugOnly)
+                let key: ?store::Key = keys[i]
+                if (
+                    cache != null
+                    && key != null
+                    && report.len() == before
+                    && reusable_panic(panic_text)
+                ) {
+                    cache->remember(key)
+                }
                 continue
             }
             // Debug lines and other stderr can precede the panic. Match its
@@ -755,6 +819,10 @@ fn (pipeline: mut NativePipeline)->run_with_core(
         stderr::print("native selected test: ${emitted} emitted fragments\n", io)
     }
     test_summary(mut report, tests.len(), passes, input, discovery)
+    if cached != 0 {
+        report->pop()
+        report->append(", ${cached} cached\n")
+    }
     try stdout::print(report, io)
     if passes != tests.len() {
         return 1
