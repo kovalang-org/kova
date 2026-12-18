@@ -1,4 +1,7 @@
 import std
+import std::ascii
+import std::math
+import std::mem
 import kova_selfhost::parser
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -12,8 +15,31 @@ pub fn (c: mut Engine)->engine_habits_math_converted(
 }
 
 // zig: habits/math.zig:geometry
-pub fn (c: mut Engine)->engine_geometry(_: u32) ?EngineGeometryResultKey!BodyError {
-    return c->unported("zig:habits/math.zig:geometry")
+pub fn (c: mut Engine)->engine_geometry(i: u32) ?EngineGeometryResultKey!BodyError {
+    let generic: ?u32 = c.input.types.row(i).generic
+    if generic == null {
+        return null
+    }
+    let decl: TypeRow = c.input.types.row(generic)
+    if !c.engine_source_in_std(decl.src) {
+        return null
+    }
+    let module: ?String = c.engine_source_module(decl.src)
+    if module == null {
+        return c->unported("zig:habits/math.zig:geometry")
+    }
+    let name: ?String = decl.declared_name
+    if (
+        module != "std::math"
+        || name == null
+        || !parser::is_one_of(name, ["Vector2", "Vector3", "Vector4"])
+    ) {
+        return null
+    }
+    let t: checked::Type = c.input.types.row(i).args[0]
+    // Float is the third constraint in Numeric's set.
+    let floating: bool = t.is_float() || (try c->engine_set_of(t) & 4) != 0
+    return EngineGeometryResultKey{ decl: generic, float: floating }
 }
 
 // zig: habits/math.zig:geometryDot
@@ -22,13 +48,97 @@ pub fn (c: mut Engine)->engine_geometry_dot(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/math.zig:geometryMethod
-pub fn (c: mut Engine)->engine_geometry_method(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/math.zig:geometryMethod")
+pub fn (c: mut Engine)->engine_geometry_method(m: EngineHabitMethod) bool!BodyError {
+    let name: String = m.name.text(c.src)
+    let new: bool = name == "new"
+    let zero: bool = name == "zero"
+    let length: bool = parser::is_one_of(name, ["len", "magnitude"])
+    let normalized: bool = parser::is_one_of(name, ["normalize", "unit"])
+    if m.on_type {
+        if !new && !zero {
+            return false
+        }
+    } else if !length && !normalized {
+        return false
+    }
+    let v: ?EngineGeometryResultKey = try c->engine_geometry(m.s)
+    if v == null {
+        return false
+    }
+    let object: String = c.engine_source(m.object).clone()
+    if m.on_type && new && m.args.len() == c.input.types.row(v.decl).fields.len() {
+        var out = "${object}{ "
+        for i, arg in c.file.arena.operands.get(m.args) {
+            if i != 0 {
+                out->append(", ")
+            }
+            let field: Field = c.input.types.row(v.decl).fields[i]
+            out->append("${field.name}: ${c.engine_source(arg)}")
+        }
+        out->append(" }")
+        let edit: EngineEdit = try c->engine_method_edit(m, out)
+        try c->engine_report_edit(
+            m.name.start,
+            "unknown-function",
+            "a geometry vector literal names its components",
+            own edit,
+        )
+    } else if m.on_type && zero && m.args.len() == 0 {
+        try c->engine_vector_zero(m.name.start, object, v.float, m.e)
+    } else if !m.on_type && m.args.len() == 0 {
+        return try c->engine_vector_magnitude(
+            m.name.start,
+            m.object,
+            m.e,
+            length,
+            v.float,
+            "unknown-function",
+        )
+    } else {
+        return false
+    }
+    return true
 }
 
 // zig: habits/math.zig:geometryField
-pub fn (c: mut Engine)->engine_geometry_field(_: u32, _: ast::ExprRef, _: bool) bool!BodyError {
-    return c->unported("zig:habits/math.zig:geometryField")
+pub fn (c: mut Engine)->engine_geometry_field(
+    s: u32,
+    e: ast::ExprRef,
+    on_type: bool,
+) bool!BodyError {
+    let f: ast::ExprKind = c.file.arena.expr(e).kind
+    match f {
+        ast::ExprKind.Field => {
+            if on_type {
+                if f.name.text(c.src) != "ZERO" {
+                    return false
+                }
+                let v: ?EngineGeometryResultKey = try c->engine_geometry(s)
+                if v == null {
+                    return false
+                }
+                let object: String = c.engine_source(f.object).clone()
+                try c->engine_vector_zero(f.name.start, object, v.float, e)
+                return true
+            }
+            if !parser::is_one_of(f.name.text(c.src), ["len", "magnitude"]) {
+                return false
+            }
+            let v: ?EngineGeometryResultKey = try c->engine_geometry(s)
+            if v == null {
+                return false
+            }
+            return try c->engine_vector_magnitude(
+                f.name.start,
+                f.object,
+                e,
+                true,
+                v.float,
+                "unknown-field",
+            )
+        }
+        _ => panic("expected field access")
+    }
 }
 
 // zig: habits/math.zig:vectorZero
@@ -38,14 +148,56 @@ pub fn (c: mut Engine)->engine_vector_zero(_: u32, _: String, _: bool, _: ast::E
 
 // zig: habits/math.zig:vectorMagnitude
 pub fn (c: mut Engine)->engine_vector_magnitude(
-    _: u32,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: bool,
-    _: bool,
-    _: String,
+    at: u32,
+    object: ast::ExprRef,
+    e: ast::ExprRef,
+    length: bool,
+    floating: bool,
+    code: String,
 ) bool!BodyError {
-    return c->unported("zig:habits/math.zig:vectorMagnitude")
+    let why: String
+    if length {
+        why = "a geometry vector's magnitude is its `length()`; `len()` counts items"
+    } else {
+        why = "`normalized()` returns a unit vector without changing the original"
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    if floating && !length {
+        match call {
+            ast::ExprKind.MethodCall => {
+                if call.arrow {
+                    c->engine_report(
+                        at,
+                        code.clone(),
+                        own why,
+                        "assign the result back to the vector, as in `v = v.normalized()`",
+                    )
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    if floating {
+        let operation_name: String
+        if length {
+            operation_name = "length"
+        } else {
+            operation_name = "normalized"
+        }
+        let edit = EngineEdit.of(node, "${c.engine_source(object)}.${operation_name}()")
+        try c->engine_report_edit(at, code.clone(), own why, own edit)
+    } else {
+        let fix: String
+        if length {
+            fix = "use `length_squared()` for number components, or convert the components to floats before calling `length()`"
+        } else {
+            fix = "convert the components to floats before calling `normalized()`"
+        }
+        c->engine_report(at, code.clone(), own why, own fix)
+    }
+    return true
 }
 
 // zig: habits/math.zig:floatRemainder
@@ -105,28 +257,60 @@ pub fn (c: mut Engine)->engine_round_ties_even(e: ast::ExprRef, t: checked::Type
 }
 
 // zig: habits/math.zig:bitsCall
-pub fn (c: mut Engine)->engine_bits_call(_: checked::Type, _: bool, _: String) String!BodyError {
-    return c->unported("zig:habits/math.zig:bitsCall")
+fn engine_bits_call(float: checked::Type, from: bool, given: String) String {
+    let word: String = SPELLINGS[usize(float.word())]
+    if from {
+        return "${word}.from_bits(${given})"
+    }
+    return "${word}.to_bits(${given})"
 }
 
 // zig: habits/math.zig:bitsWay
-pub fn (c: mut Engine)->engine_bits_way(_: checked::Type, _: bool) String!BodyError {
-    return c->unported("zig:habits/math.zig:bitsWay")
+fn engine_bits_way(float: checked::Type, from: bool) String {
+    let pair: ?checked::Type = float.bits_pair()
+    if pair == null {
+        panic("expected a float with an integer pair")
+    }
+    let ints: String = SPELLINGS[usize(pair.word())]
+    let word: String = SPELLINGS[usize(float.word())]
+    if from {
+        return "${diag::an(word)} is made of ${diag::an(ints)}'s bits with `${word}.from_bits(n)`, on the type"
+    }
+    return "${diag::an(word)}'s bits are read with `${word}.to_bits(x)`, on the type, as ${diag::an(ints)}"
 }
 
 // zig: habits/math.zig:reportBits
 pub fn (c: mut Engine)->engine_report_bits(
-    _: HabitShape,
-    _: String,
-    _: checked::Type,
-    _: bool,
-    _: String,
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+    code: String,
+    float: checked::Type,
+    from: bool,
+    message: String,
 ) bool!BodyError {
-    return c->unported("zig:habits/math.zig:reportBits")
+    let one: bool = args.len() == 1
+    let given: String
+    if one {
+        given = c.engine_source(c.file.arena.operands.get(args)[0]).clone()
+    } else if from {
+        given = "n"
+    } else {
+        given = "x"
+    }
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let edit: EngineEdit = c.engine_shape_edit(s, engine_bits_call(float, from, given))
+    let fix: EngineFix = try c->engine_fix_if(one, own edit)
+    c->engine_report_fix(s.name_at, code.clone(), message.clone(), own fix)
+    return true
 }
 
 // zig: habits/math.zig:rustBits
-pub fn (c: mut Engine)->engine_rust_bits(s: HabitShape) bool!BodyError {
+pub fn (c: mut Engine)->engine_rust_bits(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
     if s.form != HabitForm.Path {
         return false
     }
@@ -137,14 +321,37 @@ pub fn (c: mut Engine)->engine_rust_bits(s: HabitShape) bool!BodyError {
         float = checked::TYPE_F32
     }
     let from: bool = s.name[0] == 'f'
-    let way: String = try c->engine_bits_way(float, from)
+    let way: String = engine_bits_way(float, from)
     let message = "`::` follows a module, and `${s.qualifier}` is a type: ${way}"
-    return try c->engine_report_bits(s, "type-path", float, from, message)
+    return try c->engine_report_bits(s, args, "type-path", float, from, message)
 }
 
 // zig: habits/math.zig:goBits
-pub fn (c: mut Engine)->engine_go_bits(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/math.zig:goBits")
+pub fn (c: mut Engine)->engine_go_bits(s: HabitShape, args: ast::Run<ast::ExprRef>) bool!BodyError {
+    let float: checked::Type
+    let width: String
+    if s.name.contains("64") {
+        float = checked::TYPE_F64
+        width = "64"
+    } else {
+        float = checked::TYPE_F32
+        width = "32"
+    }
+    let from: bool = ascii::lower(s.name).contains("from")
+    let direction: String
+    let x: String
+    if from {
+        direction = "from"
+        x = "n"
+    } else {
+        direction = ""
+        x = "x"
+    }
+    let go_call = "math.Float${width}${direction}bits(${x})"
+    let missing: String = try c->engine_shape_missing(s)
+    let bits: String = engine_bits_call(float, from, x)
+    let message = "${missing}: Go's `${go_call}` is `${bits}` here, a function of the number type"
+    return try c->engine_report_bits(s, args, "unknown-function", float, from, message)
 }
 
 // zig: habits/math.zig:transmuteBits
@@ -168,9 +375,9 @@ pub fn (c: mut Engine)->engine_to_bits(e: ast::ExprRef, t: checked::Type) bool!B
             }
             let x: String = try c->engine_text(call.object)
             let ty: String = c.engine_tn(t)
-            let way: String = try c->engine_bits_way(t, false)
+            let way: String = engine_bits_way(t, false)
             let message = "`${x}` is ${diag::an(ty)}, which has no functions attached to it: ${way}"
-            let text: String = try c->engine_bits_call(t, false, x)
+            let text: String = engine_bits_call(t, false, x)
             let fix: EngineFix = try c->engine_fix_if(
                 call.args.len() == 0,
                 EngineEdit.of(node, own text),
@@ -226,8 +433,8 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
     if base_any != null && !base_any.is_number() {
         return
     }
-    let base_t: ?checked::Type = try c->engine_habits_math_number(base_any)
-    let exp_t: ?checked::Type = try c->engine_habits_math_number(exp_any)
+    let base_t: ?checked::Type = engine_habits_math_number(base_any)
+    let exp_t: ?checked::Type = engine_habits_math_number(exp_any)
     let base: ast::ExprKind = c.file.arena.expr(base_ref.strip_parens(c.file.arena)).kind
     var t: ?checked::Type = base_t
     if t == null {
@@ -245,10 +452,10 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
         }
         _ => {}
     }
-    let n: ?u64 = try c->engine_whole_literal(exp_ref)
+    let n: ?u64 = c.engine_whole_literal(exp_ref)
     let x: String = try c->engine_base_text(base_ref)
     let y: String = try c->engine_text(exp_ref)
-    let called: bool = try c->engine_has_call(base_ref)
+    let called: bool = c->engine_has_call(base_ref)
     let bind: String
     if called {
         bind = try c->engine_fresh_name()
@@ -308,7 +515,7 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
         first = ""
     }
     if t.is_int() {
-        let literal: EngineHabitsMathLiteralResultKey = try c->engine_habits_math_literal(exp_ref)
+        let literal: EngineHabitsMathLiteralResultKey = c.engine_habits_math_literal(exp_ref)
         var below: ?String = null
         match literal {
             EngineHabitsMathLiteralResultKey.NegativeWhole => below = "${literal.value}"
@@ -399,23 +606,55 @@ pub fn (c: mut Engine)->engine_write(_: ast::Ref<ast::Power>, _: String, _: Engi
 }
 
 // zig: habits/math.zig:aloneType
-pub fn (c: mut Engine)->engine_alone_type(_: ast::ExprRef) ?checked::Type!BodyError {
-    return c->unported("zig:habits/math.zig:aloneType")
+pub fn (c: mut Engine)->engine_alone_type(x: ast::ExprRef) ?checked::Type!BodyError {
+    let v: ?checked::ExprId = try c->engine_alone_value(x)
+    if v == null {
+        return null
+    }
+    return c.out.expr(v).type
 }
 
 // zig: habits/math.zig:aloneValue
-pub fn (c: mut Engine)->engine_alone_value(_: ast::ExprRef) ?checked::ExprId!BodyError {
-    return c->unported("zig:habits/math.zig:aloneValue")
+pub fn (c: mut Engine)->engine_alone_value(x: ast::ExprRef) ?checked::ExprId!BodyError {
+    if parser::needs_context(x, c.file.arena) {
+        return null
+    }
+    let v: checked::ExprId = try c->engine_arg_alone_value(x)
+    if c.out.expr(v).type == checked::ERR {
+        return null
+    }
+    return v
 }
 
 // zig: habits/math.zig:number
-pub fn (c: mut Engine)->engine_habits_math_number(_: ?checked::Type) ?checked::Type!BodyError {
-    return c->unported("zig:habits/math.zig:number")
+fn engine_habits_math_number(t: ?checked::Type) ?checked::Type {
+    if t != null && t.is_number() {
+        return t
+    }
+    return null
 }
 
 // zig: habits/math.zig:baseText
-pub fn (c: mut Engine)->engine_base_text(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:habits/math.zig:baseText")
+pub fn (c: mut Engine)->engine_base_text(x: ast::ExprRef) String!BodyError {
+    let inner: ast::ExprRef = x.strip_parens(c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let bare: bool
+    match kind {
+        ast::ExprKind.Name,
+        ast::ExprKind.Field,
+        ast::ExprKind.Index,
+        ast::ExprKind.Call,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.PathCall => bare = true
+        ast::ExprKind.Int => bare = !kind.negative
+        ast::ExprKind.Float => bare = !kind.negative
+        _ => bare = false
+    }
+    let text: String = try c->engine_text(x)
+    if bare {
+        return text
+    }
+    return "(${text})"
 }
 
 // zig: habits/math.zig:operandText
@@ -424,15 +663,40 @@ pub fn (c: mut Engine)->engine_operand_text(_: ast::ExprRef) String!BodyError {
 }
 
 // zig: habits/math.zig:literal
-pub fn (c: mut Engine)->engine_habits_math_literal(
-    _: ast::ExprRef,
-) EngineHabitsMathLiteralResultKey!BodyError {
-    return c->unported("zig:habits/math.zig:literal")
+pub fn (c: Engine).engine_habits_math_literal(x: ast::ExprRef) EngineHabitsMathLiteralResultKey {
+    let inner: ast::ExprRef = x.strip_parens(c.file.arena)
+    let lit: ast::ExprKind = c.file.arena.expr(inner).kind
+    match lit {
+        ast::ExprKind.Int => {
+            if lit.negative {
+                return EngineHabitsMathLiteralResultKey.NegativeWhole{ value: lit.magnitude }
+            }
+            return EngineHabitsMathLiteralResultKey.Whole{ value: lit.magnitude }
+        }
+        ast::ExprKind.Float => {
+            let v: ?f64 = f64.parse(c.src.spelling(lit.digits))
+            if v == null {
+                return EngineHabitsMathLiteralResultKey.None
+            }
+            if v != math::floor(v) {
+                return EngineHabitsMathLiteralResultKey.Fraction
+            }
+            if v >= 1e9 {
+                return EngineHabitsMathLiteralResultKey.None
+            }
+            let k: u64 = u64(v)
+            if lit.negative {
+                return EngineHabitsMathLiteralResultKey.NegativeWhole{ value: k }
+            }
+            return EngineHabitsMathLiteralResultKey.Whole{ value: k }
+        }
+        _ => return EngineHabitsMathLiteralResultKey.None
+    }
 }
 
 // zig: habits/math.zig:wholeLiteral
-pub fn (c: mut Engine)->engine_whole_literal(x: ast::ExprRef) ?u64!BodyError {
-    let found: EngineHabitsMathLiteralResultKey = try c->engine_habits_math_literal(x)
+pub fn (c: Engine).engine_whole_literal(x: ast::ExprRef) ?u64 {
+    let found: EngineHabitsMathLiteralResultKey = c.engine_habits_math_literal(x)
     match found {
         EngineHabitsMathLiteralResultKey.Whole => return found.value
         _ => return null
@@ -445,21 +709,52 @@ pub fn (c: mut Engine)->engine_is_negative(_: ast::ExprRef) bool!BodyError {
 }
 
 // zig: habits/math.zig:hasCall
-pub fn (c: mut Engine)->engine_has_call(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/math.zig:hasCall")
+pub fn (c: mut Engine)->engine_has_call(x: ast::ExprRef) bool {
+    var f = EngineFindCall{ src: mem::replace(mut c.src, diag::Source.empty()), .. }
+    ast::walk(x, c.file.arena, mut f)
+    c.src = mem::replace(mut f.src, diag::Source.empty())
+    return f.found
+}
+
+struct EngineFindCall implements ast::Visitor {
+    src: diag::Source,
+    found: bool = false,
 }
 
 // zig: habits/math.zig:hasCall.Find.expr
-pub fn (c: mut Engine)->engine_has_call_find_expr(
-    _: EngineHasCallFindExprArg0Key,
-    _: ast::ExprRef,
-) !BodyError {
-    return c->unported("zig:habits/math.zig:hasCall.Find.expr")
+fn (f: mut EngineFindCall)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Call => {
+            if checked::Type.from_name(kind.callee.text(f.src)) == null {
+                f.found = true
+            }
+        }
+        ast::ExprKind.MethodCall, ast::ExprKind.PathCall, ast::ExprKind.Spawn => f.found = true
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineFindCall)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineFindCall)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineFindCall)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: habits/math.zig:argOf
-pub fn (c: mut Engine)->engine_arg_of(_: ast::ExprRef) EngineArgKey!BodyError {
-    return c->unported("zig:habits/math.zig:argOf")
+pub fn (c: mut Engine)->engine_arg_of(x: ast::ExprRef) EngineArgKey!BodyError {
+    if parser::needs_context(x, c.file.arena) {
+        return EngineArgKey{ e: x, t: null, .. }
+    }
+    let v: checked::ExprId = try c->engine_arg_alone_value(x)
+    return EngineArgKey{ e: x, t: c.out.expr(v).type, v: v }
 }
 
 // zig: habits/math.zig:argsOf
@@ -471,17 +766,229 @@ pub fn (c: mut Engine)->engine_habits_math_args_of(
 
 // zig: habits/math.zig:callFix
 pub fn (c: mut Engine)->engine_habits_math_call_fix(
-    _: ast::ExprRef,
-    _: String,
-    _: []EngineArgKey,
+    e: ast::ExprRef,
+    name: String,
+    args: []EngineArgKey,
 ) EngineFixedKey!BodyError {
-    return c->unported("zig:habits/math.zig:callFix")
+    let m: ?u32 = c.input.modules.engine_modules_find("std::math")
+    if m == null {
+        panic("missing std::math")
+    }
+    let i: ?EngineSignature = try c->engine_module_fn(m, name)
+    if i == null {
+        return EngineFixedKey{ fix: EngineFix{ text: "write `math::${name}(…)`", .. }, .. }
+    }
+    let slot: u32 = try c->signature_slot(i)
+    let sig: EngineSignature = try c->engine_signature_at(slot)
+    let hint: String = try c->engine_habit_import_it(m)
+    if name == "log" && args.len() == 2 {
+        return try c->engine_log_base(e, args[0], args[1])
+    }
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->missing_callee(sig)
+    }
+    var shown = ""
+    for k, p in callee.types.params {
+        if k != 0 {
+            shown->append(", ")
+        }
+        shown->append(p.name)
+    }
+    let words = EngineFixedKey{
+        fix: EngineFix{ text: "write `math::${name}(${shown})`${hint}", .. },
+        ..
+    }
+    if args.len() != callee.types.params.len() {
+        return words
+    }
+    let ret: ?checked::Type = callee.types.ret
+    let param: ?checked::Type
+    if callee.type_params.len() != 0 {
+        param = callee.type_params[0]
+    } else {
+        param = null
+    }
+    for a in args {
+        if a.t == checked::ERR {
+            return words
+        }
+    }
+    for a in args {
+        let t: ?checked::Type = a.t
+        if t != null && !t.is_number() {
+            return try c->engine_arg_words(name, sig, args, hint)
+        }
+    }
+    let rotation: ?EngineFixedKey = try c->engine_rotation(e, name, args)
+    if rotation != null {
+        return rotation
+    }
+    let want: ?checked::Type = c.ctx.type_hint
+    if name == "pow" {
+        if c.engine_whole_literal(args[1].e) == 2 {
+            return try c->engine_square(e, args[0])
+        }
+        let power: ?EngineFixedKey = try c->engine_integer_power(e, args[0], args[1])
+        if power != null {
+            return power
+        }
+    }
+    let first: ?checked::Type = args[0].t
+    if first != null && first.is_int() {
+        let integer: ?EngineFixedKey = try c->engine_integer_fix(e, name, args[0], first)
+        if integer != null {
+            return integer
+        }
+    }
+    var texts = ""
+    let node: ast::Expr = c.file.arena.expr(e)
+    if param != null {
+        let param_id: ?u32 = param.named_index()
+        if param_id == null {
+            panic("expected a math type parameter")
+        }
+        let numeric: u8 = c.input.types.row(param_id).numeric
+        let sym: ?String = try c->engine_checked_symbol(name)
+        if sym != null {
+            for a in args {
+                let t: ?checked::Type = a.t
+                if t != null && t.is_float() {
+                    let why: String
+                    if sym[0] == '/' {
+                        why = "arithmetic on a float has no checks: `/` by zero gives an infinity or NaN"
+                    } else {
+                        why = "arithmetic on a float has no checks: past the largest value it gives an infinity"
+                    }
+                    let l: String = try c->engine_default_side(args[0].e)
+                    let r: String = try c->engine_default_side(args[1].e)
+                    let fix: EngineFix = try c->fix_of(EngineEdit.of(node, "${l} ${sym} ${r}"))
+                    return EngineFixedKey{ fix: own fix, why: own why }
+                }
+            }
+        }
+        var first_type: ?checked::Type = null
+        for a in args {
+            if a.t != null {
+                first_type = a.t
+                break
+            }
+        }
+        let target: ?checked::Type
+        if first_type != null && (numeric & FLOAT_BOUND) != 0 && first_type.is_int() {
+            target = checked::TYPE_F64
+        } else {
+            target = first_type
+        }
+        for k, a in args {
+            if k != 0 {
+                texts->append(", ")
+            }
+            let kind: ast::ExprKind = c.file.arena.expr(a.e).kind
+            let operand: ast::ExprRef
+            match kind {
+                ast::ExprKind.BorrowMut => operand = kind.value
+                _ => operand = a.e
+            }
+            let x: String = c.engine_source(parser::strip_parens(operand, c.file.arena))
+            if a.t != null && target != null && a.t != target {
+                texts->append("${c.engine_tn(target)}(${x})")
+            } else {
+                if target != null && target.is_int() && a.t == null {
+                    let v: ?checked::Int128 = c.engine_literal_value(a.e)
+                    if v != null {
+                        let n = Exact.of_bits(v)
+                        if n < Exact.of_bound(target.min()) || n > Exact.of_bound(target.max()) {
+                            return try c->engine_arg_words(name, sig, args, hint)
+                        }
+                    }
+                }
+                texts->append(x)
+            }
+        }
+        let call = "math::${name}(${texts})"
+        if (
+            first_type != null
+            && target != first_type
+            && ret == param
+            && want != checked::TYPE_F64
+            && (try c->engine_habits_math_converted(e)) == null
+        ) {
+            return EngineFixedKey{
+                fix: EngineFix{ text: "write `${call}`, which is an `f64`${hint}", .. },
+                ..
+            }
+        }
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own call,
+            import_: "std::math",
+            ..
+        }
+        return EngineFixedKey{ fix: try c->fix_of(own edit), .. }
+    }
+    var narrow = false
+    for k, a in args {
+        if k != 0 {
+            texts->append(", ")
+        }
+        let t: ?checked::Type = a.t
+        if t != null {
+            if t == checked::TYPE_F32 {
+                narrow = true
+            }
+            if t != checked::TYPE_F64 {
+                texts->append("f64(${c.engine_source(a.e)})")
+                continue
+            }
+        } else {
+            let x: ast::ExprRef = parser::strip_parens(a.e, c.file.arena)
+            match c.file.arena.expr(x).kind {
+                ast::ExprKind.Int => {
+                    texts->append("${c.engine_source(x)}.0")
+                    continue
+                }
+                _ => {}
+            }
+        }
+        texts->append(c.engine_source(a.e))
+    }
+    let call: String
+    if narrow && ret == checked::TYPE_F64 && want != checked::TYPE_F64 {
+        call = "f32(math::${name}(${texts}))"
+    } else {
+        call = "math::${name}(${texts})"
+    }
+    if (
+        first != null
+        && first.is_int()
+        && want != checked::TYPE_F64
+        && (try c->engine_habits_math_converted(e)) == null
+    ) {
+        return EngineFixedKey{
+            fix: EngineFix{ text: "write `${call}`, which is an `f64`${hint}", .. },
+            ..
+        }
+    }
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own call,
+        import_: "std::math",
+        ..
+    }
+    return EngineFixedKey{ fix: try c->fix_of(own edit), .. }
+}
+
+fn (c: mut Engine)->engine_habit_import_it(_: u32) String!BodyError {
+    return c->unported("zig:tables.zig:FileScope.importIt")
 }
 
 // zig: habits/math.zig:argWords
 pub fn (c: mut Engine)->engine_arg_words(
     _: String,
-    _: EngineArgWordsArg2Key,
+    _: EngineSignature,
     _: []EngineArgKey,
     _: String,
 ) EngineFixedKey!BodyError {
@@ -495,11 +1002,90 @@ fn engine_is_rotation(name: String) bool {
 
 // zig: habits/math.zig:rotation
 pub fn (c: mut Engine)->engine_rotation(
-    _: ast::ExprRef,
-    _: String,
-    _: []EngineArgKey,
+    e: ast::ExprRef,
+    name: String,
+    args: []EngineArgKey,
 ) ?EngineFixedKey!BodyError {
-    return c->unported("zig:habits/math.zig:rotation")
+    if !engine_is_rotation(name) || args.len() != 2 {
+        return null
+    }
+    let t: ?checked::Type = args[0].t
+    if t == null {
+        return null
+    }
+    if t.is_float() {
+        let f: String = c.engine_tn(t)
+        let bits_type: String
+        if t == checked::TYPE_F32 {
+            bits_type = "u32"
+        } else {
+            bits_type = "u64"
+        }
+        let x: String = c.engine_source(parser::strip_parens(args[0].e, c.file.arena))
+        let text = "for its bits, write `${f}.from_bits(math::${name}(${f}.to_bits(${x}), n))`, where `n` is a `${bits_type}`"
+        return EngineFixedKey{
+            fix: EngineFix{ text: own text, .. },
+            why: "a rotation moves an integer's bits",
+        }
+    }
+    if !t.is_int() {
+        return null
+    }
+    let n: EngineArgKey = args[1]
+    var call: String = name.clone()
+    let amount: String
+    let u: ?checked::Type = n.t
+    if u != null {
+        if !u.is_int() {
+            return null
+        }
+        let x: String = c.engine_source(parser::strip_parens(n.e, c.file.arena))
+        if u == t {
+            amount = x.clone()
+        } else if (
+            Exact.of_bound(u.min()) >= Exact.of_bound(t.min())
+            && Exact.of_bound(u.max()) <= Exact.of_bound(t.max())
+        ) {
+            amount = "${c.engine_tn(t)}(${x})"
+        } else {
+            amount = "${c.engine_tn(t)}.wrap(${x})"
+        }
+    } else {
+        let value: ?checked::Int128 = c.engine_literal_value(n.e)
+        if value == null {
+            return null
+        }
+        let v = Exact.of_bits(value)
+        if v >= Exact.of_bound(t.min()) && v <= Exact.of_bound(t.max()) {
+            amount = c.engine_source(parser::strip_parens(n.e, c.file.arena)).clone()
+        } else if v.negative && -v <= Exact.of_bound(t.max()) {
+            if name == "rotate_left" {
+                call = "rotate_right"
+            } else {
+                call = "rotate_left"
+            }
+            amount = (-v).text()
+        } else {
+            // Zig's @mod is nonnegative even for a negative amount.
+            let width = Exact.of_u64(u64(t.bits()))
+            let rem: Exact = v.remainder(width)
+            if rem.negative {
+                amount = (rem + width).text()
+            } else {
+                amount = rem.text()
+            }
+        }
+    }
+    let text = "math::${call}(${c.engine_source(parser::strip_parens(args[0].e, c.file.arena))}, ${amount})"
+    let node: ast::Expr = c.file.arena.expr(e)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own text,
+        import_: "std::math",
+        ..
+    }
+    return EngineFixedKey{ fix: try c->fix_of(own edit), .. }
 }
 
 // zig: habits/math.zig:rotationAmount
@@ -566,8 +1152,19 @@ pub fn (c: mut Engine)->engine_as_f64(_: EngineArgKey) String!BodyError {
 }
 
 // zig: habits/math.zig:square
-pub fn (c: mut Engine)->engine_square(_: ast::ExprRef, _: EngineArgKey) EngineFixedKey!BodyError {
-    return c->unported("zig:habits/math.zig:square")
+pub fn (c: mut Engine)->engine_square(
+    e: ast::ExprRef,
+    base: EngineArgKey,
+) EngineFixedKey!BodyError {
+    var twice = EngineTwice{ e: e, .. }
+    let x: String = try c->engine_twice_of(mut twice, base)
+    var edit = EngineEdit.of(c.file.arena.expr(e), "${x} * ${x}")
+    edit.product = true
+    let fix: EngineFix = try c->engine_twice_fix(mut twice, own edit)
+    return EngineFixedKey{
+        fix: own fix,
+        why: "a square is the number times itself, `x * x`, which is correctly rounded, where `math::pow` misses by an ulp on about 1 input in 1,000",
+    }
 }
 
 // zig: habits/math.zig:integerPower
@@ -611,8 +1208,20 @@ pub fn (c: mut Engine)->engine_sign_test(
 }
 
 // zig: habits/math.zig:Twice.of
-pub fn (c: mut Engine)->engine_twice_of(_: mut EngineTwice, _: EngineArgKey) String!BodyError {
-    return c->unported("zig:habits/math.zig:Twice.of")
+pub fn (c: mut Engine)->engine_twice_of(t: mut EngineTwice, x: EngineArgKey) String!BodyError {
+    if !c->engine_has_call(x.e) {
+        return try c->engine_base_text(x.e)
+    }
+    var taken = List<checked::Text>.new()
+    for n in t.names {
+        taken->push(c.out->intern(n))
+    }
+    let avoid: checked::Run<checked::Text> = c.out->add_text_run(taken)
+    let name: String = try c->engine_fresh_avoiding("y", avoid)
+    t.names->push(name.clone())
+    t.values->push(try c->engine_text(x.e))
+    t.args->push(x)
+    return name
 }
 
 // zig: habits/math.zig:Twice.fix
@@ -703,14 +1312,17 @@ pub fn (c: mut Engine)->engine_other_name(s: HabitShape) bool!BodyError {
     let values: List<EngineArgKey> = try c->engine_habits_math_args_of(args)
     let f: EngineFixedKey = try c->engine_habits_math_call_fix(s.node, name, values)
     let at: u32 = s.engine_shape_missing_at()
-    let message: String = try c->engine_because(lead, f.why)
+    let message: String = engine_because(lead, f.why)
     c->engine_report_fix(at, "unknown-function", own message, own f.fix)
     return true
 }
 
 // zig: habits/math.zig:because
-pub fn (c: mut Engine)->engine_because(_: String, _: String) String!BodyError {
-    return c->unported("zig:habits/math.zig:because")
+fn engine_because(lead: String, why: String) String {
+    if why.len() == 0 {
+        return lead.clone()
+    }
+    return "${lead}; ${why}"
 }
 
 // zig: habits/math.zig:constantCall
@@ -930,7 +1542,7 @@ pub fn (c: mut Engine)->engine_recipe_call(
     if t != null && (t == checked::ERR || !t.is_float()) {
         return false
     }
-    let message: String = try c->engine_because(
+    let message: String = engine_because(
         lead,
         "`${name}` is not built, and is written with what is",
     )
@@ -1000,7 +1612,7 @@ pub fn (c: mut Engine)->engine_habits_math_type_path(s: HabitShape) bool!BodyErr
             let args: List<EngineArgKey> = try c->engine_habits_math_args_of(call.args)
             let f: EngineFixedKey = try c->engine_habits_math_call_fix(s.node, name, args)
             let lead = "`::` follows a module, and `${s.qualifier}` is a type: a function on numbers is `std::math`'s, as `math::${name}`"
-            let message: String = try c->engine_because(lead, f.why)
+            let message: String = engine_because(lead, f.why)
             c->engine_report_fix(s.name_at - 2, "type-path", own message, own f.fix)
             return true
         }
@@ -1054,7 +1666,7 @@ pub fn (c: mut Engine)->engine_number_method(e: ast::ExprRef, t: checked::Type) 
                 args->push(try c->engine_arg_of(a))
             }
             let f: EngineFixedKey = try c->engine_habits_math_call_fix(e, name, args)
-            let message: String = try c->engine_because(lead, f.why)
+            let message: String = engine_because(lead, f.why)
             c->engine_report_fix(call.name.start, "no-function", own message, own f.fix)
             return true
         }
@@ -1074,7 +1686,7 @@ pub fn (c: mut Engine)->engine_math_args(a: EngineHabitArgs) bool!BodyError {
     if (
         name == "pow"
         && n == 2
-        && (try c->engine_whole_literal(c.file.arena.operands.get(a.args)[1])) == 2
+        && (c.engine_whole_literal(c.file.arena.operands.get(a.args)[1])) == 2
     ) {
         let x: EngineArgKey = try c->engine_arg_of(c.file.arena.operands.get(a.args)[0])
         let f: EngineFixedKey = try c->engine_square(a.e, x)
@@ -1213,7 +1825,7 @@ pub fn (c: mut Engine)->engine_habits_math_unmet(
             kind = "a signed integer or a float"
         }
         let lead = "`math::${short}` takes ${kind} for `${param}`, but this is ${diag::an(c.engine_tn(a))}"
-        let message: String = try c->engine_because(lead, f.why)
+        let message: String = engine_because(lead, f.why)
         let arg: ast::ExprRef = c.file.arena.operands.get(args)[k]
         let at: u32 = c.file.arena.expr(arg).start
         c->engine_report_fix(at, "unmet-constraint", own message, own f.fix)
@@ -1388,11 +2000,6 @@ struct EngineArgKey {
     v: ?checked::ExprId = null,
 }
 
-// anytype
-struct EngineArgWordsArg2Key {
-    index: u32,
-}
-
 // Constant
 enum EngineConstantKey {
     Inf,
@@ -1402,7 +2009,8 @@ enum EngineConstantKey {
 
 // struct { fields: []const TypeInfo.Field, float: bool }
 struct EngineGeometryResultKey {
-    index: u32,
+    decl: u32,
+    float: bool,
 }
 
 // struct { call: *const ast.Expr, target: Type }
@@ -1424,11 +2032,6 @@ enum EngineHabitsMathLiteralResultKey {
     },
     Fraction,
     None,
-}
-
-// @This()
-struct EngineHasCallFindExprArg0Key {
-    index: u32,
 }
 
 // Twice

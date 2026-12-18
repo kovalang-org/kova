@@ -1,8 +1,64 @@
 import std
+import kova_selfhost::ast
+import kova_selfhost::parser
 
 // zig: habits/tls.zig:TlsHabit.ofType
-pub fn (c: mut Engine)->engine_tls_habit_of_type(_: String) ?EngineTlsHabit!BodyError {
-    return c->unported("zig:habits/tls.zig:TlsHabit.ofType")
+fn engine_tls_habit_of_type(name: String) ?EngineTlsHabit {
+    if name.ends_with("Error") {
+        return EngineTlsHabit.Err
+    }
+    if parser::is_one_of(
+        name,
+        [
+            "Config",
+            "ClientConfig",
+            "TlsConfig",
+            "Context",
+            "SslContext",
+            "ConfigBuilder",
+            "ClientConfigBuilder",
+        ],
+    ) {
+        return EngineTlsHabit.Config
+    }
+    if parser::is_one_of(
+        name,
+        [
+            "CertPool",
+            "RootCertStore",
+            "CertStore",
+            "TrustStore",
+            "TrustAnchors",
+            "RootStore",
+            "Certificates",
+        ],
+    ) {
+        return EngineTlsHabit.Roots
+    }
+    if parser::is_one_of(
+        name,
+        [
+            "Conn",
+            "Connection",
+            "Stream",
+            "TlsStream",
+            "SslStream",
+            "Client",
+            "ClientConnection",
+            "Connector",
+            "TlsConnector",
+            "SslConnector",
+            "StreamOwned",
+            "Session",
+            "Socket",
+            "TlsSocket",
+            "SslSocket",
+            "TlsConnection",
+        ],
+    ) {
+        return EngineTlsHabit.Connection
+    }
+    return null
 }
 
 // zig: habits/tls.zig:TlsHabit.ofBare
@@ -21,13 +77,34 @@ pub fn (c: mut Engine)->engine_tls_habit_fix(_: EngineTlsHabit) String!BodyError
 }
 
 // zig: habits/tls.zig:importsFix
-pub fn (c: mut Engine)->engine_imports_fix(_: bool) String!BodyError {
-    return c->unported("zig:habits/tls.zig:importsFix")
+pub fn (c: mut Engine)->engine_imports_fix(net: bool) String!BodyError {
+    var missing = List<String>.new()
+    for path in ["std::tls", "std::net"] {
+        if !net && path == "std::net" {
+            break
+        }
+        let m: ?u32 = c.input.modules.engine_modules_find(path)
+        if m == null {
+            panic("expected a standard module")
+        }
+        if !try c->engine_habit_imported(m) {
+            missing->push(path.clone())
+        }
+    }
+    match missing.len() {
+        0 => return ""
+        1 => return ", with `import ${missing[0]}` at the top of the file"
+        _ => {
+            return ", with `import ${missing[0]}` and `import ${missing[1]}` at the top of the file"
+        }
+    }
 }
 
 // zig: habits/tls.zig:clientFix
 pub fn (c: mut Engine)->engine_client_fix() String!BodyError {
-    return c->unported("zig:habits/tls.zig:clientFix")
+    let imports: String = try c->engine_imports_fix(true)
+    let hint: String = try c->engine_io_fix()
+    return "open the TCP connection, `let conn = try net::Connection.open(address, io)`, then write `var secure = try tls::Connection.client(conn, name, roots, io)`, `name` the server's host name and `roots` from `tls::Roots.system(io)`${imports}${hint}"
 }
 
 // zig: habits/tls.zig:rootsCallFix
@@ -36,8 +113,23 @@ pub fn (c: mut Engine)->engine_roots_call_fix() String!BodyError {
 }
 
 // zig: habits/tls.zig:tlsCall
-pub fn (c: mut Engine)->engine_tls_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/tls.zig:tlsCall")
+pub fn (c: mut Engine)->engine_tls_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    try c->engine_calls_args_alone(args)
+    let what: String = try c->engine_shape_what(s)
+    let kind: ?EngineTlsHabit = engine_tls_habit_of_type(engine_path_last(s.qualifier))
+    if kind == EngineTlsHabit.Roots {
+        let message = "there is no `${what}`: the certificates a client trusts are a `tls::Roots`"
+        let fix: String = try c->engine_roots_call_fix()
+        c->engine_report(s.at, "unknown-function", own message, own fix)
+        return true
+    }
+    let message = "there is no `${what}`: a TLS connection is made over a TCP connection already open, by a function on its type, with the server's name and the roots it trusts"
+    let fix: String = try c->engine_client_fix()
+    c->engine_report(s.at, "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/tls.zig:rootsCall

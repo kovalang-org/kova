@@ -1,5 +1,7 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
 
 // zig: habits/simd.zig:lanesOf
 pub fn (c: mut Engine)->engine_habits_simd_lanes_of(_: String) ?u8!BodyError {
@@ -26,7 +28,7 @@ pub fn (c: mut Engine)->engine_per_lane(
 }
 
 // zig: habits/simd.zig:joined
-pub fn (c: mut Engine)->engine_joined(_: checked::Run<checked::Text>) String!BodyError {
+pub fn (c: mut Engine)->engine_joined(_: []String) String!BodyError {
     return c->unported("zig:habits/simd.zig:joined")
 }
 
@@ -35,7 +37,7 @@ pub fn (c: mut Engine)->engine_lane_fix(
     _: ast::ExprRef,
     _: String,
     _: checked::Type,
-    _: checked::Run<checked::Text>,
+    _: []String,
 ) EngineFixedKey!BodyError {
     return c->unported("zig:habits/simd.zig:laneFix")
 }
@@ -47,11 +49,158 @@ pub fn (c: mut Engine)->engine_habits_simd_other_name(_: HabitShape) bool!BodyEr
 
 // zig: habits/simd.zig:unmet
 pub fn (c: mut Engine)->engine_habits_simd_unmet(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::ExprRun,
-    _: checked::Run<checked::Type>,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    args: ast::Run<ast::ExprRef>,
+    out: checked::ExprRun,
+    type_args: checked::Run<checked::Type>,
 ) bool!BodyError {
-    return c->unported("zig:habits/simd.zig:unmet")
+    try c->project_signature(sig)
+    for i in 0..<usize(type_args.count) {
+        let signature: ?Callee = c.signature_callee(sig)
+        if signature == null {
+            return c->missing_callee(sig)
+        }
+        let p: checked::Type = signature.type_params[i]
+        let a: checked::Type = c.out.type_run(type_args)[i]
+        let row: ?u32 = p.named_index()
+        if row == null {
+            panic("expected a type parameter")
+        }
+        let lanes: ?u8 = c.input.types.row(row).lanes
+        if (
+            lanes == null || try c->engine_lanes_meets(lanes, a) || !(a.is_number() || a.is_lanes())
+        ) {
+            continue
+        }
+        let callee: ?Callee = c.signature_callee(sig)
+        if callee == null {
+            return c->missing_callee(sig)
+        }
+        var k: usize = 0
+        for n, x in c.file.arena.operands.get(args) {
+            if callee.types.params[n].type == p && !parser::needs_context(x, c.file.arena) {
+                k = n
+                break
+            }
+        }
+        var texts = List<String>.new()
+        for x in c.file.arena.operands.get(args) {
+            texts->push(c.engine_source(x).clone())
+        }
+        let name: String = callee.short.clone()
+        let param: String = callee.types.params[k].name.clone()
+        let admitted: String = try c->engine_lanes_admitted(lanes)
+        let lead = "`simd::${name}` takes ${admitted} for `${param}`, and this is ${diag::an(c.engine_tn(a))}"
+        let at: u32 = c.file.arena.expr(c.file.arena.operands.get(args)[k]).start
+        let node: ast::Expr = c.file.arena.expr(e)
+        if a.is_number() {
+            if name.starts_with("saturating_") {
+                let op: String = name["saturating_".len()..]
+                let symbol: String
+                if op[0] == 'a' {
+                    symbol = "+"
+                } else {
+                    symbol = "-"
+                }
+                if a.is_float() && texts.len() == 2 {
+                    let message = "${lead}: a float's `${symbol}` is IEEE's, which never wraps: past the largest number it gives an infinity"
+                    let edit = EngineEdit{
+                        start: node.start,
+                        end: node.end,
+                        text: "${texts[0]} ${symbol} ${texts[1]}",
+                        ..
+                    }
+                    try c->engine_report_edit(at, "unmet-constraint", own message, own edit)
+                    return true
+                }
+                let b: String
+                if texts.len() > 1 {
+                    b = texts[1]
+                } else {
+                    b = "b"
+                }
+                let joined: String = try c->engine_joined(texts)
+                let call = "math::checked_${op}(${joined})"
+                let bound: String
+                if !a.is_signed() {
+                    if op[0] == 'a' {
+                        bound = "`${call} ?? ${c.engine_tn(a)}.MAX`"
+                    } else {
+                        bound = "`${call} ?? 0`"
+                    }
+                } else {
+                    let high: String
+                    let low: String
+                    if op[0] == 'a' {
+                        high = "above"
+                        low = "below"
+                    } else {
+                        high = "below"
+                        low = "above"
+                    }
+                    bound = "`${call} ?? ${c.engine_tn(a)}.MAX` where `${b}` is ${high} 0, and `?? ${c.engine_tn(a)}.MIN` where it is ${low}"
+                }
+                let fix = "for one number, `${call}` is null where `${texts[0]} ${symbol} ${b}` would overflow, as in ${bound}"
+                c->engine_report(
+                    at,
+                    "unmet-constraint",
+                    "${lead}: a function lane by lane works on vectors",
+                    own fix,
+                )
+                return true
+            }
+            var xs = List<EngineArgKey>.new()
+            for n, x in c.file.arena.operands.get(args) {
+                let t: ?checked::Type
+                if parser::needs_context(x, c.file.arena) {
+                    t = null
+                } else {
+                    let id: checked::ExprId = c.rows.outputs.rows[usize(out.start) + n]
+                    t = c.out.expr(id).type
+                }
+                xs->push(EngineArgKey{ e: x, t: t, .. })
+            }
+            let f: EngineFixedKey = try c->engine_habits_math_call_fix(e, name, xs)
+            let sep: String
+            if f.why.len() > 0 {
+                sep = "; "
+            } else {
+                sep = ""
+            }
+            let message = "${lead}: a function of one number is `std::math`'s${sep}${f.why}"
+            c->engine_report_fix(at, "unmet-constraint", own message, own f.fix)
+            return true
+        }
+        if a.is_mask() {
+            if (name != "min" && name != "max") || texts.len() != 2 {
+                c->engine_report(
+                    at,
+                    "unmet-constraint",
+                    "${lead}, one `bool` per lane",
+                    "a mask has `&`, `|` and `~`, and is read with `.any()`, `.all()`, `.count()` and `.first()`",
+                )
+                return true
+            }
+            let op: String
+            if name == "min" {
+                op = "&"
+            } else {
+                op = "|"
+            }
+            let message = "${lead}, one `bool` per lane: of two masks, `&` is true where both are, `|` where either is"
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "${texts[0]} ${op} ${texts[1]}",
+                ..
+            }
+            try c->engine_report_edit(at, "unmet-constraint", own message, own edit)
+            return true
+        }
+        let f: EngineFixedKey = try c->engine_lane_fix(e, name, a, texts)
+        c->engine_report_fix(at, "unmet-constraint", "${lead}: ${f.why}", own f.fix)
+        return true
+    }
+    return false
 }

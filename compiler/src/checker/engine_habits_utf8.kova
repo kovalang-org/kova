@@ -1,6 +1,7 @@
 import std
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::parser
 
 enum EngineUtf8Op implements std::Equality {
     IsValid,
@@ -45,8 +46,53 @@ pub fn (c: mut Engine)->engine_edit_span(
 }
 
 // zig: habits/utf8.zig:operation
-pub fn (c: mut Engine)->engine_operation(_: String) EngineUtf8Op!BodyError {
-    return c->unported("zig:habits/utf8.zig:operation")
+fn engine_operation(name: String) EngineUtf8Op {
+    if parser::eql_loose(name, "fromutf8") {
+        return EngineUtf8Op.FromUtf8
+    }
+    if parser::is_one_of(name, ["from_utf8_lossy", "ToValidUTF8"]) {
+        return EngineUtf8Op.ReplaceInvalid
+    }
+    if (
+        parser::eql_loose(name, "valid")
+        || parser::eql_loose(name, "validstring")
+        || name == "utf8ValidateSlice"
+    ) {
+        return EngineUtf8Op.IsValid
+    }
+    if (
+        parser::eql_loose(name, "runecount")
+        || parser::eql_loose(name, "runecountinstring")
+        || parser::eql_loose(name, "len")
+        || name == "utf8CountCodepoints"
+    ) {
+        return EngineUtf8Op.Count
+    }
+    if (
+        parser::eql_loose(name, "at")
+        || parser::eql_loose(name, "decoderune")
+        || parser::eql_loose(name, "decoderuneinstring")
+    ) {
+        return EngineUtf8Op.Get
+    }
+    if (
+        parser::eql_loose(name, "before")
+        || parser::eql_loose(name, "decodelastrune")
+        || parser::eql_loose(name, "decodelastruneinstring")
+    ) {
+        return EngineUtf8Op.GetBefore
+    }
+    if parser::eql_loose(name, "last") {
+        return EngineUtf8Op.Last
+    }
+    if (
+        parser::eql_loose(name, "first")
+        || parser::eql_loose(name, "decode")
+        || name == "utf8Decode"
+    ) {
+        return EngineUtf8Op.First
+    }
+    return EngineUtf8Op.Push
 }
 
 // zig: habits/utf8.zig:byteRun
@@ -70,8 +116,174 @@ pub fn (c: mut Engine)->engine_is_replacement(_: ast::ExprRef) bool!BodyError {
 }
 
 // zig: habits/utf8.zig:call
-pub fn (c: mut Engine)->engine_habits_utf8_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/utf8.zig:call")
+pub fn (c: mut Engine)->engine_habits_utf8_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(s.node).kind
+    match kind {
+        ast::ExprKind.PathCall => {
+            if kind.value {
+                return false
+            }
+        }
+        _ => {}
+    }
+    let op: EngineUtf8Op = engine_operation(s.name)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let missing: String = try c->engine_shape_missing(s)
+    let msg = "${missing}: UTF-8 is read and written through `std::utf8`"
+    let b: FixModule = try c->engine_habits_utf8_binding()
+    let n: usize = usize(a.types.count)
+    let has_bytes: bool = (
+        n >= 1
+        && try c->engine_habits_utf8_plain(c.file.arena.operands.get(args)[0])
+        && c.engine_habits_utf8_byte_run(c.out.type_run(a.types)[0])
+    )
+    let bytes: String
+    if has_bytes {
+        bytes = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+    } else {
+        bytes = "bytes"
+    }
+    let at: u32 = s.engine_shape_missing_at()
+    match op {
+        EngineUtf8Op.FromUtf8 => {
+            if s.want == checked::BOOL {
+                try c->engine_habits_utf8_unary(
+                    b,
+                    s.node,
+                    at,
+                    msg,
+                    EngineUtf8Op.IsValid,
+                    bytes,
+                    has_bytes && n == 1,
+                )
+            } else {
+                let t: checked::Type
+                if n == 1 && has_bytes {
+                    t = c.out.type_run(a.types)[0]
+                } else {
+                    t = checked::ERR
+                }
+                try c->engine_from_utf8(b, at, msg, bytes, false, t)
+            }
+        }
+        EngineUtf8Op.IsValid, EngineUtf8Op.Count, EngineUtf8Op.ReplaceInvalid => {
+            let right: bool
+            if s.name == "ToValidUTF8" {
+                right = (
+                    args.len() == 2
+                    && try c->engine_is_replacement(c.file.arena.operands.get(args)[1])
+                )
+            } else {
+                right = args.len() == 1
+            }
+            if s.name == "ToValidUTF8" && !right {
+                let hint: String = b.engine_hint()
+                let fix = "write `${b.name}::replace_invalid(${bytes})` to replace each broken sequence with U+FFFD${hint}; it does not take a custom replacement"
+                c->engine_report(at, "utf8-habit", own msg, own fix)
+            } else {
+                try c->engine_habits_utf8_unary(b, s.node, at, msg, op, bytes, has_bytes && right)
+            }
+        }
+        EngineUtf8Op.Get, EngineUtf8Op.GetBefore, EngineUtf8Op.First, EngineUtf8Op.Last => {
+            var text: String = own bytes
+            var i = "i"
+            if (
+                args.len() == 2
+                && try c->engine_habits_utf8_plain(c.file.arena.operands.get(args)[1])
+                && c.out.type_run(a.types)[1].is_int()
+            ) {
+                i = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
+            }
+            if args.len() == 1 && has_bytes {
+                if op == EngineUtf8Op.Get && !parser::eql_loose(s.name, "at") {
+                    i = "0"
+                }
+                if op == EngineUtf8Op.GetBefore && !parser::eql_loose(s.name, "before") {
+                    i = "${text}.len()"
+                }
+            }
+            if args.len() == 1 {
+                let x: ast::ExprRef = parser::strip_parens(
+                    c.file.arena.operands.get(args)[0],
+                    c.file.arena,
+                )
+                let part: ast::ExprKind = c.file.arena.expr(x).kind
+                match part {
+                    ast::ExprKind.Slice => {
+                        let offset: ?ast::ExprRef
+                        if op == EngineUtf8Op.Get && part.end == null {
+                            offset = part.start
+                        } else if (
+                            op == EngineUtf8Op.GetBefore && part.start == null && !part.inclusive
+                        ) {
+                            offset = part.end
+                        } else {
+                            offset = null
+                        }
+                        if offset != null {
+                            text = c.engine_source(part.object).clone()
+                            i = c.engine_source(offset).clone()
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            try c->engine_step(b, at, msg, op, text, i)
+        }
+        EngineUtf8Op.Push => {
+            let out: String
+            if args.len() == 2 && c.out.type_run(a.types)[0] == checked::STRING {
+                out = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+            } else {
+                out = "out"
+            }
+            let cp: String
+            if (
+                args.len() == 1
+                && try c->engine_habits_utf8_plain(c.file.arena.operands.get(args)[0])
+            ) {
+                cp = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+            } else if (
+                args.len() == 2
+                && try c->engine_habits_utf8_plain(c.file.arena.operands.get(args)[1])
+            ) {
+                cp = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
+            } else {
+                cp = "code_point"
+            }
+            let text = "${b.name}::push(mut ${out}, ${cp})"
+            var borrowed = false
+            if args.len() == 2 {
+                let x: ast::ExprRef = parser::strip_parens(
+                    c.file.arena.operands.get(args)[0],
+                    c.file.arena,
+                )
+                match c.file.arena.expr(x).kind {
+                    ast::ExprKind.BorrowMut => borrowed = true
+                    _ => {}
+                }
+            }
+            if (
+                borrowed
+                && c.out.type_run(a.types)[0] == checked::STRING
+                && try c->engine_habits_utf8_plain(c.file.arena.operands.get(args)[1])
+                && c.out.type_run(a.types)[1] == checked::TYPE_U32
+            ) {
+                try c->engine_habits_utf8_edit(b, s.node, at, "utf8-habit", msg, text)
+            } else {
+                let hint: String = b.engine_hint()
+                let fix = "write `${text}`${hint}; the output is a mutable `String` and the code point is a `u32`"
+                c->engine_report(at, "utf8-habit", own msg, own fix)
+            }
+        }
+    }
+    return true
 }
 
 // zig: habits/utf8.zig:unary

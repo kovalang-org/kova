@@ -185,13 +185,20 @@ pub fn (c: mut Engine)->engine_empty_string(_: ast::ExprRef, _: u32) !BodyError 
 }
 
 // zig: habits/strings.zig:appendRepair
-pub fn (c: mut Engine)->engine_append_repair(_: EngineEdit) ?EngineFix!BodyError {
-    return c->unported("zig:habits/strings.zig:appendRepair")
+pub fn (c: mut Engine)->engine_append_repair(edit: EngineEdit) ?EngineFix!BodyError {
+    if !try c->engine_check_append(edit) {
+        return null
+    }
+    return try c->fix_of(edit.clone())
 }
 
 // zig: habits/strings.zig:checkAppend
-pub fn (c: mut Engine)->engine_check_append(_: EngineEdit) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:checkAppend")
+pub fn (c: mut Engine)->engine_check_append(edit: EngineEdit) bool!BodyError {
+    return (
+        !c.ctx.diagnostic_trial
+        && try c->engine_can_check_repair()
+        && (try c->engine_check_repair(edit.text, edit)) == null
+    )
 }
 
 // zig: habits/strings.zig:appendHabit
@@ -252,12 +259,76 @@ pub fn (c: mut Engine)->engine_append_habit(e: ast::ExprRef, missing: String) bo
 
 // zig: habits/strings.zig:assignJoin
 pub fn (c: mut Engine)->engine_assign_join(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
+    e: ast::ExprRef,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+    t: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:assignJoin")
+    let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+    if current == null {
+        return false
+    }
+    let stmt: ast::Stmt = c.file.arena.all_statements()[usize(current.index)]
+    let a: ast::Assign
+    match stmt {
+        ast::Stmt.Assign => a = stmt.value
+        _ => return false
+    }
+    if parser::strip_parens(a.value, c.file.arena) != e {
+        return false
+    }
+    let dest: ?ast::ExprRef = try c->engine_self_join(a)
+    if dest == null {
+        return false
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(e).kind
+    let at: u32
+    match kind {
+        ast::ExprKind.Binary => at = kind.op_start
+        _ => panic("expected a string addition")
+    }
+    let message = "`+` doesn't join strings: extend the existing `String` with `append`"
+    let start: u32 = c.file.arena.expr(a.target).start
+    let end: u32 = c.file.arena.expr(a.value).end
+    let text: ?String = try c->engine_append_text(dest, r, t)
+    if text != null {
+        let edit = EngineEdit{ start: start, end: end, text: own text, .. }
+        let fix: ?EngineFix = try c->engine_append_repair(edit)
+        if fix != null {
+            c->engine_report_fix(at, "string-join", own message, own fix)
+            return true
+        }
+    }
+    if c.rows.loops.rows.len() != 0 {
+        let empty = "${c.engine_source(dest)}->append(\"\")"
+        if try c->engine_check_append(EngineEdit{ start: start, end: end, text: empty, .. }) {
+            c->engine_report(
+                at,
+                "string-join",
+                own message,
+                "to append to a writable `String`, compute the text first, cloning it if it borrows the destination, then use `out->append(text)`",
+            )
+            return true
+        }
+    }
+    if a.target.whole_write(c.file.arena) == null {
+        let k: ast::ExprKind = c.file.arena.expr(dest).kind
+        match k {
+            ast::ExprKind.Name => {
+                let name: String = c.src.spelling(k.text)
+                let i: ?u32 = c.engine_find_local(name)
+                if i != null {
+                    let local: EngineLocal = c.rows.locals.rows[usize(i)]
+                    if c.engine_mut_param(local) || c.engine_writable(local) {
+                        try c->engine_report_join(at, start, end, "${name}.* = ", l, r)
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
 }
 
 // zig: habits/strings.zig:selfJoin
@@ -313,11 +384,27 @@ fn (c: mut Engine)->engine_stable_place(e: ast::ExprRef) bool {
 
 // zig: habits/strings.zig:appendText
 pub fn (c: mut Engine)->engine_append_text(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
+    dest: ast::ExprRef,
+    value: ast::ExprRef,
+    t: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:habits/strings.zig:appendText")
+    let x: ast::ExprRef = parser::strip_parens(value, c.file.arena)
+    let source: String = c.engine_source(value).clone()
+    var separate: bool = t != checked::STRING
+    if !separate {
+        let k: ast::ExprKind = c.file.arena.expr(x).kind
+        match k {
+            ast::ExprKind.Interp => separate = !try c->engine_simple_interpolation(k.pieces)
+            _ => {}
+        }
+    }
+    if separate {
+        if source.contains("\r") || source.contains("\n") {
+            return null
+        }
+        return "${c.engine_source(dest)}->append(\"\${${source}}\")"
+    }
+    return "${c.engine_source(dest)}->append(${source})"
 }
 
 // zig: habits/strings.zig:simpleInterpolation
@@ -577,7 +664,7 @@ pub fn (c: mut Engine)->engine_habits_strings_named(
     } else {
         ours = own named_ours
     }
-    let what: String = try c->engine_what(ours)
+    let what: String = engine_what(ours)
     let message = "${missing}: ${what}"
     if asked != null {
         let from: String
@@ -676,13 +763,43 @@ pub fn (c: mut Engine)->engine_habits_strings_known(_: String) bool!BodyError {
 }
 
 // zig: habits/strings.zig:what
-pub fn (c: mut Engine)->engine_what(_: String) String!BodyError {
-    return c->unported("zig:habits/strings.zig:what")
+fn engine_what(name: String) String {
+    match name {
+        "index_of" => {
+            return "where the first match of a part starts in a string is `index_of`, null where there is none"
+        }
+        "last_index_of" => {
+            return "where the last match of a part starts in a string is `last_index_of`, null where there is none"
+        }
+        "contains" => return "whether a string holds a part is `contains`"
+        "starts_with" => return "whether a string starts with a part is `starts_with`"
+        "ends_with" => return "whether a string ends with a part is `ends_with`"
+        "cut" => {
+            return "a string's text before and after the first separator is `cut`, null where there is none"
+        }
+        "cut_last" => {
+            return "a string's text before and after the last separator is `cut_last`, null where there is none"
+        }
+        "trim_start" => return "a string without whitespace at its start is `trim_start`"
+        "trim_end" => return "a string without whitespace at its end is `trim_end`"
+        "trim" => return "a string without whitespace at either end is `trim`"
+        "trim_prefix" => return "a string without a part at its start, once, is `trim_prefix`"
+        "trim_suffix" => return "a string without a part at its end, once, is `trim_suffix`"
+        "replace_all" => {
+            return "a string with every match of a part replaced is `replace_all`; one match is `cut` and interpolation"
+        }
+        "repeat" => return "a string written `n` times is `repeat`"
+        _ => panic("expected a string operation")
+    }
 }
 
 // zig: habits/strings.zig:textOf
-pub fn (c: mut Engine)->engine_text_of(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:habits/strings.zig:textOf")
+pub fn (c: mut Engine)->engine_text_of(arg: ast::ExprRef) String!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+    match c.file.arena.expr(inner).kind {
+        ast::ExprKind.Char => return try c->engine_char_string(inner)
+        _ => return c.engine_source(arg).clone()
+    }
 }
 
 // zig: habits/strings.zig:goStrings
@@ -757,7 +874,7 @@ fn (c: mut Engine)->engine_case_fix(
         wants = 1
     }
     if c.out.text_run(texts).len() != wants {
-        let hint: String = try c->engine_habit_module_hint(bind)
+        let hint: String = bind.engine_hint()
         c->engine_report(
             at,
             "unknown-function",
@@ -884,7 +1001,7 @@ pub fn (c: mut Engine)->engine_ascii_fix(
     }
     let bind: FixModule = try c.engine_fix_module(m)
     if texts.len() != wants {
-        let hint: String = try c->engine_habit_module_hint(bind)
+        let hint: String = bind.engine_hint()
         c->engine_report(
             at,
             "unknown-function",

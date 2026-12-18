@@ -1,6 +1,7 @@
 import kova_selfhost::ast
 import kova_selfhost::parser
 import kova_selfhost::checked
+import kova_selfhost::diag
 
 // zig: habits/process.zig:ioOf
 pub fn (c: mut Engine)->engine_habits_process_io_of(
@@ -38,8 +39,39 @@ pub fn (c: mut Engine)->engine_shell_call(
 }
 
 // zig: habits/process.zig:commandCall
-pub fn (c: mut Engine)->engine_command_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/process.zig:commandCall")
+pub fn (c: mut Engine)->engine_command_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let missing: String = try c->engine_shape_missing(s)
+    let message = "${missing}: a program is run by a `process::Command`, plain data, and its `run`, which waits for its end and keeps what it wrote: `out.stdout`, `out.stderr`, and how it ended, `out.exit`"
+    let text: ?String = try c->engine_command_text(args, a.texts, a.types, false)
+    if text == null {
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            own message,
+            "write `process::Command.new(program, [arg, …])`, then `try command.run(process::Stdin.Empty, io)`",
+        )
+        return true
+    }
+    let node: ast::Expr = c.file.arena.expr(s.node)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own text,
+        import_: "std::process",
+        note: ", then `try command.run(process::Stdin.Empty, io)`",
+        ..
+    }
+    try c->engine_report_edit(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        own message,
+        own edit,
+    )
+    return true
 }
 
 // zig: habits/process.zig:rustPath
@@ -49,11 +81,14 @@ pub fn (c: Engine).engine_habits_process_rust_path(s: HabitShape, t: String) boo
 }
 
 // zig: habits/process.zig:rustCommandCall
-pub fn (c: mut Engine)->engine_rust_command_call(s: HabitShape) bool!BodyError {
+pub fn (c: mut Engine)->engine_rust_command_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
     if !c.engine_habits_process_rust_path(s, "Command") {
         return false
     }
-    return try c->engine_command_call(s)
+    return try c->engine_command_call(s, args)
 }
 
 // zig: habits/process.zig:runCall
@@ -181,13 +216,86 @@ pub fn (c: mut Engine)->engine_environ_field_habit(e: ast::ExprRef) bool!BodyErr
 
 // zig: habits/process.zig:argsHabit
 pub fn (c: mut Engine)->engine_args_habit(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: String,
-    _: bool,
+    e: ast::ExprRef,
+    at: u32,
+    code: String,
+    written: String,
+    node: bool,
 ) !BodyError {
-    return c->unported("zig:habits/process.zig:argsHabit")
+    let offset: String
+    if node {
+        offset = ", so Node's `process.argv[2]`, the first after the script's name, is `args[1]`"
+    } else {
+        offset = ""
+    }
+    let message = "there is no `${written}`: the command line is `main`'s parameter `args: []String`, the program's name first${offset}"
+    let main: bool = c.input.is_main
+    let i: ?u32 = c.engine_find_local("args")
+    let has: bool
+    if i != null {
+        let t: checked::Type = c.rows.locals.rows[usize(i)].type
+        has = c.engine_types_is_strings(t)
+    } else {
+        has = false
+    }
+    if !node {
+        let expr: ast::Expr = c.file.arena.expr(e)
+        if has {
+            return try c->engine_report_edit(
+                at,
+                code.clone(),
+                own message,
+                EngineEdit.of(expr, "args"),
+            )
+        }
+        if main {
+            let h: ?EngineHeader = c.engine_current_header()
+            if h != null {
+                let d: ?ast::FnHeader = h.decl
+                if d != null {
+                    var taken = false
+                    for p in d.params {
+                        if p.name.text(c.src) == "args" {
+                            taken = true
+                            break
+                        }
+                    }
+                    if !taken {
+                        let pos: u32
+                        let text: String
+                        if d.params.len() > 0 {
+                            pos = d.params[0].name.start
+                            text = "args: []String, "
+                        } else {
+                            pos = h.io.start
+                            text = "args: []String"
+                        }
+                        var edit = EngineEdit{
+                            start: expr.start,
+                            end: expr.end,
+                            text: "args",
+                            note: ", and take `args: []String` first on `main`",
+                            ..
+                        }
+                        edit.also->push(diag::Piece{ start: pos, end: pos, text: own text, .. })
+                        return try c->engine_report_edit(at, code.clone(), own message, own edit)
+                    }
+                }
+            }
+        }
+    }
+    let fix: String
+    if has {
+        fix = "read `args`, one place lower than Node's, as `args[1]` for `process.argv[2]`"
+    } else if main {
+        fix = "read `args`, declaring it first on `main`, as in `fn main(args: []String, io: std::Io)`"
+    } else if !c.input.fact_key.test_ {
+        let name: String = try c->engine_named(EngineSignature.Current)
+        fix = "take `args: []String` as a parameter of `${name}`, and pass it `main`'s, declared first on `main`, as in `fn main(args: []String, io: std::Io)`"
+    } else {
+        fix = "a test has no command line: give the function it tests a parameter `args: []String`, and pass it the arguments to test"
+    }
+    c->engine_report(at, code.clone(), own message, own fix)
 }
 
 // zig: habits/process.zig:argsCall

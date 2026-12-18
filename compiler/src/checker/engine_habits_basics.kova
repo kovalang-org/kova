@@ -1,6 +1,7 @@
 import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::parser
 
 // zig: habits/basics.zig:length
 pub fn (c: mut Engine)->engine_length(_: HabitShape) bool!BodyError {
@@ -43,8 +44,14 @@ pub fn (c: mut Engine)->engine_swap(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/basics.zig:stop
-pub fn (c: mut Engine)->engine_stop(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/basics.zig:stop")
+pub fn (c: mut Engine)->engine_stop(s: HabitShape, args: ast::Run<ast::ExprRef>) bool!BodyError {
+    let fix: ?String = c.engine_stop_fix(s.name, args)
+    if fix == null {
+        return false
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    c->engine_report(s.engine_shape_missing_at(), "unknown-function", own missing, own fix)
+    return true
 }
 
 // zig: habits/basics.zig:expectPanic
@@ -63,8 +70,71 @@ pub fn (c: mut Engine)->engine_fail_test(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/basics.zig:expectEqual
-pub fn (c: mut Engine)->engine_expect_equal(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/basics.zig:expectEqual")
+pub fn (c: mut Engine)->engine_expect_equal(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    if s.module_id == null && !c.input.scope.is_test_file {
+        if !s.name.ends_with("!") {
+            return false
+        }
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        if a.texts.count != 2 {
+            return false
+        }
+        let left: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let lt: String = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+        let l: String = try c->engine_compared(left, lt)
+        let right: ast::ExprRef = c.file.arena.operands.get(args)[1]
+        let rt: String = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
+        let r: String = try c->engine_compared(right, rt)
+        let message: String = try c->engine_shape_missing(s)
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            own message,
+            "to stop the program when two values differ, write `if ${l} != ${r} { panic(\"…\") }`, with what went wrong; in a test, write `testing::expect(${l} == ${r})`",
+        )
+        return true
+    }
+    let m: ?u32 = c.input.modules.engine_modules_find("std::testing")
+    if m == null {
+        return false
+    }
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let bind: FixModule = try c.engine_fix_module(m)
+    let missing: String = try c->engine_shape_missing(s)
+    let message = "${missing}: a value is compared with the one wanted by `testing::expect(got == want)`, and a failure shows both"
+    if a.texts.count != 2 {
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            own message,
+            "write `${bind.name}::expect(got == want)`${bind.engine_hint()}",
+        )
+        return true
+    }
+    let left: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let lt: String = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+    let l: String = try c->engine_compared(left, lt)
+    let right: ast::ExprRef = c.file.arena.operands.get(args)[1]
+    let rt: String = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
+    let r: String = try c->engine_compared(right, rt)
+    let node: ast::Expr = c.file.arena.expr(s.node)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${bind.name}::expect(${l} == ${r})",
+        import_: "std::testing",
+        ..
+    }
+    try c->engine_report_edit(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        own message,
+        own edit,
+    )
+    return true
 }
 
 // zig: habits/basics.zig:compared
@@ -73,8 +143,44 @@ pub fn (c: mut Engine)->engine_compared(_: ast::ExprRef, _: String) String!BodyE
 }
 
 // zig: habits/basics.zig:stopFix
-pub fn (c: mut Engine)->engine_stop_fix(_: String, _: ast::Run<ast::ExprRef>) ?String!BodyError {
-    return c->unported("zig:habits/basics.zig:stopFix")
+fn (c: Engine).engine_stop_fix(name: String, args: ast::Run<ast::ExprRef>) ?String {
+    let stop = "to stop the program, write `panic(\"…\")`, with what went wrong, as in `panic(\"the heap is empty\")`"
+    if name == "abort" {
+        return stop
+    }
+    if args.len() != 1 {
+        return null
+    }
+    let cond: ast::ExprRef = parser::strip_parens(c.file.arena.operands.get(args)[0], c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(cond).kind
+    match k {
+        ast::ExprKind.Bool => {
+            if !k.value {
+                return stop
+            }
+        }
+        _ => {}
+    }
+    let written: String = c.engine_source(cond)
+    let negated: String
+    match k {
+        ast::ExprKind.Name,
+        ast::ExprKind.Call,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.PathCall,
+        ast::ExprKind.Field,
+        ast::ExprKind.Bool => negated = "!${written}"
+        ast::ExprKind.Binary => {
+            let op: ?ast::BinOp = k.op.negated()
+            if op != null {
+                negated = "${c.engine_source(k.lhs)} ${op.symbol()} ${c.engine_source(k.rhs)}"
+            } else {
+                negated = "!(${written})"
+            }
+        }
+        _ => negated = "!(${written})"
+    }
+    return "to stop the program when a condition fails, write `if ${negated} { panic(\"…\") }`, with what went wrong; in a test, write `testing::expect(${written})`"
 }
 
 // zig: habits/basics.zig:swapOn

@@ -1,5 +1,6 @@
 import kova_selfhost::ast
 import kova_selfhost::diag
+import kova_selfhost::parser
 
 // zig: habits/checksum.zig:binding
 pub fn (c: mut Engine)->engine_habits_checksum_binding() FixModule!BodyError {
@@ -27,8 +28,88 @@ pub fn (c: mut Engine)->engine_one_shot(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/checksum.zig:go
-pub fn (c: mut Engine)->engine_go(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/checksum.zig:go")
+pub fn (c: mut Engine)->engine_go(s: HabitShape, args: ast::Run<ast::ExprRef>) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    if s.name == "ChecksumIEEE" {
+        return try c->engine_one_shot(s)
+    }
+    let make_table: bool = s.name == "MakeTable"
+    var polynomial: ?EngineCrcKey = null
+    for i in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        if (make_table && i == 0) || (!make_table && i == 1) {
+            let x: ast::ExprRef = a.strip_parens(c.file.arena)
+            let k: ast::ExprKind = c.file.arena.expr(x).kind
+            match k {
+                ast::ExprKind.Field => {
+                    let obj: ast::ExprKind = c.file.arena.expr(k.object).kind
+                    match obj {
+                        ast::ExprKind.Name => {
+                            if (
+                                c.src.spelling(obj.text) == "crc32"
+                                && c.engine_find_local("crc32") == null
+                                && (try c.engine_find_const("crc32")) == null
+                                && !try c->engine_written_types_names_type("crc32")
+                            ) {
+                                let name: String = k.name.text(c.src)
+                                if name == "Castagnoli" {
+                                    polynomial = EngineCrcKey.Crc32c
+                                    continue
+                                }
+                                if parser::is_one_of(name, ["IEEE", "IEEETable"]) {
+                                    polynomial = EngineCrcKey.Crc32
+                                    continue
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        try c->engine_arg_alone(a)
+    }
+    let bind: FixModule = try c->engine_habits_checksum_binding()
+    if make_table {
+        let hint: String = bind.engine_hint()
+        let fix: String
+        if polynomial != null {
+            let word: String
+            match polynomial {
+                EngineCrcKey.Crc32 => word = "crc32"
+                EngineCrcKey.Crc32c => word = "crc32c"
+            }
+            fix = "remove the table: write `${bind.name}::${word}(bytes)`${hint}"
+        } else {
+            fix = "write `${bind.name}::crc32(bytes)` for IEEE or `${bind.name}::crc32c(bytes)` for Castagnoli${hint}; other polynomials are not in `std::checksum`"
+        }
+        let missing: String = try c->engine_shape_missing(s)
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "checksum-habit",
+            "${missing}: the CRC functions choose their own tables",
+            own fix,
+        )
+    } else {
+        let fix: String = try c->engine_stream(bind, polynomial ?? EngineCrcKey.Crc32)
+        let recipe: String
+        if polynomial != null {
+            recipe = own fix
+        } else {
+            recipe = "for an IEEE table, ${fix}; use `${bind.name}::Crc32c` instead for Castagnoli; other polynomials are not in `std::checksum`"
+        }
+        let missing: String = try c->engine_shape_missing(s)
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "checksum-habit",
+            "${missing}: `new()` starts from empty bytes; a running CRC keeps its state between updates, not a seed and a table",
+            own recipe,
+        )
+    }
+    return true
 }
 
 // zig: habits/checksum.zig:hasher
@@ -75,6 +156,7 @@ pub fn (c: mut Engine)->engine_castagnoli_habit(
 }
 
 // Crc
-struct EngineCrcKey {
-    index: u32,
+enum EngineCrcKey {
+    Crc32,
+    Crc32c,
 }

@@ -5,8 +5,20 @@ import kova_selfhost::checked
 import kova_selfhost::parser
 
 // zig: habits/net.zig:netCall
-pub fn (c: mut Engine)->engine_net_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/net.zig:netCall")
+pub fn (c: mut Engine)->engine_net_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let what: String = try c->engine_shape_what(s)
+    var kind: ?EngineNetHabit = engine_net_habit_of_type(engine_path_last(s.qualifier))
+    if kind == null {
+        kind = engine_net_habit_of(s.name)
+    }
+    try c->engine_net_habit(s.at, what, kind)
+    return true
 }
 
 // zig: habits/net.zig:httpCall
@@ -30,13 +42,28 @@ pub fn (c: mut Engine)->engine_limit_reader_call(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/net.zig:failNext
-pub fn (c: mut Engine)->engine_fail_next(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/net.zig:failNext")
+pub fn (c: mut Engine)->engine_fail_next(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    if !try c->engine_is_failure_habit(s.name) {
+        return false
+    }
+    try c->engine_calls_args_alone(args)
+    let missing: String = try c->engine_shape_missing(s)
+    try c->engine_peer_habit(s.engine_shape_missing_at(), missing)
+    return true
 }
 
 // zig: habits/net.zig:isFailureHabit
-pub fn (c: mut Engine)->engine_is_failure_habit(_: String) bool!BodyError {
-    return c->unported("zig:habits/net.zig:isFailureHabit")
+pub fn (c: mut Engine)->engine_is_failure_habit(name: String) bool!BodyError {
+    if name.len() > 32 {
+        return false
+    }
+    let lower: String = ascii::lower(name)
+    return (
+        (lower.starts_with("fail") && !try c->engine_fails_test(name)) || lower.contains("inject")
+    )
 }
 
 // zig: habits/net.zig:isPeerHabit
@@ -45,18 +72,81 @@ pub fn (c: mut Engine)->engine_is_peer_habit(_: String) bool!BodyError {
 }
 
 // zig: habits/net.zig:NetHabit.of
-pub fn (c: mut Engine)->engine_net_habit_of(_: String) ?EngineNetHabit!BodyError {
-    return c->unported("zig:habits/net.zig:NetHabit.of")
+fn engine_net_habit_of(name: String) ?EngineNetHabit {
+    for word in ["listen", "listentcp", "bind", "tcplisten"] {
+        if parser::eql_loose(name, word) {
+            return EngineNetHabit.Listen
+        }
+    }
+    for word in ["connect", "dial", "dialtcp", "tcpconnect", "connecttcp", "dialtimeout"] {
+        if parser::eql_loose(name, word) {
+            return EngineNetHabit.Connect
+        }
+    }
+    if parser::eql_loose(name, "accept") {
+        return EngineNetHabit.Accept
+    }
+    return null
 }
 
 // zig: habits/net.zig:NetHabit.ofType
-pub fn (c: mut Engine)->engine_net_habit_of_type(_: String) ?EngineNetHabit!BodyError {
-    return c->unported("zig:habits/net.zig:NetHabit.ofType")
+fn engine_net_habit_of_type(name: String) ?EngineNetHabit {
+    if parser::is_one_of(name, ["TcpListener", "TCPListener", "Listener"]) {
+        return EngineNetHabit.Listen
+    }
+    if parser::is_one_of(
+        name,
+        ["TcpStream", "TCPStream", "TcpConn", "TCPConn", "Conn", "Stream", "Socket", "TcpSocket"],
+    ) {
+        return EngineNetHabit.Connect
+    }
+    return null
 }
 
 // zig: habits/net.zig:netHabit
-pub fn (c: mut Engine)->engine_net_habit(_: u32, _: String, _: ?EngineNetHabit) !BodyError {
-    return c->unported("zig:habits/net.zig:netHabit")
+pub fn (c: mut Engine)->engine_net_habit(at: u32, what: String, kind: ?EngineNetHabit) !BodyError {
+    let m: ?u32 = c.input.modules.engine_modules_find("std::net")
+    if m == null {
+        panic("expected the net module")
+    }
+    let hint: String = try c->engine_habit_import_it(m)
+    let pass: String = try c->engine_io_fix()
+    let address = "the address as one text, `\"host:port\"`, as `\"127.0.0.1:8080\"`"
+    if kind == null {
+        c->engine_report(
+            at,
+            "unknown-function",
+            "there is no `${what}`: a listener and a connection are made by functions on their types, as a file is",
+            "write `net::Listener.open(address, io)` to listen, or `net::Connection.open(address, io)` to connect, each with ${address}${hint}${pass}",
+        )
+        return
+    }
+    match kind {
+        EngineNetHabit.Listen => {
+            c->engine_report(
+                at,
+                "unknown-function",
+                "there is no `${what}`: a listener is opened by a function on its type, as a file is, at an address written as one text",
+                "write `net::Listener.open(address, io)`, with ${address}; port 0 lets the system pick one, which `listener.port()` gives${hint}${pass}",
+            )
+        }
+        EngineNetHabit.Connect => {
+            c->engine_report(
+                at,
+                "unknown-function",
+                "there is no `${what}`: a connection is opened by a function on its type, as a file is, at an address written as one text",
+                "write `net::Connection.open(address, io)`, with ${address}; it fails with a `std::IoError`, as `Refused` where nothing listens${hint}${pass}",
+            )
+        }
+        EngineNetHabit.Accept => {
+            c->engine_report(
+                at,
+                "unknown-function",
+                "there is no `${what}`: the next connection is a function of the listener",
+                "write `listener->accept(io)`, on a `net::Listener` opened with `net::Listener.open(address, io)`${hint}${pass}",
+            )
+        }
+    }
 }
 
 // zig: habits/net.zig:httpMethodOf
@@ -273,8 +363,47 @@ pub fn (c: mut Engine)->engine_http_habit(
 }
 
 // zig: habits/net.zig:cookieField
-pub fn (c: mut Engine)->engine_cookie_field(_: checked::Type, _: ast::Name) bool!BodyError {
-    return c->unported("zig:habits/net.zig:cookieField")
+pub fn (c: mut Engine)->engine_cookie_field(ty: checked::Type, name: ast::Name) bool!BodyError {
+    if !try c.engine_is_std_type(ty, "http::Cookie") {
+        return false
+    }
+    let fields: [_][3]String = [
+        ["Name", "name", ""],
+        ["Value", "value", ""],
+        ["Path", "path", ""],
+        ["Domain", "domain", ""],
+        ["HttpOnly", "http_only", ""],
+        ["Secure", "secure", ""],
+        [
+            "MaxAge",
+            "max_age",
+            "write a duration, as in `max_age: 30s`, or omit it with `..` for a session cookie",
+        ],
+        [
+            "SameSite",
+            "same_site",
+            "write a variant, as in `same_site: http::SameSite.Strict`, or omit it with `..` for Lax",
+        ],
+    ]
+    for f in fields {
+        if name.text(c.src) != f[0] {
+            continue
+        }
+        let message = "`http::Cookie` has `${f[1]}`, not `${f[0]}`"
+        if f[2].len() != 0 {
+            c->engine_report(name.start, "unknown-field", own message, f[2].clone())
+        } else {
+            let edit = EngineEdit{
+                start: name.start,
+                end: name.start + u32(name.text(c.src).len()),
+                text: f[1].clone(),
+                ..
+            }
+            try c->engine_report_edit(name.start, "unknown-field", own message, own edit)
+        }
+        return true
+    }
+    return false
 }
 
 // zig: habits/net.zig:httpMethodHabit

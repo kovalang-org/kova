@@ -15,8 +15,53 @@ pub fn (c: mut Engine)->engine_moved_type(_: String) ?EngineMovedTypeResultKey!B
 }
 
 // zig: habits/crypto.zig:passwordCall
-pub fn (c: mut Engine)->engine_password_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:passwordCall")
+pub fn (c: mut Engine)->engine_password_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let q: String = engine_path_last(s.qualifier)
+    let hash_call = "try crypto::hash_password(pw, io)"
+    let verify = "try crypto::verify_password(pw, stored)"
+    let advice: String
+    if q == "bcrypt" {
+        if parser::is_one_of(s.name, ["CompareHashAndPassword", "checkpw", "compare"]) {
+            advice = "check new PHC records with `${verify}`; existing bcrypt records need a separate migration verifier"
+        } else {
+            advice = "write new PHC records with `${hash_call}`, without a salt or rounds argument; existing bcrypt records need a separate migration verifier"
+        }
+    } else if q == "argon2" && s.name != "IDKey" {
+        advice = "write with `${hash_call}`, check with `${verify}` (password first, error on refusal), and check for an upgrade, not just different parameters, with `try crypto::password_needs_rehash(stored)`"
+    } else {
+        advice = "for password storage, write with `${hash_call}`; for raw key bytes in an existing protocol, std has no equivalent here"
+    }
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let m: ?u32 = c.input.modules.engine_modules_find("std::crypto")
+    if m == null {
+        panic("missing std::crypto")
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    let hint: String
+    if try c->engine_habit_imported(m) {
+        hint = ""
+    } else {
+        hint = "; add `import std::crypto`"
+    }
+    c->engine_report(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        own missing,
+        "${advice}${hint}",
+    )
+    return true
+}
+
+fn (c: mut Engine)->engine_habit_imported(_: u32) bool!BodyError {
+    return c->unported("zig:tables.zig:FileScope.imported")
 }
 
 // zig: habits/crypto.zig:constantTimeCall
@@ -227,7 +272,7 @@ fn (c: mut Engine)->engine_named_hash_call(
     let crypto: FixModule = try c.engine_fix_module(m)
     let at: u32 = s.engine_shape_missing_at()
     if args.len() != 1 {
-        let hint: String = try c->engine_habit_module_hint(crypto)
+        let hint: String = crypto.engine_hint()
         c->engine_report(
             at,
             "unknown-function",
@@ -241,7 +286,7 @@ fn (c: mut Engine)->engine_named_hash_call(
     let note = ", a `[${size}]u8`, which `List<u8>.from(…)` makes a list where one is needed"
     let node: ast::Expr = c.file.arena.expr(s.node)
     let replacement = diag::Piece{ start: node.start, end: node.end, text: text.clone(), .. }
-    let line: ?String = try c->engine_habit_import_line(crypto)
+    let line: ?String = crypto.engine_import_line()
     if line != null {
         let swap: ?EngineHabitImportSwap = try c->engine_habit_replace_unused_import(
             replacement,

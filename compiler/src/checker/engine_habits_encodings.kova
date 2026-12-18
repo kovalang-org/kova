@@ -234,7 +234,7 @@ pub fn (c: mut Engine)->engine_habits_encodings_report(
     let input: String = arg.clone() ?? own fallback
     let ordinary = "${bind.name}::${name}(${input})"
     let msg = "${missing}: ${action} lives in `${path}`"
-    let hint: String = try c->engine_habit_module_hint(bind)
+    let hint: String = bind.engine_hint()
     let node: ast::Expr = c.file.arena.expr(e)
     match j.mode {
         EngineEncodingMode.RawStd => {
@@ -261,7 +261,7 @@ pub fn (c: mut Engine)->engine_habits_encodings_report(
             let ascii: FixModule = try c.engine_fix_module(a)
             let text = "${ascii.name}::upper(${ordinary})"
             if arg == null || (bind.import_line != null && ascii.import_line != null) {
-                let extra: String = try c->engine_habit_module_hint(ascii)
+                let extra: String = ascii.engine_hint()
                 c->engine_report(at, "encoding-habit", own msg, "write `${text}`${hint}${extra}")
             } else {
                 let needed: String
@@ -311,7 +311,7 @@ pub fn (c: mut Engine)->engine_habits_encodings_report(
                 text: ordinary.clone(),
                 ..
             }
-            let line: ?String = try c->engine_habit_import_line(bind)
+            let line: ?String = bind.engine_import_line()
             if line != null {
                 let swap: ?EngineHabitImportSwap = try c->engine_habit_replace_unused_import(
                     replacement,
@@ -333,10 +333,6 @@ pub fn (c: mut Engine)->engine_habits_encodings_report(
             try c->engine_report_edit(at, "encoding-habit", own msg, own edit)
         }
     }
-}
-
-fn (c: mut Engine)->engine_habit_import_line(_: FixModule) ?String!BodyError {
-    return c->unported("zig:tables.zig:FixModule.importLine")
 }
 
 struct EngineHabitImportSwap {
@@ -527,8 +523,39 @@ pub fn (c: mut Engine)->engine_digest_text(e: ast::ExprRef, t: checked::Type) bo
 }
 
 // zig: habits/encodings.zig:literalHex
-pub fn (c: mut Engine)->engine_literal_hex(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/encodings.zig:literalHex")
+pub fn (c: mut Engine)->engine_literal_hex(a: EngineHabitArgs) bool!BodyError {
+    if a.args.len() != 1 {
+        return false
+    }
+    let written: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
+    let arg: ast::ExprRef = parser::strip_parens(written, c.file.arena)
+    let node: ast::Expr = c.file.arena.expr(arg)
+    let n: ast::ExprKind = node.kind
+    match n {
+        ast::ExprKind.Int => {
+            if n.c != null {
+                return false
+            }
+            let x: String = c.engine_source(written)
+            let value: String
+            if !n.negative {
+                value = "u64(${x})"
+            } else if n.magnitude <= (u64(1) << 63) {
+                value = "u64.wrap(i64(${x}))"
+            } else {
+                c->engine_report(
+                    node.start,
+                    "hex-integer",
+                    "`hex::encode` takes bytes; an integer is written in hex by interpolation",
+                    "interpolate an integer that fits a type, as `\"\${u64(42):x}\"`; this number is below `i64.MIN`",
+                )
+                return true
+            }
+            try c->engine_report_integer(a.e, arg, value, 16)
+            return true
+        }
+        _ => return false
+    }
 }
 
 // zig: habits/encodings.zig:integerHex
@@ -605,12 +632,36 @@ pub fn (c: mut Engine)->engine_report_integer(
 
 // zig: habits/encodings.zig:formatHex
 pub fn (c: mut Engine)->engine_format_hex(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: u32,
-    _: u32,
+    e: ast::ExprRef,
+    t: checked::Type,
+    at: u32,
+    end: u32,
 ) bool!BodyError {
-    return c->unported("zig:habits/encodings.zig:formatHex")
+    if !c.engine_byte_run(t) {
+        return false
+    }
+    let path: String = EngineCodecKey.Hex.engine_codec_path()
+    let m: ?u32 = c.input.modules.engine_modules_find(path)
+    if m == null {
+        panic("expected the hex module")
+    }
+    let hex: FixModule = try c.engine_fix_module(m)
+    let edit = EngineEdit{
+        start: c.file.arena.expr(e).start,
+        end: end,
+        text: "${hex.name}::encode(${c.engine_source(e)})",
+        import_: own path,
+        lead: "interpolate the result of ",
+        note: " inside `\${…}`",
+        ..
+    }
+    try c->engine_report_edit(
+        at,
+        "hex-bytes",
+        "`x` writes one unsigned integer in hex; bytes are written two digits at a time by `hex::encode`",
+        own edit,
+    )
+    return true
 }
 
 // Codec

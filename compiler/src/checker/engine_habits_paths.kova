@@ -1,7 +1,9 @@
 import std
+import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::lexer
+import kova_selfhost::parser
 
 // zig: habits/paths.zig:Ours.what
 pub fn (c: mut Engine)->engine_ours_what(_: EngineOursKey) String!BodyError {
@@ -268,21 +270,32 @@ pub fn (c: mut Engine)->engine_dotted_extension(
 }
 
 // zig: habits/paths.zig:ioOf
-pub fn (c: mut Engine)->engine_io_of(
-    _: checked::Run<checked::Text>,
-    _: checked::Run<checked::Type>,
-) ?String!BodyError {
-    return c->unported("zig:habits/paths.zig:ioOf")
+pub fn (c: Engine).engine_io_of(
+    texts: checked::Run<checked::Text>,
+    types: checked::Run<checked::Type>,
+) ?String {
+    for i, t in c.out.type_run(types) {
+        let cap: ?EngineCapability = c.engine_types_capability(t)
+        if cap != null {
+            match cap {
+                EngineCapability.Io => {
+                    return String.over(c.out.text(c.out.text_run(texts)[i])).clone()
+                }
+                _ => {}
+            }
+        }
+    }
+    return null
 }
 
 // zig: habits/paths.zig:pathOfArgs
-pub fn (c: mut Engine)->engine_path_of_args(
+pub fn (c: Engine).engine_path_of_args(
     texts: checked::Run<checked::Text>,
     types: checked::Run<checked::Type>,
-) ?String!BodyError {
+) ?String {
     for i in 0..<c.out.type_run(types).len() {
         let t: checked::Type = c.out.type_run(types)[i]
-        if try c->engine_habit_capability(t) == null {
+        if c.engine_types_capability(t) == null {
             return String.over(c.out.text(c.out.text_run(texts)[i])).clone()
         }
     }
@@ -345,20 +358,57 @@ pub fn (c: mut Engine)->engine_abs_call(shape: HabitShape) bool!BodyError {
     let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
     let at: u32 = s.engine_shape_missing_at()
     let missing: String = try c->engine_shape_missing(s)
-    let p: ?String = try c->engine_path_of_args(a.texts, a.types)
-    let cap: ?String = try c->engine_io_of(a.texts, a.types)
+    let p: ?String = c.engine_path_of_args(a.texts, a.types)
+    let cap: ?String = c.engine_io_of(a.texts, a.types)
     return try c->engine_abs_fix(s.node, at, missing, p, cap)
 }
 
 // zig: habits/paths.zig:absFix
 pub fn (c: mut Engine)->engine_abs_fix(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: ?String,
-    _: ?String,
+    e: ast::ExprRef,
+    at: u32,
+    missing: String,
+    p: ?String,
+    x: ?String,
 ) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:absFix")
+    let f: ?u32 = c.input.modules.engine_modules_find("std::fs")
+    if f == null {
+        panic("expected the fs module")
+    }
+    let fs: FixModule = try c.engine_fix_module(f)
+    let m: ?u32 = c.input.modules.engine_modules_find("std::path")
+    if m == null {
+        panic("expected the path module")
+    }
+    let path: FixModule = try c.engine_fix_module(m)
+    let cap: String = x.clone() ?? "io"
+    let cwd = "${fs.name}::cwd(${cap})"
+    let message = "${missing}: a path is made absolute by resolving it against the working directory, `path::resolve(p, cwd)`, where `cwd` is `fs::cwd(io)`"
+    let given: String = p.clone() ?? "p"
+    if try c->engine_may_try_io() {
+        let ref: ast::ExprRef = try c->engine_replace_tried_call(e)
+        let target: ast::Expr = c.file.arena.expr(ref)
+        let edit = EngineEdit{
+            start: target.start,
+            end: target.end,
+            text: "${path.name}::resolve(${given}, try ${cwd})",
+            import_: "std::path",
+            import_also: "std::fs",
+            io: x == null,
+            fails: true,
+            ..
+        }
+        let fix: EngineFix = try c->engine_fix_if(p != null, own edit)
+        c->engine_report_fix(at, "unknown-function", own message, own fix)
+    } else {
+        c->engine_report(
+            at,
+            "unknown-function",
+            own message,
+            "bind and test the error of `${cwd}`, then write `${path.name}::resolve(${given}, cwd)` with the working directory it gives${path.engine_hint()}${fs.engine_hint()}",
+        )
+    }
+    return true
 }
 
 // zig: habits/paths.zig:diskOf
@@ -376,13 +426,13 @@ pub fn (c: mut Engine)->engine_disk_of(e: ast::ExprRef, t: checked::Type) bool!B
                 return false
             }
             let a: EngineArgsAlone = try c->engine_calls_args_alone(call.args)
-            let x: ?String = try c->engine_io_of(a.texts, a.types)
+            let x: ?String = c.engine_io_of(a.texts, a.types)
             let missing = "a `String` has no `${name}()`"
             let p: String = c.engine_source(call.object)
             if job != null {
                 var paths: [_]checked::Text = [c.out->intern(p), checked::EMPTY_TEXT]
                 var types: [_]checked::Type = [checked::STRING, checked::ERR]
-                let given: usize = try c->engine_paths_of_args(
+                let given: usize = c.engine_paths_of_args(
                     a.texts,
                     a.types,
                     mut paths[1..],
@@ -526,24 +576,79 @@ pub fn (c: mut Engine)->engine_name_job_on_string(name: String) ?EngineNameJobKe
 }
 
 // zig: habits/paths.zig:NameJob.what
-pub fn (c: mut Engine)->engine_name_job_what(_: EngineNameJobKey) String!BodyError {
-    return c->unported("zig:habits/paths.zig:NameJob.what")
+fn (job: EngineNameJobKey).engine_name_job_what() String {
+    match job {
+        EngineNameJobKey.Exists => {
+            return "whether something is at a path is `fs::stat(p, io)`, null where nothing is there; a permission refused stays an error, where `exists` reads it as nothing there"
+        }
+        EngineNameJobKey.IsFile, EngineNameJobKey.IsDir => {
+            return "what is at a path is `fs::stat(p, io)`, through links, with its `kind`; null where nothing is there"
+        }
+        EngineNameJobKey.NotExist => {
+            return "a question about a path gives null where nothing is there, and an action promises the state it leaves, so no error says nothing is there: `fs::stat(p, io)` asks"
+        }
+        EngineNameJobKey.Stat => {
+            return "what is at a path is `fs::stat(p, io)`, through links: its kind, size and mode; null where nothing is there"
+        }
+        EngineNameJobKey.Readdir => {
+            return "what a directory holds is `fs::readdir(dir, io)`, sorted, each entry with its kind; null where nothing is there"
+        }
+        EngineNameJobKey.Mkdir => {
+            return "a directory is made with `fs::mkdir(p, io)`, with each missing one above it; one already there is success"
+        }
+        EngineNameJobKey.Remove => {
+            return "a file, a link or an empty directory is removed with `fs::remove(p, io)`; nothing there is success"
+        }
+        EngineNameJobKey.RemoveTree => {
+            return "a directory and everything under it is removed with `fs::remove_tree(p, io)`, never through a link; nothing there is success"
+        }
+        EngineNameJobKey.Rename => {
+            return "a name is changed with `fs::rename(from, to, io)`, POSIX's `rename`"
+        }
+        EngineNameJobKey.Walk => {
+            return "a directory walk is stepped with `next` because it can fail partway"
+        }
+        EngineNameJobKey.Glob => {
+            return "there is no glob; list one directory with `fs::readdir`, or walk a tree with `fs::Walk`"
+        }
+        EngineNameJobKey.Symlink => {
+            return "a link is made with `fs::symlink(target, p, io)`, the target first, stored as given; the same link already there is success"
+        }
+        EngineNameJobKey.Readlink => {
+            return "where a link leads is `fs::readlink(p, io)`, one step, null where `p` is no link or nothing is there"
+        }
+        EngineNameJobKey.Lstat => {
+            return "what is at a path itself, a link not followed, is `fs::lstat(p, io)`: a link's kind is `fs::Kind.Symlink`; null where nothing is there"
+        }
+        EngineNameJobKey.SameFile => {
+            return "whether two paths name one file is `fs::same_file(a, b, io)`, through links: the same device and inode, false where either names nothing"
+        }
+        EngineNameJobKey.Chmod => {
+            return "the permission bits are set with `fs::chmod(p, mode, io)`, through links, the mode written in octal, as `0o644`"
+        }
+        EngineNameJobKey.Mkdtemp => {
+            return "a new temporary directory is made with `fs::mkdtemp(io)`, `0o700`, under `$TMPDIR` or `/tmp`, which gives its path; the program removes it, `fs::remove_tree(dir, io)`"
+        }
+        EngineNameJobKey.SetMtime => {
+            return "a modification time is set with `fs::set_mtime(p, mtime, io)`, through links, a `std::Timestamp`, which `fs::stat` gives back as `mtime`; the access time stays as it was"
+        }
+    }
 }
 
 // zig: habits/paths.zig:pathsOfArgs
-pub fn (c: mut Engine)->engine_paths_of_args(
+pub fn (c: Engine).engine_paths_of_args(
     texts: checked::Run<checked::Text>,
     types: checked::Run<checked::Type>,
     out: mut []checked::Text,
     out_types: mut []checked::Type,
-) usize!BodyError {
+) usize {
     var n: usize = 0
     for i in 0..<c.out.type_run(types).len() {
         if n == out.len() {
             break
         }
         let t: checked::Type = c.out.type_run(types)[i]
-        if try c->engine_habit_capability(t) != null {
+        if c.engine_types_capability(t) != null {
             continue
         }
         out[n] = c.out.text_run(texts)[i]
@@ -564,13 +669,13 @@ pub fn (c: mut Engine)->engine_names_call(
         panic("expected a path name job")
     }
     if job == EngineNameJobKey.Walk {
-        return try c->engine_walk_call(s)
+        return try c->engine_walk_call(s, args)
     }
     let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
     var paths = [2]checked::Text.filled(checked::EMPTY_TEXT)
     var types = [2]checked::Type.filled(checked::VOID)
-    let given: usize = try c->engine_paths_of_args(a.texts, a.types, mut paths, mut types)
-    let cap: ?String = try c->engine_io_of(a.texts, a.types)
+    let given: usize = c.engine_paths_of_args(a.texts, a.types, mut paths, mut types)
+    let cap: ?String = c.engine_io_of(a.texts, a.types)
     let missing: String = try c->engine_shape_missing(s)
     return try c->engine_name_fix(
         s.node,
@@ -585,27 +690,160 @@ pub fn (c: mut Engine)->engine_names_call(
 }
 
 // zig: habits/paths.zig:walkCall
-pub fn (c: mut Engine)->engine_walk_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:walkCall")
+pub fn (c: mut Engine)->engine_walk_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    var roots: [_]checked::Text = [checked::EMPTY_TEXT]
+    var types: [_]checked::Type = [checked::VOID]
+    let given: usize = c.engine_paths_of_args(a.texts, a.types, mut roots, mut types)
+    let root: String
+    if given != 0 && types[0] == checked::STRING {
+        root = String.over(c.out.text(roots[0])).clone()
+    } else {
+        root = "root"
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    let what: String = EngineNameJobKey.Walk.engine_name_job_what()
+    let cap: ?String = c.engine_io_of(a.texts, a.types)
+    let fix: String = try c->engine_walk_advice(s.node, root, cap)
+    c->engine_report(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        "${missing}: ${what}",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/paths.zig:walkAdvice
 pub fn (c: mut Engine)->engine_walk_advice(
-    _: ast::ExprRef,
-    _: String,
-    _: ?String,
+    e: ast::ExprRef,
+    root: String,
+    x: ?String,
 ) String!BodyError {
-    return c->unported("zig:habits/paths.zig:walkAdvice")
+    let m: ?u32 = c.input.modules.engine_modules_find("std::fs")
+    if m == null {
+        panic("expected the fs module")
+    }
+    let fs: FixModule = try c.engine_fix_module(m)
+    let cap: String = x.clone() ?? "io"
+    let form: ?EngineLoopForm = c.ctx.form
+    let item: String
+    if form != null && form.call == e {
+        item = String.over(c.out.text(form.item)).clone()
+    } else {
+        item = "e"
+    }
+    let base: String
+    if item.starts_with("walk") {
+        base = "entries"
+    } else {
+        base = "walk"
+    }
+    let walk: String = try c->engine_fresh_named(base)
+    let pass: bool = try c->engine_may_try_io()
+    let need: ?EngineCapability
+    if x == null {
+        need = EngineCapability.Io
+    } else {
+        need = null
+    }
+    let header: EngineHeaderEditResult = try c->engine_header_edit(need, pass)
+    let instead: ?String = header.instead
+    if instead != null {
+        return instead.clone()
+    }
+    let hint: String = fs.engine_hint()
+    if !pass {
+        return "open `${fs.name}::Walk.open(${root}, ${cap})` and step the walk with `next`, testing each result's `.error` before using its value${hint}${header.text}"
+    }
+    return "write `var ${walk} = try ${fs.name}::Walk.open(${root}, ${cap})`, then `for let ${item} = try ${walk}->next(${cap}) { … }`${hint}${header.text}"
 }
 
 // zig: habits/paths.zig:fileTimesMethod
-pub fn (c: mut Engine)->engine_file_times_method(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:fileTimesMethod")
+pub fn (c: mut Engine)->engine_file_times_method(m: EngineHabitMethod) bool!BodyError {
+    let info: TypeRow = c.input.types.row(m.s)
+    if (
+        m.on_type
+        || !c.engine_source_in_std(info.src)
+        || !parser::is_one_of(
+            info.name,
+            ["fs::FileReader", "fs::FileWriter", "fs::RandomAccessFile"],
+        )
+    ) {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    if !parser::is_one_of(name, ["set_modified", "set_times", "setTimestamps", "updateTimes"]) {
+        return false
+    }
+    for i in 0..<m.args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(m.args)[i]
+        try c->engine_arg_alone(a)
+    }
+    let what: String = EngineNameJobKey.SetMtime.engine_name_job_what()
+    let message = "`${c.input.types.row(m.s).name}` has no function `${name}`: ${what}"
+    let module: ?u32 = c.input.modules.engine_modules_find("std::fs")
+    if module == null {
+        panic("expected the fs module")
+    }
+    let fs: FixModule = try c.engine_fix_module(module)
+    c->engine_report(
+        m.name.start,
+        "unknown-function",
+        own message,
+        "set it by the file's path, `${fs.name}::set_mtime(p, mtime, io)`, `mtime` a `std::Timestamp`",
+    )
+    return true
 }
 
 // zig: habits/paths.zig:walkMethod
-pub fn (c: mut Engine)->engine_walk_method(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:walkMethod")
+pub fn (c: mut Engine)->engine_walk_method(m: EngineHabitMethod) bool!BodyError {
+    let name: String = m.name.text(c.src).clone()
+    let info: TypeRow = c.input.types.row(m.s)
+    if m.on_type || !c.engine_source_in_std(info.src) || info.name != "fs::Walk" {
+        return false
+    }
+    if !parser::is_one_of(name, ["skip", "SkipDir"]) {
+        return false
+    }
+    for i in 0..<m.args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    let message = "`fs::Walk` has no function `${name}`: skipping a directory leaves out its children, not its next sibling"
+    let text = "${c.engine_source(m.object)}->skip_children()"
+    let object: ast::ExprRef = parser::strip_parens(m.object, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(object).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let i: ?u32 = c.engine_find_local(c.src.spelling(kind.text))
+            if i != null && !c.rows.locals.rows[usize(i)].mutable {
+                c->engine_report(
+                    m.name.start,
+                    "unknown-function",
+                    own message,
+                    "keep the walk in a `var`, or borrow it `mut`, then write `${text}` just after the directory to skip",
+                )
+                return true
+            }
+        }
+        _ => {}
+    }
+    if m.args.len() == 0 {
+        let edit: EngineEdit = try c->engine_method_edit(m, text)
+        try c->engine_report_edit(m.name.start, "unknown-function", own message, own edit)
+    } else {
+        c->engine_report(
+            m.name.start,
+            "unknown-function",
+            own message,
+            "write `${text}` just after the directory to skip",
+        )
+    }
+    return true
 }
 
 // zig: habits/paths.zig:skipDirName
@@ -620,16 +858,191 @@ pub fn (c: mut Engine)->engine_replace_tried_call(_: ast::ExprRef) ast::ExprRef!
 
 // zig: habits/paths.zig:nameFix
 pub fn (c: mut Engine)->engine_name_fix(
-    _: ast::ExprRef,
-    _: String,
-    _: u32,
-    _: EngineNameJobKey,
-    _: []checked::Text,
-    _: []checked::Type,
-    _: ?String,
-    _: bool,
+    e: ast::ExprRef,
+    missing: String,
+    at: u32,
+    job: EngineNameJobKey,
+    paths: []checked::Text,
+    types: []checked::Type,
+    x: ?String,
+    rust_read_dir: bool,
 ) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:nameFix")
+    let message = "${missing}: ${job.engine_name_job_what()}"
+    let cap: String = x.clone() ?? "io"
+    let p: String
+    if paths.len() > 0 {
+        p = String.over(c.out.text(paths[0])).clone()
+    } else {
+        p = "p"
+    }
+    let m: ?u32 = c.input.modules.engine_modules_find("std::fs")
+    if m == null {
+        panic("expected the fs module")
+    }
+    let fs: FixModule = try c.engine_fix_module(m)
+    let form: ?EngineLoopForm = c.ctx.form
+    if rust_read_dir && form != null && form.call == e {
+        let advice: String = try c->engine_walk_advice(e, p, x)
+        c->engine_report(
+            at,
+            "unknown-function",
+            own message,
+            "for a tree, ${advice}; for one directory, bind `${fs.name}::readdir(${p}, ${cap})`, handle its error and check for null before looping over its entries",
+        )
+        return true
+    }
+    if job == EngineNameJobKey.Exists && try c->engine_may_try_io() {
+        let ref: ast::ExprRef = try c->engine_replace_tried_call(e)
+        let target: ast::Expr = c.file.arena.expr(ref)
+        let edit = EngineEdit{
+            start: target.start,
+            end: target.end,
+            text: "try ${fs.name}::stat(${p}, ${cap}) != null",
+            import_: "std::fs",
+            io: x == null,
+            fails: true,
+            ..
+        }
+        let fix: EngineFix = try c->engine_fix_if(paths.len() > 0, own edit)
+        c->engine_report_fix(at, "unknown-function", own message, own fix)
+        return true
+    }
+    let found: String = try c->engine_fresh_named("found")
+    let tag: String
+    match job {
+        EngineNameJobKey.Exists => tag = "exists"
+        EngineNameJobKey.IsFile => tag = "is_file"
+        EngineNameJobKey.IsDir => tag = "is_dir"
+        EngineNameJobKey.NotExist => tag = "not_exist"
+        EngineNameJobKey.Stat => tag = "stat"
+        EngineNameJobKey.Readdir => tag = "readdir"
+        EngineNameJobKey.Mkdir => tag = "mkdir"
+        EngineNameJobKey.Remove => tag = "remove"
+        EngineNameJobKey.RemoveTree => tag = "remove_tree"
+        EngineNameJobKey.Rename => tag = "rename"
+        EngineNameJobKey.Walk => tag = "walk"
+        EngineNameJobKey.Glob => tag = "glob"
+        EngineNameJobKey.Symlink => tag = "symlink"
+        EngineNameJobKey.Readlink => tag = "readlink"
+        EngineNameJobKey.Lstat => tag = "lstat"
+        EngineNameJobKey.SameFile => tag = "same_file"
+        EngineNameJobKey.Chmod => tag = "chmod"
+        EngineNameJobKey.Mkdtemp => tag = "mkdtemp"
+        EngineNameJobKey.SetMtime => tag = "set_mtime"
+    }
+    var words: ?String = null
+    match job {
+        EngineNameJobKey.Exists => {
+            words = "bind the result, `let ${found} = ${fs.name}::stat(${p}, ${cap})`, test `${found}.error` first, then test `${found} != null`"
+        }
+        EngineNameJobKey.IsFile, EngineNameJobKey.IsDir => {
+            let kind: String
+            if job == EngineNameJobKey.IsDir {
+                kind = "Dir"
+            } else {
+                kind = "File"
+            }
+            words = "bind what is there on the line before, `let ${found} = try ${fs.name}::stat(${p}, ${cap})`, then test `${found} != null && ${found}.kind == ${fs.name}::Kind.${kind}`"
+        }
+        EngineNameJobKey.NotExist => {
+            words = "ask what is there, `let ${found} = try ${fs.name}::stat(p, ${cap})`, null where nothing is"
+        }
+        EngineNameJobKey.Glob => {
+            words = "list one directory, `let entries = try ${fs.name}::readdir(dir, ${cap})`, and test each name; for a tree, open `var walk = try ${fs.name}::Walk.open(root, ${cap})`, then use `for let e = try walk->next(${cap}) { … }` and test each path"
+        }
+        EngineNameJobKey.Rename => {
+            if paths.len() < 2 {
+                words = "write `${fs.name}::rename(from, to, io)`"
+            }
+        }
+        EngineNameJobKey.Symlink => {
+            if paths.len() < 2 {
+                words = "write `${fs.name}::symlink(target, p, io)`, which makes `p` a link to `target`"
+            }
+        }
+        EngineNameJobKey.SameFile => {
+            if paths.len() < 2 || types[0] != checked::STRING || types[1] != checked::STRING {
+                words = "write `${fs.name}::same_file(a, b, ${cap})`, given the two paths"
+            }
+        }
+        EngineNameJobKey.Chmod => {
+            if paths.len() < 2 || !(types[1].is_int() || ascii::is_digit(c.out.text(paths[1])[0])) {
+                words = "write `${fs.name}::chmod(${p}, 0o644, ${cap})`, the mode in octal"
+            }
+        }
+        EngineNameJobKey.Mkdtemp => {}
+        EngineNameJobKey.SetMtime => {
+            let given: String
+            if paths.len() > 0 && types[0] == checked::STRING {
+                given = p
+            } else {
+                given = "p"
+            }
+            words = "write `${fs.name}::set_mtime(${given}, mtime, ${cap})`, `mtime` a `std::Timestamp`, as `time::now(${cap})`"
+        }
+        _ => {
+            if paths.len() == 0 {
+                words = "write `${fs.name}::${tag}(p, io)`"
+            }
+        }
+    }
+    if words != null {
+        let end: String
+        if x == null {
+            end = try c->engine_io_fix()
+        } else {
+            end = ""
+        }
+        c->engine_report(at, "unknown-function", own message, "${words}${fs.engine_hint()}${end}")
+        return true
+    }
+    let call: String
+    match job {
+        EngineNameJobKey.Rename,
+        EngineNameJobKey.Symlink,
+        EngineNameJobKey.SameFile,
+        EngineNameJobKey.Chmod => {
+            let second: String = String.over(c.out.text(paths[1]))
+            call = "${fs.name}::${tag}(${p}, ${second}, ${cap})"
+        }
+        EngineNameJobKey.Mkdtemp => call = "${fs.name}::mkdtemp(${cap})"
+        EngineNameJobKey.Mkdir => {
+            let written: String
+            if paths.len() > 1 {
+                written = String.over(c.out.text(paths[1])).clone()
+            } else {
+                written = ""
+            }
+            let mode: ?String = try c->engine_octal_mode(written, 0o777)
+            if mode != null {
+                call = "${fs.name}::mkdir_mode(${p}, ${mode}, ${cap})"
+            } else {
+                call = "${fs.name}::mkdir(${p}, ${cap})"
+            }
+        }
+        EngineNameJobKey.Readdir => call = "${fs.name}::readdir(${p}, ${cap})"
+        _ => call = "${fs.name}::${tag}(${p}, ${cap})"
+    }
+    let note: String
+    if rust_read_dir {
+        note = " for one directory; for a whole tree, open `var walk = try ${fs.name}::Walk.open(${p}, ${cap})` and use `for let e = try walk->next(${cap}) { … }`"
+    } else {
+        note = ""
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own call,
+        import_: "std::fs",
+        io: x == null,
+        note: own note,
+        ..
+    }
+    let ret: checked::Type = try c->engine_std_ret("std::fs", tag)
+    let fix: EngineFix = try c->engine_call_fix(edit, ret)
+    c->engine_report_fix(at, "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/paths.zig:octalMode
