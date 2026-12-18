@@ -1,6 +1,8 @@
 import std::testing
 import kova_selfhost::ast
+import kova_selfhost::c_table
 import kova_selfhost::checked
+import kova_selfhost::diag
 
 test "alignment visits an optional payload before its field without keeping scratch steps" {
     var c: Engine = trial_engine()
@@ -25,4 +27,62 @@ test "alignment visits an optional payload before its field without keeping scra
         ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Null },
     )
     testing::expect(!try c->engine_borrowed_bool(place, field))
+}
+
+fn node_engine() Engine!c_table::ReadError {
+    var c: Engine = trial_engine()
+    // KCR1: typedef struct node Node;
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0])
+    wire->append([1, 0, 0, 0, 4, 0, 0, 0])
+    wire->append("Node")
+    wire->append([5, 11, 0, 0, 0])
+    wire->append("struct node")
+    wire->append([53]u8.filled(0))
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let size: usize = wire.len()
+    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+    c.input.c = ForeignHeader.of(1, "sample", "sample/c.h", "c.h", null, own table)
+    for path in ["other/c.h", "sample/c.h"] {
+        let i: u32 = c.input.types.len()
+        c.input.types->append(
+            TypeRow{
+                name: "c::Node",
+                src: SourceRef.File{ index: 0 },
+                c_record: ObjectRef{ id: i },
+                ..
+            },
+        )
+        c.input.types->intern(
+            Made.ForeignRecord{ header: path.clone(), spelling: "struct node" },
+            i,
+        )
+    }
+    return c
+}
+
+test "a recursive C record reference finds the reserved row by header and spelling" {
+    var c: Engine = try node_engine()
+    let t: checked::Type = try c->engine_record_type(1, "struct node")
+    testing::expect(t == checked::Type.of_named(1))
+    testing::expect(c.input.types.len() == 2)
+}
+
+test "an exported C record uses the typedef's row and reports the written spelling" {
+    var c: Engine = try node_engine()
+    c.src = diag::Source.init("sample.kova", "c::Node c::long")
+    let exposed = ForeignExposure{
+        name: "read",
+        part: "its signature",
+        public: true,
+        header: "sample.h",
+        exported_module: true,
+    }
+    let t: checked::Type = try c->engine_written("c::Node", 0, exposed)
+    testing::expect(t == checked::Type.of_named(1))
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "c-in-export")
+    let bad: checked::Type = try c->engine_written("c::long", 8, null)
+    testing::expect(bad == checked::ERR && c.diags.items.len() == 2)
+    testing::expect(c.diags.items[1].name == "c-habit")
+    let edit: diag::Piece = c.diags.items[1].edit[0]
+    testing::expect(edit.start == 8 && edit.end == 15 && edit.text == "i64")
 }

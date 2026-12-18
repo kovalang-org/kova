@@ -4,23 +4,72 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 
 // zig: c_structs.zig:spellingOf
-pub fn (c: mut Engine)->engine_spelling_of(_: u32, _: String) ?String!BodyError {
-    return c->unported("zig:c_structs.zig:spellingOf")
+pub fn (c: Engine).engine_spelling_of(name: String) ?String {
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let td: ?u32 = h.typedefs.get(name)
+    if td != null {
+        let t: c_table::Ctype = h.table.type_at(h.table.typedefs()[usize(td)].value.type_)
+        match t {
+            c_table::Ctype.Record => return h.text(t.name)
+            _ => return null
+        }
+    }
+    for keyword in ["struct", "union"] {
+        if (
+            name.len() <= keyword.len() + 1
+            || !name.starts_with(keyword)
+            || name[keyword.len()] != '_'
+        ) {
+            continue
+        }
+        let rest: String = name[(keyword.len() + 1)..]
+        for row in h.table.records() {
+            let k: String = h.text(row.name)
+            if engine_spells(k, keyword, rest) {
+                return k
+            }
+        }
+        for row in h.table.typedefs() {
+            let t: c_table::Ctype = h.table.type_at(row.value.type_)
+            match t {
+                c_table::Ctype.Record => {
+                    let k: String = h.text(t.name)
+                    if engine_spells(k, keyword, rest) {
+                        return k
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return null
 }
 
 // zig: c_structs.zig:spells
-pub fn (c: mut Engine)->engine_spells(_: String, _: String, _: String) bool!BodyError {
-    return c->unported("zig:c_structs.zig:spells")
+fn engine_spells(k: String, keyword: String, rest: String) bool {
+    return (
+        k.len() == keyword.len() + 1 + rest.len()
+        && k.starts_with(keyword)
+        && k[keyword.len()] == ' '
+        && k.ends_with(rest)
+    )
 }
 
 // zig: c_structs.zig:shownName
-pub fn (c: mut Engine)->engine_c_structs_shown_name(_: c_table::Table, _: String) String!BodyError {
-    return c->unported("zig:c_structs.zig:shownName")
-}
-
-// zig: c_structs.zig:pointerShown
-pub fn (c: mut Engine)->engine_pointer_shown(_: c_table::Table, _: String) ?String!BodyError {
-    return c->unported("zig:c_structs.zig:pointerShown")
+fn engine_c_structs_shown_name(table: c_table::Table, spelling: String) String {
+    for row in table.typedefs() {
+        let t: c_table::Ctype = table.type_at(row.value.type_)
+        match t {
+            c_table::Ctype.Record => {
+                let name: []u8 = table.bytes(row.name)
+                if table.bytes(t.name) == spelling.bytes() && name.len() > 0 && name[0] != '_' {
+                    return "c::${String.over(name)}"
+                }
+            }
+            _ => {}
+        }
+    }
+    return "c::${spelling.replace_all(" ", "_")}"
 }
 
 // Preserve the pointer spelling alongside the reason from the same record.
@@ -35,8 +84,23 @@ pub fn (c: mut Engine)->engine_unbuilt(_: checked::Type) ?EngineUnbuilt!BodyErro
 }
 
 // zig: c_structs.zig:recordType
-pub fn (c: mut Engine)->engine_record_type(_: u32, _: String) checked::Type!BodyError {
-    return c->unported("zig:c_structs.zig:recordType")
+pub fn (c: mut Engine)->engine_record_type(_: u32, spelling: String) checked::Type!BodyError {
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let key = Made.ForeignRecord{ header: h.path.clone(), spelling: spelling.clone() }
+    let i: ?u32!RowError = c.input.types.find(key)
+    if i.error != null {
+        return BodyError.PrefixDamage
+    }
+    if i != null {
+        return checked::Type.of_named(i)
+    }
+    let name: String = engine_c_structs_shown_name(h.table, spelling)
+    return try c->engine_reserve_c_record(name)
+}
+
+// The declaration needs the current reference or generic instantiation site.
+fn (c: mut Engine)->engine_reserve_c_record(_: String) checked::Type!BodyError {
+    return c->unported("zig:types.zig:Types.spotSeen")
 }
 
 // zig: c_structs.zig:restated
@@ -142,12 +206,18 @@ pub fn (c: mut Engine)->engine_type_call(e: ast::ExprRef) ?EngineMethod!BodyErro
     }
     let t: checked::Type = try c->engine_written(written, start, null)
     if t == checked::ERR {
-        try c->engine_c_args_alone(args)
+        for j in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->engine_arg_alone(arg)
+        }
         return null
     }
     let called: String = name.text(c.src).clone()
     if called != "zero" || args.len() > 0 || arrow {
-        try c->engine_c_args_alone(args)
+        for j in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->engine_arg_alone(arg)
+        }
         let row: ?TypeRow = c.input.types.at(t)
         let first: ?String
         if row != null && row.fields.len() > 0 {
@@ -254,8 +324,31 @@ pub fn (c: mut Engine)->engine_literal(
 }
 
 // zig: c_structs.zig:oneSpace
-pub fn (c: mut Engine)->engine_one_space(_: String) String!BodyError {
-    return c->unported("zig:c_structs.zig:oneSpace")
+fn engine_one_space(line: String) String {
+    var end: usize = line.len()
+    for open in ["/*", "//"] {
+        let k: ?usize = line[..<end].index_of(open)
+        if k != null {
+            end = k
+        }
+    }
+    var out = ""
+    var i: usize = 0
+    for i < end {
+        if line[i] == ' ' || line[i] == '\t' || line[i] == '\r' {
+            i += 1
+            continue
+        }
+        let start: usize = i
+        for i < end && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' {
+            i += 1
+        }
+        if out.len() != 0 && out != "#" {
+            out->append(" ")
+        }
+        out->append(line[start..<i])
+    }
+    return out
 }
 
 // zig: c_structs.zig:borrowedBool
@@ -561,13 +654,36 @@ pub fn (c: Engine).engine_alignment_indexed(t: checked::Type) ?checked::Type {
 }
 
 // zig: c_structs.zig:itemsOff
-pub fn (c: mut Engine)->engine_items_off(_: ast::ExprRef, _: checked::ExprId) bool!BodyError {
-    return c->unported("zig:c_structs.zig:itemsOff")
+pub fn (c: mut Engine)->engine_items_off(place: ast::ExprRef, v: checked::ExprId) bool!BodyError {
+    let off: ?EngineOffAlign = try c->engine_off_align_of(v)
+    if off == null {
+        return false
+    }
+    let x: String = c.engine_source(place)
+    let dot: ?usize = x.last_index_of(".")
+    let stem: String
+    if dot != null {
+        stem = x[(dot + 1)..]
+    } else {
+        stem = "items"
+    }
+    let y: String = try c->engine_fresh_named(stem)
+    let lies: String = try c->engine_lies(off)
+    c->engine_report(
+        c.file.arena.expr(place).start,
+        "off-alignment",
+        "`${x}` is an array C put off its alignment: ${lies}, and its items are aligned to ${off.need}, so they can't be borrowed where they lie",
+        "copy it into a `var`, pass that, and assign it back: `var ${y} = ${x}`, `mut ${y}`, then `${x} = ${y}`",
+    )
+    return true
 }
 
 // zig: c_structs.zig:lies
-pub fn (c: mut Engine)->engine_lies(_: EngineOffAlign) String!BodyError {
-    return c->unported("zig:c_structs.zig:lies")
+pub fn (_: mut Engine)->engine_lies(off: EngineOffAlign) String!BodyError {
+    if off.known == 1 {
+        return "it may lie at any byte"
+    }
+    return "it lies at a multiple of ${off.known} bytes"
 }
 
 // A record's foreign field metadata is an object reference, not a field ordinal.
