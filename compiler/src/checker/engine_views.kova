@@ -1,6 +1,7 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::parser
+import kova_selfhost::diag
 
 // zig: views.zig:lastName
 pub fn (c: mut Engine)->engine_views_last_name(_: String) String!BodyError {
@@ -391,8 +392,118 @@ pub fn (c: mut Engine)->engine_name_place(
 }
 
 // zig: views.zig:writableLet
-pub fn (c: mut Engine)->engine_writable_let(_: ast::Local) checked::Stmt!BodyError {
-    return c->unported("zig:views.zig:writableLet")
+pub fn (c: mut Engine)->engine_writable_let(l: ast::Local) checked::Stmt!BodyError {
+    let name: String = l.name.text(c.src).clone()
+    if l.value == null {
+        panic("expected a writable initializer")
+    }
+    let lv: ast::Expr = c.file.arena.expr(l.value)
+    let kind: ast::ExprKind = lv.kind
+    let place: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => place = kind.value
+        _ => panic("expected a mutable borrow")
+    }
+    let inner: ast::ExprRef = place.strip_parens(c.file.arena)
+    let tn: ?ast::Name = l.type_name
+    let at: ?u32
+    if tn != null {
+        at = tn.start
+    } else {
+        at = null
+    }
+    let word: checked::Text = c.out->intern(name)
+    let how = EngineHow{
+        type_at: at,
+        arrow: false,
+        let_: word,
+        callee: c.out->intern("`let ${name}`"),
+        param: c.out->intern("its place"),
+        short: checked::EMPTY_TEXT,
+        want: checked::ERR,
+        ..
+    }
+    let declared: ?checked::Type
+    if tn != null {
+        declared = try c->engine_resolve_type(tn)
+    } else {
+        declared = null
+    }
+    try c->engine_bind_type_spelling(tn, l.name.start)
+    let written: ?EngineWritablePlace = try c->engine_writable_place(l, place, how, declared)
+    let start: u32 = c.file.arena.expr(place).start
+    if written != null && lv.start == start {
+        let annotation: ?ast::Place = l.place
+        if annotation == null {
+            panic("expected a writable type annotation")
+        }
+        let prefix: String = c.src.text[usize(l.start)..<usize(start)].clone()
+        let x: String = c.engine_source(place)
+        var fix = EngineFix{ text: "add `mut` before the place: write `${prefix}mut ${x}`", .. }
+        fix.edit->push(diag::Piece{ start: start, end: start, text: "mut ", .. })
+        c->engine_report_fix(
+            annotation.start,
+            "mut-type",
+            "`mut` in a `let`'s type needs `= mut` before its place",
+            own fix,
+        )
+    }
+    let t: checked::Type
+    if written != null {
+        t = written.type
+    } else {
+        t = checked::ERR
+    }
+    let i: u32 = try c->engine_declare(l.name, t, true, EngineDeclareKind.Local)
+    var call: ?u32 = null
+    let maybe: bool
+    if written != null {
+        call = written.call
+        if call == null {
+            call = try c->engine_handed_call(inner)
+        }
+        maybe = written.maybe
+    } else {
+        maybe = false
+    }
+    var local: EngineLocal = c.rows.locals.rows[usize(i)]
+    if written != null || (try c->engine_path_of(inner)).local != null {
+        var missing = List<u32>.new()
+        for k, y in c.rows.locals.rows[..<usize(i)] {
+            let flow: EngineFlow = c.rows.flows[usize(y.flow.index)]
+            if !y.hidden && (flow.moved != null || flow.parts.count != 0) {
+                missing->push(u32(k))
+            }
+        }
+        let subject: String = c.engine_source(inner)
+        local.binding = EngineBinding{
+            subject: c.out->intern(subject),
+            match_at: l.start,
+            call: call,
+            maybe: maybe,
+            missing: c.out->add_words(missing),
+            ..
+        }
+    }
+    local.decl_end = lv.end
+    local.bound_decl = l
+    let value: checked::ExprId
+    if written != null {
+        value = written.value
+    } else {
+        value = c->engine_err_expr()
+    }
+    local.bound = value
+    if written != null {
+        local.lies = try c->engine_without_temps(
+            written.lies,
+            EnginePath{ local: i, text: word, .. },
+        )
+        local.holds = written.holds
+        local.origin = written.origin
+    }
+    c.rows.locals->put(i, local)
+    return checked::Stmt.Local{ local: i, value: value }
 }
 
 // zig: views.zig:removePlaceMode
@@ -2349,21 +2460,166 @@ pub fn (c: mut Engine)->engine_returns_other(
 
 // zig: views.zig:borrowArg
 pub fn (c: mut Engine)->engine_borrow_arg(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: ast::ExprRef,
-    _: EngineCallParam,
-    _: String,
-    _: ?checked::Run<?checked::Type>,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    arg: ast::ExprRef,
+    p: EngineCallParam,
+    param: String,
+    bound: ?checked::Run<?checked::Type>,
 ) EngineBorrowed!BodyError {
-    return c->unported("zig:views.zig:borrowArg")
+    let node: ast::Expr = c.file.arena.expr(arg)
+    let kind: ast::ExprKind = node.kind
+    let place: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => place = kind.value
+        _ => {
+            let inner: ast::ExprRef = past_own(c.file.arena, arg)
+            let v: checked::ExprId = try c->engine_expr(inner, p.type)
+            if c.out.expr(v).type == checked::ERR || p.type == checked::ERR {
+                return EngineBorrowed.Failed
+            }
+            let path: EnginePath = try c->engine_path_of(arg)
+            let fix: EngineFix
+            if path.local != null {
+                let call: String = try c->engine_fixed_call(e, sig)
+                fix = try c->engine_mut_arg_fix(arg, path.local, call)
+            } else {
+                let name: String = try c->engine_fresh_name()
+                let t: String = c.engine_tn(p.type)
+                let x: String = c.engine_source(arg)
+                let pass: String = try c->engine_fresh_name()
+                fix = EngineFix{
+                    text: "with `mut`, the call borrows a place: hold the value in a `var` first, as in `var ${name}: ${t} = ${x}`, and pass `mut ${pass}`",
+                    ..
+                }
+            }
+            let callee: String = try c->engine_named(sig)
+            c->engine_report_fix(
+                node.start,
+                "missing-mut",
+                "`${callee}` takes ${param} as `mut`, so it may change it, and the call says so: the value is borrowed with `mut`",
+                own fix,
+            )
+            return EngineBorrowed.Failed
+        }
+    }
+    let signature: ?Callee = c.signature_callee(sig)
+    if signature == null {
+        return c->missing_callee(sig)
+    }
+    let formal: ParamType = signature.types.params[usize(p.declared.index)]
+    let owned: bool = formal.owned
+    if !formal.writable {
+        let v: checked::ExprId = try c->engine_expr(place, p.type)
+        let actual: checked::Type = c.out.expr(v).type
+        if actual == checked::ERR || p.type == checked::ERR {
+            return EngineBorrowed.Failed
+        }
+        let callee: String = try c->engine_named(sig)
+        let message: String
+        if owned {
+            message = "`${callee}` takes ${param} with `own`, so it is passed without `mut`: the value moves to the function, which with `mut` would only borrow it"
+        } else {
+            message = "`${callee}` takes ${param} read-only, so it is passed without `mut`: `mut` marks a value the call may change"
+        }
+        let consumes: bool = (
+            owned
+            && c.input.types.is_slice(p.type)
+            && c.input.types.list_item(actual) != null
+            && !c.input.types.is_slice(actual)
+        )
+        let call: String = try c->engine_fixed_call(e, sig)
+        let fix: String
+        if consumes {
+            let x: String = c.engine_source(place)
+            let t: String = c.engine_tn(actual)
+            let keep: String = try c->engine_in_call(e, arg, "mem::replace(mut ${x}, ${t}.new())")
+            fix = "write `${call}`, which consumes `${x}`; to keep `${x}`, empty: `${keep}`"
+        } else {
+            fix = "write `${call}`"
+        }
+        c->engine_report(node.start, "extra-mut", own message, own fix)
+        return EngineBorrowed.Failed
+    }
+    let at: u32 = formal.start
+    let src: SourceRef = signature.access.src
+    let short: String = signature.short.clone()
+    let callee: String = try c->engine_named(sig)
+    let how = EngineHow{
+        type_at: at,
+        type_src: src,
+        arrow: false,
+        callee: c.out->intern(callee),
+        param: c.out->intern(param),
+        short: c.out->intern(short),
+        want: p.type,
+        ..
+    }
+    if c.input.types.is_slice(p.type) {
+        return try c->engine_borrow_slice(sig, place, p, how, bound)
+    }
+    if src.in_std() {
+        try c->engine_pointers_enter(place)
+    }
+    let result: EngineBorrowed!BodyError = c->engine_borrow_arg_scoped(sig, place, how, bound)
+    if src.in_std() {
+        try c->engine_pointers_leave()
+    }
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_borrow_arg_scoped(
+    sig: EngineSignature,
+    place: ast::ExprRef,
+    initial: EngineHow,
+    bound: ?checked::Run<?checked::Type>,
+) EngineBorrowed!BodyError {
+    var how: EngineHow = initial
+    if !try c->engine_borrowable(place, how, null) {
+        return EngineBorrowed.Failed
+    }
+    let v: checked::ExprId = try c->engine_place_expr(place)
+    if bound != null {
+        let signature: ?Callee = c.signature_callee(sig)
+        if signature == null {
+            return c->missing_callee(sig)
+        }
+        let params: List<checked::Type> = signature.type_params.clone()
+        let actual: checked::Type = c.out.expr(v).type
+        if actual != checked::ERR && params.contains(how.want) {
+            let levels: checked::Run<checked::Type> = try c->engine_place_levels(v)
+            if levels.count > 1 {
+                return EngineBorrowed.Narrowed{
+                    narrowed: EngineNarrowed{ place: place, value: v, levels: levels, how: how },
+                }
+            }
+        }
+        var inferred = List<?checked::Type>.from(
+            c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
+        )
+        c.input.types.engine_unify(params, mut inferred, how.want, actual)
+        for k, t in inferred {
+            if c.rows.bounds.rows[usize(bound.start) + k] != t {
+                c.rows.bounds->put(bound.start + u32(k), t)
+            }
+        }
+        how.want = c.input.types->engine_applied(params, inferred, how.want) ?? checked::ERR
+    }
+    let result: ?EngineBorrowResult = try c->engine_borrowed_ref(place, v, how.want, how)
+    if result == null {
+        return EngineBorrowed.Failed
+    }
+    return EngineBorrowed.Borrow{ result: result }
 }
 
 // zig: views.zig:borrowSlice
 pub fn (c: mut Engine)->engine_borrow_slice(
     _: EngineSignature,
     _: ast::ExprRef,
-    _: u32,
+    _: EngineCallParam,
     _: EngineHow,
     _: ?checked::Run<?checked::Type>,
 ) EngineBorrowed!BodyError {
