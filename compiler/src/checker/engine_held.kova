@@ -289,18 +289,106 @@ pub fn (c: mut Engine)->engine_held_only(t: checked::Type) bool!BodyError {
 }
 
 // zig: held.zig:heldWhy
-pub fn (c: mut Engine)->engine_held_why(_: checked::Type) ?String!BodyError {
-    return c->unported("zig:held.zig:heldWhy")
+pub fn (c: mut Engine)->engine_held_why(t: checked::Type) ?String!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return "it is no struct"
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.param {
+        return "it is a type parameter, which may be any type"
+    }
+    if info.engine_types_is_enum() {
+        return "its variant is read by a `match`"
+    }
+    if c.engine_mutex_of(t) != null {
+        return "its data is reached by `lock`"
+    }
+    for f in info.fields {
+        if f.public {
+            return "its field `${f.name}` is read"
+        }
+    }
+    if info.fields.len() > 0 && !try c->engine_hidden(i) {
+        return "its module reads its field `${c.input.types.row(i).fields[0].name}`"
+    }
+    let named: u8 = c.input.types.row(i).std_ifaces & ~ANY_THREAD
+    for tag in 0..<STD_TAG_NAMES.len() {
+        if (named & (u8(1) << u8(tag))) != 0 {
+            let name: String = try c->engine_held_iface_name(u8(tag))
+            return "it implements `${name}`, whose functions read it"
+        }
+    }
+    let decl: u32 = c.input.types.row(i).engine_types_decl(i)
+    let short: ?String = c.input.value_fns.get(decl)
+    if short != null {
+        return "its function `${short}` reads it"
+    }
+    return null
+}
+
+fn (c: mut Engine)->engine_held_iface_name(_: u8) String!BodyError {
+    return c->unported("zig:interfaces.zig:StdIface.name")
 }
 
 // zig: held.zig:holdsHeldOnly
-pub fn (c: mut Engine)->engine_holds_held_only(_: checked::Type) bool!BodyError {
-    return c->unported("zig:held.zig:holdsHeldOnly")
+pub fn (c: mut Engine)->engine_holds_held_only(t: checked::Type) bool!BodyError {
+    var walk = EngineCleanupWalk{ .. }
+    for _ in 0..<c.input.types.len() {
+        walk.seen->push(false)
+    }
+    return try c->engine_holds_held(t, mut walk)
 }
 
+#c(blocks)
 // zig: held.zig:holdsHeld
-pub fn (c: mut Engine)->engine_holds_held(_: checked::Type, _: mut List<bool>) bool!BodyError {
-    return c->unported("zig:held.zig:holdsHeld")
+fn (c: mut Engine)->engine_holds_held(
+    t: checked::Type,
+    walk: mut EngineCleanupWalk,
+) bool!BodyError {
+    if host::stack_low() {
+        let request = EngineCleanupRequest.Held{ type: t }
+        let err: i32 = c::kova_host_fresh_stack(engine_cleanup_continue, mut c, request, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return false
+    }
+    if try c->engine_held_only(b) {
+        return true
+    }
+    let i: ?u32 = b.named_index()
+    if i == null || walk.seen[usize(i)] {
+        return false
+    }
+    walk.seen[usize(i)] = true
+    let info: TypeRow = c.input.types.row(i)
+    if c.input.types.row(info.engine_types_decl(i)).name == SLICE_DECL {
+        return false
+    }
+    for j in 0..<info.args.len() {
+        let arg: checked::Type = c.input.types.row(i).args[j]
+        if try c->engine_holds_held(arg, mut walk) {
+            return true
+        }
+    }
+    for k in 0..<c.input.types.row(i).lists() {
+        let count: usize = c.input.types.row(i).list(k).len()
+        for j in 0..<count {
+            let field: checked::Type = c.input.types.row(i).list(k)[j].type
+            if try c->engine_holds_held(field, mut walk) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 // zig: held.zig:dropsCleanup
@@ -323,9 +411,14 @@ struct EngineCleanupWalk {
     failure: ?BodyError = null,
 }
 
-struct EngineCleanupRequest {
-    type: checked::Type,
-    items: bool,
+enum EngineCleanupRequest {
+    Held {
+        type: checked::Type,
+    },
+    Cleanup {
+        type: checked::Type,
+        items: bool,
+    },
 }
 
 export fn engine_cleanup_continue(
@@ -333,7 +426,13 @@ export fn engine_cleanup_continue(
     request: EngineCleanupRequest,
     walk: mut EngineCleanupWalk,
 ) {
-    let answer: bool!BodyError = c->engine_runs_cleanup(request.type, mut walk, request.items)
+    let answer: bool!BodyError
+    match request {
+        EngineCleanupRequest.Held => answer = c->engine_holds_held(request.type, mut walk)
+        EngineCleanupRequest.Cleanup => {
+            answer = c->engine_runs_cleanup(request.type, mut walk, request.items)
+        }
+    }
     if answer.error != null {
         walk.failure = answer.error
     } else {
@@ -349,7 +448,7 @@ fn (c: mut Engine)->engine_runs_cleanup(
     items: bool,
 ) bool!BodyError {
     if host::stack_low() {
-        let request = EngineCleanupRequest{ type: t, items: items }
+        let request = EngineCleanupRequest.Cleanup{ type: t, items: items }
         let err: i32 = c::kova_host_fresh_stack(engine_cleanup_continue, mut c, request, mut walk)
         if err != 0 {
             panic("could not start a thread for a deeply nested check: ${err}")
@@ -374,8 +473,8 @@ fn (c: mut Engine)->engine_runs_cleanup(
         return false
     }
     walk.seen[usize(i)] = true
-    let d: u32 = try c->engine_held_decl(i)
     let info: TypeRow = c.input.types.row(i)
+    let d: u32 = info.engine_types_decl(i)
     let decl: String = c.input.types.row(d).name
     if decl == SLICE_DECL {
         return false
@@ -401,35 +500,16 @@ fn (c: mut Engine)->engine_runs_cleanup(
     if info.drops || info.param {
         return true
     }
-    for j in 0..<info.fields.len() {
-        let field: checked::Type = c.input.types.row(i).fields[j].type
-        if try c->engine_runs_cleanup(field, mut walk, items) {
-            return true
-        }
-    }
-    let variants: ?List<Variant> = c.input.types.row(i).variants
-    if variants != null {
-        for j in 0..<variants.len() {
-            let rows: ?List<Variant> = c.input.types.row(i).variants
-            if rows != null {
-                for k in 0..<rows[j].fields.len() {
-                    let current: ?List<Variant> = c.input.types.row(i).variants
-                    if current != null {
-                        let field: checked::Type = current[j].fields[k].type
-                        if try c->engine_runs_cleanup(field, mut walk, items) {
-                            return true
-                        }
-                    }
-                }
+    for k in 0..<c.input.types.row(i).lists() {
+        let count: usize = c.input.types.row(i).list(k).len()
+        for j in 0..<count {
+            let field: checked::Type = c.input.types.row(i).list(k)[j].type
+            if try c->engine_runs_cleanup(field, mut walk, items) {
+                return true
             }
         }
     }
     return false
-}
-
-// zig: types.zig:decl
-fn (c: mut Engine)->engine_held_decl(_: u32) u32!BodyError {
-    return c->unported("zig:types.zig:decl")
 }
 
 // Test

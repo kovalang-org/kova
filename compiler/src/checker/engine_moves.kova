@@ -314,7 +314,7 @@ fn (c: mut Engine)->move_out_since(
     errors: usize,
 ) !BodyError {
     let t: checked::Type = c.out.expr(v).type
-    let mark: ?ast::ExprRef = own_mark(c.file.arena, e)
+    let mark: ?ast::ExprRef = c.engine_own_mark(e)
     if (sink.none || t == checked::ERR) && mark != null && !c.rows.judged.contains(mark) {
         c.rows.judged->push(mark)
     }
@@ -323,7 +323,7 @@ fn (c: mut Engine)->move_out_since(
     }
     var walk = PlainWalk{ .. }
     if t != checked::ERR && c.input.types.plain_at(t, mut walk) == Plainness.Unknown {
-        let inner: ast::ExprRef = past_own(c.file.arena, e)
+        let inner: ast::ExprRef = c.engine_past_own(e)
         let view: ?checked::Run<EnginePath> = try c->engine_view_in(inner, t)
         if view == null {
             let count: usize = c.diags.items.len()
@@ -365,7 +365,7 @@ fn (c: mut Engine)->engine_take_out(
     v: checked::ExprId,
     sink: EngineSink,
 ) !BodyError {
-    let e: ast::ExprRef = past_own(c.file.arena, written)
+    let e: ast::ExprRef = c.engine_past_own(written)
     let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
     let read: checked::ExprId = c.engine_past_payload(v)
     let whole: checked::ExprId = c.engine_past_error(read)
@@ -435,14 +435,7 @@ fn (c: mut Engine)->engine_take_whole(
             match k {
                 checked::ExprKind.ListIndex => {
                     let object: checked::Type = c.out.expr(k.object).type
-                    let holder: EngineHolder
-                    if c.input.types.array_item(object) != null {
-                        holder = EngineHolder.Array
-                    } else if c.input.types.is_slice(object) {
-                        holder = EngineHolder.Slice
-                    } else {
-                        holder = EngineHolder.List
-                    }
+                    let holder: EngineHolder = try c->engine_moves_holder(object)
                     try c->engine_item_move(inner, inner, t, sink, holder)
                 }
                 _ => {}
@@ -452,6 +445,14 @@ fn (c: mut Engine)->engine_take_whole(
     }
 }
 
+fn (c: mut Engine)->engine_moves_holder(_: checked::Type) EngineHolder!BodyError {
+    return c->unported("zig:types.zig:holder")
+}
+
+fn (c: mut Engine)->engine_moves_is_slice(_: checked::Type) bool!BodyError {
+    return c->unported("zig:types.zig:isSlice")
+}
+
 // zig: moves.zig:checkMark
 fn (c: mut Engine)->engine_check_mark(
     e: ast::ExprRef,
@@ -459,7 +460,7 @@ fn (c: mut Engine)->engine_check_mark(
     sink: EngineSink,
     errors: usize,
 ) !BodyError {
-    let mark: ?ast::ExprRef = own_mark(c.file.arena, e)
+    let mark: ?ast::ExprRef = c.engine_own_mark(e)
     if mark != null {
         try c->engine_judge(mark)
     }
@@ -498,7 +499,7 @@ fn (c: mut Engine)->engine_check_mark(
     if mark == null {
         return
     }
-    let value: ast::ExprRef = past_own(c.file.arena, e)
+    let value: ast::ExprRef = c.engine_past_own(e)
     if (try c->engine_view_in(value, t)) != null {
         try c->engine_own_nothing(mark, EngineOwnReason.View)
     } else {
@@ -902,7 +903,7 @@ pub fn (c: mut Engine)->engine_move_value_of(
     match kind {
         ast::ExprKind.Binary => {
             if kind.op == ast::BinOp.Default {
-                let mark: ?ast::ExprRef = own_mark(c.file.arena, e)
+                let mark: ?ast::ExprRef = c.engine_own_mark(e)
                 if mark == null {
                     return try c->engine_coalesce(inner, want, sink)
                 }
@@ -916,7 +917,7 @@ pub fn (c: mut Engine)->engine_move_value_of(
         }
         _ => {}
     }
-    let x: ast::ExprRef = past_own(c.file.arena, e)
+    let x: ast::ExprRef = c.engine_past_own(e)
     let errors: usize = c.diags.items.len()
     let call: EngineOwnCall = try c->engine_check_own_call(e, x, want, any)
     if call.reported {
@@ -943,7 +944,7 @@ pub fn (c: mut Engine)->engine_check_own_call(
     let outer_taking: ?ast::ExprRef = c.ctx.taking
     c.ctx.own_call = null
     c.ctx.own_call_reported = false
-    let mark: ?ast::ExprRef = own_mark(c.file.arena, e)
+    let mark: ?ast::ExprRef = c.engine_own_mark(e)
     if mark == null {
         c.ctx.taking = parser::strip_parens(x, c.file.arena)
     } else {
@@ -1002,7 +1003,11 @@ pub fn (c: mut Engine)->engine_own_default(
 pub fn (c: mut Engine)->engine_own_nothing(g: ast::ExprRef, why: EngineOwnReason) !BodyError {
     try c->engine_judge(g)
     let node: ast::Expr = c.file.arena.expr(g)
-    let x: String = c.engine_source(past_own(c.file.arena, g))
+    let x: String
+    match node.kind {
+        ast::ExprKind.Give => x = c.engine_source(node.kind.value)
+        _ => panic("an own mark is a give expression")
+    }
     let code: String
     let message: String
     match why {
@@ -1325,7 +1330,7 @@ pub fn (c: mut Engine)->engine_move(
         return
     }
     if l.param == ParamMode.Own && !sink.items {
-        let item: ?checked::Type = c.input.types.slice_item(l.type)
+        let item: ?checked::Type = c.engine_slice_item(l.type)
         if item != null {
             let function: String = try c->engine_named(EngineSignature.Current)
             let text = String.over(c.out.text(name))
@@ -1339,7 +1344,7 @@ pub fn (c: mut Engine)->engine_move(
         let copy: String = try c->engine_own_or_copy(i, e, sink, l.type)
         let in_it: bool = c.input.view == i
         let fix: String
-        if sink.view && (l.type == checked::STRING || c.input.types.is_slice(l.type)) {
+        if sink.view && (l.type == checked::STRING || try c->engine_moves_is_slice(l.type)) {
             let range = "${String.over(c.out.text(name))}[0..]"
             let span: [2]u32 = [sink.span.start, sink.span.end]
             let slice: String = try c->engine_around(span, node.start, node.end, range)
