@@ -1630,14 +1630,77 @@ fn part_target(binding: u32, ordinal: u32) checked::Target {
     }
 }
 
+// zig: facts.zig:Builder.indirectPart
+fn (types: TypeStore).indirect_part(root: checked::Type, fields: []checked::Part) bool {
+    var t: checked::Type = root
+    var is_indirect = false
+    for part in fields {
+        for t.is_optional() || t.is_union() {
+            if t.is_optional() {
+                t = t.item()
+            } else {
+                t = t.union_value()
+            }
+        }
+        let row_id: ?u32 = t.named_index()
+        if row_id == null {
+            return false
+        }
+        let list: usize
+        if part.variant != null {
+            list = usize(part.variant) + 1
+        } else {
+            list = 0
+        }
+        let field: Field = types.row(row_id).list(list)[usize(part.field)]
+        t = field.type
+        is_indirect = field.is_indirect
+    }
+    return is_indirect
+}
+
+fn replacement_prefix(
+    out: checked::Bodies,
+    path: []checked::Part,
+    steps: []checked::PathStep,
+) bool {
+    if path.len() < steps.len() {
+        return false
+    }
+    for i, step in steps {
+        let member: checked::Part = path[i]
+        match step {
+            checked::PathStep.Field => {
+                if member.variant != null || member.field != step.field {
+                    return false
+                }
+            }
+            checked::PathStep.VariantField => {
+                if member.variant != out.arm(step.arm).index || member.field != step.index {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
 fn (s: Seal).replace_part(
     out: mut checked::Bodies,
     site: checked::OccId,
     place: checked::PlaceId,
     a: checked::Assign,
-    drops: bool,
+    types: TypeStore,
 ) {
-    let parts: List<checked::Part> = part_members(out.step_run(a.path))
+    let path_steps: []checked::PathStep = out.step_run(a.path)
+    var first: usize = 0
+    for step in path_steps {
+        match step {
+            checked::PathStep.Payload => first += 1
+            _ => break
+        }
+    }
     let paths: checked::Run<checked::Run<checked::Part>> = (
         out.local_run(s.locals)[usize(a.local)].parts
     )
@@ -1646,8 +1709,9 @@ fn (s: Seal).replace_part(
     var actions = List<checked::Action>.new()
     for i in 0..<paths.count {
         let path: checked::Run<checked::Part> = out.path_run(paths)[usize(i)]
-        if part_prefix(out.part_run(path), parts) {
-            if usize(path.count) == parts.len() {
+        let steps: []checked::PathStep = out.step_run(a.path)[first..]
+        if replacement_prefix(out, out.part_run(path), steps) {
+            if usize(path.count) == steps.len() {
                 exact = i
             } else {
                 out->fact_rows()->push_replacement_part(i)
@@ -1661,19 +1725,30 @@ fn (s: Seal).replace_part(
             }
         }
     }
+    let drops: bool = !types.is_plain(a.type) && !types.is_slice(a.type)
     if !drops && exact == null && actions.len() == 0 {
         return
     }
-    out->fact_rows()->push_replacement(
-        checked::PartialReplacement{
-            site: site,
-            target: place,
-            root: checked::PlaceId{ index: a.local },
-            exact: exact,
-            descendants: checked::Range{ start: start, len: u32(actions.len()) },
-            rebuild_indirect: false,
-        },
-    )
+    if a.path.count != 0 {
+        let rebuild: bool
+        if exact != null {
+            let root: checked::Type = out.local_run(s.locals)[usize(a.local)].type
+            let fields: checked::Run<checked::Part> = out.path_run(paths)[usize(exact)]
+            rebuild = types.indirect_part(root, out.part_run(fields))
+        } else {
+            rebuild = false
+        }
+        out->fact_rows()->push_replacement(
+            checked::PartialReplacement{
+                site: site,
+                target: place,
+                root: checked::PlaceId{ index: a.local },
+                exact: exact,
+                descendants: checked::Range{ start: start, len: u32(actions.len()) },
+                rebuild_indirect: rebuild,
+            },
+        )
+    }
     let target: checked::Target
     let guard: checked::Guard
     if exact != null {
@@ -1787,12 +1862,7 @@ fn (w: SealWork).store_end(
     )
     // The local's old value is dropped, where it still holds one,
     // before the new one is installed.
-    if a.path.count != 0 {
-        let steps: []checked::PathStep = out.step_run(a.path)
-        if item_backing(steps).len() == steps.len() {
-            s.replace_part(mut out, site, place, a, !types.is_plain(a.type))
-        }
-    } else if s.bindings[usize(local)].drops && a.bind == null {
+    if a.path.count == 0 && a.bind == null && s.bindings[usize(local)].drops {
         let target = checked::Target.Binding{ binding: checked::BindingId{ index: local } }
         let drop = checked::Action{
             target: target,
@@ -1806,20 +1876,16 @@ fn (w: SealWork).store_end(
             local,
             w.owns_value(out, types, a.value),
         )
-    } else if (
-        s.bindings[usize(local)].mode == checked::Mode.WritePlace
-        && a.type.named_index() != null
-        && !types.is_plain(a.type)
-    ) {
-        // This value belongs to the caller. Drop it in place, with
-        // no local live flag to clear or set.
-        let drop = checked::Action{
-            target: checked::Target.Projection{ place: place },
-            kind: checked::ActionKind.Drop,
-            guard: checked::Guard.Always,
-        }
-        s.point(mut out, site, checked::PointRole.BeforeReplace, 0, [drop], s.tail)
+        return
     }
+    if (
+        a.path.count == 0
+        && a.bind == null
+        && s.bindings[usize(local)].mode != checked::Mode.WritePlace
+    ) {
+        return
+    }
+    s.replace_part(mut out, site, place, a, types)
 }
 
 fn (w: SealWork).end_statement(

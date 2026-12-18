@@ -120,3 +120,59 @@ test "deep calls rewalk with body-local occurrences and ordered arguments" {
         testing::expect(first != null && second != null && first.value != second.value)
     }
 }
+
+test "replacing a caller's String drops the old value without a local live flag" {
+    var rows = checked::Bodies.new()
+    let at = checked::Loc{ file: rows->intern("replace.kova"), line: 1, col: 1, .. }
+    let name: checked::Text = rows->intern("text")
+    let locals: checked::Run<checked::Local> = rows->add_locals([
+        checked::Local{ name: name, type: checked::STRING, mutable: true, by_ref: true, .. },
+    ])
+    let value: checked::ExprId = rows->add_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.String{ text: name }, .. },
+    )
+    let stmts: checked::Run<checked::Stmt> = rows->add_stmts([
+        checked::Stmt.Assign{
+            assign: checked::Assign{
+                local: 0,
+                type: checked::STRING,
+                op: null,
+                value: value,
+                loc: at,
+                ..
+            },
+        },
+    ])
+    var seal = SealWork.new()
+    let id: checked::FactsId = seal->body(
+        mut rows,
+        stmts,
+        locals,
+        1,
+        checked::VOID,
+        null,
+        checked::ResultPlace.None,
+        false,
+        [checked::Mode.WritePlace],
+        TypeStore.new(null),
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    let facts: checked::FactRows = rows.fact_rows()
+    let packet: checked::Facts = facts.facts(id)
+    let template: checked::Template = facts.template(packet.template)
+    testing::expect(facts.check_template(template).error == null)
+    testing::expect(template.replacements.count == 0)
+    var drops: u32 = 0
+    for point in facts.point_rows(template) {
+        if point.point.role == checked::PointRole.BeforeReplace {
+            let actions: []checked::Action = facts.action_run(packet, point.actions)
+            testing::expect(actions.len() == 1 && actions[0].kind == checked::ActionKind.Drop)
+            testing::expect(actions[0].guard == checked::Guard.Always)
+            match actions[0].target {
+                checked::Target.Projection => drops += 1
+                _ => panic("the caller's value has no local live flag")
+            }
+        }
+    }
+    testing::expect(drops == 1)
+}
