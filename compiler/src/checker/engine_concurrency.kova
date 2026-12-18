@@ -1,15 +1,67 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
+
+struct EngineLockRename implements ast::Visitor {
+    place: ast::ExprRef,
+    name: diag::Spelling,
+    current: ?ast::ExprRef = null,
+    mentions: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+}
+
+fn (r: mut EngineLockRename)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+    r.current = e
+    return ast::Walked.Stop
+}
+
+fn (_: mut EngineLockRename)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineLockRename)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineLockRename)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
 
 // zig: concurrency.zig:Rename.expr
-pub fn (c: mut Engine)->engine_rename_expr(
-    _: ast::ExprRef,
-    _: diag::Spelling,
-    _: ast::ExprRef,
-    _: mut List<ast::ExprRef>,
-) !BodyError {
-    return c->unported("zig:concurrency.zig:Rename.expr")
+fn (c: mut Engine)->engine_rename_expr(
+    e: ast::ExprRef,
+    r: mut EngineLockRename,
+    w: mut ast::Walker,
+) {
+    if parser::same_expr(c.src, c.file.arena, e, r.place) {
+        // Keep the parentheses around the name that replaces the place.
+        let inner: ast::ExprRef = e.strip_parens(c.file.arena)
+        var replacement: ast::Expr = c.file.arena.expr(inner)
+        replacement.kind = ast::ExprKind.Name{ text: r.name }
+        c->patch_ast_expr(inner, replacement)
+        r.mentions->push(inner)
+        return
+    }
+    c.file.arena.expr(e).parts(mut w, c.file.arena, mut r)
+}
+
+fn (c: mut Engine)->engine_rename_mentions(
+    body: ast::Stmts,
+    place: ast::ExprRef,
+    name: diag::Spelling,
+) List<ast::ExprRef> {
+    var r = EngineLockRename{ place: place, name: name, .. }
+    var w = ast::Walker.new()
+    w->stmts(body)
+    // Release the arena borrow to apply each edit before visiting the next occurrence.
+    for w->visit(c.file.arena, mut r) == ast::Walked.Stop {
+        let e: ?ast::ExprRef = r.current
+        if e == null {
+            panic("rename stopped without an expression")
+        }
+        c->engine_rename_expr(e, mut r, mut w)
+    }
+    return r.mentions
 }
 
 // zig: concurrency.zig:indexCall
@@ -378,11 +430,11 @@ fn (c: mut Engine)->engine_lock_scoped(
             }
         }
     }
-    var mentions = List<ast::ExprRef>.new()
+    let mentions: List<ast::ExprRef>
     if i != null {
-        for expr in c.body_expressions(l.body.stmts) {
-            try c->engine_rename_expr(m_e, spelling, expr, mut mentions)
-        }
+        mentions = c->engine_rename_mentions(l.body.stmts, m_e, spelling)
+    } else {
+        mentions = List<ast::ExprRef>.new()
     }
     if found != null && i != null {
         var field: ?checked::Text = null

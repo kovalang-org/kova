@@ -78,3 +78,102 @@ test "lock index names omit the outer object and preserve repeated index reads" 
     }
     testing::expect(names[1500] == last)
 }
+
+fn lock_test_fields(a: mut ast::Arena, root: ast::ExprRef) ast::ExprRef {
+    var e: ast::ExprRef = root
+    for _ in 0..<1500 {
+        e = a->add_expr(
+            ast::Expr{
+                start: 0,
+                end: 1,
+                kind: ast::ExprKind.Field{
+                    object: e,
+                    name: ast::Name.span(0, 1),
+                    colons: false,
+                    arrow: null,
+                },
+            },
+        )
+    }
+    return e
+}
+
+test "lock rename patches before resuming and keeps parentheses and occurrence order" {
+    var c: Engine = trial_engine()
+    let name: diag::Spelling = c.src->synthesize_spelling("m[x.x == null]")
+    let x: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: diag::Spelling.span(0, 1) } },
+    )
+    let nul: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Null },
+    )
+    let deep: ast::ExprRef = lock_test_fields(mut c.file.arena, x)
+    let forward: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 0,
+            end: 1,
+            kind: ast::ExprKind.Binary{
+                op: ast::BinOp.Eq,
+                op_start: 0,
+                lhs: deep,
+                rhs: nul,
+                catch: false,
+            },
+        },
+    )
+    let turned: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 0,
+            end: 1,
+            kind: ast::ExprKind.Binary{
+                op: ast::BinOp.Eq,
+                op_start: 0,
+                lhs: nul,
+                rhs: deep,
+                catch: false,
+            },
+        },
+    )
+    let place: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 0,
+            end: 1,
+            kind: ast::ExprKind.Index{ object: x, index: forward, open: 0 },
+        },
+    )
+    let mention = ast::Expr{
+        start: 2,
+        end: 3,
+        kind: ast::ExprKind.Index{ object: x, index: turned, open: 0 },
+    }
+    let first: ast::ExprRef = c.file.arena->add_expr(mention)
+    let second: ast::ExprRef = c.file.arena->add_expr(mention)
+    let paren: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 1, end: 4, kind: ast::ExprKind.Paren{ value: first } },
+    )
+    let outer: ast::ExprRef = lock_test_fields(mut c.file.arena, paren)
+    var stmts = List<ast::Stmt>.new()
+    stmts->push(ast::Stmt.Expr{ value: outer })
+    stmts->push(ast::Stmt.Expr{ value: first })
+    stmts->push(ast::Stmt.Expr{ value: second })
+    let body: ast::Stmts = c.file.arena->add_stmts(own stmts)
+
+    let before: EngineSnapshot = c->snapshot()
+    let mentions: List<ast::ExprRef> = c->engine_rename_mentions(body, place, name)
+    testing::expect(mentions.len() == 2 && mentions[0] == first && mentions[1] == second)
+    testing::expect(paren.strip_parens(c.file.arena) == first)
+    let edited: ast::Expr = c.file.arena.expr(first)
+    testing::expect(edited.start == mention.start && edited.end == mention.end)
+    match edited.kind {
+        ast::ExprKind.Name => {
+            testing::expect(c.src.spelling(edited.kind.text) == c.src.spelling(name))
+        }
+        _ => panic("expected a name after the lock rewrite")
+    }
+    try c->rollback(before)
+    let restored: ast::ExprKind = c.file.arena.expr(first).kind
+    match restored {
+        ast::ExprKind.Index => testing::expect(restored.index == turned)
+        _ => panic("expected the original index after rollback")
+    }
+}
