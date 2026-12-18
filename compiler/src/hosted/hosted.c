@@ -473,11 +473,91 @@ size_t kova_hosted_forked_capacity(void) {
     return 4 + 4 + 2 * (4 + PATH_MAX + 1) + 1 + 8 + 1;
 }
 
+union StreamRights {
+    struct cmsghdr align;
+    uint8_t bytes[CMSG_SPACE(2 * sizeof(int))];
+};
+
+#ifdef __linux__
+// Redirection in the child must not replace a descriptor it needs after exec.
+static int above_stdio(int fd) {
+    if (fd > STDERR_FILENO) return fd;
+    const int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    const int err = errno;
+    close(fd);
+    return copy < 0 ? -err : copy;
+}
+#endif
+
+int32_t kova_hosted_memfd(bool report) {
+#ifdef __linux__
+    const int fd = memfd_create(report ? "kova-helper-status" : "kova-image", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    return fd < 0 ? -errno : above_stdio(fd);
+#else
+    (void)report;
+    return -ENOSYS;
+#endif
+}
+
+bool kova_hosted_seal(int32_t fd, bool report) {
+#ifdef __linux__
+    const int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL | (report ? 0 : F_SEAL_WRITE);
+    return fcntl(fd, F_ADD_SEALS, seals) == 0;
+#else
+    (void)fd;
+    (void)report;
+    return false;
+#endif
+}
+
+bool kova_hosted_socket_pair(int32_t *pair) {
+#ifdef __linux__
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) return false;
+    for (int i = 0; i < 2; ++i) {
+        sockets[i] = above_stdio(sockets[i]);
+        if (sockets[i] < 0) {
+            close(sockets[1 - i]);
+            return false;
+        }
+    }
+    memcpy(pair, sockets, sizeof sockets);
+    return true;
+#else
+    (void)pair;
+    return false;
+#endif
+}
+
+int64_t kova_hosted_send_rights(int32_t socket, const uint8_t *bytes, size_t len, const int32_t *streams, size_t count) {
+#ifdef __linux__
+    struct iovec iov = {.iov_base = (void *)bytes, .iov_len = len};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+    union StreamRights control = {0};
+    if (count != 0) {
+        if (count != 2) return -EINVAL;
+        msg.msg_control = control.bytes;
+        msg.msg_controllen = sizeof control.bytes;
+        struct cmsghdr *head = CMSG_FIRSTHDR(&msg);
+        head->cmsg_level = SOL_SOCKET;
+        head->cmsg_type = SCM_RIGHTS;
+        head->cmsg_len = CMSG_LEN(2 * sizeof(int));
+        memcpy(CMSG_DATA(head), streams, 2 * sizeof(int));
+    }
+    const ssize_t n = sendmsg(socket, &msg, MSG_NOSIGNAL);
+    return n < 0 ? -errno : n;
+#else
+    (void)socket;
+    (void)bytes;
+    (void)len;
+    (void)streams;
+    (void)count;
+    return -ENOSYS;
+#endif
+}
+
 int32_t kova_hosted_receive_test(int32_t sock, uint8_t *buf, size_t capacity, int32_t *streams) {
-    union {
-        struct cmsghdr align;
-        uint8_t bytes[CMSG_SPACE(2 * sizeof(int))];
-    } control;
+    union StreamRights control;
     struct iovec iov = {.iov_base = buf, .iov_len = capacity};
     struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes, .msg_controllen = sizeof control.bytes};
     ssize_t n;

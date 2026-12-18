@@ -78,3 +78,11 @@ uint8_t kova_hosted_read_test_report(void);
 void kova_hosted_ready_test(uint8_t setup);
 bool kova_hosted_test_streams(const int32_t *streams);
 void kova_hosted_execute_mode(void);
+
+// Linux helper launch. Descriptors are close-on-exec and above stderr.
+// The image is immutable; the report keeps its size but remains writable.
+int32_t kova_hosted_memfd(bool report);
+bool kova_hosted_seal(int32_t fd, bool report);
+bool kova_hosted_socket_pair(int32_t *pair);
+// One sendmsg: both streams with the first bytes, none thereafter. Bytes sent or -errno.
+int64_t kova_hosted_send_rights(int32_t socket, const uint8_t *bytes, size_t len, const int32_t *streams, size_t count);

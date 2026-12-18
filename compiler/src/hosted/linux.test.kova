@@ -1,0 +1,37 @@
+import c
+import std::testing
+import kova_selfhost::host
+
+#c(blocks)
+fn check_linux_streams(os: Linux) !LaunchFailure {
+    let image_file: Descriptor = try sealed(os, [u8(1), 2], false)
+    let report: Descriptor = try sealed(os, [u8(0)], true)
+    var pair: [2]i32 = [-1, -1]
+    testing::expect(os.socket_pair(mut pair))
+    let sender = Descriptor{ fd: pair[0] }
+    let receiver = Descriptor{ fd: pair[1] }
+    for fd in [image_file.fd, report.fd, sender.fd, receiver.fd] {
+        testing::expect(fd > 2 && c::kova_host_cloexec(c::kova_host_fd_flags(fd)))
+    }
+
+    // Split a frame across sends. Only the first byte carries the two rights.
+    testing::expect(os.send_rights(sender.fd, [u8(1)], [image_file.fd, report.fd]) == 1)
+    testing::expect(os.send_rights(sender.fd, [u8(0), 0, 0, 42], null) == 4)
+    var buf: [5]u8 = [0, 0, 0, 0, 0]
+    var streams: [2]i32 = [-1, -1]
+    testing::expect(c::kova_hosted_receive_test(receiver.fd, mut buf, buf.len(), mut streams) == 1)
+    testing::expect(buf[0] == 42)
+    let first = Descriptor{ fd: streams[0] }
+    let second = Descriptor{ fd: streams[1] }
+    testing::expect(c::kova_host_image_size(first.fd) == 2)
+    testing::expect(c::kova_host_report_valid(second.fd))
+    testing::expect(c::kova_host_write_at(first.fd, buf, 1, 0) != 0)
+    testing::expect(c::kova_host_write_at(second.fd, buf, 1, 0) == 0)
+    testing::expect(c::kova_host_write_at(second.fd, buf, 1, 1) != 0)
+}
+
+test "Linux hosted launch sends the sealed image and writable report in order" {
+    if host::runs_on_linux() {
+        testing::expect(check_linux_streams(LinuxHost{}).error == null)
+    }
+}
