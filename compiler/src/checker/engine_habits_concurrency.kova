@@ -1,6 +1,8 @@
 import std
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
 
 // zig: habits/concurrency.zig:waitAll
 pub fn (c: mut Engine)->engine_wait_all(s: HabitShape) bool!BodyError {
@@ -92,10 +94,54 @@ pub fn (c: mut Engine)->engine_no_lock(
 
 // zig: habits/concurrency.zig:fieldWord
 pub fn (c: mut Engine)->engine_field_word(
-    _: ast::ExprRef,
-    _: checked::Type,
+    e: ast::ExprRef,
+    t: checked::Type,
 ) EngineFieldWord!BodyError {
-    return c->unported("zig:habits/concurrency.zig:fieldWord")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let f: ast::ExprKind = node.kind
+    match f {
+        ast::ExprKind.Field => {
+            let word: String = f.name.text(c.src)
+            if !parser::is_one_of(word, ["await", "lock", "spawn"]) {
+                return EngineFieldWord.None
+            }
+            let name: String = word.clone()
+            if try c->engine_has_member(t, name) {
+                return EngineFieldWord.None
+            }
+            let object: ast::ExprRef = f.object.strip_parens(c.file.arena)
+            let x: String = c.engine_source(object)
+            match name {
+                "await" => {
+                    let once: String = ast::at_once_fix(object, x, c.file.arena)
+                    var fix = EngineFix{ text: "remove `.await`; ${once}", .. }
+                    fix.edit->push(
+                        diag::Piece{
+                            start: c.file.arena.expr(f.object).end,
+                            end: node.end,
+                            text: "",
+                            ..
+                        },
+                    )
+                    c->engine_report_fix(
+                        f.name.start,
+                        "await",
+                        ast::no_await_message(".await", x),
+                        own fix,
+                    )
+                    return EngineFieldWord.Object
+                }
+                "lock" => try c->engine_no_lock(f.name.start, ".", object, e)
+                "spawn" => {
+                    let words: ast::Words = ast::no_spawn(".", x)
+                    c->engine_report(f.name.start, "spawn-form", own words.message, own words.fix)
+                }
+                _ => panic("expected field habit word")
+            }
+            return EngineFieldWord.Err
+        }
+        _ => panic("expected field")
+    }
 }
 
 // zig: habits/concurrency.zig:hasMember

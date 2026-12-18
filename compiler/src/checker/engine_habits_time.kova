@@ -1,6 +1,7 @@
 import std
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::parser
 
 // zig: habits/time.zig:clockDot
 pub fn (c: mut Engine)->engine_clock_dot(_: HabitShape) bool!BodyError {
@@ -18,13 +19,89 @@ pub fn (c: mut Engine)->engine_clock_path(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/time.zig:clockRead
-pub fn (c: mut Engine)->engine_clock_read(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/time.zig:clockRead")
+pub fn (c: mut Engine)->engine_clock_read(s: HabitShape) bool!BodyError {
+    let q: String = s.qualifier
+    let last: String = last_name(q)
+    let wanted: ?EngineClock = try c.engine_clock_wanted()
+    let named: EngineClock
+    if q == "" {
+        if !engine_is_one_of_loose(s.name, ["perfcounter", "perfcounterns"]) {
+            return false
+        }
+        named = EngineClock.Monotonic
+    } else if last == "datetime" || last == "datetime.datetime" {
+        if engine_is_one_of_loose(s.name, ["fromtimestamp", "utcfromtimestamp"]) {
+            let what: String = try c->engine_shape_what(s)
+            return try c->engine_unix_fix(
+                s,
+                "there is no `${what}`: a timestamp from Unix time is made by `std::Timestamp`'s own function",
+                EngineUnixUnit.Seconds,
+            )
+        }
+        if !engine_is_one_of_loose(s.name, ["now", "utcnow", "today"]) {
+            return false
+        }
+        named = EngineClock.Calendar
+    } else if last == "Stopwatch" {
+        named = EngineClock.Monotonic
+    } else if last == "System" {
+        if parser::eql_loose(s.name, "nanotime") {
+            named = EngineClock.Monotonic
+        } else if parser::eql_loose(s.name, "currenttimemillis") {
+            named = EngineClock.Calendar
+        } else {
+            return false
+        }
+    } else {
+        if !parser::eql_loose(s.name, "now") {
+            return false
+        }
+        if last == "Instant" {
+            if q == "std::Instant" {
+                return false
+            }
+            named = EngineClock.Monotonic
+        } else if last == "performance" {
+            named = EngineClock.Monotonic
+        } else {
+            named = EngineClock.Calendar
+        }
+    }
+    let k: EngineClock = wanted ?? named
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let what: String = try c->engine_shape_what(s)
+    let why: String = try c->engine_clock_why(k)
+    let node: ast::Expr = c.file.arena.expr(s.node)
+    let text: String = try c->engine_habits_time_clock_read(k)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own text,
+        import_: "std::time",
+        io: true,
+        ..
+    }
+    let fix: EngineFix = try c->engine_call_fix(edit, checked::VOID)
+    c->engine_report_fix(s.at, "unknown-function", "there is no `${what}`: ${why}", own fix)
+    return true
 }
 
 // zig: habits/time.zig:Clock.wanted
-pub fn (c: mut Engine)->engine_clock_wanted() ?EngineClock!BodyError {
-    return c->unported("zig:habits/time.zig:Clock.wanted")
+pub fn (c: Engine).engine_clock_wanted() ?EngineClock!BodyError {
+    let t: ?checked::Type = c.ctx.type_hint
+    if t == null {
+        return null
+    }
+    if try c.engine_is_std_type(t, "std::Timestamp") {
+        return EngineClock.Calendar
+    }
+    if try c.engine_is_std_type(t, "std::Instant") {
+        return EngineClock.Monotonic
+    }
+    return null
 }
 
 // zig: habits/time.zig:Clock.read
@@ -43,12 +120,12 @@ pub fn (c: mut Engine)->engine_clock_named(_: String) ?EngineClock!BodyError {
 }
 
 // zig: habits/time.zig:UnixUnit.per
-pub fn (c: mut Engine)->engine_unix_unit_per(_: EngineUnixUnitKey) [2]String!BodyError {
+pub fn (c: mut Engine)->engine_unix_unit_per(_: EngineUnixUnit) [2]String!BodyError {
     return c->unported("zig:habits/time.zig:UnixUnit.per")
 }
 
 // zig: habits/time.zig:unixUnit
-pub fn (c: mut Engine)->engine_unix_unit(_: String) ?EngineUnixUnitKey!BodyError {
+pub fn (c: mut Engine)->engine_unix_unit(_: String) ?EngineUnixUnit!BodyError {
     return c->unported("zig:habits/time.zig:unixUnit")
 }
 
@@ -56,7 +133,7 @@ pub fn (c: mut Engine)->engine_unix_unit(_: String) ?EngineUnixUnitKey!BodyError
 pub fn (c: mut Engine)->engine_unix_fix(
     _: HabitShape,
     _: String,
-    _: EngineUnixUnitKey,
+    _: EngineUnixUnit,
 ) bool!BodyError {
     return c->unported("zig:habits/time.zig:unixFix")
 }
@@ -463,7 +540,10 @@ struct EngineUnitWordsKey {
     index: u32,
 }
 
-// UnixUnit
-struct EngineUnixUnitKey {
-    index: u32,
+// zig: habits/time.zig:UnixUnit
+enum EngineUnixUnit {
+    Seconds,
+    Millis,
+    Micros,
+    Nanos,
 }

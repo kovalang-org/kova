@@ -431,8 +431,12 @@ pub fn (c: mut Engine)->engine_habits_math_literal(
 }
 
 // zig: habits/math.zig:wholeLiteral
-pub fn (c: mut Engine)->engine_whole_literal(_: ast::ExprRef) ?u64!BodyError {
-    return c->unported("zig:habits/math.zig:wholeLiteral")
+pub fn (c: mut Engine)->engine_whole_literal(x: ast::ExprRef) ?u64!BodyError {
+    let found: EngineHabitsMathLiteralResultKey = try c->engine_habits_math_literal(x)
+    match found {
+        EngineHabitsMathLiteralResultKey.Whole => return found.value
+        _ => return null
+    }
 }
 
 // zig: habits/math.zig:isNegative
@@ -485,8 +489,8 @@ pub fn (c: mut Engine)->engine_arg_words(
 }
 
 // zig: habits/math.zig:isRotation
-pub fn (c: mut Engine)->engine_is_rotation(_: String) bool!BodyError {
-    return c->unported("zig:habits/math.zig:isRotation")
+fn engine_is_rotation(name: String) bool {
+    return name == "rotate_left" || name == "rotate_right"
 }
 
 // zig: habits/math.zig:rotation
@@ -500,14 +504,46 @@ pub fn (c: mut Engine)->engine_rotation(
 
 // zig: habits/math.zig:rotationAmount
 pub fn (c: mut Engine)->engine_rotation_amount(
-    _: ast::ExprRef,
-    _: String,
-    _: ast::Run<ast::ExprRef>,
-    _: usize,
-    _: checked::Type,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    name: String,
+    args: ast::Run<ast::ExprRef>,
+    k: usize,
+    t: checked::Type,
+    n: ?checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:habits/math.zig:rotationAmount")
+    if !engine_is_rotation(name) || args.len() != 2 || k != 1 || !t.is_int() {
+        return false
+    }
+    let amount: ast::ExprRef = c.file.arena.operands.get(args)[1].strip_parens(c.file.arena)
+    if n != null {
+        if !n.is_int() || n == t {
+            return false
+        }
+    } else {
+        let v: ?checked::Int128 = c.engine_literal_value(amount)
+        if v == null || Exact.of_bits(v).fits(t) {
+            return false
+        }
+    }
+    let all: [2]EngineArgKey = [
+        EngineArgKey{ e: c.file.arena.operands.get(args)[0], t: t, .. },
+        EngineArgKey{ e: amount, t: n, .. },
+    ]
+    let f: ?EngineFixedKey = try c->engine_rotation(e, name, all)
+    if f == null {
+        return false
+    }
+    let code: String
+    let message: String
+    if n != null {
+        code = "type-mismatch"
+        message = "`math::${name}` takes `x`'s type, ${diag::an(c.engine_tn(t))}, for `n`, but this is ${diag::an(c.engine_tn(n))}"
+    } else {
+        code = "literal-range"
+        message = try c->engine_doesnt_fit(amount, t)
+    }
+    c->engine_report_fix(c.file.arena.expr(amount).start, own code, own message, own f.fix)
+    return true
 }
 
 // zig: habits/math.zig:checkedSymbol
@@ -622,7 +658,7 @@ pub fn (c: mut Engine)->engine_other_name(s: HabitShape) bool!BodyError {
     let name: ?String = parser::math_name(s.name)
     if name == null {
         let missing: String = try c->engine_shape_missing(s)
-        let at: u32 = try c->engine_shape_missing_at(s)
+        let at: u32 = s.engine_shape_missing_at()
         return try c->engine_recipe_call(s, written, null, missing, at, "unknown-function")
     }
     let exact: bool = name == s.name
@@ -652,12 +688,12 @@ pub fn (c: mut Engine)->engine_other_name(s: HabitShape) bool!BodyError {
     if name == "round" && written.len() == 2 {
         let operands: []ast::ExprRef = c.file.arena.operands.get(written)
         let args: [_]ast::ExprRef = [operands[0], operands[1]]
-        let at: u32 = try c->engine_shape_missing_at(s)
+        let at: u32 = s.engine_shape_missing_at()
         return try c->engine_round_digits(args, lead, at, "unknown-function")
     }
     // Zig's `math.rotl(u64, x, r)` names the type first; here `x` gives it.
     var args: ast::Run<ast::ExprRef> = written
-    if try c->engine_is_rotation(name) && args.len() == 3 {
+    if engine_is_rotation(name) && args.len() == 3 {
         let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
         if checked::Type.from_name(c.engine_source(first.strip_parens(c.file.arena))) != null {
             args.start += 1
@@ -666,7 +702,7 @@ pub fn (c: mut Engine)->engine_other_name(s: HabitShape) bool!BodyError {
     }
     let values: List<EngineArgKey> = try c->engine_habits_math_args_of(args)
     let f: EngineFixedKey = try c->engine_habits_math_call_fix(s.node, name, values)
-    let at: u32 = try c->engine_shape_missing_at(s)
+    let at: u32 = s.engine_shape_missing_at()
     let message: String = try c->engine_because(lead, f.why)
     c->engine_report_fix(at, "unknown-function", own message, own f.fix)
     return true
@@ -693,7 +729,7 @@ pub fn (c: mut Engine)->engine_constant_call(s: HabitShape) bool!BodyError {
                 if k == null {
                     return false
                 }
-                let at: u32 = try c->engine_shape_missing_at(s)
+                let at: u32 = s.engine_shape_missing_at()
                 let missing: String = try c->engine_shape_missing(s)
                 let way: String = try c->engine_constant_way(k)
                 let text: String = try c->engine_constant_text(k, narrow)
@@ -730,7 +766,7 @@ pub fn (c: mut Engine)->engine_constant_call(s: HabitShape) bool!BodyError {
         let missing: String = try c->engine_shape_missing(s)
         let way: String = try c->engine_constant_way(EngineConstantKey.Inf)
         let message = "${missing}: ${way}"
-        let at: u32 = try c->engine_shape_missing_at(s)
+        let at: u32 = s.engine_shape_missing_at()
         if sign != null {
             let k: EngineConstantKey
             if sign {
@@ -756,7 +792,7 @@ pub fn (c: mut Engine)->engine_constant_call(s: HabitShape) bool!BodyError {
         return true
     }
     if parser::eql_loose(s.name, "nan") && args.len() == 0 {
-        let at: u32 = try c->engine_shape_missing_at(s)
+        let at: u32 = s.engine_shape_missing_at()
         let missing: String = try c->engine_shape_missing(s)
         let way: String = try c->engine_constant_way(EngineConstantKey.Nan)
         let text: String = try c->engine_constant_text(EngineConstantKey.Nan, narrow)
@@ -812,7 +848,7 @@ pub fn (c: mut Engine)->engine_constant_call(s: HabitShape) bool!BodyError {
             let text: String = try c->engine_constant_text(k, xt == checked::TYPE_F32)
             fix = try c->fix_of(EngineEdit.of(node, "${v} == ${text}"))
         }
-        let at: u32 = try c->engine_shape_missing_at(s)
+        let at: u32 = s.engine_shape_missing_at()
         c->engine_report_fix(at, "unknown-function", own message, own fix)
         return true
     }
@@ -1027,8 +1063,60 @@ pub fn (c: mut Engine)->engine_number_method(e: ast::ExprRef, t: checked::Type) 
 }
 
 // zig: habits/math.zig:mathArgs
-pub fn (c: mut Engine)->engine_math_args(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/math.zig:mathArgs")
+pub fn (c: mut Engine)->engine_math_args(a: EngineHabitArgs) bool!BodyError {
+    let sig: ?Callee = c.signature_callee(a.sig)
+    if sig == null {
+        return c->missing_callee(a.sig)
+    }
+    let name: String = sig.short.clone()
+    let n: usize = a.args.len()
+    let at: u32 = c.file.arena.expr(a.e).start
+    if (
+        name == "pow"
+        && n == 2
+        && (try c->engine_whole_literal(c.file.arena.operands.get(a.args)[1])) == 2
+    ) {
+        let x: EngineArgKey = try c->engine_arg_of(c.file.arena.operands.get(a.args)[0])
+        let f: EngineFixedKey = try c->engine_square(a.e, x)
+        c->engine_report_fix(at, "square", "`math::pow` of 2 doesn't compile: ${f.why}", own f.fix)
+        return true
+    }
+    if name == "log" && n == 2 {
+        let args: List<EngineArgKey> = try c->engine_habits_math_args_of(a.args)
+        let f: EngineFixedKey = try c->engine_habits_math_call_fix(a.e, "log", args)
+        c->engine_report_fix(
+            at,
+            "argument-count",
+            "`math::log` takes 1 value, but is given 2: ${f.why}",
+            own f.fix,
+        )
+        return true
+    }
+    if name == "round" && n == 2 {
+        let args: [2]ast::ExprRef = [
+            c.file.arena.operands.get(a.args)[0],
+            c.file.arena.operands.get(a.args)[1],
+        ]
+        return try c->engine_round_digits(
+            args,
+            "`math::round` takes 1 value, but is given 2",
+            at,
+            "argument-count",
+        )
+    }
+    if (name == "max" || name == "min") && n == 1 {
+        let arg: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
+        let t: checked::Type = try c->engine_arg_alone_type(arg)
+        let message: String = "`math::${name}` takes 2 values, but is given 1"
+        let item: ?checked::Type = c.engine_run_items_of(t)
+        if item != null {
+            try c->engine_one_slice(a.e, at, "argument-count", message, name, arg, item)
+        } else {
+            c->engine_report(at, "argument-count", own message, "write `math::${name}(a, b)`")
+        }
+        return true
+    }
+    return false
 }
 
 // zig: habits/math.zig:mismatch
@@ -1135,27 +1223,150 @@ pub fn (c: mut Engine)->engine_habits_math_unmet(
 }
 
 // zig: habits/math.zig:namedConstantOf
-pub fn (c: mut Engine)->engine_named_constant_of(_: String, _: String) ?EngineMathNamed!BodyError {
-    return c->unported("zig:habits/math.zig:namedConstantOf")
+pub fn (c: mut Engine)->engine_named_constant_of(
+    qualifier: String,
+    name: String,
+) ?EngineMathNamed!BodyError {
+    let bare: bool = qualifier == ""
+    let narrow: bool = c.ctx.type_hint == checked::TYPE_F32
+    if (
+        !bare
+        && !parser::is_one_of(
+            qualifier,
+            [
+                "math",
+                "Math",
+                "Number",
+                "f64",
+                "f32",
+                "consts",
+                "std::math",
+                "f64::consts",
+                "std::f64::consts",
+            ],
+        )
+    ) {
+        return null
+    }
+    let pi: bool = (
+        (bare && name == "M_PI")
+        || (!bare && try c->engine_named_constant_of_loose_is(name, ["pi"]))
+    )
+    if pi {
+        let text: String
+        if narrow {
+            text = "f32(math::PI)"
+        } else {
+            text = "math::PI"
+        }
+        return EngineMathNamed{
+            text: own text,
+            way: "pi is the constant `math::PI`, of `std::math`",
+            import_: "std::math",
+        }
+    }
+    if (bare && name == "M_E") || (!bare && name == "E") {
+        let text: String
+        if narrow {
+            text = "f32(math::exp(1.0))"
+        } else {
+            text = "math::exp(1.0)"
+        }
+        return EngineMathNamed{
+            text: own text,
+            way: "Euler's number is `math::exp(1.0)`, as `std::math` has no constant for it: a constant `E` would read as a type's name",
+            import_: "std::math",
+        }
+    }
+    var k: ?EngineConstantKey = null
+    if bare {
+        if name == "HUGE_VAL" || name == "Infinity" {
+            k = EngineConstantKey.Inf
+        } else if name == "NaN" {
+            k = EngineConstantKey.Nan
+        }
+    } else if try c->engine_named_constant_of_loose_is(
+        name,
+        ["inf", "infinity", "positiveinfinity"],
+    ) {
+        k = EngineConstantKey.Inf
+    } else if try c->engine_named_constant_of_loose_is(name, ["neginfinity", "negativeinfinity"]) {
+        k = EngineConstantKey.NegInf
+    } else if try c->engine_named_constant_of_loose_is(name, ["nan"]) {
+        k = EngineConstantKey.Nan
+    }
+    if k != null {
+        let text: String = try c->engine_constant_text(k, narrow)
+        let way: String = try c->engine_constant_way(k)
+        return EngineMathNamed{ text: own text, way: own way, .. }
+    }
+    if name == "EPSILON" {
+        let text: String
+        if narrow {
+            text = "f32.EPSILON"
+        } else {
+            text = "f64.EPSILON"
+        }
+        return EngineMathNamed{
+            text: own text,
+            way: "the gap above 1.0 is the constant `f64.EPSILON`",
+            ..
+        }
+    }
+    if bare {
+        return null
+    }
+    if parser::eql_loose(name, "minpositive") {
+        let text: String
+        if narrow {
+            text = "f32(1.1754943508222875e-38)"
+        } else {
+            text = "2.2250738585072014e-308"
+        }
+        return EngineMathNamed{
+            text: own text,
+            way: "the smallest positive normal `f64` is `2.2250738585072014e-308`, a number, as no constant is built",
+            ..
+        }
+    }
+    if parser::eql_loose(name, "maxvalue") {
+        let text: String
+        if narrow {
+            text = "f32.MAX"
+        } else {
+            text = "f64.MAX"
+        }
+        return EngineMathNamed{
+            text: own text,
+            way: "the largest finite `f64` is the constant `f64.MAX`",
+            ..
+        }
+    }
+    return null
 }
 
 // zig: habits/math.zig:namedConstantOf.loose.is
-pub fn (c: mut Engine)->engine_named_constant_of_loose_is(
-    _: String,
-    _: checked::Run<checked::Text>,
-) bool!BodyError {
+fn (c: mut Engine)->engine_named_constant_of_loose_is(_: String, _: []String) bool!BodyError {
     return c->unported("zig:habits/math.zig:namedConstantOf.loose.is")
 }
 
 // zig: habits/math.zig:constantHabit
 pub fn (c: mut Engine)->engine_constant_habit(
-    _: u32,
-    _: u32,
-    _: u32,
-    _: String,
-    _: String,
+    start: u32,
+    end: u32,
+    at: u32,
+    qualifier: String,
+    name: String,
 ) bool!BodyError {
-    return c->unported("zig:habits/math.zig:constantHabit")
+    let k: ?EngineMathNamed = try c->engine_named_constant_of(qualifier, name)
+    if k == null {
+        return false
+    }
+    let written: String = c.src.text[usize(start)..<usize(end)]
+    let message: String = "there is no `${written}`: ${k.way}"
+    let edit = EngineEdit{ start: start, end: end, text: own k.text, import_: own k.import_, .. }
+    try c->engine_report_edit(at, "unknown-name", own message, own edit)
+    return true
 }
 
 // zig: habits/math.zig:parseConstant

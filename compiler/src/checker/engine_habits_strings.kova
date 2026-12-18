@@ -193,8 +193,61 @@ pub fn (c: mut Engine)->engine_check_append(_: EngineEdit) bool!BodyError {
 }
 
 // zig: habits/strings.zig:appendHabit
-pub fn (c: mut Engine)->engine_append_habit(_: ast::ExprRef, _: String) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:appendHabit")
+pub fn (c: mut Engine)->engine_append_habit(e: ast::ExprRef, missing: String) bool!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if (
+                !parser::is_one_of(
+                    call.name.text(c.src),
+                    ["push_str", "WriteString", "appendSlice", "extend_from_slice"],
+                )
+            ) {
+                return false
+            }
+            let message: String = "${missing}: text is added in place with `append`"
+            let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+            if call.args.len() == 1 && call.type_args == null && current != null {
+                let stmt: ast::Stmt = c.file.arena.all_statements()[usize(current.index)]
+                match stmt {
+                    ast::Stmt.Expr => {
+                        let whole: ast::ExprRef = stmt.value
+                        if whole.strip_parens(c.file.arena) == e {
+                            let written: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+                            let arg: ast::ExprRef = (
+                                try c->engine_string_of_bytes(written) ?? written
+                            )
+                            let text: ?String = try c->engine_append_text(
+                                call.object,
+                                arg,
+                                checked::STRING,
+                            )
+                            if text != null {
+                                let edit: EngineEdit = EngineEdit.of(
+                                    c.file.arena.expr(whole),
+                                    own text,
+                                )
+                                let fix: ?EngineFix = try c->engine_append_repair(edit)
+                                if fix != null {
+                                    c->engine_report_fix(
+                                        call.name.start,
+                                        "unknown-function",
+                                        own message,
+                                        own fix,
+                                    )
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            c->engine_report(call.name.start, "unknown-function", own message, APPEND_ADVICE)
+            return true
+        }
+        _ => panic("expected method call")
+    }
 }
 
 // zig: habits/strings.zig:assignJoin
@@ -769,16 +822,128 @@ pub fn (c: mut Engine)->engine_builder_uses_expr(
 
 // zig: habits/strings.zig:padLoop
 pub fn (c: mut Engine)->engine_pad_loop(
-    _: ast::For,
-    _: ast::Range,
-    _: checked::RangeLoop,
+    f: ast::For,
+    r: ast::Range,
+    range: checked::RangeLoop,
 ) !BodyError {
-    return c->unported("zig:habits/strings.zig:padLoop")
+    if r.inclusive || f.body.stmts.count != 1 {
+        return
+    }
+    let stmt: ast::Stmt = c.file.arena.stmts(f.body.stmts)[0]
+    let e: ast::ExprRef
+    match stmt {
+        ast::Stmt.Expr => e = stmt.value
+        _ => return
+    }
+    let push: ?ast::ExprRef = c.engine_space_target(e)
+    if push == null {
+        return
+    }
+    let dest: ast::ExprKind = c.file.arena.expr(push).kind
+    let local: ?u32
+    match dest {
+        ast::ExprKind.Name => local = c.engine_find_local(c.src.spelling(dest.text))
+        _ => return
+    }
+    if local == null {
+        return
+    }
+    let t: checked::Type = c.rows.locals.rows[usize(local)].type
+    if t != checked::STRING && c.engine_run_items_of(t) != checked::TYPE_U8 {
+        return
+    }
+    let start: ast::ExprRef = r.start.strip_parens(c.file.arena)
+    let end: ast::ExprRef = r.end.strip_parens(c.file.arena)
+    let len: ?ast::ExprRef = try c->engine_len_of(start)
+    let text: ast::ExprRef
+    if len != null {
+        match c.out.expr(range.start).kind {
+            checked::ExprKind.StrLen => text = len
+            _ => return
+        }
+    } else {
+        let first: ast::ExprKind = c.file.arena.expr(start).kind
+        match first {
+            ast::ExprKind.Int => {
+                if first.negative || first.magnitude != 0 {
+                    return
+                }
+            }
+            _ => return
+        }
+        let last: ast::ExprKind = c.file.arena.expr(end).kind
+        match last {
+            ast::ExprKind.Binary => {
+                if last.op != ast::BinOp.Sub {
+                    return
+                }
+                let bound: checked::ExprKind = c.out.expr(range.end).kind
+                match bound {
+                    checked::ExprKind.Binary => {
+                        match c.out.expr(bound.rhs).kind {
+                            checked::ExprKind.StrLen => {}
+                            _ => return
+                        }
+                    }
+                    _ => return
+                }
+                let rhs: ?ast::ExprRef = try c->engine_len_of(last.rhs.strip_parens(c.file.arena))
+                if rhs == null {
+                    return
+                }
+                text = rhs
+            }
+            _ => return
+        }
+    }
+    let s: String = c.engine_source(text.strip_parens(c.file.arena))
+    let buf: String = c.engine_source(push)
+    let after: ast::Stmts = c.ctx.statement.after
+    let before: ?ast::Ref<ast::Stmt> = c.ctx.statement.before
+    let side: String
+    if after.count > 0 && try c->engine_appends(ast::Ref<ast::Stmt>{ index: after.start }, buf, s) {
+        side = ">"
+    } else if before != null && try c->engine_appends(before, buf, s) {
+        side = "<"
+    } else {
+        return
+    }
+    c->engine_warn(
+        f.start,
+        "pad-loop",
+        "this loop pads `${s}` by byte length; interpolation widths count terminal columns, not bytes",
+        "for bytes, replace just the loop with an append of `\"\${\"\":>spaces$}\"`, with `spaces` the loop's pass count; for a width in columns, use `\"\${text:${side}width$}\"` instead of padding and appending separately",
+    )
 }
 
 // zig: habits/strings.zig:spaceTarget
-pub fn (c: mut Engine)->engine_space_target(_: ast::ExprRef) ?ast::ExprRef!BodyError {
-    return c->unported("zig:habits/strings.zig:spaceTarget")
+pub fn (c: Engine).engine_space_target(e: ast::ExprRef) ?ast::ExprRef {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if !call.arrow || call.args.len() != 1 {
+                return null
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[0].strip_parens(
+                c.file.arena,
+            )
+            let kind: ast::ExprKind = c.file.arena.expr(arg).kind
+            let name: String = call.name.text(c.src)
+            let space: bool
+            match kind {
+                ast::ExprKind.Char => space = kind.value == ' ' && name == "push"
+                ast::ExprKind.String => {
+                    space = c.src.spelling(kind.bytes) == " " && name == "append"
+                }
+                _ => space = false
+            }
+            if space {
+                return call.object.strip_parens(c.file.arena)
+            }
+            return null
+        }
+        _ => return null
+    }
 }
 
 // zig: habits/strings.zig:lenOf
