@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -31,7 +32,6 @@
 #define KOVA_HOST_FD_DIR "/proc/self/fd"
 #else
 #include <mach-o/dyld.h>
-#include <pthread.h>
 #include <sys/event.h>
 #define KOVA_HOST_FD_DIR "/dev/fd"
 extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size);
@@ -1537,4 +1537,103 @@ int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t
     out[6] = (int64_t)st.st_ctim.tv_nsec;
 #endif
     return 0;
+}
+
+// The runtime owns the active fiber guard and the fault handler. Its private
+// table in runtime/object.c is present only in a system-linked executable.
+struct stack_hooks {
+    int (*fiber_low)(uintptr_t);
+    bool (*register_worker)(uintptr_t top, size_t reach);
+};
+#ifdef __APPLE__
+extern const struct stack_hooks stack_hooks __asm("section$start$__DATA_CONST$__kova_stack");
+#else
+extern const struct stack_hooks stack_hooks __asm("__start_kova_stack");
+#endif
+
+#define FRESH_STACK_SIZE ((size_t)64 << 20)
+
+struct stack_bounds {
+    uintptr_t bottom, top;
+};
+static _Thread_local struct stack_bounds native_stack;
+
+static bool stack_bounds(void) {
+#ifdef __APPLE__
+    uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    size_t size = pthread_get_stacksize_np(pthread_self());
+    if (!size || size >= top) return false;
+    native_stack = (struct stack_bounds){top - size, top};
+#else
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return false;
+    void *addr;
+    size_t size;
+    int err = pthread_attr_getstack(&attr, &addr, &size);
+    pthread_attr_destroy(&attr);
+    if (err || !addr || !size || size > UINTPTR_MAX - (uintptr_t)addr) return false;
+    native_stack = (struct stack_bounds){(uintptr_t)addr, (uintptr_t)addr + size};
+#endif
+    return true;
+}
+
+bool kova_host_stack_low(void) {
+    uintptr_t at = (uintptr_t)__builtin_frame_address(0);
+    int low = stack_hooks.fiber_low(at);
+    if (low >= 0) return low;
+    if (!native_stack.top && !stack_bounds()) return true;
+    uintptr_t left = at - native_stack.bottom;
+    size_t size = native_stack.top - native_stack.bottom;
+    size_t reserve = size / 2;
+    if (reserve > (8u << 20)) reserve = 8u << 20;
+    return left >= size || left < reserve;
+}
+
+struct stack_call {
+    kova_host_resume resume;
+    void *state;
+    const void *options;
+    void *result;
+    size_t guard;
+    int error;
+};
+
+static void *run_on_stack(void *arg) {
+    struct stack_call *call = arg;
+    if (!stack_bounds() || !stack_hooks.register_worker(native_stack.top,
+            native_stack.top - native_stack.bottom + call->guard)) {
+        call->error = ENOMEM;
+    } else {
+        call->resume(call->state, call->options, call->result);
+    }
+    return call;
+}
+
+int32_t kova_host_fresh_stack(kova_host_resume resume, void *state, const void *options, void *result) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return EINVAL;
+    struct stack_call call = {resume, state, options, result, (size_t)page, 0};
+    pthread_attr_t attr;
+    int err = pthread_attr_init(&attr);
+    if (err) return err;
+    pthread_t thread;
+    err = pthread_attr_setstacksize(&attr, FRESH_STACK_SIZE);
+    if (!err) err = pthread_attr_setguardsize(&attr, call.guard);
+    // pthread_join is a cancellation point. Keep the borrowed frames alive even
+    // if the caller is cancelled, and never accept a partially written result.
+    int prior;
+    if (!err) err = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &prior);
+    if (err) {
+        pthread_attr_destroy(&attr);
+        return err;
+    }
+    err = pthread_create(&thread, &attr, run_on_stack, &call);
+    pthread_attr_destroy(&attr);
+    if (!err) {
+        void *done;
+        if (pthread_join(thread, &done) != 0 || done != &call) abort();
+        err = call.error;
+    }
+    if (pthread_setcancelstate(prior, NULL) != 0) abort();
+    return err;
 }

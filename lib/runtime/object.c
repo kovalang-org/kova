@@ -36,6 +36,43 @@ KOVA_MOVE_FN void *memcpy(void *to, const void *from, size_t n) {
 }
 #endif
 
+#ifndef KOVA_LIBRARY
+// Private to the system-linked compiler. As with the trace table, use the linker's
+// section bounds: a package's C cannot name a runtime symbol. A system link for
+// another Linux uses the bundled heap too.
+// Return -1 to check the pthread bounds, otherwise whether to change stacks.
+static int kova_fiber_low(uintptr_t at) {
+    (void)at;
+#if __has_feature(thread_sanitizer)
+    // Small frames can exhaust the sanitizer's call stack before the native one.
+    if (kova_call_depth >= KOVA_CALL_DEPTH_MAX / 2) return 1;
+#endif
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    const struct kova_fiber_guard *guard = kova_io_guard;
+    if (guard != NULL) {
+        const uintptr_t left = at - (guard->lo + guard->size);
+        return left >= KOVA_STACK_SIZE || left < KOVA_STACK_SIZE / 2;
+    }
+#endif
+    return -1;
+}
+
+static bool kova_register_worker_stack(uintptr_t top, size_t reach) {
+    kova_stack_set();
+    stack_t alt;
+    if (sigaltstack(NULL, &alt) != 0 || (alt.ss_flags & SS_DISABLE)) return false;
+    kova_stack_top = top;
+    kova_worker_reach = reach;
+    return true;
+}
+
+__attribute__((used, section(KOVA_SYS_STACK_SECTION)))
+static const struct {
+    int (*fiber_low)(uintptr_t);
+    bool (*register_worker)(uintptr_t, size_t);
+} kova_compiler_stack = {kova_fiber_low, kova_register_worker_stack};
+#endif
+
 // Install the program's signal dispositions before checking can fail. No Kova
 // allocations occur before the checking heap takes over (including argv). A runtime
 // linked with checking on has it on from its first allocation.

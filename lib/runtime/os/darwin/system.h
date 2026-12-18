@@ -56,6 +56,7 @@ int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
 #define KOVA_SYS_ALT_STACK ((size_t)1 << 17)
 #define KOVA_SYS_SIGNALS_IGNORED SIGCHLD, SIGCONT, SIGURG, SIGWINCH, SIGIO, SIGINFO
 #define KOVA_SYS_START() kova_sys_start()
+#define KOVA_SYS_STACK_SECTION "__DATA_CONST,__kova_stack"
 // Apple's linker's bounds of the section `__TEXT,__kova_pc`, which it gives the symbols
 // `section$start$…` and `section$end$…`: names no C identifier spells, so by asm label.
 #define KOVA_SYS_PC_START kova_sys_pc_start

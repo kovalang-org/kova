@@ -1,0 +1,121 @@
+import c
+import std
+import std::testing
+
+struct Walk {
+    turns: List<usize>,
+    starts: usize,
+}
+
+struct WalkOptions {
+    depth: usize,
+    label: String,
+}
+
+struct WalkResult {
+    label: String,
+    failure: ?SystemError,
+}
+
+#c(blocks)
+fn (w: mut Walk)->continue_walk(options: WalkOptions, result: mut WalkResult) {
+    let err: i32 = c::kova_host_fresh_stack(resume_walk, mut w, options, mut result)
+    if err != 0 {
+        panic("could not start a thread for a deeply nested expression: ${err}")
+    }
+}
+
+export fn resume_walk(w: mut Walk, options: WalkOptions, result: mut WalkResult) {
+    if stack_low() {
+        panic("no room on a fresh stack")
+    }
+    w.starts += 1
+    result.label = options.label.clone()
+    result.failure = w->walk(options.depth).error
+}
+
+fn (w: mut Walk)->walk(depth: usize) !SystemError {
+    if stack_low() {
+        var result = WalkResult{ label: "", failure: null }
+        w->continue_walk(WalkOptions{ depth: depth, label: "nested" }, mut result)
+        if result.label != "nested" {
+            panic("lost the callback result")
+        }
+        if result.failure != null {
+            return result.failure
+        }
+        return
+    }
+    if depth == 0 {
+        return SystemError{ errno: 17 }
+    }
+    try w->visit(depth)
+}
+
+fn (w: mut Walk)->visit(depth: usize) !SystemError {
+    // Keep a frame live across the call, so even small frames need several stacks.
+    var pad = [64]usize.filled(depth)
+    let i: usize = depth % pad.len()
+    pad[i] = depth + 1
+    w.turns->push(depth)
+    let child: !SystemError = w->walk(depth - 1)
+    w.turns->push(pad[i])
+    if child.error != null {
+        return child.error
+    }
+}
+
+test "a 250000-level walk returns an error across several stacks in order" {
+    let depth: usize = 250000
+    var w = Walk{ turns: List<usize>.new(), starts: 0 }
+    testing::expect(w->walk(depth).error == SystemError{ errno: 17 })
+    testing::expect(w.starts >= 2)
+    testing::expect(w.turns.len() == 2 * depth)
+    for i in 0..<depth {
+        testing::expect(w.turns[i] == depth - i)
+        testing::expect(w.turns[depth + i] == i + 2)
+    }
+}
+
+fn (w: mut Walk)->task_walk(_: std::Io) bool {
+    return !stack_low() && w->walk(20000).error == SystemError{ errno: 17 }
+}
+
+test "a task starts with room and crosses its own stack floor" (io: std::Io) {
+    var w = Walk{ turns: List<usize>.new(), starts: 0 }
+    var other = Walk{ turns: List<usize>.new(), starts: 0 }
+    let ok: bool
+    let other_ok: bool
+    taskgroup (io) {
+        ok = spawn w->task_walk(io)
+        other_ok = spawn other->task_walk(io)
+    }
+    // ThreadSanitizer's call-depth limit can require more than one stack.
+    testing::expect(ok && w.starts >= 1 && w.turns.len() == 40000)
+    testing::expect(other_ok && other.starts >= 1 && other.turns.len() == 40000)
+}
+
+fn unchecked_depth(n: usize) usize {
+    if n == usize.MAX {
+        return 0
+    }
+    return unchecked_depth(n + 1) +% n
+}
+
+export fn overflow_walk(w: mut Walk, options: WalkOptions, result: mut WalkResult) {
+    result.label = options.label.clone()
+    w.starts = unchecked_depth(options.depth)
+}
+
+#c(blocks)
+fn (w: mut Walk)->start_overflow(options: WalkOptions, result: mut WalkResult) {
+    if c::kova_host_fresh_stack(overflow_walk, mut w, options, mut result) != 0 {
+        panic("could not start the overflow test")
+    }
+}
+
+test "an unguarded walk on a fresh stack still panics" panics "stack overflow" {
+    var w = Walk{ turns: List<usize>.new(), starts: 0 }
+    var result = WalkResult{ label: "", failure: null }
+    w->start_overflow(WalkOptions{ depth: 1, label: "overflow" }, mut result)
+}

@@ -203,3 +203,11 @@ void *kova_host_trace_start(int32_t pid);
 size_t kova_host_trace_join(void *trace);
 size_t kova_host_trace_event(const void *trace, size_t at, uint8_t *path, size_t room, int64_t *words, size_t count);
 void kova_host_trace_free(void *trace);
+
+// The running fiber or pthread. Unknown bounds count as low.
+bool kova_host_stack_low(void);
+
+// Pass the named export beside its borrows in a #c(blocks) wrapper. Returns zero
+// after the callback finishes, or an errno if it could not start. Never retry here.
+typedef void (*kova_host_resume)(void *state, const void *options, void *result);
+int32_t kova_host_fresh_stack(kova_host_resume resume, void *state, const void *options, void *result);

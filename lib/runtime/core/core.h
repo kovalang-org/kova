@@ -508,6 +508,14 @@ KOVA_STATE _Thread_local volatile sig_atomic_t kova_in_dns_lookup;
 // leaves free below the main thread's; with no limit, 1 GiB.
 KOVA_STATE uintptr_t kova_stack_reach;
 
+// A compiler worker has a larger stack than the runtime creates. Include its guard
+// page in the reach, without widening the fault range on any other thread.
+KOVA_STATE _Thread_local uintptr_t kova_worker_reach;
+
+KOVA_FN uintptr_t kova_native_reach(void) {
+    return kova_worker_reach != 0 ? kova_worker_reach : kova_stack_reach;
+}
+
 // Whether this thread has no alternate stack yet, as a sanitizer gives each.
 __attribute__((unused)) static bool kova_alt_none(void) {
     stack_t now;
@@ -608,7 +616,7 @@ __attribute__((unused)) static void kova_on_fault(int sig, siginfo_t *info, void
 #ifdef KOVA_INTERNAL_IO_EPOLL
         guard != NULL ? addr - guard->lo < guard->size :
 #endif
-        kova_stack_top != 0 && addr < kova_stack_top && kova_stack_top - addr <= kova_stack_reach;
+        kova_stack_top != 0 && addr < kova_stack_top && kova_stack_top - addr <= kova_native_reach();
     if (overflow) {
 #ifdef KOVA_TRACE
         // The stack pointer may already be below the stack's lowest readable page: C built
