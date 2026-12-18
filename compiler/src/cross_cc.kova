@@ -1,0 +1,119 @@
+//! Clang inputs for a program with C built for another Linux.
+
+import std
+import std::path
+import kova_selfhost::c_build
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::target
+
+// Keep the whole configured command, including its options, only for Clang.
+// zig: system_cc.zig:clangCompiler
+pub fn clang_compiler(cc: ?String, thread: bool) String {
+    if !thread && cc != null {
+        for word in cc.split(" ") {
+            if word != "" {
+                if host::is_clang_driver(word) {
+                    return cc.clone()
+                }
+                break
+            }
+        }
+    }
+    return "clang"
+}
+
+// The driver supplies the install directory it resolved for all runtime inputs.
+// zig: c_header_profile.zig:linuxIncludes
+fn linux_includes(bin: ?String, arch: target::Arch) List<String> {
+    var dirs = List<String>.new()
+    if bin == null {
+        return dirs
+    }
+    for rel in host::linux_includes(arch) {
+        dirs->push(path::resolve(rel, bin))
+    }
+    return dirs
+}
+
+// zig: cflags.zig:cross
+fn cross_flags(arch: String, sysroot: String, includes: []String) List<String> {
+    var flags = List<String>.from([
+        "--target=${arch}-linux-musl",
+        "--sysroot=${sysroot}",
+        "-nostdlibinc",
+    ])
+    for dir in includes {
+        flags->push("-isystem")
+        flags->push(dir.clone())
+    }
+    return flags
+}
+
+pub struct Cross {
+    // Every compile and link, after the compiler's words.
+    pub flags: List<String>,
+    // Additional arguments for joining objects and for the final link.
+    pub join: List<String>,
+    pub link: List<String>,
+    // Before and after the objects, respectively.
+    pub start: String,
+    pub archives: List<String>,
+}
+
+// zig: driver/native_build.zig:Cross.of
+pub fn Cross.of(
+    entries: []String,
+    t: target::Target,
+    clang: String,
+    c: package::Cbuild,
+    checked_heap: bool,
+    bin: String,
+    io: std::Io,
+) Cross!c_build::SystemLinkError {
+    if t.os != target::Os.Linux {
+        panic("cross C inputs require a Linux target")
+    }
+    if c.libs.len() != 0 {
+        return c_build::SystemLinkError.Diagnostic{
+            text: "error[not-supported]: this program links the system library `${c.libs[0].name}`, and kova has no copy of it for ${t.name()}: a program for ${t.name()} links only the C library\n",
+        }
+    }
+    if host::find_program(entries, clang, io) == null {
+        return c_build::SystemLinkError.Diagnostic{
+            text: "error[not-supported]: a program with C for ${t.name()} builds with Clang, and there is no `${clang}` on the PATH: install Clang (the `clang` package), or set `$CC` to a Clang\n",
+        }
+    }
+    if host::find_program(entries, "ld.lld", io) == null {
+        return c_build::SystemLinkError.Diagnostic{
+            text: "error[not-supported]: a program with C for ${t.name()} links with LLD, and there is no `ld.lld` on the PATH: install LLD (the `lld` package)\n",
+        }
+    }
+    let arch: target::Arch = t.arch
+    let triple = "--target=${arch.triple()}-linux-musl"
+    let libc: String = host::Static.Libc.path(bin, arch)
+    let flags: List<String> = cross_flags(
+        arch.triple(),
+        path::dirname(libc),
+        linux_includes(bin, arch),
+    )
+    var archives = List<String>.from(["-Wl,--start-group"])
+    for input in host::Static.support_archives(checked_heap) {
+        // Take the allocator as a unit before libc or Zig's weak fallback.
+        if input == host::Static.Heap {
+            archives->push("-Wl,--whole-archive")
+        }
+        archives->push(input.path(bin, arch))
+        if input == host::Static.Heap {
+            archives->push("-Wl,--no-whole-archive")
+        }
+    }
+    archives->push("-Wl,--end-group")
+    return Cross{
+        flags: own flags,
+        join: List<String>.from([own triple, "-fuse-ld=lld"]),
+        link: List<String>.from(["-fuse-ld=lld", "-static", "-nostdlib"]),
+        start: host::Static.Crt1.path(bin, arch),
+        archives: own archives,
+    }
+}
