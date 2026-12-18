@@ -195,8 +195,8 @@ pub fn (_: Engine).engine_guard_eql(a: ?EngineGuard, b: ?EngineGuard) bool!BodyE
 }
 
 // zig: flow.zig:Guard.not
-pub fn (c: mut Engine)->engine_guard_not(_: EngineGuard) EngineGuard!BodyError {
-    return c->unported("zig:flow.zig:Guard.not")
+fn (g: EngineGuard).engine_guard_not() EngineGuard {
+    return EngineGuard{ local: g.local, value: !g.value }
 }
 
 // zig: flow.zig:guardOf
@@ -212,7 +212,7 @@ pub fn (c: mut Engine)->engine_guard_of(v: checked::ExprId) ?EngineGuard!BodyErr
         checked::ExprKind.Not => {
             let g: ?EngineGuard = try c->engine_guard_of(k.operand)
             if g != null {
-                return try c->engine_guard_not(g)
+                return g.engine_guard_not()
             }
         }
         _ => {}
@@ -234,7 +234,7 @@ pub fn (c: mut Engine)->engine_guard_shows(
     if holds {
         here = g
     } else {
-        here = try c->engine_guard_not(g)
+        here = g.engine_guard_not()
     }
     let count = u32(c.rows.locals.rows.len())
     for i in 0..<count {
@@ -274,7 +274,7 @@ pub fn (c: mut Engine)->engine_guard_join(
         if y.gone {
             f.gone_if = g
         } else {
-            f.gone_if = try c->engine_guard_not(g)
+            f.gone_if = g.engine_guard_not()
         }
         c->put_flow_at(i, flows, f)
     }
@@ -494,7 +494,10 @@ pub fn (c: mut Engine)->engine_intersect(
 }
 
 // zig: flow.zig:assignsInExpr
-pub fn (c: mut Engine)->engine_assigns_in_expr(_: ast::ExprRef, _: List<ast::ExprRef>) !BodyError {
+pub fn (c: mut Engine)->engine_assigns_in_expr(
+    _: ast::ExprRef,
+    _: mut List<ast::ExprRef>,
+) !BodyError {
     return c->unported("zig:flow.zig:assignsInExpr")
 }
 
@@ -789,8 +792,16 @@ pub fn (c: mut Engine)->engine_end_narrowing(target: EnginePath, end: EngineEnd)
 }
 
 // zig: flow.zig:endAssigned
-pub fn (c: mut Engine)->engine_end_assigned(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:flow.zig:endAssigned")
+pub fn (c: mut Engine)->engine_end_assigned(e: ast::ExprRef) !BodyError {
+    if c.rows.notes.rows.len() == 0 {
+        return
+    }
+    var targets = List<ast::ExprRef>.new()
+    try c->engine_assigns_in_expr(e, mut targets)
+    for t in targets {
+        let path: EnginePath = try c->engine_path_of(t)
+        try c->engine_end_narrowing(path, EngineEnd{ at: c.file.arena.expr(t).start, .. })
+    }
 }
 
 // zig: flow.zig:notesHere
@@ -1068,10 +1079,107 @@ pub fn (c: mut Engine)->engine_branches_end(
 
 // zig: flow.zig:narrowAfter
 pub fn (c: mut Engine)->engine_narrow_after(
-    _: checked::Id<EngineBranches>,
-    _: EnginePath,
+    id: checked::Id<EngineBranches>,
+    p: EnginePath,
 ) !BodyError {
-    return c->unported("zig:flow.zig:narrowAfter")
+    let br: EngineBranches = c.rows.branches.rows[usize(id.index)]
+    let have: u32 = try c.engine_narrowings(p)
+    var least: u32 = u32.MAX
+    var any: ?EngineNote = null
+    var ended: ?EngineNote = null
+    var bare = false
+    var inside = false
+    var assigned = false
+    var some = false
+    var first: ?EngineExit = null
+    var first_end: ?EngineEnd = null
+    for j in br.paths.start..<br.paths.end() {
+        let w: EngineArrival = c.rows.arrivals[usize(j)]
+        var live: u32 = 0
+        var last: ?EngineNote = null
+        var null_there = false
+        for i in w.notes.start..<w.notes.end() {
+            let n: EngineNote = c.rows.narrowed[usize(i)]
+            if !c.engine_path_eql(n.path, p) {
+                continue
+            }
+            if n.kind == EngineNoteKind.NullHere && n.ended == null {
+                null_there = true
+            }
+            if n.kind != EngineNoteKind.Narrowed {
+                continue
+            }
+            if n.ended == null {
+                live += 1
+            }
+            if usize(i - w.notes.start) >= br.outer {
+                last = n
+            }
+        }
+        if live < least {
+            least = live
+        }
+        if last != null {
+            any = last
+            if last.after != null || last.by != NoteBy.Tested {
+                inside = true
+            }
+            if last.by != NoteBy.Tested && last.by != NoteBy.Matched && last.ended == null {
+                assigned = true
+            }
+        }
+        if live > have {
+            some = true
+            continue
+        }
+        let exit: ?EngineExit = w.exit
+        if first == null && exit != null {
+            first = EngineExit{ way: exit.way, null_there: null_there }
+            if last != null {
+                first_end = last.ended
+            }
+        }
+        if last != null && last.ended != null {
+            ended = last
+        } else {
+            bare = true
+        }
+    }
+    // The caller visits only paths with a new narrowing on at least one arrival.
+    if any == null {
+        panic("missing branch narrowing")
+    }
+    let by: NoteBy
+    if assigned {
+        by = NoteBy.Assigned
+    } else {
+        by = NoteBy.Tested
+    }
+    var note = EngineNote{
+        path: p,
+        test_: any.test_,
+        kind: EngineNoteKind.Narrowed,
+        after: br.after,
+        by: by,
+        ..
+    }
+    if least > have {
+        for _ in have..<least {
+            c.rows.notes.rows->push(note)
+        }
+    } else if some && first != null {
+        // The note indexes a private arrival: null_there is specific to this place.
+        note.kind = EngineNoteKind.LoopExit
+        note.exit = u32(c.rows.arrivals.len())
+        note.ended = first_end
+        c.rows.arrivals->push(EngineArrival{ notes: checked::Run<EngineNote>{ .. }, exit: first })
+        c.rows.notes.rows->push(note)
+    } else if !bare && ended != null {
+        c.rows.notes.rows->push(ended)
+    } else if inside && br.after.kind != EngineAfterKind.Loop {
+        note.kind = EngineNoteKind.Partial
+        c.rows.notes.rows->push(note)
+    }
 }
 
 // zig: flow.zig:lineOf
