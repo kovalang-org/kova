@@ -55,8 +55,16 @@ pub fn (c: mut Engine)->engine_byte_string(_: u8) String!BodyError {
 }
 
 // zig: members.zig:sliceRead
-pub fn (c: mut Engine)->engine_slice_read(_: ast::ExprRef) checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:sliceRead")
+pub fn (c: mut Engine)->engine_slice_read(e: ast::ExprRef) checked::ExprId!BodyError {
+    let mark: usize = c.rows.borrowed_log.len()
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Slice => {
+            let object: checked::ExprId = try c->engine_expr(k.object, null)
+            return try c->engine_slice_of(e, object, mark)
+        }
+        _ => panic("sliceRead expects a slice expression")
+    }
 }
 
 // zig: members.zig:sliceOf
@@ -104,8 +112,82 @@ pub fn (c: mut Engine)->engine_sliceable_field(_: checked::Type) ?String!BodyErr
 }
 
 // zig: members.zig:indexRead
-pub fn (c: mut Engine)->engine_index_read(_: ast::ExprRef) checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:indexRead")
+pub fn (c: mut Engine)->engine_index_read(e: ast::ExprRef) checked::ExprId!BodyError {
+    let x: ast::ExprKind = c.file.arena.expr(e).kind
+    match x {
+        ast::ExprKind.Index => {
+            let mark: usize = c.rows.borrowed_log.len()
+            let object: checked::ExprId = try c->engine_expr(x.object, null)
+            let t: checked::Type = c.out.expr(object).type
+            if t == checked::ERR {
+                let hint: ?checked::Type
+                if parser::needs_context(x.index, c.file.arena) {
+                    hint = checked::USIZE
+                } else {
+                    hint = null
+                }
+                try c->engine_expr(x.index, hint)
+                return c->engine_err_expr()
+            }
+            if !try c->engine_indexable(x.object, x.open, t, EngineIndexUse.Read{ e: e }) {
+                return c->engine_err_expr()
+            }
+            if t == checked::STRING {
+                let place: ?ast::ExprRef = try c->engine_place_around(e)
+                if place != null && place != c.ctx.read_address {
+                    // A string byte can be read by address, but never changed.
+                    let source: String = c.engine_source(e)
+                    c->engine_report(
+                        x.open,
+                        "string-bytes",
+                        "the bytes of a `String` can't change, so `${source}` can't be used as a writable place",
+                        "make in-place byte edits in a `List<u8>`; `String.from(own list)` makes a string of the edited bytes",
+                    )
+                    return c->engine_err_expr()
+                }
+            }
+            // Check bounds and load bytes as for a slice, without exposing a writable slice.
+            let indexed: checked::ExprId
+            if t == checked::STRING {
+                let bytes: checked::Type = try c->engine_slice(checked::TYPE_U8)
+                indexed = c->engine_new(bytes, checked::ExprKind.StrBytes{ operand: object })
+            } else {
+                indexed = object
+            }
+            let indexed_type: checked::Type = c.out.expr(indexed).type
+            let at: ?EngineIndexStepResultKey = try c->engine_index_step(
+                x.object,
+                x.index,
+                x.open,
+                indexed_type,
+            )
+            if at == null {
+                return c->engine_err_expr()
+            }
+            let value: checked::ExprId = c->engine_new(
+                at.item,
+                checked::ExprKind.ListIndex{ object: indexed, at: at.step },
+            )
+            // A borrowed item is found after its index, unless its base is itself an item.
+            if try c.engine_in_borrowed_place(e) && !try c.engine_through_item(x.object) {
+                if (
+                    c.ctx.read_address == c.ctx.borrowed_place
+                    && try c->engine_byte_read(e, x.object, object)
+                ) {
+                    return c->engine_err_expr()
+                }
+                return value
+            }
+            if try c->engine_later_index(e, t, mark) {
+                return c->engine_err_expr()
+            }
+            if try c->engine_byte_read(e, x.object, object) {
+                return c->engine_err_expr()
+            }
+            return value
+        }
+        _ => panic("indexRead expects an index expression")
+    }
 }
 
 // zig: members.zig:laterIndex
@@ -816,12 +898,103 @@ pub fn (c: mut Engine)->engine_type_constant(_: ast::ExprRef) ?checked::ExprId!B
     return c->unported("zig:members.zig:typeConstant")
 }
 
+struct EngineTypeLimit {
+    type: checked::Type,
+    value: checked::Int128,
+}
+
+// zig: helpers.zig:typeLimit
+fn (c: mut Engine)->engine_type_limit(_: ast::ExprRef) ?EngineTypeLimit!BodyError {
+    return c->unported("zig:helpers.zig:typeLimit")
+}
+
 // zig: members.zig:typeConstantOf
 pub fn (c: mut Engine)->engine_type_constant_of(
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    primitive: ?checked::Type,
 ) ?checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:typeConstantOf")
+    let lim: ?EngineTypeLimit = try c->engine_type_limit(e)
+    if lim != null {
+        return c->engine_new(lim.type, checked::ExprKind.Int{ value: lim.value })
+    }
+    let k: ast::ExprRef = e.strip_parens(c.file.arena)
+    let constant: ?checked::ExprId = try c->engine_numeric_constant(k)
+    if constant != null {
+        return constant
+    }
+    if primitive == null {
+        return null
+    }
+    let t: checked::Type = primitive
+    if t == checked::ERR {
+        return c->engine_err_expr()
+    }
+    let minimum: ?checked::ExprId = try c->engine_float_min(k, t)
+    if minimum != null {
+        return minimum
+    }
+    let spelling: ?String = try c->engine_type_constant_spelling(k, t)
+    if spelling == null {
+        return null
+    }
+    let written: String = own spelling
+    let node: ast::Expr = c.file.arena.expr(k)
+    let f: ast::ExprKind = node.kind
+    match f {
+        ast::ExprKind.Field => {
+            let dot: ?usize = written.last_index_of(".")
+            if dot == null {
+                return BodyError.WrongDeclaration
+            }
+            let name: String = written[(dot + 1)..]
+            let value: checked::ExprKind
+            if t.is_float() {
+                let number: ?f64 = try c->engine_float_constant(t, name)
+                if number == null {
+                    return BodyError.WrongDeclaration
+                }
+                value = checked::ExprKind.Float{ bits: f64.to_bits(number) }
+            } else {
+                let bound: checked::IntBound
+                if name[1] == 'I' {
+                    bound = t.min()
+                } else {
+                    bound = t.max()
+                }
+                value = checked::ExprKind.Int{ value: Exact.of_bound(bound).bits() }
+            }
+            let original: String = f.name.text(c.src)
+            if !f.colons && name == original {
+                return c->engine_new(t, value)
+            }
+            let renamed: bool = original.len() != name.len()
+            let why: String
+            if renamed {
+                if f.colons {
+                    why = "follows `.`, and the infinity is `INF`, as `\${x}` writes `inf`"
+                } else {
+                    why = "is in capitals, and the infinity is `INF`, as `\${x}` writes `inf`"
+                }
+            } else if !f.colons {
+                why = "is in capitals, as every constant is"
+            } else if name == original {
+                why = "follows `.`"
+            } else {
+                why = "follows `.`, and is in capitals, as every constant is"
+            }
+            if f.arrow == null {
+                let message = "`${c.engine_source(k)}` is written `${written}`: a constant of a type ${why}"
+                try c->engine_report_edit(
+                    node.start,
+                    "type-constant",
+                    own message,
+                    EngineEdit.of(node, own written),
+                )
+            }
+            return c->engine_new(t, value)
+        }
+        _ => panic("typeConstantOf expects a field")
+    }
 }
 
 // zig: members.zig:floatConstant
@@ -1358,12 +1531,74 @@ pub fn (c: mut Engine)->engine_borrowed_within(
 
 // zig: members.zig:partOf
 pub fn (c: mut Engine)->engine_part_of(
-    _: ast::ExprRef,
-    _: ?checked::Type,
-    _: EngineSink,
-    _: EnginePartsKey,
+    x: ast::ExprRef,
+    want: ?checked::Type,
+    sink: EngineSink,
+    parts: EnginePartsKey,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:partOf")
+    var to: EngineSink = sink
+    match parts {
+        EnginePartsKey.Owned => {}
+        _ => {
+            let g: ?ast::ExprRef = own_mark(c.file.arena, x)
+            if g != null {
+                let node: ast::Expr = c.file.arena.expr(g)
+                let k: ast::ExprKind = node.kind
+                match k {
+                    ast::ExprKind.Give => {
+                        let y: String = c.engine_source(k.value)
+                        try c->engine_judge(g)
+                        let who: String
+                        match parts {
+                            EnginePartsKey.Loop => who = "loop"
+                            _ => who = "call"
+                        }
+                        let message = "the ${who} borrows this literal and what it is made of, so `${y}` is not given away: `own` stands only where a value is taken"
+                        try c->engine_report_edit(
+                            node.start,
+                            "own-param",
+                            own message,
+                            EngineEdit{
+                                start: node.start,
+                                end: node.end,
+                                text: own y,
+                                lead: "remove `own`: ",
+                                ..
+                            },
+                        )
+                    }
+                    _ => panic("expected an own mark")
+                }
+            }
+            let literal: ?checked::ExprId = try c->engine_literal_with_parts(x, want, parts)
+            if literal != null {
+                let slice: checked::ExprId = try c->engine_whole_slice(x, literal, want)
+                return try c->coerce(slice, want)
+            }
+            let inner: ast::ExprRef = x.strip_parens(c.file.arena)
+            let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+            match kind {
+                ast::ExprKind.Binary => {
+                    if kind.op == ast::BinOp.Default {
+                        return try c->engine_coalesce(inner, want, null)
+                    }
+                }
+                _ => {}
+            }
+            to.none = true
+        }
+    }
+    let v: checked::ExprId = try c->engine_move_value(x, want, to)
+    match parts {
+        EnginePartsKey.Loop => {
+            let t: checked::Type = c.out.expr(v).type
+            if t != checked::ERR && !try c.engine_copied_view(t) {
+                try c->engine_literal_loop_hold(parts.value, x, t)
+            }
+        }
+        _ => {}
+    }
+    return v
 }
 
 // zig: members.zig:arrayLitOf

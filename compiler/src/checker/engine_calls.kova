@@ -153,7 +153,7 @@ pub fn (c: mut Engine)->engine_check_call(e: ast::ExprRef) ?checked::Call!BodyEr
                 if try c->engine_parse_habit(e, null, false) {
                     return null
                 }
-                let shape: HabitShape = try c->engine_shape_bare(e)
+                let shape: HabitShape = HabitShape.bare(c.src, c.file.arena, e)
                 let want: ?checked::Type = c.ctx.want
                 c.ctx.want = null
                 if try c->engine_habits_call(shape, want) {
@@ -217,8 +217,77 @@ pub fn (c: mut Engine)->engine_check_call(e: ast::ExprRef) ?checked::Call!BodyEr
 }
 
 // zig: calls.zig:callThrough
-pub fn (c: mut Engine)->engine_call_through(_: ast::ExprRef) ?checked::Call!BodyError {
-    return c->unported("zig:calls.zig:callThrough")
+pub fn (c: mut Engine)->engine_call_through(e: ast::ExprRef) ?checked::Call!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.Call => {
+            let name: String = call.callee.text(c.src).clone()
+            let at: u32 = call.callee.start
+            let callee: ast::ExprRef = c.file.arena->add_expr(
+                ast::Expr{
+                    start: at,
+                    end: at + u32(name.len()),
+                    kind: ast::ExprKind.Name{ text: call.callee.spelling },
+                },
+            )
+            // A function-typed parameter is called like any other function value.
+            let outer: bool = c.ctx.callback_ok
+            c.ctx.callback_ok = true
+            let read: checked::ExprId!BodyError = c->engine_expr(callee, null)
+            c.ctx.callback_ok = outer
+            if read.error != null {
+                return read.error
+            }
+            let v: checked::ExprId = read
+            let t: checked::Type = c.out.expr(v).type
+            let foreign: bool = (try c.engine_c_function(t)) != null
+            try c->engine_on_local(e, foreign || c.input.types.is_func(t))
+            if foreign {
+                return try c->engine_called(e, at, name, t, call.args)
+            }
+            if !c.input.types.is_func(t) {
+                for j in 0..<call.args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
+                    try c->engine_arg_alone(a)
+                }
+                if t == checked::ERR {
+                    return null
+                }
+                let tn: String = c.engine_tn(t)
+                let shown: diag::Article = diag::an(tn)
+                if t.is_optional() && c.input.types.is_func(t.item()) {
+                    c->engine_report(
+                        at,
+                        "optional-call",
+                        "`${name}` is ${shown}, which may be null, so it can't be called",
+                        "call it where a test shows it holds a function: `if ${name} != null { ${name}(…) }`",
+                    )
+                } else {
+                    c->engine_report(
+                        at,
+                        "not-a-function",
+                        "`${name}` is ${shown}, not a function, so it can't be called",
+                        "call a function by its name, or a local whose type is a function type, as `f` in `let f: fn(u32) u32 = double`",
+                    )
+                }
+                return null
+            }
+            // The synthetic signature uses the function type's formals and result,
+            // and the written callee's name and source from e. It has no type parameters.
+            let sig = EngineSignature.Function{ type: t }
+            let bound: checked::Run<?checked::Type> = c->engine_empty_bounds(0)
+            return try c->engine_check_args_of(
+                sig,
+                EngineCallee.Value{ expr: v },
+                e,
+                null,
+                null,
+                call.args,
+                bound,
+            )
+        }
+        _ => panic("callThrough expects a bare call")
+    }
 }
 
 // zig: calls.zig:unbound
@@ -227,8 +296,11 @@ pub fn (c: mut Engine)->engine_unbound(i: EngineSignature) checked::Run<?checked
     if sig == null {
         return c->missing_callee(i)
     }
+    return c->engine_empty_bounds(sig.type_params.len())
+}
+
+fn (c: mut Engine)->engine_empty_bounds(count: usize) checked::Run<?checked::Type> {
     let start: usize = c.rows.bounds.rows.len()
-    let count: usize = sig.type_params.len()
     for _ in 0..<count {
         c.rows.bounds.rows->push(null)
     }
@@ -237,11 +309,41 @@ pub fn (c: mut Engine)->engine_unbound(i: EngineSignature) checked::Run<?checked
 
 // zig: calls.zig:boundBy
 pub fn (c: mut Engine)->engine_bound_by(
-    _: u32,
-    _: checked::Type,
-    _: bool,
+    i: u32,
+    on: checked::Type,
+    on_value: bool,
 ) checked::Run<?checked::Type>!BodyError {
-    return c->unported("zig:calls.zig:boundBy")
+    let decl: EngineCallDeclaration = try c->engine_call_declaration(i)
+    let bound: checked::Run<?checked::Type> = c->engine_empty_bounds(decl.params.len())
+    if bound.count == 0 {
+        return bound
+    }
+    let written: ?checked::Type
+    if on_value {
+        written = decl.first_type
+        if written == null {
+            return BodyError.WrongDeclaration
+        }
+    } else {
+        written = decl.owner_type
+        if written == null {
+            return bound
+        }
+    }
+    c.input.types->demand_type(written)
+    if c.input.types.prefix_status().error != null {
+        return BodyError.PrefixDamage
+    }
+    var inferred = List<?checked::Type>.from(
+        c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
+    )
+    c.input.types.engine_unify(decl.params, mut inferred, written, on)
+    for k, t in inferred {
+        if t != null {
+            c.rows.bounds->put(bound.start + u32(k), t)
+        }
+    }
+    return bound
 }
 
 // zig: calls.zig:calleeName
@@ -3944,6 +4046,8 @@ struct EngineCallDeclaration {
     any_shape: ?bool = null,
     owner_params: usize,
     params: List<checked::Type>,
+    owner_type: ?checked::Type = null,
+    first_type: ?checked::Type = null,
 }
 
 fn (c: mut Engine)->engine_call_declaration(i: u32) EngineCallDeclaration!BodyError {
@@ -3957,6 +4061,8 @@ fn (c: mut Engine)->engine_call_declaration(i: u32) EngineCallDeclaration!BodyEr
             cleanup: local.fixed_by == "std::Cleanup",
             owner_params: local.owner_type_params,
             params: local.callee.type_params.clone(),
+            owner_type: local.owner_type,
+            first_type: local.callee.engine_call_first_type(),
             ..
         }
     }
@@ -3964,12 +4070,22 @@ fn (c: mut Engine)->engine_call_declaration(i: u32) EngineCallDeclaration!BodyEr
     if row.error != null {
         return BodyError.PrefixDamage
     }
+    let first_type: ?checked::Type = row.callee.engine_call_first_type()
     return EngineCallDeclaration{
         cleanup: row.fixed_by == "std::Cleanup",
         any_shape: row.misdeclared || row.shape_error,
         owner_params: row.owner_type_params,
         params: own row.callee.type_params,
+        owner_type: row.owner_type,
+        first_type: first_type,
     }
+}
+
+fn (callee: Callee).engine_call_first_type() ?checked::Type {
+    if callee.types.params.len() == 0 {
+        return null
+    }
+    return callee.types.params[0].type
 }
 
 // zig: calls.zig:valueCall
