@@ -1,7 +1,10 @@
+import kova_selfhost::parser
 import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::host
 import std
+import c
 
 // zig: pointers.zig:initializer
 pub fn (c: mut Engine)->engine_initializer(
@@ -38,7 +41,7 @@ pub fn (c: mut Engine)->engine_expr_in_place(
 
 // zig: pointers.zig:enter
 pub fn (c: mut Engine)->engine_pointers_enter(e: ast::ExprRef) !BodyError {
-    c.rows.in_place->push(e.strip_parens(c.file.arena))
+    c.rows.in_place->push(parser::strip_parens(e, c.file.arena))
 }
 
 // zig: pointers.zig:leave
@@ -74,21 +77,153 @@ pub fn (c: mut Engine)->engine_handle_read(v: checked::ExprId) ?EngineHeldPointe
 }
 
 // zig: pointers.zig:holderOf
-pub fn (c: mut Engine)->engine_holder_of(_: checked::ExprId) ?EngineHeldPointer!BodyError {
-    return c->unported("zig:pointers.zig:holderOf")
+pub fn (c: mut Engine)->engine_holder_of(v: checked::ExprId) ?EngineHeldPointer!BodyError {
+    var at: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = c.out.expr(at).kind
+        let object: checked::ExprId
+        match kind {
+            checked::ExprKind.Field => object = kind.object
+            checked::ExprKind.ListIndex => object = kind.object
+            checked::ExprKind.Payload => object = kind.operand
+            _ => return null
+        }
+        let holder: checked::Type = c.out.expr(object).type
+        let k: ?u32 = holder.base().named_index()
+        if k != null {
+            if c.input.types->demand(k) == null {
+                return BodyError.PrefixDamage
+            }
+            let field: ?FieldSite = try c->engine_handle_pointer(k)
+            if field != null {
+                return EngineHeldPointer{ holder: holder, field: field }
+            }
+        }
+        at = object
+    }
 }
 
 // zig: pointers.zig:isCRecord
-pub fn (c: mut Engine)->engine_is_c_record(_: checked::Type) bool!BodyError {
-    return c->unported("zig:pointers.zig:isCRecord")
+pub fn (c: mut Engine)->engine_is_c_record(t: checked::Type) bool!BodyError {
+    return try c->engine_is_c_record_inner(t, host::stack_low())
+}
+
+// Exercise the same transfer without depending on the caller's remaining stack.
+fn (c: mut Engine)->engine_is_c_record_fresh(t: checked::Type) bool!BodyError {
+    return try c->engine_is_c_record_inner(t, true)
+}
+
+#c(blocks)
+fn (c: mut Engine)->engine_is_c_record_inner(t: checked::Type, fresh: bool) bool!BodyError {
+    if fresh {
+        let turn = EngineRecordTypeTurn{ type: t }
+        var reply = EngineRecordTypeReply{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_is_c_record_continue, mut c, turn, mut reply)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if reply.failure != null {
+            return reply.failure
+        }
+        return reply.yes
+    }
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return false
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.c_record != null {
+        return true
+    }
+    if info.array == null || info.generic == i {
+        return false
+    }
+    let item: checked::Type = info.args[0]
+    return try c->engine_is_c_record(item)
+}
+
+struct EngineRecordTypeTurn {
+    type: checked::Type,
+}
+
+struct EngineRecordTypeReply {
+    yes: bool = false,
+    failure: ?BodyError = null,
+}
+
+export fn engine_is_c_record_continue(
+    c: mut Engine,
+    turn: EngineRecordTypeTurn,
+    reply: mut EngineRecordTypeReply,
+) {
+    let result: bool!BodyError = c->engine_is_c_record_inner(turn.type, false)
+    reply.failure = result.error
+    if result.error == null {
+        reply.yes = result
+    }
 }
 
 // zig: pointers.zig:wholeRead
 pub fn (c: mut Engine)->engine_whole_read(
-    _: ast::ExprRef,
-    _: checked::ExprId,
+    e: ast::ExprRef,
+    v: checked::ExprId,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:pointers.zig:wholeRead")
+    let value: checked::Expr = c.out.expr(v)
+    let kind: checked::ExprKind = value.kind
+    match kind {
+        checked::ExprKind.Field => {
+            let s: ?u32 = c.out.expr(kind.object).type.base().named_index()
+            if s != null {
+                if c.input.types->demand(s) == null {
+                    return BodyError.PrefixDamage
+                }
+                let fields: []Field = c.input.types.row(s).fields
+                let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+                let borrowed: bool = c.rows.borrowed_pointers.contains(inner)
+                let k: usize = usize(kind.index)
+                if (
+                    k < fields.len()
+                    && fields[k].is_indirect
+                    && fields[k].c_written != null
+                    && !borrowed
+                ) {
+                    let x: String = c.engine_source(inner)
+                    let field: String = try c->engine_first_field(value.type)
+                    c->engine_report(
+                        c.file.arena.expr(e).start,
+                        "indirect-copy",
+                        "`${x}` is an `indirect` field of a C type, which stays at one address, as C may keep it, and isn't read whole: a copy elsewhere is a value C doesn't know",
+                        "pass it where it lies, `mut ${x}` or `${x}` to a function, or `ptr::of(mut ${x})` where C keeps the address; or read the fields wanted, as `${x}.${field}`",
+                    )
+                    return c->engine_err_expr()
+                }
+            }
+        }
+        checked::ExprKind.ListIndex => {}
+        _ => return v
+    }
+    if !try c->engine_is_c_record(value.type) || !try c->engine_holds_pointer(value.type) {
+        return v
+    }
+    let read: ?EngineHeldPointer = try c->engine_holder_of(v)
+    if read == null {
+        return v
+    }
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let x: String = c.engine_source(inner)
+    let holder: String = c.engine_tn(read.holder)
+    let field: String = try c->engine_first_field(value.type)
+    let root: String = try c->engine_pointers_root_name(inner)
+    c->engine_report(
+        c.file.arena.expr(e).start,
+        "handle-pointer",
+        "`${x}` is a C struct that holds a raw pointer, in `${holder}`, a handle: a copy would be a second way into the C object, which `mut` and `lock` on the handle can't see",
+        "use it in place: pass it to a C function, or read the fields wanted, as `${x}.${field}`; or declare the helper on the handle, `fn (${root}: mut ${holder})->…()`",
+    )
+    return c->engine_err_expr()
 }
 
 // zig: pointers.zig:rootName
@@ -109,7 +244,7 @@ pub fn (c: mut Engine)->engine_pointers_in_place(
     if c.src.in_std || c.out.expr(v).type == checked::ERR {
         return v
     }
-    let inner: ast::ExprRef = e.strip_parens(c.file.arena)
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
     if c.rows.in_place.contains(inner) {
         return v
     }
@@ -153,7 +288,7 @@ pub fn (c: mut Engine)->engine_changes(
             _ => break
         }
     }
-    var root: ast::ExprRef = a.strip_parens(c.file.arena)
+    var root: ast::ExprRef = parser::strip_parens(a, c.file.arena)
     for {
         let written: ast::ExprKind = c.file.arena.expr(root).kind
         let next: ast::ExprRef
@@ -168,7 +303,7 @@ pub fn (c: mut Engine)->engine_changes(
             }
             _ => break
         }
-        root = next.strip_parens(c.file.arena)
+        root = parser::strip_parens(next, c.file.arena)
     }
     let value: checked::Expr = c.out.expr(at)
     match value.kind {
@@ -210,14 +345,14 @@ pub fn (c: mut Engine)->engine_void_target(
     to: checked::Type,
 ) ?checked::Type!BodyError {
     let raw: ?checked::Type = try c->engine_c_names_raw_pointer(from)
-    if raw == null || c.input.types.pointee(raw) != checked::VOID || from.is_union() {
+    if raw == null || c.engine_types_pointee(raw) != checked::VOID || from.is_union() {
         return null
     }
     let target: ?checked::Type = try c->engine_c_names_raw_pointer(to)
     if (
         target == null
-        || c.input.types.pointee(target) == checked::VOID
-        || !try c->engine_cast_target(target)
+        || c.engine_types_pointee(target) == checked::VOID
+        || !try c.engine_cast_target(target)
     ) {
         return null
     }
@@ -240,7 +375,7 @@ pub fn (c: mut Engine)->engine_void_back(
     } else {
         named = target
     }
-    let x: String = c.engine_source(a.strip_parens(c.file.arena))
+    let x: String = c.engine_source(parser::strip_parens(a, c.file.arena))
     let message = "`${x}` is ${diag::an(c.engine_tn(from))}, and an `AnyPtr` only becomes ${diag::an(c.engine_tn(named))} by an explicit cast"
     let result: checked::Type
     if to.is_union() {
@@ -264,26 +399,237 @@ pub fn (c: mut Engine)->engine_void_fix(
 
 // zig: pointers.zig:voidInitializer
 pub fn (c: mut Engine)->engine_void_initializer(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Type,
-    _: ast::Local,
+    a: ast::ExprRef,
+    from: checked::Type,
+    to: checked::Type,
+    l: ast::Local,
 ) bool!BodyError {
-    return c->unported("zig:pointers.zig:voidInitializer")
+    let target: ?checked::Type = try c->engine_void_target(from, to)
+    if target == null {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(a)
+    let text = "ptr::cast(${c.engine_source(a)})"
+    let message = "`${c.engine_source(a)}` is ${diag::an(c.engine_tn(from))}, and doesn't take a pointer type from where its result goes"
+    if to.is_union() {
+        let named: checked::Type
+        if from.is_optional() {
+            named = target.optional()
+        } else {
+            named = target
+        }
+        let fix: String = try c->engine_void_fix(a, named, !to.union_value().is_optional())
+        c->engine_report(node.start, "pointer-cast-needed", own message, own fix)
+    } else if from.is_optional() && !to.is_optional() {
+        c->engine_report(
+            node.start,
+            "pointer-cast-needed",
+            own message,
+            "write `${l.name.text(c.src)}: ${c.engine_tn(target.optional())} = ${text}`, and test for null before using the pointer",
+        )
+    } else {
+        try c->engine_report_edit(
+            node.start,
+            "pointer-cast-needed",
+            own message,
+            EngineEdit{ start: node.start, end: node.end, text: own text, import_: "std::ptr", .. },
+        )
+    }
+    return true
 }
 
 // zig: pointers.zig:castTarget
-pub fn (c: mut Engine)->engine_cast_target(_: checked::Type) bool!BodyError {
-    return c->unported("zig:pointers.zig:castTarget")
+pub fn (c: Engine).engine_cast_target(bare: checked::Type) bool!BodyError {
+    let to: ?checked::Type = c.engine_types_pointee(bare)
+    if to == null {
+        return false
+    }
+    if !c.engine_c_reads(to) || (try c.engine_c_function(bare)) != null {
+        return false
+    }
+    var item: checked::Type = to
+    for {
+        let t: checked::Type = item.base()
+        let next: ?checked::Type = c.engine_types_pointee(t)
+        if next != null {
+            item = next
+        } else {
+            let i: ?u32 = t.named_index()
+            return i == null || !c.input.types.row(i).param
+        }
+    }
 }
 
 // zig: pointers.zig:cast
 pub fn (c: mut Engine)->engine_cast(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:pointers.zig:cast")
+    let p: checked::ExprId = try c->engine_expr_in_place(arg, null)
+    let pt: checked::Type = c.out.expr(p).type
+    if pt == checked::ERR {
+        return p
+    }
+    let at: u32 = c.file.arena.expr(arg).start
+    // A pointer derived with ptr::add is still the handle's pointer.
+    if !c.src.in_std {
+        let held: ?EngineHeldPointer = try c->engine_handle_read(p)
+        if held != null {
+            c->engine_report(
+                at,
+                "handle-pointer",
+                "`${c.engine_source(arg)}` is a pointer into `${c.engine_tn(held.holder)}`, a handle: casting it would copy the pointer away from the handle",
+                "use the pointer in place at its declared type, or wrap the operation in C and pass the field directly to that wrapper",
+            )
+            return c->engine_err_expr()
+        }
+    }
+    let site: ?EngineInitializer = c.ctx.initializer
+    let root: ?EngineInitializer
+    if site != null {
+        let init: ?ast::ExprRef = site.local.value
+        if init == null {
+            panic("expected a local initializer")
+        }
+        if parser::strip_parens(init, c.file.arena) == e {
+            root = site
+        } else {
+            root = null
+        }
+    } else {
+        root = null
+    }
+    let named: ?checked::Type
+    if root != null {
+        named = root.declared
+    } else {
+        named = null
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let from_fn: bool = (try c.engine_c_function(pt)) != null
+    if from_fn && root != null && named != null && (try c.engine_c_function(named)) != null {
+        let message: String = "`ptr::cast` takes a raw data pointer, not a function pointer"
+        let fitted: checked::ExprId = try c->coerce(p, named)
+        if c.out.expr(fitted).type == named {
+            try c->engine_report_edit(
+                node.start,
+                "type-mismatch",
+                own message,
+                EngineEdit{ start: node.start, end: node.end, text: c.engine_source(arg), .. },
+            )
+        } else {
+            c->engine_report(
+                at,
+                "type-mismatch",
+                own message,
+                "give `${root.local.name.text(c.src)}` a callback of type `${c.engine_tn(named)}` directly, without `ptr::cast`",
+            )
+        }
+        return c->engine_err_expr()
+    }
+    let from: ?checked::Type
+    if pt.is_union() {
+        from = null
+    } else {
+        from = try c->engine_c_names_raw_pointer(pt)
+    }
+    if from == null || from_fn {
+        c->engine_report(
+            at,
+            "type-mismatch",
+            "`ptr::cast` takes a raw data pointer, not an integer or a function pointer",
+            "pass a `Ptr<T>` or a `?Ptr<T>`",
+        )
+        return c->engine_err_expr()
+    }
+    if named == checked::ERR {
+        return c->engine_err_expr()
+    }
+    if named == null {
+        let item: checked::Type
+        if c.engine_types_pointee(from) == checked::TYPE_U8 {
+            item = checked::TYPE_I8
+        } else {
+            item = checked::TYPE_U8
+        }
+        var t: checked::Type = c.input.types->pointer(item)
+        if want != null {
+            let w: ?checked::Type = try c->engine_c_names_raw_pointer(want)
+            if (
+                w != null
+                && try c.engine_cast_target(w)
+                && c.engine_types_pointee(w) != checked::VOID
+                && w != from
+            ) {
+                t = w
+            }
+        }
+        if pt.is_optional() {
+            t = t.optional()
+        }
+        let shown: String = c.engine_tn(t)
+        let name: String
+        if root != null {
+            name = root.local.name.text(c.src).clone()
+        } else {
+            name = try c->engine_fresh_named("typed")
+        }
+        let message: String = "`ptr::cast` must be the value of a `let` or `var` with a written pointer type"
+        let text = "${name}: ${shown} = ${c.engine_source(e)}"
+        if root != null {
+            let bind: String
+            if root.local.mutable {
+                bind = "var"
+            } else {
+                bind = "let"
+            }
+            c->engine_report(
+                node.start,
+                "pointer-cast-place",
+                own message,
+                "write the target type on `${name}`, as in `${bind} ${text}`",
+            )
+        } else {
+            c->engine_report(
+                node.start,
+                "pointer-cast-place",
+                own message,
+                "bind it first, as in `let ${text}`, and use `${name}` here",
+            )
+        }
+        return c->engine_err_expr()
+    }
+    let t: checked::Type = named
+    let to: ?checked::Type = try c->engine_c_names_raw_pointer(t)
+    if t.is_union() || to == null || !try c.engine_cast_target(to) {
+        c->engine_report(
+            node.start,
+            "pointer-cast-type",
+            "`ptr::cast` needs a raw data pointer to a type C can read as its target",
+            "write a `Ptr<T>` or a `?Ptr<T>` on the binding, with a C-readable pointee",
+        )
+        return c->engine_err_expr()
+    }
+    if pt.is_optional() && !t.is_optional() {
+        c->engine_report(
+            at,
+            "optional-use",
+            "`ptr::cast` carries null; it cannot cast a pointer that may be null to a non-null pointer",
+            "cast to `${c.engine_tn(to.optional())}`, or test the input for null before casting",
+        )
+        return c->engine_err_expr()
+    }
+    if from == to || c.engine_types_pointee(to) == checked::VOID {
+        try c->engine_report_edit(
+            node.start,
+            "pointer-cast-unneeded",
+            "this pointer already fits without `ptr::cast`",
+            EngineEdit{ start: node.start, end: node.end, text: c.engine_source(arg), .. },
+        )
+        return c->engine_err_expr()
+    }
+    return c->engine_new(t, checked::ExprKind.AsVoid{ operand: p })
 }
 
 const ENGINE_POINTER_PACKAGE_FORMS: String = "a package's are `ptr::read(p)`, `ptr::write(p, x)`, `ptr::copy(mut buf, p)` and `ptr::copy(p, items)`, `ptr::add(p, i)`, `ptr::of(place)` or `ptr::of(mut place)`, `ptr::read_string(p)`, `ptr::read_bytes(p, n)`, `ptr::cast(p)`, and `ptr::call(f, …)` of a C function pointer"
@@ -403,7 +749,7 @@ pub fn (c: mut Engine)->engine_form_of(e: ast::ExprRef) ?EngineForm!BodyError {
                     }
                 }
                 let message: String = "`ptr::${name}` is `std`'s own, of its lowest layer: a package follows a pointer with the public functions of `std::ptr`"
-                let fits: bool = c.input.types.pointee(first) != null
+                let fits: bool = c.engine_types_pointee(first) != null
                 if count > 0 && args.len() == count && fits {
                     var parts: [2]String = ["", ""]
                     for i in 0..<args.len() {
@@ -413,7 +759,7 @@ pub fn (c: mut Engine)->engine_form_of(e: ast::ExprRef) ?EngineForm!BodyError {
                             ast::ExprKind.BorrowMut => a = kind.value
                             _ => {}
                         }
-                        parts[i] = c.engine_source(a.strip_parens(c.file.arena))
+                        parts[i] = c.engine_source(parser::strip_parens(a, c.file.arena))
                     }
                     let text: String
                     let note: String
@@ -498,7 +844,7 @@ pub fn (c: mut Engine)->engine_pointers_call(
                 c->engine_report(
                     node.start,
                     "no-value",
-                    "`${c.engine_source(first.strip_parens(c.file.arena))}` returns nothing, so its `ptr::call` has no value",
+                    "`${c.engine_source(parser::strip_parens(first, c.file.arena))}` returns nothing, so its `ptr::call` has no value",
                     "call it on a line of its own",
                 )
                 return c->engine_err_expr()
@@ -519,7 +865,7 @@ pub fn (c: mut Engine)->engine_pointers_call(
                     if p == null {
                         return c->engine_err_expr()
                     }
-                    let to: ?checked::Type = c.input.types.pointee(c.out.expr(p).type)
+                    let to: ?checked::Type = c.engine_types_pointee(c.out.expr(p).type)
                     if to == null {
                         panic("expected a pointer argument")
                     }
@@ -546,7 +892,7 @@ pub fn (c: mut Engine)->engine_pointers_call(
                         return c->engine_err_expr()
                     }
                     let t: checked::Type = c.out.expr(p).type
-                    let to: ?checked::Type = c.input.types.pointee(t)
+                    let to: ?checked::Type = c.engine_types_pointee(t)
                     if to == null {
                         panic("expected a pointer argument")
                     }
@@ -562,9 +908,6 @@ pub fn (c: mut Engine)->engine_pointers_call(
                 }
                 EnginePointerName.ReadString => {
                     let bytes: checked::Type = c.input.types->pointer(checked::TYPE_U8)
-                    if c.input.types.prefix_status().error != null {
-                        return BodyError.PrefixDamage
-                    }
                     let p: checked::ExprId = try c->engine_expr_in_place(first, bytes.optional())
                     let t: checked::Type = c.out.expr(p).type
                     if t == checked::ERR {
@@ -605,11 +948,68 @@ pub fn (c: mut Engine)->engine_pointers_call(
 
 // zig: pointers.zig:readBytes
 pub fn (c: mut Engine)->engine_read_bytes(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    length: ast::ExprRef,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:pointers.zig:readBytes")
+    let void_ptr: checked::Type = c.input.types->pointer(checked::VOID)
+    let p: checked::ExprId = try c->engine_expr_in_place(arg, void_ptr.optional())
+    let n: checked::ExprId = try c->engine_expr(length, checked::USIZE)
+    let ptr: checked::Expr = c.out.expr(p)
+    let count: checked::Expr = c.out.expr(n)
+    if ptr.type == checked::ERR || count.type == checked::ERR {
+        return c->engine_err_expr()
+    }
+    let bare: checked::Type
+    if ptr.type.is_optional() && ptr.type.depth() == 1 {
+        bare = ptr.type.item()
+    } else {
+        bare = ptr.type
+    }
+    let to: ?checked::Type = c.engine_types_pointee(bare)
+    if to != checked::VOID && to != checked::TYPE_U8 {
+        c->engine_report(
+            c.file.arena.expr(arg).start,
+            "type-mismatch",
+            "`ptr::read_bytes` reads from a `Ptr<u8>` or an `AnyPtr`, and `${c.engine_source(arg)}` is ${diag::an(c.engine_tn(ptr.type))}",
+            "pass a `Ptr<u8>` or an `AnyPtr`, optional or not",
+        )
+        return c->engine_err_expr()
+    }
+    if count.type != checked::USIZE {
+        c->engine_report(
+            c.file.arena.expr(length).start,
+            "type-mismatch",
+            "`ptr::read_bytes` takes a `usize` length, and `${c.engine_source(length)}` is ${diag::an(c.engine_tn(count.type))}",
+            "give the number of bytes as a `usize`",
+        )
+        return c->engine_err_expr()
+    }
+    let at: u32 = c.file.arena.expr(e).start
+    let buffer: checked::ExprKind = ptr.kind
+    let size: checked::ExprKind = count.kind
+    match buffer {
+        checked::ExprKind.Null => {
+            match size {
+                checked::ExprKind.Int => {
+                    if size.value.low != 0 || size.value.high != 0 {
+                        c->engine_report(
+                            at,
+                            "null-pointer",
+                            "`ptr::read_bytes` cannot read a nonempty buffer from null",
+                            "pass a pointer to the bytes, or use a length of zero for an empty buffer",
+                        )
+                        return c->engine_err_expr()
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let bytes: checked::Type = try c->engine_types_byte_list()
+    let loc: checked::Loc = c.engine_loc(at)
+    return c->engine_new(bytes, checked::ExprKind.PtrReadBytes{ ptr: p, count: n, loc: loc })
 }
 
 // zig: pointers.zig:stmt
@@ -661,7 +1061,7 @@ pub fn (c: mut Engine)->engine_pointers_stmt(e: ast::ExprRef) ?checked::Stmt!Bod
                 try c->engine_arg_alone(second)
                 return null
             }
-            let pointee: ?checked::Type = c.input.types.pointee(c.out.expr(p).type)
+            let pointee: ?checked::Type = c.engine_types_pointee(c.out.expr(p).type)
             if pointee == null {
                 panic("expected a pointer argument")
             }
@@ -671,7 +1071,7 @@ pub fn (c: mut Engine)->engine_pointers_stmt(e: ast::ExprRef) ?checked::Stmt!Bod
                 || !try c->engine_changes(
                     first,
                     p,
-                    "`ptr::write` changes what `${c.engine_source(first.strip_parens(c.file.arena))}` points to",
+                    "`ptr::write` changes what `${c.engine_source(parser::strip_parens(first, c.file.arena))}` points to",
                 )
             ) {
                 try c->engine_arg_alone(second)
@@ -718,7 +1118,7 @@ pub fn (c: mut Engine)->engine_pointers_pointer_arg(
     } else {
         item = t
     }
-    if c.input.types.pointee(item) == checked::VOID {
+    if c.engine_types_pointee(item) == checked::VOID {
         let fix: String
         if name == "add" {
             fix = "cast it to the pointer it is on a typed binding first, as `let bytes: Ptr<u8> = ptr::cast(p)` to count in bytes"
@@ -733,7 +1133,7 @@ pub fn (c: mut Engine)->engine_pointers_pointer_arg(
         )
         return null
     }
-    if optional && c.input.types.pointee(item) != null {
+    if optional && c.engine_types_pointee(item) != null {
         // A test that narrowed it, ended since, as by assigning another field of its union.
         if try c->engine_not_narrowed(arg, t) {
             return null
@@ -746,7 +1146,7 @@ pub fn (c: mut Engine)->engine_pointers_pointer_arg(
         )
         return null
     }
-    if c.input.types.pointee(t) == null {
+    if c.engine_types_pointee(t) == null {
         c->engine_report(
             c.file.arena.expr(arg).start,
             "type-mismatch",
@@ -955,9 +1355,6 @@ pub fn (c: mut Engine)->engine_address_of(
             match c.out.expr(value_kind.object).kind {
                 checked::ExprKind.StrBytes => {
                     let ty: checked::Type = c.input.types->pointer(t)
-                    if c.input.types.prefix_status().error != null {
-                        return BodyError.PrefixDamage
-                    }
                     return c->engine_new(ty, checked::ExprKind.PtrOf{ operand: v })
                 }
                 _ => {}
@@ -1004,37 +1401,182 @@ pub fn (c: mut Engine)->engine_address_of(
         try c->engine_borrowed_change(borrow.borrowing)
     }
     let ty: checked::Type = c.input.types->pointer(t)
-    if c.input.types.prefix_status().error != null {
-        return BodyError.PrefixDamage
-    }
     return c->engine_new(ty, checked::ExprKind.PtrOf{ operand: borrow.value })
 }
 
 // zig: pointers.zig:buffer
 pub fn (c: mut Engine)->engine_buffer(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Type,
-    _: bool,
+    e: ast::ExprRef,
+    place: ast::ExprRef,
+    t: checked::Type,
+    want: checked::Type,
+    borrows: bool,
 ) bool!BodyError {
-    return c->unported("zig:pointers.zig:buffer")
+    let w: checked::Type
+    if want.is_optional() && want.depth() == 1 {
+        w = want.item()
+    } else {
+        w = want
+    }
+    let to: ?checked::Type = c.engine_types_pointee(w)
+    if to == null {
+        return false
+    }
+    let item: checked::Type
+    let list: ?EngineTypesListOf = c.engine_types_list_of(t)
+    if list != null {
+        item = list.item
+    } else {
+        let array: ?EngineTypesArrayOf = c.engine_array_of(t)
+        if array == null {
+            return false
+        }
+        item = array.item
+    }
+    if item != to {
+        return false
+    }
+    let x: String = c.engine_source(place)
+    let prefix: String
+    if borrows {
+        prefix = "mut "
+    } else {
+        prefix = ""
+    }
+    let first = "ptr::of(${prefix}${x}[0])"
+    let node: ast::Expr = c.file.arena.expr(e)
+    let message = "`${c.engine_source(e)}` is the address of ${diag::an(c.engine_tn(t))} itself, and ${diag::an(c.engine_tn(want))} is wanted here: its first item's address is `${first}`"
+    try c->engine_report_edit(
+        node.start,
+        "type-mismatch",
+        own message,
+        EngineEdit{ start: node.start, end: node.end, text: own first, import_: "std::ptr", .. },
+    )
+    return true
 }
 
 // zig: pointers.zig:stays
-pub fn (c: mut Engine)->engine_stays(_: ast::ExprRef, _: checked::ExprId, _: bool) bool!BodyError {
-    return c->unported("zig:pointers.zig:stays")
+pub fn (c: mut Engine)->engine_stays(
+    place: ast::ExprRef,
+    v: checked::ExprId,
+    with_mut: bool,
+) bool!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    let x: String = c.engine_source(inner)
+    var at: checked::ExprId = v
+    var base: ast::ExprRef = inner
+    var array: ?EngineArrayKey = null
+    var heap = false
+    for {
+        let value: checked::Expr = c.out.expr(at)
+        let kind: checked::ExprKind = value.kind
+        match kind {
+            checked::ExprKind.Field => {
+                let written: ast::ExprKind = (
+                    c.file.arena.expr(parser::strip_parens(base, c.file.arena)).kind
+                )
+                match written {
+                    ast::ExprKind.Field => base = written.object
+                    _ => {}
+                }
+                at = kind.object
+            }
+            checked::ExprKind.Payload => at = kind.operand
+            checked::ExprKind.ListIndex => {
+                let written: ast::ExprKind = (
+                    c.file.arena.expr(parser::strip_parens(base, c.file.arena)).kind
+                )
+                match written {
+                    ast::ExprKind.Index => {
+                        base = written.object
+                        match kind.at.of {
+                            checked::IndexOf.Array => {
+                                array = EngineArrayKey{
+                                    expr: base,
+                                    type: c.out.expr(kind.object).type,
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                match kind.at.of {
+                    checked::IndexOf.Array => {}
+                    _ => heap = true
+                }
+                at = kind.object
+            }
+            checked::ExprKind.StrBytes => {
+                if with_mut {
+                    return try c->engine_made_here(place, base, value.type, array, with_mut)
+                }
+                at = kind.operand
+            }
+            checked::ExprKind.Local => break
+            _ => return try c->engine_made_here(place, base, value.type, array, with_mut)
+        }
+    }
+    let root: checked::ExprKind = c.out.expr(at).kind
+    let local: u32
+    match root {
+        checked::ExprKind.Local => local = root.local
+        _ => panic("expected a local at the base of the address")
+    }
+    let l: EngineLocal = c.rows.locals.rows[usize(local)]
+    if !with_mut && !heap && !l.caller_param() && try c->engine_held_as_copy(local) {
+        var t: checked::Type = l.type.base()
+        if t.is_union() {
+            t = t.union_value().base()
+        }
+        let held: String = c.engine_tn(t)
+        let last: String = try c->engine_last_name(inner)
+        let y: String = try c->engine_fresh_named(last)
+        let copy: String
+        if c.engine_is_plain(c.out.expr(v).type) {
+            copy = ""
+        } else {
+            copy = ".clone()"
+        }
+        let name: String = c.engine_local_name(l)
+        c->engine_report(
+            c.file.arena.expr(place).start,
+            "borrow-copy",
+            "`${name}` views ${diag::an(held)} and holds it as a copy: the address of `${x}` would be the copy's, not that of the place `${name}` views",
+            "take the address through a writable view of that place, `ptr::of(mut …)`; or copy it into a local and take that one's address: `let ${y} = ${x}${copy}`, `ptr::of(${y})`",
+        )
+        return false
+    }
+    if with_mut || !l.caller_param() || l.param == ParamMode.Mut || heap {
+        return true
+    }
+    let t: String = c.engine_tn(l.type)
+    let name: String = c.engine_local_name(l)
+    c->engine_report(
+        c.file.arena.expr(place).start,
+        "borrow-parameter",
+        "`${name}` is a parameter taken read-only, which may be a copy of the caller's value, so its address ends with the call",
+        "take it as `mut`, `${name}: mut ${t}`, and write `ptr::of(mut ${x})`",
+    )
+    return false
 }
 
 // zig: pointers.zig:madeHere
 pub fn (c: mut Engine)->engine_made_here(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: ?EngineArrayKey,
-    _: bool,
+    place: ast::ExprRef,
+    base: ast::ExprRef,
+    t: checked::Type,
+    array: ?EngineArrayKey,
+    with_mut: bool,
 ) bool!BodyError {
-    return c->unported("zig:pointers.zig:madeHere")
+    let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    if with_mut && base == inner {
+        return true
+    }
+    let message = "`ptr::of` takes the address of a place that stays, and `${c.engine_source(inner)}` is a value made here, which ends with its line"
+    let fix: String = try c->engine_address_fix(inner, base, t, array, with_mut)
+    c->engine_report(c.file.arena.expr(place).start, "borrow-value", own message, own fix)
+    return false
 }
 
 // zig: pointers.zig:addressFix
@@ -1093,7 +1635,7 @@ pub fn (c: mut Engine)->engine_borrowed_by_pointer(
     if t.is_optional() && t.depth() == 1 {
         t = t.item()
     }
-    if c.input.types.pointee(t) == null {
+    if c.engine_types_pointee(t) == null {
         return false
     }
     let node: ast::Expr = c.file.arena.expr(arg)
@@ -1102,11 +1644,11 @@ pub fn (c: mut Engine)->engine_borrowed_by_pointer(
     let prefix: String
     match kind {
         ast::ExprKind.BorrowMut => {
-            place = kind.value.strip_parens(c.file.arena)
+            place = parser::strip_parens(kind.value, c.file.arena)
             prefix = "mut "
         }
         _ => {
-            place = arg.strip_parens(c.file.arena)
+            place = parser::strip_parens(arg, c.file.arena)
             prefix = ""
             let k: ast::ExprKind = c.file.arena.expr(place).kind
             match k {
@@ -1120,7 +1662,7 @@ pub fn (c: mut Engine)->engine_borrowed_by_pointer(
                     if held.is_optional() && held.depth() == 1 {
                         h = held.item()
                     }
-                    if held == checked::ERR || c.input.types.pointee(h) != null {
+                    if held == checked::ERR || c.engine_types_pointee(h) != null {
                         return false
                     }
                 }
@@ -1148,7 +1690,7 @@ pub fn (c: mut Engine)->engine_returned_address(v: ast::ExprRef) bool!BodyError 
     if c.src.in_std {
         return false
     }
-    let e: ast::Expr = c.file.arena.expr(v.strip_parens(c.file.arena))
+    let e: ast::Expr = c.file.arena.expr(parser::strip_parens(v, c.file.arena))
     let k: ast::ExprKind = e.kind
     match k {
         ast::ExprKind.StructLit => {
@@ -1184,15 +1726,17 @@ pub fn (c: mut Engine)->engine_returned_address(v: ast::ExprRef) bool!BodyError 
             let kind: ast::ExprKind = c.file.arena.expr(arg).kind
             let place_ref: ast::ExprRef
             match kind {
-                ast::ExprKind.BorrowMut => place_ref = kind.value.strip_parens(c.file.arena)
-                _ => place_ref = arg.strip_parens(c.file.arena)
+                ast::ExprKind.BorrowMut => {
+                    place_ref = parser::strip_parens(kind.value, c.file.arena)
+                }
+                _ => place_ref = parser::strip_parens(arg, c.file.arena)
             }
             var root: ast::ExprRef = place_ref
             for {
                 let part: ast::ExprKind = c.file.arena.expr(root).kind
                 match part {
-                    ast::ExprKind.Field => root = part.object.strip_parens(c.file.arena)
-                    ast::ExprKind.Index => root = part.object.strip_parens(c.file.arena)
+                    ast::ExprKind.Field => root = parser::strip_parens(part.object, c.file.arena)
+                    ast::ExprKind.Index => root = parser::strip_parens(part.object, c.file.arena)
                     _ => break
                 }
             }
@@ -1273,9 +1817,9 @@ pub fn (c: mut Engine)->engine_pointer_field(
     write: bool,
 ) bool!BodyError {
     let optional: bool = (
-        t.is_optional() && t.depth() == 1 && c.input.types.pointee(t.item()) != null
+        t.is_optional() && t.depth() == 1 && c.engine_types_pointee(t.item()) != null
     )
-    if !optional && c.input.types.pointee(t) == null {
+    if !optional && c.engine_types_pointee(t) == null {
         return false
     }
     let node: ast::Expr = c.file.arena.expr(e)
@@ -1289,7 +1833,7 @@ pub fn (c: mut Engine)->engine_pointer_field(
         }
         _ => panic("expected a field expression")
     }
-    let p: String = c.engine_source(object.strip_parens(c.file.arena))
+    let p: String = c.engine_source(parser::strip_parens(object, c.file.arena))
     let field: String = name.text(c.src)
     let message = "`${p}` is a raw pointer, ${diag::an(c.engine_tn(t))}, which has no fields: what it points to is read with `ptr::read`, which marks the line"
     if write {
@@ -1321,12 +1865,13 @@ pub fn (c: mut Engine)->engine_pointer_field(
 
 struct EngineHeldPointer {
     holder: checked::Type,
-    field: String,
+    field: FieldSite,
 }
 
 // Array
 struct EngineArrayKey {
-    index: u32,
+    expr: ast::ExprRef,
+    type: checked::Type,
 }
 
 enum EnginePointerName implements std::Equality {

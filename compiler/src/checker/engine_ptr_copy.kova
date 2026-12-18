@@ -1,9 +1,256 @@
+import kova_selfhost::diag
+import kova_selfhost::parser
 import kova_selfhost::ast
 import kova_selfhost::checked
 
+const ENGINE_WHAT_COPY: String = "`ptr::copy(dst, src)` copies a run of items between a slice and the memory a raw pointer points to, destination first, and the slice gives the count"
+const ENGINE_COPY_FORMS: String = "write `ptr::copy(mut buf, p)` to fill `buf` from `p`, or `ptr::copy(p, items)` to copy `items` to `p`"
+const ENGINE_COPY_SLICES: String = "`ptr::copy` copies between a slice and the memory a raw pointer points to, and both are slices: the items of a list, an array or a slice are copied over a run of another's with `=`, for plain data"
+
 // zig: ptr_copy.zig:copy
-pub fn (c: mut Engine)->engine_copy(_: ast::ExprRef) ?checked::ExprId!BodyError {
-    return c->unported("zig:ptr_copy.zig:copy")
+pub fn (c: mut Engine)->engine_copy(e: ast::ExprRef) ?checked::ExprId!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let args: ast::Run<ast::ExprRef>
+    let at: u32
+    match call {
+        ast::ExprKind.PathCall => {
+            args = call.args
+            at = call.name.start
+        }
+        _ => panic("expected a path call")
+    }
+    if args.len() == 3 {
+        try c->engine_counted(e, null)
+        return null
+    }
+    if args.len() != 2 {
+        for k in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+            try c->engine_arg_alone(a)
+        }
+        c->engine_report(
+            node.start,
+            "argument-count",
+            "`ptr::copy` takes 2 values, but is given ${args.len()}",
+            ENGINE_COPY_FORMS.clone(),
+        )
+        return null
+    }
+    let dst: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let src: ast::ExprRef = c.file.arena.operands.get(args)[1]
+    let source: ast::Expr = c.file.arena.expr(src)
+    let sk: ast::ExprKind = source.kind
+    match sk {
+        ast::ExprKind.BorrowMut => {
+            let first: checked::Type = try c->engine_arg_alone_type(dst)
+            let second: checked::Type = try c->engine_arg_alone_type(src)
+            let dk: ast::ExprKind = c.file.arena.expr(dst).kind
+            match dk {
+                ast::ExprKind.BorrowMut => {
+                    let item: ?checked::Type = c.engine_run_items_of(first)
+                    if item != null && c.engine_run_items_of(second) != null {
+                        let message: String = ENGINE_COPY_SLICES
+                        let place: ast::ExprRef = parser::strip_parens(dk.value, c.file.arena)
+                        let text: String = c.engine_source(
+                            parser::strip_parens(sk.value, c.file.arena),
+                        )
+                        try c->engine_report_copy(e, at, message, place, text, second, item)
+                        return null
+                    }
+                    let edit = EngineEdit.of(source, c.engine_source(sk.value))
+                    try c->engine_report_edit(
+                        source.start,
+                        "extra-mut",
+                        "`ptr::copy` reads its second value, the source, so it is passed without `mut`: `mut` marks the slice it writes, the destination, which comes first",
+                        own edit,
+                    )
+                }
+                _ => {
+                    let message = "`ptr::copy` takes the destination first, as `buf[..] = src` does, and `${c.engine_source(sk.value)}` is written: `mut` marks the slice it fills"
+                    let callee: String = c.engine_callee(e)
+                    let text = "${callee}(${c.engine_source(src)}, ${c.engine_source(dst)})"
+                    try c->engine_report_edit(
+                        node.start,
+                        "copy-order",
+                        own message,
+                        EngineEdit{ start: node.start, end: node.end, text: own text, .. },
+                    )
+                }
+            }
+            return null
+        }
+        _ => {}
+    }
+    for k in 0..<2 {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        match c.file.arena.expr(parser::strip_parens(a, c.file.arena)).kind {
+            ast::ExprKind.Null => {
+                let other: ast::ExprRef = c.file.arena.operands.get(args)[1 - k]
+                try c->engine_arg_alone(other)
+                c->engine_report(
+                    c.file.arena.expr(a).start,
+                    "null-pointer",
+                    "`ptr::copy` is given `null`, which has nothing to copy to or from",
+                    "pass the pointer C handed over: a `?Ptr<T>` that holds null copies nothing for an empty slice, and panics for another",
+                )
+                return null
+            }
+            _ => {}
+        }
+    }
+    let mark: usize = c.rows.borrowed_log.len()
+    let dest: ast::Expr = c.file.arena.expr(dst)
+    let dk: ast::ExprKind = dest.kind
+    match dk {
+        ast::ExprKind.BorrowMut => {
+            let b: ?EngineWrittenKey = try c->engine_ptr_copy_written(dst)
+            if b == null {
+                try c->engine_arg_alone(src)
+                return null
+            }
+            let t: checked::Type = c.out.expr(b.items).type
+            let p: ?checked::ExprId!BodyError = c->engine_pointer(e, src, dst, t)
+            if p.error != null {
+                try c->engine_end_borrowed(b.borrowing)
+                return p.error
+            }
+            if p == null {
+                try c->engine_end_borrowed(b.borrowing)
+                return null
+            }
+            let changed: !BodyError = c->engine_borrowed_change(b.borrowing)
+            if changed.error != null {
+                try c->engine_end_borrowed(b.borrowing)
+                return changed.error
+            }
+            let g = EngineGiven{
+                expr: parser::strip_parens(dk.value, c.file.arena),
+                at: dest.start,
+                param: null,
+                held: EngineHold.Write,
+                receiver: false,
+                type: b.type,
+                view: true,
+                label: c.out->intern("for its destination"),
+                ..
+            }
+            let later: bool!BodyError = c->engine_later_use(e, g, mark, EngineReaderKey.Call)
+            if later.error != null {
+                try c->engine_end_borrowed(b.borrowing)
+                return later.error
+            }
+            if later {
+                try c->engine_end_borrowed(b.borrowing)
+                return null
+            }
+            let narrowed: bool!BodyError = c->engine_borrowed_narrowed(
+                e,
+                null,
+                args,
+                b.borrowing,
+                EngineNarrowedBy.Call,
+            )
+            if narrowed.error != null {
+                try c->engine_end_borrowed(b.borrowing)
+                return narrowed.error
+            }
+            if narrowed {
+                try c->engine_end_borrowed(b.borrowing)
+                return null
+            }
+            let pair: [_]checked::ForeignArg = [
+                checked::ForeignArg.Items{ value: b.items },
+                checked::ForeignArg.Pointer{ value: p },
+            ]
+            let run: checked::Run<checked::ForeignArg> = c.out->add_foreign_args(pair)
+            let result: checked::ExprId!BodyError = c->engine_made(e, run)
+            try c->engine_end_borrowed(b.borrowing)
+            if result.error != null {
+                return result.error
+            }
+            return result
+        }
+        _ => {}
+    }
+    let first: checked::ExprId = try c->engine_expr_in_place(dst, null)
+    let ft: checked::Type = c.out.expr(first).type
+    if ft == checked::ERR {
+        try c->engine_arg_alone(src)
+        return null
+    }
+    if ft == checked::STRING || c.engine_run_items_of(ft) != null {
+        try c->engine_slice_first(e, ft)
+        return null
+    }
+    let to: ?checked::Type = try c->engine_ptr_copy_pointee(dst, first, src)
+    if to == null {
+        return null
+    }
+    let cause = "`ptr::copy` changes what `${c.engine_source(parser::strip_parens(dst, c.file.arena))}` points to"
+    if !try c->engine_changes(dst, first, cause) {
+        try c->engine_arg_alone(src)
+        return null
+    }
+    let v: checked::ExprId = try c->engine_expr_in_place(src, null)
+    let vt: checked::Type = c.out.expr(v).type
+    if vt == checked::ERR {
+        return null
+    }
+    if vt == checked::STRING {
+        let stripped: ast::ExprRef = parser::strip_parens(src, c.file.arena)
+        let x: String = c.engine_source(stripped)
+        let bytes: String
+        match c.file.arena.expr(stripped).kind {
+            ast::ExprKind.Binary => bytes = "(${x}).bytes()"
+            _ => bytes = "${x}.bytes()"
+        }
+        let message = "`ptr::copy` copies the items of a slice, and `${x}` is a `String`, whose bytes are `${bytes}`"
+        try c->engine_report_edit(
+            source.start,
+            "type-mismatch",
+            own message,
+            EngineEdit.of(source, own bytes),
+        )
+        return null
+    }
+    if c.engine_ptr_copy_raw_pointer(vt) != null {
+        c->engine_two_pointers(e)
+        return null
+    }
+    let item: ?checked::Type = c.engine_run_items_of(vt)
+    if item == null {
+        let x: String = c.engine_source(parser::strip_parens(dst, c.file.arena))
+        let y: String = c.engine_source(parser::strip_parens(src, c.file.arena))
+        c->engine_report(
+            source.start,
+            "type-mismatch",
+            "`ptr::copy` copies the items of a slice to `${x}`, and `${y}` is ${diag::an(c.engine_tn(vt))}",
+            "give a `List`, an array or a slice, or a part of one, as `items[0..<n]`",
+        )
+        return null
+    }
+    if !try c->engine_ptr_copy_fits(e, dst, src, to, item) {
+        return null
+    }
+    var items: checked::ExprId = v
+    if !try c->engine_ptr_copy_is_slice(vt) {
+        let slice: checked::Type = try c->engine_slice(item)
+        items = try c->engine_whole_slice(src, v, slice)
+    }
+    if c.out.expr(items).type == checked::ERR {
+        return null
+    }
+    let pair: [_]checked::ForeignArg = [
+        checked::ForeignArg.Pointer{ value: first },
+        checked::ForeignArg.Items{ value: items },
+    ]
+    let run: checked::Run<checked::ForeignArg> = c.out->add_foreign_args(pair)
+    return try c->engine_made(e, run)
+}
+
+fn (c: mut Engine)->engine_ptr_copy_is_slice(_: checked::Type) bool!BodyError {
+    return c->unported("zig:types.zig:isSlice")
 }
 
 // zig: ptr_copy.zig:made
@@ -15,18 +262,136 @@ pub fn (c: mut Engine)->engine_made(
 }
 
 // zig: ptr_copy.zig:callee
-pub fn (c: mut Engine)->engine_callee(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:ptr_copy.zig:callee")
+fn (c: Engine).engine_callee(e: ast::ExprRef) String {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let end: usize = usize(call.name.start) + call.name.text(c.src).len()
+            return c.src.text[usize(node.start)..<end].clone()
+        }
+        _ => panic("expected a path call")
+    }
 }
 
 // zig: ptr_copy.zig:rawPointer
-pub fn (c: mut Engine)->engine_ptr_copy_raw_pointer(_: checked::Type) ?checked::Type!BodyError {
-    return c->unported("zig:ptr_copy.zig:rawPointer")
+fn (c: Engine).engine_ptr_copy_raw_pointer(t: checked::Type) ?checked::Type {
+    let to: ?checked::Type = c.engine_types_pointee(t)
+    if to != null {
+        return to
+    }
+    if t.is_optional() && t.depth() == 1 {
+        return c.engine_types_pointee(t.item())
+    }
+    return null
 }
 
 // zig: ptr_copy.zig:written
-pub fn (c: mut Engine)->engine_ptr_copy_written(_: ast::ExprRef) ?EngineWrittenKey!BodyError {
-    return c->unported("zig:ptr_copy.zig:written")
+fn (c: mut Engine)->engine_ptr_copy_written(a: ast::ExprRef) ?EngineWrittenKey!BodyError {
+    let node: ast::Expr = c.file.arena.expr(a)
+    let arg: ast::ExprKind = node.kind
+    let place: ast::ExprRef
+    match arg {
+        ast::ExprKind.BorrowMut => place = arg.value
+        _ => panic("expected a writable destination")
+    }
+    let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let whole: ast::ExprRef
+    match kind {
+        ast::ExprKind.Slice => whole = kind.object
+        _ => whole = inner
+    }
+    let how = EngineHow{
+        arrow: false,
+        callee: c.out->intern("ptr::copy"),
+        param: c.out->intern("its destination"),
+        short: c.out->intern("copy"),
+        want: checked::ERR,
+        ..
+    }
+    let mark: usize = c.rows.borrowed_log.len()
+    if (try c->engine_path_type(whole)) == checked::STRING {
+        try c->engine_arg_alone(place)
+        try c->engine_string_written(place)
+        return null
+    }
+    if !try c->engine_borrowable(whole, how, null) {
+        return null
+    }
+    try c->engine_pointers_enter(whole)
+    let v: checked::ExprId!BodyError = c->engine_place_expr(whole)
+    try c->engine_pointers_leave()
+    if v.error != null {
+        return v.error
+    }
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return null
+    }
+    if t.base() == checked::STRING {
+        try c->engine_string_written(place)
+        return null
+    }
+    let item: ?checked::Type = c.engine_run_items_of(t)
+    if item == null {
+        match kind {
+            ast::ExprKind.Slice => {
+                try c->engine_slice_of(inner, v, mark)
+                return null
+            }
+            _ => {}
+        }
+        let x: String = c.engine_source(inner)
+        if c.engine_ptr_copy_raw_pointer(t) != null {
+            let message = "`${x}` is a raw pointer, ${diag::an(c.engine_tn(t))}, which `ptr::copy` follows as it is: `mut` marks a slice it writes"
+            try c->engine_report_edit(
+                node.start,
+                "extra-mut",
+                own message,
+                EngineEdit.of(node, own x),
+            )
+        } else {
+            c->engine_report(
+                c.file.arena.expr(place).start,
+                "type-mismatch",
+                "`ptr::copy` fills the items of a slice, and `${x}` is ${diag::an(c.engine_tn(t))}",
+                "give a `List`, an array or a slice, or a part of one, as `mut buf[0..<n]`; a value of its own is written with `ptr::write(p, x)` or read with `ptr::read(p)`",
+            )
+        }
+        return null
+    }
+    let borrow: ?EngineBorrowResult = try c->engine_borrowed_ref(whole, v, t, how)
+    if borrow == null {
+        return null
+    }
+    if try c->engine_items_off(whole, borrow.value) {
+        try c->engine_end_borrowed(borrow.borrowing)
+        return null
+    }
+    let items: checked::ExprId
+    match kind {
+        ast::ExprKind.Slice => items = try c->engine_slice_of(inner, v, mark)
+        _ => {
+            if try c->engine_ptr_copy_is_slice(t) {
+                items = v
+            } else if c.engine_array_of(t) != null {
+                items = try c->engine_array_slice(v)
+            } else {
+                let slice: checked::Type = try c->engine_slice(item)
+                items = c->engine_new(slice, checked::ExprKind.AsSlice{ operand: v })
+            }
+        }
+    }
+    if c.out.expr(items).type == checked::ERR {
+        try c->engine_end_borrowed(borrow.borrowing)
+        return null
+    }
+    let address: checked::ExprId = try c->engine_made_for(borrow.value, items)
+    if c.ctx.export_facts {
+        try c->engine_note_writable_items(address)
+    }
+    return EngineWrittenKey{ items: address, type: t, borrowing: borrow.borrowing }
 }
 
 // zig: ptr_copy.zig:stringWritten
@@ -46,11 +411,26 @@ pub fn (c: mut Engine)->engine_pointer(
 
 // zig: ptr_copy.zig:pointee
 pub fn (c: mut Engine)->engine_ptr_copy_pointee(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: ?ast::ExprRef,
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    rest: ?ast::ExprRef,
 ) ?checked::Type!BodyError {
-    return c->unported("zig:ptr_copy.zig:pointee")
+    let to: ?checked::Type = c.engine_ptr_copy_raw_pointer(c.out.expr(v).type)
+    if to == null {
+        if rest != null {
+            try c->engine_arg_alone(rest)
+        }
+        let x: String = c.engine_source(parser::strip_parens(a, c.file.arena))
+        let ty: String = c.engine_tn(c.out.expr(v).type)
+        c->engine_report(
+            c.file.arena.expr(a).start,
+            "type-mismatch",
+            "`ptr::copy` copies between a slice and the memory a raw pointer points to, and `${x}` is ${diag::an(ty)}",
+            "give a `Ptr<T>` or a `?Ptr<T>`, as C hands over, or `ptr::add(p, i)` of one; then the slice",
+        )
+        return null
+    }
+    return to
 }
 
 // zig: ptr_copy.zig:fits
@@ -65,42 +445,321 @@ pub fn (c: mut Engine)->engine_ptr_copy_fits(
 }
 
 // zig: ptr_copy.zig:sliceFirst
-pub fn (c: mut Engine)->engine_slice_first(_: ast::ExprRef, _: checked::Type) !BodyError {
-    return c->unported("zig:ptr_copy.zig:sliceFirst")
+fn (c: mut Engine)->engine_slice_first(e: ast::ExprRef, t: checked::Type) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let dst: ast::ExprRef
+    let src: ast::ExprRef
+    let at: u32
+    match call {
+        ast::ExprKind.PathCall => {
+            dst = c.file.arena.operands.get(call.args)[0]
+            src = c.file.arena.operands.get(call.args)[1]
+            at = call.name.start
+        }
+        _ => panic("expected a path call")
+    }
+    let second: checked::Type = try c->engine_arg_alone_type(src)
+    let inner: ast::ExprRef = parser::strip_parens(dst, c.file.arena)
+    let x: String = c.engine_source(inner)
+    let y: String = c.engine_source(parser::strip_parens(src, c.file.arena))
+    if c.engine_ptr_copy_raw_pointer(second) != null {
+        let message = "`ptr::copy` takes the destination first, as `buf[..] = src` does, and a slice it fills carries `mut`: `${x}` comes first with none"
+        if t == checked::STRING {
+            let bytes: String
+            match c.file.arena.expr(inner).kind {
+                ast::ExprKind.Binary => bytes = "(${x}).bytes()"
+                _ => bytes = "${x}.bytes()"
+            }
+            let text = "${c.engine_callee(e)}(${y}, ${bytes})"
+            try c->engine_report_edit(
+                node.start,
+                "copy-order",
+                own message,
+                EngineEdit{ start: node.start, end: node.end, text: own text, .. },
+            )
+            return
+        }
+        let fix = "to fill `${x}` from `${y}`, write `${c.engine_callee(e)}(mut ${x}, ${y})`; to copy `${x}` to the memory `${y}` points to, write `${c.engine_callee(e)}(${y}, ${x})`"
+        c->engine_report(node.start, "copy-order", own message, own fix)
+        return
+    }
+    let item: ?checked::Type = c.engine_run_items_of(second)
+    if item != null && c.engine_run_items_of(t) != null {
+        let message: String = ENGINE_COPY_SLICES
+        try c->engine_report_copy(e, at, message, inner, y, second, item)
+        return
+    }
+    c->engine_report(
+        c.file.arena.expr(src).start,
+        "type-mismatch",
+        "`ptr::copy` copies between a slice and the memory a raw pointer points to, and `${y}` is ${diag::an(c.engine_tn(second))}",
+        ENGINE_WHAT_COPY.clone(),
+    )
 }
 
 // zig: ptr_copy.zig:twoPointers
-pub fn (c: mut Engine)->engine_two_pointers(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:ptr_copy.zig:twoPointers")
+fn (c: mut Engine)->engine_two_pointers(e: ast::ExprRef) {
+    let at: u32 = c.file.arena.expr(e).start
+    if c.src.in_std {
+        c->engine_report(
+            at,
+            "copy-pointers",
+            "`ptr::copy` copies between a slice and the memory a raw pointer points to, and both are raw pointers",
+            "`std` moves items between two raw pointers with `ptr::move_items(to, from, count)`",
+        )
+        return
+    }
+    c->engine_report(
+        at,
+        "copy-pointers",
+        "`ptr::copy` copies between a slice and the memory a raw pointer points to, and both are raw pointers: nothing of the program's says how many items either holds",
+        "copy between two of C's buffers in C, with `memmove(to, from, n)` declared by `#include <string.h>` in `c.h`, called as `c::memmove`; or copy one side into a slice of the program's first",
+    )
 }
 
 // zig: ptr_copy.zig:counted
-pub fn (c: mut Engine)->engine_counted(_: ast::ExprRef, _: ?usize) !BodyError {
-    return c->unported("zig:ptr_copy.zig:counted")
+pub fn (c: mut Engine)->engine_counted(e: ast::ExprRef, dst_at: ?usize) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let args: ast::Run<ast::ExprRef>
+    let name: ast::Name
+    match call {
+        ast::ExprKind.PathCall => {
+            args = call.args
+            name = call.name
+        }
+        _ => panic("expected a path call")
+    }
+    var types: [_]checked::Type = [checked::ERR, checked::ERR, checked::ERR]
+    for k in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        let t: checked::Type = try c->engine_arg_alone_type(a)
+        if k < 3 {
+            types[k] = t
+        }
+    }
+    let copy: bool = name.text(c.src) == "copy"
+    let message: String
+    if copy {
+        message = "`ptr::copy` takes no count: the slice it copies to or from gives it, so the copy can't run past it"
+    } else {
+        message = "`std::ptr` has no function `${name.text(c.src)}`: ${ENGINE_WHAT_COPY}"
+    }
+    if args.len() < 2 || args.len() > 3 {
+        c->engine_report(name.start, "unknown-function", own message, ENGINE_COPY_FORMS.clone())
+        return
+    }
+    var slice_at: ?usize = null
+    for k in 0..<2 {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        match c.file.arena.expr(a).kind {
+            ast::ExprKind.BorrowMut => {
+                slice_at = k
+                break
+            }
+            _ => {}
+        }
+        if types[k] == checked::STRING || c.engine_run_items_of(types[k]) != null {
+            slice_at = k
+            break
+        }
+    }
+    if slice_at == null {
+        if (
+            c.engine_ptr_copy_raw_pointer(types[0]) != null
+            && c.engine_ptr_copy_raw_pointer(types[1]) != null
+        ) {
+            c->engine_two_pointers(e)
+            return
+        }
+        c->engine_report(name.start, "unknown-function", own message, ENGINE_COPY_FORMS.clone())
+        return
+    }
+    let p_at: usize = 1 - slice_at
+    let a: ast::ExprRef = c.file.arena.operands.get(args)[slice_at]
+    let kind: ast::ExprKind = c.file.arena.expr(a).kind
+    let borrowed: bool
+    let operand: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => {
+            borrowed = true
+            operand = kind.value
+        }
+        _ => {
+            borrowed = false
+            operand = a
+        }
+    }
+    let fills: bool = borrowed || dst_at == slice_at
+    if (
+        c.engine_ptr_copy_raw_pointer(types[p_at]) == null
+        || (fills && types[slice_at] == checked::STRING)
+    ) {
+        c->engine_report(name.start, "unknown-function", own message, ENGINE_COPY_FORMS.clone())
+        return
+    }
+    let place: ast::ExprRef = parser::strip_parens(operand, c.file.arena)
+    var s: String = c.engine_source(place)
+    if types[slice_at] == checked::STRING {
+        s = "${s}.bytes()"
+    }
+    if args.len() == 3 {
+        let count: ast::ExprRef = c.file.arena.operands.get(args)[2]
+        let cut: ?String = try c->engine_cut(place, s, count)
+        if cut == null {
+            c->engine_report(
+                name.start,
+                "unknown-function",
+                own message,
+                "${ENGINE_COPY_FORMS}, with the slice cut to the run, as `buf[a..<b]`",
+            )
+            return
+        }
+        s = own cut
+    }
+    let ptr: ast::ExprRef = c.file.arena.operands.get(args)[p_at]
+    let p: String = c.engine_source(parser::strip_parens(ptr, c.file.arena))
+    if copy && !borrowed && types[slice_at] != checked::STRING {
+        let fix = "to fill `${c.engine_source(place)}` from `${p}`, write `ptr::copy(mut ${s}, ${p})`; to copy `${c.engine_source(place)}` to the memory `${p}` points to, write `ptr::copy(${p}, ${s})`"
+        c->engine_report(name.start, "unknown-function", own message, own fix)
+        return
+    }
+    let text: String
+    if fills {
+        text = "ptr::copy(mut ${s}, ${p})"
+    } else {
+        text = "ptr::copy(${p}, ${s})"
+    }
+    try c->engine_report_edit(
+        name.start,
+        "unknown-function",
+        own message,
+        EngineEdit{ start: node.start, end: node.end, text: own text, import_: "std::ptr", .. },
+    )
 }
 
 // zig: ptr_copy.zig:cut
-pub fn (c: mut Engine)->engine_cut(_: ast::ExprRef, _: String, _: ast::ExprRef) ?String!BodyError {
-    return c->unported("zig:ptr_copy.zig:cut")
+fn (c: mut Engine)->engine_cut(place: ast::ExprRef, s: String, n: ast::ExprRef) ?String!BodyError {
+    let count: String = c.engine_source(parser::strip_parens(n, c.file.arena))
+    if count == "${s}.len()" {
+        return s.clone()
+    }
+    let suffix = ".bytes()"
+    if s.ends_with(suffix) && count == "${s[..<(s.len() - suffix.len())]}.len()" {
+        return s.clone()
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(place).kind
+    match kind {
+        ast::ExprKind.Slice => {
+            if kind.end != null {
+                return null
+            }
+            let object: String = c.engine_source(kind.object)
+            let start: ?ast::ExprRef = kind.start
+            if start == null {
+                let bound: String = try c->engine_bound_text(n)
+                return "${object}[..<${bound}]"
+            }
+            let a: String = try c->engine_bound_text(start)
+            return "${object}[${a}..<(${a} + ${count})]"
+        }
+        _ => {}
+    }
+    let bound: String = try c->engine_bound_text(n)
+    return "${s}[0..<${bound}]"
 }
 
 // zig: ptr_copy.zig:readInto
-pub fn (c: mut Engine)->engine_read_into(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:ptr_copy.zig:readInto")
+pub fn (c: mut Engine)->engine_read_into(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            if call.args.len() != 2 {
+                return false
+            }
+            let ptr: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+            let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[1]
+            let t: checked::Type = try c->engine_arg_alone_type(arg)
+            let kind: ast::ExprKind = c.file.arena.expr(arg).kind
+            let place: ast::ExprRef
+            match kind {
+                ast::ExprKind.BorrowMut => place = kind.value
+                _ => {
+                    if c.engine_run_items_of(t) == null {
+                        // Not a slice: the count's error is the call's.
+                        try c->engine_arg_alone(ptr)
+                        c->engine_report(
+                            node.start,
+                            "argument-count",
+                            "`ptr::read` takes 1 value, but is given 2",
+                            "write `ptr::read(p)`, and item `i` of a C array `ptr::read(ptr::add(p, i))`",
+                        )
+                        return true
+                    }
+                    place = arg
+                }
+            }
+            try c->engine_arg_alone(ptr)
+            let buf: String = c.engine_source(parser::strip_parens(place, c.file.arena))
+            let callee: String = c.engine_copy_callee(e)
+            let text: String = "${callee}(mut ${buf}, ${c.engine_source(parser::strip_parens(ptr, c.file.arena))})"
+            try c->engine_report_edit(
+                call.name.start,
+                "unknown-function",
+                "`ptr::read` reads one item: a run of them is copied into a slice with `ptr::copy(mut buf, p)`, the destination first, and the slice gives the count",
+                EngineEdit{ start: node.start, end: node.end, text: own text, .. },
+            )
+            return true
+        }
+        _ => panic("expected a path call")
+    }
 }
 
 // zig: ptr_copy.zig:copyCallee
-pub fn (c: mut Engine)->engine_copy_callee(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:ptr_copy.zig:copyCallee")
+fn (c: Engine).engine_copy_callee(e: ast::ExprRef) String {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let prefix: String = c.src.text[usize(node.start)..<usize(call.name.start)]
+            return "${prefix}copy"
+        }
+        _ => panic("expected a path call")
+    }
 }
 
 // zig: ptr_copy.zig:writeRun
 pub fn (c: mut Engine)->engine_write_run(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: checked::Type,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    to: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:ptr_copy.zig:writeRun")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let item: ?checked::Type = c.engine_run_items_of(c.out.expr(v).type)
+            if item == null || item != to {
+                return false
+            }
+            let args: []ast::ExprRef = c.file.arena.operands.get(call.args)
+            let items: String = c.engine_source(parser::strip_parens(args[1], c.file.arena))
+            let message: String = "`ptr::write` writes one item, and `${items}` is a run of them: a run is copied with `ptr::copy(p, items)`, and the slice gives the count"
+            let callee: String = c.engine_copy_callee(e)
+            let ptr: String = c.engine_source(parser::strip_parens(args[0], c.file.arena))
+            let text: String = "${callee}(${ptr}, ${items})"
+            try c->engine_report_edit(
+                call.name.start,
+                "unknown-function",
+                own message,
+                EngineEdit{ start: node.start, end: node.end, text: own text, .. },
+            )
+            return true
+        }
+        _ => panic("expected a path call")
+    }
 }
 
 // zig: ptr_copy.zig:memcpy
@@ -129,5 +788,7 @@ pub fn (c: mut Engine)->engine_own_memory(_: checked::ForeignArg) bool!BodyError
 
 // Written
 struct EngineWrittenKey {
-    index: u32,
+    items: checked::ExprId,
+    type: checked::Type,
+    borrowing: EngineBorrow,
 }
