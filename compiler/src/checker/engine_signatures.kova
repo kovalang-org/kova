@@ -32,6 +32,7 @@ pub fn (c: Engine).signature_callee(sig: EngineSignature) ?Callee in c {
 
 // moduleFn also serves existence probes. Only a reader of the declaration
 // needs to decode it; subsequent borrows use signature_callee directly.
+// storage: Installed callee by slot, decoded lazily into the journaled lookup cache.
 pub fn (c: mut Engine)->project_signature(sig: EngineSignature) !BodyError {
     let slot: u32
     match sig {
@@ -57,6 +58,7 @@ pub fn (c: mut Engine)->project_signature(sig: EngineSignature) !BodyError {
 // sigAt can receive an attached slot before the receiver is bound. The
 // installed call reader requires an owner match, so read the declaration
 // itself, without substituting a receiver or inventing a binding key.
+// storage: Installed attachment row and referenced types before receiver binding.
 fn (c: mut Engine)->unbound_attachment(slot: u32) Callee!BodyError {
     let read: SignatureRow!RowError = c.input.sig_at(slot)
     if read.error != null {
@@ -99,6 +101,7 @@ fn (c: mut Engine)->unbound_attachment(slot: u32) Callee!BodyError {
 
 // A function value has no declaration row: callThrough synthesizes its
 // formals from the function type. All other keys project a table row.
+// storage: Kind of missing signature row, for propagating a failed projection.
 pub fn (c: mut Engine)->missing_callee(sig: EngineSignature) BodyError {
     match sig {
         EngineSignature.Function => return c->unported("zig:calls.zig:callThrough")
@@ -255,7 +258,29 @@ pub fn (c: mut Engine)->engine_signature_at(func: u32) EngineSignature!BodyError
     return c->unported("zig:tables.zig:Table.sigAt")
 }
 
+// storage: File name of a package or installed signature source.
+fn (c: mut Engine)->engine_source_file(origin: SourceRef) String!BodyError {
+    let file: String
+    match origin {
+        SourceRef.File => file = c.input.source_files[usize(origin.index)].clone()
+        SourceRef.Std => {
+            let prefix: ?Prefix = c.input.types.installed()
+            if prefix == null {
+                return c->unported("zig:tables.zig:Table.sigAt")
+            }
+            if usize(origin.index) >= prefix.std_files().len() {
+                return BodyError.PrefixDamage
+            }
+            file = prefix.std_files().at(usize(origin.index)).name.clone()
+        }
+        // The table must resolve the source object before we can quote its file name.
+        SourceRef.Object => return c->unported("zig:tables.zig:Table.sigAt")
+    }
+    return file
+}
+
 // The installed signature's raw name, before qualification for diagnostics.
+// storage: Unqualified name bytes in an installed signature row.
 pub fn (c: mut Engine)->signature_std_name(slot: u32) String!BodyError {
     let prefix: ?Prefix = c.input.types.installed()
     if prefix == null {
@@ -274,6 +299,7 @@ pub fn (c: mut Engine)->signature_std_name(slot: u32) String!BodyError {
 }
 
 // The single-type-parameter diagnostics on a declaration are not in Callee.
+// storage: Count of single-use diagnostics stored on the declaration.
 pub fn (c: mut Engine)->signature_single_type_params(sig: EngineSignature) usize!BodyError {
     let slot: u32 = try c->signature_slot(sig)
     if slot >= c.input.written.start {
@@ -538,6 +564,7 @@ pub fn (c: Engine).engine_is_rejected(receiver: String, name: String) bool {
 }
 
 // The admission flag belongs to the declaration, not the bound callee.
+// storage: Admission flag on the unbound declaration.
 pub fn (c: mut Engine)->signature_misdeclared(sig: EngineSignature) bool!BodyError {
     let slot: u32 = try c->signature_slot(sig)
     if slot < c.input.written.start {
@@ -551,6 +578,7 @@ pub fn (c: mut Engine)->signature_misdeclared(sig: EngineSignature) bool!BodyErr
     return c->unported("zig:tables.zig:Table.sigAt")
 }
 
+// storage: Declaration ordinal from the active body or the selected callee.
 fn (c: mut Engine)->signature_slot(sig: EngineSignature) u32!BodyError {
     match sig {
         EngineSignature.Installed => return sig.slot
@@ -570,6 +598,7 @@ fn (c: mut Engine)->signature_slot(sig: EngineSignature) u32!BodyError {
     }
 }
 
+// storage: Unbound declaration row for a signature key.
 fn (c: mut Engine)->signature_declaration(sig: EngineSignature) SignatureRow!BodyError {
     let slot: u32 = try c->signature_slot(sig)
     let row: SignatureRow!RowError = c.input.sig_at(slot)

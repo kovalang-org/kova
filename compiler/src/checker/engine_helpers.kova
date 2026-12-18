@@ -469,13 +469,18 @@ fn (c: mut Engine)->engine_plain_named(s: u32) Plain!BodyError {
             }
         }
     }
-    let handle: ?ObjectRef = try c->engine_handle_pointer(s)
-    if handle != null {
-        return Plain.Handle{ field: handle }
+    if (try c->engine_handle_pointer(s)) != null {
+        // Plain.Handle still stores an image object, not a local field site.
+        return c->unported("zig:helpers.zig:plainNamed")
     }
-    let owner: ?ForeignOwner = try c->engine_c_owner(s)
+    let owner: ?EngineForeignOwner = try c->engine_c_owner(s)
     if owner != null {
-        return Plain.ForeignOwned{ owner: owner }
+        match owner {
+            EngineForeignOwner.Field => return c->unported("zig:helpers.zig:plainNamed")
+            EngineForeignOwner.Arg => {
+                return Plain.ForeignOwned{ owner: ForeignOwner.Arg{ index: owner.index } }
+            }
+        }
     }
     var unknown = false
     for k in 0..<lists {
@@ -508,13 +513,115 @@ fn (c: mut Engine)->engine_plain_named(s: u32) Plain!BodyError {
 }
 
 // zig: helpers.zig:handlePointer
-fn (c: mut Engine)->engine_handle_pointer(_: u32) ?ObjectRef!BodyError {
-    return c->unported("zig:helpers.zig:handlePointer")
+fn (c: mut Engine)->engine_handle_pointer(s: u32) ?FieldSite!BodyError {
+    let r: TypeRow = c.input.types.row(s)
+    if r.src.in_std() || r.exported || r.param || r.c_record != null {
+        return null
+    }
+    let lists: usize = r.lists()
+    for k in 0..<lists {
+        let count: usize = c.input.types.row(s).list(k).len()
+        for i in 0..<count {
+            let t: checked::Type = c.input.types.row(s).list(k)[i].type
+            if try c->engine_holds_pointer(t) {
+                return FieldSite{ list: u32(k), index: u32(i) }
+            }
+        }
+    }
+    return null
+}
+
+enum EngineForeignOwner implements std::Equality {
+    Field {
+        site: FieldSite,
+    },
+    Arg {
+        index: u32,
+    },
 }
 
 // zig: helpers.zig:cOwner
-fn (c: mut Engine)->engine_c_owner(_: u32) ?ForeignOwner!BodyError {
-    return c->unported("zig:helpers.zig:cOwner")
+fn (c: mut Engine)->engine_c_owner(s: u32) ?EngineForeignOwner!BodyError {
+    let r: TypeRow = c.input.types.row(s)
+    if (
+        r.src.in_std()
+        || r.exported
+        || r.param
+        || r.c_record != null
+        || r.pointer
+        || r.array != null
+        || r.func != null
+        || r.iface != null
+    ) {
+        return null
+    }
+    for k in 0..<r.lists() {
+        for i, f in r.list(k) {
+            if f.c_written != null {
+                return EngineForeignOwner.Field{ site: FieldSite{ list: u32(k), index: u32(i) } }
+            }
+        }
+    }
+    if r.generic == null {
+        return null
+    }
+    let count: usize = r.args.len()
+    for k in 0..<count {
+        let a: checked::Type = c.input.types.row(s).args[k]
+        if try c->engine_names_c_record(a) {
+            return EngineForeignOwner.Arg{ index: u32(k) }
+        }
+    }
+    return null
+}
+
+#c(blocks)
+// zig: helpers.zig:namesCRecord
+fn (c: mut Engine)->engine_names_c_record(t: checked::Type) bool!BodyError {
+    if host::stack_low() {
+        let options = EngineHelperOptions{ turn: EngineHelperTurn.NamesForeignRecord{ type: t } }
+        var reply = EngineHelperReply{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_helper_continue, mut c, options, mut reply)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if reply.failure != null {
+            return reply.failure
+        }
+        return reply.yes
+    }
+    if t == checked::ERR {
+        return false
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return (
+            (try c->engine_names_c_record(b.union_value()))
+            || (try c->engine_names_c_record(b.union_error()))
+        )
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return false
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let r: TypeRow = c.input.types.row(i)
+    if r.c_record != null {
+        return true
+    }
+    if r.param || r.generic == null || r.generic == i {
+        return false
+    }
+    let count: usize = r.args.len()
+    for k in 0..<count {
+        let a: checked::Type = c.input.types.row(i).args[k]
+        if try c->engine_names_c_record(a) {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: helpers.zig:heldOf
@@ -965,6 +1072,9 @@ export fn engine_pointer_within_continue(
 // Use the checker stack floor and host handoff for the mutually recursive
 // type helpers. Their turns carry only type handles, not borrows of rows.
 enum EngineHelperTurn {
+    NamesForeignRecord {
+        type: checked::Type,
+    },
     Pointer {
         type: checked::Type,
     },
@@ -1020,6 +1130,9 @@ export fn engine_helper_continue(
 
 fn (c: mut Engine)->engine_helper_resume(turn: EngineHelperTurn) EngineHelperReply!BodyError {
     match turn {
+        EngineHelperTurn.NamesForeignRecord => {
+            return EngineHelperReply{ yes: try c->engine_names_c_record(turn.type), .. }
+        }
         EngineHelperTurn.Pointer => {
             return EngineHelperReply{ pointer: try c->engine_pointer_instance_inner(turn.type), .. }
         }
@@ -1260,6 +1373,7 @@ pub fn (c: Engine).body_expressions(stmts: ast::Stmts) List<ast::ExprRef> {
     return v.refs
 }
 
+// storage: Local spelling in the current source, or underscore for a nameless local.
 pub fn (c: Engine).engine_local_name(l: EngineLocal) String {
     let name: ?diag::Spelling = l.name
     if name == null {

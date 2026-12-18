@@ -57,7 +57,7 @@ test "classify plain data preserves the first result-arm witness" {
     )
 }
 
-test "classify plain data distinguishes a cycle from work not yet ported" {
+test "plain classification caches only settled rows and propagates cycles" {
     var c: Engine = trial_engine()
     let src = SourceRef.File{ index: 0 }
     let walking: checked::Type = c.input.types->append(
@@ -70,15 +70,13 @@ test "classify plain data distinguishes a cycle from work not yet ported" {
     testing::expect(
         try c->engine_classify_plain(checked::BOOL.error_union(walking)) == Plain.Unknown,
     )
-    let a: Plain!BodyError = c->engine_classify_plain(unsettled)
-    testing::expect(a.error != null && c.refused == "zig:helpers.zig:handlePointer")
-    c.refused = ""
-    let b: Plain!BodyError = c->engine_classify_plain(settled)
-    testing::expect(b.error != null && c.refused == "zig:helpers.zig:handlePointer")
+    testing::expect(try c->engine_classify_plain(unsettled) == Plain.Plain)
+    testing::expect(try c->engine_classify_plain(settled) == Plain.Plain)
     let u: u32 = unsettled.named_index() ?? 0
     let s: u32 = settled.named_index() ?? 0
     testing::expect(c.input.types.row(u).held == HeldState.Unknown)
-    testing::expect(c.input.types.row(s).held == HeldState.Unknown)
+    let h = Held{ plain: Plain.Plain, copies: true, copies_depth: 0 }
+    testing::expect(c.input.types.row(s).held == HeldState.Known{ held: h })
 }
 
 test "held classification of a settled parameter is private to its type trial" {
@@ -141,6 +139,37 @@ test "pointer instance walks deeply nested type arguments and uses a fresh stack
     testing::expect(try c->engine_pointer_instance(t) == null)
 }
 
+test "a written C field takes precedence over a nested C argument" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.File{ index: 0 }
+    var t: checked::Type = c.input.types->append(
+        TypeRow{ name: "C", src: src, c_record: ObjectRef{ id: 0 }, .. },
+    )
+    let g: u32 = c.input.types.len()
+    c.input.types->append(TypeRow{ name: "Box", src: src, generic: g, .. })
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{ name: "Box", src: src, generic: g, args: List<checked::Type>.from([t]), .. },
+        )
+    }
+    let i: u32 = t.named_index() ?? 0
+    testing::expect(try c->engine_c_owner(i) == EngineForeignOwner.Arg{ index: 0 })
+    let field = Field{ name: "code", start: 0, type: checked::BOOL, c_written: "c::Flag", .. }
+    let j: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{
+            name: "Box",
+            src: src,
+            fields: List<Field>.from([own field]),
+            generic: g,
+            args: List<checked::Type>.from([t]),
+            ..
+        },
+    )
+    let site = FieldSite{ list: 0, index: 0 }
+    testing::expect(try c->engine_c_owner(j) == EngineForeignOwner.Field{ site: site })
+}
+
 test "pointer containment passes one visited set down a fresh stack" {
     var c: Engine = trial_engine()
     let src = SourceRef.File{ index: 0 }
@@ -171,6 +200,18 @@ test "pointer containment passes one visited set down a fresh stack" {
             ..
         },
     )
+    let callback_field = Field{ name: "callback", start: 0, type: proc, .. }
+    let raw = Field{ name: "data", start: 1, type: ptr.optional(), .. }
+    let v = Variant{
+        name: Name{ text: "Some", start: 0 },
+        fields: List<Field>.from([own callback_field, own raw]),
+        ..
+    }
+    let choice: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{ name: "Choice", src: src, variants: List<Variant>.from([own v]), .. },
+    )
+    testing::expect(try c->engine_handle_pointer(choice) == FieldSite{ list: 1, index: 1 })
     let bottom: u32 = c.input.types.len()
     let cycle = Field{ name: "back", start: 0, type: checked::Type.of_named(bottom), .. }
     let pointer = Field{ name: "ptr", start: 1, type: ptr.optional(), .. }
