@@ -48,12 +48,45 @@ pub fn (c: mut Engine)->engine_without_temps(
 
 // zig: views.zig:viewMeets
 pub fn (c: mut Engine)->engine_view_meets(
-    _: checked::Run<EnginePath>,
-    _: EnginePath,
-    _: checked::Run<EnginePath>,
-    _: ?EnginePlaceOrigin,
+    holds: checked::Run<EnginePath>,
+    p: EnginePath,
+    via: checked::Run<EnginePath>,
+    origin: ?EnginePlaceOrigin,
 ) ?EngineViewMeetKey!BodyError {
-    return c->unported("zig:views.zig:viewMeets")
+    for i in holds.start..<holds.end() {
+        let w: EnginePath = c.rows.paths[usize(i)]
+        if (
+            w.kind == EngineWithinKind.Place
+            && (try c.engine_path_holds(w, p) || try c.engine_path_holds(p, w))
+        ) {
+            return EngineViewMeetKey{ q: w, .. }
+        }
+    }
+    for i in holds.start..<holds.end() {
+        let w: EnginePath = c.rows.paths[usize(i)]
+        if w.kind != EngineWithinKind.Place {
+            continue
+        }
+        for j in via.start..<via.end() {
+            let v: EnginePath = c.rows.paths[usize(j)]
+            if (
+                v.kind == EngineWithinKind.Place
+                && (try c.engine_path_holds(w, v) || try c.engine_path_holds(v, w))
+            ) {
+                let from: EnginePath
+                if origin != null {
+                    from = origin.path
+                } else {
+                    from = w
+                }
+                if try c->engine_separate_fields(from, p) {
+                    return null
+                }
+                return EngineViewMeetKey{ q: w, through: v.text }
+            }
+        }
+    }
+    return null
 }
 
 // zig: views.zig:changesThrough
@@ -1749,10 +1782,22 @@ pub fn (c: mut Engine)->engine_view_moved(
 
 // zig: views.zig:leftView
 pub fn (c: mut Engine)->engine_left_view(
-    _: ast::ExprRef,
-    _: checked::ExprId,
+    a: ast::ExprRef,
+    o: checked::ExprId,
 ) ?checked::Run<EnginePath>!BodyError {
-    return c->unported("zig:views.zig:leftView")
+    let t: checked::Type = c.out.expr(o).type
+    if t == checked::ERR || try c.engine_copied_view(t.item()) {
+        return null
+    }
+    let ws: ?checked::Run<EnginePath> = try c->engine_view_in(past_own(c.file.arena, a), t)
+    if ws == null {
+        return null
+    }
+    let mark: ?ast::ExprRef = own_mark(c.file.arena, a)
+    if mark != null {
+        try c->engine_own_nothing(mark, EngineOwnReason.View)
+    }
+    return ws
 }
 
 // zig: views.zig:defaultView
@@ -1809,12 +1854,165 @@ pub fn (c: mut Engine)->engine_bind_view(
 
 // zig: views.zig:literalView
 pub fn (c: mut Engine)->engine_literal_view(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::ExprRun,
-    _: bool,
+    e: ast::ExprRef,
+    ty: checked::Type,
+    values: checked::ExprRun,
+    erred: bool,
 ) bool!BodyError {
-    return c->unported("zig:views.zig:literalView")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let kind: ast::ExprKind = node.kind
+    let lit: ast::StructLit
+    match kind {
+        ast::ExprKind.StructLit => lit = kind.value
+        _ => panic("expected a struct literal")
+    }
+    let record: ?u32 = ty.named_index()
+    if record == null {
+        return BodyError.WrongDeclaration
+    }
+    var within = List<EnginePath>.new()
+    var first: ?ast::FieldInit = null
+    for i in 0..<lit.fields.len() {
+        let f: ast::FieldInit = c.file.arena.field_inits.get(lit.fields)[i]
+        let k: ?usize
+        if lit.rest == null {
+            k = i
+        } else {
+            k = literal_field_index(
+                c.input.types.row(record).literal_members(null),
+                f.name.text(c.src),
+                0,
+            )
+        }
+        if k == null {
+            return BodyError.WrongDeclaration
+        }
+        let v: checked::ExprId = c.out.item_run(values)[k]
+        let t: checked::Type = c.out.expr(v).type
+        if t == checked::ERR || try c.engine_copied_view(t) {
+            continue
+        }
+        let fw: ?checked::Run<EnginePath> = try c->engine_view_in(f.value, t)
+        if fw == null {
+            continue
+        }
+        if first == null {
+            first = f
+        }
+        for j in fw.start..<fw.end() {
+            let w: EnginePath = c.rows.paths[usize(j)]
+            var found = false
+            for o in within {
+                if c.engine_same_within(o, w) {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                within->push(w)
+            }
+        }
+    }
+    if first == null {
+        return false
+    }
+    let ws = checked::Run<EnginePath>{ start: u32(c.rows.paths.len()), count: u32(within.len()) }
+    for w in within {
+        c.rows.paths->push(w)
+    }
+    c.rows.within->push(EngineEntry<checked::Run<EnginePath>>{ key: e.index, value: ws })
+    if erred {
+        return true
+    }
+    let view_field: ?usize = literal_field_index(
+        c.input.types.row(record).literal_members(null),
+        first.name.text(c.src),
+        0,
+    )
+    if view_field == null {
+        return BodyError.WrongDeclaration
+    }
+    let view_type: checked::Type = c.input.types.row(record).literal_members(null)[view_field].type
+    let view_node: ast::Expr = c.file.arena.expr(first.value)
+    if !c.input.types.view_copies(ty, 0) {
+        let why: String = try c->engine_not_copied(ty)
+        let copy: ?String = try c->engine_with_copy(
+            view_node.start,
+            view_node.end,
+            [first.name.start, view_node.end],
+            view_type,
+        )
+        let fix: String
+        if copy != null {
+            fix = "give it an owner: `${copy}`"
+        } else {
+            let advice: ?String = try c->engine_no_copy(view_type)
+            if advice == null {
+                return BodyError.WrongDeclaration
+            }
+            fix = own advice
+        }
+        let of: String = try c->engine_within_text(ws)
+        let named: String = try c->engine_record_named(EngineRecordKey{ index: record, .. })
+        c->engine_report(
+            view_node.start,
+            "view-store",
+            "`${c.engine_source(first.value)}` is a view of ${of}, so it can't be moved into `${named}.${first.name.text(c.src)}`: a struct literal holds a view only where its type's fields are numbers, `bool`s, `String`s, optionals of them, or such structs or enums, and ${why}",
+            own fix,
+        )
+        return true
+    }
+    for i in 0..<lit.fields.len() {
+        let f: ast::FieldInit = c.file.arena.field_inits.get(lit.fields)[i]
+        let k: ?usize
+        if lit.rest == null {
+            k = i
+        } else {
+            k = literal_field_index(
+                c.input.types.row(record).literal_members(null),
+                f.name.text(c.src),
+                0,
+            )
+        }
+        if k == null {
+            return BodyError.WrongDeclaration
+        }
+        let v: checked::ExprId = c.out.item_run(values)[k]
+        let t: checked::Type = c.out.expr(v).type
+        if t == checked::ERR || !try c->engine_moves(t) || try c->engine_owns_nothing(v) {
+            continue
+        }
+        if !try c.engine_copied_view(t) && (try c->engine_view_in(f.value, t)) != null {
+            continue
+        }
+        let of: String = try c->engine_within_text(ws)
+        let message = "`${first.name.text(c.src)}` is given a view, `${c.engine_source(first.value)}`, so the literal is a view of ${of}, which is never dropped, and `${f.name.text(c.src)}` is given an owner, `${c.engine_source(f.value)}`, which nothing would drop"
+        let at: u32 = c.file.arena.expr(f.value).start
+        let fixed: ?String = try c->engine_owned_literal(e, ty, values)
+        if fixed != null {
+            try c->engine_report_edit(
+                at,
+                "view-owner",
+                own message,
+                EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: own fixed,
+                    lead: "make the literal an owner: ",
+                    ..
+                },
+            )
+        } else {
+            c->engine_report(
+                at,
+                "view-owner",
+                own message,
+                "give `${f.name.text(c.src)}` a view or a literal, or give each field an owner",
+            )
+        }
+        return true
+    }
+    return true
 }
 
 // zig: views.zig:notCopied
@@ -3469,12 +3667,119 @@ pub fn (c: mut Engine)->engine_narrowest_fit(
 }
 
 // zig: views.zig:fixedCall
-pub fn (c: mut Engine)->engine_fixed_call(_: ast::ExprRef, _: EngineSignature) String!BodyError {
-    return c->unported("zig:views.zig:fixedCall")
+pub fn (c: mut Engine)->engine_fixed_call(e: ast::ExprRef, sig: EngineSignature) String!BodyError {
+    try c->project_signature(sig)
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->missing_callee(sig)
+    }
+    let params: usize = callee.types.params.len()
+    var out = ""
+    var skip: usize = 0
+    let args: ast::Run<ast::ExprRef>
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.Call => {
+            out->append(call.callee.text(c.src))
+            args = call.args
+        }
+        ast::ExprKind.PathCall => {
+            out->append(try c->engine_named(sig))
+            args = call.args
+        }
+        ast::ExprKind.MethodCall => {
+            let object: ast::ExprRef = call.object.strip_parens(c.file.arena)
+            let k: ast::ExprKind = c.file.arena.expr(object).kind
+            var type_name: ?String = null
+            match k {
+                ast::ExprKind.Name => {
+                    let name: String = c.src.spelling(k.text).clone()
+                    if (
+                        c.engine_find_local(name) == null
+                        && try c->engine_written_types_names_type(name)
+                    ) {
+                        type_name = own name
+                    }
+                }
+                _ => {}
+            }
+            if type_name != null {
+                out->append("${type_name}.${call.name.text(c.src)}")
+            } else {
+                let owned: bool = try c->engine_owned_place(sig, 0, call.object)
+                let object_text: String = c.engine_source(call.object)
+                if owned {
+                    out->append("(own ${object_text})")
+                } else {
+                    out->append(object_text)
+                }
+                let signature: ?Callee = c.signature_callee(sig)
+                if signature == null {
+                    return c->missing_callee(sig)
+                }
+                if signature.on_value && signature.types.params[0].writable {
+                    out->append("->")
+                } else {
+                    out->append(".")
+                }
+                out->append(call.name.text(c.src))
+                skip = 1
+            }
+            args = call.args
+        }
+        _ => panic("expected a call")
+    }
+    let type_args: ?ast::Ref<ast::TypeArgs> = try c.engine_of_call(e)
+    if type_args != null {
+        let written: ast::TypeArgs = c.file.arena.type_args.get(type_args)
+        out->append(c.src.spelling(written.text))
+    }
+    out->append("(")
+    for i in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+        let inner: ast::ExprRef
+        match kind {
+            ast::ExprKind.BorrowMut => inner = kind.value
+            _ => inner = a
+        }
+        let k: usize = skip + i
+        let with_mut: bool
+        let with_own: bool
+        if k < params {
+            let signature: ?Callee = c.signature_callee(sig)
+            if signature == null {
+                return c->missing_callee(sig)
+            }
+            with_mut = signature.types.params[k].writable
+            with_own = try c->engine_owned_place(sig, u32(k), inner)
+        } else {
+            with_mut = false
+            with_own = false
+        }
+        if i > 0 {
+            out->append(", ")
+        }
+        if with_mut {
+            out->append("mut ")
+            out->append(c.engine_source(past_own(c.file.arena, inner)))
+        } else {
+            if with_own {
+                out->append("own ")
+            }
+            out->append(c.engine_source(inner))
+        }
+    }
+    out->append(")")
+    return out
 }
 
 // zig: views.zig:ownedPlace
-pub fn (c: mut Engine)->engine_owned_place(_: u32, _: ast::ExprRef) bool!BodyError {
+pub fn (c: mut Engine)->engine_owned_place(
+    _: EngineSignature,
+    _: u32,
+    _: ast::ExprRef,
+) bool!BodyError {
     return c->unported("zig:views.zig:ownedPlace")
 }
 
