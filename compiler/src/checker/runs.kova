@@ -174,6 +174,7 @@ fn (w: mut BodyWorkspace)->list_constructor(
     input: mut BodyInput,
     node: ast::ExprRef,
     line: bool,
+    diags: mut diag::DiagnosticList,
 ) ?CallRef!BodyError {
     let spelling: ?String = list_constructor_object(src, arena, node)
     if spelling == null || input.local_type_named("List") != null {
@@ -181,27 +182,29 @@ fn (w: mut BodyWorkspace)->list_constructor(
     }
     let kind: ast::ExprKind = arena.expr(node).kind
     let name: String
+    let at: u32
     match kind {
         ast::ExprKind.MethodCall => {
             if kind.arrow || kind.type_args != null || line {
-                w.refused = "a scalar List constructor outside a plain value expression"
+                w.refused = "a List constructor outside a plain value expression"
                 return BodyError.OutsideSlice
             }
             name = kind.name.text(src)
+            at = arena.expr(kind.object.strip_parens(arena)).start
         }
         _ => panic("constructor lookup on another expression")
     }
-    var result: ?checked::Type = try input.types->local_list_type(spelling)
-    if result == null {
-        result = try input->written_list_type(src, spelling, arena.expr(node).start, name == "from")
-    }
-    if result == null {
-        w.refused = "binding an unsupported List item type or passing a non-scalar owning run to `List.from`"
-        return BodyError.OutsideSlice
+    let result: checked::Type = try w->body_type(mut input, src, spelling, at, null, mut diags)
+    if result == checked::ERR {
+        return null
     }
     let row: TypeRow = input.types.row(result.named_index() ?? 0)
     let owner: u32 = row.generic ?? 0
     let item: checked::Type = row.args[0]
+    if name == "from" && !input.list_item_storage(item) {
+        w.refused = "a `List.from` of items a List holds by no value: no List item storage for them"
+        return BodyError.OutsideSlice
+    }
     let template: ?ListConstructor!RowError = input.types.list_constructor_at(owner, name)
     if template.error != null {
         return BodyError.PrefixDamage
@@ -1998,48 +2001,13 @@ fn (w: BodyWorkspace).list_mutating_call(
     return CallRef.Qualified{ key: key, receiver: true, binding: receiver }
 }
 
-fn (input: mut BodyInput)->written_list_type(
-    src: diag::Source,
-    spelling: String,
-    start: u32,
-    takes_items: bool,
-) ?checked::Type!BodyError {
-    if !spelling.ends_with(">") {
-        return null
-    }
-    let text: String = spelling[5..<(spelling.len() - 1)]
-    let owner: ?u32!RowError = input.types.std_decl("List")
-    if owner.error != null {
-        return BodyError.PrefixDamage
-    }
-    if owner == null {
-        return null
-    }
-    let item: ?checked::Type = try input->call_written_type(src, text, start + 5)
-    if item == null || (takes_items && !input.list_item_storage(item)) {
-        return null
-    }
-    let list: checked::Type = input.types->instance(owner, [item])
-    if input.types.damaged() != null {
-        return BodyError.PrefixDamage
-    }
-    if list == checked::ERR {
-        return null
-    }
-    return list
-}
-
 // Resolve a call's written type without publishing speculative diagnostics.
 fn (input: mut BodyInput)->call_written_type(
     src: diag::Source,
     text: String,
     start: u32,
 ) ?checked::Type!BodyError {
-    var names = Declared.of(input.modules.clone())
-    names.files->push(input.scope.clone())
-    names.homes->push(Home.of(src))
-    names.types = input.type_names.clone()
-    names.aliases = input.alias_targets.clone()
+    var names: Declared = input.body_names(src)
     var diagnostics = diag::DiagnosticList{ .. }
     let item: checked::Type = WrittenType{
         text: text.clone(),

@@ -16,6 +16,9 @@ struct PendingRecord {
     failed: bool = false,
     poisoned: bool = false,
     hidden: bool = false,
+    // Of a type written wrong, as Zig's literal of `.err`: each field's
+    // value is checked against no type, and the literal is an error.
+    erred: bool = false,
     out_of_order: bool = false,
     // Checked as owned, then lent to the call it is the receiver of.
     lent: bool = false,
@@ -36,18 +39,37 @@ fn (w: mut BodyWorkspace)->record_literal(
         return BodyError.OutsideSlice
     }
     let tag: ?ast::Name = lit.variant
-    let ty: ?checked::Type = try input->literal_type(src, lit.type_name)
-    let row: ?u32 = input.literal_row(ty, tag != null)
-    if row == null || ty == null {
-        if tag != null {
-            w.refused = "a variant literal without a supported enum type"
-        } else if name.contains("<") {
-            w.refused = "a generic record literal without a checked instance"
-        } else if name.contains("::") {
-            w.refused = "a qualified record literal without a checked type"
-        } else {
-            w.refused = "a record literal without a checked type"
+    let ty: checked::Type = try w->body_type(
+        mut input,
+        src,
+        name,
+        lit.type_name.start,
+        null,
+        mut diags,
+    )
+    if ty == checked::ERR {
+        if lit.rest != null {
+            w.refused = "a record literal with `..` of a type written wrong"
+            return BodyError.OutsideSlice
         }
+        let erred = PendingRecord{
+            row: 0,
+            variant: null,
+            node: node,
+            base: w.args.len(),
+            hidden: true,
+            erred: true,
+            ..
+        }
+        return try w->record_next(mut out, src, arena, input, erred, mut diags)
+    }
+    let row: ?u32 = input.literal_row(ty, tag != null)
+    if row == null && input.types.is_open(ty) {
+        w.refused = "a record literal of an instance that holds a type parameter: no literal of an open instance is checked yet"
+        return BodyError.OutsideSlice
+    }
+    if row == null {
+        w.refused = "a literal of a type that is no struct, or no enum for a variant: no port of Zig's `not-a-struct`, `interface-literal` and `enum-literal` diagnostics"
         return BodyError.OutsideSlice
     }
     let decl: TypeRow = input.types.row(row)
@@ -121,47 +143,9 @@ fn (w: mut BodyWorkspace)->record_literal(
     return try w->record_next(mut out, src, arena, input, pending, mut diags)
 }
 
-fn (input: mut BodyInput)->literal_type(
-    src: diag::Source,
-    written: ast::Name,
-) ?checked::Type!BodyError {
-    let text: String = written.text(src)
-    let t: ?checked::Type = try input->visible_nominal(src, text, written.start)
-    if t != null {
-        return t
-    }
-    if !text.contains("::") && (text.contains("<") || input.type_names.package.len() == 0) {
-        // A published instance had its constraints checked before this body;
-        // the literal's own visibility check follows.
-        let published: ?checked::Type = input.record_named(text)
-        if published != null {
-            return published
-        }
-    }
-    // The fast bare-name lookup doesn't expand an alias. Its target has
-    // already been resolved in the alias's own file.
-    if !text.contains("<") && !text.contains("::") {
-        let alias: ?u32 = try input.written_alias(src, text)
-        if alias != null {
-            let target: ?checked::Type = input.alias_targets.get(alias)
-            if (
-                target != null
-                && input.alias_spelling(src, alias, target) == text
-                && input.visible_type_tree(src, target)
-            ) {
-                return target
-            }
-        }
-    }
-    return null
-}
-
 // A record's identity is independent of its use as local storage. In
 // particular, the installed rows aren't all plain data.
-fn (input: BodyInput).literal_row(ty: ?checked::Type, variant: bool) ?u32 {
-    if ty == null {
-        return null
-    }
+fn (input: BodyInput).literal_row(ty: checked::Type, variant: bool) ?u32 {
     let i: ?u32 = ty.named_index()
     if i == null || !input.types.holds(i) {
         return null
@@ -369,6 +353,10 @@ fn (w: mut BodyWorkspace)->record_next(
         return null
     }
     let node: ast::Expr = arena.expr(record.node)
+    if record.erred {
+        w.args->cut(record.base)
+        return w->err(mut out)
+    }
     if record.hidden {
         try w->private_record(src, input, lit, record.row, mut diags)
         w.args->cut(record.base)

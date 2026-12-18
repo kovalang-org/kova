@@ -1,0 +1,135 @@
+//! A constant's written type, read as Zig's `constType` reads it: by the
+//! one written-type reader, with the length of the literal its value is for
+//! `[_]`, then held to Zig's rule on what a constant can hold,
+//! `aggregateConstType` and `notConstType`. No list of types decides it.
+//! What the constant folder can't hold yet it refuses, saying so.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// The type `written`, the type of constant `row`, whose value is `value`,
+// names: on `row.type`, or `row` refused with why.
+fn (input: mut BodyInput)->constant_type(
+    src: diag::Source,
+    written: ast::Name,
+    arena: ast::Arena,
+    value: ast::ExprRef,
+    row: mut Constant,
+) {
+    var names: Declared = input.body_names(src)
+    var said = diag::DiagnosticList{ .. }
+    let t: checked::Type = WrittenType{
+        text: written.text(src).clone(),
+        start: written.start,
+        at: TypeAt.Local,
+        file: 0,
+    }.resolve_over(literal_length(arena, value), src, [], mut names, mut input.types, mut said)
+    row.state = ConstState.Refused
+    if input.types.damaged() != null || said.items.len() != 0 || t == checked::ERR {
+        row.why = "a constant whose written type has an error: no declaration-phase report of a constant's type yet"
+        return
+    }
+    let unseen: ?String = input.unseen_in(src, t)
+    if unseen != null {
+        row.why = own unseen
+        return
+    }
+    if !input.types.aggregate_const_type(t) && !input.types.holds_constant(t) {
+        row.why = "a constant of a type no constant holds: no port of Zig's `notConstType` report"
+        return
+    }
+    // What the folder holds: integers, `bool`s, `String`s, empty scalar
+    // `List`s, and plain records, fieldless enums and arrays of those.
+    if !input.types.scalar_list(t) && !input.constant_value_type(src, t) {
+        row.why = "a constant of a type whose values constant folding doesn't hold yet"
+        return
+    }
+    var item: checked::Type = t
+    for {
+        let i: ?u32 = item.named_index()
+        let of: ?checked::Type = input.types.array_item(item)
+        if i == null || of == null {
+            break
+        }
+        // An oversized array has its size diagnostic where it is first used.
+        if (input.types.row(i).array ?? 0) > 65536 {
+            row.why = "a constant array over 65536 items: no port of Zig's first-use size report"
+            return
+        }
+        item = of
+    }
+    row.state = ConstState.Unchecked
+    row.type = t
+}
+
+// Zig's `aggregateConstType`: whether `t`, or the item of the arrays it is,
+// is a struct or an enum, whose value is checked field by field.
+fn (s: TypeStore).aggregate_const_type(t: checked::Type) bool {
+    var item: checked::Type = t
+    for let of = s.array_item(item) {
+        item = of
+    }
+    let i: ?u32 = item.named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    return (
+        !r.open
+        && !r.param
+        && !r.pointer
+        && r.iface == null
+        && r.func == null
+        && r.c_record == null
+        && r.alias == null
+        && !r.std_time("std::Duration")
+    )
+}
+
+// Zig's `notConstType`, negated and without its reports: whether a constant
+// can hold `t`, a number, a `bool`, a `String`, a `std::Duration`, a
+// plain-data struct or enum, an array of those, or an empty container.
+fn (s: TypeStore).holds_constant(t: checked::Type) bool {
+    if s.std_container(t) {
+        return true
+    }
+    var item: checked::Type = t
+    for let of = s.array_item(item) {
+        item = of
+    }
+    if (
+        item == checked::ERR || item.is_number() || item == checked::BOOL || item == checked::STRING
+    ) {
+        return true
+    }
+    let i: ?u32 = item.named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    if r.std_time("std::Duration") {
+        return true
+    }
+    let clock: bool = r.std_time("std::Instant") || r.std_time("std::Timestamp")
+    return !clock && s.aggregate_const_type(item) && s.is_plain(item)
+}
+
+// Zig's `isContainer`: a `List`, `Map` or `Set` of `std`.
+fn (s: TypeStore).std_container(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    if r.param || !r.src.in_std() {
+        return false
+    }
+    let name: String = s.row(r.decl(i)).name
+    let bare: String = name.trim_prefix("std::")
+    return bare == "List" || bare == "Map" || bare == "Set"
+}
+
+fn (r: TypeRow).std_time(name: String) bool {
+    return r.src.in_std() && r.name == name
+}

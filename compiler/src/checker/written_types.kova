@@ -13,6 +13,7 @@ import std::ascii
 import std::math
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::lexer
 
 // What a written type reads of the names declaration collection made: the
 // declaration a name names in a file, a type alias's target, and the
@@ -1026,17 +1027,32 @@ fn (w: mut Written)->array(
     let n: ?u64
     if len_text == "_" && a == 0 && w.hole != null {
         n = w.hole
-    } else if len_text.len() > 0 && len_text[0] >= '0' && len_text[0] <= '9' {
-        n = parse_length(len_text)
-        if n == null {
+    } else if len_text.len() > 0 && ascii::is_digit(len_text[0]) {
+        if lexer::span_literal(len_text) != lexer::SpanLiteral.None {
             diags->add(
                 src,
-                at,
+                at + 1,
                 "array-length",
-                "`${len_text}` is too long a length for an array",
-                "hold so many items in a `List`",
+                "the length of an array is an integer, and `${len_text}` is a span of time, a `std::Duration`",
+                "write the number of items, as `[4]`; or declare a count of the span in a unit, as `const COUNT: usize = usize(${len_text} / 1ms)`, and write `[COUNT]`",
             )
             return checked::ERR
+        }
+        let parsed: lexer::IntLiteral = lexer::parse_int(len_text)
+        match parsed {
+            lexer::IntLiteral.Value => n = parsed.value
+            lexer::IntLiteral.TooLarge => {
+                diags->add(
+                    src,
+                    at,
+                    "array-length",
+                    "`${len_text}` is too long a length for an array",
+                    "hold so many items in a `List`",
+                )
+                return checked::ERR
+            }
+            // The parser reports these, as anywhere else.
+            _ => return checked::ERR
         }
     } else {
         diags->add(
@@ -1085,25 +1101,6 @@ fn (w: mut Written)->array(
         return checked::ERR
     }
     return store->array(n, item)
-}
-
-// A decimal length with `_` separators, null when it overflows `u64`.
-fn parse_length(text: String) ?u64 {
-    var n: u64 = 0
-    for c in text.bytes() {
-        if c == '_' {
-            continue
-        }
-        if c < '0' || c > '9' {
-            return null
-        }
-        let digit = u64(c - '0')
-        if n > (u64.MAX - digit) / 10 {
-            return null
-        }
-        n = n * 10 + digit
-    }
-    return n
 }
 
 // `?(T!E)`, an optional of a `T!E`, which no type holds.
@@ -1313,7 +1310,25 @@ fn (w: mut Written)->result(
         let e_name: String = store.type_name(e)
         let e_start: u32 = w.part_start(src, err[0], err[1])
         let e_index: ?u32 = e.named_index()
-        if store.is_error(v) {
+        if value[1] == value[0] && (e_index == null || store.row(e_index).iface == null) {
+            // Zig's `!u8`: no error type is inferred. A struct or an enum
+            // of the program may be the error, undeclared.
+            let declare: String
+            if e_index != null && !store.row(e_index).src.in_std() {
+                let h: TypeRow = store.row(e_index)
+                let own_name: String = h.declared_name ?? h.name
+                declare = "; or, if `${e_name}` is the error, declare it one: `${h.decl_keyword()} ${own_name} implements std::Error {`"
+            } else {
+                declare = ""
+            }
+            diags->add(
+                src,
+                at,
+                "error-order",
+                "`${whole}` has no error type: the value comes before `!` and the error type after it, and no error type is inferred",
+                "write `${e_name}!E`, with `E` the error type the function fails with${declare}",
+            )
+        } else if store.is_error(v) {
             diags->add(
                 src,
                 at,
