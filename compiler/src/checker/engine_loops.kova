@@ -713,7 +713,7 @@ pub fn (c: mut Engine)->engine_range(
                 var side: ast::ExprRef = r.end
                 if (
                     !(try c.engine_is_param(lt))
-                    && (try c.engine_is_param(rt) || try c->engine_holds_all(rt, lt))
+                    && (try c.engine_is_param(rt) || engine_holds_all(rt, lt))
                 ) {
                     to = rt
                     side = r.start
@@ -1384,12 +1384,371 @@ fn (c: mut Engine)->each_scoped(
 
 // zig: loops.zig:iterate
 pub fn (c: mut Engine)->engine_iterate(
-    _: ast::For,
-    _: ast::Each,
-    _: checked::ExprId,
-    _: checked::Id<EngineBranches>,
+    f: ast::For,
+    x: ast::Each,
+    first: checked::ExprId,
+    br: checked::Id<EngineBranches>,
 ) ?checked::Stmt!BodyError {
-    return c->unported("zig:loops.zig:iterate")
+    let header: ast::ExprRef = x.items.strip_parens(c.file.arena)
+    let header_node: ast::Expr = c.file.arena.expr(header)
+    let first_type: checked::Type = c.out.expr(first).type
+    let kind: checked::ExprKind = c.out.expr(first).kind
+    let call: checked::Call
+    match kind {
+        checked::ExprKind.Call => call = kind.call
+        _ => panic("iterator header without a checked call")
+    }
+    let sig: SignatureRow!RowError = c.input.sig_at(call.func)
+    if sig.error != null {
+        return BodyError.PrefixDamage
+    }
+    let text: String = c.engine_source(header)
+    let mut_item: bool = sig.callee.twin
+    let item_name: String = x.item.text(c.src).clone()
+    let position: ?ast::Name = x.position
+    let ok: bool = mut_item == (x.mut_ != null)
+    if !ok {
+        let pos: String
+        if position != null {
+            pos = "${position.text(c.src)}, "
+        } else {
+            pos = ""
+        }
+        let lead = "for ${pos}${item_name} in "
+        let end: u32 = c.file.arena.expr(x.items).end
+        if mut_item {
+            try c->engine_report_edit(
+                header_node.start,
+                "loop-mut",
+                "`${text}` yields writable places, so the loop must borrow its receiver with `mut` to its end",
+                EngineEdit{ start: f.start, end: end, text: "${lead}mut ${text}", .. },
+            )
+        } else {
+            let at: ?u32 = x.mut_
+            if at == null {
+                panic("missing loop mut mark")
+            }
+            if sig.pair != null {
+                let twin: EngineSignature = try c->engine_signature_at(sig.pair)
+                let twin_name: String = try c->engine_named(twin)
+                let head: ast::ExprKind = header_node.kind
+                match head {
+                    ast::ExprKind.MethodCall => {
+                        let object: String = c.engine_source(head.object)
+                        let suffix: String = (
+                            c.src.text[usize(head.name.start)..<usize(header_node.end)]
+                        )
+                        let changed = "${object}->${suffix}"
+                        try c->engine_report_edit(
+                            at,
+                            "loop-mut",
+                            "`${text}` reads its items: its writable twin `${twin_name}` yields the places the loop can change",
+                            EngineEdit{
+                                start: f.start,
+                                end: end,
+                                text: "${lead}mut ${changed}",
+                                ..
+                            },
+                        )
+                    }
+                    _ => panic("iterator twin without a method call")
+                }
+            } else {
+                let note: String
+                if first_type == checked::STRING {
+                    note = "; to change the text, build a new string in the loop's body"
+                } else {
+                    note = ""
+                }
+                try c->engine_report_edit(
+                    at,
+                    "loop-mut",
+                    "the items of `${text}` are given by an iterator, which reads what it walks, so `mut` has nothing to change",
+                    EngineEdit{
+                        start: f.start,
+                        end: end,
+                        text: "${lead}${text}",
+                        note: own note,
+                        ..
+                    },
+                )
+            }
+        }
+    }
+    let misnamed: bool = ok && try c->engine_loop_names(f, x, text, EngineLoopNamesKey.Counted)
+    if misnamed {
+        let names: [2]?ast::Name = [position, x.item]
+        for n in names {
+            if n != null && n.text(c.src) != "_" {
+                try c->engine_declare(n, checked::ERR, true, EngineDeclareKind.Local)
+            }
+        }
+    }
+    let first_local: u32 = u32(c.rows.locals.rows.len())
+    let object: ?ast::ExprRef
+    let args: ast::Run<ast::ExprRef>
+    let head: ast::ExprKind = header_node.kind
+    match head {
+        ast::ExprKind.MethodCall => {
+            if sig.callee.on_value && !sig.misdeclared {
+                object = head.object
+            } else {
+                object = null
+            }
+            args = head.args
+        }
+        ast::ExprKind.Call => {
+            object = null
+            args = head.args
+        }
+        ast::ExprKind.PathCall => {
+            object = null
+            args = head.args
+        }
+        _ => panic("iterator header without a written call")
+    }
+    var written = List<ast::ExprRef>.new()
+    if object != null {
+        written->push(object)
+    }
+    for arg in c.file.arena.operands.get(args) {
+        written->push(arg)
+    }
+    let view: ?u32 = sig.callee.view
+    let lies: checked::Run<EnginePath>
+    if view != null {
+        lies = try c->engine_within_of(written[usize(view)])
+    } else {
+        lies = checked::Run<EnginePath>{ .. }
+    }
+    let item: ?u32
+    if !misnamed && item_name != "_" {
+        let i: u32 = try c->engine_declare(x.item, first_type, false, EngineDeclareKind.Local)
+        var local: EngineLocal = c.rows.locals.rows[usize(i)]
+        local.in_header = true
+        local.item = c.out->intern(text)
+        local.role = EngineItemRole.Yielded
+        if position != null {
+            local.other = c.out->intern(position.text(c.src))
+        }
+        c.rows.locals->put(i, local)
+        if mut_item {
+            let receiver: ?ast::ExprRef = object
+            if receiver == null {
+                panic("writable iterator without a receiver")
+            }
+            let path: EnginePath = try c->engine_path_of(receiver)
+            local = c.rows.locals.rows[usize(i)]
+            match head {
+                ast::ExprKind.MethodCall => {
+                    let base: String = c.engine_source(head.object)
+                    let suffix: String = c.src.text[usize(head.name.start)..<usize(header_node.end)]
+                    local.item = c.out->intern("${base}.${suffix}")
+                }
+                _ => panic("writable iterator without a method call")
+            }
+            local.each = EngineEachItem{
+                writable: true,
+                run: false,
+                list: path,
+                loop: c.rows.loops.rows.len(),
+                at: c.file.arena.expr(receiver).start,
+                distinct: false,
+            }
+            local.mutable = true
+            c.rows.locals->put(i, local)
+            let holds: checked::Run<EnginePath> = try c->engine_with_place(lies, path)
+            local = c.rows.locals.rows[usize(i)]
+            local.holds = holds
+            c.rows.locals->put(i, local)
+        } else if view != null && c.engine_view_type(first_type) {
+            local.within = lies
+            local.holds = lies
+            c.rows.locals->put(i, local)
+            let copy: ?String = try c->engine_copy_of(item_name, first_type)
+            local = c.rows.locals.rows[usize(i)]
+            if copy != null {
+                local.owner_fix = c.out->intern("let ${item_name}_owned = ${copy}")
+            } else {
+                local.owner_fix = checked::EMPTY_TEXT
+            }
+            c.rows.locals->put(i, local)
+        }
+        item = i
+    } else {
+        item = null
+    }
+    let counter: ?u32
+    if !misnamed && position != null {
+        counter = try c->engine_loop_name(
+            position,
+            checked::USIZE,
+            text,
+            EngineItemRole.Index,
+            item_name,
+            checked::Run<EnginePath>{ .. },
+        )
+    } else {
+        counter = null
+    }
+    let frozen: usize = c.rows.frozen.len()
+    let result: ?checked::Stmt!BodyError = c->iterate_frozen(
+        f,
+        x,
+        br,
+        call,
+        first_type,
+        text,
+        mut_item,
+        view,
+        written[0..],
+        item,
+        counter,
+        first_local,
+        ok && !misnamed,
+    )
+    c.rows.frozen->keep_first(frozen)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->iterate_frozen(
+    f: ast::For,
+    x: ast::Each,
+    br: checked::Id<EngineBranches>,
+    call: checked::Call,
+    t: checked::Type,
+    text: String,
+    mut_item: bool,
+    view: ?u32,
+    written: []ast::ExprRef,
+    item: ?u32,
+    counter: ?u32,
+    first_local: u32,
+    ok: bool,
+) ?checked::Stmt!BodyError {
+    for k, r in written {
+        let arg: checked::ExprId = c.out.item_run(call.args)[k]
+        let kind: checked::ExprKind = c.out.expr(arg).kind
+        match kind {
+            checked::ExprKind.Anon => {
+                let anon: checked::Anon = c.rows.anons[usize(kind.anon)]
+                let held: List<EngineHeldCapture> = try c->engine_anon_held(anon)
+                for h in held {
+                    c.rows.frozen->push(
+                        EngineFrozen{
+                            path: h.path,
+                            list: c.out->intern(text),
+                            at: f.start,
+                            over: EngineOver.Iterated,
+                            capture: h.capture,
+                            ..
+                        },
+                    )
+                }
+                continue
+            }
+            _ => {}
+        }
+        let p: EnginePath = try c->engine_path_of(r)
+        let exclusive: bool = mut_item && k == 0
+        if p.local != null {
+            c.rows.frozen->push(
+                EngineFrozen{
+                    path: p,
+                    list: c.out->intern(text),
+                    at: f.start,
+                    over: EngineOver.Iterated,
+                    exclusive: exclusive,
+                    ..
+                },
+            )
+        }
+        var held: checked::Run<EnginePath> = try c->engine_within_of(r)
+        if exclusive {
+            held = try c->engine_with_place(held, p)
+        }
+        for j in held.start..<held.end() {
+            let w: EnginePath = c.rows.paths[usize(j)]
+            if w.kind == EngineWithinKind.Place && (exclusive || !try c.engine_path_holds(w, p)) {
+                c.rows.frozen->push(
+                    EngineFrozen{
+                        path: w,
+                        list: c.out->intern(text),
+                        at: f.start,
+                        over: EngineOver.Iterated,
+                        held: true,
+                        exclusive: exclusive,
+                        ..
+                    },
+                )
+            }
+        }
+    }
+    try c->engine_exit_loop(br, EngineExitWay.Zero)
+    let outer_fresh: ?[2]u32 = c.ctx.fresh
+    if item != null && view == null {
+        c.ctx.fresh = [f.start, item]
+    }
+    let occurrence: u32 = c.ctx.outline_count
+    c.ctx.outline_count = 0
+    let result: ?checked::Stmt!BodyError = c->iterate_pass(
+        f,
+        x,
+        br,
+        call,
+        t,
+        item,
+        counter,
+        first_local,
+        occurrence,
+        ok,
+    )
+    c.ctx.outline_count = occurrence + 1
+    c.ctx.fresh = outer_fresh
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->iterate_pass(
+    f: ast::For,
+    x: ast::Each,
+    br: checked::Id<EngineBranches>,
+    call: checked::Call,
+    t: checked::Type,
+    item: ?u32,
+    counter: ?u32,
+    first_local: u32,
+    occurrence: u32,
+    ok: bool,
+) ?checked::Stmt!BodyError {
+    let repeated: EngineRepeated = try c->engine_repeat(f, br, null)
+    if !ok {
+        return null
+    }
+    let before = EnginePosition{ rows: usize(first_local), undo: repeated.before.undo }
+    let captures: checked::Run<checked::IterCapture> = try c->engine_collect(before, repeated.body)
+    var checked_call: checked::Call = call
+    if c.ctx.export_facts {
+        checked_call.facts_result = t
+    }
+    return checked::Stmt.Iterate{
+        iterate: checked::Iterate{
+            occurrence: occurrence,
+            call: checked_call,
+            item: item,
+            index: counter,
+            first: first_local,
+            captures: captures,
+            body: repeated.body,
+            item_loc: c.engine_loc(x.item.start),
+            ..
+        },
+    }
 }
 
 // zig: loops.zig:itemsWithin
