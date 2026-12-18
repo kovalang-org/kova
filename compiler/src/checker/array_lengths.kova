@@ -1,0 +1,220 @@
+//! Declaration-time array lengths use the constant checker before fields
+//! have layouts. A length can require a scalar value, but never a record
+//! initializer whose fields are still being resolved.
+
+import std
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::std_assets
+
+pub struct LengthRead {
+    length: ?EngineLength = null,
+    gap: ?String = null,
+}
+
+struct ConstantName implements std::Equality, std::Hash {
+    prefix: String,
+    name: String,
+}
+
+struct LengthDecl {
+    file: u32,
+    name: ast::Name,
+    slot: u32,
+}
+
+struct LengthSources {
+    by_name: Map<ConstantName, LengthDecl> = Map<ConstantName, LengthDecl>.new(),
+    files: Map<u32, Unit> = Map<u32, Unit>.new(),
+    used: Set<u32> = Set<u32>.new(),
+}
+
+fn LengthSources.of(units: []Unit, prefix: ?Prefix) LengthSources!RowError {
+    var lengths = LengthSources{ .. }
+    var next: u32 = 0
+    if prefix != null {
+        next = u32(try prefix.count(std_assets::PrefixSection.Constants))
+    }
+    for j, u in units {
+        let file: u32 = u32(j)
+        for decl in u.file.decls {
+            match decl {
+                ast::Decl.Const => {
+                    let name: ast::Name = decl.value.name
+                    let key = ConstantName{
+                        prefix: u.src.prefix().clone(),
+                        name: name.text(u.src).clone(),
+                    }
+                    if !lengths.by_name.contains(key) {
+                        lengths.by_name->put(
+                            own key,
+                            LengthDecl{ file: file, name: name, slot: next },
+                        )
+                    }
+                    next += 1
+                }
+                _ => {}
+            }
+        }
+        if declares_constants(u.file) {
+            lengths.files->put(file, u.clone())
+        }
+    }
+    return lengths
+}
+
+// zig: declarations.zig:Resolver.resolveOver.Names.length
+fn (d: mut Declared)->length_constant(
+    file: u32,
+    src: diag::Source,
+    text: String,
+    at: u32,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) LengthRead {
+    if d.length_sources == null {
+        return LengthRead{ gap: "zig:declarations.zig:constLength", .. }
+    }
+    let key = ConstantName{ prefix: src.prefix().clone(), name: text.clone() }
+    let prefix: ?Prefix = store.installed()
+    let installed: ?u32
+    if prefix == null {
+        installed = null
+    } else {
+        let slot: ?u32!RowError = prefix.constant_slot(key)
+        if slot.error != null {
+            store.bad_bucket = true
+            return LengthRead{ .. }
+        }
+        installed = slot
+    }
+    let decl: ?LengthDecl = d.length_sources.by_name.get(key)
+    if installed == null && decl == null {
+        return LengthRead{ .. }
+    }
+    let home: u32
+    let source: diag::Source
+    let name: ast::Name
+    let parsed: ast::File
+    if decl != null && installed == null {
+        home = decl.file
+        let unit: ?Unit = d.length_sources.files.get(home)
+        if unit == null {
+            panic("an array length has no declaring file")
+        }
+        source = unit.src.clone()
+        parsed = unit.file.clone()
+        name = decl.name
+    } else {
+        home = file
+        var reader: diag::Source = src.clone()
+        parsed = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+        name = ast::Name{ start: at, spelling: reader->save_spelling(at, text) }
+        source = own reader
+    }
+    if (
+        installed == null && d.files[usize(home)].is_test_file && !d.files[usize(file)].is_test_file
+    ) {
+        diags->add(
+            src,
+            at,
+            "test-only",
+            "`${text}` is declared in the test file ${source.name}, and an ordinary file can't use what a test file declares",
+            "move `${text}` to an ordinary file of the module",
+        )
+        return LengthRead{ length: EngineLength{ type: checked::ERR, .. }, .. }
+    }
+    let first: usize = diags.items.len()
+    var setup: ?BodyError = null
+    var engine: Engine = store->take_constant_file(
+        own source,
+        own parsed,
+        home,
+        d,
+        mut diags,
+        mut setup,
+    )
+    if engine.input.scope.c != null {
+        mem::swap(mut engine.input.c, mut d.header)
+    }
+    for entry in d.length_sources.by_name.entries() {
+        if entry.value.file != home {
+            engine.input.consts.waiting->add(entry.key.clone())
+        }
+    }
+    let value: ?EngineLength!BodyError
+    if setup != null {
+        value = setup
+    } else {
+        value = engine->const_length(name)
+    }
+    if engine.input.scope.c != null {
+        mem::swap(mut engine.input.c, mut d.header)
+    }
+    store.* = own engine.input.types
+    diags.* = own engine.diags
+    if value.error != null {
+        diags.items->keep_first(first)
+        match value.error {
+            BodyError.PrefixDamage => store.bad_bucket = true
+            _ => {}
+        }
+        let reason: String = engine.refused
+        if reason == "" {
+            return LengthRead{ gap: "zig:declarations.zig:constLength", .. }
+        }
+        return LengthRead{ gap: reason.clone(), .. }
+    }
+    var length: ?EngineLength = value
+    if decl != null && installed == null && length != null {
+        d.length_sources.used->add(decl.slot)
+        if length.declaration != null {
+            length.declaration = decl.slot
+        }
+    }
+    return LengthRead{ length: length, .. }
+}
+
+// Only the installed index serializes the module and spelling as one key.
+fn (p: Prefix).constant_slot(key: ConstantName) ?u32!RowError {
+    return try p.name(std_assets::PrefixSection.ConstantsIndex, key_of(key.prefix, key.name))
+}
+
+// Bind scratch rows to the file whose AST owns the initializer. The caller
+// returns the store, diagnostics and (when bound) header on every exit.
+fn (store: mut TypeStore)->take_constant_file(
+    source: own diag::Source,
+    parsed: own ast::File,
+    home: u32,
+    d: Declared,
+    diags: mut diag::DiagnosticList,
+    setup: mut ?BodyError,
+) Engine {
+    var input = BodyInput.new(mem::replace(mut store, TypeStore.new(null)))
+    input.scope = d.files[usize(home)].clone()
+    input.source_ref = SourceRef.File{ index: home }
+    input.modules = d.modules.clone()
+    input.type_names = d.types.clone()
+    input.alias_targets = d.aliases.clone()
+    input.packages = d.packages.clone()
+    var bodies = checked::Bodies.new()
+    let file_name: checked::Text = bodies->intern(source.name)
+    var engine = Engine{
+        src: own source,
+        file: own parsed,
+        decl: 0,
+        file_name: file_name,
+        input: own input,
+        out: own bodies,
+        diags: mem::replace(mut diags, diag::DiagnosticList{ .. }),
+        warnings: diag::DiagnosticList{ .. },
+        seal: SealWork.new(),
+        ..
+    }
+    engine.input.consts.values = Constants.of(engine.file, engine.src, mut engine.input)
+    let result: !BodyError = engine->prepare_constant_rows()
+    setup.* = result.error
+    return engine
+}

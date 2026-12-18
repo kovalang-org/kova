@@ -143,20 +143,17 @@ fn (w: mut BodyWorkspace)->c_written(
     diags: mut diag::DiagnosticList,
 ) checked::Type!BodyError {
     if h == null {
-        for rejected in file.bad_imports {
-            if rejected.name == "c" {
-                return checked::ERR
-            }
+        if file.rejected_import("c") != null {
+            return checked::ERR
         }
-        var edit = List<diag::Piece>.new()
-        edit->push(src.import_piece(file.last_import, "import c"))
-        diags->add_edit(
+        file.missing_import(
             src,
             name.start,
-            "missing-import",
             "`c` is not imported in this file",
-            "add `import c` at the top of the file",
-            own edit,
+            null,
+            null,
+            null,
+            mut diags,
         )
         return checked::ERR
     }
@@ -1535,10 +1532,18 @@ fn (w: mut BodyWorkspace)->foreign_call(at: u32, name: ?String) {
     w.foreign = ForeignAt{ at: at, name: name.clone() }
 }
 
-// Cold check admits a single non-blocking mark. Blocking transport and
-// thread-bound entry validation aren't part of its package path yet.
-fn admitted_c_mark(marks: []ast::Mark, src: diag::Source) bool {
-    return marks.len() == 1 && marks[0].c_call(src) == ast::CcallMark.NeverBlocks
+// zig: c_reach.zig:hasCall
+fn has_c_call(bodies: checked::Bodies, id: checked::BodyId) bool {
+    let body: checked::Body = bodies.body(id)
+    if body.foreign_call != null {
+        return true
+    }
+    for anon in bodies.anon_run(body.anons) {
+        if has_c_call(bodies, anon.body) {
+            return true
+        }
+    }
+    return false
 }
 
 // The body's first call of C, by source order.
@@ -1738,7 +1743,7 @@ fn (w: mut BodyWorkspace)->c_callable(
             _ => {}
         }
     }
-    for p in params {
+    for k, p in params {
         let ct: c_table::Ctype = h.table.type_at(p)
         match ct {
             c_table::Ctype.Pointer => {
@@ -1754,9 +1759,28 @@ fn (w: mut BodyWorkspace)->c_callable(
                             at,
                         )
                     }
-                    c_table::Ctype.Pointer, c_table::Ctype.Function => {
-                        w.refused = "a C parameter that points to a pointer or a function"
-                        return BodyError.OutsideSlice
+                    c_table::Ctype.Function => {
+                        try w->pointer_here(h, source_ref, at, ct.to, mut types)
+                    }
+                    c_table::Ctype.Pointer => {
+                        let to: ?checked::Type = try w->pointer_here(
+                            h,
+                            source_ref,
+                            at,
+                            pointee.to,
+                            mut types,
+                        )
+                        if to == null {
+                            let cp: String = h.text(fun.c_params[k])
+                            diags->add(
+                                src,
+                                at,
+                                "not-built",
+                                "`c::${name}` takes `${cp}`, a pointer to a C function pointer, which is not built yet",
+                                "until it is, use the C functions whose parameters and result are numbers",
+                            )
+                            return null
+                        }
                     }
                     _ => {
                         if !h.allowed(src, at, name, ct.to, mut diags) {

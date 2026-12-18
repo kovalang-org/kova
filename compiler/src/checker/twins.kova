@@ -6,6 +6,88 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
+// Both headers reference the same statements or pending body in the file arena.
+// zig: twins.zig:expand
+fn expand_twins(units: mut List<Unit>, diags: mut diag::DiagnosticList) {
+    for u in mut units {
+        let written: []ast::Decl = u.file.decls
+        var decls = List<ast::Decl>.new()
+        var start: usize = 0
+        for i, d in written {
+            let f: ast::Fn
+            match d {
+                ast::Decl.Func => f = d.value
+                _ => continue
+            }
+            if u.src.in_std && f.is_compiler(u.src) {
+                for j in start..<i {
+                    decls->push(written[j].clone())
+                }
+                start = i + 1
+                continue
+            }
+            let mark: ?ast::Mark = f.also_mut(u.src)
+            if mark == null {
+                continue
+            }
+            let h: ?ast::FnHeader = f.writable_header(u.src)
+            if h == null {
+                let message: String
+                if f.arrow {
+                    message = "`#also_mut` declares `->` from the read-only `.` declaration, not the other way round"
+                } else {
+                    message = "`#also_mut` needs a read-only receiver and a result that is a view of it"
+                }
+                report(
+                    mut diags,
+                    u.src,
+                    mark.start,
+                    "also-mut",
+                    own message,
+                    "remove the mark, or put it on the read-only function or iterator returning `T in receiver`",
+                )
+                continue
+            }
+            if h.place == null || h.ret == null || h.value == null {
+                panic("incomplete writable header")
+            }
+            if h.place.maybe && (f.iterator_ || h.ret.starts_with("??")) {
+                let message: String
+                if f.iterator_ {
+                    message = "a writable iterator yields a place for each pass; an optional borrow of a place is not built for iterators"
+                } else {
+                    message = "a writable place that may be absent and holds an optional is not built"
+                }
+                report(
+                    mut diags,
+                    u.src,
+                    mark.start,
+                    "not-built",
+                    own message,
+                    "remove `#also_mut`, or return a nonoptional view",
+                )
+                continue
+            }
+            var twin: ast::Fn = f.clone()
+            twin.synthetic_twin = true
+            twin.arrow = true
+            twin.params[0] = h.value
+            twin.place = h.place
+            for j in start..<(i + 1) {
+                decls->push(written[j].clone())
+            }
+            decls->push(ast::Decl.Func{ value: own twin })
+            start = i + 1
+        }
+        if start != 0 {
+            for j in start..<written.len() {
+                decls->push(written[j].clone())
+            }
+            u.file.decls = own decls
+        }
+    }
+}
+
 fn (w: mut BodyWorkspace)->twin_path(arena: ast::Arena, value: ast::ExprRef) {
     var at: ast::ExprRef = value
     for {

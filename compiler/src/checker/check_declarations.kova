@@ -8,44 +8,12 @@ import kova_selfhost::lexer
 import kova_selfhost::std_assets
 import kova_selfhost::target
 
-// A conservative boundary check, not name resolution: it can refuse a textual
-// mention that isn't a use. The type checker does not diagnose test-only
-// access for all admitted spellings yet.
-// Whether an ordinary file may name a type declared in test file `file`: by
-// its bare name in the same module, or by a path through the module's last
-// segment from another module.
-fn named_in_ordinary_file(units: []Unit, file: usize, name: String) bool {
-    let home: diag::Source = units[file].src
-    let sep: ?usize = home.module.last_index_of("::")
-    let last: String
-    if sep == null {
-        last = home.module
-    } else {
-        last = home.module[(sep + 2)..]
-    }
-    let path: String = "${last}::${name}"
-    for k, u in units {
-        if k == file || is_test_file(u.src.name) {
-            continue
-        }
-        if same_module(home, u.src) {
-            if declaration_word(u.src.text, name) {
-                return true
-            }
-        } else if u.src.text.contains(path) && declaration_word(u.src.text, name) {
-            return true
-        }
-    }
-    return false
-}
-
 // The type pass resolves fields and signatures' written types. In inventory
 // mode project out refused declarations before giving the type pass the units.
 // Unit indexes and the retained declarations' arena references do not change.
 fn declaration_gap(
     units: mut List<Unit>,
     prefix: ?Prefix,
-    native: bool,
     diags: mut diag::DiagnosticList,
     cross_constants: mut List<CrossConstant>,
     inventory: mut CheckInventory,
@@ -78,14 +46,6 @@ fn declaration_gap(
             omitted[h.unit]->add(h.decl_start)
             continue
         }
-        if h.in_test_file && named_in_ordinary_file(units, h.unit, name) {
-            let gap: CheckGap = CheckGap.of(src, h.name_start, "test-only type visibility")
-            if inventory->stop(gap, "declaration contents") {
-                return gap
-            }
-            omitted[h.unit]->add(h.decl_start)
-            continue
-        }
     }
     var constants = Map<String, ExportSite>.new()
     for k in 0..<units.len() {
@@ -101,7 +61,6 @@ fn declaration_gap(
                 u,
                 u32(k),
                 units,
-                native,
                 mut constants,
                 mut cross_constants,
                 mut diags,
@@ -276,7 +235,6 @@ fn declaration_form_gap(
     u: Unit,
     file: u32,
     units: []Unit,
-    native: bool,
     constants: mut Map<String, ExportSite>,
     cross_constants: mut List<CrossConstant>,
     diags: mut diag::DiagnosticList,
@@ -291,14 +249,6 @@ fn declaration_form_gap(
                     "struct declaration marks other than field keys",
                 )
             }
-            if s.exported != null && (native || s.params.len() != 0) {
-                return CheckGap.of(
-                    u.src,
-                    s.exported,
-                    "exported struct in native or generic declarations",
-                )
-            }
-            return field_form_gap(s.fields, u, false, native)
         }
         ast::Decl.Enum => {
             let e: ast::Enum = d.value
@@ -315,9 +265,10 @@ fn declaration_form_gap(
                         "enum tuple, variant name or duplicate variant diagnostics",
                     )
                 }
-                let gap: ?CheckGap = field_form_gap(v.fields, u, true, native)
-                if gap != null {
-                    return gap
+                for f in v.fields {
+                    if f.default != null {
+                        return unported("zig:field_defaults.zig:use", u.src, f.name.start)
+                    }
                 }
                 variants->add(name.clone())
             }
@@ -349,7 +300,7 @@ fn declaration_form_gap(
             } else {
                 constants->put(
                     own key,
-                    ExportSite{ file: usize(file), line: u.src.line_col(c.name.start).line },
+                    ExportSite{ file: usize(file), line: u.src.line_col(c.name.start).line, .. },
                 )
             }
             let missing: ?String = sibling_constant_reads(units, file, c, mut cross_constants)
@@ -374,15 +325,6 @@ fn line_names(paths: []ast::Path, wanted: String) bool {
         }
     }
     return false
-}
-
-fn field_form_gap(fields: []ast::Field, u: Unit, variant: bool, native: bool) ?CheckGap {
-    for f in fields {
-        if f.default != null && (native || variant) {
-            return CheckGap.of(u.src, f.name.start, "zig:exprs.zig:fieldDefault")
-        }
-    }
-    return null
 }
 
 fn report_constant_name(src: diag::Source, at: ast::Name, diags: mut diag::DiagnosticList) {
@@ -455,16 +397,30 @@ fn sibling_constant_reads(
                     continue
                 }
             }
-            if tokens[next_import_token(tokens, i + 1)].tag != lexer::Tag.ColonColon {
+            let next: lexer::Tag = tokens[next_import_token(tokens, i + 1)].tag
+            if next != lexer::Tag.ColonColon {
+                let in_value: bool = inside_constant_value(u.file, token.start)
+                let in_body: bool = inside_checked_body(u.file, token.start)
+                if (
+                    !in_value
+                    && !in_body
+                    && before != null
+                    && before.tag == lexer::Tag.Lbracket
+                    && next == lexer::Tag.Rbracket
+                ) {
+                    // The written-type reader demands the constant in its
+                    // declaring file. Don't seed its value into this file.
+                    continue
+                }
                 if c.type_name == null {
                     return "zig:exprs.zig:missingType"
                 }
                 if is_test_file(src.name) && !is_test_file(u.src.name) {
                     return "zig:exprs.zig:seesConst"
                 }
-                if inside_constant_value(u.file, token.start) {
+                if in_value {
                     initializer = true
-                } else if !inside_checked_body(u.file, token.start) {
+                } else if !in_body {
                     if !inside_field_default(u.file, token.start) {
                         return "zig:declarations.zig:constLength"
                     }
@@ -644,46 +600,14 @@ fn resolved_declaration_gap(
     store: TypeStore,
     diags: mut diag::DiagnosticList,
 ) ?CheckGap {
-    var export_names = Set<String>.new()
     for j, a in at {
-        let i: u32 = first + u32(j)
-        let u: Unit = units[a.unit]
-        let src: diag::Source = u.src
-        let row: TypeRow = store.row(i)
-        let d: ast::Decl = u.file.decls[a.index]
-        let clone_gap: ?CheckGap = check_derived_clone(src, row, mut diags)
-        if clone_gap != null {
-            return clone_gap
-        }
-        match d {
-            ast::Decl.Struct => {
-                for k, f in d.value.fields {
-                    let value: ?ast::ExprRef = f.default
-                    if (
-                        value != null
-                        && (
-                            f.indirect_
-                            || source_default(u.src, u.file.arena, value, row.fields[k].type)
-                                == null
-                        )
-                    ) {
-                        return CheckGap.of(u.src, f.name.start, "zig:exprs.zig:fieldDefault")
-                    }
-                }
-                if row.exported {
-                    let gap: ?CheckGap = exported_struct_gap(
-                        u.src,
-                        row,
-                        store,
-                        mut export_names,
-                        mut diags,
-                    )
-                    if gap != null {
-                        return gap
-                    }
-                }
-            }
-            _ => {}
+        let gap: ?CheckGap = check_derived_clone(
+            units[a.unit].src,
+            store.row(first + u32(j)),
+            mut diags,
+        )
+        if gap != null {
+            return gap
         }
     }
     if at.len() != 0 {
@@ -740,69 +664,176 @@ fn rejected_field_result(t: checked::Type) ?checked::Type {
 
 // The store keeps qualified names. A fix is source in the declaring file,
 // so shorten names from its module, including nested type arguments.
-fn field_type_name(t: checked::Type, src: diag::Source, units: []Unit, store: TypeStore) String {
-    if src.root || src.in_std || store.c_function_name(t) != null {
-        return store.type_name(t)
-    }
-    let b: checked::Type = t.base()
-    if b.is_union() {
-        let err: String = field_type_name(b.union_error(), src, units, store)
-        if b.union_value() == checked::VOID {
-            return "!${err}"
+// zig: written_types.zig:spelledIn
+fn (r: TypeRow).spelled_in(src: diag::Source, units: []Unit) String {
+    let home: SourceRef = r.src
+    match home {
+        SourceRef.File => {
+            if usize(home.index) < units.len() {
+                let decl: diag::Source = units[usize(home.index)].src
+                if !decl.root && !decl.in_std && same_module(src, decl) {
+                    let prefix: String = "${last_name(decl.module)}::"
+                    if r.name.len() > prefix.len() && r.name.starts_with(prefix) {
+                        return r.name[prefix.len()..].clone()
+                    }
+                }
+            }
         }
-        return "${field_type_name(b.union_value(), src, units, store)}!${err}"
+        _ => {}
     }
+    return r.name.clone()
+}
+
+// zig: types.zig:typeArgsText
+fn (store: TypeStore).arguments_in(args: []checked::Type, src: diag::Source, units: []Unit) String {
+    var text = ""
+    for k, arg in args {
+        if k != 0 {
+            text->append(", ")
+        }
+        text->append(field_type_name(arg, src, units, store))
+    }
+    return text
+}
+
+// zig: types.zig:functionName
+fn (shape: FuncShape).function_in(
+    args: []checked::Type,
+    src: diag::Source,
+    units: []Unit,
+    store: TypeStore,
+) String {
+    var text = "fn("
+    for k, m in shape.modes {
+        if k != 0 {
+            text->append(", ")
+        }
+        let mode: ParamMode = m
+        text->append(mode.word())
+        text->append(field_type_name(args[k], src, units, store))
+    }
+    text->append(")")
+    if shape.ret {
+        text->append(" ${field_type_name(args[shape.modes.len()], src, units, store)}")
+    }
+    return text
+}
+
+// zig: types.zig:instanceName
+fn (decl: TypeRow).instance_in(
+    args: []checked::Type,
+    src: diag::Source,
+    units: []Unit,
+    store: TypeStore,
+) String {
+    let shape: ?FuncShape = decl.func
+    if shape != null {
+        return shape.function_in(args, src, units, store)
+    }
+    if decl.pointer {
+        if args[0] == checked::VOID {
+            return "AnyPtr"
+        }
+        return "Ptr<${field_type_name(args[0], src, units, store)}>"
+    }
+    if decl.name == SLICE_DECL {
+        return "[]${field_type_name(args[0], src, units, store)}"
+    }
+    if decl.array != null {
+        return "[${decl.array}]${field_type_name(args[0], src, units, store)}"
+    }
+    return "${decl.spelled_in(src, units)}<${store.arguments_in(args, src, units)}>"
+}
+
+// zig: types.zig:namedIn
+fn (r: TypeRow).named_in(
+    src: diag::Source,
+    units: []Unit,
+    store: TypeStore,
+    variant: ?usize,
+) String {
+    if variant != null {
+        let of: String = r.named_in(src, units, store, null)
+        let variants: ?List<Variant> = r.variants
+        if variants == null {
+            panic("a variant belongs to an enum")
+        }
+        return "${of}.${variants[variant].name.text}"
+    }
+    let g: ?u32 = r.generic
+    if g != null && store.row(g).args != r.args {
+        let decl: TypeRow = store.row(g)
+        return decl.instance_in(r.args, src, units, store)
+    }
+    return r.spelled_in(src, units)
+}
+
+// zig: types.zig:resultSpelling
+fn result_spelling(v: checked::Type, value: String, err: String) String {
+    if v == checked::VOID {
+        return "!${err}"
+    }
+    return "${value}!${err}"
+}
+
+// zig: types.zig:typeNameIn
+fn field_type_name(t: checked::Type, src: diag::Source, units: []Unit, store: TypeStore) String {
+    let b: checked::Type = t.base()
     let i: ?u32 = b.named_index()
-    if i == null {
-        return store.type_name(t)
-    }
-    let r: TypeRow = store.row(i)
-    let decl: TypeRow = store.row(r.decl(i))
-    let home: ?diag::Source = record_source(units, decl.src)
     let name: String
-    if home != null && same_module(src, home) {
-        name = decl.own_name()
+    if i != null {
+        let r: TypeRow = store.row(i)
+        if r.generic == i && r.name == SLICE_DECL {
+            name = "[]${store.arguments_in(r.args, src, units)}"
+        } else if r.generic == i && r.array != null {
+            name = "${r.name}${store.arguments_in(r.args, src, units)}"
+        } else if r.generic == i {
+            name = "${r.spelled_in(src, units)}<${store.arguments_in(r.args, src, units)}>"
+        } else {
+            name = r.named_in(src, units, store, null)
+        }
+        if t.depth() <= 1 && r.pointer && r.generic != i {
+            let layout: ?ForeignLayout = store.record_layout(r.args[0])
+            if layout != null && (layout.signature != null || layout.callback != null) {
+                let target: TypeRow = store.row(r.args[0].named_index() ?? 0)
+                if layout.callback != null && t.is_optional() {
+                    return "?${target.name}"
+                }
+                return target.name.clone()
+            }
+        }
+    } else if b.is_union() {
+        let v: checked::Type = b.union_value()
+        let value: String = field_type_name(v, src, units, store)
+        let err: TypeRow = store.row(b.union_error().named_index() ?? 0)
+        let result: String = result_spelling(v, value, err.spelled_in(src, units))
+        if t.is_optional() {
+            name = "(${result})"
+        } else {
+            name = own result
+        }
     } else {
-        name = decl.name
+        if b == checked::VOID {
+            name = "void"
+        } else if b == checked::ERR {
+            name = "err"
+        } else {
+            name = SPELLINGS[usize(b.word())].clone()
+        }
+    }
+    if !t.is_optional() {
+        return name
     }
     var prefix: String = ""
     for _ in 0..<t.depth() {
         prefix->append("?")
     }
-    if r.generic == null {
-        return "${prefix}${name}"
-    }
-    let shape: ?FuncShape = decl.func
-    var args: String = ""
-    for k, a in r.args {
-        let arg: String = field_type_name(a, src, units, store)
-        if shape != null && k == shape.modes.len() {
-            return "${prefix}fn(${args}) ${arg}"
-        }
-        if k > 0 {
-            args->append(", ")
-        }
-        if shape != null {
-            args->append(shape.modes[k].word())
-        }
-        args->append(arg)
-    }
-    if shape != null {
-        return "${prefix}fn(${args})"
-    }
-    if decl.pointer {
-        if r.args[0] == checked::VOID {
-            return "${prefix}AnyPtr"
-        }
-        return "${prefix}Ptr<${args}>"
-    }
-    if decl.name == SLICE_DECL {
-        return "${prefix}[]${args}"
-    }
-    if decl.array != null {
-        return "${prefix}[${decl.array}]${args}"
-    }
-    return "${prefix}${name}<${args}>"
+    return "${prefix}${name}"
+}
+
+// zig: tables.zig:Table.typeName
+fn (input: BodyInput).table_type_name(t: checked::Type, src: diag::Source, units: []Unit) String {
+    return field_type_name(t, src, units, input.types)
 }
 
 const FINITE_LAYOUT_FIX: String = "keep the `export struct` finite, with numbers, `bool` or other finite `export struct`s; if C needs the recursive value, keep it in a separate Kova type and name that type directly in `export fn` signatures: C sees an opaque pointer"
@@ -1267,81 +1298,6 @@ fn field_key_pieces(fields: []ast::Field, pieces: mut List<diag::Piece>, first: 
     }
 }
 
-fn exported_struct_gap(
-    src: diag::Source,
-    row: TypeRow,
-    store: TypeStore,
-    names: mut Set<String>,
-    diags: mut diag::DiagnosticList,
-) ?CheckGap {
-    let name: String = row.declared_name.clone() ?? row.name.clone()
-    if names.contains(name) {
-        return CheckGap.of(src, row.name_start, "exported struct names colliding in a C header")
-    }
-    names->add(name.clone())
-    if row.fields.len() == 0 {
-        diags->add(
-            src,
-            row.decl_start,
-            "export-type",
-            "an `export struct` crosses to C by value, and C has no empty struct: GNU C gives one 0 bytes and C++ 1, so `${name}` has no layout both agree on",
-            "add the fields C reads, or remove `export`: C then holds it as a handle",
-        )
-    }
-    for f in row.fields {
-        // A field whose type had its error says nothing more about C.
-        if f.type == checked::ERR {
-            continue
-        }
-        let nested: ?TypeRow = store.at(f.type)
-        if (
-            f.is_indirect || (scalar_layout(f.type) == null && (nested == null || !nested.exported))
-        ) {
-            return CheckGap.of(
-                src,
-                f.start,
-                "non-scalar or non-exported field in an exported struct",
-            )
-        }
-        let reserved: ?String = c_field_reserved(f.name)
-        if reserved != null {
-            diags->add(
-                src,
-                f.start,
-                "export-name",
-                "the header names each field of an `export struct`, and `${f.name}` is ${reserved}",
-                "rename it",
-            )
-        }
-    }
-    return null
-}
-
-fn c_field_reserved(name: String) ?String {
-    for words in [
-        "alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t",
-        "char16_t char32_t class compl concept const consteval constexpr constinit const_cast",
-        "continue co_await co_return co_yield decltype default delete do double dynamic_cast else",
-        "enum explicit export extern false float for friend goto if inline int long mutable",
-        "namespace new noexcept not not_eq nullptr operator or or_eq private protected public",
-        "register reinterpret_cast requires restrict return short signed sizeof static static_assert",
-        "static_cast struct switch template this thread_local throw true try typedef typeid typename",
-        "typeof typeof_unqual union unsigned using virtual void volatile wchar_t while xor xor_eq",
-    ] {
-        if declaration_word(words, name) {
-            return "a reserved word in C or C++"
-        }
-    }
-    if name.ends_with("_t") {
-        return "a type's name in C, whose headers keep the names ending in `_t` for their types"
-    }
-    let macros: String = "errno stdin stdout stderr assert offsetof complex imaginary noreturn setjmp va_arg va_start va_end va_copy"
-    if declaration_word(macros, name) {
-        return "a macro of C's standard headers, which a C file may include before this one"
-    }
-    return null
-}
-
 // Resolve the admitted `implements` lines before validating fields: one
 // record can rely on a comparison derived for a later record.
 fn publish_record_lines(
@@ -1511,6 +1467,9 @@ fn check_declaration_types(
 // tables.Consts: frozen slots first, then declarations in source order, not
 // evaluation order. Never include copies seeded for sibling reads.
 struct PackageConsts {
+    // Early length checking has only its declaring file's AST in the
+    // expression checker. These known names are not unknown constants.
+    waiting: Set<ConstantName> = Set<ConstantName>.new(),
     values: Constants = Constants{ .. },
     stack: List<u32> = List<u32>.new(),
     resolving: bool = false,
@@ -1624,7 +1583,7 @@ fn check_package_constants(
     }
     for k in order.ready {
         let u: Unit = units[k]
-        u.file_context(scopes[k], u32(k), mut input, mut unbound)
+        scopes[k].file_context(u, u32(k), mut input, mut unbound)
         module_functions(
             u.src,
             functions.by_module,

@@ -1,0 +1,139 @@
+//! Check source defaults after constants and before bodies. The expression
+//! and text stores of this pass are scratch: body frames read folded trees,
+//! never IDs into an earlier body's store.
+
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct PackageDefaults {
+    values: Constants = Constants{ .. },
+    roots: Map<u64, u32> = Map<u64, u32>.new(),
+    erred: Set<u64> = Set<u64>.new(),
+}
+
+fn (input: BodyInput).has_source_defaults() bool {
+    for i in input.nominal.start..<input.nominal.end {
+        for f in input.types.row(i).fields {
+            if f.default != null {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Bind the declaration pass to temporary expression and text storage.
+fn (input: mut BodyInput)->check_package_defaults(
+    unbound: mut ?ForeignHeader,
+    diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
+) ?CheckGap!RowError {
+    let first: Unit = input.units[0]
+    var engine = Engine{
+        src: first.src.clone(),
+        file: first.file.clone(),
+        decl: 0,
+        file_name: checked::EMPTY_TEXT,
+        input: mem::replace(mut input, BodyInput.new(TypeStore.new(null))),
+        out: checked::Bodies.new(),
+        diags: mem::replace(mut diags, diag::DiagnosticList{ .. }),
+        warnings: diag::DiagnosticList{ .. },
+        seal: SealWork.new(),
+        ..
+    }
+    var gaps = List<CheckGap>.new()
+    engine->source_default_declarations(mut unbound, mut gaps, !inventory.enabled)
+    input.* = own engine.input
+    diags.* = own engine.diags
+    try input.types.prefix_status()
+    for gap in gaps {
+        if inventory->stop(gap, "dependent field defaults and bodies") {
+            return gap.clone()
+        }
+    }
+    // The declaration cache includes nested uses. Copy closed declaration
+    // values out of the temporary bodies, not specializations of open ones.
+    for entry in engine.rows.defaults.values {
+        let key: EngineDefaultKey = entry.default
+        if entry.owner != checked::Type.of_named(key.decl) {
+            continue
+        }
+        let row: TypeRow = input.types.row(key.decl)
+        let file: ?u32 = row.src.declaration_unit()
+        if file == null {
+            continue
+        }
+        let storage: u64 = record_field_key(file, row.fields[key.field].start)
+        let t: checked::Type = engine.out.expr(entry.value).type
+        if t == checked::ERR {
+            input.field_defaults.erred->add(storage)
+        } else if !input.types.is_open(t) {
+            let part: u32 = input.field_defaults.values->store_literal(engine.out, entry.value)
+            input.field_defaults.roots->put(storage, part)
+        }
+    }
+    for k in engine.rows.consts {
+        if k >= input.consts.frozen {
+            input.consts.rows[usize(k - input.consts.frozen)].used = true
+        }
+    }
+    return null
+}
+
+// zig: field_defaults.zig:checkDeclarations
+fn (engine: mut Engine)->source_default_declarations(
+    unbound: mut ?ForeignHeader,
+    gaps: mut List<CheckGap>,
+    fail_fast: bool,
+) {
+    var bound: ?u32 = null
+    for i in engine.input.nominal.start..<engine.input.nominal.end {
+        let row: TypeRow = engine.input.types.row(i).clone()
+        for k, field in row.fields {
+            let expr: ?ObjectRef = field.default
+            if expr == null {
+                continue
+            }
+            let file: ?u32 = row.src.declaration_unit()
+            if file == null {
+                panic("a source default has no declaring file")
+            }
+            let prior: ?RecordFieldSource = engine.input.record_sources.get(field.source_key(file))
+            // These values were folded while indexing field sites, including
+            // a generic field's null, whose type comes from the instance.
+            if prior != null && prior.leaf != null {
+                continue
+            }
+            if bound != file {
+                let scope: FileScope = engine.input.file_scopes[usize(file)].clone()
+                let u: Unit = engine.input.units[usize(file)].clone()
+                scope.file_context(u, file, mut engine.input, mut unbound)
+                bound = file
+            }
+            let key = EngineDefaultKey{ decl: i, field: k, expr: expr }
+            let before: usize = engine.diags.items.len()
+            engine.refused = ""
+            let value: checked::ExprId!BodyError = engine->engine_check_declaration(field, key)
+            if value.error != null {
+                engine.diags.items->keep_first(before)
+                match value.error {
+                    BodyError.PrefixDamage => engine.input.types.bad_bucket = true
+                    _ => {}
+                }
+                let reason: String = engine.refused.clone()
+                let name: String
+                if reason == "" {
+                    name = "zig:field_defaults.zig:checkDeclaration"
+                } else {
+                    name = reason.clone()
+                }
+                let src: diag::Source = engine.input.units[usize(file)].src
+                gaps->push(unported(own name, src, field.start))
+                if fail_fast {
+                    return
+                }
+            }
+        }
+    }
+}

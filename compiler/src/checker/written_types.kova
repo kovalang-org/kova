@@ -56,10 +56,33 @@ pub interface NameScope {
         store: mut TypeStore,
         diags: mut diag::DiagnosticList,
     ) ?checked::Type
+    fn (n: mut Self)->length_constant(
+        file: u32,
+        src: diag::Source,
+        text: String,
+        at: u32,
+        store: mut TypeStore,
+        diags: mut diag::DiagnosticList,
+    ) LengthRead
+    fn (n: Self).module_units() List<Unit>
     // Whether file `file` imports the module `path`, as `std`.
     fn (n: Self).imported(file: u32, path: String) bool
     // Where the last import of file `file` starts, if it has one.
     fn (n: Self).last_import(file: u32) ?u32
+}
+
+fn (names: Declared).module_units() List<Unit> {
+    // Only module identities are needed to spell a type in this file.
+    var units = List<Unit>.new()
+    for home in names.homes {
+        var decl = diag::Source.empty()
+        decl.module = home.module.clone()
+        decl.root = home.root
+        decl.in_std = home.in_std
+        let file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+        units->push(Unit{ src: own decl, file: own file, .. })
+    }
+    return units
 }
 
 // Where a written type stands, which decides whether it can be a `T!E`.
@@ -789,7 +812,7 @@ pub fn (names: mut Declared)->lookup_written(
                 }
             }
             if module != null && !imported {
-                if found == null || names.modules.std_only(module) {
+                if found == null || names.modules.internal[usize(module)] {
                     return w->unported(src, start, "zig:written_types.zig:moduleType")
                 }
                 if dotted_import == null {
@@ -840,21 +863,7 @@ pub fn (names: mut Declared)->lookup_written(
     if unit != null {
         let info: TypeRow = store.row(found)
         if info.in_test_file && !is_test_file(src.name) {
-            let origin: UnitOrigin = names.modules.origins[usize(unit)]
-            let path: String = names.modules.file_names[origin.start..<origin.end]
-            let shown: String
-            if origin.module == names.modules.of_file(src) {
-                shown = info.own_name()
-            } else {
-                shown = info.name.clone()
-            }
-            diags->add(
-                src,
-                start,
-                "test-only",
-                "`${shown}` is declared in the test file ${path}, and an ordinary file can't use what a test file declares",
-                "move `${shown}` to an ordinary file of the module",
-            )
+            names.modules.test_only_type(src, start, info, unit, mut diags)
         }
         if !names.modules.sees_type(src, info, unit) {
             names.private_type_error(src, start, found, unit, mut store, mut diags)
@@ -1371,6 +1380,121 @@ fn (w: Written).hole_length(
     return null
 }
 
+// zig: written_types.zig:Written.length
+fn (w: mut Written)->length(
+    text: String,
+    at: u32,
+    src: diag::Source,
+    names: mut NameScope,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) ?u64 {
+    if text.len() == 0 {
+        return null
+    }
+    if ascii::is_digit(text[0]) {
+        if lexer::span_literal(text) != lexer::SpanLiteral.None {
+            report(
+                mut diags,
+                src,
+                at + 1,
+                "array-length",
+                "the length of an array is an integer, and `${text}` is a span of time, a `std::Duration`",
+                "write the number of items, as `[4]`; or declare a count of the span in a unit, as `const COUNT: usize = usize(${text} / 1ms)`, and write `[COUNT]`",
+            )
+            return null
+        }
+        let parsed: lexer::IntLiteral = lexer::parse_int(text)
+        match parsed {
+            lexer::IntLiteral.Value => return parsed.value
+            lexer::IntLiteral.TooLarge => {
+                report(
+                    mut diags,
+                    src,
+                    at,
+                    "array-length",
+                    "`${text}` is too long a length for an array",
+                    "hold so many items in a `List`",
+                )
+                return null
+            }
+            _ => return null
+        }
+    }
+    let read: LengthRead = names->length_constant(w.file, src, text, at + 1, mut store, mut diags)
+    if read.gap != null {
+        w->unported(src, at + 1, read.gap.clone())
+        return null
+    }
+    let found: ?EngineLength = read.length
+    if found == null {
+        report(
+            mut diags,
+            src,
+            at + 1,
+            "array-length",
+            "the length of an array is an integer literal or a constant, and there is no constant `${text}`",
+            length_fix(text),
+        )
+        return null
+    }
+    if found.type == checked::ERR {
+        return null
+    }
+    if found.declaration != null {
+        w.references->push(
+            EngineAliasReference{ text: text.clone(), index: found.declaration, constant: true },
+        )
+    }
+    if !found.type.is_int() {
+        let ty: String = field_type_name(found.type, src, names.module_units(), store)
+        let fix: String
+        if ty == "std::Duration" {
+            fix = "declare a count of it in a unit, as `const ${text}_SECONDS: usize = usize(${text} / 1s)`, and write `[${text}_SECONDS]`"
+        } else {
+            fix = "declare `${text}` with an integer type, as `const ${text}: usize = …`"
+        }
+        report(
+            mut diags,
+            src,
+            at + 1,
+            "array-length",
+            "the length of an array is an integer, and `${text}` is ${diag::an(ty)}",
+            own fix,
+        )
+        return null
+    }
+    let bits: ?checked::Int128 = found.value
+    if bits == null {
+        return null
+    }
+    let n: Exact = Exact.of_bits(bits)
+    if n.negative {
+        report(
+            mut diags,
+            src,
+            at + 1,
+            "array-length",
+            "`${text}` is ${n.text()}, and an array's length is 0 or more",
+            "give `${text}` a value of 0 or more",
+        )
+        return null
+    }
+    return n.lo
+}
+
+// zig: written_types.zig:lengthFix
+fn length_fix(text: String) String {
+    if ast::is_constant_name(text) {
+        return "declare it, as `const ${text}: usize = 4`, or write the length itself, as `[4]`"
+    }
+    var name: String = ast::to_constant_name(text)
+    if !ast::is_constant_name(name) {
+        name = "COUNT"
+    }
+    return "declare a constant, as `const ${name}: usize = 4`, and write `[${name}]`; or write the length itself, as `[4]`"
+}
+
 // `[N]item`: the first array consumes the literal's length before its item is read.
 fn (w: mut Written)->array(
     a: usize,
@@ -1401,42 +1525,18 @@ fn (w: mut Written)->array(
         mut store,
         mut diags,
     )
-    let len_text: String = w.text[(a + 1)..<close]
+    let len_text: String = w.text[(a + 1)..<close].clone()
     let n: ?u64
     if len_text == "_" {
         n = w.hole_length(w.text[a..<b], w.text[(close + 1)..<b], at, hole, src, mut diags)
         if n == null {
             return checked::ERR
         }
-    } else if len_text.len() > 0 && ascii::is_digit(len_text[0]) {
-        if lexer::span_literal(len_text) != lexer::SpanLiteral.None {
-            diags->add(
-                src,
-                at + 1,
-                "array-length",
-                "the length of an array is an integer, and `${len_text}` is a span of time, a `std::Duration`",
-                "write the number of items, as `[4]`; or declare a count of the span in a unit, as `const COUNT: usize = usize(${len_text} / 1ms)`, and write `[COUNT]`",
-            )
+    } else {
+        n = w->length(len_text, at, src, mut names, mut store, mut diags)
+        if n == null {
             return checked::ERR
         }
-        let parsed: lexer::IntLiteral = lexer::parse_int(len_text)
-        match parsed {
-            lexer::IntLiteral.Value => n = parsed.value
-            lexer::IntLiteral.TooLarge => {
-                diags->add(
-                    src,
-                    at,
-                    "array-length",
-                    "`${len_text}` is too long a length for an array",
-                    "hold so many items in a `List`",
-                )
-                return checked::ERR
-            }
-            // The parser reports these, as anywhere else.
-            _ => return checked::ERR
-        }
-    } else {
-        return w->unported(src, at + 1, "zig:declarations.zig:constLength")
     }
     if item == checked::ERR {
         return checked::ERR
@@ -1523,6 +1623,29 @@ fn (s: TypeStore).is_error(t: checked::Type) bool {
     return i != null && s.row(i).is_error
 }
 
+// zig: types.zig:TypeInfo.declName
+fn (r: TypeRow).declaration_name(s: TypeStore, i: u32) String {
+    let d: u32 = r.decl(i)
+    if d == i {
+        return r.name.clone()
+    }
+    return s.row(d).name.clone()
+}
+
+// A declaration can name itself while its fields are being resolved.
+// zig: types.zig:Types.sliceItem
+fn (s: TypeStore).declared_slice_item(t: checked::Type) ?checked::Type {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let info: TypeRow = s.row(i)
+    if info.param || info.declaration_name(s, i) != SLICE_DECL {
+        return null
+    }
+    return info.args[0]
+}
+
 // The items of `t`, a slice, or null for any other type.
 pub fn (s: TypeStore).slice_item(t: checked::Type) ?checked::Type {
     if !s.is_slice(t) {
@@ -1556,20 +1679,40 @@ pub fn (s: TypeStore).slice_return_owner(ret: checked::Type, item: checked::Type
     return "if the items can be cloned, return `List<${name}>` in place of the slice: clone the slice itself and keep any absence or error unchanged"
 }
 
-// The capability `t` is, as `std::Io`, or null for any other type.
-pub fn (s: TypeStore).capability(t: checked::Type) ?String {
+// zig: types.zig:Capability.named
+fn named_capability(name: String) ?EngineCapability {
+    match name {
+        "std::Io" => return EngineCapability.Io
+        "std::Cpu" => return EngineCapability.Cpu
+        "std::Capability" => return EngineCapability.Capability
+        _ => return null
+    }
+}
+
+// zig: types.zig:TypeInfo.capability
+fn (r: TypeRow).row_capability() ?EngineCapability {
+    if r.param || !r.src.in_std() {
+        return null
+    }
+    return named_capability(r.name)
+}
+
+// zig: types.zig:Types.capability
+fn (s: TypeStore).capability_of(t: checked::Type) ?EngineCapability {
     let i: ?u32 = t.named_index()
     if i == null {
         return null
     }
-    let r: TypeRow = s.row(i)
-    if r.param || !r.src.in_std() {
+    let row: TypeRow = s.row(i)
+    return row.row_capability()
+}
+
+// The name of the capability, for a diagnostic or a source lookup.
+pub fn (s: TypeStore).capability(t: checked::Type) ?String {
+    if s.capability_of(t) == null {
         return null
     }
-    if r.name == "std::Io" || r.name == "std::Cpu" || r.name == "std::Capability" {
-        return r.name.clone()
-    }
-    return null
+    return s.row(t.named_index() ?? 0).name.clone()
 }
 
 // The capability `t` is or holds as an optional, result or type argument.
@@ -1973,7 +2116,8 @@ struct Callback {
     func: checked::Type,
     kinds: List<checked::ExportKind>,
     ret_kind: checked::ExportRet,
-    primitive_abi: bool,
+    header: String,
+    signature: CallbackSignature,
 }
 
 // zig: src/checker/fn_pointers.zig:written
@@ -2041,11 +2185,11 @@ fn (s: mut TypeStore)->written_callback(
         return s->pointer(checked::Type.of_named(found))
     }
     let shown: String = "export ${s.type_name(f)}"
-    let signature: CallbackType = s.callback_signature(f, kinds, ret)
+    let signature: CallbackSignature = s.callback_signature(f, kinds, ret)
     let i: u32 = s.len()
     s->append(
         TypeRow{
-            name: own shown,
+            name: shown.clone(),
             src: SourceRef.File{ index: file },
             public: true,
             c_record: ObjectRef{ id: i },
@@ -2057,13 +2201,15 @@ fn (s: mut TypeStore)->written_callback(
         i,
         ForeignLayout{
             header: 0,
-            spelling: own signature.text,
+            spelling: signature.spelling.clone(),
             record: null,
+            pointer_shown: own shown,
             callback: Callback{
                 func: f,
                 kinds: own kinds,
                 ret_kind: ret,
-                primitive_abi: signature.primitive,
+                header: signature.spelling.clone(),
+                signature: own signature,
             },
             unbuilt: "an `export fn` type points to a C function, which no value of the program is, and reading through one is",
             ..
@@ -2114,19 +2260,30 @@ fn (s: TypeStore).callback_allowed(
 
 // zig: src/checker/exports.zig:optionalHandle
 fn (s: TypeStore).callback_handle(t: checked::Type) bool {
-    let i: ?u32 = t.base().named_index()
-    if t.depth() > 1 || i == null {
-        return false
+    if t.is_optional() {
+        return t.depth() == 1 && s.export_handle(t.item()) != null
     }
-    let row: TypeRow = s.row(i)
-    return (
-        !row.src.in_std()
-        && row.generic == null
-        && !row.param
-        && row.iface == null
-        && !row.exported
-        && row.c_record == null
-    )
+    return s.export_handle(t) != null
+}
+
+// zig: exports.zig:handleOf
+fn (s: TypeStore).export_handle(t: checked::Type) ?u32 {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let r: TypeRow = s.row(i)
+    if (
+        r.src.in_std()
+        || r.generic != null
+        || r.param
+        || r.iface != null
+        || r.exported
+        || r.c_record != null
+    ) {
+        return null
+    }
+    return i
 }
 
 // zig: src/checker/exports.zig:exportStruct
@@ -2183,119 +2340,6 @@ fn (s: TypeStore).callback_result(t: checked::Type) ?checked::ExportRet {
         return checked::ExportRet.Handle
     }
     return null
-}
-
-struct CallbackType {
-    text: String,
-    primitive: bool = true,
-}
-
-// zig: src/checker/fn_pointers.zig:signature
-fn (s: TypeStore).callback_signature(
-    f: checked::Type,
-    kinds: []checked::ExportKind,
-    ret: checked::ExportRet,
-) CallbackType {
-    let ft: TypeRow = s.row(generic_parameter_index(f))
-    let shape: FuncShape = ft.shape()
-    var result = CallbackType{ text: "void", .. }
-    if shape.ret {
-        result = s.callback_value(ft.args[kinds.len()].base())
-        if ret != checked::ExportRet.Value {
-            result = result.callback_pointer(false)
-        }
-    }
-    if !result.text.ends_with("*") {
-        result.text->append(" ")
-    }
-    result.text->append("(*)(")
-    for k, kind in kinds {
-        let t: checked::Type = ft.args[k]
-        let arg: CallbackType
-        match kind {
-            checked::ExportKind.Value, checked::ExportKind.Raw => arg = s.callback_value(t.base())
-            checked::ExportKind.Pointer => arg = s.callback_value(t).callback_pointer(false)
-            checked::ExportKind.String => arg = CallbackType{ text: "const char *", .. }
-            checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
-                arg = (
-                    s
-                    .callback_value(s.slice_item(t) ?? checked::ERR)
-                    .callback_pointer(kind == checked::ExportKind.Slice)
-                )
-            }
-            checked::ExportKind.Handle => {
-                arg = (
-                    s
-                    .callback_value(t.base())
-                    .callback_pointer(shape.modes[k] == ParamMode.Borrow)
-                )
-            }
-        }
-        if k != 0 {
-            result.text->append(", ")
-        }
-        result.text->append(arg.text)
-        result.primitive = result.primitive && arg.primitive
-        if (
-            kind == checked::ExportKind.String
-            || kind == checked::ExportKind.Slice
-            || kind == checked::ExportKind.MutSlice
-        ) {
-            result.text->append(", size_t")
-        }
-    }
-    if kinds.len() == 0 {
-        result.text->append("void")
-    }
-    result.text->append(")")
-    return result
-}
-
-// zig: src/checker/fn_pointers.zig:pointerTo
-fn (to: CallbackType).callback_pointer(read_only: bool) CallbackType {
-    var text = ""
-    if read_only {
-        text = "const "
-    }
-    text->append(to.text)
-    if !text.ends_with("*") {
-        text->append(" ")
-    }
-    text->append("*")
-    return CallbackType{ text: own text, primitive: to.primitive }
-}
-
-// zig: src/checker/fn_pointers.zig:valueOf
-fn (s: TypeStore).callback_value(t: checked::Type) CallbackType {
-    if t == checked::VOID || t == checked::BOOL {
-        return CallbackType{ text: s.type_name(t), .. }
-    }
-    if t == checked::TYPE_F32 {
-        return CallbackType{ text: "float", .. }
-    }
-    if t == checked::TYPE_F64 {
-        return CallbackType{ text: "double", .. }
-    }
-    if t.is_int() {
-        return CallbackType{ text: callback_int_text(t), .. }
-    }
-    let to: ?checked::Type = s.pointee(t)
-    if to != null {
-        let record: ?ForeignLayout = s.record_layout(to)
-        if record != null && (record.signature != null || record.callback != null) {
-            let nested: ?Callback = record.callback
-            return CallbackType{
-                text: record.spelling.clone(),
-                primitive: nested != null && nested.primitive_abi,
-            }
-        }
-        return s.callback_value(to.base()).callback_pointer(false)
-    }
-    let row: ?ForeignLayout = s.record_layout(t)
-    if row != null {
-        return CallbackType{ text: row.spelling.clone(), primitive: false }
-    }
-    return CallbackType{ text: last_name(s.type_name(t)).clone(), primitive: false }
 }
 
 // zig: src/checker/fn_pointers.zig:intText
@@ -2470,4 +2514,51 @@ fn (d: Declared).other_module_type(
         }
     }
     return found
+}
+
+// zig: tables.zig:sameModule
+fn (m: Modules).same_origin(src: diag::Source, home: u32) bool {
+    return src.in_std == (home < m.user) && src.module == m.paths[usize(home)]
+}
+
+// zig: written_types.zig:spelledIn
+fn (m: Modules).spelled_at(src: diag::Source, home: ?u32, full: String) String in full {
+    if (
+        home == null
+        || m.prefixes[usize(home)].len() == 0
+        || home < m.user
+        || !m.same_origin(src, home)
+    ) {
+        return full
+    }
+    let last: String = last_name(m.paths[usize(home)])
+    if (
+        full.len() > last.len() + 2
+        && full.starts_with(last)
+        && full[last.len()..].starts_with("::")
+    ) {
+        return full[(last.len() + 2)..]
+    }
+    return full
+}
+
+// zig: written_types.zig:testOnlyType
+fn (m: Modules).test_only_type(
+    src: diag::Source,
+    at: u32,
+    info: TypeRow,
+    unit: u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let origin: UnitOrigin = m.origins[usize(unit)]
+    let path: String = m.file_names[origin.start..<origin.end]
+    let shown: String = m.spelled_at(src, origin.module, info.name)
+    report(
+        mut diags,
+        src,
+        at,
+        "test-only",
+        "`${shown}` is declared in the test file ${path}, and an ordinary file can't use what a test file declares",
+        "move `${shown}` to an ordinary file of the module",
+    )
 }

@@ -69,28 +69,65 @@ fn method_for_mark(methods: Map<String, usize>, owner: u32, want: PublishedSigna
     return methods.get("${owner}:${want.short}")
 }
 
-// Installed interfaces keep both the table slots and static requirements in
-// signature order. A static requirement has no dispatch slot.
-fn (library: Prefix).conformance_slots(owner: u32) List<SignatureRow>!RowError {
-    var slots = List<SignatureRow>.new()
-    var statics = List<SignatureRow>.new()
-    for j in 0..<try library.count(std_assets::PrefixSection.Signatures) {
-        let id = u32(j)
-        var c = In{ form: RefForm.Image, .. }
-        if try c->template_owner_word(try library.signature_bytes(id)) != owner {
-            continue
-        }
-        let sig: SignatureRow = try library.signature_row(id)
-        if sig.callee.kind == SignatureKind.Dispatch && sig.callee.short != "format" {
-            slots->push(own sig)
-        } else if sig.callee.kind == SignatureKind.Required {
-            statics->push(own sig)
+// The frozen interface carries the written headers in dispatch and static
+// order. Their names refer to spellings owned by this one source.
+struct InstalledMember {
+    callee: Callee,
+    start: u32,
+    header: ast::FnHeader,
+}
+
+struct InstalledMembers {
+    src: diag::Source,
+    slots: List<InstalledMember> = List<InstalledMember>.new(),
+}
+
+fn (library: Prefix).conformance_slots(object: ?ObjectRef) InstalledMembers!RowError {
+    if object == null {
+        return RowError.Malformed
+    }
+    let objects: []u8 = library.section(std_assets::PrefixSection.Objects)
+    let row: []u8 = try object_at(objects, [], object.id, row_kind("checker.tables.Iface"))
+    var out = InstalledMembers{ src: diag::Source.init("", ""), .. }
+    var c = In{ form: RefForm.Image, .. }
+    try c->word(row)  // declaration start
+    try c->flag(row)  // public
+    try c->name(row)
+    try c->paths(row)
+    for _ in 0..<try c->count(row) {
+        try c->frozen_iface_fn(row, mut out.src)
+    }
+    try c->word(row)  // end
+    try c->skip_frozen_iface_slots(row, mut out.src)  // own
+    for _ in 0..<2 {  // parents and ancestors
+        for _ in 0..<try c->count(row) {
+            try c->word(row)
         }
     }
-    for sig in statics {
-        slots->push(sig.clone())
+    for _ in 0..<2 {  // dispatch, then statics
+        for _ in 0..<try c->count(row) {
+            let id: u32 = try c->word(row)
+            let header: ast::FnHeader = try c->frozen_iface_fn(row, mut out.src)
+            if try c->flag(row) {  // automatic format
+                continue
+            }
+            let sig: SignatureRow = try library.signature_row(id)
+            out.slots->push(
+                InstalledMember{
+                    callee: own sig.callee,
+                    start: sig.name_start,
+                    header: own header,
+                },
+            )
+        }
     }
-    return slots
+    try c->flag(row)  // every
+    try c->flag(row)  // errors
+    try c->flag(row)  // threads
+    if c.at != row.len() {
+        return RowError.Malformed
+    }
+    return out
 }
 
 struct InterfaceMarks {
@@ -286,7 +323,7 @@ fn package_conformance(
     let methods: Map<String, usize> = interface_method_index(jobs, units)
     for j, a in at {
         let owner: u32 = first + u32(j)
-        let row: TypeRow = types.row(owner)
+        let row: TypeRow = types.row(owner).clone()
         let src: diag::Source = units[a.unit].src
         for n, k in row.implemented {
             // An interface's list is what it extends.
@@ -312,8 +349,10 @@ fn package_conformance(
                         continue
                     }
                 }
-                let installed: List<SignatureRow> = try library.conformance_slots(k)
-                for sig in installed {
+                let installed: InstalledMembers = try library.conformance_slots(types.row(k).iface)
+                for sig in installed.slots {
+                    types->demand_signature_types(sig.callee.types)
+                    try types.prefix_status()
                     let want: PublishedSignature = sig.callee.conformance_shape()
                     let found: ?usize = method_for_mark(methods, owner, want)
                     let job: ?PackageJob
@@ -323,36 +362,29 @@ fn package_conformance(
                     } else {
                         job = jobs[found].clone()
                     }
-                    let gap: ?CheckGap = check_interface_member(
+                    check_interface_member(
                         units,
                         src,
                         owner,
                         row,
                         line,
-                        src,
-                        null,
+                        installed.src,
+                        sig.header,
                         want,
                         job,
                         iface,
                         mut needed,
-                        types,
+                        mut types,
                         mut out.fixed_by,
                         mut diags,
                     )
-                    if gap == null && job != null {
+                    if job != null {
                         if sig.callee.must_use {
                             marks.must_use->add(job.slot)
                         }
                         if sig.callee.reader_read {
                             marks.reader_read->add(job.slot)
                         }
-                    }
-                    if (
-                        gap != null
-                        && inventory->stop(gap, "interface conformance and dependent checks")
-                    ) {
-                        out.gap = gap.clone()
-                        return out
                     }
                 }
                 if complete {
@@ -382,29 +414,22 @@ fn package_conformance(
                     } else {
                         job = jobs[found].clone()
                     }
-                    let gap: ?CheckGap = check_interface_member(
+                    check_interface_member(
                         units,
                         src,
                         owner,
                         row,
                         line,
                         units[usize(slot.unit)].src,
-                        slot.decl,
+                        ast::FnHeader.of(slot.decl, units[usize(slot.unit)].src),
                         slot.sig,
                         job,
                         iface,
                         mut needed,
-                        types,
+                        mut types,
                         mut out.fixed_by,
                         mut diags,
                     )
-                    if (
-                        gap != null
-                        && inventory->stop(gap, "interface conformance and dependent checks")
-                    ) {
-                        out.gap = gap.clone()
-                        return out
-                    }
                 }
             }
             if complete {
@@ -534,13 +559,14 @@ fn constraint_sigs_of(
                 }
             }
         } else if c < types.frozen_len() && library != null {
-            for x in try library.conformance_slots(c) {
+            let installed: InstalledMembers = try library.conformance_slots(types.row(c).iface)
+            for x in installed.slots {
                 slots->push(
                     ConstraintMember{
                         callee: x.callee.clone(),
                         unit: null,
-                        start: x.name_start,
-                        header: null,
+                        start: x.start,
+                        header: x.header.render(installed.src),
                     },
                 )
             }
@@ -897,28 +923,20 @@ fn check_interface_member(
     row: TypeRow,
     line: Path,
     iface_src: diag::Source,
-    decl: ?ast::Fn,
+    header: ast::FnHeader,
     want: PublishedSignature,
     job: ?PackageJob,
     iface: String,
     needed: mut List<LineNeed>,
-    types: TypeStore,
+    types: mut TypeStore,
     fixed_by: mut Map<u32, String>,
     diags: mut diag::DiagnosticList,
-) ?CheckGap {
-    var result: ?checked::Type = want.ret
-    if !want.on_value && decl != null {
-        let ret: ?ast::Name = decl.ret
-        if ret != null && ret.text(iface_src) == "Self" {
-            result = checked::Type.of_named(owner)
-        } else if (
-            ret != null
-            && ret.text(iface_src).starts_with("Self!")
-            && result != null
-            && result.is_union()
-        ) {
-            result = checked::Type.of_named(owner).error_union(result.union_error())
-        }
+) {
+    let result: ?checked::Type
+    if !want.on_value {
+        result = types->bind_self(want.ret, checked::Type.of_named(owner))
+    } else {
+        result = want.ret
     }
     let name: String = row.declared_name.clone() ?? row.name.clone()
     var shown_value: String = value_name(name)
@@ -950,8 +968,8 @@ fn check_interface_member(
         fixed_by->put(c.slot, iface.clone())
         let got: PublishedSignature = c.conformance_shape()
         let bound: ?checked::Type
-        if !want.on_value && result == checked::Type.of_named(owner) {
-            bound = job.owner_type ?? checked::ERR
+        if !want.on_value {
+            bound = types->bind_self(want.ret, job.owner_type ?? checked::ERR)
         } else {
             bound = result
         }
@@ -960,23 +978,23 @@ fn check_interface_member(
             || want.erred()
             || (got.same_shape(want, bound) && c.type_params.len() == job.owner_count)
         ) {
-            return null
+            return
         }
         if got.on_value && want.on_value {
             shown_value = got.params[0].name.clone()
         }
     }
     if want.erred() {
-        return null
-    }
-    if decl == null {
-        return unported("zig:ast.zig:FnHeader.of", src, line.start)
+        return
     }
     var text: diag::Source = iface_src.clone()
-    var h: ast::FnHeader = ast::FnHeader.of(decl, iface_src)
+    var h: ast::FnHeader = header.clone()
     let written: String = row.line_type(types)
     if want.on_value {
-        var value: ast::Param = decl.params[0]
+        if header.value == null {
+            panic("a value requirement without its receiver")
+        }
+        var value: ast::Param = header.value
         value.name.spelling = text->synthesize_spelling(shown_value)
         value.type_name.spelling = text->synthesize_spelling(written)
         h.value = value
@@ -1013,7 +1031,7 @@ fn check_interface_member(
                 let f: ast::Fn = actual_decl.value
                 let at: u32 = src.line_col(line.start).line
                 let actual: String = ast::FnHeader.of(f, u.src).render(u.src)
-                let required: String = ast::FnHeader.of(decl, iface_src).render(iface_src)
+                let required: String = header.render(iface_src)
                 let fix: String = mismatch_fix(u.src, f, c, want, result, expected)
                 diags->add(
                     u.src,
@@ -1026,7 +1044,6 @@ fn check_interface_member(
             _ => panic("a method job has a declaration")
         }
     }
-    return null
 }
 
 fn mismatch_fix(
@@ -2322,13 +2339,7 @@ fn (d: Declared).interface_named(
             return none
         }
         if info.in_test_file && !is_test_file(src.name) {
-            diags->add(
-                src,
-                p.start,
-                "test-only",
-                "`${p.text}` is declared in the test file ${home.name}, and an ordinary file can't use what a test file declares",
-                "move `${p.text}` to an ordinary file of the module",
-            )
+            d.modules.test_only_type(src, p.start, info, unit, mut diags)
         }
         if !d.modules.sees_type(src, info, unit) {
             d.private_type_error(src, p.start, i, unit, mut types, mut diags)

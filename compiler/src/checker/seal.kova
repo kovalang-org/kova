@@ -289,6 +289,7 @@ fn (kind: CallFacts).admits_plain_result(types: TypeStore, result: checked::Type
 
 pub struct SealWork {
     frames: work::Work<SealFrame>,
+    c_edges: ?ForeignEdges = null,
     calls: Map<u32, CallFlow> = Map<u32, CallFlow>.new(),
     argument_modes: List<checked::Mode> = List<checked::Mode>.new(),
     // How each binding holds its value, kept between bodies.
@@ -332,6 +333,7 @@ struct Seal {
     bindings: List<SealBinding>,
     // How the result is handed back: a view marked `in` is borrowed.
     result: checked::Mode,
+    result_type: checked::Type,
     tail: ?checked::TailId = null,
     // Only expression owners survive the enclosing call's operand commit.
     expression_tails: Set<u32> = Set<u32>.new(),
@@ -669,10 +671,7 @@ fn (s: mut Seal)->owns(out: mut checked::Bodies, binding: u32) {
 }
 
 fn sealable_result_place(place: checked::ResultPlace, result: ?checked::Type) bool {
-    return (
-        place == checked::ResultPlace.None
-        || (place == checked::ResultPlace.Whole && result != null && scalar(result))
-    )
+    return place == checked::ResultPlace.None || result != null
 }
 
 // A result marked `in` borrows either a read-only view or a writable place.
@@ -711,12 +710,16 @@ fn (w: mut SealWork)->body(
         locals: locals,
         bindings: mem::replace(mut w.bindings, List<SealBinding>.new()),
         result: result_mode(view, result_place, result ?? checked::VOID),
+        result_type: result ?? checked::VOID,
         ..
     }
     s.bindings->clear()
     let root: checked::OccId = s->open(mut out, checked::Role.Root, null)
     for i in 0..<locals.count {
         let local: checked::Local = out.local_run(locals)[usize(i)]
+        if w.c_edges != null {
+            w.c_edges.held->add(local.type.word())
+        }
         let mode: checked::Mode
         if local.group {
             mode = checked::Mode.GroupHandle
@@ -1392,6 +1395,9 @@ fn (w: mut SealWork)->statement(
         checked::Stmt.Range => {
             // The bounds are worked out once, start first, before any pass.
             let r: checked::RangeLoop = row.range
+            if w.c_edges != null {
+                w.c_edges.held->add(r.type.word())
+            }
             w.frames->push(
                 SealFrame.Pass{
                     site: id,
@@ -1485,6 +1491,17 @@ fn (w: mut SealWork)->statement(
             }
         }
         checked::Stmt.Assign => {
+            if w.c_edges != null {
+                w.c_edges.held->add(row.assign.type.word())
+                let func: ?u32 = row.assign.func
+                if func != null {
+                    if row.assign.type_args.count != 0 {
+                        w.c_edges.specialize = true
+                    } else {
+                        w.c_edges.calls->add(func)
+                    }
+                }
+            }
             // `=` works out the value first; `op=` reads the place first.
             if row.assign.op == null {
                 w.frames->push(SealFrame.Destination{ stmt: stmt, input: input })
@@ -1495,6 +1512,9 @@ fn (w: mut SealWork)->statement(
         }
         checked::Stmt.CopyRun => {
             let copy: checked::CopyRun = row.copy
+            if w.c_edges != null {
+                w.c_edges.held->add(copy.type.word())
+            }
             if copy.end != null {
                 w.frames->push(SealFrame.Expr{ expr: copy.end })
             }
@@ -1998,7 +2018,10 @@ fn (w: mut SealWork)->prepare_call_flow(
         origin = callee.view
         place = callee.place
     }
-    if !sealable_result_place(place, result) {
+    if (
+        place != checked::ResultPlace.None
+        && !(place == checked::ResultPlace.Whole && result != null && scalar(result))
+    ) {
         return "a call returning a writable place outside the whole scalar subset"
     }
     let constructor: bool
@@ -2512,6 +2535,12 @@ fn (w: mut SealWork)->call(
     group: ?checked::BindingId,
 ) {
     let result: ?checked::Type = call.facts_result
+    if w.c_edges != null {
+        w.c_edges->call(call)
+        if result != null {
+            w.c_edges.held->add(result.word())
+        }
+    }
     let value: ?checked::ValueType
     if result != null {
         value = checked::ValueType{ source: result, mode: checked::Mode.Value }
@@ -2679,8 +2708,31 @@ fn (w: SealWork).expression_mode(
     return mode
 }
 
+// zig: facts.zig:Builder.writableResult
+fn (s: Seal).writable_result() bool {
+    match s.result {
+        checked::Mode.WritePlace, checked::Mode.WritePlaceLeaf, checked::Mode.WritePlaceSuccess => {
+            return true
+        }
+        _ => return false
+    }
+}
+
+// zig: facts.zig:Builder.originalPlace
+fn (s: Seal).original_place(node: checked::Expr) checked::Mode {
+    match node.kind {
+        checked::ExprKind.Local => {
+            if s.bindings[usize(node.kind.local)].mode == checked::Mode.WritePlaceLeaf {
+                return checked::Mode.WritePlaceLeaf
+            }
+        }
+        _ => {}
+    }
+    return checked::Mode.WritePlace
+}
+
 // The mode describes the occurrence, not just the checked node's type.
-// A writable return follows the original storage down its field chain;
+// A writable return follows the original storage down its projection chain;
 // an ordinary read can copy those same fields. A move clears its local's
 // flag at the occurrence that takes it.
 fn (w: mut SealWork)->expression(
@@ -2691,11 +2743,32 @@ fn (w: mut SealWork)->expression(
     original: bool,
 ) {
     let node: checked::Expr = out.expr(expr)
+    if w.c_edges != null {
+        w.c_edges.held->add(node.type.word())
+        match node.kind {
+            checked::ExprKind.Func => {
+                if node.kind.type_args.count != 0 {
+                    w.c_edges.specialize = true
+                } else {
+                    w.c_edges.calls->add(node.kind.func)
+                }
+            }
+            checked::ExprKind.Dyn => w.c_edges.witness = true
+            _ => {}
+        }
+    }
     var mode: checked::Mode = w.expression_mode(out, s, types, expr)
-    let returned: bool = node.intent.output == checked::OutputIntent.Borrow
-    if original {
-        mode = checked::Mode.WritePlace
-    } else if returned && (mode == checked::Mode.Value || mode == checked::Mode.Copy) {
+    let returned: bool = (
+        node.intent.output == checked::OutputIntent.Borrow
+        || node.intent.output == checked::OutputIntent.BorrowSuccess
+    )
+    let original_storage: bool = (original || returned) && s.writable_result()
+    if original_storage && node.type != s.result_type {
+        mode = s.original_place(node)
+    } else if (
+        original_storage
+        || (returned && (mode == checked::Mode.Value || mode == checked::Mode.Copy))
+    ) {
         mode = s.result
     }
     let id: checked::OccId = s->open(
@@ -2732,7 +2805,11 @@ fn (w: mut SealWork)->expression(
         checked::ExprKind.ListIndex => {
             w.frames->push(SealFrame.IndexEnd{ site: id, object: first })
             w.frames->push(SealFrame.Expr{ expr: node.kind.at.index })
-            w->borrow_run(out, types, node.kind.object, first)
+            if original_storage {
+                w.frames->push(SealFrame.ResultBase{ expr: node.kind.object })
+            } else {
+                w->borrow_run(out, types, node.kind.object, first)
+            }
         }
         checked::ExprKind.Field => {
             let arm: ?checked::ArmId = node.kind.arm
@@ -2756,7 +2833,7 @@ fn (w: mut SealWork)->expression(
                     drop_success: false,
                 },
             )
-            if original || (returned && s.result == checked::Mode.WritePlace) {
+            if original_storage {
                 w.frames->push(SealFrame.ResultBase{ expr: node.kind.object })
             } else {
                 // A member of a new owner borrows it to the full expression's end.
@@ -2875,7 +2952,9 @@ fn (w: mut SealWork)->expression(
                     drop_success: drop_success,
                 },
             )
-            if node.intent.take {
+            if original_storage && !error_arm {
+                w.frames->push(SealFrame.ResultBase{ expr: operand })
+            } else if node.intent.take {
                 w.frames->push(SealFrame.Expr{ expr: operand })
             } else {
                 w->borrow_run(out, types, operand, first)

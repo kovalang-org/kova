@@ -1,0 +1,415 @@
+//! C mark validation follows the checked function graph, not just the body
+//! carrying the mark. Keep edges after each body is checked, even in a check
+//! that drops its checked nodes to reuse that storage for the next job.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+enum ForeignNode implements std::Equality, std::Hash {
+    Function {
+        slot: u32,
+    },
+    Held {
+        type: u32,
+    },
+    Formatted {
+        type: u32,
+    },
+}
+
+struct ForeignEdges {
+    calls: Set<u32> = Set<u32>.new(),
+    held: Set<u64> = Set<u64>.new(),
+    formatted: List<checked::Type> = List<checked::Type>.new(),
+    unknown: bool = false,
+    specialize: bool = false,
+    witness: bool = false,
+}
+
+// zig: c_reach.zig:addType
+fn add_c_reach_type(t: checked::Type, pending: mut List<ForeignNode>, formatted: bool) {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        add_c_reach_type(base.union_value(), mut pending, formatted)
+        add_c_reach_type(base.union_error(), mut pending, formatted)
+    } else {
+        let i: ?u32 = base.named_index()
+        if i != null {
+            if formatted {
+                pending->push(ForeignNode.Formatted{ type: i })
+            } else {
+                pending->push(ForeignNode.Held{ type: i })
+            }
+        }
+    }
+}
+
+fn (e: mut ForeignEdges)->call(call: checked::Call) {
+    if call.through != null {
+        e.unknown = true
+    } else if call.type_args.count != 0 {
+        e.specialize = true
+    } else {
+        e.calls->add(call.func)
+    }
+}
+
+struct ForeignReachBody {
+    edges: ?ForeignEdges,
+    body: ?checked::BodyId,
+    direct: bool,
+    erred: bool,
+    generic: bool,
+}
+
+struct ForeignReachRoot {
+    job: PackageJob,
+    mark: ast::CcallMark,
+    word: String,
+    info: ForeignReachBody,
+    label: String,
+}
+
+struct ForeignReachGraph {
+    functions: Map<u32, ForeignReachBody> = Map<u32, ForeignReachBody>.new(),
+    roots: List<ForeignReachRoot> = List<ForeignReachRoot>.new(),
+}
+
+fn (g: mut ForeignReachGraph)->finish(
+    job: PackageJob,
+    decl: ast::Decl,
+    src: diag::Source,
+    label: String,
+    body: ForeignReachBody,
+) {
+    if !job.test_ {
+        g.functions->put(job.slot, body.clone())
+    }
+    let mark: ?ast::CcallMark = declaration_c_mark(decl, src)
+    if mark != null && (job.test_ || job.scope.len() == 0) {
+        g.roots->push(
+            ForeignReachRoot{
+                job: job.clone(),
+                mark: mark,
+                word: c_mark_word(mark),
+                info: body.clone(),
+                label: declared_name(src, label),
+            },
+        )
+    }
+}
+
+fn package_has_c_mark(jobs: []PackageJob, units: []Unit) bool {
+    for job in jobs {
+        let u: Unit = units[job.unit]
+        if declaration_c_mark(u.file.decls[job.decl], u.src) != null {
+            return true
+        }
+    }
+    return false
+}
+
+fn declaration_c_mark(decl: ast::Decl, src: diag::Source) ?ast::CcallMark {
+    match decl {
+        ast::Decl.Func => {
+            if !decl.value.synthetic_twin {
+                return ast::CcallMark.of(decl.value.marks, src)
+            }
+        }
+        ast::Decl.Test => return ast::CcallMark.of(decl.value.marks, src)
+        _ => {}
+    }
+    return null
+}
+
+// zig: c_reach.zig:Graph.validate
+fn (g: ForeignReachGraph).validate(
+    input: BodyInput,
+    bodies: checked::Bodies,
+    units: []Unit,
+    diags: mut diag::DiagnosticList,
+    gaps: mut List<CheckGap>,
+    fail_fast: bool,
+) {
+    for root in g.roots {
+        let u: Unit = units[root.job.unit]
+        let id: ?checked::BodyId = root.info.body
+        if (
+            root.info.erred
+            || root.info.direct
+            || (root.job.test_ && id != null && has_c_call(bodies, id))
+        ) {
+            continue
+        }
+        let status: ForeignMarkReach = g.reaches_c(
+            input,
+            bodies,
+            root.info,
+            u.src,
+            root.job.span.start,
+        )
+        match status {
+            ForeignMarkReach.Reaches => {}
+            ForeignMarkReach.DoesNotReach => {
+                let d: ast::Decl = u.file.decls[root.job.decl]
+                match d {
+                    ast::Decl.Func => root.report(u, d.value, mut diags)
+                    ast::Decl.Test => {
+                        let word: String = root.word
+                        let message = "test \"${d.value.name}\" has `#c(${word})`, but reaches no C call"
+                        for m in d.value.marks {
+                            if m.c_call(u.src) == root.mark {
+                                remove_c_mark(u.src, m.start, message, c_mark_fix(word), mut diags)
+                                break
+                            }
+                        }
+                    }
+                    _ => panic("a C mark outside a body declaration")
+                }
+            }
+            ForeignMarkReach.Gap => {
+                gaps->push(status.gap.clone())
+                if fail_fast {
+                    return
+                }
+            }
+        }
+    }
+}
+
+enum ForeignMarkReach {
+    Reaches,
+    DoesNotReach,
+    Gap {
+        gap: CheckGap,
+    },
+}
+
+// zig: c_reach.zig:Graph.reachesC
+fn (g: ForeignReachGraph).reaches_c(
+    input: BodyInput,
+    bodies: checked::Bodies,
+    root: ForeignReachBody,
+    src: diag::Source,
+    start: u32,
+) ForeignMarkReach {
+    var pending = List<ForeignNode>.new()
+    var seen = Set<ForeignNode>.new()
+    var gap: ?CheckGap = null
+    var body: ?ForeignReachBody = root.clone()
+    var at: usize = 0
+    for {
+        if body != null {
+            let id: ?checked::BodyId = body.body
+            if body.direct || (id != null && has_c_call(bodies, id)) || body.erred {
+                return ForeignMarkReach.Reaches
+            }
+            let edges: ?ForeignEdges = body.edges
+            if body.generic {
+                gap = unported("zig:checked.zig:walk.Walk", src, start)
+            } else if edges == null {
+                gap = unported("zig:generics.zig:declaredBody", src, start)
+            } else {
+                if edges.unknown {
+                    return ForeignMarkReach.Reaches
+                }
+                if edges.specialize || edges.witness {
+                    gap = unported("zig:generics.zig:declaredBody", src, start)
+                }
+                for slot in edges.calls.items() {
+                    pending->push(ForeignNode.Function{ slot: slot })
+                }
+                for word in edges.held.items() {
+                    add_c_reach_type(checked::Type.of_word(word), mut pending, false)
+                }
+                for t in edges.formatted {
+                    add_c_reach_type(t, mut pending, true)
+                }
+            }
+            body = null
+        }
+        if at == pending.len() {
+            break
+        }
+        let node: ForeignNode = pending[at]
+        at += 1
+        if seen.contains(node) {
+            continue
+        }
+        seen->add(node)
+        let i: u32
+        let formatted: bool
+        match node {
+            ForeignNode.Function => {
+                body = g.functions.get(node.slot).clone()
+                if body == null {
+                    // A pending std body needs a visit before ruling out C.
+                    gap = unported("zig:generics.zig:Instantiated.Mono.visitBody", src, start)
+                }
+                continue
+            }
+            ForeignNode.Held => {
+                i = node.type
+                formatted = false
+            }
+            ForeignNode.Formatted => {
+                i = node.type
+                formatted = true
+            }
+        }
+        let t: TypeRow = input.types.row(i)
+        if formatted && t.iface != null {
+            return ForeignMarkReach.Reaches
+        }
+        if t.pointer || t.func != null || t.iface != null {
+            continue
+        }
+        if t.open || t.param {
+            return ForeignMarkReach.Reaches
+        }
+        let d: TypeRow = input.types.row(t.decl(i))
+        if formatted {
+            if (d.std_ifaces & (1 << FORMAT_TAG)) != 0 {
+                let slot: ?u32 = input.c_reach_attached(i, "format", src, start, mut gap)
+                if slot != null {
+                    pending->push(ForeignNode.Function{ slot: slot })
+                    if d.format_is_literal() {
+                        continue
+                    }
+                }
+            }
+        } else {
+            for k, name in ["cleanup", "clone", "==", "<", "hash"] {
+                let has: bool
+                match k {
+                    0, 1 => has = d.drops
+                    2 => has = (d.std_ifaces & EQUALITY_IFACE) != 0
+                    3 => has = (d.std_ifaces & ORDER_IFACE) != 0
+                    _ => has = (d.std_ifaces & HASH_BOUND) != 0
+                }
+                if !has {
+                    continue
+                }
+                let slot: ?u32
+                if k == 2 {
+                    slot = input.c_reach_comparison(checked::Type.of_named(i), ast::Operator.Eq)
+                } else if k == 3 {
+                    slot = input.c_reach_comparison(checked::Type.of_named(i), ast::Operator.Lt)
+                } else {
+                    slot = input.c_reach_attached(i, name, src, start, mut gap)
+                }
+                if slot != null {
+                    pending->push(ForeignNode.Function{ slot: slot })
+                }
+            }
+        }
+        for a in t.args {
+            add_c_reach_type(a, mut pending, formatted)
+        }
+        for f in t.fields {
+            add_c_reach_type(f.type, mut pending, formatted)
+        }
+        let variants: ?List<Variant> = t.variants
+        if variants != null {
+            for v in variants {
+                for f in v.fields {
+                    add_c_reach_type(f.type, mut pending, formatted)
+                }
+            }
+        }
+    }
+    if gap != null {
+        return ForeignMarkReach.Gap{ gap: own gap }
+    }
+    return ForeignMarkReach.DoesNotReach
+}
+
+// zig: tables.zig:Table.findAttached
+fn (input: BodyInput).c_reach_attached(
+    i: u32,
+    name: String,
+    src: diag::Source,
+    start: u32,
+    gap: mut ?CheckGap,
+) ?u32 {
+    let decl: u32 = input.types.row(i).decl(i)
+    for callee in input.attached {
+        if callee.owner == decl && callee.short == name {
+            return callee.slot
+        }
+    }
+    let prefix: ?Prefix = input.types.installed()
+    if prefix != null && input.types.row(decl).src.in_std() {
+        let s: ?u32!RowError = prefix.attached_slot(decl, name)
+        if s.error != null {
+            gap.* = unported("zig:tables.zig:Table.findAttached", src, start)
+            return null
+        }
+        return s
+    }
+    return null
+}
+
+// zig: declared_operators.zig:comparison
+fn (input: BodyInput).c_reach_comparison(t: checked::Type, op: ast::Operator) ?u32 {
+    let key: EngineOperatorKey = input.types.operator_key(op, t, t)
+    let local: ?usize = input.types.find_operator_key(input.operators, key)
+    if local != null {
+        return input.operators[local].callee.slot
+    }
+    let installed: ?usize = input.types.find_operator_key(input.installed_operators, key)
+    if installed != null {
+        return input.installed_operators[installed].callee.slot
+    }
+    return null
+}
+
+// zig: c_reach.zig:fixFor
+fn c_mark_fix(word: String) String {
+    return "remove `#c(${word})`; it goes only on a function or test that can reach a `c::` call or `ptr::call`"
+}
+
+// zig: c_reach.zig:removeMark
+fn remove_c_mark(
+    src: diag::Source,
+    at: u32,
+    message: String,
+    fix: String,
+    diags: mut diag::DiagnosticList,
+) {
+    let line: u32 = src.line_col(at).line
+    let start: u32 = src.line_starts[usize(line - 1)]
+    let end: u32
+    if usize(line) < src.line_starts.len() {
+        end = src.line_starts[usize(line)]
+    } else {
+        end = u32(src.text.len())
+    }
+    let span: [2]u32 = [start, end]
+    let pieces = List<diag::Piece>.from([diag::Piece{ start: span[0], end: span[1], text: "", .. }])
+    diags->add_edit(src, at, "c-call-mark", message.clone(), fix.clone(), own pieces)
+}
+
+// zig: c_reach.zig:report
+fn (r: ForeignReachRoot).report(u: Unit, f: ast::Fn, diags: mut diag::DiagnosticList) {
+    let word: String = r.word
+    let message = "`${own_spelling(u.src, r.label)}` has `#c(${word})`, but reaches no C call"
+    let fix: String = c_mark_fix(word)
+    for m in f.marks {
+        if m.c_call(u.src) == r.mark {
+            remove_c_mark(u.src, m.start, message, fix, mut diags)
+            return
+        }
+    }
+    diags->add(u.src, f.name.start, "c-call-mark", own message, own fix)
+}
+
+fn c_mark_word(mark: ast::CcallMark) String {
+    match mark {
+        ast::CcallMark.NeverBlocks => return "never_blocks"
+        ast::CcallMark.Blocks => return "blocks"
+        ast::CcallMark.ThreadBound => return "thread_bound"
+    }
+}

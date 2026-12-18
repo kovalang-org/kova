@@ -70,6 +70,7 @@ pub fn check_package<Observer>(
     io: std::Io,
 ) ?CheckGap!RowError {
     var declared: Declared = try collect_scopes(units, request, prefix, mut diags)
+    expand_twins(mut units, mut diags)
     let first_slot = u32(try prefix.count(std_assets::PrefixSection.Signatures))
     image.prefix = first_slot
     if image.keep {
@@ -80,7 +81,6 @@ pub fn check_package<Observer>(
     let decl_gap: ?CheckGap = try declaration_gap(
         mut units,
         types.installed(),
-        image.keep,
         mut diags,
         mut cross_constants,
         mut inventory,
@@ -109,12 +109,12 @@ pub fn check_package<Observer>(
         units,
         first_slot,
         request.packages,
-        image.keep,
         mut declared,
         mut types,
         mut diags,
         mut inventory,
         mut signatures,
+        io,
     )
     if function_refusal != null {
         return function_refusal
@@ -130,6 +130,17 @@ pub fn check_package<Observer>(
     )
     if interfaces.gap != null {
         return interfaces.gap.clone()
+    }
+    let transport_gap: ?CheckGap = try check_c_transports(
+        units,
+        mut types,
+        request.packages,
+        signatures.functions.jobs,
+        interfaces,
+        mut diags,
+    )
+    if transport_gap != null {
+        return transport_gap
     }
     mem::swap(mut declared.header, mut unbound)
     let functions: PackageFunctions = own signatures.functions
@@ -163,7 +174,8 @@ pub fn check_package<Observer>(
     }
     var workspace = BodyWorkspace.new()
     workspace.recursive = env::get("KOVA_SELFHOST_CHECKER", io) == "recursive"
-    if workspace.recursive {
+    let defaults: bool = input.has_source_defaults()
+    if workspace.recursive || defaults {
         input.units = units.clone()
         input.file_scopes = declared.files.clone()
     }
@@ -184,6 +196,24 @@ pub fn check_package<Observer>(
         return constant_gap
     }
     try input->index_constants(units, constants)
+    if declared.length_sources != null {
+        for slot in declared.length_sources.used.items() {
+            if slot >= input.consts.frozen {
+                input.consts.rows[usize(slot - input.consts.frozen)].used = true
+            }
+        }
+        declared.length_sources = null
+    }
+    if defaults {
+        let gap: ?CheckGap = try input->check_package_defaults(
+            mut unbound,
+            mut diags,
+            mut inventory,
+        )
+        if gap != null {
+            return gap
+        }
+    }
     // zig: checker.zig:checkImpl
     // Only the errors pass continues into bodies after declaration errors.
     declarations(mut observer, diags.items)
@@ -194,12 +224,16 @@ pub fn check_package<Observer>(
     var function_scope: ?usize = null
     var typing = List<CheckGap>.new()
     var reach = ErrorReach{ .. }
+    var marks = ForeignReachGraph{ .. }
+    // Declaration errors can hide calls in any function or test.
+    let declarations_erred: bool = has_error(diags.items)
+    let c_marked: bool = package_has_c_mark(functions.jobs, units)
     for job in functions.jobs {
         let k: usize = job.unit
         if unit != k {
             unit = k
             let u: Unit = units[k]
-            u.file_context(declared.files[k], u32(k), mut input, mut unbound)
+            declared.files[k].file_context(u, u32(k), mut input, mut unbound)
             if function_scope == null || !same_function_scope(u.src, units[function_scope].src) {
                 module_functions(
                     u.src,
@@ -256,6 +290,9 @@ pub fn check_package<Observer>(
         }
         let first_expr: u32 = image.module.bodies.expr_count()
         let first_stmt: u32 = image.module.bodies.stmt_count()
+        if c_marked {
+            workspace.seal.c_edges = ForeignEdges{ .. }
+        }
         let r: BodyOutcome!BodyError = workspace->check_deferred(
             mut image.module.bodies,
             mut units[k].src,
@@ -310,19 +347,39 @@ pub fn check_package<Observer>(
             BodyOutcome.Published => {
                 errors_end = diags.items.len()
                 authority->observe(workspace, input, job)
-                if (
-                    workspace.c_mark != null
-                    && image.module.bodies.body(outcome.body).foreign_call == null
-                ) {
-                    let gap: CheckGap = CheckGap.of(
-                        src,
-                        job.span.start,
-                        "C mark reachability without a direct C call",
-                    )
-                    if inventory->stop(gap, "C mark and dependent checks") {
-                        return gap
+                if c_marked {
+                    let body: checked::Body = image.module.bodies.body(outcome.body)
+                    let edges: ?ForeignEdges
+                    if body.facts != null && workspace.seal.c_edges != null {
+                        var sealed: ForeignEdges = workspace.seal.c_edges.clone()
+                        for t in image.module.bodies.type_run(body.formats) {
+                            sealed.formatted->push(t)
+                        }
+                        edges = own sealed
+                    } else {
+                        edges = null
                     }
-                    continue
+                    // In check-only mode the next body reuses this store.
+                    // Capture hasCall before losing its anonymous functions.
+                    let kept: ?checked::BodyId
+                    if image.keep {
+                        kept = outcome.body
+                    } else {
+                        kept = null
+                    }
+                    marks->finish(
+                        job,
+                        units[k].file.decls[job.decl],
+                        src,
+                        input.name,
+                        ForeignReachBody{
+                            edges: edges,
+                            body: kept,
+                            direct: kept == null && has_c_call(image.module.bodies, outcome.body),
+                            erred: declarations_erred || body.erred,
+                            generic: job.scope.len() != 0,
+                        },
+                    )
                 }
                 if job.is_main {
                     image.main = job.slot
@@ -395,9 +452,17 @@ pub fn check_package<Observer>(
             first_stmt,
             mut used,
             mut authority.function_values,
+            mut input,
         )
     }
     reach.mark(mut diags.items)
+    var mark_gaps = List<CheckGap>.new()
+    marks.validate(input, image.module.bodies, units, mut diags, mut mark_gaps, !inventory.enabled)
+    for gap in mark_gaps {
+        if inventory->stop(gap, "C mark and dependent checks") {
+            return gap.clone()
+        }
+    }
     try input.types.prefix_status()
     let instance_gap: ?CheckGap = declaration_instance_gap(units, input.types, mut inventory)
     if instance_gap != null {
@@ -409,6 +474,7 @@ pub fn check_package<Observer>(
         inventory->unreached("package", "package usage and inferred-type rewrites")
         return null
     }
+    input.fix_callback_type_parameters(units, mut diags)
     authority.warn(units, mut diags)
     check_import_usage(units, declared.files, input.modules, mut diags)
     check_declaration_usage(units, declared.files, mut diags)

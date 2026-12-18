@@ -53,7 +53,11 @@ fn resolve_attachment(
     }
     let short: String = f.name.text(src)
     if row.in_test_file && !is_test_file(src.name) {
-        return attachment_gap("attachment to a test-only type")
+        let site: ?u32 = row.src.declaration_unit()
+        if site == null {
+            return RowError.Malformed
+        }
+        names.modules.test_only_type(src, o.start, row, site, mut diags)
     }
     if row.alias != null {
         diags->add(
@@ -76,7 +80,29 @@ fn resolve_attachment(
         )
         return Attachment{ rejected: true, .. }
     }
-    let args: List<String> = attachment_arguments(text, base.len())
+    let args: List<OperatorParam>
+    if base.len() < text.len() {
+        args = operand_type_params(src, o.start, text[(base.len() + 1)..<(text.len() - 1)])
+    } else {
+        args = List<OperatorParam>.new()
+    }
+    var fresh = List<ast::TypeParam>.new()
+    for arg in args {
+        if !try fresh_attachment_name(arg.name, file, names, types) {
+            continue
+        }
+        var p = ast::TypeParam{
+            name: ast::Name.span(arg.start, arg.start + u32(arg.name.len())),
+            ..
+        }
+        for q in arg.written {
+            p.constraints->push(
+                ast::Path{ start: q.start, text: q.text.clone(), segments: q.segments },
+            )
+        }
+        fresh->push(own p)
+    }
+    let public: bool = f.public && row.public
     let from: SourceRef = row.src
     if !types.operator_home(units, src, id) {
         let home: String
@@ -99,6 +125,8 @@ fn resolve_attachment(
             base,
             home,
             args,
+            fresh,
+            units,
             names,
             mut types,
             mut diags,
@@ -117,26 +145,16 @@ fn resolve_attachment(
         } else {
             message = "`${base}` is generic, so a function attached to it names a type parameter for each of its ${params.len()} after it, as its declaration does"
         }
-        diags->add(src, o.start, "type-arguments", own message, "write `${fix}`")
+        report(mut diags, src, o.start, "type-arguments", own message, "write `${fix}`")
         return Attachment{ decl: id, receiver: decl, scope: attachment_fallback(params, types), .. }
     }
     if args.len() == 0 {
         return Attachment{ decl: id, receiver: decl, .. }
     }
-    var params_here = List<AttachmentParam>.new()
-    var specialised = false
-    for arg in args {
-        let p: AttachmentParam = try attachment_parameter(arg, file, names, types)
-        specialised = specialised || !p.fresh
-        params_here->push(own p)
-    }
     let inherited: List<checked::Type> = List<checked::Type>.from(params)
-    let scope: ?List<Scoped> = attachment_scope(params_here, inherited, src, file, names, mut types)
-    if scope == null {
-        return attachment_gap("attached type parameter names or bounds")
-    }
+    let scope: List<Scoped> = try names.checked_params(units, file, fresh, [], mut types, mut diags)
     let receiver: checked::Type
-    if specialised {
+    if fresh.len() != args.len() {
         let header: String = attachment_header(f, src, base, types.args_text(inherited))
         diags->add(
             src,
@@ -157,6 +175,20 @@ fn resolve_attachment(
         }
         receiver = read
     } else {
+        var e = Exposer{ name: shown_name(f, src), part: "its signature", public: public, .. }
+        let gap: ?CheckGap = try names.constrain(
+            units,
+            file,
+            fresh,
+            scope,
+            mut e,
+            mut types,
+            mut diags,
+        )
+        if gap != null {
+            return attachment_gap(gap.reason.clone())
+        }
+        inherit_constraints(units, src, base, scope, inherited, fresh, mut types, mut diags)
         receiver = types->instance(id, generic_scope_types(scope))
     }
     if receiver == checked::ERR {
@@ -165,27 +197,8 @@ fn resolve_attachment(
     return Attachment{ decl: id, receiver: receiver, scope: own scope, .. }
 }
 
-struct AttachmentParam {
-    name: String,
-    bound: String,
-    fresh: bool,
-}
-
-fn attachment_parameter(
-    arg: String,
-    file: u32,
-    names: Declared,
-    types: TypeStore,
-) AttachmentParam!RowError {
-    let colon: usize = arg.index_of(": ") ?? arg.len()
-    let name: String = arg[..<colon]
-    let bound: String
-    if colon == arg.len() {
-        bound = ""
-    } else {
-        bound = arg[(colon + 2)..].clone()
-    }
-    let fresh: bool = (
+fn fresh_attachment_name(name: String, file: u32, names: Declared, types: TypeStore) bool!RowError {
+    return (
         !name.contains(":")
         && !name.contains("<")
         && !name.contains(">")
@@ -197,103 +210,12 @@ fn attachment_parameter(
         && !is_builtin_name(name)
         && (try names.lookup(types.installed(), file, name)) == null
     )
-    return AttachmentParam{ name: name.clone(), bound: own bound, fresh: fresh }
-}
-
-// These are declarations of type parameters, not a written type's argument
-// list. The reference splits the header spelling on commas before deciding
-// whether this is a specialisation, including commas inside concrete types.
-fn attachment_arguments(text: String, base: usize) List<String> {
-    var args = List<String>.new()
-    if base + 1 < text.len() {
-        for arg in text[(base + 1)..<(text.len() - 1)].split(", ") {
-            args->push(arg.clone())
-        }
-    }
-    return args
 }
 
 fn attachment_fallback(params: []checked::Type, types: TypeStore) List<Scoped> {
     var scope = List<Scoped>.new()
     for t in params {
         scope->push(Scoped{ name: types.row(generic_parameter_index(t)).name.clone(), type: t })
-    }
-    return scope
-}
-
-fn attachment_scope(
-    written: []AttachmentParam,
-    inherited: []checked::Type,
-    src: diag::Source,
-    file: u32,
-    names: Declared,
-    types: mut TypeStore,
-) ?List<Scoped> {
-    var scope = List<Scoped>.new()
-    var seen = Set<String>.new()
-    for k, p in written {
-        if !p.fresh {
-            continue
-        }
-        if !plain_type_name(p.name) || seen.contains(p.name) {
-            return null
-        }
-        seen->add(p.name.clone())
-        var numeric: u8 = numeric_constraint(p.bound)
-        var ifaces: u8 = compiler_interface_bound(p.bound)
-        var is_error: bool = p.bound == "std::Error"
-        if (
-            p.bound != ""
-            && (
-                (numeric == 0 && ifaces == 0 && !is_error)
-                || !(src.in_std || names.imported(file, "std"))
-            )
-        ) {
-            return null
-        }
-        if k < inherited.len() {
-            let parent: TypeRow = types.row(generic_parameter_index(inherited[k]))
-            if parent.constraints.len() != 0 || parent.lanes != null || parent.constraint_error {
-                return null
-            }
-            if (
-                (numeric & parent.numeric) != 0
-                || (ifaces & parent.std_ifaces) != 0
-                || (is_error && parent.is_error)
-            ) {
-                return null
-            }
-            numeric |= parent.numeric
-            ifaces |= parent.std_ifaces
-            is_error = is_error || parent.is_error
-        }
-        if numeric != 0 {
-            if (
-                is_error
-                || numeric == (INTEGER_BOUND | FLOAT_BOUND)
-                || (numeric == FLOAT_BOUND && (ifaces & HASH_BOUND) != 0)
-            ) {
-                return null
-            }
-            ifaces |= EQUALITY_IFACE | ORDER_IFACE
-            if numeric == INTEGER_BOUND {
-                ifaces |= HASH_BOUND
-            }
-        }
-        let t: checked::Type = types->append(
-            TypeRow{
-                name: p.name.clone(),
-                src: SourceRef.File{ index: file },
-                in_test_file: is_test_file(src.name),
-                is_error: is_error,
-                param: true,
-                open: true,
-                std_ifaces: ifaces,
-                numeric: numeric,
-                ..
-            },
-        )
-        scope->push(Scoped{ name: p.name.clone(), type: t })
     }
     return scope
 }
@@ -305,19 +227,13 @@ fn foreign_attachment(
     o: ast::Name,
     base: String,
     home: String,
-    args: []String,
+    args: []OperatorParam,
+    fresh: []ast::TypeParam,
+    units: []Unit,
     names: Declared,
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) Attachment!RowError {
-    var params = List<AttachmentParam>.new()
-    for arg in args {
-        params->push(try attachment_parameter(arg, file, names, types))
-    }
-    let scope: ?List<Scoped> = attachment_scope(params, [], src, file, names, mut types)
-    if scope == null {
-        return attachment_gap("foreign attachment type parameter names or bounds")
-    }
     let short: String = f.name.text(src)
     var shown: String = base.clone()
     let sep: ?usize = base.index_of("::")
@@ -327,7 +243,19 @@ fn foreign_attachment(
             shown = bare.clone()
         }
     }
-    let fix: String = plain_attachment_fix(f, src, shown, params, true)
+    var bare: String = shown.clone()
+    for i, arg in args {
+        if i == 0 {
+            bare->append("<")
+        } else {
+            bare->append(", ")
+        }
+        bare->append(arg.name)
+    }
+    if args.len() != 0 {
+        bare->append(">")
+    }
+    let fix: String = plain_attachment_fix(f, src, bare, fresh)
     diags->add(
         src,
         o.start,
@@ -335,6 +263,12 @@ fn foreign_attachment(
         "`${shown}` is a type of `${home}`, and only `${home}` attaches functions to it: `x.${short}()` resolves to the module that declares the type of `x`",
         "write a plain function: `${fix}`",
     )
+    let scope: List<Scoped> = try names.checked_params(units, file, fresh, [], mut types, mut diags)
+    var e = Exposer{ name: shown_name(f, src), part: "its signature", public: false, .. }
+    let gap: ?CheckGap = try names.constrain(units, file, fresh, scope, mut e, mut types, mut diags)
+    if gap != null {
+        return attachment_gap(gap.reason.clone())
+    }
     return Attachment{ scope: own scope, rejected: true, .. }
 }
 
@@ -375,18 +309,20 @@ fn missing_attachment(
         || text.contains("::")
         || text.starts_with("?")
     ) {
-        var params = List<AttachmentParam>.new()
+        var params = List<ast::TypeParam>.new()
         if text.starts_with("?") {
             var item: String = text[1..].clone()
             if item.starts_with("(") && item.ends_with(")") {
                 item = item[1..<(item.len() - 1)].clone()
             }
-            let p: AttachmentParam = try attachment_parameter(item, file, names, types)
-            if p.fresh && plain_type_name(p.name) {
-                params->push(AttachmentParam{ name: p.name.clone(), bound: "", fresh: true })
+            if try fresh_attachment_name(item, file, names, types) && plain_type_name(item) {
+                let start: u32 = operator_name_in(src.text, o.start, item)
+                params->push(
+                    ast::TypeParam{ name: ast::Name.span(start, start + u32(item.len())), .. },
+                )
             }
         }
-        let fix: String = plain_attachment_fix(f, src, text, params, false)
+        let fix: String = plain_attachment_fix(f, src, null, params)
         diags->add(
             src,
             o.start,
@@ -429,7 +365,7 @@ fn missing_attachment(
             own fix,
         )
     } else {
-        let fix: String = plain_attachment_fix(f, src, text, [], false)
+        let fix: String = plain_attachment_fix(f, src, null, [])
         diags->add(
             src,
             o.start,
@@ -463,43 +399,20 @@ fn attachment_header(f: ast::Fn, src: diag::Source, base: String, args: String) 
 fn plain_attachment_fix(
     f: ast::Fn,
     src: diag::Source,
-    base: String,
-    params: []AttachmentParam,
-    rewrite_receiver: bool,
+    receiver: ?String,
+    fresh: []ast::TypeParam,
 ) String {
     var rendering: diag::Source = src.clone()
     var h = ast::FnHeader.of(f, src)
     h.owner = null
     h.value = null
     h.params = f.params.clone()
-    var bare: String = base.clone()
-    h.type_params->clear()
-    for k, p in params {
-        if k == 0 {
-            bare->append("<")
-        } else {
-            bare->append(", ")
-        }
-        bare->append(p.name)
-        if p.fresh {
-            var written: String = p.name.clone()
-            if p.bound != "" {
-                written->append(": ${p.bound}")
-            }
-            let spelling: diag::Spelling = rendering->synthesize_spelling(written)
-            h.type_params->push(
-                ast::TypeParam{ name: ast::Name{ start: 0, spelling: spelling }, .. },
-            )
-        }
-    }
+    h.type_params = fresh.clone()
     for p in f.type_params {
         h.type_params->push(p.clone())
     }
-    if params.len() != 0 {
-        bare->append(">")
-    }
-    if f.on_value && rewrite_receiver {
-        h.params[0].type_name.spelling = rendering->synthesize_spelling(bare)
+    if f.on_value && receiver != null {
+        h.params[0].type_name.spelling = rendering->synthesize_spelling(receiver)
     }
     return h.render(rendering)
 }
@@ -553,4 +466,126 @@ fn reserved_copy_method(
         "the compiler writes `clone`, and `copy` is no function, so a function attached to ${kind} can't be named `${name}`",
         "rename it, or remove it: plain data is copied without a word, and `${value_name(row.name)}.clone()` copies any other value",
     )
+}
+
+// zig: numeric.zig:Numeric.name
+fn numeric_bound_name(tag: usize) String {
+    return NUMERIC_NAMES[tag].clone()
+}
+
+// zig: interfaces.zig:StdIface.name
+fn std_bound_name(tag: usize) String {
+    return STD_TAG_NAMES[tag].clone()
+}
+
+// zig: generics.zig:inheritConstraints
+fn inherit_constraints(
+    units: []Unit,
+    src: diag::Source,
+    base: String,
+    scope: []Scoped,
+    params: []checked::Type,
+    fresh: []ast::TypeParam,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    for i, x in scope {
+        let n: ast::TypeParam = fresh[i]
+        let at: ?u32 = x.type.named_index()
+        let parent: ?u32 = params[i].named_index()
+        if at == null || parent == null {
+            panic("a named type parameter")
+        }
+        var mine: TypeRow = types.row(at).clone()
+        let theirs: TypeRow = types.row(parent)
+        mine.is_error = mine.is_error || theirs.is_error
+        let implied: bool = mine.numeric != 0
+        for tag in 0..<NUMERIC_NAMES.len() {
+            if (mine.numeric & theirs.numeric & (1 << u8(tag))) != 0 {
+                let name: String = numeric_bound_name(tag)
+                var start: u32 = n.name.start
+                for q in n.constraints {
+                    if q.text == name {
+                        start = q.start
+                        break
+                    }
+                }
+                report(
+                    mut diags,
+                    src,
+                    start,
+                    "inherited-constraint",
+                    "`${x.name}` is constrained by `${name}` already, on `${base}`'s declaration, and a function attached to it has the type's constraints without repeating them",
+                    "remove `${name}` here; a constraint written here adds one the type doesn't have",
+                )
+            }
+        }
+        mine.numeric |= theirs.numeric
+        for tag in 0..<STD_IFACES {
+            let bit: u8 = 1 << u8(tag)
+            if (mine.std_ifaces & theirs.std_ifaces & bit) == 0 || (implied && bit != ANY_THREAD) {
+                continue
+            }
+            let name: String = std_bound_name(tag)
+            var written: ?u32 = null
+            for q in n.constraints {
+                if q.text == name {
+                    written = q.start
+                    break
+                }
+            }
+            if written == null && bit == ANY_THREAD && !implied {
+                continue
+            }
+            report(
+                mut diags,
+                src,
+                written ?? n.name.start,
+                "inherited-constraint",
+                "`${x.name}` is constrained by `${name}` already, on `${base}`'s declaration, and a function attached to it has the type's constraints without repeating them",
+                "remove `${name}` here; a constraint written here adds one the type doesn't have",
+            )
+        }
+        mine.std_ifaces |= theirs.std_ifaces
+        if theirs.constraints.len() != 0 {
+            var all: List<u32> = theirs.constraints.clone()
+            for c in mine.constraints {
+                for k in theirs.constraints {
+                    if !types.reaches(k, c) {
+                        continue
+                    }
+                    let constraint: TypeRow = types.row(c)
+                    let name: String = constraint.spelled_in(src, units)
+                    var start: u32 = n.name.start
+                    for q in n.constraints {
+                        if q.text == name {
+                            start = q.start
+                            break
+                        }
+                    }
+                    let via: String
+                    if k == c {
+                        via = ""
+                    } else {
+                        via = ", which `${types.row(k).spelled_in(src, units)}` extends"
+                    }
+                    report(
+                        mut diags,
+                        src,
+                        start,
+                        "inherited-constraint",
+                        "`${x.name}` is constrained by `${name}` already, on `${base}`'s declaration${via}, and a function attached to it has the type's constraints without repeating them",
+                        "remove `${name}` here; a constraint written here adds one the type doesn't have",
+                    )
+                    break
+                }
+                if !all.contains(c) {
+                    all->push(c)
+                }
+            }
+            mine.constraints = own all
+            mine.inherited_constraints = u32(theirs.constraints.len())
+        }
+        types->edit(at, own mine)
+    }
 }

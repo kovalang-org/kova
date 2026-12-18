@@ -92,6 +92,7 @@ pub struct BodyInput {
     pub source_modules: List<String> = List<String>.new(),
     pub source_files: List<String> = List<String>.new(),
     pub record_sources: Map<u64, RecordFieldSource> = Map<u64, RecordFieldSource>.new(),
+    field_defaults: PackageDefaults = PackageDefaults{ .. },
     pub modules: Modules = Modules{ .. },
     pub packages: package::Packages = package::Packages{ .. },
     pub scope: FileScope = FileScope{ is_test_file: false, .. },
@@ -1031,8 +1032,13 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     io: std::Io,
 ) BodyOutcome!BodyError {
     w->reset()
+    // A detached declaration scope gets its source slot when bound to the file.
+    // Keep an existing slot: a diagnostic can refer to a different source.
+    if input.scope.source_index == null {
+        input.scope.source_index = source.source_index
+    }
     if !sealable_result_place(input.place, input.result) {
-        w->note_fact_gap("a returned writable place")
+        w->note_fact_gap("zig:facts.zig:Builder.originalPlace")
     }
     let first_diag: usize = diagnostics.items.len()
     let written: ast::Decl = file.decls[decl]
@@ -1062,10 +1068,6 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
             }
             if test_.params.len() != input.params.len() {
                 w.refused = "test parameters without a checked signature"
-                return BodyError.OutsideSlice
-            }
-            if test_.marks.len() != 0 && !admitted_c_mark(test_.marks, source) {
-                w.refused = "a test mark other than a single `#c(never_blocks)`"
                 return BodyError.OutsideSlice
             }
             pending = test_.pending
@@ -1358,20 +1360,8 @@ fn (w: mut BodyWorkspace)->prepare_body(
             if w.iterator_body {
                 try w->iterator_declaration(input, f)
             }
-            if f.place != null {
-                let origin: ?u32 = input.view
-                let result: ?checked::Type = input.result
-                if (
-                    input.place != checked::ResultPlace.Whole
-                    || origin == null
-                    || result == null
-                    || !input.fixed_place_type(result)
-                    || input.type_parameters.len() != 0
-                    || !written_mut(f.params[usize(origin)].mode)
-                ) {
-                    w.refused = "a writable result other than a whole fixed scalar or plain record in a `mut` parameter"
-                    return BodyError.OutsideSlice
-                }
+            if w.recursive {
+                return
             }
             if input.view != null && f.place == null {
                 let result: ?checked::Type = input.result
@@ -1383,15 +1373,12 @@ fn (w: mut BodyWorkspace)->prepare_body(
                         || !input.plain_type(input.params[0])
                         || (input.twin && input.place != checked::ResultPlace.Whole)
                     ) {
-                        w.refused = "a writable twin other than a whole scalar view into a plain record"
+                        w.refused = "zig:twins.zig:returnedPath"
                         return BodyError.OutsideSlice
                     }
                 } else {
                     try w->check_view_result(input)
                 }
-            }
-            if w.recursive {
-                return
             }
             for i, param in decl.value.params {
                 let ty: checked::Type = input.params[i]
@@ -1609,7 +1596,7 @@ fn (w: mut BodyWorkspace)->walk(
                         Completion.Body => {
                             if !w.iterator_body && result != null && error_only(result) {
                                 let at: checked::Loc = w.loc(source, scope.block.end)
-                                w.pending->push(ok_return(mut out, result, null, at))
+                                w.pending->push(ok_return(mut out, result, null, at, input.view))
                             }
                         }
                         _ => {}
@@ -1756,7 +1743,7 @@ fn (w: mut BodyWorkspace)->statement(
                     w.pending->push(checked::Stmt.Ret{ value: null, loc: w.loc(source, r.start) })
                 } else if error_only(result) {
                     let at: checked::Loc = w.loc(source, r.start)
-                    w.pending->push(ok_return(mut out, result, null, at))
+                    w.pending->push(ok_return(mut out, result, null, at, input.view))
                 } else {
                     let t: String = input.type_text(result)
                     diagnostics->add(
@@ -2837,7 +2824,7 @@ fn (w: mut BodyWorkspace)->resume(
             let ty: checked::Type = out.expr(v).type
             if ty.is_union() {
                 if result != null && result.is_union() {
-                    w.refused = "returning a whole result rather than its narrowed success or error"
+                    w.refused = "zig:statements.zig:returnResult"
                     return BodyError.OutsideSlice
                 }
                 try w->need_result_value(source, arena, input, frame.value, ty, mut diagnostics)
@@ -2852,16 +2839,18 @@ fn (w: mut BodyWorkspace)->resume(
                 && ty != result.union_error()
                 && ty != result.union_value()
             ) {
-                w.refused = "returning other than the success or error type of a result"
+                w.refused = "zig:statements.zig:returnMismatch"
                 return BodyError.OutsideSlice
             }
             let k: ?u32 = input.view
+            let failure: bool = result != null && result.is_union() && ty == result.union_error()
+            let success: bool = result != null && result.is_union() && ty == result.union_value()
             var returned: checked::ExprId = v
-            if k != null && ty != checked::ERR && input.result != ty {
-                w.refused = "a returned value whose type does not match the `in` result"
+            if k != null && ty != checked::ERR && result != ty && !failure && !success {
+                w.refused = "zig:statements.zig:checkReturn"
                 return BodyError.OutsideSlice
             }
-            if k != null && input.place == checked::ResultPlace.Whole && !input.twin {
+            if k != null && !failure && input.place != checked::ResultPlace.None && !input.twin {
                 returned = try w->place_return(
                     mut out,
                     source,
@@ -2872,7 +2861,7 @@ fn (w: mut BodyWorkspace)->resume(
                     k,
                     mut diagnostics,
                 )
-            } else if k != null && (input.paired_view || !input.types.primitive(ty)) {
+            } else if k != null && !failure && (input.paired_view || input.types.view_type_in(ty)) {
                 if own_mark(arena, frame.value) != null {
                     w.refused = "`own` before the value a view's `return` gives"
                     return BodyError.OutsideSlice
@@ -2909,13 +2898,6 @@ fn (w: mut BodyWorkspace)->resume(
                 }
                 try w->move_into_place(mut out, source, arena, input, taken, v, mut diagnostics)
             }
-            // A return from an `in` signature has a borrowed delivery even
-            // when the primitive it gives needs no lifetime check.
-            if k != null && out.expr(returned).type != checked::ERR {
-                var row: checked::Expr = out.expr(returned)
-                row.intent.output = checked::OutputIntent.Borrow
-                out->set_expr(returned, row)
-            }
             // A `return` of a value that failed is left out of the tree, as
             // is one of the address of a place that ends with the function.
             if (
@@ -2923,25 +2905,23 @@ fn (w: mut BodyWorkspace)->resume(
                 && !w.returned_address(source, arena, input, frame.value, mut diagnostics)
             ) {
                 let loc: checked::Loc = w.loc(source, frame.span.start)
-                if result != null && result.is_union() && result.union_value() == ty {
-                    let ok: checked::Stmt = ok_return(mut out, result, v, loc)
-                    w->append(base, ok)
-                } else if (
-                    result != null
-                    && result.is_union()
-                    && ty == result.union_error()
-                    && (input.scalar_result(result) || input.by_value(result))
-                ) {
+                if success && result != null {
+                    w->append(base, ok_return(mut out, result, returned, loc, k))
+                } else if failure && result != null {
+                    if k == null && !input.scalar_result(result) && !input.by_value(result) {
+                        w.refused = "zig:statements.zig:checkReturn"
+                        return BodyError.OutsideSlice
+                    }
                     let fail: checked::ExprId = out->add_expr(
                         checked::Expr{
                             type: result,
-                            kind: checked::ExprKind.Fail{ operand: v },
+                            kind: checked::ExprKind.Fail{ operand: returned },
                             ..
                         },
                     )
-                    w->append(base, checked::Stmt.Ret{ value: fail, loc: loc })
+                    w->append(base, checked_return_edge(mut out, k, loc, fail))
                 } else {
-                    w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
+                    w->append(base, checked_return_edge(mut out, k, loc, returned))
                 }
             }
             // A `return` of an error leaves as a `try` does: its drop discards.
@@ -4351,6 +4331,7 @@ fn (w: mut BodyWorkspace)->warn_unused(
             if (
                 l.writes == 0
                 && input.fixed_by == null
+                && l.type != checked::ERR
                 && !(input.place != checked::ResultPlace.None && input.view == u32(i))
             ) {
                 let t: String = input.type_text(l.type)
@@ -4363,6 +4344,8 @@ fn (w: mut BodyWorkspace)->warn_unused(
                         args = ""
                     }
                     fix = "declare it on a read-only value, with a dot: `fn (${name}: ${t}).${source.spelling(receiver)}(${args})`, and call it with `.`"
+                } else if w.c_mark == ast::CcallMark.Blocks && input.types.is_func(l.type) {
+                    fix = "take `${name}: own ${t}` and pass a declared function without `mut`"
                 } else {
                     fix = "take it read-only: `${name}: ${t}`, and pass it without `mut`"
                 }
@@ -4727,10 +4710,36 @@ fn ok_return(
     result: checked::Type,
     success: ?checked::ExprId,
     at: checked::Loc,
+    view: ?u32,
 ) checked::Stmt {
     let value: checked::ExprId = out->add_expr(
         checked::Expr{ type: result, kind: checked::ExprKind.Ok{ operand: success }, .. },
     )
+    return checked_return_edge(mut out, view, at, value)
+}
+
+// zig: statements.zig:checkedReturnEdge
+fn checked_return_edge(
+    out: mut checked::Bodies,
+    view: ?u32,
+    at: checked::Loc,
+    value: checked::ExprId,
+) checked::Stmt {
+    if view != null {
+        var row: checked::Expr = out.expr(value)
+        match row.kind {
+            checked::ExprKind.Fail => row.intent.output = checked::OutputIntent.ByValue
+            checked::ExprKind.Ok => row.intent.output = checked::OutputIntent.BorrowSuccess
+            _ => {
+                if row.type.is_union() {
+                    row.intent.output = checked::OutputIntent.Forward
+                } else {
+                    row.intent.output = checked::OutputIntent.Borrow
+                }
+            }
+        }
+        out->set_expr(value, row)
+    }
     return checked::Stmt.Ret{ value: value, loc: at }
 }
 

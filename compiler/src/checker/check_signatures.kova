@@ -13,6 +13,10 @@ struct FunctionAdmission {
     scope: List<Scoped> = List<Scoped>.new(),
     owner_type: ?checked::Type = null,
     owner_count: usize = 0,
+    shape_error: bool = false,
+    view_error: bool = false,
+    misdeclared: bool = false,
+    single_type_params: List<SingleTypeParam> = List<SingleTypeParam>.new(),
     callee: ?Callee = null,
     reason: String = "",
     rejected: bool = false,
@@ -30,21 +34,18 @@ fn check_function_signature(
     f: ast::Fn,
     is_main: bool,
     slot: u32,
-    native: bool,
     partial: bool,
     packages: package::Packages,
     names: mut Declared,
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
+    io: std::Io,
 ) FunctionAdmission!RowError {
     // Writable twins share a body and require adjacent slots in the declaration table.
-    if f.also_mut(src) != null && !f.synthetic_twin {
-        return unported_signature("zig:twins.zig:expand")
-    }
     if f.synthetic_twin {
         return unported_signature("zig:twins.zig:signature")
     }
-    let gap: ?String = function_gap(src, f, native)
+    let gap: ?String = function_gap(src, f)
     if gap != null {
         return unported_signature(gap.clone())
     }
@@ -227,12 +228,6 @@ fn check_function_signature(
     if !is_main && sig.ret == checked::ERR && !poison {
         return unported_signature("zig:declarations.zig:resolveOver")
     }
-    if written_owner == null {
-        let type_gap: ?String = sig.generic_signature_gap(scope, types)
-        if type_gap != null {
-            return unported_signature(type_gap.clone())
-        }
-    }
     if (
         is_main
         && !is_test_file(src.name)
@@ -240,26 +235,67 @@ fn check_function_signature(
     ) {
         return unported_signature("zig:declarations.zig:checkMain")
     }
+    var misdeclared = false
+    // A free function taking this module's value first must be declared
+    // on it, unless it is already declared on another type as a constructor.
     if sig.params.len() != 0 && !f.on_value && operator == null && f.exported == null {
-        let receiver: ?u32 = local_receiver(sig.params[0].type, src, units, types)
+        let t: checked::Type = sig.params[0].type
+        let i: ?u32 = t.named_index()
         if (
-            (receiver != null && written_owner == null)
-            || (owner != null && sig.params[0].type == receiver_type)
+            i != null
+            && types.capability(t) == null
+            && types.attachable_auto(i, src, units, generic_scope_types(scope))
+            && (written_owner == null || owner == types.row(i).decl(i))
         ) {
-            return unported_signature("zig:declarations.zig:collect")
+            let first: String = f.params[0].type_name.text(src)
+            let named: ?u32 = try names.types.type_index(
+                types.installed(),
+                names.modules,
+                src,
+                names.files[usize(file)],
+                first,
+            )
+            let name: String = types.row(i).line_type(types)
+            var receiver: String = first.clone()
+            if named != null && types.row(named).alias != null {
+                receiver = name.clone()
+            }
+            var result: ?String = null
+            let ret: ?checked::Type = sig.ret
+            if ret != null && f.view == null && f.place == null && !f.iterator_ {
+                var made: checked::Type = ret
+                if made.is_union() {
+                    made = made.union_value()
+                }
+                let r: ?u32 = made.named_index()
+                if (
+                    r != null
+                    && r != i
+                    && types.attachable_auto(r, src, units, generic_scope_types(scope))
+                ) {
+                    result = types.row(r).line_type(types)
+                }
+            }
+            must_attach(units, src, f, name, receiver, result, mut diags, io)
+            misdeclared = true
         }
     }
-    if resolved.c_call_mark == ast::CcallMark.Blocks {
-        let label: String
-        if written_owner != null {
-            label = "${written_owner.text(src)}.${f.name.text(src)}"
-        } else {
-            label = f.name.text(src).clone()
-        }
-        if !sig.check_blocks_signature(f, src, label, types, mut diags) {
-            return unported_signature("zig:declarations.zig:checkBlocksTransport")
-        }
+    let import_std: String
+    if names.imported(file, "std") {
+        import_std = ""
+    } else {
+        import_std = ", with `import std` at the top of the file"
     }
+    let hints: List<SingleTypeParam> = try used_once(
+        units,
+        types,
+        src,
+        f,
+        sig,
+        scope,
+        import_std,
+        mut diags,
+    )
     if public {
         try e->signature(f, file, units, names, types, mut diags)
     }
@@ -267,6 +303,10 @@ fn check_function_signature(
         scope: scope.clone(),
         owner_type: receiver_type,
         owner_count: owner_count,
+        shape_error: resolved.shape_error,
+        view_error: resolved.view_error,
+        misdeclared: misdeclared,
+        single_type_params: own hints,
         callee: Callee{
             slot: slot,
             types: own resolved.types,
@@ -291,13 +331,9 @@ fn check_function_signature(
     }
 }
 
-fn function_gap(src: diag::Source, f: ast::Fn, native: bool) ?String {
+fn function_gap(src: diag::Source, f: ast::Fn) ?String {
     if f.bodyless || f.local != null {
         return "zig:declarations.zig:collect"
-    }
-    let mark: ?ast::CcallMark = ast::CcallMark.of(f.marks, src)
-    if native && mark != null && mark != ast::CcallMark.NeverBlocks {
-        return "blocking C marks in the native package image"
     }
     let name: String = f.name.text(src)
     if (
@@ -313,71 +349,44 @@ fn function_gap(src: diag::Source, f: ast::Fn, native: bool) ?String {
     return null
 }
 
-// `blocks` checks the same thread transport as `spawn`. This path has no
-// native image: a checked declaration does not yet lower a pool handoff.
-fn (sig: SignatureTypes).check_blocks_signature(
-    f: ast::Fn,
+// zig: declarations.zig:collect.Own.attachable
+fn (types: TypeStore).attachable_auto(
+    i: u32,
     src: diag::Source,
-    label: String,
-    types: TypeStore,
-    diags: mut diag::DiagnosticList,
+    units: []Unit,
+    params: []checked::Type,
 ) bool {
-    for i, p in sig.params {
-        if types.capability(p.type) == "std::Io" {
-            diags->add(
-                src,
-                p.start,
-                "blocks-io",
-                "`${label}` can run on another thread under `#c(blocks)`, so it can't take `${p.name}: std::Io`",
-                "use `#c(thread_bound)` to keep the C work on the caller's thread, or use `std::Io` in the caller and put the C work in a separate `#c(blocks)` function",
-            )
-            continue
-        }
-        if f.exported == null && !p.owned && !p.writable && types.is_func(p.type) {
-            let what: String
-            if i == 0 && f.on_value {
-                what = "receiver"
-            } else {
-                what = "parameter"
-            }
-            let written: String = f.params[i].type_name.text(src)
-            diags->add(
-                src,
-                p.start,
-                "blocks-callback",
-                "`${label}`'s ${what} `${p.name}` goes to another thread under `#c(blocks)`, but the callback may borrow values tied to the caller's thread",
-                "use `#c(thread_bound)` to keep the C work on the caller's thread, or take `${p.name}: own ${written}` and pass a declared function at each call",
-            )
-        }
-        if types.task_thread_bound(p.type) != null {
-            return false
-        }
-    }
-    let ret: ?checked::Type = sig.ret
-    return ret == null || types.task_thread_bound(ret.base()) == null
-}
-
-// The nominal declarations admitted here are non-generic structs and enums.
-fn local_receiver(t: checked::Type, src: diag::Source, units: []Unit, types: TypeStore) ?u32 {
-    let i: ?u32 = t.named_index()
-    if i == null || i < types.frozen_len() || types.capability(t) != null {
-        return null
-    }
     let row: TypeRow = types.row(i)
-    if row.declared_name == null || row.generic != null || row.iface != null || row.alias != null {
-        return null
+    if (
+        row.param
+        || row.iface != null
+        || row.func != null
+        || row.c_record != null
+        || row.array != null
+        || row.pointer
+    ) {
+        return false
     }
     let from: SourceRef = row.src
     match from {
         SourceRef.File => {
-            let other: diag::Source = units[usize(from.index)].src
-            if same_module(src, other) && (is_test_file(src.name) || !is_test_file(other.name)) {
-                return i
-            }
+            return same_module(units[usize(from.index)].src, src) && same_type_set(row.args, params)
         }
-        _ => {}
+        _ => return false
     }
-    return null
+}
+
+// zig: declarations.zig:sameSet
+fn same_type_set(a: []checked::Type, b: []checked::Type) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for k, t in a {
+        if !b.contains(t) || a[..<k].contains(t) {
+            return false
+        }
+    }
+    return true
 }
 
 // Check the declaration even when the body does not read its capability.
@@ -729,6 +738,10 @@ struct PackageJob {
     scope: List<Scoped> = List<Scoped>.new(),
     owner_type: ?checked::Type = null,
     owner_count: usize = 0,
+    shape_error: bool = false,
+    view_error: bool = false,
+    misdeclared: bool = false,
+    single_type_params: List<SingleTypeParam> = List<SingleTypeParam>.new(),
     unit: usize,
     decl: usize,
     span: checked::Span,
@@ -771,12 +784,12 @@ fn collect_package_signatures(
     units: []Unit,
     first_slot: u32,
     packages: package::Packages,
-    native: bool,
     declared: mut Declared,
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
     admitted: mut PackageSignatures,
+    io: std::Io,
 ) ?CheckGap!RowError {
     let first_type: u32 = types.published_len()
     var jobs = List<PackageJob>.new()
@@ -791,10 +804,7 @@ fn collect_package_signatures(
     var operators = List<DeclaredOperator>.new()
     var methods = Set<String>.new()
     var exports = Map<String, ExportSite>.new()
-    let header_gap: ?String = seed_header_types(units, types, packages, mut exports, mut diags)
-    if header_gap != null {
-        return unported(header_gap.clone(), units[0].src, 0)
-    }
+    check_export_structs(units, types, packages, mut exports, mut diags)
     var usage = List<CheckGap>.new()
     var test_names = Map<String, TestSite>.new()
     // Collect every signature before checking constants or bodies.
@@ -859,12 +869,12 @@ fn collect_package_signatures(
                         f,
                         main_,
                         next_fn,
-                        native,
                         inventory.incomplete,
                         packages,
                         mut declared,
                         mut types,
                         mut diags,
+                        io,
                     )
                     try types.prefix_status()
                     let callee: ?Callee = admission.callee
@@ -1012,6 +1022,10 @@ fn collect_package_signatures(
                             scope: own admission.scope,
                             owner_type: admission.owner_type,
                             owner_count: admission.owner_count,
+                            shape_error: admission.shape_error,
+                            view_error: admission.view_error,
+                            misdeclared: admission.misdeclared,
+                            single_type_params: own admission.single_type_params,
                             unit: k,
                             decl: i,
                             span: checked::Span{ start: f.start, end: f.end + 1 },

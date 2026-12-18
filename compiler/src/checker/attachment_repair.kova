@@ -1,0 +1,439 @@
+import std
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+struct AttachCall {
+    site: ast::Expr,
+    args: List<ast::ExprRef>,
+}
+
+struct AttachReceiver {
+    first: ast::Expr,
+    wrap: bool,
+}
+
+struct AttachValue {
+    start: u32,
+    end: u32,
+}
+
+struct AttachWalk implements ast::Visitor {
+    source: diag::Source,
+    arena: ast::Arena,
+    prefix: String,
+    name: String,
+    owner: ?String,
+    arity: usize,
+    arrow: bool,
+    calls: List<AttachCall> = List<AttachCall>.new(),
+    values: List<AttachValue> = List<AttachValue>.new(),
+}
+
+// zig: generics.zig:CallWalk.expr
+fn (w: mut AttachWalk)->expr(ref: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let e: ast::Expr = arena.expr(ref)
+    let name: String = w.name
+    let owner: ?String = w.owner
+    let prefix: String = w.prefix
+    let plain: bool = owner == null
+    let kind: ast::ExprKind = e.kind
+    match kind {
+        ast::ExprKind.Name => {
+            if plain && w.names(w.source.spelling(kind.text), name) {
+                w->value(e)
+            }
+        }
+        ast::ExprKind.Call => {
+            if plain && w.names(kind.callee.text(w.source), name) {
+                w->add(e, arena.operands.get(kind.args))
+            }
+        }
+        ast::ExprKind.PathCall => {
+            if (
+                plain
+                && prefix != ""
+                && kind.module.text(w.source) == prefix
+                && kind.name.text(w.source) == name
+            ) {
+                if kind.value {
+                    w->value(e)
+                } else {
+                    w->add(e, arena.operands.get(kind.args))
+                }
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            if owner != null && kind.name.text(w.source) == name {
+                let base: ast::ExprKind = arena.expr(parser::strip_parens(kind.object, arena)).kind
+                match base {
+                    ast::ExprKind.Name => {
+                        if w.names(unargued(w.source.spelling(base.text)), unargued(owner)) {
+                            w->add(e, arena.operands.get(kind.args))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut AttachWalk)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut AttachWalk)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut AttachWalk)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+// zig: generics.zig:CallWalk.names
+fn (w: AttachWalk).names(written: String, bare: String) bool {
+    if w.prefix == "" {
+        return written == bare
+    }
+    return written == "${w.prefix}::${bare}"
+}
+
+// zig: generics.zig:CallWalk.unargued
+fn unargued(s: String) String in s {
+    return s[..<(s.index_of("<") ?? s.len())]
+}
+
+// zig: generics.zig:CallWalk.value
+fn (w: mut AttachWalk)->value(e: ast::Expr) {
+    w.values->push(AttachValue{ start: e.start, end: e.end })
+}
+
+// zig: generics.zig:CallWalk.add
+fn (w: mut AttachWalk)->add(e: ast::Expr, args: []ast::ExprRef) {
+    if args.len() == w.arity {
+        w.calls->push(AttachCall{ site: e, args: args.clone() })
+    }
+}
+
+// zig: generics.zig:valueOf
+fn (call: AttachCall).value_of(arena: ast::Arena) AttachReceiver {
+    let e: ast::Expr = arena.expr(call.args[0])
+    let first: ast::Expr
+    match e.kind {
+        ast::ExprKind.BorrowMut => first = arena.expr(e.kind.value)
+        _ => first = e
+    }
+    let wrap: bool
+    match first.kind {
+        ast::ExprKind.Unary,
+        ast::ExprKind.Binary,
+        ast::ExprKind.If,
+        ast::ExprKind.Match,
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Try,
+        ast::ExprKind.Give => wrap = true
+        _ => wrap = false
+    }
+    return AttachReceiver{ first: first, wrap: wrap }
+}
+
+// zig: generics.zig:onValue
+fn (call: AttachCall).on_value(w: AttachWalk) String {
+    let value: AttachReceiver = call.value_of(w.arena)
+    let first: ast::Expr = value.first
+    let source: String = w.source.text
+    let receiver: String = source[usize(first.start)..<usize(first.end)]
+    var s: String = ""
+    if value.wrap {
+        s->append("(${receiver})")
+    } else {
+        s->append(receiver)
+    }
+    if w.arrow {
+        s->append("->")
+    } else {
+        s->append(".")
+    }
+    s->append("${w.name}(")
+    for i, a in call.args[1..] {
+        if i != 0 {
+            s->append(", ")
+        }
+        let e: ast::Expr = w.arena.expr(a)
+        s->append(source[usize(e.start)..<usize(e.end)])
+    }
+    s->append(")")
+    return s
+}
+
+// zig: generics.zig:onValuePieces
+fn (call: AttachCall).on_value_pieces(w: AttachWalk, file: ?String, pieces: mut List<diag::Piece>) {
+    let value: AttachReceiver = call.value_of(w.arena)
+    let start: String
+    let close: String
+    if value.wrap {
+        start = "("
+        close = ")"
+    } else {
+        start = ""
+        close = ""
+    }
+    let dot: String
+    if w.arrow {
+        dot = "${close}->${w.name}("
+    } else {
+        dot = "${close}.${w.name}("
+    }
+    pieces->push(
+        diag::Piece{
+            start: call.site.start,
+            end: value.first.start,
+            text: own start,
+            file: file.clone(),
+        },
+    )
+    if call.args.len() == 1 {
+        pieces->push(
+            diag::Piece{
+                start: value.first.end,
+                end: call.site.end,
+                text: "${dot})",
+                file: file.clone(),
+            },
+        )
+    } else {
+        let after: u32 = w.arena.expr(call.args[1]).start
+        let gap: String = w.source.text[usize(value.first.end)..<usize(after)]
+        let line: String = gap[(gap.index_of("\n") ?? gap.len())..]
+        pieces->push(
+            diag::Piece{
+                start: value.first.end,
+                end: after,
+                text: "${dot}${line}",
+                file: file.clone(),
+            },
+        )
+    }
+}
+
+// zig: generics.zig:headerSpan
+fn attach_header_span(src: diag::Source, f: ast::Fn) ?[2]u32 {
+    if f.type_params.len() > 0 {
+        return null
+    }
+    let brace: ?usize = src.text[usize(f.name.start)..].index_of("{")
+    if brace == null {
+        return null
+    }
+    let text: String = src.text[usize(f.start)..<(usize(f.name.start) + brace)]
+    var end: usize = text.len()
+    for end > 0 && " \t\r\n".contains(text[(end - 1)..<end]) {
+        end -= 1
+    }
+    let header: String = text[..<end]
+    if header.contains("//") {
+        return null
+    }
+    return [f.start, f.start + u32(header.len())]
+}
+
+// zig: generics.zig:callsOf
+fn (u: Unit).attachment_calls(defining: diag::Source, f: ast::Fn, io: std::Io) ?AttachWalk {
+    if u.src.in_std != defining.in_std {
+        return null
+    }
+    var prefix = ""
+    if u.src.module != defining.module {
+        if !f.public {
+            return null
+        }
+        for imp in u.file.imports {
+            let i: ast::Import = imp
+            if i.path == defining.module {
+                prefix = i.binds(u.src).clone()
+                break
+            }
+        }
+        if prefix == "" {
+            return null
+        }
+    }
+    var src: diag::Source = u.src.clone()
+    var ignored = diag::DiagnosticList{ .. }
+    let read: ast::File!parser::Error
+    if src.in_std {
+        read = parser::parse_std(mut src, mut ignored, io)
+    } else {
+        read = parser::parse(mut src, mut ignored, io)
+    }
+    if read.error != null {
+        return null
+    }
+    let owner: ?ast::Name = f.owner
+    let owner_text: ?String
+    if owner != null {
+        owner_text = owner.text(defining).clone()
+    } else {
+        owner_text = null
+    }
+    var w = AttachWalk{
+        source: own src,
+        arena: ast::Arena.new(),
+        prefix: own prefix,
+        name: f.name.text(defining).clone(),
+        owner: own owner_text,
+        arity: f.params.len(),
+        arrow: f.params[0].is_mut(),
+        ..
+    }
+    for d in read.decls {
+        match d {
+            ast::Decl.Func => {
+                if !d.value.synthetic_twin {
+                    ast::walk(d.value.body, read.arena, mut w)
+                }
+            }
+            ast::Decl.Test => ast::walk(d.value.body, read.arena, mut w)
+            _ => {}
+        }
+    }
+    w.arena = own read.arena
+    return w
+}
+
+// zig: generics.zig:mustAttach
+fn must_attach(
+    units: []Unit,
+    src: diag::Source,
+    f: ast::Fn,
+    name: String,
+    receiver: String,
+    result: ?String,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) {
+    var spelling: diag::Source = src.clone()
+    var value: ast::Param = f.params[0]
+    value.type_name.spelling = spelling->save_spelling(value.type_name.start, receiver)
+    var h: ast::FnHeader = ast::FnHeader.of(f, src)
+    h.owner = null
+    h.value = value
+    h.params = f.params[1..].clone()
+    h.type_params->clear()
+    let header: String = h.render(spelling)
+    let span: ?[2]u32 = attach_header_span(src, f)
+    var pieces = List<diag::Piece>.new()
+    if span != null {
+        pieces->push(diag::Piece{ start: span[0], end: span[1], text: header.clone(), .. })
+    }
+    var lines = ""
+    var values = ""
+    let bare: String = name[..<(name.index_of("<") ?? name.len())]
+    let member: String = f.name.text(src)
+    let generic: String
+    if f.type_params.len() > 0 {
+        generic = "<…>"
+    } else {
+        generic = ""
+    }
+    var value_pieces = List<diag::Piece>.new()
+    for u in units {
+        let calls: ?AttachWalk = u.attachment_calls(src, f, io)
+        if calls == null {
+            continue
+        }
+        let other: diag::Source = calls.source
+        let file: ?String
+        if other.name != src.name {
+            file = other.name.clone()
+        } else {
+            file = null
+        }
+        for call in calls.calls {
+            lines->append(
+                "    ${other.name}:${other.line_col(call.site.start).line}: ${call.on_value(calls)}\n",
+            )
+            call.on_value_pieces(calls, file, mut pieces)
+        }
+        let prefix: String
+        if calls.prefix != "" {
+            prefix = "${calls.prefix}::"
+        } else {
+            prefix = ""
+        }
+        for v in calls.values {
+            let text = "${prefix}${bare}${generic}.${member}"
+            values->append("    ${other.name}:${other.line_col(v.start).line}: ${text}\n")
+            value_pieces->push(
+                diag::Piece{ start: v.start, end: v.end, text: text.clone(), file: file.clone() },
+            )
+        }
+    }
+    let has_calls: bool = lines != ""
+    let has_values: bool = values != ""
+    lines->append(values)
+    pieces->append(own value_pieces)
+    let public: String
+    if f.public {
+        public = "pub "
+    } else {
+        public = ""
+    }
+    if result != null {
+        var on_type: ast::FnHeader = ast::FnHeader.of(f, src)
+        on_type.owner = result.clone()
+        on_type.type_params->clear()
+        on_type.place = null
+        on_type.view = null
+        on_type.iterator_ = false
+        let short: String = result[..<(result.index_of("<") ?? result.len())]
+        let args: String
+        if short != result {
+            args = "<…>"
+        } else {
+            args = ""
+        }
+        lines->append(
+            "  or, where it builds the `${result}`, declare it on that type, `${public}${on_type.render(src)}`, called `${short}${args}.${member}(…)`\n",
+        )
+    }
+    let owner: ?ast::Name = f.owner
+    let message: String
+    if owner == null {
+        message = "`${member}` takes ${diag::an(name)} first, so it is declared on that value and called on it"
+    } else {
+        message = "`${owner.text(src)}.${member}` takes ${diag::an(name)} first, so it is declared on that value and called on it, not on the type"
+    }
+    let next_text: String
+    if has_calls && has_values {
+        next_text = ", write each call on the value, and name it on its type where it is a value:"
+    } else if has_calls {
+        next_text = ", and write each call on the value:"
+    } else if has_values {
+        next_text = ", and name it on its type where it is a value:"
+    } else {
+        next_text = ""
+    }
+    let detail: ?String
+    if lines != "" {
+        detail = own lines
+    } else {
+        detail = null
+    }
+    diags->add_detail(
+        src,
+        f.name.start,
+        "attach",
+        own message,
+        "declare it `${public}${header}`${next_text}",
+        own detail,
+    )
+    let partial: bool = (f.public && src.partial_package) || (!f.public && src.partial_module)
+    if span != null && !partial {
+        diags.items[diags.items.len() - 1].edit = own pieces
+    }
+}

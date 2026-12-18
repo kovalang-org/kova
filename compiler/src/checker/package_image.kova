@@ -24,6 +24,7 @@ pub struct PackageImage {
     hashing: ?checked::Hashing = null,
     // The first published row this image cannot yet name.
     gap: ?CheckGap = null,
+    mark_sources: Map<u32, checked::SourceId> = Map<u32, checked::SourceId>.new(),
     functions: List<checked::Function> = List<checked::Function>.new(),
     // The signature of each of `functions`, as instantiation reads it.
     sigs: List<PublishedSignature> = List<PublishedSignature>.new(),
@@ -65,7 +66,16 @@ pub fn (image: mut PackageImage)->publish(
 ) {
     match decl {
         ast::Decl.Test => {
-            publish_test(mut image.module, src, input.packages, body, decl.value)
+            let t: ast::Test = decl.value
+            let mark: ?ast::CcallMark = ast::CcallMark.of(t.marks, src)
+            var site: ?checked::MarkSite = null
+            for m in t.marks {
+                if m.c_call(src) != null {
+                    site = image->mark_site(src, input.source_ref, m.start, t.name)
+                    break
+                }
+            }
+            publish_test(mut image.module, src, input.packages, body, t, checked_mark(mark), site)
             return
         }
         _ => {}
@@ -108,6 +118,17 @@ pub fn (image: mut PackageImage)->publish(
     image.sigs->push(own sig)
     match decl {
         ast::Decl.Func => {
+            let f: ast::Fn = decl.value
+            let mark: ?ast::CcallMark = ast::CcallMark.of(f.marks, src)
+            row.c_call_mark = checked_mark(mark)
+            if mark == ast::CcallMark.ThreadBound {
+                row.c_mark_site = image->mark_site(
+                    src,
+                    input.source_ref,
+                    f.name.start,
+                    shown_name(f, src),
+                )
+            }
             let gap: ?String = attach_function(
                 mut image.module,
                 mut row,
@@ -123,6 +144,78 @@ pub fn (image: mut PackageImage)->publish(
         _ => {}
     }
     image.functions->push(row)
+}
+
+fn checked_mark(mark: ?ast::CcallMark) ?checked::CallMark {
+    if mark == null {
+        return null
+    }
+    match mark {
+        ast::CcallMark.NeverBlocks => return checked::CallMark.NeverBlocks
+        ast::CcallMark.Blocks => return checked::CallMark.Blocks
+        ast::CcallMark.ThreadBound => return checked::CallMark.ThreadBound
+    }
+}
+
+fn (image: mut PackageImage)->mark_site(
+    src: diag::Source,
+    key: SourceRef,
+    at: u32,
+    name: String,
+) checked::MarkSite {
+    let file_slot: u32
+    match key {
+        SourceRef.File => file_slot = key.index
+        _ => panic("a package C mark has no file")
+    }
+    let from: checked::SourceId = image->mark_source(src, file_slot)
+    return checked::MarkSite{
+        src: checked::SourceRef.Row{ id: from },
+        at: at,
+        name: image.module->intern(name),
+    }
+}
+
+fn (image: mut PackageImage)->mark_source(src: diag::Source, file_slot: u32) checked::SourceId {
+    let prior: ?checked::SourceId = image.mark_sources.get(file_slot)
+    if prior != null {
+        return prior
+    }
+    let path: ?String = src.package_path
+    let package_path: ?checked::Text
+    if path != null {
+        package_path = image.module->intern(path)
+    } else {
+        package_path = null
+    }
+    var names = List<checked::Text>.new()
+    for name in src.internals {
+        names->push(image.module->intern(name))
+    }
+    let name: checked::Text = image.module->intern(src.name)
+    let text: checked::Text = image.module->intern(src.text)
+    let module: checked::Text = image.module->intern(src.module)
+    let line_starts: checked::Run<u32> = image.module.bodies->add_words(src.line_starts)
+    let internals: checked::Run<checked::Text> = image.module.bodies->add_text_run(names)
+    let id: checked::SourceId = image.module->add_source(
+        checked::SourceRow{
+            name: name,
+            package_path: package_path,
+            text: text,
+            line_starts: line_starts,
+            in_std: src.in_std,
+            module: module,
+            root: src.root,
+            partial_module: src.partial_module,
+            partial_package: src.partial_package,
+            package: src.package,
+            internals: internals,
+            own_lines: src.own_lines,
+            ..
+        },
+    )
+    image.mark_sources->put(file_slot, id)
+    return id
 }
 
 // The package suffix is dense, while inherited layouts retain their

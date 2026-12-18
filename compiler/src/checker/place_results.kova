@@ -13,10 +13,6 @@ struct PlaceCall {
     path: checked::Run<checked::PathStep>,
 }
 
-fn written_mut(mode: ?ast::Mode) bool {
-    return mode != null && mode.kind == ast::ModeKind.Mut
-}
-
 fn (input: BodyInput).fixed_place_type(t: checked::Type) bool {
     return scalar(t) || (input.record_row(t) != null && input.plain_type(t))
 }
@@ -103,6 +99,10 @@ fn (w: BodyWorkspace).place_result_root(out: checked::Bodies, v: checked::ExprId
             checked::ExprKind.Local => return k.local
             checked::ExprKind.Ref => return k.local
             checked::ExprKind.Field => at = k.object
+            checked::ExprKind.ListIndex => at = k.object
+            checked::ExprKind.Payload => at = k.operand
+            checked::ExprKind.Wrap => at = k.operand
+            checked::ExprKind.Try => at = k.operand
             checked::ExprKind.Call => {
                 let made: ?PlaceCall = w.place_calls.get(at.index)
                 if made == null {
@@ -115,6 +115,36 @@ fn (w: BodyWorkspace).place_result_root(out: checked::Bodies, v: checked::ExprId
     }
 }
 
+// zig: places.zig:placeRoot
+fn returned_place_root(arena: ast::Arena, e: ast::ExprRef) ast::ExprRef {
+    var root: ast::ExprRef = parser::strip_parens(e, arena)
+    for {
+        let kind: ast::ExprKind = arena.expr(root).kind
+        match kind {
+            ast::ExprKind.Field => root = parser::strip_parens(kind.object, arena)
+            ast::ExprKind.Index => root = parser::strip_parens(kind.object, arena)
+            ast::ExprKind.Try => root = parser::strip_parens(kind.value, arena)
+            _ => return root
+        }
+    }
+}
+
+// zig: checker.zig:Checker.tn
+fn (input: BodyInput).tn(t: checked::Type, src: diag::Source) String {
+    return input.table_type_name(t, src, input.units)
+}
+
+// zig: places.zig:resultText
+fn (input: BodyInput).result_place_text(ret: checked::Type, src: diag::Source) String {
+    let text: String = input.tn(ret, src)
+    if input.place == checked::ResultPlace.Maybe {
+        return "?mut ${text[1..]}"
+    }
+    return "mut ${text}"
+}
+
+// The frame checker has already read the operand and selected an error-union
+// arm. Its call and local rows carry the backing place of a writable result.
 fn (w: mut BodyWorkspace)->place_return(
     out: mut checked::Bodies,
     src: diag::Source,
@@ -125,66 +155,179 @@ fn (w: mut BodyWorkspace)->place_return(
     origin: u32,
     diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
-    if out.expr(v).type == checked::ERR {
+    let ret: checked::Type = input.result ?? checked::ERR
+    if out.expr(v).type == checked::ERR || ret == checked::ERR {
         return v
     }
+    // The parser already removed and diagnosed a `mut` on the return
+    // operand. Its edit ends at the operand; don't add a place error to it.
+    for d in diags.items {
+        if (
+            d.name == "return-mut"
+            && d.file == src.name
+            && d.edit.len() == 1
+            && d.edit[0].end == arena.expr(written).start
+        ) {
+            return w->err(mut out)
+        }
+    }
+    let inner: ast::ExprRef = written.strip_parens(arena)
+    match arena.expr(inner).kind {
+        ast::ExprKind.Null => {
+            if input.place == checked::ResultPlace.Maybe {
+                return v
+            }
+        }
+        _ => {}
+    }
     if own_mark(arena, written) != null {
-        w.refused = "`own` before the place a `return` hands out"
+        w.refused = "zig:places.zig:placeReturn"
         return BodyError.OutsideSlice
     }
     let local: ?u32 = w.place_result_root(out, v)
-    if local == origin {
-        w.decls[usize(origin)].writes += 1
+    let root: ast::ExprRef = returned_place_root(arena, inner)
+    let kind: ast::ExprKind = arena.expr(root).kind
+    if (
+        local != null
+        && root != inner
+        && input.types.record_layout(w.decls[usize(local)].type) != null
+    ) {
+        w.refused = "zig:views.zig:copyOrigin"
+        return BodyError.OutsideSlice
+    }
+    let reason: ?String = try w->not_inside(
+        src,
+        arena,
+        root,
+        inner,
+        out,
+        v,
+        local,
+        origin,
+        input.twin,
+    )
+    if reason == null {
+        match kind {
+            ast::ExprKind.Name => {
+                if local != null {
+                    w.decls[usize(local)].writes += 1
+                    w->note_indirect_write(local)
+                }
+            }
+            _ => {}
+        }
         return v
     }
-    let inner: ast::ExprRef = written.strip_parens(arena)
-    let root: ast::ExprRef = field_root(arena, inner)
-    let reason: String
-    if local != null {
-        let l: LocalDecl = w.decls[usize(local)]
-        if l.writable_in != null || l.named || l.item != null || l.lies.count != 0 {
-            w.refused = "a writable result through a named view or loop binding"
-            return BodyError.OutsideSlice
-        }
-        let name: String = local_name(src, l)
-        if call_syntax(arena.expr(root).kind) {
-            if l.param == null {
-                reason = "a place in `${name}`, a value the function holds, which it drops as it returns"
-            } else {
-                reason = "a place in the parameter `${name}`"
-            }
-        } else if l.param != null && l.param != ParamMode.Own {
-            reason = "in the parameter `${name}`"
-        } else {
-            let held: String = "a value the function holds, a copy of a place or a new value, which it drops as it returns"
-            if root == inner {
-                reason = held.clone()
-            } else {
-                reason = "in `${name}`, ${held}"
-            }
-        }
-    } else {
-        let node: ast::Expr = arena.expr(root)
-        match node.kind {
-            ast::ExprKind.Int, ast::ExprKind.Bool, ast::ExprKind.Char, ast::ExprKind.Float => {
-                reason = "a literal, which lies in no parameter"
-            }
-            _ => {
-                w.refused = "a writable result not rooted in a local, a fixed place call or a literal"
-                return BodyError.OutsideSlice
-            }
-        }
-    }
     let m: String = local_name(src, w.decls[usize(origin)])
-    let t: String = input.type_text(out.expr(v).type)
+    let t: String = input.tn(ret, src)
+    let mode: String = input.result_place_text(ret, src)
+    let fix: String
+    if input.types.is_slice(ret) {
+        fix = "return a place inside `${m}`, a field or an item of it, as `return ${m}.…`; or return a read-only view: drop the `mut` from the result type, `${t} in ${m}`"
+    } else {
+        fix = "return a place inside `${m}`, a field or an item of it, as `return ${m}.…`; or return a copy: drop the `mut` from the result type, `${t}`"
+    }
     diags->add(
         src,
         arena.expr(written).start,
         "place-return",
-        "`${input.name}` returns `mut ${t} in ${m}`, a place inside `${m}` that the caller changes, and `${source_of(src, arena, inner)}` is ${reason}",
-        "return a place inside `${m}`, a field or an item of it, as `return ${m}.…`; or return a copy: drop the `mut` from the result type, `${t}`",
+        "`${input.name}` returns `${mode} in ${m}`, a place inside `${m}` that the caller changes, and `${source_of(src, arena, inner)}` is ${reason}",
+        own fix,
     )
     return w->err(mut out)
+}
+
+fn (w: mut BodyWorkspace)->not_inside(
+    src: diag::Source,
+    arena: ast::Arena,
+    root: ast::ExprRef,
+    inner: ast::ExprRef,
+    out: checked::Bodies,
+    v: checked::ExprId,
+    local: ?u32,
+    origin: u32,
+    twin: bool,
+) ?String!BodyError {
+    let kind: ast::ExprKind = arena.expr(root).kind
+    match kind {
+        ast::ExprKind.String,
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Bool,
+        ast::ExprKind.Char,
+        ast::ExprKind.Null => return "a literal, which lies in no parameter"
+        ast::ExprKind.Slice => {
+            return "a slice, a view made here, which is no place: hand out what holds the items"
+        }
+        ast::ExprKind.Name => {
+            if local == null {
+                return "no place in it"
+            }
+            if local == origin {
+                return null
+            }
+            let l: LocalDecl = w.decls[usize(local)]
+            if l.writable_in != null {
+                for q in w.views.at(l.lies) {
+                    match q {
+                        Within.Place => {
+                            if q.local == origin {
+                                return null
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let name: String = local_name(src, l)
+            let inside: String = "in `${name}`, "
+            if l.item != null && w.iterator_body {
+                w.refused = "zig:places.zig:notInside"
+                return BodyError.OutsideSlice
+            }
+            if l.param != null {
+                return "in the parameter `${name}`"
+            }
+            if l.lies.count != 0 || l.writable_in != null || twin {
+                // These repairs need the original spelling of each backing
+                // place, not just its retained local index.
+                w.refused = "zig:places.zig:notInside"
+                return BodyError.OutsideSlice
+            }
+            let held: String = "a value the function holds, a copy of a place or a new value, which it drops as it returns"
+            if root == inner {
+                return held.clone()
+            }
+            return "${inside}${held}"
+        }
+        _ => {}
+    }
+    if local != null && call_syntax(kind) {
+        if local == origin {
+            return null
+        }
+        let l: LocalDecl = w.decls[usize(local)]
+        let name: String = local_name(src, l)
+        if l.param != null {
+            return "a place in the parameter `${name}`"
+        }
+        // The argument may be a projection; the backing slot alone can't
+        // name it as written.
+        w.refused = "zig:places.zig:lying"
+        return BodyError.OutsideSlice
+    }
+    if call_syntax(kind) {
+        let at: checked::ExprId = run_storage(out, v)
+        if w.view_calls.get(at.index) != null {
+            return "a read-only view the call returns, which nothing changes through"
+        }
+        if w.iterator_body {
+            return "a value the call gives, not a writable place"
+        }
+        w.refused = "zig:places.zig:isPlaceCall"
+        return BodyError.OutsideSlice
+    }
+    return "a new value, which lies in no parameter"
 }
 
 struct PlaceStore {

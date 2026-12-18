@@ -1,0 +1,216 @@
+//! AnyThread follows fields in declaration order. A cycle may hide the
+//! first offending field, so only keep an answer independent of its path.
+import c
+import kova_selfhost::checked
+import kova_selfhost::host
+
+struct ThreadWalk {
+    path: List<u32> = List<u32>.new(),
+    walked: Set<u32> = Set<u32>.new(),
+    settled: bool = true,
+    met: ?usize = null,
+    answer: ?ThreadBound = null,
+    failure: ?BodyError = null,
+}
+
+// zig: types.zig:Types.threadBound
+fn (c: mut Engine)->thread_bound(t: checked::Type) ?ThreadBound!BodyError {
+    var walk = ThreadWalk{ .. }
+    return try c->thread_bound_in(t, mut walk)
+}
+
+#c(blocks)
+// zig: types.zig:Types.threadBoundIn
+fn (c: mut Engine)->thread_bound_in(t: checked::Type, walk: mut ThreadWalk) ?ThreadBound!BodyError {
+    if host::stack_low() {
+        let options = ThreadOperand{ type: t }
+        let err: i32 = c::kova_host_fresh_stack(thread_bound_continue, mut c, options, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer.clone()
+    }
+    return try c->thread_bound_in_inner(t, mut walk)
+}
+
+struct ThreadOperand {
+    type: checked::Type,
+}
+
+export fn thread_bound_continue(c: mut Engine, arg: ThreadOperand, walk: mut ThreadWalk) {
+    let result: ?ThreadBound!BodyError = c->thread_bound_in_inner(arg.type, mut walk)
+    walk.failure = result.error
+    if result.error == null {
+        walk.answer = own result
+    }
+}
+
+fn (c: mut Engine)->thread_bound_in_inner(
+    t: checked::Type,
+    walk: mut ThreadWalk,
+) ?ThreadBound!BodyError {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: ?ThreadBound = try c->thread_bound_in(b.union_value(), mut walk)
+        if value != null {
+            return value
+        }
+        return try c->thread_bound_in(b.union_error(), mut walk)
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.param {
+        walk.settled = false
+        if (info.std_ifaces & ANY_THREAD) != 0 {
+            return null
+        }
+        return ThreadBound.Param{ type: b }
+    }
+    if info.pointer && info.generic != i {
+        if c.input.types.exported_pointer(b) != null {
+            return null
+        }
+        return ThreadBound.Pointer{ type: b }
+    }
+    if c.input.types.capability_of(b) != null || info.func != null {
+        return null
+    }
+    if info.iface != null {
+        if (info.std_ifaces & ANY_THREAD) != 0 {
+            return null
+        }
+        return ThreadBound.Iface{ type: b }
+    }
+    match info.thread {
+        ThreadState.Known => return info.thread.bound.clone()
+        ThreadState.Unknown => {}
+    }
+    if walk.walked.contains(i) {
+        walk.met = 0
+        return null
+    }
+    for depth, ancestor in walk.path {
+        if ancestor == i {
+            if walk.met == null || depth < walk.met {
+                walk.met = depth
+            }
+            return null
+        }
+    }
+    let depth: usize = walk.path.len()
+    let settled: bool = walk.settled
+    let met: ?usize = walk.met
+    walk.path->push(i)
+    walk.settled = info.settled
+    walk.met = null
+    let bound: ?ThreadBound = try c->thread_fields(i, mut walk)
+    walk.path->pop()
+    let anywhere: bool = walk.met == null || (bound == null && walk.met >= depth)
+    if i >= c.input.types.frozen_len() && c.input.types.ready && walk.settled && anywhere {
+        var row: TypeRow = c.input.types.row(i).clone()
+        row.thread = ThreadState.Known{ bound: bound.clone() }
+        c.input.types->edit(i, own row)
+    } else if bound == null {
+        walk.walked->add(i)
+    }
+    walk.settled = settled && walk.settled
+    if met != null && (walk.met == null || met < walk.met) {
+        walk.met = met
+    }
+    return bound
+}
+
+// zig: types.zig:Types.threadFields
+fn (c: mut Engine)->thread_fields(i: u32, walk: mut ThreadWalk) ?ThreadBound!BodyError {
+    let info: TypeRow = c.input.types.row(i)
+    let b: checked::Type = checked::Type.of_named(i)
+    let d: u32 = info.decl(i)
+    let std_: bool = info.src.in_std()
+    if !std_ && (c.input.types.row(d).std_ifaces & ANY_THREAD) != 0 {
+        return null
+    }
+    let local: bool = !std_ && !info.exported && info.c_record == null
+    let count: usize = info.lists()
+    for direct in [true, false] {
+        for k in 0..<count {
+            let size: usize = c.input.types.row(i).list(k).len()
+            for j in 0..<size {
+                let f: Field = c.input.types.row(i).list(k)[j]
+                var ft: checked::Type = f.type
+                if std_ && c.input.types.is_raw(c.input.types.row(d).list(k)[j].type) {
+                    ft = c.input.types.row(ft.base().named_index() ?? 0).args[0]
+                }
+                if direct {
+                    if local {
+                        let x: ?u32 = ft.base().named_index()
+                        if x != null && try c->engine_held_of(x) == null {
+                            walk.settled = false
+                        }
+                        let pointer: bool = try c->engine_holds_pointer(ft)
+                        let field: Field = c.input.types.row(i).list(k)[j]
+                        if pointer || field.c_written != null {
+                            let written: ?String
+                            if !pointer {
+                                written = field.c_written.clone()
+                            } else {
+                                written = null
+                            }
+                            return ThreadBound.Handle{
+                                holder: b,
+                                field: field.name.clone(),
+                                field_type: field.type,
+                                written: own written,
+                            }
+                        }
+                    }
+                    continue
+                }
+                let bound: ?ThreadBound = try c->thread_bound_in(ft, mut walk)
+                if bound != null {
+                    return bound
+                }
+            }
+        }
+    }
+    return null
+}
+
+// zig: types.zig:Types.isRaw
+fn (s: TypeStore).is_raw(t: checked::Type) bool {
+    let i: ?u32 = t.base().named_index()
+    return i != null && s.row(i).pointer && s.row(i).generic != i
+}
+
+// zig: fn_pointers.zig:ours
+fn (s: TypeStore).exported_pointer(t: checked::Type) ?Callback in s {
+    var p: checked::Type = t
+    if t.is_optional() && t.depth() == 1 {
+        p = t.item()
+    }
+    let i: ?u32 = p.named_index()
+    if i == null || !s.row(i).pointer || s.row(i).generic == i {
+        return null
+    }
+    let target: checked::Type = s.row(i).args[0]
+    let k: ?u32 = target.named_index()
+    if k == null || s.row(k).c_record == null {
+        return null
+    }
+    let layout: ?ForeignLayout = s.record_layout(target)
+    if layout == null {
+        return null
+    }
+    return layout.callback
+}

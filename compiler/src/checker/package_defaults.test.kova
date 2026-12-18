@@ -1,0 +1,47 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "package default folds in its declaration and replays an optional" (io: std::Io) {
+    var src = diag::Source.init("config.kova", "struct Config { limit: ?u32 = u32(42) }\n")
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    var declared: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    var types = TypeStore.new(null)
+    var inventory = CheckInventory{ .. }
+    let types_gap: ?CheckGap = try check_declaration_types(
+        units,
+        mut declared,
+        mut types,
+        mut diags,
+        mut inventory,
+    )
+    testing::expect(types_gap == null)
+    var input = BodyInput.new(own types)
+    input.nominal = DeclarationRuns{ start: 0, end: 1, .. }
+    input.record_sources = record_field_sources(units, input.types)
+    input.units = List<Unit>.from(own units)
+    input.file_scopes = own declared.files
+    var header: ?ForeignHeader = null
+    let gap: ?CheckGap = try input->check_package_defaults(mut header, mut diags, mut inventory)
+    testing::expect(gap == null && diags.items.len() == 0)
+    var body = checked::Bodies.new()
+    var w = BodyWorkspace.new()
+    let row: TypeRow = input.types.row(0)
+    let value: checked::ExprId = try w->literal_default(mut body, input, row, row.fields[0])
+    let wrap: checked::ExprKind = body.expr(value).kind
+    match wrap {
+        checked::ExprKind.Wrap => {
+            let leaf: checked::ExprKind = body.expr(wrap.operand).kind
+            match leaf {
+                checked::ExprKind.Int => testing::expect(leaf.value.low == 42)
+                _ => panic("expected integer")
+            }
+        }
+        _ => panic("expected optional injection")
+    }
+}

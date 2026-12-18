@@ -1,0 +1,330 @@
+//! A blocking C call may move a wrapper to a pool thread. The check sees the
+//! resolved signature and the interface (if any) that fixes its callback modes.
+
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::package
+
+const KEEP_C_INLINE: String = "use `#c(thread_bound)` to keep the C work on the caller's thread"
+
+fn check_c_transports(
+    units: []Unit,
+    types: mut TypeStore,
+    packages: package::Packages,
+    jobs: []PackageJob,
+    interfaces: CheckedInterfaces,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap!RowError {
+    for job in jobs {
+        let callee: ?Callee = job.callee
+        if callee == null || callee.twin {
+            continue
+        }
+        let u: Unit = units[job.unit]
+        let decl: ast::Decl = u.file.decls[job.decl]
+        match decl {
+            ast::Decl.Func => {
+                let f: ast::Fn = decl.value
+                if ast::CcallMark.of(f.marks, u.src) == ast::CcallMark.Blocks {
+                    let name: String = declared_name(
+                        u.src,
+                        signature_label(f, u.src, callee, types),
+                    )
+                    var engine = Engine{
+                        src: u.src.clone(),
+                        file: u.file.clone(),
+                        decl: job.decl,
+                        file_name: checked::EMPTY_TEXT,
+                        input: BodyInput.new(mem::replace(mut types, TypeStore.new(null))),
+                        out: checked::Bodies.new(),
+                        diags: diag::DiagnosticList{ .. },
+                        warnings: diag::DiagnosticList{ .. },
+                        seal: SealWork.new(),
+                        ..
+                    }
+                    let result: !BodyError = engine->check_blocks_transport(
+                        units,
+                        name,
+                        packages,
+                        u.src,
+                        f,
+                        callee,
+                        interfaces.fixed_by.get(job.slot),
+                        mut diags,
+                    )
+                    types.* = own engine.input.types
+                    if result.error != null {
+                        match result.error {
+                            BodyError.PrefixDamage => return RowError.Malformed
+                            _ => return unported(own engine.refused, u.src, f.name.start)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// zig: types.zig:Types.isIo
+fn (types: TypeStore).is_io(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let row: TypeRow = types.row(i)
+    return row.src.in_std() && row.name == "std::Io"
+}
+
+// zig: tables.zig:Signature.Param.borrowedCallback
+fn (p: ParamType).borrowed_callback(types: TypeStore) bool {
+    return !p.owned && !p.writable && types.func_of(p.type) != null
+}
+
+// zig: declarations.zig:checkBlocksTransport
+fn (c: mut Engine)->check_blocks_transport(
+    units: []Unit,
+    name: String,
+    packages: package::Packages,
+    src: diag::Source,
+    f: ast::Fn,
+    callee: Callee,
+    fixed: ?String,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let sig: SignatureTypes = callee.types
+    let label: String = own_spelling(src, name)
+    for i, param in sig.params {
+        let p: ParamType = param
+        if c.input.types.is_io(p.type) {
+            report(
+                mut diags,
+                src,
+                p.start,
+                "blocks-io",
+                "`${label}` can run on another thread under `#c(blocks)`, so it can't take `${p.name}: std::Io`",
+                "${KEEP_C_INLINE}, or use `std::Io` in the caller and put the C work in a separate `#c(blocks)` function",
+            )
+            continue
+        }
+        let what: String
+        if i == 0 && callee.on_value {
+            what = "receiver"
+        } else {
+            what = "parameter"
+        }
+        if f.exported == null && p.borrowed_callback(c.input.types) {
+            let fix: String
+            if fixed != null {
+                fix = "${KEEP_C_INLINE}; or, if you control `${fixed}`, make its callback parameter `own` in the interface and its implementations, and pass declared functions at its calls"
+            } else {
+                let arg: String = f.params[i].type_name.text(src)
+                fix = "${KEEP_C_INLINE}, or take `${p.name}: own ${arg}` and pass a declared function at each call"
+            }
+            report(
+                mut diags,
+                src,
+                p.start,
+                "blocks-callback",
+                "`${label}`'s ${what} `${p.name}` goes to another thread under `#c(blocks)`, but the callback may borrow values tied to the caller's thread",
+                own fix,
+            )
+        }
+        try c->check_blocks_part(
+            units,
+            packages,
+            src,
+            p.start,
+            p.type,
+            "`${label}`'s ${what} `${p.name}`",
+            "goes to another thread",
+            mut diags,
+        )
+    }
+    let ret: ?checked::Type = sig.ret
+    if ret == null {
+        return
+    }
+    let at: u32 = sig.ret_at ?? f.name.start
+    let base: checked::Type = ret.base()
+    let value: checked::Type
+    if base.is_union() {
+        value = base.union_value()
+    } else {
+        value = ret
+    }
+    let crosses: String = "comes back to the caller from another thread"
+    try c->check_blocks_part(
+        units,
+        packages,
+        src,
+        at,
+        value,
+        "`${label}`'s result",
+        crosses,
+        mut diags,
+    )
+    if base.is_union() {
+        try c->check_blocks_part(
+            units,
+            packages,
+            src,
+            at,
+            base.union_error(),
+            "`${label}`'s error",
+            crosses,
+            mut diags,
+        )
+    }
+}
+
+// zig: declarations.zig:checkBlocksPart
+fn (c: mut Engine)->check_blocks_part(
+    units: []Unit,
+    packages: package::Packages,
+    src: diag::Source,
+    at: u32,
+    t: checked::Type,
+    what: String,
+    crosses: String,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let bound: ?ThreadBound = try c->thread_bound(t)
+    if bound == null {
+        return
+    }
+    let fix: String
+    match bound {
+        ThreadBound.Pointer => {
+            fix = "pass or return data instead of a raw pointer, or ${KEEP_C_INLINE}"
+        }
+        _ => {
+            fix = "${KEEP_C_INLINE}; or ${c.input.types.transport_fix(bound, src, units, packages)}"
+        }
+    }
+    let name: String = field_type_name(t, src, units, c.input.types)
+    let why: String = try c->transport_why(t, bound, src, units)
+    report(
+        mut diags,
+        src,
+        at,
+        "thread-bound",
+        "${what}, ${diag::an(name)}, ${crosses} under `#c(blocks)`, and needs `std::AnyThread`: ${why}",
+        own fix,
+    )
+}
+
+// zig: interfaces.zig:threadWhy
+fn (c: mut Engine)->transport_why(
+    t: checked::Type,
+    bound: ThreadBound,
+    src: diag::Source,
+    units: []Unit,
+) String!BodyError {
+    match bound {
+        ThreadBound.Pointer => {
+            let pointer: String = field_type_name(bound.type, src, units, c.input.types)
+            return "${diag::an(pointer)} is a raw pointer, to memory a C library may tie to its thread"
+        }
+        ThreadBound.Param => {
+            return "`${field_type_name(bound.type, src, units, c.input.types)}` could be a type tied to its thread"
+        }
+        ThreadBound.Iface => {
+            return "`${field_type_name(bound.type, src, units, c.input.types)}` is an interface, which a value tied to its thread may implement"
+        }
+        ThreadBound.Handle => {
+            let holder: String = field_type_name(bound.holder, src, units, c.input.types)
+            let written: ?String = bound.written
+            let holds: String
+            if written != null {
+                holds = "`${holder}` holds `${bound.field}: ${written}`, a type of `c.h`, which may hold a pointer on another target"
+            } else {
+                holds = "`${holder}` holds `${bound.field}: ${field_type_name(bound.field_type, src, units, c.input.types)}`"
+            }
+            if t.base() == bound.holder.base() {
+                return holds
+            }
+            let via: ?Field = try c->thread_via(t)
+            if via == null || via.type.base() == bound.holder.base() {
+                return holds
+            }
+            let field: String = field_type_name(via.type, src, units, c.input.types)
+            return "`${field_type_name(t.base(), src, units, c.input.types)}.${via.name}` is ${diag::an(field)}, and ${holds}"
+        }
+    }
+}
+
+// zig: interfaces.zig:threadFix
+fn (types: TypeStore).transport_fix(
+    bound: ThreadBound,
+    src: diag::Source,
+    units: []Unit,
+    packages: package::Packages,
+) String {
+    match bound {
+        ThreadBound.Pointer => {
+            return "give the task the value the pointer reaches, read with `ptr::read`, or keep the pointer in this task"
+        }
+        ThreadBound.Param => {
+            let param: String = field_type_name(bound.type, src, units, types)
+            return "constrain `${param}` where it is declared, `${param}: std::AnyThread`"
+        }
+        ThreadBound.Iface => {
+            let iface: String = field_type_name(bound.type, src, units, types)
+            let pass: String = "pass the type that implements `${iface}`, or a type parameter constrained by it and `std::AnyThread`"
+            let row: TypeRow = types.row(bound.type.named_index() ?? 0)
+            if row.src.in_std() {
+                return pass
+            }
+            let file: ?u32 = row.src.declaration_unit()
+            if file == null {
+                panic("a package interface has no source")
+            }
+            let bare: String = own_spelling(units[usize(file)].src, row.name)
+            return "if every type that implements `${iface}` may go to another task, say so where it is declared: `interface ${bare} extends std::AnyThread`; or ${pass}"
+        }
+        ThreadBound.Handle => {
+            let i: u32 = bound.holder.base().named_index() ?? 0
+            let d: u32 = types.row(i).decl(i)
+            let holder: TypeRow = types.row(d)
+            let file: ?u32 = holder.src.declaration_unit()
+            var theirs = ""
+            if file != null && units[usize(file)].src.in_dependency() {
+                let home: diag::Source = units[usize(file)].src
+                let pkg: ?package::Package = packages.get(home.package)
+                if pkg != null {
+                    theirs = " (the word goes in package `${pkg.name}`)"
+                }
+            }
+            let line: String = types.implements_line(d, "std::AnyThread")
+            let name: String = holder.spelled_in(src, units)
+            return "if the C library allows one `${name}` on different threads, one at a time, say so on its line: `${line}`${theirs}; if it doesn't, keep the value in this task, and send it work on a `std::Channel`"
+        }
+    }
+}
+
+// zig: types.zig:Types.threadVia
+fn (c: mut Engine)->thread_via(t: checked::Type) ?Field!BodyError {
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return null
+    }
+    let row: TypeRow = c.input.types.row(i)
+    if row.src.in_std() || row.param {
+        return null
+    }
+    let count: usize = row.lists()
+    for k in 0..<count {
+        let size: usize = c.input.types.row(i).list(k).len()
+        for j in 0..<size {
+            let ft: checked::Type = c.input.types.row(i).list(k)[j].type
+            if try c->thread_bound(ft) != null {
+                return c.input.types.row(i).list(k)[j].clone()
+            }
+        }
+    }
+    return null
+}

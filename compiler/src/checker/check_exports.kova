@@ -8,6 +8,7 @@ import kova_selfhost::package
 struct ExportSite {
     file: usize,
     line: u32,
+    type_index: ?u32 = null,
 }
 
 // zig: src/checker/exports.zig:exports
@@ -42,7 +43,7 @@ fn check_export_signature(
                 "rename one of them: the package's `export fn`s share C's one name space",
             )
         } else {
-            names->put(own key, ExportSite{ file: file, line: src.line_col(f.name.start).line })
+            names->put(own key, ExportSite{ file: file, line: src.line_col(f.name.start).line, .. })
         }
     }
     let gives_io: bool = sig.takes_io(types)
@@ -86,42 +87,127 @@ fn unported_c(name: String) String {
     return name.clone()
 }
 
-// The declaration walk already checks exported fields. Seed the header's
-// type namespace before visiting the first function, including nested types.
-fn seed_header_types(
+// zig: exports.zig:implementsCleanup
+fn (types: TypeStore).implements_cleanup(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    return i != null && types.row(i).drops
+}
+
+// zig: exports.zig:ownHeader
+fn own_header(src: diag::Source, pkg: ?package::Package) bool {
+    return pkg == null || pkg.exports(src.module)
+}
+
+// zig: tables.zig:ofDep
+fn of_dependency(src: diag::Source) bool {
+    return src.in_dependency()
+}
+
+// zig: exports.zig:structs
+fn check_export_structs(
     units: []Unit,
     types: TypeStore,
     packages: package::Packages,
     names: mut Map<String, ExportSite>,
     diags: mut diag::DiagnosticList,
-) ?String {
-    let first: u32 = types.frozen_len()
-    for j, site in declared_at(units) {
-        let i: u32 = first + u32(j)
+) {
+    for i in types.frozen_len()..<types.len() {
         let r: TypeRow = types.row(i)
         if !r.exported {
             continue
         }
-        let u: Unit = units[site.unit]
-        let src: diag::Source = u.src
-        // resolveFields records a C name even when resolution diagnosed
-        // the field. Without it the header walk would silently miss it.
-        for k, field in written_fields(u.file.decls[site.index], 0) {
-            if field.type_name.text(src).starts_with("c::") && r.fields[k].c_name == null {
-                return unported_c("zig:interfaces.zig:resolveFields")
+        let file: ?u32 = r.src.declaration_unit()
+        if file == null {
+            panic("an exported struct has a declaration file")
+        }
+        let src: diag::Source = units[usize(file)].src
+        if r.fields.len() == 0 {
+            report(
+                mut diags,
+                src,
+                r.decl_start,
+                "export-type",
+                "an `export struct` crosses to C by value, and C has no empty struct: GNU C gives one 0 bytes and C++ 1, so `${last_name(r.name)}` has no layout both agree on",
+                "add the fields C reads, or remove `export`: C then holds it as a handle",
+            )
+        }
+        if types.implements_cleanup(checked::Type.of_named(i)) {
+            report(
+                mut diags,
+                src,
+                r.decl_start,
+                "export-type",
+                "an `export struct` crosses to C by value, which copies it, and `${r.spelled_in(src, units)}` implements `std::Cleanup`, which would run once for each copy",
+                "remove `export`: C then holds it as a handle, which it gives up once, through an `own` parameter",
+            )
+        }
+        for f in r.fields {
+            if export_scalar(f.type) || (types.export_struct(f.type) && !f.is_indirect) {
+                let why: ?String = reserved_c_word(f.name)
+                if why != null {
+                    report(
+                        mut diags,
+                        src,
+                        f.start,
+                        "export-name",
+                        "the header names each field of an `export struct`, and `${f.name}` is ${why}",
+                        "rename it",
+                    )
+                }
+                continue
             }
+            if f.type == checked::ERR {
+                continue
+            }
+            if types.exported_pointer(f.type) != null {
+                report(
+                    mut diags,
+                    src,
+                    f.start,
+                    "not-built",
+                    "an `export struct` holding a function pointer, `${f.name}: ${field_type_name(f.type, src, units, types)}`, is not built yet",
+                    "hold the struct C reads to numbers, and take the callback as a parameter of an `export fn`",
+                )
+                continue
+            }
+            let what: String
+            if f.is_indirect {
+                what = "an `indirect` field, held on the heap"
+            } else {
+                what = "${diag::an(field_type_name(f.type, src, units, types))}"
+            }
+            let holder = "remove `export`: C then holds the struct as a handle, and reads it through `export fn`s"
+            let k: ?u32 = types.export_handle(f.type)
+            let fix: String
+            if k != null && !f.is_indirect && types.row(k).variants == null {
+                let child: TypeRow = types.row(k)
+                let child_file: ?u32 = child.src.declaration_unit()
+                if child_file == null {
+                    panic("a handle has a declaration file")
+                }
+                fix = "write `export struct ${last_name(child.name)}`, at ${units[usize(child_file)].src.name}:${child.line}, if C reads its fields; or ${holder}"
+            } else {
+                fix = holder.clone()
+            }
+            report(
+                mut diags,
+                src,
+                f.start,
+                "export-type",
+                "an `export struct` crosses to C by value, with C's layout, so its fields are numbers, `bool` and other `export struct`s, and `${f.name}` is ${what}",
+                own fix,
+            )
         }
         let pkg: ?package::Package = packages.get(src.package)
-        if pkg != null && !pkg.exports(src.module) {
+        if !own_header(src, pkg) {
             continue
         }
-        if src.in_dependency() {
+        if of_dependency(src) {
             types.c_fields(src, pkg, r, mut diags)
-        } else {
-            types.header_name(units, packages, src, r.name_start, i, mut names, mut diags)
+        } else if types.header_name(units, packages, src, r.name_start, i, mut names, mut diags) {
+            types.nested_names(units, packages, src, r, mut names, mut diags)
         }
     }
-    return null
 }
 
 // zig: src/checker/exports.zig:cFields
@@ -159,7 +245,22 @@ fn (types: TypeStore).shown_in_header(
 ) {
     let i: ?u32 = t.base().named_index()
     if i != null && (types.callback_handle(t) || types.export_struct(t)) {
-        types.header_name(units, packages, src, at, i, mut names, mut diags)
+        if (
+            types.header_name(units, packages, src, at, i, mut names, mut diags)
+            && types.row(i).exported
+        ) {
+            let file: ?u32 = types.row(i).src.declaration_unit()
+            if file != null {
+                types.nested_names(
+                    units,
+                    packages,
+                    units[usize(file)].src,
+                    types.row(i),
+                    mut names,
+                    mut diags,
+                )
+            }
+        }
     }
 }
 
@@ -172,19 +273,19 @@ fn (types: TypeStore).header_name(
     i: u32,
     names: mut Map<String, ExportSite>,
     diags: mut diag::DiagnosticList,
-) {
+) bool {
     let r: TypeRow = types.row(i)
     let origin: SourceRef = r.src
     let file: usize
     match origin {
         SourceRef.File => file = usize(origin.index)
-        _ => return
+        _ => return false
     }
     let name: String = last_name(r.name)
     // Function keys contain a NUL, so a bare type name is disjoint.
     let first: ?ExportSite = names.get(name)
     if first != null {
-        if first.file != file || first.line != r.line {
+        if first.type_index != i {
             let other: diag::Source = units[first.file].src
             let here: diag::Source = units[file].src
             diags->add(
@@ -194,18 +295,19 @@ fn (types: TypeStore).header_name(
                 "the header would name two types `${name}`, of `${other.module}`, at ${other.name}:${first.line}, and of `${here.module}`, at ${here.name}:${r.line}, and C has one name space for types",
                 "rename one of them",
             )
+            return false
         }
-        return
+        return true
     }
-    names->put(name.clone(), ExportSite{ file: file, line: r.line })
+    names->put(name.clone(), ExportSite{ file: file, line: r.line, type_index: i })
     if r.exported {
         let here: diag::Source = units[file].src
         let pkg: ?package::Package = packages.get(here.package)
-        if !here.in_dependency() || (pkg != null && !pkg.exports(here.module)) {
+        if !of_dependency(here) || !own_header(here, pkg) {
             types.c_fields(here, pkg, r, mut diags)
         }
-        types.nested_names(units, packages, here, r, mut names, mut diags)
     }
+    return true
 }
 
 // zig: src/checker/exports.zig:nestedNames
@@ -220,7 +322,24 @@ fn (types: TypeStore).nested_names(
     for field in r.fields {
         let i: ?u32 = field.type.named_index()
         if !field.is_indirect && i != null && types.export_struct(field.type) {
-            types.header_name(units, packages, src, field.start, i, mut names, mut diags)
+            let child: TypeRow = types.row(i)
+            let first: ?ExportSite = names.get(last_name(child.name))
+            if first != null && first.type_index == i {
+                continue
+            }
+            if types.header_name(units, packages, src, field.start, i, mut names, mut diags) {
+                let file: ?u32 = child.src.declaration_unit()
+                if file != null {
+                    types.nested_names(
+                        units,
+                        packages,
+                        units[usize(file)].src,
+                        child,
+                        mut names,
+                        mut diags,
+                    )
+                }
+            }
         }
     }
 }
@@ -266,7 +385,12 @@ fn report_export_names(
         if reason != null {
             let prefix: String
             if pkg == null {
-                prefix = last_name(src.module).clone()
+                let colon: ?usize = src.module.last_index_of(":")
+                if colon == null {
+                    prefix = src.module.clone()
+                } else {
+                    prefix = src.module[(colon + 1)..].clone()
+                }
             } else {
                 prefix = pkg.name.clone()
             }
@@ -690,10 +814,12 @@ fn (types: TypeStore).unsupported_export(
     }
 }
 
+// zig: exports.zig:scalar
 fn export_scalar(t: checked::Type) bool {
-    return scalar(t) || t.is_float()
+    return checked::INTEGERS.contains(t) || checked::FLOATS.contains(t) || t == checked::BOOL
 }
 
+// zig: exports.zig:cReserved
 fn reserved_c_word(name: String) ?String {
     let word: String = " ${name} "
     for row in C_RESERVED_WORDS {
