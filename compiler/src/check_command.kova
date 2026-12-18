@@ -5,9 +5,9 @@ import std
 import std::env
 import std::fs
 import std::mem
-import std::path
 import std::stderr
 import std::stdout
+import kova_selfhost::ast
 import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::checker
@@ -18,6 +18,7 @@ import kova_selfhost::package
 import kova_selfhost::parser
 import kova_selfhost::std_assets
 import kova_selfhost::store
+import kova_selfhost::target
 
 // Distinct from a diagnostic (1) and a usage error (2).
 const UNPORTED: u8 = 3
@@ -52,7 +53,7 @@ fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::
     var target = CheckTarget{ .. }
     if args.len() == 2 && args[0] == "--internal-format-probe" {
         target.probe = true
-        return target->run(args[1], mut inv, io)
+        return target.run(args[1], mut inv, io)
     }
     var given: ?String = null
     for arg in args {
@@ -71,11 +72,11 @@ fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::
             given = arg.clone()
         }
     }
-    return target->run(own given ?? ".", mut inv, io)
+    return target.run(own given ?? ".", mut inv, io)
 }
 
-fn (target: mut CheckTarget)->run(input: String, inv: mut checker::CheckInventory, io: std::Io) u8 {
-    let status: u8!std::IoError = target->resolve_and_check(input, mut inv, io)
+fn (target: CheckTarget).run(input: String, inv: mut checker::CheckInventory, io: std::Io) u8 {
+    let status: u8!std::IoError = target.resolve_and_check(input, mut inv, io)
     if status.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
             host::Doing.ReadPackage{ path: input.clone() },
@@ -94,9 +95,6 @@ struct CheckTarget {
     probe: bool = false,
     release: bool = false,
     fixes: bool = false,
-    dir: String = "",
-    stem: ?String = null,
-    banner: bool = false,
 }
 
 fn refuse(reason: String, site: String, inv: mut checker::CheckInventory, io: std::Io) u8 {
@@ -112,164 +110,119 @@ fn print_refusal(reason: String, site: String, io: std::Io) u8 {
     return UNPORTED
 }
 
-fn (t: mut CheckTarget)->resolve_and_check(
+fn (t: CheckTarget).resolve_and_check(
     input: String,
     inv: mut checker::CheckInventory,
     io: std::Io,
 ) u8!std::IoError {
-    let info: ?fs::Stat = try fs::stat(input, io)
-    if info == null {
-        return std::IoError.NotFound
-    }
-    let folder: bool = info.kind == fs::Kind.Dir
-    let filename: String = path::basename(input)
-    if !folder && (info.kind != fs::Kind.File || !filename.ends_with(".kova")) {
-        stderr::print(
-            "error: `${input}` is not a `.kova` source file; select a `.kova` file or the package directory\n",
-            io,
-        )
+    let resolved: ?ResolvedTarget = try resolve_target(input, "check", io)
+    if resolved == null {
         return 1
     }
-    let from: String = input_dir(input, folder)
-    let absolute: ?String = try fs::realpath(from, io)
-    if absolute == null {
-        return std::IoError.NotFound
+    var pins = package::Pins.new()
+    let result: u8!std::IoError = t.check(input, resolved, mut pins, mut inv, io)
+    (own pins).finish(io)
+    if result.error != null {
+        return result.error
     }
-    let nearest: ?String = try nearest_manifest(absolute, io)
-    if path_in_fixture(absolute) || path_in_fixture(input) {
-        return refuse("testdata target routing", input, mut inv, io)
-    }
-    if nearest != null {
-        let relative: String = absolute[nearest.len()..].trim_prefix("/")
-        if (
-            (folder && relative != "")
-            || relative == "src"
-            || relative.starts_with("src/")
-            || relative == "cmd"
-            || relative.starts_with("cmd/")
-        ) {
-            return refuse("focused package target", input, mut inv, io)
-        }
-        if folder {
-            let cwd: ?String = try fs::realpath(".", io)
-            t.banner = cwd != nearest
-        }
-    }
-    t.dir = from.clone()
-    if !folder {
-        let suffix: String
-        if filename.ends_with(".test.kova") {
-            suffix = ".test.kova"
-        } else {
-            suffix = ".kova"
-        }
-        let stem: String = filename[..<(filename.len() - suffix.len())]
-        if stem == "" || stem == "." || stem == ".." {
-            stderr::print(
-                "error: `${input}` needs a file name before `${suffix}`, as in `hello${suffix}`\n",
-                io,
-            )
-            return 1
-        }
-        t.stem = stem.clone()
-    } else if nearest == null {
-        stderr::print(
-            "error: no `kova.toml` at or above `${input}`; name a file (for example `kova check hello.kova`) or run `kova init`\n",
-            io,
-        )
-        return 1
-    }
-    return try t.check(input, absolute, mut inv, io)
-}
-
-fn input_dir(input: String, folder: bool) String in input {
-    if folder {
-        return input
-    }
-    let dir: String = path::dirname(input)
-    if dir == "" {
-        return "."
-    }
-    return dir
-}
-
-fn nearest_manifest(absolute: String, io: std::Io) ?String!std::IoError {
-    var dir: String = absolute.clone()
-    for {
-        if try fs::stat(package::join(dir, "kova.toml"), io) != null {
-            return dir
-        }
-        let above: String = path::dirname(dir)
-        if above == dir || above == "" {
-            return null
-        }
-        dir = above.clone()
-    }
-}
-
-fn path_in_fixture(p: String) bool {
-    return (
-        p.contains("/testdata/")
-        || p.starts_with("testdata/")
-        || p.ends_with("/testdata")
-        || p == "testdata"
-    )
+    return result
 }
 
 fn (t: CheckTarget).check(
     input: String,
-    absolute: String,
+    resolved: ResolvedTarget,
+    pins: mut package::Pins,
     inv: mut checker::CheckInventory,
     io: std::Io,
 ) u8!std::IoError {
+    let dir: String = resolved.dir
+    let scope: ?package::LayoutScope = resolved.layout_scope
     var selection = diag::DiagnosticList.capturing_lines()
-    let local: package::Local
-    let stem: ?String = t.stem
-    if stem != null {
-        let files: List<package::File> = try package::standalone_files(t.dir, stem, io)
-        for f in files {
-            let resolved: ?String = try fs::realpath(package::join(t.dir, f.path), io)
-            if resolved != null && path_in_fixture(path::dirname(resolved)) {
-                return refuse("testdata target routing", f.path, mut inv, io)
+    var layout = package::Layout.new()
+    var roots: ?SelectedRoots = null
+    if scope != null {
+        layout = package::Layout.deferred()
+        roots = SelectedRoots{ with_tests: true, .. }
+        if !resolved.programs.focused() {
+            roots.sources = scope.clone()
+        }
+    }
+    var local = package::Local{ .. }
+    if resolved.stem != null {
+        local = package::Local{ files: try package::standalone_files(dir, resolved.stem, io), .. }
+    } else {
+        local = try package::local_files(dir, resolved.programs, mut layout, mut selection, io)
+    }
+    var read: ?Read = null
+    if roots != null {
+        read = try read_selected(dir, local.files, local, roots, mut layout, [], io)
+    }
+    if (
+        local.manifest != null
+        && local.manifest.requires.len() != 0
+        && (read == null || read.needs_deps || !resolved.programs.focused())
+    ) {
+        for requirement in local.manifest.requires {
+            if !requirement.is_path() {
+                return refuse("zig:deps.zig:addDependencies", "kova.toml:1:1", mut inv, io)
             }
         }
-        local = package::Local{ files: own files, .. }
-    } else {
-        var layout = package::Layout.new()
-        local = try package::local_files(
-            t.dir,
-            package::Programs.All,
-            mut layout,
-            mut selection,
-            io,
-        )
-    }
-    if t.probe {
-        return format_probe(t.dir, local, selection, mut inv, io)
-    }
-    let manifest: ?package::Manifest = local.manifest
-    if local.files.len() == 0 {
-        if selection.items.len() != 0 {
-            t.announce(manifest, absolute, io)
-            var shown = ""
-            selection->render_captured(mut shown)
-            try stdout::print(shown, io)
+        if !try local->add_dependencies(mut pins, mut layout, mut selection, io) {
+            if scope != null {
+                layout.report(scope, mut selection)
+            }
+            if t.probe {
+                return 0
+            }
+            try announce_package(resolved.root, io)
+            try stdout::print(no_files(dir, mut selection), io)
             return 1
         }
-        return refuse("empty package reporting", input, mut inv, io)
+        if read != null && read.needs_deps && roots != null {
+            read = try read_selected(dir, local.files, local, roots, mut layout, [], io)
+        }
     }
-    if selection.items.len() != 0 {
-        return refuse("combined package layout and source diagnostics", input, mut inv, io)
+    if scope != null {
+        layout.report(scope, mut selection)
     }
-    if manifest != null && manifest.requires.len() != 0 {
-        return refuse("package dependency checking", "kova.toml:1:1", mut inv, io)
+    if t.probe {
+        // The probe re-reads these files for formatting and type insertion.
+        // Keep only the selected closure, in catalog order.
+        if read != null {
+            var selected = Set<String>.new()
+            for src in read.sources {
+                selected->add(src.name.clone())
+            }
+            var files = List<package::File>.new()
+            for f in local.files {
+                if selected.contains(f.path) {
+                    files->push(f.clone())
+                }
+            }
+            local.files = own files
+        }
+        return format_probe(dir, local, selection, mut inv, io)
+    }
+    if local.files.len() == 0 || (read != null && read.sources.len() == 0) {
+        try announce_package(resolved.root, io)
+        try stdout::print(no_files(dir, mut selection), io)
+        return 1
+    }
+    // Manifest and layout sources expire before the source units are read.
+    let lines: ?List<String> = selection.captured_lines
+    if lines != null {
+        for d in mut selection.items {
+            d.external_line = lines[d.source_index].clone()
+        }
     }
     // Checking reads c.h with the manifest's package context. Only a build
     // compiles the listed sources or links the listed libraries.
     var trial = CheckTrial{
         input: CheckInput{
-            dir: t.dir.clone(),
+            dir: dir.clone(),
             local: own local,
+            roots: own roots,
+            selection: own selection.items,
             release: t.release,
             report_format: t.release,
             inputs: SourceInputs.new(),
@@ -277,7 +230,15 @@ fn (t: CheckTarget).check(
         },
         ..
     }
-    let checked_: CheckAttempt = trial.input.run(mut inv, io)
+    let checked_: CheckAttempt!checker::RowError = trial.input.attempt(
+        installed_std(io),
+        own read,
+        mut inv,
+        io,
+    )
+    if checked_.error != null {
+        return refuse("zig:driver/diagnose.zig:diagnoseWith", input, mut inv, io)
+    }
     match checked_ {
         CheckAttempt.ReadFailed => {
             if inv.enabled {
@@ -304,9 +265,11 @@ fn (t: CheckTarget).check(
                 Settled.Refused => return refuse(settled.reason, settled.site, mut inv, io)
                 Settled.Ready => replay = own settled.replay
             }
-            t.announce(trial.input.local.manifest, absolute, io)
+            // A refusal has just one line, so publish the banner only with a result.
+            try announce_package(resolved.root, io)
+            stderr::print(package::override_notes(trial.input.local.found), io)
             let rewrites: []SourceRewrite = checked_.rewrites
-            let written: !host::FileFailure = write_sources(t.dir, rewrites, std::Stop.new(), io)
+            let written: !host::FileFailure = write_sources(dir, rewrites, std::Stop.new(), io)
             if written.error != null {
                 stderr::print("${written.error.message("check")}\n", io)
                 return 1
@@ -314,12 +277,6 @@ fn (t: CheckTarget).check(
             try stdout::print(checked_output(rewrites, mut snapshot, replay), io)
             return u8(checker::has_error(snapshot.diags))
         }
-    }
-}
-
-fn (t: CheckTarget).announce(manifest: ?package::Manifest, absolute: String, io: std::Io) {
-    if t.banner && manifest != null {
-        stderr::print("package ${manifest.name} at ${absolute}\n", io)
     }
 }
 
@@ -358,6 +315,8 @@ fn (trial: mut CheckTrial)->recheck(
 struct CheckInput {
     dir: String,
     local: package::Local,
+    roots: ?SelectedRoots = null,
+    selection: List<diag::Diagnostic> = List<diag::Diagnostic>.new(),
     release: bool,
     report_format: bool,
     inputs: SourceInputs,
@@ -408,7 +367,7 @@ fn (input: CheckInput).run_with_library(
     if inv.enabled {
         // An inventory can keep the gaps recorded before a damaged row, but
         // cannot resume the body or keep using that prefix.
-        attempt = input.attempt(own installed, mut inv, io)
+        attempt = input.attempt(own installed, null, mut inv, io)
     } else {
         attempt = check_with_library(own installed, input, CheckInput.normal_attempt, io)
     }
@@ -455,11 +414,12 @@ fn (input: CheckInput).normal_attempt(
     io: std::Io,
 ) CheckAttempt!checker::RowError {
     var normal = checker::CheckInventory{ .. }
-    return try input.attempt(own stdlib, mut normal, io)
+    return try input.attempt(own stdlib, null, mut normal, io)
 }
 
 fn (input: CheckInput).attempt(
     stdlib: own ?checker::Prefix,
+    prepared: own ?Read,
     inv: mut checker::CheckInventory,
     io: std::Io,
 ) CheckAttempt!checker::RowError {
@@ -469,15 +429,32 @@ fn (input: CheckInput).attempt(
             "source std library; supply a matching installed std prefix and KOVA_SELFHOST_STD_SOURCE",
         )
     }
-    let read: Read!std::IoError = read_sources_with(
-        input.dir,
-        input.local.files,
-        input.local,
-        input.internals,
-        false,
-        input.inputs,
-        io,
-    )
+    let read: Read!std::IoError
+    if prepared != null {
+        read = own prepared
+    } else if input.roots != null {
+        var layout = package::Layout.deferred()
+        read = read_selected_with(
+            input.dir,
+            input.local.files,
+            input.local,
+            input.roots,
+            mut layout,
+            input.internals,
+            input.inputs,
+            io,
+        )
+    } else {
+        read = read_sources_with(
+            input.dir,
+            input.local.files,
+            input.local,
+            input.internals,
+            false,
+            input.inputs,
+            io,
+        )
+    }
     if read.error != null {
         return CheckAttempt.ReadFailed{ cause: read.error }
     }
@@ -496,27 +473,24 @@ fn (input: CheckInput).attempt(
         return check_refusal(input.dir, "front end could not retain a source tree")
     }
     var units: List<checker::Unit> = own parsed
+    check_program_mains(units, mut reports)
+    for d in input.selection {
+        reports.items->push(d.clone())
+    }
     var rewrites = List<SourceRewrite>.new()
     var formatter = parser::FormatWorkspace.new()
     // What only emission lacks refuses after the check, and only a check
     // without errors: an erroneous package's report needs no image.
     var emission_gap: ?checker::CheckGap = null
     for u in mut units {
-        if input.program && u.src.is_program() && !inv.enabled && emission_gap == null {
+        if input.program && u.src.is_program() && emission_gap == null {
             emission_gap = checker::CheckGap{
                 reason: "cmd program emission",
                 file: u.src.name.clone(),
                 at: diag::LineCol{ line: 1, col: 1 },
             }
         }
-        if input.program && u.src.is_program() && inv.enabled {
-            inv->skip("cmd program emission", u.src.name, "program declarations and bodies")
-            // An omitted program supplies neither declarations nor C imports.
-            u.file.decls->clear()
-            u.file.imports->clear()
-            continue
-        }
-        if diagnosed(reports.items, u.src.name) {
+        if u.src.in_dependency() || diagnosed(reports.items, u.src.name) {
             continue
         }
         var lexed: lexer::Lexed = lexer::tokenize(u.src.text)
@@ -541,6 +515,8 @@ fn (input: CheckInput).attempt(
                     updated.module = u.src.module.clone()
                     updated.root = u.src.root
                     updated.package = u.src.package
+                    updated.partial_module = u.src.partial_module
+                    updated.partial_package = u.src.partial_package
                     u.src = own updated
                     u.file = own formatted.file
                 }
@@ -671,6 +647,45 @@ fn usage_warning(reason: String) bool {
         || reason == "unused type analysis"
         || reason == "unused constant analysis"
     )
+}
+
+// zig: driver/diagnose.zig:checkProgramMains
+fn check_program_mains(units: []checker::Unit, reports: mut diag::DiagnosticList) {
+    var programs = List<String>.new()
+    var program_mains = Set<String>.new()
+    for unit in units {
+        if !unit.src.is_program() || target::is_test(unit.src.name) {
+            continue
+        }
+        let cmd: String = unit.src.module
+        if !programs.contains(cmd) {
+            programs->push(cmd.clone())
+        }
+        if program_mains.contains(cmd) {
+            continue
+        }
+        if diagnosed(reports.items, unit.src.name) {
+            program_mains->add(cmd.clone())
+        }
+        for decl in unit.file.decls {
+            match decl {
+                ast::Decl.Func => {
+                    let f: ast::Fn = decl.value
+                    if f.owner == null && f.local == null && f.name.text(unit.src) == "main" {
+                        program_mains->add(cmd.clone())
+                        break
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for cmd in programs {
+        if !program_mains.contains(cmd) {
+            package::missing_main(mut reports, diag::Source.init(cmd.clone(), cmd.clone()), cmd)
+            reports.items[reports.items.len() - 1].external_line = cmd.clone()
+        }
+    }
 }
 
 fn diagnosed(items: []diag::Diagnostic, file: String) bool {

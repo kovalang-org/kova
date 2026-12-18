@@ -196,9 +196,54 @@ def write_reports(output, cases, incomplete, unreached, checks, skipped, elapsed
     print(f'{checks:,} actions, {len(cases):,} cases, {len(blocked):,} reasons, {unreached.total():,} unreached records')
 
 
+# A body can stop before entry (signature), during checking, or at publication.
+# Declaration gaps and work skipped without a refusal are not refused bodies.
+BODY_STOPS = {'function body', 'test body', 'function or test body', 'rest of body',
+              'C mark and dependent checks', 'body facts'}
+
+
+def inventory_target(args):
+    with tempfile.TemporaryDirectory(prefix='kova-inventory-', dir=args.scratch) as work:
+        trace = Path(work).resolve() / 'check.trace'
+        result = subprocess.run([args.candidate.resolve(), 'check', args.target],
+                                env={**os.environ, 'KOVA_SELFHOST_INVENTORY': str(trace)})
+        if result.returncode not in (0, 1, 3):
+            raise ValueError(f'{args.target}: check exited {result.returncode}')
+        records, ended = refusal_records({'stderr': trace.read_bytes(),
+                                          'exit': str(result.returncode).encode()})
+    if not ended:
+        raise ValueError(f'{args.target}: incomplete check inventory')
+    gaps = Counter()
+    bodies = Counter()
+    unreached = Counter()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.with_suffix('.tsv').open('w', newline='') as out:
+        writer = csv.writer(out, delimiter='\t', lineterminator='\n')
+        writer.writerow(('Kind', 'Site', 'Reason'))
+        for i, (kind, site, reason) in enumerate(records):
+            writer.writerow((kind, site, reason))
+            if kind == 'gap':
+                gaps[reason] += 1
+            else:
+                unreached[reason] += 1
+                # CheckInventory.skip writes the gap and its remainder together.
+                if reason in BODY_STOPS:
+                    if not i or records[i - 1][:2] != ('gap', site):
+                        raise ValueError(f'{site}: body stop without a gap')
+                    bodies[records[i - 1][2]] += 1
+    lines = [f'# Check inventory: `{args.target}`', '',
+             f'{sum(bodies.values())} refused bodies ({len(bodies)} reasons), '
+             f'{sum(gaps.values())} gaps ({len(gaps)} reasons), {sum(unreached.values())} unreached.']
+    for title, counts in [('Refused bodies', bodies), ('All gaps', gaps), ('Unreached', unreached)]:
+        lines.extend(['', f'## {title}', ''])
+        lines.extend(f'- {n}: {reason}' for reason, n in counts.most_common())
+    args.output.write_text('\n'.join(lines) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('candidate', type=Path)
+    parser.add_argument('--target', help='inventory one source target in place instead of cases')
     parser.add_argument('--runner', type=Path, default=oracle.ROOT / 'zig-out/bin/cases')
     parser.add_argument('--output', type=Path, required=True, help='Markdown path (TSV next to it)')
     parser.add_argument('--cases-dir', type=Path, help='new or empty directory for per-reason case lists')
@@ -210,6 +255,10 @@ def main():
         parser.error('--output must end in .md')
     if any(name not in os.environ for name in BOOTSTRAP_STD):
         parser.error('set ' + ' and '.join(BOOTSTRAP_STD))
+    if args.target:
+        if args.filter or args.cases_dir:
+            parser.error('--target does not select cases')
+        return inventory_target(args)
     paths = case_paths(args.filter)
     if not paths or len(paths) != len({path.name for path in paths}):
         parser.error('select at least one case; case names must be unique')

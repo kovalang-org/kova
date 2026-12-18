@@ -7,6 +7,7 @@ import std::stderr
 import std::stdout
 import kova_selfhost::diag
 import kova_selfhost::package
+import kova_selfhost::target
 
 struct CommandTarget {
     dir: String,
@@ -14,6 +15,7 @@ struct CommandTarget {
     local: package::Local,
     banner: ?String = null,
     test_scope: TestScope = TestScope.All,
+    catalog_error: ?String = null,
 }
 
 enum TargetSelection {
@@ -31,92 +33,224 @@ enum TargetSelection {
     },
 }
 
-fn select_command_target(input: String, command: String, io: std::Io) TargetSelection!std::IoError {
+struct ResolvedTarget {
+    dir: String,
+    root: ?String = null,
+    stem: ?String = null,
+    programs: package::Programs = package::Programs.All,
+    layout_scope: ?package::LayoutScope = null,
+    test_scope: TestScope = TestScope.All,
+}
+
+// zig: driver/target.zig:resolve
+fn resolve_target(input: String, verb: String, io: std::Io) ?ResolvedTarget!std::IoError {
     let info: ?fs::Stat = try fs::stat(input, io)
     if info == null {
         return std::IoError.NotFound
     }
     let folder: bool = info.kind == fs::Kind.Dir
     let filename: String = path::basename(input)
-    if !folder && (info.kind != fs::Kind.File || !filename.ends_with(".kova")) {
-        return TargetSelection.Refused{ reason: "command target other than a Kova file or package" }
-    }
-    let dir: String = input_dir(input, folder)
-    let absolute: ?String = try fs::realpath(dir, io)
+    let from: String = input_dir(input, folder)
+    let absolute: ?String = try fs::realpath(from, io)
     if absolute == null {
         return std::IoError.NotFound
     }
-    let actual: ?String = try fs::realpath(input, io)
-    if actual == null {
-        return std::IoError.NotFound
+    if path_in_fixture(absolute) || (path_in_fixture(from) && path_in_fixture(path::clean(from))) {
+        return fixture_target(input, io)
     }
-    if path_in_fixture(actual) || path_in_fixture(input) {
-        return TargetSelection.Refused{ reason: "testdata target routing" }
+    if !folder && (info.kind != fs::Kind.File || !filename.ends_with(".kova")) {
+        stderr::print(
+            "error: `${input}` is not a `.kova` source file; select a `.kova` file or the package directory\n",
+            io,
+        )
+        return null
+    }
+    if !folder && try file_in_testdata(input, io) {
+        return fixture_target(input, io)
     }
     let root: ?String = try nearest_manifest(absolute, io)
     if root != null {
         let relative: String = absolute[root.len()..].trim_prefix("/")
-        if (
-            command == "test"
-            && (
-                folder
-                || relative == "src"
-                || relative.starts_with("src/")
-                || relative == "cmd"
-                || relative.starts_with("cmd/")
+        let head: String = relative[..<(relative.index_of("/") ?? relative.len())]
+        if head == "cmd" {
+            if relative == head && folder {
+                return ResolvedTarget{
+                    dir: root.clone(),
+                    root: root.clone(),
+                    programs: package::Programs.Group,
+                    layout_scope: package::LayoutScope{ dir: "cmd", .. },
+                    test_scope: TestScope.Subtree{ dir: "cmd" },
+                    ..
+                }
+            }
+            if relative.len() > head.len() {
+                let tail: String = relative[4..]
+                let cmd: String = tail[..<(tail.index_of("/") ?? tail.len())]
+                var scope = TestScope.Subtree{ dir: "cmd/${cmd}" }
+                if !folder && target::is_test(filename) {
+                    scope = TestScope.File{ path: "${relative}/${filename}" }
+                }
+                return ResolvedTarget{
+                    dir: root.clone(),
+                    root: root.clone(),
+                    programs: package::Programs.One{ name: cmd.clone() },
+                    layout_scope: package::LayoutScope{ dir: "cmd/${cmd}", .. },
+                    test_scope: own scope,
+                    ..
+                }
+            }
+            stderr::print(
+                "error: `${input}` is directly in `cmd/`; put it in `cmd/<name>/` and select that program\n",
+                io,
             )
-        ) {
-            return try select_test_package(dir, root, relative, filename, folder, io)
+            return null
         }
-        if relative == "src" || relative.starts_with("src/") {
-            return TargetSelection.Refused{ reason: "focused package source selection" }
-        }
-        if relative == "cmd" || relative.starts_with("cmd/") {
-            return TargetSelection.Refused{ reason: "cmd program selection" }
-        }
-        if folder {
-            return try select_root_product(dir, root, relative == "", command, io)
+        if folder || head == "src" {
+            var resolved = ResolvedTarget{ dir: root.clone(), root: root.clone(), .. }
+            if relative == "" {
+                resolved.dir = from.clone()
+            }
+            if head == "src" {
+                resolved.programs = package::Programs.None
+                resolved.layout_scope = package::LayoutScope{
+                    dir: relative.clone(),
+                    descendants: folder || (verb == "test" && !target::is_test(filename)),
+                }
+                if !folder && target::is_test(filename) {
+                    resolved.test_scope = TestScope.File{ path: "${relative}/${filename}" }
+                } else {
+                    resolved.test_scope = TestScope.Subtree{ dir: relative.clone() }
+                }
+            }
+            return resolved
         }
     }
+    if !folder {
+        let suffix: String
+        let companion: String
+        if filename.ends_with(".test.kova") {
+            suffix = ".test.kova"
+            companion = ".kova"
+        } else {
+            suffix = ".kova"
+            companion = ".test.kova"
+        }
+        let stem: String = filename[..<(filename.len() - suffix.len())]
+        if stem == "" || stem == "." || stem == ".." {
+            stderr::print(
+                "error: `${input}` needs a file name before `${suffix}`, as in `hello${suffix}`\n",
+                io,
+            )
+            return null
+        }
+        let other = "${absolute}/${stem}${companion}"
+        if try file_in_testdata(other, io) {
+            return fixture_target(other, io)
+        }
+        return ResolvedTarget{ dir: from.clone(), stem: stem.clone(), .. }
+    }
+    stderr::print(
+        "error: no `kova.toml` at or above `${input}`; name a file (for example `kova ${verb} hello.kova`) or run `kova init`\n",
+        io,
+    )
+    return null
+}
+
+// zig: driver/target.zig:fixtureTarget
+fn fixture_target(input: String, io: std::Io) ?ResolvedTarget {
+    stderr::print(
+        "error: `${input}` is inside `testdata/`; select the package or a source file outside `testdata/`\n",
+        io,
+    )
+    return null
+}
+
+// zig: driver/target.zig:fileInTestdata
+fn file_in_testdata(file: String, io: std::Io) bool!std::IoError {
+    let absolute: ?String = try fs::realpath(file, io)
+    return absolute != null && path_in_fixture(path::dirname(absolute))
+}
+
+fn input_dir(input: String, folder: bool) String in input {
     if folder {
-        return TargetSelection.MissingManifest
+        return input
     }
-    let stem: String = filename.trim_suffix(".kova").trim_suffix(".test")
-    if stem == "" || stem == "." || stem == ".." {
-        return TargetSelection.Refused{ reason: "standalone source name" }
+    let dir: String = path::dirname(input)
+    if dir == "" {
+        return "."
     }
-    let local = package::Local{ files: try package::standalone_files(dir, stem, io), .. }
-    for file in local.files {
-        let resolved: ?String = try fs::realpath(package::join(dir, file.read), io)
-        if resolved == null || path_in_fixture(resolved) {
-            return TargetSelection.Refused{ reason: "testdata or missing companion source" }
+    return dir
+}
+
+// zig: driver/target.zig:nearestPackage
+fn nearest_manifest(absolute: String, io: std::Io) ?String!std::IoError {
+    var dir: String = absolute.clone()
+    for {
+        if try fs::stat(package::join(dir, "kova.toml"), io) != null {
+            return dir
         }
-    }
-    return TargetSelection.Selected{
-        target: CommandTarget{ dir: dir.clone(), name: stem.clone(), local: own local, .. },
+        let above: String = path::dirname(dir)
+        if above == dir || above == "" {
+            return null
+        }
+        dir = above.clone()
     }
 }
 
-fn select_root_product(
-    given: String,
-    root: String,
-    at_root: bool,
-    command: String,
-    io: std::Io,
-) TargetSelection!std::IoError {
-    let dir: String
-    if at_root {
-        dir = given.clone()
-    } else {
-        dir = root.clone()
+// zig: driver/target.zig:insideTestdata
+fn path_in_fixture(p: String) bool {
+    return (
+        p.contains("/testdata/")
+        || p.starts_with("testdata/")
+        || p.ends_with("/testdata")
+        || p == "testdata"
+    )
+}
+
+// zig: driver/target.zig:PackageRoot.announce
+fn announce_package(root: ?String, io: std::Io) !std::IoError {
+    if root == null || try fs::realpath(".", io) == root {
+        return
     }
-    if command != "run" {
-        let extra: List<String> = try package::program_names(dir, io)
-        if extra.len() != 0 {
-            return TargetSelection.Refused{ reason: "package with multiple product selections" }
+    var reports = diag::DiagnosticList{ .. }
+    let manifest: ?package::Manifest = try package::read_manifest(root, mut reports, io)
+    if manifest != null {
+        stderr::print("package ${manifest.name} at ${root}\n", io)
+    }
+}
+
+fn select_command_target(input: String, command: String, io: std::Io) TargetSelection!std::IoError {
+    let resolved: ?ResolvedTarget = try resolve_target(input, command, io)
+    if resolved == null {
+        return TargetSelection.Diagnosed{ output: "" }
+    }
+    let dir: String = resolved.dir
+    let stem: ?String = resolved.stem
+    if stem != null {
+        let local = package::Local{ files: try package::standalone_files(dir, stem, io), .. }
+        return TargetSelection.Selected{
+            target: CommandTarget{ dir: dir.clone(), name: stem.clone(), local: own local, .. },
         }
     }
-    return try select_package(dir, root, package::Programs.None, TestScope.All, false, io)
+    let root: String = resolved.root.clone() ?? ""
+    if command != "test" {
+        if (
+            resolved.layout_scope != null
+            || (command == "build" && (try package::program_names(dir, io)).len() != 0)
+        ) {
+            return TargetSelection.Refused{ reason: "zig:driver/programs.zig:Build.run" }
+        }
+        return try select_package(dir, root, package::Programs.None, TestScope.All, null, false, io)
+    }
+    return try select_package(
+        dir,
+        root,
+        resolved.programs,
+        resolved.test_scope,
+        resolved.layout_scope,
+        true,
+        io,
+    )
 }
 
 fn select_package(
@@ -124,12 +258,19 @@ fn select_package(
     root: String,
     programs: package::Programs,
     scope: TestScope,
+    layout_scope: ?package::LayoutScope,
     tests: bool,
     io: std::Io,
 ) TargetSelection!std::IoError {
     var reports = diag::DiagnosticList.capturing_lines()
     var layout = package::Layout.new()
+    if layout_scope != null {
+        layout = package::Layout.deferred()
+    }
     let local: package::Local = try package::local_files(dir, programs, mut layout, mut reports, io)
+    if layout_scope != null {
+        layout.report(layout_scope, mut reports)
+    }
     let manifest: ?package::Manifest = local.manifest
     // Zig prints such a report this way for a whole package from its root
     // only; elsewhere, or for a focused test, it writes it all to stderr.
@@ -143,15 +284,26 @@ fn select_package(
         reports->render_captured(mut shown)
         return TargetSelection.Diagnosed{ output: own shown }
     }
-    if manifest == null || reports.items.len() != 0 {
-        return TargetSelection.Refused{ reason: "package layout or manifest diagnostics" }
+    let catalog_error: ?String
+    if reports.items.len() != 0 || manifest == null {
+        if !tests || scope.whole_package() {
+            return TargetSelection.Refused{ reason: "zig:driver/diagnose.zig:diagnoseWith" }
+        }
+        catalog_error = no_files(dir, mut reports)
+    } else {
+        catalog_error = null
     }
-    if !tests && manifest.requires.len() != 0 {
-        return TargetSelection.Refused{ reason: "package dependency selection" }
+    if !tests && manifest != null && manifest.requires.len() != 0 {
+        return TargetSelection.Refused{ reason: "zig:driver/programs.zig:Build.check" }
     }
-    let name: String = manifest.name.clone()
+    let name: String
+    if manifest != null {
+        name = manifest.name.clone()
+    } else {
+        name = ""
+    }
     let banner: ?String
-    if try fs::realpath(".", io) != root {
+    if manifest != null && try fs::realpath(".", io) != root {
         banner = "package ${name} at ${root}\n"
     } else {
         banner = null
@@ -163,6 +315,7 @@ fn select_package(
             local: own local,
             banner: own banner,
             test_scope: scope.clone(),
+            catalog_error: own catalog_error,
         },
     }
 }
