@@ -3,6 +3,7 @@ import kova_selfhost::ast
 import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 
 // zig: c_names.zig:typeOf
 pub fn (c: mut Engine)->engine_type_of(_: c_table::TypeId) ?checked::Type!BodyError {
@@ -35,24 +36,252 @@ pub fn (c: mut Engine)->engine_literals_expr(_: EngineLiteralsKey, _: ast::ExprR
 }
 
 // zig: c_names.zig:bound
-pub fn (c: mut Engine)->engine_bound(_: ast::ExprRef) ?checked::HeaderUse!BodyError {
-    return c->unported("zig:c_names.zig:bound")
+pub fn (c: mut Engine)->engine_bound(e: ast::ExprRef) ?u32!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let h: ?ForeignHeader = c.input.c
+            if h != null {
+                return h.number
+            }
+            try c->engine_c_args_alone(call.args)
+            c->engine_missing_c_import(call.module.start)
+            return null
+        }
+        _ => panic("C name must be a path call")
+    }
+}
+
+fn (c: mut Engine)->engine_missing_c_import(at: u32) {
+    for rejected in c.input.scope.bad_imports {
+        if rejected.name == "c" {
+            return
+        }
+    }
+    let piece: diag::Piece = c.src.import_piece(c.input.scope.last_import, "import c")
+    c.diags->add_edit(
+        c.src,
+        at,
+        "missing-import",
+        "`c` is not imported in this file",
+        "add `import c` at the top of the file",
+        List<diag::Piece>.from([own piece]),
+    )
 }
 
 // zig: c_names.zig:value
 pub fn (c: mut Engine)->engine_c_names_value(
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:c_names.zig:value")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let module: ast::Name
+    let at_name: ast::Name
+    let args: ast::Run<ast::ExprRef>
+    let value: bool
+    match call {
+        ast::ExprKind.PathCall => {
+            module = call.module
+            at_name = call.name
+            args = call.args
+            value = call.value
+        }
+        _ => panic("C value must be a path call")
+    }
+    let h: ?u32 = try c->engine_bound(e)
+    if h == null {
+        return c->engine_err_expr()
+    }
+    let header: ForeignHeader = c.engine_c_header()
+    let name: String = at_name.text(c.src).clone()
+    let f: ?u32 = header.functions.get(name)
+    if f != null {
+        if value {
+            return try c->engine_function_value(e, h, name, f, want)
+        }
+        let v: ?checked::ExprId = try c->engine_call_of(e, h, name, f, false)
+        if v == null {
+            return c->engine_err_expr()
+        }
+        if c.out.expr(v).type == checked::VOID {
+            c->engine_report(
+                node.start,
+                "no-value",
+                "`c::${name}` returns nothing, so its call has no value",
+                "call it on a line of its own",
+            )
+            return c->engine_err_expr()
+        }
+        return v
+    }
+    let k: ?u32 = header.constants.get(name)
+    if k != null {
+        if !value {
+            try c->engine_c_args_alone(args)
+            c->engine_report(
+                node.start,
+                "c-call",
+                "`c::${name}` is a constant of `c.h`, not a function",
+                "write `c::${name}`",
+            )
+            return c->engine_err_expr()
+        }
+        let constant: c_table::Constant = header.table.constants()[usize(k)].value
+        let ct: c_table::TypeId = constant.type_
+        let kind: c_table::ConstantKind = constant.kind
+        let c_type: String = header.text(constant.c_type)
+        if (try c->engine_type_allowed(at_name, name, ct)) == null {
+            return c->engine_err_expr()
+        }
+        let noun: String
+        match kind {
+            c_table::ConstantKind.Define => noun = "macro"
+            c_table::ConstantKind.Enumerator => noun = "constant"
+        }
+        let note: String = try c->engine_c_call_fix_note()
+        let fix: String = try c->engine_access_fix(name, c_type, false, null, note)
+        c->engine_report(
+            node.start,
+            "c-macro",
+            "`c::${name}` is a ${noun} of `c.h` whose value is no number a literal can hold",
+            own fix,
+        )
+        return c->engine_err_expr()
+    }
+    let spelling: ?String = try c->engine_spelling_of(h, name)
+    if spelling != null {
+        try c->engine_c_args_alone(args)
+        let what: String
+        if value {
+            what = "`c::${name}` is a C struct type, not a value"
+        } else {
+            what = "`c::${name}` is a C struct type, which converts no value"
+        }
+        let r: checked::Type = try c->engine_record_type(h, spelling)
+        let fix: String
+        if (try c->engine_unbuilt(r)) != null {
+            fix = "hold the pointer C hands over, `?Ptr<c::${name}>`"
+        } else {
+            fix = "make one with every byte zero, `c::${name}.zero()`, then assign its fields"
+        }
+        c->engine_report(node.start, "not-a-value", own what, own fix)
+        return c->engine_err_expr()
+    }
+    let typedef_header: ForeignHeader = c.engine_c_header()
+    let td: ?u32 = typedef_header.typedefs.get(name)
+    if td != null {
+        if value {
+            c->engine_report(
+                node.start,
+                "not-a-value",
+                "`c::${name}` is a type of `c.h`, not a value",
+                "convert a value to it, as in `c::${name}(x)`",
+            )
+            return c->engine_err_expr()
+        }
+        let typedef: c_table::Typedef = typedef_header.table.typedefs()[usize(td)].value
+        let c_type: String = typedef_header.text(typedef.c_type)
+        let ft: ?EngineFnTypeKey = try c->engine_typedef_fn(typedef)
+        if ft != null {
+            let inner: checked::Type = try c->engine_c_typedef_fn_type(h, ft)
+            let p: checked::Type = c.input.types->pointer(inner).optional()
+            c.input.types->use_c_name(h, name, true)
+            var wrong_count: bool = args.len() != 1
+            if !wrong_count {
+                match c.file.arena.expr(c.file.arena.operands.get(args)[0]).kind {
+                    ast::ExprKind.BorrowMut => wrong_count = true
+                    _ => {}
+                }
+            }
+            if wrong_count {
+                try c->engine_c_args_alone(args)
+                c->engine_report(
+                    node.start,
+                    "argument-count",
+                    "`c::${name}` is a C function pointer's type, which gives one value its type",
+                    "write `c::${name}(f)`, with `f` an `export fn`'s name, or `null`",
+                )
+                return c->engine_err_expr()
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+            let at: u32 = c.file.arena.expr(arg).start
+            if parser::needs_context(arg, c.file.arena) {
+                let source: String = c.engine_source(arg).clone()
+                c->engine_report(
+                    at,
+                    "type-mismatch",
+                    "`c::${name}` is `${c_type}`, and `${source}` is a number",
+                    "give it the name of an `export fn` C calls through it, or `null`",
+                )
+                return c->engine_err_expr()
+            }
+            let v: checked::ExprId = try c->engine_expr(arg, p)
+            let ty: checked::Type = c.out.expr(v).type
+            if ty == checked::ERR || ty == p {
+                return v
+            }
+            match c.file.arena.expr(arg).kind {
+                ast::ExprKind.Null => return try c->coerce(v, p)
+                _ => {}
+            }
+            let source: String = c.engine_source(arg).clone()
+            let actual: String = c.engine_tn(ty)
+            c->engine_report(
+                at,
+                "type-mismatch",
+                "`c::${name}` is `${c_type}`, and `${source}` is ${diag::an(actual)}",
+                "give it the name of an `export fn` C calls through it",
+            )
+            return c->engine_err_expr()
+        }
+        let ty: ?checked::Type = try c->engine_type_allowed(at_name, name, typedef.type_)
+        if ty == null {
+            try c->engine_c_args_alone(args)
+            return c->engine_err_expr()
+        }
+        c.input.types->use_c_name(h, name, true)
+        let text: String = c.engine_tn(ty)
+        let callee = ast::Name{ start: module.start, spelling: c.src->synthesize_spelling(text) }
+        return try c->engine_conversion(ty, callee, args)
+    }
+    try c->engine_c_args_alone(args)
+    let count: ?usize
+    if value {
+        count = null
+    } else {
+        count = args.len()
+    }
+    try c->engine_not_found(at_name, h, true, count)
+    return c->engine_err_expr()
+}
+
+fn (c: Engine).engine_c_header() ForeignHeader in c {
+    let h: ?ForeignHeader = c.input.c
+    if h == null {
+        panic("bound C header is missing")
+    }
+    return h
+}
+
+// The callback type is interned in this body's type job, under the header's identity.
+fn (c: mut Engine)->engine_c_typedef_fn_type(_: u32, _: EngineFnTypeKey) checked::Type!BodyError {
+    return c->unported("zig:c_callbacks.zig:fnType")
+}
+
+fn (c: mut Engine)->engine_c_args_alone(args: ast::Run<ast::ExprRef>) !BodyError {
+    for j in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        try c->engine_arg_alone(a)
+    }
 }
 
 // zig: c_names.zig:functionValue
 pub fn (c: mut Engine)->engine_function_value(
     _: ast::ExprRef,
-    _: checked::HeaderUse,
+    _: u32,
     _: String,
-    _: c_table::Function,
+    _: u32,
     _: ?checked::Type,
 ) checked::ExprId!BodyError {
     return c->unported("zig:c_names.zig:functionValue")
@@ -88,8 +317,36 @@ pub fn (c: mut Engine)->engine_enum_result(_: ast::ExprRef) ?String!BodyError {
 }
 
 // zig: c_names.zig:stmt
-pub fn (c: mut Engine)->engine_c_names_stmt(_: ast::ExprRef) ?checked::Stmt!BodyError {
-    return c->unported("zig:c_names.zig:stmt")
+pub fn (c: mut Engine)->engine_c_names_stmt(e: ast::ExprRef) ?checked::Stmt!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let at: ast::Name
+    match call {
+        ast::ExprKind.PathCall => at = call.name
+        _ => panic("C statement must be a path call")
+    }
+    let header: ?ForeignHeader = c.input.c
+    if header != null {
+        let name: String = at.text(c.src).clone()
+        let f: ?u32 = header.functions.get(name)
+        if f != null {
+            let h: u32 = header.number
+            let v: ?checked::ExprId = try c->engine_call_of(e, h, name, f, true)
+            if v == null {
+                return null
+            }
+            let loc: checked::Loc = c.engine_loc(node.start)
+            var row: checked::Expr = c.out.expr(v)
+            row.origin = c.out->add_loc(loc)
+            c->patch_expr(v, row)
+            return checked::Stmt.Eval{ value: v }
+        }
+    }
+    let v: checked::ExprId = try c->engine_c_names_value(e, null)
+    if c.out.expr(v).type != checked::ERR {
+        try c->engine_unused_value(e)
+    }
+    return null
 }
 
 // zig: c_names.zig:ioExport
@@ -104,9 +361,9 @@ pub fn (c: mut Engine)->engine_io_export(
 // zig: c_names.zig:callOf
 pub fn (c: mut Engine)->engine_call_of(
     _: ast::ExprRef,
-    _: checked::HeaderUse,
+    _: u32,
     _: String,
-    _: c_table::Function,
+    _: u32,
     _: bool,
 ) ?checked::ExprId!BodyError {
     return c->unported("zig:c_names.zig:callOf")
@@ -166,8 +423,35 @@ pub fn (c: mut Engine)->engine_transparent(
 }
 
 // zig: c_names.zig:rawPointer
-pub fn (c: mut Engine)->engine_c_names_raw_pointer(_: checked::Type) ?checked::Type!BodyError {
-    return c->unported("zig:c_names.zig:rawPointer")
+pub fn (c: mut Engine)->engine_c_names_raw_pointer(want: checked::Type) ?checked::Type!BodyError {
+    let w: checked::Type
+    if want.is_union() {
+        w = want.union_value()
+    } else {
+        w = want
+    }
+    if w == checked::ERR {
+        return null
+    }
+    if try c->engine_c_pointer_target(w) {
+        return w
+    }
+    if w.is_optional() && w.depth() == 1 && try c->engine_c_pointer_target(w.item()) {
+        return w.item()
+    }
+    return null
+}
+
+// Zig's rows are already materialized; an installed row can still be lazy here.
+fn (c: mut Engine)->engine_c_pointer_target(t: checked::Type) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    return c.input.types.pointee(t) != null
 }
 
 // zig: c_names.zig:recordHere
@@ -181,8 +465,6 @@ pub fn (c: mut Engine)->engine_record_here(
 
 // zig: c_names.zig:typeAllowed
 pub fn (c: mut Engine)->engine_type_allowed(
-    _: diag::DiagnosticList,
-    _: diag::Source,
     _: ast::Name,
     _: String,
     _: c_table::TypeId,
@@ -192,7 +474,6 @@ pub fn (c: mut Engine)->engine_type_allowed(
 
 // zig: c_names.zig:accessFix
 pub fn (c: mut Engine)->engine_access_fix(
-    _: diag::DiagnosticList,
     _: String,
     _: ?String,
     _: bool,
@@ -237,37 +518,115 @@ pub fn (c: mut Engine)->engine_global_message(_: diag::DiagnosticList, _: String
 }
 
 // zig: c_names.zig:notFound
-pub fn (c: mut Engine)->engine_not_found(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: ast::Name,
-    _: c_table::Table,
-    _: bool,
-    _: ?usize,
-) !BodyError {
+pub fn (c: mut Engine)->engine_not_found(_: ast::Name, _: u32, _: bool, _: ?usize) !BodyError {
     return c->unported("zig:c_names.zig:notFound")
 }
 
 // zig: c_names.zig:written
 pub fn (c: mut Engine)->engine_written(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: FileScope,
-    _: TypeStore,
-    _: ast::Name,
-    _: ?EngineExposedKey,
+    text: String,
+    start: u32,
+    exposed: ?ForeignExposure,
 ) checked::Type!BodyError {
-    return c->unported("zig:c_names.zig:written")
+    let header: ?ForeignHeader = c.input.c
+    if header == null {
+        c->engine_missing_c_import(start)
+        return checked::ERR
+    }
+    let h: u32 = header.number
+    let bare: String = text[3..]
+    let at: u32 = start + 3
+    let spelling: ?String = try c->engine_spelling_of(h, bare)
+    if spelling != null {
+        let ty: checked::Type = try c->engine_record_type(h, spelling)
+        if exposed == null {
+            return ty
+        }
+        let shown: ?String = exposed.header
+        if shown != null {
+            c->engine_report(
+                start,
+                "c-in-export",
+                "`${exposed.name}` is an `export fn` of a public module, which ${shown} declares, and ${exposed.part} names `${text}`, a C struct of this package's `c.h`, which ${shown} can't include: the header is one file for every target",
+                "declare an `export struct` of the fields C's callers need, and copy them from the `${text}`",
+            )
+            return ty
+        }
+        if exposed.public && exposed.exported_module {
+            c->engine_report(
+                start,
+                "c-in-pub",
+                "`${exposed.name}` has `pub` in a module other packages import, and ${exposed.part} names `${text}`, a C struct of this package's `c.h`: `c::` names stay inside the package, so its API is the same on every target",
+                "remove `pub`, or hold the fields other packages need in a struct of this package's own",
+            )
+        }
+        return ty
+    }
+    let table: ForeignHeader = c.engine_c_header()
+    let td: ?u32 = table.typedefs.get(bare)
+    var ct: ?c_table::TypeId = null
+    if td != null {
+        ct = table.table.typedefs()[usize(td)].value.type_
+    } else if bare.starts_with("enum_") {
+        let k: ?u32 = table.enums.get("enum ${bare[5..]}")
+        if k != null {
+            ct = table.table.enums()[usize(k)].value.type_
+        }
+    }
+    if ct == null {
+        let here: ?String = basic_c_type(table.table.target(), bare)
+        if here != null {
+            c.diags->add_edit(
+                c.src,
+                start,
+                "c-habit",
+                "`${text}` is no name of `c.h`: C's `${bare}` is `${here}` here, the integer or float of its width and sign",
+                "write `${here}`, or the name of a typedef the library declares for it",
+                c_type_edit(start, text, here),
+            )
+            return checked::ERR
+        }
+    }
+    let name = ast::Name{ start: at, spelling: c.src->synthesize_spelling(bare) }
+    if ct == null {
+        try c->engine_not_found(name, h, false, null)
+        return checked::ERR
+    }
+    let ty: ?checked::Type = try c->engine_type_here(h, name, bare, ct)
+    if ty == null {
+        return checked::ERR
+    }
+    if td != null {
+        c.input.types->use_c_name(h, bare, true)
+    }
+    if exposed == null {
+        return ty
+    }
+    let shown: ?String = exposed.header
+    if shown != null {
+        let what: String = "`${exposed.name}` is an `export fn` of a public module, which ${shown} declares, and ${exposed.part} names `${text}`"
+        try c->engine_in_export(start, text, ty, what, shown, false)
+        return ty
+    }
+    if exposed.public && exposed.exported_module {
+        let fix: String
+        if ty.is_number() {
+            fix = "write `${number_name(ty)}`, the type it is on this target, or remove `pub`"
+        } else {
+            fix = "remove `pub`, or keep the C type behind a type of the package"
+        }
+        c->engine_report(
+            start,
+            "c-in-pub",
+            "`${exposed.name}` has `pub` in a module other packages import, and ${exposed.part} names `${text}`, a type of this package's `c.h`: `c::` names stay inside the package, so its API is the same on every target",
+            own fix,
+        )
+    }
+    return ty
 }
 
 // zig: c_names.zig:unbuiltRecord
-pub fn (c: mut Engine)->engine_unbuilt_record(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: u32,
-    _: String,
-    _: String,
-) !BodyError {
+pub fn (c: mut Engine)->engine_unbuilt_record(_: u32, _: String, _: String) !BodyError {
     return c->unported("zig:c_names.zig:unbuiltRecord")
 }
 
@@ -278,10 +637,7 @@ pub fn (c: mut Engine)->engine_basic_type(_: target::Target, _: String) ?String!
 
 // zig: c_names.zig:typeHere
 pub fn (c: mut Engine)->engine_type_here(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: TypeStore,
-    _: checked::HeaderUse,
+    _: u32,
     _: ast::Name,
     _: String,
     _: c_table::TypeId,
@@ -301,10 +657,8 @@ pub fn (c: mut Engine)->engine_pointer_here(
 
 // zig: c_names.zig:inExport
 pub fn (c: mut Engine)->engine_in_export(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: TypeStore,
-    _: ast::Name,
+    _: u32,
+    _: String,
     _: checked::Type,
     _: String,
     _: String,
@@ -337,11 +691,6 @@ pub fn (c: mut Engine)->engine_headers(
 struct EngineCnamesPointerCallResultKey {
     ret: checked::Type,
     args: checked::Run<checked::ForeignArg>,
-}
-
-// Exposed
-struct EngineExposedKey {
-    index: u32,
 }
 
 // anytype

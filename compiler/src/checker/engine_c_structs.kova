@@ -4,7 +4,7 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 
 // zig: c_structs.zig:spellingOf
-pub fn (c: mut Engine)->engine_spelling_of(_: c_table::Table, _: String) ?String!BodyError {
+pub fn (c: mut Engine)->engine_spelling_of(_: u32, _: String) ?String!BodyError {
     return c->unported("zig:c_structs.zig:spellingOf")
 }
 
@@ -35,12 +35,7 @@ pub fn (c: mut Engine)->engine_unbuilt(_: checked::Type) ?EngineUnbuilt!BodyErro
 }
 
 // zig: c_structs.zig:recordType
-pub fn (c: mut Engine)->engine_record_type(
-    _: TypeStore,
-    _: checked::HeaderUse,
-    _: String,
-    _: diag::Source,
-) checked::Type!BodyError {
+pub fn (c: mut Engine)->engine_record_type(_: u32, _: String) checked::Type!BodyError {
     return c->unported("zig:c_structs.zig:recordType")
 }
 
@@ -118,8 +113,87 @@ pub fn (c: Engine).engine_names_c_type(object: ast::ExprRef) bool!BodyError {
 }
 
 // zig: c_structs.zig:typeCall
-pub fn (c: mut Engine)->engine_type_call(_: ast::ExprRef) ?EngineMethod!BodyError {
-    return c->unported("zig:c_structs.zig:typeCall")
+pub fn (c: mut Engine)->engine_type_call(e: ast::ExprRef) ?EngineMethod!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let object: ast::ExprRef
+    let name: ast::Name
+    let args: ast::Run<ast::ExprRef>
+    let arrow: bool
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            name = call.name
+            args = call.args
+            arrow = call.arrow
+        }
+        _ => panic("C type call must be a method call")
+    }
+    let pc: ast::ExprKind = c.file.arena.expr(object).kind
+    let written: String
+    let start: u32
+    let type_at: u32
+    match pc {
+        ast::ExprKind.PathCall => {
+            written = "c::${pc.name.text(c.src)}"
+            start = pc.module.start
+            type_at = pc.name.start
+        }
+        _ => panic("C type must be a path")
+    }
+    let t: checked::Type = try c->engine_written(written, start, null)
+    if t == checked::ERR {
+        try c->engine_c_args_alone(args)
+        return null
+    }
+    let called: String = name.text(c.src).clone()
+    if called != "zero" || args.len() > 0 || arrow {
+        try c->engine_c_args_alone(args)
+        let row: ?TypeRow = c.input.types.at(t)
+        let first: ?String
+        if row != null && row.fields.len() > 0 {
+            first = row.fields[0].name.clone()
+        } else {
+            first = null
+        }
+        let v: String = try c->engine_fresh_named("v")
+        let fix: String
+        if first != null {
+            fix = "write `var ${v} = ${written}.zero()`, then assign the fields that aren't zero, as `${v}.${first} = …`"
+        } else {
+            fix = "write `${written}.zero()`"
+        }
+        let join: String
+        if arrow {
+            join = "->"
+        } else {
+            join = "."
+        }
+        c->engine_report(
+            name.start,
+            "unknown-function",
+            "a type of `c.h` has one function, `zero()`, which gives a value of it with every byte zero, and `${written}${join}${called}(…)` is not it",
+            own fix,
+        )
+        return null
+    }
+    let unbuilt: ?EngineUnbuilt = try c->engine_unbuilt(t)
+    if unbuilt != null {
+        try c->engine_unbuilt_record(type_at, unbuilt.why, written)
+        return null
+    }
+    let zero: checked::ExprKind
+    if t.named_index() != null {
+        zero = checked::ExprKind.ZeroRecord
+    } else if t.is_optional() {
+        zero = checked::ExprKind.Null
+    } else if t == checked::BOOL {
+        zero = checked::ExprKind.Bool{ value: false }
+    } else if t.is_float() {
+        zero = checked::ExprKind.Float{ bits: 0 }
+    } else {
+        zero = checked::ExprKind.Int{ value: checked::Int128.of_u64(0) }
+    }
+    return EngineMethod.Value{ expr: c->engine_new(t, zero) }
 }
 
 // zig: c_structs.zig:field
@@ -191,18 +265,88 @@ pub fn (c: mut Engine)->engine_borrowed_bool(_: ast::ExprRef, _: checked::ExprId
 
 // zig: c_structs.zig:offAlign
 pub fn (c: mut Engine)->engine_off_align(
-    _: u32,
-    _: checked::Run<checked::Step>,
+    local: u32,
+    steps: checked::Run<checked::PathStep>,
 ) ?EngineOffAlign!BodyError {
-    return c->unported("zig:c_structs.zig:offAlign")
+    let root: checked::Type = c.rows.locals.rows[usize(local)].type
+    return try c->engine_off_align_steps(root, steps)
 }
 
 // zig: c_structs.zig:offAlignSteps
 pub fn (c: mut Engine)->engine_off_align_steps(
-    _: checked::Type,
-    _: checked::Run<checked::Step>,
+    root: checked::Type,
+    steps: checked::Run<checked::PathStep>,
 ) ?EngineOffAlign!BodyError {
-    return c->unported("zig:c_structs.zig:offAlignSteps")
+    var t: checked::Type = root
+    var known: ?u64 = null
+    var need: u64 = 1
+    var size: u64 = 0
+    for j in 0..<usize(steps.count) {
+        let step: checked::PathStep = c.out.step_run(steps)[j]
+        match step {
+            checked::PathStep.Field => {
+                let row: ?TypeRow = c.input.types.at(t)
+                if row == null {
+                    return null
+                }
+                let field: Field = row.fields[usize(step.field)]
+                let field_type: checked::Type = field.type
+                if row.c_record == null {
+                    known = null
+                } else {
+                    let record: ?ForeignLayout = c.input.types.record_layout(t)
+                    let ref: ?ObjectRef = field.c
+                    if record == null || record.layout == null || ref == null {
+                        return c->unported("zig:c_structs.zig:recordType")
+                    }
+                    let base: u64 = known ?? record.layout.align
+                    let place: EngineCfieldKey = try c->record_field_place(ref)
+                    known = try c->engine_gcd(base, place.offset)
+                    need = place.alignment
+                    size = place.size
+                }
+                t = field_type
+            }
+            checked::PathStep.VariantField => {
+                known = null
+                let row: ?TypeRow = c.input.types.at(t)
+                if row == null {
+                    return null
+                }
+                let arm: u32 = c.out.arm(step.arm).index
+                t = row.list(1 + usize(arm))[usize(step.index)].type
+            }
+            checked::PathStep.Item => {
+                let a: ?u64 = known
+                let row: ?TypeRow = c.input.types.at(t)
+                if a != null && row != null && c.input.types.array_item(t) != null {
+                    let len: u64 = row.array ?? 0
+                    if len != 0 {
+                        size /= len
+                    }
+                    known = try c->engine_gcd(a, size)
+                }
+                let item: ?checked::Type = c.input.types.engine_alignment_indexed(t)
+                if item == null {
+                    return null
+                }
+                t = item
+            }
+            checked::PathStep.Payload => {
+                known = null
+                let payload: ?checked::Type = engine_narrowed(t)
+                if payload == null {
+                    return null
+                }
+                t = payload
+            }
+            checked::PathStep.ErrorOf => return null
+        }
+    }
+    if known != null && known < need {
+        return EngineOffAlign{ known: known, need: need }
+    }
+    return null
 }
 
 // zig: c_structs.zig:gcd
@@ -216,8 +360,84 @@ pub fn (c: mut Engine)->engine_off_align_of(_: checked::ExprId) ?EngineOffAlign!
 }
 
 // zig: c_structs.zig:offAlignPath
-pub fn (c: mut Engine)->engine_off_align_path(_: EnginePath) ?EngineOffAlign!BodyError {
-    return c->unported("zig:c_structs.zig:offAlignPath")
+pub fn (c: mut Engine)->engine_off_align_path(p: EnginePath) ?EngineOffAlign!BodyError {
+    let local: ?u32 = p.local
+    if local == null {
+        return null
+    }
+    var steps = List<checked::PathStep>.new()
+    var t: checked::Type = c.rows.locals.rows[usize(local)].type
+    for step in c.out.text_run(p.fields) {
+        let name = String.over(c.out.text(step))
+        if name == "[]" {
+            // Alignment only reads the step tag, never the subscript.
+            let unused = checked::Index{
+                index: checked::ExprId.of(0),
+                of: checked::IndexOf.Array,
+                loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 0, col: 0, .. },
+            }
+            steps->push(checked::PathStep.Item{ at: unused })
+            let item: ?checked::Type = c.input.types.engine_alignment_indexed(t)
+            if item == null {
+                return null
+            }
+            t = item
+            continue
+        }
+        for t.is_optional() {
+            steps->push(checked::PathStep.Payload)
+            let payload: ?checked::Type = engine_narrowed(t)
+            if payload == null {
+                return null
+            }
+            t = payload
+        }
+        let row: ?TypeRow = c.input.types.at(t)
+        if row == null || row.variants != null {
+            return null
+        }
+        var start: usize = 0
+        for start < name.len() && name[start] == '|' {
+            start += 1
+        }
+        let field: ?u32 = named_field(row.fields, name[start..])
+        if field == null {
+            return null
+        }
+        steps->push(checked::PathStep.Field{ field: field })
+        t = row.fields[usize(field)].type
+    }
+    // These steps are scratch for the alignment reader, not a checked borrow path.
+    let before: checked::BodyMark = c.out.extent()
+    let run: checked::Run<checked::PathStep> = c.out->add_steps(steps)
+    let off: ?EngineOffAlign!BodyError = c->engine_off_align(local, run)
+    c.out->rewind_to(before)
+    if off.error != null {
+        return off.error
+    }
+    return off
+}
+
+// zig: types.zig:indexed
+fn (s: TypeStore).engine_alignment_indexed(t: checked::Type) ?checked::Type {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let row: TypeRow = s.row(i)
+    if !row.param {
+        let name: String = s.row(row.decl(i)).name
+        if name == "List" || name == SLICE_DECL {
+            let items: ?u32 = named_field(row.fields, "items")
+            if items != null && named_field(row.fields, "count") != null {
+                let item: ?checked::Type = s.pointee(row.fields[usize(items)].type)
+                if item != null {
+                    return item
+                }
+            }
+        }
+    }
+    return s.array_item(t)
 }
 
 // zig: c_structs.zig:itemsOff
