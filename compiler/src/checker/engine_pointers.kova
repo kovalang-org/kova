@@ -24,10 +24,16 @@ pub fn (c: mut Engine)->engine_initializer(
 
 // zig: pointers.zig:exprInPlace
 pub fn (c: mut Engine)->engine_expr_in_place(
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:pointers.zig:exprInPlace")
+    try c->engine_pointers_enter(e)
+    let result: checked::ExprId!BodyError = c->engine_expr(e, want)
+    try c->engine_pointers_leave()
+    if result.error != null {
+        return result.error
+    }
+    return result
 }
 
 // zig: pointers.zig:enter
@@ -125,11 +131,66 @@ pub fn (c: mut Engine)->engine_pointers_in_place(
 
 // zig: pointers.zig:changes
 pub fn (c: mut Engine)->engine_changes(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: String,
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    cause: String,
 ) bool!BodyError {
-    return c->unported("zig:pointers.zig:changes")
+    if c.src.in_std || c.out.expr(v).type == checked::ERR {
+        return true
+    }
+    let read: ?EngineHeldPointer = try c->engine_handle_read(v)
+    if read == null {
+        return true
+    }
+    var at: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = c.out.expr(at).kind
+        match kind {
+            checked::ExprKind.PtrAdd => at = kind.ptr
+            checked::ExprKind.Payload => at = kind.operand
+            checked::ExprKind.Field => at = kind.object
+            checked::ExprKind.ListIndex => at = kind.object
+            _ => break
+        }
+    }
+    var root: ast::ExprRef = a.strip_parens(c.file.arena)
+    for {
+        let written: ast::ExprKind = c.file.arena.expr(root).kind
+        let next: ast::ExprRef
+        match written {
+            ast::ExprKind.Field => next = written.object
+            ast::ExprKind.Index => next = written.object
+            ast::ExprKind.PathCall => {
+                if written.args.len() == 0 {
+                    break
+                }
+                next = c.file.arena.operands.get(written.args)[0]
+            }
+            _ => break
+        }
+        root = next.strip_parens(c.file.arena)
+    }
+    let value: checked::Expr = c.out.expr(at)
+    match value.kind {
+        checked::ExprKind.Local => {
+            return try c->engine_changes_local(a, value.kind.local, root, read.holder, cause)
+        }
+        _ => {}
+    }
+    // A view a call gives changes what it lies in; a temporary it owns is the statement's to change.
+    let paths: ?checked::Run<EnginePath> = try c->engine_view_in(root, value.type)
+    if paths == null {
+        return true
+    }
+    for i in paths.start..<paths.end() {
+        let w: EnginePath = c.rows.paths[usize(i)]
+        if w.kind == EngineWithinKind.Place && w.local != null {
+            if !try c->engine_changes_local(a, w.local, null, read.holder, cause) {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 // zig: pointers.zig:changesLocal
@@ -282,7 +343,8 @@ pub fn (c: mut Engine)->engine_form_of(e: ast::ExprRef) ?EngineForm!BodyError {
             let args: ast::Run<ast::ExprRef> = written.args
             let form: ?EngineForm = engine_pointer_form(name)
             if form == null {
-                let shape: HabitShape = try c->engine_shape_path(e, PTR_MODULE)
+                var shape: HabitShape = HabitShape.path(c.src, written, e)
+                shape.module_id = PTR_MODULE
                 let want: ?checked::Type = c.ctx.type_hint
                 if try c->engine_habits_call(shape, want) {
                     return null
@@ -640,30 +702,179 @@ pub fn (c: mut Engine)->engine_pointers_stmt(e: ast::ExprRef) ?checked::Stmt!Bod
 
 // zig: pointers.zig:pointerArg
 pub fn (c: mut Engine)->engine_pointers_pointer_arg(
-    _: ast::ExprRef,
-    _: String,
+    arg: ast::ExprRef,
+    name: String,
 ) ?checked::ExprId!BodyError {
-    return c->unported("zig:pointers.zig:pointerArg")
+    let p: checked::ExprId = try c->engine_expr_in_place(arg, null)
+    let t: checked::Type = c.out.expr(p).type
+    if t == checked::ERR {
+        return null
+    }
+    let x: String = c.engine_source(arg)
+    let optional: bool = t.is_optional() && t.depth() == 1
+    let item: checked::Type
+    if optional {
+        item = t.item()
+    } else {
+        item = t
+    }
+    if c.input.types.pointee(item) == checked::VOID {
+        let fix: String
+        if name == "add" {
+            fix = "cast it to the pointer it is on a typed binding first, as `let bytes: Ptr<u8> = ptr::cast(p)` to count in bytes"
+        } else {
+            fix = "cast it to the pointer it is on a typed binding first, as `let p: Ptr<Point> = ptr::cast(raw)`; or pass it back to C, which knows what it points to"
+        }
+        c->engine_report(
+            c.file.arena.expr(arg).start,
+            "type-mismatch",
+            "`ptr::${name}` takes a raw pointer, `Ptr<T>`, and `${x}` is ${diag::an(c.engine_tn(t))}, which points to something the program can't name",
+            own fix,
+        )
+        return null
+    }
+    if optional && c.input.types.pointee(item) != null {
+        // A test that narrowed it, ended since, as by assigning another field of its union.
+        if try c->engine_not_narrowed(arg, t) {
+            return null
+        }
+        c->engine_report(
+            c.file.arena.expr(arg).start,
+            "optional-use",
+            "`${x}` is ${diag::an(c.engine_tn(t))}, which may be null, and `ptr::${name}` follows it",
+            "test it first, `if ${x} != null { … }`, and call `ptr::${name}` inside",
+        )
+        return null
+    }
+    if c.input.types.pointee(t) == null {
+        c->engine_report(
+            c.file.arena.expr(arg).start,
+            "type-mismatch",
+            "`ptr::${name}` takes a raw pointer, `Ptr<T>`, and `${x}` is ${diag::an(c.engine_tn(t))}",
+            "give it a `Ptr<T>`: a field or a local of one, `ptr::of(place)` or `ptr::add(p, i)`",
+        )
+        return null
+    }
+    return p
 }
 
 // zig: pointers.zig:sized
 pub fn (c: mut Engine)->engine_sized(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: String,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    to: checked::Type,
+    name: String,
 ) bool!BodyError {
-    return c->unported("zig:pointers.zig:sized")
+    let x: String = c.engine_source(arg)
+    let k: ?u32 = to.named_index()
+    if k == null {
+        return true
+    }
+    let record: ?ForeignLayout = c.input.types.record_layout(to)
+    if record == null || record.unbuilt == null {
+        return true
+    }
+    let at: u32 = c.file.arena.expr(e).start
+    if record.signature != null || record.callback != null {
+        // Both C function-type constructors store the pointer spelling as the row name.
+        let shown: String = c.input.types.row(k).name
+        c->engine_report(
+            at,
+            "pointee-size",
+            "`${x}` is a C function pointer, `${shown}`, whose function no value of the program holds, so `ptr::${name}` has nothing to go by",
+            "pass it to the C function that calls it",
+        )
+        return false
+    }
+    let t: String = c.engine_tn(to)
+    c->engine_report(
+        at,
+        "pointee-size",
+        "`${x}` points to ${diag::an(t)}, a C struct reached only through a pointer here, so `ptr::${name}` has no size to go by",
+        "pass the pointer back to C, whose functions read and change what it points to",
+    )
+    return false
 }
 
 // zig: pointers.zig:copies
 pub fn (c: mut Engine)->engine_copies(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: String,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    to: checked::Type,
+    name: String,
 ) bool!BodyError {
-    return c->unported("zig:pointers.zig:copies")
+    if !try c->engine_sized(e, arg, to, name) {
+        return false
+    }
+    if c.engine_is_plain(to) {
+        return true
+    }
+    let t: String = c.engine_tn(to)
+    let named: ?u32 = to.named_index()
+    let param: bool = named != null && c.input.types.row(named).param
+    let what: String
+    if param {
+        what = "`${t}` could be a type that owns"
+    } else {
+        what = "${diag::an(t)} owns what it holds"
+    }
+    let read: bool = name == "read"
+    let node: ast::Expr = c.file.arena.expr(e)
+    if name == "copy" {
+        let message = "`ptr::copy` copies items bit for bit, and ${what}: a second owner would free it twice"
+        let fix: String
+        if c.src.in_std {
+            fix = "move items that own between two raw pointers with `ptr::move_items(to, from, count)`"
+        } else {
+            fix = "copy only plain data through a pointer; build a list of values that own in the program, each with `.clone()`"
+        }
+        c->engine_report(node.start, "pointer-owner", own message, own fix)
+        return false
+    }
+    let verb: String
+    if read {
+        verb = "copies what it points to"
+    } else {
+        verb = "copies a value there"
+    }
+    let message = "`ptr::${name}` ${verb}, and ${what}: a second owner would free it twice"
+    if c.src.in_std {
+        let written: ast::ExprKind = node.kind
+        match written {
+            ast::ExprKind.PathCall => {
+                let move: String
+                let does: String
+                if read {
+                    move = "ptr::move_out"
+                    does = "moves it out and leaves the place holding nothing"
+                } else {
+                    move = "ptr::move_in"
+                    does = "moves it into a place that holds nothing"
+                }
+                try c->engine_report_edit(
+                    node.start,
+                    "pointer-owner",
+                    own message,
+                    EngineEdit{
+                        start: written.module.start,
+                        end: written.name.start + u32(name.len()),
+                        text: own move,
+                        note: ", which ${does}",
+                        ..
+                    },
+                )
+            }
+            _ => panic("expected a path call")
+        }
+        return false
+    }
+    c->engine_report(
+        node.start,
+        "pointer-owner",
+        own message,
+        "take the value with a parameter mode, not a pointer: `x: ${t}`, `x: mut ${t}` or `x: own ${t}`",
+    )
+    return false
 }
 
 // zig: pointers.zig:lastName
@@ -673,11 +884,130 @@ pub fn (c: mut Engine)->engine_last_name(_: ast::ExprRef) String!BodyError {
 
 // zig: pointers.zig:addressOf
 pub fn (c: mut Engine)->engine_address_of(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:pointers.zig:addressOf")
+    let kind: ast::ExprKind = c.file.arena.expr(arg).kind
+    let with_mut: bool
+    let place: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => {
+            with_mut = true
+            place = kind.value
+        }
+        _ => {
+            with_mut = false
+            place = arg
+        }
+    }
+    let how = EngineHow{
+        arrow: false,
+        callee: c.out->intern("ptr::of"),
+        param: c.out->intern("the place"),
+        short: c.out->intern("of"),
+        want: checked::ERR,
+        ..
+    }
+    try c->engine_pointers_enter(place)
+    let outer: ?ast::ExprRef = c.ctx.read_address
+    if !with_mut {
+        c.ctx.read_address = place
+    }
+    let result: checked::ExprId!BodyError = c->engine_place_expr(place)
+    c.ctx.read_address = outer
+    try c->engine_pointers_leave()
+    if result.error != null {
+        return result.error
+    }
+    let v: checked::ExprId = result
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return c->engine_err_expr()
+    }
+    // Taking the address of a handle's pointer gives a second way to copy it out.
+    if !c.src.in_std {
+        let read: ?EngineHeldPointer = try c->engine_handle_read(v)
+        if read != null {
+            let x: String = c.engine_source(place)
+            c->engine_report(
+                c.file.arena.expr(e).start,
+                "handle-pointer",
+                "`${x}` is `${c.engine_tn(read.holder)}`'s pointer, used where it lies: its address is a second way to it, which `ptr::read` copies out, and `mut` and `lock` on the handle can't see",
+                "give C the pointer itself, `${x}`; where C writes one there during the call, pass the field, `mut ${x}`",
+            )
+            return c->engine_err_expr()
+        }
+    }
+    if want != null && try c->engine_buffer(e, place, t, want, with_mut) {
+        return c->engine_err_expr()
+    }
+    if !try c->engine_stays(place, v, with_mut) {
+        return c->engine_err_expr()
+    }
+    if with_mut && !try c->engine_borrowable(place, how, v) {
+        return c->engine_err_expr()
+    }
+    // A String byte's address is where the checked index finds it, without a borrow.
+    let value_kind: checked::ExprKind = c.out.expr(v).kind
+    match value_kind {
+        checked::ExprKind.ListIndex => {
+            match c.out.expr(value_kind.object).kind {
+                checked::ExprKind.StrBytes => {
+                    let ty: checked::Type = c.input.types->pointer(t)
+                    if c.input.types.prefix_status().error != null {
+                        return BodyError.PrefixDamage
+                    }
+                    return c->engine_new(ty, checked::ExprKind.PtrOf{ operand: v })
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let borrow: ?EngineBorrowResult = try c->engine_borrowed_ref(place, v, t, how)
+    if borrow == null {
+        return c->engine_err_expr()
+    }
+    // A field C put off its alignment is borrowed as a copy, whose address stays nowhere.
+    let off: ?EngineOffAlign = try c->engine_off_align_of(borrow.value)
+    if off != null {
+        let x: String = c.engine_source(place)
+        let last: String = try c->engine_last_name(place)
+        let y: String = try c->engine_fresh_named(last)
+        let lies: String = try c->engine_lies(off)
+        c->engine_report(
+            c.file.arena.expr(e).start,
+            "off-alignment",
+            "`${x}` is a field C put off its alignment: ${lies}, and ${diag::an(c.engine_tn(t))} is aligned to ${off.need}, so no pointer to one reaches it",
+            "copy it into a `var` and take that one's address: `var ${y} = ${x}`, `ptr::of(mut ${y})`; then, where C has written it, `${x} = ${y}`",
+        )
+        return c->engine_err_expr()
+    }
+    if with_mut {
+        let call: ast::ExprKind = c.file.arena.expr(e).kind
+        match call {
+            ast::ExprKind.PathCall => {
+                if try c->engine_borrowed_narrowed(
+                    e,
+                    null,
+                    call.args,
+                    borrow.borrowing,
+                    EngineNarrowedBy.Call,
+                ) {
+                    return c->engine_err_expr()
+                }
+            }
+            _ => panic("expected a path call")
+        }
+        try c->engine_end_borrowed(borrow.borrowing)
+        try c->engine_borrowed_change(borrow.borrowing)
+    }
+    let ty: checked::Type = c.input.types->pointer(t)
+    if c.input.types.prefix_status().error != null {
+        return BodyError.PrefixDamage
+    }
+    return c->engine_new(ty, checked::ExprKind.PtrOf{ operand: borrow.value })
 }
 
 // zig: pointers.zig:buffer
