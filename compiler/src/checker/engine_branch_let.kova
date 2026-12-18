@@ -28,7 +28,7 @@ fn (c: mut Engine)->engine_proof_statement_inner(
             let target: ast::ExprKind = c.file.arena.expr(a.target.strip_parens(c.file.arena)).kind
             match target {
                 ast::ExprKind.Name => {
-                    var p: EngineProof = c.rows.proofs.rows[proof]
+                    let p: EngineProof = c.rows.proofs.rows[proof]
                     if c.engine_eql(c.src.spelling(target.text), String.over(c.out.text(p.name))) {
                         if incoming != Settled.Unset || a.op != null {
                             return null
@@ -36,8 +36,11 @@ fn (c: mut Engine)->engine_proof_statement_inner(
                         if !(try c.engine_proof_read(proof, a.value, incoming)) {
                             return null
                         }
-                        p.stores += 1
-                        c.rows.proofs->put(u32(proof), p)
+                        // stage0: EngineColumn<EngineProof>.put can fail to lower the owned proof argument.
+                        c.rows.proofs.undo->push(
+                            EngineEntry<EngineProof>{ key: u32(proof), value: p },
+                        )
+                        c.rows.proofs.rows[proof].stores += 1
                         return Settled.Set
                     }
                 }
@@ -92,6 +95,9 @@ pub fn (c: mut Engine)->engine_init_expression(
     walk: usize,
     e: checked::ExprId,
 ) !BodyError {
+    if c.rows.inits.rows[init].observable {
+        return
+    }
     if host::stack_low() {
         let turn = EngineTurn.InitExpression{ init: init, walk: walk, e: e }
         try c->engine_fresh_stack(turn)
@@ -101,11 +107,123 @@ pub fn (c: mut Engine)->engine_init_expression(
 }
 
 fn (c: mut Engine)->engine_init_expression_inner(
-    _: usize,
-    _: usize,
-    _: checked::ExprId,
+    init: usize,
+    walk: usize,
+    e: checked::ExprId,
 ) !BodyError {
-    return c->unported("zig:branch_let.zig:Init.expression")
+    var state: EngineInit = c.rows.inits.rows[init]
+    let node: checked::Expr = c.out.expr(e)
+    let kind: checked::ExprKind = node.kind
+    match kind {
+        checked::ExprKind.Local => {
+            state.reads = true
+            let i: u32 = kind.local
+            let local: EngineLocal = c.rows.locals.rows[usize(i)]
+            let t: checked::Type = local.type.base()
+            if !t.is_number() && !t.is_lanes() && t != checked::BOOL {
+                state.views = true
+            }
+            if c.engine_mut_param(local) || local.binding != null || c.engine_mut_item(local) {
+                state.external_read = true
+            }
+            if state.removing {
+                let uses: checked::Run<EngineEntry<u32>> = state.uses
+                var slot: u32 = uses.start
+                for slot < uses.end() {
+                    var count: EngineEntry<u32> = c.rows.use_counts.rows[usize(slot)]
+                    if count.key == i {
+                        count.value += 1
+                        c.rows.use_counts->put(slot, count)
+                        break
+                    }
+                    slot += 1
+                }
+                if slot == uses.end() {
+                    c.rows.use_counts.rows->push(EngineEntry<u32>{ key: i, value: 1 })
+                    state.uses.count += 1
+                }
+            }
+            c.rows.inits->put(u32(init), state)
+        }
+        checked::ExprKind.StructLit, checked::ExprKind.Variant => {
+            if try c->engine_drops_cleanup(node.type) {
+                state.observable = true
+                c.rows.inits->put(u32(init), state)
+                return
+            }
+        }
+        checked::ExprKind.Interp => {
+            if kind.out != null {
+                state.observable = true
+                c.rows.inits->put(u32(init), state)
+                return
+            }
+            for i in 0..<usize(kind.pieces.count) {
+                let p: checked::Piece = c.out.piece_run(kind.pieces)[i]
+                match p {
+                    checked::Piece.Bytes => {}
+                    checked::Piece.Value => {
+                        let t: checked::Type = c.out.expr(p.expr).type
+                        if !try c->engine_init_scalar(t) || p.places != null {
+                            state.observable = true
+                            c.rows.inits->put(u32(init), state)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        checked::ExprKind.Clone => {
+            let t: checked::Type = c.out.expr(kind.operand).type
+            if !try c->engine_init_simple_clone(init, t) {
+                state.observable = true
+                c.rows.inits->put(u32(init), state)
+                return
+            }
+        }
+        checked::ExprKind.Binary => {
+            if !try c->engine_init_total(kind.op, kind.lhs, kind.rhs) {
+                state.observable = true
+                c.rows.inits->put(u32(init), state)
+                return
+            }
+        }
+        checked::ExprKind.Call,
+        checked::ExprKind.Int,
+        checked::ExprKind.Float,
+        checked::ExprKind.ParamFloat,
+        checked::ExprKind.TypeConstant,
+        checked::ExprKind.Bool,
+        checked::ExprKind.String,
+        checked::ExprKind.Null,
+        checked::ExprKind.Wrap,
+        checked::ExprKind.Payload,
+        checked::ExprKind.ErrorOf,
+        checked::ExprKind.ArrayLit,
+        checked::ExprKind.BorrowedItems,
+        checked::ExprKind.Field,
+        checked::ExprKind.Not,
+        checked::ExprKind.BitNot,
+        checked::ExprKind.BitsConvert,
+        checked::ExprKind.WrapConvert,
+        checked::ExprKind.CheckedConvert,
+        checked::ExprKind.Default,
+        checked::ExprKind.StrLen,
+        checked::ExprKind.StrBytes,
+        checked::ExprKind.ArraySlice,
+        checked::ExprKind.AsSlice,
+        checked::ExprKind.BytesStr,
+        checked::ExprKind.PtrNull,
+        checked::ExprKind.PtrAdd,
+        checked::ExprKind.ZeroRecord => {}
+        _ => {
+            // No observable checks, moves, writable borrows, `try`, raw loads or C calls.
+            state.observable = true
+            c.rows.inits->put(u32(init), state)
+            return
+        }
+    }
+    try c->engine_checked_parts(walk, kind)
 }
 
 struct EngineBranchCandidate {
@@ -267,7 +385,16 @@ pub fn (c: mut Engine)->engine_candidate(
             return null
         }
         let id: usize = c.rows.inits.rows.len()
-        c.rows.inits.rows->push(EngineInit{ removing: !fallback, .. })
+        c.rows.inits.rows->push(
+            EngineInit{
+                removing: !fallback,
+                uses: checked::Run<EngineEntry<u32>>{
+                    start: u32(c.rows.use_counts.rows.len()),
+                    ..
+                },
+                ..
+            },
+        )
         // The checked expression walk has one hook, indexed by the effect it records.
         try c->engine_init_expression(id, id, init)
         let effect: EngineInit = c.rows.inits.rows[id]
@@ -578,7 +705,11 @@ pub fn (c: mut Engine)->engine_init_simple_clone(_: usize, _: checked::Type) boo
 }
 
 // zig: branch_let.zig:Init.total
-pub fn (c: mut Engine)->engine_init_total(_: EngineFieldTypeCexprKindBinaryKey) bool!BodyError {
+fn (c: mut Engine)->engine_init_total(
+    _: ast::BinOp,
+    _: checked::ExprId,
+    _: checked::ExprId,
+) bool!BodyError {
     return c->unported("zig:branch_let.zig:Init.total")
 }
 
@@ -607,11 +738,6 @@ pub fn (c: mut Engine)->engine_branch_let_report(
 
 // DeclUse
 struct EngineDeclUseKey {
-    index: u32,
-}
-
-// @FieldType(C.Expr.Kind, "binary")
-struct EngineFieldTypeCexprKindBinaryKey {
     index: u32,
 }
 

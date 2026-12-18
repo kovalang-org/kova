@@ -257,11 +257,60 @@ pub fn (c: mut Engine)->engine_loop_end(exit: ?EngineState, plan: mut EnginePlan
 
 // zig: loops.zig:laterBreaks
 pub fn (c: mut Engine)->engine_later_breaks(
-    _: EngineLoop,
-    _: EngineState,
-    _: EngineState,
+    loop_: EngineLoop,
+    breaks: EngineState,
+    back: EngineState,
 ) EngineState!BodyError {
-    return c->unported("zig:loops.zig:laterBreaks")
+    if back.dead {
+        return breaks
+    }
+    let start: u32 = u32(c.rows.flow_refs.len())
+    for i in 0..<breaks.flows.count {
+        let original: checked::Id<EngineFlow> = c.rows.flow_refs[usize(breaks.flows.start + i)]
+        let f: EngineFlow = c.rows.flows[usize(original.index)]
+        let depth: ?u32 = f.pending
+        if (
+            i >= back.flows.count
+            || usize(i) >= loop_.locals
+            || depth == null
+            || depth > loop_.depth
+        ) {
+            c.rows.flow_refs->push(original)
+            continue
+        }
+        // The join keeps a move the break made itself; the back edge's moves are older.
+        var from: EngineFlow = c.flow_at(i, back.flows)
+        if from.moved != null {
+            from.moved.earlier_pass = true
+        }
+        let parts: u32 = u32(c.rows.part_moves.len())
+        for j in from.parts.start..<from.parts.end() {
+            var part: EnginePartMove = c.rows.part_moves[usize(j)]
+            var fresh: bool = false
+            for k in f.fresh.start..<f.fresh.end() {
+                let x: EngineFresh = c.rows.fresh[usize(k)]
+                if x.depth >= loop_.depth && c.engine_starts_with(part.names, x.names) {
+                    fresh = true
+                    break
+                }
+            }
+            if !fresh {
+                part.moved.earlier_pass = true
+                c.rows.part_moves->push(part)
+            }
+        }
+        from.parts = checked::Run<EnginePartMove>{
+            start: parts,
+            count: u32(c.rows.part_moves.len()) - parts,
+        }
+        let joined: EngineFlow = try c->engine_flow_join(f, from)
+        c.rows.flow_refs->push(checked::Id<EngineFlow>.of(u32(c.rows.flows.len())))
+        c.rows.flows->push(joined)
+    }
+    return EngineState{
+        dead: false,
+        flows: checked::Run<checked::Id<EngineFlow>>{ start: start, count: breaks.flows.count },
+    }
 }
 
 // zig: loops.zig:pullValue
@@ -279,8 +328,85 @@ pub fn (c: mut Engine)->engine_pull_loop(_: ast::For, _: usize) !BodyError {
 }
 
 // zig: loops.zig:leave
-pub fn (c: mut Engine)->engine_leave(_: u32, _: bool) ?checked::Stmt!BodyError {
-    return c->unported("zig:loops.zig:leave")
+pub fn (c: mut Engine)->engine_leave(at: u32, is_break: bool) ?checked::Stmt!BodyError {
+    let word: String
+    if is_break {
+        word = "break"
+    } else {
+        word = "continue"
+    }
+    if c.ctx.in_header {
+        // The header is read outside the body it controls.
+        c->engine_report(
+            at,
+            "loop-header",
+            "`${word}` can't be in the header of a `for`",
+            "work the value out on a line before the loop, with `let`",
+        )
+        return null
+    }
+    if c.ctx.depth == 0 && c.ctx.anon {
+        c->engine_report(
+            at,
+            "outside-loop",
+            "`${word}` here would leave a loop around the anonymous function, which is a function of its own: a loop's `${word}` is in the loop's body",
+            "to leave the anonymous function here, write `return`; to leave the loop, test what the call gives after it",
+        )
+        return null
+    }
+    if c.ctx.depth == 0 {
+        let message: String
+        if is_break {
+            message = "`break` leaves a loop, and this is not inside one"
+        } else {
+            message = "`continue` starts the next pass of a loop, and this is not inside one"
+        }
+        let body: String
+        if c.input.fact_key.test_ {
+            body = "test"
+        } else {
+            body = "function"
+        }
+        c->engine_report(
+            at,
+            "outside-loop",
+            own message,
+            "to leave the ${body} here, write `return`",
+        )
+        return null
+    }
+    if !c.ctx.dead {
+        let i: u32 = u32(c.rows.loops.rows.len() - 1)
+        var loop_: EngineLoop = c.rows.loops.rows[usize(i)]
+        let exit: EngineWriterExit
+        if is_break {
+            exit = EngineWriterExit.Break
+        } else {
+            exit = EngineWriterExit.Continue
+        }
+        try c->engine_unfinished(loop_.locals, at, exit)
+        let here: EngineState = try c->engine_save()
+        let exits = checked::Id<EngineBranches>{ index: u32(loop_.exits) }
+        if is_break {
+            loop_.breaks = try c->engine_join_states(loop_.breaks, here)
+            c.rows.loops->put(i, loop_)
+            try c->engine_exit_loop(exits, EngineExitWay.Break{ at: at })
+        } else {
+            loop_.continues = try c->engine_join_states(loop_.continues, here)
+            c.rows.loops->put(i, loop_)
+            let notes: checked::Run<EngineNote> = try c->engine_notes_here()
+            c.rows.passes->push(EnginePass{ notes: notes, via: EngineVia.Continue{ at: at } })
+            if loop_.is_range {
+                try c->engine_exit_loop(exits, EngineExitWay.Last{ at: at })
+            }
+        }
+    }
+    c.ctx.dead = true
+    let loc: checked::Loc = c.engine_loc(at)
+    if is_break {
+        return checked::Stmt.Break{ loc: loc }
+    }
+    return checked::Stmt.Continue{ loc: loc }
 }
 
 // zig: loops.zig:counterType
