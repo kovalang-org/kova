@@ -198,30 +198,177 @@ pub fn (c: mut Engine)->engine_string_has(_: String) String!BodyError {
 
 // zig: members.zig:chunksForm
 pub fn (c: mut Engine)->engine_chunks_form(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: bool,
+    e: ast::ExprRef,
+    receiver: checked::ExprId,
+    form: bool,
 ) ?EngineMethod!BodyError {
-    return c->unported("zig:members.zig:chunksForm")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let args: ast::Run<ast::ExprRef> = call.args
+            let x: String = c.engine_source(call.object.strip_parens(c.file.arena))
+            let n_text: String
+            if args.len() == 1 {
+                n_text = c.engine_source(c.file.arena.operands.get(args)[0])
+            } else {
+                n_text = "n"
+            }
+            if !form {
+                for i in 0..<args.len() {
+                    try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+                }
+                let bound: String
+                if args.len() == 1 {
+                    bound = try c->engine_bound_text(c.file.arena.operands.get(args)[0])
+                } else {
+                    bound = n_text.clone()
+                }
+                c->engine_report(
+                    node.start,
+                    "chunks-value",
+                    "`${x}.chunks(${n_text})` is a form a `for` loops over, written after `in`, and no value: it can't be bound, passed or returned",
+                    "loop over the runs where they are used: `for part in ${x}.chunks(${n_text}) {`; one run is a slice, as `${x}[0..<${bound}]`",
+                )
+                return null
+            }
+            if call.arrow {
+                c->engine_report(
+                    call.name.start,
+                    "extra-arrow",
+                    "`chunks` only splits `${x}` into runs, so it is called with `.`: `mut` before it makes the runs writable",
+                    "write `for part in mut ${x}.chunks(${n_text}) {`",
+                )
+            }
+            if args.len() != 1 {
+                for i in 0..<args.len() {
+                    try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+                }
+                c->engine_report(
+                    node.start,
+                    "argument-count",
+                    "`chunks` takes one value, the number of items in a run, but is given ${args.len()}",
+                    "write `${x}.chunks(n)`, as in `${x}.chunks(64)`",
+                )
+                return null
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+            let n: checked::ExprId = try c->engine_expr(arg, checked::USIZE)
+            let t: checked::Type = c.out.expr(n).type
+            if t == checked::ERR {
+                return null
+            }
+            if t != checked::USIZE {
+                let message = "`chunks` takes the number of items in a run as a `usize`, and `${n_text}` is ${diag::an(c.engine_tn(t))}"
+                let fix: String
+                if t.is_int() {
+                    fix = "convert it: `${x}.chunks(usize(${n_text}))`"
+                } else {
+                    fix = "give it the number of items in a run, a `usize`"
+                }
+                c->engine_report(
+                    c.file.arena.expr(arg).start,
+                    "type-mismatch",
+                    own message,
+                    own fix,
+                )
+                return null
+            }
+            if c.ctx.form == null {
+                panic("expected a loop form")
+            }
+            c.ctx.form.n = n
+            return EngineMethod.Value{ expr: receiver }
+        }
+        _ => panic("expected a method call")
+    }
 }
 
 // zig: members.zig:reversedForm
 pub fn (c: mut Engine)->engine_reversed_form(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: bool,
+    e: ast::ExprRef,
+    receiver: checked::ExprId,
+    form: bool,
 ) ?EngineMethod!BodyError {
-    return c->unported("zig:members.zig:reversedForm")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let x: String = c.engine_source(call.object)
+            let args: ast::Run<ast::ExprRef> = call.args
+            if args.len() != 0 {
+                for i in 0..<args.len() {
+                    try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+                }
+                c->engine_report(
+                    call.name.start,
+                    "argument-count",
+                    "`.reversed()` takes no arguments",
+                    "walk the run with `${x}.reversed()` after `in`",
+                )
+                return null
+            }
+            if !form {
+                let t: checked::Type = c.out.expr(receiver).type
+                let array: ?checked::Type
+                if c.engine_array_of(t) != null {
+                    array = t
+                } else {
+                    array = null
+                }
+                let fix: ?EngineFix = try c->engine_copy_habit(x, "reversed", e, array)
+                if fix == null {
+                    panic("expected a reversed copy fix")
+                }
+                c->engine_report_fix(
+                    call.name.start,
+                    "form-value",
+                    "`.reversed()` is a loop form, not a value, and can't be chained",
+                    own fix,
+                )
+                return null
+            }
+            let canonical: bool = call.name.text(c.src) == "reversed"
+            if call.arrow || !canonical {
+                let code: String
+                if call.arrow && canonical {
+                    code = "extra-arrow"
+                } else {
+                    code = "reverse-loop"
+                }
+                try c->engine_report_edit(
+                    call.name.start,
+                    own code,
+                    "walk a run backwards with `.reversed()`; `mut` before the run makes its items writable",
+                    EngineEdit{ start: node.start, end: node.end, text: "${x}.reversed()", .. },
+                )
+            }
+            if c.ctx.form == null {
+                panic("expected a loop form")
+            }
+            c.ctx.form.reversed = true
+            return EngineMethod.Value{ expr: receiver }
+        }
+        _ => panic("expected a method call")
+    }
 }
 
 // zig: members.zig:charString
-pub fn (c: mut Engine)->engine_char_string(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:members.zig:charString")
+pub fn (c: mut Engine)->engine_char_string(arg: ast::ExprRef) String!BodyError {
+    let literal: String = c.engine_source(arg)
+    return try c->engine_quoted_char(literal)
 }
 
 // zig: members.zig:quotedChar
-pub fn (c: mut Engine)->engine_quoted_char(_: String) String!BodyError {
-    return c->unported("zig:members.zig:quotedChar")
+pub fn (_: mut Engine)->engine_quoted_char(literal: String) String!BodyError {
+    let inner: String = literal[1..<(literal.len() - 1)]
+    if inner == "\\'" {
+        return "\"'\""
+    }
+    if inner == "\"" {
+        return "\"\\\"\""
+    }
+    return "\"${inner}\""
 }
 
 // zig: members.zig:byteLiteral
@@ -280,7 +427,7 @@ pub fn (c: mut Engine)->engine_slice_of(
                 loc: c.engine_loc(x.open),
             }
             if t != checked::STRING {
-                let run: ?RunItems = c.input.types.run_items(t)
+                let run: ?EngineTypesListOf = c.engine_types_list_of(t)
                 if run == null {
                     if c.input.types.damaged() != null {
                         return BodyError.PrefixDamage
@@ -450,7 +597,7 @@ pub fn (c: mut Engine)->engine_slice_bounds(
                     true,
                 )
                 ok = false
-            } else if ok && t != checked::STRING && c.input.types.run_items(t) == null {
+            } else if ok && t != checked::STRING && c.engine_types_list_of(t) == null {
                 let fix: String
                 if try c->engine_map_of(t) != null {
                     fix = "a map has no order of positions to slice: read a value by its key, `${text}.at(k)`, or walk them all, `for e in ${text}.entries() {`"
@@ -553,11 +700,11 @@ fn (types: TypeStore).engine_handle_map_item(t: checked::Type) ?checked::Type {
 
 // zig: members.zig:arraySlice
 pub fn (c: mut Engine)->engine_array_slice(v: checked::ExprId) checked::ExprId!BodyError {
-    let item: ?checked::Type = c.input.types.array_item(c.out.expr(v).type)
-    if item == null {
+    let array: ?EngineTypesArrayOf = c.engine_array_of(c.out.expr(v).type)
+    if array == null {
         return v
     }
-    let t: checked::Type = try c->engine_slice(item)
+    let t: checked::Type = try c->engine_slice(array.item)
     return c->engine_new(t, checked::ExprKind.ArraySlice{ operand: v })
 }
 
@@ -680,17 +827,13 @@ pub fn (c: mut Engine)->engine_indexable(
         try c->engine_optional_use(object, t, "it can't be indexed", ["index `", "[…]`"], true)
         return false
     }
-    if (
-        t == checked::STRING
-        || c.input.types.run_items(t) != null
-        || c.input.types.array_item(t) != null
-    ) {
+    if t == checked::STRING || c.input.types.engine_alignment_indexed(t) != null {
         return true
     }
     if try c->engine_key_index(object, open, t, use_) {
         return false
     }
-    if c.input.types.pointee(t) != null {
+    if c.engine_types_pointee(t) != null {
         let message = "`${text}` is ${diag::an(c.engine_tn(t))}, a raw pointer, which has no items: item `i` of a C array is `ptr::read(ptr::add(${text}, i))`, which marks its line"
         let e: ast::ExprRef
         match use_ {
@@ -784,7 +927,7 @@ pub fn (c: mut Engine)->engine_key_index(
     let s: ?u32 = t.named_index()
     if (
         s == null
-        || c.input.types.run_items(t) != null
+        || c.engine_types_list_of(t) != null
         || try c->engine_find_attached(s, "at") == null
     ) {
         return false
@@ -972,53 +1115,49 @@ pub fn (c: mut Engine)->engine_index_step(
     t: checked::Type,
 ) ?EngineIndexStepResultKey!BodyError {
     let text: String = try c->engine_text(object)
-    let i: ?u32 = t.named_index()
-    if i != null {
-        let row: TypeRow = c.input.types.row(i)
-        let len: ?u64 = row.array
-        if len != null && row.is_instance(i) {
-            let item: checked::Type = row.args[0]
-            let subscript: ?checked::ExprId = try c->engine_index_value(index_, text)
-            if subscript == null {
-                return null
-            }
-            // A constant index past the end can't be right.
-            let kind: checked::ExprKind = c.out.expr(subscript).kind
-            match kind {
-                checked::ExprKind.Int => {
-                    let value: Exact = Exact.of_bits(kind.value)
-                    if value >= Exact.of_u64(len) {
-                        let last: String
-                        let fix: String
-                        if len == 0 {
-                            last = "-1"
-                            fix = "an array of no items has no item to index"
-                        } else {
-                            last = "${len - 1}"
-                            fix = "index from 0 to ${last}"
-                        }
-                        c->engine_report(
-                            c.file.arena.expr(index_).start,
-                            "index-range",
-                            "`${text}` is ${diag::an(c.engine_tn(t))}, whose last item is at ${last}, and the index is ${value.text()}",
-                            own fix,
-                        )
-                        return null
+    let array: ?EngineTypesArrayOf = c.engine_array_of(t)
+    if array != null {
+        let len: u64 = array.len
+        let subscript: ?checked::ExprId = try c->engine_index_value(index_, text)
+        if subscript == null {
+            return null
+        }
+        // A constant index past the end can't be right.
+        let kind: checked::ExprKind = c.out.expr(subscript).kind
+        match kind {
+            checked::ExprKind.Int => {
+                let value: Exact = Exact.of_bits(kind.value)
+                if value >= Exact.of_u64(len) {
+                    let last: String
+                    let fix: String
+                    if len == 0 {
+                        last = "-1"
+                        fix = "an array of no items has no item to index"
+                    } else {
+                        last = "${len - 1}"
+                        fix = "index from 0 to ${last}"
                     }
+                    c->engine_report(
+                        c.file.arena.expr(index_).start,
+                        "index-range",
+                        "`${text}` is ${diag::an(c.engine_tn(t))}, whose last item is at ${last}, and the index is ${value.text()}",
+                        own fix,
+                    )
+                    return null
                 }
-                _ => {}
             }
-            return EngineIndexStepResultKey{
-                step: checked::Index{
-                    index: subscript,
-                    of: checked::IndexOf.Array,
-                    loc: c.engine_loc(open),
-                },
-                item: item,
-            }
+            _ => {}
+        }
+        return EngineIndexStepResultKey{
+            step: checked::Index{
+                index: subscript,
+                of: checked::IndexOf.Array,
+                loc: c.engine_loc(open),
+            },
+            item: array.item,
         }
     }
-    let run: ?RunItems = c.input.types.run_items(t)
+    let run: ?EngineTypesListOf = c.engine_types_list_of(t)
     if run == null {
         if c.input.types.damaged() != null {
             return BodyError.PrefixDamage
@@ -1314,11 +1453,11 @@ pub fn (c: mut Engine)->engine_copy_call(e: ast::ExprRef) checked::ExprId!BodyEr
     if copy {
         let why: String
         if c.input.types.is_slice(t) {
-            let item: ?checked::Type = c.input.types.slice_item(t)
-            if item == null {
+            let list: ?EngineTypesListOf = c.engine_types_list_of(t)
+            if list == null {
                 return BodyError.WrongDeclaration
             }
-            why = "a view of items it doesn't own, so its copy is the `List<${c.engine_tn(item)}>` that `.clone()` makes"
+            why = "a view of items it doesn't own, so its copy is the `List<${c.engine_tn(list.item)}>` that `.clone()` makes"
         } else {
             let detail: String = try c->engine_copy_plain_why(t, plain)
             why = "which is not plain data, as ${detail}, so its copy is written `.clone()`"
@@ -1385,7 +1524,7 @@ pub fn (c: mut Engine)->engine_uncloned(_: checked::Type) ?checked::Type!BodyErr
 
 // zig: members.zig:cloneBlocker
 pub fn (c: mut Engine)->engine_clone_blocker(t: checked::Type) ?EngineCloneBlocker!BodyError {
-    let item: checked::Type = c.input.types.slice_item(t) ?? t
+    let item: checked::Type = c.engine_slice_item(t) ?? t
     let met: [0]checked::Type = []
     return try c->engine_types_clone_blocker(item, met)
 }
@@ -1395,9 +1534,17 @@ pub fn (c: mut Engine)->engine_clone_bound_fix(_: EngineCloneBlocker) ?EngineFix
     return c->unported("zig:members.zig:cloneBoundFix")
 }
 
+fn (c: mut Engine)->engine_member_named(_: u32) String!BodyError {
+    return c->unported("zig:checker.zig:named")
+}
+
 // zig: members.zig:cloneBoundName
-pub fn (c: mut Engine)->engine_clone_bound_name(_: EngineCloneBlocker) String!BodyError {
-    return c->unported("zig:members.zig:cloneBoundName")
+pub fn (c: mut Engine)->engine_clone_bound_name(blocker: EngineCloneBlocker) String!BodyError {
+    let bound: Target = blocker.bound
+    match bound {
+        Target.Std => return STD_TAG_NAMES[usize(bound.tag)].clone()
+        Target.Iface => return try c->engine_member_named(bound.index)
+    }
 }
 
 // zig: members.zig:cloneNeed
@@ -1579,12 +1726,34 @@ fn (c: mut Engine)->engine_member_hash_fix(_: checked::Type) String!BodyError {
 
 // zig: members.zig:requiredOfType
 pub fn (c: mut Engine)->engine_required_of_type(
-    _: u32,
-    _: ast::ExprRef,
-    _: ast::Name,
-    _: bool,
+    s: u32,
+    object: ast::ExprRef,
+    name: ast::Name,
+    on_type: bool,
 ) bool!BodyError {
-    return c->unported("zig:members.zig:requiredOfType")
+    let word: String = name.text(c.src).clone()
+    let header: ?String = try c->engine_required_type_header(s, word)
+    if header == null {
+        return false
+    }
+    let iface: String = try c->engine_member_named(s)
+    if on_type {
+        c->engine_report(
+            name.start,
+            "unknown-function",
+            "`${iface}` is an interface, and `${word}` a function it requires of each type that implements it, `${header}`: it is called on such a type, not on the interface",
+            "call it on a type parameter, `T.${word}` with `T: ${iface}`, or on the type itself where it is known",
+        )
+    } else {
+        let text: String = try c->engine_text(object)
+        c->engine_report(
+            name.start,
+            "unknown-function",
+            "`${text}` is ${diag::an(iface)}, an interface value, which has the functions `${iface}` declares on a value: `${word}` is one it requires of the type itself, `${header}`",
+            "take the value's type as a type parameter, `<T: ${iface}>` with `${try c->engine_text(object)}: T`, and call `T.${word}`; or call it on the type itself where it is known",
+        )
+    }
+    return true
 }
 
 // zig: members.zig:constraintNames
@@ -1647,7 +1816,7 @@ pub fn (c: mut Engine)->engine_struct_of(
             )
             return null
         }
-        if c.input.types.array_item(t) != null {
+        if c.engine_array_of(t) != null {
             let x: String = try c->engine_text(object)
             let fix: String
             if word == "len" || word == "length" || word == "size" || word == "count" {
@@ -1809,8 +1978,188 @@ pub fn (c: mut Engine)->engine_variant_member(
 }
 
 // zig: members.zig:fieldOf
-pub fn (c: mut Engine)->engine_field_of(_: u32, _: ast::ExprRef, _: bool) ?u32!BodyError {
-    return c->unported("zig:members.zig:fieldOf")
+pub fn (c: mut Engine)->engine_field_of(s: u32, e: ast::ExprRef, write: bool) ?u32!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let f: ast::ExprKind = node.kind
+    let object: ast::ExprRef
+    let name: ast::Name
+    let plain: bool
+    match f {
+        ast::ExprKind.Field => {
+            object = f.object
+            name = f.name
+            plain = !f.colons && f.arrow == null
+        }
+        _ => panic("expected a field")
+    }
+    let info: TypeRow = c.input.types.row(s)
+    let src: SourceRef = info.src
+    if info.c_record != null {
+        return c->unported("zig:c_structs.zig:field")
+    }
+    if try c->engine_http_field_habit(s, object, name) {
+        return null
+    }
+    if try c->engine_process_field_habit(s, object, name) {
+        return null
+    }
+    if try c->engine_tty_field_habit(s, object, name) {
+        return null
+    }
+    let word: String = name.text(c.src).clone()
+    let field: ?u32 = c.engine_types_field(s, word)
+    if field == null && !write && try c->engine_geometry_field(s, e, false) {
+        return null
+    }
+    if field == null && !write && plain && try c->engine_missing_method_parens(s, word) {
+        let end: u32 = name.start + u32(word.len())
+        let named: String = try c->engine_member_named(s)
+        try c->engine_report_edit(
+            name.start,
+            "method-parens",
+            "`${word}` is a method of `${named}`, not a field: a method call needs parentheses",
+            EngineEdit{
+                start: node.start,
+                end: end,
+                text: "${c.src.text[usize(node.start)..<usize(end)]}()",
+                ..
+            },
+        )
+        return null
+    }
+    let public: bool = field != null && c.input.types.row(s).fields[usize(field)].public
+    if src.in_std() && try c->engine_hidden(s) && !public {
+        if c.engine_mutex_of(checked::Type.of_named(s)) != null {
+            let message = "`${c.engine_source(object)}` is ${diag::an(try c->engine_member_named(s))}, whose data is reached only by the `lock` statement, which unlocks as its block ends"
+            let fix: String = try c->engine_lock_fix(object)
+            c->engine_report(name.start, "private-field", own message, own fix)
+            return null
+        }
+        let fix: String
+        if try c->engine_is_handle(s) {
+            fix = "a handle names a value of its handle map, which `m.at(h)` reads in place and `m->at(h)` changes"
+        } else {
+            fix = try c->engine_attached_list(s, "", false)
+        }
+        var shown = ""
+        for member in c.input.types.row(s).fields {
+            if member.public {
+                if shown.len() != 0 {
+                    shown->append(", ")
+                }
+                shown->append("`${c.engine_source(object)}.${member.name}`")
+            }
+        }
+        let named: String = try c->engine_member_named(s)
+        if shown.len() > 0 {
+            let message: String
+            let code: String
+            if field == null {
+                code = "unknown-field"
+                message = "`${named}` has no field `${word}`"
+            } else {
+                code = "private-field"
+                message = "`${word}` is a field of `${named}` with no `pub`, so only `std` sees it"
+            }
+            let plural: String
+            if shown.contains(",") {
+                plural = "s"
+            } else {
+                plural = ""
+            }
+            c->engine_report(
+                name.start,
+                own code,
+                own message,
+                "read ${shown}, its field${plural} with `pub`; ${fix}",
+            )
+            return null
+        }
+        c->engine_report(
+            name.start,
+            "private-field",
+            "`${c.engine_source(object)}` is ${diag::an(named)}, a type of `std`, whose fields have no `pub`, so only `std` sees them",
+            own fix,
+        )
+        return null
+    }
+    if field != null {
+        if try c->engine_sees_field(s, field) {
+            return field
+        }
+        let named: String = try c->engine_member_named(s)
+        let source: diag::Source
+        match src {
+            SourceRef.File => source = c.input.units[usize(src.index)].src
+            _ => return BodyError.PrefixDamage
+        }
+        let dependency: bool = engine_member_of_dep(source)
+        let module: String = engine_module_name(source)
+        let message = "`${word}` is a field of `${named}` with no `pub`, so only its own module, `${module}`, sees it"
+        let fix: String
+        if dependency {
+            fix = "read what you need through a function of `${named}`: ${try c->engine_attached_list(s, "", false)}"
+        } else {
+            let at: u32 = c.input.types.row(s).fields[usize(field)].start
+            fix = "write `pub` before it, at ${source.name}:${source.line_col(at).line}: `pub ${word}: …`; or read it through a function of `${named}`"
+        }
+        c->engine_report(name.start, "private-field", own message, own fix)
+        return null
+    }
+    let variant: ?EngineVariantField = c.engine_types_variant_with_field(s, word)
+    if variant != null {
+        let value: String = try c->engine_text(object)
+        let named: String = try c->engine_member_named(s)
+        let record: EngineRecordKey = engine_types_variant_record(s, variant.variant)
+        let label: String = try c->engine_record_named(record)
+        c->engine_report(
+            name.start,
+            "enum-field",
+            "`${value}` is ${diag::an(named)}, an enum, and the fields of its variants are reached with a `match`",
+            "read `${value}.${word}` in a `match ${value}` arm whose sole pattern is `${label}`",
+        )
+        return null
+    }
+    let i: ?u32 = try c->engine_find_attached(s, word)
+    let fix: String
+    if i != null {
+        let sig: EngineSignature = try c->engine_signature_at(i)
+        let callee: ?Callee = c.signature_callee(sig)
+        if callee == null {
+            return c->unported("zig:tables.zig:Table.sigAt")
+        }
+        if callee.on_value {
+            fix = "call it: `${c.engine_source(object)}.${word}()`"
+        } else {
+            fix = "it is declared on the type, so call it there: `${try c->engine_named(sig)}(…)`"
+        }
+        c->engine_report(
+            name.start,
+            "not-a-field",
+            "`${word}` is a function attached to `${try c->engine_member_named(s)}`, not a field",
+            own fix,
+        )
+    } else {
+        if c.input.types.row(s).engine_types_is_enum() {
+            let named: String = try c->engine_member_named(s)
+            fix = "no variant of `${named}` has a field `${word}`; ${try c->engine_variant_list(checked::Type.of_named(s))}"
+        } else {
+            let record: EngineRecordKey = try c->engine_seen_record(s)
+            fix = try c->engine_field_list(record)
+        }
+        c->engine_report(
+            name.start,
+            "unknown-field",
+            "`${try c->engine_member_named(s)}` has no field `${word}`",
+            own fix,
+        )
+    }
+    return null
+}
+
+// zig: tables.zig:ofDep
+fn engine_member_of_dep(src: diag::Source) bool {
+    return src.in_dependency()
 }
 
 // zig: members.zig:seenRecord
@@ -1868,8 +2217,16 @@ pub fn engine_write_fields_rest(name: String, fields: []Field, values: []?String
 }
 
 // zig: members.zig:typeConstant
-pub fn (c: mut Engine)->engine_type_constant(_: ast::ExprRef) ?checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:typeConstant")
+pub fn (c: mut Engine)->engine_type_constant(e: ast::ExprRef) ?checked::ExprId!BodyError {
+    let k: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let field: ast::ExprKind = c.file.arena.expr(k).kind
+    match field {
+        ast::ExprKind.Field => {
+            let primitive: ?checked::Type = try c->engine_primitive_named(field.object)
+            return try c->engine_type_constant_of(k, primitive)
+        }
+        _ => return null
+    }
 }
 
 struct EngineTypeLimit {
@@ -2604,7 +2961,8 @@ pub fn (c: mut Engine)->engine_borrowed_literal(
     e: ast::ExprRef,
     want: ?checked::Type,
 ) ?checked::ExprId!BodyError {
-    return try c->engine_literal_with_parts(e, want, EnginePartsKey.Call)
+    var untyped: ?EngineLiteralOut = null
+    return try c->engine_literal_with_parts(e, want, EnginePartsKey.Call, mut untyped)
 }
 
 // zig: members.zig:literalWithParts
@@ -2612,6 +2970,7 @@ pub fn (c: mut Engine)->engine_literal_with_parts(
     _: ast::ExprRef,
     _: ?checked::Type,
     _: EnginePartsKey,
+    _: mut ?EngineLiteralOut,
 ) ?checked::ExprId!BodyError {
     return c->unported("zig:members.zig:literalWithParts")
 }
@@ -2632,6 +2991,7 @@ pub fn (c: mut Engine)->engine_part_of(
     want: ?checked::Type,
     sink: EngineSink,
     parts: EnginePartsKey,
+    untyped: mut ?EngineLiteralOut,
 ) checked::ExprId!BodyError {
     var to: EngineSink = sink
     match parts {
@@ -2667,7 +3027,12 @@ pub fn (c: mut Engine)->engine_part_of(
                     _ => panic("expected an own mark")
                 }
             }
-            let literal: ?checked::ExprId = try c->engine_literal_with_parts(x, want, parts)
+            let literal: ?checked::ExprId = try c->engine_literal_with_parts(
+                x,
+                want,
+                parts,
+                mut untyped,
+            )
             if literal != null {
                 let slice: checked::ExprId = try c->engine_whole_slice(x, literal, want)
                 return try c->coerce(slice, want)
@@ -2728,14 +3093,12 @@ pub fn (c: mut Engine)->engine_array_lit_of(
             return c->engine_err_expr()
         }
         let row: ?TypeRow = c.input.types.at(w)
-        item = c.input.types.array_item(w)
-        if item != null {
-            if row == null {
-                panic("expected array row")
-            }
-            want_len = row.array
+        let array: ?EngineTypesArrayOf = c.engine_array_of(w)
+        if array != null {
+            item = array.item
+            want_len = array.len
         } else {
-            item = c.input.types.slice_item(w)
+            item = c.engine_slice_item(w)
             if (
                 item == null
                 && w != checked::VOID
@@ -2765,7 +3128,7 @@ pub fn (c: mut Engine)->engine_array_lit_of(
                     )
                     return c->engine_err_expr()
                 }
-                let list: bool = c.input.types.run_items(w) != null
+                let list: bool = c.engine_types_list_of(w) != null
                 let container: ?String
                 if list {
                     container = "list"
@@ -2832,7 +3195,7 @@ pub fn (c: mut Engine)->engine_array_lit_of(
                 span: checked::Span{ start: part.start, end: part.end },
                 ..
             }
-            let value: checked::ExprId = try c->engine_part_of(x, item, sink, parts)
+            let value: checked::ExprId = try c->engine_part_of(x, item, sink, parts, mut untyped)
             values[j] = value
             let actual: checked::Type = c.out.expr(value).type
             // A view has had its error, as `view-store`.
@@ -2965,10 +3328,11 @@ pub fn (c: mut Engine)->engine_array_type_call(
     match call {
         ast::ExprKind.MethodCall => {
             let x: String = c.engine_source(call.object)
-            let item: ?checked::Type = c.input.types.array_item(t)
-            if item == null {
+            let array: ?EngineTypesArrayOf = c.engine_array_of(t)
+            if array == null {
                 panic("expected array type")
             }
+            let item: checked::Type = array.item
             if try c->engine_habits_byte_order_array_type_call(e, t) {
                 return null
             }
@@ -3070,8 +3434,8 @@ pub fn (c: mut Engine)->engine_list_as_slice(
     name: String,
 ) ?checked::ExprId!BodyError {
     let t: checked::Type = c.out.expr(receiver).type
-    let item: ?checked::Type = c.input.types.list_item(t)
-    if item == null || c.input.types.is_slice(t) {
+    let list: ?EngineTypesListOf = c.engine_types_list_of(t)
+    if list == null || c.input.types.is_slice(t) {
         return null
     }
     let list_id: ?u32 = t.named_index()
@@ -3081,7 +3445,7 @@ pub fn (c: mut Engine)->engine_list_as_slice(
     if (try c->engine_find_attached(list_id, name)) != null {
         return null
     }
-    let slice: checked::Type = c.input.types->slice(item)
+    let slice: checked::Type = try c->engine_slice(list.item)
     let slice_id: ?u32 = slice.named_index()
     if slice_id == null {
         panic("expected named slice")
@@ -3094,10 +3458,70 @@ pub fn (c: mut Engine)->engine_list_as_slice(
 
 // zig: members.zig:arrayReceiver
 pub fn (c: mut Engine)->engine_array_receiver(
-    _: ast::ExprRef,
-    _: checked::ExprId,
+    e: ast::ExprRef,
+    receiver: checked::ExprId,
 ) ?checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:arrayReceiver")
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let name: String = call.name.text(c.src).clone()
+            let t: checked::Type = c.out.expr(receiver).type
+            let a: ?EngineTypesArrayOf = c.engine_array_of(t)
+            if a == null {
+                panic("expected an array receiver")
+            }
+            let slice: checked::Type = try c->engine_slice(a.item)
+            let s: ?u32 = slice.named_index()
+            if s == null {
+                panic("expected a named slice")
+            }
+            if try c->engine_find_attached(s, name) != null {
+                return c->engine_new(slice, checked::ExprKind.ArraySlice{ operand: receiver })
+            }
+            if try c->engine_copy_from(e, t) {
+                return null
+            }
+            let args: ast::Run<ast::ExprRef> = call.args
+            var types = List<checked::Type>.new()
+            for i in 0..<args.len() {
+                types->push(try c->engine_arg_alone_type(c.file.arena.operands.get(args)[i]))
+            }
+            let x: String = c.engine_source(call.object)
+            let fix: EngineFix
+            if name == "fill" || name == "filled" {
+                fix = EngineFix{
+                    text: "an array of one value is `${c.engine_tn(t)}.filled(x)`, called on its type",
+                    ..
+                }
+            } else if try c->engine_is_search(name) {
+                let run: checked::Run<checked::Type> = c.out->add_types(types)
+                fix = try c->engine_search_fix(x, name, e, args, run, a.item)
+            } else {
+                var habit: ?EngineFix = try c->engine_slice_habit(s, x, name, e, t)
+                if habit == null {
+                    let habits: List<EngineHabit> = engine_array_habits()
+                    habit = try c->engine_habit_fix(habits, s, x, name, e)
+                }
+                if habit != null {
+                    fix = own habit
+                } else {
+                    let list: String = try c->engine_attached_list(s, name, false)
+                    fix = EngineFix{
+                        text: "an array is called on as a slice of all its items: ${list}",
+                        ..
+                    }
+                }
+            }
+            c->engine_report_fix(
+                call.name.start,
+                "unknown-function",
+                "`${x}` is ${diag::an(c.engine_tn(t))}, an array, which has no function `${name}`",
+                own fix,
+            )
+            return null
+        }
+        _ => panic("expected a method call")
+    }
 }
 
 // zig: members.zig:madeByFix
@@ -3112,7 +3536,8 @@ pub fn (c: mut Engine)->engine_first_hidden(_: checked::Type) usize!BodyError {
 
 // zig: members.zig:structLit
 pub fn (c: mut Engine)->engine_struct_lit(e: ast::ExprRef) checked::ExprId!BodyError {
-    return try c->engine_struct_lit_of(e, EnginePartsKey.Owned)
+    var untyped: ?EngineLiteralOut = null
+    return try c->engine_struct_lit_of(e, EnginePartsKey.Owned, mut untyped)
 }
 
 // zig: members.zig:fieldsBorrowable
@@ -3133,6 +3558,7 @@ pub fn (c: Engine).engine_fields_borrowable(r: EngineRecordKey) bool {
 pub fn (c: mut Engine)->engine_struct_lit_of(
     e: ast::ExprRef,
     parts: EnginePartsKey,
+    untyped: mut ?EngineLiteralOut,
 ) checked::ExprId!BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
     let lit: ast::StructLit
@@ -3165,7 +3591,7 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
         if !src.in_std() && from == null {
             return c->unported("zig:tables.zig:ofDep")
         }
-        let dep: bool = from != null && from.in_dependency()
+        let dep: bool = from != null && engine_member_of_dep(from)
         // Functions (including anonymous ones) have signatures; tests and initializers do not.
         let has_sig: bool = c.ctx.anon || (c.ctx.header != null && !c.input.fact_key.test_)
         let fix: String
@@ -3250,6 +3676,7 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
                 "a variant's literal",
                 false,
                 use,
+                mut untyped,
             )
             if values == null {
                 return c->engine_err_expr()
@@ -3332,6 +3759,7 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
         "a struct literal",
         copies,
         use,
+        mut untyped,
     )
     if values == null {
         return c->engine_err_expr()
@@ -3458,6 +3886,7 @@ pub fn (c: mut Engine)->engine_literal_fields(
     what: String,
     view: bool,
     parts: EnginePartsKey,
+    untyped: mut ?EngineLiteralOut,
 ) ?checked::ExprRun!BodyError {
     var values = List<?checked::ExprId>.new()
     for _ in c.input.types.row(r.index).literal_members(r.variant) {
@@ -3515,7 +3944,7 @@ pub fn (c: mut Engine)->engine_literal_fields(
             view: view,
             ..
         }
-        let v: checked::ExprId = try c->engine_part_of(f.value, t, sink, parts)
+        let v: checked::ExprId = try c->engine_part_of(f.value, t, sink, parts, mut untyped)
         values[k] = v
         let vt: checked::Type = c.out.expr(v).type
         if vt == checked::ERR || t == checked::ERR || vt == t {

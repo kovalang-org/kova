@@ -133,7 +133,7 @@ pub fn (c: mut Engine)->engine_func_value(
         }
         if wanted != null && c.input.types.is_func(wanted) {
             var interface_param: ?usize = null
-            if !try c->engine_match_value(sig, bound, wanted, mut interface_param) {
+            if !try c->engine_match_value(sig, params, bound, wanted, true, mut interface_param) {
                 var args: List<checked::Type> = params.clone()
                 for j in 0..<declaration.owner_params {
                     let b: ?checked::Type = c.rows.bounds.rows[usize(bound.start) + j]
@@ -209,7 +209,7 @@ pub fn (c: mut Engine)->engine_func_value(
         let b: ?checked::Type = c.rows.bounds.rows[usize(bound.start) + j]
         if b == null {
             let message = "`${source}` is generic: the function type wanted here must tell which type `${c.engine_tn(params[j])}` is"
-            let fix: String = try c->engine_generic_value_fix(e, sig, bound)
+            let fix: String = try c->engine_generic_value_fix(e, sig, params, bound)
             c->engine_report(at, "generic-value", own message, own fix)
             return c->engine_err_expr()
         }
@@ -324,7 +324,7 @@ pub fn (c: mut Engine)->engine_internal_capability_method(
         _ => k = EngineCapability.Capability
     }
     let name: String = s.short.clone()
-    if k.public_method(name) && try c->engine_narrowing_example(k, name) == null {
+    if k.public_method(name) && k.engine_narrowing_example(name) == null {
         return null
     }
     return k
@@ -340,8 +340,26 @@ pub fn (c: mut Engine)->engine_report_raw_io_value(
 }
 
 // zig: functions.zig:narrowingExample
-pub fn (c: mut Engine)->engine_narrowing_example(_: EngineCapability, _: String) ?String!BodyError {
-    return c->unported("zig:functions.zig:narrowingExample")
+fn (cap: EngineCapability).engine_narrowing_example(name: String) ?String {
+    if name == "until" {
+        match cap {
+            EngineCapability.Io => return "io.until(stop)"
+            EngineCapability.Cpu => return "cpu.until(stop)"
+            EngineCapability.Capability => return null
+        }
+    }
+    match cap {
+        EngineCapability.Io => {
+            if name == "within" {
+                return "io.within(limit)"
+            }
+            if name == "cpu" {
+                return "let cpu = io.cpu()"
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 // zig: functions.zig:reportInternalCapabilityMethod
@@ -356,29 +374,134 @@ pub fn (c: mut Engine)->engine_report_internal_capability_method(
 
 // zig: functions.zig:genericValueFix
 pub fn (c: mut Engine)->engine_generic_value_fix(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: checked::Run<?checked::Type>,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    params: []checked::Type,
+    bound: checked::Run<?checked::Type>,
 ) String!BodyError {
-    return c->unported("zig:functions.zig:genericValueFix")
+    let fallback = "write a matching function type on the binding, or give the enclosing call a typed argument that determines it"
+    var args = List<checked::Type>.new()
+    for i, p in params {
+        let idx: ?u32 = p.named_index()
+        if idx == null {
+            panic("expected a named type parameter")
+        }
+        let numeric: u8 = c.input.types.row(idx).numeric
+        var a: ?checked::Type = c.rows.bounds.rows[usize(bound.start) + i]
+        if a == null && numeric != 0 {
+            a = try c->engine_numeric_example_type(numeric)
+        }
+        if a == null {
+            return fallback
+        }
+        args->push(a)
+    }
+    let errors: usize = c.diags.items.len()
+    let formal: checked::Run<checked::Type> = c.out->add_types(params)
+    let actual: checked::Run<checked::Type> = c.out->add_types(args)
+    let at: u32 = c.file.arena.expr(e).start
+    let text: String = c.engine_source(e)
+    let met: bool!BodyError = c->engine_constraints_met(
+        at,
+        text,
+        formal,
+        actual,
+        EngineCallUse.Value,
+    )
+    if met.error != null || !met {
+        c.diags.items->keep_first(errors)
+        if met.error != null {
+            return met.error
+        }
+        return fallback
+    }
+    let result: checked::Type!BodyError = c->engine_sig_type(sig, actual)
+    c.diags.items->keep_first(errors)
+    if result.error != null {
+        return result.error
+    }
+    let sample: checked::Type = result
+    if sample == checked::ERR {
+        return fallback
+    }
+    return "give it a type before using it, as in `let callback: ${c.engine_tn(sample)} = ${text}`"
 }
 
 // zig: functions.zig:matchValue
 pub fn (c: mut Engine)->engine_match_value(
-    _: EngineSignature,
-    _: checked::Run<?checked::Type>,
-    _: checked::Type,
-    _: mut ?usize,
+    sig: EngineSignature,
+    params: []checked::Type,
+    bound: checked::Run<?checked::Type>,
+    wanted: checked::Type,
+    allow_interface: bool,
+    interface_param: mut ?usize,
 ) bool!BodyError {
-    return c->unported("zig:functions.zig:matchValue")
+    let f: ?TypeRow = c.input.types.at(wanted)
+    if f == null || f.func == null {
+        panic("expected a function type")
+    }
+    let arity: usize = f.func.modes.len()
+    let s: ?Callee = c.signature_callee(sig)
+    if s == null {
+        return c->unported("zig:tables.zig:Table.sigAt")
+    }
+    let ret: ?checked::Type = s.types.ret
+    if s.types.params.len() != arity || (ret != null) != f.func.ret {
+        return false
+    }
+    var mismatch: ?usize = null
+    let formal: checked::Run<checked::Type> = c.out->add_types(params)
+    for k in 0..<arity {
+        let row: ?TypeRow = c.input.types.at(wanted)
+        if row == null || row.func == null {
+            panic("expected a function type")
+        }
+        let t: checked::Type = row.args[k]
+        let mode: ParamMode = row.func.modes[k]
+        let current: ?Callee = c.signature_callee(sig)
+        if current == null {
+            return c->unported("zig:tables.zig:Table.sigAt")
+        }
+        let p: ParamType = current.types.params[k]
+        let written: checked::Type = p.type
+        let writable: bool = p.writable
+        if mode != ParamMode.Own && writable != (mode == ParamMode.Mut) {
+            return false
+        }
+        if mode == ParamMode.Borrow && p.owned {
+            return c->unported("zig:types.zig:ownMeansNothing")
+        }
+        if try c->engine_match_type(formal, bound, written, t) {
+            continue
+        }
+        if (
+            !allow_interface
+            || mismatch != null
+            || mode == ParamMode.Own
+            || !try c->engine_concrete_for(written, t)
+        ) {
+            return false
+        }
+        mismatch = k
+    }
+    if ret != null {
+        let row: ?TypeRow = c.input.types.at(wanted)
+        if row == null {
+            panic("expected a function type")
+        }
+        let result: checked::Type = row.args[arity]
+        if !try c->engine_match_type(formal, bound, ret, result) {
+            return false
+        }
+    }
+    if allow_interface {
+        interface_param.* = mismatch
+    }
+    return mismatch == null
 }
 
 // zig: functions.zig:concreteFor
-pub fn (c: mut Engine)->engine_concrete_for(
-    _: TypeStore,
-    _: checked::Type,
-    _: checked::Type,
-) bool!BodyError {
+pub fn (c: mut Engine)->engine_concrete_for(_: checked::Type, _: checked::Type) bool!BodyError {
     return c->unported("zig:functions.zig:concreteFor")
 }
 
