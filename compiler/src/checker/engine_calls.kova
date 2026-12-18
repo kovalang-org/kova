@@ -4,6 +4,7 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::parser
 import kova_selfhost::diag
+import kova_selfhost::std_assets
 
 // zig: calls.zig:unify
 fn (types: TypeStore).engine_unify(
@@ -3870,13 +3871,54 @@ pub fn (c: mut Engine)->engine_similar_function(_: String) ?String!BodyError {
 }
 
 // zig: calls.zig:checkPathCall
-pub fn (c: mut Engine)->engine_check_path_call(_: ast::ExprRef) ?checked::Stmt!BodyError {
-    return c->unported("zig:calls.zig:checkPathCall")
+pub fn (c: mut Engine)->engine_check_path_call(e: ast::ExprRef) ?checked::Stmt!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.PathCall => {
+            if k.module.text(c.src) == "c" {
+                return try c->engine_c_names_stmt(e)
+            }
+        }
+        _ => panic("expected a path call")
+    }
+    let m: ?u32 = try c->engine_path_module(e)
+    if m == null {
+        return null
+    }
+    if m == PTR_MODULE {
+        return try c->engine_ptr_stmt(e)
+    }
+    let call: ?checked::Call = try c->engine_module_call(e, m)
+    if call == null || try c->engine_drops_result(e, call) {
+        return null
+    }
+    return checked::Stmt.Call{ call: try c->engine_discarded_call(call) }
 }
 
 // zig: calls.zig:moduleFn
-pub fn (c: mut Engine)->engine_module_fn(_: u32, _: String) ?EngineSignature!BodyError {
-    return c->unported("zig:calls.zig:moduleFn")
+pub fn (c: mut Engine)->engine_module_fn(m: u32, name: String) ?EngineSignature!BodyError {
+    let prefix: ?Prefix = c.input.types.installed()
+    let slot: ?u32!RowError = c.input.function_names.in_module(prefix, c.input.modules, m, name)
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    if slot == null {
+        return null
+    }
+    // A name probe needs the slot, not a materialized signature.
+    if prefix != null {
+        let count: usize!RowError = prefix.count(std_assets::PrefixSection.Signatures)
+        if count.error != null {
+            return BodyError.PrefixDamage
+        }
+        if usize(slot) < count {
+            return EngineSignature.Installed{ slot: slot }
+        }
+    }
+    if c.input.qualified.contains(u64(slot)) {
+        return EngineSignature.Qualified{ key: u64(slot) }
+    }
+    return try c->engine_signature_at(slot)
 }
 
 // zig: calls.zig:moduleConst
@@ -3910,8 +3952,102 @@ pub fn (c: mut Engine)->engine_missing_fix(_: u32, _: String) ?String!BodyError 
 }
 
 // zig: calls.zig:moduleCall
-pub fn (c: mut Engine)->engine_module_call(_: ast::ExprRef, _: u32) ?checked::Call!BodyError {
-    return c->unported("zig:calls.zig:moduleCall")
+pub fn (c: mut Engine)->engine_module_call(e: ast::ExprRef, m: u32) ?checked::Call!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let i: ?EngineSignature = try c->engine_module_fn(m, call.name.text(c.src).clone())
+            if i == null {
+                try c->engine_module_unknown(e, m)
+                return null
+            }
+            let sig: ?Callee = c.signature_callee(i)
+            if sig == null {
+                return c->missing_callee(i)
+            }
+            let origin: SourceRef = sig.access.src
+            let clamp: bool
+            match origin {
+                SourceRef.File => clamp = false
+                SourceRef.Object => return c->unported("zig:tables.zig:Table.sigAt")
+                SourceRef.Std => {
+                    let prefix: ?Prefix = c.input.types.installed()
+                    if prefix == null {
+                        return c->unported("zig:tables.zig:Table.sigAt")
+                    }
+                    if usize(origin.index) >= prefix.std_files().len() {
+                        return BodyError.PrefixDamage
+                    }
+                    clamp = (
+                        prefix.std_files().at(usize(origin.index)).module == "std::math"
+                        && sig.short == "clamp"
+                        && call.args.len() == 3
+                    )
+                }
+            }
+            // For literals alone, diagnose the bounds before the missing type.
+            if clamp {
+                let x: ?EngineKnown = try c->engine_literal_known(
+                    c.file.arena.operands.get(call.args)[0],
+                )
+                if x != null {
+                    let lo: ?EngineKnown = try c->engine_literal_known(
+                        c.file.arena.operands.get(call.args)[1],
+                    )
+                    if lo != null {
+                        let hi: ?EngineKnown = try c->engine_literal_known(
+                            c.file.arena.operands.get(call.args)[2],
+                        )
+                        if (
+                            hi != null
+                            && x.is_int() == lo.is_int()
+                            && lo.is_int() == hi.is_int()
+                            && !try c->engine_clamp_bounds(e, x, lo, hi)
+                        ) {
+                            return null
+                        }
+                    }
+                }
+            }
+            let bound: checked::Run<?checked::Type> = try c->engine_unbound(i)
+            let result: ?checked::Call = try c->engine_check_args(
+                i,
+                e,
+                node.start,
+                null,
+                null,
+                call.args,
+                bound,
+            )
+            if result == null {
+                return null
+            }
+            if clamp {
+                let lo: ?EngineKnown = try c->engine_known_value(c.out.item_run(result.args)[1])
+                if lo != null {
+                    let hi: ?EngineKnown = try c->engine_known_value(c.out.item_run(result.args)[2])
+                    if hi != null {
+                        let x: ?EngineKnown = try c->engine_known_value(
+                            c.out.item_run(result.args)[0],
+                        )
+                        if !try c->engine_clamp_bounds(e, x, lo, hi) {
+                            return null
+                        }
+                    }
+                }
+            }
+            return result
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+fn (value: EngineKnown).is_int() bool {
+    match value {
+        EngineKnown.Int => return true
+        EngineKnown.Float => return false
+    }
 }
 
 // zig: calls.zig:literalKnown
@@ -4002,13 +4138,213 @@ pub fn (c: mut Engine)->engine_type_path(_: ast::ExprRef) !BodyError {
 }
 
 // zig: calls.zig:pathModule
-pub fn (c: mut Engine)->engine_path_module(_: ast::ExprRef) ?u32!BodyError {
-    return c->unported("zig:calls.zig:pathModule")
+pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
+    let want: ?checked::Type = c.ctx.want
+    c.ctx.want = null
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let module: String = call.module.text(c.src).clone()
+            let name: String = call.name.text(c.src).clone()
+            let at: u32 = call.module.start
+            for i in 0..<c.input.scope.bad_imports.len() {
+                if c.input.scope.bad_imports[i].name == module {
+                    try c->engine_path_args_alone(call.args)
+                    return null
+                }
+            }
+            if (
+                name == "String"
+                && call.args.len() == 1
+                && c.input.scope.lookup(c.input.modules, module) == ROOT_MODULE
+            ) {
+                try c->engine_unknown_type_call(e, name, at, call.args)
+                return null
+            }
+            let ty: ?checked::Type = checked::Type.from_name(module)
+            if name == "parse" && (ty != null || module == "float" || module == "std::float") {
+                try c->engine_path_args_alone(call.args)
+                let given: String
+                if call.args.len() == 1 {
+                    given = c.engine_source(c.file.arena.operands.get(call.args)[0])
+                } else {
+                    given = "text"
+                }
+                let number: String
+                if ty != null && ty.is_number() {
+                    number = module.clone()
+                } else {
+                    number = "f64"
+                }
+                let message = "`${module}` is not a module: text becomes ${diag::an(number)} through `${number}.parse(text)`, a function on the number type"
+                c->engine_report(
+                    at,
+                    "unknown-module",
+                    own message,
+                    "write `${number}.parse(${given})`",
+                )
+                return null
+            }
+            let found: ?u32 = c.input.scope.lookup(c.input.modules, module)
+            let habit: bool
+            if found == null {
+                habit = true
+            } else if c.src.in_std || (try c->engine_module_fn(found, name)) != null {
+                habit = false
+            } else if c.input.modules.std_only(found) {
+                habit = true
+            } else {
+                let path: String = c.input.modules.path(found).clone()
+                habit = (
+                    (try c->engine_is_random_module(path) && name == "entropy")
+                    || (
+                        !c.input.scope.imported(found)
+                        && (
+                            path == "std::checksum"
+                            || path == "std::utf8"
+                            || (path == "std::ascii" && name == "valid")
+                        )
+                    )
+                )
+            }
+            if habit {
+                let shape: HabitShape = try c->engine_shape_path(e, found)
+                if try c->engine_habits_call(shape, want) {
+                    return null
+                }
+            }
+            if found == null && ast::is_type_shaped(module) {
+                try c->engine_type_path(e)
+                return null
+            }
+            if module.contains("::") {
+                let m: ?u32 = c.input.modules.find(module)
+                if m == null {
+                    try c->engine_path_args_alone(call.args)
+                    let fix: ?String = c.input.modules.near(module, c.input.packages)
+                    c->engine_report(
+                        at,
+                        "unknown-module",
+                        "there is no module `${module}`",
+                        own fix,
+                    )
+                    return null
+                }
+                if try c->engine_std_only_call(e, m) {
+                    return null
+                }
+                if foreign_module(c.src, c.input.modules, m, at, c.input.packages, mut c.diags) {
+                    try c->engine_path_args_alone(call.args)
+                    return null
+                }
+                c.rows.names->push(m)
+                let sig: ?EngineSignature = try c->engine_module_fn(m, name)
+                if sig == null {
+                    return m
+                }
+                try c->engine_calls_args_alone(call.args)
+                let written: String
+                if call.value {
+                    written = try c->engine_named(sig)
+                } else {
+                    written = try c->engine_fixed_call(e, sig)
+                }
+                let edit = EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: own written,
+                    import_: c.input.modules.path(m).clone(),
+                    ..
+                }
+                let named: String = try c->engine_named(sig)
+                let message = "a function of a module is called by the module's last name, as in `${named}`, and not by its whole path"
+                try c->engine_report_edit(at, "module-path", own message, own edit)
+                return null
+            }
+            if module == "std" {
+                let shape: HabitShape = try c->engine_shape_path(e, ROOT_MODULE)
+                if try c->engine_habits_call(shape, null) {
+                    return null
+                }
+                if try c->engine_type_called(e, want) {
+                    return null
+                }
+                try c->engine_std_unknown(e)
+                return null
+            }
+            let m: ?u32 = c.input.scope.lookup(c.input.modules, module)
+            if m != null && m != ROOT_MODULE {
+                if try c->engine_std_only_call(e, m) {
+                    return null
+                }
+                c.rows.names->push(m)
+                let unknown_ptr: bool = (
+                    m == PTR_MODULE && !c.src.in_std && !try c->engine_is_form(name)
+                )
+                if !c.input.scope.imported(m) && !unknown_ptr {
+                    c.input.scope.habit_missing_import(
+                        c.input.modules,
+                        c.input.packages,
+                        c.src,
+                        at,
+                        module,
+                        m,
+                        mut c.diags,
+                    )
+                }
+                return m
+            }
+            try c->engine_path_args_alone(call.args)
+            let fix: ?String = c.input.modules.near(module, c.input.packages)
+            c->engine_report(at, "unknown-module", "`${module}` is not an imported module", own fix)
+            return null
+        }
+        _ => panic("expected a path call")
+    }
+}
+
+fn (c: mut Engine)->engine_path_args_alone(args: ast::Run<ast::ExprRef>) !BodyError {
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
 }
 
 // zig: calls.zig:stdOnlyCall
-pub fn (c: mut Engine)->engine_std_only_call(_: ast::ExprRef, _: u32) bool!BodyError {
-    return c->unported("zig:calls.zig:stdOnlyCall")
+pub fn (c: mut Engine)->engine_std_only_call(e: ast::ExprRef, m: u32) bool!BodyError {
+    if c.src.in_std || !c.input.modules.std_only(m) {
+        return false
+    }
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.PathCall => {
+            try c->engine_path_args_alone(call.args)
+            let only: ?StdOnly = std_only_of(c.input.modules.path(m))
+            if only == null {
+                panic("expected a module reserved for std")
+            }
+            let fix: String
+            if only.path == "std::os" && call.name.text(c.src) == "find_byte" {
+                if call.args.len() == 2 {
+                    let args: []ast::ExprRef = c.file.arena.operands.get(call.args)
+                    let b: String = c.engine_source(args[1])
+                    let bytes: String = c.engine_source(args[0])
+                    fix = "the position of the first byte equal to `${b}` is `${bytes}.index_of(${b})`, null where there is none"
+                } else {
+                    fix = "the position of the first byte equal to `b` is `bytes.index_of(b)`, null where there is none"
+                }
+            } else if only.path == "std::os" {
+                fix = "do I/O through a function of a module that takes `io`, as `stdout::print(text, io)`"
+            } else {
+                fix = only.instead.clone()
+            }
+            let message = "`${last_name(only.path)}::` holds ${only.holds}, which only `std` ${only.verb} so far"
+            c->engine_report(call.module.start, "not-built", own message, own fix)
+            return true
+        }
+        _ => panic("expected a path call")
+    }
 }
 
 // zig: calls.zig:typeCalled
