@@ -127,8 +127,9 @@ pub enum EntryRecipe {
         kind: Arithmetic,
         lane: Lane,
     },
-    // A vector or lane-wise intrinsic, which this lowering does not build.
-    Vector,
+    Vector {
+        vector: VectorRecipe,
+    },
 }
 
 // The recipe that replaces `f`'s declaration, in the order Plan tries
@@ -223,7 +224,30 @@ fn leaf_recipe(
         return endian
     }
     if f.runtime == checked::Runtime.Simd || f.runtime == checked::Runtime.Lanes {
-        return EntryRecipe.Vector
+        // zig: plan.zig:leafRecipe
+        let shape: checked::Type
+        if f.runtime == checked::Runtime.Simd {
+            let owner: ?checked::Text = f.owner
+            if owner == null {
+                return null
+            }
+            let ty: ?checked::Type = checked::Type.from_name(String.over(m.text(owner)))
+            if ty == null {
+                return null
+            }
+            shape = ty
+        } else {
+            shape = locals[0].type
+        }
+        if !shape.is_lanes() {
+            return null
+        }
+        let lane: ?Lane = scalar_lane(shape.lane())
+        let op: ?VectorOp = vector_op(String.over(name), f.runtime == checked::Runtime.Lanes)
+        if op == null || lane == null {
+            return null
+        }
+        return EntryRecipe.Vector{ vector: VectorRecipe{ op: op, shape: shape, lane: lane } }
     }
     if f.runtime == checked::Runtime.Math {
         let left: bool = name == "rotate_left".bytes()
@@ -344,11 +368,14 @@ pub fn recipe_entry(m: checked::Module, f: checked::Function, recipe: EntryRecip
                 return RecipeEntry{ inputs: own inputs, result: null }
             }
         }
-        EntryRecipe.Vector => return null
         _ => {}
     }
     var inputs = List<Lane>.new()
     let locals: []checked::Local = m.bodies.local_run(m.bodies.body(f.body).locals)
+    let ret: ?checked::Type = f.ret
+    if ret != null && (ret.is_lanes() || ret.is_optional()) {
+        inputs->push(Lane.Ptr)
+    }
     if usize(f.params) > locals.len() {
         return null
     }
@@ -361,8 +388,7 @@ pub fn recipe_entry(m: checked::Module, f: checked::Function, recipe: EntryRecip
         }
     }
     inputs->push(Lane.Ptr)
-    let ret: ?checked::Type = f.ret
-    if ret == null {
+    if ret == null || ret.is_lanes() || ret.is_optional() {
         return RecipeEntry{ inputs: own inputs, result: null }
     }
     let result: ?Lane = scalar_lane(ret)
@@ -387,10 +413,6 @@ pub fn (w: mut BodyLowering)->lower_recipe(
     settings: RecipeSettings,
 ) !LowerFault {
     w->clear_job()
-    match recipe {
-        EntryRecipe.Vector => return Form.Expression.unsupported()
-        _ => {}
-    }
     w.graph->start(entry.inputs[0..])
     w.graph.sanitizer = sanitizer_from_tag(settings.sanitizer)
     match recipe {
@@ -434,7 +456,13 @@ fn (w: mut BodyLowering)->recipe_body(
     site: ValueId,
 ) ?ValueId!LowerFault {
     match recipe {
-        EntryRecipe.Math => return w->scalar_math(recipe.op, recipe.lane)
+        EntryRecipe.Math => {
+            return w->scalar_math(
+                recipe.op,
+                recipe.lane,
+                [entry_input(0), entry_input(1), entry_input(2)],
+            )
+        }
         EntryRecipe.Rotate => {
             let kind: Arithmetic
             if recipe.left {
@@ -468,7 +496,7 @@ fn (w: mut BodyLowering)->recipe_body(
             w->checked_math(recipe.kind, recipe.lane)
             return null
         }
-        EntryRecipe.Vector => return Form.Expression.unsupported()
+        EntryRecipe.Vector => return w->emit_vector(recipe.vector, site)
     }
 }
 
@@ -534,8 +562,8 @@ fn (w: mut BodyLowering)->inherited_check(pred: Predicate) ?BlockId {
 // The scalar `math` operations: a signed integer's checked absolute
 // value, a float's square root, C's rounding and fused multiply-add, and
 // the rest on the float's bits, which keeps a NaN's payload.
-fn (w: mut BodyLowering)->scalar_math(op: MathOp, lane: Lane) ValueId {
-    let x: ValueId = entry_input(0)
+fn (w: mut BodyLowering)->scalar_math(op: MathOp, lane: Lane, args: [3]ValueId) ValueId {
+    let x: ValueId = args[0]
     if lane.is_int() {
         let zero: ValueId = w.graph->emit(lane, Op.Iconst{ bits: 0 })
         let negative: BlockId = w.graph->block([])
@@ -574,7 +602,6 @@ fn (w: mut BodyLowering)->scalar_math(op: MathOp, lane: Lane) ValueId {
         if lane == Lane.F32 {
             name->append("f")
         }
-        let args: [3]ValueId = [entry_input(0), entry_input(1), entry_input(2)]
         let called: ?ValueId = w->runtime_value(lane, runtime(name), args[0..<usize(op.arity())])
         if called == null {
             panic("a C math call without its value")
@@ -589,7 +616,7 @@ fn (w: mut BodyLowering)->scalar_math(op: MathOp, lane: Lane) ValueId {
     match op {
         MathOp.Abs => return w.graph->emit(lane, Op.Bitcast{ value: magnitude })
         MathOp.Copysign => {
-            let y: ValueId = w.graph->emit(raw, Op.Bitcast{ value: entry_input(1) })
+            let y: ValueId = w.graph->emit(raw, Op.Bitcast{ value: args[1] })
             let high: ValueId = w.graph->emit(raw, Op.Iconst{ bits: sign })
             let y_sign: ValueId = w->arithmetic(raw, Arithmetic.BitAnd, [y, high])
             let both: ValueId = w->arithmetic(raw, Arithmetic.BitOr, [magnitude, y_sign])

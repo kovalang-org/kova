@@ -1,0 +1,521 @@
+//! SIMD recipes operate on typed homes, one scalar access per lane.
+import std
+import kova_selfhost::checked
+import kova_selfhost::ast
+
+pub struct VectorRecipe {
+    op: VectorOp,
+    shape: checked::Type,
+    lane: Lane,
+}
+
+enum VectorOp implements std::Equality {
+    Load,
+    LoadPadded,
+    Store,
+    StorePartial,
+    LanesBelow,
+    Filled,
+    Sum,
+    Min,
+    Max,
+    Count,
+    Any,
+    All,
+    First,
+    Math {
+        op: MathOp,
+    },
+    LaneMin,
+    LaneMax,
+    SaturatingAdd,
+    SaturatingSub,
+}
+
+// zig: plan.zig:leafRecipe
+fn vector_op(name: String, lanes: bool) ?VectorOp {
+    if lanes {
+        match name {
+            "abs" => return VectorOp.Math{ op: MathOp.Abs }
+            "sqrt" => return VectorOp.Math{ op: MathOp.Sqrt }
+            "floor" => return VectorOp.Math{ op: MathOp.Floor }
+            "ceil" => return VectorOp.Math{ op: MathOp.Ceil }
+            "round" => return VectorOp.Math{ op: MathOp.Round }
+            "trunc" => return VectorOp.Math{ op: MathOp.Trunc }
+            "copysign" => return VectorOp.Math{ op: MathOp.Copysign }
+            "fma" => return VectorOp.Math{ op: MathOp.Fma }
+            "min" => return VectorOp.LaneMin
+            "max" => return VectorOp.LaneMax
+            "saturating_add" => return VectorOp.SaturatingAdd
+            "saturating_sub" => return VectorOp.SaturatingSub
+            _ => return null
+        }
+    }
+    match name {
+        "load" => return VectorOp.Load
+        "load_padded" => return VectorOp.LoadPadded
+        "store" => return VectorOp.Store
+        "store_partial" => return VectorOp.StorePartial
+        "lanes_below" => return VectorOp.LanesBelow
+        "filled" => return VectorOp.Filled
+        "sum" => return VectorOp.Sum
+        "min" => return VectorOp.Min
+        "max" => return VectorOp.Max
+        "count" => return VectorOp.Count
+        "any" => return VectorOp.Any
+        "all" => return VectorOp.All
+        "first" => return VectorOp.First
+        _ => return null
+    }
+}
+
+fn (w: mut BodyLowering)->vector_name(v: VectorRecipe) ValueId {
+    let name: String = checked::BUILTIN_NAMES[usize(v.shape.word())]
+    return w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: w.payloads->add_data(name) })
+}
+
+// zig: intrinsic.zig:Vector.checkLength
+fn (w: mut BodyLowering)->vector_length(v: VectorRecipe, count: ValueId, site: ValueId) {
+    let op: u64
+    match v.op {
+        VectorOp.Load => op = 0
+        VectorOp.LoadPadded => op = 1
+        VectorOp.Store => op = 2
+        VectorOp.StorePartial => op = 3
+        VectorOp.LanesBelow => op = 4
+        _ => panic("not a vector length operation")
+    }
+    w->runtime_value(
+        null,
+        runtime("vector_length"),
+        [
+            w.graph->constant(WORD, op),
+            w->vector_name(v),
+            w.graph->constant(WORD, u64(v.shape.lane_count())),
+            count,
+            site,
+        ],
+    )
+}
+
+// zig: intrinsic.zig:Vector.transfer
+fn (w: mut BodyLowering)->vector_transfer(v: VectorRecipe, site: ValueId) {
+    let writing: bool = v.op == VectorOp.Store || v.op == VectorOp.StorePartial
+    let padded: bool = v.op == VectorOp.LoadPadded
+    let vector: ValueId = entry_input(0)
+    let descriptor: ValueId = entry_input(1)
+    let count: ValueId = w->text_count(descriptor)
+    w->vector_length(v, count, site)
+    let items: ValueId = w->read(Lane.Ptr, descriptor)
+    let n = u32(v.shape.lane_count())
+    if padded {
+        for i in 0..<n {
+            w->write(w->item_address(vector, i * v.lane.bytes()), entry_input(2))
+        }
+    }
+    let done: ?BlockId
+    if padded || v.op == VectorOp.StorePartial {
+        done = w.graph->block([])
+    } else {
+        done = null
+    }
+    for i in 0..<n {
+        if done != null {
+            let next: BlockId = w.graph->block([])
+            let cond: ValueId = w.graph->compare(
+                Comparison.Lt,
+                w.graph->constant(WORD, u64(i)),
+                count,
+            )
+            w.graph->end(Term.Branch{ cond: cond, yes: next, no: done })
+            w.graph->begin(next)
+        }
+        let offset: u32 = i * v.lane.bytes()
+        if writing {
+            w->copy_lane_at(items, vector, offset, v.lane)
+        } else {
+            w->copy_lane_at(vector, items, offset, v.lane)
+        }
+    }
+    if done != null {
+        w->jump_if_open(done)
+        w.graph->begin(done)
+    }
+}
+
+// zig: intrinsic.zig:Vector.reduce
+fn (w: mut BodyLowering)->vector_reduce(v: VectorRecipe, base: ValueId, site: ValueId) ValueId {
+    let sum: bool = v.op == VectorOp.Sum
+    let n = u32(v.shape.lane_count())
+    let integer: bool = sum && v.lane.is_int()
+    if integer && v.lane.bytes() == 8 {
+        let signed: u64
+        if v.lane.is_signed_int() {
+            signed = 1
+        } else {
+            signed = 0
+        }
+        let wide: ?ValueId = w->runtime_value(
+            WORD,
+            runtime("vector_sum_wide"),
+            [
+                base,
+                w.graph->constant(WORD, u64(n)),
+                w.graph->constant(Lane.Bool, signed),
+                w->vector_name(v),
+                site,
+            ],
+        )
+        if wide == null {
+            panic("a vector sum without a result")
+        }
+        return w.graph->emit(v.lane, Op.Convert{ value: wide })
+    }
+    let total: Lane
+    if integer {
+        total = Lane.Int{ bits: 64, signed: v.lane.is_signed_int() }
+    } else {
+        total = v.lane
+    }
+    var lanes = [32]ValueId.filled(entry_input(0))
+    for i in 0..<n {
+        let item: ValueId = w->read(v.lane, w->item_address(base, i * v.lane.bytes()))
+        if integer {
+            lanes[usize(i)] = w.graph->emit(total, Op.Convert{ value: item })
+        } else {
+            lanes[usize(i)] = item
+        }
+    }
+    var half: u32 = n / 2
+    for half != 0 {
+        for i in 0..<half {
+            let x: Id<ValueKey> = lanes[usize(i)]
+            let y: Id<ValueKey> = lanes[usize(i + half)]
+            if sum {
+                lanes[usize(i)] = w->arithmetic(total, Arithmetic.Add, [x, y])
+            } else {
+                lanes[usize(i)] = w->min_max(v.lane, v.op == VectorOp.Min, x, y)
+            }
+        }
+        half /= 2
+    }
+    return lanes[0]
+}
+
+// zig: intrinsic.zig:Vector.maskResult
+fn (w: mut BodyLowering)->mask_result(v: VectorRecipe, base: ValueId) ?ValueId {
+    var count: ValueId = w.graph->constant(WORD, 0)
+    let zero: ValueId = w.graph->constant(v.lane, 0)
+    var first: ValueId = count
+    let n = u32(v.shape.lane_count())
+    for offset in 0..<n {
+        let i: u32 = n - 1 - offset
+        let on: ValueId = w.graph->compare(
+            Comparison.Ne,
+            w->read(v.lane, w->item_address(base, i * v.lane.bytes())),
+            zero,
+        )
+        count = w->arithmetic(
+            WORD,
+            Arithmetic.Add,
+            [count, w.graph->emit(WORD, Op.Convert{ value: on })],
+        )
+        if v.op == VectorOp.First {
+            first = w->choose_lane(WORD, on, w.graph->constant(WORD, u64(i)), first)
+        }
+    }
+    match v.op {
+        VectorOp.Count => return count
+        VectorOp.All => {
+            return w.graph->compare(Comparison.Eq, count, w.graph->constant(WORD, u64(n)))
+        }
+        VectorOp.Any => return w.graph->compare(Comparison.Ne, count, w.graph->constant(WORD, 0))
+        VectorOp.First => {
+            let some: ValueId = w.graph->compare(Comparison.Ne, count, w.graph->constant(WORD, 0))
+            let home: ValueId = w.graph->storage(16, 8)
+            w->zero_bytes(home, Extent{ size: 16, alignment: 8 })
+            let yes: BlockId = w.graph->block([])
+            let no: BlockId = w.graph->block([])
+            let join: BlockId = w.graph->block([])
+            w.graph->end(Term.Branch{ cond: some, yes: yes, no: no })
+            w.graph->begin(no)
+            w->jump_if_open(join)
+            w.graph->begin(yes)
+            w->write(home, first)
+            w->set_optional_tag(home, 8)
+            w->jump_if_open(join)
+            w.graph->begin(join)
+            w->copy_lane_at(entry_input(0), home, 0, WORD)
+            w->copy_lane_at(entry_input(0), home, 8, Lane.Bool)
+            return null
+        }
+        _ => panic("not a mask reduction")
+    }
+}
+
+// zig: intrinsic.zig:Vector.emit
+fn (w: mut BodyLowering)->emit_vector(v: VectorRecipe, site: ValueId) ?ValueId {
+    let first: ValueId = entry_input(0)
+    let second: ValueId = entry_input(1)
+    let n = u32(v.shape.lane_count())
+    let lane: Lane = v.lane
+    match v.op {
+        VectorOp.Load, VectorOp.LoadPadded, VectorOp.Store, VectorOp.StorePartial => {
+            w->vector_transfer(v, site)
+        }
+        VectorOp.Filled => {
+            for i in 0..<n {
+                w->write(w->item_address(first, i * lane.bytes()), second)
+            }
+        }
+        VectorOp.LanesBelow => {
+            w->vector_length(v, second, site)
+            for i in 0..<n {
+                let on: ValueId = w.graph->compare(
+                    Comparison.Lt,
+                    w.graph->constant(WORD, u64(i)),
+                    second,
+                )
+                let bits: ValueId = w->mask_bits(lane, on)
+                w->write(w->item_address(first, i * lane.bytes()), bits)
+            }
+        }
+        VectorOp.Min, VectorOp.Max, VectorOp.Sum => return w->vector_reduce(v, first, site)
+        VectorOp.Any, VectorOp.All, VectorOp.Count => return w->mask_result(v, first)
+        VectorOp.First => return w->mask_result(v, second)
+        VectorOp.SaturatingAdd, VectorOp.SaturatingSub => {
+            for i in 0..<n {
+                let x: ValueId = w->read(lane, w->item_address(second, i * lane.bytes()))
+                let y: ValueId = w->read(lane, w->item_address(entry_input(2), i * lane.bytes()))
+                let value: ValueId = w->saturating(lane, v.op == VectorOp.SaturatingAdd, x, y)
+                w->write(w->item_address(first, i * lane.bytes()), value)
+            }
+        }
+        _ => {
+            var math: ?MathOp = null
+            var arity: u32 = 2
+            match v.op {
+                VectorOp.Math => {
+                    math = v.op.op
+                    arity = v.op.op.arity()
+                }
+                _ => {}
+            }
+            if math == MathOp.Abs && lane.is_int() && w.graph.checked {
+                let bad: BlockId = w.graph->block([])
+                let min: ValueId = w.graph->constant(lane, u64.wrap(lane.signed_min()))
+                let pass: BlockId = w.graph->block([])
+                for i in 0..<n {
+                    var next: BlockId = pass
+                    if i + 1 != n {
+                        next = w.graph->block([])
+                    }
+                    let cond: ValueId = w.graph->compare(
+                        Comparison.Eq,
+                        w->read(lane, w->item_address(second, i * lane.bytes())),
+                        min,
+                    )
+                    w.graph->end(Term.Branch{ cond: cond, yes: bad, no: next })
+                    if i + 1 != n {
+                        w.graph->begin(next)
+                    }
+                }
+                w.graph->begin(bad)
+                let name: String = checked::BUILTIN_NAMES[usize(v.shape.lane().word())]
+                let message: String = "integer overflow: `simd::abs` of a lane of `${name}.MIN`, whose magnitude no `${name}` holds"
+                let at: SiteId = w.payloads->add_site(
+                    Site{
+                        file: w.payloads->add_data([]),
+                        line: 0,
+                        col: 0,
+                        inherited: true,
+                        untraced: false,
+                        relayed: false,
+                    },
+                )
+                let reason = PanicReason.Message{ text: w.payloads->add_data(message) }
+                w.graph->end(
+                    Term.Panic{
+                        payload: w.payloads->add_panic(PanicRow{ site: at, reason: reason }),
+                    },
+                )
+                w.graph->begin(pass)
+            }
+            for i in 0..<n {
+                var args: [3]ValueId = [first, first, first]
+                for j in 0..<arity {
+                    args[usize(j)] = w->read(
+                        lane,
+                        w->item_address(entry_input(j + 1), i * lane.bytes()),
+                    )
+                }
+                let value: ValueId
+                if math != null {
+                    value = w->scalar_math(math, lane, args)
+                } else {
+                    value = w->min_max(lane, v.op == VectorOp.LaneMin, args[0], args[1])
+                }
+                w->write(w->item_address(first, i * lane.bytes()), value)
+            }
+        }
+    }
+    return null
+}
+
+// zig: intrinsic.zig:maskBits
+fn (w: mut BodyLowering)->mask_bits(lane: Lane, bit: ValueId) ValueId {
+    return w->arithmetic(
+        lane,
+        Arithmetic.Sub,
+        [w.graph->constant(lane, 0), w.graph->emit(lane, Op.Convert{ value: bit })],
+    )
+}
+
+// zig: intrinsic.zig:saturating
+fn (w: mut BodyLowering)->saturating(lane: Lane, add: bool, x: ValueId, y: ValueId) ValueId {
+    let kind: Arithmetic
+    if add {
+        kind = Arithmetic.Add
+    } else {
+        kind = Arithmetic.Sub
+    }
+    let wrapped: ValueId = w->arithmetic(lane, kind, [x, y])
+    if !lane.is_signed_int() {
+        let min: ValueId = w.graph->constant(lane, 0)
+        let max: ValueId = w.graph->constant(lane, lane.mask())
+        if add {
+            return w->choose_lane(lane, w.graph->compare(Comparison.Lt, wrapped, x), max, wrapped)
+        }
+        return w->choose_lane(lane, w.graph->compare(Comparison.Lt, x, y), min, wrapped)
+    }
+    let min: ValueId = w.graph->constant(lane, u64.wrap(lane.signed_min()))
+    let max: ValueId = w.graph->constant(lane, u64(lane.signed_max()))
+    let zero: ValueId = w.graph->constant(lane, 0)
+    let away: ValueId = w->arithmetic(lane, Arithmetic.BitXor, [x, wrapped])
+    var operands: ValueId = w->arithmetic(lane, Arithmetic.BitXor, [x, y])
+    if add {
+        operands = w->arithmetic(lane, Arithmetic.BitXor, [y, wrapped])
+    }
+    let flips: ValueId = w->arithmetic(lane, Arithmetic.BitAnd, [away, operands])
+    let over: ValueId = w.graph->compare(Comparison.Lt, flips, zero)
+    let bound: ValueId = w->choose_lane(lane, w.graph->compare(Comparison.Lt, x, zero), min, max)
+    return w->choose_lane(lane, over, bound, wrapped)
+}
+
+// zig: intrinsic.zig:minMax
+fn (w: mut BodyLowering)->min_max(lane: Lane, min: bool, x: ValueId, y: ValueId) ValueId {
+    let cmp: Comparison
+    if min {
+        cmp = Comparison.Le
+    } else {
+        cmp = Comparison.Gt
+    }
+    let ordered: ValueId = w.graph->compare(cmp, x, y)
+    if !lane.is_float() {
+        return w->choose_lane(lane, ordered, x, y)
+    }
+    let nan_side: ValueId
+    let other: ValueId
+    if min {
+        nan_side = y
+        other = x
+    } else {
+        nan_side = x
+        other = y
+    }
+    let lone: ValueId = w->scalar_math(MathOp.IsNan, lane, [other, other, other])
+    let prefer_nan: ValueId = w->scalar_math(MathOp.IsNan, lane, [nan_side, nan_side, nan_side])
+    let result: ValueId = w->choose_lane(lane, ordered, x, y)
+    let with_other: ValueId = w->choose_lane(lane, lone, other, result)
+    return w->choose_lane(lane, prefer_nan, nan_side, with_other)
+}
+
+// zig: plan.zig:vectorOperator
+// The scalar emitter already maps each admitted operator to its graph opcode.
+fn vector_operator(op: ast::BinOp, ty: checked::Type) bool {
+    if !ty.is_lanes() {
+        return false
+    }
+    if !ty.is_mask() && comparison(op) != null {
+        return true
+    }
+    if ty.lane().is_float() {
+        match op {
+            ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul, ast::BinOp.Div => return true
+            _ => return false
+        }
+    }
+    match op {
+        ast::BinOp.BitAnd, ast::BinOp.BitOr, ast::BinOp.BitXor => return true
+        ast::BinOp.AddWrap,
+        ast::BinOp.SubWrap,
+        ast::BinOp.MulWrap,
+        ast::BinOp.Shl,
+        ast::BinOp.Shr => return !ty.is_mask()
+        _ => return false
+    }
+}
+
+// zig: intrinsic.zig:vectorBinary
+fn (w: mut BodyLowering)->vector_binary(
+    b: checked::Bodies,
+    result: checked::ValueType,
+    op: ast::BinOp,
+    input: checked::Type,
+    x: ?ValueId,
+    y: ?ValueId,
+    loc: checked::Loc,
+) Repr!LowerFault {
+    let lane: ?Lane = scalar_lane(input.lane())
+    let output: ?Lane = scalar_lane(result.source.lane())
+    if x == null || y == null || lane == null || output == null {
+        return LowerFault.BadFacts
+    }
+    let n = u32(input.lane_count())
+    let home: ValueId = w.graph->cell(
+        n * output.bytes(),
+        output.bytes(),
+        result.source,
+        mode_index(result.mode),
+    )
+    for i in 0..<n {
+        let a: ValueId = w->read(lane, w->item_address(x, i * lane.bytes()))
+        let z: ValueId = w->read(lane, w->item_address(y, i * lane.bytes()))
+        let value: Id<ValueKey> = try w->binary_lanes(b, op, [a, z], loc)
+        let bits: ValueId
+        if comparison(op) != null {
+            bits = w->mask_bits(output, value)
+        } else {
+            bits = value
+        }
+        w->write(w->item_address(home, i * output.bytes()), bits)
+    }
+    return Repr.Object{ address: home, reusable: false, snapshot: false }
+}
+
+// zig: intrinsic.zig:vectorUnary
+fn (w: mut BodyLowering)->vector_unary(
+    b: checked::Bodies,
+    result: checked::ValueRow,
+    op: Unary,
+    input: ?ValueId,
+) Repr!LowerFault {
+    let lane: ?Lane = scalar_lane(result.source.lane())
+    if input == null || lane == null {
+        return LowerFault.BadFacts
+    }
+    let n = u32(result.source.lane_count())
+    let home: ValueId = w.graph->cell(
+        n * lane.bytes(),
+        lane.bytes(),
+        result.source,
+        mode_index(result.mode),
+    )
+    for i in 0..<n {
+        let offset: u32 = i * lane.bytes()
+        let value: ValueId = w->read(lane, w->item_address(input, offset))
+        let out: Id<ValueKey> = try w->unary(b, op, value, lane)
+        w->write(w->item_address(home, offset), out)
+    }
+    return Repr.Object{ address: home, reusable: false, snapshot: false }
+}

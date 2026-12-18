@@ -460,6 +460,17 @@ enum LowerFrame {
         loc: checked::Loc,
         left: ?ValueId,
     },
+    VectorBinary {
+        occurrence: checked::OccId,
+        op: ast::BinOp,
+        right: checked::ExprId,
+        loc: checked::Loc,
+        left: ?ValueId,
+    },
+    VectorUnary {
+        occurrence: checked::OccId,
+        op: Unary,
+    },
     TagCompare {
         turn: KeyTurn,
         tag: checked::OccId,
@@ -1130,7 +1141,7 @@ fn (w: mut BodyLowering)->resume(
             let mask: ?ValueId = frame.mask
             let first: ?ValueId = frame.first
             if mask == null {
-                let saved: ValueId = try w->select_operand(m, plan, bits.source, v)
+                let saved: ValueId = try w->vector_operand(m, plan, bits.source, v)
                 w.frames->push(
                     LowerFrame.Select{
                         site: site,
@@ -1142,7 +1153,7 @@ fn (w: mut BodyLowering)->resume(
                 )
                 w.frames->push(LowerFrame.Expr{ expr: frame.yes, place: false })
             } else if first == null {
-                let saved: ValueId = try w->select_operand(m, plan, result.source, v)
+                let saved: ValueId = try w->vector_operand(m, plan, result.source, v)
                 w.frames->push(
                     LowerFrame.Select{
                         site: site,
@@ -1336,6 +1347,45 @@ fn (w: mut BodyLowering)->resume(
             )
         }
         LowerFrame.OptionalJoin => return try w->optional_join(m, body, mut cursor, plan, frame, v)
+        LowerFrame.VectorUnary => {
+            let result: checked::ValueRow = try value_of(b, body, frame.occurrence)
+            let out: Repr = try w->vector_unary(b, result, frame.op, v.address())
+            return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, out)
+        }
+        LowerFrame.VectorBinary => {
+            let site: checked::OccId = frame.occurrence
+            let input: checked::ValueRow = try value_of(
+                b,
+                body,
+                checked::OccId{ index: site.index + 1 },
+            )
+            if frame.left == null {
+                let saved: Id<ValueKey> = try w->vector_operand(m, plan, input.source, v)
+                w.frames->push(
+                    LowerFrame.VectorBinary{
+                        occurrence: site,
+                        op: frame.op,
+                        right: frame.right,
+                        loc: frame.loc,
+                        left: saved,
+                    },
+                )
+                w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
+                return null
+            }
+            let result: checked::ValueRow = try value_of(b, body, site)
+            let ty = checked::ValueType{ source: result.source, mode: result.mode }
+            let out: Repr = try w->vector_binary(
+                b,
+                ty,
+                frame.op,
+                input.source,
+                frame.left,
+                v.address(),
+                frame.loc,
+            )
+            return try w->finish_expression(m, body, mut cursor, site, plan, out)
+        }
         LowerFrame.Binary => {
             let lane: ValueId = try v.lane()
             let left: ?ValueId = frame.left
@@ -2163,6 +2213,36 @@ fn (w: mut BodyLowering)->expression(
         _ => {}
     }
     // zig: translate.zig:exprWithOutput
+    if fact.source.is_lanes() {
+        match node.kind {
+            checked::ExprKind.Binary => {
+                w.frames->push(
+                    LowerFrame.VectorBinary{
+                        occurrence: at,
+                        op: node.kind.op,
+                        right: node.kind.rhs,
+                        loc: node.kind.loc,
+                        left: null,
+                    },
+                )
+                w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
+                return null
+            }
+            checked::ExprKind.Neg => {
+                w.frames->push(
+                    LowerFrame.VectorUnary{ occurrence: at, op: Unary.Neg{ loc: node.kind.loc } },
+                )
+                w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+                return null
+            }
+            checked::ExprKind.BitNot => {
+                w.frames->push(LowerFrame.VectorUnary{ occurrence: at, op: Unary.BitNot })
+                w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+                return null
+            }
+            _ => {}
+        }
+    }
     let lane: Lane
     match layout {
         Layout.Lane => lane = layout.lane
@@ -2486,8 +2566,8 @@ fn (w: mut BodyLowering)->actions_at(
     )
 }
 
-// Only the last select operand can still refer to a mutable place.
-fn (w: mut BodyLowering)->select_operand(
+// Only the last vector operand can still refer to a mutable place.
+fn (w: mut BodyLowering)->vector_operand(
     m: checked::Module,
     plan: BodyPlan,
     source: checked::Type,
