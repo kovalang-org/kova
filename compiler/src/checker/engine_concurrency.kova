@@ -238,7 +238,7 @@ pub fn (c: mut Engine)->engine_lock_stmt(l: ast::Lock) ?checked::Stmt!BodyError 
                 if String.over(c.out.text(held.data)) != name {
                     continue
                 }
-                let line: u32 = c.src.line_col(held.at).line
+                let line: u32 = c.engine_line_of(held.at)
                 let fix: String
                 if l.mut_ != null && !held.mutable {
                     fix = "remove this `lock`, and write `lock mut ${text} {` on line ${line}: inside its block `${text}` is the data already"
@@ -276,7 +276,12 @@ pub fn (c: mut Engine)->engine_lock_stmt(l: ast::Lock) ?checked::Stmt!BodyError 
     }
     let v: checked::ExprId = try c->engine_expr(m_e, null)
     let ty: checked::Type = c.out.expr(v).type
-    let found: ?MutexInfo = c.input.types.mutex_info(ty)
+    let found: ?MutexInfo
+    if ty == checked::ERR {
+        found = null
+    } else {
+        return c->unported("zig:types.zig:mutexOf")
+    }
     let at: u32 = c.file.arena.expr(l.mutex).start
     if ty == checked::ERR {
         ok = false
@@ -338,7 +343,7 @@ pub fn (c: mut Engine)->engine_lock_stmt(l: ast::Lock) ?checked::Stmt!BodyError 
             if !c.engine_path_eql(held.path, p) {
                 continue
             }
-            let line: u32 = c.src.line_col(held.at).line
+            let line: u32 = c.engine_line_of(held.at)
             let data: String = String.over(c.out.text(held.data))
             c->engine_report(
                 l.start,
@@ -460,7 +465,7 @@ fn (c: mut Engine)->engine_lock_scoped(
     } else {
         kind = checked::LockKind.Read
     }
-    let line: u32 = c.src.line_col(l.start).line
+    let line: u32 = c.engine_line_of(l.start)
     let hidden: diag::Spelling = c.src->synthesize_spelling("${hold_id}lock")
     try c->engine_append_local(
         EngineLocal{
@@ -495,13 +500,12 @@ fn (c: mut Engine)->engine_lock_scoped(
                 mutable: true,
                 in_unreachable_code: c.ctx.unreachable_code,
                 block_start: scope,
+                // Both projections describe the same implicit mut parameter.
+                locked: p,
+                locked_data: LockData{ at: l.start, kind: null, mut_: l.mut_, .. },
                 ..
             },
         )
-        // Lock data is an implicit mut parameter, not a caller parameter.
-        var data: EngineLocal = c.rows.locals.rows[usize(item)]
-        data.locked_data = LockData{ at: l.start, kind: null, mut_: l.mut_, .. }
-        c.rows.locals->put(item, data)
     } else {
         item = null
     }
@@ -510,7 +514,7 @@ fn (c: mut Engine)->engine_lock_scoped(
     try c->engine_statements(l.body.stmts, mut out)
     if item != null {
         let data: EngineLocal = c.rows.locals.rows[usize(item)]
-        try c->engine_mutex_named(diags, mentions, data)
+        try c->engine_mutex_named(diags, mentions, spelling, data.line, data.type)
     }
     try c->engine_unfinished(scope, l.body.end, EngineWriterExit.End)
     try c->engine_close_scope(scope)
@@ -544,8 +548,47 @@ fn (c: mut Engine)->engine_lock_scoped(
 }
 
 // zig: concurrency.zig:mutexNamed
-pub fn (c: mut Engine)->engine_mutex_named(_: usize, _: []ast::ExprRef, _: EngineLocal) !BodyError {
-    return c->unported("zig:concurrency.zig:mutexNamed")
+fn (c: mut Engine)->engine_mutex_named(
+    diags: usize,
+    mentions: []ast::ExprRef,
+    name: diag::Spelling,
+    line: u32,
+    ty: checked::Type,
+) !BodyError {
+    if mentions.len() == 0 {
+        return
+    }
+    for i in diags..<c.diags.items.len() {
+        let d: diag::Diagnostic = c.diags.items[i]
+        if d.warning || d.detail != null || d.file != c.src.name {
+            continue
+        }
+        let asks: bool = (
+            d.message.contains("`std::Mutex<") || d.message.contains("`std::ReadWriteMutex<")
+        )
+        let after: bool = (
+            d.name == "unknown-function"
+            || d.name == "unknown-field"
+            || d.name == "no-field"
+            || d.name == "private-field"
+        )
+        for mention in mentions {
+            let x: ast::Expr = c.file.arena.expr(mention)
+            let at: diag::LineCol = c.src.line_col(x.start)
+            let end: u32 = at.col + (x.end - x.start)
+            if (
+                d.line != at.line
+                || !((asks && d.col == at.col) || (after && d.col > end && d.col <= end + 2))
+            ) {
+                continue
+            }
+            // Only finish diagnostics appended by this body. Every active trial
+            // predates that suffix, so rollback discards it as a whole.
+            let detail = "  note: inside the block of the `lock` on line ${line}, `${c.src.spelling(name)}` is the data, ${diag::an(c.engine_tn(ty))}, and not the mutex, which the block can't name\n"
+            c.diags.items[i].detail = own detail
+            break
+        }
+    }
 }
 
 // zig: concurrency.zig:blockName
