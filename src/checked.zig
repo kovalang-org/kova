@@ -1233,7 +1233,7 @@ pub const Function = struct {
     /// For a plain function of a module of `std`'s source, the module's last name, as
     /// `testing`, which its C name holds.
     module: ?[]const u8 = null,
-    /// Written `export` in the package being built: C calls it by its name too.
+    /// Written `export`: C can call it by name only when `header` is set.
     exported: ?Export = null,
     /// Declared `iterator`: `ret` is the type of its items.
     iterator: bool = false,

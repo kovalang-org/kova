@@ -1220,7 +1220,7 @@ pub const Table = struct {
     builtins: []const u32 = &.{},
     /// `std`'s hashes (see `C.Hashing`), which native lowering calls when needed (see `instantiate`'s `hashes`).
     hashing: ?C.Hashing = null,
-    /// The `export fn`s of the package being built, which C calls: roots, as `main` is.
+    /// Checked C entries, including callbacks in dependencies.
     exports: []const Exported = &.{},
     io_exports: []const @import("exports.zig").IoExport = &.{},
     /// The type of each test's parameter, in the order of the tests: `std::Io`, `err`

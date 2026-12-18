@@ -875,8 +875,8 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
         if (options.main_roots == .commands or sig.src.root) entry = @intCast(i);
     }
     for (table.exports) |e| {
-        // A library callback is reached by taking its address, not by
-        // exporting it to the package's C callers.
+        // A dependency's C entry is reached only by taking its address.
+        if (table.sigAt(e.sig).src.inDependency()) continue;
         if (e.sig >= table.written.start and !table.sigAt(e.sig).in_test_file) try roots.append(arena, e.sig);
         called[e.sig] = true;
     }
