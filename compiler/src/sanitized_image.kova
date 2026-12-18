@@ -135,6 +135,42 @@ fn (request: SanitizedLink).link_image(
     return product
 }
 
+// zig: driver/native_build.zig:traces
+fn traces(release: bool, library: bool) bool {
+    return !release && !library
+}
+
+// The runtime-only fields of cflags.Build. Sanitized host images use neither heap override.
+struct RuntimeFlags {
+    checked_heap: bool = false,
+    bundled_heap: bool = false,
+    traced: bool,
+    io_auto: bool,
+}
+
+// zig: cflags.zig:Build.runtime
+fn (runtime: RuntimeFlags).words(flags: c_build::Flags) List<String> {
+    var words: List<String> = flags.link_words()
+    target::append_c_flags(mut words, target::C_SUPPORT)
+    if runtime.checked_heap {
+        words->push("-DKOVA_LINK_CHECKED_HEAP=1")
+    }
+    words->push("-fvisibility=hidden")
+    if runtime.bundled_heap {
+        words->push("-DKOVA_BUNDLED_HEAP=1")
+    }
+    if runtime.traced {
+        words->push("-DKOVA_TRACE=1")
+    }
+    if flags.library {
+        words->push("-DKOVA_LIBRARY=1")
+    }
+    if runtime.io_auto {
+        words->push("-DKOVA_INTERNAL_IO_AUTO=1")
+    }
+    return words
+}
+
 fn (request: SanitizedLink).compile(
     m: checked::Module,
     manifest: ?package::Manifest,
@@ -197,11 +233,6 @@ fn (request: SanitizedLink).compile(
     }
     let name = "native-runtime.c"
     try c_build::write_link_input("${dir}/${name}", source, io)
-    var argv: List<String> = flags.object_words(c_build::Flavor.Side)
-    argv->push("-fvisibility=hidden")
-    if !request.release {
-        argv->push("-DKOVA_TRACE=1")
-    }
     let entry: Entry
     if request.tests {
         entry = Entry.Tests
@@ -209,13 +240,13 @@ fn (request: SanitizedLink).compile(
         entry = Entry.Program
     }
     let eligibility: Eligibility = select(m, entry, target::LINUX_X86_64, false)
-    if eligibility.runtime_backend() == host::IoBackend.Auto {
-        argv->push("-DKOVA_INTERNAL_IO_AUTO=1")
-    } else {
-        return request.refuse("sanitized runtime for a simulated or thread-bound image", io)
+    let runtime_flags = RuntimeFlags{
+        traced: traces(request.release, flags.library),
+        io_auto: eligibility.runtime_backend() == host::IoBackend.Auto,
+        ..
     }
     let runtime: c_build::CompileResult!c_build::CompileError = objects->one(
-        argv,
+        runtime_flags.words(flags),
         c_build::SourceJob{ dir: dir.clone(), path: name, generated: true, .. },
         io,
     )
