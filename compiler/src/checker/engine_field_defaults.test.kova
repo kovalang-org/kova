@@ -1,0 +1,48 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "a default folds in its declaring file and shares its value until rollback" (io: std::Io) {
+    var c: Engine = trial_engine()
+    var src: diag::Source = diag::Source.init("decl.kova", "struct Flags { count: u32 = 2 + 3 }\n")
+    let file: ast::File = try parser::parse(mut src, mut c.diags, io)
+    let d: ast::Decl = file.decls[0]
+    let ref: ?ast::ExprRef
+    match d {
+        ast::Decl.Struct => ref = d.value.fields[0].default
+        _ => panic("expected struct")
+    }
+    if ref == null {
+        panic("expected default")
+    }
+    let field = Field{
+        name: "count",
+        start: 15,
+        type: checked::TYPE_U32,
+        default: ObjectRef{ id: ref.index },
+        ..
+    }
+    var row = TypeRow{ name: "Flags", src: SourceRef.File{ index: 0 }, .. }
+    row.fields->push(field.clone())
+    let owner: checked::Type = c.input.types->append(own row)
+    c.input.units->push(Unit{ src: own src, file: own file, .. })
+    c.input.file_scopes->push(FileScope{ is_test_file: true, .. })
+    let before: EngineSnapshot = c->snapshot()
+    var slot: checked::ExprId = c->engine_err_expr()
+    try c->engine_use(owner, field, 0, 0, mut slot)
+    let kind: checked::ExprKind = c.out.expr(slot).kind
+    match kind {
+        checked::ExprKind.Int => testing::expect(kind.value == Exact.literal(5, false).bits())
+        _ => panic("expected folded integer")
+    }
+    var second: checked::ExprId = c->engine_err_expr()
+    try c->engine_use(owner, field, 0, 0, mut second)
+    testing::expect(slot == second && c.rows.defaults.values.len() == 1)
+    testing::expect(c.src.name == "body.kova" && !c.input.scope.is_test_file)
+    testing::expect(c.input.types.spot == null && c.rows.defaults.checking.len() == 0)
+    try c->rollback(before)
+    testing::expect(c.rows.defaults.values.len() == 0)
+}

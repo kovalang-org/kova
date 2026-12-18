@@ -1,12 +1,30 @@
+import std::mem
+import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
 // zig: field_defaults.zig:inDeclaration
-pub fn (c: mut Engine)->engine_in_declaration(
-    _: diag::DiagnosticList,
-    _: EngineDefaultKey,
-) !BodyError {
-    return c->unported("zig:field_defaults.zig:inDeclaration")
+fn (c: mut Engine)->engine_in_declaration(key: EngineDefaultKey, file: u32) Engine {
+    let decl: TypeRow = c.input.types.row(key.decl)
+    let unit: Unit = c.input.units[usize(file)]
+    let scope: checked::Run<checked::Type> = c.out->add_types(decl.args)
+    let name: checked::Text = c.out->intern(unit.src.name)
+    var child = Engine{
+        src: unit.src.clone(),
+        file: unit.file.clone(),
+        decl: 0,
+        file_name: name,
+        input: mem::replace(mut c.input, BodyInput.new(TypeStore.new(null))),
+        out: mem::replace(mut c.out, checked::Bodies.new()),
+        diags: mem::replace(mut c.diags, diag::DiagnosticList{ .. }),
+        warnings: diag::DiagnosticList{ .. },
+        seal: SealWork.new(),
+        ..
+    }
+    child.ctx.field_scope = scope
+    child->engine_err_expr()
+    child.rows.defaults = mem::replace(mut c.rows.defaults, EngineDefaultState{ .. })
+    return child
 }
 
 // zig: field_defaults.zig:checkDeclarations
@@ -15,8 +33,66 @@ pub fn (c: mut Engine)->engine_check_declarations() !BodyError {
 }
 
 // zig: field_defaults.zig:checkDeclaration
-pub fn (c: mut Engine)->engine_check_declaration(_: Field, _: EngineDefaultKey) !BodyError {
-    return c->unported("zig:field_defaults.zig:checkDeclaration")
+pub fn (c: mut Engine)->engine_check_declaration(
+    field: Field,
+    key: EngineDefaultKey,
+) checked::ExprId!BodyError {
+    let owner: checked::Type = checked::Type.of_named(key.decl)
+    let prior: ?checked::ExprId = c.rows.defaults.cached(owner, key)
+    if prior != null {
+        return prior
+    }
+    let src: SourceRef = c.input.types.row(key.decl).src
+    let file: ?u32 = src.declaration_unit()
+    if (
+        file == null
+        || usize(file) >= c.input.units.len()
+        || usize(file) >= c.input.file_scopes.len()
+    ) {
+        return c->unported("zig:field_defaults.zig:inDeclaration")
+    }
+    var child: Engine = c->engine_in_declaration(key, file)
+    let scope: FileScope = child.input.file_scopes[usize(file)].clone()
+    let outer: FileScope = mem::replace(mut child.input.scope, own scope)
+    let params: Map<String, checked::Type> = mem::replace(
+        mut child.input.type_parameters,
+        Map<String, checked::Type>.new(),
+    )
+    let spot: ?Spot = child.input.types.spot
+    child.input.types.spot = Spot{ src: src, at: field.start }
+    child.rows.defaults.checking->push(key)
+    let result: ConstantDefault!BodyError = child->field_default(
+        field,
+        ast::ExprRef{ index: key.expr.id },
+    )
+    child.rows.defaults.checking->pop()
+    child.input.types.spot = spot
+    child.input.scope = own outer
+    child.input.type_parameters = own params
+    c.input = own child.input
+    c.out = own child.out
+    c.diags = own child.diags
+    c.rows.defaults = own child.rows.defaults
+    if result.error != null {
+        if child.refused != "" {
+            return c->unported(child.refused)
+        }
+        return result.error
+    }
+    // The declaration needs a journaled specialization flag before it can be shared.
+    if result.specialize {
+        return c->unported("zig:exprs.zig:fieldDefault")
+    }
+    for k in child.rows.types {
+        c.rows.types->push(k)
+    }
+    for k in child.rows.consts {
+        c.rows.consts->push(k)
+    }
+    c.rows.defaults.values->push(
+        EngineDefaultValue{ owner: owner, default: key, value: result.value },
+    )
+    return result.value
 }
 
 // zig: field_defaults.zig:checkMembers
@@ -63,8 +139,26 @@ struct EngineDefaultUse {
 
 // zig: field_defaults.zig:State
 struct EngineDefaultState {
+    // Scoped to the declaration call, including nested literal checks.
+    checking: List<EngineDefaultKey> = List<EngineDefaultKey>.new(),
     values: List<EngineDefaultValue> = List<EngineDefaultValue>.new(),
     uses: List<EngineDefaultUse> = List<EngineDefaultUse>.new(),
+}
+
+fn (state: EngineDefaultState).cached(
+    owner: checked::Type,
+    key: EngineDefaultKey,
+) ?checked::ExprId {
+    for prior in state.values {
+        if (
+            prior.owner == owner
+            && prior.default.decl == key.decl
+            && prior.default.field == key.field
+        ) {
+            return prior.value
+        }
+    }
+    return null
 }
 
 // zig: instances.zig:DefaultBindings
@@ -77,7 +171,7 @@ fn (c: mut Engine)->engine_use(
     owner: checked::Type,
     field: Field,
     pos: usize,
-    _: u32,
+    at: u32,
     slot: mut checked::ExprId,
 ) !BodyError {
     let i: ?u32 = owner.named_index()
@@ -87,13 +181,31 @@ fn (c: mut Engine)->engine_use(
     }
     let decl: u32 = c.input.types.row(i).decl(i)
     let key = EngineDefaultKey{ decl: decl, field: pos, expr: ref }
-    for prior in c.rows.defaults.values {
-        if prior.owner == owner && prior.default.decl == decl && prior.default.field == pos {
-            slot.* = prior.value
+    let src: SourceRef = c.input.types.row(decl).src
+    let cache_owner: checked::Type
+    if src.in_std() {
+        cache_owner = owner
+    } else {
+        cache_owner = checked::Type.of_named(decl)
+    }
+    let prior: ?checked::ExprId = c.rows.defaults.cached(cache_owner, key)
+    if prior != null {
+        slot.* = prior
+        return
+    }
+    for j in 0..<c.rows.defaults.checking.len() {
+        let active: EngineDefaultKey = c.rows.defaults.checking[j]
+        if active.decl == decl && active.field == pos {
+            c->engine_report(
+                at,
+                "constant-cycle",
+                "this literal uses the default of `${field.name}` while that default is being worked out",
+                "give the field explicitly, or write its default without the constant that uses it",
+            )
+            slot.* = c->engine_err_expr()
             return
         }
     }
-    let src: SourceRef = c.input.types.row(decl).src
     let value: checked::ExprId
     if src.in_std() {
         let prefix: ?Prefix = c.input.types.installed()
@@ -114,16 +226,16 @@ fn (c: mut Engine)->engine_use(
         value = folded
     } else {
         let site: ?RecordFieldSource = c.input.record_field_source(src, field)
-        if site == null {
-            return c->unported("zig:field_defaults.zig:checkDeclaration")
+        if site == null || site.leaf == null || c.input.types.is_open(field.type) || i != decl {
+            let declared: Field = c.input.types.row(decl).fields[pos].clone()
+            slot.* = try c->engine_check_declaration(declared, key)
+            return
         }
-        let leaf: ?RecordDefault = site.leaf
-        if leaf == null {
-            return c->unported("zig:exprs.zig:fieldDefault")
-        }
-        value = leaf.make(mut c.out, field.type)
+        value = site.leaf.make(mut c.out, field.type)
     }
-    c.rows.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: value })
+    c.rows.defaults.values->push(
+        EngineDefaultValue{ owner: cache_owner, default: key, value: value },
+    )
     slot.* = value
 }
 
