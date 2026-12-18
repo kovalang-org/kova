@@ -182,9 +182,28 @@ pub fn (c: mut Engine)->engine_cast(
     return c->unported("zig:pointers.zig:cast")
 }
 
+const ENGINE_POINTER_FORM_NAMES: [8]String = [
+    "read",
+    "write",
+    "copy",
+    "add",
+    "of",
+    "cast",
+    "read_bytes",
+    "read_string",
+]
+
 // zig: pointers.zig:isForm
-pub fn (c: mut Engine)->engine_is_form(_: String) bool!BodyError {
-    return c->unported("zig:pointers.zig:isForm")
+pub fn (_: mut Engine)->engine_is_form(name: String) bool!BodyError {
+    if name == "call" {
+        return true
+    }
+    for form in ENGINE_POINTER_FORM_NAMES {
+        if form == name {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: pointers.zig:formOf
@@ -487,11 +506,55 @@ pub fn (c: mut Engine)->engine_arrow_field(_: ast::ExprRef) !BodyError {
 
 // zig: pointers.zig:pointerField
 pub fn (c: mut Engine)->engine_pointer_field(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: bool,
+    e: ast::ExprRef,
+    t: checked::Type,
+    write: bool,
 ) bool!BodyError {
-    return c->unported("zig:pointers.zig:pointerField")
+    let optional: bool = (
+        t.is_optional() && t.depth() == 1 && c.input.types.pointee(t.item()) != null
+    )
+    if !optional && c.input.types.pointee(t) == null {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let name: ast::Name
+    let object: ast::ExprRef
+    let f: ast::ExprKind = node.kind
+    match f {
+        ast::ExprKind.Field => {
+            name = f.name
+            object = f.object
+        }
+        _ => panic("expected a field expression")
+    }
+    let p: String = c.engine_source(object.strip_parens(c.file.arena))
+    let field: String = name.text(c.src)
+    let message = "`${p}` is a raw pointer, ${diag::an(c.engine_tn(t))}, which has no fields: what it points to is read with `ptr::read`, which marks the line"
+    if write {
+        let fix = "`ptr::write` stores a whole value: `var v = ptr::read(${p})`, `v.${field} = …`, then `ptr::write(${p}, v)`; or have a C function assign it"
+        c->engine_report(name.start, "pointer-field", own message, own fix)
+        return true
+    }
+    let read = "ptr::read(${p}).${field}"
+    if optional {
+        let fix = "test it first, `if ${p} != null { … }`, and read `${read}` inside, which reads that field and no byte outside it"
+        c->engine_report(name.start, "pointer-field", own message, own fix)
+        return true
+    }
+    try c->engine_report_edit(
+        name.start,
+        "pointer-field",
+        own message,
+        EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own read,
+            import_: "std::ptr",
+            note: ", which reads that field and no byte outside it",
+            ..
+        },
+    )
+    return true
 }
 
 struct EngineHeldPointer {
