@@ -705,9 +705,100 @@ fn (c: Engine).engine_pointer_param(decl: u32) bool {
     )
 }
 
+// Zig's Visited carries a separate path only when growing its set fails.
+// One set for the whole search covers both cycles and repeated subtrees.
+struct EnginePointerScan {
+    seen: Set<u32> = Set<u32>.new(),
+    yes: bool = false,
+    failure: ?BodyError = null,
+}
+
 // zig: helpers.zig:holdsPointer
-fn (c: mut Engine)->engine_holds_pointer(_: checked::Type) bool!BodyError {
-    return c->unported("zig:helpers.zig:holdsPointer")
+fn (c: mut Engine)->engine_holds_pointer(t: checked::Type) bool!BodyError {
+    var scan = EnginePointerScan{ .. }
+    return try c->engine_pointer_within(t, mut scan)
+}
+
+// zig: helpers.zig:pointerWithin
+fn (c: mut Engine)->engine_pointer_within(
+    t: checked::Type,
+    scan: mut EnginePointerScan,
+) bool!BodyError {
+    if host::stack_low() {
+        return try c->engine_pointer_within_fresh(t, mut scan)
+    }
+    return try c->engine_pointer_within_inner(t, mut scan)
+}
+
+fn (c: mut Engine)->engine_pointer_within_inner(
+    t: checked::Type,
+    scan: mut EnginePointerScan,
+) bool!BodyError {
+    let i: ?u32 = t.base().named_index()
+    if i == null || scan.seen.contains(i) {
+        return false
+    }
+    scan.seen->add(i)
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.pointer && info.generic != i {
+        let item: checked::Type = info.args[0]
+        return try c->engine_function(item) == null
+    }
+    if info.array != null && info.generic != i {
+        let item: checked::Type = info.args[0]
+        return try c->engine_pointer_within(item, mut scan)
+    }
+    if !info.exported && info.c_record == null {
+        return false
+    }
+    let count: usize = info.fields.len()
+    for k in 0..<count {
+        let field: checked::Type = c.input.types.row(i).fields[k].type
+        if try c->engine_pointer_within(field, mut scan) {
+            return true
+        }
+    }
+    return false
+}
+
+#c(blocks)
+fn (c: mut Engine)->engine_pointer_within_fresh(
+    t: checked::Type,
+    scan: mut EnginePointerScan,
+) bool!BodyError {
+    let options = EnginePointerScanOptions{ type: t }
+    let err: i32 = c::kova_host_fresh_stack(
+        engine_pointer_within_continue,
+        mut c,
+        options,
+        mut scan,
+    )
+    if err != 0 {
+        panic("could not start a thread for a deeply nested check: ${err}")
+    }
+    if scan.failure != null {
+        return scan.failure
+    }
+    return scan.yes
+}
+
+struct EnginePointerScanOptions {
+    type: checked::Type,
+}
+
+export fn engine_pointer_within_continue(
+    c: mut Engine,
+    options: EnginePointerScanOptions,
+    scan: mut EnginePointerScan,
+) {
+    let answer: bool!BodyError = c->engine_pointer_within_inner(options.type, mut scan)
+    scan.failure = answer.error
+    if answer.error == null {
+        scan.yes = answer
+    }
 }
 
 // Use the checker stack floor and host handoff for the mutually recursive

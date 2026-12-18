@@ -2,6 +2,7 @@
 //! are copied across recursive calls.
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::diag
 import kova_selfhost::std_assets
 
 struct EngineResultType {
@@ -395,6 +396,351 @@ pub fn (c: mut Engine)->signature_misdeclared(sig: EngineSignature) bool!BodyErr
     }
     // Package signature admission does not publish the misdeclared flag.
     return c->unported("zig:tables.zig:Table.sigAt")
+}
+
+fn (c: mut Engine)->signature_declaration(sig: EngineSignature) SignatureRow!BodyError {
+    let slot: u32
+    match sig {
+        EngineSignature.Installed => slot = sig.slot
+        EngineSignature.Current => {
+            if c.input.fact_key.test_ {
+                return c->missing_callee(sig)
+            }
+            slot = c.input.fact_key.ordinal
+        }
+        _ => {
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee == null {
+                return c->missing_callee(sig)
+            }
+            slot = callee.slot
+        }
+    }
+    let row: SignatureRow!RowError = c.input.sig_at(slot)
+    if row.error != null {
+        return BodyError.PrefixDamage
+    }
+    return row
+}
+
+// zig: checker.zig:runtimeBody
+pub fn (c: mut Engine)->signature_runtime_body(sig: EngineSignature) ?checked::Runtime!BodyError {
+    match sig {
+        EngineSignature.Current => {
+            if !c.src.in_std {
+                return null
+            }
+            if c.ctx.anon {
+                // The enclosing body's ordinal is not the synthetic signature.
+                return c->unported("zig:checker.zig:runtimeBody")
+            }
+        }
+        _ => {}
+    }
+    let row: SignatureRow = try c->signature_declaration(sig)
+    let source: SourceRef = row.callee.access.src
+    match source {
+        SourceRef.File => {
+            let src: diag::Source = c.input.units[usize(source.index)].src
+            if !src.in_std {
+                return null
+            }
+            return row.std_runtime_body(src.module, false)
+        }
+        SourceRef.Std => {
+            let prefix: ?Prefix = c.input.types.installed()
+            if prefix == null || usize(source.index) >= prefix.std_files().len() {
+                return BodyError.PrefixDamage
+            }
+            return row.std_runtime_body(prefix.std_files().at(usize(source.index)).module, true)
+        }
+        SourceRef.Object => return c->unported("zig:checker.zig:runtimeBody")
+    }
+}
+
+fn (row: SignatureRow).std_runtime_body(module: String, installed: bool) ?checked::Runtime {
+    if module == "std" {
+        if installed && row.name == "[]T.sum" {
+            return checked::Runtime.Sum
+        }
+        // The source row keeps the receiver's spelling, before declaredName
+        // rewrites Slice<T> to []T and removes its constraints.
+        let receiver: ?String = row.owner_text
+        if (
+            !installed
+            && row.operator == null
+            && row.callee.short == "sum"
+            && receiver != null
+            && ast::without_type_constraints(receiver) == "Slice<T>"
+        ) {
+            return checked::Runtime.Sum
+        }
+    }
+    if row.callee.owner != null {
+        return null
+    }
+    let builtin: ?checked::Type = row.owner_type
+    if builtin != null && builtin.is_lanes() {
+        return checked::Runtime.Simd
+    }
+    if module == "std::os" {
+        return checked::Runtime.Os
+    }
+    if module == "std::math" {
+        match row.callee.short {
+            "abs",
+            "sqrt",
+            "floor",
+            "ceil",
+            "round",
+            "round_even",
+            "trunc",
+            "copysign",
+            "fma",
+            "is_nan",
+            "is_inf",
+            "is_finite",
+            "checked_add",
+            "checked_sub",
+            "checked_mul",
+            "checked_div",
+            "rotate_left",
+            "rotate_right" => return checked::Runtime.Math
+            _ => {}
+        }
+    }
+    if module == "std::simd" {
+        return checked::Runtime.Lanes
+    }
+    return null
+}
+
+// zig: tables.zig:Iface.statics
+pub fn (c: mut Engine)->engine_required_type_header(iface: u32, name: String) ?String!BodyError {
+    if c.input.types->demand(iface) == null {
+        return BodyError.PrefixDamage
+    }
+    let object: ?ObjectRef = c.input.types.row(iface).iface
+    if object == null {
+        return null
+    }
+    if iface < c.input.types.frozen_len() {
+        let prefix: ?Prefix = c.input.types.installed()
+        if prefix == null {
+            return BodyError.PrefixDamage
+        }
+        let header: ?String!RowError = prefix.required_type_header(object, name)
+        if header.error != null {
+            return BodyError.PrefixDamage
+        }
+        return header
+    }
+    for i in 0..<c.input.sigs.len() {
+        let decl: SignatureRow = c.input.sigs[i]
+        if (
+            decl.callee.owner == iface
+            && decl.callee.kind == SignatureKind.Required
+            && decl.callee.short == name
+        ) {
+            let header: ?String = decl.callee.required_header
+            if header == null {
+                return c->unported("zig:tables.zig:Iface.statics")
+            }
+            return header.clone()
+        }
+    }
+    return null
+}
+
+fn (p: Prefix).required_type_header(object: ObjectRef, name: String) ?String!RowError {
+    let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
+    let row: []u8 = try object_at(objects, [], object.id, row_kind("checker.tables.Iface"))
+    return try frozen_required_type_header(row, name)
+}
+
+fn frozen_required_type_header(row: []u8, name: String) ?String!RowError {
+    var reader = In{ form: RefForm.Image, .. }
+    var src: diag::Source = diag::Source.init("", "")
+    // The interface's written declaration precedes its table of slots.
+    try reader->word(row)  // start
+    try reader->flag(row)  // public
+    try reader->name(row)
+    try reader->paths(row)
+    for _ in 0..<try reader->count(row) {
+        try reader->frozen_iface_fn(row, mut src)
+    }
+    try reader->word(row)  // end
+    try reader->skip_frozen_iface_slots(row, mut src)  // own
+    for _ in 0..<2 {  // extends and ancestors
+        for _ in 0..<try reader->count(row) {
+            try reader->word(row)
+        }
+    }
+    try reader->skip_frozen_iface_slots(row, mut src)  // dispatch slots
+    for _ in 0..<try reader->count(row) {
+        try reader->word(row)  // sig
+        let header: ast::FnHeader = try reader->frozen_iface_fn(row, mut src)
+        try reader->flag(row)  // automatic format
+        if header.name == name {
+            return header.render(src)
+        }
+    }
+    try reader->flag(row)  // every
+    try reader->flag(row)  // errors
+    try reader->flag(row)  // threads
+    if reader.at != row.len() {
+        return RowError.Malformed
+    }
+    return null
+}
+
+fn (r: mut In)->skip_frozen_iface_slots(row: []u8, src: mut diag::Source) !RowError {
+    for _ in 0..<try r->count(row) {
+        try r->word(row)  // sig
+        try r->frozen_iface_fn(row, mut src)
+        try r->flag(row)  // automatic format
+    }
+}
+
+// The object stores the written ast.Fn, not just its evaluated signature.
+// A declaration here is bodyless; decode the header and consume its marks.
+fn (r: mut In)->frozen_iface_fn(row: []u8, src: mut diag::Source) ast::FnHeader!RowError {
+    try r->word(row)  // start
+    try r->flag(row)  // public
+    try r->maybe_word(row)  // export
+    let owner: ?String = try r->frozen_header_name(row)
+    let on_value: bool = try r->flag(row)
+    let iterates: bool = try r->flag(row)
+    try r->word(row)  // separator
+    try r->flag(row)  // arrow
+    let op: ?ast::Operator
+    if try r->flag(row) {
+        let ops: [_]ast::Operator = [
+            ast::Operator.Neg,
+            ast::Operator.Add,
+            ast::Operator.Sub,
+            ast::Operator.Mul,
+            ast::Operator.Div,
+            ast::Operator.Eq,
+            ast::Operator.Lt,
+        ]
+        let tag: usize = usize(try r->byte(row))
+        if tag >= ops.len() {
+            return RowError.Malformed
+        }
+        op = ops[tag]
+    } else {
+        op = null
+    }
+    let name: Name = try r->name(row)
+    var types = List<ast::TypeParam>.new()
+    for _ in 0..<try r->count(row) {
+        let written: ast::Name = try r->frozen_ast_name(row, mut src)
+        var paths = List<ast::Path>.new()
+        for _ in 0..<try r->count(row) {
+            let path: Path = try r->path(row)
+            paths->push(
+                ast::Path{ start: path.start, text: path.text.clone(), segments: path.segments },
+            )
+        }
+        types->push(ast::TypeParam{ name: written, constraints: own paths })
+    }
+    var params = List<ast::Param>.new()
+    var receiver: ?ast::Param = null
+    for i in 0..<try r->count(row) {
+        let written: ast::Name = try r->frozen_ast_name(row, mut src)
+        let mode: ?ast::Mode
+        if try r->flag(row) {
+            let tag: u8 = try r->byte(row)
+            let at: u32 = try r->word(row)
+            match tag {
+                0 => mode = ast::Mode{ kind: ast::ModeKind.Own, start: at }
+                1 => mode = ast::Mode{ kind: ast::ModeKind.Mut, start: at }
+                _ => return RowError.Malformed
+            }
+        } else {
+            mode = null
+        }
+        let ty: ast::Name = try r->frozen_ast_name(row, mut src)
+        let param = ast::Param{ name: written, mode: mode, type_name: ty }
+        if on_value && i == 0 {
+            receiver = param
+        } else {
+            params->push(param)
+        }
+    }
+    let ret: ?String = try r->frozen_header_name(row)
+    let view: ?String = try r->frozen_header_name(row)
+    let place: ?ast::Place
+    if try r->flag(row) {
+        place = ast::Place{ start: try r->word(row), maybe: try r->flag(row) }
+    } else {
+        place = null
+    }
+    if (on_value && receiver == null) || try r->count(row) != 0 {  // body
+        return RowError.Malformed
+    }
+    try r->flag(row)  // body incomplete
+    if try r->flag(row) {  // pending body
+        return RowError.Malformed
+    }
+    try r->word(row)  // open
+    try r->word(row)  // end
+    try r->flag(row)  // bodyless
+    try r->flag(row)  // synthetic twin
+    for _ in 0..<try r->count(row) {
+        try r->word(row)  // mark start
+        try r->name(row)
+        for _ in 0..<try r->count(row) {
+            try r->name(row)
+            try r->maybe_text(row)
+        }
+        try r->flag(row)  // parentheses
+        if try r->flag(row) {  // wire mark
+            try r->word(row)
+            try r->word(row)
+            try r->bytes(row)
+            try r->bytes(row)
+            try r->flag(row)
+            try r->word(row)
+        }
+        try r->flag(row)  // wire error
+    }
+    if try r->flag(row) {  // hoisted local function
+        return RowError.Malformed
+    }
+    let shown_owner: ?String
+    if on_value {
+        shown_owner = null
+    } else {
+        shown_owner = owner.clone()
+    }
+    return ast::FnHeader{
+        owner: own shown_owner,
+        value: receiver,
+        operator: op,
+        name: name.text.clone(),
+        type_params: own types,
+        params: own params,
+        ret: own ret,
+        view: own view,
+        place: place,
+        iterator_: iterates,
+        ..
+    }
+}
+
+fn (r: mut In)->frozen_header_name(row: []u8) ?String!RowError {
+    if !try r->flag(row) {
+        return null
+    }
+    let name: Name = try r->name(row)
+    return name.text.clone()
+}
+
+fn (r: mut In)->frozen_ast_name(row: []u8, src: mut diag::Source) ast::Name!RowError {
+    let n: Name = try r->name(row)
+    return ast::Name{ start: n.start, spelling: src->synthesize_spelling(n.text) }
 }
 
 // zig: tables.zig:Iface.functions

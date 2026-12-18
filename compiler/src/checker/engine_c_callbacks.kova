@@ -42,8 +42,25 @@ pub fn (c: Engine).engine_c_function(t: checked::Type) ?EngineFnTypeKey!BodyErro
 }
 
 // zig: c_callbacks.zig:function
-pub fn (c: mut Engine)->engine_function(_: checked::Type) ?EngineFnTypeKey!BodyError {
-    return c->unported("zig:c_callbacks.zig:function")
+pub fn (c: mut Engine)->engine_function(t: checked::Type) ?EngineFnTypeKey!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    if c.input.types.row(i).c_record == null {
+        return null
+    }
+    let layout: ?ForeignLayout = c.input.types.record_layout(t)
+    if layout == null {
+        return c->unported("zig:c_callbacks.zig:function")
+    }
+    if layout.signature == null && layout.callback == null {
+        return null
+    }
+    return EngineFnTypeKey{ record: t }
 }
 
 // zig: c_callbacks.zig:value
@@ -105,12 +122,134 @@ pub fn (c: mut Engine)->engine_value(
 
 // zig: c_callbacks.zig:named
 pub fn (c: mut Engine)->engine_c_callbacks_named(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: checked::Type,
-    _: EngineFnTypeKey,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    want: checked::Type,
+    ft: EngineFnTypeKey,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:c_callbacks.zig:named")
+    try c->project_signature(sig)
+    let decl: SignatureRow = try c->signature_declaration(sig)
+    let at: u32 = c.file.arena.expr(e).start
+    let short: String = decl.callee.short
+    let slot: u32 = decl.callee.slot
+    if !try c->engine_visible(sig) {
+        let name: String = try c->engine_named(sig)
+        let file: String = try c->engine_signature_file(decl.callee.access.src)
+        c->engine_report(
+            at,
+            "test-only",
+            "`${name}` is declared in the test file ${file}, and an ordinary file can't use what a test file declares",
+            "move `${name}` to an ordinary file of the module",
+        )
+        return c->engine_err_expr()
+    }
+    if !try c->engine_reaches(sig) {
+        try c->engine_private_fn(at, sig)
+        return c->engine_err_expr()
+    }
+    let ours: ?checked::ExportFn = try c->engine_ours(want)
+    if !decl.exported {
+        let matches: bool
+        if ours != null {
+            matches = try c->engine_matches_named(sig, ours)
+        } else {
+            matches = try c->engine_mismatch(sig, ft) == null
+        }
+        let x: String = c.engine_source(parser::strip_parens(e, c.file.arena)).clone()
+        let fix: String
+        if matches {
+            let file: String = try c->engine_signature_file(decl.callee.access.src)
+            fix = "write `export` before its `fn`, at ${file}:${decl.line}, so C has an entry for it, and pass `${x}`"
+        } else {
+            fix = try c->engine_declare_fix(ft, "${short}_c", null)
+        }
+        let taken: String = try c->engine_taken(want, ft)
+        c->engine_report(
+            at,
+            "c-callback",
+            "`${x}` is a function of this language, and C takes `${taken}` here: C calls only an `export fn`, whose entry takes C's arguments",
+            own fix,
+        )
+        return c->engine_err_expr()
+    }
+    // A rejected export already has a declaration diagnostic. A dependency
+    // export has a recipe even though it does not enter this package's header.
+    let exported: ?checked::Export = c.engine_exported_of(slot)
+    if exported == null {
+        return c->engine_err_expr()
+    }
+    if exported.io {
+        let x: String = c.engine_source(parser::strip_parens(e, c.file.arena)).clone()
+        let taken: String = try c->engine_taken(want, ft)
+        let fix: String = try c->engine_declare_fix(ft, "${short}_c", null)
+        c->engine_report(
+            at,
+            "c-callback",
+            "`${x}` takes the `io` that only C's call of it by name gives, and C takes `${taken}` here, a function pointer, through which it would get none",
+            "${fix}: with no `io`, it records what it needs where its caller reads it, and the caller does the I/O after C returns",
+        )
+        return c->engine_err_expr()
+    }
+    if ours != null {
+        if !try c->engine_matches_named(sig, ours) {
+            let from: checked::Type = try c->engine_sig_type(sig, checked::Run<checked::Type>{ .. })
+            if from == checked::ERR {
+                return c->engine_err_expr()
+            }
+            let name: String = try c->engine_named(sig)
+            let header: String = try c->engine_fn_pointers_export_header(ours, short.clone(), null)
+            c->engine_report(
+                at,
+                "type-mismatch",
+                "`${name}` has type `export ${c.engine_tn(from)}`, but this place takes `${c.engine_tn(want)}`: `export fn` signatures must match, including modes and `?`",
+                "declare it with the expected signature: `${header}`",
+            )
+            return c->engine_err_expr()
+        }
+    } else {
+        let reason: ?String = try c->engine_mismatch(sig, ft)
+        if reason != null {
+            let model: target::CdataModel = try c->engine_model()
+            let repair: ?String = try c->engine_pointee_rank_fix(ft, model)
+            let fix: String
+            if repair != null {
+                fix = repair.clone()
+            } else {
+                let header: ?String = try c->engine_mode_fixed(sig, ft)
+                if header != null {
+                    fix = "keep the type, in the mode C passes it: `${header}`"
+                } else {
+                    let expected: String = try c->engine_export_header(ft, short.clone(), null)
+                    fix = "declare it as C calls it: `${expected}`"
+                }
+            }
+            let name: String = try c->engine_named(sig)
+            let spelling: String = try c->engine_c_signature(sig)
+            let taken: String = try c->engine_taken(want, ft)
+            c->engine_report(
+                at,
+                "type-mismatch",
+                "`${name}` is `${spelling}` in C, and C takes `${taken}` here: ${reason}",
+                own fix,
+            )
+            return c->engine_err_expr()
+        }
+    }
+    c.rows.calls->push(slot)
+    if ours != null {
+        let symbol: String = try c->engine_entry_of(slot, want)
+        let name: checked::Text = c.out->intern(symbol)
+        return c->engine_new(want, checked::ExprKind.Prototype{ name: name })
+    }
+    let header: ?ForeignHeader = c.input.c
+    if header == null {
+        return c->unported("zig:c_callbacks.zig:named")
+    }
+    if c.input.types.c_count(header.number, HeaderList.Callbacks) != 0 {
+        // The header's ObjectRefs still need their callback payload reader.
+        return c->unported("zig:types.zig:Types.cEntry")
+    }
+    return c->unported("zig:tables.zig:cModule")
 }
 
 // zig: c_callbacks.zig:taken
@@ -120,6 +259,8 @@ pub fn (c: mut Engine)->engine_taken(_: checked::Type, _: EngineFnTypeKey) Strin
 
 // zig: c_callbacks.zig:exportedOf
 pub fn (c: Engine).engine_exported_of(i: u32) ?checked::Export {
+    // The recipe run includes both package and dependency signatures.
+    // `info.header` controls publication, not whether C can use the entry.
     for x in c.input.entries.roots {
         if x.sig == i {
             return x.info
