@@ -303,10 +303,30 @@ struct EngineUntyped {
     span: checked::Span,
 }
 
+// The current body's parameters are live locals. Suspended bodies keep their
+// original parameter rows, not the captures rewritten by anonFunction.
+struct EngineScope {
+    body: ast::Stmts,
+    enclosing: ?usize,
+    signature: ?EngineSignature,
+    params: checked::Run<EngineLocal>,
+    view: ?u32,
+    anon: bool,
+    public: bool,
+    is_main: bool,
+}
+
+struct EngineOuter {
+    scope: EngineScope,
+    params: List<EngineLocal>,
+}
+
 struct EngineStatement {
     body: ast::Stmts = ast::Stmts{ .. },
     text: checked::Text = checked::EMPTY_TEXT,
     first_param: u32 = 0,
+    anon_signature: ?EngineSignature = null,
+    anon_params: u32 = 0,
     enclosing: ?usize = null,
     try_at: ?EngineTryAt = null,
     alone: ?ast::ExprRef = null,
@@ -400,6 +420,87 @@ struct EngineContext {
     iter_in_anon: bool = false,
     spot: ?u32 = null,
     blocked: ?EngineIteratorBlock = null,
+}
+
+// storage: Project the live statement header or a suspended lexical parent.
+pub fn (c: Engine).engine_scope(key: ?usize) EngineScope {
+    if key != null {
+        return c.rows.enclosing[key].scope
+    }
+    let st: EngineStatement = c.ctx.statement
+    var scope = EngineScope{
+        body: st.body,
+        enclosing: st.enclosing,
+        signature: st.anon_signature,
+        params: checked::Run<EngineLocal>{ start: st.first_param, count: st.anon_params },
+        view: null,
+        anon: c.ctx.anon,
+        public: false,
+        is_main: false,
+    }
+    if !c.ctx.anon {
+        let d: ast::Decl = c.file.decls[c.decl]
+        match d {
+            ast::Decl.Func => {
+                scope.signature = EngineSignature.Current
+                scope.params.count = u32(c.input.params.len())
+                scope.view = c.input.view
+                scope.public = d.value.public
+                scope.is_main = c.input.is_main
+            }
+            _ => {}
+        }
+    }
+    return scope
+}
+
+// storage: Read the parameter at its original local index in this scope.
+pub fn (c: Engine).engine_scope_param(key: ?usize, i: u32) EngineLocal {
+    if key == null {
+        return c.rows.locals.rows[usize(i)]
+    }
+    let outer: EngineOuter = c.rows.enclosing[key]
+    return outer.params[usize(i - outer.scope.params.start)]
+}
+
+// storage: Save the parent header and its parameter prefix before rewriting captures.
+pub fn (c: mut Engine)->engine_anon_statement(
+    body: ast::Stmts,
+    sig: EngineSignature,
+    count: u32,
+) EngineStatement {
+    let scope: EngineScope = c.engine_scope(null)
+    var params = List<EngineLocal>.new()
+    for i in scope.params.start..<scope.params.end() {
+        params->push(c.rows.locals.rows[usize(i)])
+    }
+    let key: usize = c.rows.enclosing.len()
+    c.rows.enclosing->push(EngineOuter{ scope: scope, params: own params })
+    return EngineStatement{
+        body: body,
+        text: c.ctx.statement.text,
+        first_param: u32(c.rows.locals.rows.len()),
+        anon_signature: sig,
+        anon_params: count,
+        enclosing: key,
+        ..
+    }
+}
+
+// storage: Signature keys in lexical order, starting with the current body.
+pub fn (c: Engine).engine_enclosing_signatures() List<EngineSignature> {
+    var result = List<EngineSignature>.new()
+    var scope: EngineScope = c.engine_scope(null)
+    for {
+        let sig: ?EngineSignature = scope.signature
+        if sig != null {
+            result->push(sig)
+        }
+        if scope.enclosing == null {
+            return result
+        }
+        scope = c.engine_scope(scope.enclosing)
+    }
 }
 
 // A closure inherits iterator ancestry but cannot yield for the outer iterator.

@@ -1,5 +1,6 @@
 //! Recursive body checking. The stores move in for the walk, not their contents.
 import kova_selfhost::target
+import kova_selfhost::parser
 import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -1094,6 +1095,16 @@ pub fn (c: mut Engine)->engine_foreign_call(at: u32, name: ?String) {
 }
 
 // zig: checker.zig:cCallFixNote
+pub fn (c: Engine).engine_c_call_note() String {
+    if c.ctx.anon || c.ctx.iter_sig != null {
+        return "; put the C call in a named `fn` marked `#c(…)`; use `#c(thread_bound)` if unsure"
+    }
+    if c.ctx.test_c_mark == null {
+        return "; add a `#c(…)` mark on the line above the declaration, `#c(thread_bound)` if unsure"
+    }
+    return ""
+}
+
 pub fn (c: mut Engine)->engine_c_call_fix_note() String!BodyError {
     return c->unported("zig:checker.zig:cCallFixNote")
 }
@@ -1188,7 +1199,7 @@ pub fn (c: mut Engine)->engine_text(e: ast::ExprRef) String!BodyError {
         }
         ast::ExprKind.Slice => {
             if node.colon != null {
-                return try c->engine_colon_slice_text(inner, false)
+                return c.engine_colon_slice_spelling(inner, false)
             }
         }
         _ => {}
@@ -1197,6 +1208,10 @@ pub fn (c: mut Engine)->engine_text(e: ast::ExprRef) String!BodyError {
 }
 
 // zig: checker.zig:boundText
+pub fn (c: Engine).engine_bound_spelling(e: ast::ExprRef) String {
+    return parser::range_bound_text(c.src.text, e, c.file.arena)
+}
+
 pub fn (c: mut Engine)->engine_bound_text(_: ast::ExprRef) String!BodyError {
     return c->unported("zig:checker.zig:boundText")
 }
@@ -1376,8 +1391,25 @@ pub fn (c: mut Engine)->engine_warn_unreachable(at: u32, left: Leave) !BodyError
 }
 
 // zig: checker.zig:placeHeld
-pub fn (c: mut Engine)->engine_place_held(_: EnginePath, _: EnginePath) ?String!BodyError {
-    return c->unported("zig:checker.zig:placeHeld")
+pub fn (c: Engine).engine_place_held(p: EnginePath, other: EnginePath) ?String!BodyError {
+    let i: ?u32 = p.local
+    if i == null || other.local == i {
+        return null
+    }
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    if !c.engine_place_in(l) {
+        return null
+    }
+    for j in l.holds.start..<l.holds.end() {
+        let w: EnginePath = c.rows.paths[usize(j)]
+        if (
+            w.kind == EngineWithinKind.Place
+            && (try c.engine_path_holds(w, other) || try c.engine_path_holds(other, w))
+        ) {
+            return String.over(c.out.text(w.text)).clone()
+        }
+    }
+    return null
 }
 
 // zig: checker.zig:writable

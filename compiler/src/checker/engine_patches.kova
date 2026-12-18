@@ -35,6 +35,14 @@ fn (m: EngineDiagnosticRemap).at(ordinal: ?usize) ?usize {
 }
 
 enum EnginePatch {
+    Stood {
+        at: usize,
+        row: EngineEntry<u32>,
+    },
+    CheckedValue {
+        at: usize,
+        row: EngineEntry<checked::ExprId>,
+    },
     RangeDrawClaim {
         slot: u32,
     },
@@ -89,6 +97,33 @@ enum EnginePatch {
     },
 }
 
+// The append logs can contain shadowed entries for the same root. Removing
+// just the latest would expose a stale binding. Undo reinserts in reverse.
+// storage: Remove a root from both place maps, journaling each displaced row.
+pub fn (c: mut Engine)->forget_stood_place(root: ast::ExprRef) {
+    var i: usize = c.rows.stood.len()
+    for i > 0 {
+        i -= 1
+        if c.rows.stood[i].key == root.index {
+            let row: EngineEntry<u32> = c.rows.stood->remove_at(i)
+            if c.ctx.trial {
+                c.rows.changes->push(EnginePatch.Stood{ at: i, row: row })
+            }
+        }
+    }
+    i = c.rows.checked_values.len()
+    for i > 0 {
+        i -= 1
+        if c.rows.checked_values[i].key == root.index {
+            let row: EngineEntry<checked::ExprId> = c.rows.checked_values->remove_at(i)
+            if c.ctx.trial {
+                c.rows.changes->push(EnginePatch.CheckedValue{ at: i, row: row })
+            }
+        }
+    }
+}
+
+// storage: Set a range draw claim and journal its first transition during trials.
 pub fn (c: mut Engine)->patch_range_draw_claim(slot: u32) {
     if c.file.range_draws[usize(slot)].claimed {
         return
@@ -172,6 +207,7 @@ pub fn (c: mut Engine)->patch_local(id: checked::LocalId, row: checked::Local) {
     c.out->set_local(id, row)
 }
 
+// storage: Replace a warning or error row and journal the previous row during trials.
 pub fn (c: mut Engine)->patch_diagnostic(warning: bool, at: usize, row: own diag::Diagnostic) {
     let old: diag::Diagnostic
     if warning {
@@ -338,6 +374,8 @@ fn (c: mut Engine)->undo_patches(end: usize) {
         let patch: ?EnginePatch = c.rows.changes->pop()
         if patch != null {
             match patch {
+                EnginePatch.Stood => c.rows.stood->insert_at(patch.at, patch.row)
+                EnginePatch.CheckedValue => c.rows.checked_values->insert_at(patch.at, patch.row)
                 EnginePatch.RangeDrawClaim => c.file.range_draws[usize(patch.slot)].claimed = false
                 EnginePatch.IfLet => c.file.arena.if_lets->get(patch.ref).edit = own patch.edit
                 EnginePatch.Counter => {
