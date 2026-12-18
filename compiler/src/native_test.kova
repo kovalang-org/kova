@@ -1,4 +1,4 @@
-//! A plain test table and its written startup adapter.
+//! Written test adapters and the two runtime table slots per root.
 
 import kova_selfhost::abi
 import kova_selfhost::checked
@@ -21,7 +21,7 @@ fn (b: mut NativeBackend)->emit_test_startup(
 ) !NativeFault {
     let tests: []checked::Test = m.test_rows()
     try b->emit_written_test_roots(m, plan, settings, mut out)
-    let table: !image::WireError = test_table(mut out.out, m, tests, out.system_link)
+    let table: !image::WireError = test_table(mut out.out, m, plan, out.system_link)
     if table.error != null {
         return NativeFault.PackWire{ fault: table.error }
     }
@@ -46,10 +46,7 @@ fn (b: mut NativeBackend)->emit_written_test_roots(
         if !has_entry(row, out.system_link) {
             continue
         }
-        let loc: ?checked::Loc = row.loc
-        if loc == null {
-            return NativeFault.Refused{ row: STARTUP, reason: "written test root location" }
-        }
+        let loc: checked::Loc = row.loc ?? checked::Loc{ file: row.file, line: 1, col: 1, .. }
         let input: core::TestInput = plan.test_input_at(i)
         let id: u32 = b.inputs->bind_written_test(input)
         b.bindings->add(
@@ -103,9 +100,10 @@ fn has_entry(row: checked::Test, system_link: bool) bool {
 fn test_table(
     packet: mut image::Packet<image::Image>,
     m: checked::Module,
-    tests: []checked::Test,
+    plan: core::Plan,
     system_link: bool,
 ) !image::WireError {
+    let tests: []checked::Test = m.test_rows()
     if tests.len() > usize(u32.MAX) / 16 {
         return image::WireError.TooLarge
     }
@@ -126,20 +124,27 @@ fn test_table(
     )
     var fixups = List<image::Fixup>.new()
     for i, row in tests {
-        let id: ?checked::Text = row.identity
-        if id == null {
-            return image::WireError.BadWire
-        }
         let target: image::Name
-        if has_entry(row, system_link) {
-            target = try packet->name(entry_scope(system_link), "kova_native_test_${i}")
+        if system_link {
+            target = try packet->written_test(i)
+        } else if has_entry(row, false) {
+            target = try packet->name(TEST_SCOPE, "kova_native_test_${i}")
         } else {
+            let id: ?checked::Text = row.identity
+            if id == null {
+                return image::WireError.BadWire
+            }
             target = try packet->name("kova", m.text(id))
+        }
+        let word: u64
+        match plan.test_input_at(i) {
+            core::TestInput.Simulated => word = 1
+            _ => word = 0
         }
         fixups->push(
             image::Fixup{
                 section: 0,
-                offset: u64(i) * 16 + 8 * u64(row.io == checked::TestIo.Simulated),
+                offset: u64(i) * 16 + 8 * word,
                 symbol: u32(symbols.len()),
                 kind: abi::X86Fixup.Abs64.tag(),
                 ..

@@ -1,40 +1,140 @@
-//! Checked bodies of hosted tests. Each written test has an entry of its own
-//! that builds the world a test with a capability parameter takes.
+//! A test body occupies a private function slot after the module's functions.
+//! Its entry builds the world described by the checked formal.
 
 import std
+import kova_selfhost::c_table
 import kova_selfhost::checked
 
+pub enum TestAdmission {
+    Allowed,
+    Written,
+    Target,
+}
+
+// Admission gaps precede the ordinary body gaps found during discovery.
+pub struct TestScan {
+    pub written_tests: bool = false,
+    pub gaps: List<TestGap> = List<TestGap>.new(),
+}
+
+pub struct TestGap {
+    pub function: ?u32,
+    pub reason: String,
+}
+
 pub fn (p: mut Plan)->test_bodies(m: checked::Module, settings: PlanSettings) !PlanFault {
-    p->reset(m, settings)
-    if settings.summaries {
-        return PlanFault.Unported{ form: PlanForm.Summaries, function: null }
+    try p->test_bodies_with_c(m, settings, [])
+}
+
+pub fn (p: mut Plan)->test_bodies_with_c(
+    m: checked::Module,
+    settings: PlanSettings,
+    tables: []c_table::Table,
+) !PlanFault {
+    let scan: TestScan = try p->scan_tests(m, settings, tables, TestAdmission.Allowed)
+    if scan.gaps.len() != 0 {
+        return PlanFault.Unported{ form: PlanForm.TestCapability, function: scan.gaps[0].function }
     }
-    let tests: []checked::Test = m.test_rows()
+}
+
+// zig: plan.zig:scanTests
+pub fn (p: mut Plan)->scan_tests(
+    m: checked::Module,
+    settings: PlanSettings,
+    tables: []c_table::Table,
+    admission: TestAdmission,
+) TestScan!PlanFault {
+    p->reset(m, settings)
+    p.test_roots = true
+    p.test_inputs->clear()
+    if settings.summaries {
+        return p.unported(PlanForm.Summaries)
+    }
     let image: ?checked::Image = m.image
     if image == null {
         return p.bad()
     }
-    if tests.len() == 0 || (settings.system_link && settings.sanitizer == 0) {
-        return p.unported(PlanForm.ImageKind)
-    }
     for thunk in m.thunk_run(image.thunks) {
         p.closures.thunks->add(NamedTarget{ function: thunk.func, source: thunk.type.word() })
     }
-    let first: u32 = function_count(m)
-    p.test_inputs->clear()
-    for i, row in tests {
-        let input: ?TestInput = try p.test_input(m, row)
-        if input == null {
-            return p.unported(PlanForm.TestCapability)
+    var scan = TestScan{ .. }
+    match admission {
+        TestAdmission.Allowed => {}
+        TestAdmission.Written => scan.written_tests = !settings.system_link
+        TestAdmission.Target => {
+            let reason: String
+            if settings.system_link {
+                reason = "not built for the target: tests with C of their own"
+            } else {
+                reason = "not built for the target: tests"
+            }
+            scan.gaps->push(TestGap{ function: null, reason: own reason })
         }
-        p.test_inputs->push(input)
+    }
+    let first: u32 = function_count(m)
+    var types = Types.new()
+    for i, row in m.test_rows() {
         let slot: u32 = first + u32(i)
         p.roots->push(slot)
+        var input = TestInput.None
+        if row.io != checked::TestIo.None {
+            let at: ?checked::FactsId = m.bodies.body(row.body).facts
+            if at != null {
+                let rows: checked::FactRows = m.bodies.fact_rows()
+                let facts: checked::Facts = rows.facts(at)
+                let formals: checked::Range = rows.template(facts.template).signature.formals
+                let ty: checked::ValueType = binding_type(
+                    rows,
+                    facts,
+                    checked::BindingId{ index: formals.start },
+                )
+                match row.io {
+                    checked::TestIo.None => panic("a test without a world has no formal")
+                    checked::TestIo.Real => {
+                        if try p.is_root_io(m, ty) {
+                            let layout: ?ValueLayout = try p.value_layout(m, ty)
+                            if layout == null {
+                                return p.bad()
+                            }
+                            let stored: ValueLayout = try p.root_storage(m, ty, layout)
+                            input = TestInput.Real{
+                                stored: stored.extent(),
+                                exposed: layout == ValueLayout.Address,
+                            }
+                        }
+                    }
+                    checked::TestIo.Simulated => {
+                        input = try p.sim_world(m, ty, mut types) ?? TestInput.None
+                    }
+                }
+            }
+            if input == TestInput.None {
+                let reason: String
+                match row.io {
+                    checked::TestIo.None => panic("a test without a world needs no input")
+                    checked::TestIo.Real => reason = "real Io test entry layout"
+                    checked::TestIo.Simulated => reason = "simulated test entry capability"
+                }
+                scan.gaps->push(TestGap{ function: slot, reason: own reason })
+            }
+        }
+        p.test_inputs->push(input)
         p->request(slot)
     }
-    p.test_roots = true
+    // Linked C can call an export before any adapter runs.
+    if settings.system_link {
+        for i, row in m.function_rows() {
+            let exported: ?checked::Export = row.exported
+            if !row.in_std && row.reached && exported != null && exported.header {
+                p->add_export(image.prefix_functions + u32(i))
+            }
+        }
+    }
+    try p->c_declarations(m, tables)
     try p->discover(m)
+    try p->check_c_entries(m)
     p->plan_visits()
+    return scan
 }
 
 // What a test's entry passes it: nothing, a zeroed real `std::Io`, or a
@@ -56,87 +156,88 @@ pub fn (p: Plan).test_input_at(ordinal: usize) TestInput {
     return p.test_inputs[ordinal]
 }
 
-// A test's world, from its formal's checked type; null where its layout is
-// not the one the entry builds.
-fn (p: Plan).test_input(m: checked::Module, row: checked::Test) ?TestInput!PlanFault {
-    if row.io == checked::TestIo.None {
-        return TestInput.None
-    }
-    let at: ?checked::FactsId = m.bodies.body(row.body).facts
-    if at == null {
-        return null
-    }
-    let rows: checked::FactRows = m.bodies.fact_rows()
-    let facts: checked::Facts = rows.facts(at)
-    let formals: checked::Range = rows.template(facts.template).signature.formals
-    if formals.len != 1 {
-        return null
-    }
-    let formal: ?checked::ValueRow = rows.value(facts, binding_occurrence(formals.start))
-    if formal == null {
-        return p.bad()
-    }
-    let ty = checked::ValueType{ source: formal.source, mode: formal.mode }
-    let form: ?ValueLayout = try p.value_layout(m, ty)
-    let stored: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: ty.source, .. })
-    if form == null || stored == null || !stored.is_home() {
-        return null
-    }
-    if row.io == checked::TestIo.Real {
-        if !try p.is_root_io(m, ty) {
-            return null
+fn (p: Plan).root_storage(
+    m: checked::Module,
+    ty: checked::ValueType,
+    layout: ValueLayout,
+) ValueLayout!PlanFault {
+    if layout == ValueLayout.Address {
+        let stored: ?ValueLayout = try p.value_layout(
+            m,
+            checked::ValueType{ source: ty.source, .. },
+        )
+        if stored == null {
+            return p.bad()
         }
-        return TestInput.Real{ stored: stored.extent(), exposed: form == ValueLayout.Address }
+        return stored
     }
-    // `testing::World{ root: std::Io{ state, stops } }`, both raw pointers.
-    let world: ?checked::Field = try p.named_field(m, ty.source, "testing::World", 1, 0, "root")
-    if world == null || world.indirect_ {
-        return null
-    }
-    let state: ?checked::Field = try p.named_field(m, world.type, "std::Io", 2, 0, "state")
-    let stops: ?checked::Field = try p.named_field(m, world.type, "std::Io", 2, 1, "stops")
-    if state == null || stops == null || !try p.raw_word(m, state) || !try p.raw_word(m, stops) {
-        return null
-    }
-    let root: u32 = try p.member_offset(m, ty.source, null, 0)
-    return TestInput.Simulated{
-        stored: stored.extent(),
-        state: root + try p.member_offset(m, world.type, null, 0),
-        stops: root + try p.member_offset(m, world.type, null, 1),
-    }
+    return layout
 }
 
-// Field `index` of `ty`, if `ty` is the record `decl` of `count` fields and
-// that field is called `field`.
-fn (p: Plan).named_field(
+// zig: roots.zig:plan
+fn (p: Plan).sim_world(
     m: checked::Module,
-    ty: checked::Type,
-    decl: String,
-    count: u32,
-    index: u32,
-    field: String,
-) ?checked::Field!PlanFault {
-    let named: ?u32 = ty.named_index()
+    ty: checked::ValueType,
+    types: mut Types,
+) ?TestInput!PlanFault {
+    let named: ?u32 = ty.source.named_index()
     if named == null {
         return null
     }
-    let row: checked::TypeDecl = try p.type_row(m, named)
-    if m.text(row.name) != decl.bytes() || row.fields.count != count {
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    if m.text(decl.name) != "testing::World".bytes() || decl.fields.count != 1 {
         return null
     }
-    let f: checked::Field = m.field_run(row.fields)[usize(index)]
-    if m.text(f.name) != field.bytes() {
+    let layout: ?ValueLayout = try p.value_layout(m, ty)
+    if layout == null {
         return null
     }
-    return f
-}
-
-fn (p: Plan).raw_word(m: checked::Module, f: checked::Field) bool!PlanFault {
-    if f.indirect_ || f.c_at != null {
-        return false
+    let stored: ValueLayout = try p.root_storage(m, ty, layout)
+    if !stored.is_home() {
+        return null
     }
-    let layout: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: f.type, .. })
-    return layout == ValueLayout.Lane{ lane: Lane.Ptr }
+    let root: ?Member = types->field(m, ty.source, 0)
+    if root == null {
+        return p.bad()
+    }
+    let root_index: ?u32 = root.type.named_index()
+    if root_index == null {
+        return null
+    }
+    let root_decl: checked::TypeDecl = try p.type_row(m, root_index)
+    if (
+        root.boxed
+        || m.text(m.field_run(decl.fields)[0].name) != "root".bytes()
+        || m.text(root_decl.name) != "std::Io".bytes()
+        || root_decl.fields.count != 2
+    ) {
+        return null
+    }
+    let state: ?Member = types->field(m, root.type, 0)
+    let stops: ?Member = types->field(m, root.type, 1)
+    if state == null || stops == null {
+        return p.bad()
+    }
+    let members: [2]Member = [state, stops]
+    let names: [2]String = ["state", "stops"]
+    for i, field in m.field_run(root_decl.fields) {
+        let member: Member = members[i]
+        if member.boxed {
+            return null
+        }
+        match try p.value_shape(m, checked::ValueType{ source: member.type, .. }) {
+            ValueShape.RawPointer => {}
+            _ => return null
+        }
+        if m.text(field.name) != names[i].bytes() {
+            return null
+        }
+    }
+    return TestInput.Simulated{
+        stored: stored.extent(),
+        state: root.offset + state.offset,
+        stops: root.offset + stops.offset,
+    }
 }
 
 pub fn (p: Plan).test_entry(ordinal: usize) u32 {
