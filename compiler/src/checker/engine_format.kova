@@ -428,7 +428,7 @@ pub fn (c: mut Engine)->engine_interpolation(
                     places = null
                 }
                 if p.spec.form == ast::SpecForm.NoDotZero && p.spec.has_places() {
-                    try c->engine_no_dot_zero_places(p.expr, p.spec, p.spec_start)
+                    c->engine_no_dot_zero_places(p.expr, p.spec, p.spec_start)
                     ok = false
                     continue
                 }
@@ -769,12 +769,39 @@ pub fn (c: mut Engine)->engine_spec_ok(
 }
 
 // zig: format.zig:noDotZeroPlaces
-pub fn (c: mut Engine)->engine_no_dot_zero_places(
-    _: ast::ExprRef,
-    _: ast::Spec,
-    _: u32,
-) !BodyError {
-    return c->unported("zig:format.zig:noDotZeroPlaces")
+pub fn (c: mut Engine)->engine_no_dot_zero_places(e: ast::ExprRef, spec: ast::Spec, at: u32) {
+    let options: String = c.src.text[usize(at)..]
+    let close: ?usize = options.index_of("}")
+    if close == null {
+        panic("unterminated interpolation with a format spec")
+    }
+    let end: u32 = at + u32(close)
+    let suffix: u32 = end - u32("no_dot_zero".len())
+    let dot_pos: ?usize = options[..<usize(suffix - at)].last_index_of(".")
+    if dot_pos == null {
+        panic("format places without a dot")
+    }
+    let dot: u32 = at + u32(dot_pos)
+    let x: String = c.engine_source(e.strip_parens(c.file.arena))
+    let places: String = c.src.text[usize(dot)..<usize(suffix)].clone()
+    let message = "`${places}` sets the number of decimal places; `no_dot_zero` can't be used with it"
+    let edit: diag::Piece
+    let fix: String
+    if spec.places_name != null {
+        edit = diag::Piece{ start: suffix, end: end, text: "", .. }
+        let prefix: String = c.src.text[usize(at)..<usize(suffix)]
+        fix = "remove `no_dot_zero`: `\${${x}:${prefix}}` keeps the named places"
+    } else {
+        edit = diag::Piece{ start: dot, end: suffix, text: "", .. }
+        let prefix: String = c.src.text[usize(at)..<usize(dot)]
+        fix = "remove `${places}`: `\${${x}:${prefix}no_dot_zero}` drops only a whole float's `.0`"
+    }
+    c->engine_report_fix(
+        suffix,
+        "format-spec",
+        own message,
+        EngineFix{ text: own fix, edit: List<diag::Piece>.from([own edit]), .. },
+    )
 }
 
 // zig: format.zig:unsignedOf
@@ -792,12 +819,79 @@ fn engine_signed_format_fix(t: checked::Type, x: String, options: String) String
 
 // zig: format.zig:formatCount
 pub fn (c: mut Engine)->engine_format_count(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: String,
-    _: u32,
+    x: ast::ExprRef,
+    name: ast::ExprRef,
+    what: String,
+    at: u32,
 ) ?checked::ExprId!BodyError {
-    return c->unported("zig:format.zig:formatCount")
+    let y: checked::ExprId = try c->engine_expr(name, null)
+    let ty: checked::Type = c.out.expr(y).type
+    if ty == checked::ERR {
+        return null
+    }
+    if ty == checked::USIZE {
+        return y
+    }
+    let n: String = c.engine_source(name)
+    let value: String = c.engine_source(x.strip_parens(c.file.arena))
+    let start: u32 = c.file.arena.expr(name).start
+    let tail: String = c.src.text[usize(at)..]
+    let end: usize = tail.index_of("}") ?? 0
+    let options: String = tail[..<end].clone()
+    let t: String = c.engine_tn(ty)
+    let subject: String
+    let verb: String
+    if what == "width" {
+        subject = "a width"
+        verb = "is"
+    } else {
+        subject = "places"
+        verb = "are"
+    }
+    let message = "${subject} from a name ${verb} a `usize`, and `${n}` is ${diag::an(t)}"
+    if what == "places" && options.ends_with("no_dot_zero") {
+        let dot: ?usize = options.last_index_of(".")
+        if dot == null {
+            panic("named places without a dot")
+        }
+        let prefix: String = options[..<dot]
+        c->engine_report(
+            start,
+            "format-spec",
+            "a name that sets places must be a `usize`; `${n}` is ${diag::an(t)}",
+            "for fixed places, omit `no_dot_zero` and use a `usize`; to omit `.0` instead, write `\${${value}:${prefix}no_dot_zero}`",
+        )
+        return null
+    }
+    if !ty.is_int() {
+        let example: String
+        if what == "width" {
+            example = "<6"
+        } else {
+            example = ".2"
+        }
+        c->engine_report(
+            start,
+            "format-spec",
+            own message,
+            "name a `usize` before the `$`, or write a number, as in `\${${value}:${example}}`",
+        )
+        return null
+    }
+    let local: String
+    if n == what {
+        local = "${n}_usize"
+    } else {
+        local = what.clone()
+    }
+    let named: String = options.replace_all("${n}$", "${local}$")
+    c->engine_report(
+        start,
+        "format-spec",
+        own message,
+        "convert it in a `let` before the string, `let ${local} = usize(${n})`, and write `\${${value}:${named}}`",
+    )
+    return null
 }
 
 // zig: format.zig:optionalFormatFix

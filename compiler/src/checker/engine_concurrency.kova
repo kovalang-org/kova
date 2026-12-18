@@ -3,25 +3,151 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 
 // zig: concurrency.zig:Rename.expr
-pub fn (c: mut Engine)->engine_rename_expr(_: EngineRename, _: ast::ExprRef) !BodyError {
+pub fn (c: mut Engine)->engine_rename_expr(
+    _: ast::ExprRef,
+    _: diag::Spelling,
+    _: ast::ExprRef,
+    _: mut List<ast::ExprRef>,
+) !BodyError {
     return c->unported("zig:concurrency.zig:Rename.expr")
 }
 
 // zig: concurrency.zig:indexCall
-pub fn (c: mut Engine)->engine_index_call(
-    _: ast::ExprRef,
-    _: ?ast::ExprRef,
-) ?EngineIndexCallResultKey!BodyError {
-    return c->unported("zig:concurrency.zig:indexCall")
+pub fn (c: Engine).engine_index_call(
+    e: ast::ExprRef,
+    in_index: ?ast::ExprRef,
+) ?EngineIndexCallResultKey {
+    // The pending right arms are the recursive visits after a missed left arm.
+    // Keep them on the heap, so nested index expressions need no native stack.
+    var pending = List<EngineIndexVisit>.new()
+    var step = EngineIndexVisit{ expr: e, in_index: in_index }
+    for {
+        let node: ast::ExprKind = c.file.arena.expr(step.expr).kind
+        match node {
+            ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {
+                let outer: ?ast::ExprRef = step.in_index
+                if outer != null {
+                    return EngineIndexCallResultKey{ call: step.expr, index: outer }
+                }
+            }
+            ast::ExprKind.Paren => {
+                step.expr = node.value
+                continue
+            }
+            ast::ExprKind.BorrowMut => {
+                step.expr = node.value
+                continue
+            }
+            ast::ExprKind.Give => {
+                step.expr = node.value
+                continue
+            }
+            ast::ExprKind.Try => {
+                step.expr = node.value
+                continue
+            }
+            ast::ExprKind.Field => {
+                step.expr = node.object
+                continue
+            }
+            ast::ExprKind.Index => {
+                pending->push(
+                    EngineIndexVisit{ expr: node.index, in_index: step.in_index ?? step.expr },
+                )
+                step.expr = node.object
+                continue
+            }
+            ast::ExprKind.Unary => {
+                step.expr = node.operand
+                continue
+            }
+            ast::ExprKind.Binary => {
+                pending->push(EngineIndexVisit{ expr: node.rhs, in_index: step.in_index })
+                step.expr = node.lhs
+                continue
+            }
+            _ => {}
+        }
+        let next: ?EngineIndexVisit = pending->pop()
+        if next == null {
+            return null
+        }
+        step = next
+    }
+}
+
+struct EngineIndexVisit {
+    expr: ast::ExprRef,
+    in_index: ?ast::ExprRef,
 }
 
 // zig: concurrency.zig:indexNames
-pub fn (c: mut Engine)->engine_index_names(
-    _: ast::ExprRef,
-    _: bool,
-    _: List<ast::ExprRef>,
-) !BodyError {
-    return c->unported("zig:concurrency.zig:indexNames")
+pub fn (c: Engine).engine_index_names(
+    e: ast::ExprRef,
+    in_index: bool,
+    out: mut List<ast::ExprRef>,
+) {
+    var pending = List<EngineIndexNameVisit>.new()
+    pending->push(EngineIndexNameVisit{ expr: e, in_index: in_index })
+    for let step = pending->pop() {
+        let k: ast::ExprKind = c.file.arena.expr(step.expr).kind
+        let inside: bool = step.in_index
+        match k {
+            ast::ExprKind.Name => {
+                if inside {
+                    out->push(step.expr)
+                }
+            }
+            ast::ExprKind.Paren => {
+                pending->push(EngineIndexNameVisit{ expr: k.value, in_index: inside })
+            }
+            ast::ExprKind.BorrowMut => {
+                pending->push(EngineIndexNameVisit{ expr: k.value, in_index: inside })
+            }
+            ast::ExprKind.Give => {
+                pending->push(EngineIndexNameVisit{ expr: k.value, in_index: inside })
+            }
+            ast::ExprKind.Try => {
+                pending->push(EngineIndexNameVisit{ expr: k.value, in_index: inside })
+            }
+            ast::ExprKind.Field => {
+                pending->push(EngineIndexNameVisit{ expr: k.object, in_index: inside })
+            }
+            ast::ExprKind.Index => {
+                pending->push(EngineIndexNameVisit{ expr: k.index, in_index: true })
+                pending->push(EngineIndexNameVisit{ expr: k.object, in_index: inside })
+            }
+            ast::ExprKind.Unary => {
+                pending->push(EngineIndexNameVisit{ expr: k.operand, in_index: inside })
+            }
+            ast::ExprKind.Binary => {
+                pending->push(EngineIndexNameVisit{ expr: k.rhs, in_index: inside })
+                pending->push(EngineIndexNameVisit{ expr: k.lhs, in_index: inside })
+            }
+            ast::ExprKind.MethodCall => {
+                push_index_args(c.file.arena.operands.get(k.args), inside, mut pending)
+                pending->push(EngineIndexNameVisit{ expr: k.object, in_index: inside })
+            }
+            ast::ExprKind.Call => {
+                push_index_args(c.file.arena.operands.get(k.args), inside, mut pending)
+            }
+            ast::ExprKind.PathCall => {
+                push_index_args(c.file.arena.operands.get(k.args), inside, mut pending)
+            }
+            _ => {}
+        }
+    }
+}
+
+struct EngineIndexNameVisit {
+    expr: ast::ExprRef,
+    in_index: bool,
+}
+
+fn push_index_args(args: []ast::ExprRef, inside: bool, pending: mut List<EngineIndexNameVisit>) {
+    for i in 0..<args.len() {
+        pending->push(EngineIndexNameVisit{ expr: args[args.len() - 1 - i], in_index: inside })
+    }
 }
 
 // zig: concurrency.zig:lockedBorrow
@@ -40,16 +166,333 @@ pub fn (c: mut Engine)->engine_lock_read(_: u32, _: EngineLocal, _: String) !Bod
 }
 
 // zig: concurrency.zig:lockStmt
-pub fn (c: mut Engine)->engine_lock_stmt(_: ast::Lock) ?checked::Stmt!BodyError {
-    return c->unported("zig:concurrency.zig:lockStmt")
+pub fn (c: mut Engine)->engine_lock_stmt(l: ast::Lock) ?checked::Stmt!BodyError {
+    var ok: bool = true
+    let m_e: ast::ExprRef = l.mutex.strip_parens(c.file.arena)
+    let m: ast::Expr = c.file.arena.expr(m_e)
+    let text: String = c.engine_source(m_e)
+    let word: String
+    if l.mut_ != null {
+        word = "lock mut"
+    } else {
+        word = "lock"
+    }
+    // The enclosing lock's mutex is its data here.
+    match m.kind {
+        ast::ExprKind.Name => {
+            let name: String = c.src.spelling(m.kind.text).clone()
+            for i in 0..<c.rows.locks.len() {
+                let held: EngineLock = c.rows.locks[i]
+                if String.over(c.out.text(held.data)) != name {
+                    continue
+                }
+                let line: u32 = c.src.line_col(held.at).line
+                let fix: String
+                if l.mut_ != null && !held.mutable {
+                    fix = "remove this `lock`, and write `lock mut ${text} {` on line ${line}: inside its block `${text}` is the data already"
+                } else {
+                    fix = "remove this `lock`: inside the block of the `lock` on line ${line}, `${text}` is the data already"
+                }
+                c->engine_report(
+                    l.start,
+                    "lock-twice",
+                    "`${text}` is locked already, by the `lock` on line ${line} around this one, and a task that locks a mutex it holds would wait for itself",
+                    own fix,
+                )
+                let data: ?u32 = c.engine_find_local(name)
+                let widen: bool = (
+                    l.mut_ != null
+                    && !held.mutable
+                    && data != null
+                    && c.rows.locals.rows[usize(data)].locked_data != null
+                )
+                if widen && data != null {
+                    c->engine_set_lock_mut(data, l.mut_)
+                }
+                var out = List<checked::Stmt>.new()
+                let result: ?Leave!BodyError = c->engine_statements(l.body.stmts, mut out)
+                if widen && data != null {
+                    c->engine_set_lock_mut(data, null)
+                }
+                if result.error != null {
+                    return result.error
+                }
+                return null
+            }
+        }
+        _ => {}
+    }
+    let v: checked::ExprId = try c->engine_expr(m_e, null)
+    let ty: checked::Type = c.out.expr(v).type
+    let found: ?MutexInfo = c.input.types.mutex_info(ty)
+    let at: u32 = c.file.arena.expr(l.mutex).start
+    if ty == checked::ERR {
+        ok = false
+    } else if found == null {
+        let t: String = c.engine_tn(ty)
+        c->engine_report(
+            at,
+            "lock-type",
+            "`lock` reaches the data of a `std::Mutex` or a `std::ReadWriteMutex`, and `${text}` is ${diag::an(t)}",
+            "keep the value in a `std::Mutex<${t}>`, made with `std::Mutex<${t}>.new(value)`, and lock that; a value that tasks only read needs no lock",
+        )
+        ok = false
+    }
+    let p: EnginePath = try c->engine_path_of(m_e)
+    if found != null && p.local == null {
+        c->engine_report(
+            at,
+            "lock-place",
+            "`${text}` is a mutex that nothing names, which no other task can reach, dropped at the end of the statement",
+            "name it first, `let m = ${text}`, share it with the tasks that change its data, and lock it there: `${word} m {`",
+        )
+        ok = false
+    }
+    if found != null && p.local != null {
+        let indexed: ?EngineIndexCallResultKey = c.engine_index_call(m_e, null)
+        if indexed != null {
+            let indexed_expr: ast::Expr = c.file.arena.expr(indexed.index)
+            let arg: ast::ExprRef
+            match indexed_expr.kind {
+                ast::ExprKind.Index => arg = indexed_expr.kind.index
+                _ => panic("call in a non-index")
+            }
+            let x: ast::Expr = c.file.arena.expr(arg)
+            let call: ast::Expr = c.file.arena.expr(indexed.call)
+            let shown: String = c.engine_source(indexed.call)
+            let arg_text: String = c.engine_source(arg)
+            let head: String = c.src.text[usize(m.start)..<usize(x.start)].clone()
+            let tail: String = c.src.text[usize(x.end)..<usize(m.end)].clone()
+            c->engine_report(
+                call.start,
+                "lock-place",
+                "`${shown}` is a call in the index of `${text}`, which the `lock` makes once: a mention of `${text}` in the block is the same data, and calls nothing",
+                "copy the index into a `let` before the `lock`, and index with that: `let k = ${arg_text}`, then `${word} ${head}k${tail} {`",
+            )
+            ok = false
+        }
+    }
+    // Different list items may be different mutexes.
+    var exact: bool = true
+    for f in c.out.text_run(p.fields) {
+        if String.over(c.out.text(f)) == "[]" {
+            exact = false
+            break
+        }
+    }
+    if ok && exact {
+        for i in 0..<c.rows.locks.len() {
+            let held: EngineLock = c.rows.locks[i]
+            if !c.engine_path_eql(held.path, p) {
+                continue
+            }
+            let line: u32 = c.src.line_col(held.at).line
+            let data: String = String.over(c.out.text(held.data))
+            c->engine_report(
+                l.start,
+                "lock-twice",
+                "`${text}` is locked already, by the `lock` on line ${line} around this one, and a task that locks a mutex it holds would wait for itself",
+                "remove this `lock`: inside the block of the `lock` on line ${line}, `${data}` is the data already",
+            )
+            ok = false
+            break
+        }
+    }
+    let frozen: usize = c.rows.frozen.len()
+    let locks: usize = c.rows.locks.len()
+    let outer: usize = c.ctx.block_start
+    let result: ?checked::Stmt!BodyError = c->engine_lock_scoped(l, m_e, p, v, found, ok)
+    c.ctx.block_start = outer
+    c.rows.locks->keep_first(locks)
+    c.rows.frozen->keep_first(frozen)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_set_lock_mut(i: u32, at: ?u32) {
+    var local: EngineLocal = c.rows.locals.rows[usize(i)]
+    let found: ?LockData = local.locked_data
+    if found == null {
+        panic("lock data is absent")
+    }
+    var locked: LockData = found
+    locked.mut_ = at
+    local.locked_data = locked
+    c.rows.locals->put(i, local)
+}
+
+fn (c: mut Engine)->engine_lock_scoped(
+    l: ast::Lock,
+    m_e: ast::ExprRef,
+    p: EnginePath,
+    v: checked::ExprId,
+    found: ?MutexInfo,
+    ok: bool,
+) ?checked::Stmt!BodyError {
+    let m: ast::Expr = c.file.arena.expr(m_e)
+    let spelling: diag::Spelling = diag::Spelling.span(m.start, m.end)
+    let text: checked::Text = c.out->intern(c.src.spelling(spelling))
+    let i: ?u32 = p.local
+    if i != null {
+        c.rows.frozen->push(
+            EngineFrozen{ path: p, list: text, at: l.start, over: EngineOver.Mutex, .. },
+        )
+        let held: checked::Run<EnginePath>
+        if c.rows.locals.rows[usize(i)].once {
+            held = try c->engine_views_here(i)
+        } else {
+            held = c.rows.locals.rows[usize(i)].holds
+        }
+        for j in held.start..<held.end() {
+            let w: EnginePath = c.rows.paths[usize(j)]
+            if w.kind == EngineWithinKind.Place {
+                c.rows.frozen->push(
+                    EngineFrozen{
+                        path: w,
+                        list: text,
+                        at: l.start,
+                        over: EngineOver.Mutex,
+                        held: true,
+                        ..
+                    },
+                )
+            }
+        }
+        var names = List<ast::ExprRef>.new()
+        c.engine_index_names(m_e, false, mut names)
+        for n in names {
+            let np: EnginePath = try c->engine_path_of(n)
+            if np.local != null {
+                c.rows.frozen->push(
+                    EngineFrozen{
+                        path: np,
+                        list: text,
+                        at: l.start,
+                        over: EngineOver.Mutex,
+                        index: true,
+                        ..
+                    },
+                )
+            }
+        }
+    }
+    var mentions = List<ast::ExprRef>.new()
+    if i != null {
+        for expr in c.body_expressions(l.body.stmts) {
+            try c->engine_rename_expr(m_e, spelling, expr, mut mentions)
+        }
+    }
+    if found != null && i != null {
+        var field: ?checked::Text = null
+        if ok {
+            match m.kind {
+                ast::ExprKind.Field => field = c.out->intern(m.kind.name.text(c.src))
+                _ => {}
+            }
+        }
+        c.rows.locks->push(
+            EngineLock{ path: p, at: l.start, data: text, mutable: l.mut_ != null, field: field },
+        )
+    }
+    let scope: usize = c.rows.locals.rows.len()
+    c.ctx.block_start = scope
+    let notes: usize = c.rows.notes.rows.len()
+    let hold_id: u32 = u32(scope)
+    let kind: checked::LockKind
+    if found == null || !found.rw {
+        kind = checked::LockKind.Mutex
+    } else if l.mut_ != null {
+        kind = checked::LockKind.Write
+    } else {
+        kind = checked::LockKind.Read
+    }
+    let line: u32 = c.src.line_col(l.start).line
+    let hidden: diag::Spelling = c.src->synthesize_spelling("${hold_id}lock")
+    try c->engine_append_local(
+        EngineLocal{
+            local: c.out.next_local(),
+            name: hidden,
+            type: checked::VOID,
+            start: l.start,
+            line: line,
+            reads: 1,
+            hidden: true,
+            block_start: scope,
+            lock_: kind,
+            ..
+        },
+    )
+    let item: ?u32
+    if i != null {
+        item = u32(c.rows.locals.rows.len())
+        let item_type: checked::Type
+        if found != null {
+            item_type = found.item
+        } else {
+            item_type = checked::ERR
+        }
+        try c->engine_append_local(
+            EngineLocal{
+                local: c.out.next_local(),
+                name: spelling,
+                type: item_type,
+                start: m.start,
+                line: line,
+                mutable: true,
+                in_unreachable_code: c.ctx.unreachable_code,
+                block_start: scope,
+                ..
+            },
+        )
+        // Lock data is an implicit mut parameter, not a caller parameter.
+        var data: EngineLocal = c.rows.locals.rows[usize(item)]
+        data.locked_data = LockData{ at: l.start, kind: null, mut_: l.mut_, .. }
+        c.rows.locals->put(item, data)
+    } else {
+        item = null
+    }
+    let diags: usize = c.diags.items.len()
+    var out = List<checked::Stmt>.new()
+    try c->engine_statements(l.body.stmts, mut out)
+    if item != null {
+        let data: EngineLocal = c.rows.locals.rows[usize(item)]
+        try c->engine_mutex_named(diags, mentions, data)
+    }
+    try c->engine_unfinished(scope, l.body.end, EngineWriterExit.End)
+    try c->engine_close_scope(scope)
+    c.rows.notes.rows->keep_first(notes)
+    if !ok {
+        return null
+    }
+    if l.mut_ != null {
+        if i == null {
+            panic("a valid lock has no local")
+        }
+        try c->engine_note_indirect_write(i)
+    }
+    if found == null || item == null {
+        panic("a valid lock has no mutex data")
+    }
+    let body: checked::Run<checked::Stmt> = c.out->add_stmts(out)
+    return checked::Stmt.Lock{
+        lock_: checked::Lock{
+            hold_: hold_id,
+            item: item,
+            mutex: v,
+            state: found.state,
+            value: found.value,
+            read_only: l.mut_ == null,
+            body: body,
+            loc: c.engine_loc(l.start),
+            end: c.engine_loc(l.body.end),
+        },
+    }
 }
 
 // zig: concurrency.zig:mutexNamed
-pub fn (c: mut Engine)->engine_mutex_named(
-    _: usize,
-    _: ast::Run<ast::ExprRef>,
-    _: EngineLocal,
-) !BodyError {
+pub fn (c: mut Engine)->engine_mutex_named(_: usize, _: []ast::ExprRef, _: EngineLocal) !BodyError {
     return c->unported("zig:concurrency.zig:mutexNamed")
 }
 
@@ -59,13 +502,253 @@ pub fn (c: mut Engine)->engine_block_name(_: u32) String!BodyError {
 }
 
 // zig: concurrency.zig:taskGroupLimit
-pub fn (c: mut Engine)->engine_task_group_limit(_: ast::ExprRef) checked::ExprId!BodyError {
-    return c->unported("zig:concurrency.zig:taskGroupLimit")
+pub fn (c: mut Engine)->engine_task_group_limit(n: ast::ExprRef) checked::ExprId!BodyError {
+    let v: checked::ExprId = try c->engine_expr(n, checked::USIZE)
+    let ty: checked::Type = c.out.expr(v).type
+    if ty == checked::ERR {
+        return v
+    }
+    let at: u32 = c.file.arena.expr(n).start
+    if ty != checked::USIZE {
+        let fix: String
+        if ty.is_int() {
+            fix = "use a `usize`, as in `limit: usize(${c.engine_source(n)})` if that count fits"
+        } else {
+            fix = "write a positive count of type `usize`, as in `limit: 8`"
+        }
+        let t: String = c.engine_tn(ty)
+        c->engine_report(
+            at,
+            "taskgroup-limit",
+            "the `taskgroup` limit must be a `usize`, not ${diag::an(t)}",
+            own fix,
+        )
+        return c->engine_err_expr()
+    }
+    let inner: ast::ExprKind = c.file.arena.expr(n.strip_parens(c.file.arena)).kind
+    match inner {
+        ast::ExprKind.Int => {
+            if inner.c == null && inner.magnitude == 0 {
+                c->engine_report(
+                    at,
+                    "taskgroup-limit",
+                    "the `taskgroup` limit is zero, so no task could run",
+                    "use a positive limit, as in `limit: 1`, or omit `limit:` to run without a group cap",
+                )
+                return c->engine_err_expr()
+            }
+        }
+        _ => {}
+    }
+    return v
 }
 
 // zig: concurrency.zig:taskGroupStmt
-pub fn (c: mut Engine)->engine_task_group_stmt(_: ast::TaskGroup) ?checked::Stmt!BodyError {
-    return c->unported("zig:concurrency.zig:taskGroupStmt")
+pub fn (c: mut Engine)->engine_task_group_stmt(g: ast::TaskGroup) ?checked::Stmt!BodyError {
+    var ok: bool = true
+    let cap_e: ast::ExprRef = g.cap.strip_parens(c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(cap_e).kind
+    let at: u32 = c.file.arena.expr(g.cap).start
+    var cap_text: String = "io"
+    var cap: ?checked::ExprId = null
+    var on_pool: bool = false
+    match kind {
+        ast::ExprKind.Bad => ok = false
+        ast::ExprKind.Name => {
+            cap_text = c.src.spelling(kind.text).clone()
+            let v: checked::ExprId = try c->engine_expr(cap_e, null)
+            let ty: checked::Type = c.out.expr(v).type
+            if ty == checked::ERR {
+                ok = false
+            } else {
+                let capability: ?String = c.input.types.capability(ty)
+                if capability == null {
+                    let fix: String
+                    if try c.engine_is_std_type(ty, "testing::World") {
+                        let name: String = try c->engine_fresh_named("io_sim")
+                        fix = "bind `let ${name}: std::Io = ${cap_text}.io()` before the block, then write `taskgroup (${name}) {`"
+                    } else {
+                        fix = "write `taskgroup (io) {` with `io: std::Io` among the function's parameters, or `taskgroup (cpu) {` with `cpu: std::Cpu`"
+                    }
+                    let t: String = c.engine_tn(ty)
+                    c->engine_report(
+                        at,
+                        "taskgroup-header",
+                        "`${cap_text}` is ${diag::an(t)}, and a block's tasks run on a capability: `io`, a `std::Io`, where each task gets a thread, or `cpu`, a `std::Cpu`, where they share a pool",
+                        own fix,
+                    )
+                    ok = false
+                } else {
+                    on_pool = capability == "std::Cpu"
+                    let std_cap: ?u32 = try c->engine_std_type("std::Capability")
+                    if std_cap == null {
+                        panic("no std::Capability for a taskgroup")
+                    }
+                    cap = try c->coerce(v, checked::Type.of_named(std_cap))
+                }
+            }
+        }
+        _ => {
+            let derives_cpu: bool
+            match kind {
+                ast::ExprKind.MethodCall => derives_cpu = kind.name.text(c.src) == "cpu"
+                _ => derives_cpu = false
+            }
+            let name: String
+            if derives_cpu {
+                name = try c->engine_fresh_cpu()
+            } else {
+                try c->engine_arg_alone(g.cap)
+                name = "io_x"
+            }
+            let shown: String = c.engine_source(g.cap)
+            c->engine_report(
+                at,
+                "taskgroup-header",
+                "a `taskgroup`'s header names the capability its tasks run on, and `${shown}` is an expression",
+                "bind it on a line of its own before the block, as `let ${name} = ${shown}`, and name it: `taskgroup (${name}) {`",
+            )
+            ok = false
+        }
+    }
+    let n: ?ast::ExprRef = g.limit
+    let limit: ?checked::ExprId
+    if n != null {
+        let count: checked::ExprId = try c->engine_task_group_limit(n)
+        limit = count
+        ok = ok && c.out.expr(count).type != checked::ERR
+    } else {
+        limit = null
+    }
+    // A rejected named group is still visible for the wait_all diagnostic.
+    let legacy: ?ast::Name = g.old
+    let line: u32 = c.src.line_col(g.start).line
+    let i: u32
+    if legacy != null {
+        i = try c->engine_declare(legacy, checked::VOID, false, EngineDeclareKind.Local)
+    } else {
+        i = u32(c.rows.locals.rows.len())
+        let name: diag::Spelling = c.src->synthesize_spelling("${i}taskgroup")
+        try c->engine_append_local(
+            EngineLocal{
+                local: c.out.next_local(),
+                name: name,
+                type: checked::VOID,
+                start: g.start,
+                line: line,
+                block_start: c.ctx.block_start,
+                ..
+            },
+        )
+    }
+    let shown_cap: checked::Text = c.out->intern(cap_text)
+    var local: EngineLocal = c.rows.locals.rows[usize(i)]
+    local.group = EngineGroup{
+        cap: shown_cap,
+        loops: c.rows.loops.rows.len(),
+        body: g.body.stmts,
+        enclosing: c.ctx.block_start,
+        old: legacy != null,
+        ..
+    }
+    local.line = line
+    local.reads = 1
+    c.rows.locals->put(i, local)
+    if cap != null && c.out.expr(cap).type != checked::ERR {
+        let paths: checked::Run<EnginePath> = try c->engine_within_of(cap_e)
+        let start: u32 = u32(c.rows.task_borrows.len())
+        for j in paths.start..<paths.end() {
+            let w: EnginePath = c.rows.paths[usize(j)]
+            if w.kind == EngineWithinKind.Place && w.local != null {
+                c.rows.task_borrows->push(
+                    EngineTaskBorrow{
+                        path: w,
+                        at: g.start,
+                        task: checked::EMPTY_TEXT,
+                        arg: shown_cap,
+                        writable: false,
+                        header: true,
+                        ..
+                    },
+                )
+            }
+        }
+        let narrowed: checked::Run<EnginePath> = try c.engine_narrowed_of(cap_e)
+        for j in narrowed.start..<narrowed.end() {
+            let w: EnginePath = c.rows.paths[usize(j)]
+            c.rows.task_borrows->push(
+                EngineTaskBorrow{
+                    path: w,
+                    at: g.start,
+                    task: checked::EMPTY_TEXT,
+                    arg: shown_cap,
+                    writable: false,
+                    header: true,
+                    narrowed: true,
+                    ..
+                },
+            )
+        }
+        var flow: EngineFlow = c.flow_at(i, null)
+        flow.borrows = checked::Run<EngineTaskBorrow>{
+            start: start,
+            count: u32(c.rows.task_borrows.len()) - start,
+        }
+        c->put_flow_at(i, null, flow)
+    }
+    let body: checked::Run<checked::Stmt> = try c->engine_block(g.body)
+    local = c.rows.locals.rows[usize(i)]
+    let pending: ?EngineGroup = local.group
+    if pending == null {
+        panic("taskgroup block without a group local")
+    }
+    var group: EngineGroup = pending
+    local.hidden = true
+    group.end_line = c.src.line_col(g.body.end).line
+    local.group = group
+    c.rows.locals->put(i, local)
+    if !ok || legacy != null {
+        return null
+    }
+    if cap == null {
+        panic("valid taskgroup without a capability")
+    }
+    let end: checked::Loc = c.engine_loc(g.body.end)
+    let errors: checked::Run<checked::Type> = group.errors
+    let fail: ?checked::ExprId
+    if errors.count != 0 {
+        let ret: ?checked::Type = c.engine_current_result()
+        if ret == null {
+            for j in 0..<errors.count {
+                let err: checked::Type = c.out.type_run(errors)[usize(j)]
+                c->engine_formatted(err)
+            }
+        }
+        let err: checked::Type = c.out.type_run(errors)[0]
+        let failed: checked::ExprId = c->engine_new(
+            checked::VOID.error_union(err),
+            checked::ExprKind.GroupError,
+        )
+        fail = c->engine_new(
+            checked::VOID,
+            checked::ExprKind.Try{ operand: failed, ret: ret, loc: end },
+        )
+    } else {
+        fail = null
+    }
+    return checked::Stmt.Group{
+        group: checked::Group{
+            local: i,
+            cpu: on_pool,
+            cap: cap,
+            limit: limit,
+            loc: c.engine_loc(g.start),
+            body: body,
+            end: end,
+            fail: fail,
+            errors: errors,
+        },
+    }
 }
 
 // zig: concurrency.zig:innerBlock
@@ -909,7 +1592,8 @@ struct EngineHeldEndsKey {
 
 // struct { call: *const ast.Expr, index: *const ast.Expr }
 struct EngineIndexCallResultKey {
-    index: u32,
+    call: ast::ExprRef,
+    index: ast::ExprRef,
 }
 
 // Receiver

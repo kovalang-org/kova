@@ -3,8 +3,80 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 
 // zig: iterators.zig:yieldStmt
-pub fn (c: mut Engine)->engine_yield_stmt(_: ast::Yield) ?checked::Stmt!BodyError {
-    return c->unported("zig:iterators.zig:yieldStmt")
+pub fn (c: mut Engine)->engine_yield_stmt(y: ast::Yield) ?checked::Stmt!BodyError {
+    if c.ctx.iter_sig == null {
+        try c->engine_arg_alone(y.value)
+        if c.ctx.anon && try c->engine_yield_in_anon() {
+            c->engine_report(
+                y.start,
+                "yield-place",
+                "`yield` here would give an item from the anonymous function, a function of its own, and an iterator gives its items from its own body",
+                "keep what the anonymous function finds in a list, and `yield` each item after the call: `for x in found {`, `yield x`, `}`",
+            )
+        } else if !c.input.fact_key.test_ || c.ctx.anon {
+            let sig = EngineSignature.Current
+            let name: String = try c->engine_named(sig)
+            let head: String = try c->engine_iterator_head(sig)
+            c->engine_report(
+                y.start,
+                "yield-outside",
+                "`yield` gives the next item of an iterator, and `${name}` is a function",
+                "declare it with `iterator` in place of `fn`, its result type the type of each item, `iterator ${head}`, and loop over it after `in` of a `for`; or return the value",
+            )
+        } else {
+            c->engine_report(
+                y.start,
+                "yield-outside",
+                "`yield` gives the next item of an iterator, and a test is none",
+                "declare an iterator, `iterator (c: C).name() Item { … }`, and loop over it here: `for x in c.name() { … }`",
+            )
+        }
+        return null
+    }
+    let blocked: ?EngineIteratorBlock = c.ctx.blocked
+    if blocked != null {
+        try c->engine_arg_alone(y.value)
+        let word: String = String.over(c.out.text(blocked.word))
+        let line: u32 = c.src.line_col(blocked.at).line
+        c->engine_report(
+            y.start,
+            "yield-place",
+            "`yield` runs the loop's body before the next line, and here it would run it inside the `${word}` block on line ${line}, which holds what it holds until its `}`",
+            "copy out what the item needs into a `let` before the block's `}`, and `yield` after the block",
+        )
+        return null
+    }
+    // The return walker checks a yield against the item, not the body's void
+    // result. Its return row becomes a yield edge without ending the flow.
+    let s = ast::Stmt.Ret{ value: ast::Return{ start: y.start, value: y.value, .. } }
+    let run: ast::Stmts = c.file.arena->add_stmts(List<ast::Stmt>.from([own s]))
+    let ref = ast::Ref<ast::Stmt>{ index: run.start }
+    let outer: bool = c.ctx.yielding
+    c.ctx.yielding = true
+    let row: ?checked::Stmt!BodyError = c->engine_check_return(ref)
+    c.ctx.yielding = outer
+    if row.error != null {
+        return row.error
+    }
+    let ret: ?checked::Stmt = row
+    if ret == null {
+        return null
+    }
+    match ret {
+        checked::Stmt.Ret => {
+            let value: ?checked::ExprId = ret.value
+            if value == null {
+                return null
+            }
+            return checked::Stmt.Yield{ value: value, loc: ret.loc }
+        }
+        _ => panic("expected a checked return for yield")
+    }
+}
+
+fn (c: mut Engine)->engine_yield_in_anon() bool!BodyError {
+    // The inner checker must carry the enclosing iterator ancestry.
+    return c->unported("zig:functions.zig:anonFunction")
 }
 
 // zig: iterators.zig:said
