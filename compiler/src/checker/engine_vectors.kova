@@ -39,10 +39,159 @@ pub fn (c: mut Engine)->engine_vectors_args_text(_: ast::Run<ast::ExprRef>) Stri
 
 // zig: vectors.zig:typeCall
 pub fn (c: mut Engine)->engine_vectors_type_call(
-    _: ast::ExprRef,
-    _: checked::Type,
+    e: ast::ExprRef,
+    t: checked::Type,
 ) ?EngineMethod!BodyError {
-    return c->unported("zig:vectors.zig:typeCall")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let name: String = call.name.text(c.src).clone()
+            let ty: String = c.engine_tn(t)
+            let i: ?u32 = try c->engine_find_builtin(t, name)
+            if i != null {
+                let sig: EngineSignature = try c->engine_signature_at(i)
+                let signature: ?Callee = c.signature_callee(sig)
+                if signature == null {
+                    return c->missing_callee(sig)
+                }
+                if !signature.on_value {
+                    let bound: checked::Run<?checked::Type> = try c->engine_bound_by(i, t, false)
+                    let value: ?checked::Call = try c->engine_check_args(
+                        sig,
+                        e,
+                        call.name.start,
+                        null,
+                        null,
+                        call.args,
+                        bound,
+                    )
+                    if value == null {
+                        return null
+                    }
+                    return EngineMethod.Call{ call: value }
+                }
+                for j in 0..<call.args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
+                    try c->engine_arg_alone(a)
+                }
+                let message = "`${ty}.${name}` is declared on a value, `fn (v: ${ty}).${name}(…)`, so it is called on a value, not on the type"
+                if call.args.len() == 0 {
+                    c->engine_report(
+                        call.name.start,
+                        "call-on-value",
+                        own message,
+                        "call it on ${diag::an(ty)}, as in `v.${name}()`",
+                    )
+                } else {
+                    let first: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+                    let receiver: String = try c->engine_receiver_text(first)
+                    let rest: String = try c->engine_vectors_args_text(
+                        ast::Run<ast::ExprRef>{
+                            start: call.args.start + 1,
+                            count: call.args.count - 1,
+                        },
+                    )
+                    try c->engine_report_edit(
+                        call.name.start,
+                        "call-on-value",
+                        own message,
+                        EngineEdit.of(node, "${receiver}.${name}(${rest})"),
+                    )
+                }
+                return null
+            }
+            for j in 0..<call.args.len() {
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
+                try c->engine_arg_alone(a)
+            }
+            let args: String = try c->engine_vectors_args_text(call.args)
+            let one: bool = call.args.len() == 1
+            let at: u32 = call.name.start
+            if t.is_vector() {
+                let mask: String = c.engine_tn(t.mask_of())
+                match name {
+                    "first", "lanes_below", "first_n", "prefix" => {
+                        let x: String = vector_args_or(one, own args, "n")
+                        let message = "`${ty}` has no `${name}`: the mask of the first `n` lanes is made on the mask type, `${mask}.lanes_below(n)`, as a comparison of `${ty}`s gives a `${mask}`"
+                        let fix: EngineFix = try c->engine_fix_if(
+                            one,
+                            EngineEdit.of(node, "${mask}.lanes_below(${x})"),
+                        )
+                        c->engine_report_fix(at, "unknown-function", own message, own fix)
+                        return null
+                    }
+                    "splat", "broadcast", "fill", "full", "repeat", "set1" => {
+                        let x: String = vector_args_or(one, own args, "x")
+                        let message = "`${ty}` has no `${name}`: a vector with every lane `x` is `${ty}.filled(x)`"
+                        let fix: EngineFix = try c->engine_fix_if(
+                            one,
+                            EngineEdit.of(node, "${ty}.filled(${x})"),
+                        )
+                        c->engine_report_fix(at, "unknown-function", own message, own fix)
+                        return null
+                    }
+                    "from_slice", "from_array", "load_slice", "loadu", "load_unaligned", "from" => {
+                        let x: String = vector_args_or(one, own args, "xs")
+                        let message = "`${ty}` has no `${name}`: a vector is read from a slice of exactly ${t.lane_count()} items with `${ty}.load(xs)`, and from a shorter one with `${ty}.load_padded(xs, fill)`"
+                        let fix: EngineFix = try c->engine_fix_if(
+                            one,
+                            EngineEdit.of(node, "${ty}.load(${x})"),
+                        )
+                        c->engine_report_fix(at, "unknown-function", own message, own fix)
+                        return null
+                    }
+                    "load_or", "load_partial", "load_or_default", "load_tail", "from_slice_or" => {
+                        let two: bool = call.args.len() == 2
+                        let x: String = vector_args_or(two, own args, "xs, fill")
+                        let message = "`${ty}` has no `${name}`: the last items, fewer than ${t.lane_count()}, are read with `${ty}.load_padded(xs, fill)`, `fill` in each lane past their end"
+                        let fix: EngineFix = try c->engine_fix_if(
+                            two,
+                            EngineEdit.of(node, "${ty}.load_padded(${x})"),
+                        )
+                        c->engine_report_fix(at, "unknown-function", own message, own fix)
+                        return null
+                    }
+                    _ => {}
+                }
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    "`${ty}` has no function `${name}`: a vector type has `${ty}.filled(x)`, every lane `x`, `${ty}.load(xs)`, of exactly ${t.lane_count()} items, and `${ty}.load_padded(xs, fill)`, of fewer",
+                    "declare it in the module, as in `fn ${name}(…) ${ty}`, and call it `${name}(${args})`",
+                )
+                return null
+            }
+            match name {
+                "first", "first_n", "prefix", "first_lanes" => {
+                    let x: String = vector_args_or(one, own args, "n")
+                    let message = "`${ty}` has no `${name}`: the mask of the first `n` lanes is `${ty}.lanes_below(n)`, and `m.first()` of a mask the index of its first true lane"
+                    let fix: EngineFix = try c->engine_fix_if(
+                        one,
+                        EngineEdit.of(node, "${ty}.lanes_below(${x})"),
+                    )
+                    c->engine_report_fix(at, "unknown-function", own message, own fix)
+                    return null
+                }
+                _ => {}
+            }
+            c->engine_report(
+                at,
+                "unknown-function",
+                "`${ty}` has no function `${name}`: a mask is what a comparison of two vectors gives, as `a < b`, and its type has `${ty}.lanes_below(n)`, the first `n` lanes true",
+                "compare two vectors, as in `a == b`, or write `${ty}.lanes_below(${t.lane_count()})` for every lane true",
+            )
+            return null
+        }
+        _ => panic("expected a vector type call")
+    }
+}
+
+fn vector_args_or(exact: bool, written: own String, example: own String) String {
+    if exact {
+        return written
+    }
+    return example
 }
 
 // zig: vectors.zig:method

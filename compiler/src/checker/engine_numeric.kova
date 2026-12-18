@@ -1,5 +1,6 @@
 import kova_selfhost::parser
 import std
+import std::math
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -95,8 +96,31 @@ pub fn (c: mut Engine)->engine_grant_of_op(_: ast::BinOp) ?EngineGrantKey!BodyEr
 }
 
 // zig: numeric.zig:Grant.ofConstant
-pub fn (c: mut Engine)->engine_grant_of_constant(_: String) ?EngineConstantGrant!BodyError {
-    return c->unported("zig:numeric.zig:Grant.ofConstant")
+pub fn (_: mut Engine)->engine_grant_of_constant(name: String) ?EngineConstantGrant!BodyError {
+    match name {
+        "MIN" => {
+            return EngineConstantGrant{
+                grant: EngineGrantKey.Integer,
+                value: checked::TypeConst.Min,
+            }
+        }
+        "MAX" => {
+            return EngineConstantGrant{ grant: EngineGrantKey.Max, value: checked::TypeConst.Max }
+        }
+        "INF" => {
+            return EngineConstantGrant{ grant: EngineGrantKey.Float, value: checked::TypeConst.Inf }
+        }
+        "NAN" => {
+            return EngineConstantGrant{ grant: EngineGrantKey.Float, value: checked::TypeConst.Nan }
+        }
+        "EPSILON" => {
+            return EngineConstantGrant{
+                grant: EngineGrantKey.Float,
+                value: checked::TypeConst.Epsilon,
+            }
+        }
+        _ => return null
+    }
 }
 
 // zig: numeric.zig:isInt
@@ -209,11 +233,108 @@ pub fn (c: mut Engine)->engine_grant_ok(
 
 // zig: numeric.zig:literal
 pub fn (c: mut Engine)->engine_numeric_literal(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: u8,
+    e: ast::ExprRef,
+    w: checked::Type,
+    s: u8,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:numeric.zig:literal")
+    let p: String = c.engine_tn(w)
+    let now: String = try c->engine_spelled(s)
+    let x: String = try c->engine_text(e)
+    let node: ast::Expr = c.file.arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Int => {
+            let v: Exact = Exact.literal(k.magnitude, k.negative)
+            var short: ?checked::Type = null
+            for t in checked::INTEGERS {
+                if c.engine_admits(s, t) && !v.fits(t) {
+                    short = t
+                    break
+                }
+            }
+            if short == null {
+                return c->engine_new(w, checked::ExprKind.Int{ value: v.bits() })
+            }
+            let start: checked::Type
+            let fallback: checked::Type
+            if v.negative {
+                start = checked::TYPE_I32
+                fallback = checked::TYPE_I64
+            } else {
+                start = checked::TYPE_U32
+                fallback = checked::TYPE_U64
+            }
+            let from: checked::Type = (
+                (try c->engine_wider_type(start, v.bits(), v.bits())) ?? fallback
+            )
+            let message = "`${x}` doesn't fit every type `${now}` admits: `${c.engine_tn(short)}`, given for `${p}`, holds ${Exact.of_bound(short.min()).text()} to ${Exact.of_bound(short.max()).text()}"
+            let fix: String
+            if v.negative && v.lo <= 128 && (s & SIGNED_BOUND) == 0 {
+                fix = try c->engine_add_fix(
+                    s,
+                    EngineNumeric.Signed,
+                    p,
+                    "its types each hold -128 to 127",
+                )
+            } else {
+                fix = try c->engine_convert_fix(s, p, "${c.engine_tn(from)}(${x})")
+            }
+            c->engine_report(node.start, "literal-range", own message, own fix)
+            return c->engine_err_expr()
+        }
+        ast::ExprKind.Float => {
+            if (s & FLOAT_BOUND) == 0 {
+                let rather: String
+                if s != 0 {
+                    rather = " in place of `${now}`"
+                } else {
+                    rather = ""
+                }
+                c->engine_report(
+                    node.start,
+                    "type-mismatch",
+                    "`${x}` is a float, and `${p}` under `${now}` may be an integer",
+                    "constrain `${p}` by `std::Float`${rather}, whose every type holds a float literal",
+                )
+                return c->engine_err_expr()
+            }
+            let digits: String = c.src.spelling(k.digits)
+            let x64: f64 = f64.parse(digits) ?? f64.INF
+            let x32: f64 = f64(f32.parse(digits) ?? f32.INF)
+            if math::is_inf(x64) || math::is_inf(x32) {
+                let holds: String
+                let fix: String
+                if math::is_inf(x64) {
+                    holds = "`f64`, which holds about -1.8e308 to 1.8e308"
+                    fix = "the largest type is `f64`"
+                } else {
+                    holds = "`f32`, which holds about -3.4e38 to 3.4e38"
+                    fix = "write `f64(${x})`"
+                }
+                c->engine_report(
+                    node.start,
+                    "literal-range",
+                    "`${x}` doesn't fit every type `${now}` admits: ${holds}",
+                    own fix,
+                )
+                return c->engine_err_expr()
+            }
+            let sign: f64
+            if k.negative {
+                sign = -1
+            } else {
+                sign = 1
+            }
+            return c->engine_new(
+                w,
+                checked::ExprKind.ParamFloat{
+                    f64_bits: f64.to_bits(sign * x64),
+                    f32_bits: f64.to_bits(sign * x32),
+                },
+            )
+        }
+        _ => panic("expected a numeric literal")
+    }
 }
 
 // zig: numeric.zig:convertFix

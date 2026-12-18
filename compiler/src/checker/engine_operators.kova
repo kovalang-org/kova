@@ -63,8 +63,133 @@ pub fn engine_holds_all(to: checked::Type, from: checked::Type) bool {
 }
 
 // zig: operators.zig:stringTypeCall
-pub fn (c: mut Engine)->engine_string_type_call(_: ast::ExprRef) ?EngineMethod!BodyError {
-    return c->unported("zig:operators.zig:stringTypeCall")
+pub fn (c: mut Engine)->engine_string_type_call(e: ast::ExprRef) ?EngineMethod!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let object: ast::Expr = c.file.arena.expr(
+                parser::strip_parens(call.object, c.file.arena),
+            )
+            let kind: ast::ExprKind = object.kind
+            let written: ast::Name
+            match kind {
+                ast::ExprKind.Name => {
+                    written = ast::Name{ start: object.start, spelling: kind.text }
+                }
+                _ => panic("expected a written String type")
+            }
+            let ty: checked::Type = try c->engine_resolve_type(written)
+            if ty == checked::ERR {
+                for i in 0..<call.args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                    try c->engine_arg_alone(a)
+                }
+                return null
+            }
+            let name: String = call.name.text(c.src).clone()
+            if name == "new" && call.args.len() == 0 {
+                try c->engine_empty_string(e, call.name.start)
+                return null
+            }
+            if name == "over" {
+                let value: ?checked::ExprId = try c->engine_string_over(e)
+                if value == null {
+                    return null
+                }
+                return EngineMethod.Value{ expr: value }
+            }
+            if name != "from" {
+                if try c->engine_string_from_c(e) {
+                    return null
+                }
+                for i in 0..<call.args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                    try c->engine_arg_alone(a)
+                }
+                c->engine_report(
+                    call.name.start,
+                    "unknown-function",
+                    "`String` has no function `${name}` called on the type",
+                    "a `String` is made by a literal, as `\"abc\"`, by interpolation, as `\"\${n}\"`, or from bytes: `String.from(own list)` takes a `List<u8>` over, and `String.over(bytes)` reads a `[]u8` as one in place",
+                )
+                return null
+            }
+            if call.args.len() != 1 {
+                for i in 0..<call.args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                    try c->engine_arg_alone(a)
+                }
+                c->engine_report(
+                    node.start,
+                    "argument-count",
+                    "`String.from` takes 1 value, the list of bytes, but is given ${call.args.len()}",
+                    "write `String.from(own list)` to take over a `List<u8>`",
+                )
+                return null
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+            let list: checked::Type = try c->engine_byte_list()
+            let inner: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+            )
+            let at: u32 = c.file.arena.expr(arg).start
+            match inner {
+                ast::ExprKind.BorrowMut => {
+                    let bytes: ast::ExprRef = inner.value
+                    let v: checked::ExprId = try c->engine_expr(bytes, null)
+                    let t: checked::Type = c.out.expr(v).type
+                    if t == checked::ERR {
+                        return null
+                    }
+                    let text: String = try c->engine_string_from_fix(bytes, t)
+                    let borrow = EngineFix{ text: own text, .. }
+                    let fix: EngineFix
+                    if t == list {
+                        fix = (try c->engine_take_over(bytes, e, borrow, false)) ?? own borrow
+                    } else {
+                        fix = own borrow
+                    }
+                    c->engine_report_fix(
+                        at,
+                        "extra-mut",
+                        "`String.from` takes an owned `List<u8>`, not a `mut` borrow",
+                        own fix,
+                    )
+                    return null
+                }
+                _ => {}
+            }
+            let into: checked::Text = c.out->intern("into `String.from`")
+            let v: checked::ExprId = try c->engine_move_value(
+                arg,
+                list,
+                EngineSink{
+                    into: into,
+                    span: checked::Span{ start: node.start, end: node.end },
+                    string_from: true,
+                    ..
+                },
+            )
+            let t: checked::Type = c.out.expr(v).type
+            if t == checked::ERR {
+                return null
+            }
+            if t != list {
+                let message = "`String.from` takes an owned `List<u8>`, and `${c.engine_source(arg)}` is ${diag::an(c.engine_tn(t))}"
+                let fix: String = try c->engine_string_from_fix(past_own(c.file.arena, arg), t)
+                c->engine_report(at, "type-mismatch", own message, own fix)
+                return null
+            }
+            try c->engine_copied_bytes(e, v)
+            let value: checked::ExprId = c->engine_new(
+                checked::STRING,
+                checked::ExprKind.ListStr{ operand: v },
+            )
+            return EngineMethod.Value{ expr: value }
+        }
+        _ => panic("expected a String type call")
+    }
 }
 
 // zig: operators.zig:stringFromFix
@@ -425,8 +550,24 @@ pub fn (c: mut Engine)->engine_math_on_type(
 }
 
 // zig: operators.zig:numberTypeOp
-pub fn (c: mut Engine)->engine_number_type_op(_: String) ?EngineNumberTypeOp!BodyError {
-    return c->unported("zig:operators.zig:numberTypeOp")
+pub fn (c: mut Engine)->engine_number_type_op(name: String) ?EngineNumberTypeOp!BodyError {
+    let op: ?EngineOpKey = try c->engine_op_of(name)
+    if op != null {
+        return EngineNumberTypeOp.ByteOrder{ op: op }
+    }
+    let habit: ?EngineTypeHabit = try c->engine_type_habit_of(name)
+    if habit != null {
+        return EngineNumberTypeOp.ByteOrderHabit{ habit: habit }
+    }
+    match name {
+        "parse" => return EngineNumberTypeOp.Parse
+        "parse_hex", "parse_octal" => return EngineNumberTypeOp.ParseUnsigned
+        "parse_binary" => return EngineNumberTypeOp.ParseBinary
+        "checked" => return EngineNumberTypeOp.Checked
+        "wrap" => return EngineNumberTypeOp.Wrap
+        "to_bits", "from_bits", "bits" => return EngineNumberTypeOp.Bits
+        _ => return null
+    }
 }
 
 // zig: operators.zig:numberTypeCall
@@ -689,10 +830,111 @@ pub fn (c: mut Engine)->engine_compiler_hashes(t: checked::Type) bool!BodyError 
 
 // zig: operators.zig:hashCall
 pub fn (c: mut Engine)->engine_hash_call(
-    _: ast::ExprRef,
-    _: checked::ExprId,
+    e: ast::ExprRef,
+    receiver: checked::ExprId,
 ) ?EngineMethod!BodyError {
-    return c->unported("zig:operators.zig:hashCall")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let t: checked::Type = c.out.expr(receiver).type
+            let param: ?u32 = t.named_index()
+            for i in 0..<call.args.len() {
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                try c->engine_arg_alone(a)
+            }
+            let x: String = c.engine_source(call.object).clone()
+            if t.is_float() {
+                c->engine_report(
+                    call.name.start,
+                    "no-function",
+                    "`${x}` is ${diag::an(c.engine_tn(t))}, which has no `.hash()`: a float isn't equal to itself when it is NaN, so it can't find itself as a key",
+                    "hash an integer that counts what the float measures, as `u64(x * 1000.0)` for thousandths",
+                )
+                return null
+            }
+            if param != null {
+                if c.input.types->demand(param) == null {
+                    return BodyError.PrefixDamage
+                }
+                if !c.input.types.row(param).param {
+                    let b: ?checked::Type = try c->engine_unhashed_but(t, [])
+                    if b != null {
+                        let i: ?u32 = b.named_index()
+                        if i != null {
+                            if c.input.types->demand(i) == null {
+                                return BodyError.PrefixDamage
+                            }
+                            if c.input.types.row(i).param {
+                                let p: String = c.engine_tn(b)
+                                if try c->engine_why_lacks(t.base(), HASH_TAG) != null {
+                                    return c->unported("zig:interfaces.zig:conditionWhy")
+                                }
+                                let message = "`${x}` is ${diag::an(c.engine_tn(t))}, which holds the type parameter `${p}`: `.hash()` needs `${p}: std::Hash`, and a body can move or drop a value of a type parameter, and use what its constraints grant"
+                                let fix: String = try c->engine_hash_param_fix(b)
+                                c->engine_report(
+                                    call.name.start,
+                                    "type-parameter",
+                                    own message,
+                                    own fix,
+                                )
+                                return null
+                            }
+                        }
+                        let why: String = (
+                            (try c->engine_lack_text(t, HASH_TAG))
+                            ?? "it holds ${diag::an(c.engine_tn(b))}, which has none"
+                        )
+                        let message = "`${x}` is ${diag::an(c.engine_tn(t))}, which has no `.hash()`: ${why}"
+                        let fix: String = try c->engine_interfaces_hash_fix(b)
+                        c->engine_report(call.name.start, "no-function", own message, own fix)
+                        return null
+                    }
+                }
+                if try c->engine_unhashed_but(t, []) != null {
+                    let p: String = c.engine_tn(t)
+                    let s: u8 = try c->engine_set_of(t)
+                    let why: String
+                    if s != 0 {
+                        why = "`${try c->engine_spelled(s)}` doesn't extend it"
+                    } else {
+                        why = "a body can move or drop a value of a type parameter, and use what its constraints grant"
+                    }
+                    let message = "`${x}` is ${diag::an(p)}, a type parameter, and `.hash()` needs `${p}: std::Hash`: ${why}"
+                    let fix: String = try c->engine_hash_param_fix(t)
+                    c->engine_report(call.name.start, "type-parameter", own message, own fix)
+                    return null
+                }
+            }
+            if call.arrow {
+                let text: String = try c->engine_receiver_text(call.object)
+                try c->engine_report_edit(
+                    call.name.start,
+                    "extra-arrow",
+                    "`hash` only reads `${x}`, so it is called with `.`: `->` marks a call that may change the value it is called on",
+                    EngineEdit.of(node, "${text}.hash()"),
+                )
+                return null
+            }
+            if call.args.len() != 0 {
+                let message = "`hash` takes no values besides the `${c.engine_tn(t)}` it is called on, but is given ${call.args.len()}"
+                let text: String = try c->engine_receiver_text(call.object)
+                try c->engine_report_edit(
+                    node.start,
+                    "argument-count",
+                    own message,
+                    EngineEdit.of(node, "${text}.hash()"),
+                )
+                return null
+            }
+            let value: checked::ExprId = c->engine_new(
+                checked::TYPE_U64,
+                checked::ExprKind.Hash{ operand: receiver, loc: c.engine_loc(call.name.start) },
+            )
+            return EngineMethod.Value{ expr: value }
+        }
+        _ => panic("expected a hash method call")
+    }
 }
 
 // zig: operators.zig:ifaceFunction
@@ -1325,10 +1567,112 @@ pub fn (c: mut Engine)->engine_check_cast_range(
 
 // zig: operators.zig:arrayConversion
 pub fn (c: mut Engine)->engine_array_conversion(
-    _: ast::Name,
-    _: ast::Run<ast::ExprRef>,
+    callee: ast::Name,
+    args: ast::Run<ast::ExprRef>,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:operators.zig:arrayConversion")
+    let name: String = callee.text(c.src).clone()
+    if args.len() != 1 {
+        for i in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+            try c->engine_expr(a, checked::ERR)
+        }
+        c->engine_report(
+            callee.start,
+            "argument-count",
+            "a conversion takes one value, but is given ${args.len()}",
+            "give the items in one literal: `${name}([a, b])`",
+        )
+        return c->engine_err_expr()
+    }
+    let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let arg_node: ast::Expr = c.file.arena.expr(arg)
+    match arg_node.kind {
+        ast::ExprKind.ArrayLit => {
+            let t: checked::Type = try c->engine_resolve_type_over(
+                callee,
+                u64(arg_node.kind.items.len()),
+            )
+            return try c->engine_array_lit(arg, t)
+        }
+        _ => {}
+    }
+    let close: ?usize = name.index_of("]")
+    if close == null {
+        panic("array spelling without a closing bracket")
+    }
+    let len_text: String = name[1..<close]
+    let item_text: String = name[(close + 1)..<name.len()]
+    if parser::needs_context(arg, c.file.arena) {
+        let x: String = try c->engine_text(arg)
+        let n: String
+        if len_text == "_" {
+            n = "4"
+        } else {
+            n = len_text.clone()
+        }
+        c->engine_report(
+            arg_node.start,
+            "array-conversion",
+            "`${name}(…)` gives a type to an array literal directly inside it, and `${x}` is a number",
+            "for an array of one value, write `[${n}]${item_text}.filled(${x})`",
+        )
+        return c->engine_err_expr()
+    }
+    let v: checked::ExprId = try c->engine_expr(arg, null)
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return c->engine_err_expr()
+    }
+    var len: ?u64 = null
+    let i: ?u32 = t.named_index()
+    if i != null {
+        if c.input.types->demand(i) == null {
+            return BodyError.PrefixDamage
+        }
+        let row: TypeRow = c.input.types.row(i)
+        if row.is_instance(i) {
+            len = row.array
+        }
+    }
+    let x: String = try c->engine_text(arg)
+    let item: checked::Type = try c->engine_resolve_type(
+        ast::Name{
+            start: callee.start + u32(close) + 1,
+            spelling: callee.spelling.sub(close + 1, name.len()),
+        },
+    )
+    if item == checked::ERR {
+        return c->engine_err_expr()
+    }
+    let conv: String
+    if item.is_number() {
+        conv = "${item_text}(x)"
+    } else {
+        conv = "x"
+    }
+    let fix: String
+    if len != null || len_text != "_" {
+        let n: String
+        if len_text == "_" {
+            if len == null {
+                panic("array with an inferred length but no argument length")
+            }
+            n = "${len}"
+        } else {
+            n = len_text.clone()
+        }
+        let example: String = try c->engine_value_example(item)
+        fix = "convert each item in a loop: `var out = [${n}]${item_text}.filled(${example})`, then `for i, x in ${x} { out[i] = ${conv} }`"
+    } else {
+        fix = "convert each item in a loop: `var out = List<${item_text}>.new()`, then `for x in ${x} { out->push(${conv}) }`"
+    }
+    c->engine_report(
+        arg_node.start,
+        "array-conversion",
+        "`${name}(…)` gives a type to an array literal directly inside it, and `${x}` is no literal: an array is not converted whole",
+        own fix,
+    )
+    return c->engine_err_expr()
 }
 
 // zig: operators.zig:editable
@@ -3297,11 +3641,68 @@ pub fn (c: Engine).engine_names_nan(v: checked::ExprId) bool!BodyError {
 }
 
 // zig: operators.zig:operandUse
-pub fn (c: mut Engine)->engine_operand_use(
-    _: ast::ExprRef,
-    _: checked::ExprId,
+pub fn (c: Engine).engine_operand_use(
+    e: ast::ExprRef,
+    v: checked::ExprId,
 ) EngineOperandUseKey!BodyError {
-    return c->unported("zig:operators.zig:operandUse")
+    let value: checked::ExprKind = c.out.expr(v).kind
+    var literal: bool = false
+    match value {
+        checked::ExprKind.Int, checked::ExprKind.Float => literal = true
+        _ => {}
+    }
+    var side: ast::ExprRef = e
+    for {
+        let x: ast::ExprRef = parser::strip_parens(side, c.file.arena)
+        let k: ast::ExprKind = c.file.arena.expr(x).kind
+        match k {
+            ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Char => {
+                return EngineOperandUseKey.Constant
+            }
+            ast::ExprKind.Name => {
+                if literal {
+                    return EngineOperandUseKey.Constant
+                }
+                match value {
+                    checked::ExprKind.Local => return EngineOperandUseKey.Binding
+                    _ => return EngineOperandUseKey.Evaluation
+                }
+            }
+            ast::ExprKind.Field => {
+                match c.file.arena.expr(k.object).kind {
+                    ast::ExprKind.Name => {
+                        if literal {
+                            return EngineOperandUseKey.Constant
+                        }
+                        match value {
+                            checked::ExprKind.TypeConstant => return EngineOperandUseKey.Constant
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                return EngineOperandUseKey.Evaluation
+            }
+            ast::ExprKind.PathCall => {
+                if k.value && literal {
+                    return EngineOperandUseKey.Binding
+                }
+                return EngineOperandUseKey.Evaluation
+            }
+            ast::ExprKind.Call => {
+                if (
+                    literal
+                    && k.args.len() == 1
+                    && checked::Type.from_name(k.callee.text(c.src)) != null
+                ) {
+                    side = c.file.arena.operands.get(k.args)[0]
+                    continue
+                }
+                return EngineOperandUseKey.Evaluation
+            }
+            _ => return EngineOperandUseKey.Evaluation
+        }
+    }
 }
 
 // zig: operators.zig:fixedComparison
@@ -3369,8 +3770,8 @@ pub fn (c: mut Engine)->engine_fixed_comparison(
     }
     let text: String = try c->engine_text(e)
     let message = "`${text}` is always ${result}, since ${reason}"
-    let left: EngineOperandUseKey = try c->engine_operand_use(l, lv)
-    let right: EngineOperandUseKey = try c->engine_operand_use(r, rv)
+    let left: EngineOperandUseKey = try c.engine_operand_use(l, lv)
+    let right: EngineOperandUseKey = try c.engine_operand_use(r, rv)
     if left == EngineOperandUseKey.Evaluation || right == EngineOperandUseKey.Evaluation {
         c->engine_report(
             at,
