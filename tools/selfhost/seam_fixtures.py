@@ -53,10 +53,10 @@ def checker_lanes(path):
 
 def run(compiler, source, work, release, invalid, warm=False, archive=False, out_of_line=None, budget=False, pack=False,
         link_refused=False, no_prefix=False, plan_refused=False, library=False, *, all_mir=False, sanitize=False,
-        test=False):
+        test=False, in_place=False):
     # Bump CAPTURE_FORMAT when an edit here changes what a capture runs, checks or keeps.
     work.mkdir()
-    target = source.name
+    target = str(source) if in_place else source.name
     # Apple's linker otherwise hashes its input objects' modification times
     # into the executable's UUID, so two system-linked builds never match.
     controls = {'ZERO_AR_DATE': '1'}
@@ -78,6 +78,8 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
                         ignore=shutil.ignore_patterns('runtime-*.idx'))
         compiler = install / 'kova'
     flags = ['--release'] if release else []
+    if in_place:
+        flags.append(f'--out-dir={work / "input"}')
     if sanitize:
         flags.append('--sanitize')
     # A library has no program to build (a package library builds nothing; a file without
@@ -118,12 +120,13 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
         receipt = work / name
         receipt.mkdir()
         side = fresh()
-        dst = side.cwd / target
-        if source.is_dir():
-            shutil.copytree(source, dst, symlinks=True)
-        else:
-            shutil.copy2(source, dst)
-        pin_times(dst)
+        if not in_place:
+            dst = side.cwd / target
+            if source.is_dir():
+                shutil.copytree(source, dst, symlinks=True)
+            else:
+                shutil.copy2(source, dst)
+            pin_times(dst)
         extra = {} if name == 'plain' else recording(receipt)
         if warm and name != 'plain':
             # A hosted run populates image summaries and hosted fragments.
@@ -383,6 +386,7 @@ def arguments():
     parser.add_argument('paths', type=Path, nargs='+', metavar='[KOVA] SOURCE WORK',
                         help='without --main, the compiler too')
     parser.add_argument('--main', metavar='COMMIT', help="reuse or make the shared capture by main's stored install")
+    parser.add_argument('--in-place', action='store_true', help='build a package command at its original path')
     parser.add_argument('--release', action='store_true')
     parser.add_argument('--all-mir', action='store_true', help='record every freshly emitted body, for small inputs')
     parser.add_argument('--sanitize', action='store_true', help='build with kova --sanitize')
@@ -408,6 +412,8 @@ def main():
     args = parser.parse_args()
     if len(args.paths) != (2 if args.main else 3):
         parser.error('give KOVA SOURCE WORK, or SOURCE WORK with --main')
+    if args.in_place and (args.main or capture_flags(args).keys() != {'in_place'}):
+        parser.error('--in-place requires a direct development build without other options')
     if args.test and (args.invalid or args.library or args.warm or args.archive or args.link_refused
                       or args.plan_refused or args.sanitize):
         parser.error('--test requires an accepted hosted test command')
@@ -438,7 +444,7 @@ def main():
     oracle.CAPTURE_FDS = tuple(args.lease)
     run(compiler[0].resolve(), source.resolve(), work.resolve(), args.release, args.invalid, args.warm,
         args.archive, args.out_of_line, args.budget, args.pack, args.link_refused, args.no_prefix, args.plan_refused,
-        args.library, all_mir=args.all_mir, sanitize=args.sanitize, test=args.test)
+        args.library, all_mir=args.all_mir, sanitize=args.sanitize, test=args.test, in_place=args.in_place)
 
 
 if __name__ == '__main__':

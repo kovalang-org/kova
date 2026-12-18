@@ -2,6 +2,21 @@
 
 `seam_fixtures.py KOVA SOURCE WORK` captures a build twice in fresh cache namespaces, at identical input spellings. It compares the command's status, streams and written files with the recorder off, then compares both captures. It removes each copied source tree before replay. Use a Zig-built host install with its `kova-runtime/std-prefix.image`. `--invalid` records a refused `check`; `--library` records an accepted `check` of a library, which has no program to build (a package library builds nothing, and a file without `fn main` is refused), so it replays the checker only; `--release` records release planning and its resolver; `--pack` records a build that links installed std fragments; `--link-refused` expects the system C link to refuse the build; `--no-prefix` produces std's declarations from its source instead of reading the installed image (`KOVA_INTERNAL_NO_STD_PREFIX_IMAGE`); `--plan-refused` expects core's plan to refuse the build at a gap, and keeps the capture's `graphs.tsv` and `graphs.rows`, which end at that gap, as its receipt (the core replay stops at the gap without recording it, so it is not compared). `WORK` must be new. The harness sets `ZERO_AR_DATE=1`: without it Apple's linker hashes its input objects' modification times into a system-linked executable's UUID, so no two builds match. The recorder is `KOVA_INTERNAL_SEAM_FIXTURES=DIR`; the harness sets it together with the receipts it compares. To record by hand, also set `KOVA_INTERNAL_CORE_GRAPHS`: the core and warm recorders take their body keys from that receipt, and without it they write `core.failed` or `warm.failed` (`MissingKeys`) instead of `core-N.ksc` and `warm-0.ksw`. Captures are inputs of one compiler build: read them with the replay of the same build. The four-byte magic carries the format version, and each record and object carries a check keyed by its row type's name, which catches a renamed type but not a changed field.
 
+For a command inside a package, use `seam_fixtures.py --in-place KOVA compiler/cmd/kova WORK` (or `compiler/cmd/kova_format`). The development build sees the original manifest, modules and C inputs, not a copy of the command directory. Use a formatted tree: the compiler can rewrite sources. Only the output and caches live under `WORK`. This mode takes no other options, in particular no `--main` (its key covers only the named subtree) or `--pack`. Check `one/graphs.tsv` for a `system` development lane and `one/system-0.ksx` for the recorded link.
+
+### Compiler command receipts
+
+For a candidate source tree, build its receipt drivers with the reference install's headers and archives on `CPATH` and `CC` as for `compiler/`. `BIN` is the reference install's `bin/`, `DRIVERS` a new directory for the candidate drivers, `CAPTURES` the parent of the two in-place captures above. The candidate CLI alone does not read checked-image fixtures.
+
+```sh
+for d in lower_slice native_pipeline link_write; do
+    "$BIN/kova" build --out-dir="$DRIVERS" compiler/tests/$d || exit 1
+done
+python3 -B tools/selfhost/lowering_receipt.py "$BIN" "$DRIVERS" "$OUT" "$CAPTURES"/{kova_format,kova}
+```
+
+On a shared host use `tools/heavy.sh build --` before each build and `tools/heavy.sh cases --` before Python. The command writes each driver's stdout and stderr under `OUT/NAME/`. It checks three boundaries independently: verified pre-optimisation graphs from checked inputs, fragment bytes by definition from checked inputs, and the system-link object from recorded fragments. The last comparison cannot establish that the candidate produced the fragments or linked the executable. The reference replay checks the final system link. The summary distinguishes an image refusal (no fragment comparisons) from individual blocked definitions. Differences, unattributed fragments and driver failures fail the command.
+
 ## Checker and core
 
 | Input | Rows in storage order | Zig consumer and comparison |
