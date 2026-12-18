@@ -8,8 +8,97 @@ pub fn (c: mut Engine)->engine_push_literal(_: EngineHabitArgs) bool!BodyError {
 }
 
 // zig: habits/strings.zig:part
-pub fn (c: mut Engine)->engine_part(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:part")
+pub fn (c: mut Engine)->engine_part(a: EngineHabitArgs) bool!BodyError {
+    let e: ast::Expr = c.file.arena.expr(a.e)
+    let call: ast::ExprKind = e.kind
+    let object: ast::ExprRef
+    match call {
+        ast::ExprKind.MethodCall => object = call.object
+        _ => return false
+    }
+    let x: String = c.engine_source(object)
+    let sig: ?Callee = c.signature_callee(a.sig)
+    if sig == null {
+        return c->missing_callee(a.sig)
+    }
+    let short: String = sig.short.clone()
+    let slot: u32 = sig.slot
+    let len: usize = a.args.len()
+    if len == 0 && short == "count" {
+        let fix: String = try c->engine_count_fix(x)
+        c->engine_report(
+            e.start,
+            "argument-count",
+            "`String.count` takes a part to count non-overlapping matches, but is given none",
+            own fix,
+        )
+        return true
+    }
+    let noun: String
+    if short.starts_with("cut") || short == "split" {
+        noun = "separator"
+    } else {
+        noun = "part"
+    }
+    // Python's `s.find(sub, start)` and `s.startswith(prefix, start)`, JavaScript's
+    // `s.includes(part, from)`.
+    if len == 2 {
+        let name: String = try c->signature_std_name(slot)
+        if name == "String.index_of" || name == "String.contains" || name == "String.starts_with" {
+            let found: EngineArgsAlone = try c->engine_calls_args_alone(a.args)
+            let second: ast::ExprRef = c.file.arena.operands.get(a.args)[1]
+            let bound: String = try c->engine_bound_text(second)
+            let text: String = String.over(c.out.text(c.out.text_run(found.texts)[0]))
+            let message = "`${name}` takes 1 value besides the `String` it is called on, the ${noun}, but is given 2: a search from a position is a slice, whose answer counts from it"
+            let edit = EngineEdit.of(e, "${x}[${bound}..].${short}(${text})")
+            try c->engine_report_edit(e.start, "argument-count", own message, own edit)
+            return true
+        }
+    }
+    if !(len == 1 || (len == 2 && short == "replace_all")) {
+        return false
+    }
+    let first: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
+    let arg: ast::ExprRef = first.strip_parens(c.file.arena)
+    let node: ast::Expr = c.file.arena.expr(arg)
+    let kind: ast::ExprKind = node.kind
+    match kind {
+        ast::ExprKind.Char => {
+            let name: String = try c->signature_std_name(slot)
+            let text: String = c.engine_source(arg)
+            let message = "`${name}` takes the ${noun} as a `String`, and `${text}` is a byte: a byte is a one-byte string"
+            let string: String = try c->engine_char_string(arg)
+            try c->engine_report_edit(
+                node.start,
+                "type-mismatch",
+                own message,
+                EngineEdit.of(node, own string),
+            )
+            return true
+        }
+        ast::ExprKind.String => {
+            // `count` checks the length after type checking, not just for literals.
+            if c.src.spelling(kind.bytes).len() > 0 || short == "count" {
+                return false
+            }
+            let example: String
+            if len == 2 {
+                let second: ast::ExprRef = c.file.arena.operands.get(a.args)[1]
+                example = "\",\", ${c.engine_source(second)}"
+            } else {
+                example = "\",\""
+            }
+            let name: String = try c->signature_std_name(slot)
+            c->engine_report(
+                node.start,
+                "empty-part",
+                "`${name}` takes a ${noun} of one byte or more, and `\"\"` is empty: an empty ${noun} means something different in each language",
+                "give it a byte or a run of them, as `${x}.${short}(${example})`",
+            )
+            return true
+        }
+        _ => return false
+    }
 }
 
 // zig: habits/strings.zig:emptyCountPart
@@ -22,8 +111,65 @@ pub fn (c: mut Engine)->engine_empty_count_part(
 }
 
 // zig: habits/strings.zig:splitSeparator
-pub fn (c: mut Engine)->engine_split_separator(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:splitSeparator")
+pub fn (c: mut Engine)->engine_split_separator(a: EngineHabitArgs) bool!BodyError {
+    let e: ast::Expr = c.file.arena.expr(a.e)
+    let call: ast::ExprKind = e.kind
+    let object: ast::ExprRef
+    match call {
+        ast::ExprKind.MethodCall => object = call.object
+        _ => return false
+    }
+    let x: String = c.engine_source(object)
+    let len: usize = a.args.len()
+    match len {
+        0 => {
+            let edit = EngineEdit{
+                start: e.start,
+                end: e.end,
+                text: "${x}.words()",
+                note: ", or `${x}.split(\",\")` at a separator",
+                ..
+            }
+            try c->engine_report_edit(
+                e.start,
+                "argument-count",
+                "`split` takes the separator, and is given none: the runs between whitespace are `words()`",
+                own edit,
+            )
+        }
+        1 => {
+            let first: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
+            let arg: ast::Expr = c.file.arena.expr(first.strip_parens(c.file.arena))
+            let kind: ast::ExprKind = arg.kind
+            match kind {
+                ast::ExprKind.Char => return try c->engine_part(a)
+                ast::ExprKind.String => {
+                    if c.src.spelling(kind.bytes).len() != 0 {
+                        return false
+                    }
+                    c->engine_report(
+                        arg.start,
+                        "empty-part",
+                        "`split` takes a separator of one byte or more, and `\"\"` is empty: an empty separator means something different in each language",
+                        "split at a byte or a run of them, as `${x}.split(\",\")`; for the bytes one at a time, `for b in ${x}.bytes() {`",
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => {
+            let args: EngineArgsAlone = try c->engine_calls_args_alone(a.args)
+            let text: String = String.over(c.out.text(c.out.text_run(args.texts)[0]))
+            let fix = "write `${x}.split(${text})`; to split at the first separator alone, `${x}.cut(${text})`"
+            c->engine_report(
+                e.start,
+                "argument-count",
+                "`split` takes one value, the separator, but is given ${len}: it gives every piece",
+                own fix,
+            )
+        }
+    }
+    return true
 }
 
 // zig: habits/strings.zig:rustNew

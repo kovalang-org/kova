@@ -1,6 +1,7 @@
 import std
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::lexer
 
 // zig: habits/paths.zig:Ours.what
 pub fn (c: mut Engine)->engine_ours_what(_: EngineOursKey) String!BodyError {
@@ -13,8 +14,44 @@ pub fn (c: mut Engine)->engine_habits_paths_ours(_: String) ?EngineOursKey!BodyE
 }
 
 // zig: habits/paths.zig:pathCall
-pub fn (c: mut Engine)->engine_path_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:pathCall")
+pub fn (c: mut Engine)->engine_path_call(s: HabitShape) bool!BodyError {
+    let m: ?u32 = s.module_id
+    let has: bool = m != null && (try c->engine_module_fn(m, s.name)) != null
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if (
+        has
+        && s.form == HabitForm.Dot
+        && args.len() == 2
+        && (s.name == "relative" || s.name == "resolve")
+    ) {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let texts: []checked::Text = c.out.text_run(a.texts)
+        let first: String = String.over(c.out.text(texts[0]))
+        let second: String = String.over(c.out.text(texts[1]))
+        let e: ast::Expr = c.file.arena.expr(s.node)
+        let message = "`${s.qualifier}` is a module, `std::path`, and no value: a module's function is called with `::`; and `path::${s.name}` takes the path first, then the directory, where Node's `path.${s.name}(from, to)` takes the directory first"
+        let edit = EngineEdit{
+            start: e.start,
+            end: e.end,
+            text: "path::${s.name}(${second}, ${first})",
+            import_: "std::path",
+            ..
+        }
+        try c->engine_report_edit(s.at, "module-dot", own message, own edit)
+        return true
+    }
+    if has {
+        return false
+    }
+    let o: ?EngineOursKey = try c->engine_habits_paths_ours(s.name)
+    if o == null {
+        return false
+    }
+    // Go's `filepath.Rel(base, target)`: the directory first.
+    let missing: String = try c->engine_shape_missing(s)
+    let at: u32 = try c->engine_shape_missing_at(s)
+    let operands = List<ast::ExprRef>.from(c.file.arena.operands.get(args))
+    return try c->engine_habits_paths_fix(s.node, missing, at, o, operands, s.name == "Rel")
 }
 
 // zig: habits/paths.zig:walkUp
@@ -459,8 +496,70 @@ pub fn (c: mut Engine)->engine_octal_mode(_: String, _: u32) ?String!BodyError {
 }
 
 // zig: habits/paths.zig:decimalMode
-pub fn (c: mut Engine)->engine_decimal_mode(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:decimalMode")
+pub fn (c: mut Engine)->engine_decimal_mode(a: EngineHabitArgs) bool!BodyError {
+    let len: usize = a.args.len()
+    if len < 3 {
+        return false
+    }
+    let arg: ast::ExprRef = c.file.arena.operands.get(a.args)[len - 2]
+    let m: ast::ExprRef = arg.strip_parens(c.file.arena)
+    let node: ast::Expr = c.file.arena.expr(m)
+    let kind: ast::ExprKind = node.kind
+    let magnitude: u64
+    match kind {
+        ast::ExprKind.Int => {
+            if kind.negative || kind.magnitude <= 0o777 {
+                return false
+            }
+            magnitude = kind.magnitude
+        }
+        _ => return false
+    }
+    let text: String = c.engine_source(m)
+    if lexer::int_base(text) != 10 {
+        return false
+    }
+    try c->engine_calls_args_alone(a.args)
+    var digits = ""
+    for ch in text.bytes() {
+        if ch != '_' {
+            digits->push(ch)
+        }
+    }
+    let sig: ?Callee = c.signature_callee(a.sig)
+    if sig == null {
+        return c->missing_callee(a.sig)
+    }
+    let slot: u32 = sig.slot
+    let name: String = try c->signature_std_name(slot)
+    // An octal spelling of a u64 takes at most 22 digits.
+    var octal: [22]u8 = [22]u8.filled(0)
+    var start: usize = octal.len()
+    var n: u64 = magnitude
+    for n != 0 {
+        start -= 1
+        octal[start] = '0' + u8(n & 7)
+        n >>= 3
+    }
+    let actual: String = String.over(octal[start..])
+    let message = "the mode `${text}` is decimal, `0o${actual}` in octal, and `${name}` panics on a mode past `0o777`: a mode is written in octal, a digit each for the owner's, the group's and the others' bits"
+    let meant: ?u32 = u32.parse_octal(digits)
+    if meant == null || meant > 0o777 {
+        c->engine_report(
+            node.start,
+            "decimal-mode",
+            own message,
+            "write the mode in octal, at most `0o777`, as `0o644`",
+        )
+    } else {
+        try c->engine_report_edit(
+            node.start,
+            "decimal-mode",
+            own message,
+            EngineEdit.of(node, "0o${digits}"),
+        )
+    }
+    return true
 }
 
 struct EngineNamedJob {
