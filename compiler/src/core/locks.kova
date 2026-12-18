@@ -1,0 +1,134 @@
+// A `lock` block: the mutex is read where it lies, the runtime acquires it
+// into a hold on this frame and gives the item's address, and the checked
+// `unlock` action releases that hold on every edge that leaves the block.
+
+import kova_selfhost::checked
+
+// An open `lock` block's hold, innermost last.
+struct LockHold {
+    binding: u32,
+    storage: ValueId,
+}
+
+// The size of the runtime's `kova_native_hold`.
+const HOLD_BYTES: u32 = 32
+
+fn (w: mut BodyLowering)->lock_start(cursor: Cursor, site: checked::OccId, x: checked::Lock) {
+    w.frames->push(
+        LowerFrame.LockMutex{ site: site, input: x, operand: checked::OccId{ index: cursor.next } },
+    )
+    w.frames->push(LowerFrame.Expr{ expr: x.mutex, place: true })
+}
+
+fn (w: mut BodyLowering)->lock_acquire(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    x: checked::Lock,
+    operand: checked::OccId,
+    mutex: Repr,
+) !LowerFault {
+    let address: ?ValueId = mutex.address()
+    if address == null || usize(x.item) >= w.cells.len() {
+        return LowerFault.BadFacts
+    }
+    let fact: checked::ValueRow = try value_of(m.bodies, body, operand)
+    let decl: ?checked::TypeDecl = declaration(m, fact.source)
+    if decl == null {
+        return LowerFault.BadFacts
+    }
+    let storage: ValueId = w.graph->storage(HOLD_BYTES, 8)
+    let state: ValueId = w->read(Lane.Ptr, try w->member_address(m, fact.source, x.state, address))
+    let item: ValueId = w->read(Lane.Ptr, try w->member_address(m, fact.source, x.value, address))
+    let kind: u64
+    match decl.drop_storage {
+        checked::DropStorage.Mutex => kind = 0
+        checked::DropStorage.RwMutex => {
+            if x.read_only {
+                kind = 1
+            } else {
+                kind = 2
+            }
+        }
+        _ => return LowerFault.BadFacts
+    }
+    let mode: ValueId = w.graph->emit(ENUM_TAG, Op.Iconst{ bits: kind })
+    let at: ValueId = w->pointer_site(m.bodies, plan, x.loc)
+    let held: ?ValueId = w->runtime_value(
+        Lane.Ptr,
+        runtime("lock_acquire"),
+        [storage, state, item, mode, at],
+    )
+    let cell: ?ValueId = w.cells[usize(x.item)].address
+    if held == null || cell == null {
+        return LowerFault.BadFacts
+    }
+    w.lock_holds->push(LockHold{ binding: x.hold_, storage: storage })
+    w->write(cell, held)
+    w.frames->push(LowerFrame.LockEnd{ site: site })
+    w.frames->push(LowerFrame.Block{ stmts: x.body, end: x.end })
+}
+
+fn (w: mut BodyLowering)->lock_end(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+) !LowerFault {
+    if w.graph.current != null {
+        try w->actions(m, body, site, checked::PointRole.ScopeEnd, plan, null)
+    }
+    if w.lock_holds.len() == 0 {
+        return LowerFault.BadFacts
+    }
+    w.lock_holds->pop()
+}
+
+// The `unlock` action: release the hold of the block the binding names.
+fn (w: mut BodyLowering)->unlock(action: checked::Action) !LowerFault {
+    let target: checked::Target = action.target
+    match target {
+        checked::Target.Binding => {
+            var held: ?ValueId = null
+            for row in w.lock_holds {
+                if row.binding == target.binding.index {
+                    held = row.storage
+                }
+            }
+            if held == null {
+                return LowerFault.BadFacts
+            }
+            w->runtime_value(null, runtime("lock_release"), [held])
+        }
+        _ => return LowerFault.BadFacts
+    }
+}
+
+// A member's address in the record at `base`; a boxed member's is read
+// from its cell.
+fn (w: mut BodyLowering)->member_address(
+    m: checked::Module,
+    source: checked::Type,
+    index: u32,
+    base: ValueId,
+) ValueId!LowerFault {
+    let member: ?Member = w.types->field(m, source, index)
+    if member == null {
+        return Form.Aggregate.unsupported()
+    }
+    let cell: ValueId = w->item_address(base, member.offset)
+    if member.boxed {
+        return w->read(Lane.Ptr, cell)
+    }
+    return cell
+}
+
+// `debug_print`: the runtime writes the line's text where it lies.
+fn (w: mut BodyLowering)->debug_text(line: Repr) !LowerFault {
+    let address: ?ValueId = line.address()
+    if address == null {
+        return LowerFault.BadFacts
+    }
+    w->runtime_value(null, runtime("debug_text"), [address])
+}

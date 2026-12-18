@@ -111,7 +111,8 @@ pub enum Form implements std::Equality {
     Capture,
     // Reads through an `in` formal.
     InFormal,
-    // Assignment through an index, a bound place or a declared operator.
+    // Assignment through a call's place, a std operator function, a variant
+    // field or an error arm.
     PlaceAssignment,
     // A match subject without a lowered dispatch.
     Match,
@@ -148,7 +149,9 @@ pub fn (f: Form).text() String {
         Form.Layout => return "a value of a type with no layout here"
         Form.ResultHome => return "a result returned through the caller's home"
         Form.Transport => return "a home passed in lanes"
-        Form.Statement => return "a statement form not lowered here"
+        Form.Statement => {
+            return "a run copy or a range taking an item-run prefix: lowering has none yet"
+        }
         Form.Array => return "an array or slice form not lowered here"
         Form.Each => return "a chunked loop or a run without a supported item layout"
         Form.WritableItem => return "a writable loop item binding"
@@ -162,7 +165,9 @@ pub fn (f: Form).text() String {
             return "an iterator producer or loop without an image plan (its consumer lanes and pass outline)"
         }
         Form.InFormal => return "an `in` formal"
-        Form.PlaceAssignment => return "an assignment through an index or operator"
+        Form.PlaceAssignment => {
+            return "an assignment through a call's place, a std operator function, a variant field or an error arm: lowering has none yet"
+        }
         Form.Match => return "a `match` on an optional or unsupported subject"
         Form.Call => return "a call through a value or to a callee without a lane entry"
         Form.CallOperand => return "a call operand with an unsupported adaptation"
@@ -323,11 +328,6 @@ enum LowerFrame {
         input: TextInput,
         loc: checked::Loc,
     },
-    PanicPiece {
-        text: PanicText,
-        next: u32,
-        lane: Lane,
-    },
     Callee {
         turn: CallTurn,
         operands: Cursor,
@@ -360,6 +360,21 @@ enum LowerFrame {
         turn: ResultTurn,
     },
     PointerFree,
+    // A `lock` block waiting for its mutex's place.
+    LockMutex {
+        site: checked::OccId,
+        input: checked::Lock,
+        operand: checked::OccId,
+    },
+    LockEnd {
+        site: checked::OccId,
+    },
+    // A `debug_print` waiting for its line.
+    DebugPrint,
+    // A panic waiting for its message.
+    PanicMessage {
+        loc: checked::Loc,
+    },
     GroupCap {
         at: checked::OccId,
         erased: checked::OccId,
@@ -661,6 +676,8 @@ pub struct BodyLowering {
     loop: ?LoopTarget = null,
     // Open loops' text scratch, innermost loop last (`loop_text.kova`).
     loop_texts: List<LoopText> = List<LoopText>.new(),
+    // Open `lock` blocks' holds, innermost last (`locks.kova`).
+    lock_holds: List<LockHold> = List<LockHold>.new(),
     // A task record's publication callback: its record and result.
     publishing: ?TaskPublishing = null,
     // An iterator body's consumer, and the pass this graph outlines
@@ -840,6 +857,7 @@ fn (w: mut BodyLowering)->clear_job() {
     w.latest_call_site = null
     w.loop = null
     w.loop_texts->clear()
+    w.lock_holds->clear()
     w.publishing = null
     w.producer = null
     w.in_pass = null
@@ -1004,6 +1022,7 @@ fn (w: mut BodyLowering)->turn(
             w.drop_site = frame.opened
             try cursor->finish(b, body, frame.id)
         }
+        LowerFrame.LockEnd => try w->lock_end(m, body, plan, frame.site)
         LowerFrame.GroupEnd => {
             try cursor->finish(b, body, frame.scope)
             if w.graph.current != null {
@@ -1066,8 +1085,17 @@ fn (w: mut BodyLowering)->resume(
         LowerFrame.ExplicitTextOutput => {
             return try w->resume_text(m, body, mut cursor, plan, targets, frame, v)
         }
-        LowerFrame.PanicPiece => {
-            try w->panic_read(m, body, mut cursor, plan, frame.text, frame.next, frame.lane, v)
+        LowerFrame.LockMutex => {
+            try w->lock_acquire(m, body, plan, frame.site, frame.input, frame.operand, v)
+        }
+        LowerFrame.DebugPrint => try w->debug_text(v)
+        LowerFrame.PanicMessage => {
+            let message: ?ValueId = v.address()
+            if message == null {
+                return LowerFault.BadFacts
+            }
+            let address: ValueId = w->read(Lane.Ptr, message)
+            w->end_panic(b, frame.loc, PanicReason.Dynamic{ address: address })
         }
         LowerFrame.PointerRetype => {
             let pointer: ValueId = try w->lane_of(Lane.Ptr, v)
@@ -2232,6 +2260,11 @@ fn (w: mut BodyLowering)->statement(
         checked::Stmt.Spawn => {
             try w->spawn_start(m, body, mut cursor, at, stmt.spawn_, plan, targets)
         }
+        checked::Stmt.Lock => w->lock_start(cursor, at, stmt.lock_)
+        checked::Stmt.DebugPrint => {
+            w.frames->push(LowerFrame.DebugPrint)
+            w.frames->push(LowerFrame.Expr{ expr: stmt.line, place: false })
+        }
         checked::Stmt.Eval => {
             w.frames->push(LowerFrame.Discard)
             w.frames->push(LowerFrame.Expr{ expr: stmt.value, place: false })
@@ -2239,7 +2272,8 @@ fn (w: mut BodyLowering)->statement(
         checked::Stmt.Panic => {
             let message: ?checked::ExprId = stmt.message
             if message != null {
-                try w->panic_start(m, body, mut cursor, stmt.loc, message, plan)
+                w.frames->push(LowerFrame.PanicMessage{ loc: stmt.loc })
+                w.frames->push(LowerFrame.Expr{ expr: message, place: false })
             } else {
                 let text: Run<u8> = w.payloads->add_data(b.text(stmt.reason))
                 w->end_panic(b, stmt.loc, PanicReason.Message{ text: text })
