@@ -1,0 +1,220 @@
+//! The checked layout answers an array receipt's base walk reads in a
+//! native build: from a slot's stored type, each constant member step down
+//! to the array that holds the item. The existing compiler's verifier
+//! answers them from the checked declarations (`Verify.projectedType`);
+//! these are those answers, found before verification as the graph-row
+//! fixtures record them (`verifier_inputs.layoutAnswers`).
+
+import kova_selfhost::checked
+
+// The answers for every array receipt of `g` whose base is a constant walk
+// from a slot.
+fn (out: mut SlotArrayLayouts)->include_steps(m: checked::Module, p: Plan, g: Graph) {
+    var defs = Map<u32, u32>.new()
+    for k, inst in g.inst_rows() {
+        let result: ?ValueId = inst.result
+        if result != null {
+            defs->put(result.index, u32(k))
+        }
+    }
+    var parts = Map<u32, u32>.new()
+    for k, row in g.projection_rows() {
+        parts->put(row.value.index, u32(k))
+    }
+    var chain = List<ValueId>.new()
+    for item in g.item_rows() {
+        match item.backing {
+            Backing.Array => {}
+            _ => continue
+        }
+        let add: ?Op = g.defined_op(defs, item.pointer)
+        let base: ValueId
+        match add {
+            Op.PtrAdd => base = add.pair[0]
+            null, _ => continue
+        }
+        var at: ValueId = base
+        chain->clear()
+        var slot: ?SlotId = null
+        for chain.len() < 64 {
+            let op: ?Op = g.defined_op(defs, at)
+            match op {
+                Op.SlotAddr => {
+                    slot = op.slot
+                    break
+                }
+                Op.PtrAdd => {
+                    chain->push(at)
+                    at = op.pair[0]
+                }
+                null, _ => break
+            }
+        }
+        if slot == null || usize(slot.index) >= g.slots.len() {
+            continue
+        }
+        let row: SlotRow = g.slots[usize(slot.index)]
+        var ty = TypeKey{ source: row.stored, mode: row.mode }
+        var room: u32 = row.size
+        var complete = true
+        var k: usize = chain.len()
+        for k > 0 {
+            k -= 1
+            let step: ValueId = chain[k]
+            let op: ?Op = g.defined_op(defs, step)
+            var bytes: u64 = u64(u32.MAX) + 1
+            match op {
+                Op.PtrAdd => {
+                    let offset: ?Op = g.defined_op(defs, op.pair[1])
+                    match offset {
+                        Op.Iconst => bytes = offset.bits
+                        null, _ => {}
+                    }
+                }
+                null, _ => {}
+            }
+            if bytes > u64(room) {
+                complete = false
+                break
+            }
+            let offset = u32(bytes)
+            let part: ?Projection
+            let at_part: ?u32 = parts.get(step.index)
+            if at_part != null {
+                part = g.projections[usize(at_part)].part
+            } else {
+                part = null
+            }
+            let stored: ?TypeKey = projected_type(m, p, ty, offset, part)
+            if !out.has_step(ty, offset, part) {
+                out.steps->push(
+                    LayoutStep{ parent: ty, offset: offset, part: part, stored: stored },
+                )
+            }
+            if stored == null {
+                complete = false
+                break
+            }
+            ty = stored
+            room -= offset
+        }
+        if complete {
+            out->include_array(m, p, ty.source)
+        }
+    }
+}
+
+fn (g: Graph).defined_op(defs: Map<u32, u32>, value: ValueId) ?Op {
+    let at: ?u32 = defs.get(value.index)
+    if at == null {
+        return null
+    }
+    return g.inst_rows()[usize(at)].op
+}
+
+fn (l: SlotArrayLayouts).has_step(parent: TypeKey, offset: u32, part: ?Projection) bool {
+    for step in l.steps {
+        if step.parent == parent && step.offset == offset && same_part(step.part, part) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (l: SlotArrayLayouts).step(parent: TypeKey, offset: u32, part: ?Projection) ?TypeKey {
+    for step in l.steps {
+        if step.parent == parent && step.offset == offset && same_part(step.part, part) {
+            return step.stored
+        }
+    }
+    return null
+}
+
+// The type stored `offset` bytes into storage of `parent`: the recorded
+// member, or the one inline record field at that offset; null where that
+// names no unique inline member. Optional payloads, result arms and C
+// records are not walked here yet, so their receipts stay unverified.
+fn projected_type(
+    m: checked::Module,
+    p: Plan,
+    parent: TypeKey,
+    offset: u32,
+    part: ?Projection,
+) ?TypeKey {
+    let ty: checked::Type = checked::Type.of_word(parent.source)
+    if ty.is_optional() || ty.is_union() {
+        return null
+    }
+    let copy_view: bool
+    if (
+        parent.mode == mode_index(checked::Mode.Value)
+        || parent.mode == mode_index(checked::Mode.Copy)
+    ) {
+        copy_view = false
+    } else if parent.mode == mode_index(checked::Mode.ReadView) {
+        copy_view = true
+    } else {
+        return null
+    }
+    let decl: ?checked::TypeDecl = declaration(m, ty)
+    if (
+        decl == null
+        || ty == checked::STRING
+        || decl.slice != null
+        || decl.interface_ != null
+        || decl.func != null
+        || decl.pointee != null
+        || decl.c_signature != null
+        || decl.export_fn != null
+        || decl.c_record != null
+        || decl.array != null
+        || (copy_view && !decl.copies_view)
+    ) {
+        return null
+    }
+    let mode: u8
+    if copy_view {
+        mode = mode_index(checked::Mode.ReadView)
+    } else {
+        mode = mode_index(checked::Mode.Value)
+    }
+    if part != null {
+        match part {
+            Projection.Field => {
+                let arm: ?u32 = part.arm
+                if (decl.variants == null) != (arm == null) {
+                    return null
+                }
+                let at: u32!PlanFault = p.member_offset(m, ty, arm, part.index)
+                let f: checked::Field!PlanFault = p.field_row(m, ty, arm, part.index)
+                if at.error != null || f.error != null || at != offset || f.indirect_ {
+                    return null
+                }
+                return TypeKey{ source: f.type.word(), mode: mode }
+            }
+            Projection.ResultArm => return null
+        }
+    }
+    if decl.variants != null {
+        return null
+    }
+    var found: ?TypeKey = null
+    for k in 0..<decl.fields.count {
+        let at: u32!PlanFault = p.member_offset(m, ty, null, k)
+        if at.error != null {
+            return null
+        }
+        if at > offset {
+            break
+        }
+        if at != offset {
+            continue
+        }
+        let f: checked::Field = m.field_run(decl.fields)[usize(k)]
+        if found != null || f.indirect_ {
+            return null
+        }
+        found = TypeKey{ source: f.type.word(), mode: mode }
+    }
+    return found
+}
