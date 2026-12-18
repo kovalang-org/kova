@@ -1764,6 +1764,7 @@ pub fn (c: mut Engine)->engine_sole_return(_: ast::Block) ?ast::ExprRef!BodyErro
 // zig: match.zig:scalarReads
 pub fn (c: mut Engine)->engine_scalar_reads(
     _: EngineArmReferencesKey,
+    _: mut List<diag::Piece>,
     _: EngineRecordKey,
     _: checked::Type,
     _: ast::ExprRef,
@@ -1776,14 +1777,158 @@ pub fn (c: mut Engine)->engine_scalar_else(_: ast::Block, _: checked::Type) bool
     return c->unported("zig:match.zig:scalarElse")
 }
 
+fn (c: mut Engine)->match_variant_index(_: u32, _: String) ?u32!BodyError {
+    return c->unported("zig:types.zig:TypeInfo.variant")
+}
+
 // zig: match.zig:ifLetEdit
 pub fn (c: mut Engine)->engine_if_let_edit(
-    _: ast::ExprRef,
-    _: ast::Match,
-    _: checked::Type,
-    _: u32,
+    e: ast::ExprRef,
+    m: ast::Match,
+    t: checked::Type,
+    indent: u32,
 ) List<diag::Piece>!BodyError {
-    return c->unported("zig:match.zig:ifLetEdit")
+    var out = List<diag::Piece>.new()
+    let subject: ast::ExprRef = parser::strip_parens(m.subject, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(subject).kind
+    let name: String
+    match kind {
+        ast::ExprKind.Name => name = c.src.spelling(kind.text).clone()
+        _ => return out
+    }
+    let id: ?u32 = c.engine_find_local(name)
+    if id == null {
+        return out
+    }
+    let local: EngineLocal = c.rows.locals.rows[usize(id)]
+    if (
+        local.type != t
+        || c.engine_place_in(local)
+        || c.engine_mut_param(local)
+        || !c.engine_is_plain(t)
+    ) {
+        return out
+    }
+    let s: ?u32 = t.named_index()
+    if s == null {
+        return out
+    }
+    let variants: ?List<Variant> = c.input.types.row(s).variants
+    if variants == null || variants.len() < 2 {
+        return out
+    }
+    let arm: ast::Arm = c.file.arena.arms.get(m.arms)[0]
+    let pat: ast::Pattern = c.file.arena.patterns.get(arm.patterns)[0]
+    let value: ast::ExprRef
+    match pat.kind {
+        ast::PatternKind.Value => value = pat.kind.value
+        _ => panic("expected a recovered variant pattern")
+    }
+    let p: ast::Expr = c.file.arena.expr(parser::strip_parens(value, c.file.arena))
+    let lit: ast::StructLit
+    match p.kind {
+        ast::ExprKind.StructLit => lit = p.kind.value
+        _ => panic("expected a recovered variant literal")
+    }
+    let variant: ?ast::Name = lit.variant
+    if variant == null {
+        panic("missing recovered variant name")
+    }
+    let type_name: String = lit.type_name.text(c.src).clone()
+    if (
+        lit.rest != null
+        || c.engine_find_local(type_name) != null
+        || (try c->engine_table_find_type(type_name)) != s
+    ) {
+        return out
+    }
+    if !(try c->engine_sees_type(c.src.clone(), t)) {
+        return out
+    }
+    let scope: List<Scoped> = try c->engine_type_scope()
+    for param in scope {
+        if param.name == type_name {
+            return out
+        }
+    }
+    if c.src.text[usize(pat.start)..<usize(pat.end)].contains("//") {
+        return out
+    }
+    let word: String = variant.text(c.src).clone()
+    let v: ?u32 = try c->match_variant_index(s, word)
+    if v == null {
+        return out
+    }
+    let record: EngineRecordKey = engine_types_variant_record(s, v)
+    let bindings: EngineVariantBindingsResultKey = try c.engine_variant_bindings(lit.fields)
+    if !bindings.sure || !bindings.binds {
+        return out
+    }
+    let fields: []Field = c.input.types.row(record.index).list(usize(v) + 1)
+    for f in c.file.arena.field_inits.get(lit.fields) {
+        let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(f.value, c.file.arena)).kind
+        match k {
+            ast::ExprKind.Name => {
+                let first: u8 = c.src.spelling(k.text)[0]
+                if first >= 'A' && first <= 'Z' {
+                    return out
+                }
+            }
+            _ => panic("expected a field binding")
+        }
+        let slot: ?u32 = engine_record_field(fields, f.name.text(c.src))
+        if slot == null {
+            return out
+        }
+        let field: Field = fields[usize(slot)]
+        if field.is_indirect || !(field.type.is_number() || field.type == checked::BOOL) {
+            return out
+        }
+    }
+    let sig: EngineResultType = try c->signature_result(EngineSignature.Current)
+    let want: ?checked::Type = sig.ret
+    if (
+        want == null
+        || sig.view != null
+        || sig.view_error
+        || !(want.is_number() || want == checked::BOOL)
+    ) {
+        return out
+    }
+    let body: ast::Block = arm.body
+    let result: ?ast::ExprRef = try c->engine_sole_return(body)
+    if result == null {
+        return out
+    }
+    let no: ast::Block = c.file.arena.arms.get(m.arms)[1].body
+    if !(try c->engine_scalar_else(no, want)) {
+        return out
+    }
+    var pieces = List<diag::Piece>.new()
+    let refs = EngineArmReferencesKey{ subject: own name, fields: lit.fields, .. }
+    if !(try c->engine_scalar_reads(refs, mut pieces, record, want, result)) {
+        return out
+    }
+    for i in 0..<pieces.len() {
+        pieces[i].start -= body.start
+        pieces[i].end -= body.start
+    }
+    let file: String = c.src.text
+    let node: ast::Expr = c.file.arena.expr(e)
+    let yes: String = diag::apply_edit(file[usize(body.start)..<(usize(body.end) + 1)], pieces)
+    let otherwise: String
+    if no.start == body.end {
+        otherwise = "{}"
+    } else {
+        otherwise = file[usize(no.start)..<usize(node.end)].clone()
+    }
+    let pattern: String = file[usize(p.start)..<(usize(variant.start) + word.len())]
+    let replacement = "match ${c.engine_source(m.subject)} {\n${pattern} => ${yes}\n_ => ${otherwise}\n}"
+    let text: ?String = try c->engine_replacement_stmt(replacement, indent, c.src.in_std)
+    if text != null {
+        out->push(diag::Piece{ start: node.start, end: node.end, text: own text, .. })
+    }
+    return out
 }
 
 // zig: match.zig:matchArms
@@ -3626,12 +3771,43 @@ pub fn (c: mut Engine)->engine_match_bare_variant(
     return c->unported("zig:match.zig:bareVariant")
 }
 
+fn (c: mut Engine)->match_nominal_count() u32!BodyError {
+    return c->unported("zig:tables.zig:Runs.count")
+}
+
 // zig: match.zig:variantEnums
-pub fn (c: mut Engine)->engine_variant_enums(
-    _: String,
-    _: ?checked::Type,
-) checked::Run<checked::Text>!BodyError {
-    return c->unported("zig:match.zig:variantEnums")
+fn (c: mut Engine)->engine_variant_enums(
+    name: String,
+    want: ?checked::Type,
+) List<String>!BodyError {
+    var found = List<String>.new()
+    if want != null {
+        let s: ?u32 = want.named_index()
+        if (
+            s != null
+            && (try c->match_variant_index(s, name)) != null
+            && (try c->engine_sees_type(c.src.clone(), want))
+        ) {
+            found->push(try c->engine_record_named(EngineRecordKey{ index: s, .. }))
+            return found
+        }
+    }
+    let count: u32 = try c->match_nominal_count()
+    for k in 0..<count {
+        let i: u32 = c.input.nominal.id_at(k)
+        if !(try c->engine_sees_variant(i, name)) {
+            continue
+        }
+        let generic: bool = c.input.types.row(i).generic != null
+        let written: String = try c->engine_record_named(EngineRecordKey{ index: i, .. })
+        if generic {
+            let args: String = c.engine_args_text(c.input.types.row(i).args)
+            found->push("${written}<${args}>")
+        } else {
+            found->push(own written)
+        }
+    }
+    return found
 }
 
 // zig: match.zig:variantEnum
@@ -3640,30 +3816,35 @@ pub fn (c: mut Engine)->engine_variant_enum(_: String, _: ?checked::Type) ?u32!B
 }
 
 // zig: match.zig:seesVariant
-pub fn (c: mut Engine)->engine_sees_variant(_: checked::Type, _: String) bool!BodyError {
-    return c->unported("zig:match.zig:seesVariant")
+fn (c: mut Engine)->engine_sees_variant(i: u32, name: String) bool!BodyError {
+    if (
+        (try c->match_variant_index(i, name)) == null
+        || (c.input.types.row(i).in_test_file && !c.input.scope.is_test_file)
+    ) {
+        return false
+    }
+    return try c->engine_sees_type(c.src.clone(), checked::Type.of_named(i))
 }
 
 // zig: match.zig:variantFix
 pub fn (c: mut Engine)->engine_variant_fix(name: String, want: ?checked::Type) ?String!BodyError {
-    let found: checked::Run<checked::Text> = try c->engine_variant_enums(name, want)
-    if found.count == 0 {
+    let found: List<String> = try c->engine_variant_enums(name, want)
+    if found.len() == 0 {
         return null
     }
-    let types: []checked::Text = c.out.text_run(found)
-    if found.count == 1 {
-        return "write `${String.over(c.out.text(types[0]))}.${name}`"
+    if found.len() == 1 {
+        return "write `${found[0]}.${name}`"
     }
     var list: String = ""
-    for i, t in types {
+    for i, t in found {
         if i != 0 {
-            if i + 1 == types.len() {
+            if i + 1 == found.len() {
                 list->append(" or ")
             } else {
                 list->append(", ")
             }
         }
-        list->append("`${String.over(c.out.text(t))}.${name}`")
+        list->append("`${t}.${name}`")
     }
     return "write the name of its enum before it: ${list}"
 }

@@ -2283,17 +2283,211 @@ pub fn (c: mut Engine)->engine_go_reported(_: usize, _: ast::For, _: ast::Each) 
 }
 
 // zig: loops.zig:notIterableMessage
-pub fn (c: mut Engine)->engine_not_iterable_message(_: String, _: checked::Type) String!BodyError {
-    return c->unported("zig:loops.zig:notIterableMessage")
+fn (c: Engine).engine_not_iterable_message(text: String, t: checked::Type) String {
+    return "`${text}` is ${diag::an(c.engine_tn(t))}, and a `for` loops over the items of an array, a `List` or a slice, counts over a range, or names an iterator after `in`"
+}
+
+fn (c: mut Engine)->loop_sig_scan_end() usize!BodyError {
+    return c->unported("zig:tables.zig:Table.sigScanEnd")
 }
 
 // zig: loops.zig:notIterable
 pub fn (c: mut Engine)->engine_not_iterable(
-    _: ast::For,
-    _: ast::Each,
-    _: checked::Type,
+    f: ast::For,
+    x: ast::Each,
+    t: checked::Type,
 ) !BodyError {
-    return c->unported("zig:loops.zig:notIterable")
+    let text: String = c.engine_source(parser::strip_parens(x.items, c.file.arena))
+    let item: String = x.item.text(c.src).clone()
+    let at: u32 = c.file.arena.expr(x.items).start
+    let end: u32 = c.file.arena.expr(x.items).end
+    if t.is_optional() {
+        return try c->engine_optional_use(
+            x.items,
+            t,
+            "its items can't be looped over",
+            ["write `for ${item} in ", "`"],
+            false,
+        )
+    }
+    if t == checked::STRING && x.go_range != null {
+        let message = "a loop over `${text}`, a `String`, says whether it walks its bytes or its code points, and Go's walks its code points"
+        let position: ?String
+        if x.position != null {
+            position = c.engine_binds_name(x.position)
+        } else {
+            position = null
+        }
+        let name: ?String = c.engine_binds_name(x.item)
+        return try c->engine_go_range_fix(at, message, f.start, end, text, position, name)
+    }
+    if t == checked::STRING {
+        let fix: String = try c->engine_string_loop_fix(text)
+        c->engine_report(
+            at,
+            "not-iterable",
+            "a loop over `${text}`, a `String`, doesn't say whether it is over its bytes or its code points",
+            own fix,
+        )
+        return
+    }
+    let message: String = c.engine_not_iterable_message(text, t)
+    if c.engine_set_item(t) != null {
+        if x.mut_ != null {
+            c->engine_report(
+                at,
+                "not-iterable",
+                own message,
+                "an item of a set can't change in place, as the set finds it by its hash: loop with `for ${item} in ${text}.items() {`, add each item, changed, to a new set, and after the loop replace the old one",
+            )
+            return
+        }
+        let note: String
+        if x.position != null {
+            note = ", whose first name counts the passes"
+        } else {
+            note = ""
+        }
+        let lead = "loop over its items, read in place: write "
+        if x.go_range != null {
+            let prefix: String
+            if x.position != null {
+                prefix = "${x.position.text(c.src)}, "
+            } else {
+                prefix = ""
+            }
+            let edit = EngineEdit{
+                start: f.start,
+                end: end,
+                text: "for ${prefix}${item} in ${text}.items()",
+                lead: own lead,
+                note: own note,
+                ..
+            }
+            return try c->engine_report_edit(at, "not-iterable", own message, own edit)
+        }
+        let edit = EngineEdit{
+            start: at,
+            end: end,
+            text: "${text}.items()",
+            lead: own lead,
+            note: own note,
+            ..
+        }
+        return try c->engine_report_edit(at, "not-iterable", own message, own edit)
+    }
+    let named: ?u32 = t.named_index()
+    if named != null && c.engine_channel_kind(named) == EngineChannelKind.Receiver {
+        let head: String
+        if item == "_" {
+            head = "for ${text}.receive(${c.engine_wait_capability()}) != null"
+        } else {
+            head = "for let ${item} = ${text}.receive(${c.engine_wait_capability()})"
+        }
+        let edit = EngineEdit{
+            start: f.start,
+            end: end,
+            text: own head,
+            lead: "receive until null: write ",
+            ..
+        }
+        return try c->engine_report_edit(at, "not-iterable", own message, own edit)
+    }
+    if x.go_range != null && t.is_int() {
+        let bound: String = try c->engine_bound_text(x.items)
+        let edit = EngineEdit{
+            start: f.start,
+            end: end,
+            text: "for ${item} in 0..<${bound}",
+            lead: "count with a range: write ",
+            ..
+        }
+        return try c->engine_report_edit(at, "not-iterable", own message, own edit)
+    }
+    let ours: ?u32
+    if named != null && !c.input.types.row(named).src.in_std() {
+        ours = named
+    } else {
+        ours = null
+    }
+    var held: ?String = null
+    if ours != null {
+        for i in 0..<c.input.types.row(ours).fields.len() {
+            let field: Field = c.input.types.row(ours).fields[i]
+            let ty: checked::Type = field.type
+            if c.engine_types_list_of(ty) != null {
+                held = "for ${item} in ${text}.${field.name}"
+                break
+            }
+            if c.engine_set_item(ty) != null {
+                held = "for ${item} in ${text}.${field.name}.items()"
+                break
+            }
+            if (try c->engine_map_of(ty)) != null {
+                let name: String = c.input.types.row(ours).fields[i].name
+                held = "for e in ${text}.${name}.entries()"
+                break
+            }
+        }
+    }
+    var walks: String = ""
+    var count: usize = 0
+    if ours != null {
+        let limit: usize = try c->loop_sig_scan_end()
+        for candidate in 0..<limit {
+            let sig: EngineSignature = try c->engine_signature_at(u32(candidate))
+            let decl: ?Callee = c.signature_callee(sig)
+            if decl == null {
+                return BodyError.PrefixDamage
+            }
+            if !decl.iterator_ || !decl.on_value || (try c->signature_misdeclared(sig)) {
+                continue
+            }
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee == null {
+                return BodyError.PrefixDamage
+            }
+            if callee.owner != ours {
+                continue
+            }
+            if count == 3 {
+                walks->append(", or another of its iterators")
+                break
+            }
+            if count != 0 {
+                walks->append(", or ")
+            }
+            let args: String
+            if callee.types.params.len() > 1 {
+                args = "…"
+            } else {
+                args = ""
+            }
+            walks->append("`for ${item} in ${text}.${callee.short}(${args}) {`")
+            count += 1
+        }
+    }
+    let fix: String
+    if count > 0 {
+        fix = "loop over one of its iterators, named after `in`: ${walks}"
+    } else if c.input.types.engine_handle_map_item(t) != null {
+        fix = "loop over its entries, `for e in ${text}.entries() {`, each its handle and its value, `e.handle` and `e.value`, read in place"
+    } else if t.is_int() {
+        let bound: String = try c->engine_bound_text(x.items)
+        fix = "count with a range, as in `for ${item} in 0..<${bound} {`"
+    } else if t.is_vector() {
+        let lane: String = checked::BUILTIN_NAMES[usize(t.lane().word())]
+        fix = "work on all the lanes at once, as `${text}.sum()`; or store them in an array, `${text}.store(mut lanes)` with `var lanes: [${t.lane_count()}]${lane} = …`, and loop over that"
+    } else if t.is_mask() {
+        fix = "read it with `${text}.any()`, `${text}.all()`, `${text}.count()` or `${text}.first()`"
+    } else if held != null {
+        fix = "loop over what it holds, as in `${held} {`"
+    } else if ours != null {
+        fix = try c->engine_step_fix(ours, t, item, text)
+    } else {
+        fix = "loop over a `List`, or count with a range, as in `for ${item} in 0..<n {`"
+    }
+    c->engine_report(at, "not-iterable", own message, own fix)
 }
 
 // zig: loops.zig:mapLoop
