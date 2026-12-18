@@ -11,8 +11,11 @@ pub fn (c: mut Engine)->engine_hash_param_fix(_: checked::Type) String!BodyError
 }
 
 // zig: operators.zig:givesContext
-pub fn (c: mut Engine)->engine_gives_context(_: ast::BinOp, _: checked::Type) bool!BodyError {
-    return c->unported("zig:operators.zig:givesContext")
+pub fn (c: mut Engine)->engine_gives_context(op: ast::BinOp, t: checked::Type) bool!BodyError {
+    if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+        return t != checked::ERR
+    }
+    return t.is_number() || (try c->engine_set_of(t)) != 0
 }
 
 // zig: operators.zig:isNull
@@ -1581,13 +1584,137 @@ pub fn (c: Engine).engine_is_logic(e: ast::ExprRef) bool!BodyError {
 
 // zig: operators.zig:logicAfter
 pub fn (c: mut Engine)->engine_logic_after(
-    _: ast::BinOp,
-    _: u32,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: EngineCond,
+    op: ast::BinOp,
+    op_start: u32,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+    left: EngineCond,
 ) EngineCond!BodyError {
-    return c->unported("zig:operators.zig:logicAfter")
+    let is_and: bool = op == ast::BinOp.And
+    let mark: usize = c.rows.notes.rows.len()
+    try c->engine_enter(left.tests, is_and)
+    let before: EngineState = try c->engine_save()
+    let prefix_from: ?ast::ExprRef = c.ctx.prefix_from
+    let prefix_start: u32 = c.ctx.prefix_start
+    let at: ?u32 = try c->engine_length_test(op, l, r)
+    if at != null {
+        c.ctx.prefix_from = r.strip_parens(c.file.arena)
+        c.ctx.prefix_start = at
+    }
+    let result: EngineCond!BodyError = c->engine_logic_scoped(
+        op,
+        op_start,
+        l,
+        r,
+        left,
+        mark,
+        before,
+    )
+    c.ctx.prefix_from = prefix_from
+    c.ctx.prefix_start = prefix_start
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_logic_scoped(
+    op: ast::BinOp,
+    op_start: u32,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+    left: EngineCond,
+    mark: usize,
+    before: EngineState,
+) EngineCond!BodyError {
+    let right: EngineCond = try c->engine_test_in(r)
+    try c->engine_skippable(before, Unset{ kind: UnsetKind.RightSide, at: op_start, .. })
+
+    // Separate facts that survived the right operand from those it ended.
+    let start = u32(c.rows.tested.len())
+    var ended_items = List<EngineTested>.new()
+    for n in c.rows.notes.rows[mark..] {
+        if n.kind != EngineNoteKind.Narrowed {
+            continue
+        }
+        let x = EngineTested{ path: n.path, test_: n.test_, ended: n.ended, by: n.by }
+        if n.ended == null {
+            c.rows.tested->push(x)
+        } else {
+            ended_items->push(x)
+        }
+    }
+    let kept = checked::Run<EngineTested>{ start: start, count: u32(c.rows.tested.len()) - start }
+    let ended = checked::Run<EngineTested>{ start: kept.end(), count: u32(ended_items.len()) }
+    for x in ended_items {
+        c.rows.tested->push(x)
+    }
+    for n in c.rows.notes.rows[mark..] {
+        if n.kind == EngineNoteKind.NullHere && n.ended == null {
+            c.rows.tested->push(EngineTested{ path: n.path, test_: n.test_, .. })
+        }
+    }
+    let none = checked::Run<EngineTested>{
+        start: ended.end(),
+        count: u32(c.rows.tested.len()) - ended.end(),
+    }
+    c.rows.notes.rows->keep_first(mark)
+    let a: EngineTests = left.tests
+    let b: EngineTests = right.tests
+    let some: checked::Run<EngineTested>
+    if op == ast::BinOp.And {
+        some = a.some_true
+    } else {
+        some = a.some_false
+    }
+    for i in some.start..<some.end() {
+        let x: EngineTested = c.rows.tested[usize(i)]
+        if x.path.local != null {
+            c.rows.notes.rows->push(
+                EngineNote{ path: x.path, test_: x.test_, kind: EngineNoteKind.AfterOperand, .. },
+            )
+        }
+    }
+    var tests = EngineTests{ .. }
+    if op == ast::BinOp.And {
+        tests.some_true = try c->engine_unite(kept, b.some_true)
+        tests.none_true = try c->engine_unite(none, b.none_true)
+        tests.some_false = try c->engine_intersect(a.some_false, b.some_false)
+        tests.none_false = try c->engine_intersect(a.none_false, b.none_false)
+        tests.ended_true = try c->engine_unite(ended, b.ended_true)
+    } else {
+        tests.some_true = try c->engine_intersect(a.some_true, b.some_true)
+        tests.none_true = try c->engine_intersect(a.none_true, b.none_true)
+        tests.some_false = try c->engine_unite(kept, b.some_false)
+        tests.none_false = try c->engine_unite(none, b.none_false)
+        tests.ended_false = try c->engine_unite(ended, b.ended_false)
+    }
+    tests.all = try c->engine_unite(a.all, b.all)
+    let lhs: checked::ExprId = left.value
+    let rhs: checked::ExprId = right.value
+    let l_ok: bool = try c->engine_operand_ok(
+        op,
+        EngineOperandOkArg2Key.Left,
+        l,
+        lhs,
+        rhs,
+        r,
+        checked::BOOL,
+    )
+    let r_ok: bool = (
+        l_ok
+        && try c->engine_operand_ok(op, EngineOperandOkArg2Key.Right, r, rhs, lhs, l, checked::BOOL)
+    )
+    if (
+        !l_ok
+        || !r_ok
+        || c.out.expr(lhs).type == checked::ERR
+        || c.out.expr(rhs).type == checked::ERR
+    ) {
+        return EngineCond{ value: c->engine_err_expr(), tests: tests }
+    }
+    let kind = checked::ExprKind.Binary{ op: op, lhs: lhs, rhs: rhs, loc: c.engine_loc(op_start) }
+    return EngineCond{ value: try c->engine_new_operator(checked::BOOL, kind), tests: tests }
 }
 
 // zig: operators.zig:nullTest
@@ -2056,10 +2183,32 @@ pub fn (c: mut Engine)->engine_place_of(_: diag::Piece, _: bool) String!BodyErro
 
 // zig: operators.zig:minusOneTest
 pub fn (c: mut Engine)->engine_minus_one_test(
-    _: ?EngineSearchTestKey,
-    _: checked::ExprId,
+    t: ?EngineSearchTestKey,
+    v: checked::ExprId,
 ) bool!BodyError {
-    return c->unported("zig:operators.zig:minusOneTest")
+    if t == null {
+        return false
+    }
+    let ty: checked::Type = c.out.expr(v).type
+    if !t.minus_one || !ty.is_optional() {
+        return false
+    }
+    let held: checked::Type = ty.item()
+    if !held.is_int() || held.is_signed() {
+        return false
+    }
+    let x: String = c.engine_source(t.call)
+    let message = "`${c.engine_source(t.e)}` asks whether `${x}` holds a value: it is ${diag::an(c.engine_tn(ty))}, null where there is none, never -1, so the test is against `null`"
+    let op: String
+    if t.holds {
+        op = "!="
+    } else {
+        op = "=="
+    }
+    let e: ast::Expr = c.file.arena.expr(t.e)
+    let edit = EngineEdit{ start: e.start, end: e.end, text: "${x} ${op} null", .. }
+    try c->engine_report_edit(e.start, "optional-value", own message, own edit)
+    return true
 }
 
 // zig: operators.zig:indexTest
@@ -2253,10 +2402,18 @@ pub fn (c: mut Engine)->engine_quote_fix(
 
 // zig: operators.zig:contextFor
 pub fn (c: mut Engine)->engine_context_for(
-    _: checked::Type,
-    _: ast::ExprRef,
+    t: checked::Type,
+    side: ast::ExprRef,
 ) checked::Type!BodyError {
-    return c->unported("zig:operators.zig:contextFor")
+    match c.file.arena.expr(side.strip_parens(c.file.arena)).kind {
+        ast::ExprKind.ArrayLit => {}
+        _ => return t
+    }
+    let item: ?checked::Type = c.engine_run_items_of(t)
+    if item == null {
+        return t
+    }
+    return try c->engine_slice(item)
 }
 
 // zig: operators.zig:equalOk
@@ -2417,11 +2574,69 @@ pub fn (c: mut Engine)->engine_operators_param_text(_: ast::ExprRef, _: String) 
 
 // zig: operators.zig:recursiveFormat
 pub fn (c: mut Engine)->engine_recursive_format(
-    _: ast::ExprRef,
-    _: u32,
-    _: EngineRecursiveFormatArg3Key,
+    e: ast::ExprRef,
+    at: u32,
+    how: EngineRecursiveFormatArg3Key,
 ) bool!BodyError {
-    return c->unported("zig:operators.zig:recursiveFormat")
+    let by: ?String = c.input.fixed_by
+    if by == null || by != "std::Format" || c.input.params.len() != 2 {
+        return false
+    }
+    let named: ?String = try c->engine_param_in(e)
+    if named == null {
+        return false
+    }
+    let d: ast::Decl = c.file.decls[c.decl]
+    let receiver: String
+    let out: String
+    match d {
+        ast::Decl.Func => {
+            receiver = d.value.params[0].name.text(c.src).clone()
+            if named != receiver {
+                return false
+            }
+            out = d.value.params[1].name.text(c.src).clone()
+        }
+        _ => return false
+    }
+    let i: ?u32 = c.input.params[0].named_index()
+    if i == null {
+        return false
+    }
+    let interp: bool
+    match how {
+        EngineRecursiveFormatArg3Key.Interp => interp = true
+        EngineRecursiveFormatArg3Key.Call => interp = false
+    }
+    let variants: ?List<Variant> = c.input.types.row(i).variants
+    let fix: String
+    if variants != null && variants.len() > 0 {
+        fix = "write what each variant is: a `match` on `${receiver}` whose arms write text, as `${out}->append(\"${variants[0].name.text}\")`"
+    } else if c.input.types.row(i).fields.len() == 0 || variants != null {
+        let ty: String = try c.engine_type_named_text(i)
+        fix = "write its name, `${out}->append(\"${ty}{}\")`, and name the parameter `${receiver}` `_`, which it then doesn't read"
+    } else {
+        let field: String = c.input.types.row(i).fields[0].name
+        if interp {
+            fix = "write its fields, as in `\${${receiver}.${field}}`"
+        } else if c.input.types.row(i).fields[0].type == checked::STRING {
+            fix = "write its fields, as in `${out}->append(${receiver}.${field})`"
+        } else {
+            fix = "write its fields, as in `${receiver}.${field}.format(mut ${out})`"
+        }
+    }
+    let what: String
+    if interp {
+        what = "`\${…}`"
+    } else {
+        what = "`.format`"
+    }
+    let text: String = try c->engine_operators_param_text(e, named)
+    let name: String = try c->engine_named(EngineSignature.Current)
+    let again: String = try c->engine_named(EngineSignature.Current)
+    let message = "${what} on ${text}, a parameter of `${name}`, calls `${again}` itself, so it would recurse until the stack overflows"
+    c->engine_report(at, "recursive-format", own message, own fix)
+    return true
 }
 
 // zig: operators.zig:wideShift

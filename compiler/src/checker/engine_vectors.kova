@@ -180,29 +180,226 @@ pub fn (c: mut Engine)->engine_vectors_plural(_: checked::Type) String!BodyError
 
 // zig: vectors.zig:opOk
 pub fn (c: mut Engine)->engine_op_ok(
-    _: ast::BinOp,
-    _: u32,
-    _: checked::Type,
-    _: u32,
-    _: u32,
-    _: String,
-    _: String,
-    _: bool,
+    op: ast::BinOp,
+    op_start: u32,
+    t: checked::Type,
+    start: u32,
+    end: u32,
+    a: String,
+    b: String,
+    compound: bool,
 ) bool!BodyError {
-    return c->unported("zig:vectors.zig:opOk")
+    let eq: String
+    if compound {
+        eq = "="
+    } else {
+        eq = ""
+    }
+    let symbol = "${op.symbol()}${eq}"
+    let ty: String = c.engine_tn(t)
+    if t.is_mask() {
+        if op == ast::BinOp.BitAnd || op == ast::BinOp.BitOr {
+            return true
+        }
+        if op == ast::BinOp.BitXor {
+            c->engine_report(
+                op_start,
+                "operand-type",
+                "`^` doesn't join masks: a mask has `&`, `|` and `~`",
+                "for the lanes where exactly one is true, write `(${a} | ${b}) & ~(${a} & ${b})`",
+            )
+        } else if op.is_comparison() {
+            c->engine_report(
+                op_start,
+                "operand-type",
+                "`${symbol}` doesn't compare masks: a mask has `&`, `|` and `~`, and is read with `.any()`, `.all()`, `.count()` and `.first()`",
+                "compare what you mean to know, as `${a}.count() ${symbol} ${b}.count()`",
+            )
+        } else {
+            c->engine_report(
+                op_start,
+                "operand-type",
+                "`${symbol}` doesn't work on masks: a mask holds one `bool` per lane, and has `&`, `|` and `~`",
+                "for a number, count the true lanes, as `${a}.count()`",
+            )
+        }
+        return false
+    }
+    if op.is_comparison() {
+        return true
+    }
+    let float: bool = t.lane().is_float()
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul, ast::BinOp.Div => {
+            if float {
+                return true
+            }
+        }
+        ast::BinOp.AddWrap,
+        ast::BinOp.SubWrap,
+        ast::BinOp.MulWrap,
+        ast::BinOp.BitAnd,
+        ast::BinOp.BitOr,
+        ast::BinOp.BitXor,
+        ast::BinOp.Shl,
+        ast::BinOp.Shr => {
+            if !float {
+                return true
+            }
+        }
+        _ => {}
+    }
+    let store = "${a}.store(mut ys[i..<(i + ${t.lane_count()})])"
+    if float {
+        match op {
+            ast::BinOp.AddWrap, ast::BinOp.SubWrap, ast::BinOp.MulWrap => {
+                let plain: String
+                if op == ast::BinOp.AddWrap {
+                    plain = "+"
+                } else if op == ast::BinOp.SubWrap {
+                    plain = "-"
+                } else {
+                    plain = "*"
+                }
+                let edit: EngineEdit = engine_op_ok_rewrite_of(
+                    start,
+                    end,
+                    a,
+                    b,
+                    plain,
+                    eq,
+                    "write ",
+                )
+                try c->engine_report_edit(
+                    op_start,
+                    "operand-type",
+                    "`${symbol}` wraps an integer vector, and `${a}` is ${diag::an(ty)}, whose `${plain}` is IEEE's and never overflows",
+                    own edit,
+                )
+            }
+            ast::BinOp.Rem => {
+                c->engine_report(
+                    op_start,
+                    "operand-type",
+                    "`%` is not built on a vector: a float's `%` is C's `fmod`, a loop",
+                    "store the lanes, `${store}`, and take `%` of each item",
+                )
+            }
+            ast::BinOp.BitAnd, ast::BinOp.BitOr => {
+                c->engine_report(
+                    op_start,
+                    "operand-type",
+                    "`${symbol}` works on integer vectors and masks, and `${a}` is ${diag::an(ty)}",
+                    "to pick lanes, use a mask: `(a < b).select(a, b)` gives `a`'s lanes where `a < b`, else `b`'s",
+                )
+            }
+            ast::BinOp.Shl, ast::BinOp.Shr => {
+                let verb: String
+                let scale: String
+                if op == ast::BinOp.Shl {
+                    verb = "multiply"
+                    scale = "*"
+                } else {
+                    verb = "divide"
+                    scale = "/"
+                }
+                c->engine_report(
+                    op_start,
+                    "operand-type",
+                    "`${symbol}` works on integer vectors, and `${a}` is ${diag::an(ty)}",
+                    "to scale each lane by a power of two, ${verb}: `${a} ${scale} ${ty}.filled(2.0)`",
+                )
+            }
+            ast::BinOp.BitXor => {
+                c->engine_report(
+                    op_start,
+                    "operand-type",
+                    "`^` works on integer vectors, and `${a}` is ${diag::an(ty)}",
+                    "a float vector has `+`, `-`, `*`, `/` and `-x`; to flip each lane's sign, write `-` before it",
+                )
+            }
+            _ => {
+                c->engine_report(
+                    op_start,
+                    "operand-type",
+                    "`${symbol}` doesn't work on vectors",
+                    null,
+                )
+            }
+        }
+        return false
+    }
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => {
+            let wrap = "${op.symbol()}%"
+            let assign: String
+            if compound {
+                assign = "${a} = "
+            } else {
+                assign = ""
+            }
+            let saturating: String
+            if op == ast::BinOp.Add {
+                saturating = "; or `${assign}simd::saturating_add(${a}, ${b})`, which holds each lane at its bounds"
+            } else if op == ast::BinOp.Sub {
+                saturating = "; or `${assign}simd::saturating_sub(${a}, ${b})`, which holds each lane at its bounds"
+            } else {
+                saturating = ""
+            }
+            var edit: EngineEdit = engine_op_ok_rewrite_of(start, end, a, b, wrap, eq, "write ")
+            edit.note = ", which wraps each lane${saturating}"
+            try c->engine_report_edit(
+                op_start,
+                "vector-overflow",
+                "`${symbol}` doesn't work on integer vectors: a check for overflow on every lane would cost what SIMD is for",
+                own edit,
+            )
+        }
+        ast::BinOp.Div, ast::BinOp.Rem => {
+            let fix: String
+            if t.lane().is_signed() {
+                let action: String
+                if op == ast::BinOp.Div {
+                    action = "divide"
+                } else {
+                    action = "take `%` of"
+                }
+                fix = "store the lanes, `${store}`, and ${action} each item"
+            } else {
+                let verb: String
+                let how: String
+                if op == ast::BinOp.Div {
+                    verb = "divide"
+                    how = "shift right: `${a} >> ${ty}.filled(k)`"
+                } else {
+                    verb = "take the remainder"
+                    how = "keep the low bits: `${a} & ${ty}.filled(2^k - 1)`"
+                }
+                fix = "${verb} by a power of two, `2^k`, ${how}; else store the lanes, `${store}`, and work on each item"
+            }
+            c->engine_report(
+                op_start,
+                "operand-type",
+                "`${symbol}` doesn't work on integer vectors: no instruction divides their lanes",
+                own fix,
+            )
+        }
+        _ => c->engine_report(op_start, "operand-type", "`${symbol}` doesn't work on vectors", null)
+    }
+    return false
 }
 
 // zig: vectors.zig:opOk.rewrite.of
-pub fn (c: mut Engine)->engine_op_ok_rewrite_of(
-    _: u32,
-    _: u32,
-    _: String,
-    _: String,
-    _: String,
-    _: String,
-    _: String,
-) EngineEdit!BodyError {
-    return c->unported("zig:vectors.zig:opOk.rewrite.of")
+fn engine_op_ok_rewrite_of(
+    s: u32,
+    e: u32,
+    x: String,
+    y: String,
+    sym: String,
+    eq: String,
+    lead: own String,
+) EngineEdit {
+    return EngineEdit{ start: s, end: e, text: "${x} ${sym}${eq} ${y}", lead: own lead, .. }
 }
 
 // zig: vectors.zig:notBool
