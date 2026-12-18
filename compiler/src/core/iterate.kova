@@ -74,16 +74,17 @@ fn (_: BodyLowering).producer_lanes(m: checked::Module, body: Lowered) usize {
     return 0
 }
 
+// zig: translate.zig:declaration
 fn (w: mut BodyLowering)->begin_producer(
     m: checked::Module,
     body: Lowered,
+    plan: BodyPlan,
     site: usize,
 ) !LowerFault {
     if !is_producer(m, body) {
         return
     }
-    let rows: checked::FactRows = m.bodies.fact_rows()
-    let item: checked::ValueType = rows.template(body.facts.template).signature.result
+    let item: checked::ValueType = try w.return_type(m, body.facts_id, plan)
     let stop: ValueId = w.graph->storage(1, 1)
     w->write(stop, w->status(0))
     w.producer = Producer{
@@ -132,13 +133,25 @@ fn (w: mut BodyLowering)->pass_status(n: u64) !LowerFault {
     w->end_status(n)
 }
 
-// The type a `return` delivers: none for a producer.
-fn logical_result(m: checked::Module, body: Lowered, producer: bool) checked::ValueType {
-    if producer {
+// A loop and its outlined pass share the enclosing specialization's result.
+// A producer yields its item but has no return destination.
+fn (w: BodyLowering).logical_result(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+) checked::ValueType!LowerFault {
+    if w.producer != null {
         return checked::ValueType{ source: checked::VOID, mode: checked::Mode.Value }
     }
-    let rows: checked::FactRows = m.bodies.fact_rows()
-    return rows.template(body.facts.template).signature.result
+    let entry: ?u32 = w.lexical
+    if entry != null {
+        let proto: ?CallablePlan = w.types.plan.closures.rows[usize(entry)].prototype
+        if proto == null {
+            return LowerFault.BadPlan
+        }
+        return proto.result
+    }
+    return try w.return_type(m, body.facts_id, plan)
 }
 
 // A pass's `return`: the value goes to the loop's result home, then the
@@ -151,7 +164,7 @@ fn (w: mut BodyLowering)->pass_return(
     v: Repr,
     plan: BodyPlan,
 ) !LowerFault {
-    let dest: checked::ValueType = logical_result(m, body, false)
+    let dest: checked::ValueType = try w.logical_result(m, body, plan)
     if dest.source == checked::VOID {
         match v {
             Repr.Unit => {}
@@ -361,7 +374,7 @@ fn (w: mut BodyLowering)->invoke_iterator(
     }
     let pass: checked::IteratorPass = w.types.plan.outlines[usize(k)].pass
     try cursor->finish(b, body, c.site)
-    let result: checked::ValueType = logical_result(m, body, w.producer != null)
+    let result: checked::ValueType = try w.logical_result(m, body, plan)
     // Nested loops share the final destination, apart from every checked
     // local's and yield's home.
     var home: ?ValueId = null
@@ -730,18 +743,16 @@ fn (w: mut BodyLowering)->pass_body(
     w.in_pass = pass
     try w->reserve_binding_cells(m, body, plan)
     var env = PassContext{ base: entry_input(0), .. }
-    if !producer && template.signature.result.source != checked::VOID {
-        w.output = w->context_load(mut env)
-    }
     if producer {
+        let item: checked::ValueType = try w.return_type(m, body.facts_id, plan)
         let code: ValueId = w->context_load(mut env)
         let context: ValueId = w->context_load(mut env)
         let stop: ValueId = w->context_load(mut env)
-        w.producer = Producer{
-            code: code,
-            context: context,
-            stop: stop,
-            item: template.signature.result,
+        w.producer = Producer{ code: code, context: context, stop: stop, item: item }
+    } else {
+        let result: checked::ValueType = try w.logical_result(m, body, plan)
+        if result.source != checked::VOID {
+            w.output = w->context_load(mut env)
         }
     }
     let item_type: ?checked::ValueType = iterator_item_type(rows, facts, pass)
