@@ -492,21 +492,70 @@ pub fn (c: mut Engine)->engine_match_of(
 }
 
 // zig: match.zig:matchHead
-pub fn (c: mut Engine)->engine_match_head(_: ast::ExprRef) EngineMatchPartsKey!BodyError {
-    return c->unported("zig:match.zig:matchHead")
+pub fn (c: mut Engine)->engine_match_head(e: ast::ExprRef) EngineMatchPartsKey!BodyError {
+    let node: ast::ExprKind = c.file.arena.expr(e).kind
+    match node {
+        ast::ExprKind.Match => {
+            let arms: ast::Run<ast::Arm> = node.value.arms
+            for i in 0..<usize(arms.count) {
+                let patterns: ast::Run<ast::Pattern> = c.file.arena.arms.get(arms)[i].patterns
+                for j in 0..<usize(patterns.count) {
+                    let pat: ast::Pattern = c.file.arena.patterns.get(patterns)[j]
+                    try c->engine_reject_pattern_own(pat)
+                }
+            }
+        }
+        _ => panic("expected a match")
+    }
+    return try c->engine_match_arms(e)
 }
 
 // zig: match.zig:rejectPatternOwn
-pub fn (c: mut Engine)->engine_reject_pattern_own(_: ast::Pattern) !BodyError {
-    return c->unported("zig:match.zig:rejectPatternOwn")
+pub fn (c: mut Engine)->engine_reject_pattern_own(pat: ast::Pattern) !BodyError {
+    // The iterative AST visitor records every give in walk order, including
+    // recovered move and consume arguments. Only written own words are cuts.
+    var scan = PatternOwns{ words: List<checked::Span>.new() }
+    ast::walk(pat.kind, c.file.arena, mut scan)
+    var cuts = List<diag::Piece>.new()
+    for word in scan.words {
+        engine_reject_pattern_own_owns_expr(c.src.text, word, mut cuts)
+    }
+    if cuts.len() == 0 {
+        return
+    }
+    let at: u32 = cuts[0].start
+    var edit = EngineEdit{ start: at, end: cuts[0].end, text: "", .. }
+    for cut in cuts[1..] {
+        edit.also->push(cut.clone())
+    }
+    var fix: EngineFix = try c->fix_of(own edit)
+    if cuts.len() == 1 {
+        fix.text = "remove `own` from the pattern"
+    } else {
+        fix.text = "remove every `own` from the pattern"
+    }
+    c->engine_report_fix(
+        at,
+        "own-pattern",
+        "`own` is not a pattern word: a pattern matches a value, but doesn't take it",
+        own fix,
+    )
 }
 
 // zig: match.zig:rejectPatternOwn.Owns.expr
-pub fn (c: mut Engine)->engine_reject_pattern_own_owns_expr(
-    _: EngineRejectPatternOwnOwnsExprArg0Key,
-    _: ast::ExprRef,
-) !BodyError {
-    return c->unported("zig:match.zig:rejectPatternOwn.Owns.expr")
+fn engine_reject_pattern_own_owns_expr(
+    file: String,
+    word: checked::Span,
+    cuts: mut List<diag::Piece>,
+) {
+    if !file[usize(word.start)..].starts_with("own") {
+        return
+    }
+    var end: usize = usize(word.start) + 3
+    for end < usize(word.end) && (file[end] == ' ' || file[end] == '\t') {
+        end += 1
+    }
+    cuts->push(diag::Piece{ start: word.start, end: u32(end), text: "", .. })
 }
 
 // zig: match.zig:lineStart
@@ -1353,11 +1402,6 @@ struct EnginePatternKey {
 struct EngineCoveragePiece {
     values: checked::Values,
     line: u32,
-}
-
-// @This()
-struct EngineRejectPatternOwnOwnsExprArg0Key {
-    index: u32,
 }
 
 // Removed

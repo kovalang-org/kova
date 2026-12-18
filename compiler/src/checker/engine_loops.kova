@@ -1,5 +1,7 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::parser
+import kova_selfhost::diag
 
 // zig: loops.zig:LiteralLoop.hold
 pub fn (c: mut Engine)->engine_literal_loop_hold(
@@ -577,19 +579,195 @@ fn (c: mut Engine)->engine_loop_body_scoped(
 
 // zig: loops.zig:rangeEnd
 pub fn (c: mut Engine)->engine_range_end(
-    _: ast::Range,
-    _: ?checked::Type,
+    r: ast::Range,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:loops.zig:rangeEnd")
+    let saved: ?ast::Range = c.ctx.range_end
+    if r.reversed {
+        c.ctx.range_end = null
+    } else {
+        c.ctx.range_end = r
+    }
+    let value: checked::ExprId!BodyError = c->engine_expr(r.end, want)
+    c.ctx.range_end = saved
+    if value.error != null {
+        return value.error
+    }
+    return value
 }
 
 // zig: loops.zig:range
 pub fn (c: mut Engine)->engine_range(
-    _: ast::For,
-    _: ast::Range,
-    _: checked::Id<EngineBranches>,
+    f: ast::For,
+    r: ast::Range,
+    br: checked::Id<EngineBranches>,
 ) checked::RangeLoop!BodyError {
-    return c->unported("zig:loops.zig:range")
+    let op: String = range_op(r.inclusive)
+    var start: checked::ExprId = c->engine_err_expr()
+    var end: checked::ExprId = start
+    let float_bound: ?ast::ExprRef
+    if c.engine_has_float(r.start) && parser::needs_context(r.start, c.file.arena) {
+        float_bound = r.start
+    } else if c.engine_has_float(r.end) && parser::needs_context(r.end, c.file.arena) {
+        float_bound = r.end
+    } else {
+        float_bound = null
+    }
+    if float_bound != null {
+        let lit: String = try c->engine_text(float_bound)
+        try c->engine_float_range(float_bound, "the float `${lit}`")
+    } else if (
+        parser::needs_context(r.start, c.file.arena) && parser::needs_context(r.end, c.file.arena)
+    ) {
+        if c.engine_has_minus(r.start) || c.engine_has_minus(r.end) {
+            let at: u32 = c.file.arena.expr(r.start).start
+            let a: String = try c->engine_text(r.start)
+            let b: String = try c->engine_bound_text(r.end)
+            c->engine_report(
+                at,
+                "literal-range",
+                "a range of two literals counts in `usize`, which has no negative values",
+                "give one bound a signed type, as in `i32(${a})${op}${b}`",
+            )
+        } else {
+            start = try c->engine_expr(r.start, checked::USIZE)
+            end = try c->engine_range_end(r, checked::USIZE)
+        }
+    } else if parser::needs_context(r.start, c.file.arena) {
+        // The start runs first but takes its type from the end.
+        let at: checked::Run<EngineNote> = try c->engine_notes_here()
+        try c->engine_end_assigned(r.start)
+        end = try c->engine_range_end(r, null)
+        let t: checked::Type = c.out.expr(end).type
+        let want: checked::Type
+        if try c->engine_counts(t) {
+            want = t
+        } else {
+            want = checked::ERR
+        }
+        start = try c->engine_expr_at(at, usize(at.count), r.start, want)
+    } else if parser::needs_context(r.end, c.file.arena) {
+        start = try c->engine_expr(r.start, null)
+        let t: checked::Type = c.out.expr(start).type
+        let want: checked::Type
+        if try c->engine_counts(t) {
+            want = t
+        } else {
+            want = checked::ERR
+        }
+        end = try c->engine_range_end(r, want)
+    } else {
+        start = try c->engine_expr(r.start, null)
+        end = try c->engine_range_end(r, null)
+    }
+    var ty: checked::Type = checked::ERR
+    if try c->engine_bound_ok(r.start, start) && try c->engine_bound_ok(r.end, end) {
+        let lt: checked::Type = c.out.expr(start).type
+        let rt: checked::Type = c.out.expr(end).type
+        if lt != checked::ERR && rt != checked::ERR {
+            if lt != rt {
+                var to: checked::Type = lt
+                var side: ast::ExprRef = r.end
+                if (
+                    !(try c.engine_is_param(lt))
+                    && (try c.engine_is_param(rt) || try c->engine_holds_all(rt, lt))
+                ) {
+                    to = rt
+                    side = r.start
+                }
+                let msg: String = "the bounds of a range have one type, but they are `${c.engine_tn(lt)}` and `${c.engine_tn(rt)}`"
+                let text: String = try c->engine_text(side)
+                let fix: String = "convert one side, as in `${c.engine_tn(to)}(${text})`"
+                c->engine_report(r.op_start, "type-mismatch", own msg, own fix)
+            } else {
+                ty = lt
+            }
+        }
+    }
+    if ty != checked::ERR {
+        let a: ?checked::Int128 = try c->engine_literal_value(r.start)
+        if a != null {
+            let b: ?checked::Int128 = try c->engine_literal_value(r.end)
+            if b != null && (Exact.of_bits(a) > Exact.of_bits(b) || (!r.inclusive && a == b)) {
+                var name: String = r.counter.text(c.src).clone()
+                if name == "_" {
+                    name = "i"
+                }
+                let sa: String = try c->engine_text(r.start)
+                let sb: String = try c->engine_text(r.end)
+                let fix: String
+                if Exact.of_bits(a) > Exact.of_bits(b) {
+                    let lo: String = try c->engine_bound_text(r.end)
+                    let hi: String = try c->engine_bound_text(r.start)
+                    fix = "put the lower bound first; to count down, write `for ${name} in (${lo}${op}${hi}).reversed() {`"
+                } else {
+                    fix = "write the bounds it counts between, or remove the loop"
+                }
+                let at: u32 = c.file.arena.expr(r.start).start
+                c->engine_report(
+                    at,
+                    "empty-range",
+                    "`${sa}${op}${sb}` is empty, so this loop never runs",
+                    own fix,
+                )
+            }
+        }
+    }
+    let counter: ?u32
+    if r.counter.text(c.src) != "_" {
+        let i: u32 = try c->engine_declare(r.counter, ty, false, EngineDeclareKind.Local)
+        // Counter retains the syntax from which range_text renders both bounds.
+        var local: EngineLocal = c.rows.locals.rows[usize(i)]
+        local.counter = Counter{
+            start: r.start,
+            end: r.end,
+            inclusive: r.inclusive,
+            reversed: r.reversed,
+        }
+        local.in_header = true
+        c.rows.locals->put(i, local)
+        counter = i
+    } else {
+        counter = null
+    }
+    try c->engine_exit_loop(br, EngineExitWay.Zero)
+    var prefix: ?checked::Id<EnginePrefixPass> = null
+    if c.ctx.export_facts && c.src.in_std && ty == checked::USIZE && !r.reversed && !r.inclusive {
+        let kind: checked::ExprKind = c.out.expr(start).kind
+        match kind {
+            checked::ExprKind.Int => {
+                if kind.value == checked::Int128.of_u64(0) && counter != null {
+                    let run: ?u32 = try c->engine_run_length(end)
+                    if run != null {
+                        prefix = checked::Id<EnginePrefixPass>{
+                            index: u32(c.rows.prefixes.rows.len()),
+                        }
+                        c.rows.prefixes.rows->push(EnginePrefixPass{ index: counter, run: run, .. })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let repeated: EngineRepeated = try c->engine_repeat(f, br, prefix)
+    var prefix_run: ?u32 = null
+    if prefix != null {
+        let pass: EnginePrefixPass = c.rows.prefixes.rows[usize(prefix.index)]
+        if pass.confirmed {
+            prefix_run = pass.run
+        }
+    }
+    return checked::RangeLoop{
+        counter: counter,
+        type: ty,
+        start: start,
+        end: end,
+        inclusive: r.inclusive,
+        reversed: r.reversed,
+        body: repeated.body,
+        prefix_run: prefix_run,
+        ..
+    }
 }
 
 // zig: loops.zig:PrefixPass.enter
@@ -606,13 +784,95 @@ pub fn (c: mut Engine)->engine_run_length(_: checked::ExprId) ?u32!BodyError {
 }
 
 // zig: loops.zig:reverseHabit
-pub fn (c: mut Engine)->engine_reverse_habit(e: ast::ExprRef, _: bool) ?ast::ExprRef!BodyError {
-    match c.file.arena.expr(e).kind {
-        ast::ExprKind.Call, ast::ExprKind.MethodCall => {
-            return c->unported("zig:loops.zig:reverseHabit")
+pub fn (c: mut Engine)->engine_reverse_habit(
+    e: ast::ExprRef,
+    diagnose: bool,
+) ?ast::ExprRef!BodyError {
+    let expr: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = expr.kind
+    let source: ast::ExprRef
+    match call {
+        ast::ExprKind.Call => {
+            if (
+                call.args.count != 1
+                || call.callee.text(c.src) != "reversed"
+                || c.engine_find_local("reversed") != null
+                || (try c->engine_find_fn("reversed")) != null
+            ) {
+                return null
+            }
+            source = c.file.arena.operands.get(call.args)[0]
+        }
+        ast::ExprKind.MethodCall => {
+            let obj: ast::ExprRef = call.object.strip_parens(c.file.arena)
+            let inner: ast::ExprKind = c.file.arena.expr(obj).kind
+            match inner {
+                ast::ExprKind.Name => {
+                    if (
+                        call.args.count != 1
+                        || call.name.text(c.src) != "Backward"
+                        || c.src.spelling(inner.text) != "slices"
+                        || c.engine_find_local("slices") != null
+                    ) {
+                        return null
+                    }
+                    source = c.file.arena.operands.get(call.args)[0]
+                }
+                ast::ExprKind.MethodCall => {
+                    if (
+                        call.args.count != 0
+                        || call.name.text(c.src) != "rev"
+                        || inner.args.count != 0
+                        || inner.arrow
+                        || inner.name.text(c.src) != "iter"
+                    ) {
+                        return null
+                    }
+                    let xs: ast::ExprRef = inner.object.strip_parens(c.file.arena)
+                    let name: ast::ExprKind = c.file.arena.expr(xs).kind
+                    match name {
+                        ast::ExprKind.Name => {
+                            let local: ?u32 = c.engine_find_local(c.src.spelling(name.text))
+                            if (
+                                local == null
+                                || c.engine_run_items_of(c.rows.locals.rows[usize(local)].type)
+                                    == null
+                            ) {
+                                return null
+                            }
+                        }
+                        _ => return null
+                    }
+                    source = inner.object
+                }
+                _ => return null
+            }
         }
         _ => return null
     }
+    if diagnose {
+        let text: String = "${c.engine_source(source)}.reversed()"
+        try c->engine_report_edit(
+            expr.start,
+            "reverse-loop",
+            "walk a run backwards with `.reversed()`",
+            EngineEdit.of(expr, own text),
+        )
+    }
+    let name = ast::Name{ start: expr.start, spelling: c.src->synthesize_spelling("reversed") }
+    return c.file.arena->add_expr(
+        ast::Expr{
+            start: expr.start,
+            end: expr.end,
+            kind: ast::ExprKind.MethodCall{
+                object: source,
+                name: name,
+                args: ast::Run<ast::ExprRef>{ .. },
+                arrow: false,
+                type_args: null,
+            },
+        },
+    )
 }
 
 // zig: loops.zig:each
@@ -849,13 +1109,78 @@ pub fn (c: mut Engine)->engine_step_fix(
 }
 
 // zig: loops.zig:counts
-pub fn (c: mut Engine)->engine_counts(_: checked::Type) bool!BodyError {
-    return c->unported("zig:loops.zig:counts")
+pub fn (c: mut Engine)->engine_counts(t: checked::Type) bool!BodyError {
+    return try c->engine_is_int(t)
 }
 
 // zig: loops.zig:boundOk
-pub fn (c: mut Engine)->engine_bound_ok(_: ast::ExprRef, _: checked::ExprId) bool!BodyError {
-    return c->unported("zig:loops.zig:boundOk")
+pub fn (c: mut Engine)->engine_bound_ok(e: ast::ExprRef, bound: checked::ExprId) bool!BodyError {
+    let t: checked::Type = c.out.expr(bound).type
+    if t == checked::ERR || try c->engine_counts(t) {
+        return true
+    }
+    if t.is_float() {
+        let what: String = "${diag::an(c.engine_tn(t))}"
+        try c->engine_float_range(e, what)
+        return false
+    }
+    if t.is_optional() {
+        try c->engine_optional_use(
+            e,
+            t,
+            "it can't be a bound of a range",
+            ["write `for i in 0..<", " {`"],
+            false,
+        )
+        return false
+    }
+    let at: u32 = c.file.arena.expr(e).start
+    if try c.engine_is_param(t) {
+        let p: String = c.engine_tn(t)
+        let s: u8 = try c->engine_set_of(t)
+        let under: String
+        if s != 0 {
+            let written: String = try c->engine_spelled(s)
+            under = " under `${written}`"
+        } else {
+            under = ", a type parameter"
+        }
+        if (s & FLOAT_BOUND) != 0 {
+            c->engine_report(
+                at,
+                "range-type",
+                "a range counts integers, so a bound can't be ${diag::an(p)}${under}",
+                "count with an integer and convert it in the body, as in `for i in 0..<10 {` and `let x = ${p}(i) / 10.0`; a range counts in a `${p}` under `std::Integer`",
+            )
+            return false
+        }
+        let to: String = try c->engine_integer_of(s)
+        let instead: String
+        let floats: String
+        if s != 0 {
+            let written: String = try c->engine_spelled(s)
+            instead = " in place of `${written}`"
+            floats = ", which admits floats"
+        } else {
+            instead = ""
+            floats = ""
+        }
+        c->engine_report(
+            at,
+            "range-type",
+            "a range counts integers, so a bound can't be ${diag::an(p)}${under}${floats}",
+            "constrain `${p}` by `${to}`${instead}, as in `${p}: ${to}`: a range then counts in `${p}`",
+        )
+        return false
+    }
+    let message: String = "a range counts integers, so a bound can't be ${diag::an(c.engine_tn(t))}"
+    c->engine_report(
+        at,
+        "range-type",
+        own message,
+        "give both bounds one integer type, as in `0..<n`",
+    )
+    return false
 }
 
 // zig: loops.zig:floatRange
