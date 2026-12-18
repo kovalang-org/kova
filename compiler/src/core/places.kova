@@ -904,6 +904,21 @@ fn slice_member(m: checked::Module, source: checked::Type, index: u32) ?Member {
     return Member{ type: field.type, offset: 0, end: word, boxed: false }
 }
 
+// The type a member's storage holds: a copy view's members are views too
+// (Zig `Member.stored`).
+fn member_stored(
+    m: checked::Module,
+    record: checked::ValueRow,
+    member: checked::Type,
+) checked::ValueType {
+    let view: bool = record.mode == checked::Mode.ReadView || record.mode == checked::Mode.WriteView
+    let decl: ?checked::TypeDecl = declaration(m, record.source)
+    if view && decl != null && decl.copies_view && decl.slice == null {
+        return checked::ValueType{ source: member, mode: checked::Mode.ReadView }
+    }
+    return checked::ValueType{ source: member, mode: checked::Mode.Value }
+}
+
 // A field read, once its record or descriptor is lowered.
 fn (w: mut BodyLowering)->field_read(
     m: checked::Module,
@@ -933,57 +948,46 @@ fn (w: mut BodyLowering)->field_read(
     if member == null {
         member = w.types->aggregate_field(m, record.source, arm, index)
     }
-    if member == null || member.type != fact.source {
+    if member == null {
         return Form.Aggregate.unsupported()
     }
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     if layout == null {
         return Form.Layout.unsupported()
     }
-    if fact.source.is_optional() && layout == Layout.Address{ stored: fact.source.item() } {
-        if place {
-            return Form.Layout.unsupported()
-        }
-        let cell: ValueId = w->item_address(base, member.offset)
-        let home: ValueId = w->follow_field(cell, member.boxed)
-        let address: ValueId = try w->borrow_tagged_optional(m, fact.source, home)
-        return try w->finish_expression(
-            m,
-            body,
-            mut cursor,
-            id,
-            plan,
-            Repr.Place{ address: address },
-        )
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let nullable: bool = nullable_layout(ty, layout)
+    if place && nullable {
+        return Form.Layout.unsupported()
     }
-    var addressed: bool = place
-    match layout {
-        Layout.Address => addressed = true
-        _ => {}
-    }
-    let v: Repr
-    if addressed {
-        let cell: ValueId = w->field_address(base, member.offset, index, arm)
-        v = Repr.Place{ address: w->follow_field(cell, member.boxed) }
+    // A view of the field is its projected place; a nullable one tests the
+    // stored presence first.
+    let cell: ValueId
+    if place || (layout.is_address() && !nullable) {
+        cell = w->field_address(base, member.offset, index, arm)
     } else {
-        let cell: ValueId = w->item_address(base, member.offset)
-        let at: ValueId = w->follow_field(cell, member.boxed)
-        let stored = checked::ValueType{ source: member.type, mode: checked::Mode.Value }
-        let stored_layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
-        if stored_layout != layout {
-            return Form.Aggregate.unsupported()
-        }
-        v = try w->snapshot(
-            m,
-            plan,
-            checked::ValueType{ source: fact.source, mode: fact.mode },
-            layout,
-            at,
-            arm == null
-            && !member.boxed
-            && fact.backing == checked::Backing.Place
-            && inline_place(m.bodies.fact_rows(), body.facts, fact.place),
-        )
+        cell = w->item_address(base, member.offset)
+    }
+    let at: ValueId = w->follow_field(cell, member.boxed)
+    if place {
+        return try w->finish_expression(m, body, mut cursor, id, plan, Repr.Place{ address: at })
+    }
+    // Its storage holds the member's type, read as the occurrence's in any
+    // mode either has (Zig `readStored`). A whole field of a binding offers
+    // a copy of the same bytes to snapshot forwarding, as the binding's
+    // own read does.
+    let stored: checked::ValueType = member_stored(m, record, member.type)
+    let forward: bool = (
+        arm == null
+        && !member.boxed
+        && fact.backing == checked::Backing.Place
+        && inline_place(m.bodies.fact_rows(), body.facts, fact.place)
+    )
+    let v: Repr
+    if forward && try w->same_repr(m, plan, ty, stored) {
+        v = try w->snapshot(m, plan, ty, layout, at, true)
+    } else {
+        v = try w->read_stored(m, plan, ty, stored, at)
     }
     return try w->finish_expression(m, body, mut cursor, id, plan, v)
 }
