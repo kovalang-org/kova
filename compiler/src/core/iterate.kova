@@ -1,0 +1,858 @@
+//! Iterator loops, as Zig lowers them (translate.zig `iterate`, `yieldValue`
+//! and `outline`). A producer takes its consumer's code and context after
+//! its formals and returns a status: 0 to go on, 1 when the loop broke,
+//! 2 when the loop returned from its caller. The loop's body is an outline
+//! of its own, called once per item with a context the loop writes: the
+//! result home, the producer's own consumer, the index counter, then each
+//! capture's cell and flags.
+
+import std::mem
+import kova_selfhost::checked
+
+// The consumer an iterator body yields to, and the status a stopped
+// nested pass relays to it.
+struct Producer {
+    code: ValueId,
+    context: ValueId,
+    stop: ValueId,
+    item: checked::ValueType,
+}
+
+// The context words of a pass, written by the loop and read by the outline
+// in one order.
+struct PassContext {
+    base: ValueId,
+    offset: u32 = 0,
+}
+
+fn (w: mut BodyLowering)->context_field(c: mut PassContext) ValueId {
+    let at: ValueId = w->item_address(c.base, c.offset)
+    c.offset += 8
+    return at
+}
+
+fn (w: mut BodyLowering)->context_store(c: mut PassContext, value: ValueId) {
+    let at: ValueId = w->context_field(mut c)
+    w->write(at, value)
+}
+
+fn (w: mut BodyLowering)->context_load(c: mut PassContext) ValueId {
+    let at: ValueId = w->context_field(mut c)
+    return w->read(Lane.Ptr, at)
+}
+
+fn (w: mut BodyLowering)->status(n: u64) ValueId {
+    return w.graph->emit(STATUS, Op.Iconst{ bits: n })
+}
+
+fn (w: mut BodyLowering)->end_status(n: u64) {
+    let value: ValueId = w->status(n)
+    w.graph->end(Term.Ret{ value: value })
+}
+
+// Producers and passes leave through a status, never through the result.
+fn (w: BodyLowering).status_exits() bool {
+    return w.producer != null || w.in_pass != null
+}
+
+fn is_producer(m: checked::Module, body: Lowered) bool {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let sig: checked::Signature = rows.template(body.facts.template).signature
+    return sig.result_role == checked::ResultRole.Yielded
+}
+
+// The consumer's code and context follow a producer's formals.
+fn (w: BodyLowering).producer_lanes(m: checked::Module, body: Lowered) usize {
+    if is_producer(m, body) {
+        return 2
+    }
+    return 0
+}
+
+fn (w: mut BodyLowering)->begin_producer(
+    m: checked::Module,
+    body: Lowered,
+    site: usize,
+) !LowerFault {
+    if !is_producer(m, body) {
+        return
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let item: checked::ValueType = rows.template(body.facts.template).signature.result
+    let stop: ValueId = w.graph->storage(1, 1)
+    w->write(stop, w->status(0))
+    w.producer = Producer{
+        code: ValueId{ index: u32(site - 2) },
+        context: ValueId{ index: u32(site - 1) },
+        stop: stop,
+        item: item,
+    }
+}
+
+// The end of a body that falls off its last statement.
+fn (w: mut BodyLowering)->end_fallthrough() {
+    if w.producer != null {
+        w->end_status(0)
+    } else {
+        w.graph->end(Term.Ret{ value: null })
+    }
+}
+
+// Leave the body after a return's drops (Zig `finishReturn`).
+fn (w: mut BodyLowering)->finish_return(lane: ?ValueId) {
+    w->return_loop_text()
+    if w.in_pass != null {
+        w->end_status(2)
+    } else if w.producer != null {
+        w->end_status(0)
+    } else {
+        w.graph->end(Term.Ret{ value: lane })
+    }
+}
+
+// The home a returned result fills: the caller's, or in a pass the loop's.
+fn (w: BodyLowering).result_output() ValueId {
+    return w.output ?? ValueId{ index: 0 }
+}
+
+// `break` (1) or `continue` (0) at the top of a pass.
+fn (w: mut BodyLowering)->pass_status(n: u64) !LowerFault {
+    if w.in_pass == null {
+        return Form.Statement.unsupported()
+    }
+    w->end_status(n)
+}
+
+// The type a `return` delivers: none for a producer.
+fn logical_result(m: checked::Module, body: Lowered, producer: bool) checked::ValueType {
+    if producer {
+        return checked::ValueType{ source: checked::VOID, mode: checked::Mode.Value }
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    return rows.template(body.facts.template).signature.result
+}
+
+// A pass's `return`: the value goes to the loop's result home, then the
+// pass reports that the loop returned (Zig `deliverReturn`).
+fn (w: mut BodyLowering)->pass_return(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    at: ?checked::Loc,
+    v: Repr,
+    plan: BodyPlan,
+) !LowerFault {
+    let dest: checked::ValueType = logical_result(m, body, false)
+    if dest.source == checked::VOID {
+        match v {
+            Repr.Unit => {}
+            _ => return LowerFault.BadPlan
+        }
+    } else {
+        let layout: ?Layout = w->value_layout(m, plan, dest.source, dest.mode)
+        if layout == null {
+            return Form.Layout.unsupported()
+        }
+        match layout {
+            Layout.Unit => {}
+            Layout.Lane => {
+                let output: ?ValueId = w.output
+                if output == null {
+                    return LowerFault.BadPlan
+                }
+                w->write(output, try w->returned_lane(m, body, plan, layout.lane, v))
+            }
+            _ => {
+                let output: ?ValueId = w.output
+                if output == null {
+                    return LowerFault.BadPlan
+                }
+                let row: checked::Boundary = try binding_boundary(m, body, site)
+                let from: checked::ValueRow = try value_of(m.bodies, body, row.input)
+                if !same_result_bytes(from, dest) {
+                    return Form.ResultHome.unsupported()
+                }
+                if v.address() != output {
+                    try w->install(m, dest, layout, output, v)
+                }
+            }
+        }
+    }
+    try w->actions(m, body, site, checked::PointRole.Returned, plan, at)
+    w->finish_return(null)
+}
+
+// A value handed on as one lane of the item's type (Zig `transfer`).
+fn (w: mut BodyLowering)->transfer_lane(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    v: Repr,
+) ValueId!LowerFault {
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    match layout {
+        Layout.Lane => return try w->lane_of(layout.lane, v)
+        Layout.Address => {
+            match v {
+                Repr.Place => return v.address
+                Repr.Absent => return w.graph->emit(Lane.Ptr, Op.Pnull)
+                _ => return LowerFault.BadFacts
+            }
+        }
+        Layout.Object => {
+            let home: ValueId = w->reserve(ty, layout)
+            try w->install(m, ty, layout, home, v)
+            return home
+        }
+        _ => return LowerFault.BadPlan
+    }
+}
+
+// `yield`: call the consumer with the item; a status other than 0 stops
+// this producer (Zig `yieldValue`).
+fn (w: mut BodyLowering)->yield_value(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    loc: checked::Loc,
+    v: Repr,
+    plan: BodyPlan,
+) !LowerFault {
+    let producer: ?Producer = w.producer
+    if producer == null {
+        return LowerFault.BadFacts
+    }
+    let row: checked::Boundary = try binding_boundary(m, body, site)
+    let from: checked::ValueRow = try value_of(m.bodies, body, row.input)
+    if !same_result_bytes(from, producer.item) {
+        return Form.Transport.unsupported()
+    }
+    let arg: ValueId = try w->transfer_lane(m, plan, producer.item, v)
+    let prototype: u32 = w.prototypes->scalar_prototype(
+        [Lane.Ptr, w.graph.lane(arg)],
+        STATUS,
+        false,
+    )
+    try w->actions(m, body, site, checked::PointRole.Yielded, plan, null)
+    // The pass is the loop's body: it inherits the site the loop's caller
+    // gave, and only this frame's line in the trace names the `yield`.
+    let at: SiteId = w->site(m.bodies, loc)
+    w.payloads.sites[usize(at.index)].relayed = true
+    let args: Run<ValueId> = w.payloads->add_values([producer.context, arg])
+    let call: ?Repr = w->emit_callable_call(0, args, at, producer.code, prototype, STATUS, null)
+    let outcome: ValueId = try w->lane_of(STATUS, call ?? Repr.Unit)
+    let more_status: ValueId = w->status(0)
+    let keep_going: ValueId = w.graph->emit(
+        Lane.Bool,
+        Op.Compare{ kind: Comparison.Eq, pair: [outcome, more_status] },
+    )
+    let more: BlockId = w.graph->block([])
+    let finish: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: keep_going, yes: more, no: finish })
+    w.graph->begin(finish)
+    try w->actions(m, body, site, checked::PointRole.Stopped, plan, null)
+    if w.in_pass != null {
+        // Return from the enclosing producer, relaying its caller's status
+        // apart from the inner iterator's own.
+        w->write(producer.stop, outcome)
+        w->end_status(2)
+    } else {
+        w.graph->end(Term.Ret{ value: outcome })
+    }
+    w.graph->begin(more)
+    try w->actions(m, body, site, checked::PointRole.Resumed, plan, null)
+}
+
+// The pass Plan outlined for the loop at `site` of this body.
+fn (w: BodyLowering).pass_at(plan: BodyPlan, site: checked::OccId) ?u32 {
+    for k, outline in w.types.plan.outlines {
+        if (
+            outline.function == plan.function
+            && outline.lexical == w.lexical
+            && outline.pass.site == site
+        ) {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+// `for x in producer(..)`: lower the call's operands as any direct call's,
+// then call with the outline and its context (`invoke_iterator`).
+fn (w: mut BodyLowering)->iterate(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    at: checked::OccId,
+    x: checked::Iterate,
+    plan: BodyPlan,
+    targets: CallTargets,
+) !LowerFault {
+    if !w.image_planned {
+        return Form.Iterator.unsupported()
+    }
+    if w.pass_at(plan, at) == null {
+        return LowerFault.BadPlan
+    }
+    if plan.sanitizer != 0 {
+        // Zig exposes the cells the context names and opens their lifetimes.
+        return Form.Sanitizer.unsupported()
+    }
+    let c: checked::Call = x.call
+    if c.through != null || c.reversed {
+        return LowerFault.BadPlan
+    }
+    let site: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Call)
+    let target: ?CallTarget = targets.get(c.func)
+    if target == null {
+        return Form.Call.unsupported()
+    }
+    if target.transported || target.result != STATUS || target.result_home != null {
+        return LowerFault.BadPlan
+    }
+    let turn = CallTurn{
+        value: null,
+        site: site,
+        target: target,
+        direct: c.func,
+        args: c.args,
+        loc: c.loc,
+        home: null,
+        iterate: at,
+        ..
+    }
+    w.frames->push(
+        LowerFrame.Call{ call: turn, next: 0, base: u32(w.operands.len()), address: false },
+    )
+}
+
+// The call of a producer once its operands are lowered: the context, the
+// call, and the edge on which the loop returned from this body.
+fn (w: mut BodyLowering)->invoke_iterator(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    c: CallTurn,
+    base: u32,
+    plan: BodyPlan,
+) !LowerFault {
+    let b: checked::Bodies = m.bodies
+    let at: ?checked::OccId = c.iterate
+    if at == null {
+        return LowerFault.BadPlan
+    }
+    let k: ?u32 = w.pass_at(plan, at)
+    if k == null {
+        return LowerFault.BadPlan
+    }
+    let pass: checked::IteratorPass = w.types.plan.outlines[usize(k)].pass
+    try cursor->finish(b, body, c.site)
+    let result: checked::ValueType = logical_result(m, body, w.producer != null)
+    // Nested loops share the final destination, apart from every checked
+    // local's and yield's home.
+    var home: ?ValueId = null
+    if w.in_pass != null {
+        home = w.output
+    } else if result.source != checked::VOID {
+        let layout: ?Layout = w->value_layout(m, plan, result.source, result.mode)
+        if layout == null {
+            return Form.Layout.unsupported()
+        }
+        if layout != Layout.Unit {
+            home = w->reserve(result, layout)
+        }
+    }
+    let rows: checked::FactRows = b.fact_rows()
+    let captures: []checked::Capture = capture_entries(rows, rows.template(body.facts.template), at)
+    var words: u32 = 0
+    if home != null {
+        words += 1
+    }
+    if w.producer != null {
+        words += 3
+    }
+    if pass.index != null {
+        words += 1
+    }
+    for cap in captures {
+        let i: u32 = try capture_binding(cap)
+        try w->no_owner_home(m, body, i)
+        words += 1
+        if w.cells[usize(i)].flag != null {
+            words += 1
+        }
+        words += w.part_flag_count(i)
+    }
+    if words == 0 {
+        words = 1
+    }
+    var env = PassContext{ base: w.graph->storage(words * 8, 8), .. }
+    if home != null {
+        w->context_store(mut env, home)
+    }
+    let producer: ?Producer = w.producer
+    if producer != null {
+        w->context_store(mut env, producer.code)
+        w->context_store(mut env, producer.context)
+        w->context_store(mut env, producer.stop)
+    }
+    if pass.index != null {
+        let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+        w->context_store(mut env, zero)
+    }
+    for cap in captures {
+        let i: u32 = try capture_binding(cap)
+        let cell: ValueId
+        match cap.action {
+            checked::CaptureAction.Snapshot => {
+                let layout: ?Layout = w->value_layout(m, plan, cap.type.source, cap.type.mode)
+                if layout == null {
+                    return Form.Layout.unsupported()
+                }
+                let copy: ValueId = w->reserve(cap.type, layout)
+                let fact = checked::ValueRow{ source: cap.type.source, mode: cap.type.mode, .. }
+                let value: Repr = try w->read_binding(m, body, plan, fact, layout, false, i)
+                try w->install(m, cap.type, layout, copy, value)
+                cell = copy
+            }
+            checked::CaptureAction.ShareCell, checked::CaptureAction.Forward => {
+                let address: ?ValueId = w.cells[usize(i)].address
+                if address == null {
+                    return LowerFault.BadFacts
+                }
+                cell = address
+            }
+            _ => return LowerFault.BadPlan
+        }
+        w->context_store(mut env, cell)
+        let flag: ?ValueId = w.cells[usize(i)].flag
+        if flag != null {
+            w->context_store(mut env, flag)
+        }
+        // A shared cell's tracked parts keep the caller's flags.
+        let parts: ?Run<ValueId> = w.ownership.part_flags.get(i)
+        if parts != null {
+            for p in 0..<parts.count {
+                let part: ValueId = w.ownership.flags[usize(parts.start + p)]
+                w->context_store(mut env, part)
+            }
+        }
+    }
+    var args = List<ValueId>.new()
+    args->append(w.operands[usize(base)..<w.operands.len()])
+    w.operands->keep_first(usize(base))
+    args->push(w.graph->emit(Lane.Ptr, Op.OutlineAddr{ ordinal: k }))
+    args->push(env.base)
+    let values: Run<ValueId> = w.payloads->add_values(args[0..])
+    let loc: ?checked::LocId = c.loc
+    let site: ?SiteId
+    if loc != null {
+        let written: checked::Loc = b.loc(loc)
+        site = w->site(b, written)
+        if !written.in_std && written.line != 0 {
+            w.latest_call_site = site
+        }
+    } else {
+        site = null
+    }
+    let call: ?Repr = w->emit_callable_call(c.target.entry, values, site, null, null, STATUS, null)
+    let out: ValueId = try w->lane_of(STATUS, call ?? Repr.Unit)
+    try w->actions(m, body, c.site, checked::PointRole.CallReturn, plan, null)
+    let two: ValueId = w->status(2)
+    let returned: ValueId = w.graph->emit(
+        Lane.Bool,
+        Op.Compare{ kind: Comparison.Eq, pair: [out, two] },
+    )
+    let return_block: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: returned, yes: return_block, no: done })
+    w.graph->begin(return_block)
+    try w->actions(m, body, at, checked::PointRole.IteratorReturned, plan, null)
+    if w.in_pass != null {
+        w->end_status(2)
+    } else if producer != null {
+        // A bare return exhausts this producer (0); a stopped yield relays
+        // the status from the producer's own caller.
+        let stop: ValueId = w->read(STATUS, producer.stop)
+        w.graph->end(Term.Ret{ value: stop })
+    } else {
+        try w->return_result(m, body, plan, result, home)
+    }
+    w.graph->begin(done)
+    try w->actions(m, body, at, checked::PointRole.LoopExhausted, plan, null)
+    try cursor->finish(b, body, pass.scope)
+}
+
+// The loop returned from this body: its result is in `home` (Zig
+// `endReturn` of the home's snapshot).
+fn (w: mut BodyLowering)->return_result(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    result: checked::ValueType,
+    home: ?ValueId,
+) !LowerFault {
+    if home == null {
+        w->finish_return(null)
+        return
+    }
+    let layout: ?Layout = w->value_layout(m, plan, result.source, result.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    let v: Repr = try w->snapshot(m, plan, result, layout, home, false)
+    let into: ?checked::ValueType = plan.result_home
+    if into != null {
+        try w->install(m, into, layout, w.result_output(), v)
+        w->finish_return(null)
+        return
+    }
+    let lane: ?Lane = plan.result
+    if lane == null {
+        return LowerFault.BadPlan
+    }
+    w->finish_return(try w->returned_lane(m, body, plan, lane, v))
+}
+
+fn capture_binding(cap: checked::Capture) u32!LowerFault {
+    let source: checked::CaptureSource = cap.source
+    match source {
+        checked::CaptureSource.Binding => return source.binding.index
+        _ => return LowerFault.BadPlan
+    }
+}
+
+fn (w: BodyLowering).part_flag_count(binding: u32) u32 {
+    let parts: ?Run<ValueId> = w.ownership.part_flags.get(binding)
+    if parts == null {
+        return 0
+    }
+    return parts.count
+}
+
+// In a pass, an exit that unwinds the loop's caller runs only the actions
+// of the pass's own scope, up to the caller's tail; a nested pass's exits
+// are that pass's own (Zig `passExit`).
+fn (w: BodyLowering).pass_exit(
+    b: checked::Bodies,
+    body: Lowered,
+    row: checked::Cleanup,
+) ?checked::Cleanup {
+    let pass: ?checked::IteratorPass = w.in_pass
+    if pass == null {
+        return row
+    }
+    match row.point.role {
+        checked::PointRole.Returned,
+        checked::PointRole.FailedTry,
+        checked::PointRole.IteratorReturned,
+        checked::PointRole.Stopped => {}
+        _ => return row
+    }
+    let rows: checked::FactRows = b.fact_rows()
+    let scope: ?checked::Occurrence = rows.occurrence(body.facts, pass.scope)
+    if scope == null {
+        return null
+    }
+    let site: u32 = row.point.site.index
+    if site < pass.scope.index || site >= scope.end {
+        return null
+    }
+    for nested in rows.iterator_pass_rows(rows.template(body.facts.template)) {
+        let start: u32 = nested.scope.index
+        if start <= pass.scope.index || start > site {
+            continue
+        }
+        let child: ?checked::Occurrence = rows.occurrence(body.facts, nested.scope)
+        if child != null && site < child.end {
+            return null
+        }
+    }
+    var out: checked::Cleanup = row
+    out.stop = pass.caller
+    return out
+}
+
+// The function whose loop pass `k` outlines, and the lane of its item.
+pub fn (p: Plan).pass_function(k: u32) u32 {
+    return p.outlines[usize(k)].function
+}
+
+pub fn (p: Plan).pass_item(k: u32) Lane {
+    return p.outlines[usize(k)].item
+}
+
+// The prototype of a pass: its context and the item, giving a status.
+pub fn (v: mut VerifyInputs)->pass_shape(item: Lane) u32 {
+    return v.shapes->scalar_prototype([Lane.Ptr, item], STATUS, false)
+}
+
+// Lower the outline Plan made for pass `k`: the loop's body over the
+// enclosing body's facts, reading its captures' cells from the context.
+pub fn (w: mut BodyLowering)->lower_pass(
+    m: checked::Module,
+    k: u32,
+    settings: own BodyPlan,
+    targets: CallTargets,
+    image: mut Plan,
+) Signature!LowerFault {
+    w->clear_job()
+    if k >= image.pass_count() {
+        return LowerFault.BadPlan
+    }
+    w.image_planned = true
+    mem::swap(mut w.types.plan, mut image)
+    let lowered: Signature!LowerFault = w->pass_body(m, k, own settings, targets)
+    mem::swap(mut w.types.plan, mut image)
+    w.image_planned = false
+    if lowered.error != null {
+        w->drop_graph()
+        return lowered.error
+    }
+    return lowered
+}
+
+fn (w: mut BodyLowering)->pass_body(
+    m: checked::Module,
+    k: u32,
+    settings: own BodyPlan,
+    targets: CallTargets,
+) Signature!LowerFault {
+    let b: checked::Bodies = m.bodies
+    let outline: IteratorOutline = w.types.plan.outlines[usize(k)]
+    if settings.sanitizer != 0 {
+        return Form.Sanitizer.unsupported()
+    }
+    let pass: checked::IteratorPass = outline.pass
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, outline.function)
+    if f.error != null {
+        return LowerFault.BadPlan
+    }
+    var plan: BodyPlan = own settings
+    // A pass in a scoped closure reads the closure's facts and returns
+    // from it.
+    let source: checked::BodyId
+    let entry: ?u32 = outline.lexical
+    if entry == null {
+        source = f.body
+    } else {
+        let closure: PlannedClosure = w.types.plan.closures.rows[usize(entry)]
+        let lexical: ?LexicalClosure = closure.lexical
+        let proto: ?CallablePlan = closure.prototype
+        let shape: ?u32 = closure.shape
+        if lexical == null || proto == null || shape == null {
+            return LowerFault.BadPlan
+        }
+        source = checked::BodyId{ index: lexical.anon.body.index }
+        w.lexical = entry
+        plan.result_home = proto.result_home()
+        plan.result = w.types.plan.shapes.shape(shape).result
+        plan.own_lines = !lexical.anon.in_std || lexical.anon.own_lines
+        plan.trace_name = null
+        if plan.own_lines {
+            plan.trace_name = "anonymous function"
+        }
+    }
+    let row: checked::Body = b.body(source)
+    let at: ?checked::FactsId = row.facts
+    if row.erred || at == null {
+        return LowerFault.BadPlan
+    }
+    let rows: checked::FactRows = b.fact_rows()
+    let facts: checked::Facts = rows.facts(at)
+    let template: checked::Template = rows.template(facts.template)
+    let body = Lowered{
+        stmts: row.stmts,
+        bindings: template.binding_count,
+        formals: template.signature.formals,
+        facts: facts,
+        facts_id: at,
+        end: row.end,
+        occurrences: template.occurrences.count,
+        anons: row.anons,
+    }
+    let st: checked::Stmt = b.stmt(outline.stmt)
+    var loop: ?checked::Iterate = null
+    match st {
+        checked::Stmt.Iterate => loop = st.iterate
+        _ => {}
+    }
+    if loop == null {
+        return LowerFault.BadPlan
+    }
+    plan.inputs = List<Lane>.new()
+    plan.inputs->append([Lane.Ptr, outline.item, Lane.Ptr])
+    plan.function = outline.function
+    let producer: bool = template.signature.result_role == checked::ResultRole.Yielded
+    if producer {
+        plan.result = null
+        plan.result_home = null
+    } else if entry == null {
+        let target: ?CallTarget = targets.get(outline.function)
+        if target == null {
+            return LowerFault.BadPlan
+        }
+        plan.result = target.result
+        plan.result_home = target.result_home
+    }
+    if template.signature.in_formal != null && !producer && !w->borrowing_result(m, plan, at) {
+        return Form.InFormal.unsupported()
+    }
+    w.graph->start(plan.inputs[0..])
+    w.graph.sanitizer = sanitizer_from_tag(plan.sanitizer)
+    w.graph.checked = plan.checked
+    w.graph.compact_copies = plan.compact_copies
+    w.graph.snapshot_copies = plan.snapshot_copies
+    if plan.trace {
+        let traced: ?String = plan.trace_name
+        if traced != null && plan.own_lines {
+            let name: Run<u8>
+            if w.types.plan.is_test_body(m, plan.function) {
+                name = w.payloads->add_data("test \"${traced}\"")
+            } else {
+                name = w.payloads->add_data(traced)
+            }
+            w.graph.trace = Trace.Linked{ name: name }
+        } else {
+            w.graph.trace = Trace.Linked{ name: null }
+        }
+    }
+    w.types.plan.settings.trace = plan.trace
+    w.in_pass = pass
+    try w->reserve_binding_cells(m, body, plan)
+    var env = PassContext{ base: entry_input(0), .. }
+    if !producer && template.signature.result.source != checked::VOID {
+        w.output = w->context_load(mut env)
+    }
+    if producer {
+        let code: ValueId = w->context_load(mut env)
+        let context: ValueId = w->context_load(mut env)
+        let stop: ValueId = w->context_load(mut env)
+        w.producer = Producer{
+            code: code,
+            context: context,
+            stop: stop,
+            item: template.signature.result,
+        }
+    }
+    let call: checked::ValueRow = try value_of(b, body, pass.call)
+    let item_type = checked::ValueType{ source: call.source, mode: pass.item_mode }
+    let item: ?checked::BindingId = pass.item
+    if item != null {
+        let i = usize(item.index)
+        if i >= w.cells.len() {
+            return LowerFault.BadFacts
+        }
+        let cell: Cell = w.cells[i]
+        let same: bool = (
+            cell.stored.source == item_type.source && cell.stored.mode == item_type.mode
+        )
+        if !same || cell.address == null {
+            let layout: ?Layout = w->value_layout(m, plan, item_type.source, item_type.mode)
+            if layout == null {
+                return Form.Layout.unsupported()
+            }
+            w.cells[i].stored = item_type
+            w.cells[i].layout = layout
+            w.cells[i].address = w->reserve(item_type, layout)
+        }
+    }
+    w.drop_site = loop.item_loc
+    let index: ?checked::BindingId = pass.index
+    if index != null {
+        let counter: ValueId = w->context_field(mut env)
+        let n: ValueId = w->read(WORD, counter)
+        let cell: ?ValueId = w.cells[usize(index.index)].address
+        if cell == null {
+            return LowerFault.BadFacts
+        }
+        w->write(cell, n)
+        let one: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
+        let next: ValueId = w.graph->emit(
+            WORD,
+            Op.Arithmetic{
+                kind: Arithmetic.Add,
+                pair: [n, one],
+                checked_at: null,
+                overflow_at: null,
+            },
+        )
+        w->write(counter, next)
+    }
+    for cap in capture_entries(rows, template, pass.site) {
+        let i: u32 = try capture_binding(cap)
+        try w->no_owner_home(m, body, i)
+        w.cells[usize(i)].address = w->context_load(mut env)
+        if w.cells[usize(i)].flag != null {
+            w.cells[usize(i)].flag = w->context_load(mut env)
+        }
+        let parts: ?Run<ValueId> = w.ownership.part_flags.get(i)
+        if parts != null {
+            for p in 0..<parts.count {
+                w.ownership.flags[usize(parts.start + p)] = w->context_load(mut env)
+            }
+        }
+    }
+    let incoming: ValueId = entry_input(1)
+    if item != null {
+        let cell: Cell = w.cells[usize(item.index)]
+        let address: ?ValueId = cell.address
+        if address == null {
+            return LowerFault.BadFacts
+        }
+        match cell.layout {
+            Layout.Object => w->copy_bytes(address, incoming, cell.layout.extent())
+            _ => w->write(address, incoming)
+        }
+        try w->actions(m, body, pass.scope, checked::PointRole.Install, plan, null)
+    } else if rows.temporary_home(facts, pass.call) != null {
+        // An unnamed owning item is the call's temporary for this pass; the
+        // facts drop it at install.
+        let layout: ?Layout = w->value_layout(m, plan, item_type.source, item_type.mode)
+        if layout == null {
+            return Form.Layout.unsupported()
+        }
+        let home: ValueId = w->reserve(item_type, layout)
+        match layout {
+            Layout.Object => w->copy_bytes(home, incoming, layout.extent())
+            _ => w->write(home, incoming)
+        }
+        var pending: PendingDrop = w.ownership.pending.get(pass.call.index) ?? PendingDrop{ .. }
+        pending.address = home
+        w.ownership.pending->put(pass.call.index, pending)
+        try w->actions(m, body, pass.scope, checked::PointRole.Install, plan, null)
+    }
+    var cursor = Cursor{ next: pass.scope.index + 1 }
+    let base: usize = w.frames.len()
+    w.frames->push(LowerFrame.Stmts{ run: loop.body, next: 0 })
+    var value: ?Repr = null
+    for w.frames.len() > base {
+        let frame: LowerFrame = w.frames->pop(base)
+        if value != null {
+            let v: Repr = value
+            value = null
+            value = try w->resume(m, body, mut cursor, frame, v, plan, targets)
+            continue
+        }
+        value = try w->turn(m, body, mut cursor, frame, plan, targets)
+    }
+    if value != null {
+        panic("a lowered value outlived its pass")
+    }
+    let end: ?checked::LocId = loop.body_end
+    if end != null {
+        w.drop_site = b.loc(end)
+    }
+    if w.graph.current != null {
+        try w->actions(m, body, pass.scope, checked::PointRole.ScopeEnd, plan, null)
+    }
+    if w.graph.current != null {
+        w->end_status(0)
+    }
+    let sig = Signature{ inputs: 3, result: STATUS }
+    try w->verify_recipe(sig)
+    return sig
+}

@@ -104,6 +104,9 @@ pub enum Form implements std::Equality {
     Sanitizer,
     // An anonymous function whose entry was not planned.
     Anonymous,
+    // A producer or an iterator loop outside an image plan, which alone
+    // gives a producer its consumer lanes and a loop its pass outline.
+    Iterator,
     // A captured binding with an unported storage representation.
     Capture,
     // Reads through an `in` formal.
@@ -155,6 +158,9 @@ pub fn (f: Form).text() String {
         Form.Sanitizer => return "sanitizer instrumentation for a generated entry"
         Form.Capture => return "a capture with an unported binding representation"
         Form.Anonymous => return "an anonymous function"
+        Form.Iterator => {
+            return "an iterator producer or loop without an image plan (its consumer lanes and pass outline)"
+        }
         Form.InFormal => return "an `in` formal"
         Form.PlaceAssignment => return "an assignment through an index or operator"
         Form.Match => return "a `match` on an optional or unsupported subject"
@@ -287,6 +293,8 @@ struct CallTurn {
     args: checked::ExprRun,
     loc: ?checked::LocId,
     home: ?Repr,
+    // An iterator loop's call: the loop statement (`iterate.kova`).
+    iterate: ?checked::OccId = null,
 }
 
 enum LowerFrame {
@@ -485,6 +493,11 @@ enum LowerFrame {
     },
     // A value computed and dropped.
     Discard,
+    // A `yield` waiting for its value (`iterate.kova`).
+    Yield {
+        site: checked::OccId,
+        loc: checked::Loc,
+    },
     // An `if` chain waiting for condition `chain.at`.
     IfTest {
         chain: IfChain,
@@ -650,6 +663,11 @@ pub struct BodyLowering {
     loop_texts: List<LoopText> = List<LoopText>.new(),
     // A task record's publication callback: its record and result.
     publishing: ?TaskPublishing = null,
+    // An iterator body's consumer, and the pass this graph outlines
+    // (`iterate.kova`); `output` is the result home a return fills.
+    producer: ?Producer = null,
+    in_pass: ?checked::IteratorPass = null,
+    output: ?ValueId = null,
     verified: bool = false,
 }
 
@@ -755,11 +773,16 @@ fn (w: mut BodyLowering)->lower_prepared(
     let template: checked::Template = b.fact_rows().template(facts.template)
     // A concrete scalar optional or a String or slice view carries a checked
     // origin in its bytes, and a record view returns the address it names.
-    if template.signature.in_formal != null && !w->borrowing_result(m, plan, at) {
+    // A producer yields its views; only a returned one borrows the formal.
+    let yields: bool = template.signature.result_role == checked::ResultRole.Yielded
+    if template.signature.in_formal != null && !yields && !w->borrowing_result(m, plan, at) {
         return Form.InFormal.unsupported()
     }
     if row.anons.count != 0 && (!w.image_planned || plan.function == null) {
         return Form.Anonymous.unsupported()
+    }
+    if yields && !w.image_planned {
+        return Form.Iterator.unsupported()
     }
     if (
         plan.result == null
@@ -818,6 +841,9 @@ fn (w: mut BodyLowering)->clear_job() {
     w.loop = null
     w.loop_texts->clear()
     w.publishing = null
+    w.producer = null
+    w.in_pass = null
+    w.output = null
     w.graph->reset()
 }
 
@@ -854,6 +880,7 @@ fn (w: mut BodyLowering)->lower_body(
         }
         site += 1
     }
+    site += w.producer_lanes(m, body)
     if (
         plan.inputs.len() != site + 1
         || plan.inputs[site] != Lane.Ptr
@@ -882,6 +909,7 @@ fn (w: mut BodyLowering)->lower_body(
     }
     w.types.plan.settings.trace = plan.trace
     try w->reserve_cells(m, body, plan)
+    try w->begin_producer(m, body, site)
     let lexical: ?u32 = w.lexical
     if lexical != null {
         try w->bind_captures(m, body, plan, lexical)
@@ -907,7 +935,7 @@ fn (w: mut BodyLowering)->lower_body(
     }
     try cursor->finish(m.bodies, body, checked::ROOT)
     if w.graph.current != null {
-        if plan.result != null || plan.result_home != null {
+        if w.producer == null && (plan.result != null || plan.result_home != null) {
             // A body with a result leaves only through `return`.
             return LowerFault.BadFacts
         }
@@ -915,7 +943,7 @@ fn (w: mut BodyLowering)->lower_body(
             w.drop_site = body.end
         }
         try w->actions(m, body, checked::ROOT, checked::PointRole.ScopeEnd, plan, null)
-        w.graph->end(Term.Ret{ value: null })
+        w->end_fallthrough()
     }
     try w->verify_callable_graph(Signature{ inputs: u32(plan.inputs.len()), result: plan.result })
 }
@@ -1104,6 +1132,7 @@ fn (w: mut BodyLowering)->resume(
             return try w->pointer_resume(m, body, mut cursor, plan, frame, v)
         }
         LowerFrame.Try => return try w->try_finish(m, body, mut cursor, plan, frame.turn, v)
+        LowerFrame.Yield => try w->yield_value(m, body, frame.site, frame.loc, v, plan)
         LowerFrame.TakePart => {
             let value: Repr = try w->take_part(m, body, plan, frame.occurrence)
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, value)
@@ -2193,6 +2222,13 @@ fn (w: mut BodyLowering)->statement(
         }
         checked::Stmt.AdoptRun => try w->adopt_run(m, body, plan, at, stmt.destination, stmt.run)
         checked::Stmt.Call => try w->call(m, body, mut cursor, null, stmt.call, plan, targets)
+        checked::Stmt.Iterate => {
+            try w->iterate(m, body, mut cursor, at, stmt.iterate, plan, targets)
+        }
+        checked::Stmt.Yield => {
+            w.frames->push(LowerFrame.Yield{ site: at, loc: stmt.loc })
+            w.frames->push(LowerFrame.Expr{ expr: stmt.value, place: false })
+        }
         checked::Stmt.Spawn => {
             try w->spawn_start(m, body, mut cursor, at, stmt.spawn_, plan, targets)
         }
