@@ -1,3 +1,5 @@
+import c
+import kova_selfhost::host
 import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -308,20 +310,126 @@ pub fn (c: mut Engine)->engine_drops_cleanup(_: checked::Type) bool!BodyError {
 
 // zig: held.zig:holdsCleanup
 pub fn (c: mut Engine)->engine_holds_cleanup(t: checked::Type) bool!BodyError {
-    var seen = List<bool>.new()
+    var walk = EngineCleanupWalk{ .. }
     for _ in 0..<c.input.types.len() {
-        seen->push(false)
+        walk.seen->push(false)
     }
-    return try c->engine_runs_cleanup(t, mut seen, false)
+    return try c->engine_runs_cleanup(t, mut walk, false)
 }
 
+struct EngineCleanupWalk {
+    seen: List<bool> = List<bool>.new(),
+    answer: bool = false,
+    failure: ?BodyError = null,
+}
+
+struct EngineCleanupRequest {
+    type: checked::Type,
+    items: bool,
+}
+
+export fn engine_cleanup_continue(
+    c: mut Engine,
+    request: EngineCleanupRequest,
+    walk: mut EngineCleanupWalk,
+) {
+    let answer: bool!BodyError = c->engine_runs_cleanup(request.type, mut walk, request.items)
+    if answer.error != null {
+        walk.failure = answer.error
+    } else {
+        walk.answer = answer
+    }
+}
+
+#c(blocks)
 // zig: held.zig:runsCleanup
-pub fn (c: mut Engine)->engine_runs_cleanup(
-    _: checked::Type,
-    _: mut List<bool>,
-    _: bool,
+fn (c: mut Engine)->engine_runs_cleanup(
+    t: checked::Type,
+    walk: mut EngineCleanupWalk,
+    items: bool,
 ) bool!BodyError {
-    return c->unported("zig:held.zig:runsCleanup")
+    if host::stack_low() {
+        let request = EngineCleanupRequest{ type: t, items: items }
+        let err: i32 = c::kova_host_fresh_stack(engine_cleanup_continue, mut c, request, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return (
+            !items
+            && (
+                try c->engine_runs_cleanup(b.union_value(), mut walk, items)
+                || try c->engine_runs_cleanup(b.union_error(), mut walk, items)
+            )
+        )
+    }
+    let i: ?u32 = b.named_index()
+    if i == null || walk.seen[usize(i)] {
+        return false
+    }
+    walk.seen[usize(i)] = true
+    let d: u32 = try c->engine_held_decl(i)
+    let info: TypeRow = c.input.types.row(i)
+    let decl: String = c.input.types.row(d).name
+    if decl == SLICE_DECL {
+        return false
+    }
+    if (
+        items
+        && info.src.in_std()
+        && (
+            decl == "List"
+            || decl == "std::HandleMap"
+            || decl == "std::Mutex"
+            || decl == "std::ReadWriteMutex"
+        )
+    ) {
+        for j in 0..<info.args.len() {
+            let a: checked::Type = c.input.types.row(i).args[j]
+            if try c->engine_runs_cleanup(a, mut walk, items) {
+                return true
+            }
+        }
+        return false
+    }
+    if info.drops || info.param {
+        return true
+    }
+    for j in 0..<info.fields.len() {
+        let field: checked::Type = c.input.types.row(i).fields[j].type
+        if try c->engine_runs_cleanup(field, mut walk, items) {
+            return true
+        }
+    }
+    let variants: ?List<Variant> = c.input.types.row(i).variants
+    if variants != null {
+        for j in 0..<variants.len() {
+            let rows: ?List<Variant> = c.input.types.row(i).variants
+            if rows != null {
+                for k in 0..<rows[j].fields.len() {
+                    let current: ?List<Variant> = c.input.types.row(i).variants
+                    if current != null {
+                        let field: checked::Type = current[j].fields[k].type
+                        if try c->engine_runs_cleanup(field, mut walk, items) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+// zig: types.zig:decl
+fn (c: mut Engine)->engine_held_decl(_: u32) u32!BodyError {
+    return c->unported("zig:types.zig:decl")
 }
 
 // Test

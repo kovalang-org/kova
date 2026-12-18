@@ -557,17 +557,23 @@ pub fn (c: mut Engine)->engine_owns_judged_unjudged_expr(x: ast::ExprRef) !BodyE
 }
 
 // zig: moves.zig:closedInto
-pub fn (c: mut Engine)->engine_closed_into(_: String) bool!BodyError {
-    return c->unported("zig:moves.zig:closedInto")
+fn engine_closed_into(into: String) bool {
+    return into == "into `std::Sender<T>.close`" || into == "into `std::Receiver<T>.close`"
 }
 
 // zig: moves.zig:enderName
 pub fn (c: mut Engine)->engine_ender_name(
-    _: String,
-    _: ?EngineEnder,
-    _: checked::Type,
+    into: String,
+    ended: ?EngineEnder,
+    ty: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:moves.zig:enderName")
+    if engine_closed_into(into) {
+        return "close"
+    }
+    if ended != null && (try c->engine_used_up_of(ty)) != null {
+        return String.over(c.out.text(ended.name)).clone()
+    }
+    return null
 }
 
 // zig: moves.zig:save
@@ -1089,11 +1095,43 @@ fn (c: Engine).engine_past_error(w: checked::ExprId) checked::ExprId {
 
 // zig: moves.zig:unmarkedTake
 pub fn (c: mut Engine)->engine_unmarked_take(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: EngineSink,
+    x: ast::ExprRef,
+    t: checked::Type,
+    sink: EngineSink,
 ) !BodyError {
-    return c->unported("zig:moves.zig:unmarkedTake")
+    if try c->engine_classify_plain(t) == Plain.Unknown {
+        return
+    }
+    let text: String = c.engine_source(x)
+    var keep = ""
+    if sink.string_from {
+        let alternatives: String = try c->engine_string_over_alternatives(text)
+        keep = "; to keep `${text}`, ${alternatives}"
+    } else {
+        let into = String.over(c.out.text(sink.into)).clone()
+        if (try c->engine_ender_name(into, sink.ended, t)) == null {
+            let y: ?String = try c->engine_copy_of(text, t)
+            if y != null {
+                keep = "; to keep `${text}`, give a copy: `${y}`"
+            }
+        }
+    }
+    let written: String
+    if sink.receiver {
+        written = "(own ${text})"
+    } else {
+        written = "own ${text}"
+    }
+    let node: ast::Expr = c.file.arena.expr(x)
+    let message = "`${text}` is given away ${String.over(c.out.text(sink.into))} here, and can't be used after: a value is taken only where `own` stands before it"
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own written,
+        note: ", which gives up `${text}`; this does not copy it${keep}",
+        ..
+    }
+    try c->engine_report_edit(node.start, "own-missing", own message, own edit)
 }
 
 // zig: moves.zig:takeResultWhole
@@ -1449,8 +1487,18 @@ pub fn (c: mut Engine)->engine_slice_copy(
 }
 
 // zig: moves.zig:noCopy
-pub fn (c: mut Engine)->engine_no_copy(_: checked::Type) ?String!BodyError {
-    return c->unported("zig:moves.zig:noCopy")
+pub fn (c: mut Engine)->engine_no_copy(t: checked::Type) ?String!BodyError {
+    if t == checked::ERR {
+        return null
+    }
+    let u: ?checked::Type = try c->engine_uncloned(t)
+    if u == null {
+        return null
+    }
+    if u == t.base() {
+        return "${diag::an(c.engine_tn(u))} has no copy"
+    }
+    return "${diag::an(c.engine_tn(t))} holds ${diag::an(c.engine_tn(u))}, which has no copy"
 }
 
 // zig: moves.zig:either
