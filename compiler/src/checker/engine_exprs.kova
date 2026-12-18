@@ -1,5 +1,4 @@
 import std::math
-import kova_selfhost::std_assets
 import kova_selfhost::lexer
 import kova_selfhost::parser
 import kova_selfhost::diag
@@ -28,7 +27,7 @@ fn (c: mut Engine)->engine_expr_any_inner(
     want: ?checked::Type,
 ) checked::ExprId!BodyError {
     let outer: ?ast::ExprRef = c.ctx.outermost
-    let operation: bool = try c.engine_is_operation(e)
+    let operation: bool = try c->engine_is_operation(e)
     if operation {
         c.ctx.outermost = outer ?? e
     } else {
@@ -218,21 +217,15 @@ pub fn (c: mut Engine)->engine_visible(i: EngineSignature) bool!BodyError {
     if c.input.scope.is_test_file {
         return true
     }
-    let sig: ?Callee = c.signature_callee(i)
-    if sig == null {
-        return c->missing_callee(i)
-    }
-    return !sig.access.in_test_file
+    let sig: SignatureRow = try c->signature_declaration(i)
+    return !sig.callee.access.in_test_file
 }
 
 // zig: exprs.zig:reaches
 pub fn (c: mut Engine)->engine_reaches(i: EngineSignature) bool!BodyError {
-    let sig: ?Callee = c.signature_callee(i)
-    if sig == null {
-        return c->missing_callee(i)
-    }
-    let access: MemberAccess = sig.access
-    let kind: SignatureKind = sig.kind
+    let sig: SignatureRow = try c->signature_declaration(i)
+    let access: MemberAccess = sig.callee.access
+    let kind: SignatureKind = sig.callee.kind
     return (
         try c->engine_visible(i)
         && (
@@ -256,12 +249,12 @@ pub fn (c: mut Engine)->engine_private_fn(_: u32, _: EngineSignature) !BodyError
 
 // zig: exprs.zig:constOf
 pub fn (c: mut Engine)->engine_const_of(e: ast::ExprRef) ?u32!BodyError {
-    var root: ast::ExprRef = e.strip_parens(c.file.arena)
+    var root: ast::ExprRef = parser::strip_parens(e, c.file.arena)
     for {
         let k: ast::ExprKind = c.file.arena.expr(root).kind
         match k {
-            ast::ExprKind.Field => root = k.object.strip_parens(c.file.arena)
-            ast::ExprKind.Index => root = k.object.strip_parens(c.file.arena)
+            ast::ExprKind.Field => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Index => root = parser::strip_parens(k.object, c.file.arena)
             ast::ExprKind.Name => {
                 let name: String = c.src.spelling(k.text)
                 if c.engine_find_local(name) != null {
@@ -895,11 +888,9 @@ pub fn (c: mut Engine)->engine_fold_step(
         }
         _ => {
             if types.needed != null && open {
-                for p in c.out.type_run(c.ctx.field_scope) {
-                    if (
-                        c.input.types.mentions_parameter(t, p)
-                        && c.input.types.numeric_bounds(p) == 0
-                    ) {
+                for i in 0..<c.out.type_run(c.ctx.field_scope).len() {
+                    let p: checked::Type = c.out.type_run(c.ctx.field_scope)[i]
+                    if c.input.types.mentions_parameter(t, p) && (try c->engine_set_of(p)) == 0 {
                         return EngineFolded.Deferred{ param: p }
                     }
                 }
@@ -960,7 +951,8 @@ pub fn (c: mut Engine)->engine_int_overflow(e: ast::ExprRef, v: checked::ExprId)
         }
         _ => return false
     }
-    if !c.input.types.integer_type(c.out.expr(v).type) {
+    let operand_type: checked::Type = c.out.expr(v).type
+    if !try c->engine_is_int(operand_type) {
         return false
     }
     let errors: usize = c.diags.items.len()
@@ -1323,9 +1315,7 @@ pub fn (c: Engine).engine_loc_offset(site: checked::Loc) u32!BodyError {
 
 // zig: exprs.zig:hidden
 pub fn (c: mut Engine)->engine_hidden(s: u32) bool!BodyError {
-    if c.input.types->demand(s) == null {
-        return BodyError.PrefixDamage
-    }
+    c.input.types->demand(s)
     let info: TypeRow = c.input.types.row(s)
     if (
         info.variants != null
@@ -1393,7 +1383,7 @@ pub fn (c: mut Engine)->engine_literal_default(e: ast::ExprRef) ?checked::Type!B
     ) {
         return null
     }
-    let x: ast::ExprRef = e.strip_parens(c.file.arena)
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
     let k: ast::ExprKind = c.file.arena.expr(x).kind
     match k {
         ast::ExprKind.ArrayLit => {
@@ -1415,7 +1405,7 @@ pub fn (c: mut Engine)->engine_defaulted_fix(
     e: ast::ExprRef,
     to: checked::Type,
 ) ?EngineFix!BodyError {
-    let k: ast::ExprKind = c.file.arena.expr(e.strip_parens(c.file.arena)).kind
+    let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind
     let i: ?u32
     match k {
         ast::ExprKind.Name => i = c.engine_find_local(c.src.spelling(k.text))
@@ -1441,24 +1431,27 @@ pub fn (c: mut Engine)->engine_defaulted_fix(
     if local.type == checked::TYPE_F64 {
         item = to
     } else {
-        let slice: ?checked::Type = c.input.types.slice_item(to)
+        let slice: ?checked::Type = c.engine_slice_item(to)
         if slice != null {
             item = slice
         } else {
-            let array: ?checked::Type = c.input.types.array_item(to)
-            if (
-                array == null
-                || c.input.types.row(to.named_index() ?? 0).array
-                    != c.input.types.row(local.type.named_index() ?? 0).array
-            ) {
+            let array: ?EngineTypesArrayOf = c.engine_array_of(to)
+            if array == null {
                 return null
             }
-            item = array
+            let original: ?EngineTypesArrayOf = c.engine_array_of(local.type)
+            if original == null {
+                panic("a defaulted non-scalar float literal is an array")
+            }
+            if array.len != original.len {
+                return null
+            }
+            item = array.item
         }
     }
     if (
         item == checked::TYPE_F64
-        || !(item == checked::TYPE_F32 || try c.engine_is_float_param(item))
+        || !(item == checked::TYPE_F32 || ((try c->engine_set_of(item)) & FLOAT_BOUND) != 0)
     ) {
         return null
     }
@@ -1596,9 +1589,7 @@ pub fn (c: mut Engine)->engine_expr_of_scoped(
             c->engine_report(start, "type-mismatch", own message, own fix)
             return c->engine_err_expr()
         }
-        if (
-            w.is_optional() && (w.item().is_number() || c.input.types.numeric_bounds(w.item()) != 0)
-        ) {
+        if w.is_optional() && (w.item().is_number() || (try c->engine_set_of(w.item())) != 0) {
             let value: checked::ExprId = try c->engine_expr(e, w.item())
             return try c->coerce(value, w)
         }
@@ -1702,7 +1693,7 @@ pub fn (c: mut Engine)->engine_expr_of_scoped(
                 _ => {}
             }
         }
-        if !w.is_number() && c.input.types.numeric_bounds(w) == 0 {
+        if !w.is_number() && (try c->engine_set_of(w)) == 0 {
             let fix: String
             if w == checked::BOOL {
                 fix = "write `true` or `false`"
@@ -1767,7 +1758,7 @@ pub fn (c: mut Engine)->engine_expr_of_scoped(
             if want == null {
                 panic("integer literal without a type")
             }
-            let bounds: u8 = c.input.types.numeric_bounds(want)
+            let bounds: u8 = try c->engine_set_of(want)
             if bounds != 0 {
                 return try c->engine_numeric_literal(e, want, bounds)
             }
@@ -1800,7 +1791,7 @@ pub fn (c: mut Engine)->engine_expr_of_scoped(
             if want == null {
                 panic("float literal without a type")
             }
-            let bounds: u8 = c.input.types.numeric_bounds(want)
+            let bounds: u8 = try c->engine_set_of(want)
             if bounds != 0 {
                 return try c->engine_numeric_literal(e, want, bounds)
             }
@@ -1967,7 +1958,7 @@ pub fn (c: mut Engine)->engine_expr_of_scoped(
                 } else if c.input.types.row(id).variants != null {
                     let example: String = try c->engine_literal_example(ty)
                     fix = "a value of an enum is one of its variants, as in `${example}`"
-                } else if c.input.types.row(id).array != null || try c->engine_hidden(id) {
+                } else if c.engine_array_of(ty) != null || try c->engine_hidden(id) {
                     let example: String = try c->engine_literal_example(ty)
                     fix = "make a value with a call, as in `${example}`"
                 } else {
@@ -2631,7 +2622,7 @@ pub fn (c: mut Engine)->engine_spread_length(e: ast::ExprRef) bool!BodyError {
     let object: ast::ExprRef
     match f {
         ast::ExprKind.Field => {
-            object = f.object.strip_parens(c.file.arena)
+            object = parser::strip_parens(f.object, c.file.arena)
             if f.name.text(c.src) != "length" {
                 return false
             }
@@ -2870,12 +2861,11 @@ pub fn (c: mut Engine)->engine_call_value(
         let start: u32 = c.file.arena.expr(e).start
         let in_std: bool
         if call.through == null {
-            let sig: EngineSignature = try c->engine_signature_at(call.func)
-            let signature: ?Callee = c.signature_callee(sig)
-            if signature == null {
-                return c->missing_callee(sig)
+            let signature: SignatureRow!RowError = c.input.sig_at(call.func)
+            if signature.error != null {
+                return BodyError.PrefixDamage
             }
-            in_std = signature.access.src.in_std()
+            in_std = signature.callee.access.src.in_std()
         } else {
             in_std = false
         }
@@ -2887,7 +2877,7 @@ pub fn (c: mut Engine)->engine_call_value(
                 let k: ast::ExprKind = node.kind
                 match k {
                     ast::ExprKind.Try => {
-                        if k.value.strip_parens(c.file.arena) == e {
+                        if parser::strip_parens(k.value, c.file.arena) == e {
                             let edit = EngineEdit{
                                 start: node.start,
                                 end: node.end,
@@ -2967,11 +2957,8 @@ pub fn (c: mut Engine)->engine_empty_test(
     t: checked::Type,
     empty: bool,
 ) ?String!BodyError {
-    if t != checked::STRING {
-        let i: ?u32 = t.named_index()
-        if i == null || c.input.types.list_fields(c.input.types.row(i), false) == null {
-            return null
-        }
+    if t != checked::STRING && c.engine_types_list_of(t) == null {
+        return null
     }
     let receiver: String = try c->engine_receiver_text(e)
     if empty {
@@ -2988,7 +2975,7 @@ pub fn (c: mut Engine)->engine_guard_fix(_: ast::ExprRef, _: [2]String) String!B
 // zig: exprs.zig:receiverText
 pub fn (c: mut Engine)->engine_receiver_text(e: ast::ExprRef) String!BodyError {
     let x: String = try c->engine_text(e)
-    match c.file.arena.expr(e.strip_parens(c.file.arena)).kind {
+    match c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind {
         ast::ExprKind.Unary, ast::ExprKind.Binary, ast::ExprKind.Try => return "(${x})"
         _ => return x
     }
@@ -2997,7 +2984,7 @@ pub fn (c: mut Engine)->engine_receiver_text(e: ast::ExprRef) String!BodyError {
 // zig: exprs.zig:defaultSide
 pub fn (c: mut Engine)->engine_default_side(e: ast::ExprRef) String!BodyError {
     let x: String = try c->engine_text(e)
-    match c.file.arena.expr(e.strip_parens(c.file.arena)).kind {
+    match c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind {
         ast::ExprKind.Binary => return "(${x})"
         _ => return x
     }
@@ -3061,7 +3048,7 @@ pub fn (c: mut Engine)->engine_arg_alone_type(a: ast::ExprRef) checked::Type!Bod
 
 // zig: exprs.zig:argAloneValue
 pub fn (c: mut Engine)->engine_arg_alone_value(a: ast::ExprRef) checked::ExprId!BodyError {
-    match c.file.arena.expr(a.strip_parens(c.file.arena)).kind {
+    match c.file.arena.expr(parser::strip_parens(a, c.file.arena)).kind {
         ast::ExprKind.Anon => return c->engine_err_expr()
         _ => {}
     }
@@ -3300,14 +3287,5 @@ pub fn (c: mut Engine)->engine_fits_field(
 }
 
 fn (c: Engine).engine_any_operators() bool!BodyError {
-    let prefix: ?Prefix = c.input.types.installed()
-    var any: bool = c.input.operators.len() != 0
-    if !any && prefix != null {
-        let count: usize!RowError = prefix.count(std_assets::PrefixSection.Operators)
-        if count.error != null {
-            return BodyError.PrefixDamage
-        }
-        any = count != 0
-    }
-    return any
+    return try c.engine_has_declared_operators()
 }

@@ -5,7 +5,7 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 
 // zig: floats.zig:isOperation
-pub fn (c: Engine).engine_is_operation(e: ast::ExprRef) bool!BodyError {
+pub fn (c: mut Engine)->engine_is_operation(e: ast::ExprRef) bool!BodyError {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
     match k {
         ast::ExprKind.Paren => return true
@@ -26,7 +26,7 @@ pub fn (c: Engine).engine_is_operation(e: ast::ExprRef) bool!BodyError {
             if param == null {
                 return false
             }
-            return try c.engine_is_float_param(param)
+            return try c->engine_is_float_param(param)
         }
         _ => return false
     }
@@ -140,7 +140,7 @@ pub fn (c: mut Engine)->engine_scan_operand(
             }
         }
         ast::ExprKind.Call => {
-            if !(try c.engine_is_operation(x)) {
+            if !(try c->engine_is_operation(x)) {
                 return false
             }
             let arg: ast::ExprRef = c.file.arena.operands.get(k.args)[0]
@@ -190,7 +190,7 @@ pub fn (c: mut Engine)->engine_check_failure(
     target: checked::Type,
     widths: mut EngineWidths,
 ) ?EngineFailure!BodyError {
-    let to: checked::Type = try c.engine_widths_resolve(mut widths, target)
+    let to: checked::Type = try c->engine_widths_resolve(mut widths, target)
     let o: ?EngineFloatValue = try c->engine_floats_value(probe.source, probe.checked, mut widths)
     if o == null {
         return null
@@ -231,7 +231,7 @@ pub fn (c: mut Engine)->engine_check_report(
     t: checked::Type,
     bare: bool,
 ) bool!BodyError {
-    if !(try c.engine_is_float(t)) {
+    if !(try c->engine_is_float(t)) {
         return false
     }
     var widths = EngineWidths{ .. }
@@ -312,12 +312,13 @@ pub fn (c: mut Engine)->engine_check_report(
 
 // zig: floats.zig:Check.atWidths
 pub fn (c: mut Engine)->engine_check_at_widths(
-    _: EngineCheck,
-    _: checked::Type,
-    _: mut EngineWidths,
-    _: u8,
+    probe: EngineCheck,
+    t: checked::Type,
+    widths: mut EngineWidths,
+    bits: u8,
 ) ?EngineFailure!BodyError {
-    return c->unported("zig:floats.zig:Check.atWidths")
+    widths.bits = bits
+    return try c->engine_check_failure(probe, t, mut widths)
 }
 
 // zig: floats.zig:Check.agrees
@@ -334,11 +335,11 @@ fn (w: EngineWidths).engine_widths_width(i: u8) checked::Type {
 }
 
 // zig: floats.zig:Widths.resolve
-pub fn (c: Engine).engine_widths_resolve(
+pub fn (c: mut Engine)->engine_widths_resolve(
     w: mut EngineWidths,
     t: checked::Type,
 ) checked::Type!BodyError {
-    if !try c.engine_is_float_param(t) {
+    if !try c->engine_is_float_param(t) {
         return t
     }
     for i in 0..<w.params.len() {
@@ -374,10 +375,8 @@ pub fn (c: mut Engine)->engine_not_finite(
 }
 
 struct EngineFloatRunStep {
-    op: ast::BinOp,
-    type: checked::Type,
-    rhs: ast::ExprRef,
-    checked_rhs: checked::ExprId,
+    side: ast::ExprRef,
+    value: checked::ExprId,
 }
 
 // zig: floats.zig:valueOfRun
@@ -420,8 +419,8 @@ pub fn (c: mut Engine)->engine_value_of_run(
                         if r == null {
                             return null
                         }
-                        let t: checked::Type = try c.engine_widths_resolve(mut widths, row.type)
-                        return try c->engine_operate(k.op, t, l, r)
+                        let t: checked::Type = try c->engine_widths_resolve(mut widths, row.type)
+                        return try c.engine_operate(k.op, t, l, r)
                     }
                 }
                 _ => panic("expected a checked binary expression")
@@ -429,55 +428,75 @@ pub fn (c: mut Engine)->engine_value_of_run(
         }
         _ => panic("expected a written binary expression")
     }
-    var run = List<EngineFloatRunStep>.new()
-    var side: ast::ExprRef = x
-    var value: checked::ExprId = v
+    // List growth cannot report allocation failure here. Keep a bounded window
+    // on the stack instead. Rewalk only links, never an already evaluated operand.
+    let root = EngineFloatRunStep{ side: x, value: v }
+    var run = [64]EngineFloatRunStep.filled(root)
+    var stop: ?ast::ExprRef = null
+    var l: ?EngineFloatValue = null
     for {
-        let written: ast::ExprKind = c.file.arena.expr(side).kind
-        let checked_side: checked::Expr = c.out.expr(value)
-        match written {
-            ast::ExprKind.Binary => {
-                match checked_side.kind {
-                    checked::ExprKind.Binary => {
-                        run->push(
-                            EngineFloatRunStep{
-                                op: written.op,
-                                type: checked_side.type,
-                                rhs: written.rhs,
-                                checked_rhs: checked_side.kind.rhs,
-                            },
-                        )
-                        side = parser::strip_parens(written.lhs, c.file.arena)
-                        value = checked_side.kind.lhs
+        var node: EngineFloatRunStep = root
+        var count: usize = 0
+        for node.side != stop {
+            let written: ast::ExprKind = c.file.arena.expr(node.side).kind
+            let value: checked::ExprKind = c.out.expr(node.value).kind
+            match written {
+                ast::ExprKind.Binary => {
+                    match value {
+                        checked::ExprKind.Binary => {
+                            run[count % run.len()] = node
+                            count += 1
+                            node.side = parser::strip_parens(written.lhs, c.file.arena)
+                            node.value = value.lhs
+                        }
+                        _ => break
                     }
-                    _ => break
                 }
+                _ => break
             }
-            _ => break
+        }
+        if stop == null {
+            l = try c->engine_floats_value(node.side, node.value, mut widths)
+        }
+        var left: usize = run.len()
+        for count > 0 && left > 0 {
+            if l == null {
+                return null
+            }
+            count -= 1
+            left -= 1
+            let part: EngineFloatRunStep = run[count % run.len()]
+            stop = part.side
+            let written: ast::ExprKind = c.file.arena.expr(part.side).kind
+            let value: checked::Expr = c.out.expr(part.value)
+            match written {
+                ast::ExprKind.Binary => {
+                    match value.kind {
+                        checked::ExprKind.Binary => {
+                            let r: ?EngineFloatValue = try c->engine_floats_value(
+                                written.rhs,
+                                value.kind.rhs,
+                                mut widths,
+                            )
+                            if r == null {
+                                return null
+                            }
+                            let t: checked::Type = try c->engine_widths_resolve(
+                                mut widths,
+                                value.type,
+                            )
+                            l = try c.engine_operate(written.op, t, l, r)
+                        }
+                        _ => panic("expected a checked binary expression")
+                    }
+                }
+                _ => panic("expected a written binary expression")
+            }
+        }
+        if count == 0 || l == null {
+            return l
         }
     }
-    let start: ?EngineFloatValue = try c->engine_floats_value(side, value, mut widths)
-    if start == null {
-        return null
-    }
-    var l: EngineFloatValue = start
-    for let step = run->pop() {
-        let r: ?EngineFloatValue = try c->engine_floats_value(
-            step.rhs,
-            step.checked_rhs,
-            mut widths,
-        )
-        if r == null {
-            return null
-        }
-        let t: checked::Type = try c.engine_widths_resolve(mut widths, step.type)
-        let next: ?EngineFloatValue = try c->engine_operate(step.op, t, l, r)
-        if next == null {
-            return null
-        }
-        l = next
-    }
-    return l
 }
 
 // zig: floats.zig:value
@@ -503,17 +522,17 @@ pub fn (c: mut Engine)->engine_floats_value(
     match k {
         ast::ExprKind.Int => {
             if k.c == null {
-                return try c.engine_known(v, mut widths)
+                return try c->engine_known(v, mut widths)
             }
         }
         ast::ExprKind.Float => {
             if k.c == null {
-                return try c.engine_known(v, mut widths)
+                return try c->engine_known(v, mut widths)
             }
         }
         ast::ExprKind.Name, ast::ExprKind.PathCall => {
             if (try c->engine_const_of(x)) != null {
-                return try c.engine_known(v, mut widths)
+                return try c->engine_known(v, mut widths)
             }
         }
         ast::ExprKind.Field => {
@@ -521,10 +540,10 @@ pub fn (c: mut Engine)->engine_floats_value(
             match object {
                 ast::ExprKind.Name => {
                     if checked::Type.from_name(c.src.spelling(object.text)) != null {
-                        return try c.engine_known(v, mut widths)
+                        return try c->engine_known(v, mut widths)
                     }
                     match row.kind {
-                        checked::ExprKind.TypeConstant => return try c.engine_known(v, mut widths)
+                        checked::ExprKind.TypeConstant => return try c->engine_known(v, mut widths)
                         _ => {}
                     }
                 }
@@ -548,11 +567,7 @@ pub fn (c: mut Engine)->engine_floats_value(
                                 return EngineFloatValue.Float{ value: -operand.value }
                             }
                             EngineFloatValue.Int => {
-                                let negated: Exact = -operand.value
-                                let bits: checked::Int128 = negated.bits()
-                                let high: u64 = 0 -% u64(negated.negative)
-                                let n = EngineI256{ limbs: [bits.low, bits.high, high, high] }
-                                return try c->engine_floats_fits(n, row.type)
+                                return (-operand.value).engine_floats_fits(row.type)
                             }
                         }
                     }
@@ -567,7 +582,7 @@ pub fn (c: mut Engine)->engine_floats_value(
             }
         }
         ast::ExprKind.Call => {
-            if try c.engine_is_operation(x) {
+            if try c->engine_is_operation(x) {
                 let arg: ast::ExprRef = c.file.arena.operands.get(k.args)[0]
                 match row.kind {
                     checked::ExprKind.Convert => {
@@ -579,7 +594,7 @@ pub fn (c: mut Engine)->engine_floats_value(
                         if operand == null {
                             return null
                         }
-                        let t: checked::Type = try c.engine_widths_resolve(mut widths, row.type)
+                        let t: checked::Type = try c->engine_widths_resolve(mut widths, row.type)
                         return try c->engine_convert(operand, t)
                     }
                     // The conversion's literal already has its type.
@@ -593,12 +608,12 @@ pub fn (c: mut Engine)->engine_floats_value(
 }
 
 // zig: floats.zig:known
-pub fn (c: Engine).engine_known(
+pub fn (c: mut Engine)->engine_known(
     v: checked::ExprId,
     widths: mut EngineWidths,
 ) ?EngineFloatValue!BodyError {
     let row: checked::Expr = c.out.expr(v)
-    let t: checked::Type = try c.engine_widths_resolve(mut widths, row.type)
+    let t: checked::Type = try c->engine_widths_resolve(mut widths, row.type)
     let k: checked::ExprKind = row.kind
     match k {
         checked::ExprKind.Int => {
@@ -664,31 +679,81 @@ pub fn (c: Engine).engine_known(
 }
 
 // zig: floats.zig:isFloat
-pub fn (c: Engine).engine_is_float(t: checked::Type) bool!BodyError {
-    return t.is_float() || (try c.engine_is_float_param(t))
+pub fn (c: mut Engine)->engine_is_float(t: checked::Type) bool!BodyError {
+    return t.is_float() || (try c->engine_is_float_param(t))
 }
 
 // zig: floats.zig:isFloatParam
-pub fn (c: Engine).engine_is_float_param(t: checked::Type) bool!BodyError {
-    return (c.input.types.numeric_bounds(t) & FLOAT_BOUND) != 0
+pub fn (c: mut Engine)->engine_is_float_param(t: checked::Type) bool!BodyError {
+    return ((try c->engine_set_of(t)) & FLOAT_BOUND) != 0
 }
 
 // zig: floats.zig:fits
-pub fn (c: mut Engine)->engine_floats_fits(
-    _: EngineI256,
-    _: checked::Type,
-) ?EngineFloatValue!BodyError {
-    return c->unported("zig:floats.zig:fits")
+fn (n: Exact).engine_floats_fits(t: checked::Type) ?EngineFloatValue {
+    if t.is_int() && n >= Exact.of_bound(t.min()) && n <= Exact.of_bound(t.max()) {
+        return EngineFloatValue.Int{ value: n }
+    }
+    return null
 }
 
 // zig: floats.zig:operate
-pub fn (c: mut Engine)->engine_operate(
-    _: ast::BinOp,
-    _: checked::Type,
-    _: EngineFloatValue,
-    _: EngineFloatValue,
+fn (c: Engine).engine_operate(
+    op: ast::BinOp,
+    t: checked::Type,
+    l: EngineFloatValue,
+    r: EngineFloatValue,
 ) ?EngineFloatValue!BodyError {
-    return c->unported("zig:floats.zig:operate")
+    if t.is_float() {
+        let x: f64
+        let y: f64
+        match l {
+            EngineFloatValue.Float => x = l.value
+            _ => return null
+        }
+        match r {
+            EngineFloatValue.Float => y = r.value
+            _ => return null
+        }
+        match op {
+            ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul, ast::BinOp.Div, ast::BinOp.Rem => {}
+            _ => return null
+        }
+        return EngineFloatValue.Float{ value: try c.engine_float_op(t, op, x, y) }
+    }
+    let a: Exact
+    let b: Exact
+    match l {
+        EngineFloatValue.Int => a = l.value
+        _ => return null
+    }
+    match r {
+        EngineFloatValue.Int => b = r.value
+        _ => return null
+    }
+    // Any magnitude too large for Exact is also outside every integer type.
+    let n: ?Exact
+    match op {
+        ast::BinOp.Add => n = a.plus(b)
+        ast::BinOp.Sub => n = a.plus(-b)
+        ast::BinOp.Mul => n = a.times(b)
+        ast::BinOp.Div => {
+            if b.is_zero() {
+                return null
+            }
+            n = a.quotient(b)
+        }
+        ast::BinOp.Rem => {
+            if b.is_zero() {
+                return null
+            }
+            n = a.remainder(b)
+        }
+        _ => return null
+    }
+    if n == null {
+        return null
+    }
+    return n.engine_floats_fits(t)
 }
 
 // zig: floats.zig:convert
@@ -728,7 +793,7 @@ pub fn (c: mut Engine)->engine_nan_test(
     rv: checked::ExprId,
     t: checked::Type,
 ) bool!BodyError {
-    if !try c.engine_is_float(t) {
+    if !try c->engine_is_float(t) {
         return false
     }
     let truth: String
@@ -784,8 +849,8 @@ pub fn (c: mut Engine)->engine_same_place(a: ast::ExprRef, b: ast::ExprRef) bool
     var left: ast::ExprRef = a
     var right: ast::ExprRef = b
     for {
-        let x: ast::ExprKind = c.file.arena.expr(left.strip_parens(c.file.arena)).kind
-        let y: ast::ExprKind = c.file.arena.expr(right.strip_parens(c.file.arena)).kind
+        let x: ast::ExprKind = c.file.arena.expr(parser::strip_parens(left, c.file.arena)).kind
+        let y: ast::ExprKind = c.file.arena.expr(parser::strip_parens(right, c.file.arena)).kind
         match x {
             ast::ExprKind.Name => {
                 match y {

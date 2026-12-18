@@ -5,9 +5,21 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
+const ENGINE_NUMERICS: [4]EngineNumeric = [
+    EngineNumeric.Number,
+    EngineNumeric.Integer,
+    EngineNumeric.Float,
+    EngineNumeric.Signed,
+]
+
 // zig: numeric.zig:Numeric.name
-pub fn (c: mut Engine)->engine_numeric_name(_: EngineNumeric) String!BodyError {
-    return c->unported("zig:numeric.zig:Numeric.name")
+fn (n: EngineNumeric).engine_numeric_name() String {
+    match n {
+        EngineNumeric.Number => return "std::Number"
+        EngineNumeric.Integer => return "std::Integer"
+        EngineNumeric.Float => return "std::Float"
+        EngineNumeric.Signed => return "std::Signed"
+    }
 }
 
 // zig: numeric.zig:Numeric.of
@@ -32,13 +44,7 @@ fn (n: EngineNumeric).engine_numeric_meets(t: checked::Type) bool {
 
 // zig: numeric.zig:admits
 pub fn (_: Engine).engine_admits(s: u8, t: checked::Type) bool {
-    let constraints: [_]EngineNumeric = [
-        EngineNumeric.Number,
-        EngineNumeric.Integer,
-        EngineNumeric.Float,
-        EngineNumeric.Signed,
-    ]
-    for i, n in constraints {
+    for i, n in ENGINE_NUMERICS {
         if (s & (1 << u8(i))) != 0 && !n.engine_numeric_meets(t) {
             return false
         }
@@ -47,8 +53,18 @@ pub fn (_: Engine).engine_admits(s: u8, t: checked::Type) bool {
 }
 
 // zig: numeric.zig:setOf
-pub fn (c: mut Engine)->engine_set_of(_: checked::Type) u8!BodyError {
-    return c->unported("zig:numeric.zig:setOf")
+pub fn (c: mut Engine)->engine_set_of(t: checked::Type) u8!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return 0
+    }
+    // The installed part of the type table is decoded on first read.
+    c.input.types->demand(i)
+    let row: TypeRow = c.input.types.row(i)
+    if row.param {
+        return row.numeric
+    }
+    return 0
 }
 
 // zig: numeric.zig:reduced
@@ -72,27 +88,44 @@ pub fn (c: mut Engine)->engine_integer_of(_: u8) String!BodyError {
 }
 
 // zig: numeric.zig:spelled
-pub fn (c: mut Engine)->engine_spelled(_: u8) String!BodyError {
-    return c->unported("zig:numeric.zig:spelled")
+pub fn (_: mut Engine)->engine_spelled(s: u8) String!BodyError {
+    return engine_spelled_in(s)
 }
 
 // zig: numeric.zig:spelledIn
-pub fn (c: mut Engine)->engine_spelled_in(_: u8) String!BodyError {
-    return c->unported("zig:numeric.zig:spelledIn")
+fn engine_spelled_in(s: u8) String {
+    var text: String = ""
+    for i, n in ENGINE_NUMERICS {
+        if (s & (1 << u8(i))) != 0 {
+            if text != "" {
+                text->append(" & ")
+            }
+            text->append(n.engine_numeric_name())
+        }
+    }
+    return text
 }
 
 // zig: numeric.zig:hashFix
-pub fn (c: mut Engine)->engine_hash_fix(
-    _: diag::DiagnosticList,
-    _: u8,
-    _: String,
-) String!BodyError {
+pub fn (c: mut Engine)->engine_hash_fix(_: u8, _: String) String!BodyError {
     return c->unported("zig:numeric.zig:hashFix")
 }
 
 // zig: numeric.zig:Grant.ofOp
-pub fn (c: mut Engine)->engine_grant_of_op(_: ast::BinOp) ?EngineGrantKey!BodyError {
-    return c->unported("zig:numeric.zig:Grant.ofOp")
+pub fn (_: mut Engine)->engine_grant_of_op(op: ast::BinOp) ?EngineGrantKey!BodyError {
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => return EngineGrantKey.Arithmetic
+        ast::BinOp.Div, ast::BinOp.Rem => return EngineGrantKey.Divide
+        ast::BinOp.AddWrap,
+        ast::BinOp.SubWrap,
+        ast::BinOp.MulWrap,
+        ast::BinOp.BitAnd,
+        ast::BinOp.BitOr,
+        ast::BinOp.BitXor,
+        ast::BinOp.Shl,
+        ast::BinOp.Shr => return EngineGrantKey.Bits
+        _ => return null
+    }
 }
 
 // zig: numeric.zig:Grant.ofConstant
@@ -129,12 +162,20 @@ pub fn (c: mut Engine)->engine_is_int(t: checked::Type) bool!BodyError {
         return true
     }
     let s: u8 = try c->engine_set_of(t)
-    return try c->engine_granted(s, EngineGrantKey.Integer)
+    return engine_granted(s, EngineGrantKey.Integer)
 }
 
 // zig: numeric.zig:granted
-pub fn (c: mut Engine)->engine_granted(_: u8, _: EngineGrantKey) bool!BodyError {
-    return c->unported("zig:numeric.zig:granted")
+fn engine_granted(s: u8, g: EngineGrantKey) bool {
+    match g {
+        EngineGrantKey.Arithmetic => return s != 0
+        EngineGrantKey.Divide, EngineGrantKey.Convert, EngineGrantKey.Max => {
+            return (s & (INTEGER_BOUND | FLOAT_BOUND)) != 0
+        }
+        EngineGrantKey.Bits, EngineGrantKey.Integer => return (s & INTEGER_BOUND) != 0
+        EngineGrantKey.Float => return (s & FLOAT_BOUND) != 0
+        EngineGrantKey.Negate => return (s & (SIGNED_BOUND | FLOAT_BOUND)) != 0
+    }
 }
 
 // zig: numeric.zig:grantOk
@@ -146,7 +187,7 @@ pub fn (c: mut Engine)->engine_grant_ok(
     t: checked::Type,
 ) bool!BodyError {
     let s: u8 = try c->engine_set_of(t)
-    if try c->engine_granted(s, g) {
+    if engine_granted(s, g) {
         return true
     }
     let p: String = c.engine_tn(t)
@@ -352,7 +393,7 @@ pub fn (c: mut Engine)->engine_meets_all(s: u8, a: checked::Type) bool!BodyError
         return false
     }
     for k in 0..<(checked::INTEGERS.len() + checked::FLOATS.len()) {
-        let t: checked::Type = builtin_number(k)
+        let t: checked::Type = checked::Type.of_word(u64(k))
         if (c.engine_admits(theirs, t)) && !c.engine_admits(s, t) {
             return false
         }
@@ -367,14 +408,84 @@ pub fn (c: mut Engine)->engine_numeric_example_type(_: u8) ?checked::Type!BodyEr
 
 // zig: numeric.zig:unmet
 pub fn (c: mut Engine)->engine_numeric_unmet(
-    _: u8,
-    _: String,
-    _: String,
-    _: checked::Type,
-    _: String,
-    _: String,
+    s: u8,
+    of: String,
+    param: String,
+    a: checked::Type,
+    a_name: String,
+    arg_is: String,
 ) EngineNumericUnmet!BodyError {
-    return c->unported("zig:numeric.zig:unmet")
+    // The first built-in words are the integers followed by the floats.
+    let count: usize = checked::INTEGERS.len() + checked::FLOATS.len()
+    var n: usize = 0
+    for i in 0..<count {
+        if c.engine_admits(s, checked::Type.of_word(u64(i))) {
+            n += 1
+        }
+    }
+    var list: String = ""
+    if n == checked::INTEGERS.len() {
+        list = "an integer type"
+    } else if n > checked::INTEGERS.len() {
+        list = "a number type"
+    } else {
+        var k: usize = 0
+        for i in 0..<count {
+            if c.engine_admits(s, checked::Type.of_word(u64(i))) {
+                k += 1
+                if k != 1 {
+                    if k == n {
+                        list->append(" or ")
+                    } else {
+                        list->append(", ")
+                    }
+                }
+                list->append("`${checked::BUILTIN_NAMES[i]}`")
+            }
+        }
+    }
+    let example: checked::Type = (try c->engine_numeric_example_type(s)) ?? checked::TYPE_F64
+    let name: String = checked::BUILTIN_NAMES[usize(example.word())]
+    let now: String = engine_spelled_in(s)
+    let i: ?u32 = a.named_index()
+    let is_param: bool
+    if i != null {
+        c.input.types->demand(i)
+        is_param = c.input.types.row(i).param
+    } else {
+        is_param = false
+    }
+    let fix: String
+    if a.is_number() {
+        fix = "pass ${list}: `${name}(x)` converts a number to one"
+    } else if is_param {
+        let theirs: u8 = try c->engine_set_of(a)
+        let both: u8 = try c->engine_reduced(theirs | s)
+        var any = false
+        for k in 0..<count {
+            if c.engine_admits(both, checked::Type.of_word(u64(k))) {
+                any = true
+                break
+            }
+        }
+        if !any {
+            let to: String = engine_spelled_in(theirs)
+            fix = "no type meets both `${to}` and `${now}`: call `${of}` where the type is known, in the caller of this function"
+        } else {
+            let to: String = engine_spelled_in(both)
+            if (both & theirs) != theirs {
+                fix = "constrain `${a_name}` by `${to}` in place of `${engine_spelled_in(theirs)}`, where the caller declares it"
+            } else {
+                fix = "constrain `${a_name}` by `${now}` too, as in `${a_name}: ${to}` where the caller declares it"
+            }
+        }
+    } else {
+        fix = "pass ${list}, as `${name}`: only the built-in numbers meet `${now}`"
+    }
+    return EngineNumericUnmet{
+        message: "`${of}` takes ${diag::an(param)} under `${now}`, ${list}, and ${arg_is}",
+        fix: own fix,
+    }
 }
 
 // zig: numeric.zig:paramNamed
@@ -425,16 +536,44 @@ pub fn (c: mut Engine)->engine_numeric_constant(e: ast::ExprRef) ?checked::ExprI
 
 // zig: numeric.zig:convertsOut
 pub fn (c: mut Engine)->engine_converts_out(
-    _: String,
-    _: ast::ExprRef,
-    _: checked::Type,
+    callee: String,
+    arg: ast::ExprRef,
+    t: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:numeric.zig:convertsOut")
+    let s: u8 = try c->engine_set_of(t)
+    if engine_granted(s, EngineGrantKey.Convert) {
+        return true
+    }
+    let p: String = c.engine_tn(t)
+    let x: String = try c->engine_text(arg)
+    let why: String
+    if s == 0 {
+        why = "a body can move or drop a value of a type parameter, and use what its constraints grant"
+    } else {
+        why = "`${try c->engine_spelled(s)}` admits integers and floats, so a conversion out of `${p}` would mean two things by its caller: `u8(${x})` drops a fraction for one and none for another"
+    }
+    let one: String = try c->engine_integer_of(s)
+    let instead: String
+    if s != 0 {
+        instead = " in place of `${try c->engine_spelled(s)}`"
+    } else {
+        instead = ""
+    }
+    c->engine_report(
+        c.file.arena.expr(arg).start,
+        "type-parameter",
+        "`${callee}(${x})` can't convert `${x}`, ${diag::an(p)}: ${why}",
+        "constrain `${p}` by `${one}` or `std::Float`${instead}, as in `${p}: ${one}`: each converts a `${p}` to any number type, as its type does",
+    )
+    return false
 }
 
 // zig: numeric.zig:convertsFrom
-pub fn (c: mut Engine)->engine_converts_from(_: u8, _: checked::Type) bool!BodyError {
-    return c->unported("zig:numeric.zig:convertsFrom")
+pub fn (c: mut Engine)->engine_converts_from(s: u8, t: checked::Type) bool!BodyError {
+    if t.is_number() || (try c->engine_set_of(t)) != 0 {
+        return true
+    }
+    return t == checked::BOOL && (s & INTEGER_BOUND) != 0
 }
 
 // zig: numeric.zig:conversion
@@ -484,10 +623,10 @@ pub fn (c: mut Engine)->engine_conversion(
         )
         return c->engine_err_expr()
     }
-    if c.input.types.numeric_bounds(from) != 0 && !try c->engine_converts_out(p, arg, from) {
+    if (try c->engine_set_of(from)) != 0 && !try c->engine_converts_out(p, arg, from) {
         return c->engine_err_expr()
     }
-    let bounds: u8 = c.input.types.numeric_bounds(t)
+    let bounds: u8 = try c->engine_set_of(t)
     if !try c->engine_converts_from(bounds, from) {
         let at: u32 = c.file.arena.expr(arg).start
         let message = "there is no conversion from `${c.engine_tn(from)}` to `${p}`: `${p}(x)` converts a number"

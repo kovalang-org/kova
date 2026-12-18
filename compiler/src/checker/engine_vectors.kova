@@ -1,6 +1,7 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 
 // zig: vectors.zig:Lanes.name
 pub fn (c: mut Engine)->engine_lanes_name(_: u8) String!BodyError {
@@ -13,8 +14,20 @@ pub fn (c: mut Engine)->engine_lanes_of(_: String) ?u8!BodyError {
 }
 
 // zig: vectors.zig:Lanes.meets
-pub fn (c: mut Engine)->engine_lanes_meets(_: u8, _: checked::Type) bool!BodyError {
-    return c->unported("zig:vectors.zig:Lanes.meets")
+pub fn (_: mut Engine)->engine_lanes_meets(l: u8, t: checked::Type) bool!BodyError {
+    if !t.is_vector() {
+        return false
+    }
+    if l == 0 {
+        return true
+    }
+    let lane: checked::Type = t.lane()
+    match l {
+        1 => return lane.is_float()
+        2 => return lane.is_float() || lane.is_signed()
+        3 => return lane.is_int()
+        _ => panic("invalid vector constraint")
+    }
 }
 
 // zig: vectors.zig:Lanes.implied
@@ -33,8 +46,15 @@ pub fn (c: mut Engine)->engine_admitted_list(_: u8) String!BodyError {
 }
 
 // zig: vectors.zig:argsText
-pub fn (c: mut Engine)->engine_vectors_args_text(_: ast::Run<ast::ExprRef>) String!BodyError {
-    return c->unported("zig:vectors.zig:argsText")
+fn (c: Engine).engine_vectors_args_text(args: ast::Run<ast::ExprRef>) String {
+    var text: String = ""
+    for i, a in c.file.arena.operands.get(args) {
+        if i > 0 {
+            text->append(", ")
+        }
+        text->append(c.engine_source(a))
+    }
+    return text
 }
 
 // zig: vectors.zig:typeCall
@@ -50,12 +70,12 @@ pub fn (c: mut Engine)->engine_vectors_type_call(
             let ty: String = c.engine_tn(t)
             let i: ?u32 = try c->engine_find_builtin(t, name)
             if i != null {
-                let sig: EngineSignature = try c->engine_signature_at(i)
-                let signature: ?Callee = c.signature_callee(sig)
-                if signature == null {
-                    return c->missing_callee(sig)
+                let signature: SignatureRow!RowError = c.input.sig_at(i)
+                if signature.error != null {
+                    return BodyError.PrefixDamage
                 }
-                if !signature.on_value {
+                if !signature.callee.on_value {
+                    let sig: EngineSignature = try c->engine_signature_at(i)
                     let bound: checked::Run<?checked::Type> = try c->engine_bound_by(i, t, false)
                     let value: ?checked::Call = try c->engine_check_args(
                         sig,
@@ -86,7 +106,7 @@ pub fn (c: mut Engine)->engine_vectors_type_call(
                 } else {
                     let first: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
                     let receiver: String = try c->engine_receiver_text(first)
-                    let rest: String = try c->engine_vectors_args_text(
+                    let rest: String = c.engine_vectors_args_text(
                         ast::Run<ast::ExprRef>{
                             start: call.args.start + 1,
                             count: call.args.count - 1,
@@ -105,7 +125,7 @@ pub fn (c: mut Engine)->engine_vectors_type_call(
                 let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
                 try c->engine_arg_alone(a)
             }
-            let args: String = try c->engine_vectors_args_text(call.args)
+            let args: String = c.engine_vectors_args_text(call.args)
             let one: bool = call.args.len() == 1
             let at: u32 = call.name.start
             if t.is_vector() {
@@ -196,10 +216,193 @@ fn vector_args_or(exact: bool, written: own String, example: own String) String 
 
 // zig: vectors.zig:method
 pub fn (c: mut Engine)->engine_vectors_method(
-    _: ast::ExprRef,
-    _: checked::ExprId,
+    e: ast::ExprRef,
+    receiver: checked::ExprId,
 ) ?EngineMethod!BodyError {
-    return c->unported("zig:vectors.zig:method")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let name: String = call.name.text(c.src).clone()
+            let t: checked::Type = c.out.expr(receiver).type
+            let ty: String = c.engine_tn(t)
+            if t.is_mask() && name == "select" {
+                return try c->engine_select(e, receiver)
+            }
+            for i in 0..<call.args.len() {
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                try c->engine_arg_alone(a)
+            }
+            let x: String = try c->engine_receiver_text(call.object)
+            let at: u32 = call.name.start
+            let none: bool = call.args.len() == 0
+            if t.is_vector() {
+                let instead: ?String
+                if parser::is_one_of(
+                    name,
+                    [
+                        "reduce_sum",
+                        "reduce_add",
+                        "horizontal_sum",
+                        "hsum",
+                        "sum_lanes",
+                        "add_lanes",
+                    ],
+                ) {
+                    instead = "sum"
+                } else if parser::is_one_of(
+                    name,
+                    ["reduce_max", "horizontal_max", "hmax", "max_lane", "max_element"],
+                ) {
+                    instead = "max"
+                } else if parser::is_one_of(
+                    name,
+                    ["reduce_min", "horizontal_min", "hmin", "min_lane", "min_element"],
+                ) {
+                    instead = "min"
+                } else {
+                    instead = null
+                }
+                if instead != null {
+                    let what: String
+                    match instead {
+                        "sum" => what = "sum"
+                        "max" => what = "largest"
+                        _ => what = "smallest"
+                    }
+                    let message = "${diag::an(ty)} has no `${name}`: its lanes' ${what} is `${x}.${instead}()`"
+                    let fix: EngineFix = try c->engine_fix_if(
+                        none,
+                        EngineEdit.of(node, "${x}.${instead}()"),
+                    )
+                    c->engine_report_fix(at, "unknown-function", own message, own fix)
+                    return null
+                }
+                if parser::is_one_of(
+                    name,
+                    [
+                        "copy_to_slice",
+                        "write_to_slice",
+                        "store_slice",
+                        "to_array",
+                        "as_array",
+                        "to_slice",
+                        "storeu",
+                    ],
+                ) {
+                    let lane: String = checked::BUILTIN_NAMES[usize(t.lane().word())]
+                    c->engine_report(
+                        at,
+                        "unknown-function",
+                        "${diag::an(ty)} has no `${name}`: its lanes are written to a slice of exactly ${t.lane_count()} items with `${x}.store(mut ys)`, and to a shorter one with `${x}.store_partial(mut ys)`",
+                        "write `${x}.store(mut ys[i..<(i + ${t.lane_count()})])`, with `ys` a `var` array or list of `${lane}`s",
+                    )
+                    return null
+                }
+                let f: ?String = try c->engine_lane_name(name)
+                if f != null && !((f == "min" || f == "max") && none) {
+                    var texts = List<checked::Text>.new()
+                    let object: String = try c->engine_text(call.object)
+                    texts->push(c.out->intern(object))
+                    for a in c.file.arena.operands.get(call.args) {
+                        let text: String = c.engine_source(a)
+                        texts->push(c.out->intern(text))
+                    }
+                    let run: checked::Run<checked::Text> = c.out->add_text_run(texts)
+                    let fixed: EngineFixedKey = try c->engine_lane_fix(e, f, t, run)
+                    c->engine_report_fix(
+                        at,
+                        "unknown-function",
+                        "${diag::an(ty)} has no `${name}`; ${fixed.why}",
+                        own fixed.fix,
+                    )
+                    return null
+                }
+                if parser::is_one_of(name, ["len", "lanes", "count", "size", "lane_count"]) {
+                    c->engine_report(
+                        at,
+                        "unknown-function",
+                        "${diag::an(ty)} has no `${name}`: it has ${t.lane_count()} lanes, the number its type's name ends in",
+                        "write `${t.lane_count()}`",
+                    )
+                    return null
+                }
+                if parser::is_one_of(name, ["any", "all", "select"]) {
+                    let fix: String
+                    if name == "select" {
+                        fix = "compare first, as in `(${x} < b).select(${x}, b)`"
+                    } else {
+                        fix = "compare first, as in `(${x} != ${ty}.filled(0)).${name}()`"
+                    }
+                    c->engine_report(
+                        at,
+                        "unknown-function",
+                        "${diag::an(ty)} has no `${name}`: it is a mask's, which a comparison of two vectors gives",
+                        own fix,
+                    )
+                    return null
+                }
+                let object: String = try c->engine_text(call.object)
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    "${diag::an(ty)} has no function `${name}`: a vector has `v.store(mut ys)`, `v.store_partial(mut ys)`, `v.sum()`, `v.min()` and `v.max()`, and operators that work lane by lane",
+                    "declare a function that takes it, as in `fn ${name}(v: ${ty}) …`, and call it `${name}(${object})`",
+                )
+                return null
+            }
+            let instead: ?String
+            if parser::is_one_of(
+                name,
+                ["count_ones", "popcount", "count_true", "count_set", "trues"],
+            ) {
+                instead = "count"
+            } else if parser::is_one_of(
+                name,
+                ["first_set", "first_true", "find_first", "first_index", "index", "position"],
+            ) {
+                instead = "first"
+            } else if parser::is_one_of(name, ["any_true", "is_any", "some"]) {
+                instead = "any"
+            } else if parser::is_one_of(name, ["all_true", "is_all", "every"]) {
+                instead = "all"
+            } else {
+                instead = null
+            }
+            if instead != null {
+                let fix: EngineFix = try c->engine_fix_if(
+                    none,
+                    EngineEdit.of(node, "${x}.${instead}()"),
+                )
+                c->engine_report_fix(
+                    at,
+                    "unknown-function",
+                    "${diag::an(ty)} has no `${name}`: it is `${x}.${instead}()`",
+                    own fix,
+                )
+                return null
+            }
+            if parser::is_one_of(name, ["none", "is_empty", "not_any"]) {
+                let fix: EngineFix = try c->engine_fix_if(none, EngineEdit.of(node, "!${x}.any()"))
+                c->engine_report_fix(
+                    at,
+                    "unknown-function",
+                    "${diag::an(ty)} has no `${name}`: no lane is true where `${x}.any()` is false",
+                    own fix,
+                )
+                return null
+            }
+            let object: String = try c->engine_text(call.object)
+            c->engine_report(
+                at,
+                "unknown-function",
+                "${diag::an(ty)} has no function `${name}`: a mask has `m.any()`, `m.all()`, `m.count()`, `m.first()` and `m.select(a, b)`, and the operators `&`, `|` and `~`",
+                "declare a function that takes it, as in `fn ${name}(m: ${ty}) …`, and call it `${name}(${object})`",
+            )
+            return null
+        }
+        _ => panic("expected a vector method call")
+    }
 }
 
 // zig: vectors.zig:select
@@ -563,11 +766,58 @@ pub fn (c: mut Engine)->engine_not_bool(
 
 // zig: vectors.zig:unary
 pub fn (c: mut Engine)->engine_unary(
-    _: ast::ExprRef,
-    _: ast::UnaryOp,
-    _: u32,
-    _: checked::ExprId,
-    _: ast::ExprRef,
+    e: ast::ExprRef,
+    op: ast::UnaryOp,
+    op_start: u32,
+    operand: checked::ExprId,
+    operand_e: ast::ExprRef,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:vectors.zig:unary")
+    let t: checked::Type = c.out.expr(operand).type
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    let x: String = try c->engine_text(operand_e)
+    match op {
+        ast::UnaryOp.Neg => {
+            if t.is_vector() && t.lane().is_float() {
+                let kind = checked::ExprKind.Neg{ operand: operand, loc: c.engine_loc(op_start) }
+                return try c->engine_new_operator(t, kind)
+            }
+            if t.is_vector() {
+                let receiver: String = try c->engine_receiver_text(operand_e)
+                let node: ast::Expr = c.file.arena.expr(e)
+                let edit = EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${ty}.filled(0) -% ${receiver}",
+                    note: ", which wraps each lane",
+                    ..
+                }
+                try c->engine_report_edit(
+                    op_start,
+                    "vector-overflow",
+                    "`-` doesn't negate an integer vector: a check for overflow on every lane would cost what SIMD is for",
+                    own edit,
+                )
+            } else {
+                c->engine_report(
+                    op_start,
+                    "operand-type",
+                    "`-` doesn't negate a mask, `${x}`, one `bool` per lane",
+                    "flip its lanes with `~${x}`",
+                )
+            }
+        }
+        ast::UnaryOp.BitNot => {
+            if t.is_mask() || !t.lane().is_float() {
+                return try c->engine_new_operator(t, checked::ExprKind.BitNot{ operand: operand })
+            }
+            c->engine_report(
+                op_start,
+                "operand-type",
+                "`~` flips the bits of an integer vector or a mask, and `${x}` is ${diag::an(ty)}",
+                "to negate each lane, write `-` before it",
+            )
+        }
+        _ => panic("expected vector negation or bitwise complement")
+    }
+    return c->engine_err_expr()
 }
