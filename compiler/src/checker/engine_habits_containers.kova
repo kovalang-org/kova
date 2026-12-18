@@ -1,4 +1,5 @@
 import std
+import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::parser
@@ -338,8 +339,8 @@ pub fn (c: mut Engine)->engine_search_fix(
     _: String,
     _: String,
     _: ast::ExprRef,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Run<checked::Type>,
+    _: []ast::ExprRef,
+    _: []checked::Type,
     _: checked::Type,
 ) EngineFix!BodyError {
     return c->unported("zig:habits/containers.zig:searchFix")
@@ -505,8 +506,65 @@ pub fn (c: mut Engine)->engine_binary_search_literal(_: EngineHabitArgs) bool!Bo
 }
 
 // zig: habits/containers.zig:searchArg
-pub fn (c: mut Engine)->engine_search_arg(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:searchArg")
+fn (c: mut Engine)->engine_search_arg(
+    a: EngineHabitArgs,
+    name: String,
+    short: String,
+) bool!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(a.e).kind
+    let object: ast::ExprRef
+    match call {
+        ast::ExprKind.MethodCall => object = call.object
+        _ => return false
+    }
+    let receiver: ?checked::ExprId = a.receiver
+    if a.args.len() != 1 || receiver == null {
+        return false
+    }
+    let list: ?EngineTypesListOf = c.engine_types_list_of(c.out.expr(receiver).type)
+    if list == null {
+        return false
+    }
+    let arg: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
+    let kind: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+    let predicate: bool
+    match kind {
+        ast::ExprKind.Anon => predicate = true
+        ast::ExprKind.String => {
+            if list.item != checked::TYPE_U8 {
+                return false
+            }
+            predicate = false
+        }
+        _ => return false
+    }
+    let t: checked::Type = try c->engine_arg_alone_type(arg)
+    let position: bool = short == "index_of"
+    let why: String
+    let what: String
+    if predicate {
+        what = "a test"
+        if position {
+            why = "the position of the first item a test passes is `index_where`"
+        } else {
+            why = "whether any item passes a test is `index_where(test) != null`"
+        }
+    } else {
+        what = "a `String`"
+        why = "a part of the bytes is searched for in a `String`"
+    }
+    let verb: String
+    if position {
+        verb = "indexOf"
+    } else {
+        verb = "includes"
+    }
+    let at: u32 = c.file.arena.expr(arg).start
+    let message = "`${name}` takes an item, ${diag::an(c.engine_tn(list.item))}, and this is ${what}: ${why}"
+    let x: String = c.engine_source(object).clone()
+    let fix: EngineFix = try c->engine_search_fix(x, verb, a.e, [arg], [t], list.item)
+    c->engine_report_fix(at, "type-mismatch", own message, own fix)
+    return true
 }
 
 // zig: habits/containers.zig:searchArgFix
@@ -521,13 +579,88 @@ pub fn (c: mut Engine)->engine_search_arg_fix(
 }
 
 // zig: habits/containers.zig:oneRun
-pub fn (c: mut Engine)->engine_one_run(_: ast::ExprRef) EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:oneRun")
+fn (c: mut Engine)->engine_one_run(arg: ast::ExprRef) EngineFix!BodyError {
+    let node: ast::Expr = c.file.arena.expr(arg)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "[${c.engine_source(arg)}]",
+        note: ", a run of one item",
+        ..
+    }
+    return try c->fix_of(own edit)
 }
 
 // zig: habits/containers.zig:emptyRun
-pub fn (c: mut Engine)->engine_empty_run(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:emptyRun")
+fn (c: mut Engine)->engine_empty_run(
+    a: EngineHabitArgs,
+    name: String,
+    short: String,
+) bool!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(a.e).kind
+    let object: ast::ExprRef
+    match call {
+        ast::ExprKind.MethodCall => object = call.object
+        _ => return false
+    }
+    if a.args.len() != 1 {
+        return false
+    }
+    let first: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
+    let arg: ast::ExprRef = parser::strip_parens(first, c.file.arena)
+    let receiver: ?checked::ExprId = a.receiver
+    if receiver == null {
+        return false
+    }
+    let list: ?EngineTypesListOf = c.engine_types_list_of(c.out.expr(receiver).type)
+    if list == null {
+        return false
+    }
+    let item: checked::Type = list.item
+    let kind: ast::ExprKind = c.file.arena.expr(arg).kind
+    var literal = false
+    match kind {
+        ast::ExprKind.Int => {
+            if item.is_float() {
+                literal = true
+            } else if item.is_int() {
+                let value: ?checked::Int128 = c.engine_literal_value(arg)
+                if value == null {
+                    panic("integer literal without a value")
+                }
+                let n = Exact.of_bits(value)
+                literal = n >= Exact.of_bound(item.min()) && n <= Exact.of_bound(item.max())
+            }
+        }
+        ast::ExprKind.Float => literal = item.is_float()
+        ast::ExprKind.Char => literal = item == checked::TYPE_U8
+        ast::ExprKind.String => literal = item == checked::STRING
+        _ => {}
+    }
+    let at: u32 = c.file.arena.expr(arg).start
+    if literal {
+        let run: checked::Type = try c->engine_slice(item)
+        let message = "`${name}` takes a run of items, ${diag::an(c.engine_tn(run))}, and `${c.engine_source(arg)}` is one item"
+        let fix: EngineFix = try c->engine_one_run(first)
+        c->engine_report_fix(at, "type-mismatch", own message, own fix)
+        return true
+    }
+    match kind {
+        ast::ExprKind.ArrayLit => {
+            if kind.items.len() > 0 {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let x: String = c.engine_source(object)
+    c->engine_report(
+        at,
+        "empty-part",
+        "`${name}` takes a run of one item or more, and `[]` is empty: an empty run means something different in each language",
+        "give it a run of one item or more, as `${x}.${short}([x])`",
+    )
+    return true
 }
 
 // zig: habits/containers.zig:positionText
@@ -567,8 +700,19 @@ pub fn (c: mut Engine)->engine_get_item(a: EngineHabitArgs) bool!BodyError {
 }
 
 // zig: habits/containers.zig:lastByte
-pub fn (c: mut Engine)->engine_last_byte(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:lastByte")
+fn (c: mut Engine)->engine_last_byte(a: EngineHabitArgs) bool!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(a.e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let receiver: ?checked::ExprId = a.receiver
+            if call.arrow || receiver == null {
+                return false
+            }
+            let object: ast::ExprRef = call.object
+            return try c->engine_byte_read(a.e, object, receiver)
+        }
+        _ => return false
+    }
 }
 
 // zig: habits/containers.zig:getLast
@@ -616,7 +760,7 @@ pub fn (c: mut Engine)->engine_get_last(
     }
     let object: ast::ExprRef
     if of_bytes {
-        let bytes: ?ast::ExprRef = try c->engine_string_of_bytes(target)
+        let bytes: ?ast::ExprRef = c.engine_string_of_bytes(target)
         if bytes == null {
             return false
         }
@@ -627,7 +771,7 @@ pub fn (c: mut Engine)->engine_get_last(
     let counted: ast::ExprRef = counted_from.strip_parens(c.file.arena)
     let counted_place: ast::ExprRef
     if of_bytes {
-        counted_place = (try c->engine_string_of_bytes(counted)) ?? counted
+        counted_place = (c.engine_string_of_bytes(counted)) ?? counted
     } else {
         counted_place = counted
     }

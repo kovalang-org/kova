@@ -1,4 +1,5 @@
 import std
+import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::parser
@@ -122,22 +123,6 @@ pub fn (c: mut Engine)->engine_request_for(
     return c->unported("zig:habits/net.zig:requestFor")
 }
 
-// zig: types.zig:TypeInfo.record
-fn (c: mut Engine)->engine_habit_record(_: u32) EngineRecordKey!BodyError {
-    return c->unported("zig:types.zig:TypeInfo.record")
-}
-
-// zig: tables.zig:Record.field
-fn (c: mut Engine)->engine_habit_record_field(_: EngineRecordKey, _: String) ?u32!BodyError {
-    return c->unported("zig:tables.zig:Record.field")
-}
-
-// zig: types.zig:TypeInfo.field
-fn (c: mut Engine)->engine_habit_type_field(s: u32, name: String) ?u32!BodyError {
-    let record: EngineRecordKey = try c->engine_habit_record(s)
-    return try c->engine_habit_record_field(record, name)
-}
-
 // zig: habits/net.zig:httpFieldHabit
 pub fn (c: mut Engine)->engine_http_field_habit(
     s: u32,
@@ -149,7 +134,7 @@ pub fn (c: mut Engine)->engine_http_field_habit(
         return false
     }
     let word: String = name.text(c.src).clone()
-    if (try c->engine_habit_type_field(s, word)) != null {
+    if c.engine_types_field(s, word) != null {
         return false
     }
     let x: String = c.engine_source(object)
@@ -303,13 +288,161 @@ pub fn (c: mut Engine)->engine_serve_record_habit(_: EngineHabitArgs) bool!BodyE
 }
 
 // zig: habits/net.zig:httptestRequestHabit
-pub fn (c: mut Engine)->engine_httptest_request_habit(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/net.zig:httptestRequestHabit")
+pub fn (c: mut Engine)->engine_httptest_request_habit(
+    call: EngineHabitArgs,
+    short: String,
+) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = call.args
+    let count: usize
+    if short == "call_and_leave" {
+        count = 5
+    } else {
+        count = 4
+    }
+    let m: ?u32 = c.input.modules.find("std::http")
+    if m == null {
+        panic("missing std::http")
+    }
+    if args.len() == count + 2 {
+        let found: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let bind: FixModule = try c->engine_habit_fix_module(m)
+        let path: ast::ExprRef = c.file.arena.operands.get(args)[3].strip_parens(c.file.arena)
+        let text: String = c.engine_source(path)
+        let url: String
+        if text.starts_with("\"/") {
+            url = "\"http://httptest.test${text[1..]}"
+        } else {
+            url = "\"http://httptest.test\${${text}}\""
+        }
+        let body: ast::ExprRef = c.file.arena.operands.get(args)[4].strip_parens(c.file.arena)
+        let k: ast::ExprKind = c.file.arena.expr(body).kind
+        let body_text: String
+        match k {
+            ast::ExprKind.String, ast::ExprKind.Interp, ast::ExprKind.Give => {
+                body_text = c.engine_source(body)
+            }
+            _ => {
+                let source: String = c.engine_source(body)
+                let t: checked::Type = c.out.type_run(found.types)[4]
+                let copy: ?String = try c->engine_copy_of(source, t)
+                if copy == null {
+                    return false
+                }
+                body_text = copy.clone()
+            }
+        }
+        let empty: bool
+        match k {
+            ast::ExprKind.String => empty = k.bytes.size() == 0
+            _ => empty = false
+        }
+        let mark: String
+        if c.ctx.spawn_call == call.e {
+            mark = "own "
+        } else {
+            mark = ""
+        }
+        let verb: ast::ExprRef = c.file.arena.operands.get(args)[2]
+        let at: u32 = c.file.arena.expr(verb).start
+        let end: u32 = c.file.arena.expr(c.file.arena.operands.get(args)[4]).end
+        let replacement: String
+        if empty {
+            replacement = "${mark}${bind.name}::ClientRequest.new(${c.engine_source(verb)}, ${url})"
+        } else {
+            replacement = "${mark}${bind.name}::ClientRequest.text(${c.engine_source(verb)}, ${url}, ${body_text})"
+        }
+        try c->engine_report_edit(
+            at,
+            "httptest-request",
+            "`httptest` takes an `http::ClientRequest` instead of a method, path and body; its URL is not dialed",
+            EngineEdit{ start: at, end: end, text: own replacement, import_: "std::http", .. },
+        )
+        return true
+    }
+    if args.len() != count {
+        return false
+    }
+    let written: ast::ExprRef = c.file.arena.operands.get(args)[2]
+    let request: ast::ExprRef = c.engine_past_own(written)
+    let r: ast::ExprKind = c.file.arena.expr(request.strip_parens(c.file.arena)).kind
+    let url: ast::ExprRef
+    match r {
+        ast::ExprKind.MethodCall => {
+            if (
+                r.arrow
+                || r.args.len() < 2
+                || !parser::is_one_of(r.name.text(c.src), ["new", "text", "json", "bytes", "form"])
+            ) {
+                return false
+            }
+            let object: String = c.engine_source(r.object)
+            if !c.engine_is_client_request(m, object) {
+                return false
+            }
+            url = c.file.arena.operands.get(r.args)[1].strip_parens(c.file.arena)
+        }
+        ast::ExprKind.StructLit => {
+            let name: String = r.value.type_name.text(c.src).clone()
+            if !c.engine_is_client_request(m, name) {
+                return false
+            }
+            var field_url: ?ast::ExprRef = null
+            for field in c.file.arena.field_inits.get(r.value.fields) {
+                if field.name.text(c.src) == "url" {
+                    field_url = field.value.strip_parens(c.file.arena)
+                    break
+                }
+            }
+            if field_url == null {
+                return false
+            }
+            url = field_url
+        }
+        _ => return false
+    }
+    let node: ast::Expr = c.file.arena.expr(url)
+    let k: ast::ExprKind = node.kind
+    let scheme: String
+    match k {
+        ast::ExprKind.String => scheme = c.src.spelling(k.bytes)
+        ast::ExprKind.Interp => {
+            if k.pieces.len() == 0 {
+                return false
+            }
+            let piece: ast::Piece = c.file.arena.pieces.get(k.pieces)[0]
+            match piece {
+                ast::Piece.Bytes => scheme = c.src.spelling(piece.bytes)
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    if scheme.len() < 8 || !ascii::equal_ignore_case(scheme[..<8], "https://") {
+        return false
+    }
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    c->engine_report(
+        node.start,
+        "httptest-https",
+        "`httptest` serves the request locally, without TLS; its URL cannot start with `https://`",
+        "use `http://`, as in `http://shop.test/items`; the URL's host is never dialed",
+    )
+    return true
 }
 
 // zig: habits/net.zig:isClientRequest
-pub fn (c: mut Engine)->engine_is_client_request(_: u32, _: String) bool!BodyError {
-    return c->unported("zig:habits/net.zig:isClientRequest")
+fn (c: Engine).engine_is_client_request(module: u32, written: String) bool {
+    let sep: ?usize = written.last_index_of("::")
+    if sep == null {
+        return false
+    }
+    return (
+        written[(sep + 2)..] == "ClientRequest"
+        && c.engine_file_scope_lookup(written[..<sep]) == module
+    )
 }
 
 // zig: habits/net.zig:httpHeaderChain

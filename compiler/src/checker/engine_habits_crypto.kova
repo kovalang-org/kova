@@ -1,3 +1,4 @@
+import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
 
@@ -30,14 +31,119 @@ pub fn (c: mut Engine)->engine_constructor_fix(
     return c->unported("zig:habits/crypto.zig:constructorFix")
 }
 
+fn (c: mut Engine)->engine_habit_last_name(_: String) String!BodyError {
+    return c->unported("zig:tables.zig:lastName")
+}
+
 // zig: habits/crypto.zig:streamConstructor
-pub fn (c: mut Engine)->engine_stream_constructor(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:streamConstructor")
+fn (c: mut Engine)->engine_stream_constructor(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    var algorithm = ""
+    var exact: bool = args.len() == 0
+    var named_arg: ?ast::ExprRef = null
+    if s.qualifier == "hashlib" {
+        if !exact {
+            return false
+        }
+        algorithm = s.name.clone()
+    } else if s.name == "createHash" {
+        exact = false
+        if args.len() == 1 {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+            let k: ast::ExprKind = c.file.arena.expr(arg.strip_parens(c.file.arena)).kind
+            match k {
+                ast::ExprKind.String => {
+                    named_arg = arg
+                    algorithm = c.src.spelling(k.bytes).clone()
+                    exact = true
+                }
+                _ => {}
+            }
+        }
+    } else if s.name.starts_with("EVP_DigestInit") {
+        exact = false
+        if args.len() >= 2 {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[1]
+            let k: ast::ExprKind = c.file.arena.expr(arg.strip_parens(c.file.arena)).kind
+            match k {
+                ast::ExprKind.Call => {
+                    if k.args.len() == 0 && k.callee.text(c.src).starts_with("EVP_") {
+                        let name: String = k.callee.text(c.src).clone()
+                        if (
+                            (try c->engine_find_fn(name)) == null
+                            && c.engine_find_local(name) == null
+                        ) {
+                            named_arg = arg
+                            algorithm = name[4..].clone()
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if s.name == "SHA256_Init" {
+        algorithm = "sha256"
+    } else if s.name == "New384" {
+        if s.qualifier != "sha512" {
+            return false
+        }
+        algorithm = "sha384"
+    } else {
+        let i: ?u32 = try c->engine_table_find_type(s.qualifier)
+        if i != null {
+            if (try c->engine_stream_of(i)) == null || s.form != HabitForm.Path {
+                return false
+            }
+        } else if try c->engine_written_types_names_type(s.qualifier) {
+            return false
+        }
+        algorithm = try c->engine_habit_last_name(s.qualifier)
+    }
+    let stream: ?String = engine_stream_name(algorithm)
+    if (
+        stream == null
+        && named_arg == null
+        && s.name != "createHash"
+        && !s.name.starts_with("EVP_DigestInit")
+    ) {
+        return false
+    }
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        if arg != named_arg {
+            try c->engine_arg_alone(arg)
+        }
+    }
+    let what: String
+    if s.form == HabitForm.Dot && s.module == null {
+        let end: usize = usize(s.name_at) + s.name.len() - usize(c.file.arena.expr(s.node).start)
+        what = "there is no `${c.engine_source(s.node)[..<end]}`"
+    } else {
+        what = try c->engine_shape_missing(s)
+    }
+    let fix: EngineFix = try c->engine_constructor_fix(s.node, stream, exact && stream != null)
+    c->engine_report_fix(
+        s.engine_shape_missing_at(),
+        "digest-constructor",
+        "${what}: a streaming digest starts with `new()` on its hash type",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/crypto.zig:streamName
-pub fn (c: mut Engine)->engine_stream_name(_: String) ?String!BodyError {
-    return c->unported("zig:habits/crypto.zig:streamName")
+fn engine_stream_name(name: String) ?String {
+    for stream in ["Md5", "Sha1", "Sha256", "Sha384", "Sha512"] {
+        if ascii::equal_ignore_case(name, stream) {
+            return stream.clone()
+        }
+    }
+    return null
 }
 
 // zig: habits/crypto.zig:streamOf
