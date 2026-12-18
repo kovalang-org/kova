@@ -2,8 +2,10 @@
 //! it in 100 columns. Comments and blank lines between statements preserve writer layout.
 //! The tree gives the structure; taking one token at a time keeps comments in order.
 
+import c
 import std
 import std::mem
+import kova_selfhost::host
 import kova_selfhost::diag
 import kova_selfhost::doc
 import kova_selfhost::ast
@@ -1416,7 +1418,7 @@ fn (f: mut Formatter)->go_short(a: ast::Arena, out: mut List<Doc>, l: ast::Local
 }
 
 struct BlockFrame {
-    span: ?ast::Stmts,
+    span: ast::Stmts,
     at: usize = 0,
     was: bool,
     gap: Gap = Gap.None,
@@ -1439,11 +1441,49 @@ enum BlockWork {
     },
 }
 
-fn (f: mut Formatter)->block(a: ast::Arena, stmts: ast::Stmts) Doc!FormatError {
-    return try f->block_stmts(a, a.stmts(stmts))
+// Block frames can exhaust the initial stack even within the parser's nesting
+// limit. Resume with the same formatter and borrowed arena, passing only IDs.
+enum FormatNode {
+    Block {
+        stmts: ast::Stmts,
+    },
+    Expr {
+        ref: ast::ExprRef,
+    },
 }
 
-fn (f: mut Formatter)->open_block(span: ?ast::Stmts) BlockFrame!FormatError {
+struct FormatCall {
+    node: FormatNode,
+    result: ?Doc = null,
+}
+
+// zig: host/fresh_stack.zig:call
+#c(blocks)
+fn (f: mut Formatter)->continue_format(a: ast::Arena, node: FormatNode) Doc!FormatError {
+    var call = FormatCall{ node: node, .. }
+    let err: i32 = c::kova_host_fresh_stack(resume_format, mut f, a, mut call)
+    if err != 0 {
+        panic("could not start a thread for deeply nested formatting: ${err}")
+    }
+    if call.result == null {
+        return FormatError.Mismatch
+    }
+    return call.result
+}
+
+export fn resume_format(f: mut Formatter, a: ast::Arena, call: mut FormatCall) {
+    let node: FormatNode = call.node
+    let d: Doc!FormatError
+    match node {
+        FormatNode.Block => d = f->block(a, node.stmts)
+        FormatNode.Expr => d = f->expr(a, node.ref)
+    }
+    if d.error == null {
+        call.result = d
+    }
+}
+
+fn (f: mut Formatter)->open_block(span: ast::Stmts) BlockFrame!FormatError {
     let was: bool = f->bracketed()
     var out: List<Doc> = f->stage()
     try f->take(mut out, Tag.Lbrace, true)
@@ -1463,9 +1503,13 @@ fn (f: mut Formatter)->close_block(frame: own BlockFrame) Doc!FormatError {
     return f->save_stage(Layout.FromLine, own frame.out)
 }
 
-fn (f: mut Formatter)->block_stmts(a: ast::Arena, root_stmts: []ast::Stmt) Doc!FormatError {
+// zig: format.zig:block
+fn (f: mut Formatter)->block(a: ast::Arena, root: ast::Stmts) Doc!FormatError {
+    if host::stack_low() {
+        return try f->continue_format(a, FormatNode.Block{ stmts: root })
+    }
     var work = List<BlockWork>.new()
-    work->push(BlockWork.Block{ frame: try f->open_block(null) })
+    work->push(BlockWork.Block{ frame: try f->open_block(root) })
     var completed: ?Doc = null
     for let task = work->pop() {
         match task {
@@ -1475,13 +1519,7 @@ fn (f: mut Formatter)->block_stmts(a: ast::Arena, root_stmts: []ast::Stmt) Doc!F
                     frame.body->push(completed)
                     completed = null
                 }
-                let stmts: []ast::Stmt
-                if frame.span != null {
-                    stmts = a.stmts(frame.span)
-                } else {
-                    stmts = root_stmts
-                }
-                let next: ?ast::ExprRef = try f->block_next(a, mut frame, stmts)
+                let next: ?ast::ExprRef = try f->block_next(a, mut frame)
                 if next == null {
                     completed = try f->close_block(own frame)
                 } else {
@@ -1517,11 +1555,8 @@ fn (f: mut Formatter)->block_stmts(a: ast::Arena, root_stmts: []ast::Stmt) Doc!F
     return completed
 }
 
-fn (f: mut Formatter)->block_next(
-    a: ast::Arena,
-    frame: mut BlockFrame,
-    stmts: []ast::Stmt,
-) ?ast::ExprRef!FormatError {
+fn (f: mut Formatter)->block_next(a: ast::Arena, frame: mut BlockFrame) ?ast::ExprRef!FormatError {
+    let stmts: []ast::Stmt = a.stmts(frame.span)
     for frame.at < stmts.len() {
         let s: ast::Stmt = stmts[frame.at]
         frame.at += 1
@@ -1768,7 +1803,8 @@ fn (f: mut Formatter)->for_stmt(a: ast::Arena, l: ast::For) Doc!FormatError {
         try f->local(a, mut out, head)
         out->push(Doc.Byte{ value: ' ' })
         f.in_header = false
-        out->push(try f->block_stmts(a, a.stmts(l.body.stmts)[2..]))
+        let body: ast::Stmts = l.body.stmts
+        out->push(try f->block(a, ast::Stmts{ start: body.start + 2, count: body.count - 2 }))
     } else {
         let h: ast::ForHeader = l.header
         match h {
@@ -2050,7 +2086,11 @@ struct Suffix {
     lead: ?Doc = null,
 }
 
+// zig: format.zig:expr
 fn (f: mut Formatter)->expr(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+    if host::stack_low() {
+        return try f->continue_format(a, FormatNode.Expr{ ref: e })
+    }
     let k: ast::ExprKind = a.expr(e).kind
     if postfix_object(k) == null {
         return try f->expr_inner(a, e)
