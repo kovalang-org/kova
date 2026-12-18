@@ -43,6 +43,7 @@ pub fn (w: BodyLowering).call_prototypes() Prototypes in w {
 
 // Lower either a lexical closure or a generated adapter. The caller uses
 // the same ordinal for its closure binding; Plan owns the entry ABI.
+// zig: translate.zig:closure
 pub fn (w: mut BodyLowering)->lower_closure(
     m: checked::Module,
     ordinal: u32,
@@ -58,9 +59,6 @@ pub fn (w: mut BodyLowering)->lower_closure(
     let shape: Shape = image.shapes.shape(image.closure_shape(ordinal))
     settings.inputs = image.shapes.entry_inputs(shape)
     settings.result = shape.result
-    if settings.sanitizer != 0 {
-        return Form.Sanitizer.unsupported()
-    }
     let lexical: ?LexicalClosure = image.closures.rows[usize(entry)].lexical
     let proto: ?CallablePlan = image.closures.rows[usize(entry)].prototype
     if proto == null {
@@ -140,6 +138,7 @@ fn (w: mut BodyLowering)->lower_adapter(
         prototype = null
     }
     w.graph->start(settings.inputs)
+    w.graph.sanitizer = sanitizer_from_tag(settings.sanitizer)
     w.graph.checked = settings.checked
     var owners = List<AdapterOwner>.new()
     for i in 0..<context {
@@ -366,21 +365,7 @@ fn (w: mut BodyLowering)->callable_value(
         return Form.Callback.unsupported()
     }
     match node.kind {
-        checked::ExprKind.Anon => {
-            let function: ?u32 = plan.function
-            if function == null {
-                return Form.Anonymous.unsupported()
-            }
-            let entry: ?u32 = w.types.plan.closures.lexical.get(
-                LexicalSite{ function: function, parent: w.lexical, index: node.kind.anon },
-            )
-            if entry == null {
-                return Form.Anonymous.unsupported()
-            }
-            let context: ValueId = try w->make_context(m, entry, plan)
-            let code: ValueId = try w->closure_code(entry)
-            return Repr.Callable{ code: code, context: context }
-        }
+        checked::ExprKind.Anon => return try w->make_closure(m, plan, node.kind.anon)
         checked::ExprKind.Func => {
             let function: u32 = node.kind.func
             let scoped: bool = fact.mode == checked::Mode.Callback
@@ -455,28 +440,15 @@ fn (w: mut BodyLowering)->capture_cell(
     if layout == null || target.source != cell.stored.source || !lexical_capture_action(action) {
         return Form.Capture.unsupported()
     }
-    if layout.is_address() {
-        // A place points at the held bytes, not at another address cell.
-        if !cell.layout.is_address() {
-            try w.capture_same_repr(m, value_mode(target), cell.stored)
-        }
+    if layout.is_address() && !nullable_layout(target, layout) {
         return try w->selected(i)
     }
-    if action == checked::CaptureAction.Forward && layout == cell.layout {
-        let same: bool!PlanFault = w.types.plan.same_repr(m, target, cell.stored)
-        if same.error == null && same {
-            return address
-        }
+    if action == checked::CaptureAction.Forward && try w->same_repr(m, plan, target, cell.stored) {
+        return address
     }
-    var held: checked::ValueType = cell.stored
-    if cell.layout.is_address() {
-        held = value_mode(held)
-    }
-    try w.capture_same_repr(m, target, held)
-    let source: ValueId = try w->selected(i)
-    // A detached object already has a cell. Other representations are
-    // read first, then installed in a fresh, untyped capture cell.
-    let copy: Repr = try w->snapshot(m, plan, target, layout, source, false)
+    // A snapshot may convert the stored representation. Keep an object's
+    // detached home, or install a scalar in its own addressable cell.
+    let copy: Repr = try w->read_stored(m, plan, target, cell.stored, address)
     match copy {
         Repr.Object => return copy.address
         _ => {}
@@ -487,26 +459,23 @@ fn (w: mut BodyLowering)->capture_cell(
     return home
 }
 
-fn (w: BodyLowering).capture_same_repr(
+// zig: translate.zig:makeClosure
+fn (w: mut BodyLowering)->make_closure(
     m: checked::Module,
-    a: checked::ValueType,
-    b: checked::ValueType,
-) !LowerFault {
-    let same: bool!PlanFault = w.types.plan.same_repr(m, a, b)
-    if same.error != null || !same {
-        return Form.Capture.unsupported()
-    }
-}
-
-fn (w: mut BodyLowering)->make_context(
-    m: checked::Module,
-    entry: u32,
     plan: BodyPlan,
-) ValueId!LowerFault {
-    let captures: []checked::Capture = w.types.plan.closure_captures(m, entry)
-    if captures.len() == 0 {
-        return w.graph->emit(Lane.Ptr, Op.Pnull)
+    index: u32,
+) Repr!LowerFault {
+    let function: ?u32 = plan.function
+    if function == null {
+        return Form.Anonymous.unsupported()
     }
+    let entry: ?u32 = w.types.plan.closures.lexical.get(
+        LexicalSite{ function: function, parent: w.lexical, index: index },
+    )
+    if entry == null {
+        return Form.Anonymous.unsupported()
+    }
+    let captures: []checked::Capture = w.types.plan.closure_captures(m, entry)
     let lexical: ?LexicalClosure = w.types.plan.closures.rows[usize(entry)].lexical
     if lexical == null {
         return LowerFault.BadPlan
@@ -517,7 +486,13 @@ fn (w: mut BodyLowering)->make_context(
         return LowerFault.BadFacts
     }
     let facts: checked::Facts = rows.facts(at)
-    let context: ValueId = w.graph->storage(u32(captures.len()) * 8, 8)
+    let context: ValueId
+    if captures.len() == 0 {
+        context = w.graph->emit(Lane.Ptr, Op.Pnull)
+    } else {
+        context = w.graph->storage(u32(captures.len()) * 8, 8)
+    }
+    w.graph->expose(context)
     for i, cap in captures {
         let pair: ?CaptureBindings = capture_bindings(cap)
         if pair == null {
@@ -525,10 +500,11 @@ fn (w: mut BodyLowering)->make_context(
         }
         let target: checked::ValueType = binding_type(rows, facts, pair.target)
         let value: ValueId = try w->capture_cell(m, plan, pair.source, target, cap.action)
+        w.graph->expose(value)
         let field: ValueId = w->item_address(context, u32(i) * 8)
         w->write(field, value)
     }
-    return context
+    return Repr.Callable{ code: try w->closure_code(entry), context: context }
 }
 
 fn (w: mut BodyLowering)->bind_captures(
@@ -551,7 +527,8 @@ fn (w: mut BodyLowering)->bind_captures(
         // For a place, the context word *is* its address-holding cell.
         // Other representations use a cell elsewhere, named by the word.
         var address: ValueId = field
-        if !w.cells[binding].layout.is_address() {
+        let cell: Cell = w.cells[binding]
+        if !cell.layout.is_address() || nullable_layout(cell.stored, cell.layout) {
             address = w->read(Lane.Ptr, field)
         }
         w.cells[binding].address = address

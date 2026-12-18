@@ -99,7 +99,6 @@ pub enum Form implements std::Equality {
     Expression,
     // Moved-out parts, owner homes, run cursors or conditional temporaries.
     Ownership,
-    Sanitizer,
     // An anonymous function whose entry was not planned.
     Anonymous,
     // A producer or an iterator loop outside an image plan, which alone
@@ -143,7 +142,6 @@ pub fn (f: Form).text() String {
         Form.Array => return "an array or slice form not lowered here"
         Form.Expression => return "an expression form not lowered here"
         Form.Ownership => return "moved parts, owner homes or conditional temporaries"
-        Form.Sanitizer => return "sanitizer instrumentation for a generated entry"
         Form.Capture => return "a capture with an unported binding representation"
         Form.Anonymous => return "an anonymous function"
         Form.Iterator => {
@@ -877,6 +875,33 @@ fn sanitizer_from_tag(tag: u8) Sanitizer {
     }
 }
 
+// Written bodies, lexical closures and iterator passes all start with
+// the enclosing facts' source cells, before any inputs are installed.
+// zig: translate.zig:init
+fn (w: mut BodyLowering)->init_body(m: checked::Module, body: Lowered, plan: BodyPlan) !LowerFault {
+    w.graph->start(plan.inputs)
+    w.graph.sanitizer = sanitizer_from_tag(plan.sanitizer)
+    w.graph.checked = plan.checked
+    w.graph.compact_copies = plan.compact_copies
+    w.graph.snapshot_copies = plan.snapshot_copies
+    if plan.trace {
+        let traced: ?String = plan.trace_name
+        if traced != null && plan.own_lines {
+            let name: Run<u8>
+            if w.lexical == null && w.types.plan.is_test_body(m, plan.function) {
+                name = w.payloads->add_data("test \"${traced}\"")
+            } else {
+                name = w.payloads->add_data(traced)
+            }
+            w.graph.trace = Trace.Linked{ name: name }
+        } else {
+            w.graph.trace = Trace.Linked{ name: null }
+        }
+    }
+    w.types.plan.settings.trace = plan.trace
+    try w->reserve_binding_cells(m, body, plan)
+}
+
 fn (w: mut BodyLowering)->lower_body(
     m: checked::Module,
     body: Lowered,
@@ -903,27 +928,8 @@ fn (w: mut BodyLowering)->lower_body(
     ) {
         return LowerFault.BadPlan
     }
-    w.graph->start(plan.inputs)
-    w.graph.sanitizer = sanitizer_from_tag(plan.sanitizer)
-    w.graph.checked = plan.checked
-    w.graph.compact_copies = plan.compact_copies
-    w.graph.snapshot_copies = plan.snapshot_copies
-    if plan.trace {
-        let traced: ?String = plan.trace_name
-        if traced != null && plan.own_lines {
-            let name: Run<u8>
-            if w.types.plan.is_test_body(m, plan.function) {
-                name = w.payloads->add_data("test \"${traced}\"")
-            } else {
-                name = w.payloads->add_data(traced)
-            }
-            w.graph.trace = Trace.Linked{ name: name }
-        } else {
-            w.graph.trace = Trace.Linked{ name: null }
-        }
-    }
-    w.types.plan.settings.trace = plan.trace
-    try w->reserve_cells(m, body, plan)
+    try w->init_body(m, body, plan)
+    try w->store_formals(m, body, plan)
     w.reader_buffer = try w->reader_input(m, body, plan)
     try w->begin_producer(m, body, plan, site)
     let lexical: ?u32 = w.lexical
@@ -1210,21 +1216,30 @@ fn (w: mut BodyLowering)->resume(
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, value)
         }
         LowerFrame.PointerOf => {
-            // A borrowed place gives its address; nothing else is ported.
+            let address: ValueId
             match v {
-                Repr.Place => {
-                    let address = Repr.Lane{ value: v.address }
-                    return try w->finish_expression(
-                        m,
-                        body,
-                        mut cursor,
-                        frame.occurrence,
-                        plan,
-                        address,
-                    )
+                Repr.Place => address = v.address
+                _ => {
+                    // A byte read from a String keeps its indexed place.
+                    let operand = checked::OccId{ index: frame.occurrence.index + 1 }
+                    let fact: checked::ValueRow = try value_of(m.bodies, body, operand)
+                    if fact.backing != checked::Backing.Place {
+                        return LowerFault.BadFacts
+                    }
+                    let point = DropPoint{ site: operand, role: checked::PointRole.Acquisition, .. }
+                    address = try w->place_address(m, body, plan, point, fact.place)
                 }
-                _ => return Form.Expression.unsupported()
             }
+            w->unbind_open()
+            w.graph->expose(address)
+            return try w->finish_expression(
+                m,
+                body,
+                mut cursor,
+                frame.occurrence,
+                plan,
+                Repr.Lane{ value: address },
+            )
         }
         LowerFrame.PointerOffset => {
             return try w->pointer_resume(m, body, mut cursor, plan, frame, v)

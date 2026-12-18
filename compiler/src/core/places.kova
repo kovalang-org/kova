@@ -102,17 +102,6 @@ fn (layout: Layout).entry_lane() ?Lane {
     }
 }
 
-// One cell per binding, then the live flags the cleanup actions test, then
-// the formals installed from the entry's lanes.
-fn (w: mut BodyLowering)->reserve_cells(
-    m: checked::Module,
-    body: Lowered,
-    plan: BodyPlan,
-) !LowerFault {
-    try w->reserve_binding_cells(m, body, plan)
-    try w->store_formals(m, body, plan)
-}
-
 // Every binding's cell that its declaration doesn't choose, then the drop flags.
 fn (w: mut BodyLowering)->reserve_binding_cells(
     m: checked::Module,
@@ -162,6 +151,41 @@ fn (w: mut BodyLowering)->reserve_binding_cells(
         }
     }
     try w->reserve_drop_flags(m, body, plan)
+    w->begin_storage(m, body, checked::ROOT, checked::PointRole.Entry)
+}
+
+// zig: translate.zig:beginStorage
+fn (w: mut BodyLowering)->begin_storage(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    role: checked::PointRole,
+) {
+    if w.graph.sanitizer != Sanitizer.Address {
+        return
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    for row in rows.storage_rows(rows.template(body.facts.template)) {
+        if row.begin.site != site || row.begin.role != role {
+            continue
+        }
+        let place: checked::Place = rows.place(body.facts, row.place)
+        let binding: u32
+        match place {
+            checked::Place.Binding => binding = place.binding.index
+            checked::Place.Selection => binding = place.binding.index
+            _ => continue
+        }
+        let cell: Cell = w.cells[usize(binding)]
+        let address: ?ValueId = cell.address
+        if address != null {
+            w.graph->local_life(address, true)
+        }
+        let home: ?ValueId = cell.home
+        if home != null {
+            w.graph->local_life(home, true)
+        }
+    }
 }
 
 fn (w: mut BodyLowering)->store_formals(
@@ -343,11 +367,7 @@ fn chooses_cell(m: checked::Module, body: Lowered, plan: BodyPlan, i: u32, cell:
 // zig: translate.zig:reserveCell
 fn (w: mut BodyLowering)->reserve_cell(ty: checked::ValueType, layout: Layout) ValueId {
     let address: ValueId = w->reserve(ty, layout)
-    // Graph.slotOf tracks source cells only in sanitized graphs. The slot
-    // just reserved is the one named by the new address.
-    if w.graph.sanitizer != Sanitizer.None {
-        w.graph.slots[w.graph.slots.len() - 1].source = true
-    }
+    w.graph->source_cell(address)
     return address
 }
 
@@ -719,7 +739,7 @@ fn (w: mut BodyLowering)->snapshot(
         Layout.Address => return Repr.Place{ address: w->read(Lane.Ptr, source) }
         Layout.Object => {
             let home: ValueId = w->reserve(ty, layout)
-            let reusable: bool = plain_object(m, plan, value_mode(ty), layout)
+            let reusable: bool = try w->adoptable(m, plan, ty, layout, home, true)
             let extent: Extent = layout.extent()
             if (
                 forward
@@ -810,7 +830,11 @@ fn (w: mut BodyLowering)->read_binding(
         return LowerFault.BadFacts
     }
     if place {
-        return Repr.Place{ address: try w->selected(i) }
+        // A requested place is the address branch of readStored, not a
+        // detached read. The selected address can still name a local slot.
+        let address: ValueId = try w->selected(i)
+        w.graph->expose(address)
+        return Repr.Place{ address: address }
     }
     let input = checked::ValueType{ source: fact.source, mode: fact.mode }
     let ty: checked::ValueType = try w->borrowed_argument_type(m, body, plan, input)
@@ -1095,6 +1119,7 @@ fn (w: mut BodyLowering)->field_read(
     }
     let at: ValueId = w->follow_field(cell, member.boxed)
     if place {
+        w.graph->expose(at)
         return try w->finish_expression(m, body, mut cursor, id, plan, Repr.Place{ address: at })
     }
     // Its storage holds the member's type, read as the occurrence's in any
@@ -1195,6 +1220,7 @@ fn (w: mut BodyLowering)->record_field(
         output = null
     }
     let home: ValueId = output ?? w->reserve(ty, layout)
+    let reusable: bool = output == null && try w->adoptable(m, plan, ty, layout, home, false)
     let extent: Extent = layout.extent()
     // A release record writes each byte once: zero padding between its
     // fields, and each scalar widened over the padding after it, so a word
@@ -1324,11 +1350,7 @@ fn (w: mut BodyLowering)->record_field(
             Repr.Place{ address: home },
         )
     }
-    let v = Repr.Object{
-        address: home,
-        reusable: output == null && plain_object(m, plan, ty, layout),
-        snapshot: false,
-    }
+    let v = Repr.Object{ address: home, reusable: reusable, snapshot: false }
     return try w->finish_expression(m, body, mut cursor, occurrence, plan, v)
 }
 
@@ -1620,6 +1642,7 @@ fn (w: mut BodyLowering)->declare(
         }
         w.cells[usize(i)].address = w->reserve_cell(cell.stored, cell.layout)
     }
+    w->begin_storage(m, body, site, checked::PointRole.Install)
     try w->define(m, body, plan, row, i, input)
 }
 

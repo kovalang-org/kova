@@ -154,13 +154,11 @@ fn (w: BodyLowering).logical_result(
     return try w.return_type(m, body.facts_id, plan)
 }
 
-// A pass's `return`: the value goes to the loop's result home, then the
-// pass reports that the loop returned (Zig `deliverReturn`).
+// A pass delivers the value to the enclosing loop's result home.
 fn (w: mut BodyLowering)->pass_return(
     m: checked::Module,
     body: Lowered,
     site: checked::OccId,
-    at: ?checked::Loc,
     v: Repr,
     plan: BodyPlan,
 ) !LowerFault {
@@ -200,8 +198,6 @@ fn (w: mut BodyLowering)->pass_return(
             }
         }
     }
-    try w->actions(m, body, site, checked::PointRole.Returned, plan, at)
-    w->finish_return(null)
 }
 
 // A value handed on as one lane of the item's type (Zig `transfer`).
@@ -320,10 +316,6 @@ fn (w: mut BodyLowering)->iterate(
     }
     if w.pass_at(plan, at) == null {
         return LowerFault.BadPlan
-    }
-    if plan.sanitizer != 0 {
-        // Zig exposes the cells the context names and opens their lifetimes.
-        return Form.Sanitizer.unsupported()
     }
     let c: checked::Call = x.call
     if c.through != null || c.reversed {
@@ -663,9 +655,6 @@ fn (w: mut BodyLowering)->pass_body(
 ) Signature!LowerFault {
     let b: checked::Bodies = m.bodies
     let outline: IteratorOutline = w.types.plan.outlines[usize(k)]
-    if settings.sanitizer != 0 {
-        return Form.Sanitizer.unsupported()
-    }
     let pass: checked::IteratorPass = outline.pass
     let entry: ?u32 = outline.lexical
     let body: Lowered = try w->sub_body(m, outline.function, entry)
@@ -720,28 +709,8 @@ fn (w: mut BodyLowering)->pass_body(
     ) {
         return Form.InFormal.unsupported()
     }
-    w.graph->start(plan.inputs[0..])
-    w.graph.sanitizer = sanitizer_from_tag(plan.sanitizer)
-    w.graph.checked = plan.checked
-    w.graph.compact_copies = plan.compact_copies
-    w.graph.snapshot_copies = plan.snapshot_copies
-    if plan.trace {
-        let traced: ?String = plan.trace_name
-        if traced != null && plan.own_lines {
-            let name: Run<u8>
-            if w.types.plan.is_test_body(m, plan.function) {
-                name = w.payloads->add_data("test \"${traced}\"")
-            } else {
-                name = w.payloads->add_data(traced)
-            }
-            w.graph.trace = Trace.Linked{ name: name }
-        } else {
-            w.graph.trace = Trace.Linked{ name: null }
-        }
-    }
-    w.types.plan.settings.trace = plan.trace
     w.in_pass = pass
-    try w->reserve_binding_cells(m, body, plan)
+    try w->init_body(m, body, plan)
     var env = PassContext{ base: entry_input(0), .. }
     if producer {
         let item: checked::ValueType = try w.return_type(m, body.facts_id, plan)
@@ -776,10 +745,11 @@ fn (w: mut BodyLowering)->pass_body(
             }
             w.cells[i].stored = item_type
             w.cells[i].layout = layout
-            w.cells[i].address = w->reserve(item_type, layout)
+            w.cells[i].address = w->reserve_cell(item_type, layout)
         }
     }
     w.drop_site = loop.item_loc
+    w->begin_storage(m, body, pass.scope, checked::PointRole.Install)
     let index: ?checked::BindingId = pass.index
     if index != null {
         let counter: ValueId = w->context_field(mut env)

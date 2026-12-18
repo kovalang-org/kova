@@ -107,6 +107,7 @@ fn (w: mut BodyLowering)->control(
         checked::Stmt.Local => {
             let init: ?checked::ExprId = stmt.value
             if init == null {
+                w->begin_storage(m, body, at, checked::PointRole.Install)
                 try w->actions(m, body, at, checked::PointRole.Install, plan, null)
                 return
             }
@@ -429,6 +430,7 @@ fn (w: mut BodyLowering)->range_bounds(
     let outer: ?LoopTarget = w.loop
     w.loop = LoopTarget{ head: step, leave: done, .. }
     let scope: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Block)
+    w->begin_storage(m, body, scope, checked::PointRole.Install)
     let named: ?u32 = range.counter
     if named != null {
         if named >= body.bindings {
@@ -906,6 +908,53 @@ fn (w: mut BodyLowering)->match_arm(state: u32, arm_block: checked::Block) {
     w.frames->push(LowerFrame.Block{ stmts: arm_block.stmts, end: arm_block.end })
 }
 
+// zig: translate.zig:deliverReturn
+fn (w: mut BodyLowering)->deliver_return(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    v: Repr,
+    plan: BodyPlan,
+) ?ValueId!LowerFault {
+    match v {
+        Repr.Place => w.graph->expose(v.address)
+        _ => {}
+    }
+    if w.in_pass != null {
+        try w->pass_return(m, body, site, v, plan)
+        return null
+    }
+    var lane: ?ValueId = null
+    let home: ?checked::ValueType = plan.result_home
+    let result: ?Lane = plan.result
+    if home != null {
+        let layout: ?Layout = w->value_layout(m, plan, home.source, home.mode)
+        if layout == null {
+            return Form.Layout.unsupported()
+        }
+        let row: checked::Boundary = try binding_boundary(m, body, site)
+        let from: checked::ValueRow = try value_of(m.bodies, body, row.input)
+        if !same_result_bytes(from, home) {
+            return Form.ResultHome.unsupported()
+        }
+        let dest = ValueId{ index: 0 }
+        if v.address() != dest {
+            try w->install(m, home, layout, dest, v)
+        }
+    } else if result != null {
+        lane = try w->returned_lane(m, body, plan, result, v)
+        if w.graph.lane(lane) != result {
+            return LowerFault.BadFacts
+        }
+    } else {
+        match v {
+            Repr.Unit => {}
+            _ => return LowerFault.BadPlan
+        }
+    }
+    return lane
+}
+
 // A statement's value delivered: returned, or installed in its binding.
 fn (w: mut BodyLowering)->deliver(
     m: checked::Module,
@@ -918,38 +967,7 @@ fn (w: mut BodyLowering)->deliver(
 ) !LowerFault {
     match output {
         Output.Return => {
-            if w.in_pass != null {
-                try w->pass_return(m, body, site, at, v, plan)
-                return
-            }
-            var lane: ?ValueId = null
-            let home: ?checked::ValueType = plan.result_home
-            let result: ?Lane = plan.result
-            if home != null {
-                let layout: ?Layout = w->value_layout(m, plan, home.source, home.mode)
-                if layout == null {
-                    return Form.Layout.unsupported()
-                }
-                let row: checked::Boundary = try binding_boundary(m, body, site)
-                let from: checked::ValueRow = try value_of(m.bodies, body, row.input)
-                if !same_result_bytes(from, home) {
-                    return Form.ResultHome.unsupported()
-                }
-                let dest = ValueId{ index: 0 }
-                if v.address() != dest {
-                    try w->install(m, home, layout, dest, v)
-                }
-            } else if result != null {
-                lane = try w->returned_lane(m, body, plan, result, v)
-                if w.graph.lane(lane) != result {
-                    return LowerFault.BadFacts
-                }
-            } else {
-                match v {
-                    Repr.Unit => {}
-                    _ => return LowerFault.BadPlan
-                }
-            }
+            let lane: ?ValueId = try w->deliver_return(m, body, site, v, plan)
             try w->actions(m, body, site, checked::PointRole.Returned, plan, at)
             w->finish_return(lane)
         }
@@ -1431,8 +1449,9 @@ fn (w: mut BodyLowering)->compound_call(
             return LowerFault.BadPlan
         }
         let address: ValueId = w->reserve(result, layout)
+        let reusable: bool = try w->adoptable(m, plan, result, layout, address, false)
         args->push(address)
-        home = Repr.Object{ address: address, reusable: true, snapshot: false }
+        home = Repr.Object{ address: address, reusable: reusable, snapshot: false }
     } else {
         home = null
     }

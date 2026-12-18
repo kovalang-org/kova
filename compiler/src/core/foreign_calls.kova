@@ -279,12 +279,9 @@ fn (w: mut BodyLowering)->foreign_expression(
             let extent: Extent = try w->pointer_extent(m, ty)
             let layout = Layout.Object{ extent: extent }
             let home: ValueId = w->reserve(ty, layout)
+            let reusable: bool = try w->adoptable(m, plan, ty, layout, home, false)
             w->zero_bytes(home, extent)
-            return Repr.Object{
-                address: home,
-                reusable: plain_object(m, plan, ty, layout),
-                snapshot: false,
-            }
+            return Repr.Object{ address: home, reusable: reusable, snapshot: false }
         }
         checked::ExprKind.PtrReadString => {
             let input: Repr = try w->foreign_child(
@@ -341,6 +338,7 @@ fn (w: mut BodyLowering)->foreign_call(
     let shape: Shape = w.types.plan.shapes.shape(id)
     let record: ?abi::Value = shape.record_result
     var args = List<ValueId>.new()
+    let reusable: bool
     if record != null {
         args->push(
             w.graph->cell(
@@ -350,6 +348,12 @@ fn (w: mut BodyLowering)->foreign_call(
                 mode_index(ty.mode),
             ),
         )
+        let layout = Layout.Object{
+            extent: Extent{ size: record.size, alignment: record.alignment },
+        }
+        reusable = try w->adoptable(m, plan, ty, layout, args[0], false)
+    } else {
+        reusable = false
     }
     // A nested call has its own copies. Populate them only after evaluating
     // every argument; copy back in operand order, including for void calls.
@@ -369,12 +373,7 @@ fn (w: mut BodyLowering)->foreign_call(
     for wb in copies {
         w->copy_bytes(wb.copy, wb.place, wb.extent)
     }
-    for open in w.call_homes {
-        match open.kind {
-            CallStorage.Bounded => w.graph.slots[usize(open.kind.slot.index)].bounded = false
-            _ => {}
-        }
-    }
+    w->unbind_open()
     let at: ?SiteId
     if origin == null {
         at = null
@@ -395,14 +394,7 @@ fn (w: mut BodyLowering)->foreign_call(
     let result: Repr
     if record != null {
         try w->foreign_op(m, plan, Lane.Ptr, op)
-        let layout = Layout.Object{
-            extent: Extent{ size: record.size, alignment: record.alignment },
-        }
-        result = Repr.Object{
-            address: args[0],
-            reusable: plain_object(m, plan, ty, layout),
-            snapshot: false,
-        }
+        result = Repr.Object{ address: args[0], reusable: reusable, snapshot: false }
     } else {
         result = try w->foreign_result(m, plan, ty, shape, op)
     }
