@@ -371,20 +371,102 @@ pub fn (c: mut Engine)->engine_const_parts_call(
 
 // zig: exprs.zig:fieldDefault
 pub fn (c: mut Engine)->engine_field_default(
-    _: EngineFieldRef,
-    _: ObjectRef,
-    _: mut ?checked::Type,
-) checked::ExprId!BodyError {
-    return c->unported("zig:exprs.zig:fieldDefault")
+    field: Field,
+    key: EngineDefaultKey,
+) ConstantDefault!BodyError {
+    c.ctx.in_constant = true
+    let result: ConstantDefault!BodyError = c->engine_field_default_value(field, key)
+    c.ctx.in_constant = false
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_field_default_value(
+    field: Field,
+    key: EngineDefaultKey,
+) ConstantDefault!BodyError {
+    let e = ast::ExprRef{ index: key.expr.id }
+    let t: checked::Type = field.type
+    if t == checked::ERR {
+        return ConstantDefault{ value: c->engine_err_expr(), .. }
+    }
+    let at: u32 = c.file.arena.expr(e).start
+    if field.is_indirect {
+        c->engine_report(
+            at,
+            "field-default",
+            "an `indirect` field needs a heap allocation, which `..` never hides",
+            "remove the default and give the field in the literal",
+        )
+        return ConstantDefault{ value: c->engine_err_expr(), .. }
+    }
+    if !(try c->constant_form(e, t, true)) {
+        return ConstantDefault{ value: c->engine_err_expr(), .. }
+    }
+    let before: usize = c.diags.items.len()
+    var v: checked::ExprId = try c->engine_expr(e, t)
+    if c.out.expr(v).type == checked::ERR || c.engine_erred_since(before) {
+        return ConstantDefault{ value: c->engine_err_expr(), .. }
+    }
+    if t.is_optional() && c.out.expr(v).type == t.item() {
+        v = try c->coerce(v, t)
+    }
+    let actual: checked::Type = c.out.expr(v).type
+    if actual != t {
+        let fix: String
+        if try c->engine_converts(actual, t) {
+            let verb: String = try c->engine_convert_verb(e, "the default")
+            let text: String = try c->engine_converted(t, e)
+            fix = "${verb}, as in `${text}`"
+        } else {
+            fix = "give a constant of type `${c.engine_tn(t)}`, or remove the default and give the field in the literal"
+        }
+        c->engine_report(
+            at,
+            "type-mismatch",
+            "`${field.name}` has type `${c.engine_tn(t)}`, but its default has type `${c.engine_tn(actual)}`",
+            own fix,
+        )
+        return ConstantDefault{ value: c->engine_err_expr(), .. }
+    }
+    var needed: ?checked::Type = null
+    let value: checked::ExprId = try c->engine_fold_default(
+        key,
+        v,
+        EngineFoldTypes{ needed: 0, .. },
+        mut needed,
+    )
+    return ConstantDefault{
+        value: value,
+        needed: needed,
+        specialize: c.input.types.is_open(c.out.expr(value).type) || needed != null,
+    }
 }
 
 // zig: exprs.zig:foldDefault
 pub fn (c: mut Engine)->engine_fold_default(
-    _: ObjectRef,
-    _: checked::ExprId,
-    _: EngineFoldTypes,
+    key: EngineDefaultKey,
+    v: checked::ExprId,
+    types: EngineFoldTypes,
+    needed: mut ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:exprs.zig:foldDefault")
+    let before: usize = c.diags.items.len()
+    let value: ?checked::ExprId = try c->fold_constant(v, types, mut needed)
+    if value != null {
+        return value
+    }
+    if !c.engine_erred_since(before) {
+        let e = ast::ExprRef{ index: key.expr.id }
+        c->engine_report(
+            c.file.arena.expr(e).start,
+            "constant-value",
+            "a field's default must be a constant value",
+            "write a constant, or remove the default and give the field in the literal",
+        )
+    }
+    return c->engine_err_expr()
 }
 
 // zig: exprs.zig:missingType

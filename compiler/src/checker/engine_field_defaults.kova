@@ -1,5 +1,4 @@
 import std::mem
-import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
@@ -27,6 +26,43 @@ fn (c: mut Engine)->engine_in_declaration(key: EngineDefaultKey, file: u32) Engi
     return child
 }
 
+fn (c: Engine).engine_default_file(key: EngineDefaultKey) ?u32 {
+    let file: ?u32 = c.input.types.row(key.decl).src.declaration_unit()
+    if (
+        file == null
+        || usize(file) >= c.input.units.len()
+        || usize(file) >= c.input.file_scopes.len()
+    ) {
+        return null
+    }
+    return file
+}
+
+struct EngineDefaultScope {
+    file: FileScope,
+    params: Map<String, checked::Type>,
+}
+
+fn (c: mut Engine)->engine_enter_default_scope(file: u32) EngineDefaultScope {
+    let scope: FileScope = c.input.file_scopes[usize(file)].clone()
+    return EngineDefaultScope{
+        file: mem::replace(mut c.input.scope, own scope),
+        params: mem::replace(mut c.input.type_parameters, Map<String, checked::Type>.new()),
+    }
+}
+
+fn (c: mut Engine)->engine_leave_declaration(child: own Engine, scope: own EngineDefaultScope) {
+    c.input = own child.input
+    c.input.scope = own scope.file
+    c.input.type_parameters = own scope.params
+    c.out = own child.out
+    c.diags = own child.diags
+    c.rows.defaults = own child.rows.defaults
+    if child.refused != "" {
+        c->unported(child.refused)
+    }
+}
+
 // zig: field_defaults.zig:checkDeclarations
 pub fn (c: mut Engine)->engine_check_declarations() !BodyError {
     return c->unported("zig:field_defaults.zig:checkDeclarations")
@@ -42,57 +78,56 @@ pub fn (c: mut Engine)->engine_check_declaration(
     if prior != null {
         return prior
     }
-    let src: SourceRef = c.input.types.row(key.decl).src
-    let file: ?u32 = src.declaration_unit()
-    if (
-        file == null
-        || usize(file) >= c.input.units.len()
-        || usize(file) >= c.input.file_scopes.len()
-    ) {
+    let file: ?u32 = c.engine_default_file(key)
+    if file == null {
         return c->unported("zig:field_defaults.zig:inDeclaration")
     }
     var child: Engine = c->engine_in_declaration(key, file)
-    let scope: FileScope = child.input.file_scopes[usize(file)].clone()
-    let outer: FileScope = mem::replace(mut child.input.scope, own scope)
-    let params: Map<String, checked::Type> = mem::replace(
-        mut child.input.type_parameters,
-        Map<String, checked::Type>.new(),
-    )
+    let scope: EngineDefaultScope = child->engine_enter_default_scope(file)
     let spot: ?Spot = child.input.types.spot
-    child.input.types.spot = Spot{ src: src, at: field.start }
+    child.input.types.spot = Spot{ src: child.input.types.row(key.decl).src, at: field.start }
     child.rows.defaults.checking->push(key)
-    let result: ConstantDefault!BodyError = child->field_default(
-        field,
-        ast::ExprRef{ index: key.expr.id },
-    )
+    let result: ConstantDefault!BodyError = child->engine_declared_default(field, key)
     child.rows.defaults.checking->pop()
     child.input.types.spot = spot
-    child.input.scope = own outer
-    child.input.type_parameters = own params
-    c.input = own child.input
-    c.out = own child.out
-    c.diags = own child.diags
-    c.rows.defaults = own child.rows.defaults
-    if result.error != null {
-        if child.refused != "" {
-            return c->unported(child.refused)
+    if result.error == null {
+        for k in child.rows.types {
+            c.rows.types->push(k)
         }
+        for k in child.rows.consts {
+            c.rows.consts->push(k)
+        }
+    }
+    c->engine_leave_declaration(own child, own scope)
+    if result.error != null {
         return result.error
     }
-    // The declaration needs a journaled specialization flag before it can be shared.
-    if result.specialize {
-        return c->unported("zig:exprs.zig:fieldDefault")
-    }
-    for k in child.rows.types {
-        c.rows.types->push(k)
-    }
-    for k in child.rows.consts {
-        c.rows.consts->push(k)
-    }
+    c->set_default_specialize(key, result.specialize)
     c.rows.defaults.values->push(
         EngineDefaultValue{ owner: owner, default: key, value: result.value },
     )
     return result.value
+}
+
+fn (c: mut Engine)->engine_declared_default(
+    field: Field,
+    key: EngineDefaultKey,
+) ConstantDefault!BodyError {
+    var result: ConstantDefault = try c->engine_field_default(field, key)
+    let needed: ?checked::Type = result.needed
+    if needed != null && c.out.expr(result.value).type != checked::ERR {
+        let size: usize = usize(c.ctx.field_scope.count)
+        var from = List<checked::Type>.new()
+        var to = List<checked::Type>.new()
+        for _ in 0..<size {
+            from->push(checked::ERR)
+            to->push(checked::ERR)
+        }
+        if !(try c->engine_check_members(key, result.value, needed, mut from, mut to, 0)) {
+            result.value = c->engine_err_expr()
+        }
+    }
+    return result
 }
 
 // zig: field_defaults.zig:checkMembers
@@ -100,8 +135,8 @@ pub fn (c: mut Engine)->engine_check_members(
     _: EngineDefaultKey,
     _: checked::ExprId,
     _: checked::Type,
-    _: checked::Run<checked::Type>,
-    _: checked::Run<checked::Type>,
+    _: mut []checked::Type,
+    _: mut []checked::Type,
     _: usize,
 ) bool!BodyError {
     return c->unported("zig:field_defaults.zig:checkMembers")
@@ -109,17 +144,46 @@ pub fn (c: mut Engine)->engine_check_members(
 
 // zig: field_defaults.zig:specialized
 pub fn (c: mut Engine)->engine_specialized(
-    _: checked::Type,
-    _: EngineDefaultKey,
+    owner: checked::Type,
+    key: EngineDefaultKey,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:field_defaults.zig:specialized")
-}
-
-// zig: types.zig:TypeInfo.FieldDefault
-struct EngineDefaultKey {
-    decl: u32,
-    field: usize,
-    expr: ObjectRef,
+    let declared: ?checked::ExprId = c.rows.defaults.cached(checked::Type.of_named(key.decl), key)
+    if declared == null {
+        panic("specializing an unchecked field default")
+    }
+    if c.out.expr(declared).type == checked::ERR || !c.default_specialize(key) {
+        return declared
+    }
+    let prior: ?checked::ExprId = c.rows.defaults.cached(owner, key)
+    if prior != null {
+        return prior
+    }
+    let i: ?u32 = owner.named_index()
+    if i == null {
+        panic("field default owner is not a named type")
+    }
+    let file: ?u32 = c.engine_default_file(key)
+    if file == null {
+        return c->unported("zig:field_defaults.zig:inDeclaration")
+    }
+    let to: checked::Run<checked::Type> = c.out->add_types(c.input.types.row(i).args)
+    var child: Engine = c->engine_in_declaration(key, file)
+    let scope: EngineDefaultScope = child->engine_enter_default_scope(file)
+    // The declaration already checked these types. Only materialize the value.
+    let types = EngineFoldTypes{ from: child.ctx.field_scope, to: to, .. }
+    var needed: ?checked::Type = null
+    let value: checked::ExprId!BodyError = child->engine_fold_default(
+        key,
+        declared,
+        types,
+        mut needed,
+    )
+    c->engine_leave_declaration(own child, own scope)
+    if value.error != null {
+        return value.error
+    }
+    c.rows.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: value })
+    return value
 }
 
 // zig: field_defaults.zig:Key
@@ -137,24 +201,12 @@ struct EngineDefaultUse {
     open_value: checked::ExprId,
 }
 
-// zig: field_defaults.zig:State
-struct EngineDefaultState {
-    // Scoped to the declaration call, including nested literal checks.
-    checking: List<EngineDefaultKey> = List<EngineDefaultKey>.new(),
-    values: List<EngineDefaultValue> = List<EngineDefaultValue>.new(),
-    uses: List<EngineDefaultUse> = List<EngineDefaultUse>.new(),
-}
-
 fn (state: EngineDefaultState).cached(
     owner: checked::Type,
     key: EngineDefaultKey,
 ) ?checked::ExprId {
     for prior in state.values {
-        if (
-            prior.owner == owner
-            && prior.default.decl == key.decl
-            && prior.default.field == key.field
-        ) {
+        if prior.owner == owner && prior.default == key {
             return prior.value
         }
     }
@@ -182,61 +234,87 @@ fn (c: mut Engine)->engine_use(
     let decl: u32 = c.input.types.row(i).decl(i)
     let key = EngineDefaultKey{ decl: decl, field: pos, expr: ref }
     let src: SourceRef = c.input.types.row(decl).src
-    let cache_owner: checked::Type
     if src.in_std() {
-        cache_owner = owner
-    } else {
-        cache_owner = checked::Type.of_named(decl)
-    }
-    let prior: ?checked::ExprId = c.rows.defaults.cached(cache_owner, key)
-    if prior != null {
-        slot.* = prior
+        slot.* = try c->engine_installed_default(owner, key, field)
         return
     }
-    for j in 0..<c.rows.defaults.checking.len() {
-        let active: EngineDefaultKey = c.rows.defaults.checking[j]
-        if active.decl == decl && active.field == pos {
-            c->engine_report(
-                at,
-                "constant-cycle",
-                "this literal uses the default of `${field.name}` while that default is being worked out",
-                "give the field explicitly, or write its default without the constant that uses it",
-            )
-            slot.* = c->engine_err_expr()
-            return
+    let decl_owner: checked::Type = checked::Type.of_named(decl)
+    var value: ?checked::ExprId = c.rows.defaults.cached(decl_owner, key)
+    if value == null {
+        for j in 0..<c.rows.defaults.checking.len() {
+            if c.rows.defaults.checking[j] == key {
+                c->engine_report(
+                    at,
+                    "constant-cycle",
+                    "this literal uses the default of `${field.name}` while that default is being worked out",
+                    "give the field explicitly, or write its default without the constant that uses it",
+                )
+                slot.* = c->engine_err_expr()
+                return
+            }
         }
-    }
-    let value: checked::ExprId
-    if src.in_std() {
-        let prefix: ?Prefix = c.input.types.installed()
-        if prefix == null {
-            return BodyError.PrefixDamage
-        }
-        let folded: ?checked::ExprId!RowError = prefix.folded_field_default(
-            mut c.out,
-            c.input.types,
-            field,
-        )
-        if folded.error != null {
-            return BodyError.PrefixDamage
-        }
-        if folded == null {
-            return c->unported("zig:field_defaults.zig:specialized")
-        }
-        value = folded
-    } else {
         let site: ?RecordFieldSource = c.input.record_field_source(src, field)
-        if site == null || site.leaf == null || c.input.types.is_open(field.type) || i != decl {
+        if site != null && site.leaf != null && !c.input.types.is_open(field.type) && i == decl {
+            // Admission already folded this closed leaf.
+            let leaf: checked::ExprId = site.leaf.make(mut c.out, field.type)
+            c.rows.defaults.values->push(
+                EngineDefaultValue{ owner: decl_owner, default: key, value: leaf },
+            )
+            value = leaf
+        } else {
             let declared: Field = c.input.types.row(decl).fields[pos].clone()
-            slot.* = try c->engine_check_declaration(declared, key)
-            return
+            value = try c->engine_check_declaration(declared, key)
         }
-        value = site.leaf.make(mut c.out, field.type)
     }
-    c.rows.defaults.values->push(
-        EngineDefaultValue{ owner: cache_owner, default: key, value: value },
+    if c.out.expr(value).type == checked::ERR || !c.default_specialize(key) {
+        slot.* = value
+    } else if !c.input.types.is_open(owner) {
+        slot.* = try c->engine_specialized(owner, key)
+    } else {
+        let kind: checked::ExprKind = c.out.expr(value).kind
+        let open_value: checked::ExprId = c->engine_new(field.type, kind)
+        slot.* = open_value
+        // A declaration has no body template to replay on instantiation.
+        if c.ctx.header != null && !c.input.fact_key.test_ {
+            c.rows.defaults.uses->push(
+                EngineDefaultUse{
+                    signature: c.input.fact_key.ordinal,
+                    owner: owner,
+                    default: key,
+                    open_value: open_value,
+                },
+            )
+        }
+    }
+}
+
+fn (c: mut Engine)->engine_installed_default(
+    owner: checked::Type,
+    key: EngineDefaultKey,
+    field: Field,
+) checked::ExprId!BodyError {
+    let prior: ?checked::ExprId = c.rows.defaults.cached(owner, key)
+    if prior != null {
+        return prior
+    }
+    let prefix: ?Prefix = c.input.types.installed()
+    if prefix == null {
+        return BodyError.PrefixDamage
+    }
+    let folded: ?checked::ExprId!RowError = prefix.folded_field_default(
+        mut c.out,
+        c.input.types,
+        field,
     )
-    slot.* = value
+    if folded.error != null {
+        return BodyError.PrefixDamage
+    }
+    if folded == null {
+        return c->unported("zig:field_defaults.zig:specialized")
+    }
+    let value: checked::ExprId = folded
+    c.rows.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: value })
+    return value
 }
 
 // zig: field_defaults.zig:usesOf

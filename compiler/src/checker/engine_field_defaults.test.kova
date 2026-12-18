@@ -46,3 +46,90 @@ test "a default folds in its declaring file and shares its value until rollback"
     try c->rollback(before)
     testing::expect(c.rows.defaults.values.len() == 0)
 }
+
+test "field default specialization and its uses roll back together" (io: std::Io) {
+    var c: Engine = trial_engine()
+    var src: diag::Source = diag::Source.init("decl.kova", "struct Box<T> { item: ?T = null }\n")
+    let file: ast::File = try parser::parse(mut src, mut c.diags, io)
+    let d: ast::Decl = file.decls[0]
+    let ref: ?ast::ExprRef
+    match d {
+        ast::Decl.Struct => ref = d.value.fields[0].default
+        _ => panic("expected struct")
+    }
+    if ref == null {
+        panic("expected default")
+    }
+    let origin = SourceRef.File{ index: 0 }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: origin, param: true, open: true, .. },
+    )
+    let decl: u32 = c.input.types.len()
+    let default_id = EngineDefaultKey{ decl: decl, field: 0, expr: ObjectRef{ id: ref.index } }
+    let field = Field{ name: "item", start: 16, type: t.optional(), default: default_id.expr, .. }
+    let open: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Box",
+            src: origin,
+            fields: List<Field>.from([field.clone()]),
+            generic: decl,
+            args: List<checked::Type>.from([t]),
+            open: true,
+            ..
+        },
+    )
+    let closed_field: Field = Field{
+        name: "item",
+        start: field.start,
+        type: checked::TYPE_U32.optional(),
+        default: default_id.expr,
+        ..
+    }
+    let closed: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Box",
+            src: origin,
+            fields: List<Field>.from([closed_field.clone()]),
+            generic: decl,
+            args: List<checked::Type>.from([checked::TYPE_U32]),
+            ..
+        },
+    )
+    c.input.units->push(Unit{ src: own src, file: own file, .. })
+    c.input.file_scopes->push(FileScope{ is_test_file: true, .. })
+    c.ctx.header = 0
+    c.input.fact_key.ordinal = 42
+
+    let before: EngineSnapshot = c->snapshot()
+    var slot: checked::ExprId = c->engine_err_expr()
+    try c->engine_use(open, field, 0, 0, mut slot)
+    testing::expect(c.default_specialize(default_id))
+    testing::expect(c.rows.defaults.uses.len() == 1)
+    testing::expect(c.rows.defaults.uses[0].signature == 42)
+    testing::expect(c.rows.defaults.uses[0].open_value == slot)
+    testing::expect(c.out.expr(slot).type == t.optional())
+    try c->engine_use(closed, closed_field, 0, 0, mut slot)
+    testing::expect(c.out.expr(slot).type == checked::TYPE_U32.optional())
+    match c.out.expr(slot).kind {
+        checked::ExprKind.Null => {}
+        _ => panic("expected specialized null")
+    }
+    let shared: checked::ExprId = slot
+    try c->engine_use(closed, closed_field, 0, 0, mut slot)
+    testing::expect(slot == shared)
+
+    let replace: EngineSnapshot = c->snapshot()
+    let inner: EngineSnapshot = c->snapshot()
+    c->set_default_specialize(default_id, false)
+    let other = EngineDefaultKey{ decl: decl, field: 0, expr: ObjectRef{ id: ref.index + 1 } }
+    c->set_default_specialize(other, true)
+    c->commit_trial(inner)
+    testing::expect(!c.default_specialize(default_id) && c.default_specialize(other))
+    try c->rollback(replace)
+    testing::expect(c.default_specialize(default_id) && !c.default_specialize(other))
+    testing::expect(c.rows.defaults.specialize.rows.len() == 1)
+    try c->rollback(before)
+    testing::expect(!c.default_specialize(default_id))
+    testing::expect(c.rows.defaults.specialize.rows.len() == 0)
+    testing::expect(c.rows.defaults.values.len() == 0 && c.rows.defaults.uses.len() == 0)
+}
