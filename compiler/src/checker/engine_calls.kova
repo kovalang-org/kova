@@ -4807,8 +4807,91 @@ pub fn (c: mut Engine)->engine_std_ret(_: String, _: String) checked::Type!BodyE
 }
 
 // zig: calls.zig:moduleDot
-pub fn (c: mut Engine)->engine_module_dot(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:calls.zig:moduleDot")
+pub fn (c: mut Engine)->engine_module_dot(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let object: ast::Expr = c.file.arena.expr(call.object.strip_parens(c.file.arena))
+            let kind: ast::ExprKind = object.kind
+            let q: String
+            match kind {
+                ast::ExprKind.Name => q = c.src.spelling(kind.text).clone()
+                _ => return false
+            }
+            if try c.engine_find_const(q) != null || try c->engine_find_fn(q) != null {
+                return false
+            }
+            let m: ?u32 = c.input.scope.lookup(c.input.modules, q)
+            if m == null || m == ROOT_MODULE || (!c.src.in_std && c.input.modules.std_only(m)) {
+                return false
+            }
+            let name: String = call.name.text(c.src).clone()
+            let sig: ?EngineSignature = try c->engine_module_fn(m, name)
+            if sig == null && !c.input.scope.imported(m) {
+                return false
+            }
+            let given: EngineArgsAlone = try c->engine_calls_args_alone(call.args)
+            let path: String = c.input.modules.path(m).clone()
+            let mark: String
+            if call.arrow {
+                mark = "->"
+            } else {
+                mark = "."
+            }
+            let message = "`${q}` is a module, `${path}`, and no value: a module's function is called with `::`, not `${mark}`"
+            if sig != null && path == "std::math" {
+                var args = List<EngineArgKey>.new()
+                for i in 0..<call.args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                    let t: ?checked::Type
+                    if parser::needs_context(a, c.file.arena) {
+                        t = null
+                    } else {
+                        t = c.out.type_run(given.types)[i]
+                    }
+                    args->push(EngineArgKey{ e: a, t: t, .. })
+                }
+                let f: EngineFixedKey = try c->engine_habits_math_call_fix(e, name, args)
+                let reason: String
+                if f.why.len() > 0 {
+                    reason = "${message}; ${f.why}"
+                } else {
+                    reason = own message
+                }
+                c->engine_report_fix(object.start, "module-dot", own reason, own f.fix)
+                return true
+            }
+            if sig != null {
+                try c->project_signature(sig)
+                let callee: ?Callee = c.signature_callee(sig)
+                if callee == null {
+                    return c->missing_callee(sig)
+                }
+                let t: checked::Type = callee.types.ret ?? checked::VOID
+                let suffix: String = c.src.text[usize(call.name.start)..<usize(node.end)]
+                let edit = EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${c.input.modules.last(m)}::${suffix}",
+                    import_: own path,
+                    ..
+                }
+                let fix: EngineFix = try c->engine_call_fix(edit, t)
+                c->engine_report_fix(object.start, "module-dot", own message, own fix)
+                return true
+            }
+            let fix: ?String = try c->engine_missing_fix(m, name)
+            c->engine_report(
+                object.start,
+                "module-dot",
+                "${message}; and `${path}` has no function `${name}`",
+                own fix,
+            )
+            return true
+        }
+        _ => panic("moduleDot expects a method call")
+    }
 }
 
 // zig: calls.zig:moduleDotName
@@ -5033,8 +5116,68 @@ pub fn (c: mut Engine)->engine_near_functions(_: mut Nearest, _: u32) !BodyError
 }
 
 // zig: calls.zig:moduleUnknown
-pub fn (c: mut Engine)->engine_module_unknown(_: ast::ExprRef, _: u32) !BodyError {
-    return c->unported("zig:calls.zig:moduleUnknown")
+pub fn (c: mut Engine)->engine_module_unknown(e: ast::ExprRef, m: u32) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let name: String = call.name.text(c.src).clone()
+            if c.input.modules.erred_in(m, name) {
+                try c->engine_calls_args_alone(call.args)
+                return
+            }
+            var shape: HabitShape = HabitShape.path(c.src, call, e)
+            shape.module_id = m
+            if try c->engine_habits_call(shape, null) || try c->engine_type_called(e, null) {
+                return
+            }
+            try c->engine_calls_args_alone(call.args)
+            let module: String = c.input.modules.path(m).clone()
+            let message = "`${module}` has no function `${name}`"
+            if m < c.input.modules.user && module == "std::serde" {
+                let t: ?checked::Type = try c->engine_retired_scalar_reader(name)
+                if t != null {
+                    let replacement: String
+                    if t == checked::STRING {
+                        replacement = "String.deserialize"
+                    } else {
+                        replacement = "${c.engine_tn(t)}.deserialize"
+                    }
+                    let shadowed: bool = (
+                        t == checked::STRING
+                        && (
+                            try c->engine_written_types_names_type("String")
+                            || c.engine_find_local("String") != null
+                        )
+                    )
+                    if !shadowed && call.type_args == null && (call.value || call.args.len() == 1) {
+                        try c->engine_report_edit(
+                            call.name.start,
+                            "unknown-function",
+                            own message,
+                            EngineEdit{
+                                start: node.start,
+                                end: call.name.start + u32(name.len()),
+                                text: own replacement,
+                                ..
+                            },
+                        )
+                    } else {
+                        c->engine_report(
+                            call.name.start,
+                            "unknown-function",
+                            own message,
+                            "use `${replacement}` as a callback, or call `${replacement}(mut d)` to read from `d`",
+                        )
+                    }
+                    return
+                }
+            }
+            let fix: ?String = try c->engine_missing_fix(m, name)
+            c->engine_report(call.name.start, "unknown-function", own message, own fix)
+        }
+        _ => panic("moduleUnknown expects a path call")
+    }
 }
 
 // zig: calls.zig:retiredScalarReader
@@ -6058,8 +6201,30 @@ fn (c: mut Engine)->engine_scan_literal_inner(e: ast::ExprRef) bool!BodyError {
 }
 
 // zig: calls.zig:mayNeedContext
-pub fn (c: mut Engine)->engine_may_need_context(_: EngineLiteralCallee) bool!BodyError {
-    return c->unported("zig:calls.zig:mayNeedContext")
+pub fn (c: mut Engine)->engine_may_need_context(f: EngineLiteralCallee) bool!BodyError {
+    try c->project_signature(f.sig)
+    let signature: ?Callee = c.signature_callee(f.sig)
+    if signature == null {
+        return c->missing_callee(f.sig)
+    }
+    // The head already matched arity, excluding any attached receiver.
+    let first: usize = signature.types.params.len() - f.args.len()
+    var any: bool = false
+    for i in 0..<f.args.len() {
+        let callee: ?Callee = c.signature_callee(f.sig)
+        if callee == null {
+            return c->missing_callee(f.sig)
+        }
+        if !c.input.types.mentions_parameter(callee.types.params[first + i].type, f.result) {
+            continue
+        }
+        let arg: ast::ExprRef = c.file.arena.operands.get(f.args)[i]
+        if !try c->engine_may_take_context(arg) {
+            return false
+        }
+        any = true
+    }
+    return any
 }
 
 // zig: calls.zig:mayTakeContext

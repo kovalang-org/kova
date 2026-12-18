@@ -1,3 +1,4 @@
+import std::ascii
 import kova_selfhost::parser
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -301,8 +302,121 @@ pub fn (c: mut Engine)->engine_colon_slice_text(_: ast::ExprRef, _: bool) String
 }
 
 // zig: members.zig:readPieceFix
-pub fn (c: mut Engine)->engine_read_piece_fix(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:members.zig:readPieceFix")
+pub fn (c: mut Engine)->engine_read_piece_fix(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let x: ast::ExprKind = node.kind
+    match x {
+        ast::ExprKind.Slice => {
+            if x.inclusive || (x.start != null && c.engine_source(x.start) != "0") {
+                return false
+            }
+            let object: ast::ExprRef = x.object.strip_parens(c.file.arena)
+            if x.end == null {
+                return false
+            }
+            let end: ast::ExprRef = x.end.strip_parens(c.file.arena)
+            let object_kind: ast::ExprKind = c.file.arena.expr(object).kind
+            let object_name: diag::Spelling
+            match object_kind {
+                ast::ExprKind.Name => object_name = object_kind.text
+                _ => return false
+            }
+            let end_kind: ast::ExprKind = c.file.arena.expr(end).kind
+            let end_name: diag::Spelling
+            match end_kind {
+                ast::ExprKind.Name => end_name = end_kind.text
+                _ => return false
+            }
+            let i: ?u32 = c.engine_find_local(c.src.spelling(end_name))
+            if i == null {
+                return false
+            }
+            let local: EngineLocal = c.rows.locals.rows[usize(i)]
+            if local.bound == null || c.engine_writable(local) {
+                return false
+            }
+            let bound: checked::ExprKind = c.out.expr(local.bound).kind
+            let checked_call: checked::ExprKind
+            match bound {
+                checked::ExprKind.Try => checked_call = c.out.expr(bound.operand).kind
+                _ => return false
+            }
+            match checked_call {
+                checked::ExprKind.Call => {
+                    if checked_call.call.through != null {
+                        return false
+                    }
+                    let sig: EngineSignature = try c->engine_signature_at(checked_call.call.func)
+                    let callee: ?Callee = c.signature_callee(sig)
+                    if callee == null {
+                        return c->missing_callee(sig)
+                    }
+                    if !callee.reader_read {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+            if local.bound_decl == null || local.bound_decl.value == null {
+                return false
+            }
+            let written: ast::ExprRef = local.bound_decl.value.strip_parens(c.file.arena)
+            let written_kind: ast::ExprKind = c.file.arena.expr(written).kind
+            let call: ast::ExprKind
+            match written_kind {
+                ast::ExprKind.Try => {
+                    let operand: ast::ExprRef = written_kind.value.strip_parens(c.file.arena)
+                    call = c.file.arena.expr(operand).kind
+                }
+                _ => return false
+            }
+            let arg: ast::ExprKind
+            match call {
+                ast::ExprKind.MethodCall => {
+                    if call.args.len() != 2 {
+                        return false
+                    }
+                    let first: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+                    arg = c.file.arena.expr(first.strip_parens(c.file.arena)).kind
+                }
+                _ => return false
+            }
+            let buf: ast::ExprKind
+            match arg {
+                ast::ExprKind.BorrowMut => {
+                    buf = c.file.arena.expr(arg.value.strip_parens(c.file.arena)).kind
+                }
+                _ => return false
+            }
+            match buf {
+                ast::ExprKind.Name => {
+                    if c.src.spelling(buf.text) != c.src.spelling(object_name) {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+            let piece: checked::ExprId = try c->engine_expr(end, null)
+            let t: checked::Type = c.out.expr(piece).type
+            if t.is_union() || t.is_optional() || t == checked::ERR {
+                return false
+            }
+            try c->engine_report_edit(
+                node.start,
+                "read-piece",
+                "`read` gives the filled piece of `${c.src.spelling(object_name)}`, not a byte count",
+                EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: c.src.spelling(end_name).clone(),
+                    lead: "use the returned piece: ",
+                    ..
+                },
+            )
+            return true
+        }
+        _ => panic("readPieceFix expects a slice expression")
+    }
 }
 
 // zig: members.zig:sliceBounds
@@ -411,11 +525,22 @@ pub fn (c: mut Engine)->engine_index_read(e: ast::ExprRef) checked::ExprId!BodyE
 
 // zig: members.zig:laterIndex
 pub fn (c: mut Engine)->engine_later_index(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: usize,
+    e: ast::ExprRef,
+    t: checked::Type,
+    mark: usize,
 ) bool!BodyError {
-    return c->unported("zig:members.zig:laterIndex")
+    let x: ast::ExprKind = c.file.arena.expr(e).kind
+    match x {
+        ast::ExprKind.Index => {
+            let by: EngineReaderKey = EngineReaderKey.Index{
+                later: c.out->intern("the index"),
+                why: c.out->intern("an item is reached only once its index has been evaluated"),
+                operands: c.file.arena.operands->add([x.index]),
+            }
+            return try c->engine_later_use(e, try c.engine_given_read(x.object, t), mark, by)
+        }
+        _ => panic("laterIndex expects an index expression")
+    }
 }
 
 // zig: members.zig:indexable
@@ -1564,8 +1689,12 @@ pub fn (c: mut Engine)->engine_float_constant(_: checked::Type, _: String) ?f64!
 }
 
 // zig: members.zig:floatConstantName
-pub fn (c: mut Engine)->engine_float_constant_name(_: String) String!BodyError {
-    return c->unported("zig:members.zig:floatConstantName")
+fn engine_float_constant_name(name: String) String {
+    let upper: String = ascii::upper(name)
+    if upper == "INFINITY" {
+        return "INF"
+    }
+    return upper
 }
 
 // zig: members.zig:f64ConstantText
@@ -1591,10 +1720,7 @@ pub fn (c: mut Engine)->engine_float_min(
                 ast::ExprKind.Name => {}
                 _ => return null
             }
-            if (
-                !t.is_float()
-                || try c->engine_float_constant_name(f.name.text(c.src).clone()) != "MIN"
-            ) {
+            if !t.is_float() || engine_float_constant_name(f.name.text(c.src)) != "MIN" {
                 return null
             }
             let at: u32 = f.arrow ?? node.start
