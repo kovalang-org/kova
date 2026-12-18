@@ -7,6 +7,7 @@ import kova_selfhost::diag
 import kova_selfhost::std_assets
 
 struct CheckedInterfaces {
+    wires: List<Wire> = List<Wire>.new(),
     gap: ?CheckGap = null,
     fixed_by: Map<u32, String> = Map<u32, String>.new(),
     // The body-less slots of the package's interfaces, in slot order.
@@ -20,6 +21,7 @@ struct InterfaceSlot {
     callee: Callee,
     unit: ?u32,
     name_start: u32,
+    wire_owner: ?checked::Type = null,
 }
 
 struct InterfaceMember {
@@ -200,6 +202,36 @@ fn check_package_interfaces(
         out->add_slot(mut signatures, own format, null, 0)
         next_slot += 1
     }
+    let before_constraints: usize = out.slots.len()
+    let constraints: ?CheckGap = try constraint_sigs(
+        units,
+        mut types,
+        full,
+        mut signatures,
+        mut out,
+        next_slot,
+        mut diags,
+    )
+    if constraints != null && inventory->stop(constraints, "constraint methods") {
+        out.gap = constraints.clone()
+        return out
+    }
+    let wire_slot: u32 = next_slot + u32(out.slots.len() - before_constraints)
+    let wire: ?CheckGap = try validate_wire(
+        units,
+        first,
+        at,
+        mut types,
+        full,
+        mut signatures,
+        mut out,
+        wire_slot,
+        mut diags,
+    )
+    if wire != null && inventory->stop(wire, "compiler-written interface methods") {
+        out.gap = wire.clone()
+        return out
+    }
     var marks = InterfaceMarks{ .. }
     let result: CheckedInterfaces = try package_conformance(
         units,
@@ -270,16 +302,15 @@ fn package_conformance(
             let home: ?u32 = types.row(k).src.declaration_unit()
             let library: ?Prefix = types.installed()
             if k < first && library != null {
-                if (
-                    (iface == "serde::Serialize" && !methods.contains("${owner}:serialize"))
-                    || (iface == "serde::Deserialize" && !methods.contains("${owner}:deserialize"))
-                ) {
-                    let gap: CheckGap = unported("zig:wire.zig:validate", src, line.start)
-                    if inventory->stop(gap, "compiler-written interface methods") {
-                        out.gap = gap.clone()
-                        return out
+                let wire: ?ObjectRef = row.wire
+                if wire != null {
+                    let written: Wire = out.wires[usize(wire.id)]
+                    if (
+                        (iface == "serde::Serialize" && written.serialize)
+                        || (iface == "serde::Deserialize" && written.deserialize)
+                    ) {
+                        continue
                     }
-                    continue
                 }
                 let installed: List<SignatureRow> = try library.conformance_slots(k)
                 for sig in installed {
@@ -426,6 +457,162 @@ fn package_conformance(
     return out
 }
 
+// zig: interfaces.zig:constraintSigs
+fn constraint_sigs(
+    units: []Unit,
+    types: mut TypeStore,
+    members: Map<u32, List<InterfaceMember>>,
+    signatures: mut PackageSignatures,
+    out: mut CheckedInterfaces,
+    next: u32,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap!RowError {
+    let start: usize = out.slots.len()
+    for k in types.frozen_len()..<types.len() {
+        let slot: u32 = next + u32(out.slots.len() - start)
+        let gap: ?CheckGap = try constraint_sigs_of(
+            units,
+            k,
+            mut types,
+            members,
+            mut signatures,
+            mut out,
+            slot,
+            mut diags,
+        )
+        if gap != null {
+            return gap
+        }
+    }
+    return null
+}
+
+struct ConstraintMember {
+    callee: Callee,
+    unit: ?u32,
+    start: u32,
+    header: ?String,
+}
+
+// zig: interfaces.zig:constraintSigsOf
+fn constraint_sigs_of(
+    units: []Unit,
+    k: u32,
+    types: mut TypeStore,
+    members: Map<u32, List<InterfaceMember>>,
+    signatures: mut PackageSignatures,
+    out: mut CheckedInterfaces,
+    first: u32,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap!RowError {
+    if !types.row(k).param || types.row(k).constraints.len() == 0 {
+        return null
+    }
+    let t: TypeRow = types.row(k).clone()
+    let file: u32 = t.src.declaration_unit() ?? 0
+    let src: diag::Source = units[usize(file)].src
+    var from = Map<String, ConstraintMember>.new()
+    for ci, c in t.constraints {
+        var slots = List<ConstraintMember>.new()
+        let local: ?List<InterfaceMember> = members.get(c)
+        let library: ?Prefix = types.installed()
+        if local != null {
+            for on_value in [true, false] {
+                for x in local {
+                    if x.sig.on_value != on_value {
+                        continue
+                    }
+                    let home: diag::Source = units[usize(x.unit)].src
+                    slots->push(
+                        ConstraintMember{
+                            callee: x.dispatch(0, c, types.row(c).public, x.unit, home),
+                            unit: x.unit,
+                            start: x.decl.name.start,
+                            header: ast::FnHeader.of(x.decl, home).render(home),
+                        },
+                    )
+                }
+            }
+        } else if c < types.frozen_len() && library != null {
+            for x in try library.conformance_slots(c) {
+                slots->push(
+                    ConstraintMember{
+                        callee: x.callee.clone(),
+                        unit: null,
+                        start: x.name_start,
+                        header: null,
+                    },
+                )
+            }
+        } else {
+            return unported("zig:interfaces.zig:interfaceSigs", src, t.name_start)
+        }
+        for x in slots {
+            let name: String = x.callee.short
+            let known: ?ConstraintMember = from.get(name)
+            if known != null {
+                let a: PublishedSignature = known.callee.conformance_shape()
+                let b: PublishedSignature = x.callee.conformance_shape()
+                if (
+                    u32(ci) >= t.inherited_constraints
+                    && !a.same_shape(b, b.ret)
+                    && !a.erred()
+                    && !b.erred()
+                ) {
+                    if known.header == null || x.header == null {
+                        return unported("zig:interfaces.zig:constraintSigsOf", src, t.name_start)
+                    }
+                    let left: String = types.line_name(
+                        Target.Iface{ index: known.callee.owner ?? c },
+                        t,
+                    )
+                    let right: String = types.line_name(Target.Iface{ index: c }, t)
+                    diags->add(
+                        src,
+                        t.name_start,
+                        "interface-clash",
+                        "`${t.name}` is constrained by `${left}` and `${right}`, which each declare `${name}`, as `${known.header}` and `${x.header}`: a type has one `${name}`, with one signature, so no type implements both",
+                        "give the two `${name}` one signature, or rename one of them; or constrain `${t.name}` by one of the two",
+                    )
+                }
+                continue
+            }
+            var sig: Callee = x.callee.clone()
+            sig.slot = first + u32(from.len())
+            from->put(name.clone(), x.clone())
+            if sig.on_value {
+                sig.types.params[0].type = checked::Type.of_named(k)
+            } else {
+                sig.types.ret = types->bind_self(sig.types.ret, checked::Type.of_named(k))
+            }
+            sig.owner = k
+            sig.kind = SignatureKind.Constraint
+            types->demand_signature_types(sig.types)
+            out->add_slot(mut signatures, own sig, x.unit, x.start)
+        }
+    }
+    return null
+}
+
+// zig: types.zig:bindSelf
+fn (types: mut TypeStore)->bind_self(t: ?checked::Type, to: checked::Type) ?checked::Type {
+    if t == null {
+        return null
+    }
+    // Only Self and Self!E can name Self. Read its row from the result:
+    // the installed prefix's Self need not be a local type.
+    let result: checked::Type = types->demand_type(t)
+    var value: checked::Type = result.base()
+    if value.is_union() {
+        value = value.union_value()
+    }
+    let i: ?u32 = value.named_index()
+    if i != null && types.row(i).param && types.row(i).name == "Self" {
+        return types->subst(result, [value], [to])
+    }
+    return t
+}
+
 fn interface_members(
     units: []Unit,
     src: diag::Source,
@@ -439,7 +626,6 @@ fn interface_members(
 ) ?CheckGap!RowError {
     let name: String = it.name.text(src)
     let self_type: checked::Type = checked::Type.of_named(owner)
-    let scope: List<Scoped> = List<Scoped>.from([Scoped{ name: "Self", type: self_type }])
     var seen = Map<String, u32>.new()
     for f in it.fns {
         let short: String = f.name.text(src)
@@ -468,9 +654,6 @@ fn interface_members(
             )
             continue
         }
-        if f.marks.len() != 0 || f.type_params.len() != 0 || f.iterator_ || f.place != null {
-            return gap
-        }
         if !f.on_self(src) && (!f.on_value || f.params[0].type_name.text(src) != "Self") {
             report_interface_receiver(src, name, f, mut diags)
             continue
@@ -496,51 +679,36 @@ fn interface_members(
             )
             continue
         }
-        // Static `Self` as a bare return is substituted with the implementor.
-        // The general Self walker is needed for nested results and other uses.
-        let ret: ?ast::Name = f.ret
-        if (
-            ret != null
-            && declaration_word(ret.text(src), "Self")
-            && (f.on_value || ret.text(src) != "Self")
-        ) {
-            return gap
-        }
-        for i in usize(f.on_value)..<f.params.len() {
-            if declaration_word(f.params[i].type_name.text(src), "Self") {
-                return gap
+        var reader = Written{ in_interface: name.clone(), .. }
+        if it.public {
+            reader.exposed = ForeignExposure{
+                name: name.clone(),
+                part: "the signature of `${name}.${short}`",
+                public: true,
+                header: null,
+                exported_module: declared.files[usize(file)].exported_module,
             }
         }
-        let before: usize = diags.items.len()
-        let sig: SignatureTypes = signature_types(
+        let resolved: ResolvedSignature = resolve_signature(
             f,
             src,
             file,
-            scope,
+            [],
+            self_type,
             mut declared,
             false,
+            mut reader,
             mut types,
             mut diags,
         )
         try types.prefix_status()
-        if (
-            diags.items.len() != before
-            || (
-                sig.has_interface_placement(types)
-                && !(
-                    f.on_self(src) && sig.ret == self_type && !sig.nested_interface_parameter(types)
-                )
-            )
-        ) {
-            return gap
+        if reader.gap != null {
+            return reader.gap
         }
+        let sig: SignatureTypes = resolved.types
         if it.public {
             var e = Exposer{ name: name.clone(), part: "the signature of `${name}.${short}`", .. }
             try e->signature(f, file, units, declared, types, mut diags)
-        }
-        let view: ?u32 = view_parameter(f, src)
-        if f.view != null && view != 0 {
-            return gap
         }
         seen->put(short.clone(), f.name.start)
         out->push(
@@ -552,7 +720,9 @@ fn interface_members(
                     on_value: f.on_value,
                     params: sig.params.clone(),
                     ret: sig.ret,
-                    view: view,
+                    view: resolved.view,
+                    iterator_: f.iterator_,
+                    place: result_place_tag(resolved.place),
                     ..
                 },
                 unit: file,
@@ -560,16 +730,6 @@ fn interface_members(
         )
     }
     return null
-}
-
-fn (sig: SignatureTypes).nested_interface_parameter(types: TypeStore) bool {
-    for p in sig.params {
-        let iface: ?u32 = types.iface_in(p.type)
-        if iface != null && p.type.named_index() != iface {
-            return true
-        }
-    }
-    return false
 }
 
 fn (member: InterfaceMember).dispatch(
@@ -595,7 +755,9 @@ fn (member: InterfaceMember).dispatch(
         short: m.short.clone(),
         owner: owner,
         on_value: m.on_value,
+        iterator_: m.iterator_,
         view: m.view,
+        place: checked::RESULT_PLACES[usize(m.place)],
         kind: kind,
         required_header: own header,
         access: MemberAccess{
@@ -614,7 +776,7 @@ fn (out: mut CheckedInterfaces)->add_slot(
     name_start: u32,
 ) {
     signatures.attached->push(callee.clone())
-    out.slots->push(InterfaceSlot{ callee: own callee, unit: unit, name_start: name_start })
+    out.slots->push(InterfaceSlot{ callee: own callee, unit: unit, name_start: name_start, .. })
 }
 
 fn default_format_slot(slot: u32, owner: u32, file: u32, src: diag::Source) Callee {
@@ -706,13 +868,15 @@ fn report_interface_receiver(
     )
 }
 
-fn (c: Callee).conformance_shape() PublishedSignature {
-    let place: u8
-    match c.place {
-        checked::ResultPlace.None => place = 0
-        checked::ResultPlace.Whole => place = 1
-        checked::ResultPlace.Maybe => place = 2
+fn result_place_tag(place: checked::ResultPlace) u8 {
+    match place {
+        checked::ResultPlace.None => return 0
+        checked::ResultPlace.Whole => return 1
+        checked::ResultPlace.Maybe => return 2
     }
+}
+
+fn (c: Callee).conformance_shape() PublishedSignature {
     return PublishedSignature{
         name: c.short.clone(),
         short: c.short.clone(),
@@ -721,7 +885,7 @@ fn (c: Callee).conformance_shape() PublishedSignature {
         ret: c.types.ret,
         view: c.view,
         iterator_: c.iterator_,
-        place: place,
+        place: result_place_tag(c.place),
         ..
     }
 }
@@ -747,6 +911,13 @@ fn check_interface_member(
         let ret: ?ast::Name = decl.ret
         if ret != null && ret.text(iface_src) == "Self" {
             result = checked::Type.of_named(owner)
+        } else if (
+            ret != null
+            && ret.text(iface_src).starts_with("Self!")
+            && result != null
+            && result.is_union()
+        ) {
+            result = checked::Type.of_named(owner).error_union(result.union_error())
         }
     }
     let name: String = row.declared_name.clone() ?? row.name.clone()

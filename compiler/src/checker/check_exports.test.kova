@@ -1,0 +1,56 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "native export descriptors use the image's text and parameter runs" (io: std::Io) {
+    var src = diag::Source.init("api.kova", "// Echo.\nexport fn echo(n: u8) u8 { return n }\n")
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    let d: ast::Decl = units[0].file.decls[0]
+    let types = TypeStore.new(null)
+    var entries = PackageExports{ .. }
+    var sig = Callee{ slot: 7, types: SignatureTypes{ ret: checked::TYPE_U8, .. }, .. }
+    sig.types.params->push(
+        ParamType{ name: "n", type: checked::TYPE_U8, writable: false, owned: false, start: 0 },
+    )
+    match d {
+        ast::Decl.Func => entries->recipe(units[0].src, d.value, sig, types, true, false)
+        _ => panic("expected an export")
+    }
+    var image = PackageImage.new(true, false)
+    image.prefix = 7
+    let name: checked::Text = image.module->intern("echo")
+    let path: checked::Text = image.module->intern("api.kova")
+    image.functions->push(
+        checked::Function{
+            name: name,
+            file: path,
+            params: 1,
+            ret: checked::TYPE_U8,
+            body: checked::BodyId{ index: 0 },
+            ..
+        },
+    )
+    let job = PackageJob{
+        unit: 0,
+        decl: 0,
+        span: checked::Span{ start: 0, end: 0 },
+        export_entry: ExportEntry.Package,
+        slot: 7,
+        ..
+    }
+    let gap: ?CheckGap = image->publish_exports(entries, [job], units)
+    testing::expect(gap == null && image.export_roots.len() == 1 && image.export_roots[0] == 0)
+    let info: ?checked::Export = image.functions[0].exported
+    if info == null {
+        panic("missing export")
+    }
+    let doc: []checked::Text = image.module.bodies.text_run(info.doc)
+    testing::expect(doc.len() == 1 && String.over(image.module.text(doc[0])) == "// Echo.")
+    let params: []checked::ExportParam = image.module.export_param_run(info.params)
+    testing::expect(params.len() == 1 && params[0].at.file == path && info.at.file == path)
+}

@@ -58,6 +58,10 @@ pub fn signature_types(
     } else {
         receiver = null
     }
+    var reader = Written{ .. }
+    if in_interface {
+        reader.in_interface = store.type_name(scope[0].type)
+    }
     let resolved: ResolvedSignature = resolve_signature(
         f,
         src,
@@ -66,7 +70,7 @@ pub fn signature_types(
         receiver,
         mut names,
         is_main,
-        in_interface,
+        mut reader,
         mut store,
         mut diags,
     )
@@ -93,14 +97,16 @@ fn resolve_signature(
     receiver: ?checked::Type,
     names: mut NameScope,
     is_main: bool,
-    in_interface: bool,
+    reader: mut Written,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) ResolvedSignature {
     if f.iterator_ {
         check_iterator_declaration(f, src, mut diags)
     }
+    let in_interface: bool = reader.in_interface != null
     let on_self: bool = in_interface && f.on_self(src)
+    reader.on_self = on_self
     var out = SignatureTypes{ .. }
     for k, p in f.params {
         let text: String = src.spelling(p.type_name.spelling)
@@ -121,12 +127,13 @@ fn resolve_signature(
             if f.operator != null && text.contains(": ") {
                 written = ast::without_type_constraints(text)
             }
-            t = WrittenType{
-                text: written,
+            let param = WrittenType{
+                text: own written,
                 start: p.type_name.start,
                 at: TypeAt.Param,
                 file: file,
-            }.resolve(src, scope, mut names, mut store, mut diags)
+            }
+            t = reader->resolve_over(param, null, src, scope, mut names, mut store, mut diags)
         }
         var row = ParamType{
             name: src.spelling(p.name.spelling).clone(),
@@ -279,7 +286,9 @@ fn resolve_signature(
                 }
                 if self_ret {
                     let self_type: checked::Type = store->static_self(file)
-                    out.ret = written.resolve(
+                    out.ret = reader->resolve_over(
+                        written,
+                        null,
                         src,
                         [Scoped{ name: "Self", type: self_type }],
                         mut names,
@@ -287,7 +296,15 @@ fn resolve_signature(
                         mut diags,
                     )
                 } else {
-                    out.ret = written.resolve(src, scope, mut names, mut store, mut diags)
+                    out.ret = reader->resolve_over(
+                        written,
+                        null,
+                        src,
+                        scope,
+                        mut names,
+                        mut store,
+                        mut diags,
+                    )
                 }
             }
             let i: ?u32 = store.iface_in(out.ret)
@@ -546,25 +563,6 @@ fn header_without_return(f: ast::Fn, src: diag::Source) String {
     h.ret = null
     h.elide = true
     return h.render(src)
-}
-
-// The origin of a returned view must be a borrowed parameter.
-fn view_parameter(f: ast::Fn, src: diag::Source) ?u32 {
-    let view: ?ast::Name = f.view
-    if view == null {
-        return null
-    }
-    let name: String = view.text(src)
-    for k, p in f.params {
-        if p.name.text(src) == name {
-            let mode: ?ast::Mode = p.mode
-            if mode != null && mode.kind == ast::ModeKind.Own {
-                return null
-            }
-            return u32(k)
-        }
-    }
-    return null
 }
 
 fn entry_without(f: ast::Fn, src: diag::Source, skip: usize) String {
@@ -900,5 +898,17 @@ fn check_iterator_declaration(f: ast::Fn, src: diag::Source, diags: mut diag::Di
             "an iterator can't fail, and `${short}` gives `${text}`, a value or an error",
             "give `${text[..<bang]}`, and handle each error in the body; a walk that may fail is a function that gives `?${text}`, null past the end, looped over with `for let x = try …`",
         )
+    }
+}
+
+// A signature copied from an installed interface can mention types not yet
+// used in this package. Decode those before publishing the local copy.
+fn (store: mut TypeStore)->demand_signature_types(sig: SignatureTypes) {
+    for p in sig.params {
+        store->demand_type(p.type)
+    }
+    let ret: ?checked::Type = sig.ret
+    if ret != null {
+        store->demand_type(ret)
     }
 }

@@ -1,0 +1,955 @@
+//! Check the declarations the compiler writes the serde walk from.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct Wire {
+    serialize: bool,
+    deserialize: bool,
+    decl: DeclAt,
+    erred: bool = false,
+}
+
+// zig: wire.zig:written
+fn (w: Wire).written() String {
+    if w.serialize && w.deserialize {
+        return "`serialize` and `deserialize`"
+    }
+    if w.serialize {
+        return "`serialize`"
+    }
+    return "`deserialize`"
+}
+
+struct WireValidator {
+    wire: Wire,
+    owner: u32,
+    name: String,
+    ifaces: [2]?u32,
+    missing: bool = false,
+    needs: [2]List<LineNeed> = [List<LineNeed>.new(), List<LineNeed>.new()],
+    field: String = "",
+    gap: ?CheckGap = null,
+}
+
+// zig: wire.zig:validate
+fn validate_wire(
+    units: []Unit,
+    first: u32,
+    at: []DeclAt,
+    types: mut TypeStore,
+    members: Map<u32, List<InterfaceMember>>,
+    signatures: mut PackageSignatures,
+    out: mut CheckedInterfaces,
+    next: u32,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap!RowError {
+    let methods: Map<String, usize> = interface_method_index(signatures.functions.jobs, units)
+    let start: usize = out.slots.len()
+    for j, a in at {
+        let k: u32 = first + u32(j)
+        let d: ast::Decl = units[a.unit].file.decls[a.index]
+        match d {
+            ast::Decl.Struct, ast::Decl.Enum => {
+                var r: TypeRow = types.row(k).clone()
+                r.marks_whole = marks_whole(d)
+                types->edit(k, own r)
+            }
+            _ => {}
+        }
+    }
+    for j, a in at {
+        let k: u32 = first + u32(j)
+        let u: Unit = units[a.unit]
+        let d: ast::Decl = u.file.decls[a.index]
+        if types.row(k).iface != null || types.row(k).alias != null {
+            continue
+        }
+        let info: TypeRow = types.row(k).clone()
+        var ser: ?u32 = null
+        var de: ?u32 = null
+        for i in info.implemented {
+            if !types.row(i).src.in_std() {
+                continue
+            }
+            if types.row(i).name == "serde::Serialize" {
+                ser = i
+            }
+            if types.row(i).name == "serde::Deserialize" {
+                de = i
+            }
+        }
+        let wire = Wire{
+            serialize: ser != null && !methods.contains("${k}:serialize"),
+            deserialize: de != null && !methods.contains("${k}:deserialize"),
+            decl: a,
+            ..
+        }
+        if !wire.serialize && !wire.deserialize {
+            let own_fns = Wire{ serialize: ser != null, deserialize: de != null, decl: a, .. }
+            unread_wire_marks(u.src, d, own_fns, mut diags)
+            continue
+        }
+        if !wire.serialize {
+            ser = null
+        }
+        if !wire.deserialize {
+            de = null
+        }
+        var v = WireValidator{ wire: wire, owner: k, name: info.own_name(), ifaces: [ser, de], .. }
+        let before: usize = diags.items.len()
+        match d {
+            ast::Decl.Struct => {
+                v->wire_fields(units, d.value.fields, info.fields, false, null, types, mut diags)
+                if wire.deserialize && d.value.fields.len() > 64 {
+                    diags->add(
+                        u.src,
+                        info.name_start,
+                        "not-built",
+                        "`${v.name}` has ${d.value.fields.len()} fields, and a struct the compiler writes `deserialize` for has at most 64",
+                        "hold some of its fields in a struct of their own, under one key",
+                    )
+                }
+            }
+            ast::Decl.Enum => v->wire_variants(units, d.value, types, mut diags)
+            _ => return RowError.Malformed
+        }
+        if v.gap != null {
+            return v.gap
+        }
+        for n, iface in v.ifaces {
+            if iface != null {
+                line_exact(
+                    u.src,
+                    types,
+                    info,
+                    Target.Iface{ index: iface },
+                    v.needs[n],
+                    WIRE_METHODS[n],
+                    mut diags,
+                )
+            }
+        }
+        v.wire.erred = diags.items.len() > before || v.missing
+        var published: TypeRow = info.clone()
+        published.wire = ObjectRef{ id: u32(out.wires.len()) }
+        types->edit(k, own published)
+        out.wires->push(v.wire)
+        for n, iface in v.ifaces {
+            if iface != null {
+                let slot: u32 = next + u32(out.slots.len() - start)
+                let gap: ?CheckGap = try install_wire(
+                    units,
+                    k,
+                    iface,
+                    WIRE_METHODS[n],
+                    mut types,
+                    members,
+                    mut signatures,
+                    mut out,
+                    slot,
+                    mut diags,
+                )
+                if gap != null {
+                    return gap
+                }
+            }
+        }
+    }
+    return null
+}
+
+const WIRE_METHODS: [2]String = ["serialize", "deserialize"]
+
+// zig: wire.zig:install
+fn install_wire(
+    units: []Unit,
+    k: u32,
+    iface: u32,
+    short: String,
+    types: mut TypeStore,
+    members: Map<u32, List<InterfaceMember>>,
+    signatures: mut PackageSignatures,
+    out: mut CheckedInterfaces,
+    next: u32,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap!RowError {
+    let info: TypeRow = types.row(k).clone()
+    let file: u32 = info.src.declaration_unit() ?? 0
+    let src: diag::Source = units[usize(file)].src
+    let library: ?Prefix = types.installed()
+    if library == null || iface >= types.frozen_len() {
+        return unported("zig:wire.zig:install", src, info.name_start)
+    }
+    for slot in try library.conformance_slots(iface) {
+        if slot.callee.short != short {
+            continue
+        }
+        var args: List<checked::Type> = info.args.clone()
+        var fresh = false
+        for c in info.conditions {
+            if c.on != Target.Iface{ index: iface } {
+                continue
+            }
+            let p = usize(c.parameter)
+            var param: TypeRow = types.row(generic_parameter_index(args[p])).clone()
+            match c.bound {
+                Target.Iface => param.constraints->push(c.bound.index)
+                Target.Std => param.std_ifaces |= std_bit(c.bound.tag)
+            }
+            if args[p] == info.args[p] {
+                args[p] = types->append(own param)
+                fresh = true
+            } else {
+                types->edit(generic_parameter_index(args[p]), own param)
+            }
+        }
+        let start: usize = out.slots.len()
+        for j, arg in args {
+            if info.args[j] != arg {
+                let pos: u32 = next + u32(out.slots.len() - start)
+                let gap: ?CheckGap = try constraint_sigs_of(
+                    units,
+                    generic_parameter_index(arg),
+                    mut types,
+                    members,
+                    mut signatures,
+                    mut out,
+                    pos,
+                    mut diags,
+                )
+                if gap != null {
+                    return gap
+                }
+            }
+        }
+        let self_type: checked::Type
+        if fresh {
+            self_type = types->instance(k, args)
+        } else {
+            self_type = checked::Type.of_named(k)
+        }
+        var sig: Callee = slot.callee.clone()
+        sig.slot = next + u32(out.slots.len() - start)
+        sig.kind = SignatureKind.Declared
+        sig.owner = k
+        sig.access = MemberAccess{
+            src: info.src,
+            public: info.public,
+            in_test_file: info.in_test_file,
+        }
+        sig.required_header = null
+        sig.type_params = own args
+        if sig.on_value {
+            sig.types.params[0] = ParamType{
+                name: "v",
+                type: self_type,
+                writable: false,
+                owned: false,
+                start: 0,
+            }
+        } else {
+            sig.types.ret = types->bind_self(sig.types.ret, self_type)
+        }
+        types->demand_signature_types(sig.types)
+        let id: u32 = sig.slot
+        out->add_slot(mut signatures, own sig, file, info.name_start)
+        out.fixed_by->put(id, types.row(iface).name.clone())
+        out.slots[out.slots.len() - 1].wire_owner = self_type
+        break
+    }
+    return null
+}
+
+// zig: wire.zig:marksWhole
+fn marks_whole(d: ast::Decl) bool {
+    match d {
+        ast::Decl.Struct => {
+            for f in d.value.fields {
+                if f.key == null {
+                    return false
+                }
+            }
+        }
+        ast::Decl.Enum => {
+            for x in d.value.variants {
+                if x.value == null || (x.fields.len() != 0 && d.value.key == null) {
+                    return false
+                }
+                for f in x.fields {
+                    if f.key == null {
+                        return false
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return true
+}
+
+// zig: wire.zig:marksOf
+fn (info: TypeRow).wire_marks_of() String {
+    if info.marks_whole {
+        return ""
+    }
+    return info.marks_needed()
+}
+
+// zig: wire.zig:marksNeeded
+fn (info: TypeRow).marks_needed() String {
+    if info.variants == null {
+        return ", and a `#key` after each of its fields"
+    }
+    for x in info.variants {
+        if x.fields.len() > 0 {
+            return ", and a `#key(\"type\")` above it, a `#value` after each of its variants' names and a `#key` after each of their fields"
+        }
+    }
+    return ", and a `#value` after each of its variants' names"
+}
+
+fn wire_edit(start: u32, end: u32, text: own String) List<diag::Piece> {
+    return List<diag::Piece>.from([diag::Piece{ start: start, end: end, text: own text, .. }])
+}
+
+// zig: wire.zig:variants
+fn (v: mut WireValidator)->wire_variants(
+    units: []Unit,
+    en: ast::Enum,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    let src: diag::Source = units[v.wire.decl.unit].src
+    var fields = false
+    for x in en.variants {
+        fields = fields || x.fields.len() != 0
+    }
+    let key: ?ast::WireMark = en.key
+    if fields && key == null {
+        v.missing = true
+        if !en.marked {
+            let line: u32 = src.line_span(en.name.start)[0]
+            diags->add_edit(
+                src,
+                en.name.start,
+                "missing-key",
+                "`${v.name}` has variants with fields, so each is written as an object with its fields and, under the key the `#key` above the enum names, the variant's `#value`, and `${v.name}` has no `#key`",
+                "name the key of its tag on the line above it: `#key(\"type\")`, or the key the other side spells",
+                wire_edit(line, line, "#key(\"type\")\n"),
+            )
+        }
+    }
+    if !fields && key != null {
+        let span: [2]u32 = src.line_span(key.start)
+        diags->add_edit(
+            src,
+            key.start,
+            "wire-mark",
+            "`${v.name}` has no variant with fields, so each variant is written as the text its `#value` names, with no tag and no key for one",
+            "remove this line",
+            wire_edit(span[0], span[1], ""),
+        )
+    }
+    for i, x in en.variants {
+        let w: ?ast::WireMark = x.value
+        let name: String = x.name.text(src)
+        if w != null {
+            for y in en.variants[..<i] {
+                let z: ?ast::WireMark = y.value
+                if z != null && z.text == w.text {
+                    diags->add(
+                        src,
+                        w.start,
+                        "duplicate-value",
+                        "`${name}`'s value, `\"${w.text}\"`, is `${y.name.text(src)}`'s too, on line ${src.line_col(z.start).line}: a value names one variant",
+                        "give `${name}` or `${y.name.text(src)}` another value",
+                    )
+                    break
+                }
+            }
+        } else {
+            v.missing = true
+            if !x.marked {
+                let mark: String = " #value(\"${name}\")"
+                let after: u32 = x.name.start + u32(name.len())
+                diags->add_edit(
+                    src,
+                    x.name.start,
+                    "missing-value",
+                    "`${name}` has no `#value`, and the compiler writes `${v.name}`'s ${v.wire.written()}, where each variant is the text its mark names",
+                    "name its text on the wire after its name: `${name}${mark}`, or the text the other side spells",
+                    wire_edit(after, after, own mark),
+                )
+            }
+        }
+        v->wire_fields(units, x.fields, types.row(v.owner).list(i + 1), true, key, types, mut diags)
+        if v.wire.deserialize && x.fields.len() > 63 {
+            diags->add(
+                src,
+                x.name.start,
+                "not-built",
+                "`${name}` has ${x.fields.len()} fields, and a variant the compiler writes `deserialize` for has at most 63, beside its tag",
+                "hold some of its fields in a struct of their own, under one key",
+            )
+        }
+    }
+}
+
+// zig: wire.zig:fields
+fn (v: mut WireValidator)->wire_fields(
+    units: []Unit,
+    fields: []ast::Field,
+    resolved: []Field,
+    variant: bool,
+    tag: ?ast::WireMark,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    let u: Unit = units[v.wire.decl.unit]
+    let src: diag::Source = u.src
+    for i, f in fields {
+        let name: String = f.name.text(src)
+        let w: ?ast::WireMark = f.key
+        let t: checked::Type
+        if i < resolved.len() {
+            t = resolved[i].type
+        } else {
+            t = checked::ERR
+        }
+        if w == null || t == checked::ERR {
+            v.missing = true
+        }
+        if w != null {
+            if tag != null && tag.text == w.text {
+                diags->add(
+                    src,
+                    w.start,
+                    "duplicate-key",
+                    "`${name}`'s key, `\"${w.text}\"`, is the key of `${v.name}`'s tag, on line ${src.line_col(tag.start).line}, which is written beside a variant's fields, so it names none of them",
+                    "give the field another key, or the tag another",
+                )
+            }
+            for g in fields[..<i] {
+                let x: ?ast::WireMark = g.key
+                if x != null && x.text == w.text {
+                    diags->add(
+                        src,
+                        w.start,
+                        "duplicate-key",
+                        "`${name}`'s key, `\"${w.text}\"`, is `${g.name.text(src)}`'s too, on line ${src.line_col(x.start).line}: a key names one field",
+                        "give `${name}` or `${g.name.text(src)}` another key",
+                    )
+                    break
+                }
+            }
+            if w.omit_null {
+                omit_null(units, u, f, w, t, variant, types, mut diags)
+            }
+            let value: ?ast::ExprRef = f.default
+            if v.wire.deserialize && types.presence_of(t) != null && value != null {
+                presence_default(src, f, u.file.arena.expr(value), mut diags)
+            }
+        } else if !f.marked {
+            let mark: String = " #key(\"${name}\")"
+            let text: String = src.text[usize(f.name.start)..<usize(f.mark_at)]
+            diags->add_edit(
+                src,
+                f.name.start,
+                "missing-key",
+                "`${name}` has no `#key`, and the compiler writes `${v.name}`'s ${v.wire.written()}, where each field is under the key its mark names",
+                "name its key on the wire after it: `${text}${mark}`, or the key the other side spells",
+                wire_edit(f.mark_at, f.mark_at, own mark),
+            )
+        }
+        v->wire_field_type(units, f, t, types, mut diags)
+    }
+}
+
+// zig: wire.zig:omitNull
+fn omit_null(
+    units: []Unit,
+    u: Unit,
+    f: ast::Field,
+    w: ast::WireMark,
+    t: checked::Type,
+    variant: bool,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    if t == checked::ERR {
+        return
+    }
+    let src: diag::Source = u.src
+    let name: String = f.name.text(src)
+    let comma: usize = src.text[..<usize(w.omit_at)].last_index_of(",") ?? usize(w.omit_at)
+    let remove: List<diag::Piece> = wire_edit(u32(comma), w.omit_at + 9, "")
+    let value: ?ast::ExprRef = f.default
+    if !t.is_optional() {
+        let shown: String = field_type_name(t, src, units, types)
+        diags->add_edit(
+            src,
+            w.omit_at,
+            "omit-null",
+            "`omit_null` leaves a null out, and `${name}` is ${diag::an(shown)}, which is never null",
+            "remove `, omit_null`: every value of it is written",
+            own remove,
+        )
+    } else if variant {
+        diags->add_edit(
+            src,
+            w.omit_at,
+            "omit-null",
+            "`omit_null` leaves a null out, so its key may be absent, and `${name}` is a field of a variant, which has no default to read an absent key as",
+            "remove `, omit_null`: its null is written",
+            own remove,
+        )
+    } else if value == null {
+        diags->add_edit(
+            src,
+            w.omit_at,
+            "omit-null",
+            "`omit_null` leaves `${name}`'s null out, so its key may be absent, and `${name}` has no default: an absent key is a missing one, and the value written couldn't be read back",
+            "give it the default null: `${name}: ${f.type_name.text(src)} = null`",
+            wire_edit(f.mark_at, f.mark_at, " = null"),
+        )
+    } else {
+        let e: ast::Expr = u.file.arena.expr(value)
+        match e.kind {
+            ast::ExprKind.Null => return
+            _ => {}
+        }
+        let text: String = src.text[usize(e.start)..<usize(e.end)]
+        diags->add_edit(
+            src,
+            w.omit_at,
+            "omit-null",
+            "`omit_null` leaves `${name}`'s null out, and an absent key reads as its default, `${text}`, not null",
+            "remove `, omit_null`: its null is written, and read back as null",
+            own remove,
+        )
+    }
+}
+
+// zig: wire.zig:presenceDefault
+fn presence_default(
+    src: diag::Source,
+    f: ast::Field,
+    e: ast::Expr,
+    diags: mut diag::DiagnosticList,
+) {
+    let kind: ast::ExprKind = e.kind
+    match kind {
+        ast::ExprKind.Field => {
+            if kind.name.text(src) == "Absent" {
+                return
+            }
+        }
+        _ => {}
+    }
+    let text: String = src.text[usize(e.start)..<usize(e.end)]
+    let absent: String = "${f.type_name.text(src)}.Absent"
+    diags->add_edit(
+        src,
+        e.start,
+        "presence-default",
+        "`${f.name.text(src)}`'s default is `${text}`, and an absent key reads as `${absent}`: a `serde::Presence` says whether the key was there",
+        "give it the default `${absent}`, or none",
+        wire_edit(e.start, e.end, own absent),
+    )
+}
+
+// zig: wire.zig:presenceOf
+fn (types: TypeStore).presence_of(t: checked::Type) ?checked::Type {
+    let k: ?u32 = t.named_index()
+    if k == null || types.row(k).param {
+        return null
+    }
+    let row: TypeRow = types.row(k)
+    let d: TypeRow = types.row(row.decl(k))
+    if !d.src.in_std() || d.name != "serde::Presence" {
+        return null
+    }
+    return row.args[0]
+}
+
+enum WireProblem {
+    Missing {
+        type: checked::Type,
+    },
+    Nested {
+        type: checked::Type,
+    },
+    MapKey {
+        type: checked::Type,
+    },
+    InnerPresence,
+    NoForm {
+        type: checked::Type,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+// zig: wire.zig:route
+fn (v: mut WireValidator)->route(
+    t: checked::Type,
+    i: u32,
+    n: usize,
+    strict: bool,
+    types: TypeStore,
+) ?WireProblem {
+    if t == checked::ERR {
+        return null
+    }
+    if t.depth() > 1 {
+        return WireProblem.Nested{ type: t }
+    }
+    // The installed built-in lines aren't decoded by TypeStore yet.
+    if strict && (t.is_optional() || t.named_index() == null) {
+        return WireProblem.Refused{ reason: "zig:types.zig:lineOf" }
+    }
+    if t.is_optional() {
+        return v->route(t.item(), i, n, strict, types)
+    }
+    if t == checked::STRING || t == checked::BOOL || t.is_int() || t.is_float() {
+        return null
+    }
+    let k: ?u32 = t.named_index()
+    if k == null {
+        return WireProblem.NoForm{ type: t }
+    }
+    let info: TypeRow = types.row(k)
+    if info.param {
+        for c in info.constraints {
+            if types.reaches(c, i) {
+                return null
+            }
+        }
+        for p, arg in types.row(v.owner).args {
+            if arg != t {
+                continue
+            }
+            let bound = Target.Iface{ index: i }
+            for x in v.needs[n] {
+                if x.parameter == u32(p) && x.bound == bound {
+                    return null
+                }
+            }
+            v.needs[n]->push(
+                LineNeed{ parameter: u32(p), bound: bound, by: v.field.clone(), field: true },
+            )
+            return null
+        }
+        return WireProblem.Missing{ type: t }
+    }
+    if (
+        info.pointer
+        || info.func != null
+        || info.array != null
+        || info.c_record != null
+        || info.iface != null
+    ) {
+        return WireProblem.NoForm{ type: t }
+    }
+    let d: TypeRow = types.row(info.decl(k))
+    if d.src.in_std() && !strict {
+        if d.name == "List" {
+            if info.args[0] == checked::TYPE_U8 {
+                return null
+            }
+            return v->route(info.args[0], i, n, false, types)
+        }
+        if d.name == "Map" {
+            if info.args[0] != checked::STRING {
+                return WireProblem.MapKey{ type: info.args[0] }
+            }
+            return v->route(info.args[1], i, n, false, types)
+        }
+        if d.name == "serde::Presence" {
+            return WireProblem.InnerPresence
+        }
+    }
+    for j in d.implemented {
+        if types.reaches(j, i) {
+            return v->conditions_route(d.conditions, info.args, j, n, types)
+        }
+    }
+    return WireProblem.Missing{ type: t }
+}
+
+// zig: wire.zig:conditionsRoute
+fn (v: mut WireValidator)->conditions_route(
+    conditions: []Condition,
+    args: []checked::Type,
+    j: u32,
+    n: usize,
+    types: TypeStore,
+) ?WireProblem {
+    for c in conditions {
+        if c.on != Target.Iface{ index: j } || usize(c.parameter) >= args.len() {
+            continue
+        }
+        let a: checked::Type = args[usize(c.parameter)]
+        let bound: Target = c.bound
+        match bound {
+            Target.Iface => {
+                let r: ?WireProblem = v->route(a, bound.index, n, true, types)
+                if r != null {
+                    return r
+                }
+            }
+            Target.Std => {
+                let params: []checked::Type = types.row(v.owner).args
+                if !params.contains(a) {
+                    match types.meets(a, bound) {
+                        Has.No => return WireProblem.Missing{ type: a }
+                        Has.Unknown => return WireProblem.Refused{ reason: "zig:types.zig:lacking" }
+                        Has.Yes => {}
+                    }
+                }
+                var seen = Set<u32>.new()
+                types.field_requirements(
+                    a,
+                    params,
+                    bound,
+                    4294967295,
+                    v.field,
+                    mut v.needs[n],
+                    mut seen,
+                )
+            }
+        }
+    }
+    return null
+}
+
+// zig: wire.zig:fieldType
+fn (v: mut WireValidator)->wire_field_type(
+    units: []Unit,
+    f: ast::Field,
+    t: checked::Type,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    if t == checked::ERR {
+        return
+    }
+    let src: diag::Source = units[v.wire.decl.unit].src
+    let shown: String = field_type_name(t, src, units, types)
+    let name: String = f.name.text(src)
+    let at: u32 = f.type_name.start
+    let inner: checked::Type = types.presence_of(t) ?? t
+    if inner != t && inner.is_optional() {
+        let item: String = field_type_name(inner.base(), src, units, types)
+        diags->add(
+            src,
+            at,
+            "wire-type",
+            "`${name}` is ${diag::an(shown)}: a `serde::Presence` has a null of its own, `Null`, and on the wire a null is one null, so a value that is null would read back as `Null`",
+            "make it `serde::Presence<${item}>`, whose `Absent`, `Null` and value are told apart; for a state more, an enum of its own with a variant for each",
+        )
+        return
+    }
+    var missing: [2]?u32 = [null, null]
+    var culprit: ?checked::Type = null
+    var problem: ?WireProblem = null
+    v.field = "`${v.name}.${name}`, ${diag::an(shown)}"
+    let ifaces: [2]?u32 = v.ifaces
+    for n, iface in ifaces {
+        if iface == null {
+            continue
+        }
+        let r: ?WireProblem = v->route(inner, iface, n, false, types)
+        if r == null {
+            continue
+        }
+        match r {
+            WireProblem.Missing => {
+                missing[n] = iface
+                culprit = r.type
+            }
+            WireProblem.Refused => {
+                v.gap = unported(r.reason.clone(), src, at)
+                return
+            }
+            _ => problem = own r
+        }
+    }
+    if problem != null {
+        wire_shape_error(units, src, f, shown, problem, types, mut diags)
+        return
+    }
+    if culprit == null {
+        return
+    }
+    let x: checked::Type = culprit
+    let x_shown: String = field_type_name(x, src, units, types)
+    let holds: String
+    if x != t {
+        holds = ", which holds ${diag::an(x_shown)}"
+    } else {
+        holds = ""
+    }
+    let what: String = "`${name}` is ${diag::an(shown)}${holds}"
+    let ser: ?u32 = missing[0]
+    let de: ?u32 = missing[1]
+    let fns: String = Wire{
+        serialize: ser != null,
+        deserialize: de != null,
+        decl: v.wire.decl,
+        ..
+    }.written()
+    let info: TypeRow = types.row(v.owner)
+    let interfaces: String
+    let bound: String
+    let list: String
+    let which: String
+    let verb: String
+    if ser != null && de != null {
+        let a: String = info.line_spelling(types.row(ser).name)
+        let b: String = info.line_spelling(types.row(de).name)
+        interfaces = "`${a}` nor `${b}`"
+        bound = "${a} & ${b}"
+        list = "${a}, ${b}"
+        which = "neither"
+        verb = "implements neither"
+    } else {
+        bound = info.line_spelling(types.row(ser ?? (de ?? 0)).name)
+        interfaces = "`${bound}`"
+        list = bound.clone()
+        which = "no"
+        verb = "doesn't implement"
+    }
+    let k: ?u32 = x.base().named_index()
+    if k == null {
+        let bytes: String
+        let fix: String
+        if x == checked::TYPE_U8 {
+            bytes = "`u8` is bytes, and implements "
+            fix = "hold `u16`s for numbers, or the bytes in a `List<u8>` field, which the compiler writes as bytes"
+        } else {
+            bytes = "`${x_shown}` implements "
+            fix = "hold the items in a struct of this package's own whose ${fns} is written by hand"
+        }
+        diags->add(
+            src,
+            at,
+            "wire-type",
+            "${what}, and ${bytes}${which} ${interfaces}, which `${shown}` asks of its items, so the compiler can't write `${v.name}`'s ${fns} for it",
+            own fix,
+        )
+        return
+    }
+    let xi: TypeRow = types.row(k)
+    if xi.param {
+        var full = ""
+        for c in xi.constraints {
+            full->append("${info.line_spelling(types.row(c).name)} & ")
+        }
+        full->append(bound)
+        diags->add(
+            src,
+            at,
+            "wire-type",
+            "${what}, and `${xi.name}` isn't bounded by `${bound}`, so the compiler can't write `${v.name}`'s ${fns} for it",
+            "bound it where `${v.name}` declares it, `${xi.name}: ${full}`, so each instance's items implement it",
+        )
+        return
+    }
+    let d: TypeRow = types.row(xi.decl(k))
+    let home: ?u32 = d.src.declaration_unit()
+    let fix: String
+    if (
+        home != null
+        && !units[usize(home)].src.in_std
+        && units[usize(home)].src.package == src.package
+    ) {
+        fix = "add `${list}` to what `${info.line_spelling(d.name)}` implements${d.wire_marks_of()}"
+    } else {
+        fix = "hold it in a struct of this package's own, `struct ${last_name(d.name)}Wire implements ${list} { value: ${x_shown} }`, whose functions are written by hand, and give `${name}` that type"
+    }
+    diags->add(
+        src,
+        at,
+        "wire-type",
+        "${what}, which ${verb} ${interfaces}, so the compiler can't write `${v.name}`'s ${fns} for it",
+        own fix,
+    )
+}
+
+// zig: wire.zig:shapeError
+fn wire_shape_error(
+    units: []Unit,
+    src: diag::Source,
+    f: ast::Field,
+    shown: String,
+    p: WireProblem,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    let at: u32 = f.type_name.start
+    let name: String = f.name.text(src)
+    match p {
+        WireProblem.Nested => {
+            let x: String = field_type_name(p.type, src, units, types)
+            let verb: String
+            if x == shown {
+                verb = "is"
+            } else {
+                verb = "holds"
+            }
+            let fix: String
+            if x == shown && p.type.depth() == 2 {
+                fix = "give it one `?`, `${x[1..]}`; or `serde::Presence<${x[2..]}>`, whose key may be absent, or be null, or hold a value; or a type of its own that tells the states apart, a struct holding the inner optional as a field or an enum"
+            } else {
+                fix = "give it one `?`, `${x[(usize(p.type.depth())-1)..]}`, or a type of its own that tells the states apart, a struct holding the inner optional as a field or an enum"
+            }
+            diags->add(
+                src,
+                at,
+                "wire-type",
+                "`${name}` ${verb} ${diag::an(x)}, and on the wire a null is one null, so an optional of an optional wouldn't read back as written",
+                own fix,
+            )
+        }
+        WireProblem.MapKey => {
+            let x: String = field_type_name(p.type, src, units, types)
+            diags->add(
+                src,
+                at,
+                "wire-type",
+                "`${name}` is ${diag::an(shown)}, and a map on the wire has text keys, so the compiler writes a `Map` whose keys are `String`s, and not `${x}`s",
+                "make its keys `String`s, written from each key with `\${k}` and read back with its type's `parse`",
+            )
+        }
+        WireProblem.InnerPresence => {
+            diags->add(
+                src,
+                at,
+                "wire-type",
+                "`${name}` is ${diag::an(shown)}: a `serde::Presence` says whether a field's key is there, so it is a field's whole type, not held in another",
+                "make the field the `serde::Presence` itself, or an optional of what it holds",
+            )
+        }
+        WireProblem.NoForm => {
+            let x: String = field_type_name(p.type, src, units, types)
+            let holds: String
+            if x != shown {
+                holds = ", which holds ${diag::an(x)}"
+            } else {
+                holds = ""
+            }
+            diags->add(
+                src,
+                at,
+                "wire-type",
+                "`${name}` is ${diag::an(shown)}${holds}, which has no form on the wire: a field the compiler writes is a number, a `bool`, a `String`, a `List<u8>` (bytes), an optional, a `List`, a `Map` with `String` keys, a `serde::Presence`, or a type that implements the walk's interfaces",
+                "give the field one of those types, or send a struct of its own without it",
+            )
+        }
+        _ => panic("not a wire shape error")
+    }
+}

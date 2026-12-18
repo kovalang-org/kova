@@ -32,7 +32,6 @@ fn check_function_signature(
     slot: u32,
     native: bool,
     partial: bool,
-    header: ?ForeignHeader,
     packages: package::Packages,
     names: mut Declared,
     types: mut TypeStore,
@@ -48,13 +47,6 @@ fn check_function_signature(
     let gap: ?String = function_gap(src, f, native)
     if gap != null {
         return unported_signature(gap.clone())
-    }
-    if names.unimported_signature_type(src, file, f) {
-        return unported_signature("zig:declarations.zig:resolveOver")
-    }
-    let generic_gap: ?String = try names.generic_function_gap(src, f, file, types)
-    if generic_gap != null {
-        return unported_signature(generic_gap.clone())
     }
     let operator: ?ast::Operator = f.operator
     let operands: List<OperatorParam>
@@ -131,7 +123,7 @@ fn check_function_signature(
     if f.on_value && written_owner == null {
         return unported_signature("zig:generics.zig:attachTo")
     }
-    var scope: List<Scoped> = generic_function_scope(f, src, usize(file), mut types)
+    var scope = List<Scoped>.new()
     if operator != null {
         scope = types->operator_parameters(operands, file, src)
     }
@@ -143,22 +135,60 @@ fn check_function_signature(
     } else {
         receiver_type = null
     }
-    let generics: usize = scope.len()
-    if (
-        header != null
-        && names.files[usize(file)].c != null
-        && !bind_signature_c(f, src, file, header, mut types, mut scope)
-    ) {
-        try types.prefix_status()
-        return unported_signature("zig:c_names.zig:written")
-    }
-    if scope.len() != generics && (f.public || f.exported != null) {
-        let pkg: ?package::Package = packages.get(src.package)
-        if pkg == null || pkg.exports(src.module) {
-            return unported_signature("zig:c_names.zig:written")
+    let public: bool = f.public && !attached.rejected && (owner == null || types.row(owner).public)
+    var e = Exposer{ name: shown_name(f, src), part: "its signature", public: public, .. }
+    if f.type_params.len() != 0 {
+        let own_scope: List<Scoped> = try names.checked_params(
+            units,
+            file,
+            f.type_params,
+            scope,
+            mut types,
+            mut diags,
+        )
+        let failed: ?CheckGap = try names.constrain(
+            units,
+            file,
+            f.type_params,
+            own_scope,
+            mut e,
+            mut types,
+            mut diags,
+        )
+        if failed != null {
+            return unported_signature(failed.reason.clone())
+        }
+        for p in own_scope {
+            scope->push(p.clone())
         }
     }
     let before_types: usize = diags.items.len()
+    var reader = Written{ .. }
+    var header: ?String = null
+    if f.exported != null && f.owner == null {
+        let pkg: ?package::Package = packages.get(src.package)
+        if pkg == null {
+            header = "the library's header"
+        } else if pkg.exports(src.module) {
+            header = "${pkg.name}.h"
+        }
+    }
+    if public || header != null {
+        reader.exposed = ForeignExposure{
+            name: e.name.clone(),
+            part: e.part.clone(),
+            public: public,
+            header: own header,
+            exported_module: names.files[usize(file)].exported_module,
+        }
+    }
+    if operator == null && written_owner == null && f.local == null {
+        var plain = PlainFn{ name: f.name, .. }
+        if f.type_params.len() != 0 {
+            plain.last_param = f.type_params[f.type_params.len() - 1].name
+        }
+        reader.plain_fn = plain
+    }
     let resolved: ResolvedSignature = resolve_signature(
         f,
         src,
@@ -167,11 +197,14 @@ fn check_function_signature(
         receiver_type,
         mut names,
         is_main,
-        false,
+        mut reader,
         mut types,
         mut diags,
     )
     try types.prefix_status()
+    if reader.gap != null {
+        return unported_signature(reader.gap.reason.clone())
+    }
     let sig: SignatureTypes = resolved.types
     var poison = false
     for j in before_types..<diags.items.len() {
@@ -195,7 +228,7 @@ fn check_function_signature(
         return unported_signature("zig:declarations.zig:resolveOver")
     }
     if written_owner == null {
-        let type_gap: ?String = sig.generic_signature_gap(scope[0..<generics], types)
+        let type_gap: ?String = sig.generic_signature_gap(scope, types)
         if type_gap != null {
             return unported_signature(type_gap.clone())
         }
@@ -227,12 +260,9 @@ fn check_function_signature(
             return unported_signature("zig:declarations.zig:checkBlocksTransport")
         }
     }
-    let public: bool = f.public && !attached.rejected && (owner == null || types.row(owner).public)
     if public {
-        var e = Exposer{ name: shown_name(f, src), part: "its signature", .. }
         try e->signature(f, file, units, names, types, mut diags)
     }
-    scope->keep_first(generics)
     return FunctionAdmission{
         scope: scope.clone(),
         owner_type: receiver_type,
@@ -240,7 +270,7 @@ fn check_function_signature(
         callee: Callee{
             slot: slot,
             types: own resolved.types,
-            type_params: generic_scope_types(scope[0..<generics]),
+            type_params: generic_scope_types(scope),
             short: f.name.text(src).clone(),
             owner: owner,
             on_value: f.on_value,
@@ -651,111 +681,6 @@ fn signature_ident_end(text: String, start: usize) usize {
     return end
 }
 
-// Bind C type atoms in the file with `import c`. The written-type reader
-// still composes them and checks their placement, modes and results.
-fn bind_signature_c(
-    f: ast::Fn,
-    src: diag::Source,
-    file: u32,
-    header: ForeignHeader,
-    types: mut TypeStore,
-    scope: mut List<Scoped>,
-) bool {
-    for p in f.params {
-        if !bind_signature_c_type(p.type_name, src, file, header, mut types, mut scope) {
-            return false
-        }
-    }
-    let ret: ?ast::Name = f.ret
-    return ret == null || bind_signature_c_type(ret, src, file, header, mut types, mut scope)
-}
-
-fn bind_signature_c_type(
-    written: ast::Name,
-    src: diag::Source,
-    file: u32,
-    header: ForeignHeader,
-    types: mut TypeStore,
-    scope: mut List<Scoped>,
-) bool {
-    let text: String = written.text(src)
-    var k: usize = 0
-    for k < text.len() {
-        if (
-            (k > 0 && (ident_byte(text[k - 1]) || text[k - 1] == ':'))
-            || !text[k..].starts_with("c::")
-        ) {
-            k += 1
-            continue
-        }
-        let end: usize = signature_ident_end(text, k + 3)
-        let name: String = text[(k + 3)..<end]
-        let full: String = text[k..<end]
-        var bound = false
-        for row in scope[0..] {
-            if row.name == full {
-                bound = true
-                break
-            }
-        }
-        if !bound {
-            let t: ?checked::Type = header.bind_signature_c_atom(
-                file,
-                name,
-                written.start + u32(k),
-                mut types,
-            )
-            if t == null {
-                return false
-            }
-            scope->push(Scoped{ name: full.clone(), type: t })
-        }
-        k = end
-    }
-    return true
-}
-
-fn (header: ForeignHeader).bind_signature_c_atom(
-    file: u32,
-    name: String,
-    at: u32,
-    types: mut TypeStore,
-) ?checked::Type {
-    let spelling: ?String = header.record_spelling(name)
-    if spelling != null {
-        let job: JobMark = types->begin()
-        var work = BodyWorkspace.new()
-        let t: checked::Type!BodyError = work->c_record_with_header(
-            mut types,
-            header,
-            SourceRef.File{ index: file },
-            spelling,
-            at,
-        )
-        if t.error != null {
-            types->abort(job)
-            return null
-        }
-        let layout: ?ForeignLayout = types.record_layout(t)
-        if layout == null || layout.unbuilt != null {
-            types->abort(job)
-            return null
-        }
-        types->publish(job)
-        return t
-    }
-    let td: ?u32 = header.typedefs.get(name)
-    if td == null {
-        return null
-    }
-    let t: ?checked::Type = header.type_of(header.table.typedefs()[usize(td)].value.type_)
-    if t == null || t == checked::VOID {
-        return null
-    }
-    types->use_c_name(header.number, name, false)
-    return t
-}
-
 // Body receipts can supply just types, without a collected package signature.
 fn (input: BodyInput).signature_mode(f: ast::Fn, i: usize) ?ast::Mode {
     let written: ?ast::Mode = f.params[i].mode
@@ -847,7 +772,6 @@ fn collect_package_signatures(
     first_slot: u32,
     packages: package::Packages,
     native: bool,
-    header: ?ForeignHeader,
     declared: mut Declared,
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
@@ -867,6 +791,10 @@ fn collect_package_signatures(
     var operators = List<DeclaredOperator>.new()
     var methods = Set<String>.new()
     var exports = Map<String, ExportSite>.new()
+    let header_gap: ?String = seed_header_types(units, types, packages, mut exports, mut diags)
+    if header_gap != null {
+        return unported(header_gap.clone(), units[0].src, 0)
+    }
     var usage = List<CheckGap>.new()
     var test_names = Map<String, TestSite>.new()
     // Collect every signature before checking constants or bodies.
@@ -933,7 +861,6 @@ fn collect_package_signatures(
                         next_fn,
                         native,
                         inventory.incomplete,
-                        header,
                         packages,
                         mut declared,
                         mut types,
@@ -961,21 +888,16 @@ fn collect_package_signatures(
                     }
                     let exported: ?u32 = f.exported
                     if exported != null {
-                        let reason: ?String
-                        if native {
-                            reason = "C exports in the native package image"
-                        } else {
-                            reason = check_export_signature(
-                                units,
-                                k,
-                                f,
-                                callee.types,
-                                types,
-                                packages,
-                                mut exports,
-                                mut diags,
-                            )
-                        }
+                        let reason: ?String = check_export_signature(
+                            units,
+                            k,
+                            f,
+                            callee.types,
+                            types,
+                            packages,
+                            mut exports,
+                            mut diags,
+                        )
                         if reason != null {
                             let gap: CheckGap = CheckGap.of(u.src, exported, reason.clone())
                             if inventory->stop(gap, "function body") {
@@ -1316,16 +1238,6 @@ fn module_functions(
             _ => panic("a function job has a function declaration")
         }
     }
-}
-
-fn (sig: SignatureTypes).has_interface_placement(types: TypeStore) bool {
-    for p in sig.params {
-        let iface: ?u32 = types.iface_in(p.type)
-        if iface != null && p.type.named_index() != iface {
-            return true
-        }
-    }
-    return sig.ret != null && types.iface_in(sig.ret) != null
 }
 
 // Tests borrow at most one value from the runner. A panic expectation is

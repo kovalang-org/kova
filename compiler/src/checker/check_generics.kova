@@ -130,11 +130,12 @@ fn (row: mut TypeRow)->numeric_met(
 }
 
 // zig: declarations.zig:constrain
-pub fn (d: Declared).constrain(
+fn (d: Declared).constrain(
     units: []Unit,
     file: u32,
     params: []ast::TypeParam,
     scope: []Scoped,
+    exposure: mut Exposer,
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) ?CheckGap!RowError {
@@ -287,124 +288,44 @@ pub fn (d: Declared).constrain(
                 )
                 continue
             }
-            if text == "std::Error" || is_std_iface(text) {
-                d.require_std(file, src, c.start, mut diags)
-                if text == "std::Error" {
-                    row.is_error = true
-                } else {
-                    row.std_ifaces |= compiler_interface_bound(text)
+            let found: InterfaceName = try d.interface_named(
+                units,
+                file,
+                c,
+                what,
+                mut types,
+                mut diags,
+            )
+            if found.gap != null {
+                return found.gap.clone()
+            }
+            let target: ?Target = found.target
+            if found.is_error {
+                row.is_error = true
+            } else if target == null {
+                row.constraint_error = true
+            } else {
+                match target {
+                    Target.Std => {
+                        row.std_ifaces |= compiler_interface_bound(STD_TAG_NAMES[usize(target.tag)])
+                    }
+                    Target.Iface => {
+                        let k: u32 = target.index
+                        if exposure.public && (try d.lookup(types.installed(), file, text)) == k {
+                            exposure->exposes(src, text, c.start, k, units, types, mut diags)
+                        }
+                        if !row.constraints.contains(k) {
+                            row.constraints->push(k)
+                        }
+                        row.std_ifaces |= types.row(k).std_ifaces & ANY_THREAD
+                    }
                 }
-                continue
             }
-            let k: ?u32 = try d.lookup(types.installed(), file, text)
-            if k == null {
-                return CheckGap.of(src, c.start, "zig:interfaces.zig:interfaceNamed")
-            }
-            if types->demand(k) == null {
-                return RowError.Malformed
-            }
-            if (
-                types.row(k).iface == null || (types.row(k).in_test_file && !is_test_file(src.name))
-            ) {
-                return CheckGap.of(src, c.start, "zig:interfaces.zig:interfaceNamed")
-            }
-            if !row.constraints.contains(k) {
-                row.constraints->push(k)
-            }
-            row.std_ifaces |= types.row(k).std_ifaces & ANY_THREAD
         }
         row->numeric_met(units, src, p, types, mut diags)
         types->edit(i, own row)
     }
     return null
-}
-
-fn (declared: Declared).generic_function_gap(
-    src: diag::Source,
-    f: ast::Fn,
-    file: u32,
-    types: TypeStore,
-) ?String!RowError {
-    if f.type_params.len() == 0 {
-        return null
-    }
-    if f.marks.len() != 0 {
-        return "a generic marked function"
-    }
-    if f.owner != null || f.operator != null || f.iterator_ || f.place != null {
-        return "a generic attachment, operator, iterator or borrowed result"
-    }
-    var seen = Set<String>.new()
-    for p in f.type_params {
-        let name: String = p.name.text(src)
-        if (
-            !ast::is_type_name(name)
-            || is_builtin_name(name)
-            || checked::Type.from_name(name) != null
-            || name == "Ptr"
-            || name == "AnyPtr"
-            || seen.contains(name)
-            || (try declared.lookup(types.installed(), file, name)) != null
-        ) {
-            return "zig:interfaces.zig:typeParams"
-        }
-        seen->add(name.clone())
-        if p.constraints.len() == 0 {
-            continue
-        }
-        // The signature collector still separates admission from allocation.
-        // Its scope builder has neither the file scopes nor the diagnostic list.
-        if !declared.imported(file, "std") {
-            return "zig:declarations.zig:collect"
-        }
-        var numeric: u8 = 0
-        for c in p.constraints {
-            let n: u8 = numeric_constraint(c.text)
-            if n == 0 && compiler_interface_bound(c.text) == 0 && c.text != "std::Error" {
-                return "zig:declarations.zig:collect"
-            }
-            numeric |= n
-        }
-        if (
-            numeric != 0
-            && (
-                declares_error_bound(p.constraints)
-                || (
-                    (numeric & FLOAT_BOUND) != 0
-                    && ((numeric & INTEGER_BOUND) != 0 || line_names(p.constraints, "std::Hash"))
-                )
-            )
-        ) {
-            return "zig:declarations.zig:collect"
-        }
-    }
-    return null
-}
-
-fn generic_function_scope(
-    f: ast::Fn,
-    src: diag::Source,
-    file: usize,
-    types: mut TypeStore,
-) List<Scoped> {
-    let scope: List<Scoped> = type_params(f.type_params, src, file, mut types)
-    for k, p in f.type_params {
-        if p.constraints.len() == 0 {
-            continue
-        }
-        let slot: u32 = generic_parameter_index(scope[k].type)
-        var row: TypeRow = types.row(slot).clone()
-        for bound in p.constraints {
-            let numeric: u8 = numeric_constraint(bound.text)
-            if numeric != 0 {
-                row->numeric_on(numeric)
-            } else {
-                row.std_ifaces |= compiler_interface_bound(bound.text)
-            }
-        }
-        types->edit(slot, own row)
-    }
-    return scope
 }
 
 fn (sig: SignatureTypes).generic_signature_gap(scope: []Scoped, types: TypeStore) ?String {

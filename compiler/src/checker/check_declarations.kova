@@ -44,7 +44,6 @@ fn named_in_ordinary_file(units: []Unit, file: usize, name: String) bool {
 // Unit indexes and the retained declarations' arena references do not change.
 fn declaration_gap(
     units: mut List<Unit>,
-    declared: Declared,
     prefix: ?Prefix,
     native: bool,
     diags: mut diag::DiagnosticList,
@@ -102,9 +101,6 @@ fn declaration_gap(
                 u,
                 u32(k),
                 units,
-                declared,
-                types,
-                prefix,
                 native,
                 mut constants,
                 mut cross_constants,
@@ -280,9 +276,6 @@ fn declaration_form_gap(
     u: Unit,
     file: u32,
     units: []Unit,
-    declared: Declared,
-    types: Names,
-    prefix: ?Prefix,
     native: bool,
     constants: mut Map<String, ExportSite>,
     cross_constants: mut List<CrossConstant>,
@@ -291,17 +284,6 @@ fn declaration_form_gap(
     match d {
         ast::Decl.Struct => {
             let s: ast::Struct = d.value
-            let line: ?CheckGap = try u.record_line_gap(
-                file,
-                declared,
-                types,
-                prefix,
-                s.start,
-                s.params,
-            )
-            if line != null {
-                return line
-            }
             if s.marks.len() != 0 {
                 return CheckGap.of(
                     u.src,
@@ -320,37 +302,12 @@ fn declaration_form_gap(
         }
         ast::Decl.Enum => {
             let e: ast::Enum = d.value
-            let line: ?CheckGap = try u.record_line_gap(
-                file,
-                declared,
-                types,
-                prefix,
-                e.start,
-                e.params,
-            )
-            if line != null {
-                return line
-            }
-            if e.marked && (native || e.key == null) {
-                return CheckGap.of(
-                    u.src,
-                    e.start,
-                    "enum declaration mark recovery or native wire metadata",
-                )
-            }
             if e.variants.len() == 0 {
                 return CheckGap.of(u.src, e.start, "empty enum validation")
             }
             var variants = Set<String>.new()
             for v in e.variants {
                 let name: String = v.name.text(u.src)
-                if v.marked && (native || v.value == null) {
-                    return CheckGap.of(
-                        u.src,
-                        v.name.start,
-                        "enum variant mark recovery or native wire metadata",
-                    )
-                }
                 if v.tuple || !ast::is_type_name(name) || variants.contains(name) {
                     return CheckGap.of(
                         u.src,
@@ -410,53 +367,6 @@ fn plain_type_name(name: String) bool {
     return ast::is_type_name(name) && !is_builtin_name(name) && name != "Ptr" && name != "AnyPtr"
 }
 
-fn plain_type_params(
-    params: []ast::TypeParam,
-    src: diag::Source,
-    types: Names,
-    prefix: ?Prefix,
-    imports_std: bool,
-) bool!RowError {
-    var seen = Set<String>.new()
-    for p in params {
-        let name: String = p.name.text(src)
-        if (
-            !plain_type_name(name)
-            || seen.contains(name)
-            || (try types.get(prefix, key_of(src.prefix(), name))) != null
-        ) {
-            return false
-        }
-        if p.constraints.len() != 0 {
-            if !imports_std || p.constraints.len() != 1 {
-                return false
-            }
-            let text: String = p.constraints[0].text
-            if text != "std::Error" && numeric_constraint(text) == 0 {
-                return false
-            }
-        }
-        seen->add(name.clone())
-    }
-    return true
-}
-
-// Admit only clauses for which the cold checker can validate conformance.
-fn (u: Unit).record_line_gap(
-    file: u32,
-    declared: Declared,
-    types: Names,
-    prefix: ?Prefix,
-    start: u32,
-    params: []ast::TypeParam,
-) ?CheckGap!RowError {
-    let imports_std: bool = declared.imported(file, "std")
-    if !try plain_type_params(params, u.src, types, prefix, imports_std) {
-        return CheckGap.of(u.src, start, "zig:declarations.zig:constrain")
-    }
-    return null
-}
-
 fn line_names(paths: []ast::Path, wanted: String) bool {
     for p in paths {
         if p.text == wanted {
@@ -470,9 +380,6 @@ fn field_form_gap(fields: []ast::Field, u: Unit, variant: bool, native: bool) ?C
     for f in fields {
         if f.default != null && (native || variant) {
             return CheckGap.of(u.src, f.name.start, "zig:exprs.zig:fieldDefault")
-        }
-        if f.marked && (native || f.key == null) {
-            return CheckGap.of(u.src, f.name.start, "field mark recovery or native wire metadata")
         }
     }
     return null
@@ -734,7 +641,6 @@ fn resolved_declaration_gap(
     units: []Unit,
     first: u32,
     at: []DeclAt,
-    declared: Declared,
     store: TypeStore,
     diags: mut diag::DiagnosticList,
 ) ?CheckGap {
@@ -744,14 +650,6 @@ fn resolved_declaration_gap(
         let u: Unit = units[a.unit]
         let src: diag::Source = u.src
         let row: TypeRow = store.row(i)
-        let alias: ?checked::Type = declared.alias(i)
-        if (
-            alias != null
-            && alias != checked::ERR
-            && !declaration_type_ready(alias, src, units, store)
-        ) {
-            return CheckGap.of(src, row.name_start, "zig:declarations.zig:resolveOver")
-        }
         let d: ast::Decl = u.file.decls[a.index]
         let clone_gap: ?CheckGap = check_derived_clone(src, row, mut diags)
         if clone_gap != null {
@@ -787,7 +685,6 @@ fn resolved_declaration_gap(
             }
             _ => {}
         }
-        unread_wire_marks(u.src, d, mut diags)
     }
     if at.len() != 0 {
         let layouts: Layouts = store.layouts()
@@ -1239,75 +1136,6 @@ fn declaration_space(byte: u8) bool {
 
 // The written-type reader creates the rows but does not prove generic
 // bounds. Check what's written in the field, not what the named type holds.
-fn declaration_type_ready(
-    t: checked::Type,
-    src: diag::Source,
-    units: []Unit,
-    store: TypeStore,
-) bool {
-    let base: checked::Type = t.base()
-    if base == checked::ERR || base.is_union() {
-        return false
-    }
-    let i: ?u32 = base.named_index()
-    if i == null {
-        return base == checked::STRING || scalar_layout(base) != null
-    }
-    let row: TypeRow = store.row(i)
-    if row.iface != null || row.c_record != null {
-        return false
-    }
-    let k: u32 = row.decl(i)
-    let nominal: TypeRow = store.row(k)
-    if !nominal.public && nominal.declared_name != null {
-        match nominal.src {
-            SourceRef.File => {
-                if !same_module(src, units[usize(nominal.src.index)].src) {
-                    return false
-                }
-            }
-            _ => return false
-        }
-    }
-    if row.generic == i {
-        return true
-    }
-    if row.func != null {
-        // Function types have their own ABI restrictions. The writer and
-        // layout checker cover read-only scalar boundaries without adaptation.
-        for mode in row.func.modes {
-            if mode != ParamMode.Borrow {
-                return false
-            }
-        }
-        for a in row.args {
-            if scalar_layout(a) == null {
-                return false
-            }
-        }
-        return true
-    }
-    for j, a in row.args {
-        if row.pointer && a == checked::VOID {
-            continue
-        }
-        if !declaration_type_ready(a, src, units, store) {
-            return false
-        }
-        if nominal.declared_name != null {
-            var visited = List<u32>.new()
-            if k >= store.frozen_len() && store.holds_pointer(a, mut visited) {
-                return false
-            }
-            let param: ?TypeRow = store.at(nominal.args[j])
-            if param == null || !declaration_argument_ready(a, param, store) {
-                return false
-            }
-        }
-    }
-    return true
-}
-
 fn declaration_argument_ready(arg: checked::Type, param: TypeRow, store: TypeStore) bool {
     if param.constraints.len() != 0 || param.lanes != null || param.constraint_error {
         return false
@@ -1366,7 +1194,13 @@ fn indirect_record(t: checked::Type, store: TypeStore) bool {
 // These marks are live only for compiler-written serde functions. That
 // interface path refuses separately; without either interface Zig diagnoses
 // all the marks on a declaration with one edit.
-fn unread_wire_marks(src: diag::Source, d: ast::Decl, diags: mut diag::DiagnosticList) {
+// zig: wire.zig:unread
+fn unread_wire_marks(
+    src: diag::Source,
+    d: ast::Decl,
+    methods: Wire,
+    diags: mut diag::DiagnosticList,
+) {
     var pieces = List<diag::Piece>.new()
     var first: ?u32 = null
     let name: String
@@ -1401,7 +1235,16 @@ fn unread_wire_marks(src: diag::Source, d: ast::Decl, diags: mut diag::Diagnosti
         }
         _ => return
     }
-    if first != null {
+    if first != null && (methods.serialize || methods.deserialize) {
+        diags->add_edit(
+            src,
+            first,
+            "manual-mark",
+            "`${name}` declares its own ${methods.written()}, so the compiler writes nothing for it, and nothing reads its marks",
+            "remove its marks: a type that writes its own functions names its keys in them; or remove its functions, and the compiler writes them from the marks",
+            own pieces,
+        )
+    } else if first != null {
         diags->add_edit(
             src,
             first,
@@ -1413,6 +1256,7 @@ fn unread_wire_marks(src: diag::Source, d: ast::Decl, diags: mut diag::Diagnosti
     }
 }
 
+// zig: wire.zig:fieldMarks
 fn field_key_pieces(fields: []ast::Field, pieces: mut List<diag::Piece>, first: mut ?u32) {
     for f in fields {
         let key: ?ast::WireMark = f.key
@@ -1513,13 +1357,6 @@ fn publish_record_lines(
         let u: Unit = units[a.unit]
         let d: ast::Decl = u.file.decls[a.index]
         let i: u32 = first + u32(j)
-        let params: []ast::TypeParam
-        match d {
-            ast::Decl.Struct => params = d.value.params
-            ast::Decl.Enum => params = d.value.params
-            _ => continue
-        }
-        bind_record_bounds(params, i, mut types)
         let paths: []ast::Path = implements_of(d)
         if paths.len() == 0 {
             continue
@@ -1557,27 +1394,6 @@ fn publish_record_lines(
         types->edit(i, own row)
     }
     return null
-}
-
-fn bind_record_bounds(params: []ast::TypeParam, i: u32, types: mut TypeStore) {
-    for j, p in params {
-        if p.constraints.len() == 0 {
-            continue
-        }
-        let numeric: u8 = numeric_constraint(p.constraints[0].text)
-        if numeric == 0 {
-            // The declaration collector binds `std::Error` before results.
-            continue
-        }
-        let slot: u32 = generic_parameter_index(types.row(i).args[j])
-        var param: TypeRow = types.row(slot).clone()
-        param.numeric = numeric
-        param.std_ifaces = EQUALITY_IFACE | ORDER_IFACE
-        if (numeric & INTEGER_BOUND) != 0 {
-            param.std_ifaces |= HASH_BOUND
-        }
-        types->edit(slot, own param)
-    }
 }
 
 // Signatures and bodies can create instances after declaration collection.
@@ -1665,7 +1481,7 @@ fn check_declaration_types(
 ) ?CheckGap!RowError {
     let first_type: u32 = types.len()
     let before_types: usize = diags.items.len()
-    try declared->collect_types(units, mut types, mut diags)
+    try declared->collect_declarations(units, mut types, mut diags, mut inventory)
     if declared.collection_gap != null {
         return declared.collection_gap.clone()
     }
@@ -1681,39 +1497,8 @@ fn check_declaration_types(
     if cycle_gap != null && inventory->stop(cycle_gap, "dependent declaration and body checks") {
         return cycle_gap
     }
-    let extends_gap: ?CheckGap = try resolve_extends(
-        units,
-        first_type,
-        at,
-        declared,
-        mut types,
-        mut diags,
-        mut inventory,
-    )
-    if extends_gap != null {
-        return extends_gap
-    }
-    let iface_gap: ?CheckGap = try publish_record_lines(
-        units,
-        first_type,
-        at,
-        declared,
-        mut types,
-        mut diags,
-        mut inventory,
-    )
-    if iface_gap != null {
-        return iface_gap
-    }
     report_extended_lines(units, first_type, at, types, mut diags)
-    let resolved_gap: ?CheckGap = resolved_declaration_gap(
-        units,
-        first_type,
-        at,
-        declared,
-        types,
-        mut diags,
-    )
+    let resolved_gap: ?CheckGap = resolved_declaration_gap(units, first_type, at, types, mut diags)
     if (
         resolved_gap != null
         && inventory->stop(resolved_gap, "dependent declaration and body checks")

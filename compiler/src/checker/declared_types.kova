@@ -17,6 +17,7 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::package
 
 pub fn (d: Declared).lookup(prefix: ?Prefix, file: u32, text: String) ?u32!RowError {
     let k = usize(file)
@@ -79,6 +80,16 @@ pub fn (d: mut Declared)->collect_types(
     units: []Unit,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
+) !RowError {
+    var inventory = CheckInventory{ .. }
+    try d->collect_declarations(units, mut store, mut diags, mut inventory)
+}
+
+fn (d: mut Declared)->collect_declarations(
+    units: []Unit,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
 ) !RowError {
     d.collection_gap = null
     d.homes = List<Home>.new()
@@ -155,24 +166,9 @@ pub fn (d: mut Declared)->collect_types(
         )
     }
 
-    // A result can name an error from any file, even before its fields are read.
-    for j, a in at {
-        let paths: []ast::Path = implements_of(units[a.unit].file.decls[a.index])
-        for p in paths {
-            if (
-                p.text == "std::Error"
-                || (
-                    p.text == "Error"
-                    && (try d.lookup(store.installed(), u32(a.unit), p.text)) == null
-                )
-            ) {
-                let i: u32 = first + u32(j)
-                var r: TypeRow = store.row(i).clone()
-                r.is_error = true
-                store->edit(i, own r)
-                break
-            }
-        }
+    d.collection_gap = try resolve_extends(units, first, at, d, mut store, mut diags, mut inventory)
+    if d.collection_gap != null {
+        return
     }
 
     // A generic struct or enum is its own instance, with its type
@@ -181,15 +177,40 @@ pub fn (d: mut Declared)->collect_types(
     for j, a in at {
         let i: u32 = first + u32(j)
         let decl: ast::Decl = units[a.unit].file.decls[a.index]
-        var scope = List<Scoped>.new()
+        let params: []ast::TypeParam
         match decl {
-            ast::Decl.Struct => {
-                scope = type_params(decl.value.params, units[a.unit].src, a.unit, mut store)
+            ast::Decl.Struct => params = decl.value.params
+            ast::Decl.Enum => params = decl.value.params
+            _ => {
+                scopes->push(List<Scoped>.new())
+                continue
             }
-            ast::Decl.Enum => {
-                scope = type_params(decl.value.params, units[a.unit].src, a.unit, mut store)
-            }
-            _ => {}
+        }
+        let scope: List<Scoped> = try d.checked_params(
+            units,
+            u32(a.unit),
+            params,
+            [],
+            mut store,
+            mut diags,
+        )
+        var exposure = Exposer{
+            name: store.row(i).own_name().clone(),
+            part: "a constraint on its type parameters",
+            public: store.row(i).public,
+            ..
+        }
+        d.collection_gap = try d.constrain(
+            units,
+            u32(a.unit),
+            params,
+            scope,
+            mut exposure,
+            mut store,
+            mut diags,
+        )
+        if d.collection_gap != null {
+            return
         }
         if scope.len() > 0 {
             var r: TypeRow = store.row(i).clone()
@@ -202,6 +223,19 @@ pub fn (d: mut Declared)->collect_types(
             store->edit(i, own r)
         }
         scopes->push(own scope)
+    }
+
+    d.collection_gap = try publish_record_lines(
+        units,
+        first,
+        at,
+        d,
+        mut store,
+        mut diags,
+        mut inventory,
+    )
+    if d.collection_gap != null {
+        return
     }
 
     // The constants' written types, before the fields, whose arrays may
@@ -537,6 +571,100 @@ fn (d: mut Declared)->resolve_fields(
 // A row per type parameter of a declaration in `src`, the package's file
 // `unit`: each a type of its own until an instance puts a type argument in
 // its place.
+// zig: interfaces.zig:typeParams
+fn (d: Declared).checked_params(
+    units: []Unit,
+    file: u32,
+    params: []ast::TypeParam,
+    outer: []Scoped,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) List<Scoped>!RowError {
+    let src: diag::Source = units[usize(file)].src
+    var seen = Set<String>.new()
+    for q in outer {
+        seen->add(q.name.clone())
+    }
+    for p in params {
+        let name: String = p.name.text(src)
+        if (
+            !ast::is_type_name(name)
+            && !(src.in_std && src.module == "std::ptr" && name == "CString")
+        ) {
+            let message: String
+            if name.contains("_") && name[0] >= 'A' && name[0] <= 'Z' {
+                message = "the name of a type parameter has no `_`, and `${name}` has one"
+            } else {
+                message = "the name of a type parameter is capitalised, with no two capitals in a row, and `${name}` is not"
+            }
+            diags->add(
+                src,
+                p.name.start,
+                "naming",
+                own message,
+                "rename it `${ast::to_type_name(name)}`",
+            )
+        }
+        let pointer: bool = name == "Ptr" || name == "AnyPtr"
+        if seen.contains(name) {
+            diags->add(
+                src,
+                p.name.start,
+                "duplicate-type-parameter",
+                "`${name}` is already a type parameter here",
+                "give each type parameter its own name",
+            )
+        } else if !src.in_std && (is_builtin_name(name) || pointer) {
+            let kind: String
+            if pointer {
+                kind = "raw pointer type"
+            } else {
+                kind = "container"
+            }
+            let rename: String = "another name, as `${name[..<1]}`"
+            let fix: String
+            if src.in_dependency() {
+                let dep: ?package::Package = d.packages.get(src.package)
+                if dep == null {
+                    return RowError.Malformed
+                }
+                let pkg: String = dep.name
+                fix = "`${pkg}` is a dependency, whose code is its author's: depend on a version of `${pkg}` that gives it ${rename}"
+            } else {
+                fix = "give it ${rename}"
+            }
+            diags->add(
+                src,
+                p.name.start,
+                "builtin-name",
+                "`${name}` is the name of a built-in ${kind}, so no type parameter takes it: a bare `${name}` is the built-in one in every file",
+                own fix,
+            )
+        } else {
+            let i: ?u32 = try d.lookup(store.installed(), file, name)
+            if i != null {
+                if store->demand(i) == null {
+                    return RowError.Malformed
+                }
+                let t: TypeRow = store.row(i)
+                let home: ?u32 = t.src.declaration_unit()
+                if home == null {
+                    return RowError.Malformed
+                }
+                diags->add(
+                    src,
+                    p.name.start,
+                    "shadowing",
+                    "`${name}` is the name of ${t.declaration_kind()}, at ${units[usize(home)].src.name}:${t.line}",
+                    "choose another name for the type parameter: a name means one thing throughout a module",
+                )
+            }
+        }
+        seen->add(name.clone())
+    }
+    return type_params(params, src, usize(file), mut store)
+}
+
 pub fn type_params(
     params: []ast::TypeParam,
     src: diag::Source,
@@ -618,7 +746,11 @@ pub fn (d: mut Declared)->expand_alias(
     let src: diag::Source = file.clone()
     d.expanding->push(i)
     let before: usize = diags.items.len()
-    let t: checked::Type = w.resolve(src, [], mut d, mut store, mut diags)
+    var written = Written{ from: i, .. }
+    let t: checked::Type = written->resolve_over(w, null, src, [], mut d, mut store, mut diags)
+    if written.gap != null && d.collection_gap == null {
+        d.collection_gap = own written.gap
+    }
     d.expanding->pop()
     d.aliases->put(i, t)
     // An error at a name of the target says whose target it is.
@@ -661,6 +793,7 @@ fn is_path_byte(b: u8) bool {
 struct Exposer {
     name: String,
     part: String,
+    public: bool = true,
     reported: Set<u32> = Set<u32>.new(),
 }
 

@@ -28,12 +28,6 @@ fn check_export_signature(
     let testing: bool = is_test_file(src.name) || src.in_std
     let header: bool = !testing && (pkg == null || pkg.exports(src.module))
     let name: String = f.name.text(src)
-    if names.len() == 0 {
-        let gap: ?String = seed_header_types(units, types, packages, mut names, mut diags)
-        if gap != null {
-            return gap.clone()
-        }
-    }
     if !testing {
         report_export_names(f, src, pkg, header, mut diags)
         let scope: String = export_scope(src, pkg)
@@ -1023,4 +1017,52 @@ fn export_doc(storage: mut checked::Module, src: diag::Source, at: u32) List<che
         lines->push(storage->intern(src.line_text(line).trim()))
     }
     return lines
+}
+
+// zig: checker.zig:checkImpl
+// Export descriptors belong to the callback checker's storage. Rebase their
+// file, text and parameter runs into the module that will outlive the check.
+fn (image: mut PackageImage)->publish_exports(
+    entries: PackageExports,
+    jobs: []PackageJob,
+    units: []Unit,
+) ?CheckGap {
+    var entry: usize = 0
+    for job in jobs {
+        if job.export_entry == ExportEntry.None {
+            continue
+        }
+        let src: diag::Source = units[job.unit].src
+        let pos: ?usize = local_function(image.prefix, image.functions.len(), job.slot)
+        if (
+            pos == null
+            || entry >= entries.roots.len()
+            || entries.roots[entry].sig != job.slot
+            || entries.storage == null
+        ) {
+            return unported("zig:exports.zig:exports", src, job.span.start)
+        }
+        let source: checked::Module = entries.storage
+        var info: checked::Export = entries.roots[entry].info
+        var doc = List<checked::Text>.new()
+        for line in source.bodies.text_run(info.doc) {
+            doc->push(image.module->intern(source.text(line)))
+        }
+        info.doc = image.module.bodies->add_text_run(doc)
+        info.at.file = image.module->intern(source.text(info.at.file))
+        info.line_text = image.module->intern(source.text(info.line_text))
+        var params = List<checked::ExportParam>.new()
+        for p in source.export_param_run(info.params) {
+            var param: checked::ExportParam = p
+            param.at.file = info.at.file
+            params->push(param)
+        }
+        info.params = image.module->add_export_params(params)
+        image.functions[pos].exported = info
+        if job.export_entry == ExportEntry.Package && !is_test_file(src.name) {
+            image.export_roots->push(pos)
+        }
+        entry += 1
+    }
+    return null
 }
