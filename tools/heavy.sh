@@ -12,14 +12,16 @@
 #   cases         whole-tree case sweeps (including dev check), case chunks, census and soundness
 #                 (3 FIFO tokens shared with the legacy corpus class; up to 3 case workers per token)
 #   build         optimised kova builds (2 FIFO tokens, separate from cases)
+#   candidate     development builds of the compiler and its drivers (5 independent FIFO tokens)
+#                 Budget 1.5 GiB each including the linker, leaving 16.5 GiB below the slice limit.
 #   test          Debug builds, unit tests and scoped runs (unlimited unless held by --hold-tests)
-#   measure       short benchmark timing on CPU 5 alongside cases/build (1 token, 10 min wall cap)
+#   measure       short benchmark timing on CPU 5 alongside cases/build/candidate (1 token, 10 min wall cap)
 #   measure-quiet exclusive timing session on CPU 5 (2 h wall cap after admission)
 #                 wrap the whole run; nested timing calls in its group reuse the slot
 #   measure-quiet --hold-tests also excludes compatible test callers (1 min to drain,
 #                 10 min timing cap). New work can still enter while draining.
 #   status        list token holders (including quiet sessions) and waiters by PID
-# Cases, build and test share a capped user slice, at nice +15 on CPUs 0-4,6-10.
+# Cases, build, candidate and test share a capped user slice, at nice +15 on CPUs 0-4,6-10.
 # Timing uses the installed bench-mode helper if available. Set KOVA_BENCH_MODE=0
 # to use affinity alone, =1 to require isolation, or =tight for the tighter split.
 # Without a reachable user manager, only nice, affinity and the token limits apply.
@@ -31,7 +33,7 @@
 set -eu
 
 usage() {
-    echo 'usage: heavy.sh {cases|build|test|measure} -- command [args...] | heavy.sh measure-quiet [--hold-tests] -- command [args...] | heavy.sh status' >&2
+    echo 'usage: heavy.sh {cases|build|candidate|test|measure} -- command [args...] | heavy.sh measure-quiet [--hold-tests] -- command [args...] | heavy.sh status' >&2
     exit 2
 }
 
@@ -39,6 +41,7 @@ class=${1-}
 case $class in
     cases|corpus) class=cases; limit=3 ;;
     build) limit=2 ;;
+    candidate) limit=5 ;;
     measure|measure-quiet) limit=1 ;;
     test|status) ;;
     *) usage ;;

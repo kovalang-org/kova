@@ -121,6 +121,16 @@ def check(root, children):
         shift
     ''' + WAIT, HEAVY, 'drain-build')
     see('holding', 'build', build)
+    # Candidates have their own five slots even with cases and a build running.
+    candidates = [start('candidate', check_slice + '\n' + WAIT, 'drain-candidates') for _ in range(5)]
+    for proc in candidates:
+        see('holding', 'candidate', proc)
+    sixth = start('candidate', WAIT, 'drain-sixth')
+    see('waiting', 'candidate', sixth)
+    (root / 'drain-candidates').touch()
+    for proc in candidates:
+        assert proc.wait(timeout=10) == 0
+    see('holding', 'candidate', sixth)
     earlier = start('measure', MARK, 'earlier-measure')
     see('waiting', 'measure', earlier)
     another = start('measure', MARK, 'another-measure')
@@ -129,7 +139,7 @@ def check(root, children):
         cd queue  # Reuse the session even when the command changes directory.
         "$1" measure-quiet -- bash -c 'echo first >> ../order'
         touch ../first-done
-        for class in build cases; do
+        for class in build cases candidate; do
             if "$1" "$class" -- true; then exit 42; fi
         done
         if setsid --wait "$1" measure-quiet -- true; then exit 43; fi
@@ -149,9 +159,13 @@ def check(root, children):
     see('waiting', 'measure-quiet', quiet)
     assert (root / 'nested-refused').exists()
     (root / 'drain-build').touch()
+    assert build.wait(timeout=10) == 0
+    see('waiting', 'measure-quiet', quiet)
+    (root / 'drain-sixth').touch()
+    assert sixth.wait(timeout=10) == 0
     eventually((root / 'first-done').exists)
     see('holding', 'measure-quiet', quiet)
-    waiters = {'measure': 'later-measure', 'cases': 'cases', 'build': 'build'}
+    waiters = {'measure': 'later-measure', 'cases': 'cases', 'build': 'build', 'candidate': 'candidate'}
     later = []
     for kind, marker in waiters.items():
         proc = start(kind, MARK, marker)
@@ -162,7 +176,7 @@ def check(root, children):
         later.append(proc)
     assert order() == ['first'], order()
     (root / 'second').touch()
-    for proc in (build, quiet, earlier, another, queued_quiet, *later):
+    for proc in (quiet, earlier, another, queued_quiet, *later):
         assert proc.wait(timeout=10) == 0, proc.args
     marks = order()
     assert marks[:5] == ['first', 'second', 'earlier-measure', 'another-measure', 'queued-quiet'], marks
