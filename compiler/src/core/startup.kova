@@ -1,6 +1,7 @@
 //! The written program adapter. It owns no checked body: Plan supplies the
 //! private root prototype and the image supplies the runtime startup choices.
 
+import std::mem
 import kova_selfhost::checked
 
 pub const WRITTEN_MAIN_SCOPE: String = "C"
@@ -22,12 +23,16 @@ struct StartupIo {
 struct StartupFailure {
     result: checked::Layout,
     error_type: checked::Type,
+    extent: Extent,
+    // Two pointer inputs: the result home and the display snapshot. The
+    // diagnostic goes between the copy and cleanup of the original home.
+    operations: Graph,
+    payloads: Payloads,
+    copy_end: usize,
     has_status: bool,
     display: u32,
 }
 
-// Admit the layouts used by the written adapter. Error values with payloads
-// need the general projection and cleanup path, not the tag-only copy here.
 pub fn (p: Plan).startup_spec(m: checked::Module) ?Startup!PlanFault {
     let root: PlanEntry = p.entries[0]
     let f: checked::Function = try p.function_row(m, root.function)
@@ -55,38 +60,76 @@ pub fn (p: Plan).startup_spec(m: checked::Module) ?Startup!PlanFault {
         return null
     }
     let err = checked::ValueType{ source: ret.union_error(), .. }
-    let named: ?u32 = err.source.named_index()
-    if named == null {
-        return null
-    }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
-    let variants: ?checked::Run<checked::Variant> = decl.variants
-    if variants == null || decl.needs_drop {
-        return null
-    }
-    for variant in m.variant_run(variants) {
-        if variant.fields.count != 0 {
-            return null
-        }
-    }
     let layout: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: ret, .. })
-    let error_layout: ?ValueLayout = try p.value_layout(m, err)
+    var w = BodyLowering.new()
+    let error_layout: ?Layout = w.types->layout(m, err.source, err.mode)
     let display: ?u32 = p.display.index.get(display_key(err, false))
-    if layout == null || error_layout == null || display == null {
+    if layout == null || !layout.is_home() || error_layout == null || display == null {
         return null
     }
-    let tag = checked::Layout{ size: u64(ENUM_TAG.bytes()), align: u64(ENUM_TAG.bytes()) }
-    let bytes: checked::Layout = error_layout.extent()
-    if !layout.is_home() || bytes.size != tag.size || bytes.align != tag.align {
-        return null
+    match error_layout {
+        Layout.Object => {}
+        _ => return null
     }
+    // The module is available only while deriving the adapter. Lower the snapshot
+    // here with the same typed copy as a projected result in a private body.
+    let bytes: Extent = error_layout.extent()
+    w.graph->start([Lane.Ptr, Lane.Ptr])
+    let copied: !LowerFault = w->copy_object_with_padding(
+        m,
+        ValueId{ index: 1 },
+        ValueId{ index: 0 },
+        err,
+        bytes,
+        Padding.Preserve,
+    )
+    if copied.error != null {
+        return p.bad()
+    }
+    let copy_end: usize = w.graph.live_insts
+    if try p.needs_drop(m, err) {
+        try p.startup_drop(m, err, mut w.graph, mut w.payloads)
+    }
+    w.graph->end(Term.Ret{ value: null })
     spec.failure = StartupFailure{
         result: layout.extent(),
         error_type: err.source,
+        extent: bytes,
+        operations: mem::replace(mut w.graph, Graph.new()),
+        payloads: mem::replace(mut w.payloads, Payloads.new()),
+        copy_end: copy_end,
         has_status: ret.union_value() == checked::TYPE_U8,
         display: display,
     }
     return spec
+}
+
+// zig: core/drop.zig:Book.emit
+// The error is a whole value, never an item run or a standalone table.
+fn (p: Plan).startup_drop(
+    m: checked::Module,
+    err: checked::ValueType,
+    g: mut Graph,
+    out: mut Payloads,
+) !PlanFault {
+    let key: ?u32 = p.cleanup.job_of(err)
+    let runner: ?u32 = p.cleanup_runner()
+    if key == null || runner == null {
+        return p.bad()
+    }
+    let home = ValueId{ index: 0 }
+    var frees: u32 = 0
+    let plain: bool = p.settings.release && !p.settings.trace && p.settings.sanitizer == 0
+    if p.cleanup.direct(key, 0, mut frees, plain) && frees != 0 {
+        try g->emit_direct(mut out, p, m, key, home)
+        return
+    }
+    let job: DropJob = p.cleanup.jobs[usize(key)]
+    let recipe: ValueId = g->emit(Lane.Ptr, Op.EntryAddr{ ordinal: runner + 2 + job.step })
+    let args: Run<ValueId> = out->add_values([recipe, home, g->integer(0)])
+    let site: SiteId = out->startup_site(true)
+    let call: CallId = out->add_call(CallRow{ callee: runner, args: args, site: site, .. })
+    g->effect(Op.Call{ call: call })
 }
 
 pub fn (s: Startup).display_index() ?u32 {
@@ -97,6 +140,7 @@ pub fn (s: Startup).display_index() ?u32 {
     return failure.display
 }
 
+// zig: core/build.zig:startup
 pub fn (s: Startup).lower(
     result: ?Lane,
     trace: bool,
@@ -149,22 +193,17 @@ pub fn (s: Startup).lower(
     }
     let world: ?StartupIo = s.io
     if world != null {
-        let home: ValueId = g->slot_address(
-            SlotRow{
-                size: u32(world.extent.size),
-                alignment: u32(world.extent.align),
-                exposed: world.exposed,
-                stored: checked::VOID.word(),
-                ..
-            },
-        )
+        let home: ValueId = g->storage(u32(world.extent.size), u32(world.extent.align))
+        if world.exposed {
+            g->expose(home)
+        }
         g->zero_extent(
             home,
             Extent{ size: u32(world.extent.size), alignment: u32(world.extent.align) },
         )
         args->push(home)
     }
-    let site: SiteId = p->startup_site()
+    let site: SiteId = p->startup_site(false)
     let operands: Run<ValueId> = p->add_values(args[0..])
     let root: CallId = p->add_call(CallRow{ callee: 0, args: operands, site: site, .. })
     let exit: BlockId
@@ -229,34 +268,21 @@ fn (g: mut Graph)->result_exit(
     let exit: BlockId = g->block_with([STATUS])
     g->jump_value(mut p, exit, code)
     g->begin(bad)
-    let err: ValueId = g->slot_address(
-        SlotRow{
-            size: ENUM_TAG.bytes(),
-            alignment: ENUM_TAG.bytes(),
-            exposed: true,
-            stored: failure.error_type.word(),
-            ..
-        },
-    )
-    let value: ValueId = g->emit(ENUM_TAG, Op.Load{ pointer: home })
-    g->write(err, value)
+    let err: ValueId = g->cell(failure.extent.size, failure.extent.alignment, failure.error_type, 0)
+    var ids = Remapping{ .. }
+    ids.values->append([home, err])
+    failure.emit_range(mut g, mut p, mut ids, 0, failure.copy_end)
     if trace {
         let at: ValueId = g->byte_address(home, offset)
         let ticket: ValueId = g->emit(ENUM_TAG, Op.Load{ pointer: at })
         g->runtime_effect(mut p, "error_trace_capture", [ticket])
     }
-    let buffer: ValueId = g->slot_address(
-        SlotRow{
-            size: STRING_EXTENT.size,
-            alignment: STRING_EXTENT.alignment,
-            exposed: true,
-            stored: checked::VOID.word(),
-            ..
-        },
-    )
+    let buffer: ValueId = g->storage(STRING_EXTENT.size, STRING_EXTENT.alignment)
     let empty: Run<u8> = p->add_data([])
     let bytes: ValueId = g->emit(Lane.Ptr, Op.DataAddr{ bytes: empty })
     g->init_text(buffer, bytes, 0)
+    g->expose(buffer)
+    g->expose(err)
     let operands: Run<ValueId> = p->add_values([buffer, err])
     let call: CallId = p->add_call(CallRow{ callee: display, args: operands, site: site, .. })
     g->effect(Op.Call{ call: call })
@@ -269,15 +295,64 @@ fn (g: mut Graph)->result_exit(
     } else {
         g->runtime_effect(mut p, "text_stderr", [buffer])
     }
+    if failure.copy_end != failure.operations.live_insts {
+        ids.blocks->push(bad)
+        failure.finish_drop(mut g, mut p, mut ids)
+    }
     let status: ValueId = g->emit(STATUS, Op.Iconst{ bits: 1 })
     g->jump_value(mut p, exit, status)
     return exit
 }
 
-fn (p: mut Payloads)->startup_site() SiteId {
+fn (f: StartupFailure).emit_range(
+    g: mut Graph,
+    p: mut Payloads,
+    ids: mut Remapping,
+    start: usize,
+    end: usize,
+) {
+    for inst in f.operations.inst_rows()[start..<end] {
+        let op: Op = p->import_op(f.payloads, inst.op, ids)
+        let result: ?ValueId = inst.result
+        if result == null {
+            g->effect(op)
+        } else {
+            ids.values->push(g->emit(f.operations.lane(result), op))
+        }
+    }
+}
+
+// A direct cleanup nests Graph.when/close pairs. Allocate the blocks in
+// ordinal order but emit each guarded body before its continuation.
+fn (f: StartupFailure).finish_drop(g: mut Graph, p: mut Payloads, ids: mut Remapping) {
+    for _ in 1..<f.operations.block_rows().len() {
+        ids.blocks->push(g->block([]))
+    }
+    var at: BlockId = ENTRY
+    var start: usize = f.copy_end
+    for {
+        let b: Basic = f.operations.basic(at)
+        f.emit_range(mut g, mut p, mut ids, start, b.insts.end())
+        let term: ?Term = b.term
+        if term == null {
+            panic("missing startup cleanup terminator")
+        }
+        match term {
+            Term.Ret => return
+            Term.Branch => at = term.yes
+            Term.Jump => at = term.to
+            _ => panic("invalid startup cleanup branch")
+        }
+        g->end(p->import_term(f.payloads, term, ids))
+        g->begin(ids.block(at))
+        start = b.insts.end()
+    }
+}
+
+fn (p: mut Payloads)->startup_site(untraced: bool) SiteId {
     let file: Run<u8> = p->add_data(WRITTEN_MAIN_NAME)
     return p->add_site(
-        Site{ file: file, line: 0, col: 0, inherited: false, untraced: false, relayed: false },
+        Site{ file: file, line: 0, col: 0, inherited: false, untraced: untraced, relayed: false },
     )
 }
 
