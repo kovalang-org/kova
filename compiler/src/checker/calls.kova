@@ -2382,7 +2382,7 @@ fn (w: mut BodyWorkspace)->call_argument(
                 return BodyError.OutsideSlice
             }
             rest.ok = false
-            try w->mismatch(src, arena, input, rest, expected, t, mut diags)
+            try w->mismatch(out, src, arena, input, rest, expected, v, mut diags)
         } else {
             try w->generic_argument_mode(mut out, src, arena, input, rest, p, v, mut diags)
         }
@@ -2410,10 +2410,7 @@ fn (w: mut BodyWorkspace)->call_argument(
             rest.ok = false
         }
     } else if (
-        t != p.type
-        && !p.owned
-        && input.call_read_run(p.type)
-        && input.types.slice_item(p.type) != null
+        t != p.type && !p.owned && p.type.depth() == 0 && input.types.slice_item(p.type) != null
     ) {
         // A temporary owner (an interpolation, a clone, an owned call
         // result) is borrowed for the call: the seal's borrow_run drops it
@@ -2422,7 +2419,7 @@ fn (w: mut BodyWorkspace)->call_argument(
         let bytes: bool = t == checked::STRING && item == checked::TYPE_U8
         if !bytes && (item == null || t.depth() != 0 || input.types.buffer_item(t) != item) {
             rest.ok = false
-            try w->mismatch(src, arena, input, call, p.type, t, mut diags)
+            try w->mismatch(out, src, arena, input, call, p.type, v, mut diags)
         } else if bytes {
             arg = out->add_expr(
                 checked::Expr{ type: p.type, kind: checked::ExprKind.StrBytes{ operand: v }, .. },
@@ -2458,7 +2455,7 @@ fn (w: mut BodyWorkspace)->call_argument(
         )
     } else if t != p.type {
         rest.ok = false
-        try w->mismatch(src, arena, input, call, p.type, t, mut diags)
+        try w->mismatch(out, src, arena, input, call, p.type, v, mut diags)
     } else if p.owned || given {
         try w->call_take(
             mut out,
@@ -2770,123 +2767,6 @@ fn (w: mut BodyWorkspace)->call_bound(
         own fix,
     )
     return false
-}
-
-// Report the argument `call.next`, of type `t`, which its parameter's type
-// isn't.
-fn (w: mut BodyWorkspace)->mismatch(
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    call: PendingCall,
-    expected: checked::Type,
-    t: checked::Type,
-    diags: mut diag::DiagnosticList,
-) !BodyError {
-    let e: ast::Expr = arena.expr(call.node)
-    let args: []ast::ExprRef = call_args(arena, call.node)
-    let skip: usize = call.target.skipped()
-    let k = usize(call.next)
-    let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
-    let callee: ?Callee = input.callee(src, arena, call.node, call.target)
-    let inferred: ?usize
-    if call.bindings.len != 0 && callee != null {
-        inferred = scalar_parameter(p.type, callee.type_params)
-    } else {
-        inferred = null
-    }
-    // Two arguments in each other's places, a number literal one of them,
-    // have a fix that swaps them, which this slice doesn't write.
-    if expected.is_number() {
-        for j, other in args {
-            if j == k || input.formal(src, arena, call.node, call.target, j + skip).type != t {
-                continue
-            }
-            match arena.expr(other.strip_parens(arena)).kind {
-                ast::ExprKind.Int, ast::ExprKind.Float => {
-                    w.refused = "a mismatched argument whose fix swaps two arguments"
-                    return BodyError.OutsideSlice
-                }
-                _ => {}
-            }
-        }
-    }
-    let arg: ast::Expr = arena.expr(args[k])
-    let record: ?u32 = input.record_row(expected)
-    let optional: bool = (
-        call.scalar_generic && scalar_optional(expected) && (scalar(t) || scalar_optional(t))
-    )
-    let item: ?checked::Type = input.types.array_item(expected)
-    let integer_arrays: bool = (
-        !p.owned
-        && !p.writable
-        && item != null
-        && item.is_int()
-        && input.types.array_item(t) == item
-        && expected.depth() == 0
-        && t.depth() == 0
-    )
-    let plain_records: bool = (
-        !p.owned
-        && !p.writable
-        && record != null
-        && input.fixed_plain_value(callee, expected)
-        && input.record_row(t) != null
-        && input.plain_type(t)
-    )
-    if (
-        !optional
-        && !plain_records
-        && !integer_arrays
-        && (!scalar(expected) || !scalar(t))
-        && !((inferred != null || p.owned) && record != null)
-    ) {
-        w.refused = "a mismatched argument whose type is outside the slice"
-        return BodyError.OutsideSlice
-    }
-    let wanted: String = input.types.type_name(expected)
-    let actual: String = input.types.type_name(t)
-    let inferred_from: String
-    if inferred != null && callee != null {
-        let bound: checked::Type = w.call_bindings(call.bindings)[inferred]
-        inferred_from = " in this call, where `${input.types.type_name(callee.type_params[inferred])}` is ${diag::an(input.types.type_name(bound))}"
-    } else {
-        inferred_from = ""
-    }
-    let param: String = input.param_text(src, arena, call, k + skip)
-    let fix: String
-    let scalar_fix: ?String = scalar_arg_fix(src, arena, e, args[k], expected, t, wanted)
-    if scalar_fix != null {
-        fix = scalar_fix.clone()
-    } else if optional {
-        fix = "pass ${diag::an(wanted)}; there is no conversion from `${actual}`"
-    } else if integer_arrays {
-        fix = "pass ${diag::an(wanted)}, as in `${wanted}.filled(0)`; there is no conversion from `${actual}`"
-    } else if record != null {
-        let fields: List<Field> = input.types.row(record).fields
-        var literal: String = "${wanted}{"
-        for j, field in fields {
-            if j != 0 {
-                literal->append(",")
-            }
-            literal->append(" ${field.name}: …")
-        }
-        if fields.len() != 0 {
-            literal->append(" ")
-        }
-        literal->append("}")
-        fix = "pass ${diag::an(wanted)}, as in `${literal}`; there is no conversion from `${actual}`"
-    } else {
-        w.refused = "a mismatched argument with no conversion between its type and its parameter's"
-        return BodyError.OutsideSlice
-    }
-    diags->add(
-        src,
-        arg.start,
-        "type-mismatch",
-        "`${input.call_name(src, arena, call.node, call.target)}` takes ${diag::an(wanted)} for ${param}${inferred_from}, but this is ${diag::an(actual)}",
-        own fix,
-    )
 }
 
 // The conversion fix is identical for local calls and installed sends.

@@ -1,0 +1,727 @@
+// A value of one type where a place takes another is that place's error,
+// whatever the types are. Zig's checker decides it in two steps for every
+// type alike: `coerce` (after `asSlice`) fits what an implicit adaptation
+// fits, and what it leaves is a misfit, reported with a fix chosen from the
+// two types (moves.zig `misfit`, calls.zig's argument check, members.zig
+// `literalFields`, statements.zig `assignTo`). Where a fix needs a piece this
+// checker lacks, the refusal names that piece.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// The functions of `std` whose arguments Zig's `habits.args` reads before
+// they are checked (the `args_rows` of habits/*.zig). A mismatch there may be
+// a habit's error, and those habits aren't ported.
+const ARGS_HABITS: [56]String = [
+    "std::Channel<T>.new",
+    "std::Sender<T>.send",
+    "std::Receiver<T>.receive",
+    "List<T>.keep_first",
+    "[]T.get",
+    "String.get",
+    "[]T.get_last",
+    "List<T>.pop",
+    "[]T.starts_with",
+    "[]T.ends_with",
+    "[]T.index_of",
+    "[]T.contains",
+    "[]T.binary_search",
+    "crypto::HashAlgorithm.digest",
+    "hex::encode",
+    "fs::FileReader.open",
+    "fs::FileWriter.open",
+    "fs::RandomAccessFile.open",
+    "std::BufferedReader<R>.new",
+    "std::BufferedReader<R>.read_line",
+    "stdout::print",
+    "stderr::print",
+    "random::below",
+    "random::PredictableGenerator.below",
+    "math::pow",
+    "math::log",
+    "math::max",
+    "math::min",
+    "math::round",
+    "http::Client.send_following_redirects",
+    "http::Routes<A>.add",
+    "http::serve",
+    "httptest::call",
+    "httptest::call_and_leave",
+    "fs::chmod",
+    "fs::mkdir_mode",
+    "fs::FileWriter.open_mode",
+    "fs::RandomAccessFile.open_mode",
+    "fs::Draft.open_mode",
+    "fs::Lock.open_mode",
+    "process::Command.run",
+    "process::Child.open",
+    "String.push",
+    "String.split",
+    "String.index_of",
+    "String.last_index_of",
+    "String.contains",
+    "String.count",
+    "String.starts_with",
+    "String.ends_with",
+    "String.cut",
+    "String.cut_last",
+    "String.trim_prefix",
+    "String.trim_suffix",
+    "String.replace_all",
+    "std::Stop.on",
+]
+
+// A fix in words, and the code its edit writes from `start` to `end`.
+struct MisfitFix {
+    text: String,
+    code: String,
+    start: u32,
+    end: u32,
+}
+
+fn add_misfit(
+    src: diag::Source,
+    at: u32,
+    message: own String,
+    fix: MisfitFix,
+    diags: mut diag::DiagnosticList,
+) {
+    diags->add_edit(
+        src,
+        at,
+        "type-mismatch",
+        own message,
+        fix.text.clone(),
+        List<diag::Piece>.from([
+            diag::Piece{ start: fix.start, end: fix.end, text: fix.code.clone(), .. },
+        ]),
+    )
+}
+
+// Whether `name` is a function whose arguments a habit reads first.
+fn args_habit(name: String) bool {
+    for f in ARGS_HABITS {
+        if f == name {
+            return true
+        }
+    }
+    return false
+}
+
+// What Zig's `asSlice` and `coerce` make of a value of `t` where `want` is
+// taken, when they fit it: named for the refusal of a path that doesn't
+// adapt it yet. Null where they leave it as it is, a misfit. A function name,
+// a raw pointer or an interface value has its own adaptations, which
+// `misfit_elsewhere` refuses.
+fn (input: BodyInput).coerce_adaptation(t: checked::Type, want: checked::Type) ?String {
+    if t == want || t == checked::ERR || want == checked::ERR {
+        return null
+    }
+    var bare: checked::Type = want
+    if want.is_optional() {
+        bare = want.item()
+    }
+    let slice: ?checked::Type = input.types.slice_item(bare)
+    if t == checked::STRING && slice == checked::TYPE_U8 {
+        return "a `String` borrowed as its bytes"
+    }
+    if (
+        slice != null
+        && !input.types.is_slice(t)
+        && input.types.buffer_item(t) != null
+        && input.types.buffer_item(t) == slice
+    ) {
+        return "a list or an array borrowed as a slice of its items"
+    }
+    if want.is_union() {
+        if t.is_union() {
+            return null
+        }
+        let value: checked::Type = want.union_value()
+        if value != checked::VOID && (t == value || input.coerce_adaptation(t, value) != null) {
+            return "a value made a result's success"
+        }
+        if t == want.union_error() {
+            return "an error made a result's failure"
+        }
+        return null
+    }
+    if want.is_optional() && want.item().is_union() && !t.is_union() && !t.is_optional() {
+        if input.coerce_adaptation(t, want.item()) != null || t == want.item() {
+            return "a value made an optional result's success"
+        }
+        return null
+    }
+    if !want.is_optional() {
+        return null
+    }
+    // A narrowed optional is read through its payloads, any of which may be
+    // the optional taken, or what it holds.
+    if t.base() == want.base() && t.depth() < want.depth() {
+        return "a value wrapped as an optional, or a narrowed optional read as itself"
+    }
+    return null
+}
+
+// Whether an alias of the package names `t` or a type it is made of, which
+// Zig would spell as written where the type was written. Those spellings
+// aren't kept with signatures and fields here.
+fn (input: BodyInput).alias_may_spell(t: checked::Type) bool {
+    for entry in input.alias_targets.entries() {
+        let a: checked::Type = entry.value
+        if a == t || a == t.base() || a == input.types.buffer_item(t.base()) {
+            return true
+        }
+        if t.is_optional() && a == t.item() {
+            return true
+        }
+        if t.base().is_union() && (a == t.base().union_value() || a == t.base().union_error()) {
+            return true
+        }
+    }
+    return false
+}
+
+// Pairs whose fixes this checker doesn't write, for every place alike: a
+// function, raw pointer or interface value (Zig's casts, export signatures,
+// callback interfaces and function examples), a float local nothing typed
+// (`defaultedFix`), and a request's body where text goes (`bodyForText`).
+fn (w: mut BodyWorkspace)->misfit_elsewhere(
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    want: checked::Type,
+    t: checked::Type,
+) bool {
+    if input.callable_type(t) || input.callable_type(want) {
+        w.refused = "a callable, pointer or interface value of another type than its place's"
+        return true
+    }
+    match arena.expr(past_own(arena, node).strip_parens(arena)).kind {
+        ast::ExprKind.Name => {
+            let item: ?checked::Type
+            if t == checked::TYPE_F64 {
+                item = want
+            } else if input.types.slice_item(want) != null {
+                item = input.types.slice_item(want)
+            } else {
+                item = input.types.array_item(want)
+            }
+            if (
+                (input.types.buffer_item(t) == checked::TYPE_F64 || t == checked::TYPE_F64)
+                && item != null
+                && item != checked::TYPE_F64
+                && (item == checked::TYPE_F32 || input.types.row(item.named_index() ?? 0).param)
+            ) {
+                w.refused = "a float local nothing typed, given where another float type goes"
+                return true
+            }
+        }
+        _ => {}
+    }
+    if want == checked::STRING && input.type_text(t) == "http::Body" {
+        w.refused = "a request's body given where text goes, whose read fix isn't ported"
+        return true
+    }
+    return false
+}
+
+// Zig `bytesAsString`: bytes, a `[]u8`, a `List<u8>` or a `[N]u8`, where
+// text is read: read them as a `String`, copied where the place owns its
+// value (`owner`). A `List<u8>` an owner takes may instead be taken over,
+// whose fix (`takeOver`) isn't ported. Null for another pair.
+fn (w: mut BodyWorkspace)->bytes_as_string(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    t: checked::Type,
+    want: checked::Type,
+    owner: bool,
+) ?MisfitFix!BodyError {
+    var text: checked::Type = want
+    if want.is_optional() {
+        text = want.item()
+    }
+    if (
+        text != checked::STRING
+        || t == checked::STRING
+        || input.types.buffer_item(t) != checked::TYPE_U8
+    ) {
+        return null
+    }
+    if owner && input.types.byte_list(t) {
+        w.refused = "a `List<u8>` given where an owned `String` goes, whose take-over fix isn't ported"
+        return BodyError.OutsideSlice
+    }
+    let x: String = source_of(src, arena, node.strip_parens(arena))
+    let e: ast::Expr = arena.expr(node)
+    let lead: String
+    let made: String
+    if owner {
+        lead = "copy the bytes into a `String`, as an owner goes here: "
+        made = "String.over(${x}).clone()"
+    } else {
+        lead = "read the bytes as a `String`, with no copy: "
+        made = "String.over(${x})"
+    }
+    return MisfitFix{ text: "${lead}`${made}`", code: made.clone(), start: e.start, end: e.end }
+}
+
+// Zig `literalExample`: a value of `t` a fix shows, as `Point{ x: …, y: … }`
+// or `Op.Add`; of a type whose fields are hidden here, the call that makes
+// one.
+fn (w: mut BodyWorkspace)->literal_example(
+    src: diag::Source,
+    input: BodyInput,
+    t: checked::Type,
+) String!BodyError {
+    let name: String = input.type_text(t)
+    if t == checked::STRING {
+        return "\"text\""
+    }
+    if t.is_vector() {
+        if t.lane().is_float() {
+            return "${name}.filled(0.0)"
+        }
+        return "${name}.filled(0)"
+    }
+    if t.is_mask() {
+        return "${name}.lanes_below(0)"
+    }
+    let i: ?u32 = t.named_index()
+    if i == null || input.types.is_func(t) {
+        w.refused = "a fix's example value of a type with no literal"
+        return BodyError.OutsideSlice
+    }
+    if input.types.is_slice(t) {
+        return "xs[a..<b]"
+    }
+    let item: ?checked::Type = input.types.array_item(t)
+    if item != null {
+        return "${name}.filled(${try w->value_example(src, input, item)})"
+    }
+    let row: TypeRow = input.types.row(i)
+    if row.variants == null && !input.sees_module(src, row.src) && row.hides_fields() {
+        if name.starts_with("std::Handle<") {
+            return "m->add(x)"
+        }
+        if (input.types.capability(t) ?? "") == "std::Io" {
+            return "io"
+        }
+        if row.src.in_std() && name == "std::Duration" {
+            return "5s"
+        }
+        if row.src.in_std() && name == "std::Instant" {
+            return "time::monotonic(io)"
+        }
+        if row.src.in_std() && name == "std::Timestamp" {
+            return "time::now(io)"
+        }
+        let made: ?u32 = input.attached_on(i, "new")
+        if made == null {
+            // Zig names the type's own `new`, which the installed
+            // signatures here aren't searched for.
+            w.refused = "a fix's example of a type whose fields are hidden, made by a function this checker doesn't look up"
+            return BodyError.OutsideSlice
+        }
+        var params: String = ""
+        for k, p in input.attached[usize(made)].types.params {
+            if k != 0 {
+                params->append(", ")
+            }
+            params->append(p.name)
+        }
+        return "${name}.new(${params})"
+    }
+    let variants: ?List<Variant> = row.variants
+    if variants != null {
+        if variants.len() == 0 {
+            return name
+        }
+        let first: Variant = variants[0]
+        if first.fields.len() == 0 {
+            return "${name}.${first.name.text}"
+        }
+        return example_fields("${name}.${first.name.text}", first.fields)
+    }
+    return example_fields(name, row.fields)
+}
+
+// Zig `writeFields` with `…` for each value: `Name{ a: …, b: … }`.
+fn example_fields(name: String, fields: []Field) String {
+    var out: String = "${name}{"
+    for k, f in fields {
+        if k == 0 {
+            out->append(" ")
+        } else {
+            out->append(", ")
+        }
+        out->append("${f.name}: …")
+    }
+    if fields.len() == 0 {
+        out->append("}")
+    } else {
+        out->append(" }")
+    }
+    return out
+}
+
+// Zig `valueExample`: a value of `t` a fix shows.
+fn (w: mut BodyWorkspace)->value_example(
+    src: diag::Source,
+    input: BodyInput,
+    t: checked::Type,
+) String!BodyError {
+    if t.is_int() {
+        return "0"
+    }
+    if t.is_float() {
+        return "0.0"
+    }
+    if t == checked::BOOL {
+        return "false"
+    }
+    if t.is_optional() {
+        return "null"
+    }
+    if t == checked::STRING || t.is_lanes() || input.types.is_func(t) {
+        return try w->literal_example(src, input, t)
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return "…"
+    }
+    let row: TypeRow = input.types.row(i)
+    if row.param || row.iface != null {
+        return "…"
+    }
+    return try w->literal_example(src, input, t)
+}
+
+// The argument `call.next` of `call`, of the value `v`, where its parameter
+// takes `expected` (Zig calls.zig, the argument check after `coerce`).
+fn (w: mut BodyWorkspace)->mismatch(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    expected: checked::Type,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let t: checked::Type = out.expr(v).type
+    let e: ast::Expr = arena.expr(call.node)
+    let args: []ast::ExprRef = call_args(arena, call.node)
+    let skip: usize = call.target.skipped()
+    let k = usize(call.next)
+    let written: ast::ExprRef = args[k]
+    let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
+    let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+    let name: String = input.call_name(src, arena, call.node, call.target)
+    let adapted: ?String = input.coerce_adaptation(t, expected)
+    if adapted != null {
+        w.refused = "an argument Zig's `coerce` fits (${adapted}), on a path that doesn't adapt it"
+        return BodyError.OutsideSlice
+    }
+    if p.writable {
+        w.refused = "a writable argument of another type, whose place mismatch isn't ported"
+        return BodyError.OutsideSlice
+    }
+    if w->misfit_elsewhere(arena, input, written, expected, t) {
+        return BodyError.OutsideSlice
+    }
+    if name.starts_with("c::") {
+        w.refused = "a mismatched argument of a C function, whose C-type report isn't ported here"
+        return BodyError.OutsideSlice
+    }
+    if args_habit(name) {
+        w.refused = "a mismatched argument of a `std` function whose argument habits aren't ported"
+        return BodyError.OutsideSlice
+    }
+    let generic: bool = callee != null && callee.type_params.len() != 0
+    if (
+        name.starts_with("math::")
+        && (generic || (expected == checked::TYPE_F64 && (t.is_number() || t.is_vector())))
+    ) {
+        w.refused = "a mismatched argument of a `std::math` function, whose math habits aren't ported"
+        return BodyError.OutsideSlice
+    }
+    if t.is_optional() && t.item() == expected {
+        if w.use_not_narrowed(out, src, arena, input, written, v, t, mut diags) {
+            return
+        }
+        w.refused = "an optional given where what it holds is taken, without its null test"
+        return BodyError.OutsideSlice
+    }
+    if t.is_union() && t.union_value() == expected {
+        w.refused = "a result given where its value is taken, whose `result-value` report isn't ported here"
+        return BodyError.OutsideSlice
+    }
+    // Two arguments in each other's places, a number literal one of them,
+    // have a fix that swaps them, which this slice doesn't write.
+    if expected.is_number() {
+        for j, other in args {
+            if j == k || input.formal(src, arena, call.node, call.target, j + skip).type != t {
+                continue
+            }
+            match arena.expr(other.strip_parens(arena)).kind {
+                ast::ExprKind.Int, ast::ExprKind.Float => {
+                    w.refused = "a mismatched argument whose fix swaps two arguments"
+                    return BodyError.OutsideSlice
+                }
+                _ => {}
+            }
+        }
+    }
+    if input.alias_may_spell(expected) || input.alias_may_spell(t) {
+        // Zig spells a parameter's type as its signature writes it.
+        w.refused = "a type mismatch whose types an alias may spell"
+        return BodyError.OutsideSlice
+    }
+    let actual: ?String = w.value_type_an(out, src, input, v)
+    if actual == null {
+        w.refused = "a type mismatch whose types an alias may spell"
+        return BodyError.OutsideSlice
+    }
+    let inferred_from: String
+    if callee != null && generic && call.bindings.len != 0 && input.types.is_open(p.type) {
+        let inferred: ?usize = scalar_parameter(p.type, callee.type_params)
+        if inferred == null {
+            w.refused = "a mismatched argument of a compound generic parameter, whose type arguments the message lists"
+            return BodyError.OutsideSlice
+        }
+        let bound: checked::Type = w.call_bindings(call.bindings)[inferred]
+        inferred_from = " in this call, where `${input.type_text(callee.type_params[inferred])}` is ${diag::an(input.type_text(bound))}"
+    } else {
+        inferred_from = ""
+    }
+    let wanted: String = input.type_text(expected)
+    let message: String = "`${name}` takes ${diag::an(wanted)} for ${input.param_text(src, arena, call, k + skip)}${inferred_from}, but this is ${actual}"
+    let start: u32 = arena.expr(written).start
+    let bytes: ?MisfitFix = try w->bytes_as_string(src, arena, input, written, t, expected, p.owned)
+    if bytes != null {
+        add_misfit(src, start, own message, bytes, mut diags)
+        return
+    }
+    let fix: String = try w->argument_fix(src, arena, input, e, written, expected, t)
+    diags->add(src, start, "type-mismatch", own message, own fix)
+}
+
+// The fix of an argument of type `t` where `expected` is taken, after the
+// pairs with fixes of their own (Zig calls.zig's chooser).
+fn (w: mut BodyWorkspace)->argument_fix(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::Expr,
+    written: ast::ExprRef,
+    expected: checked::Type,
+    t: checked::Type,
+) String!BodyError {
+    let arg: ast::Expr = arena.expr(written)
+    let wanted: String = input.type_text(expected)
+    let actual: String = input.type_text(t)
+    if (
+        (input.types.capability(t) ?? "") == "std::Io"
+        && (input.types.capability(expected) ?? "") == "std::Cpu"
+    ) {
+        let derived: String
+        if w.fix_name_free(src, input, "cpu") {
+            derived = "cpu"
+        } else {
+            derived = w.fresh_name(src, input, "cpu_work")
+        }
+        return "derive `let ${derived} = ${source_of(src, arena, written)}.cpu()` before the call and pass `${derived}`"
+    }
+    let scalar_fix: ?String = scalar_arg_fix(src, arena, e, written, expected, t, wanted)
+    if scalar_fix != null {
+        return scalar_fix
+    }
+    if expected == checked::BOOL && t.is_optional() {
+        return "compare it, as in `${in_call(src, e, arg, input.bool_of(src, arena, written, t))}`"
+    }
+    if expected == checked::TYPE_U8 && t == checked::STRING {
+        return "pass a byte of it, as in `${in_call(src, e, arg, "${expr_text(src, arena, written)}[i]")}`"
+    }
+    if expected.is_number() {
+        let zero: String
+        if expected.is_float() {
+            zero = "0.0"
+        } else {
+            zero = "0"
+        }
+        return "pass ${diag::an(wanted)}, as in `${in_call(src, e, arg, zero)}`; there is no conversion from `${actual}`"
+    }
+    if t.is_int() && wanted == "std::Duration" {
+        return "a span of time is never a bare number, so its unit shows: pass `i64(${expr_text(src, arena, written)}) * 1ms` for milliseconds, or the unit it counts"
+    }
+    let slice: ?checked::Type = input.types.slice_item(expected)
+    let items: ?checked::Type = input.types.buffer_item(t)
+    if slice != null && items != null {
+        return "a list, an array or a slice is borrowed as a slice of its own items, and `${expr_text(src, arena, written)}` holds `${input.type_text(items)}`s: pass a list, an array or a slice of `${input.type_text(slice)}`s"
+    }
+    let i: ?u32 = expected.named_index()
+    if i != null && input.types.row(i).iface == null && !input.types.row(i).param {
+        return "pass ${diag::an(wanted)}, as in `${try w->literal_example(src, input, expected)}`; there is no conversion from `${actual}`"
+    }
+    return "pass ${diag::an(wanted)}; there is no conversion from `${actual}`"
+}
+
+// The field `member` of a record literal of `row`, given `value` (Zig
+// members.zig `literalFields`).
+fn (w: mut BodyWorkspace)->field_mismatch(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    record: PendingRecord,
+    written: ast::FieldInit,
+    member: Field,
+    value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let t: checked::Type = out.expr(value).type
+    let want: checked::Type = member.type
+    if want == checked::ERR {
+        // Zig reports a field whose type had an error at its declaration.
+        w.refused = "a record field whose declared type this checker has no type for"
+        return BodyError.OutsideSlice
+    }
+    let adapted: ?String = input.coerce_adaptation(t, want)
+    if adapted != null {
+        w.refused = "a record field value Zig's `coerce` fits (${adapted}), on a path that doesn't adapt it"
+        return BodyError.OutsideSlice
+    }
+    let node: ast::ExprRef = written.value
+    if (
+        t.is_optional()
+        && t.item() == want
+        && w.use_not_narrowed(out, src, arena, input, node, value, t, mut diags)
+    ) {
+        return
+    }
+    if w->misfit_elsewhere(arena, input, node, want, t) {
+        return BodyError.OutsideSlice
+    }
+    if input.alias_may_spell(want) || input.alias_may_spell(t) {
+        w.refused = "a type mismatch whose types an alias may spell"
+        return BodyError.OutsideSlice
+    }
+    let actual: ?String = w.value_type_an(out, src, input, value)
+    if actual == null {
+        w.refused = "a type mismatch whose types an alias may spell"
+        return BodyError.OutsideSlice
+    }
+    var named: String = input.type_text(checked::Type.of_named(record.row))
+    let variant: ?u32 = record.variant
+    let variants: ?List<Variant> = input.types.row(record.row).variants
+    if variant != null && variants != null {
+        named = "${named}.${variants[usize(variant)].name.text}"
+    }
+    let field: String = written.name.text(src)
+    let wanted: String = input.type_text(want)
+    let message: String = "`${named}.${field}` is ${diag::an(wanted)}, but this is ${actual}"
+    let start: u32 = arena.expr(node).start
+    let bytes: ?MisfitFix = try w->bytes_as_string(src, arena, input, node, t, want, true)
+    if bytes != null {
+        add_misfit(src, start, own message, bytes, mut diags)
+        return
+    }
+    let fix: String
+    if converts(t, want) {
+        fix = "${convert_verb(arena, node, "it")}, as in `${field}: ${converted(src, arena, wanted, node)}`"
+    } else if want == checked::BOOL && t.is_number() {
+        fix = "compare it, as in `${field}: ${expr_text(src, arena, node)} != 0`"
+    } else {
+        fix = "give ${diag::an(wanted)}; there is no conversion from `${input.type_text(t)}`"
+    }
+    diags->add(src, start, "type-mismatch", own message, own fix)
+}
+
+// `place = value` where the value is no value of the place's type, `want`
+// (Zig statements.zig `assignTo`). `owner`: the place owns its value, as
+// any but a `let` declared without one, which binds a view.
+fn (w: mut BodyWorkspace)->store_mismatch(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    a: PendingAssign,
+    want: checked::Type,
+    value: checked::ExprId,
+    owner: bool,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let t: checked::Type = out.expr(value).type
+    let adapted: ?String = input.coerce_adaptation(t, want)
+    if adapted != null {
+        w.refused = "an assigned value Zig's `coerce` fits (${adapted}), on a path that doesn't adapt it"
+        return BodyError.OutsideSlice
+    }
+    if t.is_optional() && t.item() == want {
+        if w.use_not_narrowed(out, src, arena, input, a.value, value, t, mut diags) {
+            return
+        }
+        w.refused = "an optional given where what it holds is taken, without its null test"
+        return BodyError.OutsideSlice
+    }
+    // The place may be the float local nothing typed, as the value may.
+    if (
+        w->misfit_elsewhere(arena, input, a.value, want, t)
+        || w->misfit_elsewhere(arena, input, a.place, t, want)
+    ) {
+        return BodyError.OutsideSlice
+    }
+    if input.alias_may_spell(want) || input.alias_may_spell(t) {
+        w.refused = "a type mismatch whose types an alias may spell"
+        return BodyError.OutsideSlice
+    }
+    let actual: ?String = w.value_type_an(out, src, input, value)
+    if actual == null {
+        w.refused = "a type mismatch whose types an alias may spell"
+        return BodyError.OutsideSlice
+    }
+    let place: String = source_of(src, arena, a.place.strip_parens(arena))
+    let wanted: String = input.type_text(want)
+    let message: String = "`${place}` is ${diag::an(wanted)}, but the value is ${actual}"
+    let start: u32 = arena.expr(a.value).start
+    let list_item: ?checked::Type
+    if input.types.is_slice(want.base()) {
+        list_item = null
+    } else {
+        list_item = input.types.list_item(want.base())
+    }
+    if list_item != null && input.types.slice_item(t) == list_item {
+        // Go's `xs = xs[..<n]`, kept in place, or the list a copy makes.
+        w.refused = "a slice assigned to a list, whose in-place or copy fix isn't ported"
+        return BodyError.OutsideSlice
+    }
+    let bytes: ?MisfitFix = try w->bytes_as_string(src, arena, input, a.value, t, want, owner)
+    if bytes != null {
+        add_misfit(src, start, own message, bytes, mut diags)
+        return
+    }
+    let symbol: String
+    let op: ?ast::BinOp = a.op
+    if op == null {
+        symbol = "="
+    } else {
+        symbol = "${op.symbol()}="
+    }
+    let fix: String
+    if converts(t, want) {
+        fix = "${convert_verb(arena, a.value, "the value")}, as in `${place} ${symbol} ${converted(src, arena, wanted, a.value)}`"
+    } else if want == checked::BOOL && t.is_number() {
+        fix = "compare it, as in `${place} = ${expr_text(src, arena, a.value)} != 0`"
+    } else if t.is_union() && t.union_value() == want {
+        w.refused = "a result assigned where its value goes, whose guard fix isn't ported"
+        return BodyError.OutsideSlice
+    } else if list_item != null && input.types.array_item(t) == list_item {
+        fix = "assign an owner: `${place} ${symbol} List<${input.type_text(list_item)}>.from(${expr_text(src, arena, a.value)})`"
+    } else {
+        fix = "assign ${diag::an(wanted)}; there is no conversion from `${input.type_text(t)}`"
+    }
+    diags->add(src, start, "type-mismatch", own message, own fix)
+}
