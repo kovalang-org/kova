@@ -1,7 +1,84 @@
+import std
 import std::testing
+import kova_selfhost::parser
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+
+test "expect rewrites a comparison to one generic call with the original location" (io: std::Io) {
+    var c: Engine = trial_engine()
+    // The failing assertion in the table cleanup trace, including its call site.
+    let source = r"""
+        import std
+        import std::testing
+
+        struct Guard implements std::Cleanup {
+            active: bool,
+        }
+
+        fn (g: mut Guard)->cleanup() {
+            if g.active {
+                testing::expect(u32(1) == 2)
+            }
+        }
+        """
+    c.src = diag::Source.init("drop.test.kova", own source)
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let e: ast::ExprRef
+    let s: ast::Stmt = c.file.arena.all_statements()[0]
+    match s {
+        ast::Stmt.Expr => e = s.value
+        _ => panic("expected a call statement")
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    let x: ast::ExprRef
+    match k {
+        ast::ExprKind.PathCall => x = c.file.arena.operands.get(k.args)[0]
+        _ => panic("expected testing::expect")
+    }
+    c.input.modules = Modules.of(["std::testing"], c.input.units)
+    let first: ?u32 = try c.input.function_names->claim(null, "std::testing::expect_equality", 2)
+    testing::expect(first == null)
+    c.input.qualified->put(1, Callee{ slot: 1, types: SignatureTypes{ .. }, short: "expect", .. })
+    c.input.qualified->put(
+        2,
+        Callee{ slot: 2, types: SignatureTypes{ .. }, short: "expect_equality", .. },
+    )
+    c.input.type_parameters->put("T", checked::TYPE_U32)
+    let call: ?checked::Call = try c->engine_expect_check(EngineSignature.Qualified{ key: 1 }, e, x)
+    if call == null || call.loc == null {
+        panic("expected a located helper call")
+    }
+    testing::expect(c.diags.items.len() == 0 && call.func == 2)
+    testing::expect(c.out.loc(call.loc).line == 10 && c.out.loc(call.loc).col == 9)
+    testing::expect(c.out.type_run(call.type_args)[0] == checked::TYPE_U32)
+    testing::expect(c.rows.calls.len() == 1 && c.rows.calls[0] == 2)
+    testing::expect(c.rows.generic_uses.len() == 1 && c.rows.generic_uses[0].callee == 2)
+    let args: []checked::ExprId = c.out.item_run(call.args)
+    testing::expect(args.len() == 4)
+    for i in 0..<2 {
+        let side: checked::Expr = c.out.expr(args[i])
+        testing::expect(side.type == checked::TYPE_U32)
+        match side.kind {
+            checked::ExprKind.Int => {
+                testing::expect(side.kind.value == checked::Int128.of_u64(u64(i + 1)))
+            }
+            _ => panic("expected an integer operand")
+        }
+    }
+    let how: checked::ExprKind = c.out.expr(args[2]).kind
+    match how {
+        checked::ExprKind.Bool => testing::expect(how.value)
+        _ => panic("expected an equality flag")
+    }
+    let text: checked::ExprKind = c.out.expr(args[3]).kind
+    match text {
+        checked::ExprKind.String => {
+            testing::expect(String.over(c.out.text(text.text)) == "u32(1) == 2\x00u32(1): \x00")
+        }
+        _ => panic("expected comparison text and labels")
+    }
+}
 
 test "expect preserves operator operands and aligns their labels by code point" {
     var c: Engine = trial_engine()
