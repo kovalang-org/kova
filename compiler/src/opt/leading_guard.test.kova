@@ -1,0 +1,92 @@
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::core
+
+test "a guard only reads inside the receiver and repeats all arguments on fallback" {
+    var g = Graph.new()
+    var p = Payloads.new()
+    var ix = Index.new()
+    let receiver = ValueId{ index: 0 }
+    let limit = ValueId{ index: 1 }
+    g->start([Lane.Ptr, core::WORD, Lane.Ptr])
+    let yes: BlockId = g->block([])
+    let no: BlockId = g->block([])
+    let ready: ValueId = g->emit(Lane.Bool, Op.Load{ pointer: receiver })
+    g->end(Term.Branch{ cond: ready, yes: yes, no: no })
+    g->begin(yes)
+    g->end(Term.Ret{ value: limit })
+    g->begin(no)
+    g->effect(Op.Store{ pointer: receiver, value: limit })
+    g->end(Term.Ret{ value: limit })
+    let sig = core::Signature{ inputs: 3, result: core::WORD }
+    try g.verify_local(p, sig, [], mut ix)
+    testing::expect(leading_guard(g, mut p, ix, 2, sig, false, [0, 0]) == null)
+    let out: ?Graph = leading_guard(g, mut p, ix, 2, sig, false, [24, 0])
+    if out == null {
+        panic("no guard")
+    }
+    testing::expect(out.block_rows().len() == 3 && out.inst_rows().len() == 2)
+    let call: Op = out.inst_rows()[1].op
+    match call {
+        Op.Call => {
+            let row: core::CallRow = p.call(call.call)
+            testing::expect(row.callee == 2 && row.site == null)
+            testing::expect(p.values(row.args) == [receiver, limit])
+        }
+        _ => panic("missing fallback")
+    }
+}
+
+fn make_guard_facts(f: mut checked::FactRows, mode: checked::Mode) checked::FactsId {
+    let from: checked::FactMark = f.mark()
+    let root: checked::OccId = f->open(from, checked::OccId{ index: 0 }, checked::Role.Root, null)
+    let formal: checked::OccId = f->open(
+        from,
+        root,
+        checked::Role.Binding,
+        checked::ValueType{ source: checked::STRING, mode: mode },
+    )
+    f->close(from, formal)
+    let sig = checked::Signature{
+        formals: checked::Range{ len: 1, .. },
+        result: checked::ValueType{ source: checked::TYPE_U64, .. },
+        ..
+    }
+    f->close(from, root)
+    return f->seal(from, 1, sig, checked::FactKey{ ordinal: 0, .. })
+}
+
+test "guard input extents come from the checked mode and type" {
+    for mode in [
+        checked::Mode.ReadView,
+        checked::Mode.Value,
+        checked::Mode.ReadPlace,
+        checked::Mode.Callback,
+        checked::Mode.ItemRun,
+    ] {
+        var m = checked::Module.new()
+        let facts: checked::FactsId = make_guard_facts(mut m.bodies->fact_rows(), mode)
+        let body: checked::BodyId = m.bodies->add_body(
+            checked::Body{
+                facts: facts,
+                locals: checked::Run<checked::Local>{ .. },
+                stmts: checked::Run<checked::Stmt>{ .. },
+                ..
+            },
+        )
+        let f = checked::Function{
+            name: m.bodies->intern(""),
+            file: m.bodies->intern(""),
+            params: 1,
+            ret: checked::TYPE_U64,
+            body: body,
+            ..
+        }
+        let formals: ?List<u32> = guard_formals(m, f)
+        if mode == checked::Mode.ReadView || mode == checked::Mode.ReadPlace {
+            testing::expect(formals != null && formals.len() == 1 && formals[0] == 24)
+        } else {
+            testing::expect(formals == null)
+        }
+    }
+}

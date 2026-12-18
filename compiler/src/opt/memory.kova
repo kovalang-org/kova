@@ -1,6 +1,9 @@
 //! The memory-value pass: a value the program keeps in memory is read from
 //! where it was last written.
 
+import std
+import std::math
+import std::mem
 import kova_selfhost::core
 
 // Whether the memory pass may find something in `g`: a copy, or with
@@ -8,6 +11,7 @@ import kova_selfhost::core
 // promotion and simplify's reuse leave little: the 100k program's 3,849
 // bodies with escaping slots gave nothing to forward that simplify
 // wouldn't, for 1.1% of its compile instructions.
+// zig: src/core/opt/memory.zig:hasCandidate
 pub fn memory_candidate(g: core::Graph, all: bool) bool {
     if g.sanitizer != core::Sanitizer.None {
         return false
@@ -29,4 +33,2711 @@ pub fn memory_candidate(g: core::Graph, all: bool) bool {
         }
     }
     return false
+}
+
+pub struct MemoryCounts {
+    pub loads: u32 = 0,
+    pub parts: u32 = 0,
+    pub sources: u32 = 0,
+    pub copies: u32 = 0,
+    pub args: u32 = 0,
+    pub sunk: u32 = 0,
+    pub lanes: u32 = 0,
+    pub built: u32 = 0,
+    pub dead: u32 = 0,
+    pub slots: u32 = 0,
+    pub bounded: u32 = 0,
+}
+
+const MAX_CHASE: u32 = 4
+const MEMORY_NONE: usize = 0xffffffff
+
+enum MemoryLimit implements std::Error {
+    Work,
+}
+
+// zig: src/core/opt/memory.zig:run
+fn run_memory_values(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    demanded: bool,
+    resolver: AccessLookup,
+    homes: ResultHomes,
+    own_home: bool,
+    all: bool,
+    out: mut core::Graph,
+    counts: mut MemoryCounts,
+) bool {
+    ix->analyse(g, p)
+    let base_slots: PrivateSlots
+    if demanded {
+        base_slots = PrivateSlots.collect(g, p, ix, resolver)
+    } else {
+        var raw = PrivateSlots.start(g)
+        for k in 0..<g.slot_rows().len() {
+            raw.slots[k] = ix.slot_use(u32(k)) != SlotUse.Escaping
+        }
+        base_slots = own raw
+    }
+    var privacy: PrivateSlots = own base_slots
+    for k, slot in g.slot_rows() {
+        if slot.exposed {
+            privacy.slots[k] = false
+        }
+    }
+    var m = MemoryPass.init(g, p, ix, own privacy, demanded)
+    m->inputs(g, p, ix, inputs, homes, own_home)
+    var local = MemoryCounts{ .. }
+    let walked: !MemoryLimit = m->walk(g, p, ix, resolver, mut local)
+    if walked.error != null {
+        counts.bounded += 1
+        return false
+    }
+    let sunk: !MemoryLimit = m->sink(g, p, ix, mut local)
+    if sunk.error != null {
+        counts.bounded += 1
+        return false
+    }
+    if (
+        local.parts
+                + local.sources
+                + local.copies
+                + local.args
+                + local.sunk
+                + local.lanes
+                + local.built
+            == 0
+        && (!all || local.loads == 0)
+    ) {
+        return false
+    }
+    var keep: List<bool> = m->mark(g, p, ix, mut local)
+    // Don't build a home twice if a reader keeps its original writes alive.
+    var undone = false
+    for t in m.tracks {
+        m.read_slots[t.slot] = false
+    }
+    for i in 0..<m.acts.len() {
+        match m.acts[i] {
+            MemAct.Recipe => {
+                let op: Op = g.inst_rows()[i].op
+                match op {
+                    Op.MemCopy => {
+                        let slot: ?u32 = ix.slot_root(op.source)
+                        if slot != null && m.read_slots[usize(slot)] {
+                            m.acts[i] = MemAct.Keep
+                            local.built -= 1
+                            undone = true
+                        }
+                    }
+                    _ => panic("recipe without a copy")
+                }
+            }
+            _ => {}
+        }
+    }
+    if undone {
+        local.dead = 0
+        local.slots = 0
+        keep = m->mark(g, p, ix, mut local)
+    }
+    counts.loads += local.loads
+    counts.parts += local.parts
+    counts.sources += local.sources
+    counts.copies += local.copies
+    counts.args += local.args
+    counts.sunk += local.sunk
+    counts.lanes += local.lanes
+    counts.built += local.built
+    counts.dead += local.dead
+    counts.slots += local.slots
+    m->emit(g, mut p, ix, inputs, keep[0..], mut out)
+    return true
+}
+
+struct MemRoot {
+    slot: bool,
+    id: usize,
+    offset: i64,
+    exact: bool = true,
+}
+
+// zig: src/core/opt/memory.zig:Root.at
+fn (r: MemRoot).at(delta: u32) MemRoot {
+    var out: MemRoot = r
+    out.offset += i64(delta)
+    return out
+}
+
+enum Content {
+    Value {
+        v: ValueId,
+    },
+    Fill {
+        byte: u8,
+    },
+    Copy {
+        src: ValueId,
+        delta: u32,
+        root: MemRoot,
+        reread: bool,
+    },
+}
+
+struct MemEntry {
+    root: MemRoot,
+    bytes: u32,
+    what: Content,
+    dead: bool = false,
+    derived: bool = false,
+    far: bool = false,
+    loaded: bool = false,
+}
+
+enum MemAct {
+    Keep,
+    Value {
+        v: ValueId,
+    },
+    Part {
+        v: ValueId,
+        shift: u32,
+    },
+    Bits {
+        bits: u64,
+    },
+    Source {
+        src: ValueId,
+        delta: u32,
+        root: MemRoot,
+    },
+    Args {
+        start: usize,
+        end: usize,
+    },
+    Sunk {
+        track: usize,
+    },
+    Recipe {
+        start: usize,
+        end: usize,
+    },
+    Lane {
+        k: usize,
+    },
+}
+
+struct MemPiece {
+    at: u32,
+    bytes: u32,
+    what: Content,
+}
+
+struct MemTrack {
+    inst: usize,
+    block: BlockId,
+    slot: usize,
+    entry: usize,
+    src: ValueId,
+    delta: u32,
+    bytes: u32,
+    sinks: usize = 0,
+}
+
+struct MemPlace {
+    block: BlockId,
+    to: ?BlockId = null,
+}
+
+struct MemLane implements std::Equality {
+    offset: u32,
+    ty: Lane,
+}
+
+struct MemSink {
+    at: MemPlace,
+    track: usize,
+    start: usize,
+    end: usize,
+}
+
+struct MemNeed {
+    track: usize,
+    enter: u32,
+    at: usize,
+    block: BlockId,
+}
+
+// zig: src/core/opt/memory.zig:Need.less
+fn (x: MemNeed).before(y: MemNeed) bool {
+    if x.track != y.track {
+        return x.track < y.track
+    }
+    if x.enter != y.enter {
+        return x.enter < y.enter
+    }
+    return x.at < y.at
+}
+
+struct MemPassed {
+    lane: usize,
+    src: ValueId,
+    delta: u32,
+}
+
+struct MemFrame {
+    block: BlockId,
+    entries: usize,
+    kills: usize,
+    fars: usize,
+    floor: usize,
+    open: usize,
+}
+
+struct MemJoin {
+    edges: usize = 0,
+    kills: List<usize> = List<usize>.new(),
+}
+
+struct MemoryPass {
+    privacy: PrivateSlots,
+    demanded: bool,
+    floor: usize = 0,
+    left: usize = 1048576,
+    fresh: bool = false,
+    strict: bool = false,
+    written: Map<usize, List<bool>> = Map<usize, List<bool>>.new(),
+    alive: Map<u64, u8> = Map<u64, u8>.new(),
+    promoted: List<bool> = List<bool>.new(),
+    pinned: List<bool> = List<bool>.new(),
+    extent: List<u32> = List<u32>.new(),
+    acts: List<MemAct> = List<MemAct>.new(),
+    entries: List<MemEntry> = List<MemEntry>.new(),
+    kills: List<usize> = List<usize>.new(),
+    fars: List<usize> = List<usize>.new(),
+    passed: List<MemPassed> = List<MemPassed>.new(),
+    joins: List<MemJoin> = List<MemJoin>.new(),
+    stamp: List<usize> = List<usize>.new(),
+    live: List<bool> = List<bool>.new(),
+    read_slots: List<bool> = List<bool>.new(),
+    sole: List<usize> = List<usize>.new(),
+    tracks: List<MemTrack> = List<MemTrack>.new(),
+    pieces: List<MemPiece> = List<MemPiece>.new(),
+    candidate: List<bool> = List<bool>.new(),
+    open: List<usize> = List<usize>.new(),
+    kids_start: List<usize> = List<usize>.new(),
+    kids: List<BlockId> = List<BlockId>.new(),
+    sinks: List<MemSink> = List<MemSink>.new(),
+    sunk_at: List<bool> = List<bool>.new(),
+    lanes: List<MemLane> = List<MemLane>.new(),
+    lane_values: List<?ValueId> = List<?ValueId>.new(),
+    lane_live: List<bool> = List<bool>.new(),
+    lane_track: List<usize> = List<usize>.new(),
+    canon: List<usize> = List<usize>.new(),
+    unchanging: List<bool> = List<bool>.new(),
+}
+
+// zig: src/core/opt/memory.zig:Memory.init
+fn MemoryPass.init(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    privacy: own PrivateSlots,
+    demanded: bool,
+) MemoryPass {
+    var extent = List<u32>.filled(g.lane_rows().len(), 0)
+    for item in g.item_rows() {
+        extent[usize(item.pointer.index)] = item.stride
+    }
+    for home in g.home_rows() {
+        extent[usize(home.address.index)] = home.bytes
+    }
+    var candidate = List<bool>.new()
+    var promoted = List<bool>.new()
+    for k, s in g.slot_rows() {
+        let closed: bool = ix.slot_use(u32(k)) != SlotUse.Escaping
+        candidate->push(closed && !s.exposed)
+        promoted->push(closed)
+    }
+    for row in g.inst_rows() {
+        let op: Op = row.op
+        match op {
+            Op.MemCopy => {
+                for v in [op.dest, op.source] {
+                    let slot: ?u32 = ix.slot_root(v)
+                    if slot != null {
+                        promoted[usize(slot)] = false
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let canon: List<usize> = numbering(g, ix)
+    for item in g.item_rows() {
+        let k: usize = canon[usize(item.pointer.index)]
+        extent[k] = math::max(extent[k], item.stride)
+    }
+    for home in g.home_rows() {
+        let k: usize = canon[usize(home.address.index)]
+        extent[k] = math::max(extent[k], home.bytes)
+    }
+    return MemoryPass{
+        privacy: own privacy,
+        demanded: demanded,
+        promoted: own promoted,
+        pinned: ix.shape_uses_after(g, p, [], []),
+        extent: own extent,
+        acts: List<MemAct>.filled(g.inst_rows().len(), MemAct.Keep),
+        sole: sole_copies(g, ix),
+        candidate: own candidate,
+        canon: own canon,
+        ..
+    }
+}
+
+// zig: src/core/opt/memory.zig:access.get
+fn (m: MemoryPass).access(resolver: AccessLookup, entry: u32) Access {
+    if !m.demanded {
+        return unknown_access()
+    }
+    return resolver.access(entry)
+}
+
+// zig: src/core/opt/memory.zig:Memory.unknownAccess
+fn unknown_access() Access {
+    return Access{ .. }
+}
+
+// zig: src/core/opt/memory.zig:Memory.root
+fn (m: MemoryPass).root(g: Graph, ix: Index, pointer: ValueId) MemRoot {
+    let slot: ?u32 = ix.slot_root(pointer)
+    var v: ValueId = pointer
+    var offset: i64 = 0
+    for _ in 0..<16 {
+        let op: ?Op = ix.op(g, v)
+        match op {
+            Op.SlotAddr => {
+                return MemRoot{ slot: true, id: usize(op.slot.index), offset: offset, .. }
+            }
+            Op.PtrAdd => {
+                let bits: ?u64 = ix.constant(g, op.pair[1])
+                if bits == null {
+                    return MemRoot{ slot: false, id: m.canon[usize(v.index)], offset: offset, .. }
+                }
+                offset = offset +% i64.wrap(bits)
+                v = op.pair[0]
+            }
+            null, _ => {
+                return MemRoot{ slot: false, id: m.canon[usize(v.index)], offset: offset, .. }
+            }
+        }
+    }
+    if slot != null {
+        return MemRoot{ slot: true, id: usize(slot), offset: 0, exact: false }
+    }
+    return MemRoot{ slot: false, id: m.canon[usize(v.index)], offset: 0, exact: false }
+}
+
+// zig: src/core/opt/memory.zig:Memory.mayAlias
+fn (m: MemoryPass).may_alias(x: MemRoot, xb: u32, y: MemRoot, yb: u32) bool {
+    if x.slot == y.slot && x.id == y.id {
+        if !x.exact || !y.exact {
+            return true
+        }
+        return x.offset < y.offset + i64(yb) && y.offset < x.offset + i64(xb)
+    }
+    if x.slot && y.slot {
+        return false
+    }
+    if x.slot && m.privacy.slots[x.id] {
+        return false
+    }
+    if y.slot && m.privacy.slots[y.id] {
+        return false
+    }
+    if m.unchanging_root(x) || m.unchanging_root(y) {
+        return false
+    }
+    if m.fresh && ((!x.slot && x.id == 0) || (!y.slot && y.id == 0)) {
+        return false
+    }
+    return true
+}
+
+// zig: src/core/opt/memory.zig:Memory.unchangingRoot
+fn (m: MemoryPass).unchanging_root(r: MemRoot) bool {
+    return !r.slot && m.unchanging.len() != 0 && m.unchanging[r.id]
+}
+
+// zig: src/core/opt/memory.zig:Memory.inputs
+fn (m: mut MemoryPass)->inputs(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    inputs: u32,
+    homes: ResultHomes,
+    own_home: bool,
+) {
+    if m.demanded {
+        m.fresh = own_home && fresh_result(g, p, ix, homes)
+    }
+    if g.home_rows().len() == 0 {
+        return
+    }
+    let ok: List<bool> = ix.read_only_counted(g, p, inputs)
+    if !ok[0..].contains(true) {
+        return
+    }
+    m.unchanging = List<bool>.filled(g.lane_rows().len(), false)
+    var deep = List<bool>.filled(g.lane_rows().len(), false)
+    for k, home in g.home_rows() {
+        if ok[k] {
+            m.unchanging[usize(home.address.index)] = true
+            deep[usize(home.address.index)] = home.view
+        }
+    }
+    var visit = MemoryDeep{ .. }
+    var operands = List<ValueId>.new()
+    for b in ix.rpo() {
+        let range: core::Run<Inst> = g.basic(visit.block(b)).insts
+        for row in g.inst_rows()[usize(range.start)..<range.end()] {
+            let op: Op = row.op
+            match op {
+                Op.PtrAdd => {
+                    let k: usize = usize(result_of(row).index)
+                    m.unchanging[k] = m.unchanging[usize(op.pair[0].index)]
+                    deep[k] = deep[usize(op.pair[0].index)]
+                }
+                Op.Load => {
+                    if deep[usize(op.pointer.index)] && g.lane(result_of(row)) == Lane.Ptr {
+                        m.unchanging[usize(result_of(row).index)] = true
+                        deep[usize(result_of(row).index)] = true
+                    }
+                }
+                Op.Store => visit->value(deep[0..], op.pointer)
+                Op.MemCopy => visit->value(deep[0..], op.dest)
+                Op.MemFill => visit->value(deep[0..], op.dest)
+                Op.ForeignCall, Op.RuntimeCall => {
+                    operands->clear()
+                    p.op_uses(op, mut operands)
+                    for v in operands {
+                        visit->value(deep[0..], v)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if visit.based.found {
+        for k, d in deep {
+            if d {
+                m.unchanging[k] = false
+            }
+        }
+    }
+    for k, home in g.home_rows() {
+        if ok[k] {
+            m.unchanging[usize(home.address.index)] = true
+        }
+    }
+    for k in 0..<m.unchanging.len() {
+        if m.unchanging[k] {
+            m.unchanging[m.canon[k]] = true
+        }
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.promotes
+fn (m: MemoryPass).promotes(ix: Index, pointer: ValueId) bool {
+    let slot: ?u32 = ix.slot_root(pointer)
+    return slot != null && m.promoted[usize(slot)]
+}
+
+// zig: src/core/opt/memory.zig:Memory.spend
+fn (m: mut MemoryPass)->spend(count: usize) !MemoryLimit {
+    if !core::spend(mut m.left, count) {
+        return MemoryLimit.Work
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.scope
+fn (m: MemoryPass).scope() []MemEntry in m {
+    return m.entries[m.floor..]
+}
+
+// Forget the oldest entry as a write would, so a join cannot recover it.
+// zig: src/core/opt/memory.zig:Memory.add
+fn (m: mut MemoryPass)->add(e: MemEntry) {
+    if !e.root.exact || e.bytes == 0 {
+        return
+    }
+    if m.scope().len() >= 64 {
+        let k: usize = m.floor
+        m.floor += 1
+        if !m.entries[k].dead {
+            m.entries[k].dead = true
+            m.kills->push(k)
+        }
+    }
+    m.entries->push(e)
+}
+
+// zig: src/core/opt/memory.zig:Memory.kill
+fn (m: mut MemoryPass)->kill(k: usize) {
+    let e: MemEntry = m.entries[k]
+    m.entries[k].dead = true
+    m.kills->push(k)
+    if !e.root.exact {
+        return
+    }
+    for j in m.floor..<k {
+        let o: MemEntry = m.entries[j]
+        if o.dead || o.root.slot != e.root.slot || o.root.id != e.root.id {
+            continue
+        }
+        match o.what {
+            Content.Value => continue
+            _ => {}
+        }
+        if (
+            o.root.offset >= e.root.offset + i64(e.bytes)
+            || e.root.offset >= o.root.offset + i64(o.bytes)
+        ) {
+            continue
+        }
+        m.entries[j].dead = true
+        m.kills->push(j)
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.write
+fn (m: mut MemoryPass)->write(at: MemRoot, bytes: u32) !MemoryLimit {
+    try m->write_covered(at, bytes, false)
+}
+
+// A partial overwrite shadows a fill or copy only when the new entry
+// covers the write. The kill log still reports it on every way into a join.
+// zig: src/core/opt/memory.zig:Memory.writeCovered
+fn (m: mut MemoryPass)->write_covered(at: MemRoot, bytes: u32, covered: bool) !MemoryLimit {
+    if bytes == 0 {
+        return
+    }
+    let count: usize = m.scope().len()
+    try m->spend(count)
+    for k in m.floor..<m.entries.len() {
+        let e: MemEntry = m.entries[k]
+        if e.dead {
+            continue
+        }
+        let what: Content = e.what
+        var scalar = false
+        match what {
+            Content.Copy => {
+                if m.may_alias(at, bytes, what.root, e.bytes) {
+                    m->kill(k)
+                    continue
+                }
+            }
+            Content.Value => scalar = true
+            _ => {}
+        }
+        if !m.may_alias(at, bytes, e.root, e.bytes) {
+            continue
+        }
+        let partial: bool = (
+            covered
+            && !m.strict
+            && !scalar
+            && at.exact
+            && e.root.exact
+            && at.slot == e.root.slot
+            && at.id == e.root.id
+            && (at.offset > e.root.offset || at.offset + i64(bytes) < e.root.offset + i64(e.bytes))
+        )
+        if partial {
+            m.kills->push(k)
+        } else {
+            m->kill(k)
+        }
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.call
+fn (m: mut MemoryPass)->call() !MemoryLimit {
+    let count: usize = m.scope().len()
+    try m->spend(count)
+    for k in m.floor..<m.entries.len() {
+        let e: MemEntry = m.entries[k]
+        if e.dead {
+            continue
+        }
+        var kept: bool = m.untouched(e.root)
+        let what: Content = e.what
+        match what {
+            Content.Copy => kept = kept && m.untouched(what.root)
+            _ => {}
+        }
+        if !kept {
+            m->kill(k)
+        }
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.untouched
+fn (m: MemoryPass).untouched(r: MemRoot) bool {
+    return (r.slot && m.privacy.slots[r.id]) || m.unchanging_root(r)
+}
+
+// zig: src/core/opt/memory.zig:Memory.marker
+fn (m: mut MemoryPass)->marker(slot: usize) {
+    for k in m.floor..<m.entries.len() {
+        let e: MemEntry = m.entries[k]
+        if e.dead {
+            continue
+        }
+        var hit: bool = e.root.slot && e.root.id == slot
+        let what: Content = e.what
+        match what {
+            Content.Copy => hit = hit || (what.root.slot && what.root.id == slot)
+            _ => {}
+        }
+        if hit {
+            m->kill(k)
+        }
+    }
+}
+
+// The newest overlapping write decides. A load or derived view that
+// cannot supply the requested lane doesn't hide an older write.
+// zig: src/core/opt/memory.zig:Memory.lookup
+fn (m: mut MemoryPass)->lookup(g: Graph, at: MemRoot, ty: Lane, depth: u32) ?MemAct!MemoryLimit {
+    if !at.exact {
+        return null
+    }
+    let bytes: i64 = i64(ty.bytes())
+    let count: usize = m.scope().len()
+    try m->spend(count)
+    var k: usize = m.entries.len()
+    for k > m.floor {
+        k -= 1
+        let e: MemEntry = m.entries[k]
+        if e.dead || e.root.slot != at.slot || e.root.id != at.id {
+            continue
+        }
+        if at.offset >= e.root.offset + i64(e.bytes) || e.root.offset >= at.offset + bytes {
+            continue
+        }
+        if e.root.offset > at.offset || at.offset + bytes > e.root.offset + i64(e.bytes) {
+            if e.derived || e.loaded {
+                continue
+            }
+            return null
+        }
+        let shift: u32 = u32(at.offset - e.root.offset)
+        let w: Content = e.what
+        match w {
+            Content.Value => {
+                let from: Lane = g.lane(w.v)
+                if !e.far && memory_fits(from, shift, ty) {
+                    if shift == 0 && from == ty {
+                        return MemAct.Value{ v: w.v }
+                    }
+                    return MemAct.Part{ v: w.v, shift: shift }
+                }
+                if e.derived || e.loaded {
+                    continue
+                }
+                return null
+            }
+            Content.Fill => {
+                let bits: ?u64 = fill_bits(ty, w.byte)
+                if bits == null {
+                    return null
+                }
+                return MemAct.Bits{ bits: bits }
+            }
+            Content.Copy => {
+                let from: MemRoot = w.root.at(shift)
+                if depth < MAX_CHASE {
+                    let found: ?MemAct = try m->lookup(g, from, ty, depth + 1)
+                    if found != null {
+                        return found
+                    }
+                }
+                if w.reread {
+                    return MemAct.Source{ src: w.src, delta: w.delta + shift, root: from }
+                }
+                return null
+            }
+        }
+    }
+    return null
+}
+
+// zig: src/core/opt/lanes.zig:fits
+fn memory_fits(from: Lane, shift: u32, ty: Lane) bool {
+    if from == ty && shift == 0 {
+        return true
+    }
+    if ty == Lane.Ptr && (shift != 0 || from.bytes() != 8) {
+        return false
+    }
+    if from == Lane.Bool {
+        return false
+    }
+    return shift + ty.bytes() <= from.bytes()
+}
+
+// zig: src/core/opt/memory.zig:Memory.rereadable
+fn (m: MemoryPass).rereadable(snapshot: bool, bytes: u32, from: MemRoot) bool {
+    if snapshot || from.slot {
+        return true
+    }
+    if !from.exact {
+        return false
+    }
+    return m.within(from, bytes)
+}
+
+// zig: src/core/opt/memory.zig:Memory.within
+fn (m: MemoryPass).within(at: MemRoot, bytes: u32) bool {
+    return !at.slot && at.exact && at.offset >= 0 && at.offset + i64(bytes) <= i64(m.extent[at.id])
+}
+
+// zig: src/core/opt/memory.zig:Memory.preorder
+fn (m: mut MemoryPass)->preorder(g: Graph, ix: Index) List<BlockId> {
+    let count: usize = g.block_rows().len()
+    var start = List<usize>.filled(count + 1, 0)
+    for b in ix.rpo()[1..] {
+        start[usize(ix.parent(b).index) + 1] += 1
+    }
+    for i in 1..<(count + 1) {
+        start[i] += start[i - 1]
+    }
+    var fill: List<usize> = start[0..<count].clone()
+    var children = List<BlockId>.filled(ix.rpo().len(), core::ENTRY)
+    for b in ix.rpo()[1..] {
+        let k: usize = usize(ix.parent(b).index)
+        children[fill[k]] = b
+        fill[k] += 1
+    }
+    m.kids_start = own start
+    m.kids = own children
+    var out = List<BlockId>.new()
+    var stack = List<BlockId>.new()
+    stack->push(core::ENTRY)
+    for let b = stack->pop() {
+        out->push(b)
+        let kids: []BlockId = m.kids_of(b)
+        var j: usize = kids.len()
+        for j > 0 {
+            j -= 1
+            stack->push(kids[j])
+        }
+    }
+    return out
+}
+
+// zig: src/core/opt/memory.zig:Memory.enter
+fn (m: mut MemoryPass)->enter(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    resolver: AccessLookup,
+    b: BlockId,
+) !MemoryLimit {
+    var forward: usize = 0
+    var loop = false
+    for pred in ix.preds(b) {
+        if !ix.reachable(pred) {
+            continue
+        }
+        if ix.dominates(b, pred) {
+            loop = true
+        } else {
+            forward += 1
+        }
+    }
+    let j: usize = usize(b.index)
+    if b == core::ENTRY || forward != m.joins[j].edges {
+        m->forget()
+        return
+    }
+    let len: usize = m.entries.len()
+    let n: usize = m.joins[j].kills.len()
+    try m->spend(n + len - m.floor)
+    for i in 0..<n {
+        let k: usize = m.joins[j].kills[i]
+        if k >= m.floor && k < len && !m.entries[k].dead {
+            m->kill(k)
+        }
+    }
+    // A load must not lengthen a scalar's live range across a join.
+    for k in m.floor..<len {
+        let e: MemEntry = m.entries[k]
+        if e.dead || e.far {
+            continue
+        }
+        match e.what {
+            Content.Value => {
+                m.entries[k].far = true
+                m.fars->push(k)
+            }
+            _ => {}
+        }
+    }
+    if loop {
+        let scanned: !MemoryLimit = m->loop_body(g, p, ix, resolver, b)
+        m.strict = false
+        if scanned.error != null {
+            m->forget()
+        }
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.forget
+fn (m: mut MemoryPass)->forget() {
+    for k in m.floor..<m.entries.len() {
+        if !m.entries[k].dead {
+            m.entries[k].dead = true
+            m.kills->push(k)
+        }
+    }
+    m.floor = m.entries.len()
+}
+
+// zig: src/core/opt/memory.zig:Memory.loopBody
+fn (m: mut MemoryPass)->loop_body(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    resolver: AccessLookup,
+    h: BlockId,
+) !MemoryLimit {
+    if m.stamp.len() == 0 {
+        m.stamp = List<usize>.filled(g.block_rows().len(), MEMORY_NONE)
+    }
+    var work = List<BlockId>.new()
+    let header: usize = usize(h.index)
+    m.stamp[header] = header
+    work->push(h)
+    for pred in ix.preds(h) {
+        if ix.reachable(pred) && ix.dominates(h, pred) && m.stamp[usize(pred.index)] != header {
+            m.stamp[usize(pred.index)] = header
+            work->push(pred)
+        }
+    }
+    var k: usize = 1
+    for k < work.len() {
+        let b: BlockId = work[k]
+        try m->spend(ix.preds(b).len())
+        for pred in ix.preds(b) {
+            if ix.reachable(pred) && m.stamp[usize(pred.index)] != header {
+                m.stamp[usize(pred.index)] = header
+                work->push(pred)
+            }
+        }
+        k += 1
+    }
+    m.strict = true
+    for b in work {
+        let range: core::Run<Inst> = g.basic(b).insts
+        try m->spend(usize(range.count))
+        for row in g.inst_rows()[usize(range.start)..<range.end()] {
+            try m->clobber(g, p, ix, resolver, row.op)
+        }
+    }
+    for b in work {
+        m.stamp[usize(b.index)] = MEMORY_NONE
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.leave
+fn (m: mut MemoryPass)->leave(g: Graph, p: Payloads, ix: Index, b: BlockId, stack: []MemFrame) {
+    var k: u32 = 0
+    for let to = p.successor(g.term_at(b), k) {
+        m->edge(ix, b, stack, to)
+        k += 1
+    }
+}
+
+// zig: src/core/opt/memory.zig:Edges.edge
+fn (m: mut MemoryPass)->edge(ix: Index, from: BlockId, stack: []MemFrame, to: BlockId) {
+    if ix.preds(to).len() < 2 || ix.dominates(to, from) {
+        return
+    }
+    let d: BlockId = ix.parent(to)
+    var k: usize = stack.len()
+    for k > 0 {
+        k -= 1
+        if stack[k].block == d {
+            m.joins[usize(to.index)].kills->append(m.kills[stack[k].kills..])
+            m.joins[usize(to.index)].edges += 1
+            return
+        }
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.clobber
+fn (m: mut MemoryPass)->clobber(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    resolver: AccessLookup,
+    op: Op,
+) !MemoryLimit {
+    match op {
+        Op.Store => {
+            if !m.promotes(ix, op.pointer) {
+                let at: MemRoot = m.root(g, ix, op.pointer)
+                try m->write(at, g.lane(op.value).bytes())
+            }
+        }
+        Op.MemFill => {
+            if !m.promotes(ix, op.dest) {
+                let at: MemRoot = m.root(g, ix, op.dest)
+                try m->write(at, op.bytes)
+            }
+        }
+        Op.MemCopy => {
+            let at: MemRoot = m.root(g, ix, op.dest)
+            try m->write(at, op.bytes)
+        }
+        Op.Lifetime => m->marker(usize(op.slot.index))
+        Op.Call => {
+            let call: core::CallRow = p.call(op.call)
+            match m.access(resolver, call.callee).memory {
+                MemoryEffect.Read => {}
+                MemoryEffect.Result => {
+                    let at: MemRoot = m.root(g, ix, p.values(call.args)[0])
+                    try m->write(at, 0xffffffff)
+                }
+                MemoryEffect.Unknown => try m->call()
+            }
+        }
+        Op.RuntimeCall, Op.ForeignCall, Op.CallIndirect => {
+            if p.effect_of(op) == Effect.Call {
+                try m->call()
+            }
+        }
+        _ => {}
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.walk
+fn (m: mut MemoryPass)->walk(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    resolver: AccessLookup,
+    counts: mut MemoryCounts,
+) !MemoryLimit {
+    let order: List<BlockId> = m->preorder(g, ix)
+    for _ in g.block_rows() {
+        m.joins->push(MemJoin{ .. })
+    }
+    var stack = List<MemFrame>.new()
+    for b in order {
+        for stack.len() != 0 {
+            let f: MemFrame = stack[stack.len() - 1]
+            if ix.dominates(f.block, b) {
+                break
+            }
+            stack->pop()
+            for k in m.kills[f.kills..] {
+                m.entries[k].dead = false
+            }
+            for k in m.fars[f.fars..] {
+                m.entries[k].far = false
+            }
+            m.kills->keep_first(f.kills)
+            m.fars->keep_first(f.fars)
+            m.entries->keep_first(f.entries)
+            m.floor = f.floor
+            m.open->keep_first(f.open)
+        }
+        stack->push(
+            MemFrame{
+                block: b,
+                entries: m.entries.len(),
+                kills: m.kills.len(),
+                fars: m.fars.len(),
+                floor: m.floor,
+                open: m.open.len(),
+            },
+        )
+        if ix.preds(b).len() != 1 {
+            try m->enter(g, p, ix, resolver, b)
+        }
+        try m->note(b, 1)
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        for i in usize(run.start)..<run.end() {
+            let inst: Inst = g.inst_rows()[i]
+            let op: Op = inst.op
+            match op {
+                Op.Load => {
+                    if m.promotes(ix, op.pointer) {
+                        continue
+                    }
+                    let r: ValueId = result_of(inst)
+                    let ty: core::Lane = g.lane(r)
+                    let at: MemRoot = m.root(g, ix, op.pointer)
+                    if !m.pinned[usize(r.index)] {
+                        let found: ?MemAct = try m->lookup(g, at, ty, 0)
+                        if found != null {
+                            m.acts[i] = found
+                            match found {
+                                MemAct.Value => counts.loads += 1
+                                MemAct.Part, MemAct.Bits => counts.parts += 1
+                                MemAct.Source => {
+                                    m->add(
+                                        MemEntry{
+                                            root: found.root,
+                                            bytes: ty.bytes(),
+                                            what: Content.Value{ v: r },
+                                            loaded: true,
+                                            ..
+                                        },
+                                    )
+                                    counts.sources += 1
+                                }
+                                _ => panic("invalid load forwarding")
+                            }
+                        }
+                    }
+                    m->add(
+                        MemEntry{
+                            root: at,
+                            bytes: ty.bytes(),
+                            what: Content.Value{ v: r },
+                            loaded: true,
+                            ..
+                        },
+                    )
+                }
+                Op.Store => {
+                    if m.promotes(ix, op.pointer) {
+                        continue
+                    }
+                    let at: MemRoot = m.root(g, ix, op.pointer)
+                    let ty: core::Lane = g.lane(op.value)
+                    try m->write_covered(at, ty.bytes(), true)
+                    m->add(
+                        MemEntry{
+                            root: at,
+                            bytes: ty.bytes(),
+                            what: Content.Value{ v: op.value },
+                            ..
+                        },
+                    )
+                    if ty.unsigned() && ty.bytes() > 1 {
+                        let w: ?Widened = memory_widened(g, ix, op.value)
+                        if w != null {
+                            m->add(
+                                MemEntry{
+                                    root: at,
+                                    bytes: g.lane(w.bits).bytes(),
+                                    what: Content.Value{ v: w.bits },
+                                    derived: true,
+                                    ..
+                                },
+                            )
+                            let x: ?ValueId = w.source
+                            if x != null {
+                                m->add(
+                                    MemEntry{
+                                        root: at,
+                                        bytes: g.lane(x).bytes(),
+                                        what: Content.Value{ v: x },
+                                        derived: true,
+                                        ..
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                Op.MemFill => {
+                    if m.promotes(ix, op.dest) {
+                        continue
+                    }
+                    let at: MemRoot = m.root(g, ix, op.dest)
+                    let byte: ?u64 = ix.constant(g, op.byte)
+                    try m->write_covered(at, op.bytes, byte != null)
+                    if byte != null {
+                        m->add(
+                            MemEntry{
+                                root: at,
+                                bytes: op.bytes,
+                                what: Content.Fill{ byte: u8.wrap(byte) },
+                                ..
+                            },
+                        )
+                    }
+                }
+                Op.MemCopy => {
+                    let dest: MemRoot = m.root(g, ix, op.dest)
+                    if try m->construct(g, ix, i, op.source, op.bytes, dest, mut counts) {
+                        continue
+                    }
+                    var src: ValueId = op.source
+                    var delta: u32 = 0
+                    var from: MemRoot = m.root(g, ix, src)
+                    var reread: bool = m.rereadable(op.snapshot, op.bytes, from)
+                    let e: ?MemEntry = try m->copy_of(from, op.bytes)
+                    if e != null {
+                        let inner = u32(from.offset - e.root.offset)
+                        let copy: Content = e.what
+                        match copy {
+                            Content.Copy => {
+                                let first: MemRoot = copy.root.at(inner)
+                                if !m.may_alias(dest, op.bytes, first, op.bytes) {
+                                    src = copy.src
+                                    delta = copy.delta + inner
+                                    from = first
+                                    reread = true
+                                    m.acts[i] = MemAct.Source{ src: src, delta: delta, root: from }
+                                    counts.copies += 1
+                                }
+                            }
+                            _ => panic("missing source copy")
+                        }
+                    }
+                    let distinct: bool = !m.may_alias(dest, op.bytes, from, op.bytes)
+                    try m->write_covered(dest, op.bytes, distinct)
+                    if distinct {
+                        let before: usize = m.entries.len()
+                        m->add(
+                            MemEntry{
+                                root: dest,
+                                bytes: op.bytes,
+                                what: Content.Copy{
+                                    src: src,
+                                    delta: delta,
+                                    root: from,
+                                    reread: reread,
+                                },
+                                ..
+                            },
+                        )
+                        if reread && m.entries.len() > before && dest.slot && m.sole[dest.id] == i {
+                            m.open->push(m.tracks.len())
+                            m.tracks->push(
+                                MemTrack{
+                                    inst: i,
+                                    block: b,
+                                    slot: dest.id,
+                                    entry: before,
+                                    src: src,
+                                    delta: delta,
+                                    bytes: op.bytes,
+                                    ..
+                                },
+                            )
+                        }
+                    }
+                }
+                Op.Call => {
+                    let call: core::CallRow = p.call(op.call)
+                    let access: Access = m.access(resolver, call.callee)
+                    let args: []core::Id<core::ValueKey> = p.values(call.args)
+                    try m->forward_args(g, ix, i, args, access, mut counts)
+                    match access.memory {
+                        MemoryEffect.Read => {}
+                        MemoryEffect.Result => {
+                            let at: MemRoot = m.root(g, ix, args[0])
+                            try m->write(at, u32.MAX)
+                        }
+                        MemoryEffect.Unknown => try m->call()
+                    }
+                }
+                _ => try m->clobber(g, p, ix, resolver, op)
+            }
+        }
+        try m->note(b, 2)
+        m->leave(g, p, ix, b, stack[0..])
+    }
+}
+
+// zig: src/core/values.zig:widened
+fn memory_widened(g: Graph, ix: Index, value: ValueId) ?Widened {
+    let op: ?Op = ix.op(g, value)
+    let to: Lane = g.lane(value)
+    let bits: ValueId
+    match op {
+        Op.Convert => bits = op.value
+        null, _ => return null
+    }
+    if !to.unsigned() {
+        return null
+    }
+    let from: Lane = g.lane(bits)
+    match from {
+        Lane.Bool => return Widened{ bits: bits, source: null }
+        Lane.Int => {
+            if from.signed || from.bytes() >= to.bytes() {
+                return null
+            }
+        }
+        _ => return null
+    }
+    let inner: ?Op = ix.op(g, bits)
+    let source: ValueId
+    match inner {
+        Op.Convert => source = inner.value
+        Op.Bitcast => source = inner.value
+        null, _ => return Widened{ bits: bits, source: null }
+    }
+    let ty: Lane = g.lane(source)
+    let signed: bool = !ty.unsigned() && !ty.is_float() && ty != Lane.Bool && ty != Lane.Ptr
+    if ty.bytes() == from.bytes() && (ty.is_float() || signed) {
+        return Widened{ bits: bits, source: source }
+    }
+    return Widened{ bits: bits, source: null }
+}
+
+// Build a home at its destination only when all writes are known and
+// moving them cannot clobber a source used by another piece.
+// zig: src/core/opt/memory.zig:Memory.construct
+fn (m: mut MemoryPass)->construct(
+    g: Graph,
+    ix: Index,
+    i: usize,
+    src: ValueId,
+    bytes: u32,
+    dest: MemRoot,
+    counts: mut MemoryCounts,
+) bool!MemoryLimit {
+    let from: MemRoot = m.root(g, ix, src)
+    if !from.slot || !from.exact || !dest.exact || bytes > 4096 || bytes == 0 {
+        return false
+    }
+    if !m.candidate[from.id] || (dest.slot && dest.id == from.id) {
+        return false
+    }
+    let start: usize = m.pieces.len()
+    var ok: bool = try m->recipe(g, ix, from, bytes, 0, 0)
+    let end: usize = m.pieces.len()
+    var built = false
+    var zeros: u32 = 0
+    if ok && end - start <= 64 {
+        for piece in m.pieces[start..] {
+            let w: Content = piece.what
+            match w {
+                Content.Copy => {
+                    if m.may_alias(dest, bytes, w.root, piece.bytes) {
+                        ok = false
+                        break
+                    }
+                }
+                Content.Fill => {
+                    if w.byte == 0 {
+                        zeros += piece.bytes
+                    }
+                    built = true
+                }
+                Content.Value => built = true
+            }
+        }
+    }
+    if !ok || !built || zeros > 512 {
+        m.pieces->keep_first(start)
+        return false
+    }
+    m.acts[i] = MemAct.Recipe{ start: start, end: end }
+    counts.built += 1
+    try m->write_covered(dest, bytes, true)
+    for k in start..<end {
+        let piece: MemPiece = m.pieces[k]
+        m->add(MemEntry{ root: dest.at(piece.at), bytes: piece.bytes, what: piece.what, .. })
+    }
+    return true
+}
+
+// zig: src/core/opt/memory.zig:Memory.recipe
+fn (m: mut MemoryPass)->recipe(
+    g: Graph,
+    ix: Index,
+    at: MemRoot,
+    bytes: u32,
+    base: u32,
+    depth: u32,
+) bool!MemoryLimit {
+    var writers = List<usize>.filled(usize(bytes), MEMORY_NONE)
+    let cost: usize = m.entries.len() - m.floor
+    try m->spend(cost)
+    var left: u32 = bytes
+    // Prefer a rereadable copy to a load that splits a copied word.
+    for loaded in [false, true] {
+        var k: usize = m.entries.len()
+        for k > m.floor && left != 0 {
+            k -= 1
+            let e: MemEntry = m.entries[k]
+            if (
+                e.dead
+                || e.derived
+                || e.root.slot != at.slot
+                || e.root.id != at.id
+                || (!loaded && e.loaded)
+            ) {
+                continue
+            }
+            let w: Content = e.what
+            match w {
+                Content.Copy => {
+                    if !loaded && !w.reread {
+                        continue
+                    }
+                }
+                _ => {}
+            }
+            var x: i64 = math::max(e.root.offset, at.offset)
+            let hi: i64 = math::min(e.root.offset + i64(e.bytes), at.offset + i64(bytes))
+            for x < hi {
+                let o = usize(x - at.offset)
+                if writers[o] == MEMORY_NONE {
+                    writers[o] = k
+                    left -= 1
+                }
+                x += 1
+            }
+        }
+    }
+    // Unwritten padding doesn't have to travel with the copy.
+    if left != 0 {
+        if !at.slot || !m.candidate[at.id] {
+            return false
+        }
+        let written: []bool = m->written_bytes(g, ix, at.id)
+        for x, o in writers {
+            if o == MEMORY_NONE {
+                let b: i64 = at.offset + i64(x)
+                if b < 0 || usize(b) >= written.len() || written[usize(b)] {
+                    return false
+                }
+            }
+        }
+    }
+    var lo: usize = 0
+    for lo < writers.len() {
+        var hi: usize = lo + 1
+        for hi < writers.len() && writers[hi] == writers[lo] {
+            hi += 1
+        }
+        if writers[lo] == MEMORY_NONE {
+            lo = hi
+            continue
+        }
+        let e: MemEntry = m.entries[writers[lo]]
+        let off = u32(at.offset + i64(lo) - e.root.offset)
+        let n = u32(hi - lo)
+        let pos: u32 = base + u32(lo)
+        let w: Content = e.what
+        match w {
+            Content.Value => {
+                if memory_zero(g, ix, w.v) {
+                    m->fill_piece(pos, n, 0)
+                } else {
+                    if off != 0 || n != e.bytes {
+                        return false
+                    }
+                    m.pieces->push(MemPiece{ at: pos, bytes: n, what: w })
+                }
+            }
+            Content.Fill => m->fill_piece(pos, n, w.byte)
+            Content.Copy => {
+                let from: MemRoot = w.root.at(off)
+                let undo: usize = m.pieces.len()
+                if (
+                    depth >= MAX_CHASE
+                    || !from.slot
+                    || !try m->recipe(g, ix, from, n, pos, depth + 1)
+                ) {
+                    m.pieces->keep_first(undo)
+                    if !w.reread {
+                        return false
+                    }
+                    m.pieces->push(
+                        MemPiece{
+                            at: pos,
+                            bytes: n,
+                            what: Content.Copy{
+                                src: w.src,
+                                delta: w.delta + off,
+                                root: from,
+                                reread: true,
+                            },
+                        },
+                    )
+                }
+            }
+        }
+        lo = hi
+    }
+    return true
+}
+
+// zig: src/core/opt/memory.zig:Memory.writtenBytes
+fn (m: mut MemoryPass)->written_bytes(g: Graph, ix: Index, slot: usize) []bool in m {
+    if !m.written.contains(slot) {
+        var out = List<bool>.filled(usize(g.slot_rows()[slot].size), false)
+        for row in g.inst_rows() {
+            let op: Op = row.op
+            let dest: ValueId
+            let bytes: u32
+            match op {
+                Op.Store => {
+                    dest = op.pointer
+                    bytes = g.lane(op.value).bytes()
+                }
+                Op.MemFill => {
+                    dest = op.dest
+                    bytes = op.bytes
+                }
+                Op.MemCopy => {
+                    dest = op.dest
+                    bytes = op.bytes
+                }
+                _ => continue
+            }
+            if ix.slot_root(dest) != u32(slot) {
+                continue
+            }
+            let r: MemRoot = m.root(g, ix, dest)
+            if !r.exact {
+                for k in 0..<out.len() {
+                    out[k] = true
+                }
+                break
+            }
+            let lo: i64 = math::clamp(r.offset, 0, i64(out.len()))
+            let hi: i64 = math::clamp(r.offset + i64(bytes), 0, i64(out.len()))
+            for k in usize(lo)..<usize(hi) {
+                out[k] = true
+            }
+        }
+        m.written->put(slot, own out)
+    }
+    let found: ?List<bool> = m.written.get(slot)
+    if found == null {
+        panic("missing written bytes")
+    }
+    return found[0..]
+}
+
+// zig: src/core/opt/memory.zig:Memory.isZero
+fn memory_zero(g: Graph, ix: Index, v: ValueId) bool {
+    let op: ?core::Op = ix.op(g, v)
+    match op {
+        Op.Iconst => return op.bits == 0
+        Op.Fconst => return op.bits == 0
+        Op.Pnull => return true
+        null, _ => return false
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.fillPiece
+fn (m: mut MemoryPass)->fill_piece(at: u32, bytes: u32, byte: u8) {
+    if m.pieces.len() != 0 {
+        let k: usize = m.pieces.len() - 1
+        let last: MemPiece = m.pieces[k]
+        let w: Content = last.what
+        match w {
+            Content.Fill => {
+                if w.byte == byte && last.at + last.bytes == at {
+                    m.pieces[k].bytes += bytes
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    m.pieces->push(MemPiece{ at: at, bytes: bytes, what: Content.Fill{ byte: byte } })
+}
+
+// zig: src/core/opt/memory.zig:Memory.note
+fn (m: mut MemoryPass)->note(b: BlockId, bit: u8) !MemoryLimit {
+    let cost: usize = m.open.len()
+    try m->spend(cost)
+    for t in m.open {
+        let k: usize = m.tracks[t].entry
+        if k < m.floor || k >= m.entries.len() || m.entries[k].dead {
+            continue
+        }
+        let key: u64 = (u64(t) << 32) | u64(b.index)
+        let bits: u8 = m.alive.get(key) ?? 0
+        m.alive->put(key, bits | bit)
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.aliveAt
+fn (m: MemoryPass).alive_at(t: usize, b: BlockId, bit: u8) bool {
+    let key: u64 = (u64(t) << 32) | u64(b.index)
+    return ((m.alive.get(key) ?? 0) & bit) != 0
+}
+
+// zig: src/core/opt/memory.zig:Memory.kidsOf
+fn (m: MemoryPass).kids_of(b: BlockId) []BlockId in m {
+    let k = usize(b.index)
+    return m.kids[m.kids_start[k]..<m.kids_start[k + 1]]
+}
+
+// zig: src/core/opt/memory.zig:Memory.sink
+fn (m: mut MemoryPass)->sink(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    counts: mut MemoryCounts,
+) !MemoryLimit {
+    if m.tracks.len() == 0 {
+        return
+    }
+    var scan = MemScan{ track_of: List<usize>.filled(g.slot_rows().len(), MEMORY_NONE), .. }
+    for k, t in m.tracks {
+        scan.track_of[t.slot] = k
+    }
+    var operands = List<ValueId>.new()
+    for b in ix.rpo() {
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        try m->spend(usize(run.count) + 1)
+        scan.enter = ix.interval(b).enter
+        scan.block = scan.same_block(b)
+        for i in usize(run.start)..<run.end() {
+            scan.at = i
+            let op: Op = g.inst_rows()[i].op
+            let act: MemAct = m.acts[i]
+            match op {
+                Op.PtrAdd => {
+                    if ix.constant(g, op.pair[1]) == null {
+                        scan->use(ix, op.pair[0])
+                    }
+                }
+                Op.Load => {
+                    match act {
+                        MemAct.Keep => scan->use(ix, op.pointer)
+                        MemAct.Source => scan->use(ix, act.src)
+                        _ => {}
+                    }
+                }
+                Op.MemCopy => {
+                    match act {
+                        MemAct.Recipe => {
+                            for piece in m.pieces[act.start..<act.end] {
+                                let w: Content = piece.what
+                                match w {
+                                    Content.Copy => scan->use(ix, w.src)
+                                    _ => {}
+                                }
+                            }
+                        }
+                        MemAct.Source => scan->use(ix, act.src)
+                        _ => scan->use(ix, op.source)
+                    }
+                    let slot: ?u32 = ix.slot_root(op.dest)
+                    if (
+                        slot == null
+                        || scan.track_of[usize(slot)] == MEMORY_NONE
+                        || m.tracks[scan.track_of[usize(slot)]].inst != i
+                    ) {
+                        scan->use(ix, op.dest)
+                    }
+                }
+                Op.Call => {
+                    for lane, arg in p.values(p.call(op.call).args) {
+                        scan->use(ix, m.passed_value(act, lane, arg))
+                    }
+                }
+                _ => {
+                    operands->clear()
+                    p.op_uses(op, mut operands)
+                    for v in operands {
+                        scan->value(ix, v)
+                    }
+                }
+            }
+        }
+        scan.at = MEMORY_NONE
+        operands->clear()
+        p.term_uses(g.term_at(b), mut operands)
+        for v in operands {
+            scan->value(ix, v)
+        }
+    }
+    scan.needs->sort_by(MemNeed.before)
+    var start: usize = 0
+    for t in 0..<m.tracks.len() {
+        var end: usize = start
+        for end < scan.needs.len() && scan.needs[end].track == t {
+            end += 1
+        }
+        if end > start {
+            try m->place(g, ix, t, scan.needs[start..<end], mut counts)
+        }
+        start = end
+    }
+    // The flat lane run is already numbered globally at placement.
+    m.lane_values = List<?ValueId>.filled(m.lanes.len(), null)
+    m.lane_live = List<bool>.filled(m.lanes.len(), false)
+    for x in m.sinks {
+        for _ in x.start..<x.end {
+            m.lane_track->push(x.track)
+        }
+    }
+}
+
+fn (m: MemoryPass).passed_value(act: MemAct, lane: usize, arg: ValueId) ValueId {
+    match act {
+        MemAct.Args => {
+            for sent in m.passed[act.start..<act.end] {
+                if sent.lane == lane {
+                    return sent.src
+                }
+            }
+        }
+        _ => {}
+    }
+    return arg
+}
+
+// zig: src/core/opt/memory.zig:Memory.place
+fn (m: mut MemoryPass)->place(
+    g: Graph,
+    ix: Index,
+    t: usize,
+    needs: []MemNeed,
+    counts: mut MemoryCounts,
+) !MemoryLimit {
+    let track: MemTrack = m.tracks[t]
+    let c: BlockId = track.block
+    for x in needs {
+        if !ix.dominates(c, x.block) || (x.block == c && x.at != MEMORY_NONE && x.at < track.inst) {
+            return
+        }
+    }
+    var places = List<MemPlace>.new()
+    var stack = List<BlockId>.new()
+    stack->push(c)
+    for let b = stack->pop() {
+        let cost: usize = 1 + m.kids_of(b).len()
+        try m->spend(cost)
+        let range: core::Interval = ix.interval(b)
+        var need = false
+        for x in needs {
+            if x.enter == range.enter {
+                need = true
+                break
+            }
+        }
+        let dirty: bool = !m.alive_at(t, b, 2)
+        let before: usize = places.len()
+        if !need {
+            for child in m.kids_of(b) {
+                if !memory_used_below(needs, ix.interval(child)) {
+                    continue
+                }
+                if m.alive_at(t, child, 1) && !ix.header(child) {
+                    continue
+                }
+                if !dirty && ix.preds(child).len() != 1 && memory_entered(g, ix, b, child) {
+                    places->push(MemPlace{ block: b, to: child })
+                } else {
+                    need = true
+                }
+            }
+        }
+        if need {
+            if b == c {
+                return
+            }
+            places->keep_first(before)
+            places->push(MemPlace{ block: b, .. })
+            continue
+        }
+        for child in m.kids_of(b) {
+            if (
+                memory_used_below(needs, ix.interval(child))
+                && m.alive_at(t, child, 1)
+                && !ix.header(child)
+            ) {
+                stack->push(child)
+            }
+        }
+    }
+    m.acts[track.inst] = MemAct.Sunk{ track: t }
+    var whole = false
+    for at in places {
+        let range: core::Interval = ix.interval(at.to ?? at.block)
+        let lanes: ?List<MemLane> = m.lanes_below(g, ix, needs, range, track.bytes)
+        let start: usize = m.lanes.len()
+        if lanes != null {
+            m.lanes->append(lanes[0..])
+        }
+        m.sinks->push(MemSink{ at: at, track: t, start: start, end: m.lanes.len() })
+        m.tracks[t].sinks += 1
+        if m.sunk_at.len() == 0 {
+            m.sunk_at = List<bool>.filled(g.block_rows().len(), false)
+        }
+        m.sunk_at[usize(at.block.index)] = true
+        if lanes == null {
+            whole = true
+            continue
+        }
+        counts.lanes += u32(lanes.len())
+        for x in memory_below(needs, range) {
+            let lane: ?MemLane = memory_lane(g, ix, x.at)
+            if lane == null {
+                panic("missing moved load")
+            }
+            let j: ?usize = lanes[0..].index_of(lane)
+            if j == null {
+                panic("missing moved lane")
+            }
+            m.acts[x.at] = MemAct.Lane{ k: start + j }
+        }
+    }
+    if whole {
+        counts.sunk += 1
+    }
+}
+
+fn memory_lane(g: Graph, ix: Index, i: usize) ?MemLane {
+    let row: Inst = g.inst_rows()[i]
+    let op: Op = row.op
+    match op {
+        Op.Load => {
+            let offset: ?u64 = ix.slot_offset(g, op.pointer)
+            if offset == null {
+                return null
+            }
+            return MemLane{ offset: u32(offset), ty: g.lane(result_of(row)) }
+        }
+        _ => return null
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.lanesBelow
+fn (m: MemoryPass).lanes_below(
+    g: Graph,
+    ix: Index,
+    needs: []MemNeed,
+    range: core::Interval,
+    bytes: u32,
+) ?List<MemLane> {
+    var lanes = List<MemLane>.new()
+    var covered: u32 = 0
+    for x in memory_below(needs, range) {
+        if x.at == MEMORY_NONE {
+            return null
+        }
+        let lane: ?MemLane = memory_lane(g, ix, x.at)
+        if lane == null || m.pinned[usize(result_of(g.inst_rows()[x.at]).index)] {
+            return null
+        }
+        if !lanes[0..].contains(lane) {
+            if lanes.len() == 8 {
+                return null
+            }
+            lanes->push(lane)
+            covered += lane.ty.bytes()
+        }
+    }
+    if covered * 2 > bytes {
+        return null
+    }
+    return lanes
+}
+
+// A candidate's writes are roots only if something reads that slot.
+// zig: src/core/opt/memory.zig:Memory.mark
+fn (m: mut MemoryPass)->mark(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    counts: mut MemoryCounts,
+) List<bool> {
+    var l = MemLive{
+        insts: List<bool>.filled(g.inst_rows().len(), false),
+        values: List<bool>.filled(g.lane_rows().len(), false),
+        read: List<bool>.filled(g.slot_rows().len(), false),
+        first: List<usize>.filled(g.slot_rows().len(), MEMORY_NONE),
+        next: List<usize>.filled(g.inst_rows().len(), MEMORY_NONE),
+        ..
+    }
+    for b in ix.rpo() {
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        for i in usize(run.start)..<run.end() {
+            let inst: Inst = g.inst_rows()[i]
+            let op: Op = inst.op
+            let slot: ?u32
+            match op {
+                Op.Store => slot = ix.slot_root(op.pointer)
+                Op.MemCopy => slot = ix.slot_root(op.dest)
+                Op.MemFill => slot = ix.slot_root(op.dest)
+                Op.Lifetime => slot = op.slot.index
+                Op.Load => {
+                    let bytes: u32 = g.lane(result_of(inst)).bytes()
+                    if (
+                        ix.slot_root(op.pointer) == null
+                        && !m.within(m.root(g, ix, op.pointer), bytes)
+                        && !ix.in_static(g, p, op.pointer, bytes)
+                    ) {
+                        l.work->push(i)
+                    }
+                    continue
+                }
+                _ => {
+                    if p.effect_of(op) == Effect.Call {
+                        l.work->push(i)
+                    }
+                    continue
+                }
+            }
+            if slot != null && m.candidate[usize(slot)] {
+                l.next[i] = l.first[usize(slot)]
+                l.first[usize(slot)] = i
+            } else {
+                l.work->push(i)
+            }
+        }
+        l.operands->clear()
+        p.term_uses(g.term_at(l.block(b)), mut l.operands)
+        for k in 0..<l.operands.len() {
+            let v: ValueId = l.operands[k]
+            l->value(m, g, ix, v)
+        }
+    }
+    for item in g.item_rows() {
+        l->value(m, g, ix, item.pointer)
+        let backing: Backing = item.backing
+        match backing {
+            Backing.Descriptor => l->value(m, g, ix, backing.base)
+            _ => {}
+        }
+    }
+    for let i = l.work->pop() {
+        l->inst(mut m, g, p, ix, i)
+    }
+    var keep = List<bool>.filled(g.slot_rows().len(), false)
+    for b in ix.rpo() {
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        for i in usize(run.start)..<run.end() {
+            let op: Op = g.inst_rows()[i].op
+            match op {
+                Op.SlotAddr => {
+                    if l.insts[i] {
+                        keep[usize(op.slot.index)] = true
+                    }
+                }
+                Op.Lifetime => {
+                    if l.insts[i] {
+                        keep[usize(op.slot.index)] = true
+                    }
+                }
+                Op.Store, Op.MemCopy, Op.MemFill => {
+                    if !l.insts[i] {
+                        counts.dead += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for kept in keep {
+        if !kept {
+            counts.slots += 1
+        }
+    }
+    m.live = own l.insts
+    m.read_slots = own l.read
+    return keep
+}
+
+// zig: src/core/opt/memory.zig:Memory.emit
+fn (m: mut MemoryPass)->emit(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    inputs: u32,
+    keep: []bool,
+    out: mut Graph,
+) {
+    var w = core::Rewriter.start(mem::replace(mut out, Graph.new()), g, inputs, keep)
+    for b in ix.rpo() {
+        w->add_block(g, b, [])
+    }
+    for b in ix.rpo() {
+        if b != core::ENTRY {
+            w.g->begin(w.m.block(b))
+        }
+        let sunk: bool = m.sunk_at.len() != 0 && m.sunk_at[usize(b.index)]
+        if sunk {
+            for k in 0..<m.sinks.len() {
+                let x: MemSink = m.sinks[k]
+                if x.at.block == b && x.at.to == null {
+                    m->emit_sink(g, mut w, x)
+                }
+            }
+        }
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        for i in usize(run.start)..<run.end() {
+            if !m.live[i] {
+                continue
+            }
+            let inst: Inst = g.inst_rows()[i]
+            let op: Op = inst.op
+            let act: MemAct = m.acts[i]
+            match act {
+                MemAct.Keep => w->write(g, mut p, inst.result, op)
+                MemAct.Sunk => {}
+                MemAct.Lane => {
+                    let lane: ?ValueId = m.lane_values[act.k]
+                    if lane == null {
+                        panic("missing loaded lane")
+                    }
+                    w->bind(result_of(inst), lane)
+                }
+                MemAct.Recipe => {
+                    let dest: core::ValueId = w.m.value(copy_dest(op))
+                    for piece in m.pieces[act.start..<act.end] {
+                        let at: ValueId = offset_address(mut w.g, dest, piece.at)
+                        let what: Content = piece.what
+                        match what {
+                            Content.Value => {
+                                w.g->effect(Op.Store{ pointer: at, value: w.m.value(what.v) })
+                            }
+                            Content.Fill => {
+                                if what.byte == 0 {
+                                    memory_padding(mut w.g, dest, piece.at, piece.at + piece.bytes)
+                                } else {
+                                    let byte: core::ValueId = w.g->emit(
+                                        core::STATUS,
+                                        Op.Iconst{ bits: u64(what.byte) },
+                                    )
+                                    w.g->effect(
+                                        Op.MemFill{ dest: at, byte: byte, bytes: piece.bytes },
+                                    )
+                                }
+                            }
+                            Content.Copy => {
+                                let src: ValueId = offset_address(
+                                    mut w.g,
+                                    w.m.value(what.src),
+                                    what.delta,
+                                )
+                                w.g->effect(
+                                    Op.MemCopy{
+                                        dest: at,
+                                        source: src,
+                                        bytes: piece.bytes,
+                                        snapshot: false,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                MemAct.Value => {
+                    let value: core::ValueId = w.m.value(act.v)
+                    w->bind(result_of(inst), value)
+                }
+                MemAct.Part => {
+                    let r: ValueId = result_of(inst)
+                    let part: ValueId = extract_lane(
+                        mut w.g,
+                        w.m.value(act.v),
+                        g.lane(act.v),
+                        act.shift,
+                        g.lane(r),
+                    )
+                    w->bind(r, part)
+                }
+                MemAct.Bits => {
+                    let r: ValueId = result_of(inst)
+                    let ty: core::Lane = g.lane(r)
+                    let value: core::ValueId = w.g->emit(ty, memory_literal(ty, act.bits))
+                    w->bind(r, value)
+                }
+                MemAct.Args => {
+                    match op {
+                        Op.Call => {
+                            var c: core::CallRow = p.call(op.call)
+                            var args = List<ValueId>.new()
+                            for arg in p.values(c.args) {
+                                args->push(w.m.value(arg))
+                            }
+                            for sent in m.passed[act.start..<act.end] {
+                                args[sent.lane] = offset_address(
+                                    mut w.g,
+                                    w.m.value(sent.src),
+                                    sent.delta,
+                                )
+                            }
+                            c.args = p->add_values(args[0..])
+                            let call: Op = p->map_op(Op.Call{ call: p->add_call(c) }, MemSame{})
+                            let r: ?ValueId = inst.result
+                            if r != null {
+                                let value: core::ValueId = w.g->emit(g.lane(r), call)
+                                w->bind(r, value)
+                            } else {
+                                w.g->effect(call)
+                            }
+                        }
+                        _ => panic("forwarded arguments without a call")
+                    }
+                }
+                MemAct.Source => {
+                    let pointer: ValueId = offset_address(mut w.g, w.m.value(act.src), act.delta)
+                    match op {
+                        Op.Load => {
+                            let r: ValueId = result_of(inst)
+                            let value: core::ValueId = w.g->emit(
+                                g.lane(r),
+                                Op.Load{ pointer: pointer },
+                            )
+                            w->bind(r, value)
+                        }
+                        Op.MemCopy => {
+                            w.g->effect(
+                                Op.MemCopy{
+                                    dest: w.m.value(op.dest),
+                                    source: pointer,
+                                    bytes: op.bytes,
+                                    snapshot: op.snapshot,
+                                },
+                            )
+                        }
+                        _ => panic("invalid forwarded source")
+                    }
+                }
+            }
+        }
+        let term: core::Term = g.term_at(b)
+        if sunk && m->end_into(g, mut p, mut w, b, term) {
+            continue
+        }
+        w->end(mut p, term, [])
+    }
+    out.* = (own w).finish(g, [], [])
+}
+
+fn copy_dest(op: Op) ValueId {
+    match op {
+        Op.MemCopy => return op.dest
+        _ => panic("expected a copy")
+    }
+}
+
+// zig: src/core/values.zig:zeroPadding
+fn memory_padding(g: mut Graph, base: ValueId, start: u32, end: u32) {
+    if end - start > 64 {
+        let at: ValueId = offset_address(mut g, base, start)
+        let zero: core::ValueId = g->emit(core::STATUS, Op.Iconst{ bits: 0 })
+        g->effect(Op.MemFill{ dest: at, byte: zero, bytes: end - start })
+        return
+    }
+    var pos: u32 = start
+    for pos < end {
+        for width in [u32(8), 4, 2, 1] {
+            if pos % width == 0 && end - pos >= width {
+                let at: ValueId = offset_address(mut g, base, pos)
+                let zero: core::ValueId = g->emit(unsigned_bytes(width), Op.Iconst{ bits: 0 })
+                g->effect(Op.Store{ pointer: at, value: zero })
+                pos += width
+                break
+            }
+        }
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.endInto
+fn (m: mut MemoryPass)->end_into(
+    g: Graph,
+    p: mut Payloads,
+    w: mut core::Rewriter,
+    b: BlockId,
+    term: Term,
+) bool {
+    let out: Term = p->map_term(term, w.m)
+    var edges = [2]?BlockId.filled(null)
+    var edged = false
+    for k in 0..<m.sinks.len() {
+        let x: MemSink = m.sinks[k]
+        let to: ?BlockId = x.at.to
+        if x.at.block != b || to == null {
+            continue
+        }
+        edged = true
+        match term {
+            Term.Jump => m->emit_sink(g, mut w, x)
+            Term.Branch => {
+                let side: usize
+                if term.yes == to {
+                    side = 0
+                } else {
+                    side = 1
+                }
+                if edges[side] == null {
+                    edges[side] = w.g->block([])
+                }
+            }
+            _ => panic("invalid sink edge")
+        }
+    }
+    if !edged {
+        return false
+    }
+    match out {
+        Term.Branch => {
+            w.g->end(
+                Term.Branch{ cond: out.cond, yes: edges[0] ?? out.yes, no: edges[1] ?? out.no },
+            )
+        }
+        _ => w.g->end(out)
+    }
+    match term {
+        Term.Branch => {
+            for side, to in [term.yes, term.no] {
+                let block: ?BlockId = edges[side]
+                if block == null {
+                    continue
+                }
+                w.g->begin(block)
+                for k in 0..<m.sinks.len() {
+                    let x: MemSink = m.sinks[k]
+                    if x.at.block == b && x.at.to == to {
+                        m->emit_sink(g, mut w, x)
+                    }
+                }
+                w.g->end(Term.Jump{ to: w.m.block(to), args: core::Run<ValueId>{ .. } })
+            }
+        }
+        _ => {}
+    }
+    return true
+}
+
+// zig: src/core/opt/memory.zig:Memory.emitSink
+fn (m: mut MemoryPass)->emit_sink(g: Graph, w: mut core::Rewriter, x: MemSink) {
+    let t: MemTrack = m.tracks[x.track]
+    if x.start == x.end {
+        if !m.live[t.inst] {
+            return
+        }
+        let op: Op = g.inst_rows()[t.inst].op
+        match op {
+            Op.MemCopy => {
+                let src: ValueId = offset_address(mut w.g, w.m.value(t.src), t.delta)
+                w.g->effect(
+                    Op.MemCopy{
+                        dest: w.m.value(op.dest),
+                        source: src,
+                        bytes: op.bytes,
+                        snapshot: op.snapshot,
+                    },
+                )
+            }
+            _ => panic("missing sunk copy")
+        }
+        return
+    }
+    for k in x.start..<x.end {
+        if !m.lane_live[k] {
+            continue
+        }
+        let lane: MemLane = m.lanes[k]
+        let src: ValueId = offset_address(mut w.g, w.m.value(t.src), t.delta + lane.offset)
+        m.lane_values[k] = w.g->emit(lane.ty, Op.Load{ pointer: src })
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.forwardArgs
+fn (m: mut MemoryPass)->forward_args(
+    g: Graph,
+    ix: Index,
+    i: usize,
+    args: []ValueId,
+    access: Access,
+    counts: mut MemoryCounts,
+) !MemoryLimit {
+    let start: usize = m.passed.len()
+    for lane, arg in args {
+        if !access.reads_arg(lane) {
+            continue
+        }
+        let at: MemRoot = m.root(g, ix, arg)
+        if !at.slot || !at.exact || at.offset != 0 {
+            continue
+        }
+        let size: u32 = g.slot_rows()[at.id].size
+        let e: ?MemEntry = try m->copy_of(at, size)
+        if e == null {
+            continue
+        }
+        let c: Content = e.what
+        match c {
+            Content.Copy => {
+                let inner = u32(at.offset - e.root.offset)
+                let from: MemRoot = c.root.at(inner)
+                let safe: bool
+                match access.memory {
+                    MemoryEffect.Read => safe = true
+                    MemoryEffect.Result => {
+                        safe = !m.may_alias(m.root(g, ix, args[0]), u32.MAX, from, size)
+                    }
+                    MemoryEffect.Unknown => safe = from.slot && m.privacy.slots[from.id]
+                }
+                if !safe {
+                    continue
+                }
+                m.passed->push(MemPassed{ lane: lane, src: c.src, delta: c.delta + inner })
+                counts.args += 1
+            }
+            _ => panic("expected a rereadable copy")
+        }
+    }
+    if m.passed.len() != start {
+        m.acts[i] = MemAct.Args{ start: start, end: m.passed.len() }
+    }
+}
+
+// zig: src/core/opt/memory.zig:Memory.copyOf
+fn (m: mut MemoryPass)->copy_of(at: MemRoot, bytes: u32) ?MemEntry!MemoryLimit {
+    if !at.exact {
+        return null
+    }
+    let cost: usize = m.entries.len() - m.floor
+    try m->spend(cost)
+    var k: usize = m.entries.len()
+    for k > m.floor {
+        k -= 1
+        let e: MemEntry = m.entries[k]
+        if e.dead || e.loaded || e.root.slot != at.slot || e.root.id != at.id {
+            continue
+        }
+        if at.offset >= e.root.offset + i64(e.bytes) || e.root.offset >= at.offset + i64(bytes) {
+            continue
+        }
+        let w: Content = e.what
+        match w {
+            Content.Copy => {
+                if (
+                    w.reread
+                    && e.root.offset <= at.offset
+                    && at.offset + i64(bytes) <= e.root.offset + i64(e.bytes)
+                ) {
+                    return e
+                }
+            }
+            _ => {}
+        }
+        return null
+    }
+    return null
+}
+
+struct MemKey implements std::Equality, std::Hash {
+    tag: u8,
+    ty: Lane,
+    x: u64,
+    y: usize = 0,
+}
+
+// zig: src/core/opt/memory.zig:numbering
+fn numbering(g: Graph, ix: Index) List<usize> {
+    var canon = List<usize>.new()
+    for k in 0..<g.lane_rows().len() {
+        canon->push(k)
+    }
+    var table = Map<MemKey, usize>.new()
+    for b in ix.rpo() {
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        for inst in g.inst_rows()[usize(run.start)..<run.end()] {
+            let r: ?ValueId = inst.result
+            if r == null {
+                continue
+            }
+            let ty: core::Lane = g.lane(r)
+            let op: Op = inst.op
+            let key: MemKey
+            match op {
+                Op.Iconst => key = MemKey{ tag: 1, ty: ty, x: op.bits, .. }
+                Op.PtrAdd => {
+                    key = MemKey{
+                        tag: 2,
+                        ty: ty,
+                        x: u64(canon[usize(op.pair[0].index)]),
+                        y: canon[usize(op.pair[1].index)],
+                    }
+                }
+                Op.Arithmetic => {
+                    var l: usize = canon[usize(op.pair[0].index)]
+                    var o: usize = canon[usize(op.pair[1].index)]
+                    match op.kind {
+                        Arithmetic.Add,
+                        Arithmetic.Mul,
+                        Arithmetic.BitAnd,
+                        Arithmetic.BitOr,
+                        Arithmetic.BitXor => {
+                            if l > o {
+                                mem::swap(mut l, mut o)
+                            }
+                        }
+                        _ => {}
+                    }
+                    key = MemKey{ tag: memory_arith(op.kind), ty: ty, x: u64(l), y: o }
+                }
+                Op.Convert => {
+                    key = MemKey{ tag: 4, ty: ty, x: u64(canon[usize(op.value.index)]), .. }
+                }
+                _ => continue
+            }
+            let prev: ?usize = table.get(key)
+            if prev != null {
+                canon[usize(r.index)] = prev
+            } else {
+                table->put(key, usize(r.index))
+            }
+        }
+    }
+    return canon
+}
+
+fn memory_arith(kind: Arithmetic) u8 {
+    match kind {
+        Arithmetic.Add => return 5
+        Arithmetic.Sub => return 6
+        Arithmetic.Mul => return 7
+        Arithmetic.BitAnd => return 8
+        Arithmetic.BitOr => return 9
+        Arithmetic.BitXor => return 10
+        Arithmetic.Div => return 11
+        Arithmetic.Rem => return 12
+        Arithmetic.Shl => return 13
+        Arithmetic.Shr => return 14
+        Arithmetic.Rotl => return 15
+        Arithmetic.Rotr => return 16
+    }
+}
+
+// zig: src/core/opt/memory.zig:soleCopies
+fn sole_copies(g: Graph, ix: Index) List<usize> {
+    var sole = List<usize>.filled(g.slot_rows().len(), MEMORY_NONE)
+    var writes = List<usize>.filled(g.slot_rows().len(), 0)
+    for b in ix.rpo() {
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        for i in usize(run.start)..<run.end() {
+            let op: Op = g.inst_rows()[i].op
+            let dest: ValueId
+            match op {
+                Op.Store => dest = op.pointer
+                Op.MemFill => dest = op.dest
+                Op.MemCopy => dest = op.dest
+                Op.Lifetime => {
+                    writes[usize(op.slot.index)] = 2
+                    continue
+                }
+                _ => continue
+            }
+            let slot: ?u32 = ix.slot_root(dest)
+            if slot == null {
+                continue
+            }
+            let k = usize(slot)
+            writes[k] += 1
+            match op {
+                Op.MemCopy => {
+                    if (
+                        ix.slot_offset(g, op.dest) == 0
+                        && op.bytes == g.slot_rows()[k].size
+                        && ix.slot_root(op.source) != slot
+                    ) {
+                        sole[k] = i
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for item in g.item_rows() {
+        let slot: ?u32 = ix.slot_root(item.pointer)
+        if slot != null {
+            writes[usize(slot)] = 2
+        }
+        let backing: Backing = item.backing
+        match backing {
+            Backing.Descriptor => {
+                let base: ?u32 = ix.slot_root(backing.base)
+                if base != null {
+                    writes[usize(base)] = 2
+                }
+            }
+            _ => {}
+        }
+    }
+    for k, s in g.slot_rows() {
+        if writes[k] != 1 || s.exposed {
+            sole[k] = MEMORY_NONE
+        }
+    }
+    return sole
+}
+
+// zig: src/core/opt/memory.zig:literal
+fn memory_literal(ty: Lane, bits: u64) Op {
+    return lane_literal(ty, bits)
+}
+
+// zig: src/core/opt/memory.zig:fillBits
+fn fill_bits(ty: Lane, byte: u8) ?u64 {
+    let bits: u64 = (u64(byte) * 0x0101010101010101) & ty.mask()
+    if (ty == Lane.Ptr && bits != 0) || (ty == Lane.Bool && bits > 1) {
+        return null
+    }
+    return bits
+}
+
+struct MemLive {
+    insts: List<bool>,
+    values: List<bool>,
+    read: List<bool>,
+    first: List<usize>,
+    next: List<usize>,
+    work: List<usize> = List<usize>.new(),
+    operands: List<ValueId> = List<ValueId>.new(),
+}
+
+// zig: src/core/opt/memory.zig:Live.value
+fn (l: mut MemLive)->value(m: MemoryPass, g: Graph, ix: Index, v: ValueId) ValueId {
+    let slot: ?u32 = ix.slot_root(v)
+    if slot != null && m.candidate[usize(slot)] && !l.read[usize(slot)] {
+        l.read[usize(slot)] = true
+        var k: usize = l.first[usize(slot)]
+        for k != MEMORY_NONE {
+            l.work->push(k)
+            k = l.next[k]
+        }
+    }
+    l->address(g, ix, v)
+    return v
+}
+
+// zig: src/core/opt/memory.zig:Live.block
+fn (_: MemLive).block(b: BlockId) BlockId {
+    return b
+}
+
+// zig: src/core/opt/memory.zig:Live.address
+fn (l: mut MemLive)->address(g: Graph, ix: Index, v: ValueId) {
+    if l.values[usize(v.index)] {
+        return
+    }
+    l.values[usize(v.index)] = true
+    let d: ?core::Id<core::InstKey> = ix.defining_inst(g, v)
+    if d != null {
+        l.work->push(usize(d.index))
+    }
+}
+
+// zig: src/core/opt/memory.zig:Live.inst
+fn (l: mut MemLive)->inst(m: mut MemoryPass, g: Graph, p: Payloads, ix: Index, i: usize) {
+    if l.insts[i] {
+        return
+    }
+    l.insts[i] = true
+    let op: Op = g.inst_rows()[i].op
+    let act: MemAct = m.acts[i]
+    match act {
+        MemAct.Keep => {
+            match op {
+                Op.Store => {
+                    l->address(g, ix, op.pointer)
+                    l->value(m, g, ix, op.value)
+                }
+                Op.MemCopy => {
+                    l->address(g, ix, op.dest)
+                    l->value(m, g, ix, op.source)
+                }
+                Op.MemFill => {
+                    l->address(g, ix, op.dest)
+                    l->value(m, g, ix, op.byte)
+                }
+                Op.Lifetime => {}
+                _ => {
+                    l.operands->clear()
+                    p.op_uses(op, mut l.operands)
+                    for j in 0..<l.operands.len() {
+                        let v: ValueId = l.operands[j]
+                        l->value(m, g, ix, v)
+                    }
+                }
+            }
+        }
+        MemAct.Value => l->value(m, g, ix, act.v)
+        MemAct.Part => l->value(m, g, ix, act.v)
+        MemAct.Bits => {}
+        MemAct.Args => {
+            match op {
+                Op.Call => {
+                    for lane, arg in p.values(p.call(op.call).args) {
+                        l->value(m, g, ix, m.passed_value(act, lane, arg))
+                    }
+                }
+                _ => panic("expected a call")
+            }
+        }
+        MemAct.Source => {
+            l->value(m, g, ix, act.src)
+            match op {
+                Op.MemCopy => l->address(g, ix, op.dest)
+                _ => {}
+            }
+        }
+        MemAct.Recipe => {
+            l->address(g, ix, copy_dest(op))
+            for piece in m.pieces[act.start..<act.end] {
+                let w: Content = piece.what
+                match w {
+                    Content.Value => l->value(m, g, ix, w.v)
+                    Content.Copy => l->value(m, g, ix, w.src)
+                    Content.Fill => {}
+                }
+            }
+        }
+        MemAct.Sunk => {
+            l->address(g, ix, copy_dest(op))
+            l->value(m, g, ix, m.tracks[act.track].src)
+        }
+        MemAct.Lane => {
+            m.lane_live[act.k] = true
+            l->value(m, g, ix, m.tracks[m.lane_track[act.k]].src)
+        }
+    }
+}
+
+// zig: src/core/opt/memory.zig:below
+fn memory_below(needs: []MemNeed, range: core::Interval) []MemNeed in needs {
+    let lo: usize = first_need(needs, range.enter)
+    var hi: usize = lo
+    for hi < needs.len() && needs[hi].enter <= range.leave {
+        hi += 1
+    }
+    return needs[lo..<hi]
+}
+
+// zig: src/core/opt/memory.zig:usedBelow
+fn memory_used_below(needs: []MemNeed, range: core::Interval) bool {
+    let lo: usize = first_need(needs, range.enter)
+    return lo < needs.len() && needs[lo].enter <= range.leave
+}
+
+// zig: src/core/opt/memory.zig:firstNeed
+fn first_need(needs: []MemNeed, enter: u32) usize {
+    var lo: usize = 0
+    var hi: usize = needs.len()
+    for lo < hi {
+        let mid: usize = (lo + hi) / 2
+        if needs[mid].enter < enter {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// zig: src/core/opt/memory.zig:entered
+fn memory_entered(g: Graph, ix: Index, b: BlockId, child: BlockId) bool {
+    match g.term_at(b) {
+        Term.Jump, Term.Branch => {}
+        _ => return false
+    }
+    var count: u32 = 0
+    for pred in ix.preds(child) {
+        if pred == b {
+            count += 1
+        } else if ix.reachable(pred) && !ix.dominates(child, pred) {
+            return false
+        }
+    }
+    return count == 1
+}
+
+struct MemScan {
+    track_of: List<usize>,
+    needs: List<MemNeed> = List<MemNeed>.new(),
+    enter: u32 = 0,
+    block: BlockId = core::ENTRY,
+    at: usize = 0,
+}
+
+// zig: src/core/opt/memory.zig:NeedScan.use
+fn (s: mut MemScan)->use(ix: Index, v: ValueId) {
+    let slot: ?u32 = ix.slot_root(v)
+    if slot == null || s.track_of[usize(slot)] == MEMORY_NONE {
+        return
+    }
+    s.needs->push(
+        MemNeed{ track: s.track_of[usize(slot)], enter: s.enter, at: s.at, block: s.block },
+    )
+}
+
+// zig: src/core/opt/memory.zig:NeedScan.value
+fn (s: mut MemScan)->value(ix: Index, v: ValueId) ValueId {
+    s->use(ix, v)
+    return v
+}
+
+// zig: src/core/opt/memory.zig:NeedScan.block
+fn (_: MemScan).same_block(b: BlockId) BlockId {
+    return b
+}
+
+// Forwarded arguments already name output values.
+struct MemSame implements core::Remap {}
+
+// zig: src/core/opt/memory.zig:Same.value
+fn (_: MemSame).value(v: ValueId) ValueId {
+    return v
+}
+
+// zig: src/core/opt/memory.zig:Same.block
+fn (_: MemSame).block(b: BlockId) BlockId {
+    return b
+}
+
+// Both the result-home escape check and the deep-input check ask whether
+// an operand belongs to a set of derived addresses. The former uses the
+// slice query directly; the latter accumulates hits over the entire body.
+struct MemoryBased {
+    found: bool = false,
+}
+
+// zig: src/core/opt/memory.zig:Based.value
+fn (c: mut MemoryBased)->value(based: []bool, v: ValueId) ValueId {
+    if based[usize(v.index)] {
+        c.found = true
+    }
+    return v
+}
+
+// zig: src/core/opt/memory.zig:Based.block
+fn (_: MemoryBased).block(b: BlockId) BlockId {
+    return b
+}
+
+struct MemoryDeep {
+    based: MemoryBased = MemoryBased{ .. },
+}
+
+// zig: src/core/opt/memory.zig:Deep.value
+fn (d: mut MemoryDeep)->value(deep: []bool, v: ValueId) ValueId {
+    return d.based->value(deep, v)
+}
+
+// zig: src/core/opt/memory.zig:Deep.block
+fn (d: MemoryDeep).block(b: BlockId) BlockId {
+    return d.based.block(b)
 }

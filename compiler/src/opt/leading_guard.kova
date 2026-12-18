@@ -1,0 +1,424 @@
+//! A cheap entry path for a large callee. The fallback repeats the tests
+//! in the original function, with the original arguments.
+import kova_selfhost::checked
+import kova_selfhost::core
+
+// Keep just the readable byte extent of each formal across lowering.
+// A scalar is eligible but can't be the base of a read.
+pub fn guard_formals(m: checked::Module, f: checked::Function) ?List<u32> {
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if at == null {
+        return null
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(at)
+    let sig: checked::Signature = rows.template(facts.template).signature
+    var types = core::Types.new()
+    var sizes = List<u32>.new()
+    for k in 0..<sig.formals.len {
+        let id = checked::OccId{ index: sig.formals.start + k + 1 }
+        let ty: ?checked::ValueRow = rows.value(facts, id)
+        if (
+            ty == null
+            || ty.mode == checked::Mode.Callback
+            || ty.mode == checked::Mode.ItemRun
+            || guard_drop(m, ty.source, ty.mode)
+        ) {
+            return null
+        }
+        let mode: checked::Mode
+        if ty.mode == checked::Mode.WritePlaceSuccess && !ty.source.is_union() {
+            mode = checked::Mode.WritePlace
+        } else {
+            mode = ty.mode
+        }
+        let layout: ?core::Layout = types->layout(m, ty.source, mode)
+        var size: u32 = 0
+        match layout {
+            null => return null
+            core::Layout.Address => {
+                if layout.stored != ty.source {
+                    return null
+                }
+                let inner: ?core::Layout = types->layout(m, layout.stored, checked::Mode.Value)
+                if inner != null {
+                    size = inner.extent().size
+                }
+            }
+            core::Layout.Object => size = layout.extent.size
+            _ => {}
+        }
+        sizes->push(size)
+    }
+    return sizes
+}
+
+fn guard_drop(m: checked::Module, source: checked::Type, mode: checked::Mode) bool {
+    match mode {
+        checked::Mode.ReadPlace, checked::Mode.WritePlace, checked::Mode.GroupHandle => return false
+        _ => {}
+    }
+    let ty: checked::Type = source.base()
+    if ty.is_union() {
+        return (
+            guard_drop(m, ty.union_error(), checked::Mode.Value)
+            || guard_drop(m, ty.union_value(), mode)
+        )
+    }
+    if mode != checked::Mode.Value {
+        return false
+    }
+    let decl: ?checked::TypeDecl = core::declaration(m, ty)
+    return ty == checked::STRING || (decl != null && decl.slice == null && decl.needs_drop)
+}
+
+struct GuardPrefix implements core::Remap {
+    // Formal count, excluding the implicit trailing context.
+    inputs: u32,
+    scanned: u32 = 0,
+    blocks: List<BlockId> = List<BlockId>.new(),
+    needed: List<ValueId> = List<ValueId>.new(),
+    mapped: List<ValueId> = List<ValueId>.new(),
+    fallback: BlockId = core::ENTRY,
+}
+
+// zig: src/core/opt/leading_guard.zig:build
+pub fn leading_guard(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: core::Index,
+    callee: u32,
+    sig: core::Signature,
+    foreign: bool,
+    formals: []u32,
+) ?core::Graph {
+    if (
+        foreign
+        || g.traced()
+        || g.sanitizer != core::Sanitizer.None
+        || sig.result == Lane.Ptr
+        || usize(sig.inputs) != formals.len() + 1
+    ) {
+        return null
+    }
+    match g.term_at(core::ENTRY) {
+        Term.Branch => {}
+        _ => return null
+    }
+    var prefix = GuardPrefix{ inputs: sig.inputs - 1, .. }
+    if !prefix->add(g, ix, formals, core::ENTRY) {
+        return null
+    }
+    var at: usize = 0
+    var slow = false
+    var cheap = false
+    for at < prefix.blocks.len() {
+        let b: BlockId = prefix.blocks[at]
+        at += 1
+        let term: Term = g.term_at(b)
+        match term {
+            Term.Ret => cheap = true
+            _ => {}
+        }
+        var k: u32 = 0
+        for let to = p.successor(term, k) {
+            k += 1
+            if rank_of(ix, to) <= rank_of(ix, b) {
+                return null
+            }
+            if prefix.blocks[0..].contains(to) {
+                continue
+            }
+            if !prefix->add(g, ix, formals, to) {
+                slow = true
+            }
+        }
+    }
+    if !cheap || !slow {
+        return null
+    }
+    for i in 0..<prefix.blocks.len() {
+        let term: Term = g.term_at(prefix.blocks[i])
+        match term {
+            Term.Branch => {
+                if !prefix->need(g, p, ix, term.cond, false) {
+                    return null
+                }
+            }
+            Term.Ret => {
+                let v: ?ValueId = term.value
+                if v != null && !prefix->need(g, p, ix, v, false) {
+                    return null
+                }
+            }
+            Term.Jump => {}
+            _ => panic("invalid guard exit")
+        }
+    }
+    return prefix->emit(g, mut p, ix, callee, sig.result)
+}
+
+struct GuardRoot {
+    base: ValueId,
+    offset: u64,
+}
+
+// zig: src/core/opt/leading_guard.zig:Prefix.root
+fn guard_root(g: Graph, ix: Index, pointer: ValueId) ?GuardRoot {
+    var base: ValueId = pointer
+    var offset: u64 = 0
+    for _ in 0..<8 {
+        let op: ?Op = ix.op(g, base)
+        match op {
+            Op.PtrAdd => {
+                let n: ?u64 = ix.constant(g, op.pair[1])
+                if n == null || n > u64.MAX - offset {
+                    return null
+                }
+                offset += n
+                base = op.pair[0]
+            }
+            null, _ => return GuardRoot{ base: base, offset: offset }
+        }
+    }
+    return null
+}
+
+// zig: src/core/opt/leading_guard.zig:Prefix.formalRead
+fn formal_read(g: Graph, ix: Index, formals: []u32, pointer: ValueId, lane: Lane) bool {
+    if lane == Lane.Ptr {
+        return false
+    }
+    let addr: ?GuardRoot = guard_root(g, ix, pointer)
+    if addr == null || usize(addr.base.index) >= formals.len() {
+        return false
+    }
+    let extent = u64(formals[usize(addr.base.index)])
+    return addr.offset <= extent && u64(lane.bytes()) <= extent - addr.offset
+}
+
+// zig: src/core/opt/leading_guard.zig:Prefix.add
+fn (s: mut GuardPrefix)->add(g: Graph, ix: Index, formals: []u32, b: BlockId) bool {
+    let basic: Basic = g.basic(b)
+    if s.blocks.len() == 8 || basic.params.count != 0 {
+        return false
+    }
+    let term: Term = g.term_at(b)
+    match term {
+        Term.Branch, Term.Ret => {}
+        Term.Jump => {
+            if term.args.count != 0 {
+                return false
+            }
+        }
+        _ => return false
+    }
+    for inst in g.inst_rows()[usize(basic.insts.start)..<basic.insts.end()] {
+        if s.scanned == 64 {
+            return false
+        }
+        s.scanned += 1
+        let op: Op = inst.op
+        match op {
+            Op.Load => {
+                if !formal_read(g, ix, formals, op.pointer, g.lane(result_of(inst))) {
+                    return false
+                }
+            }
+            Op.Store => {
+                let addr: ?GuardRoot = guard_root(g, ix, op.pointer)
+                if addr == null {
+                    return false
+                }
+                let base: ?Op = ix.op(g, addr.base)
+                match base {
+                    Op.SlotAddr => {
+                        let size = u64(g.slot_rows()[usize(base.slot.index)].size)
+                        if (
+                            addr.offset > size || u64(g.lane(op.value).bytes()) > size - addr.offset
+                        ) {
+                            return false
+                        }
+                    }
+                    null, _ => return false
+                }
+            }
+            Op.Lifetime => {}
+            _ => {
+                if !guard_check_free(op) {
+                    return false
+                }
+            }
+        }
+    }
+    s.blocks->push(b)
+    return true
+}
+
+// zig: src/core/opt/leading_guard.zig:Prefix.need
+fn (s: mut GuardPrefix)->need(g: Graph, p: Payloads, ix: Index, v: ValueId, address: bool) bool {
+    let pointer: bool = g.lane(v) == Lane.Ptr
+    if pointer && !address {
+        return false
+    }
+    if v.index < s.inputs || s.needed[0..].contains(v) {
+        return true
+    }
+    let def: ?Def = ix.definition(v)
+    let op: ?Op = ix.op(g, v)
+    if (
+        def == null
+        || op == null
+        || !s.blocks[0..].contains(guard_identity(def.block))
+        || s.needed.len() == 8
+    ) {
+        return false
+    }
+    var path = false
+    match op {
+        Op.PtrAdd => path = true
+        _ => {
+            if pointer {
+                return false
+            }
+        }
+    }
+    match op {
+        Op.Load => path = true
+        _ => {}
+    }
+    s.needed->push(v)
+    var operands = List<ValueId>.new()
+    p.op_uses(op, mut operands)
+    for operand in operands {
+        if !s->need_value(g, p, ix, operand, path) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: src/core/opt/leading_guard.zig:Need.value
+fn (s: mut GuardPrefix)->need_value(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    v: ValueId,
+    address: bool,
+) bool {
+    return s->need(g, p, ix, v, address)
+}
+
+// zig: src/core/opt/leading_guard.zig:Need.block
+fn guard_identity(b: BlockId) BlockId {
+    return b
+}
+
+// zig: src/core/opt/leading_guard.zig:Prefix.value
+fn (s: GuardPrefix).value(v: ValueId) ValueId {
+    if v.index < s.inputs {
+        return v
+    }
+    let i: ?usize = s.needed[0..].index_of(v)
+    if i == null {
+        panic("missing guard operand")
+    }
+    return s.mapped[i]
+}
+
+// zig: src/core/opt/leading_guard.zig:Prefix.block
+fn (s: GuardPrefix).block(b: BlockId) BlockId {
+    let i: ?usize = s.blocks[0..].index_of(b)
+    if i == null {
+        return s.fallback
+    }
+    return BlockId{ index: u32(i) }
+}
+
+// zig: src/core/opt/leading_guard.zig:old.less
+fn guard_less(ix: Index, l: BlockId, r: BlockId) bool {
+    return rank_of(ix, l) < rank_of(ix, r)
+}
+
+// zig: src/core/opt/leading_guard.zig:Prefix.emit
+fn (s: mut GuardPrefix)->emit(
+    old: Graph,
+    p: mut Payloads,
+    ix: Index,
+    callee: u32,
+    result: ?Lane,
+) Graph {
+    var g = Graph.new()
+    g->start(old.lane_rows()[0..<(usize(s.inputs) + 1)])
+    g.checked = old.checked
+    for k in 1..<s.blocks.len() {
+        let b: BlockId = s.blocks[k]
+        var j: usize = k
+        for j > 0 && guard_less(ix, b, s.blocks[j - 1]) {
+            s.blocks[j] = s.blocks[j - 1]
+            j -= 1
+        }
+        s.blocks[j] = b
+        g->block([])
+    }
+    s.fallback = g->block([])
+    s.mapped = List<ValueId>.filled(s.needed.len(), ValueId{ index: 0 })
+    for b in s.blocks {
+        if b != core::ENTRY {
+            g->begin(s.block(b))
+        }
+        let basic: Basic = old.basic(b)
+        for inst in old.inst_rows()[usize(basic.insts.start)..<basic.insts.end()] {
+            let v: ?ValueId = inst.result
+            if v == null {
+                continue
+            }
+            let i: ?usize = s.needed[0..].index_of(v)
+            if i != null {
+                s.mapped[i] = g->emit(old.lane(v), inst.op.map_inline(s))
+            }
+        }
+        g->end(p->map_term(old.term_at(b), s))
+    }
+    g->begin(s.fallback)
+    var args = List<ValueId>.new()
+    for k in 0..<s.inputs {
+        args->push(ValueId{ index: k })
+    }
+    let run: core::Run<ValueId> = p->add_values(args[0..])
+    let call = Op.Call{ call: p->add_call(core::CallRow{ callee: callee, args: run, .. }) }
+    if result != null {
+        let value: ValueId = g->emit(result, call)
+        g->end(Term.Ret{ value: value })
+    } else {
+        g->effect(call)
+        g->end(Term.Ret{ value: null })
+    }
+    return g
+}
+
+// zig: src/core/opt/leading_guard.zig:checkFree
+fn guard_check_free(op: Op) bool {
+    match op {
+        Op.Iconst,
+        Op.Fconst,
+        Op.Pnull,
+        Op.SlotAddr,
+        Op.PtrAdd,
+        Op.Compare,
+        Op.Convert,
+        Op.Bitcast,
+        Op.Select => return true
+        Op.NumericConvert => return op.checked_at == null
+        Op.Arithmetic => {
+            if op.checked_at != null || op.overflow_at != null {
+                return false
+            }
+            match op.kind {
+                Arithmetic.Div, Arithmetic.Rem, Arithmetic.Shl, Arithmetic.Shr => return false
+                _ => return true
+            }
+        }
+        _ => return false
+    }
+}
