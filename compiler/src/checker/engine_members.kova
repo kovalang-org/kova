@@ -421,12 +421,134 @@ pub fn (c: mut Engine)->engine_read_piece_fix(e: ast::ExprRef) bool!BodyError {
 
 // zig: members.zig:sliceBounds
 pub fn (c: mut Engine)->engine_slice_bounds(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: usize,
-    _: bool,
+    e: ast::ExprRef,
+    t: checked::Type,
+    mark: usize,
+    place: bool,
 ) ?[2]?checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:sliceBounds")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let x: ast::ExprKind = node.kind
+    match x {
+        ast::ExprKind.Slice => {
+            if x.colon != null {
+                let text: String = try c->engine_colon_slice_text(e, place)
+                try c->engine_report_edit(
+                    x.colon,
+                    "slice-colon",
+                    "there is no `:` in a slice: a range in brackets is written `a..<b`, with `a..` to the end and `..<b` from the start",
+                    EngineEdit.of(node, own text),
+                )
+            }
+            let text: String = try c->engine_text(x.object)
+            var ok: bool = t != checked::ERR
+            if ok && t.is_optional() {
+                try c->engine_optional_use(
+                    x.object,
+                    t,
+                    "it can't be sliced",
+                    ["slice `", "[…]`"],
+                    true,
+                )
+                ok = false
+            } else if ok && t != checked::STRING && c.input.types.run_items(t) == null {
+                let fix: String
+                if try c->engine_map_of(t) != null {
+                    fix = "a map has no order of positions to slice: read a value by its key, `${text}.at(k)`, or walk them all, `for e in ${text}.entries() {`"
+                } else if c.input.types.engine_handle_map_item(t) != null {
+                    fix = "a handle map has no order of positions to slice: read a value by its handle, `${text}.at(h)`, or walk them all, `for e in ${text}.entries() {`"
+                } else if c.engine_set_item(t) != null {
+                    fix = "a set has no order of positions to slice: loop over its items with `for x in ${text}.items() {`, or ask whether it holds one with `${text}.contains(x)`"
+                } else {
+                    let field: ?String = try c->engine_sliceable_field(t)
+                    if field != null {
+                        fix = "slice the field that holds them, as in `${text}.${field}[a..<b]`"
+                    } else {
+                        fix = "slice a list, a slice or a string"
+                    }
+                }
+                c->engine_report(
+                    x.open,
+                    "not-sliceable",
+                    "`${text}` is ${diag::an(c.engine_tn(t))}, and only a `String`, an array, a `List` and a slice can be sliced",
+                    own fix,
+                )
+                ok = false
+            }
+            let written: [2]?ast::ExprRef = [x.start, x.end]
+            var bounds: [2]?checked::ExprId = [null, null]
+            for i, b in written {
+                if b == null {
+                    continue
+                }
+                let v: checked::ExprId = try c->engine_expr(b, checked::USIZE)
+                let ty: checked::Type = c.out.expr(v).type
+                if ty == checked::ERR {
+                    ok = false
+                    continue
+                }
+                if ty == checked::USIZE {
+                    bounds[i] = v
+                    continue
+                }
+                ok = false
+                if ty.is_optional() && ty.item() == checked::USIZE {
+                    try c->engine_optional_use(
+                        b,
+                        ty,
+                        "it can't be a bound of a slice",
+                        ["write `", "`"],
+                        false,
+                    )
+                    continue
+                }
+                let fix: String
+                if ty.is_int() {
+                    fix = "convert it: `usize(${try c->engine_text(b)})`"
+                } else {
+                    fix = "give a `usize`, as in `${text}[0..<1]`"
+                }
+                let word: String = try c->engine_text(b)
+                c->engine_report(
+                    c.file.arena.expr(b).start,
+                    "type-mismatch",
+                    "a bound of a slice is a `usize`, and `${word}` is ${diag::an(c.engine_tn(ty))}",
+                    own fix,
+                )
+            }
+            if !ok {
+                return null
+            }
+            var later = List<ast::ExprRef>.new()
+            for b in written {
+                if b != null {
+                    later->push(b)
+                }
+            }
+            let by = EngineReaderKey.Index{
+                later: c.out->intern("a bound"),
+                why: c.out->intern("a slice is taken only once its bounds have been evaluated"),
+                operands: c.file.arena.operands->add(own later),
+            }
+            if try c->engine_later_use(e, try c.engine_given_read(x.object, t), mark, by) {
+                return null
+            }
+            return bounds
+        }
+        _ => panic("sliceBounds expects a slice expression")
+    }
+}
+
+// zig: types.zig:handleMapOf
+fn (types: TypeStore).engine_handle_map_item(t: checked::Type) ?checked::Type {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let r: TypeRow = types.row(i)
+    if r.param || types.row(r.decl(i)).name != "std::HandleMap" {
+        return null
+    }
+    return r.args[0]
 }
 
 // zig: members.zig:arraySlice
@@ -654,12 +776,116 @@ pub fn (c: mut Engine)->engine_indexable(
 
 // zig: members.zig:keyIndex
 pub fn (c: mut Engine)->engine_key_index(
-    _: ast::ExprRef,
-    _: u32,
-    _: checked::Type,
-    _: EngineIndexUse,
+    object: ast::ExprRef,
+    open: u32,
+    t: checked::Type,
+    use_: EngineIndexUse,
 ) bool!BodyError {
-    return c->unported("zig:members.zig:keyIndex")
+    let s: ?u32 = t.named_index()
+    if (
+        s == null
+        || c.input.types.run_items(t) != null
+        || try c->engine_find_attached(s, "at") == null
+    ) {
+        return false
+    }
+    let e: ast::ExprRef
+    let written: bool
+    let store: ?ast::Assign
+    match use_ {
+        EngineIndexUse.Read => {
+            e = use_.e
+            written = try c->engine_place_around(e) != null
+            store = null
+        }
+        EngineIndexUse.Store => {
+            e = use_.e
+            written = true
+            if use_.whole {
+                store = use_.assign
+            } else {
+                store = null
+            }
+        }
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let x: ast::ExprKind = node.kind
+    match x {
+        ast::ExprKind.Index => {
+            let handles: ?checked::Type = c.input.types.engine_handle_map_item(t)
+            let map: ?EngineTypesMapOfKey = try c->engine_map_of(t)
+            let m: String = c.engine_source(object)
+            let k: String = c.engine_source(x.index)
+            let text: String = try c->engine_text(object)
+            let key: String
+            if handles != null {
+                key = "handle"
+            } else {
+                key = "key"
+            }
+            let reason = "`${text}` is ${diag::an(c.engine_tn(t))}, and `[]` takes a position in an array, a slice or a `List`, never a ${key}"
+            if map != null && (c.ctx.diagnostic_trial || !try c->engine_can_check_repair()) {
+                let advice: String
+                if store != null {
+                    if store.op != null {
+                        advice = "use `->get` to update a writable entry, or `->put` to insert its first value"
+                    } else {
+                        advice = "use `->put` with a writable map and the map's key and value types"
+                    }
+                } else if written {
+                    advice = "use `->at` with a writable map and a key of the map's key type"
+                } else {
+                    advice = "use `.at` with a key of the map's key type to read a value in place"
+                }
+                c->engine_report(open, "key-index", own reason, own advice)
+                if !c.ctx.diagnostic_trial {
+                    try c->engine_arg_alone(x.index)
+                }
+                return true
+            }
+            let value: String
+            if handles != null || map != null {
+                value = "value"
+            } else {
+                value = "item"
+            }
+            let message = "${reason}: `${m}.at(${k})` reads the ${value} of one, and `${m}->at(${k})` changes it"
+            if map != null {
+                if store != null {
+                    try c->engine_map_store(e, open, map, reason, store)
+                } else {
+                    try c->engine_map_access(e, open, map, reason, message, written)
+                }
+                try c->engine_arg_alone(x.index)
+                return true
+            }
+            try c->engine_arg_alone(x.index)
+            let joint: String
+            if written {
+                joint = "->"
+            } else {
+                joint = "."
+            }
+            let tail: String
+            if store != null {
+                tail = ".*"
+            } else {
+                tail = ""
+            }
+            let edit: EngineEdit = EngineEdit.of(node, "${m}${joint}at(${k})${tail}")
+            if !written && handles != null {
+                let binding: ?EngineEdit = try c->engine_map_binding(e, handles, edit, false)
+                if binding != null {
+                    let fix: EngineFix = try c->fix_of(own binding)
+                    try c->engine_report_repair(open, "key-index", message, fix)
+                    return true
+                }
+            }
+            try c->engine_report_edit(open, "key-index", own message, own edit)
+            return true
+        }
+        _ => panic("keyIndex expects an index expression")
+    }
 }
 
 // zig: members.zig:mapBinding
@@ -1176,13 +1402,42 @@ pub fn (c: mut Engine)->engine_clone_bound_name(_: EngineCloneBlocker) String!Bo
 
 // zig: members.zig:cloneNeed
 pub fn (c: mut Engine)->engine_clone_need(
-    _: u32,
-    _: checked::Type,
-    _: EngineCloneBlocker,
-    _: String,
-    _: bool,
+    at: u32,
+    t: checked::Type,
+    blocker: EngineCloneBlocker,
+    operation: String,
+    copy: bool,
 ) bool!BodyError {
-    return c->unported("zig:members.zig:cloneNeed")
+    let i: ?u32 = blocker.type.named_index()
+    if i == null || !c.input.types.row(i).param {
+        return false
+    }
+    let param: String = c.input.types.row(i).name.clone()
+    let bound: String = try c->engine_clone_bound_name(blocker)
+    let kind: String
+    let message: String
+    if copy {
+        kind = "copy-word"
+        message = "there is no `.copy()`; `.clone()` of ${diag::an(c.engine_tn(t))} needs `${param}: ${bound}`"
+    } else {
+        kind = "unmet-constraint"
+        message = "${operation} copies ${diag::an(c.engine_tn(t))}, which needs `${param}: ${bound}`"
+    }
+    var fix: EngineFix = (
+        (try c->engine_clone_bound_fix(blocker))
+        ?? EngineFix{
+            text: "write `${param}: ${bound}` where the function declares `${param}`",
+            ..
+        }
+    )
+    if copy {
+        fix.text->append(", and write `.clone()` here")
+        if fix.edit.len() != 0 {
+            fix.edit->push(diag::Piece{ start: at, end: at + 4, text: "clone", .. })
+        }
+    }
+    c->engine_report_fix(at, own kind, own message, own fix)
+    return true
 }
 
 // zig: members.zig:valueCall
@@ -1484,12 +1739,73 @@ pub fn (c: mut Engine)->engine_struct_of(
 
 // zig: members.zig:variantMember
 pub fn (c: mut Engine)->engine_variant_member(
-    _: u32,
-    _: ast::ExprRef,
-    _: ast::Name,
-    _: bool,
+    s: u32,
+    object: ast::ExprRef,
+    name: ast::Name,
+    write: bool,
 ) ?EngineCvariantMemberKey!BodyError {
-    return c->unported("zig:members.zig:variantMember")
+    if c.input.types.row(s).variants == null {
+        return null
+    }
+    let original: EnginePath = try c->engine_path_of(object)
+    let path: EnginePath = try c.engine_path_narrowable(original)
+    let notes = checked::Run<EngineNote>{ start: 0, count: u32(c.rows.notes.rows.len()) }
+    let note: ?EngineNote = try c->engine_last_variant(notes, path)
+    if note == null {
+        return null
+    }
+    let arm: ?checked::ArmId = note.variant
+    if arm == null {
+        panic("missing variant")
+    }
+    let variants: ?List<Variant> = c.input.types.row(s).variants
+    if variants == null {
+        panic("expected enum")
+    }
+    let record: Variant = variants[usize(c.out.arm(arm).index)]
+    let word: String = name.text(c.src)
+    var field: ?u32 = null
+    for i, f in record.fields {
+        if f.name == word {
+            field = u32(i)
+            break
+        }
+    }
+    if field == null {
+        return null
+    }
+    if note.ended != null {
+        let text = String.over(c.out.text(path.text)).clone()
+        let named: String = try c.engine_type_named_text(s)
+        let variant = "${named}.${record.name.text}"
+        let end: String = try c->engine_end_text(note.ended)
+        c->engine_report(
+            name.start,
+            "narrowing-ended",
+            "`${text}` may no longer be `${variant}`: ${end} ended its narrowing",
+            "match `${text}` again after the change, then use the field in the `${variant}` arm",
+        )
+        return null
+    }
+    if path.local == null {
+        let local: String = try c->engine_fresh_name()
+        let text = String.over(c.out.text(path.text))
+        let binding: String
+        if write {
+            binding = "let ${local}: mut ${c.engine_tn(checked::Type.of_named(s))} = mut ${text}"
+        } else {
+            binding = "let ${local} = ${text}"
+        }
+        let message = "`${text}` is worked out again here; a match narrows only a local, a parameter or a field reached from one"
+        c->engine_report(
+            name.start,
+            "not-a-path",
+            own message,
+            "bind it before this match: `${binding}`, then write `match ${local}` and use `${local}.${name.text(c.src)}`",
+        )
+        return null
+    }
+    return EngineCvariantMemberKey{ arm: arm, index: field }
 }
 
 // zig: members.zig:fieldOf
@@ -1684,8 +2000,28 @@ pub fn (c: mut Engine)->engine_type_constant_of(
 }
 
 // zig: members.zig:floatConstant
-pub fn (c: mut Engine)->engine_float_constant(_: checked::Type, _: String) ?f64!BodyError {
-    return c->unported("zig:members.zig:floatConstant")
+pub fn (c: mut Engine)->engine_float_constant(t: checked::Type, name: String) ?f64!BodyError {
+    let grant: ?EngineConstantGrant = try c->engine_grant_of_constant(name)
+    if grant == null || grant.value == checked::TypeConst.Min {
+        return null
+    }
+    match grant.value {
+        checked::TypeConst.Inf => return f64.INF
+        checked::TypeConst.Nan => return f64.NAN
+        checked::TypeConst.Max => {
+            if t == checked::TYPE_F32 {
+                return f64(f32.MAX)
+            }
+            return f64.MAX
+        }
+        checked::TypeConst.Epsilon => {
+            if t == checked::TYPE_F32 {
+                return f64(f32.EPSILON)
+            }
+            return f64.EPSILON
+        }
+        checked::TypeConst.Min => panic("MIN is not a float constant")
+    }
 }
 
 // zig: members.zig:floatConstantName
@@ -1747,16 +2083,56 @@ pub fn (c: mut Engine)->engine_float_min(
 }
 
 // zig: members.zig:typeConstantText
-pub fn (c: mut Engine)->engine_type_constant_text(_: ast::ExprRef) ?String!BodyError {
-    return c->unported("zig:members.zig:typeConstantText")
+pub fn (c: mut Engine)->engine_type_constant_text(e: ast::ExprRef) ?String!BodyError {
+    let f: ast::ExprKind = c.file.arena.expr(e).kind
+    match f {
+        ast::ExprKind.Field => {
+            match c.file.arena.expr(f.object).kind {
+                ast::ExprKind.Name => {}
+                _ => return null
+            }
+            let t: ?checked::Type = try c->engine_primitive_named(f.object)
+            if t == null {
+                return null
+            }
+            return try c->engine_type_constant_spelling(e, t)
+        }
+        _ => return null
+    }
 }
 
 // zig: members.zig:typeConstantSpelling
 pub fn (c: mut Engine)->engine_type_constant_spelling(
-    _: ast::ExprRef,
-    _: checked::Type,
+    e: ast::ExprRef,
+    t: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:members.zig:typeConstantSpelling")
+    let f: ast::ExprKind = c.file.arena.expr(e).kind
+    match f {
+        ast::ExprKind.Field => {
+            let obj: ast::ExprKind = c.file.arena.expr(f.object).kind
+            let object: diag::Spelling
+            match obj {
+                ast::ExprKind.Name => object = obj.text
+                _ => return null
+            }
+            if t.is_float() {
+                let name: String = engine_float_constant_name(f.name.text(c.src))
+                if try c->engine_float_constant(t, name) == null {
+                    return null
+                }
+                return "${c.src.spelling(object)}.${name}"
+            }
+            if !t.is_int() {
+                return null
+            }
+            let upper: String = ascii::upper(f.name.text(c.src))
+            if upper != "MIN" && upper != "MAX" {
+                return null
+            }
+            return "${c.src.spelling(object)}.${upper}"
+        }
+        _ => panic("typeConstantSpelling expects a field")
+    }
 }
 
 // zig: members.zig:fieldRead
