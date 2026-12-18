@@ -2,6 +2,7 @@
 //! are copied across recursive calls.
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::std_assets
 
 struct EngineResultType {
     ret: ?checked::Type,
@@ -63,14 +64,14 @@ fn (c: mut Engine)->unbound_attachment(slot: u32) Callee!BodyError {
     let decl: SignatureRow = own read
     var callee: Callee = own decl.callee
     let owner: ?u32 = callee.owner
-    // Do not drop call contracts that the installed reader refuses.
+    // The recursive result reader carries Maybe and its view parameter
+    // from this row. The call contracts below still have no such reader.
     if (
         owner == null
         || decl.is_main
         || decl.misdeclared
         || decl.shape_error
         || decl.view_error
-        || callee.place == checked::ResultPlace.Maybe
         || (decl.c_call_mark != null && decl.c_call_mark != ast::CcallMark.NeverBlocks)
     ) {
         return c->unported("zig:tables.zig:Table.sigAt")
@@ -233,6 +234,23 @@ pub fn (c: mut Engine)->engine_signature_at(func: u32) EngineSignature!BodyError
     if !c.input.fact_key.test_ && func == c.input.fact_key.ordinal {
         return EngineSignature.Current
     }
+    // File call indexes omit declarations not callable by name in this
+    // file, including the interface's flattened dispatch slots.
+    let local: usize = usize(func - c.input.written.start)
+    if local < c.input.sigs.len() && c.input.sigs[local].callee.slot == func {
+        let decl: SignatureRow = c.input.sigs[local]
+        if (
+            decl.misdeclared
+            || decl.shape_error
+            || decl.view_error
+            || (decl.c_call_mark != null && decl.c_call_mark != ast::CcallMark.NeverBlocks)
+        ) {
+            return c->unported("zig:tables.zig:Table.sigAt")
+        }
+        let callee: Callee = decl.callee.clone()
+        c.input->cache_qualified(u64(func), own callee)
+        return EngineSignature.Qualified{ key: u64(func) }
+    }
     return c->unported("zig:tables.zig:Table.sigAt")
 }
 
@@ -354,9 +372,107 @@ pub fn (c: Engine).engine_is_rejected(receiver: String, name: String) bool {
     return false
 }
 
-// Callee does not yet carry the result of checking attachment errors.
-pub fn (c: mut Engine)->signature_misdeclared(_: EngineSignature) bool!BodyError {
+// The admission flag belongs to the declaration, not the bound callee.
+pub fn (c: mut Engine)->signature_misdeclared(sig: EngineSignature) bool!BodyError {
+    let slot: u32
+    match sig {
+        EngineSignature.Installed => slot = sig.slot
+        EngineSignature.Current => slot = c.input.fact_key.ordinal
+        _ => {
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee == null {
+                return c->missing_callee(sig)
+            }
+            slot = callee.slot
+        }
+    }
+    if slot < c.input.written.start {
+        let read: SignatureRow!RowError = c.input.sig_at(slot)
+        if read.error != null {
+            return BodyError.PrefixDamage
+        }
+        return read.misdeclared
+    }
+    // Package signature admission does not publish the misdeclared flag.
     return c->unported("zig:tables.zig:Table.sigAt")
+}
+
+// zig: tables.zig:Iface.functions
+pub fn (c: mut Engine)->engine_count_interface_methods(iface: u32) usize!BodyError {
+    if c.input.types->demand(iface) == null {
+        return BodyError.PrefixDamage
+    }
+    let info: TypeRow = c.input.types.row(iface)
+    if info.src.in_std() && info.name == "std::Format" {
+        // The every-type interface's own slot is itself automatic.
+        return 0
+    }
+    if iface < c.input.types.frozen_len() {
+        let p: ?Prefix = c.input.types.installed()
+        if p == null {
+            return BodyError.PrefixDamage
+        }
+        let format: ?u32!RowError = c.input.types.std_decl("std::Format")
+        if format.error != null {
+            return BodyError.PrefixDamage
+        }
+        let n: usize!RowError = p.engine_installed_interface_methods(iface, format)
+        if n.error != null {
+            return BodyError.PrefixDamage
+        }
+        return n
+    }
+    var count: usize = 0
+    for decl in c.input.sigs {
+        if decl.callee.owner == iface && decl.callee.kind == SignatureKind.Dispatch {
+            // index_signatures copies the source position of collected slots;
+            // only the compiler's implicit format has no declaring unit.
+            if decl.callee.short != "format" || decl.line != 0 || decl.name_start != 0 {
+                count += 1
+            }
+        }
+    }
+    return count
+}
+
+fn (p: Prefix).engine_installed_interface_methods(iface: u32, format: ?u32) usize!RowError {
+    // Inherited signatures retain the source and name position of the
+    // original slot even when their owner is rebound to this interface.
+    var format_slot: ?SignatureRow = null
+    var named_format: ?SignatureRow = null
+    var count: usize = 0
+    for j in 0..<try p.count(std_assets::PrefixSection.Signatures) {
+        let id = u32(j)
+        let bytes: []u8 = try p.signature_bytes(id)
+        var reader = In{ form: RefForm.Image, .. }
+        let owner: ?u32 = try reader->template_owner_word(bytes)
+        if owner == null || (owner != iface && owner != format) {
+            continue
+        }
+        let decl: SignatureRow = try p.signature_row(id)
+        if decl.callee.kind != SignatureKind.Dispatch {
+            continue
+        }
+        if decl.callee.short == "format" {
+            if owner == format {
+                format_slot = own decl
+            } else {
+                named_format = own decl
+            }
+        } else if owner == iface {
+            count += 1
+        }
+    }
+    if named_format != null {
+        if (
+            format_slot == null
+            || named_format.callee.access.src != format_slot.callee.access.src
+            || named_format.name_start != format_slot.name_start
+        ) {
+            count += 1
+        }
+    }
+    return count
 }
 
 // The seal walker has no signature table. Save the formal modes it needs

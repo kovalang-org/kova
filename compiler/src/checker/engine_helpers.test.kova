@@ -71,8 +71,81 @@ test "classify plain data distinguishes a cycle from work not yet ported" {
         try c->engine_classify_plain(checked::BOOL.error_union(walking)) == Plain.Unknown,
     )
     let a: Plain!BodyError = c->engine_classify_plain(unsettled)
-    testing::expect(a.error != null && c.refused == "zig:helpers.zig:plainNamed")
+    testing::expect(a.error != null && c.refused == "zig:helpers.zig:handlePointer")
     c.refused = ""
     let b: Plain!BodyError = c->engine_classify_plain(settled)
-    testing::expect(b.error != null && c.refused == "zig:helpers.zig:heldOf")
+    testing::expect(b.error != null && c.refused == "zig:helpers.zig:handlePointer")
+    let u: u32 = unsettled.named_index() ?? 0
+    let s: u32 = settled.named_index() ?? 0
+    testing::expect(c.input.types.row(u).held == HeldState.Unknown)
+    testing::expect(c.input.types.row(s).held == HeldState.Unknown)
+}
+
+test "held classification of a settled parameter is private to its type trial" {
+    var c: Engine = trial_engine()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "T",
+            src: SourceRef.File{ index: 0 },
+            param: true,
+            settled: true,
+            numeric: 1,
+            ..
+        },
+    )
+    let i: u32 = t.named_index() ?? 0
+    let before: EngineSnapshot = c->snapshot()
+    let h: ?Held = try c->engine_held_of(i)
+    let want = Held{ plain: Plain.Plain, copies: false, copies_depth: 0 }
+    testing::expect(h == want)
+    testing::expect(c.input.types.row(i).held == HeldState.Known{ held: want })
+    try c->rollback(before)
+    testing::expect(c.input.types.row(i).held == HeldState.Unknown)
+}
+
+test "plain data names the first indirect variant field" {
+    var c: Engine = trial_engine()
+    let f = Field{ name: "value", start: 0, type: checked::STRING, is_indirect: true, .. }
+    let v = Variant{ name: Name{ text: "Some", start: 0 }, fields: List<Field>.from([own f]), .. }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Choice",
+            src: SourceRef.File{ index: 0 },
+            variants: List<Variant>.from([own v]),
+            ..
+        },
+    )
+    testing::expect(
+        try c->engine_classify_plain(t) == Plain.Indirect{ site: FieldSite{ list: 1, index: 0 } },
+    )
+}
+
+test "pointer instance walks deeply nested type arguments and uses a fresh stack" {
+    var c: Engine = trial_engine()
+    let g: u32 = c.input.types.len()
+    c.input.types->append(TypeRow{ name: "Box", src: SourceRef.Std{ index: 0 }, generic: g, .. })
+    var t: checked::Type = checked::BOOL
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{
+                name: "Box",
+                src: SourceRef.Std{ index: 0 },
+                generic: g,
+                args: List<checked::Type>.from([t]),
+                ..
+            },
+        )
+    }
+    let reply: EngineHelperReply = try c->engine_helper_fresh(EngineHelperTurn.Pointer{ type: t })
+    testing::expect(reply.pointer == null)
+    testing::expect(try c->engine_pointer_instance(t) == null)
+}
+
+test "checked expression parts delegate calls to the initializer hook" {
+    var c: Engine = trial_engine()
+    let k = checked::ExprKind.Call{
+        call: checked::Call{ func: 0, args: checked::ExprRun{ .. }, .. },
+    }
+    let r: !BodyError = c->engine_checked_parts(0, k)
+    testing::expect(r.error != null && c.refused == "zig:branch_let.zig:Init.call")
 }
