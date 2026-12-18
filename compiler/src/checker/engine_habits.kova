@@ -95,18 +95,246 @@ pub fn (c: mut Engine)->engine_shape_around(
 }
 
 // zig: habits.zig:Row.catches
-pub fn (c: mut Engine)->engine_row_catches(_: EngineRowKey, _: HabitShape, _: bool) bool!BodyError {
-    return c->unported("zig:habits.zig:Row.catches")
+fn (c: Engine).engine_row_catches(row: [5]String, s: HabitShape, has: bool) bool {
+    let module_id: ?u32 = s.module_id
+    let qualified: bool = s.qualifier != ""
+    let path: String = row[2]
+    if path != "" {
+        if module_id != null {
+            return c.input.modules.path(module_id) == path
+        }
+        return qualified && last_name(s.qualifier) == last_name(path)
+    }
+    if has {
+        return false
+    }
+    let last: String = last_name(s.qualifier)
+    let dotted: bool = s.qualifier.contains(".")
+    let own_module: bool = module_id != null && module_id >= c.input.modules.user
+    for q in row[1].split(" ") {
+        if qualified && !dotted && q == "*" {
+            return true
+        }
+        // The shared table spells a bare qualifier `_`.
+        let bare: bool = q == "_"
+        if !bare == qualified && !own_module && ((bare && last == "") || (!bare && q == last)) {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: habits.zig:looseForm
-pub fn (c: mut Engine)->engine_loose_form(_: String, _: String) ?String!BodyError {
-    return c->unported("zig:habits.zig:looseForm")
+fn engine_loose_form(name: String, buf: mut []u8) ?usize {
+    var n: usize = 0
+    for ch in name.bytes() {
+        if ch != '_' {
+            if n == buf.len() {
+                return null
+            }
+            buf[n] = lower_byte(ch)
+            n += 1
+        }
+    }
+    return n
 }
 
 // zig: habits.zig:call
-pub fn (c: mut Engine)->engine_habits_call(_: HabitShape, _: ?checked::Type) bool!BodyError {
-    return c->unported("zig:habits.zig:call")
+pub fn (c: mut Engine)->engine_habits_call(shape: HabitShape, want: ?checked::Type) bool!BodyError {
+    let n: usize = c.diags.items.len()
+    var s: HabitShape = HabitShape{
+        form: shape.form,
+        qualifier: shape.qualifier.clone(),
+        name: shape.name.clone(),
+        node: shape.node,
+        at: shape.at,
+        name_at: shape.name_at,
+        module_id: shape.module_id,
+        ..
+    }
+    c.engine_habit_context(mut s, want)
+    let qualifier_is_type: bool = (
+        s.qualifier != "" && s.module_id == null && try c->engine_names_type(s.qualifier)
+    )
+    let m: ?u32 = s.module_id
+    let has: bool = m != null && (try c->engine_module_fn(m, s.name)) != null
+    // Zig's call_index unions every, exact and loose matches. Scan the same
+    // ordered table for those rows, normalizing the name only once.
+    var buf: [22]u8 = [22]u8.filled(0)  // Length of the longest loose name in CALL_ROWS.
+    let len: ?usize = engine_loose_form(s.name, mut buf)
+    var type_path = false
+    for row in CALL_ROWS {
+        if row[3] != "" {
+            if row[4].contains("loose") {
+                if len == null || !engine_call_name_matches(row[3], String.over(buf[..<len])) {
+                    continue
+                }
+            } else if !engine_call_name_matches(row[3], s.name) {
+                continue
+            }
+        }
+        if !c.engine_row_catches(row, s, has) {
+            continue
+        }
+        if qualifier_is_type && !row[4].contains("types") {
+            type_path = type_path || s.form == HabitForm.Path
+            continue
+        }
+        if try c->engine_call_handler(row[0], s) {
+            return try c->engine_handled(n)
+        }
+    }
+    if !type_path {
+        return false
+    }
+    try c->engine_type_path(s.node)
+    return try c->engine_handled(n)
+}
+
+fn engine_call_name_matches(names: String, name: String) bool {
+    for n in names.split(" ") {
+        if n == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn (c: mut Engine)->engine_call_handler(handler: String, s: HabitShape) bool!BodyError {
+    match handler {
+        "byte_order.rust_path" => return try c->engine_rust_path(s)
+        "byte_order.go_binary" => return try c->engine_go_binary(s)
+        "byte_order.zig_mem" => return try c->engine_zig_mem(s)
+        "byte_order.python_int" => return try c->engine_python_int(s)
+        "byte_order.python_struct" => return try c->engine_python_struct(s)
+        "byte_order.c_swap" => return try c->engine_c_swap(s)
+        "byte_order.memcpy_habit" => return try c->engine_memcpy_habit(s)
+        "byte_order.three_bytes" => return try c->engine_three_bytes(s)
+        "reductions.sum_call" => return try c->engine_sum_call(s)
+        "reductions.other_module" => return try c->engine_habits_reductions_other_module(s)
+        "math.rust_bits" => return try c->engine_rust_bits(s)
+        "math.transmute_bits" => return try c->engine_transmute_bits(s)
+        "math.go_bits" => return try c->engine_go_bits(s)
+        "math.float_remainder" => return try c->engine_float_remainder(s)
+        "math.round_even" => return try c->engine_round_even(s)
+        "math.min_max" => return try c->engine_min_max(s)
+        "math.geometry_dot" => return try c->engine_geometry_dot(s)
+        "math.other_name" => return try c->engine_other_name(s)
+        "math.type_path" => return try c->engine_habits_math_type_path(s)
+        "simd.other_name" => return try c->engine_habits_simd_other_name(s)
+        "process.command_call" => return try c->engine_command_call(s)
+        "process.rust_command_call" => return try c->engine_rust_command_call(s)
+        "process.find_call" => return try c->engine_find_call(s)
+        "process.run_call" => return try c->engine_run_call(s)
+        "process.setenv_call" => return try c->engine_setenv_call(s)
+        "process.environ_call" => return try c->engine_environ_call(s)
+        "process.getenv_call" => return try c->engine_getenv_call(s)
+        "process.args_call" => return try c->engine_args_call(s)
+        "process.pid_call" => return try c->engine_pid_call(s)
+        "process.executable_call" => return try c->engine_executable_call(s)
+        "process.stdio_call" => return try c->engine_stdio_call(s)
+        "tty.fd_call" => return try c->engine_fd_call(s)
+        "tty.stream_call" => return try c->engine_stream_call(s)
+        "tty.secret_call" => return try c->engine_habits_tty_secret_call(s)
+        "tty.size_call" => return try c->engine_size_call(s)
+        "tty.raw_call" => return try c->engine_raw_call(s)
+        "utf8.call" => return try c->engine_habits_utf8_call(s)
+        "strings.rust_new" => return try c->engine_rust_new(s)
+        "strings.go_strings" => return try c->engine_go_strings(s)
+        "strings.ascii_call" => return try c->engine_ascii_call(s)
+        "formats.format_call" => return try c->engine_habits_formats_format_call(s)
+        "formats.zig_format" => return try c->engine_zig_format(s)
+        "formats.text_call" => return try c->engine_text_call(s)
+        "paths.path_call" => return try c->engine_path_call(s)
+        "paths.path_type" => return try c->engine_habits_paths_path_type(s)
+        "paths.walk_call" => return try c->engine_walk_call(s)
+        "paths.cwd_call" => return try c->engine_cwd_call(s)
+        "paths.chdir_call" => return try c->engine_chdir_call(s)
+        "paths.realpath_call" => return try c->engine_realpath_call(s)
+        "paths.abs_call" => return try c->engine_abs_call(s)
+        "paths.names_call" => return try c->engine_names_call(s)
+        "locks.lock_call" => return try c->engine_lock_call(s)
+        "concurrency.wait_all" => return try c->engine_wait_all(s)
+        "concurrency.concurrent" => return try c->engine_concurrent(s)
+        "time.timed_out" => return try c->engine_timed_out(s)
+        "time.deadline" => return try c->engine_deadline(s)
+        "time.text_call" => return try c->engine_habits_time_text_call(s)
+        "time.time_type_call" => return try c->engine_time_type_call(s)
+        "time.clock_dot" => return try c->engine_clock_dot(s)
+        "time.clock_read" => return try c->engine_clock_read(s)
+        "time.signal_module" => return try c->engine_signal_module(s)
+        "time.signal_fn" => return try c->engine_signal_fn(s)
+        "time.signal_send" => return try c->engine_signal_send(s)
+        "time.deadline_io" => return try c->engine_deadline_io(s)
+        "time.signal_type" => return try c->engine_signal_type(s)
+        "encodings.call" => return try c->engine_habits_encodings_call(s)
+        "checksum.one_shot" => return try c->engine_one_shot(s)
+        "checksum.go" => return try c->engine_go(s)
+        "checksum.hasher" => return try c->engine_hasher(s)
+        "checksum.stable" => return try c->engine_habits_checksum_stable(s)
+        "crypto.constant_time_call" => return try c->engine_constant_time_call(s)
+        "crypto.stream_constructor" => return try c->engine_stream_constructor(s)
+        "crypto.openssl_stream_call" => return try c->engine_openssl_stream_call(s)
+        "crypto.named_hash_call" => return try c->engine_named_hash_call(s)
+        "crypto.parts_verify_call" => return try c->engine_parts_verify_call(s)
+        "crypto.go_verify_call" => return try c->engine_go_verify_call(s)
+        "crypto.password_call" => return try c->engine_password_call(s)
+        "io.exit_call" => return try c->engine_exit_call(s)
+        "io.private_open_call" => return try c->engine_private_open_call(s)
+        "io.random_open_call" => return try c->engine_random_open_call(s)
+        "io.open_options_call" => return try c->engine_open_options_call(s)
+        "io.positional_call" => return try c->engine_positional_call(s)
+        "io.file_call" => return try c->engine_file_call(s)
+        "io.standard_stream_call" => return try c->engine_standard_stream_call(s)
+        "io.draft_call" => return try c->engine_draft_call(s)
+        "io.fs_call" => return try c->engine_fs_call(s)
+        "io.home_call" => return try c->engine_home_call(s)
+        "io.bufio_call" => return try c->engine_bufio_call(s)
+        "io.secret_unchecked_call" => return try c->engine_secret_unchecked_call(s)
+        "io.secret_call" => return try c->engine_secret_call(s)
+        "io.random_float_call" => return try c->engine_random_float_call(s)
+        "io.random_call" => return try c->engine_random_call(s)
+        "io.old_random_constructor" => return try c->engine_old_random_constructor(s)
+        "io.entropy_call" => return try c->engine_entropy_call(s)
+        "io.print_call" => return try c->engine_print_call(s)
+        "io.stream_write_call" => return try c->engine_stream_write_call(s)
+        "io.console_call" => return try c->engine_console_call(s)
+        "io.printed_call" => return try c->engine_printed_call(s)
+        "io.fixture_call" => return try c->engine_fixture_call(s)
+        "io.stdout_call" => return try c->engine_stdout_call(s)
+        "io.stderr_call" => return try c->engine_stderr_call(s)
+        "io.stdin_call" => return try c->engine_stdin_call(s)
+        "flags.schema_call" => return try c->engine_schema_call(s)
+        "net.net_call" => return try c->engine_net_call(s)
+        "net.query_parse" => return try c->engine_query_parse(s)
+        "net.urlencode_call" => return try c->engine_urlencode_call(s)
+        "net.limit_reader_call" => return try c->engine_limit_reader_call(s)
+        "net.http_call" => return try c->engine_http_call(s)
+        "net.fail_next" => return try c->engine_fail_next(s)
+        "tls.tls_call" => return try c->engine_tls_call(s)
+        "tls.roots_call" => return try c->engine_roots_call(s)
+        "pointers.address_of" => return try c->engine_habits_pointers_address_of(s)
+        "pointers.view" => return try c->engine_view(s)
+        "pointers.copy_named" => return try c->engine_copy_named(s)
+        "containers.go_maps" => return try c->engine_go_maps(s)
+        "containers.heap_call" => return try c->engine_heap_call(s)
+        "containers.binary_search_call" => return try c->engine_binary_search_call(s)
+        "containers.copy_call" => return try c->engine_habits_containers_copy_call(s)
+        "parse_radix.radix_call" => return try c->engine_radix_call(s)
+        "basics.length" => return try c->engine_length(s)
+        "basics.append" => return try c->engine_append(s)
+        "basics.parse_int" => return try c->engine_parse_int(s)
+        "basics.drop" => return try c->engine_drop(s)
+        "basics.move" => return try c->engine_habits_basics_move(s)
+        "basics.swap" => return try c->engine_swap(s)
+        "basics.stop" => return try c->engine_stop(s)
+        "basics.expect_panic" => return try c->engine_expect_panic(s)
+        "basics.fail_test" => return try c->engine_fail_test(s)
+        "basics.expect_equal" => return try c->engine_expect_equal(s)
+        "basics.construct" => return try c->engine_construct(s)
+        "basics.constant" => return try c->engine_habits_basics_constant(s)
+        _ => panic("unknown call habit handler")
+    }
 }
 
 // zig: habits.zig:receiver
@@ -138,8 +366,13 @@ pub fn (c: mut Engine)->engine_foreign_root(e: ast::ExprRef) ?String!BodyError {
 }
 
 // zig: habits.zig:namesType
-pub fn (c: mut Engine)->engine_names_type(_: String) bool!BodyError {
-    return c->unported("zig:habits.zig:namesType")
+pub fn (c: mut Engine)->engine_names_type(name: String) bool!BodyError {
+    return (
+        try c->engine_written_types_names_type(name)
+        || checked::Type.from_name(name) != null
+        || name == "String"
+        || name == "std::String"
+    )
 }
 
 // zig: habits.zig:Method.edit
@@ -378,10 +611,5 @@ pub fn (c: mut Engine)->engine_is_one_of_loose(
 
 // IteratorRow
 struct EngineIteratorRowKey {
-    index: u32,
-}
-
-// Row
-struct EngineRowKey {
     index: u32,
 }
