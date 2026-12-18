@@ -1025,11 +1025,42 @@ pub fn (c: mut Engine)->engine_own_nothing(g: ast::ExprRef, why: EngineOwnReason
 
 // zig: moves.zig:unmet
 pub fn (c: mut Engine)->engine_unmet(
-    _: checked::Run<checked::Type>,
-    _: checked::Run<?checked::Type>,
-    _: checked::Type,
+    params: checked::Run<checked::Type>,
+    bound: checked::Run<?checked::Type>,
+    t: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:moves.zig:unmet")
+    let errors: usize = c.diags.items.len()
+    let lines: usize = engine_lines(c.diags)
+    var result: bool!BodyError = false
+    for j in 0..<params.count {
+        let b: ?checked::Type = c.rows.bounds.rows[usize(bound.start + j)]
+        if b == null {
+            continue
+        }
+        let p: checked::Type = c.out.type_run(params)[usize(j)]
+        if !c.input.types.mentions_parameter(t, p) {
+            continue
+        }
+        let param = checked::Run<checked::Type>{ start: params.start + j, count: 1 }
+        let arg: checked::Run<checked::Type> = c.out->add_types([b])
+        let met: bool!BodyError = c->engine_constraints_met(0, "", param, arg, EngineCallUse.Call)
+        if met.error != null {
+            result = met.error
+            break
+        }
+        if !met {
+            result = true
+            break
+        }
+    }
+    c.diags.items->keep_first(errors)
+    if c.diags.captured_lines != null {
+        c.diags.captured_lines->keep_first(lines)
+    }
+    if result.error != null {
+        return result.error
+    }
+    return result
 }
 
 fn (c: Engine).engine_past_payload(value: checked::ExprId) checked::ExprId {
@@ -1119,10 +1150,48 @@ pub fn (c: mut Engine)->engine_item_move(
 
 // zig: moves.zig:sigType
 pub fn (c: mut Engine)->engine_sig_type(
-    _: EngineSignature,
-    _: checked::Run<checked::Type>,
+    sig: EngineSignature,
+    type_args: checked::Run<checked::Type>,
 ) checked::Type!BodyError {
-    return c->unported("zig:moves.zig:sigType")
+    try c->project_signature(sig)
+    let s: ?Callee = c.signature_callee(sig)
+    if s == null {
+        return c->missing_callee(sig)
+    }
+    let n: usize = s.types.params.len()
+    let ret: ?checked::Type = s.types.ret
+    let params: List<checked::Type> = s.type_params.clone()
+    let bound: []checked::Type = c.out.type_run(type_args)
+    var modes = List<ParamMode>.new()
+    var args = List<checked::Type>.new()
+    for j in 0..<n {
+        let callee: ?Callee = c.signature_callee(sig)
+        if callee == null {
+            return c->missing_callee(sig)
+        }
+        let param: ParamType = callee.types.params[j]
+        if param.writable {
+            modes->push(ParamMode.Mut)
+        } else if param.owned {
+            modes->push(ParamMode.Own)
+        } else {
+            modes->push(ParamMode.Borrow)
+        }
+        let t: checked::Type = param.type
+        let a: checked::Type = c.input.types->subst(t, params, bound)
+        if a == checked::ERR {
+            return checked::ERR
+        }
+        args->push(a)
+    }
+    if ret != null {
+        let r: checked::Type = c.input.types->subst(ret, params, bound)
+        if r == checked::ERR {
+            return checked::ERR
+        }
+        args->push(r)
+    }
+    return c.input.types->function(FuncShape{ modes: modes, ret: ret != null }, args)
 }
 
 // zig: moves.zig:fnExample
@@ -1490,8 +1559,26 @@ pub fn (c: mut Engine)->engine_copy_type(_: checked::Type) String!BodyError {
 }
 
 // zig: moves.zig:copyOf
-pub fn (c: mut Engine)->engine_copy_of(_: String, _: ?checked::Type) ?String!BodyError {
-    return c->unported("zig:moves.zig:copyOf")
+pub fn (c: mut Engine)->engine_copy_of(written: String, t: ?checked::Type) ?String!BodyError {
+    let start: usize
+    if written.starts_with("own ") {
+        start = 4
+    } else {
+        start = 0
+    }
+    let x: String = written[start..]
+    if t != null {
+        if !try c->engine_moves(t) {
+            return x.clone()
+        }
+        if (try c->engine_no_copy(t)) != null {
+            return null
+        }
+    }
+    if try c->engine_top_level_default(x) {
+        return "(${x}).clone()"
+    }
+    return "${x}.clone()"
 }
 
 // zig: moves.zig:topLevelDefault

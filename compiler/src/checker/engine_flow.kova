@@ -1,3 +1,4 @@
+import std::mem
 import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::parser
@@ -488,31 +489,68 @@ pub fn (c: mut Engine)->engine_unite(
 
 // zig: flow.zig:intersect
 pub fn (c: mut Engine)->engine_intersect(
-    _: checked::Run<EngineTested>,
-    _: checked::Run<EngineTested>,
+    a: checked::Run<EngineTested>,
+    b: checked::Run<EngineTested>,
 ) checked::Run<EngineTested>!BodyError {
-    return c->unported("zig:flow.zig:intersect")
+    let start: u32 = u32(c.rows.tested.len())
+    for i in a.start..<a.end() {
+        let x: EngineTested = c.rows.tested[usize(i)]
+        if try c.engine_has_path(b, x.path) {
+            c.rows.tested->push(x)
+        }
+    }
+    return checked::Run<EngineTested>{ start: start, count: u32(c.rows.tested.len()) - start }
 }
 
 // zig: flow.zig:assignsInExpr
-pub fn (c: mut Engine)->engine_assigns_in_expr(
-    _: ast::ExprRef,
-    _: mut List<ast::ExprRef>,
-) !BodyError {
-    return c->unported("zig:flow.zig:assignsInExpr")
+pub fn (c: Engine).engine_assigns_in_expr(e: ast::ExprRef, out: mut List<ast::ExprRef>) !BodyError {
+    let targets: List<ast::ExprRef> = mem::replace(mut out, List<ast::ExprRef>.new())
+    var assigns = EngineAssigns{ targets: own targets, .. }
+    var walk = ast::Walker.new()
+    walk->expr(e)
+    for walk->visit(c.file.arena, mut assigns) == ast::Walked.Stop {
+        // The assignment hook replaces the default descent with just the RHS.
+        // Resume it before any siblings that are already on the walker's stack.
+        let value: ?ast::ExprRef = assigns.value
+        if value == null {
+            panic("the assignment visitor only stops to schedule a value")
+        }
+        walk->expr(value)
+    }
+    out.* = own assigns.targets
+}
+
+struct EngineAssigns implements ast::Visitor {
+    targets: List<ast::ExprRef>,
+    value: ?ast::ExprRef = null,
 }
 
 // zig: flow.zig:Assigns.expr
-pub fn (c: mut Engine)->engine_assigns_expr(_: mut List<ast::ExprRef>, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:flow.zig:Assigns.expr")
+fn (_: mut EngineAssigns)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    // Anonymous functions read outer names but do not assign them.
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.Anon => return ast::Walked.Next
+        _ => return ast::Walked.Descend
+    }
 }
 
 // zig: flow.zig:Assigns.assign
-pub fn (c: mut Engine)->engine_assigns_assign(
-    _: mut List<ast::ExprRef>,
-    _: ast::Assign,
-) !BodyError {
-    return c->unported("zig:flow.zig:Assigns.assign")
+fn (v: mut EngineAssigns)->assign(a: ast::Assign, _: ast::Arena) ast::Walked {
+    // A compound assignment can't store null, so it ends no narrowing.
+    if a.op == null {
+        v.targets->push(a.target)
+    }
+    v.value = a.value
+    return ast::Walked.Stop
+}
+
+fn (_: mut EngineAssigns)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineAssigns)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: flow.zig:joinStates
@@ -808,7 +846,7 @@ pub fn (c: mut Engine)->engine_end_assigned(e: ast::ExprRef) !BodyError {
         return
     }
     var targets = List<ast::ExprRef>.new()
-    try c->engine_assigns_in_expr(e, mut targets)
+    try c.engine_assigns_in_expr(e, mut targets)
     for t in targets {
         let path: EnginePath = try c->engine_path_of(t)
         try c->engine_end_narrowing(path, EngineEnd{ at: c.file.arena.expr(t).start, .. })
@@ -826,12 +864,34 @@ pub fn (c: mut Engine)->engine_notes_here() checked::Run<EngineNote>!BodyError {
 
 // zig: flow.zig:exprAt
 pub fn (c: mut Engine)->engine_expr_at(
-    _: checked::Run<EngineNote>,
-    _: usize,
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    at: checked::Run<EngineNote>,
+    kept: usize,
+    e: ast::ExprRef,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:flow.zig:exprAt")
+    // The replay has its own notes and undo journal. Restore the live column
+    // even on refusal; only the accepted ends of the shared prefix carry over.
+    let now: EngineColumn<EngineNote> = mem::replace(
+        mut c.rows.notes,
+        EngineColumn<EngineNote>{ .. },
+    )
+    for i in at.start..<at.end() {
+        c.rows.notes.rows->push(c.rows.narrowed[usize(i)])
+    }
+    let value: checked::ExprId!BodyError = c->engine_expr(e, want)
+    let replay: EngineColumn<EngineNote> = mem::replace(mut c.rows.notes, own now)
+    if value.error != null {
+        return value.error
+    }
+    for i in 0..<kept {
+        var note: EngineNote = c.rows.notes.rows[i]
+        let ended: ?EngineEnd = replay.rows[i].ended
+        if note.ended == null && ended != null {
+            note.ended = ended
+            c.rows.notes->put(u32(i), note)
+        }
+    }
+    return value
 }
 
 // zig: flow.zig:enter
@@ -1747,8 +1807,53 @@ pub fn (c: mut Engine)->engine_narrow_call(
 }
 
 // zig: flow.zig:recordNarrowing
-pub fn (c: mut Engine)->engine_record_narrowing(_: ast::ExprRef, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:flow.zig:recordNarrowing")
+pub fn (c: mut Engine)->engine_record_narrowing(
+    e: ast::ExprRef,
+    receiver: ast::ExprRef,
+) !BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(receiver, c.file.arena)
+    var i: usize = c.rows.narrowed_capability.len()
+    for i > 0 {
+        i -= 1
+        let entry: EngineEntry<EngineNarrowedCapability> = c.rows.narrowed_capability[i]
+        if entry.key == inner.index {
+            c.rows.narrowed_capability->push(
+                EngineEntry<EngineNarrowedCapability>{ key: e.index, value: entry.value },
+            )
+            return
+        }
+    }
+    let held: checked::Run<EnginePath> = try c.engine_narrowed_of(inner)
+    let origin: EngineNarrowedCapability
+    if held.count != 0 {
+        origin = EngineNarrowedCapability{ held: held, .. }
+    } else {
+        let within: checked::Run<EnginePath> = try c->engine_within_of(inner)
+        let start: usize = c.rows.paths.len()
+        var unnamed_world: ?ast::ExprRef = null
+        for slot in within.start..<within.end() {
+            let w: EnginePath = c.rows.paths[usize(slot)]
+            match w.kind {
+                EngineWithinKind.Place => {
+                    if w.local != null {
+                        c.rows.paths->push(w)
+                    }
+                }
+                EngineWithinKind.Temp => unnamed_world = inner
+                _ => {}
+            }
+        }
+        origin = EngineNarrowedCapability{
+            held: checked::Run<EnginePath>{
+                start: u32(start),
+                count: u32(c.rows.paths.len() - start),
+            },
+            unnamed_world: unnamed_world,
+        }
+    }
+    c.rows.narrowed_capability->push(
+        EngineEntry<EngineNarrowedCapability>{ key: e.index, value: origin },
+    )
 }
 
 // zig: flow.zig:narrowedOf
