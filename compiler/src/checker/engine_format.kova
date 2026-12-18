@@ -1,5 +1,6 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::parser
 
 // zig: format.zig:formatUseText
 pub fn (c: mut Engine)->engine_format_use_text(_: EngineFormatUseKey, _: String) String!BodyError {
@@ -52,17 +53,191 @@ pub fn (c: mut Engine)->engine_own_format(_: checked::Type) bool!BodyError {
 }
 
 // zig: format.zig:debugPrint
-pub fn (c: mut Engine)->engine_debug_print(_: ast::DebugPrint) ?checked::Stmt!BodyError {
-    return c->unported("zig:format.zig:debugPrint")
+pub fn (c: mut Engine)->engine_debug_print(d: ast::DebugPrint) ?checked::Stmt!BodyError {
+    let prefix: String = "${c.src.name}:${c.src.line_col(d.start).line}:"
+    let source: ast::ExprRef = d.value.strip_parens(c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(source).kind
+    var pieces = List<ast::Piece>.new()
+    match k {
+        ast::ExprKind.String => {
+            let bytes: String = c.src.spelling(k.bytes)
+            let line: String
+            if bytes.len() > 0 {
+                line = "${prefix} ${bytes}\n"
+            } else {
+                line = "${prefix}\n"
+            }
+            pieces->push(ast::Piece.Bytes{ bytes: c.src->synthesize_spelling(line) })
+        }
+        ast::ExprKind.Interp => {
+            pieces->push(ast::Piece.Bytes{ bytes: c.src->synthesize_spelling("${prefix} ") })
+            for p in c.file.arena.pieces.get(k.pieces) {
+                pieces->push(p)
+            }
+            pieces->push(ast::Piece.Bytes{ bytes: c.src->synthesize_spelling("\n") })
+        }
+        _ => {
+            let shown: String = parser::one_line(try c->engine_text(d.value))
+            pieces->push(
+                ast::Piece.Bytes{ bytes: c.src->synthesize_spelling("${prefix} ${shown} = ") },
+            )
+            pieces->push(
+                ast::Piece.Value{
+                    expr: d.value,
+                    spec: ast::Spec{ literal: true, .. },
+                    spec_start: 0,
+                },
+            )
+            pieces->push(ast::Piece.Bytes{ bytes: c.src->synthesize_spelling("\n") })
+        }
+    }
+    let run: ast::Run<ast::Piece> = c.file.arena.pieces->add(own pieces)
+    let line: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: d.start, end: d.end, kind: ast::ExprKind.Interp{ pieces: run } },
+    )
+    let x: checked::ExprId = try c->engine_interpolation(line, run, d.value)
+    if c.out.expr(x).type == checked::ERR {
+        return null
+    }
+    return checked::Stmt.DebugPrint{ line: x }
 }
 
 // zig: format.zig:interpolation
 pub fn (c: mut Engine)->engine_interpolation(
-    _: ast::ExprRef,
-    _: ast::Run<ast::Piece>,
-    _: ?ast::ExprRef,
+    e: ast::ExprRef,
+    pieces: ast::Run<ast::Piece>,
+    whole: ?ast::ExprRef,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:format.zig:interpolation")
+    let mark: usize = c.rows.borrowed_log.len()
+    var out = List<checked::Piece>.new()
+    var values = List<ast::ExprRef>.new()
+    var ok = true
+    for i in 0..<pieces.len() {
+        let p: ast::Piece = c.file.arena.pieces.get(pieces)[i]
+        match p {
+            ast::Piece.Bytes => {
+                let text: checked::Text = c.out->intern(c.src.spelling(p.bytes))
+                out->push(checked::Piece.Bytes{ text: text })
+            }
+            ast::Piece.Value => {
+                values->push(p.expr)
+                let all: bool = whole == p.expr
+                let x: checked::ExprId
+                if all {
+                    x = try c->engine_expr_any(p.expr, null)
+                } else {
+                    x = try c->engine_expr(p.expr, null)
+                }
+                let t: checked::Type = c.out.expr(x).type
+                if t == checked::ERR {
+                    ok = false
+                    continue
+                }
+                let use: EngineFormatUseKey
+                if all {
+                    use = EngineFormatUseKey.DebugPrint
+                } else if p.spec.literal {
+                    use = EngineFormatUseKey.Literal
+                } else {
+                    use = EngineFormatUseKey.Interp
+                }
+                if try c->engine_format_mutex(p.expr, t, use) {
+                    ok = false
+                    continue
+                }
+                let start: u32 = c.file.arena.expr(p.expr).start
+                if (
+                    !try c->engine_union_writable(p.expr, t, all)
+                    || !try c->engine_spec_ok(p.expr, t, p.spec, p.spec_start)
+                    || (
+                        !p.spec.literal
+                        && try c->engine_recursive_format(
+                            p.expr,
+                            start,
+                            EngineRecursiveFormatArg3Key.Interp,
+                        )
+                    )
+                ) {
+                    ok = false
+                    continue
+                }
+                let width: ?checked::ExprId
+                let places: ?checked::ExprId
+                let w: ?ast::ExprRef = p.spec.width_name
+                if w != null {
+                    width = try c->engine_format_count(p.expr, w, "width", p.spec_start)
+                    if width == null {
+                        ok = false
+                        continue
+                    }
+                } else {
+                    width = null
+                }
+                let n: ?ast::ExprRef = p.spec.places_name
+                if n != null {
+                    places = try c->engine_format_count(p.expr, n, "places", p.spec_start)
+                    if places == null {
+                        ok = false
+                        continue
+                    }
+                } else {
+                    places = null
+                }
+                if p.spec.form == ast::SpecForm.NoDotZero && p.spec.has_places() {
+                    try c->engine_no_dot_zero_places(p.expr, p.spec, p.spec_start)
+                    ok = false
+                    continue
+                }
+                try c->engine_formatted(t)
+                var at: u32 = p.spec_start
+                if at == 0 {
+                    at = start
+                }
+                let spec: checked::Spec = resolved_spec(mut c.out, c.src, c.file.arena, p.spec)
+                out->push(
+                    checked::Piece.Value{
+                        expr: x,
+                        spec: spec,
+                        width: width,
+                        places: places,
+                        loc: c.engine_loc(at),
+                    },
+                )
+            }
+        }
+    }
+    if !ok {
+        return c->engine_err_expr()
+    }
+    let operands: ast::Run<ast::ExprRef> = c.file.arena.operands->add(own values)
+    for i in 0..<pieces.len() {
+        let p: ast::Piece = c.file.arena.pieces.get(pieces)[i]
+        let o: checked::Piece = out[i]
+        let expr: ast::ExprRef
+        match p {
+            ast::Piece.Bytes => continue
+            ast::Piece.Value => expr = p.expr
+        }
+        match o {
+            checked::Piece.Bytes => continue
+            checked::Piece.Value => {
+                let t: checked::Type = c.out.expr(o.expr).type
+                if !c.engine_primitive(t) {
+                    let g: EngineGiven = try c.engine_given_read(expr, t)
+                    if try c->engine_later_use(
+                        e,
+                        g,
+                        mark,
+                        EngineReaderKey.Interp{ operands: operands },
+                    ) {
+                        return c->engine_err_expr()
+                    }
+                }
+            }
+        }
+    }
+    let run: checked::Run<checked::Piece> = c.out->add_pieces(out)
+    return c->engine_new(checked::STRING, checked::ExprKind.Interp{ out: null, pieces: run })
 }
 
 // zig: format.zig:unionWritable
@@ -126,8 +301,11 @@ pub fn (c: mut Engine)->engine_format_call(
 }
 
 // FormatUse
-struct EngineFormatUseKey {
-    index: u32,
+enum EngineFormatUseKey {
+    Interp,
+    Literal,
+    DebugPrint,
+    FormatCall,
 }
 
 // MutexAt
