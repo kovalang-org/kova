@@ -1,0 +1,155 @@
+// A function's name stands where a function type takes with `own` what the
+// function borrows or takes with `mut` (Zig moves.zig `coerce`'s first arm,
+// `standsFor`): its value is the same function, of the type taken. Where the
+// two differ in a mode, the image gives the address of a thunk, which calls
+// the function and drops what it took (Zig generics.zig `funcValue`,
+// `C.Module.thunks`).
+import kova_selfhost::checked
+
+// Whether a function of type `from` can stand where the function type `to`
+// is taken: the two take and return the same types, each parameter in the
+// same mode, but one `to` takes with `own` may be borrowed, read-only or
+// with `mut`. False when either is no function type.
+fn (types: TypeStore).stands_for(from: checked::Type, to: checked::Type) bool {
+    if from == to || !types.is_func(from) || !types.is_func(to) {
+        return false
+    }
+    let f: TypeRow = types.row(from.named_index() ?? 0)
+    let t: TypeRow = types.row(to.named_index() ?? 0)
+    let fs: ?FuncShape = f.func
+    let ts: ?FuncShape = t.func
+    if (
+        fs == null
+        || ts == null
+        || fs.ret != ts.ret
+        || fs.modes.len() != ts.modes.len()
+        || f.args.len() != t.args.len()
+    ) {
+        return false
+    }
+    for k, a in f.args {
+        if a != t.args[k] {
+            return false
+        }
+    }
+    for k, m in fs.modes {
+        let n: ParamMode = ts.modes[k]
+        if m != n && !(m != ParamMode.Own && n == ParamMode.Own) {
+            return false
+        }
+    }
+    return true
+}
+
+// `value`, a function's name, of the type `want` takes (or of what an
+// optional `want` holds), where it stands for that type. Null for any other
+// value. A generic function's thunk would call its instance, which the image
+// doesn't name for a thunk yet.
+fn (w: mut BodyWorkspace)->function_value_for(
+    out: mut checked::Bodies,
+    input: BodyInput,
+    value: checked::ExprId,
+    want: checked::Type,
+) ?checked::ExprId!BodyError {
+    let row: checked::Expr = out.expr(value)
+    var target: checked::Type = want
+    if want.is_optional() {
+        target = want.item()
+    }
+    match row.kind {
+        checked::ExprKind.Func => {
+            if !input.types.stands_for(row.type, target) {
+                return null
+            }
+            if row.kind.type_args.count != 0 {
+                w.refused = "a generic function's value where a function type takes with `own` what it borrows: the image has no thunk of an instance"
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => return null
+    }
+    var made: checked::Expr = row
+    made.type = target
+    let id: checked::ExprId = out->add_expr(made)
+    if target == want {
+        return id
+    }
+    let wrapped: checked::ExprId = w.place_tag(mut out, input, id, want, false)
+    if out.expr(wrapped).type == want {
+        return wrapped
+    }
+    return null
+}
+
+// Zig `funcValue`'s thunks: a function value whose type takes with `own`
+// what the function doesn't, or borrows what it takes with `own`, other than
+// with `mut`, is the address of a thunk for the function and that type. Each
+// pair once, in the order the bodies hold them.
+fn function_value_thunks(
+    m: mut checked::Module,
+    prefix_functions: u32,
+    prefix_types: u32,
+) checked::Run<checked::Thunk> {
+    var rows = List<checked::Thunk>.new()
+    let functions: []checked::Function = m.function_rows()
+    for i in 0..<m.bodies.expr_count() {
+        let e: checked::Expr = m.bodies.expr(checked::ExprId.of(i))
+        match e.kind {
+            checked::ExprKind.Func => {
+                if e.kind.type_args.count != 0 || e.kind.func < prefix_functions {
+                    continue
+                }
+                let at = usize(e.kind.func - prefix_functions)
+                let shape: ?checked::Func = function_type(m, prefix_types, e.type)
+                if at >= functions.len() || shape == null {
+                    continue
+                }
+                let f: checked::Function = functions[at]
+                let locals: []checked::Local = m.bodies.local_run(m.bodies.body(f.body).locals)
+                var thunk: bool = false
+                for k, p in m.func_param_run(shape.params) {
+                    if k >= locals.len() {
+                        break
+                    }
+                    let takes: bool = p.mode == checked::ParamMode.Own
+                    if takes != locals[k].own_ && p.mode != checked::ParamMode.Mut {
+                        thunk = true
+                    }
+                }
+                var seen: bool = false
+                for th in rows {
+                    if th.func == e.kind.func && th.type == e.type {
+                        seen = true
+                    }
+                }
+                if thunk && !seen {
+                    rows->push(checked::Thunk{ func: e.kind.func, type: e.type })
+                }
+            }
+            _ => {}
+        }
+    }
+    return m->add_thunks(rows)
+}
+
+// The function type `t`'s row, of the package's types or the installed
+// prefix's.
+fn function_type(m: checked::Module, prefix_types: u32, t: checked::Type) ?checked::Func {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    if i >= prefix_types {
+        let at = usize(i - prefix_types)
+        if at >= m.type_rows().len() {
+            return null
+        }
+        return m.type_rows()[at].func
+    }
+    for row in m.prefix_type_rows() {
+        if row.slot == i {
+            return row.row.func
+        }
+    }
+    return null
+}
