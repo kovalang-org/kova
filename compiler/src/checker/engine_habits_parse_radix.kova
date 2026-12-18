@@ -1,5 +1,6 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::diag
 
 // zig: habits/parse_radix.zig:literal
 pub fn (c: mut Engine)->engine_habits_parse_radix_literal(_: ast::ExprRef) ?u64!BodyError {
@@ -62,9 +63,96 @@ pub fn (c: mut Engine)->engine_prefix(
 
 // zig: habits/parse_radix.zig:hexDecode
 pub fn (c: mut Engine)->engine_hex_decode(
-    _: ast::ExprRef,
-    _: ?checked::Type,
-    _: bool,
+    e: ast::ExprRef,
+    want: ?checked::Type,
+    tried: bool,
 ) bool!BodyError {
-    return c->unported("zig:habits/parse_radix.zig:hexDecode")
+    if want == null {
+        return false
+    }
+    var value: checked::Type = want
+    if value.is_union() {
+        value = value.union_value()
+    }
+    var t: checked::Type = value
+    if t.is_optional() {
+        t = t.item()
+    }
+    if c.src.in_std || !t.is_int() {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let pc: ast::ExprKind = node.kind
+    let at: u32
+    let arg: ast::ExprRef
+    match pc {
+        ast::ExprKind.PathCall => {
+            if pc.value || pc.args.len() != 1 || pc.name.text(c.src) != "decode" {
+                return false
+            }
+            let m: ?u32 = c.input.scope.lookup(c.input.modules, pc.module.text(c.src))
+            if m == null || c.input.modules.path(m) != "std::hex" {
+                return false
+            }
+            c.rows.names->push(m)
+            at = pc.name.start
+            arg = c.file.arena.operands.get(pc.args)[0]
+        }
+        _ => return false
+    }
+    let ty: checked::Type = try c->engine_arg_alone_type(arg)
+    let plain: bool
+    match c.file.arena.expr(arg.strip_parens(c.file.arena)).kind {
+        ast::ExprKind.BorrowMut => plain = false
+        ast::ExprKind.Give => plain = false
+        _ => plain = true
+    }
+    let ok: bool = plain && (ty == checked::STRING || c.engine_run_items_of(ty) == checked::TYPE_U8)
+    let text: String
+    if !ok {
+        text = "text"
+    } else if ty == checked::STRING {
+        text = try c->engine_text(arg)
+    } else {
+        let x: String = try c->engine_text(arg)
+        text = "String.over(${x})"
+    }
+    let u: checked::Type = try c->engine_unsigned(t)
+    let call = "${c.engine_tn(u)}.parse_hex(${text})"
+    let msg = "`hex::decode` gives bytes, but this expects ${diag::an(c.engine_tn(value))}: read hex digits as an integer instead"
+    let note: String
+    if tried {
+        note = " (remove `try`: the parser gives null, not an error)"
+    } else {
+        note = ""
+    }
+    if t.is_signed() {
+        try c->engine_signed_fix(at, "hex-integer", "${msg}${note}", call, t)
+    } else if !ok || !value.is_optional() || tried {
+        c->engine_report(
+            at,
+            "hex-integer",
+            own msg,
+            "write `${call}`${note} and test its result for null",
+        )
+    } else {
+        var pieces = List<diag::Piece>.new()
+        pieces->push(diag::Piece{ start: node.start, end: node.end, text: call.clone(), .. })
+        if c.engine_left_unused(mut pieces) != "" {
+            // The removal can include a newline before or after the import.
+            let gone: diag::Piece = pieces[1]
+            let span: [2]u32 = c.src.line_span(gone.start + 1)
+            let original: String = c.src.text[usize(span[0])..<usize(span[1])]
+            let line: String = original[..<(original.index_of("\n") ?? original.len())]
+            let fix = EngineFix{
+                text: "write `${call}` and remove `${line}`, now unused",
+                edit: own pieces,
+                ..
+            }
+            c->engine_report_fix(at, "hex-integer", own msg, own fix)
+        } else {
+            try c->engine_report_edit(at, "hex-integer", own msg, EngineEdit.of(node, own call))
+        }
+    }
+    return true
 }
