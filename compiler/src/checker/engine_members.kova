@@ -1,3 +1,4 @@
+import kova_selfhost::parser
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -228,8 +229,308 @@ pub fn (c: mut Engine)->engine_index_value(_: ast::ExprRef, _: String) ?checked:
 }
 
 // zig: members.zig:copyCall
-pub fn (c: mut Engine)->engine_copy_call(_: ast::ExprRef) checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:copyCall")
+pub fn (c: mut Engine)->engine_copy_call(e: ast::ExprRef) checked::ExprId!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let name: ast::Name
+    let base: ast::ExprRef
+    let args: ast::Run<ast::ExprRef>
+    let arrow: bool
+    match call {
+        ast::ExprKind.MethodCall => {
+            name = call.name
+            base = call.object
+            args = call.args
+            arrow = call.arrow
+        }
+        _ => return BodyError.WrongDeclaration
+    }
+    let at: u32 = name.start
+    let word: String = name.text(c.src).clone()
+    let copy: bool = word == "copy"
+    let object: ast::ExprRef = base.strip_parens(c.file.arena)
+    for j in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        let want: ?checked::Type
+        if parser::needs_context(a, c.file.arena) {
+            want = checked::ERR
+        } else {
+            want = null
+        }
+        try c->engine_expr(a, want)
+    }
+    let ty: ?checked::Type = try c->engine_type_named(object)
+    if ty != null {
+        if ty == checked::ERR {
+            return c->engine_err_expr()
+        }
+        let plain: Plain = try c->engine_copy_plain(ty)
+        if plain == Plain.Unknown {
+            return c->engine_err_expr()
+        }
+        let label: String = c.engine_tn(ty)
+        let value: String
+        if args.len() == 1 {
+            value = c.engine_source(c.file.arena.operands.get(args)[0])
+        } else {
+            value = value_name(label)
+        }
+        if plain == Plain.Plain {
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: own value,
+                note: " alone",
+                ..
+            }
+            let fix: EngineFix = try c->engine_fix_if(args.len() == 1, own edit)
+            c->engine_report_fix(
+                at,
+                "copy-word",
+                "`${label}` is plain data, copied without a word, so it has no `${word}`",
+                own fix,
+            )
+        } else if copy {
+            let why: String = try c->engine_copy_plain_why(ty, plain)
+            let cloned: ?String = try c->engine_copy_of(value, ty)
+            let fix: EngineFix
+            if cloned != null {
+                fix = try c->engine_fix_if(args.len() == 1, EngineEdit.of(node, own cloned))
+            } else {
+                let text: ?String = try c->engine_no_copy(ty)
+                if text == null {
+                    return BodyError.WrongDeclaration
+                }
+                fix = EngineFix{ text: own text, .. }
+            }
+            c->engine_report_fix(
+                at,
+                "copy-word",
+                "there is no `copy`: plain data is copied without a word, and `${label}` is not plain data, as ${why}, so its copy is written `.clone()`, on the value",
+                own fix,
+            )
+        } else {
+            let fix: EngineFix = try c->engine_fix_if(
+                args.len() == 1,
+                EngineEdit.of(node, "${value}.${word}()"),
+            )
+            c->engine_report_fix(
+                at,
+                "call-on-type",
+                "`${word}` is called on the value it copies, not on the type",
+                own fix,
+            )
+        }
+        return c->engine_err_expr()
+    }
+    let v: checked::ExprId = try c->engine_expr(base, null)
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return c->engine_err_expr()
+    }
+    let x: String = c.engine_source(base)
+    let row: ?TypeRow = c.input.types.at(t)
+    if row != null && row.iface != null {
+        let label: String = c.engine_tn(t)
+        let fix: String
+        if row.src.in_std() && row.name == "std::Format" {
+            fix = "pass `${x}` on itself where ${diag::an(label)} is taken; for a copy of what it writes, `\"\${${x}}\"`"
+        } else {
+            fix = "pass `${x}` on itself where ${diag::an(label)} is taken; to keep a copy, take a type parameter, as `T` with `<T: ${label} & std::Clone>`, and name it where the copy goes too, as in `fn keep<T: ${label} & std::Clone>(x: T) T { return x.clone() }`"
+        }
+        c->engine_report(
+            at,
+            "copy-word",
+            "`${x}` is ${diag::an(label)}, an interface, which has only its functions: a copy of what it borrows would need its type, which is not known here",
+            own fix,
+        )
+        return c->engine_err_expr()
+    }
+    let plain: Plain = try c->engine_copy_plain(t)
+    if plain == Plain.Unknown {
+        return c->engine_err_expr()
+    }
+    let label: String = c.engine_tn(t)
+    if plain == Plain.Plain {
+        let message = "`${x}` is ${diag::an(label)}, which is plain data, copied without a word, so it has no `${word}`"
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own x,
+            note: " alone, without `.${word}()`",
+            ..
+        }
+        try c->engine_report_edit(at, "copy-word", own message, own edit)
+        return c->engine_err_expr()
+    }
+    let blocker: ?EngineCloneBlocker = try c->engine_clone_blocker(t)
+    if blocker != null {
+        let u: checked::Type = blocker.type
+        if try c->engine_clone_need(at, t, blocker, "`${x}.${word}()`", copy) {
+            return c->engine_err_expr()
+        }
+        let why: ?String = try c->engine_lack_text(t, CLONE_TAG)
+        if why != null && try c->engine_copy_lacks_clone(t) {
+            c->engine_report(
+                at,
+                "no-clone",
+                "`${x}` has no `clone`: ${why}",
+                "borrow or move `${x}` where it is needed instead of copying it",
+            )
+            return c->engine_err_expr()
+        }
+        let s: ?u32 = u.named_index()
+        if s == null {
+            c->engine_report(
+                at,
+                "no-clone",
+                "`${x}` has no `clone` for this instance of ${diag::an(label)}",
+                "borrow or move `${x}` where it is needed instead of copying it",
+            )
+            return c->engine_err_expr()
+        }
+        let holds: String
+        if u == t.base() {
+            holds = ""
+        } else {
+            holds = ", which holds ${diag::an(c.engine_tn(u))}"
+        }
+        if c.input.types.mutex_info(u) != null {
+            let fix: String
+            if u == t.base() {
+                fix = "pass `${x}` to each task that shares it; for a copy of the data, clone it inside `lock ${x} { … }`, where `${x}.clone()` copies the data"
+            } else {
+                fix = "pass `${x}` to each task that shares it; for a copy of the data, clone it inside a `lock` of the mutex, where the mutex as written is the data"
+            }
+            c->engine_report(
+                at,
+                "no-clone",
+                "`${x}` is ${diag::an(label)}${holds}, which has no `${word}`: a copy of a lock is never wanted",
+                own fix,
+            )
+            return c->engine_err_expr()
+        }
+        let field: ?String = try c->engine_copy_handle_pointer(s)
+        if field != null {
+            let message = "`${x}` is ${diag::an(label)}${holds}, which has no `clone`: `${c.engine_tn(u)}` holds a raw pointer, `${field}`, and a copy would be a second way into the C object it reaches"
+            let fix = "pass `${x}` where it is used, or move it; a copy of the C object is the library's to make, in a function declared on `${c.engine_tn(u)}`"
+            c->engine_report(at, "no-clone", own message, own fix)
+            return c->engine_err_expr()
+        }
+        let owner: ?ForeignOwner = try c->engine_copy_c_owner(s)
+        if owner != null {
+            let detail: String = try c->engine_copy_c_owner_why(s, owner)
+            let message = "`${x}` is ${diag::an(label)}${holds}, which has no `clone`: ${detail}"
+            let fix = "pass `${x}` where it is used, or move it; a copy is the type's own to make, in a function declared on `${c.engine_tn(u)}` that copies each field"
+            c->engine_report(at, "no-clone", own message, own fix)
+            return c->engine_err_expr()
+        }
+        let again: String
+        if (try c->engine_find_attached(s, "open")) != null {
+            again = "; for another `${c.engine_tn(u)}`, open it again with `${c.engine_tn(u)}.open`"
+        } else {
+            again = ""
+        }
+        let lead: String
+        let either: String
+        if copy {
+            lead = "there is no `.copy()`, and "
+            either = " either"
+        } else {
+            lead = ""
+            either = ""
+        }
+        c->engine_report(
+            at,
+            "no-clone",
+            "${lead}`${x}` is ${diag::an(label)}${holds}, which has no `clone`${either}: it implements `std::Cleanup`, and a resource has no meaningful copy",
+            "pass `${x}` where it is used, or move it${again}",
+        )
+        return c->engine_err_expr()
+    }
+    if arrow {
+        let cloned: ?String = try c->engine_copy_of(x, t)
+        if cloned == null {
+            return BodyError.WrongDeclaration
+        }
+        try c->engine_report_edit(
+            at,
+            "extra-arrow",
+            "`${word}` only reads the value it copies, so it is called with `.`: `->` marks a call that may change the value it is called on",
+            EngineEdit.of(node, own cloned),
+        )
+        return c->engine_err_expr()
+    }
+    if copy {
+        let why: String
+        if c.input.types.is_slice(t) {
+            let item: ?checked::Type = c.input.types.slice_item(t)
+            if item == null {
+                return BodyError.WrongDeclaration
+            }
+            why = "a view of items it doesn't own, so its copy is the `List<${c.engine_tn(item)}>` that `.clone()` makes"
+        } else {
+            let detail: String = try c->engine_copy_plain_why(t, plain)
+            why = "which is not plain data, as ${detail}, so its copy is written `.clone()`"
+        }
+        let cloned: ?String = try c->engine_copy_of(x, t)
+        if cloned == null {
+            return BodyError.WrongDeclaration
+        }
+        try c->engine_report_edit(
+            at,
+            "copy-word",
+            "there is no `.copy()`: plain data is copied without a word, and `${x}` is ${diag::an(label)}, ${why}",
+            EngineEdit.of(node, own cloned),
+        )
+        return c->engine_err_expr()
+    }
+    if c.input.types.is_slice(t) {
+        let i: ?u32 = try c->engine_required_method(t, name)
+        if i == null {
+            return c->engine_err_expr()
+        }
+        let bound: checked::Run<?checked::Type> = try c->engine_bound_by(i, t, true)
+        let sig: EngineSignature = try c->engine_signature_at(i)
+        let result: ?checked::Call = try c->engine_check_args(sig, e, at, v, null, args, bound)
+        return try c->engine_call_value(e, result)
+    }
+    if args.len() > 0 {
+        c->engine_report(
+            node.start,
+            "argument-count",
+            "`${word}` takes no values besides the `${label}` it is called on, but is given ${args.len()}",
+            "write `${x}.${word}()`",
+        )
+        return c->engine_err_expr()
+    }
+    let loc: checked::Loc = c.engine_loc(at)
+    return c->engine_new(t, checked::ExprKind.Clone{ operand: v, loc: loc })
+}
+
+// The diagnostic needs the reason, not just the plain-data predicate.
+fn (c: mut Engine)->engine_copy_plain(_: checked::Type) Plain!BodyError {
+    return c->unported("zig:helpers.zig:classifyPlain")
+}
+
+fn (c: mut Engine)->engine_copy_plain_why(_: checked::Type, _: Plain) String!BodyError {
+    return c->unported("zig:interfaces.zig:plainWhy")
+}
+
+fn (c: mut Engine)->engine_copy_lacks_clone(_: checked::Type) bool!BodyError {
+    return c->unported("zig:types.zig:Types.whyLacks")
+}
+
+fn (c: mut Engine)->engine_copy_handle_pointer(_: u32) ?String!BodyError {
+    return c->unported("zig:helpers.zig:handlePointer")
+}
+
+fn (c: mut Engine)->engine_copy_c_owner(_: u32) ?ForeignOwner!BodyError {
+    return c->unported("zig:helpers.zig:cOwner")
+}
+
+fn (c: mut Engine)->engine_copy_c_owner_why(_: u32, _: ForeignOwner) String!BodyError {
+    return c->unported("zig:interfaces.zig:cOwnerWhy")
 }
 
 // zig: members.zig:uncloned
@@ -1011,10 +1312,11 @@ pub fn (c: mut Engine)->engine_missing_method_parens(_: u32, _: String) bool!Bod
 
 // zig: members.zig:arrayLit
 pub fn (c: mut Engine)->engine_array_lit(
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:arrayLit")
+    var untyped: ?EngineLiteralOut = null
+    return try c->engine_array_lit_of(e, want, EnginePartsKey.Owned, mut untyped)
 }
 
 // zig: members.zig:loopArrayLiteral
@@ -1497,7 +1799,7 @@ pub fn (c: mut Engine)->engine_add_rest(_: ast::ExprRef, _: ast::StructLit) !Bod
 pub fn (c: mut Engine)->engine_literal_with_defaults(
     _: ast::StructLit,
     _: EngineRecordKey,
-    _: checked::Run<?checked::ExprId>,
+    _: []?checked::ExprId,
 ) String!BodyError {
     return c->unported("zig:members.zig:literalWithDefaults")
 }
@@ -1507,7 +1809,7 @@ pub fn (c: mut Engine)->engine_field_order_fix(
     _: ast::ExprRef,
     _: ast::StructLit,
     _: EngineRecordKey,
-    _: checked::Run<?checked::ExprId>,
+    _: []?checked::ExprId,
 ) EngineFix!BodyError {
     return c->unported("zig:members.zig:fieldOrderFix")
 }
@@ -1546,15 +1848,216 @@ pub fn (c: mut Engine)->engine_literal_name(_: ast::StructLit) String!BodyError 
 
 // zig: members.zig:literalFields
 pub fn (c: mut Engine)->engine_literal_fields(
-    _: ast::ExprRef,
-    _: ast::StructLit,
+    e: ast::ExprRef,
+    lit: ast::StructLit,
+    ty: checked::Type,
+    r: EngineRecordKey,
+    what: String,
+    view: bool,
+    parts: EnginePartsKey,
+) ?checked::ExprRun!BodyError {
+    var values = List<?checked::ExprId>.new()
+    for _ in c.input.types.row(r.index).literal_members(r.variant) {
+        values->push(null)
+    }
+    var ok = true
+    for j in 0..<lit.fields.len() {
+        let f: ast::FieldInit = c.file.arena.field_inits.get(lit.fields)[j]
+        let name: String = f.name.text(c.src).clone()
+        let k: ?usize = literal_field_index(
+            c.input.types.row(r.index).literal_members(r.variant),
+            name,
+            0,
+        )
+        if k == null {
+            ok = false
+            if !try c->engine_cookie_field(ty, f.name) {
+                let named: String = try c->engine_record_named(r)
+                let list: String = try c->engine_field_list(r)
+                c->engine_report(
+                    f.name.start,
+                    "unknown-field",
+                    "`${named}` has no field `${name}`",
+                    own list,
+                )
+            }
+            try c->engine_expr(f.value, checked::ERR)
+            continue
+        }
+        if values[k] != null {
+            ok = false
+            c->engine_report(
+                f.name.start,
+                "repeated-field",
+                "`${name}` is given twice in this literal",
+                "give each field once: remove one",
+            )
+            try c->engine_expr(f.value, checked::ERR)
+            continue
+        }
+        let field: Field = c.input.types.row(r.index).literal_members(r.variant)[k]
+        let t: checked::Type = field.type
+        let start: u32 = field.start
+        let named: String = try c->engine_record_named(r)
+        let to: EngineDestination
+        if lit.variant == null {
+            to = EngineDestination.Field
+        } else {
+            to = EngineDestination.Owner
+        }
+        let sink = EngineSink{
+            into: c.out->intern("into `${named}.${name}`"),
+            span: checked::Span{ start: f.name.start, end: c.file.arena.expr(f.value).end },
+            to: to,
+            view: view,
+            ..
+        }
+        let v: checked::ExprId = try c->engine_part_of(f.value, t, sink, parts)
+        values[k] = v
+        let vt: checked::Type = c.out.expr(v).type
+        if vt == checked::ERR || t == checked::ERR || vt == t {
+            continue
+        }
+        ok = false
+        if vt.is_optional() && vt.item() == t && try c->engine_not_narrowed(f.value, vt) {
+            continue
+        }
+        if try c->engine_void_back(f.value, vt, t) {
+            continue
+        }
+        let wanted: String = (try c->engine_literal_type_at(t, r, start)).with_article()
+        let actual: String = (try c->engine_value_type(v)).with_article()
+        let label: String = try c->engine_record_named(r)
+        let message = "`${label}.${name}` is ${wanted}, but this is ${actual}"
+        var edit: ?EngineFix = try c->engine_defaulted_fix(f.value, t)
+        if edit == null {
+            edit = try c->engine_bytes_as_string(f.value, vt, t, true)
+        }
+        let at: u32 = c.file.arena.expr(f.value).start
+        if edit != null {
+            c->engine_report_fix(at, "type-mismatch", own message, own edit)
+            continue
+        }
+        let fix: String
+        if try c->engine_converts(vt, t) {
+            let verb: String = try c->engine_convert_verb(f.value, "it")
+            let conversion: String = try c->engine_converted(t, f.value)
+            fix = "${verb}, as in `${name}: ${conversion}`"
+        } else if t == checked::BOOL && vt.is_number() {
+            let text: String = try c->engine_text(f.value)
+            fix = "compare it, as in `${name}: ${text} != 0`"
+        } else {
+            fix = "give ${diag::an(c.engine_tn(t))}; there is no conversion from `${c.engine_tn(vt)}`"
+        }
+        c->engine_report(at, "type-mismatch", own message, own fix)
+    }
+    if !ok {
+        return null
+    }
+    var missing = List<usize>.new()
+    var defaults: usize = 0
+    for i in 0..<values.len() {
+        if values[i] == null {
+            if c.input.types.row(r.index).literal_members(r.variant)[i].default != null {
+                defaults += 1
+            } else {
+                missing->push(i)
+            }
+        }
+    }
+    if missing.len() > 0 {
+        var names = ""
+        for k in 0..<missing.len() {
+            if k != 0 {
+                if k + 1 == missing.len() {
+                    names->append(" and ")
+                } else {
+                    names->append(", ")
+                }
+            }
+            names->append(
+                "`${c.input.types.row(r.index).literal_members(r.variant)[missing[k]].name}`",
+            )
+        }
+        let why: String
+        if lit.rest != null || defaults != 0 {
+            why = "`..` only fills fields with declared defaults"
+        } else {
+            why = "a literal gives every field"
+        }
+        let named: String = try c->engine_record_named(r)
+        let write: String = try c->engine_literal_with_defaults(lit, r, values)
+        c->engine_report(
+            lit.type_name.start,
+            "missing-field",
+            "this `${named}` has no value for ${names}: ${why}",
+            "write `${write}`",
+        )
+        return null
+    }
+    let rest: ?u32 = lit.rest
+    if defaults > 0 && rest == null {
+        try c->engine_add_rest(e, lit)
+        return null
+    }
+    if defaults == 0 && rest != null {
+        try c->engine_remove_rest(e, lit)
+        return null
+    }
+    var next: usize = 0
+    for j in 0..<lit.fields.len() {
+        let f: ast::FieldInit = c.file.arena.field_inits.get(lit.fields)[j]
+        let k: ?usize = literal_field_index(
+            c.input.types.row(r.index).literal_members(r.variant),
+            f.name.text(c.src),
+            0,
+        )
+        if k == null {
+            return BodyError.WrongDeclaration
+        }
+        if (defaults == 0 && k != j) || (defaults != 0 && k < next) {
+            let fix: EngineFix = try c->engine_field_order_fix(e, lit, r, values)
+            c->engine_report_fix(
+                f.name.start,
+                "field-order",
+                "the fields of ${what} are written in the order of the declaration, because they are evaluated in the order written",
+                own fix,
+            )
+            return null
+        }
+        next = k + 1
+    }
+    var out = List<checked::ExprId>.new()
+    for i in 0..<values.len() {
+        let v: ?checked::ExprId = values[i]
+        if v != null {
+            out->push(v)
+        } else {
+            if rest == null {
+                return BodyError.WrongDeclaration
+            }
+            let field: Field = c.input.types.row(r.index).literal_members(r.variant)[i].clone()
+            var slot = checked::ExprId.of(0)
+            try c->engine_use(ty, field, i, rest, mut slot)
+            if c.out.expr(slot).type == checked::ERR {
+                ok = false
+            }
+            out->push(slot)
+        }
+    }
+    if !ok {
+        return null
+    }
+    return c.out->add_items(out)
+}
+
+// A record's declaring source is not a function signature.
+fn (c: mut Engine)->engine_literal_type_at(
     _: checked::Type,
     _: EngineRecordKey,
-    _: String,
-    _: bool,
-    _: EnginePartsKey,
-) ?checked::ExprRun!BodyError {
-    return c->unported("zig:members.zig:literalFields")
+    _: u32,
+) EngineTypeText!BodyError {
+    return c->unported("zig:written_types.zig:typeAt")
 }
 
 // zig: members.zig:takenItems

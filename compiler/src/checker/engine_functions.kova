@@ -1,30 +1,331 @@
+import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
 
 // zig: functions.zig:funcValue
 pub fn (c: mut Engine)->engine_func_value(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    on: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:functions.zig:funcValue")
+    try c->project_signature(sig)
+    let s: ?Callee = c.signature_callee(sig)
+    if s == null {
+        return c->missing_callee(sig)
+    }
+    let i: u32 = s.slot
+    let origin: SourceRef = s.access.src
+    let iterator_: bool = s.iterator_
+    let on_value: bool = s.on_value
+    let short: String = s.short.clone()
+    let arity: usize = s.types.params.len()
+    let view: ?u32 = s.view
+    let at: u32 = c.file.arena.expr(e).start
+    if !try c->engine_visible(sig) {
+        let name: String = try c->engine_named(sig)
+        let file: String = try c->engine_signature_file(origin)
+        let label: String = try c->engine_named(sig)
+        c->engine_report(
+            at,
+            "test-only",
+            "`${name}` is declared in the test file ${file}, and an ordinary file can't use what a test file declares",
+            "move `${label}` to an ordinary file of the module",
+        )
+        return c->engine_err_expr()
+    }
+    let cap: ?EngineCapability = try c->engine_internal_capability_method(sig)
+    if cap != null {
+        match cap {
+            EngineCapability.Io => {
+                let raw: ?EngineRawIo = try c->engine_raw_io_named(short)
+                if raw != null {
+                    try c->engine_report_raw_io_value(e, sig, raw)
+                    return c->engine_err_expr()
+                }
+            }
+            _ => {}
+        }
+    }
+    if !try c->engine_reaches(sig) {
+        try c->engine_private_fn(at, sig)
+        return c->engine_err_expr()
+    }
+    if iterator_ {
+        let is_method: bool = on_value && !try c->signature_misdeclared(sig)
+        let name: String
+        if is_method {
+            let current: ?Callee = c.signature_callee(sig)
+            if current == null {
+                return c->missing_callee(sig)
+            }
+            name = "${current.types.params[0].name}.${short}"
+        } else {
+            name = c.engine_source(e)
+        }
+        let args: String
+        if arity > 1 || (!is_method && arity > 0) {
+            args = "…"
+        } else {
+            args = ""
+        }
+        let text = "${name}(${args})"
+        if !try c->engine_iterator_value(at, sig, text, ast::Run<ast::ExprRef>{ .. }) {
+            try c->engine_iterator_call(at, sig, text)
+        }
+        return c->engine_err_expr()
+    }
+    let source: String = c.engine_source(e)
+    if cap != null {
+        try c->engine_report_internal_capability_method(at, source, short, cap)
+        return c->engine_err_expr()
+    }
+    c.rows.calls->push(i)
+    if view != null {
+        let name: String = try c->engine_named(sig)
+        let current: ?Callee = c.signature_callee(sig)
+        if current == null {
+            return c->missing_callee(sig)
+        }
+        let ret: ?checked::Type = current.types.ret
+        if ret == null {
+            return BodyError.WrongDeclaration
+        }
+        let message = "`${name}` returns a view, `${c.engine_tn(ret)} in ${current.types.params[usize(view)].name}`, so it can't be a function value yet: a function type has no parameter names for `in` to name"
+        let label: String = try c->engine_named(sig)
+        c->engine_report(
+            at,
+            "view-value",
+            own message,
+            "pass a function that returns an owner in its place: one that returns what `${label}` gives, with `.clone()`",
+        )
+        return c->engine_err_expr()
+    }
+    let bound: checked::Run<?checked::Type>
+    if on != null {
+        bound = try c->engine_bound_by(i, on, false)
+    } else {
+        bound = try c->engine_unbound(sig)
+    }
+    // Keep the TypedValue reference: it carries both the operand and its arguments.
+    let written: ?ast::ExprRef = c.ctx.written
+    var written_args: ?ast::Ref<ast::TypeArgs> = null
+    if written != null {
+        let k: ast::ExprKind = c.file.arena.expr(written).kind
+        match k {
+            ast::ExprKind.TypedValue => {
+                if k.value == e {
+                    written_args = k.type_args
+                    c.ctx.written = null
+                }
+            }
+            _ => return BodyError.WrongDeclaration
+        }
+    }
+    if !try c->engine_seed_value(e, sig, bound, written_args) {
+        return c->engine_err_expr()
+    }
+    let declaration: EngineCallDeclaration = try c->engine_call_declaration(i)
+    let params: List<checked::Type> = own declaration.params
+    if c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())].contains(null) {
+        let wanted: ?checked::Type = c.ctx.type_hint
+        if wanted == checked::ERR {
+            return c->engine_err_expr()
+        }
+        if wanted != null && c.input.types.is_func(wanted) {
+            var interface_param: ?usize = null
+            if !try c->engine_match_value(sig, bound, wanted, mut interface_param) {
+                var args: List<checked::Type> = params.clone()
+                for j in 0..<declaration.owner_params {
+                    let b: ?checked::Type = c.rows.bounds.rows[usize(bound.start) + j]
+                    if b != null {
+                        args[j] = b
+                    }
+                }
+                let run: checked::Run<checked::Type> = c.out->add_types(args)
+                let ty: checked::Type = try c->engine_sig_type(sig, run)
+                if ty == checked::ERR {
+                    return c->engine_err_expr()
+                }
+                let f: ?TypeRow = c.input.types.at(wanted)
+                if f == null {
+                    return BodyError.WrongDeclaration
+                }
+                let shape: ?FuncShape = f.func
+                if shape == null {
+                    return BodyError.WrongDeclaration
+                }
+                let receiver: ?checked::Type
+                if on_value && shape.modes.len() > 0 {
+                    let actual: ?TypeRow = c.input.types.at(ty)
+                    if actual == null {
+                        return BodyError.WrongDeclaration
+                    }
+                    receiver = actual.args[0]
+                } else {
+                    receiver = null
+                }
+                let fix: String
+                if (
+                    interface_param != null
+                    && !c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())].contains(null)
+                ) {
+                    let given: checked::Type = f.args[interface_param]
+                    var inferred = List<checked::Type>.new()
+                    for b in c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())] {
+                        if b == null {
+                            return BodyError.WrongDeclaration
+                        }
+                        inferred->push(b)
+                    }
+                    let types: checked::Run<checked::Type> = c.out->add_types(inferred)
+                    if !try c->engine_value_constraints(at, sig, on, source, params, types) {
+                        return c->engine_err_expr()
+                    }
+                    fix = try c->engine_concrete_parameter_fix(sig, interface_param, given)
+                } else if receiver != null && receiver != f.args[0] {
+                    fix = "use `${c.engine_tn(receiver)}` as the first parameter of the wanted function type, or pass a function that takes `${c.engine_tn(f.args[0])}`"
+                } else {
+                    let example: String = try c->engine_fn_example(wanted)
+                    fix = "declare `fn adapt${example[4..]}` that calls `${source}`, adjusting the arguments or converting the result as needed; use `adapt` here"
+                }
+                let actual: EngineTypeText = try c->engine_signature_type(ty, sig)
+                let expected: EngineTypeText = try c->engine_type_at(
+                    wanted,
+                    EngineSignature.Current,
+                    null,
+                )
+                c->engine_report(
+                    at,
+                    "type-mismatch",
+                    "`${source}` has signature ${actual.quoted()}, which can't match the wanted function type ${expected.quoted()}",
+                    own fix,
+                )
+                return c->engine_err_expr()
+            }
+        }
+    }
+    var args = List<checked::Type>.new()
+    for j in 0..<params.len() {
+        let b: ?checked::Type = c.rows.bounds.rows[usize(bound.start) + j]
+        if b == null {
+            let message = "`${source}` is generic: the function type wanted here must tell which type `${c.engine_tn(params[j])}` is"
+            let fix: String = try c->engine_generic_value_fix(e, sig, bound)
+            c->engine_report(at, "generic-value", own message, own fix)
+            return c->engine_err_expr()
+        }
+        args->push(b)
+    }
+    let type_args: checked::Run<checked::Type> = c.out->add_types(args)
+    if args.len() > 0 && !try c->engine_value_constraints(at, sig, on, source, params, type_args) {
+        return c->engine_err_expr()
+    }
+    let t: checked::Type = try c->engine_sig_type(sig, type_args)
+    if t == checked::ERR {
+        return c->engine_err_expr()
+    }
+    for j in 0..<arity {
+        let ft: ?TypeRow = c.input.types.at(t)
+        if ft == null {
+            return BodyError.WrongDeclaration
+        }
+        let shape: ?FuncShape = ft.func
+        if shape == null {
+            return BodyError.WrongDeclaration
+        }
+        let given: checked::Type = ft.args[j]
+        let mode: ParamMode = shape.modes[j]
+        if !try c->engine_callback_layout_changes(sig, u32(j), given, mode) {
+            continue
+        }
+        let name: String = try c->engine_named(sig)
+        let decl: ?Callee = c.signature_callee(sig)
+        if decl == null {
+            return c->missing_callee(sig)
+        }
+        let p: ParamType = decl.types.params[j]
+        let message = "`${source}` can't be a function value: the value would take `${p.name}` as ${diag::an(c.engine_tn(given))}, which may be given an anonymous function, but `${name}` takes `${p.name}` as `${c.engine_tn(p.type)}`, which it may store"
+        let fix = "call `${source}(…)` by its name, with a declared function for `${p.name}`"
+        c->engine_report(at, "callback-value", own message, own fix)
+        return c->engine_err_expr()
+    }
+    let callback: bool = (
+        (try c->signature_single_type_params(sig)) != 0
+        && c.input.types.engine_stands_for(t, c.ctx.type_hint ?? checked::ERR)
+    )
+    try c->engine_generic_use(i, type_args, callback)
+    // engine_new journals function-value publication outside diagnostic trials.
+    return c->engine_new(t, checked::ExprKind.Func{ func: i, type_args: type_args })
+}
+
+fn (c: mut Engine)->engine_value_constraints(
+    at: u32,
+    sig: EngineSignature,
+    on: ?checked::Type,
+    source: String,
+    params: []checked::Type,
+    types: checked::Run<checked::Type>,
+) bool!BodyError {
+    let name: String
+    if on != null {
+        name = source.clone()
+    } else {
+        name = try c->engine_named(sig)
+    }
+    let formal: checked::Run<checked::Type> = c.out->add_types(params)
+    return (
+        try c->engine_constraints_met(at, name, formal, types, EngineCallUse.Value)
+        && try c->engine_valueless_met(at, sig, types, EngineCallUse.Value)
+    )
 }
 
 // zig: functions.zig:callbackLayoutChanges
 pub fn (c: mut Engine)->engine_callback_layout_changes(
-    _: TypeStore,
+    _: EngineSignature,
     _: u32,
     _: checked::Type,
-    _: checked::ParamMode,
+    _: ParamMode,
 ) bool!BodyError {
     return c->unported("zig:functions.zig:callbackLayoutChanges")
 }
 
 // zig: functions.zig:internalCapabilityMethod
 pub fn (c: mut Engine)->engine_internal_capability_method(
-    _: EngineSignature,
+    sig: EngineSignature,
 ) ?EngineCapability!BodyError {
-    return c->unported("zig:functions.zig:internalCapabilityMethod")
+    if c.src.in_std {
+        return null
+    }
+    try c->project_signature(sig)
+    let s: ?Callee = c.signature_callee(sig)
+    if s == null {
+        return c->missing_callee(sig)
+    }
+    let owner: ?u32 = s.owner
+    if !s.on_value || owner == null {
+        return null
+    }
+    let cap: ?String = c.input.types.capability(checked::Type.of_named(owner))
+    if cap == null {
+        return null
+    }
+    let k: EngineCapability
+    match cap {
+        "std::Io" => k = EngineCapability.Io
+        "std::Cpu" => k = EngineCapability.Cpu
+        _ => k = EngineCapability.Capability
+    }
+    let name: String = s.short.clone()
+    if (
+        try c->engine_public_capability_method(k, name)
+        && try c->engine_narrowing_example(k, name) == null
+    ) {
+        return null
+    }
+    return k
+}
+
+fn (c: mut Engine)->engine_public_capability_method(_: EngineCapability, _: String) bool!BodyError {
+    return c->unported("zig:types.zig:Capability.publicMethod")
 }
 
 // zig: functions.zig:reportRawIoValue
@@ -64,8 +365,8 @@ pub fn (c: mut Engine)->engine_generic_value_fix(
 pub fn (c: mut Engine)->engine_match_value(
     _: EngineSignature,
     _: checked::Run<?checked::Type>,
-    _: FuncShape,
-    _: ??usize,
+    _: checked::Type,
+    _: mut ?usize,
 ) bool!BodyError {
     return c->unported("zig:functions.zig:matchValue")
 }
