@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from compare import difference, first_difference
+from compare import difference, first_difference, fragments
 import oracle
 import reference_cache
 from routing import command_ratchet
@@ -38,6 +38,7 @@ class Action:
     argv: list
     fields: dict
     skip: str = ''
+    trace: Path | None = None
 
 
 def actions(path, lane_root=None, *, checks_only=False):
@@ -81,7 +82,7 @@ def actions(path, lane_root=None, *, checks_only=False):
                     if not (action / sub).is_dir():
                         raise ValueError(f'missing {sub} inventory for {argv[1]}')
                     fields.update((f'{sub}/{name}', value) for name, value in oracle.inventory(action / sub))
-        result[(*key, seen[key])] = Action(argv, fields, skip)
+        result[(*key, seen[key])] = Action(argv, fields, skip, action)
     return result
 
 
@@ -108,6 +109,52 @@ def unported(fields):
     return ''
 
 
+def checked_rows(path):
+    # Cache admission and its random containment sample aren't checked output.
+    data = path.read_bytes()
+    if not data.startswith(b'checked-bodies\t3\n'):
+        raise ValueError('missing checked-bodies version 3 header')
+    if not data.endswith(b'\n'):
+        raise ValueError('truncated checked-body receipt')
+    return b''.join(line for line in data.splitlines(keepends=True) if not line.startswith((b'world\t', b'cache\t')))
+
+
+def dev_image(argv):
+    options = argv[2:argv.index('--') if '--' in argv else None]
+    return argv[1] != 'check' and not any(
+        arg in ('--release', '--sanitize') or arg.startswith(('--sanitize=', '--target=')) for arg in options)
+
+
+def evidence(reference, candidate):
+    left, right = reference.trace, candidate.trace
+    if left is None and right is None:
+        return 'equal', '', ''
+    gap = None
+    written = any(name.startswith('files/') and isinstance(value, Path) for name, value in reference.fields.items())
+    if dev_image(reference.argv) and not written:
+        try:
+            expected = fragments((left / 'hashes').read_bytes())
+            if (right / 'hashes').is_file():
+                key, delta = first_difference(expected, fragments((right / 'hashes').read_bytes()))
+                if key:
+                    return 'differs', 'bytes', f'{key}: {delta}'
+            else:
+                gap = 'unported', 'bytes', 'candidate lacks fragment dump'
+        except (ValueError, OSError) as error:
+            return 'differs', 'bytes', str(error)
+    try:
+        rows = checked_rows(left / 'bodies.tsv')
+        if not (right / 'bodies.tsv').is_file():
+            if gap:
+                return 'unported', 'bytes', 'candidate lacks fragment and checked-body dumps'
+            return 'unported', 'rows', 'candidate lacks checked-body dump'
+        if delta := difference(rows, checked_rows(right / 'bodies.tsv')):
+            return 'differs', 'rows', delta
+    except (ValueError, OSError) as error:
+        return 'differs', 'rows', str(error)
+    return gap or ('equal', '', '')
+
+
 def classify(reference, candidate, windows):
     if reference is None or candidate is None:
         return 'differs', 'action', 'missing on ' + ('reference' if reference is None else 'candidate')
@@ -124,7 +171,7 @@ def classify(reference, candidate, windows):
         return 'differs', 'action', candidate.skip
     stream, delta = first_difference(reference.fields, candidate.fields, windows)
     if not stream:
-        return 'equal', '', ''
+        return evidence(reference, candidate)
     if reason := unported(candidate.fields):
         return 'unported', '', reason
     if candidate.argv[1] == 'check' and candidate.fields['exit'] == b'3':
@@ -132,6 +179,8 @@ def classify(reference, candidate, windows):
             return 'differs', 'stdout', f'partial result with exit 3: {output[:480]!r}'
         stderr = candidate.fields['stderr']
         return 'differs', 'stderr', f'expected a single refusal with exit 3, got {stderr[:480]!r}'
+    if stream.startswith('files/') and dev_image(reference.argv):
+        return 'differs', 'bytes', f'{stream}: {delta}'
     return 'differs', stream, delta
 
 
@@ -145,7 +194,7 @@ def compare_cases(paths, artifacts, lane):
         prefix = (lane, case)
         if (left[name] == right[name] == 'not-run' and name in lskip and lskip[name] == rskip.get(name)
                 and not any((p / name).exists() for p in artifacts)):
-            yield (*prefix, 'case', '', 0, 'reference-only skip', '', lskip[name])
+            yield (*prefix, 'case', '', 0, 'reference-only skip', '', lskip[name], False)
             continue
         try:
             if left[name] != 'pass' or right[name] != 'pass':
@@ -155,11 +204,11 @@ def compare_cases(paths, artifacts, lane):
             root, window = json.loads(cache_info.read_text()) if cache_info.exists() else (artifacts[0].parent, lw)
             a, b = actions(trace, root), actions(artifacts[1] / name, artifacts[1].parent)
         except (OSError, ValueError) as error:
-            yield (*prefix, 'case', '', 0, 'differs', 'trace', str(error))
+            yield (*prefix, 'case', '', 0, 'differs', 'trace', str(error), False)
             continue
         if [key for key in a if key in b] != [key for key in b if key in a]:
             # Do not pass ratchet rows from a trace whose preceding actions were reordered.
-            yield (*prefix, 'case', '', 0, 'differs', 'action order', 'compiler actions reordered')
+            yield (*prefix, 'case', '', 0, 'differs', 'action order', 'compiler actions reordered', False)
             continue
         yield from case_rows(prefix, a, b, (window, rw))
 
@@ -191,7 +240,10 @@ def case_rows(prefix, a, b, windows):
         verdict = classify(reference, candidate, windows)
         if refused and verdict[2] == 'missing input from a prior action':
             verdict = 'unported', '', f'input not written by the refused `{refused}`'
-        refused = key[1] if verdict[0] == 'unported' else refused
+        # Missing recorder support does not block subsequent commands.
+        blocked = verdict[0] == 'unported' and not verdict[1]
+        if blocked:
+            refused = key[1]
         # A skipped candidate action ran nothing and kept the files it had.
         ran = candidate if candidate and not candidate.skip else ran
         candidate_files, reference_files = files(ran, 'workspace/'), files(reference, 'workspace/')
@@ -199,43 +251,54 @@ def case_rows(prefix, a, b, windows):
             first_difference(reference_files, candidate_files)[0])
         if drift and verdict[0] == 'differs' and apart is not False:
             verdict = 'unported', '', f'files edited by the refused `{drift}`'
+            blocked = True
         if apart is not None:
-            drift = (drift or key[1]) if apart and (drift or verdict[0] == 'unported') else ''
+            drift = (drift or key[1]) if apart and (drift or blocked) else ''
         after = files(reference)
         # Before its first action, the reference's files are those of a candidate that ran.
         before, written = written if written is not None else files(ran), after if after is not None else written
-        if verdict[0] == 'unported' and after is not None and before is not None:
+        if blocked and after is not None and before is not None:
             produced.update((k, key[1]) for k in changed_files(after, before, windows) if k not in produced)
         if after is not None and files(ran) is not None:
             changed = changed_files(after, files(ran), windows)
             if (verdict[0] == 'differs' and candidate is ran and changed and all(k in produced for k in changed)
                     and not first_difference(streams(reference), streams(candidate), windows)[0]):
-                verdict = 'unported', '', f'files not written by the refused `{produced[changed[0]]}`'
+                observed = evidence(reference, candidate)
+                verdict = observed if observed[0] == 'differs' else (
+                    'unported', '', f'files not written by the refused `{produced[changed[0]]}`')
             produced = {k: v for k, v in produced.items() if k in changed}
-        yield (*prefix, *key, *verdict)
+        same_streams = bool(reference and candidate and not reference.skip and not candidate.skip
+                            and reference.argv == candidate.argv and streams(reference) == streams(candidate))
+        yield (*prefix, *key, *verdict, same_streams)
 
 
 def table(rows, key, title):
     counts = {}
     for row in rows:
-        counts.setdefault(key(row), Counter())[row[5]] += 1
-    return [f'| {title} | ' + ' | '.join(VERDICTS) + ' |', '|' + '---|' * 5,
-            *(f'| {group} | ' + ' | '.join(str(count[v]) for v in VERDICTS) + ' |'
+        count = counts.setdefault(key(row), Counter())
+        count[row[5]] += 1
+        count['exit and streams equal'] += row[8]
+    columns = ('exit and streams equal', *VERDICTS)
+    return [f'| {title} | ' + ' | '.join(columns) + ' |', '|' + '---|' * (len(columns) + 1),
+            *(f'| {group} | ' + ' | '.join(str(count[v]) for v in columns) + ' |'
               for group, count in sorted(counts.items()))]
 
 
 def write_reports(output, rows, elapsed):
     with output.with_suffix('.tsv').open('w', encoding='utf-8', newline='') as f:
         writer = csv.writer(f, delimiter='\t', lineterminator='\n')
-        writer.writerow(('sidecars', 'case', 'command', 'fixture', 'occurrence', 'verdict', 'stream', 'detail'))
+        writer.writerow(('sidecars', 'case', 'command', 'fixture', 'occurrence', 'verdict', 'stream', 'detail',
+                         'streams_equal'))
         writer.writerows(rows)
     text = ['# Command comparison', '', f'Wall time: {elapsed:.1f} s.']
     for lane in dict.fromkeys(row[0] for row in rows):
         selected = [row for row in rows if row[0] == lane]
         cases = {row[1] for row in selected}
+        changed = {row[1] for row in selected if not row[8]}
         incomplete = {row[1] for row in selected if row[5] != 'equal'}
         text += ['', f'## Std sidecars: {lane}', '',
-                 f'{len(cases - incomplete)}/{len(cases)} cases have every action equal.', '',
+                 '| Every action | exit and streams equal | equal |', '|---|---|---|',
+                 f'| Cases | {len(cases - changed)}/{len(cases)} cases | {len(cases - incomplete)}/{len(cases)} cases |', '',
                  *table(selected, lambda row: row[2], 'Command'), '',
                  *table(selected, lambda row: row[1].split('/')[0], 'Case directory')]
         reasons = Counter(row[7] for row in selected if row[5] == 'unported')
@@ -246,10 +309,12 @@ def write_reports(output, rows, elapsed):
 
 
 def ratchet_failures(entries, rows):
-    by_key = {row[1:5]: row[5:] for row in rows}
+    by_key = {row[1:5]: row[5:8] for row in rows}
     for key in sorted(entries):
         verdict, stream, detail = by_key.get(key, ('missing', '', 'no action receipt'))
-        if verdict != 'equal':
+        # This ratchet pins command behavior, not recorder availability. A
+        # rows gap requires all command fields to agree; changed rows fail.
+        if verdict != 'equal' and (verdict, stream) != ('unported', 'rows'):
             yield f'{key}: {verdict}: {stream} {detail}'
 
 
@@ -312,6 +377,10 @@ def candidate_checks(args, paths, base, runner, std, inventory):
     return check_receipts(paths, receipt, inventory)
 
 
+def record(side):
+    side.exe = shutil.copy2(reference_cache.RECORDER, side.runtime / 'record')
+
+
 def sweep(args, paths, health_paths=None):
     started = time.monotonic()
     rows, failures = [], []
@@ -324,7 +393,8 @@ def sweep(args, paths, health_paths=None):
     os.umask(0o022)
     for path in health_paths if health_paths is not None else paths:
         oracle.require_local_links(path)
-    with tempfile.TemporaryDirectory(prefix='kova-command-', dir=args.scratch) as work:
+    with reference_cache.lease(args.reference_cache), tempfile.TemporaryDirectory(
+            prefix='kova-command-', dir=args.scratch) as work:
         base = Path(work).resolve()
         runner = base / 'cases'
         shutil.copy2(args.runner.resolve(strict=True), runner)
@@ -344,6 +414,7 @@ def sweep(args, paths, health_paths=None):
 
             def observe(side, i):
                 oracle.install(args.candidate, exe.parent, sidecars)
+                record(side)
                 print(f'{lane}: candidate, {len(paths)} cases ({args.jobs} workers)', flush=True)
                 oracle.case_observer(runner, paths, args.jobs, 'command', {
                     **candidate_inputs, 'KOVA_CASE_TRACE_COMMANDS': args.candidate_commands,
@@ -373,38 +444,41 @@ def cached_reference(args, paths, lane, sidecars, root, runner, reference, exe):
     commands = ','.join(COMMANDS)
     cache = reference_cache.ReferenceCache(args.reference_cache, reference, runner, sidecars, commands)
     entries = {path: cache.entry(path) for path in paths}
-    missing = [path for path, entry in entries.items() if not entry.is_dir()]
-    receipts = root / 'receipts-0'
-    if missing:
-        oracle.check_installed(sidecars, [reference], root)
-        print(f'{lane}: reference, {len(missing)} misses, {len(paths) - len(missing)} hits ({args.jobs} workers)', flush=True)
+    with cache.capture(entries.values()):
+        missing = [path for path, entry in entries.items() if not entry.is_dir()]
+        receipts = root / 'receipts-0'
+        if missing:
+            oracle.check_installed(sidecars, [reference], root)
+            print(f'{lane}: reference, {len(missing)} misses, {len(entries) - len(missing)} hits ({args.jobs} workers)', flush=True)
 
-        def observe(side, i):
-            reference.parent.rename(exe.parent)
-            oracle.case_observer(runner, missing, args.jobs, 'command', {'KOVA_CASE_TRACE_COMMANDS': commands})(side, i)
+            def observe(side, i):
+                reference.parent.rename(exe.parent)
+                record(side)
+                oracle.case_observer(runner, missing, args.jobs, 'command', {'KOVA_CASE_TRACE_COMMANDS': commands})(side, i)
 
-        oracle.collect(exe, root, observe, receipts)
-        statuses, skips, window = json.loads((receipts / 'summary.json').read_text())
-        if statuses.keys() != {p.name for p in missing}:
-            raise ValueError('reference report does not cover its selected cases')
-        for path in missing:
-            trace = receipts / path.name
-            if statuses[path.name] != 'pass' or cache.entry(path) != entries[path]:
-                continue
-            try:
-                observed = actions(trace)
-                files = (value for action in observed.values() for name, value in action.fields.items()
-                         if '/' in name or name == 'redirect')
-                if reference_cache.relocatable(files, root):
-                    reference_cache.publish(entries[path], trace, root, window)
-            except (OSError, ValueError) as error:
-                print(f'{path.name}: not cached: {error}', file=sys.stderr)
-    else:
-        print(f'{lane}: reference, {len(paths)} hits', flush=True)
-        receipts.mkdir()
-        statuses, skips, window = {}, {}, [0, 0]
+            oracle.collect(exe, root, observe, receipts)
+            statuses, skips, window = json.loads((receipts / 'summary.json').read_text())
+            if statuses.keys() != {p.name for p in missing}:
+                raise ValueError('reference report does not cover its selected cases')
+            for path in missing:
+                trace = receipts / path.name
+                if statuses[path.name] != 'pass' or cache.entry(path) != entries[path]:
+                    continue
+                try:
+                    observed = actions(trace)
+                    files = (value for action in observed.values() for name, value in action.fields.items()
+                             if '/' in name or name == 'redirect')
+                    if reference_cache.relocatable(files, root):
+                        reference_cache.publish(entries[path], trace, root, window)
+                except (OSError, ValueError) as error:
+                    print(f'{path.name}: not cached: {error}', file=sys.stderr)
+        else:
+            print(f'{lane}: reference, {len(entries)} hits', flush=True)
+            receipts.mkdir()
+            statuses, skips, window = {}, {}, [0, 0]
     for path, entry in entries.items():
         if path.name not in statuses:
+            os.utime(entry)
             (receipts / path.name).symlink_to(entry, target_is_directory=True)
             statuses[path.name] = 'pass'
     (receipts / 'summary.json').write_text(json.dumps([statuses, skips, window]))
@@ -428,7 +502,7 @@ def main():
     selection.add_argument('--cases', type=Path, help='file with one subject/case path per line')
     parser.add_argument('--reference-cache', type=Path, default=reference_cache.STORE, help='directory for reference traces')
     parser.add_argument('--output', type=Path, help='scoreboard Markdown path (TSV next to it)')
-    parser.add_argument('--scratch', type=Path)
+    parser.add_argument('--scratch', type=Path, default=reference_cache.STORE.parent)
     parser.add_argument('--ratchet', action='store_true', help='require the checked-in actions to stay equal')
     parser.add_argument('--no-crash', action='store_true', help='also check every candidate check for crashes')
     parser.add_argument('--delegated', action='store_true', help=argparse.SUPPRESS)

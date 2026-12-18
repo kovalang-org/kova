@@ -1,7 +1,9 @@
 import csv
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -57,7 +59,8 @@ class CasesRunner(unittest.TestCase):
                     (action / 'workspace').mkdir(parents=True)
                     (action / 'scratch').mkdir()
                     records = {'argv': json.dumps(['<kova>', command, '.']), 'exit': '0', 'stdout': '',
-                               'stderr': '', 'workspace/main.kova': 'fn main() {}\n', 'label': 'fixture'}
+                               'stderr': '', 'bodies.tsv': 'checked-bodies\t3\n',
+                               'workspace/main.kova': 'fn main() {}\n', 'label': 'fixture'}
                     if command == 'build':
                         (action / 'files').mkdir()
                         records['files/main'] = 'executable'
@@ -68,7 +71,7 @@ class CasesRunner(unittest.TestCase):
                 return classify(*(actions(p)[command, 'fixture', 1] for p in roots), None)
             self.assertEqual(compare('build')[0], 'equal')
             (roots[1] / '1/files/main').write_text('excitable')
-            self.assertEqual(compare('build')[:2], ('differs', 'files/main'))
+            self.assertEqual(compare('build')[:2], ('differs', 'bytes'))
             self.assertIn('byte 2', compare('build')[2])
             for file in ('stdout', 'stderr', 'scratch/result.txt', 'workspace/result.txt'):
                 changed = roots[1] / '0' / file
@@ -88,6 +91,98 @@ class CasesRunner(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'incomplete'):
                 actions(roots[0])
 
+    def test_recorder_targets_the_open_action_even_for_separate_build_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active = Path(tmp).resolve() / 'active'
+            (active / 'bin').mkdir(parents=True)
+            recorder = shutil.copy2(reference_cache.RECORDER, active / 'record')
+            compiler = active / 'bin/kova'
+            compiler.write_text('#!/bin/sh\nset -eu\n: > "$KOVA_INTERNAL_CHECKED_BODIES"\n'
+                                'if [ -n "${KOVA_INTERNAL_RESULT_HASHES:-}" ]; then '
+                                ': > "$KOVA_INTERNAL_RESULT_HASHES"; fi\n')
+            compiler.chmod(0o755)
+            case = active.parent / 'input/native/example'
+            case.mkdir(parents=True)
+            receipt = active / 'receipts/example'
+            (receipt / '0').mkdir(parents=True)  # skipped action
+            dev = active / 'tmpdir/cases/cases-4/tmp/dev-copy/example/a.kova'
+            for i, (cwd, argv, image) in enumerate([
+                (active, ['build', '--out-dir=.', dev], True),
+                (active, ['build', '--out-dir=.', '--release', case], False),
+                (case, ['run', '.', '--', '--release'], True),
+                (case, ['test', '--sanitize=thread', '.'], False),
+                (case, ['test', '--target=linux-arm64', '.'], False),
+                (case, ['check', '.'], False),
+            ], 1):
+                action = receipt / str(i)
+                action.mkdir()
+                (action / 'label').write_text('fixture')
+                subprocess.run([recorder, *argv], cwd=cwd, env={}, check=True)
+                self.assertTrue((action / 'bodies.tsv').is_file())
+                self.assertEqual((action / 'hashes').exists(), image)
+
+    def test_silent_candidate_changes_fail_the_case(self):
+        # Two encodings of mov %rdi,%rcx in the same emitted body. Neither
+        # changes the program's result, nor does changing just the node digest.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = bytes.fromhex('4889f9884dd74883c102')
+            altered = bytes.fromhex('488bcf884dd74883c102')
+            header = b'checked-bodies\t3\n'
+            body = b'body\t0\t726f6f74\t61\t0\t12\tfunction\tordinary\tchecked\t' + b'1' * 32 + b'\t'
+            receipt = header + body + b'2' * 32 + b'\t-\t' + b'3' * 32 + b'\t-\t-\n'
+            fragment = b'frag\thosted\t1:main\tkey' + (b'\t' + b'0' * 16) * 5 + b'\n'
+            for side in ('reference', 'candidate'):
+                case = root / side
+                for i, command in enumerate(('build', 'check', 'run', 'test')):
+                    action = case / str(i)
+                    (action / 'workspace').mkdir(parents=True)
+                    (action / 'scratch').mkdir()
+                    (action / 'argv').write_text(json.dumps(['<kova>', command, '.']))
+                    (action / 'label').write_text('fixture')
+                    (action / 'exit').write_text('0')
+                    (action / 'stdout').write_text('same output')
+                    (action / 'stderr').touch()
+                    (action / 'bodies.tsv').write_bytes(receipt)
+                    if command != 'check':
+                        (action / 'hashes').write_bytes(fragment)
+                    if command == 'build':
+                        (action / 'files').mkdir()
+                        (action / 'files/status').write_bytes(original)
+                (case / 'complete').write_text('4')
+
+            def score():
+                return list(case_rows(('absent', 'native/status'), actions(root / 'reference'),
+                                      actions(root / 'candidate'), None))
+
+            self.assertTrue(all(row[5] == 'equal' for row in score()))
+            candidate = root / 'candidate'
+            (candidate / '1/bodies.tsv').write_bytes(receipt[:-1])
+            self.assertEqual(score()[1][5:7], ('differs', 'rows'))
+            (candidate / '1/bodies.tsv').unlink()
+            (candidate / '2/hashes').unlink()
+            (root / 'reference/2/hashes').write_bytes(b'')
+            rows = score()
+            self.assertEqual(rows[2][5:7], ('unported', 'bytes'))
+            write_reports(root / 'score.md', rows, 1)
+            self.assertIn('| Cases | 1/1 cases | 0/1 cases |', (root / 'score.md').read_text())
+            self.assertIn('| check | 1 | 0 | 1 |', (root / 'score.md').read_text())
+            (root / 'reference/2/hashes').write_bytes(fragment)
+            (candidate / '0/files/status').write_bytes(altered)
+            (candidate / '1/bodies.tsv').write_bytes(receipt.replace(b'2' * 32, b'4' * 32))
+            (candidate / '2/hashes').write_bytes(fragment.replace(b'0' * 16, b'9' * 16, 1))
+            (candidate / '3/bodies.tsv').unlink()
+            rows = score()
+            self.assertEqual([row[5:7] for row in rows], [('differs', 'bytes'), ('differs', 'rows'),
+                                                        ('differs', 'bytes'), ('unported', 'rows')])
+            self.assertIn('byte 1', rows[0][7])
+            write_reports(root / 'score.md', rows, 1)
+            self.assertIn('0/1 cases', (root / 'score.md').read_text())
+            (candidate / '3/hashes').unlink()
+            self.assertEqual(score()[3][5:7], ('unported', 'bytes'))
+            (root / 'reference/3/bodies.tsv').unlink()
+            self.assertEqual(score()[3][5:7], ('differs', 'rows'))
+
     def test_reports_skip_only_for_named_reference_prerequisite(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -100,7 +195,7 @@ class CasesRunner(unittest.TestCase):
                 rows = list(compare_cases([path], [left, right], 'absent'))
                 (left / 'case').mkdir()
                 bad = list(compare_cases([path], [left, right], 'absent'))
-            self.assertEqual(rows[0][5:], ('reference-only skip', '', 'needs a tool'))
+            self.assertEqual(rows[0][5:8], ('reference-only skip', '', 'needs a tool'))
             self.assertEqual(bad[0][5:7], ('differs', 'trace'))
             output = root / 'score.md'
             write_reports(output, rows, 1)
@@ -123,7 +218,7 @@ class CasesRunner(unittest.TestCase):
                          ('check', 'fresh', 2): act('check', {'exit': b'1'}, old)}
             for fields in [*reference.values(), *candidate.values()]:
                 fields.fields.update({'stdout': b'', 'stderr': b''} | fields.fields if fields.fields else {})
-            return [row[5:] for row in case_rows(('absent', 'c'), reference, candidate, None)]
+            return [row[5:8] for row in case_rows(('absent', 'c'), reference, candidate, None)]
 
         candidate = {('test', 'default', 1): act('test', {}, {}, 'candidate lacks command'),
                      ('check', '--apply', 1): act('check --apply', refused, old),
@@ -149,7 +244,7 @@ class CasesRunner(unittest.TestCase):
         missing = Action(run, {}, 'missing input from a prior action')
 
         def rows(writer):
-            return [row[5:] for row in case_rows(('absent', 'c'), reference, {('run', 'write', 1): writer,
+            return [row[5:8] for row in case_rows(('absent', 'c'), reference, {('run', 'write', 1): writer,
                                                                               ('run', 'read', 1): missing}, None)]
 
         self.assertEqual(rows(Action(run, refused)), [('unported', '', 'map literal'),
@@ -166,7 +261,7 @@ class CasesRunner(unittest.TestCase):
             reference = reference or {('test', 'default', 1): ok, ('run', 'write', 1): ok | copy,
                                       ('check', 'check', 1): ok | copy}
             a, b = ({k: Action(['<kova>', k[0]], v) for k, v in side.items()} for side in (reference, candidate))
-            return [row[5:] for row in case_rows(('absent', 'c'), a, b, None)]
+            return [row[5:8] for row in case_rows(('absent', 'c'), a, b, None)]
 
         candidate = {('test', 'default', 1): ok, ('run', 'write', 1): refused, ('check', 'check', 1): ok}
         self.assertEqual(rows(candidate), [('equal', '', ''), ('unported', '', 'map literal'),
@@ -174,7 +269,7 @@ class CasesRunner(unittest.TestCase):
         # So does a candidate that ran no action before (`--candidate-commands check`).
         lacks = {k: Action(['<kova>', k[0]], {}, 'candidate lacks command') for k in candidate if k[0] != 'check'}
         reference = {k: Action(['<kova>', k[0]], ok | (copy if k[0] != 'test' else {})) for k in candidate}
-        self.assertEqual([row[5:] for row in case_rows(('absent', 'c'), reference, lacks | {
+        self.assertEqual([row[5:8] for row in case_rows(('absent', 'c'), reference, lacks | {
             ('check', 'check', 1): Action(['<kova>', 'check'], ok)}, None)][2],
             ('unported', '', 'files not written by the refused `write`'))
         # Anything else that differs is the candidate's: streams, other files, files that differed before.
@@ -250,6 +345,7 @@ class CasesRunner(unittest.TestCase):
                     (action / 'exit').write_text('0')
                     (action / 'stdout').write_text(f'{side.exe}\n{work}/result\n')
                     (action / 'stderr').touch()
+                    (action / 'bodies.tsv').write_bytes(b'checked-bodies\t3\n')
                     (action / 'workspace/main.kova').write_bytes(b'check wrote these bytes\0')
                     (receipt / 'summary.json').write_text(json.dumps([{paths[0].name: 'pass'}, {}, [1, 2]]))
                 return observe
@@ -280,6 +376,24 @@ class CasesRunner(unittest.TestCase):
             reference_cache.publish(winner, entries[1], root, [3, 4])
             self.assertEqual(json.loads((winner / 'cache.json').read_text())[1], [1, 2])
 
+    def test_last_cache_reader_evicts_old_installs_and_case_versions(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('reference_cache.MAX_INSTALLS', 1), patch(
+                'reference_cache.MAX_CASES', 1):
+            store = Path(tmp)
+            old, current = (store / ('traces-' + digit * 64) for digit in '01')
+            with reference_cache.lease(store):
+                old.mkdir()
+                os.utime(old, (1, 1))
+                with reference_cache.lease(store):
+                    current.mkdir()
+                    (current / 'a').mkdir()
+                    (current / 'b').mkdir()
+                    (current / '.trace-interrupted').mkdir()
+                self.assertTrue(old.exists())
+                self.assertTrue((current / 'a').exists())
+            self.assertFalse(old.exists())
+            self.assertEqual(len(list(current.iterdir())), 1)
+
     def test_ratchet_rejects_unported_and_vanished_actions(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -289,6 +403,8 @@ class CasesRunner(unittest.TestCase):
             keys = command_ratchet(root)
             key, = keys
             self.assertFalse(list(ratchet_failures(keys, [('absent', *key, 'equal', '', '')])))
+            self.assertFalse(list(ratchet_failures(keys, [('absent', *key, 'unported', 'rows', 'no dump')])))
+            self.assertIn('differs: rows', next(ratchet_failures(keys, [('absent', *key, 'differs', 'rows', '')])))
             self.assertIn('missing', next(ratchet_failures(keys, [])))
             self.assertIn('unported', next(ratchet_failures(keys, [('absent', *key, 'unported', '', 'reason')])))
             self.assertIn('differs: stderr', next(ratchet_failures(keys, [('absent', *key, 'differs', 'stderr', '')])))
