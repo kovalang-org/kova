@@ -254,11 +254,11 @@ pub fn (c: mut Engine)->engine_call_through(e: ast::ExprRef) ?checked::Call!Body
             let v: checked::ExprId = read
             let t: checked::Type = c.out.expr(v).type
             let foreign: bool = (try c.engine_c_function(t)) != null
-            try c->engine_on_local(e, foreign || c.input.types.is_func(t))
+            try c->engine_on_local(e, foreign || c.engine_types_func_of(t) != null)
             if foreign {
                 return try c->engine_called(e, at, name, t, call.args)
             }
-            if !c.input.types.is_func(t) {
+            if c.engine_types_func_of(t) == null {
                 for j in 0..<call.args.len() {
                     let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
                     try c->engine_arg_alone(a)
@@ -268,7 +268,7 @@ pub fn (c: mut Engine)->engine_call_through(e: ast::ExprRef) ?checked::Call!Body
                 }
                 let tn: String = c.engine_tn(t)
                 let shown: diag::Article = diag::an(tn)
-                if t.is_optional() && c.input.types.is_func(t.item()) {
+                if t.is_optional() && c.engine_types_func_of(t.item()) != null {
                     c->engine_report(
                         at,
                         "optional-call",
@@ -288,7 +288,10 @@ pub fn (c: mut Engine)->engine_call_through(e: ast::ExprRef) ?checked::Call!Body
             // The synthetic signature uses the function type's formals and result,
             // and the written callee's name and source from e. It has no type parameters.
             let sig = EngineSignature.Function{ type: t }
-            let bound: checked::Run<?checked::Type> = c->engine_empty_bounds(0)
+            let bound: checked::Run<?checked::Type> = checked::Run<?checked::Type>{
+                start: u32(c.rows.bounds.rows.len()),
+                count: 0,
+            }
             return try c->engine_check_args_of(
                 sig,
                 EngineCallee.Value{ expr: v },
@@ -1313,6 +1316,12 @@ fn (c: mut Engine)->engine_check_arguments_inner(
     let slot: u32 = signature.slot
     let in_std: bool = origin.in_std()
     let short: String = signature.short.clone()
+    let value_short: ?String
+    if signature.on_value {
+        value_short = short
+    } else {
+        value_short = null
+    }
     var math = false
     var simd = false
     match origin {
@@ -1367,7 +1376,9 @@ fn (c: mut Engine)->engine_check_arguments_inner(
         if literals && generic {
             for j in 0..<args.len() {
                 let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
-                let kind: ast::ExprKind = c.file.arena.expr(arg.strip_parens(c.file.arena)).kind
+                let kind: ast::ExprKind = (
+                    c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+                )
                 match kind {
                     ast::ExprKind.Anon => {
                         let s: ?Callee = c.signature_callee(sig)
@@ -1533,7 +1544,9 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             if generic {
                 let k: u32 = deferred.start + u32(j)
                 if !literals {
-                    let kind: ast::ExprKind = c.file.arena.expr(arg.strip_parens(c.file.arena)).kind
+                    let kind: ast::ExprKind = (
+                        c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+                    )
                     let anon: bool
                     match kind {
                         ast::ExprKind.Anon => anon = true
@@ -1589,7 +1602,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 param = "`${formal.name}`"
             }
             let arg_node: ast::Expr = c.file.arena.expr(arg)
-            let inner: ast::ExprRef = arg.strip_parens(c.file.arena)
+            let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
             let kind: ast::ExprKind = c.file.arena.expr(inner).kind
             match kind {
                 ast::ExprKind.Anon => {
@@ -1609,10 +1622,12 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     let checked_arg: ?checked::Id<checked::Expr> = try c->engine_anon_arg(
                         e,
                         sig,
+                        value_short,
                         arg,
                         known,
-                        u32(j + skip),
+                        formal.anon_formal(),
                         param,
+                        tps,
                         bound,
                     )
                     if checked_arg == null {
@@ -2165,7 +2180,12 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             break
         }
         unknown = true
-        try c->engine_anon_arg(e, sig, x.arg, null, x.declared, x.param, bound)
+        let current: ?Callee = c.signature_callee(sig)
+        if current == null {
+            return c->missing_callee(sig)
+        }
+        let declared: EngineAnonFormal = current.types.params[usize(x.declared)].anon_formal()
+        try c->engine_anon_arg(e, sig, value_short, x.arg, null, declared, x.param, tps, bound)
     }
     for l in borrowed {
         try c->engine_borrowed_change(l)
@@ -2254,7 +2274,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
     if !try c->engine_constraints_met(node.start, name, tps, type_args, EngineCallUse.Call) {
         return null
     }
-    if !try c->engine_valueless_met(node.start, sig, type_args, EngineCallUse.Call) {
+    if !try c->engine_valueless_met(node.start, sig, tps, type_args, EngineCallUse.Call) {
         return null
     }
     let at: checked::Loc = c.engine_loc(node.start)
@@ -3119,13 +3139,14 @@ pub fn (c: mut Engine)->engine_bytes_borrowed(
 pub fn (c: mut Engine)->engine_valueless_met(
     at: u32,
     sig: EngineSignature,
+    params: checked::Run<checked::Type>,
     args: checked::Run<checked::Type>,
     use: EngineCallUse,
 ) bool!BodyError {
     let name: String = try c->engine_named(sig)
-    let params: List<checked::Type> = try c->engine_call_parameters(sig)
-    for j, p in params {
-        let a: checked::Type = c.out.type_run(args)[j]
+    for j in 0..<params.count {
+        let p: checked::Type = c.out.type_run(params)[usize(j)]
+        let a: checked::Type = c.out.type_run(args)[usize(j)]
         let record: ?EngineUnbuilt = try c->engine_unbuilt(a)
         if record == null {
             continue
@@ -3143,7 +3164,7 @@ pub fn (c: mut Engine)->engine_valueless_met(
         let what = "`${shown}`, a C struct reached only through a pointer here, with no value of its own"
         let fix: String
         if use == EngineCallUse.Value {
-            let t: checked::Type = c.input.types->subst(behind, params, c.out.type_run(args))
+            let t: checked::Type = try c->engine_valueless_subst(behind, params, args)
             fix = "declare a function that uses `${c.engine_tn(t)}` directly instead of a type parameter, and pass its name here"
         } else {
             let pointer: String = own record.pointer_shown ?? "?Ptr<${shown}>"
@@ -3155,6 +3176,14 @@ pub fn (c: mut Engine)->engine_valueless_met(
         return false
     }
     return true
+}
+
+fn (c: mut Engine)->engine_valueless_subst(
+    _: checked::Type,
+    _: checked::Run<checked::Type>,
+    _: checked::Run<checked::Type>,
+) checked::Type!BodyError {
+    return c->unported("zig:types.zig:subst")
 }
 
 // zig: calls.zig:pointerTo

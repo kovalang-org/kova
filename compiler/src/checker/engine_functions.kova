@@ -1,6 +1,7 @@
 import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::parser
 
 // zig: functions.zig:funcValue
 pub fn (c: mut Engine)->engine_func_value(
@@ -274,7 +275,7 @@ fn (c: mut Engine)->engine_value_constraints(
     let formal: checked::Run<checked::Type> = c.out->add_types(params)
     return (
         try c->engine_constraints_met(at, name, formal, types, EngineCallUse.Value)
-        && try c->engine_valueless_met(at, sig, types, EngineCallUse.Value)
+        && try c->engine_valueless_met(at, sig, formal, types, EngineCallUse.Value)
     )
 }
 
@@ -566,8 +567,27 @@ pub fn (c: mut Engine)->engine_anon_place(_: ast::ExprRef) !BodyError {
 }
 
 // zig: functions.zig:namedHeader
-pub fn (c: mut Engine)->engine_named_header(_: ast::Anon) String!BodyError {
-    return c->unported("zig:functions.zig:namedHeader")
+pub fn (c: mut Engine)->engine_named_header(a: ast::Anon) String {
+    var out = "fn name("
+    for k, q in c.file.arena.anon_params.get(a.params) {
+        if k > 0 {
+            out->append(", ")
+        }
+        var p: ast::Param = q
+        if q.type_name.text(c.src).len() == 0 {
+            p.type_name = ast::Name{
+                start: q.name.start,
+                spelling: c.src->synthesize_spelling("T"),
+            }
+        }
+        out->append(p.render(c.src))
+    }
+    out->append(")")
+    let ret: ?ast::Name = a.ret
+    if ret != null {
+        out->append(" ${ret.text(c.src)}")
+    }
+    return out
 }
 
 // zig: functions.zig:anonReads
@@ -596,21 +616,140 @@ pub fn (c: mut Engine)->engine_capture_change(_: u32, _: String, _: String) !Bod
     return c->unported("zig:functions.zig:captureChange")
 }
 
+// The declared mode and type, before substituting inferred arguments.
+struct EngineAnonFormal {
+    type: checked::Type,
+    writable: bool,
+    owned: bool,
+}
+
+fn (p: ParamType).anon_formal() EngineAnonFormal {
+    return EngineAnonFormal{ type: p.type, writable: p.writable, owned: p.owned }
+}
+
 // zig: functions.zig:anonArg
 pub fn (c: mut Engine)->engine_anon_arg(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: ast::ExprRef,
-    _: ?checked::Type,
-    _: u32,
-    _: String,
-    _: checked::Run<?checked::Type>,
+    call: ast::ExprRef,
+    sig: EngineSignature,
+    value_short: ?String,
+    arg: ast::ExprRef,
+    want: ?checked::Type,
+    declared: EngineAnonFormal,
+    param: String,
+    params: checked::Run<checked::Type>,
+    bound: checked::Run<?checked::Type>,
 ) ?checked::ExprId!BodyError {
-    return c->unported("zig:functions.zig:anonArg")
+    let generic: checked::Type = declared.type
+    let at: u32 = c.file.arena.expr(arg).start
+    let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let a: ast::Anon
+    match kind {
+        ast::ExprKind.Anon => a = kind.value
+        _ => panic("expected anonymous argument")
+    }
+    let named: String = c->engine_named_header(a)
+    if declared.writable && c.engine_types_func_of(generic) != null {
+        let name: String = try c->engine_named(sig)
+        c->engine_report(
+            at,
+            "anonymous-place",
+            "`${name}` borrows ${param} with `mut`, a place it may give a new function, and an anonymous function is only an argument for a parameter of a function type, which it reads for the call",
+            "declare a function at the top level, as `${named} { … }`, and pass a `var` that holds it: `var f = name`, then `mut f`",
+        )
+        return null
+    }
+    if declared.owned && c.engine_types_func_of(generic) != null {
+        let name: String = try c->engine_named(sig)
+        c->engine_report(
+            at,
+            "anonymous-place",
+            "`${name}` takes ${param} with `own`, so it may keep the function, and an anonymous function can't be kept: it borrows the locals it reads for the call alone",
+            "declare a function at the top level, as `${named} { … }`, and pass its name",
+        )
+        return null
+    }
+    if want == null {
+        let free: ?checked::Type = try c->engine_first_unbound(params, bound, generic)
+        if free == null {
+            panic("expected unbound parameter")
+        }
+        let key: ?u32 = free.named_index()
+        if key == null {
+            panic("expected named parameter")
+        }
+        let of: String = c.input.types.row(key).name.clone()
+        let name: String = try c->engine_named(sig)
+        let ty: String = c.engine_tn(generic)
+        c->engine_report(
+            at,
+            "type-argument-unknown",
+            "`${name}` can't work out `${of}` from its arguments: the types this anonymous function writes fill in its parameter's type, `${ty}`, and don't have its shape",
+            "write its header in the shape of `${ty}`, with the type `${of}` stands for in its place",
+        )
+        return null
+    }
+    let t: checked::Type = want
+    if t == checked::ERR {
+        return null
+    }
+    let f: ?EngineTypesFuncOf
+    if c.engine_types_func_of(generic) != null {
+        f = c.engine_types_func_of(t)
+    } else {
+        f = null
+    }
+    if f == null {
+        let fix: String
+        if t.is_optional() && c.engine_types_func_of(t.item()) != null {
+            fix = "an optional function holds one named by its declaration: declare a function at the top level, as `${named} { … }`, and pass its name"
+        } else {
+            fix = "declare a function at the top level, as `${named} { … }`, and pass its name"
+        }
+        let name: String = try c->engine_named(sig)
+        c->engine_report(
+            at,
+            "anonymous-place",
+            "`${name}` takes ${diag::an(c.engine_tn(generic))} for ${param}, and an anonymous function is only an argument for a parameter of a function type",
+            own fix,
+        )
+        return null
+    }
+    let header: String = try c->engine_anon_header(a, f)
+    let issue: ?ast::Ref<ast::Reported> = a.reported
+    if issue != null {
+        try c->engine_amend_anon_fix(a, issue, header)
+        if a.params.len() != f.count {
+            return null
+        }
+    } else if try c->engine_header_differs(a, f, t, try c->engine_named(sig), param, header) {
+        return null
+    }
+    let v: ?checked::ExprId = try c->engine_anon_function(call, arg, t, f, try c->engine_named(sig))
+    if v == null {
+        return null
+    }
+    let name: String
+    if value_short != null {
+        name = value_short
+    } else {
+        name = try c->engine_named(sig)
+    }
+    let value: checked::ExprKind = c.out.expr(v).kind
+    match value {
+        checked::ExprKind.Anon => {
+            let anon: checked::Anon = c.rows.anons[usize(value.anon)]
+            if try c->engine_passes_on(call, name, param, arg, t, anon) {
+                return null
+            }
+        }
+        _ => panic("expected anonymous function argument")
+    }
+    return v
 }
 
 // zig: functions.zig:anonHeader
-pub fn (c: mut Engine)->engine_anon_header(_: ast::Anon, _: FuncShape) String!BodyError {
+pub fn (c: mut Engine)->engine_anon_header(_: ast::Anon, _: EngineTypesFuncOf) String!BodyError {
     return c->unported("zig:functions.zig:anonHeader")
 }
 
@@ -636,7 +775,7 @@ pub fn (c: mut Engine)->engine_amend_anon_fix(
 // zig: functions.zig:headerDiffers
 pub fn (c: mut Engine)->engine_header_differs(
     _: ast::Anon,
-    _: FuncShape,
+    _: EngineTypesFuncOf,
     _: checked::Type,
     _: String,
     _: String,
@@ -688,7 +827,7 @@ pub fn (c: mut Engine)->engine_anon_function(
     _: ast::ExprRef,
     _: ast::ExprRef,
     _: checked::Type,
-    _: FuncShape,
+    _: EngineTypesFuncOf,
     _: String,
 ) ?checked::ExprId!BodyError {
     return c->unported("zig:functions.zig:anonFunction")
