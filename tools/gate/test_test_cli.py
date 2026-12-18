@@ -1895,8 +1895,8 @@ class TargetLane(unittest.TestCase):
         summary = summary + [f'compiler: zig-target {binary} sha256={93:064x} version=kova' for binary in binaries]
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             g = Gate(Path(tmp), {}, 'commit')
-            with patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run, \
-                    redirect_stdout(io.StringIO()):
+            with patch.object(target_cases(), 'IN_PLACE_LANE', None), redirect_stdout(io.StringIO()), \
+                    patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run:
                 target_lane(g, lane, tls, sample)
             self.assertEqual(run.call_args.args[2][2:5], [t.ROOT / 'tools/target_cases.py', 'remote', lane])
             self.assertEqual('--tls' in run.call_args.args[2], tls and lane == 'macos-arm64')
@@ -1904,6 +1904,7 @@ class TargetLane(unittest.TestCase):
             # The Mac's queue: ahead of other runs, and the cap covers the wait.
             self.assertIn('--first', run.call_args.args[2])
             self.assertEqual(run.call_args.kwargs['cap'], '1h')
+            self.assertEqual(run.call_args.kwargs.get('cpus', 1), 1)
             verdict = g.verdicts[lane]
             # In place on the lane's own machine, a hosted job's hours.
             g = Gate(Path(tmp), {}, 'commit')
@@ -1911,6 +1912,7 @@ class TargetLane(unittest.TestCase):
                     patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run:
                 target_lane(g, lane, tls, sample)
             self.assertEqual(run.call_args.kwargs['cap'], '5h')
+            self.assertEqual(run.call_args.kwargs['cpus'], 3)
             return verdict
 
     difftest = 'difftest: 128 seeds (0..127), fast native = optimised native = recorded results; 0 mismatches'

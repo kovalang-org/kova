@@ -100,7 +100,7 @@ from remote_run import PAGE_SIZES
 
 sys.path.append(str(Path(__file__).resolve().parent / 'gate'))
 from verdicts import compiler, verify_compilers  # noqa: E402
-from chunks import FILTER_FORMS, case_filter, select  # noqa: E402
+from chunks import CASE_JOBS, FILTER_FORMS, case_filter, select  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / 'tests/cases'
@@ -693,7 +693,7 @@ def native_probes(target, native, scope, kova, zig, scratch, words=None):
     timings = scratch / 'probes.tsv'
     runner = load_probe_runner()
     by_design = {p.name for p in runner.platform_skips(runner.discover(PROBES, None, listing=True))}
-    ran = subprocess.run([*scope, sys.executable, str(ROOT / 'tests/probes/run.py'), kova, zig, '--jobs=3',
+    ran = subprocess.run([*scope, sys.executable, str(ROOT / 'tests/probes/run.py'), kova, zig, f'--jobs={CASE_JOBS}',
                           f'--timings={timings}', *([f'--filter={",".join(words)}'] if words else [])],
                          cwd=ROOT, env=dict(os.environ, KOVA_PROBE_RELEASE=kova))
     if not timings.is_file():
@@ -750,7 +750,7 @@ def remote(lane, report, *, tls=False, record=False, first=False, selected=None,
     words = list(dict.fromkeys([*case_words, *probe_words]))
     native = ['tools/target_cases.py', 'native', remote.target, *(['--tls'] if tls else []),
               *([f'--filter={",".join(words)}'] if words else []), *(['--sample'] if sampled else [])]
-    # In place, the lane runs alone: all the machine's CPUs (through remote_run.py, the shared Mac's `share`).
+    # In place, use all the machine's CPUs (through remote_run.py, the shared Mac's `share`).
     command = ([sys.executable, *native, f'--jobs={os.cpu_count() or 1}'] if lane == IN_PLACE_LANE else
                [sys.executable, str(ROOT / 'tools/remote_run.py'), '--host', remote.host, '--at', 'HEAD',
                 *(['--first'] if first else []), '--', 'python3', *native])

@@ -982,12 +982,15 @@ def target_lane(g, lane, tls=False, sample=False):
     ratchet; `tls`: the TLS suites run too, where the target has them; `sample`: each pass over its sample."""
     g.start(lane)
     report = g.artifacts / lane / 'cases.jsonl'
-    target = target_cases().REMOTE_LANES[lane].target
-    native = target_cases().NATIVE[target]
+    tc = target_cases()
+    target = tc.REMOTE_LANES[lane].target
+    native = tc.NATIVE[target]
+    in_place = lane == tc.IN_PLACE_LANE
     tls = tls and bool(native.tls)
     step = g.run(lane, 'run', [sys.executable, '-B', ROOT / 'tools/target_cases.py', 'remote', lane, report, '--first',
                                *(['--tls'] if tls else []), *(['--sample'] if sample else [])], cwd=ROOT,
-                 cap=IN_PLACE_WALL_CAP if lane == target_cases().IN_PLACE_LANE else REMOTE_WALL_CAP)
+                 cap=IN_PLACE_WALL_CAP if in_place else REMOTE_WALL_CAP,
+                 cpus=CASE_JOBS if in_place else 1)
     if step.rc == REMOTE_NOT_RUN and lane not in REMOTE_REQUIRED:
         g.skip(lane, next((line.strip() for line in step.summary if 'not run' in line), 'not run: the Mac is out of reach'))
         return True
