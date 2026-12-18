@@ -19,7 +19,10 @@ fn (use: EngineFormatUseKey).engine_format_use_text(x: String) String {
 
 // zig: format.zig:mutexName
 fn (m: MutexInfo).engine_mutex_name() String {
-    return m.name()
+    if m.rw {
+        return "std::ReadWriteMutex"
+    }
+    return "std::Mutex"
 }
 
 // zig: format.zig:formatted
@@ -34,13 +37,19 @@ fn (use: EngineFormatUseKey).engine_format_use_as_text() bool {
     return use == EngineFormatUseKey.Interp || use == EngineFormatUseKey.FormatCall
 }
 
+// TypeInfo overload, for the declaration rather than a record or a function.
+// zig: checker.zig:named
+fn (c: Engine).engine_named_type_info(info: TypeRow) String {
+    return c.engine_named_in(info)
+}
+
 // zig: format.zig:formatMutex
 pub fn (c: mut Engine)->engine_format_mutex(
     e: ast::ExprRef,
     t: checked::Type,
     use: EngineFormatUseKey,
 ) bool!BodyError {
-    let x: String = c.engine_source(e.strip_parens(c.file.arena))
+    let x: String = c.engine_source(parser::strip_parens(e, c.file.arena))
     var seen = EngineMutexWalk{ .. }
     let text: bool = use.engine_format_use_as_text()
     let at: ?EngineMutexAtKey = try c->engine_formatted_mutex(t, x, false, text, mut seen)
@@ -79,7 +88,9 @@ pub fn (c: mut Engine)->engine_format_mutex(
         let s: ?u32 = at.outer
         if s != null && top == s {
             let info: TypeRow = c.input.types.row(s)
-            let name: String = c.engine_named_in(c.input.types.row(info.decl(s)))
+            let name: String = c.engine_named_type_info(
+                c.input.types.row(info.engine_types_decl(s)),
+            )
             let kind: String
             if info.variants != null {
                 kind = "enum"
@@ -116,8 +127,22 @@ pub fn (c: mut Engine)->engine_format_mutex(
     return true
 }
 
+// zig: tables.zig:Table.formatIsLiteral
 fn (c: Engine).engine_format_literal(s: u32) bool {
-    return c.input.types.row(c.input.types.row(s).decl(s)).format_is_literal()
+    let d: TypeRow = c.input.types.row(c.input.types.row(s).engine_types_decl(s))
+    if d.variants == null && d.fields.len() > 0 {
+        var open: bool = true
+        for f in d.fields {
+            if !f.public {
+                open = false
+                break
+            }
+        }
+        if open {
+            return false
+        }
+    }
+    return d.src.in_std() && !d.is_error
 }
 
 struct EngineMutexWalk {
@@ -193,7 +218,7 @@ fn (c: mut Engine)->engine_formatted_mutex(
         }
         return try c->engine_formatted_mutex(b.union_error(), path, true, false, mut walk)
     }
-    let m: ?MutexInfo = c.input.types.mutex_info(b)
+    let m: ?MutexInfo = c.engine_mutex_of(b)
     if m != null {
         return EngineMutexAtKey{ type: b, mutex: m, path: path.clone(), inside: within, .. }
     }
@@ -233,9 +258,9 @@ fn (c: mut Engine)->engine_formatted_mutex(
     } else {
         item = "${path}[i]"
     }
-    let l: ?checked::Type = c.input.types.list_item(b)
+    let l: ?EngineTypesListOf = c.engine_types_list_of(b)
     if l != null {
-        return try c->engine_formatted_mutex(l, item, within, false, mut walk)
+        return try c->engine_formatted_mutex(l.item, item, within, false, mut walk)
     }
     if c.input.types.row(s).array != null {
         let a: checked::Type = c.input.types.row(s).fields[0].type
@@ -284,7 +309,7 @@ fn (c: mut Engine)->engine_formatted_mutex(
 
 // zig: format.zig:byteList
 pub fn (c: mut Engine)->engine_byte_list() checked::Type!BodyError {
-    return c->unported("zig:types.zig:byteList")
+    return try c->engine_types_byte_list()
 }
 
 // zig: format.zig:ownFormat
@@ -299,7 +324,7 @@ pub fn (c: mut Engine)->engine_own_format(t: checked::Type) bool!BodyError {
 // zig: format.zig:debugPrint
 pub fn (c: mut Engine)->engine_debug_print(d: ast::DebugPrint) ?checked::Stmt!BodyError {
     let prefix: String = "${c.src.name}:${c.src.line_col(d.start).line}:"
-    let source: ast::ExprRef = d.value.strip_parens(c.file.arena)
+    let source: ast::ExprRef = parser::strip_parens(d.value, c.file.arena)
     let k: ast::ExprKind = c.file.arena.expr(source).kind
     var pieces = List<ast::Piece>.new()
     match k {
@@ -559,7 +584,7 @@ pub fn (c: mut Engine)->engine_spec_ok(
     s: ast::Spec,
     at: u32,
 ) bool!BodyError {
-    let x: String = c.engine_source(e.strip_parens(c.file.arena))
+    let x: String = c.engine_source(parser::strip_parens(e, c.file.arena))
     let what = "`${x}` is ${diag::an(c.engine_tn(t))}"
     let tail: String = c.src.text[usize(at)..]
     let options: String = tail[..<(tail.index_of("}") ?? 0)].clone()
@@ -782,7 +807,7 @@ pub fn (c: mut Engine)->engine_no_dot_zero_places(e: ast::ExprRef, spec: ast::Sp
         panic("format places without a dot")
     }
     let dot: u32 = at + u32(dot_pos)
-    let x: String = c.engine_source(e.strip_parens(c.file.arena))
+    let x: String = c.engine_source(parser::strip_parens(e, c.file.arena))
     let places: String = c.src.text[usize(dot)..<usize(suffix)].clone()
     let message = "`${places}` sets the number of decimal places; `no_dot_zero` can't be used with it"
     let edit: diag::Piece
@@ -833,7 +858,7 @@ pub fn (c: mut Engine)->engine_format_count(
         return y
     }
     let n: String = c.engine_source(name)
-    let value: String = c.engine_source(x.strip_parens(c.file.arena))
+    let value: String = c.engine_source(parser::strip_parens(x, c.file.arena))
     let start: u32 = c.file.arena.expr(name).start
     let tail: String = c.src.text[usize(at)..]
     let end: usize = tail.index_of("}") ?? 0

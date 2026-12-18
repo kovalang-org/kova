@@ -220,7 +220,7 @@ pub fn (c: mut Engine)->engine_lock_read(_: u32, _: EngineLocal, _: String) !Bod
 // zig: concurrency.zig:lockStmt
 pub fn (c: mut Engine)->engine_lock_stmt(l: ast::Lock) ?checked::Stmt!BodyError {
     var ok: bool = true
-    let m_e: ast::ExprRef = l.mutex.strip_parens(c.file.arena)
+    let m_e: ast::ExprRef = parser::strip_parens(l.mutex, c.file.arena)
     let m: ast::Expr = c.file.arena.expr(m_e)
     let text: String = c.engine_source(m_e)
     let word: String
@@ -280,7 +280,7 @@ pub fn (c: mut Engine)->engine_lock_stmt(l: ast::Lock) ?checked::Stmt!BodyError 
     if ty == checked::ERR {
         found = null
     } else {
-        return c->unported("zig:types.zig:mutexOf")
+        found = c.engine_mutex_of(ty)
     }
     let at: u32 = c.file.arena.expr(l.mutex).start
     if ty == checked::ERR {
@@ -592,8 +592,8 @@ fn (c: mut Engine)->engine_mutex_named(
 }
 
 // zig: concurrency.zig:blockName
-pub fn (c: mut Engine)->engine_block_name(_: u32) String!BodyError {
-    return c->unported("zig:concurrency.zig:blockName")
+pub fn (c: Engine).engine_block_name(gi: u32) String {
+    return "the `taskgroup` on line ${c.rows.locals.rows[usize(gi)].line}"
 }
 
 // zig: concurrency.zig:taskGroupLimit
@@ -620,7 +620,7 @@ pub fn (c: mut Engine)->engine_task_group_limit(n: ast::ExprRef) checked::ExprId
         )
         return c->engine_err_expr()
     }
-    let inner: ast::ExprKind = c.file.arena.expr(n.strip_parens(c.file.arena)).kind
+    let inner: ast::ExprKind = c.file.arena.expr(parser::strip_parens(n, c.file.arena)).kind
     match inner {
         ast::ExprKind.Int => {
             if inner.c == null && inner.magnitude == 0 {
@@ -641,7 +641,7 @@ pub fn (c: mut Engine)->engine_task_group_limit(n: ast::ExprRef) checked::ExprId
 // zig: concurrency.zig:taskGroupStmt
 pub fn (c: mut Engine)->engine_task_group_stmt(g: ast::TaskGroup) ?checked::Stmt!BodyError {
     var ok: bool = true
-    let cap_e: ast::ExprRef = g.cap.strip_parens(c.file.arena)
+    let cap_e: ast::ExprRef = parser::strip_parens(g.cap, c.file.arena)
     let kind: ast::ExprKind = c.file.arena.expr(cap_e).kind
     let at: u32 = c.file.arena.expr(g.cap).start
     var cap_text: String = "io"
@@ -846,14 +846,28 @@ pub fn (c: mut Engine)->engine_task_group_stmt(g: ast::TaskGroup) ?checked::Stmt
     }
 }
 
+// Remove this refusing entry when the wait_all habit uses the read-only query.
 // zig: concurrency.zig:innerBlock
 pub fn (c: mut Engine)->engine_inner_block() ?u32!BodyError {
     return c->unported("zig:concurrency.zig:innerBlock")
 }
 
+// zig: concurrency.zig:innerBlock
+pub fn (c: Engine).engine_inner_block_index() ?u32 {
+    var i: usize = c.rows.locals.rows.len()
+    for i > 0 {
+        i -= 1
+        let l: EngineLocal = c.rows.locals.rows[i]
+        if l.group != null && !l.hidden {
+            return u32(i)
+        }
+    }
+    return null
+}
+
 // zig: concurrency.zig:groupNamed
 pub fn (c: Engine).engine_group_named(e: ast::ExprRef) ?u32!BodyError {
-    let x: ast::ExprRef = e.strip_parens(c.file.arena)
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
     let k: ast::ExprKind = c.file.arena.expr(x).kind
     match k {
         ast::ExprKind.Name => {
@@ -873,13 +887,45 @@ pub fn (c: mut Engine)->engine_no_wait_all(_: ast::ExprRef, _: ?u32) !BodyError 
 }
 
 // zig: concurrency.zig:blockCaptured
-pub fn (c: mut Engine)->engine_block_captured(_: u32, _: u32) bool!BodyError {
-    return c->unported("zig:concurrency.zig:blockCaptured")
+pub fn (c: mut Engine)->engine_block_captured(k: u32, at: u32) bool!BodyError {
+    if !c.rows.locals.rows[usize(k)].capture {
+        return false
+    }
+    let name: String = c.engine_block_name(k)
+    c->engine_report(
+        at,
+        "spawn-outside",
+        "this anonymous function can't start a task of ${name}, around the body it is written in: a `spawn` stands in the block itself",
+        "write the loop in place, in the block, so its `spawn` stands there: `for x in xs { spawn f(x) }`",
+    )
+    return true
 }
 
 // zig: concurrency.zig:spawnInHold
-pub fn (c: mut Engine)->engine_spawn_in_hold(_: u32, _: u32) bool!BodyError {
-    return c->unported("zig:concurrency.zig:spawnInHold")
+pub fn (c: mut Engine)->engine_spawn_in_hold(gi: u32, at: u32) bool!BodyError {
+    for i in (usize(gi) + 1)..<c.rows.locals.rows.len() {
+        let l: EngineLocal = c.rows.locals.rows[i]
+        if !l.open {
+            continue
+        }
+        let held: ?checked::Text = l.hold_
+        let group: ?EngineGroup = c.rows.locals.rows[usize(gi)].group
+        if held == null || group == null {
+            panic("missing hold or taskgroup for spawn")
+        }
+        let name: String = c.engine_block_name(gi)
+        let what: String = String.over(c.out.text(held))
+        let cap: String = String.over(c.out.text(group.cap))
+        let fix = "open the `taskgroup` inside the `hold`, so its tasks end first: `hold ${what} { taskgroup (${cap}) { … } }`"
+        c->engine_report(
+            at,
+            "spawn-in-hold",
+            "this task runs until the `}` of ${name}, and the `hold` on line ${l.line}, inside it, lets go before that `}`",
+            own fix,
+        )
+        return true
+    }
+    return false
 }
 
 // zig: concurrency.zig:spawnOf
@@ -938,19 +984,522 @@ pub fn (c: mut Engine)->engine_loop_counter(_: usize) ?u32!BodyError {
     return c->unported("zig:concurrency.zig:loopCounter")
 }
 
-// zig: concurrency.zig:spawnStmt
+// Restore the enclosing spawn even if checking the call or its destination fails.
 pub fn (c: mut Engine)->engine_spawn_stmt(
-    _: ast::Ref<ast::Stmt>,
-    _: EngineSpawnAt,
+    ref: ast::Ref<ast::Stmt>,
+    at: EngineSpawnAt,
 ) ?checked::Stmt!BodyError {
-    return c->unported("zig:concurrency.zig:spawnStmt")
+    let outer_at: ?EngineSpawnAt = c.ctx.spawn_at
+    let outer_out: ?EngineSpawnOut = c.ctx.spawn_out
+    let outer_dest: ?EngineSpawnDest = c.ctx.spawn_dest
+    let result: ?checked::Stmt!BodyError = c->engine_spawn_stmt_scoped(ref, at)
+    c.ctx.spawn_at = outer_at
+    c.ctx.spawn_out = outer_out
+    c.ctx.spawn_dest = outer_dest
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+// zig: concurrency.zig:spawnStmt
+fn (c: mut Engine)->engine_spawn_stmt_scoped(
+    ref: ast::Ref<ast::Stmt>,
+    at: EngineSpawnAt,
+) ?checked::Stmt!BodyError {
+    let spawn_: ast::Expr = c.file.arena.expr(at.spawn_)
+    let start: u32 = spawn_.start
+    let call_e: ast::ExprRef
+    match spawn_.kind {
+        ast::ExprKind.Spawn => call_e = spawn_.kind.value
+        _ => panic("expected a spawn expression")
+    }
+    let gi: ?u32 = c.engine_inner_block_index()
+    if gi == null {
+        try c->engine_task_args_alone(call_e)
+        c->engine_report(
+            start,
+            "spawn-outside",
+            "`spawn` runs its call on a task of the `taskgroup` block around it, and this line is in none",
+            "open a block around it, `taskgroup (io) {`, whose `}` waits for its tasks; a function that needs tasks opens a block of its own",
+        )
+        return null
+    }
+    if try c->engine_block_captured(gi, start) || try c->engine_spawn_in_hold(gi, start) {
+        try c->engine_task_args_alone(call_e)
+        return null
+    }
+    let g: ?EngineGroup = c.rows.locals.rows[usize(gi)].group
+    if g == null {
+        panic("missing spawn group")
+    }
+    if g.old {
+        try c->engine_task_args_alone(call_e)
+        return null
+    }
+    c.ctx.spawn_at = at
+    c.ctx.spawn_out = null
+    c.ctx.spawn_dest = null
+    let bname: String = c.engine_block_name(gi)
+    let s: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+    let target: ?ast::ExprRef
+    var plain: bool = false
+    match at.place {
+        EngineSpawnPlace.Line => target = null
+        EngineSpawnPlace.Assign => {
+            match s {
+                ast::Stmt.Assign => {
+                    target = s.value.target
+                    plain = s.value.op == null
+                }
+                _ => panic("expected a spawn assignment")
+            }
+        }
+        EngineSpawnPlace.Method => {
+            match s {
+                ast::Stmt.Expr => {
+                    let m: ast::ExprKind = c.file.arena.expr(s.value).kind
+                    match m {
+                        ast::ExprKind.MethodCall => target = m.object
+                        _ => panic("expected a spawn method")
+                    }
+                }
+                _ => panic("expected a spawn expression statement")
+            }
+        }
+    }
+    let dest: ?EnginePath
+    if target != null {
+        let t: ast::ExprRef = target
+        let p: EnginePath = try c->engine_path_of(t)
+        dest = p
+        let pos: u32 = c.file.arena.expr(t).start
+        let text: String = String.over(c.out.text(p.text)).clone()
+        if p.local != null && p.local > gi {
+            try c->engine_task_args_alone(call_e)
+            let l: EngineLocal = c.rows.locals.rows[usize(p.local)]
+            let name: String
+            if l.name != null {
+                name = c.src.spelling(l.name).clone()
+            } else {
+                name = "_"
+            }
+            let what: String
+            let fix: String
+            if l.locked_data != null {
+                what = "`${name}` is the data of a `lock` inside ${bname}, which unlocks before the `}`"
+                let mode: String
+                if l.locked_data.mut_ != null {
+                    mode = "mut "
+                } else {
+                    mode = ""
+                }
+                let cap: String = String.over(c.out.text(g.cap))
+                fix = "open the block inside the `lock`'s block, so that its `}` writes `${text}` before the `lock` unlocks: `lock ${mode}${name} { taskgroup (${cap}) { … } }`"
+            } else {
+                what = "`${name}` is declared inside ${bname}"
+                if l.each != null && l.each.distinct && l.item != null && !c.engine_is_run(l) {
+                    let item: String = String.over(c.out.text(l.item))
+                    let shown: String
+                    if t.whole_write(c.file.arena) != null {
+                        shown = c.engine_source(t)
+                    } else {
+                        shown = name
+                    }
+                    fix = "reach the item through its list, declared above the block: loop over the indexes, `for i in 0..<${item}.len() {`, and write `${item}[i]` where `${shown}` stood"
+                } else if plain && l.type != checked::ERR {
+                    fix = "declare it above the block, `let ${name}: ${c.engine_tn(l.type)}`, and use it after the `}`"
+                } else {
+                    fix = "move the declaration of `${name}`, with its starting value, above the block, and use it after the `}`"
+                }
+            }
+            c->engine_report(
+                pos,
+                "spawn-place",
+                "${what}, and a task's result is written at the `}`, where `${name}` is gone",
+                own fix,
+            )
+            return null
+        }
+        if plain && c.rows.loops.rows.len() > g.loops && p.local != null {
+            let k: ?usize = try c->engine_same_place_loop(t, g.loops)
+            if k != null {
+                try c->engine_task_args_alone(call_e)
+                let line: u32 = c.engine_line_of(c.rows.loops.rows[k].at)
+                let push = "collect the results in a list declared above the block, `results->push(${c.engine_source(at.e)})`, and use it after the `}`"
+                let top: ast::ExprKind = (
+                    c.file.arena.expr(parser::strip_parens(t, c.file.arena)).kind
+                )
+                match top {
+                    ast::ExprKind.Index => {
+                        let object: ast::ExprRef = top.object
+                        var rest: bool = true
+                        for o in g.loops..<c.rows.loops.rows.len() {
+                            if o != k && !try c->engine_indexed_by(object, o) {
+                                rest = false
+                                break
+                            }
+                        }
+                        let fix: String
+                        if !rest {
+                            fix = own push
+                        } else {
+                            let li: ?u32 = try c->engine_loop_counter(k)
+                            if li != null {
+                                let l: EngineLocal = c.rows.locals.rows[usize(li)]
+                                let name: String
+                                if l.name != null {
+                                    name = c.src.spelling(l.name).clone()
+                                } else {
+                                    name = "_"
+                                }
+                                let subscript: String
+                                if l.type == checked::USIZE {
+                                    subscript = name
+                                } else {
+                                    subscript = "usize(${name})"
+                                }
+                                fix = "${push}; or write `${c.engine_source(object)}[${subscript}]`, indexed by the loop's own counter"
+                            } else {
+                                fix = "${push}; or loop over a range and index the item by its counter, `for i in 0..<n { ${c.engine_source(object)}[i] = … }`"
+                            }
+                        }
+                        c->engine_report(
+                            pos,
+                            "spawn-place",
+                            "this `spawn` is in the loop on line ${line}, inside ${bname}, and no index of `${text}` is that loop's own range counter or list index, so one item may be written in more than one pass, at the `}`, and the last write would win",
+                            own fix,
+                        )
+                    }
+                    _ => {
+                        c->engine_report(
+                            pos,
+                            "spawn-place",
+                            "this `spawn` is in the loop on line ${line}, inside ${bname}, so `${text}` would be written once for each pass, at the `}`, and the last write would win",
+                            own push,
+                        )
+                    }
+                }
+                return null
+            }
+        }
+        c.ctx.spawn_dest = EngineSpawnDest{ path: p, gi: gi }
+    } else {
+        dest = null
+    }
+    let stmt: checked::Stmt
+    match at.place {
+        EngineSpawnPlace.Line => {
+            let v: checked::Id<checked::Expr> = try c->engine_expr_any(at.e, null)
+            let result: ?EngineSpawnOut = c.ctx.spawn_out
+            if result == null || c.out.expr(v).type == checked::ERR {
+                return null
+            }
+            let gives: checked::Type = result.ret ?? checked::VOID
+            let callee = String.over(c.out.text(result.callee)).clone()
+            if result.fails && gives.is_union() && gives.union_value() != checked::VOID {
+                let ty: String = c.engine_tn(gives.union_value())
+                let x: String = c.engine_source(at.e)
+                c->engine_report(
+                    start,
+                    "spawn-result",
+                    "`${callee}` gives ${diag::an(ty)} when it doesn't fail, and a `spawn` alone on its line writes it nowhere",
+                    "write it to a place declared above the block, `let r: ${ty}`, as `r = ${x}`, or into a list, `results->push(${x})`",
+                )
+                return null
+            }
+            if !result.fails && gives.is_union() {
+                let ty: String = c.engine_tn(gives)
+                let x: String = c.engine_source(at.e)
+                let fix: String
+                let lost: String
+                if gives.union_value() == checked::VOID {
+                    fix = "write `try ${x}`, which returns the error at the `}` and cancels the other tasks; or keep it in a place declared above the block, `let r: ${ty}`, as `r = ${x}`, and test its error after the `}`"
+                    lost = "its error"
+                } else {
+                    fix = "write it to a place declared above the block, `p = try ${x}`, or `p = ${x}` for a `p` of type `${ty}`, and test its error after the `}`"
+                    lost = "its result and its error"
+                }
+                c->engine_report(
+                    start,
+                    "spawn-result",
+                    "`${callee}` returns ${diag::an(ty)}, and a `spawn` alone on its line would lose ${lost}",
+                    own fix,
+                )
+                return null
+            }
+            if !result.fails && gives != checked::VOID {
+                let ty: String = c.engine_tn(gives)
+                let x: String = c.engine_source(at.e)
+                c->engine_report(
+                    start,
+                    "spawn-result",
+                    "`${callee}` returns ${diag::an(ty)}, and a `spawn` alone on its line would lose it",
+                    "write it to a place declared above the block, `let r: ${ty}`, as `r = ${x}`, or into a list, `results->push(${x})`",
+                )
+                return null
+            }
+            stmt = checked::Stmt.Call{ call: result.call }
+        }
+        EngineSpawnPlace.Assign => {
+            let written: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+            match written {
+                ast::Stmt.Assign => {
+                    let a: ast::Assign = written.value
+                    let w: ?checked::Stmt = try c->engine_check_assign(a)
+                    if c.ctx.spawn_out == null || w == null {
+                        return null
+                    }
+                    stmt = w
+                }
+                _ => panic("expected a spawn assignment")
+            }
+        }
+        EngineSpawnPlace.Method => {
+            let e: ast::ExprRef
+            let written: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+            match written {
+                ast::Stmt.Expr => e = written.value
+                _ => panic("expected a spawn expression statement")
+            }
+            let m: ast::ExprKind = c.file.arena.expr(e).kind
+            let name: ast::Name
+            let arrow: bool
+            match m {
+                ast::ExprKind.MethodCall => {
+                    name = m.name
+                    arrow = m.arrow
+                }
+                _ => panic("expected a spawn method")
+            }
+            let r: ?EngineMethod = try c->engine_method_call(e)
+            if r == null || c.ctx.spawn_out == null {
+                return null
+            }
+            let end = usize(name.start - c.file.arena.expr(e).start) + name.text(c.src).len()
+            let shown: String = c.engine_source(e)[0..<end].clone()
+            let write_fix = "write the result to a place declared above the block, `p = ${c.engine_source(at.e)}`, and call `${shown}` with `p` after the `}`"
+            match r {
+                EngineMethod.Value => {
+                    c->engine_report(
+                        name.start,
+                        "spawn-place",
+                        "`${shown}` gives a value, and a result is written at the `}` only by a method that gives nothing",
+                        own write_fix,
+                    )
+                    return null
+                }
+                EngineMethod.Call => {
+                    let call: checked::Call = r.call
+                    let sig: EngineSignature = try c->engine_signature_at(call.func)
+                    let row: ?Callee = c.signature_callee(sig)
+                    if row == null {
+                        return c->unported("zig:tables.zig:Table.sigAt")
+                    }
+                    if row.types.ret != null {
+                        let ret: ?checked::Type = try c->engine_call_ret(call)
+                        let named: String = try c->engine_named(sig)
+                        c->engine_report(
+                            name.start,
+                            "spawn-place",
+                            "`${named}` returns ${diag::an(c.engine_tn(ret ?? checked::VOID))}, and at the `}` it would go nowhere: a result is written at the `}` by a method that gives nothing",
+                            own write_fix,
+                        )
+                        return null
+                    }
+                    var writable = false
+                    if arrow && call.args.count != 0 {
+                        match c.out.expr(c.out.item_run(call.args)[0]).kind {
+                            checked::ExprKind.Ref => writable = true
+                            _ => {}
+                        }
+                    }
+                    if !writable {
+                        let named: String = try c->engine_named(sig)
+                        c->engine_report(
+                            name.start,
+                            "spawn-place",
+                            "`${named}` changes nothing it is called on, so a result given to it at the `}` would go nowhere",
+                            own write_fix,
+                        )
+                        return null
+                    }
+                    stmt = checked::Stmt.Call{ call: call }
+                }
+            }
+        }
+    }
+    let out: ?EngineSpawnOut = c.ctx.spawn_out
+    if out == null {
+        panic("missing checked spawn")
+    }
+    if dest != null && dest.local != null {
+        for i in 0..<usize(out.written.count) {
+            let a: ast::ExprRef = c.file.arena.operands.get(out.written)[i]
+            let kind: ast::ExprKind = c.file.arena.expr(a).kind
+            let inner: ast::ExprRef
+            match kind {
+                ast::ExprKind.Give => inner = kind.value
+                ast::ExprKind.BorrowMut => inner = kind.value
+                _ => inner = a
+            }
+            let p: EnginePath = try c->engine_path_of(inner)
+            if (
+                p.local == null
+                || !(try c.engine_path_holds(p, dest) || try c.engine_path_holds(dest, p))
+            ) {
+                continue
+            }
+            let text = String.over(c.out.text(dest.text)).clone()
+            c->engine_report(
+                c.file.arena.expr(a).start,
+                "spawn-place",
+                "`${c.engine_source(inner)}` is given to the task, and is also the place its result is written to at the `}`",
+                "write the result to another place, declared above the block, and assign `${text}` from it after the `}`",
+            )
+            return null
+        }
+    }
+    var slots = List<checked::ExprId>.new()
+    let write: ?checked::StmtId
+    if target != null {
+        match stmt {
+            checked::Stmt.Assign => {
+                var x: checked::Assign = stmt.assign
+                x.path = try c->engine_slotted(x.path, mut slots)
+                write = c.out->add_stmt(checked::Stmt.Assign{ assign: x })
+            }
+            checked::Stmt.Call => {
+                var x: checked::Call = stmt.call
+                var args = List<checked::ExprId>.new()
+                for a in c.out.item_run(x.args) {
+                    args->push(a)
+                }
+                let first: checked::Expr = c.out.expr(args[0])
+                match first.kind {
+                    checked::ExprKind.Ref => {
+                        let path: checked::Run<checked::PathStep> = try c->engine_slotted(
+                            first.kind.path,
+                            mut slots,
+                        )
+                        args[0] = c->engine_new(
+                            first.type,
+                            checked::ExprKind.Ref{
+                                local: first.kind.local,
+                                path: path,
+                                copied: false,
+                            },
+                        )
+                    }
+                    _ => panic("expected a writable receiver")
+                }
+                x.args = c.out->add_items(args)
+                write = c.out->add_stmt(checked::Stmt.Call{ call: x })
+            }
+            _ => panic("expected a spawn write")
+        }
+    } else {
+        write = null
+    }
+    var borrows = List<EngineTaskBorrow>.new()
+    for i in out.borrows.start..<out.borrows.end() {
+        borrows->push(c.rows.task_borrows[usize(i)])
+    }
+    if dest != null && dest.local != null {
+        let task: checked::Text = c.out->intern(c.engine_source(call_e))
+        borrows->push(
+            EngineTaskBorrow{
+                path: dest,
+                at: start,
+                task: task,
+                arg: dest.text,
+                writable: true,
+                write: true,
+                ..
+            },
+        )
+    }
+    // Expand only the original loans, not the places appended by this walk.
+    for k in 0..<borrows.len() {
+        let ln: EngineTaskBorrow = borrows[k]
+        if !ln.writable || ln.path.local == null {
+            continue
+        }
+        let l: EngineLocal = c.rows.locals.rows[usize(ln.path.local)]
+        if !c.engine_writable(l) {
+            continue
+        }
+        for j in l.holds.start..<l.holds.end() {
+            let h: EnginePath = c.rows.paths[usize(j)]
+            if h.kind == EngineWithinKind.Place && h.local != null {
+                var held: EngineTaskBorrow = ln
+                held.path = h
+                borrows->push(held)
+            }
+        }
+    }
+    for ln in borrows {
+        let depth: usize
+        if ln.item_loop != null {
+            depth = ln.item_loop + 1
+        } else {
+            depth = g.loops
+        }
+        if depth >= c.rows.loops.rows.len() {
+            continue
+        }
+        var lf: EngineLoop = c.rows.loops.rows[depth]
+        let offset = u32(c.rows.loop_borrows.len())
+        for j in lf.borrows.start..<lf.borrows.end() {
+            let previous: EngineLoopBorrow = c.rows.loop_borrows[usize(j)]
+            c.rows.loop_borrows->push(previous)
+        }
+        c.rows.loop_borrows->push(
+            EngineLoopBorrow{ group: c.out->intern(bname), gi: gi, borrow: ln },
+        )
+        lf.borrows = checked::Run<EngineLoopBorrow>{ start: offset, count: lf.borrows.count + 1 }
+        c.rows.loops->put(u32(depth), lf)
+    }
+    var flow: EngineFlow = c.flow_at(gi, null)
+    let offset = u32(c.rows.task_borrows.len())
+    for j in flow.borrows.start..<flow.borrows.end() {
+        let previous: EngineTaskBorrow = c.rows.task_borrows[usize(j)]
+        c.rows.task_borrows->push(previous)
+    }
+    for ln in borrows {
+        c.rows.task_borrows->push(ln)
+    }
+    flow.borrows = checked::Run<EngineTaskBorrow>{
+        start: offset,
+        count: u32(c.rows.task_borrows.len()) - offset,
+    }
+    var group: EngineLocal = c.rows.locals.rows[usize(gi)]
+    group.flow = checked::Id<EngineFlow>.of(u32(c.rows.flows.len()))
+    c.rows.flows->push(flow)
+    c.rows.locals->put(gi, group)
+    var task_call: checked::Call = out.call
+    if c.ctx.export_facts {
+        task_call.facts_result = out.ret
+    }
+    return checked::Stmt.Spawn{
+        spawn_: checked::Spawn{
+            group: gi,
+            call: task_call,
+            given: out.given,
+            caps: out.caps,
+            loc: c.engine_loc(start),
+            fails: out.fails,
+            write: write,
+            slots: c.out->add_items(slots),
+        },
+    }
 }
 
 // zig: concurrency.zig:slotted
 pub fn (c: mut Engine)->engine_slotted(
-    _: checked::Run<checked::Step>,
-    _: List<checked::ExprId>,
-) checked::Run<checked::Step>!BodyError {
+    _: checked::Run<checked::PathStep>,
+    _: mut List<checked::ExprId>,
+) checked::Run<checked::PathStep>!BodyError {
     return c->unported("zig:concurrency.zig:slotted")
 }
 
@@ -1137,7 +1686,7 @@ pub fn (c: mut Engine)->engine_borrow_met_in(
             if !(try c.engine_path_holds(loan.path, p) || try c.engine_path_holds(p, loan.path)) {
                 continue
             }
-            let name: String = try c->engine_block_name(u32(k))
+            let name: String = c.engine_block_name(u32(k))
             try c->engine_report_borrow(name, loan, shown, at, how, null, through)
             return true
         }
@@ -1151,8 +1700,11 @@ pub fn (c: mut Engine)->engine_channel_kind(_: u32) ?EngineChannelKind!BodyError
 }
 
 // zig: concurrency.zig:waitCapability
-pub fn (c: mut Engine)->engine_wait_capability() String!BodyError {
-    return c->unported("zig:concurrency.zig:waitCapability")
+pub fn (c: Engine).engine_wait_capability() String {
+    if c.engine_find_local("io") == null && c.engine_find_local("cpu") != null {
+        return "cpu"
+    }
+    return "io"
 }
 
 // zig: concurrency.zig:channelHabit
@@ -1168,11 +1720,71 @@ pub fn (c: mut Engine)->engine_channel_habit(
 
 // zig: concurrency.zig:channelArgCount
 pub fn (c: mut Engine)->engine_channel_arg_count(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    args: ast::Run<ast::ExprRef>,
 ) bool!BodyError {
-    return c->unported("zig:concurrency.zig:channelArgCount")
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->unported("zig:tables.zig:Table.sigAt")
+    }
+    if !callee.access.src.in_std() {
+        return false
+    }
+    let name: String
+    if callee.slot < c.input.written.start {
+        let prefix: ?Prefix = c.input.types.installed()
+        if prefix == null {
+            return c->unported("zig:tables.zig:Table.sigAt")
+        }
+        let row: SignatureRow!RowError = prefix.signature_row(callee.slot)
+        if row.error != null {
+            return BodyError.PrefixDamage
+        }
+        name = own row.name
+    } else {
+        name = c.input.sigs[usize(callee.slot - c.input.written.start)].name.clone()
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let start: u32 = node.start
+    if name == "std::Channel<T>.new" && args.count == 0 {
+        let made: String
+        match node.kind {
+            ast::ExprKind.MethodCall => made = c.engine_source(node.kind.object)
+            _ => made = "std::Channel<T>"
+        }
+        c->engine_report(
+            start,
+            "argument-count",
+            "`std::Channel<T>.new` takes the channel's capacity, and is given none: there is no unbounded channel, whose queue would grow with nobody seeing it",
+            "write `${made}.new(16)`, the most values queued before a send waits; `new(0)` makes each send wait for a receive",
+        )
+        return true
+    }
+    if name != "std::Sender<T>.send" && name != "std::Receiver<T>.receive" {
+        return false
+    }
+    if usize(args.count) + 2 != callee.types.params.len() {
+        return false
+    }
+    let object: ast::ExprRef
+    match node.kind {
+        ast::ExprKind.MethodCall => object = node.kind.object
+        _ => return false
+    }
+    var written = "${c.engine_source(object)}.${callee.short}("
+    for a in c.file.arena.operands.get(args) {
+        written->append("${c.engine_source(a)}, ")
+    }
+    let named: String = try c->engine_named(sig)
+    let cap: String = c.engine_wait_capability()
+    c->engine_report(
+        start,
+        "argument-count",
+        "`${named}` waits, and takes what it waits on as its last argument, a capability (`io` or `cpu`), and is given nothing",
+        "write `${written}${cap})`",
+    )
+    return true
 }
 
 // zig: concurrency.zig:reportClosed
@@ -1525,12 +2137,12 @@ pub fn (c: Engine).engine_receive_drain_of(f: ast::For) ?EngineReceiveDrainKey!B
         if pull.value == null {
             return null
         }
-        value = pull.value.strip_parens(c.file.arena)
+        value = parser::strip_parens(pull.value, c.file.arena)
     } else {
         let cond: ast::ExprKind
         match f.header {
             ast::ForHeader.Cond => {
-                cond = c.file.arena.expr(f.header.value.strip_parens(c.file.arena)).kind
+                cond = c.file.arena.expr(parser::strip_parens(f.header.value, c.file.arena)).kind
             }
             _ => return null
         }
@@ -1539,8 +2151,8 @@ pub fn (c: Engine).engine_receive_drain_of(f: ast::For) ?EngineReceiveDrainKey!B
                 if cond.op != ast::BinOp.Ne {
                     return null
                 }
-                let left: ast::ExprRef = cond.lhs.strip_parens(c.file.arena)
-                let right: ast::ExprRef = cond.rhs.strip_parens(c.file.arena)
+                let left: ast::ExprRef = parser::strip_parens(cond.lhs, c.file.arena)
+                let right: ast::ExprRef = parser::strip_parens(cond.rhs, c.file.arena)
                 if try c.engine_is_null(right) {
                     value = left
                 } else if try c.engine_is_null(left) {
