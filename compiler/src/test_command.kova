@@ -175,13 +175,37 @@ fn test_selected(
     let manifest: ?package::Manifest = chosen.local.manifest.clone()
     var local: package::Local = own chosen.local
     var selection: diag::DiagnosticList = own chosen.reports
-    if manifest != null && manifest.requires.len() != 0 {
-        // A focused test takes dependencies only from the selected import closure.
-        if discovery != null {
-            return unported("zig:driver/package_io.zig:readSelectedUnits", io)
+    let roots: ?SelectedRoots
+    if discovery != null {
+        roots = SelectedRoots{
+            tests: CheckedTestSelection{ filter: own filter, modules: discovery.modules.clone() },
+            with_tests: true,
+            ..
         }
+    } else {
+        roots = null
+    }
+    if manifest != null && manifest.requires.len() != 0 {
         var layout = package::Layout.new()
-        if !try local->add_dependencies(mut pins, mut layout, mut selection, io) {
+        let needs_deps: bool
+        if roots != null {
+            let first: Read = try read_selected(
+                chosen.dir,
+                local.files,
+                local,
+                roots,
+                mut layout,
+                opts.internals,
+                io,
+            )
+            if first.projection_failed {
+                return unported("zig:driver/test_selection.zig:parseProjected", io)
+            }
+            needs_deps = first.needs_deps
+        } else {
+            needs_deps = true
+        }
+        if needs_deps && !try local->add_dependencies(mut pins, mut layout, mut selection, io) {
             seam::empty_checked_bodies(io)
             try stdout::print(no_files(chosen.dir, mut selection), io)
             return 1
@@ -196,6 +220,7 @@ fn test_selected(
     var trial = CheckInput{
         dir: chosen.dir.clone(),
         local: own local,
+        roots: own roots,
         selection: selection_diagnostics(own selection),
         release: opts.release,
         report_format: opts.release,
@@ -208,12 +233,6 @@ fn test_selected(
         build_for: opts.build_for,
         checked_heap: run.checked_heap,
         ..
-    }
-    if discovery != null {
-        trial.test_filter = CheckedTestSelection{
-            filter: own filter,
-            modules: discovery.modules.clone(),
-        }
     }
     var inv = checker::CheckInventory{ .. }
     let attempt: CheckAttempt = trial.run_with_library(own stdlib, mut inv, io)
@@ -243,7 +262,7 @@ fn test_selected(
             }
             let m: ?checked::Module = attempt.module
             if m == null {
-                return print_refusal("checked test image", input, io)
+                return unported("zig:checker/types.zig:markUnreached", io)
             }
             if discovery != null && m.test_rows().len() != discovery.selected {
                 return print_refusal("checked test selection", input, io)
@@ -252,9 +271,6 @@ fn test_selected(
             if m.test_rows().len() == 0 {
                 try stdout::print("${lead}0 tests: 0 passed, 0 failed\n", io)
                 return 0
-            }
-            if attempt.dependency_c {
-                return unported("zig:driver/native_build.zig:compileNativeCc", io)
             }
             let absolute: ?String = try fs::realpath(chosen.dir, io)
             if absolute == null {
@@ -271,6 +287,8 @@ fn test_selected(
             return try execute_test_image(
                 m,
                 attempt.pack,
+                attempt.tables,
+                attempt.dependency_c,
                 input,
                 replay,
                 discovery,
@@ -286,6 +304,8 @@ fn test_selected(
 fn execute_test_image(
     m: checked::Module,
     pack: ?std_assets::Pack,
+    tables: []c_table::Table,
+    dependency_c: bool,
     site: String,
     replay: TestReplay,
     discovery: ?TestDiscovery,
@@ -306,13 +326,16 @@ fn execute_test_image(
     if settings->configure_image(io).error != null {
         return invalid_optimiser(io)
     }
-    let system: bool = replay.sanitizer != core::Sanitizer.None || uses_program_c(m, manifest)
+    let system: bool = (
+        replay.sanitizer != core::Sanitizer.None || dependency_c || uses_program_c(m, manifest)
+    )
     settings.plan.system_link = system
-    let probe: NativeProbe!NativeFault = pipeline->probe_fragments(
+    let probe: NativeProbe!NativeFault = pipeline->probe_with_c(
         m,
         settings,
         replay.run.image_pack(pack),
         null,
+        tables,
     )
     if probe.error != null {
         return print_refusal("native test image: ${probe.error}", site, io)
@@ -345,11 +368,26 @@ fn execute_test_image(
     if machine == null {
         return unported("zig:driver/route.zig:writeGap", io)
     }
+    // The shared C driver takes a root manifest and the ordinary runtime.
+    // Never discard a dependency's sources, a test-specific backend, or the
+    // checking heap to fit that interface.
+    if system && (dependency_c || (replay.sanitizer != core::Sanitizer.None && tables.len() != 0)) {
+        return unported("zig:driver/native_build.zig:compileWith", io)
+    }
+    if system && replay.sanitizer == core::Sanitizer.None {
+        if (
+            replay.run.checked_heap
+            || backend != select(m, Entry.Program, opts.build_for, false).runtime_backend()
+        ) {
+            return unported("zig:driver/native_build.zig:gnuRuntime", io)
+        }
+    }
     let temp: host::Temp = try host::Temp.make(started.program_env, "kova-test", io)
     let result: u8!std::IoError = pipeline->run_with_core(
         m,
         settings,
         own probe,
+        tables,
         site,
         replay,
         discovery,
@@ -435,6 +473,7 @@ fn (pipeline: mut NativePipeline)->run_with_core(
     m: checked::Module,
     settings: NativeSettings,
     probe: own NativeProbe,
+    tables: []c_table::Table,
     input: String,
     replay: TestReplay,
     discovery: ?TestDiscovery,
@@ -495,7 +534,23 @@ fn (pipeline: mut NativePipeline)->run_with_core(
                 SanitizedProduct.Made => try write_temporary(file, product.contents, io)
             }
         } else if settings.plan.system_link {
-            return unported("zig:driver/native_build.zig:compileNativeCc", io)
+            if manifest == null {
+                return unported("zig:driver/c_build.zig:packageObjects", io)
+            }
+            let status: u8 = try compile_native_cc(
+                manifest,
+                machine,
+                m,
+                tables,
+                probe.emitted,
+                replay.release,
+                dir,
+                file,
+                io,
+            )
+            if status != 0 {
+                return status
+            }
         } else {
             let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
             let digest: ?[32]u8 = bootstrap_runtime_digest(io)

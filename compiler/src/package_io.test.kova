@@ -93,3 +93,63 @@ test "a staging fsync failure keeps the original bytes and removes the written s
     testing::expect((try names(folder, io)) == "one.kova ")
     try fs::remove_tree(folder, io)
 }
+
+test "a focused test follows imports of helpers but not discarded tests" (io: std::Io) {
+    var inputs = SourceInputs{ .. }
+    let paths: [5]String = [
+        "src/first.test.kova",
+        "src/other.test.kova",
+        "src/helper/value.kova",
+        "src/helper/value.test.kova",
+        "src/unread/value.kova",
+    ]
+    let modules: [5]String = ["shop", "shop", "shop::helper", "shop::helper", "shop::unread"]
+    var files = List<package::File>.new()
+    for i, path in paths {
+        files->push(
+            package::File{
+                path: path.clone(),
+                read: path.clone(),
+                module: modules[i].clone(),
+                root: i < 2,
+                package: null,
+                ..
+            },
+        )
+    }
+    try inputs->record_rewrite(
+        paths[0],
+        "import shop::unread\n\ntest \"chosen\" {}\n\n#c(never_blocks)\ntest \"other\" panics \"boom\" { unread::bad() }\n",
+    )
+    try inputs->record_rewrite(
+        paths[1],
+        "import shop::helper\n\nfn label() String { return \"\${helper::value()}\" }\n\ntest \"discard\" {}\n",
+    )
+    try inputs->record_rewrite(paths[2], "pub fn value() u32 { return 1 }\n")
+    var selected = Set<String>.new()
+    selected->add("shop")
+    let roots = SelectedRoots{
+        tests: CheckedTestSelection{
+            filter: TestFilter{ scope: TestScope.All, name: "chosen" },
+            modules: own selected,
+        },
+        with_tests: true,
+        ..
+    }
+    var layout = package::Layout.new()
+    let loaded: Read = try read_selected_with(
+        ".",
+        files,
+        package::Local{ .. },
+        roots,
+        mut layout,
+        [],
+        inputs,
+        io,
+    )
+    testing::expect(!loaded.projection_failed && loaded.sources.len() == 3)
+    for i, src in loaded.sources {
+        testing::expect(src.name == paths[i])
+        testing::expect(src.partial_module && src.partial_package)
+    }
+}

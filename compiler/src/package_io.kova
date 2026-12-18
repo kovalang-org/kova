@@ -78,6 +78,8 @@ pub struct Read {
     // A file read imports a module that isn't the package's own, of a package
     // its manifest lists: the dependencies' files are needed.
     pub needs_deps: bool = false,
+    projection_failed: bool = false,
+    declared: parser::Habits,
     // Each selection package's row, once a file of it is read.
     rows: List<?u32> = List<?u32>.new(),
 }
@@ -164,7 +166,7 @@ pub fn read_sources_with(
     inputs: SourceInputs,
     io: std::Io,
 ) Read!std::IoError {
-    var r = Read{ .. }
+    var r = Read{ declared: parser::Habits.new(), .. }
     for f in files {
         let src: diag::Source = try r->source(dir, f, local, internals, of_std, inputs, io)
         r.sources->push(own src)
@@ -182,6 +184,7 @@ pub enum PackageEntry implements std::Equality {
 // What a focused command reads from: the modules of a source path, the
 // package's entry modules, and whether their tests are read.
 pub struct SelectedRoots {
+    tests: ?CheckedTestSelection = null,
     pub sources: ?package::LayoutScope = null,
     pub package_entry: PackageEntry = PackageEntry.None,
     pub with_tests: bool,
@@ -223,6 +226,197 @@ pub fn read_selected(
     )
 }
 
+// Token offsets always refer to the whole file, including when the selected
+// build omits a test. A malformed block stays in the input for diagnosis.
+struct TestHeaders {
+    pos: usize = 0,
+    depth: usize = 0,
+}
+
+struct TestHeader {
+    index: usize,
+    name: String,
+}
+
+// zig: driver/test_selection.zig:Headers.next
+fn (h: mut TestHeaders)->next(text: String, tokens: []lexer::Token) ?TestHeader {
+    var mark: ?usize = null
+    for h.pos < tokens.len() {
+        let i: usize = h.pos
+        h.pos += 1
+        match tokens[i].tag {
+            lexer::Tag.Newline => continue
+            lexer::Tag.Hash => {
+                if h.depth == 0 && tokens[h.pos].tag == lexer::Tag.Ident {
+                    h.pos += 1
+                    if tokens[h.pos].tag == lexer::Tag.Lparen {
+                        h.pos = (
+                            after_pair(tokens, h.pos, lexer::Tag.Lparen, lexer::Tag.Rparen) ?? h.pos
+                        )
+                    }
+                    mark = mark ?? i
+                    continue
+                }
+            }
+            lexer::Tag.Lbrace => h.depth += 1
+            lexer::Tag.Rbrace => {
+                if h.depth != 0 {
+                    h.depth -= 1
+                }
+            }
+            lexer::Tag.KwTest => {
+                let beginning: usize = mark ?? i
+                mark = null
+                if h.depth != 0 || tokens[h.pos].tag != lexer::Tag.String {
+                    continue
+                }
+                let label: lexer::Token = tokens[h.pos]
+                let written: String = text[usize(label.start)..<usize(label.end)]
+                let layout: lexer::LayoutOrError = lexer::string_layout(written)
+                match layout {
+                    lexer::LayoutOrError.Layout => {
+                        if layout.layout.indent == null && written.contains("\n") {
+                            continue
+                        }
+                        h.pos += 1
+                        return TestHeader{
+                            index: beginning,
+                            name: lexer::string_label(written, layout.layout),
+                        }
+                    }
+                    _ => continue
+                }
+            }
+            _ => {}
+        }
+        mark = null
+    }
+    return null
+}
+
+// zig: driver/test_selection.zig:Headers.afterPair
+fn after_pair(tokens: []lexer::Token, at: usize, open: lexer::Tag, close: lexer::Tag) ?usize {
+    var depth: usize = 1
+    for j in (at + 1)..<tokens.len() {
+        if tokens[j].tag == open {
+            depth += 1
+        }
+        if tokens[j].tag == close {
+            depth -= 1
+            if depth == 0 {
+                return j + 1
+            }
+        }
+    }
+    return null
+}
+
+// zig: driver/test_selection.zig:Headers.blockEnd
+fn (h: TestHeaders).block_end(text: String, tokens: []lexer::Token) ?usize {
+    var pos: usize = h.pos
+    if tokens[pos].tag == lexer::Tag.Lparen {
+        let end: ?usize = after_pair(tokens, pos, lexer::Tag.Lparen, lexer::Tag.Rparen)
+        if end == null {
+            return null
+        }
+        pos = end
+    }
+    let word: lexer::Token = tokens[pos]
+    if word.tag == lexer::Tag.Ident && text[usize(word.start)..<usize(word.end)] == "panics" {
+        pos += 1
+        if tokens[pos].tag != lexer::Tag.String {
+            return null
+        }
+        pos += 1
+    }
+    for tokens[pos].tag == lexer::Tag.Newline {
+        pos += 1
+    }
+    if tokens[pos].tag == lexer::Tag.Lbrace {
+        return after_pair(tokens, pos, lexer::Tag.Lbrace, lexer::Tag.Rbrace)
+    }
+    return null
+}
+
+// zig: driver/test_selection.zig:Selection.project
+fn (s: CheckedTestSelection).project(
+    src: diag::Source,
+    tokens: []lexer::Token,
+) ?List<lexer::Token> {
+    if !target::is_test(src.name) {
+        return null
+    }
+    let keep: bool = s.filter.scope.includes(src.name)
+    var headers = TestHeaders{ .. }
+    var kept = List<lexer::Token>.new()
+    var from: usize = 0
+    for headers.pos < tokens.len() {
+        let header: ?TestHeader = headers->next(src.text, tokens)
+        if header == null {
+            break
+        }
+        if keep && s.filter.names(header.name) {
+            continue
+        }
+        let end: ?usize = headers.block_end(src.text, tokens)
+        if end != null {
+            for token in tokens[from..<header.index] {
+                kept->push(token)
+            }
+            from = end
+            headers.pos = end
+        }
+    }
+    if from == 0 {
+        return null
+    }
+    for token in tokens[from..] {
+        kept->push(token)
+    }
+    return kept
+}
+
+// zig: driver/test_selection.zig:parseProjected
+fn parse_projected(
+    src: mut diag::Source,
+    tokens: mut List<lexer::Token>,
+    diags: mut diag::DiagnosticList,
+    declared: parser::Habits,
+    io: std::Io,
+) ast::File!parser::Error {
+    var file: ast::File = try parser::parse_in(mut src, mut tokens, mut diags, declared, false, io)
+    var names = List<ast::Qualified>.new()
+    for q in file.qualified {
+        var imported = false
+        for imp in file.imports {
+            if q.at == imp.start {
+                imported = true
+                break
+            }
+        }
+        if !imported {
+            names->push(q.clone())
+        }
+    }
+    file.qualified = own names
+    var imports = List<ast::Import>.new()
+    for imp in file.imports {
+        var used: bool = imp.path == "std"
+        for q in file.qualified {
+            if q.module == imp.binds(src) || q.module == imp.path {
+                used = true
+                break
+            }
+        }
+        if used {
+            imports->push(imp.clone())
+        }
+    }
+    file.imports = own imports
+    return file
+}
+
+// zig: driver/package_io.zig:readSelectedUnits
 pub fn read_selected_with(
     dir: String,
     files: []package::File,
@@ -233,6 +427,7 @@ pub fn read_selected_with(
     inputs: SourceInputs,
     io: std::Io,
 ) Read!std::IoError {
+    let selection: ?CheckedTestSelection = roots.tests
     var modules = List<Module>.new()
     var by_name = Map<String, usize>.new()
     // The modules still to read, the last first.
@@ -250,14 +445,16 @@ pub fn read_selected_with(
         } else {
             in_subtree = false
         }
-        let direct: bool = command || in_subtree
+        let direct: bool = selection == null && (command || in_subtree)
         let entry: bool
         match roots.package_entry {
             PackageEntry.None => entry = false
             PackageEntry.Root => entry = f.root
             PackageEntry.PublicModules => entry = p != null && !p.dep && p.exports(name)
         }
-        let with_tests: bool = direct && roots.with_tests
+        let with_tests: bool = (
+            (direct && roots.with_tests) || (selection != null && selection.modules.contains(name))
+        )
         var has_tests = false
         var end: usize = first
         for end < files.len() && files[end].module == name {
@@ -281,7 +478,7 @@ pub fn read_selected_with(
         }
         first = end
     }
-    var r = Read{ .. }
+    var r = Read{ declared: parser::Habits.new(), .. }
     var kept = List<?diag::Source>.new()
     for _ in 0..<files.len() {
         kept->push(null)
@@ -301,9 +498,35 @@ pub fn read_selected_with(
                 continue
             }
             var src: diag::Source = try r->source(dir, f, local, internals, false, inputs, io)
-            src.partial_module = m.has_tests && !m.with_tests
+            src.partial_module = selection != null || (m.has_tests && !m.with_tests)
             let tokens: List<lexer::Token> = lexer::tokenize(src.text).tokens
-            let imports: List<ast::Import> = parser::explicit_imports(mut src, own tokens)
+            let habits: parser::Habits = parser::declared_habits(src.text, tokens)
+            var projected: ?List<lexer::Token> = null
+            if selection != null {
+                projected = selection.project(src, tokens)
+            }
+            let imports: List<ast::Import>
+            if projected != null {
+                var quiet = diag::DiagnosticList{ .. }
+                let parsed: ast::File!parser::Error = parse_projected(
+                    mut src,
+                    mut projected,
+                    mut quiet,
+                    habits,
+                    io,
+                )
+                if parsed.error != null {
+                    r.projection_failed = true
+                    return r
+                }
+                if parsed.decls.len() == 0 && quiet.items.len() == 0 {
+                    continue
+                }
+                imports = own parsed.imports
+            } else {
+                imports = parser::explicit_imports(mut src, own tokens)
+            }
+            r.declared->merge(habits)
             for imp in imports {
                 let to: ?usize = by_name.get(imp.path)
                 if to != null {
@@ -324,7 +547,7 @@ pub fn read_selected_with(
     }
     // A module of the package left unread, or read without its tests, may
     // call a `pub` function.
-    var partial = false
+    var partial: bool = selection != null
     for m in modules {
         partial = partial || (m.of_package && (!m.seen || (m.has_tests && !m.with_tests)))
     }

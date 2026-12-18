@@ -1,11 +1,14 @@
 //! The driver's cold build of the selected packages' C source slots.
 
 import std
+import std::env
+import std::stdout
 import kova_selfhost::c_build
 import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::host
+import kova_selfhost::image
 import kova_selfhost::link
 import kova_selfhost::package
 
@@ -204,4 +207,91 @@ fn other_target(
         ran.term != host::Term.Exited{ code: 0 }
         && String.over(ran.stderr).contains(c_table::TARGET_MISMATCH)
     )
+}
+
+// The system driver writes the image straight into the test directory. A
+// compiler failure belongs to the test report (stdout), not to stderr.
+// zig: driver/native_build.zig:compileNativeCc
+fn compile_native_cc(
+    manifest: package::Manifest,
+    machine: link::Machine,
+    m: checked::Module,
+    tables: []c_table::Table,
+    fragments: image::Packet<image::Image>,
+    release: bool,
+    dir: String,
+    file: String,
+    io: std::Io,
+) u8!std::IoError {
+    let entries: List<String> = host::environment()
+    let words: List<String> = try host::c_command(entries, release, false, false, io)
+    let given: String = env::get("CC", io) ?? ""
+    var driver: String = words[0].clone()
+    for word in given.split(" ") {
+        if word != "" {
+            driver = word.clone()
+            break
+        }
+    }
+    let problem: ?String = unavailable_compiler(driver, entries, io)
+    if problem != null {
+        return try test_cant_start(driver, given.trim() != "", problem, io)
+    }
+    let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
+    if bin == null {
+        return unported("zig:driver/native_build.zig:gnuRuntime", io)
+    }
+    let flags = c_build::Flags{ cc: own words, release: release, .. }
+    let result: !c_build::SystemLinkError = compile_with(
+        manifest,
+        machine,
+        m,
+        tables,
+        fragments,
+        flags,
+        bin,
+        dir,
+        file,
+        entries,
+        io,
+    )
+    if result.error == null {
+        return 0
+    }
+    let failure: c_build::SystemLinkError = result.error
+    match failure {
+        c_build::SystemLinkError.Diagnostic => {
+            try stdout::print(failure.text, io)
+            return 1
+        }
+        c_build::SystemLinkError.File => return failure.why
+        c_build::SystemLinkError.Tool => {
+            if failure.why == host::RunError.System{ errno: 8 } {
+                return try test_cant_start(
+                    driver,
+                    given.trim() != "",
+                    "the system can't run it: it is neither a program for this machine nor a script",
+                    io,
+                )
+            }
+        }
+        _ => {}
+    }
+    return unported("zig:driver/native_build.zig:compileWith", io)
+}
+
+// zig: driver/c_build.zig:cantStart
+fn test_cant_start(driver: String, from_env: bool, reason: String, io: std::Io) u8!std::IoError {
+    if from_env {
+        try stdout::print(
+            "error: `$CC` names a C compiler kova can't start, `${driver}`: ${reason}: set `$CC` to a C compiler, as `CC=clang`, or unset it\n",
+            io,
+        )
+    } else {
+        try stdout::print(
+            "error: kova can't start the C compiler `${driver}`: ${reason}: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
+            io,
+        )
+    }
+    return 1
 }

@@ -69,7 +69,6 @@ fn build_selected(
     pins: mut package::Pins,
     io: std::Io,
 ) u8!std::IoError {
-    let release: bool = opts.release
     let sanitizer: core::Sanitizer = opts.sanitizer
     let machine: c_table::Target = c_build::host_target()
     if machine.arch != c_table::Arch.X8664 || machine.os != c_table::Os.Linux {
@@ -87,7 +86,7 @@ fn build_selected(
             && cut.before != "KOVA_INTERNAL_TEST_NOTICE_SECONDS"
             && cut.before != "KOVA_INTERNAL_RUNNER"
             && cut.before != "KOVA_INTERNAL_OPT"
-            && !(release && sanitizer == core::Sanitizer.None && release_control(cut.before))
+            && !(opts.release && sanitizer == core::Sanitizer.None && release_control(cut.before))
         ) {
             return print_refusal("compiler control `${cut.before}`", input, io)
         }
@@ -96,6 +95,248 @@ fn build_selected(
     if resolved == null {
         return 1
     }
+    return try run_programs(command, resolved, input, opts, started, mut pins, io)
+}
+
+struct ProgramProduct {
+    warnings: String,
+    name: String,
+    module: checked::Module,
+    manifest: ?package::Manifest,
+    pack: ?std_assets::Pack,
+}
+
+struct ProgramCheck {
+    product: ?ProgramProduct = null,
+    empty: bool = false,
+    reported_deps: bool = false,
+    name: String = "",
+}
+
+// zig: driver/programs.zig:Build.chooseProgram
+fn choose_program(names: []String, message: String, io: std::Io) u8 {
+    stderr::print("error: ${message}; use `kova run` with one of these paths in the package:\n", io)
+    for name in names {
+        stderr::print("  cmd/${name}/\n", io)
+    }
+    return 1
+}
+
+// zig: driver/programs.zig:Build.run
+fn run_programs(
+    command: String,
+    resolved: ResolvedTarget,
+    input: String,
+    opts: BuildOptions,
+    started: Started,
+    pins: mut package::Pins,
+    io: std::Io,
+) u8!std::IoError {
+    let build: bool = command == "build"
+    let group: bool = resolved.programs == package::Programs.Group
+    let package_wide: bool = (
+        resolved.root != null
+        && (
+            group
+            || resolved.programs == package::Programs.All
+            || resolved.programs == package::Programs.None
+        )
+    )
+    let extra: List<String>
+    if package_wide && (build || group) {
+        extra = try package::program_names(resolved.dir, io)
+    } else {
+        extra = List<String>.new()
+    }
+    if group {
+        if extra.len() == 0 {
+            try announce_package(resolved.root, io)
+            stderr::print(
+                "error: `cmd/` has no programs; put a program with `fn main` in `cmd/<name>/`\n",
+                io,
+            )
+            return 1
+        }
+        if !build {
+            try announce_package(resolved.root, io)
+            return choose_program(extra, "`cmd/` is a directory of programs", io)
+        }
+    }
+    var root = ProgramCheck{ .. }
+    if !group {
+        let status: u8 = try root->check_program(
+            command,
+            resolved,
+            input,
+            opts,
+            extra.len() != 0 || (package_wide && !build),
+            mut pins,
+            io,
+        )
+        if status != 0 {
+            return status
+        }
+    }
+    try announce_package(resolved.root, io)
+    let primary: ?ProgramProduct = root.product
+    if primary == null && (!build || extra.len() == 0) {
+        if resolved.stem != null {
+            stderr::print(
+                "error: `${input}` has no `fn main`: add one to `${resolved.stem}.kova`, or run its tests with `kova test ${test_shell_word(input, false)}`\n",
+                io,
+            )
+            return 1
+        }
+        if build {
+            stderr::print(
+                "Kova library `${root.name}` is used through `[deps]`; nothing to build\n",
+                io,
+            )
+            return 0
+        }
+        if package_wide {
+            let choices: List<String> = try package::program_names(resolved.dir, io)
+            if choices.len() != 0 {
+                return choose_program(choices, "the package's root module has no `fn main`", io)
+            }
+        }
+        if root.empty {
+            var reports = diag::DiagnosticList{ .. }
+            stderr::print(no_files(resolved.dir, mut reports), io)
+        } else if root.name != "" {
+            stderr::print(
+                "error: there is no `fn main` in `${root.name}`, the package's root module: a program starts at it, in a file directly in `src/` that isn't a test file; a package with no `main` is a library, whose tests `kova test` runs\n",
+                io,
+            )
+        } else {
+            stderr::print(
+                "error: there is no `fn main` in `${input}`: a program starts at it, in a file that isn't a test file; a module with no `main` is a library, whose tests `kova test` runs\n",
+                io,
+            )
+        }
+        return 1
+    }
+    if !build && primary != null {
+        return try primary.build_image(null, 0, started, opts, io)
+    }
+    var names = List<String>.new()
+    if primary != null {
+        names->push(primary.name.clone())
+    }
+    for name in extra {
+        names->push(name.clone())
+    }
+    let stop = std::Stop.new()
+    var outputs: BuildOutputs!host::FileFailure = BuildOutputs.prepare(
+        resolved.dir,
+        opts.out_dir,
+        opts.build_target(),
+        COMMAND_HOST.target,
+        opts.release,
+        opts.sanitizer,
+        names,
+        stop,
+        io,
+    )
+    if outputs.error != null {
+        stderr::print(outputs.error.message(command), io)
+        return 1
+    }
+    let result: u8!std::IoError = outputs->stage_programs(
+        root,
+        resolved,
+        extra,
+        opts,
+        started,
+        mut pins,
+        stop,
+        io,
+    )
+    (own outputs).finish()
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+// Keep earlier products private until the last command also succeeds.
+fn (outputs: mut BuildOutputs)->stage_programs(
+    root: ProgramCheck,
+    resolved: ResolvedTarget,
+    extra: []String,
+    opts: BuildOptions,
+    started: Started,
+    pins: mut package::Pins,
+    stop: std::Stop,
+    io: std::Io,
+) u8!std::IoError {
+    let first: usize
+    if root.product != null {
+        first = 1
+        let status: u8 = try root.product.build_image(outputs, 0, started, opts, io)
+        if status != 0 {
+            return status
+        }
+    } else {
+        first = 0
+    }
+    var deps_shown: bool = root.reported_deps
+    for i, name in extra {
+        let target = ResolvedTarget{
+            dir: resolved.dir.clone(),
+            root: resolved.root.clone(),
+            programs: package::Programs.One{ name: name.clone() },
+            layout_scope: package::LayoutScope{ dir: "cmd/${name}", .. },
+            ..
+        }
+        var next = ProgramCheck{ reported_deps: deps_shown, .. }
+        let checked_status: u8 = try next->check_program(
+            "build",
+            target,
+            "cmd/${name}",
+            opts,
+            false,
+            mut pins,
+            io,
+        )
+        if checked_status != 0 {
+            return checked_status
+        }
+        deps_shown = next.reported_deps
+        if next.product == null {
+            return unported("zig:driver/programs.zig:Build.check", io)
+        }
+        let status: u8 = try next.product.build_image(outputs, first + i, started, opts, io)
+        if status != 0 {
+            return status
+        }
+    }
+    if seam::result_hashes_only(io) {
+        return 0
+    }
+    var report = ""
+    let published: !host::FileFailure = outputs->publish(mut report, stop, io)
+    stderr::print(report, io)
+    if published.error != null {
+        stderr::print(published.error.message("build"), io)
+        return 1
+    }
+    try stdout::print(outputs.paths(), io)
+    return 0
+}
+
+// zig: driver/programs.zig:Build.check
+fn (out: mut ProgramCheck)->check_program(
+    command: String,
+    resolved: ResolvedTarget,
+    input: String,
+    opts: BuildOptions,
+    allow_empty: bool,
+    pins: mut package::Pins,
+    io: std::Io,
+) u8!std::IoError {
+    let release: bool = opts.release
+    let sanitizer: core::Sanitizer = opts.sanitizer
     let selected: TargetSelection = try resolved.select_sources(command, io)
     let chosen: CommandTarget
     match selected {
@@ -109,6 +350,7 @@ fn build_selected(
         TargetSelection.Refused => return print_refusal(selected.reason, input, io)
         TargetSelection.Selected => chosen = own selected.target
     }
+    out.name = chosen.name.clone()
     let manifest: ?package::Manifest = chosen.local.manifest.clone()
     let package_c: bool = (
         manifest != null && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0)
@@ -150,7 +392,16 @@ fn build_selected(
             return try diagnosed_target(no_files(chosen.dir, mut selection), false, io)
         }
     }
-    let trial = CheckInput{
+    if local.files.len() == 0 {
+        seam::empty_checked_bodies(io)
+        if allow_empty && selection.items.len() == 0 {
+            out.empty = true
+            return 0
+        }
+        try announce_package(resolved.root, io)
+        return try diagnosed_target(no_files(chosen.dir, mut selection), false, io)
+    }
+    var trial = CheckInput{
         dir: chosen.dir.clone(),
         local: own local,
         roots: own roots,
@@ -179,20 +430,33 @@ fn build_selected(
             if inv.records != "" {
                 return finish_inventory(file, mut inv, UNPORTED, io)
             }
-            if attempt.rewrites.len() != 0 {
-                return print_refusal("build source rewrites", attempt.rewrites[0].name, io)
+            let overrides: String = package::override_notes(trial.local.found)
+            let dependencies: bool = trial.local.found.len() != 0
+            trial.prior_lanes = attempt.lanes
+            let shown: TestCheck = (own trial).test_check(
+                own attempt.snapshot,
+                attempt.rewrites,
+                false,
+                input,
+                io,
+            )
+            let warnings: String
+            match shown {
+                TestCheck.Refused => return print_refusal(shown.reason, shown.site, io)
+                TestCheck.Done => warnings = shown.output.clone()
+                TestCheck.Run => warnings = shown.lead.clone()
             }
-            if checker::has_error(attempt.snapshot.diags) {
-                let d: diag::Diagnostic = attempt.snapshot.diags[0]
-                return print_refusal(
-                    "build diagnostic `${d.name}`",
-                    "${d.file}:${d.line}:${d.col}",
-                    io,
-                )
+            if !out.reported_deps && dependencies {
+                stderr::print(overrides, io)
+                out.reported_deps = true
             }
-            var snapshot: FixSnapshot = own attempt.snapshot
-            let warnings: String = checked_output([], mut snapshot, "")
-            stderr::print(package::override_notes(trial.local.found), io)
+            match shown {
+                TestCheck.Done => {
+                    stderr::print(warnings, io)
+                    return shown.status
+                }
+                _ => {}
+            }
             if attempt.dependency_c {
                 return unported("zig:driver/native_build.zig:compileNativeCc", io)
             }
@@ -204,33 +468,26 @@ fn build_selected(
                     && sanitizer == core::Sanitizer.None
                 ) {
                     try announce_package(resolved.root, io)
-                    return try compile_before_headers(manifest, release, entries, io)
+                    return try compile_before_headers(manifest, release, host::environment(), io)
                 }
                 return unported("zig:checker/c_names.zig:headers", io)
             }
-            let m: ?checked::Module = attempt.module
+            let m: ?checked::Module = own attempt.module
             if m == null {
-                if sanitizer != core::Sanitizer.None {
-                    return print_refusal("sanitized C library output", input, io)
+                if attempt.has_main {
+                    return unported("zig:driver/programs.zig:Build.check", io)
                 }
-                return print_refusal("executable needs `fn main`", input, io)
+                stderr::print(warnings, io)
+                return 0
             }
-            try announce_package(resolved.root, io)
-            return try build_image(
-                warnings,
-                command,
-                m,
-                attempt.pack,
-                chosen.dir,
-                chosen.name,
-                opts.out_dir,
-                release,
-                sanitizer,
-                manifest,
-                started,
-                opts,
-                io,
-            )
+            out.product = ProgramProduct{
+                warnings: own warnings,
+                name: own chosen.name,
+                module: own m,
+                manifest: own manifest,
+                pack: own attempt.pack,
+            }
+            return 0
         }
     }
 }
@@ -241,14 +498,6 @@ fn build_selected(
 // make. The planner refuses missing installed bodies.
 fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
     for unit in units {
-        for imp in unit.file.imports {
-            if imp.path == "c" {
-                if !tests {
-                    continue
-                }
-                return checker::CheckGap.of(unit.src, imp.start, "zig:checker/c_names.zig:headers")
-            }
-        }
         for decl in unit.file.decls {
             match decl {
                 ast::Decl.Func => {
@@ -401,21 +650,24 @@ fn (settings: mut NativeSettings)->configure_image(io: std::Io) !core::ParseErro
 }
 
 // zig: driver/route.zig:image
-fn build_image(
-    warnings: String,
-    command: String,
-    m: checked::Module,
-    pack: ?std_assets::Pack,
-    dir: String,
-    name: String,
-    out: ?String,
-    release: bool,
-    sanitizer: core::Sanitizer,
-    manifest: ?package::Manifest,
+fn (p: ProgramProduct).build_image(
+    outputs: ?BuildOutputs,
+    index: usize,
     started: Started,
     opts: BuildOptions,
     io: std::Io,
 ) u8!std::IoError {
+    let command: String
+    if outputs == null {
+        command = "run"
+    } else {
+        command = "build"
+    }
+    let m: checked::Module = p.module
+    let name: String = p.name
+    let manifest: ?package::Manifest = p.manifest
+    let release: bool = opts.release
+    let sanitizer: core::Sanitizer = opts.sanitizer
     var pipeline = NativePipeline.new()
     let checks: bool = manifest == null || manifest.checks
     var settings: NativeSettings!core::ParseError = command_native_settings(
@@ -445,7 +697,7 @@ fn build_image(
         return print_refusal("zig:driver/route.zig:writeGap", name, io)
     }
     settings.plan.system_link = system
-    let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, pack, null)
+    let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, p.pack, null)
     let site: String = "${name}.kova"
     if probe.error != null {
         return print_refusal("zig:core/build.zig:fragments", "${site}: ${probe.error}", io)
@@ -488,13 +740,10 @@ fn build_image(
             SanitizedProduct.Stopped => return product.status
             SanitizedProduct.Made => {
                 return try finish_executable(
-                    warnings,
-                    command,
-                    dir,
+                    p.warnings,
+                    outputs,
+                    index,
                     name,
-                    out,
-                    release,
-                    sanitizer,
                     product.contents,
                     started,
                     opts,
@@ -510,7 +759,7 @@ fn build_image(
     if command == "run" && !reads_own_file(pipeline.plan, m) {
         let hosted: ?link::Machine = hosted_machine(t, here)
         if hosted != null {
-            stderr::print(warnings, io)
+            stderr::print(p.warnings, io)
             return pipeline->run_hosted(
                 m,
                 settings,
@@ -525,16 +774,14 @@ fn build_image(
         }
     }
     return try link_written(
-        warnings,
+        p.warnings,
         command,
         own probe,
         machine,
         m,
-        dir,
+        outputs,
+        index,
         name,
-        out,
-        release,
-        sanitizer,
         started,
         opts,
         io,
@@ -548,11 +795,9 @@ fn link_written(
     probe: own NativeProbe,
     machine: link::Machine,
     m: checked::Module,
-    dir: String,
+    outputs: ?BuildOutputs,
+    index: usize,
     name: String,
-    out: ?String,
-    release: bool,
-    sanitizer: core::Sanitizer,
     started: Started,
     opts: BuildOptions,
     io: std::Io,
@@ -583,29 +828,14 @@ fn link_written(
     if product.error != null {
         return report_native_link(command, product.error, io)
     }
-    return try finish_executable(
-        warnings,
-        command,
-        dir,
-        name,
-        out,
-        release,
-        sanitizer,
-        product,
-        started,
-        opts,
-        io,
-    )
+    return try finish_executable(warnings, outputs, index, name, product, started, opts, io)
 }
 
 fn finish_executable(
     warnings: String,
-    command: String,
-    dir: String,
+    outputs: ?BuildOutputs,
+    index: usize,
     name: String,
-    out: ?String,
-    release: bool,
-    sanitizer: core::Sanitizer,
     product: []u8,
     started: Started,
     opts: BuildOptions,
@@ -613,28 +843,18 @@ fn finish_executable(
 ) u8!std::IoError {
     let site = "${name}.kova"
     stderr::print(warnings, io)
-    if command == "run" {
+    if outputs == null {
         let ran: u8!std::IoError = run_written(name, product, started, opts, io)
         if ran.error != null {
             return print_refusal("written program launch: ${ran.error}", site, io)
         }
         return ran
     }
-    let written: String!host::FileFailure = publish_executable(
-        dir,
-        name,
-        out,
-        opts.build_target(),
-        release,
-        sanitizer,
-        product,
-        io,
-    )
+    let written: !host::FileFailure = outputs.write_product(index, product, 0o777, io)
     if written.error != null {
-        stderr::print(written.error.message(command), io)
+        stderr::print(written.error.message("build"), io)
         return 1
     }
-    try stdout::print(written, io)
     return 0
 }
 
@@ -652,51 +872,6 @@ fn bootstrap_runtime_digest(io: std::Io) ?[32]u8 {
         digest[i] = bytes[i]
     }
     return digest
-}
-
-fn publish_executable(
-    dir: String,
-    name: String,
-    out: ?String,
-    t: target::Target,
-    release: bool,
-    sanitizer: core::Sanitizer,
-    bytes: []u8,
-    io: std::Io,
-) String!host::FileFailure {
-    let stop: std::Stop = std::Stop.new()
-    var outputs: BuildOutputs = try BuildOutputs.prepare(
-        dir,
-        out,
-        t,
-        COMMAND_HOST.target,
-        release,
-        sanitizer,
-        [name.clone()],
-        stop,
-        io,
-    )
-    let result: String!host::FileFailure = outputs->publish_staged(bytes, stop, io)
-    (own outputs).finish()
-    if result.error != null {
-        return result.error
-    }
-    return result
-}
-
-fn (outputs: mut BuildOutputs)->publish_staged(
-    bytes: []u8,
-    stop: std::Stop,
-    io: std::Io,
-) String!host::FileFailure {
-    try outputs.write_product(0, bytes, 0o777, io)
-    var report = ""
-    let result: !host::FileFailure = outputs->publish(mut report, stop, io)
-    stderr::print(report, io)
-    if result.error != null {
-        return result.error
-    }
-    return outputs.paths()
 }
 
 fn write_temporary(file: String, bytes: []u8, io: std::Io) !std::IoError {
