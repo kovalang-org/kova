@@ -1618,11 +1618,132 @@ pub fn (c: mut Engine)->engine_result_leave(_: String, _: checked::Type) String!
 
 // zig: flow.zig:narrowCall
 pub fn (c: mut Engine)->engine_narrow_call(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: EngineNarrowing,
+    e: ast::ExprRef,
+    receiver: checked::ExprId,
+    kind: EngineNarrowing,
 ) ?EngineMethod!BodyError {
-    return c->unported("zig:flow.zig:narrowCall")
+    let start: u32 = c.file.arena.expr(e).start
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let object: ast::ExprRef
+    let word: ast::Name
+    let args: ast::Run<ast::ExprRef>
+    let arrow: bool
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            word = call.name
+            args = call.args
+            arrow = call.arrow
+        }
+        _ => panic("expected method call")
+    }
+    let name: String = word.text(c.src).clone()
+    let x: String = c.engine_source(object)
+    let example: String
+    match kind {
+        EngineNarrowing.CpuUntil => example = "${x}.until(shutdown)"
+        EngineNarrowing.Cpu => example = "${x}.cpu()"
+    }
+    let count: usize
+    if kind == EngineNarrowing.Cpu {
+        count = 0
+    } else {
+        count = 1
+    }
+    if args.len() != count {
+        for j in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->engine_arg_alone(a)
+        }
+        let takes: String
+        match kind {
+            EngineNarrowing.CpuUntil => takes = "one argument, the `std::Stop` it stops at"
+            EngineNarrowing.Cpu => takes = "no arguments"
+        }
+        c->engine_report(
+            start,
+            "argument-count",
+            "`${x}.${name}` takes ${takes}, and is given ${args.len()}",
+            "write `${example}`",
+        )
+        return null
+    }
+    if arrow {
+        for j in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->engine_arg_alone(a)
+        }
+        let arg: String
+        if count == 0 {
+            arg = ""
+        } else {
+            arg = c.engine_source(c.file.arena.operands.get(args)[0])
+        }
+        c->engine_report(
+            word.start,
+            "extra-arrow",
+            "`${name}` is called with `.`: it changes nothing in `${x}`, and gives a new `cpu`",
+            "write `${x}.${name}(${arg})`",
+        )
+        return null
+    }
+    if !c.src.in_std && kind == EngineNarrowing.Cpu && c.ctx.cpu_initializer != e {
+        let local: String = try c->engine_fresh_cpu()
+        let root: ?ast::ExprRef = c.ctx.cpu_initializer
+        if root != null {
+            let outer: ast::ExprKind = c.file.arena.expr(root).kind
+            match outer {
+                ast::ExprKind.MethodCall => {
+                    if (
+                        parser::strip_parens(outer.object, c.file.arena) == e
+                        && outer.args.len() == 1
+                        && outer.name.text(c.src) == "until"
+                    ) {
+                        let arg: ast::ExprRef = c.file.arena.operands.get(outer.args)[0]
+                        c->engine_report(
+                            start,
+                            "cpu-initializer",
+                            "`.cpu()` comes last in an `io` narrowing chain",
+                            "write `${x}.until(${c.engine_source(arg)}).cpu()`",
+                        )
+                        return null
+                    }
+                }
+                _ => {}
+            }
+        }
+        c->engine_report(
+            start,
+            "cpu-initializer",
+            "`.cpu()` must be the whole initializer of a `let`, and comes last in an `io` narrowing chain",
+            "bind it first with `let ${local} = ${example}`, then pass `${local}`; to narrow by a stop first, write `let ${local} = ${x}.until(stop).cpu()`",
+        )
+        return null
+    }
+    let t: checked::Type = c.out.expr(receiver).type
+    let i: ?u32 = try c->engine_required_method(t, word)
+    if i == null {
+        return null
+    }
+    let sig: EngineSignature = try c->engine_signature_at(i)
+    c.rows.calls->push(i)
+    let value: ?checked::Call = try c->engine_check_args_of(
+        sig,
+        EngineCallee.Function{ slot: i },
+        e,
+        receiver,
+        null,
+        args,
+        checked::Run<?checked::Type>{ .. },
+    )
+    if value == null {
+        return null
+    }
+    if kind == EngineNarrowing.Cpu {
+        try c->engine_note_compute_use(object)
+    }
+    try c->engine_record_narrowing(e, object)
+    return EngineMethod.Call{ call: value }
 }
 
 // zig: flow.zig:recordNarrowing
