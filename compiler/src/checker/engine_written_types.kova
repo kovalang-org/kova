@@ -569,11 +569,16 @@ pub fn (c: mut Engine)->engine_type_at_source(
 
 // zig: written_types.zig:aliasSpelling
 pub fn (c: mut Engine)->engine_alias_spelling(
-    _: SourceRef,
+    src: SourceRef,
     at: ?u32,
 ) ?EngineAliasSpelling!BodyError {
     if at == null {
         return null
+    }
+    let site = EngineTypeSite{ src: src, start: at }
+    let spelling: ?checked::Id<EngineAliasSpelling> = c.body_type_spelling(site)
+    if spelling != null {
+        return c.alias_spelling_row(spelling).clone()
     }
     return c->unported("zig:written_types.zig:aliasSpelling")
 }
@@ -604,8 +609,84 @@ pub fn (c: mut Engine)->engine_signature_type(
 }
 
 // zig: written_types.zig:valueSpelling
-pub fn (c: mut Engine)->engine_value_spelling(_: checked::ExprId) ?EngineAliasSpelling!BodyError {
-    return c->unported("zig:written_types.zig:valueSpelling")
+pub fn (c: mut Engine)->engine_value_spelling(v: checked::ExprId) ?EngineAliasSpelling!BodyError {
+    // A body entry proves that the overlay is nonempty. A body miss says
+    // nothing about spellings retained by declaration checking or the prefix.
+    if !c.has_body_type_spellings() {
+        return c->unported("zig:written_types.zig:valueSpelling")
+    }
+    let constant: ?checked::Id<EngineAliasSpelling> = c.constant_spelling(v)
+    if constant != null {
+        return c.alias_spelling_row(constant).clone()
+    }
+    let value: checked::Expr = c.out.expr(v)
+    let k: checked::ExprKind = value.kind
+    match k {
+        checked::ExprKind.Local => return try c->engine_value_local_spelling(value.type, k.local)
+        checked::ExprKind.Moved => return try c->engine_value_local_spelling(value.type, k.local)
+        checked::ExprKind.Call => {
+            if k.call.through == null {
+                let sig: EngineSignature = try c->engine_signature_at(k.call.func)
+                let decl: ?Callee = c.signature_callee(sig)
+                if decl == null {
+                    return c->missing_callee(sig)
+                }
+                let src: SourceRef = decl.access.src
+                let at: ?u32 = decl.types.ret_at
+                return try c->engine_alias_spelling(src, at)
+            }
+        }
+        checked::ExprKind.Field => {
+            let i: ?u32 = c.out.expr(k.object).type.base().named_index()
+            if i != null {
+                if c.input.types->demand(i) == null {
+                    return BodyError.PrefixDamage
+                }
+                let info: TypeRow = c.input.types.row(i)
+                let arm: ?checked::ArmId = k.arm
+                let fields: []Field
+                if arm != null {
+                    fields = info.list(usize(c.out.arm(arm).index) + 1)
+                } else {
+                    fields = info.fields
+                }
+                let src: SourceRef = info.src
+                let at: u32 = fields[usize(k.index)].start
+                return try c->engine_alias_spelling(src, at)
+            }
+        }
+        checked::ExprKind.Taken => {
+            let root: checked::Type = c.rows.locals.rows[usize(k.local)].type
+            return try c->engine_part_spelling(root, k.path)
+        }
+        checked::ExprKind.TakenFrom => {
+            let root: checked::Type = c.out.expr(k.object).type
+            return try c->engine_part_spelling(root, k.path)
+        }
+        _ => {
+            // A folded read is a literal row. Until its declaration spelling
+            // is available, absence of an occurrence key isn't a negative answer.
+            if c.rows.consts.len() != 0 {
+                return c->unported("zig:written_types.zig:valueSpelling")
+            }
+        }
+    }
+    return null
+}
+
+fn (c: mut Engine)->engine_value_local_spelling(
+    t: checked::Type,
+    slot: u32,
+) ?EngineAliasSpelling!BodyError {
+    let local: EngineLocal = c.rows.locals.rows[usize(slot)]
+    let at: ?u32
+    if t == local.type {
+        at = local.start
+    } else {
+        at = null
+    }
+    let src: SourceRef = c.input.source_ref
+    return try c->engine_alias_spelling(src, at)
 }
 
 // zig: written_types.zig:noteTypeQualifier
@@ -766,8 +847,8 @@ pub fn (c: mut Engine)->engine_part_spelling(
 }
 
 // zig: written_types.zig:moves
-pub fn (c: mut Engine)->engine_moves(_: checked::Type) bool!BodyError {
-    return c->unported("zig:written_types.zig:moves")
+pub fn (c: mut Engine)->engine_moves(t: checked::Type) bool!BodyError {
+    return try c->engine_types_moves(t)
 }
 
 // zig: written_types.zig:primitive
@@ -857,21 +938,4 @@ struct EngineOwnNameArg0Key {
 // W
 struct EngineWkey {
     index: u32,
-}
-
-// The local reader has already resolved the name. Keep its declaration
-// independent of the type it resolved to, especially for aliases.
-fn (input: BodyInput).named_declaration(
-    names: Declared,
-    text: String,
-    found: mut ?EngineNamedDecl,
-) !BodyError {
-    let read: ?u32!RowError = names.lookup(input.types.installed(), 0, text)
-    if read.error != null {
-        return BodyError.PrefixDamage
-    }
-    let slot: ?u32 = read
-    if slot != null {
-        found.* = EngineNamedDecl{ index: slot, alias: input.alias_targets.get(slot) != null }
-    }
 }

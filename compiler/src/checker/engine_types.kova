@@ -1,7 +1,9 @@
 //! Type queries of the recursive walk over the shared declaration rows.
+import c
 import std
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::host
 
 enum EngineNameDiagnostics implements std::Equality {
     All,
@@ -21,6 +23,14 @@ pub fn (c: mut Engine)->resolve_local_type(
     options: EngineResolveOptions,
 ) checked::Type!BodyError {
     let text: String = written.text(c.src)
+    return try c->engine_resolve_local_text(text.clone(), written.start, options)
+}
+
+fn (c: mut Engine)->engine_resolve_local_text(
+    text: own String,
+    start: u32,
+    options: EngineResolveOptions,
+) checked::Type!BodyError {
     if text.contains("c::") {
         return c->unported("zig:c_names.zig:written")
     }
@@ -30,25 +40,34 @@ pub fn (c: mut Engine)->resolve_local_type(
     if c.local_names == null {
         c.local_names = c.input.body_names(c.src)
     }
-    let reader = WrittenType{ text: text.clone(), start: written.start, at: TypeAt.Local, file: 0 }
+    let reader = WrittenType{ text: own text, start: start, at: TypeAt.Local, file: 0 }
     let first: usize = c.diags.items.len()
     let lines: usize = engine_lines(c.diags)
     let scope: List<Scoped> = c.input.type_scope()
-    let t: checked::Type
-    if options.hole == null {
-        t = reader.resolve(c.src, scope, mut c.local_names, mut c.input.types, mut c.diags)
-    } else {
-        t = reader.resolve_over(
-            options.hole,
-            c.src,
-            scope,
-            mut c.local_names,
-            mut c.input.types,
-            mut c.diags,
-        )
-    }
+    var written = Written{ .. }
+    let t: checked::Type = written->resolve_over(
+        reader,
+        options.hole,
+        c.src,
+        scope,
+        mut c.local_names,
+        mut c.input.types,
+        mut c.diags,
+    )
     if c.input.types.damaged() != null {
         return BodyError.PrefixDamage
+    }
+    if written.gap != null {
+        return c->unported(written.gap.reason)
+    }
+    let alias: ?u32
+    if options.remember_spelling && written.spelling != null {
+        alias = written.spelling.declaration
+        let site = EngineTypeSite{ src: c.input.source_ref, start: start }
+        let spelling: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(own written.spelling)
+        c->set_body_type_spelling(site, spelling)
+    } else {
+        alias = null
     }
     for at in first..<c.diags.items.len() {
         if c.diags.items[at].name == "not-built" {
@@ -62,7 +81,7 @@ pub fn (c: mut Engine)->resolve_local_type(
                 }
                 return checked::ERR
             }
-            if text.contains("::") {
+            if reader.text.contains("::") {
                 return c->unported("zig:written_types.zig:moduleType")
             }
         }
@@ -77,12 +96,8 @@ pub fn (c: mut Engine)->resolve_local_type(
         ) {
             return c->unported("zig:written_types.zig:withArgs")
         }
-        if options.remember_spelling && c.input.alias_targets.len() != 0 {
-            var named: ?EngineNamedDecl = null
-            try c.input.named_declaration(c.local_names, text, mut named)
-            if named != null && named.alias {
-                c.rows.spellings->push(EngineEntry<u32>{ key: written.start, value: named.index })
-            }
+        if alias != null && c.input.alias_targets.len() != 0 {
+            c.rows.spellings->push(EngineEntry<u32>{ key: start, value: alias })
         }
         let i: ?u32 = t.base().named_index()
         if i != null {
@@ -299,6 +314,16 @@ pub fn (c: Engine).engine_first_param(t: checked::Type) ?checked::Type!BodyError
     return null
 }
 
+// zig: types.zig:moves
+fn (c: mut Engine)->engine_types_moves(t: checked::Type) bool!BodyError {
+    let plain: Plain = try c->engine_classify_plain(t)
+    if plain != Plain.Plain {
+        return true
+    }
+    let i: ?u32 = t.base().named_index()
+    return i != null && c.input.types.row(i).iface != null
+}
+
 // zig: types.zig:itemsOf
 pub fn (c: Engine).engine_run_items_of(t: checked::Type) ?checked::Type {
     return c.input.types.equality_run_item(t)
@@ -366,8 +391,37 @@ pub fn (c: mut Engine)->engine_unequal(t: checked::Type) ?checked::Type!BodyErro
 }
 
 // zig: types.zig:ordered
-pub fn (c: mut Engine)->engine_ordered(_: checked::Type) bool!BodyError {
-    return c->unported("zig:types.zig:ordered")
+pub fn (c: mut Engine)->engine_ordered(t: checked::Type) bool!BodyError {
+    return try c->engine_ordered_but(t, [])
+}
+
+// zig: types.zig:orderedBut
+fn (c: mut Engine)->engine_ordered_but(t: checked::Type, met: []checked::Type) bool!BodyError {
+    if t.is_number() || t == checked::STRING {
+        return true
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.iface != null {
+        return false
+    }
+    if info.param {
+        return (info.std_ifaces & std_bit(ORD_TAG)) != 0 || met.contains(t)
+    }
+    let d: u32 = info.decl(i)
+    if c.input.types->demand(d) == null {
+        return BodyError.PrefixDamage
+    }
+    if (c.input.types.row(d).std_ifaces & std_bit(ORD_TAG)) == 0 {
+        return false
+    }
+    return (try c->engine_unmet_condition(i, Target.Std{ tag: ORD_TAG }, met)) == null
 }
 
 // zig: interfaces.zig:conditionWhy
@@ -417,12 +471,184 @@ pub fn (c: mut Engine)->engine_walk_iface(_: u32) bool!BodyError {
     return c->unported("zig:types.zig:walkIface")
 }
 
+struct EngineCloneWalk {
+    met: List<checked::Type>,
+    visited: Set<u32> = Set<u32>.new(),
+    path: List<u32> = List<u32>.new(),
+    answer: ?EngineCloneBlocker = null,
+    failure: ?BodyError = null,
+}
+
 // zig: types.zig:cloneBlocker
 pub fn (c: mut Engine)->engine_types_clone_blocker(
-    _: checked::Type,
-    _: []checked::Type,
+    t: checked::Type,
+    met: []checked::Type,
 ) ?EngineCloneBlocker!BodyError {
-    return c->unported("zig:types.zig:cloneBlocker")
+    var walk = EngineCloneWalk{ met: List<checked::Type>.from(met), .. }
+    return try c->engine_clone_walk_check(mut walk, t)
+}
+
+struct EngineCloneRequest {
+    type: checked::Type,
+}
+
+#c(blocks)
+fn (c: mut Engine)->engine_clone_fresh(request: EngineCloneRequest, walk: mut EngineCloneWalk) {
+    let err: i32 = c::kova_host_fresh_stack(engine_clone_continue, mut c, request, mut walk)
+    if err != 0 {
+        panic("could not start a thread for a deeply nested check: ${err}")
+    }
+}
+
+export fn engine_clone_continue(
+    c: mut Engine,
+    request: EngineCloneRequest,
+    walk: mut EngineCloneWalk,
+) {
+    let answer: ?EngineCloneBlocker!BodyError = c->engine_clone_walk_inner(mut walk, request.type)
+    if answer.error != null {
+        walk.failure = answer.error
+    } else {
+        walk.failure = null
+        walk.answer = answer
+    }
+}
+
+// zig: types.zig:CloneWalk.check
+fn (c: mut Engine)->engine_clone_walk_check(
+    walk: mut EngineCloneWalk,
+    t: checked::Type,
+) ?EngineCloneBlocker!BodyError {
+    if host::stack_low() {
+        c->engine_clone_fresh(EngineCloneRequest{ type: t }, mut walk)
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer
+    }
+    return try c->engine_clone_walk_inner(mut walk, t)
+}
+
+fn (c: mut Engine)->engine_clone_walk_inner(
+    walk: mut EngineCloneWalk,
+    t: checked::Type,
+) ?EngineCloneBlocker!BodyError {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: ?EngineCloneBlocker = try c->engine_clone_walk_check(mut walk, b.union_value())
+        if value != null {
+            return value
+        }
+        return try c->engine_clone_walk_check(mut walk, b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let info: TypeRow = c.input.types.row(i)
+    let on = Target.Std{ tag: CLONE_TAG }
+    if info.param {
+        if (
+            info.constraint_error
+            || (info.std_ifaces & std_bit(CLONE_TAG)) != 0
+            || info.numeric != 0
+            || info.lanes != null
+            || walk.met.contains(b)
+        ) {
+            return null
+        }
+        return EngineCloneBlocker{ type: b, .. }
+    }
+    if info.iface != null || c.input.types.is_slice(b) {
+        return EngineCloneBlocker{ type: b, .. }
+    }
+    if info.pointer || info.func != null || walk->engine_clone_visited(i) {
+        return null
+    }
+    walk.path->push(i)
+    let answer: ?EngineCloneBlocker!BodyError = c->engine_clone_children(mut walk, i, b, on)
+    walk.path->pop()
+    if answer.error != null {
+        return answer.error
+    }
+    return answer
+}
+
+// zig: helpers.zig:Visited.met
+fn (walk: mut EngineCloneWalk)->engine_clone_visited(i: u32) bool {
+    if walk.visited.contains(i) || walk.path.contains(i) {
+        return true
+    }
+    walk.visited->add(i)
+    return false
+}
+
+fn (c: mut Engine)->engine_clone_children(
+    walk: mut EngineCloneWalk,
+    i: u32,
+    b: checked::Type,
+    on: Target,
+) ?EngineCloneBlocker!BodyError {
+    let info: TypeRow = c.input.types.row(i)
+    if info.drops {
+        let d: u32 = info.decl(i)
+        let args: usize = info.args.len()
+        if c.input.types->demand(d) == null {
+            return BodyError.PrefixDamage
+        }
+        let decl: TypeRow = c.input.types.row(d)
+        if (decl.std_ifaces & std_bit(CLONE_TAG)) == 0 {
+            return EngineCloneBlocker{ type: b, .. }
+        }
+        let count: usize = decl.conditions.len()
+        for k in 0..<count {
+            let cond: Condition = c.input.types.row(d).conditions[k]
+            if cond.on != on || usize(cond.parameter) >= args {
+                continue
+            }
+            let arg: checked::Type = c.input.types.row(i).args[usize(cond.parameter)]
+            if cond.bound == on {
+                let blocker: ?EngineCloneBlocker = try c->engine_clone_walk_check(mut walk, arg)
+                if blocker != null {
+                    return blocker
+                }
+            } else {
+                // Conditional interface trials inherit the active path, not this walk's seen set.
+                let blocker: ?checked::Type = try c->engine_types_lacking(
+                    arg,
+                    cond.bound,
+                    walk.met,
+                    walk.path,
+                )
+                if blocker != null {
+                    return EngineCloneBlocker{ type: blocker, bound: cond.bound }
+                }
+            }
+        }
+        return null
+    }
+    if (try c->engine_handle_pointer(i)) != null || (try c->engine_c_owner(i)) != null {
+        return EngineCloneBlocker{ type: b, .. }
+    }
+    // The record's fields precede the variants' fields, in declaration order.
+    let lists: usize = c.input.types.row(i).lists()
+    for k in 0..<lists {
+        let fields: usize = c.input.types.row(i).list(k).len()
+        for j in 0..<fields {
+            let field: checked::Type = c.input.types.row(i).list(k)[j].type
+            let blocker: ?EngineCloneBlocker = try c->engine_clone_walk_check(mut walk, field)
+            if blocker != null {
+                return blocker
+            }
+        }
+    }
+    return null
 }
 
 // zig: types.zig:mapOf
@@ -534,7 +760,7 @@ pub fn (c: mut Engine)->engine_unmet_condition(
         if field && cond.bound == hash {
             blocker = try c->engine_unhashed_field(arg, met)
         } else {
-            blocker = try c->engine_types_lacking(arg, cond.bound, met)
+            blocker = try c->engine_types_lacking(arg, cond.bound, met, [])
         }
         if blocker != null {
             return EngineUnmet{ decl: d, cond: cond, arg: arg, blocker: blocker }
@@ -548,6 +774,7 @@ fn (c: mut Engine)->engine_types_lacking(
     _: checked::Type,
     _: Target,
     _: []checked::Type,
+    _: []u32,  // Active clone path, inherited by conditional interface trials.
 ) ?checked::Type!BodyError {
     return c->unported("zig:types.zig:lacking")
 }

@@ -1,4 +1,5 @@
 import std
+import std::ascii
 import kova_selfhost::lexer
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -264,18 +265,109 @@ pub fn (c: mut Engine)->engine_alias_name(_: u32, _: checked::Type) ?String!Body
 }
 
 // zig: typed_locals.zig:shows
-pub fn (c: mut Engine)->engine_shows(_: String, _: u32, _: checked::Type, _: bool) bool!BodyError {
-    return c->unported("zig:typed_locals.zig:shows")
+pub fn (c: mut Engine)->engine_shows(
+    value: String,
+    at: u32,
+    ty: checked::Type,
+    remember_spelling: bool,
+) bool!BodyError {
+    // A type prefix can begin with array lengths and optional marks.
+    var k: usize = 0
+    for k < value.len() && (value[k] == '[' || value[k] == '?') {
+        if value[k] == '[' {
+            let close: ?usize = value[k..].index_of("]")
+            if close == null {
+                return false
+            }
+            k += close + 1
+        } else {
+            k += 1
+        }
+    }
+    let first: usize = k
+    var last: usize = k
+    for k < value.len() {
+        let b: u8 = value[k]
+        if !ascii::is_letter(b) && !ascii::is_digit(b) && b != '_' && b != ':' {
+            break
+        }
+        if b == ':' {
+            last = k + 1
+        }
+        k += 1
+    }
+    if k == first || last >= k {
+        return false
+    }
+    if k < value.len() && value[k] == '<' {
+        var depth: usize = 0
+        for k < value.len() {
+            if value[k] == '<' {
+                depth += 1
+            }
+            if value[k] == '>' {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+            if value[k] == '\n' {
+                return false
+            }
+            k += 1
+        }
+        if k == value.len() {
+            return false
+        }
+        k += 1
+    }
+    if k == value.len() || (value[k] != '.' && value[k] != '{' && value[k] != '(') {
+        return false
+    }
+    let name: String = value[last..<k]
+    let base: String = name[..<(name.index_of("<") ?? name.len())]
+    if (
+        !(name[0] >= 'A' && name[0] <= 'Z')
+        && checked::Type.from_name(base) == null
+        && !value[first..].starts_with("c::")
+    ) {
+        return false
+    }
+    let options = EngineResolveOptions{ remember_spelling: remember_spelling, .. }
+    return try c->engine_names_back(value[..<k], at, options, ty)
 }
 
 // zig: typed_locals.zig:namesBack
 pub fn (c: mut Engine)->engine_names_back(
-    _: String,
-    _: u32,
-    _: EngineResolveOptions,
-    _: checked::Type,
+    text: String,
+    at: u32,
+    options: EngineResolveOptions,
+    want: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:typed_locals.zig:namesBack")
+    let diags: usize = c.diags.items.len()
+    let warnings: usize = c.warnings.items.len()
+    let diag_lines: usize = engine_lines(c.diags)
+    let warning_lines: usize = engine_lines(c.warnings)
+    let types: usize = c.rows.types.len()
+    let names: usize = c.rows.names.len()
+    // The written reader reports through c.diags. Keep the resolved type and
+    // remembered spelling, but none of its diagnostics or use occurrences.
+    let got: checked::Type!BodyError = c->engine_resolve_local_text(text.clone(), at, options)
+    c.diags.items->keep_first(diags)
+    c.warnings.items->keep_first(warnings)
+    if c.diags.captured_lines != null {
+        c.diags.captured_lines->keep_first(diag_lines)
+    }
+    if c.warnings.captured_lines != null {
+        c.warnings.captured_lines->keep_first(warning_lines)
+    }
+    c.rows.types->keep_first(types)
+    c.rows.names->keep_first(names)
+    if got.error != null {
+        return got.error
+    }
+    let t: checked::Type = got
+    return t == want
 }
 
 // zig: typed_locals.zig:Spelling.forEdit
@@ -447,7 +539,7 @@ pub fn (c: mut Engine)->engine_type_fix(warning: bool, k: usize, body_end: bool)
         }
     }
     if in_words {
-        try c->engine_changed_lets(mut sites, warning, k)
+        try c.engine_changed_lets(mut sites, d.edit)
     }
     if sites.len() == 0 {
         return
@@ -604,12 +696,69 @@ pub fn (_: Engine).engine_holds(code: String, word: String) bool!BodyError {
 }
 
 // zig: typed_locals.zig:changedLets
-pub fn (c: mut Engine)->engine_changed_lets(
-    _: mut List<EngineSiteKey>,
-    _: bool,
-    _: usize,
-) !BodyError {
-    return c->unported("zig:typed_locals.zig:changedLets")
+fn (c: Engine).engine_changed_lets(sites: mut List<EngineSiteKey>, edit: []diag::Piece) !BodyError {
+    let text: String = c.src.text
+    var seen = List<usize>.new()
+    for p in edit {
+        let at: usize = usize(p.start)
+        if p.file != null || at > text.len() {
+            continue
+        }
+        let newline: ?usize = text[..<at].last_index_of("\n")
+        let start: usize
+        if newline != null {
+            start = newline + 1
+        } else {
+            start = 0
+        }
+        if seen.contains(start) {
+            continue
+        }
+        seen->push(start)
+        let end: usize = at + (text[at..].index_of("\n") ?? (text.len() - at))
+        var found = List<EngineSiteKey>.new()
+        try c.engine_find_lets(mut found, EngineSiteKind.Words, 0, text, start, end, true)
+        if found.len() != 1 {
+            continue
+        }
+        let local: EngineSiteKey = found[0]
+        var changes = List<diag::Piece>.new()
+        var whole: bool = true
+        for q in edit {
+            if q.file != null || usize(q.end) <= local.at || usize(q.start) > end {
+                continue
+            }
+            if usize(q.start) <= local.name_end || usize(q.end) > end {
+                whole = false
+                break
+            }
+            changes->push(
+                diag::Piece{
+                    start: q.start - u32(start),
+                    end: q.end - u32(start),
+                    text: q.text.clone(),
+                    ..
+                },
+            )
+        }
+        if !whole || changes.len() == 0 {
+            continue
+        }
+        let changed: String = diag::apply_edit(text[start..<end], changes)
+        var after = List<EngineSiteKey>.new()
+        try c.engine_find_lets(mut after, EngineSiteKind.Words, 0, changed, 0, changed.len(), true)
+        if after.len() != 1 {
+            continue
+        }
+        let site: ?EngineSiteKey = after->pop()
+        if site == null {
+            panic("missing changed local")
+        }
+        var changed_site: EngineSiteKey = own site
+        changed_site.kind = EngineSiteKind.File
+        changed_site.file_name_end = u32(local.name_end)
+        sites->push(own changed_site)
+    }
 }
 
 // zig: typed_locals.zig:RepairSource.deinit

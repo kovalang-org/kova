@@ -1,0 +1,86 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "a body remembers the full spelling of a compound alias" (io: std::Io) {
+    var c: Engine = trial_engine()
+    var source = diag::Source.init("aliases.kova", "type Count = u32\n")
+    let file: ast::File = try parser::parse(mut source, mut c.diags, io)
+    let units: [_]Unit = [Unit{ src: own source, file: own file, .. }]
+    var names = Declared.of(Modules.of([], units))
+    names.files->push(FileScope{ is_test_file: false, .. })
+    try names->collect_types(units, mut c.input.types, mut c.diags)
+    c.local_names = own names
+    c.src = diag::Source.init("read.kova", "?Count")
+    let src: SourceRef = c.input.source_ref
+    let t: checked::Type = try c->resolve_local_type(
+        ast::Name.span(0, 6),
+        EngineResolveOptions{ .. },
+    )
+    testing::expect(t.is_optional() && t.base() == checked::TYPE_U32)
+    let spelling: ?EngineAliasSpelling = try c->engine_alias_spelling(src, 0)
+    testing::expect(
+        spelling != null
+        && spelling.text == "?Count"
+        && spelling.declaration == null
+        && spelling.references.len() == 1
+        && spelling.references[0].index == 0
+        && spelling.repeatable,
+    )
+}
+
+// The hook conditions drive the recursive walk without a field-owner probe.
+test "clone follows deep hook conditions to the first open argument" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.File{ index: 0 }
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, .. },
+    )
+    let on = Target.Std{ tag: CLONE_TAG }
+    var t: checked::Type = param
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{
+                name: "Hook",
+                src: src,
+                args: List<checked::Type>.from([t]),
+                std_ifaces: std_bit(CLONE_TAG),
+                drops: true,
+                conditions: List<Condition>.from([
+                    Condition{ on: on, parameter: 0, bound: on, at: 0, part: ObjectRef{ id: 0 } },
+                ]),
+                ..
+            },
+        )
+    }
+    let blocked: ?EngineCloneBlocker = try c->engine_types_clone_blocker(t, [])
+    testing::expect(blocked != null && blocked.type == param && blocked.bound == on)
+    let allowed: ?EngineCloneBlocker = try c->engine_types_clone_blocker(t, [param])
+    testing::expect(allowed == null && c.refused == "")
+}
+
+test "clone stack handoff restores the path on a missing bound reader" {
+    var c: Engine = trial_engine()
+    let on = Target.Std{ tag: CLONE_TAG }
+    let bound = Target.Std{ tag: EQ_TAG }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Hook",
+            src: SourceRef.File{ index: 0 },
+            args: List<checked::Type>.from([checked::BOOL]),
+            std_ifaces: std_bit(CLONE_TAG),
+            drops: true,
+            conditions: List<Condition>.from([
+                Condition{ on: on, parameter: 0, bound: bound, at: 0, part: ObjectRef{ id: 0 } },
+            ]),
+            ..
+        },
+    )
+    var walk = EngineCloneWalk{ met: List<checked::Type>.new(), .. }
+    c->engine_clone_fresh(EngineCloneRequest{ type: t }, mut walk)
+    testing::expect(walk.path.len() == 0 && walk.failure != null)
+    testing::expect(c.refused == "zig:types.zig:lacking")
+}
