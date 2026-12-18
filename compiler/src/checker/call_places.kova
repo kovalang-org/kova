@@ -188,7 +188,7 @@ fn (w: mut BodyWorkspace)->call_place(
     }
     // A narrowed root is borrowed as what it holds, as it reads.
     var steps = List<checked::PathStep>.new()
-    let t: ?checked::Type = try w->field_steps(
+    var t: ?checked::Type = try w->field_steps(
         src,
         arena,
         input,
@@ -200,6 +200,20 @@ fn (w: mut BodyWorkspace)->call_place(
     )
     if t == null || diags.items.len() != errors {
         return w->err(mut out)
+    }
+    // A place of the parameter's type unnarrowed is borrowed as that, as
+    // Zig's `borrowMismatch` takes neither the narrowed nor the declared
+    // type for a mismatch: `mut o` of a tested `?String` to `mut ?String`.
+    if fields.len() == 0 && t != param.type {
+        var whole: checked::Type = w.decls[decl].type
+        for k in 0..<steps.len() {
+            if whole == param.type {
+                steps->keep_first(k)
+                t = whole
+                break
+            }
+            whole = proved_type(whole)
+        }
     }
     let erased: ?Erasure = try w->erasure(input, t, param.type)
     let items: bool = input.list_items_borrow(t, param.type)
@@ -918,6 +932,9 @@ struct WrittenCallPlace {
     view_span: ?checked::Span = null,
     // A terminal index adds a written step, but cannot separate array items.
     indexed: bool = false,
+    // False for a view whose place inside the local it lies in isn't
+    // recorded: it stands for the whole local (`held_views.kova`).
+    origin_known: bool = true,
 }
 
 fn (p: WrittenCallPlace).depth() usize {
@@ -1122,12 +1139,85 @@ fn (input: BodyInput).call_hold_label(
 
 // Give an ownership conflict first, then conflicting writes, in argument
 // order. Either kind precedes permission and type errors on the operands.
+// An argument through a local that holds a view names that local here, as
+// Zig's first `givenTwice` has no types yet; `duplicate_view_args` meets
+// the place the view lies in once the operands are checked.
 fn (w: mut BodyWorkspace)->duplicate_place_args(
     out: checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
     call: PendingCall,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    return try w->given_twice(out, src, arena, input, call, false, false, mut diags)
+}
+
+// Once every operand is checked with no error, an argument that is a view
+// holds the place it lies in, as one that names the place does, as
+// `s.trim()` in `s->push(s.trim())` (Zig `argumentFlow`, the second
+// `givenTwice`). Reports the first such overlap, and whether there was one.
+fn (w: mut BodyWorkspace)->duplicate_view_args(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let count: usize = input.formal_count(src, arena, call.node, call.target)
+    let skip: usize = call.target.skipped()
+    var held: bool = false
+    var looped: bool = false
+    for i in 0..<count {
+        let p: Formal = input.formal(src, arena, call.node, call.target, i)
+        let written: bool = (
+            (i < skip && call.receiver_write)
+            || (i >= skip && p.writable && borrowed_mut(arena, call.operand(arena, i)) != null)
+        )
+        held = held || p.owned || written
+        // Zig reports a change to a run a loop holds at its operand, and
+        // this check follows only operands without an error; here
+        // `finish_mut_args` reports it once the call borrows. Zig's
+        // `laterUse` still reports a view read before such a change.
+        if written && !w.moves.dead && usize(call.base) + i < w.args.len() {
+            let kind: checked::ExprKind = (
+                out.expr(erased_operand(out, w.args.at(usize(call.base) + i))).kind
+            )
+            match kind {
+                checked::ExprKind.Ref => {
+                    looped = (
+                        looped
+                        || w.meeting_run(
+                                out,
+                                input.types,
+                                kind.local,
+                                out.step_run(kind.path),
+                                false,
+                            )
+                            != null
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+    if !held {
+        return false
+    }
+    return try w->given_twice(out, src, arena, input, call, true, looped, mut diags)
+}
+
+// The arguments of `call` that meet, by the places they name, or with
+// `views`, by the places their views lie in.
+fn (w: mut BodyWorkspace)->given_twice(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    views: bool,
+    looped: bool,
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
     let count: usize = input.formal_count(src, arena, call.node, call.target)
@@ -1164,7 +1254,7 @@ fn (w: mut BodyWorkspace)->duplicate_place_args(
                 p.type,
                 mut names,
             )
-            if place != null && place.view_of == null && held == CallHold.Read {
+            if views && place != null && place.view_of == null && held == CallHold.Read {
                 let lies: ?WrittenCallPlace = w.named_view_place(out, input, place, mut names)
                 if lies != null {
                     place = lies
@@ -1183,12 +1273,18 @@ fn (w: mut BodyWorkspace)->duplicate_place_args(
                     w.refused = "a call operand through a named writable result"
                     return BodyError.OutsideSlice
                 }
-                if (
-                    (local.named || local.lies.count != 0 || (local.item != null && !item))
-                    && !w.world_io_read(input, local, held)
-                ) {
-                    w.refused = "a mode overlap through a named view or item binding"
-                    return BodyError.OutsideSlice
+                if views && local.lies.count != 0 && !item {
+                    let lies: ?WrittenCallPlace = try w->view_held_place(
+                        out,
+                        src,
+                        arena,
+                        input,
+                        place,
+                        mut names,
+                    )
+                    if lies != null {
+                        place = lies
+                    }
                 }
             }
             paths->push(place)
@@ -1208,6 +1304,17 @@ fn (w: mut BodyWorkspace)->duplicate_place_args(
             let b: ?WrittenCallPlace = paths[conflict.second]
             if a == null || b == null {
                 panic("a conflict without two places")
+            }
+            if looped {
+                if conflict.second > conflict.first {
+                    return false
+                }
+                w.refused = "a view read before a later argument that changes a run a loop holds (Zig `laterUse` of the call's own borrow)"
+                return BodyError.OutsideSlice
+            }
+            if !a.origin_known || !b.origin_known {
+                w.refused = "a call overlap through a view whose place in what it lies in has no recorded path"
+                return BodyError.OutsideSlice
             }
             if conflict.meeting == PlaceMeeting.Inherited {
                 w.refused = "a call overlap through an inherited writable place"
