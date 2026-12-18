@@ -38,6 +38,7 @@ struct BuildOptions {
     spills: ?String = null,
     // What `--target` names; the host when null.
     target: ?target::Target = null,
+    runner: List<String> = List<String>.new(),
 }
 
 enum CommandLine {
@@ -512,12 +513,6 @@ fn (opts: BuildOptions).check_status(inv: mut checker::CheckInventory, io: std::
         }
         return refuse("zig:driver/std_units.zig:readStd", "command line", mut inv, io)
     }
-    if opts.codes.len() != 0 {
-        return refuse("zig:driver/fixes.zig:applyFixes", "command line", mut inv, io)
-    }
-    if opts.build_target() != target::LINUX_X86_64 {
-        return refuse("zig:driver/std_units.zig:produce", "command line", mut inv, io)
-    }
     return null
 }
 
@@ -540,8 +535,8 @@ fn checking_std(dir: String, input: String, io: std::Io) bool {
     return checked.error == null && checked == source
 }
 
-fn (opts: BuildOptions).test_status(io: std::Io) ?u8 {
-    let status: ?u8 = opts.target_status("test", io)
+fn (opts: mut BuildOptions)->test_status(io: std::Io) ?u8 {
+    let status: ?u8 = opts->target_status("test", io)
     if status != null || opts.list_tests {
         return status
     }
@@ -553,22 +548,19 @@ fn (opts: BuildOptions).test_status(io: std::Io) ?u8 {
 
 // zig: driver/cli.zig:buildTarget
 fn (opts: BuildOptions).build_target() target::Target {
-    return opts.target ?? target::LINUX_X86_64
+    return opts.target ?? COMMAND_HOST.target
 }
 
 // The checks Zig's `main` makes of the options before it reads the package: a program for
 // another target runs here only through the runner the case lanes name, and a sanitized one
 // is made on a machine of its target. Null when they pass; else the command's status.
-fn (opts: BuildOptions).target_status(command: String, io: std::Io) ?u8 {
+fn (opts: mut BuildOptions)->target_status(command: String, io: std::Io) ?u8 {
     let build_for: target::Target = opts.build_target()
-    if build_for == target::LINUX_X86_64 {
-        if (command == "run" || command == "build") && opts.internals.len() != 0 {
-            return unported("zig:driver/std_units.zig:produce", io)
-        }
-        return null
-    }
+    let foreign: bool = build_for != COMMAND_HOST.target
+    let launch: bool = command == "run" || command == "test"
+    let words: ?String = env::get("KOVA_INTERNAL_RUNNER", io)
     let name: String = build_for.name()
-    if (command == "run" || command == "test") && env::get("KOVA_INTERNAL_RUNNER", io) == null {
+    if foreign && launch && words == null {
         if command == "run" {
             stderr::print(
                 "error: `kova run` runs the program on this machine, a `linux-x86_64` one, and a program for `${name}` doesn't run here: build it with `kova build --target=${name}` and run it on a `${name}` machine\n",
@@ -582,13 +574,13 @@ fn (opts: BuildOptions).target_status(command: String, io: std::Io) ?u8 {
         }
         return 2
     }
-    if opts.sanitizer == core::Sanitizer.None {
-        if command == "build" {
-            return unported("zig:driver/std_units.zig:produce", io)
-        }
-        return unported("zig:driver/route.zig:runnerOf", io)
+    if foreign && opts.sanitizer != core::Sanitizer.None {
+        return cross_sanitizer(command, build_for, opts.sanitizer, io)
     }
-    return cross_sanitizer(command, build_for, opts.sanitizer, io)
+    if launch && words != null {
+        opts.runner = runner_of(build_for, COMMAND_HOST.target, words)
+    }
+    return null
 }
 
 // zig: driver/cli.zig:bad

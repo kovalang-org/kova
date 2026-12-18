@@ -6,6 +6,7 @@ import std::fs
 import std::path
 import std::stderr
 import std::stdout
+import std::time
 import kova_selfhost::ast
 import kova_selfhost::c_build
 import kova_selfhost::c_table
@@ -20,8 +21,11 @@ import kova_selfhost::link
 import kova_selfhost::package
 import kova_selfhost::seam
 import kova_selfhost::std_assets
+import kova_selfhost::target
 
 struct TestOptions {
+    build_for: target::Target,
+    runner: List<String>,
     release: bool = false,
     timeout: ?u32,
     fragments: bool,
@@ -34,18 +38,21 @@ struct TestOptions {
 
 pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) u8 {
     let line: CommandLine = parse_command_line("test", args, io)
-    let parsed: BuildOptions
+    let initial: BuildOptions
     match line {
         CommandLine.Done => return line.status
         CommandLine.Refused => return unported(line.reason, io)
-        CommandLine.Parsed => parsed = own line.options
+        CommandLine.Parsed => initial = own line.options
     }
-    let status: ?u8 = parsed.test_status(io)
+    var parsed: BuildOptions = own initial
+    let status: ?u8 = parsed->test_status(io)
     if status != null {
         return status
     }
     let run: TestRun = parsed.test_run
     let opts = TestOptions{
+        build_for: parsed.build_target(),
+        runner: own parsed.runner,
         release: parsed.release,
         timeout: parsed.test_timeout,
         fragments: parsed.fragments,
@@ -61,7 +68,9 @@ pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) 
         sanitizer: parsed.sanitizer,
     }
     let input: String = own parsed.path ?? "."
-    let result: u8!std::IoError = test_selected(exe, input, opts, run, started, io)
+    var pins = package::Pins.new()
+    let result: u8!std::IoError = test_selected(exe, input, opts, run, started, mut pins, io)
+    (own pins).finish(io)
     if result.error != null {
         return print_refusal("test file operation: ${result.error}", input, io)
     }
@@ -70,29 +79,6 @@ pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) 
 
 fn admitted_test_import(name: String) bool {
     return name == "std::testing" || name.starts_with("std::testing::")
-}
-
-fn test_image_import(src: diag::Source, name: String, units: []checker::Unit) bool {
-    if admitted_test_import(name) {
-        return true
-    }
-    for module in src.internals {
-        if name == module || name.starts_with("${module}::") {
-            return true
-        }
-    }
-    if src.package != null {
-        for unit in units {
-            let module: String = unit.src.module
-            if (
-                unit.src.package == src.package
-                && (name == module || name.starts_with("${module}::"))
-            ) {
-                return true
-            }
-        }
-    }
-    return false
 }
 
 fn test_decl_gap(src: diag::Source, t: ast::Test) ?checker::CheckGap {
@@ -108,6 +94,7 @@ fn test_selected(
     opts: TestOptions,
     run: TestRun,
     started: Started,
+    pins: mut package::Pins,
     io: std::Io,
 ) u8!std::IoError {
     let machine: c_table::Target = c_build::host_target()
@@ -167,11 +154,14 @@ fn test_selected(
     }
     let entries: List<String> = host::environment()
     for entry in entries {
-        if entry.starts_with("KOVA_INTERNAL_") && entry != "KOVA_INTERNAL_TEST_NOTICE_SECONDS=0" {
+        if entry.starts_with("KOVA_INTERNAL_") {
             let cut: ?std::Cut = entry.cut("=")
             if (
                 cut != null
                 && !seam::receipt_control(cut.before)
+                && cut.before != "KOVA_INTERNAL_TEST_NOTICE_SECONDS"
+                && cut.before != "KOVA_INTERNAL_RUNNER"
+                && cut.before != "KOVA_INTERNAL_OPT"
                 && !(
                     opts.release
                     && opts.sanitizer == core::Sanitizer.None
@@ -183,17 +173,21 @@ fn test_selected(
         }
     }
     let manifest: ?package::Manifest = chosen.local.manifest.clone()
+    var local: package::Local = own chosen.local
+    var selection: diag::DiagnosticList = own chosen.reports
     if manifest != null && manifest.requires.len() != 0 {
-        return print_refusal("test package dependency selection", input, io)
+        // A focused test takes dependencies only from the selected import closure.
+        if discovery != null {
+            return unported("zig:driver/package_io.zig:readSelectedUnits", io)
+        }
+        var layout = package::Layout.new()
+        if !try local->add_dependencies(mut pins, mut layout, mut selection, io) {
+            seam::empty_checked_bodies(io)
+            try stdout::print(no_files(chosen.dir, mut selection), io)
+            return 1
+        }
     }
-    // Only the instrumented system link builds package C into a test image.
-    if (
-        opts.sanitizer == core::Sanitizer.None
-        && manifest != null
-        && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0)
-    ) {
-        return print_refusal("test package C linking", input, io)
-    }
+    let overrides: String = package::override_notes(local.found)
     // The installed declaration rows can grant access without changing layout.
     // Never use the ordinary installed body of a module that needs own-line traces.
     if opts.internals[0..].contains("std::testing") {
@@ -201,14 +195,18 @@ fn test_selected(
     }
     var trial = CheckInput{
         dir: chosen.dir.clone(),
-        local: own chosen.local,
+        local: own local,
+        selection: selection_diagnostics(own selection),
         release: opts.release,
         report_format: opts.release,
         inputs: SourceInputs.new(),
         program: true,
         tests: true,
         internals: opts.internals.clone(),
-        sanitized: opts.sanitizer != core::Sanitizer.None,
+        sanitized: opts.sanitizer != core::Sanitizer.None
+        || (manifest != null && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0)),
+        build_for: opts.build_for,
+        checked_heap: run.checked_heap,
         ..
     }
     if discovery != null {
@@ -237,6 +235,7 @@ fn test_selected(
             match shown {
                 TestCheck.Refused => return print_refusal(shown.reason, shown.site, io)
                 TestCheck.Done => {
+                    stderr::print(overrides, io)
                     try stdout::print(shown.output, io)
                     return shown.status
                 }
@@ -249,9 +248,13 @@ fn test_selected(
             if discovery != null && m.test_rows().len() != discovery.selected {
                 return print_refusal("checked test selection", input, io)
             }
+            stderr::print(overrides, io)
             if m.test_rows().len() == 0 {
                 try stdout::print("${lead}0 tests: 0 passed, 0 failed\n", io)
                 return 0
+            }
+            if attempt.dependency_c {
+                return unported("zig:driver/native_build.zig:compileNativeCc", io)
             }
             let absolute: ?String = try fs::realpath(chosen.dir, io)
             if absolute == null {
@@ -292,14 +295,19 @@ fn execute_test_image(
     io: std::Io,
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
-    let settings: NativeSettings!core::ParseError = replay.run.native_settings(
+    var settings: NativeSettings!core::ParseError = replay.run.native_settings(
         replay.release,
         replay.sanitizer,
         io,
     )
     if settings.error != null {
-        return print_refusal("compiler control `KOVA_INTERNAL_OPT`: ${settings.error}", site, io)
+        return invalid_optimiser(io)
     }
+    if settings->configure_image(io).error != null {
+        return invalid_optimiser(io)
+    }
+    let system: bool = replay.sanitizer != core::Sanitizer.None || uses_program_c(m, manifest)
+    settings.plan.system_link = system
     let probe: NativeProbe!NativeFault = pipeline->probe_fragments(
         m,
         settings,
@@ -313,18 +321,30 @@ fn execute_test_image(
         return print_refusal("native test body ${hole.key}: ${hole.fault}", site, io)
     }
     let here: link::Machine = COMMAND_HOST
-    let machine: ?link::Machine = hosted_machine(here.target, here)
+    let hosted_here: ?link::Machine = hosted_machine(opts.build_for, here)
     let state: ?host::LaunchState = started.launch
     if state == null {
         return unported("zig:driver/run_tests.zig:runWithCore", io)
     }
-    let eligibility: Eligibility = select(m, Entry.Tests, here.target, false)
+    let eligibility: Eligibility = select(m, Entry.Tests, opts.build_for, false)
     let backend: host::IoBackend = eligibility.runtime_backend()
-    let in_memory: bool = (
-        machine != null
-        && replay.sanitizer == core::Sanitizer.None
-        && !reads_own_file(pipeline.plan, m)
-    )
+    let in_memory: bool = hosted_here != null && !system && !reads_own_file(pipeline.plan, m)
+    let machine: ?link::Machine
+    if in_memory {
+        machine = hosted_here
+    } else if system {
+        machine = system_machine(
+            opts.build_for,
+            here,
+            replay.sanitizer != core::Sanitizer.None,
+            false,
+        )
+    } else {
+        machine = written_machine(opts.build_for, host_writes(here, opts.build_for))
+    }
+    if machine == null {
+        return unported("zig:driver/route.zig:writeGap", io)
+    }
     let temp: host::Temp = try host::Temp.make(started.program_env, "kova-test", io)
     let result: u8!std::IoError = pipeline->run_with_core(
         m,
@@ -422,7 +442,7 @@ fn (pipeline: mut NativePipeline)->run_with_core(
     state: host::LaunchState,
     program_env: []String,
     dir: String,
-    machine: ?link::Machine,
+    machine: link::Machine,
     in_memory: bool,
     backend: host::IoBackend,
     opts: TestOptions,
@@ -431,7 +451,7 @@ fn (pipeline: mut NativePipeline)->run_with_core(
     let timeout: ?u32 = opts.timeout
     let fragments: usize = probe.emitted.rows.fragments().len()
     let options = hosted::TestOptions{
-        machine: machine ?? link::X86_64_LINUX_MUSL,
+        machine: machine,
         mode: runtime_mode(replay.release),
         checked_heap: replay.run.checked_heap,
         timeout: timeout,
@@ -474,6 +494,8 @@ fn (pipeline: mut NativePipeline)->run_with_core(
                 SanitizedProduct.Stopped => return product.status
                 SanitizedProduct.Made => try write_temporary(file, product.contents, io)
             }
+        } else if settings.plan.system_link {
+            return unported("zig:driver/native_build.zig:compileNativeCc", io)
         } else {
             let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
             let digest: ?[32]u8 = bootstrap_runtime_digest(io)
@@ -481,7 +503,8 @@ fn (pipeline: mut NativePipeline)->run_with_core(
                 return unported("zig:driver/native_build.zig:linkNative", io)
             }
             var placement = link::Placement.off()
-            let bytes: List<u8>!NativeLinkFault = (own probe).elf(
+            let bytes: List<u8>!NativeLinkFault = (own probe).link_native(
+                machine,
                 bin,
                 backend,
                 digest,
@@ -493,7 +516,11 @@ fn (pipeline: mut NativePipeline)->run_with_core(
             }
             try write_temporary(file, bytes, io)
         }
-        run.written = hosted::WrittenTests{ executable: own file, fragments: fragments, .. }
+        run.written = hosted::WrittenTests{
+            executable: own file,
+            runner: opts.runner.clone(),
+            fragments: fragments,
+        }
     }
     var order = List<usize>.new()
     for i, row in m.test_rows() {
@@ -551,6 +578,7 @@ fn (pipeline: mut NativePipeline)->run_with_core(
     }
     (own queue.sender).close()
     let events = std::Channel<hosted::TestEvent>.new(workers)
+    var notices = LongTests.of(workers, io)
     var results = List<?hosted::TestEvent>.filled(order.len(), null)
     var report: String = replay.lead.clone()
     var passes: usize = 0
@@ -562,17 +590,7 @@ fn (pipeline: mut NativePipeline)->run_with_core(
         }
         (own events.sender).close()
         for i, row in tests {
-            for results[i] == null {
-                let event: ?hosted::TestEvent = events.receiver.receive(io)
-                if event == null {
-                    return std::IoError.Cancelled
-                }
-                match event {
-                    hosted::TestEvent.Started, hosted::TestEvent.Idle => continue
-                    hosted::TestEvent.Done => results[event.index] = own event
-                    hosted::TestEvent.Failed => results[event.index] = own event
-                }
-            }
+            try notices->wait(i, events.receiver, mut results, m, io)
             let event: ?hosted::TestEvent = results[i]
             if event == null {
                 panic("missing test event")
@@ -687,6 +705,138 @@ fn (pipeline: mut NativePipeline)->run_with_core(
         return 1
     }
     return 0
+}
+
+// Started and Idle delimit one worker's current test. A completion can be
+// queued before Idle; a completed test never gets a notice.
+struct RunningTest {
+    index: usize,
+    started: std::Instant,
+    notices: u32 = 0,
+}
+
+struct LongTests {
+    after: i64,
+    workers: List<?RunningTest>,
+}
+
+const MAX_NOTICES: u32 = 30
+
+// zig: driver/run_tests.zig:LongTests.of
+fn LongTests.of(workers: usize, io: std::Io) LongTests {
+    let text: String = env::get("KOVA_INTERNAL_TEST_NOTICE_SECONDS", io) ?? ""
+    let value: ?u64 = seed_value(text)
+    let seconds: i64
+    if value != null && value <= u64(u32.MAX) {
+        seconds = i64(value)
+    } else {
+        seconds = 60
+    }
+    return LongTests{ after: seconds, workers: List<?RunningTest>.filled(workers, null) }
+}
+
+// zig: driver/run_tests.zig:LongTests.due
+// Keep the interval in seconds: the thirtieth doubling of a u32 second
+// interval need not fit a Duration's nanoseconds.
+fn (l: LongTests).due(ran: RunningTest) i64 {
+    return l.after << i64(ran.notices)
+}
+
+// zig: driver/run_tests.zig:LongTests.running
+fn (l: LongTests).running(worker: usize, results: []?hosted::TestEvent) ?RunningTest {
+    let ran: ?RunningTest = l.workers[worker]
+    if ran == null || results[ran.index] != null {
+        return null
+    }
+    return ran
+}
+
+// zig: driver/run_tests.zig:LongTests.next
+fn (l: LongTests).next(results: []?hosted::TestEvent, now: std::Instant) std::Duration {
+    var soonest: std::Duration = 1s * l.after
+    for worker in 0..<l.workers.len() {
+        let ran: ?RunningTest = l.running(worker, results)
+        if ran == null || ran.notices == MAX_NOTICES {
+            continue
+        }
+        let elapsed: std::Duration = now - ran.started
+        let seconds: i64 = l.due(ran)
+        if seconds <= elapsed / 1s + l.after {
+            let delay: std::Duration = 1s * seconds - elapsed
+            if delay < soonest {
+                soonest = delay
+            }
+        }
+    }
+    return soonest
+}
+
+// zig: driver/run_tests.zig:LongTests.note
+fn (l: mut LongTests)->note(results: []?hosted::TestEvent, m: checked::Module, io: std::Io) {
+    let now: std::Instant = time::monotonic(io)
+    for worker in 0..<l.workers.len() {
+        var ran: ?RunningTest = l.running(worker, results)
+        if ran == null || ran.notices == MAX_NOTICES {
+            continue
+        }
+        let elapsed: i64 = (now - ran.started) / 1s
+        if l.due(ran) > elapsed {
+            continue
+        }
+        var over: i64 = 0
+        for ran.notices < MAX_NOTICES && l.due(ran) <= elapsed {
+            over = l.due(ran)
+            ran.notices += 1
+        }
+        l.workers[worker] = ran
+        let row: checked::Test = m.test_rows()[ran.index]
+        let file: String = String.over(m.text(row.file))
+        let name: String = String.over(m.text(row.name))
+        let suffix: String
+        if over == 1 {
+            suffix = ""
+        } else {
+            suffix = "s"
+        }
+        stderr::print(
+            "test ${file}: \"${name}\" has been running for over ${over} second${suffix}\n",
+            io,
+        )
+    }
+}
+
+// zig: driver/run_tests.zig:LongTests.wait
+fn (l: mut LongTests)->wait(
+    index: usize,
+    events: std::Receiver<hosted::TestEvent>,
+    results: mut List<?hosted::TestEvent>,
+    m: checked::Module,
+    io: std::Io,
+) !std::IoError {
+    for results[index] == null {
+        let event: ?hosted::TestEvent
+        if l.after == 0 {
+            event = events.receive(io)
+        } else {
+            let io_deadline: std::Io = io.within(l.next(results, time::monotonic(io)))
+            event = events.receive(io_deadline)
+            if event == null && io_deadline.timed_out() && !io.timed_out() && !io.cancelled() {
+                l->note(results, m, io)
+                continue
+            }
+        }
+        if event == null {
+            return std::IoError.Cancelled
+        }
+        match event {
+            hosted::TestEvent.Started => {
+                l.workers[event.worker] = RunningTest{ index: event.index, started: event.at, .. }
+            }
+            hosted::TestEvent.Idle => l.workers[event.worker] = null
+            hosted::TestEvent.Done => results[event.index] = own event
+            hosted::TestEvent.Failed => results[event.index] = own event
+        }
+    }
 }
 
 // zig: driver/run_tests.zig:testIo

@@ -67,6 +67,9 @@ fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::
     if status != null {
         return status
     }
+    target.build_for = opts.build_target()
+    target.codes = own opts.codes
+    target.internals = own opts.internals
     target.release = opts.release
     target.fresh = opts.fresh
     target.fixes = opts.test_run.fixes
@@ -91,6 +94,9 @@ fn (target: CheckTarget).run(input: String, inv: mut checker::CheckInventory, io
 }
 
 struct CheckTarget {
+    build_for: target::Target = target::LINUX_X86_64,
+    codes: List<String> = List<String>.new(),
+    internals: List<String> = List<String>.new(),
     probe: bool = false,
     fresh: bool = false,
     release: bool = false,
@@ -120,6 +126,37 @@ fn (t: CheckTarget).resolve_and_check(
         seam::empty_checked_bodies(io)
         return 1
     }
+    if t.codes.len() != 0 {
+        try announce_package(resolved.root, io)
+        var p = ApplyTarget{
+            resolved: resolved.clone(),
+            build_for: t.build_for,
+            internals: t.internals.clone(),
+            pins: package::Pins.new(),
+            ..
+        }
+        var out = ""
+        // Source std is handled separately by readStd, before target resolution.
+        let status: u8!host::FileFailure = apply_fixes(
+            mut p,
+            resolved.dir,
+            t.codes.clone(),
+            t.release,
+            false,
+            mut out,
+            io,
+        )
+        (own p.pins).finish(io)
+        if p.gap != null {
+            return show_gap(p.gap, mut inv, io)
+        }
+        if status.error != null {
+            stderr::print("${status.error.message("check")}\n", io)
+            return 1
+        }
+        try stdout::print(out, io)
+        return status
+    }
     var pins = package::Pins.new()
     let result: u8!std::IoError = t.check(input, resolved, mut pins, mut inv, io)
     (own pins).finish(io)
@@ -129,13 +166,25 @@ fn (t: CheckTarget).resolve_and_check(
     return result
 }
 
-fn (t: CheckTarget).check(
-    input: String,
+enum Discovery {
+    Ready {
+        trial: CheckTrial,
+        read: ?Read,
+    },
+    Empty {
+        output: String,
+    },
+    Done {
+        status: u8,
+    },
+}
+
+fn (t: CheckTarget).discover(
     resolved: ResolvedTarget,
     pins: mut package::Pins,
     inv: mut checker::CheckInventory,
     io: std::Io,
-) u8!std::IoError {
+) Discovery!std::IoError {
     let dir: String = resolved.dir
     let scope: ?package::LayoutScope = resolved.layout_scope
     var selection = diag::DiagnosticList.capturing_lines()
@@ -156,31 +205,24 @@ fn (t: CheckTarget).check(
     }
     var read: ?Read = null
     if roots != null {
-        read = try read_selected(dir, local.files, local, roots, mut layout, [], io)
+        read = try read_selected(dir, local.files, local, roots, mut layout, t.internals, io)
     }
     if (
         local.manifest != null
         && local.manifest.requires.len() != 0
         && (read == null || read.needs_deps || !resolved.programs.focused())
     ) {
-        for requirement in local.manifest.requires {
-            if !requirement.is_path() {
-                return refuse("zig:deps.zig:addDependencies", "kova.toml:1:1", mut inv, io)
-            }
-        }
         if !try local->add_dependencies(mut pins, mut layout, mut selection, io) {
             if scope != null {
                 layout.report(scope, mut selection)
             }
             if t.probe {
-                return 0
+                return Discovery.Done{ status: 0 }
             }
-            try announce_package(resolved.root, io)
-            try stdout::print(no_files(dir, mut selection), io)
-            return 1
+            return Discovery.Empty{ output: no_files(dir, mut selection) }
         }
         if read != null && read.needs_deps && roots != null {
-            read = try read_selected(dir, local.files, local, roots, mut layout, [], io)
+            read = try read_selected(dir, local.files, local, roots, mut layout, t.internals, io)
         }
     }
     if scope != null {
@@ -219,37 +261,162 @@ fn (t: CheckTarget).check(
                 probe.run(mut normal, io)
             }
         }
-        return format_probe(dir, local, selection, mut inv, io)
+        return Discovery.Done{ status: format_probe(dir, local, selection, mut inv, io) }
     }
     if local.files.len() == 0 || (read != null && read.sources.len() == 0) {
         seam::empty_checked_bodies(io)
-        try announce_package(resolved.root, io)
-        try stdout::print(no_files(dir, mut selection), io)
-        return 1
-    }
-    // Manifest and layout sources expire before the source units are read.
-    let lines: ?List<String> = selection.captured_lines
-    if lines != null {
-        for d in mut selection.items {
-            d.external_line = lines[d.source_index].clone()
-        }
+        return Discovery.Empty{ output: no_files(dir, mut selection) }
     }
     // Checking reads c.h with the manifest's package context. Only a build
     // compiles the listed sources or links the listed libraries.
-    var trial = CheckTrial{
+    let trial = CheckTrial{
         input: CheckInput{
             dir: dir.clone(),
             local: own local,
             roots: own roots,
-            selection: own selection.items,
+            selection: selection_diagnostics(own selection),
             release: t.release,
             report_format: t.release,
             inputs: SourceInputs.new(),
             summaries: !t.release && !t.fresh,
+            internals: t.internals.clone(),
+            build_for: t.build_for,
             ..
         },
         ..
     }
+    return Discovery.Ready{ trial: own trial, read: own read }
+}
+
+struct ApplyTarget implements ApplyPackage {
+    resolved: ResolvedTarget,
+    build_for: target::Target,
+    internals: List<String>,
+    pins: package::Pins,
+    trial: ?CheckTrial = null,
+    gap: ?checker::CheckGap = null,
+}
+
+// zig: driver/fixes.zig:newFound
+fn (p: mut ApplyTarget)->new_found(as_release: bool, io: std::Io) CheckTarget {
+    (mem::replace(mut p.pins, package::Pins.new())).finish(io)
+    p.trial = null
+    return CheckTarget{
+        build_for: p.build_for,
+        internals: p.internals.clone(),
+        fresh: true,
+        release: as_release,
+        ..
+    }
+}
+
+// zig: driver/fixes.zig:diagnosed
+fn (p: mut ApplyTarget)->diagnose_apply(
+    formatting: ApplyFormatting,
+    as_release: bool,
+    said: mut String,
+    io: std::Io,
+) ?ApplySnapshot!host::FileFailure {
+    let t: CheckTarget = p->new_found(as_release, io)
+    var normal = checker::CheckInventory{ .. }
+    let found: Discovery!std::IoError = t.discover(p.resolved, mut p.pins, mut normal, io)
+    let dir: String = p.resolved.dir
+    if found.error != null {
+        return host::FileFailure.at(host::Doing.ReadPackage{ path: dir.clone() }, found.error)
+    }
+    let prepared: CheckTrial
+    let read: ?Read
+    match found {
+        Discovery.Empty => {
+            said->append(found.output)
+            return null
+        }
+        Discovery.Done => return null
+        Discovery.Ready => {
+            prepared = own found.trial
+            read = own found.read
+        }
+    }
+    var trial: CheckTrial = own prepared
+    trial.input.report_format = formatting == ApplyFormatting.Report
+    trial.input.skip_format = formatting == ApplyFormatting.Off
+    let d: CheckAttempt!checker::RowError = trial.input.attempt(
+        installed_std(io),
+        own read,
+        mut normal,
+        io,
+    )
+    if d.error != null {
+        p.gap = checker::CheckGap{
+            reason: "zig:driver/diagnose.zig:diagnoseWith",
+            file: dir.clone(),
+            at: diag::LineCol{ line: 1, col: 1 },
+        }
+        return null
+    }
+    match d {
+        CheckAttempt.ReadFailed => {
+            return host::FileFailure.at(host::Doing.ReadPackage{ path: dir.clone() }, d.cause)
+        }
+        CheckAttempt.Refused => {
+            p.gap = d.gap.clone()
+            return null
+        }
+        CheckAttempt.Checked => {
+            try write_sources(dir, d.rewrites, std::Stop.new(), io)
+            trial.input.prior_lanes = d.lanes
+            p.trial = own trial
+            return ApplySnapshot{ checked: own d.snapshot, unparsed: own d.unparsed }
+        }
+    }
+}
+
+fn (p: mut ApplyTarget)->verify_apply(
+    checked: mut FixSnapshot,
+    io: std::Io,
+) bool!host::FileFailure {
+    if p.trial == null {
+        panic("no diagnosis to verify")
+    }
+    let replay: String!FixError = checked->check_fixes(
+        mut p.trial,
+        FixOptions{ release: true, .. },
+        io,
+    )
+    p.gap = p.trial.gap.clone()
+    if replay.error != null {
+        match replay.error {
+            FixError.CheckFailed => return replay.error.cause.clone()
+            FixError.Uncheckable => return false
+        }
+    }
+    return p.gap == null
+}
+
+fn (t: CheckTarget).check(
+    input: String,
+    resolved: ResolvedTarget,
+    pins: mut package::Pins,
+    inv: mut checker::CheckInventory,
+    io: std::Io,
+) u8!std::IoError {
+    let dir: String = resolved.dir
+    let found: Discovery = try t.discover(resolved, mut pins, mut inv, io)
+    let prepared: CheckTrial
+    let read: ?Read
+    match found {
+        Discovery.Done => return found.status
+        Discovery.Empty => {
+            try announce_package(resolved.root, io)
+            try stdout::print(found.output, io)
+            return 1
+        }
+        Discovery.Ready => {
+            prepared = own found.trial
+            read = own found.read
+        }
+    }
+    var trial: CheckTrial = own prepared
     let checked_: CheckAttempt!checker::RowError = trial.input.attempt(
         installed_std(io),
         own read,
@@ -343,6 +510,7 @@ struct CheckInput {
     selection: List<diag::Diagnostic> = List<diag::Diagnostic>.new(),
     release: bool,
     report_format: bool,
+    skip_format: bool = false,
     inputs: SourceInputs,
     program: bool = false,
     tests: bool = false,
@@ -353,16 +521,20 @@ struct CheckInput {
     internals: List<String> = List<String>.new(),
     collect_types: bool = false,
     sanitized: bool = false,
+    build_for: target::Target = target::LINUX_X86_64,
+    checked_heap: bool = false,
 }
 
 enum CheckAttempt {
     Checked {
         lanes: ?usize,
         snapshot: FixSnapshot,
+        unparsed: List<String>,
         rewrites: List<SourceRewrite>,
         module: ?checked::Module,
         has_main: bool,
         headers_pending: bool,
+        dependency_c: bool,
         pack: ?std_assets::Pack,
     },
     Refused {
@@ -453,6 +625,14 @@ fn (input: CheckInput).attempt(
     inv: mut checker::CheckInventory,
     io: std::Io,
 ) CheckAttempt!checker::RowError {
+    // The installed prefix contains the host C model. A foreign build
+    // needs a prefix produced from source for its own target.
+    if (
+        input.build_for != COMMAND_HOST.target
+        || (input.program && !input.tests && input.internals.len() != 0)
+    ) {
+        return check_refusal(input.dir, "zig:driver/std_units.zig:produce")
+    }
     if stdlib == null {
         return check_refusal(
             input.dir,
@@ -503,6 +683,12 @@ fn (input: CheckInput).attempt(
         return check_refusal(input.dir, "front end could not retain a source tree")
     }
     var units: List<checker::Unit> = own parsed
+    var unparsed = List<String>.new()
+    for d in reports.items {
+        if !unparsed.contains(d.file) {
+            unparsed->push(d.file.clone())
+        }
+    }
     check_program_mains(units, mut reports)
     for d in input.selection {
         reports.items->push(d.clone())
@@ -539,7 +725,7 @@ fn (input: CheckInput).attempt(
                 at: diag::LineCol{ line: 1, col: 1 },
             }
         }
-        if u.src.in_dependency() || diagnosed(reports.items, u.src.name) {
+        if input.skip_format || u.src.in_dependency() || diagnosed(reports.items, u.src.name) {
             continue
         }
         var lexed: lexer::Lexed = lexer::tokenize(u.src.text)
@@ -576,12 +762,19 @@ fn (input: CheckInput).attempt(
     if input.release {
         for u in units {
             for at in u.file.debug_prints {
+                let dep: ?package::Package = read.packages.get(u.src.package)
+                let fix: String
+                if dep != null && dep.dep {
+                    fix = "`${dep.name}` is a dependency, whose code is its author's: depend on a version of `${dep.name}` without `debug_print`"
+                } else {
+                    fix = "remove the `debug_print` line"
+                }
                 reports->add(
                     u.src,
                     at,
                     "debug-print-release",
                     "`debug_print` is for development builds: a release build rejects it, rather than erase it and behave differently from the build that was tested",
-                    "remove the `debug_print` line",
+                    own fix,
                 )
             }
         }
@@ -612,6 +805,13 @@ fn (input: CheckInput).attempt(
     if input.tests {
         try bind_test_library(stdlib, units, mut image.module)
     }
+    var dependency_c = false
+    for dep in read.packages.dependencies {
+        if dep.c.sources.len() != 0 || dep.c.libs.len() != 0 {
+            dependency_c = true
+            break
+        }
+    }
     var request = checker::Request{
         purpose: checker::Purpose.Errors,
         std_modules: stdlib.std_files().modules().clone(),
@@ -628,11 +828,23 @@ fn (input: CheckInput).attempt(
     if c_header.error != null {
         return check_refusal(input.dir, "C declaration table could not be read")
     }
+    // Every header slot assigned by attach_headers needs its own table.
+    // Never hand the checker an incomplete binding from the cold reader.
+    for u in units {
+        if u.header != null && usize(u.header) >= request.c_tables.len() {
+            return check_refusal(u.src.name, "zig:driver/c_build.zig:readHeaders")
+        }
+    }
     // Checking consumes the header. Until its rows are published, only the
     // package source compilation can proceed, never image emission.
     let headers_pending: bool = input.program && !input.tests && c_header != null
     var templates = PrefixTemplates{ .. }
-    if input.program {
+    if (
+        input.program
+        && !dependency_c
+        && !input.checked_heap
+        && env::get("KOVA_INTERNAL_OPT", io) == null
+    ) {
         // Instances link from the written pack as they are made (std_instances).
         image.pack = input.executable_std_pack(units, stdlib, io)
     }
@@ -717,10 +929,12 @@ fn (input: CheckInput).attempt(
     return CheckAttempt.Checked{
         lanes: lanes,
         snapshot: FixSnapshot{ diags: own reports.items, sources: own sources, .. },
+        unparsed: own unparsed,
         rewrites: own rewrites,
         module: own module,
         has_main: has_main,
         headers_pending: headers_pending,
+        dependency_c: dependency_c,
         pack: own pack,
     }
 }

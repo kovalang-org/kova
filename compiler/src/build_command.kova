@@ -22,18 +22,16 @@ import kova_selfhost::target
 
 pub fn build_command(command: String, args: []String, started: Started, io: std::Io) u8 {
     let line: CommandLine = parse_command_line(command, args, io)
-    let opts: BuildOptions
+    let initial: BuildOptions
     match line {
         CommandLine.Done => return line.status
         CommandLine.Refused => return print_refusal(line.reason, "command line", io)
-        CommandLine.Parsed => opts = own line.options
+        CommandLine.Parsed => initial = own line.options
     }
-    let status: ?u8 = opts.target_status(command, io)
+    var opts: BuildOptions = own initial
+    let status: ?u8 = opts->target_status(command, io)
     if status != null {
         return status
-    }
-    if opts.checked_heap {
-        return print_refusal("${command} option `--internal-checked-heap`", "command line", io)
     }
     if opts.symbols {
         return print_refusal("${command} option `--internal-symbols`", "command line", io)
@@ -42,7 +40,9 @@ pub fn build_command(command: String, args: []String, started: Started, io: std:
         return print_refusal("${command} option `--internal-spills`", "command line", io)
     }
     let input: String = opts.path.clone() ?? "."
-    let result: u8!std::IoError = build_selected(command, input, opts, started, io)
+    var pins = package::Pins.new()
+    let result: u8!std::IoError = build_selected(command, input, opts, started, mut pins, io)
+    (own pins).finish(io)
     if result.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
             host::Doing.ReadPackage{ path: input.clone() },
@@ -66,6 +66,7 @@ fn build_selected(
     input: String,
     opts: BuildOptions,
     started: Started,
+    pins: mut package::Pins,
     io: std::Io,
 ) u8!std::IoError {
     let release: bool = opts.release
@@ -84,6 +85,8 @@ fn build_selected(
             cut != null
             && !seam::receipt_control(cut.before)
             && cut.before != "KOVA_INTERNAL_TEST_NOTICE_SECONDS"
+            && cut.before != "KOVA_INTERNAL_RUNNER"
+            && cut.before != "KOVA_INTERNAL_OPT"
             && !(release && sanitizer == core::Sanitizer.None && release_control(cut.before))
         ) {
             return print_refusal("compiler control `${cut.before}`", input, io)
@@ -110,22 +113,57 @@ fn build_selected(
     let package_c: bool = (
         manifest != null && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0)
     )
-    let roots: ?SelectedRoots
+    var local: package::Local = own chosen.local
+    var selection: diag::DiagnosticList = own chosen.reports
+    var roots: ?SelectedRoots = null
+    var layout = package::Layout.new()
+    var needs_deps = true
     if resolved.layout_scope != null {
+        layout = package::Layout.deferred()
         roots = SelectedRoots{ with_tests: false, .. }
-    } else {
-        roots = null
+        if !resolved.programs.focused() {
+            roots.sources = resolved.layout_scope.clone()
+            if command == "build" {
+                roots.package_entry = PackageEntry.PublicModules
+            } else {
+                roots.package_entry = PackageEntry.Root
+            }
+        } else if manifest != null && manifest.requires.len() != 0 {
+            let first: Read = try read_selected(
+                chosen.dir,
+                local.files,
+                local,
+                roots,
+                mut layout,
+                opts.internals,
+                io,
+            )
+            needs_deps = first.needs_deps
+        }
+    }
+    if needs_deps && manifest != null && manifest.requires.len() != 0 {
+        if !try local->add_dependencies(mut pins, mut layout, mut selection, io) {
+            if resolved.layout_scope != null {
+                layout.report(resolved.layout_scope, mut selection)
+            }
+            seam::empty_checked_bodies(io)
+            return try diagnosed_target(no_files(chosen.dir, mut selection), false, io)
+        }
     }
     let trial = CheckInput{
         dir: chosen.dir.clone(),
-        local: own chosen.local,
+        local: own local,
         roots: own roots,
+        selection: selection_diagnostics(own selection),
         release: release,
         report_format: release,
         inputs: SourceInputs.new(),
         program: true,
         summaries: !release && (command == "run" || resolved.layout_scope != null),
+        internals: opts.internals.clone(),
         sanitized: package_c || sanitizer != core::Sanitizer.None,
+        build_for: opts.build_target(),
+        checked_heap: opts.checked_heap,
         ..
     }
     let file: ?String = env::get("KOVA_SELFHOST_INVENTORY", io)
@@ -151,6 +189,10 @@ fn build_selected(
                     "${d.file}:${d.line}:${d.col}",
                     io,
                 )
+            }
+            stderr::print(package::override_notes(trial.local.found), io)
+            if attempt.dependency_c {
+                return unported("zig:driver/native_build.zig:compileNativeCc", io)
             }
             if attempt.headers_pending {
                 if (
@@ -202,15 +244,6 @@ fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
                     continue
                 }
                 return checker::CheckGap.of(unit.src, imp.start, "zig:checker/c_names.zig:headers")
-            }
-            if imp.path == "std" {
-                continue
-            }
-            let admitted: bool = (
-                imp.path.starts_with("std::") || test_image_import(unit.src, imp.path, units)
-            )
-            if !admitted {
-                return checker::CheckGap.of(unit.src, imp.start, "executable import `${imp.path}`")
             }
         }
         for decl in unit.file.decls {
@@ -316,6 +349,54 @@ fn system_machine(
     return written_machine(t, host_writes(here, t))
 }
 
+// zig: driver/route.zig:optimiser
+fn optimiser(
+    release: bool,
+    library: bool,
+    checked_heap: bool,
+    sanitized: bool,
+    text: ?String,
+) core::Config!core::ParseError {
+    var config = core::Config.development(!release && !library && !checked_heap && !sanitized)
+    if release {
+        config = core::Config.release()
+    }
+    if text != null {
+        try config->parse(text)
+    }
+    return config.image(release, sanitized)
+}
+
+fn invalid_optimiser(io: std::Io) u8 {
+    let text: String = env::get("KOVA_INTERNAL_OPT", io) ?? ""
+    stderr::print(
+        "error: KOVA_INTERNAL_OPT: `${text}` is not `off` or a comma-separated list of passes, rules and switches\n",
+        io,
+    )
+    return 1
+}
+
+// The release pipeline already carries its parsed configuration. Development
+// images also need the lowering switches when no graph passes run.
+fn (settings: mut NativeSettings)->configure_image(io: std::Io) !core::ParseError {
+    if settings.optimise != null {
+        return
+    }
+    let config: core::Config = try optimiser(
+        settings.plan.release,
+        false,
+        settings.checked_heap,
+        settings.plan.sanitizer != 0,
+        env::get("KOVA_INTERNAL_OPT", io),
+    )
+    settings.plan.dev_operators = config.dev_operators
+    settings.literal_switches = config.literal_switches
+    settings.tagged_return_home = config.tagged_return_home
+    if config.on() {
+        settings.optimise = config
+    }
+}
+
 // zig: driver/route.zig:image
 fn build_image(
     command: String,
@@ -340,16 +421,21 @@ fn build_image(
         io,
     )
     if settings.error != null {
-        return print_refusal("compiler control `KOVA_INTERNAL_OPT`: ${settings.error}", name, io)
+        return invalid_optimiser(io)
+    }
+    settings.checked_heap = opts.checked_heap
+    if settings->configure_image(io).error != null {
+        return invalid_optimiser(io)
     }
     let here: link::Machine = COMMAND_HOST
+    let t: target::Target = opts.build_target()
     let sanitized: bool = sanitizer != core::Sanitizer.None
     let system: bool = uses_program_c(m, manifest) || sanitized
     let machine: ?link::Machine
     if system {
-        machine = system_machine(here.target, here, sanitized, false)
+        machine = system_machine(t, here, sanitized, false)
     } else {
-        machine = written_machine(here.target, host_writes(here, here.target))
+        machine = written_machine(t, host_writes(here, t))
     }
     if machine == null {
         return print_refusal("zig:driver/route.zig:writeGap", name, io)
@@ -369,6 +455,9 @@ fn build_image(
     }
     if seam::result_hashes_only(io) {
         return 0
+    }
+    if system && opts.checked_heap {
+        return unported("zig:driver/native_build.zig:compileNativeCc", io)
     }
     if system {
         let product: SanitizedProduct
@@ -414,7 +503,7 @@ fn build_image(
         return print_refusal("native link: ${fault}", site, io)
     }
     if command == "run" && !reads_own_file(pipeline.plan, m) {
-        let hosted: ?link::Machine = hosted_machine(here.target, here)
+        let hosted: ?link::Machine = hosted_machine(t, here)
         if hosted != null {
             return pipeline->run_hosted(
                 m,
@@ -524,6 +613,7 @@ fn finish_executable(
         dir,
         name,
         out,
+        opts.build_target(),
         release,
         sanitizer,
         product,
@@ -557,6 +647,7 @@ fn publish_executable(
     dir: String,
     name: String,
     out: ?String,
+    t: target::Target,
     release: bool,
     sanitizer: core::Sanitizer,
     bytes: []u8,
@@ -566,8 +657,8 @@ fn publish_executable(
     var outputs: BuildOutputs = try BuildOutputs.prepare(
         dir,
         out,
-        target::LINUX_X86_64,
-        target::LINUX_X86_64,
+        t,
+        COMMAND_HOST.target,
         release,
         sanitizer,
         [name.clone()],
