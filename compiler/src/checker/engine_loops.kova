@@ -267,8 +267,33 @@ pub fn (c: mut Engine)->engine_leave(_: u32, _: bool) ?checked::Stmt!BodyError {
 }
 
 // zig: loops.zig:counterType
-pub fn (c: mut Engine)->engine_counter_type(_: u32) !BodyError {
-    return c->unported("zig:loops.zig:counterType")
+pub fn (c: mut Engine)->engine_counter_type(at: u32) !BodyError {
+    for slot in 0..<c.file.counters.len() {
+        if c.file.counters[slot].loop != at {
+            continue
+        }
+        let bound: ast::ExprRef = c.file.counters[slot].bound
+        if try c->engine_literal_like(bound) {
+            return
+        }
+        let value: checked::ExprId = try c->engine_expr(bound, null)
+        let t: checked::Type = c.out.expr(value).type
+        if !t.is_int() {
+            return
+        }
+        let init: String = c.file.counters[slot].init
+        let colon: ?usize = init.index_of(":")
+        if colon == null {
+            return
+        }
+        let start: ast::ExprRef = c.file.counters[slot].start
+        let written = "${init[..<colon]}: ${c.engine_tn(t)} = ${c.engine_source(start)}"
+        let fits: bool = try c.engine_literals_hold(start, t)
+        c->patch_counter(slot, own written, fits)
+        if !fits {
+            try c->engine_expr(start, t)
+        }
+    }
 }
 
 // zig: loops.zig:forStmt
@@ -1518,24 +1543,83 @@ pub fn (c: mut Engine)->engine_map_changed(
 }
 
 // zig: loops.zig:goRangeMessage
-pub fn (c: mut Engine)->engine_go_range_message(_: ast::Each, _: String) String!BodyError {
-    return c->unported("zig:loops.zig:goRangeMessage")
+fn engine_go_range_message(x: ast::Each, reason: String) String {
+    let at: ?u32 = x.go_range
+    if at == null {
+        panic("expected Go range")
+    }
+    let written: String
+    if x.item.start == at {
+        written = "`range`"
+    } else {
+        written = "`:= range`"
+    }
+    return "there is no ${written} in a `for`: ${reason}"
 }
 
 // zig: loops.zig:goRange
 pub fn (c: mut Engine)->engine_go_range(
-    _: ast::For,
-    _: ast::Each,
-    _: String,
-    _: ?String,
-    _: bool,
+    f: ast::For,
+    x: ast::Each,
+    over: String,
+    run: ?String,
+    list: bool,
 ) !BodyError {
-    return c->unported("zig:loops.zig:goRange")
+    let position: ?String
+    if x.position != null {
+        position = c.engine_binds_name(x.position)
+    } else {
+        position = null
+    }
+    let item: ?String = c.engine_binds_name(x.item)
+    let message: String = engine_go_range_message(
+        x,
+        "a loop names what it binds before `in`, the index first, then the item",
+    )
+    let at: ?u32 = x.go_range
+    if at == null {
+        panic("expected Go range")
+    }
+    let end: u32 = c.file.arena.expr(x.items).end
+    if list && position != null {
+        if item != null && run != null {
+            c->engine_report(
+                at,
+                "range-loop",
+                own message,
+                "write `for ${position} in (0..<${run}.len()).reversed()`, and `${run}[${position}]` for `${item}`",
+            )
+            return
+        }
+        if item == null {
+            let text: String
+            if run != null {
+                text = "for ${position} in (0..<${run}.len()).reversed()"
+            } else {
+                text = "for ${position} in 0..<${over}.len()"
+            }
+            let edit = EngineEdit{ start: f.start, end: end, text: own text, .. }
+            return try c->engine_report_edit(at, "range-loop", own message, own edit)
+        }
+    }
+    let item_name: String = own item ?? "_"
+    let names: String
+    if position != null {
+        names = "${position}, ${item_name}"
+    } else {
+        names = own item_name
+    }
+    let edit = EngineEdit{ start: f.start, end: end, text: "for ${names} in ${over}", .. }
+    try c->engine_report_edit(at, "range-loop", own message, own edit)
 }
 
 // zig: loops.zig:bindsName
-pub fn (c: mut Engine)->engine_binds_name(_: ast::Name) ?String!BodyError {
-    return c->unported("zig:loops.zig:bindsName")
+pub fn (c: Engine).engine_binds_name(n: ast::Name) ?String {
+    let text: String = n.text(c.src)
+    if text == "_" {
+        return null
+    }
+    return text.clone()
 }
 
 // zig: loops.zig:goReported

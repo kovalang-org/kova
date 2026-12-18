@@ -1,6 +1,9 @@
+import std
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 
 // zig: match.zig:Coverage.Added.lines
 pub fn (c: mut Engine)->engine_coverage_added_lines(_: EngineCoverageAdded) List<u32>!BodyError {
@@ -976,13 +979,515 @@ pub fn (c: mut Engine)->engine_if_let_edit(
     _: ast::Match,
     _: checked::Type,
     _: u32,
-) checked::Run<diag::Piece>!BodyError {
+) List<diag::Piece>!BodyError {
     return c->unported("zig:match.zig:ifLetEdit")
 }
 
 // zig: match.zig:matchArms
-pub fn (c: mut Engine)->engine_match_arms(_: ast::ExprRef) EngineMatchPartsKey!BodyError {
-    return c->unported("zig:match.zig:matchArms")
+pub fn (c: mut Engine)->engine_match_arms(e: ast::ExprRef) EngineMatchPartsKey!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let match_: ast::Match
+    match node.kind {
+        ast::ExprKind.Match => match_ = node.kind.value
+        _ => panic("expected a match")
+    }
+    var m: ast::Match = match_
+    var old_mut: ?u32 = null
+    let written: ast::Expr = c.file.arena.expr(m.subject)
+    match written.kind {
+        ast::ExprKind.BorrowMut => {
+            old_mut = written.start
+            m.subject = written.kind.value
+        }
+        _ => {}
+    }
+    if parser::needs_context(m.subject, c.file.arena) {
+        if m.if_let != null {
+            return EngineMatchPartsKey{ habit: true, .. }
+        }
+        let inner: ast::ExprRef = m.subject.strip_parens(c.file.arena)
+        // The parser has already diagnosed a choice used as a value.
+        if ast::Choice.of(inner, c.file.arena) == null {
+            let lit: String = try c->engine_text(m.subject)
+            let example: String = try c.engine_example_type(m.subject)
+            try c->engine_untyped(m.subject, "write the type, as in `match ${example}(${lit}) {`")
+        }
+        try c->engine_open_ranges(m)
+        return EngineMatchPartsKey{ .. }
+    }
+    let reader: ?EngineErrorReader = c.ctx.error_reader
+    c.ctx.error_reader = EngineErrorReader{ at: e, side: m.subject }
+    let before: usize = c.diags.items.len()
+    // Rust's Ok/Err arms match the whole error union, not its error alone.
+    let ok_err: bool
+    if m.if_let == null && old_mut == null {
+        let arms: bool!BodyError = c->engine_ok_err_arms(m)
+        if arms.error != null {
+            c.ctx.error_reader = reader
+            return arms.error
+        }
+        ok_err = arms
+    } else {
+        ok_err = false
+    }
+    let read: checked::ExprId!BodyError
+    if ok_err {
+        read = c->engine_expr_any(m.subject, null)
+    } else {
+        read = c->engine_expr(m.subject, null)
+    }
+    c.ctx.error_reader = reader
+    if read.error != null {
+        return read.error
+    }
+    var subject: checked::ExprId = read
+    var t: checked::Type = c.out.expr(subject).type
+    if ok_err && t.is_union() {
+        try c->engine_result_arms(e, m, t)
+        try c->engine_open_ranges(m)
+        return EngineMatchPartsKey{ .. }
+    }
+    let ref: ?ast::Ref<ast::IfLet> = m.if_let
+    if ref != null {
+        let indent: ?u32 = c.file.arena.if_lets.get(ref).indent
+        if indent != null && old_mut == null && t != checked::ERR && !c.engine_erred_since(before) {
+            let edit: List<diag::Piece> = try c->engine_if_let_edit(e, m, t, indent)
+            c->patch_if_let(ref, own edit)
+        }
+        return EngineMatchPartsKey{ habit: true, .. }
+    }
+    if (try c->engine_removed_habits(e, m, t, old_mut)) == EngineRemovedKey.SkipArms {
+        return EngineMatchPartsKey{ habit: true, .. }
+    }
+    if t == checked::ERR {
+        try c->engine_open_ranges(m)
+        return EngineMatchPartsKey{ .. }
+    }
+    let text: String = try c->engine_text(m.subject)
+    if t == checked::BOOL {
+        c->engine_report(
+            node.start,
+            "match-type",
+            "`${text}` is a `bool`, and a choice on a `bool` is an `if`, not a `match`",
+            "write `if ${text} {` … `} else {` … `}`",
+        )
+        try c->engine_open_ranges(m)
+        return EngineMatchPartsKey{ .. }
+    }
+    // An optional matches what it holds, except for an explicit null pattern.
+    let optional: ?checked::ExprId
+    if t.is_optional() {
+        if !try c->engine_optional_subject(e, t, text) {
+            try c->engine_open_ranges(m)
+            return EngineMatchPartsKey{ .. }
+        }
+        optional = subject
+        t = t.item()
+        subject = c->engine_new(t, checked::ExprKind.Payload{ operand: subject })
+    } else {
+        optional = null
+    }
+    if t.is_float() {
+        c->engine_report(
+            node.start,
+            "match-type",
+            "`${text}` is ${diag::an(c.engine_tn(t))}, and a `match` works on an enum, an integer or a `String`, not a float",
+            "compare it with `if`, as in `if ${text} < 0 {` … `} else if ${text} == 0 {` … `} else {`",
+        )
+        try c->engine_open_ranges(m)
+        return EngineMatchPartsKey{ .. }
+    }
+    let all: checked::Values
+    let domain: EngineDomainKey
+    var strings = List<EngineMatchStringKey>.new()
+    if t.is_int() {
+        let min: checked::IntBound = t.min()
+        let max: checked::IntBound = t.max()
+        all = checked::Values{ min: Exact.of_bound(min).bits(), max: Exact.of_bound(max).bits() }
+        domain = EngineDomainKey.Number
+    } else if t == checked::STRING {
+        all = checked::Values{
+            min: checked::Int128.of_u64(0),
+            max: checked::Int128{ low: u64.MAX, high: u64.MAX >> 1 },
+        }
+        domain = EngineDomainKey.Strings
+    } else {
+        let id: ?u32 = t.named_index()
+        if id == null {
+            panic("expected a named match subject")
+        }
+        let row: TypeRow = c.input.types.row(id)
+        if row.param {
+            let named: String = try c.engine_type_named_text(id)
+            c->engine_report(
+                node.start,
+                "type-parameter",
+                "`${text}` is ${diag::an(named)}, a type parameter, which may be any type, and a `match` works on an enum, an integer or a `String`",
+                "match on the value where its type is known, in the caller, and pass the result in",
+            )
+            try c->engine_open_ranges(m)
+            return EngineMatchPartsKey{ .. }
+        }
+        let iface: ?ObjectRef = row.iface
+        if iface != null {
+            let named: String = try c.engine_type_named_text(id)
+            let methods: usize = try c->engine_interface_method_count(id)
+            let fix: String
+            if methods == 0 {
+                fix = "match on the value where its type is known, in the caller, and pass the result in"
+            } else {
+                fix = "match on what a function of `${text}` gives, or on the value where its type is known, in the caller"
+            }
+            c->engine_report(
+                node.start,
+                "match-type",
+                "`${text}` is ${diag::an(named)}, an interface, which has only its functions, and a `match` works on an enum, an integer or a `String`",
+                own fix,
+            )
+            try c->engine_open_ranges(m)
+            return EngineMatchPartsKey{ .. }
+        }
+        let enum_rows: ?List<Variant> = row.variants
+        let variants: ?usize
+        if enum_rows != null {
+            variants = enum_rows.len()
+        } else {
+            variants = null
+        }
+        if variants == null {
+            let fix: String
+            if try c.engine_is_std_type(t, "std::Duration") {
+                fix = "compare it in an `if`, as in `if ${text} < 5s {`, or match on its count in a unit, `match ${text} / 1ms {`"
+            } else if try c.engine_is_point(t) {
+                fix = "compare it with another point in an `if`, as in `if ${text} < deadline {`, or the span since one, `if ${text} - start < 5s {`"
+            } else if try c->engine_hidden(id) {
+                let attached: String = try c->engine_attached_list(id, "", false)
+                fix = "test what its functions give with `if`: ${attached}"
+            } else {
+                let fields: List<Field> = c.input.types.row(id).fields
+                if fields.len() > 0 {
+                    fix = "compare its fields with `if`, as in `if ${text}.${fields[0].name} == … {`"
+                } else {
+                    fix = "compare it with `if`, as in `if ${text} == … {`"
+                }
+            }
+            let named: String = try c.engine_type_named_text(id)
+            c->engine_report(
+                node.start,
+                "match-type",
+                "`${text}` is ${diag::an(named)}, a struct, and a `match` works on an enum, an integer or a `String`",
+                own fix,
+            )
+            try c->engine_open_ranges(m)
+            return EngineMatchPartsKey{ .. }
+        }
+        domain = EngineDomainKey.Variants{ index: id }
+        all = checked::Values{
+            min: checked::Int128.of_u64(0),
+            max: (Exact.literal(u64(variants), false) - Exact.literal(1, false)).bits(),
+        }
+    }
+
+    var parts = EngineMatchPartsKey{ .. }
+    var alternatives = List<List<EngineMatchArm>>.new()
+    var covered = EngineCoverage{ .. }
+    var explicit = EngineCoverage{ .. }
+    var wildcard: ?u32 = null
+    var wildcard_at: ?ast::Pattern = null
+    var wildcard_arm: usize = 0
+    var null_line: ?u32 = null
+    let start: u32 = u32(c.rows.tested.len())
+    var tested = checked::Run<EngineTested>{ .. }
+    var result = checked::Run<EngineTested>{ .. }
+    if optional != null {
+        let path: EnginePath = try c->engine_path_of(m.subject)
+        tested.start = u32(c.rows.tested.len())
+        c.rows.tested->push(
+            EngineTested{
+                path: try c.engine_path_narrowable(path),
+                test_: e,
+                by: NoteBy.Matched,
+                ..
+            },
+        )
+        tested.count = 1
+        // On x.error, a null error means x holds its value.
+        let error_of: ?ast::ExprRef = try c->engine_match_error_of(m.subject)
+        if error_of != null {
+            let object: EnginePath = try c->engine_path_of(error_of)
+            result.start = u32(c.rows.tested.len())
+            c.rows.tested->push(
+                EngineTested{
+                    path: try c.engine_path_narrowable(object),
+                    test_: e,
+                    by: NoteBy.Matched,
+                    ..
+                },
+            )
+            result.count = 1
+        }
+    }
+    let both = checked::Run<EngineTested>{ start: start, count: tested.count + result.count }
+    var bad: bool = false
+    var had_error: bool = false
+    let pair: bool = optional != null && try c->engine_null_pair(m)
+    var to_if: bool = false
+    let arm_count: usize = m.arms.len()
+    for k in 0..<arm_count {
+        let arm: ast::Arm = c.file.arena.arms.get(m.arms)[k]
+        var takes_null: bool = false
+        var takes_values: bool = false
+        var states = List<EngineMatchArm>.new()
+        var live: bool = false
+        var narrow: ?u32 = null
+        // A rejected guard is still checked for name uses, not coverage.
+        let guard: ?ast::ExprRef = arm.guard
+        if guard != null {
+            let scope: usize = c.rows.locals.rows.len()
+            try c->engine_refused_bindings(arm)
+            let guard_value: checked::ExprId!BodyError = c->engine_expr(guard, checked::BOOL)
+            try c->engine_close_scope(scope)
+            if guard_value.error != null {
+                return guard_value.error
+            }
+        }
+        for n in 0..<arm.patterns.len() {
+            let pat: ast::Pattern = c.file.arena.patterns.get(arm.patterns)[n]
+            let line: u32 = c.src.line_col(pat.start).line
+            let errors: usize = c.diags.items.len()
+            let p: EnginePatternKey
+            if try c->engine_is_null_pattern(pat) {
+                p = try c->engine_null_pattern(m, arm, n, optional != null, t)
+            } else {
+                let opt: ?EngineOptionalArmKey
+                if optional != null {
+                    opt = EngineOptionalArmKey{
+                        type: c.out.expr(optional).type,
+                        last: k + 1 == arm_count,
+                        alone: pair,
+                    }
+                } else {
+                    opt = null
+                }
+                p = try c->engine_pattern(pat, t, opt, m.subject, mut strings)
+            }
+            var values: ?checked::Values = null
+            var pat_bad: bool = false
+            var pat_null: bool = false
+            var pat_wildcard: bool = false
+            match p {
+                EnginePatternKey.Null => pat_null = true
+                EnginePatternKey.Bad => pat_bad = true
+                EnginePatternKey.Values => values = p.value
+                EnginePatternKey.Wildcard => pat_wildcard = true
+            }
+            if pat_null {
+                takes_null = true
+            } else if !pat_bad {
+                takes_values = true
+            }
+            let habit: bool = !pat_bad && c.engine_erred_since(errors)
+            if habit {
+                had_error = true
+            }
+            if habit && pair && pat_wildcard {
+                to_if = true
+            }
+            if values != null && values.min == values.max {
+                match domain {
+                    EngineDomainKey.Variants => {
+                        if arm.patterns.len() == 1 {
+                            narrow = u32(values.min.low)
+                        }
+                    }
+                    _ => {}
+                }
+                match pat.kind {
+                    ast::PatternKind.Range => {
+                        let first: ?ast::ExprRef = pat.kind.value.start
+                        if first == null {
+                            panic("expected a range start")
+                        }
+                        let one: String = try c->engine_text(first)
+                        let span: String = c.src.text[usize(pat.start)..<usize(pat.end)]
+                        try c->engine_report_edit(
+                            pat.start,
+                            "one-value-range",
+                            "`${span}` holds one value: a range in a pattern has more than one",
+                            EngineEdit{ start: pat.start, end: pat.end, text: own one, .. },
+                        )
+                        had_error = true
+                    }
+                    _ => {}
+                }
+            }
+            if values != null {
+                let added: EngineCoverageAdded = try c->engine_coverage_add(
+                    mut explicit,
+                    values,
+                    line,
+                )
+                if added.shared.len() > 0 {
+                    if !try c->engine_two_names(m, pat) {
+                        try c->engine_overlap(pat.start, added, domain, strings)
+                    }
+                    had_error = true
+                }
+            }
+            var state = EngineMatchArm.Dead
+            if pat_bad {
+                bad = true
+                live = true
+            } else if pat_null {
+                if null_line != null {
+                    c->engine_report(
+                        pat.start,
+                        "overlapping-arms",
+                        "this arm shares `null` with the arm on line ${null_line}: two explicit patterns of a `match` never share a value",
+                        "remove it",
+                    )
+                    had_error = true
+                } else {
+                    null_line = line
+                }
+                state = EngineMatchArm.Null
+            } else if wildcard != null {
+                if wildcard_arm == k {
+                    let what: String
+                    if arm.patterns.len() > 1 {
+                        what = "alternative"
+                    } else {
+                        what = "arm"
+                    }
+                    c->engine_warn(
+                        pat.start,
+                        "unreachable-arm",
+                        "this ${what} never matches: the `_` on line ${wildcard} matches every value first",
+                        "remove it, or move it before the `_` on line ${wildcard}",
+                    )
+                }
+            } else {
+                let span: checked::Values = values ?? all
+                let added: EngineCoverageAdded = try c->engine_coverage_add(mut covered, span, line)
+                if values != null && added.shared.len() > 0 {
+                    // Overlapping explicit patterns retain their values after the error.
+                    state = EngineMatchArm.Values{ value: span }
+                } else if added.new.len() == 0 {
+                    let what: String
+                    match domain {
+                        EngineDomainKey.Variants => {
+                            let named: String = try c.engine_type_named_text(domain.index)
+                            what = "list every variant of `${named}`"
+                        }
+                        _ => what = "cover every value of `${c.engine_tn(t)}`"
+                    }
+                    c->engine_warn(
+                        pat.start,
+                        "unreachable-arm",
+                        "this `_` never matches: the arms before it ${what}",
+                        "remove it",
+                    )
+                } else if pat_wildcard {
+                    state = EngineMatchArm.Wildcard
+                } else {
+                    state = EngineMatchArm.Values{ value: span }
+                }
+            }
+            // A recovered Rust Some pattern does not establish the wildcard.
+            if pat_wildcard && wildcard == null && !habit {
+                wildcard = line
+                wildcard_at = pat
+                wildcard_arm = k
+            }
+            states->push(state)
+            match state {
+                EngineMatchArm.Dead => {}
+                _ => live = true
+            }
+        }
+        alternatives->push(own states)
+        parts.reachable->push(live)
+        match domain {
+            EngineDomainKey.Variants => parts.narrows->push(narrow)
+            _ => {}
+        }
+        if optional != null {
+            let tests: ?EngineTests
+            if takes_null == takes_values {
+                tests = null
+            } else if takes_null {
+                tests = EngineTests{ some_true: result, none_true: tested, all: both, .. }
+            } else {
+                tests = EngineTests{ some_true: tested, none_true: result, all: both, .. }
+            }
+            parts.tests->push(tests)
+        }
+    }
+    for k, live in parts.reachable {
+        if !live {
+            let arm: ast::Arm = c.file.arena.arms.get(m.arms)[k]
+            c.rows.dead_arms->push(c.file.arena.patterns.get(arm.patterns)[0].start)
+        }
+    }
+    if !m.skipped && wildcard != null && wildcard_arm + 1 < arm_count {
+        let from: u32 = u32(wildcard_arm)
+        try c->engine_wildcard_last(
+            ast::Run<ast::Arm>{ start: m.arms.start + from, count: m.arms.count - from },
+        )
+        return parts
+    }
+    if bad || m.skipped {
+        return parts
+    }
+    // The wildcard never takes null.
+    let null_missing: bool = optional != null && null_line == null && !to_if
+    if wildcard == null {
+        let gaps: List<checked::Values> = try c->engine_coverage_missing(covered, all)
+        if gaps.len() > 0 {
+            try c->engine_incomplete(e, domain, gaps, null_missing, strings)
+            return parts
+        }
+    }
+    if null_missing {
+        let arm: ast::Arm = c.file.arena.arms.get(m.arms)[wildcard_arm]
+        let opt: ?checked::ExprId = optional
+        if opt == null {
+            panic("expected an optional match subject")
+        }
+        let opt_type: checked::Type = c.out.expr(opt).type
+        try c->engine_missing_null(e, wildcard_at, arm, text, opt_type)
+        return parts
+    }
+    if had_error {
+        return parts
+    }
+    if optional != null && wildcard != null && arm_count == 2 && wildcard_arm == 1 {
+        let yes: ast::Run<ast::Pattern> = c.file.arena.arms.get(m.arms)[0].patterns
+        let no: ast::Run<ast::Pattern> = c.file.arena.arms.get(m.arms)[1].patterns
+        if yes.len() == 1 && no.len() == 1 {
+            let pat: ast::Pattern = c.file.arena.patterns.get(yes)[0]
+            if try c->engine_is_null_pattern(pat) {
+                try c->engine_match_null(e)
+                return parts
+            }
+        }
+    }
+    var bytes = List<String>.new()
+    for k in 0..<strings.len() {
+        bytes->push(mem::replace(mut strings[k].bytes, ""))
+    }
+    parts.checked = EngineMatchHeadKey{
+        subject: subject,
+        alternatives: own alternatives,
+        strings: own bytes,
+        optional: optional,
+    }
+    return parts
+}
+
+// zig: tables.zig:Iface.functions
+fn (c: mut Engine)->engine_interface_method_count(_: u32) usize!BodyError {
+    return c->unported("zig:tables.zig:Iface.functions")
 }
 
 // zig: match.zig:matchable
@@ -995,6 +1500,7 @@ pub fn (c: mut Engine)->engine_overlap(
     _: u32,
     _: EngineCoverageAdded,
     _: EngineDomainKey,
+    _: List<EngineMatchStringKey>,
 ) !BodyError {
     return c->unported("zig:match.zig:overlap")
 }
@@ -1026,8 +1532,9 @@ pub fn (c: mut Engine)->engine_arm_lines(_: checked::Run<u32>) String!BodyError 
 pub fn (c: mut Engine)->engine_incomplete(
     _: ast::ExprRef,
     _: EngineDomainKey,
-    _: checked::Run<checked::Values>,
+    _: List<checked::Values>,
     _: bool,
+    _: List<EngineMatchStringKey>,
 ) !BodyError {
     return c->unported("zig:match.zig:incomplete")
 }
@@ -1043,7 +1550,7 @@ pub fn (c: mut Engine)->engine_pattern(
     _: checked::Type,
     _: ?EngineOptionalArmKey,
     _: ast::ExprRef,
-    _: List<EngineMatchStringKey>,
+    _: mut List<EngineMatchStringKey>,
 ) EnginePatternKey!BodyError {
     return c->unported("zig:match.zig:pattern")
 }
@@ -1256,11 +1763,105 @@ pub fn (c: mut Engine)->engine_pattern_variant(
 
 // zig: match.zig:variantOf
 pub fn (c: mut Engine)->engine_variant_of(
-    _: u32,
-    _: ast::Name,
-    _: EngineVariantUse,
+    s: u32,
+    name: ast::Name,
+    use: EngineVariantUse,
 ) ?u32!BodyError {
-    return c->unported("zig:match.zig:variantOf")
+    let word: String = name.text(c.src).clone()
+    let found: ?u32 = c.input.types.row(s).record_variant(word)
+    if found != null {
+        return found
+    }
+    if try c->engine_habits_flags_variant_habit(s, name, use) {
+        return null
+    }
+    if try c->engine_stdin_variant_habit(EngineStdinVariantHabitArg1Key{ index: s }, name) {
+        return null
+    }
+    if try c->engine_variant_habit(EngineVariantHabitArg1Key{ index: s }, name) {
+        return null
+    }
+    if try c->engine_signature_variant(EngineSignatureVariantArg1Key{ index: s }, name) {
+        return null
+    }
+    let info: TypeRow = c.input.types.row(s)
+    let in_std: bool = info.src.in_std()
+    let if_exists: bool = in_std && info.name == "fs::IfExists"
+    if if_exists {
+        if word == "Read" {
+            c->engine_report(
+                name.start,
+                "unknown-variant",
+                "`fs::IfExists` has no variant `Read`: a file to read is an `fs::FileReader`, and `fs::IfExists` says what opening an `fs::FileWriter` does with a file already there",
+                "write `fs::FileReader.open(path, io)`",
+            )
+            return null
+        } else if word == "Replace" || word == "Atomic" {
+            c->engine_report(
+                name.start,
+                "unknown-variant",
+                "`fs::IfExists` has no variant `${word}`: a file replaced whole, which a reader sees old or new and never a part of, after a crash too, is written through an `fs::Draft`, which has no `fs::IfExists`; `Truncate` empties the file as it opens it, for one written as it goes",
+                "open `fs::Draft.open(path, io)` in place of the `fs::FileWriter`, written as it is, then `try (own draft).finish(io)`; or write `fs::IfExists.Truncate`",
+            )
+            return null
+        } else if word == "New" {
+            c->engine_report(
+                name.start,
+                "unknown-variant",
+                "`fs::IfExists` has no variant `New`: the open that fails when a file is already there is `Fail`",
+                "write `fs::IfExists.Fail`",
+            )
+            return null
+        }
+    }
+    if in_std && info.name == "std::Signal" {
+        let signal: ?String = try c->engine_signal_named(word)
+        if signal != null {
+            c->engine_report(
+                name.start,
+                "unknown-variant",
+                "`std::Signal` has no variant `${word}`: a variant is named for what the signal means, not by its name in C",
+                "write `std::Signal.${signal}`",
+            )
+            return null
+        }
+    }
+    var near: Nearest = Nearest.of(word)
+    var k: usize = 0
+    for {
+        let variants: ?List<Variant> = c.input.types.row(s).variants
+        if variants == null {
+            panic("expected enum variants")
+        }
+        if k == variants.len() {
+            break
+        }
+        let candidate: String = variants[k].name.text.clone()
+        let named: String = try c->engine_record_named(EngineRecordKey{ index: s, variant: u32(k) })
+        near->add(candidate, named)
+        k += 1
+    }
+    var fix: ?String = near.fix()
+    let why: String
+    if if_exists {
+        why = ": each variant says what opening an `fs::FileWriter` does with a file already there"
+        if fix == null {
+            fix = "write `fs::IfExists.Truncate` to empty a file already there, `fs::IfExists.Append` to write at its end, or `fs::IfExists.Fail` to refuse it"
+        }
+    } else {
+        why = ""
+        if fix == null {
+            fix = try c->engine_variant_list(checked::Type.of_named(s))
+        }
+    }
+    let named: String = try c.engine_type_named_text(s)
+    c->engine_report(
+        name.start,
+        "unknown-variant",
+        "`${named}` has no variant `${word}`${why}",
+        own fix,
+    )
+    return null
 }
 
 // zig: match.zig:variantList
@@ -1344,9 +1945,13 @@ struct EngineCoverage {
     pieces: List<EngineCoveragePiece> = List<EngineCoveragePiece>.new(),
 }
 
-// Domain
-struct EngineDomainKey {
-    index: u32,
+// Domain. The Strings arm borrows the current spelling list at each call.
+enum EngineDomainKey {
+    Number,
+    Variants {
+        index: u32,
+    },
+    Strings,
 }
 
 // Head
@@ -1367,21 +1972,34 @@ struct EngineLinesKey {
 
 // MatchHead
 struct EngineMatchHeadKey {
-    index: u32,
+    subject: checked::ExprId,
+    alternatives: List<List<EngineMatchArm>>,
+    strings: List<String>,
+    optional: ?checked::ExprId,
+}
+
+enum EngineMatchArm {
+    Values {
+        value: checked::Values,
+    },
+    Wildcard,
+    Null,
+    Dead,
 }
 
 // MatchParts
 struct EngineMatchPartsKey {
-    checked: ?EngineMatchHeadKey,
-    reachable: List<bool>,
+    checked: ?EngineMatchHeadKey = null,
+    reachable: List<bool> = List<bool>.new(),
     habit: bool = false,
-    tests: List<?EngineTests>,
-    narrows: List<?u32>,
+    tests: List<?EngineTests> = List<?EngineTests>.new(),
+    narrows: List<?u32> = List<?u32>.new(),
 }
 
 // MatchString
 struct EngineMatchStringKey {
-    index: u32,
+    bytes: String,
+    written: String,
 }
 
 // OkErr
@@ -1391,12 +2009,19 @@ struct EngineOkErrKey {
 
 // OptionalArm
 struct EngineOptionalArmKey {
-    index: u32,
+    type: checked::Type,
+    last: bool,
+    alone: bool,
 }
 
 // Pattern
-struct EnginePatternKey {
-    index: u32,
+enum EnginePatternKey {
+    Values {
+        value: checked::Values,
+    },
+    Wildcard,
+    Null,
+    Bad,
 }
 
 struct EngineCoveragePiece {
@@ -1405,8 +2030,10 @@ struct EngineCoveragePiece {
 }
 
 // Removed
-struct EngineRemovedKey {
-    index: u32,
+enum EngineRemovedKey implements std::Equality {
+    None,
+    CheckArms,
+    SkipArms,
 }
 
 // struct { from: u32, to: u32, note: ?u32 }

@@ -363,18 +363,88 @@ pub fn (c: mut Engine)->engine_binding_type(
 }
 
 // zig: branch_let.zig:Proof.block
-pub fn (c: mut Engine)->engine_proof_block(_: usize, _: ast::Block, _: Settled) ?Settled!BodyError {
-    return c->unported("zig:branch_let.zig:Proof.block")
+pub fn (c: mut Engine)->engine_proof_block(
+    proof: usize,
+    block: ast::Block,
+    incoming: Settled,
+) ?Settled!BodyError {
+    var state: Settled = incoming
+    for k in 0..<block.stmts.count {
+        let stmt = ast::Ref<ast::Stmt>{ index: block.stmts.start + k }
+        let next: ?Settled = try c->engine_proof_statement(proof, stmt, state)
+        if next == null {
+            return null
+        }
+        state = next
+        if state == Settled.Leaves {
+            break
+        }
+    }
+    return state
 }
 
 // zig: branch_let.zig:Proof.arms
 pub fn (c: mut Engine)->engine_proof_arms(
-    _: usize,
-    _: ast::Choice,
-    _: Settled,
-    _: bool,
+    proof: usize,
+    choice: ast::Choice,
+    incoming: Settled,
+    include_missing: bool,
 ) ?Settled!BodyError {
-    return c->unported("zig:branch_let.zig:Proof.arms")
+    let kind: ast::ExprKind = c.file.arena.expr(choice_expr(choice)).kind
+    match kind {
+        ast::ExprKind.Match => {
+            if (
+                kind.value.skipped
+                || !(try c.engine_proof_read(proof, kind.value.subject, incoming))
+            ) {
+                return null
+            }
+        }
+        _ => {}
+    }
+    var out: Settled = Settled.Leaves
+    if include_missing && !choice.complete(c.file.arena) {
+        out = incoming
+    }
+    let dead: checked::Run<u32> = c.rows.proofs.rows[proof].dead_arms
+    for k in 0..<choice.len(c.file.arena) {
+        let arena: ast::Arena = c.file.arena
+        match kind {
+            ast::ExprKind.If => {
+                let branches: []ast::Branch = arena.branches.get(kind.value.branches)
+                if (
+                    k < branches.len()
+                    && !(try c.engine_proof_read(proof, branches[k].cond, incoming))
+                ) {
+                    return null
+                }
+            }
+            ast::ExprKind.Match => {
+                let arm: ast::Arm = arena.arms.get(kind.value.arms)[k]
+                let first: u32 = arena.patterns.get(arm.patterns)[0].start
+                if contains(
+                    c.rows.dead_arms[usize(dead.start)..<usize(dead.start + dead.count)],
+                    first,
+                ) {
+                    continue
+                }
+            }
+            _ => panic("expected if or match expression")
+        }
+        let block: ast::Block = choice.block(k, arena)
+        let arm: ?Settled = try c->engine_proof_block(proof, block, incoming)
+        if arm == null {
+            return null
+        }
+        if arm != Settled.Leaves {
+            if out == Settled.Leaves || out == arm {
+                out = arm
+            } else {
+                out = Settled.Mixed
+            }
+        }
+    }
+    return out
 }
 
 // zig: branch_let.zig:Proof.read
