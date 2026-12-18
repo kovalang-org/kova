@@ -1,0 +1,87 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::std_assets
+import kova_selfhost::diag
+
+// zig: declarations.zig:Resolver.constType
+pub fn (c: mut Engine)->engine_const_type(_: u32) !BodyError {
+    return c->unported("zig:declarations.zig:Resolver.constType")
+}
+
+// zig: exprs.zig:constRead
+pub fn (c: mut Engine)->engine_const_read(e: ast::ExprRef, k: u32) checked::ExprId!BodyError {
+    let at: u32 = c.file.arena.expr(e).start
+    let text: String = c.engine_source(e)
+    return try c->constant_named(at, text, k)
+}
+
+fn (c: mut Engine)->constant_named(at: u32, name: String, k: u32) checked::ExprId!BodyError {
+    let ct: ConstantRow = try c.input.constant_at(k)
+    if !(try c.engine_const_visible(k)) {
+        let file: String
+        match ct.access.src {
+            SourceRef.File => file = c.input.source_files[usize(ct.access.src.index)].clone()
+            SourceRef.Std => {
+                let prefix: ?Prefix = c.input.types.installed()
+                if prefix == null || usize(ct.access.src.index) >= prefix.std_files().len() {
+                    return BodyError.PrefixDamage
+                }
+                file = prefix.std_files().at(usize(ct.access.src.index)).name.clone()
+            }
+            _ => return BodyError.PrefixDamage
+        }
+        c->engine_report(
+            at,
+            "test-only",
+            "`${name}` is declared in the test file ${file}, and an ordinary file can't use what a test file declares",
+            "move `${name}` to an ordinary file of the module",
+        )
+        return c->engine_err_expr()
+    }
+    if c.input.consts.resolving {
+        try c->engine_const_type(k)
+    }
+    if c.input.consts.stack.len() != 0 || ct.state != ConstState.Checked {
+        return c->unported("zig:declarations.zig:checkConstant")
+    }
+    c.rows.consts->push(k)
+    if ct.type == checked::ERR {
+        return c->engine_err_expr()
+    }
+    let empty: ?u32 = ct.empty_at
+    if empty != null {
+        let fields: checked::ExprRun = empty_list_fields(mut c.out, c.input.types, ct.type)
+        let loc: checked::Loc
+        match ct.access.src {
+            SourceRef.File => {
+                let src: diag::Source = c.input.units[usize(ct.access.src.index)].src
+                let lc: diag::LineCol = src.line_col(empty)
+                loc = checked::Loc{ file: c.out->intern(src.name), line: lc.line, col: lc.col, .. }
+            }
+            _ => return BodyError.PrefixDamage
+        }
+        return constant_struct(mut c.out, ct.type, fields, loc)
+    }
+    let root: ?u32 = ct.value
+    if root == null {
+        return c->unported("zig:exprs.zig:constant")
+    }
+    if k >= c.input.consts.frozen {
+        return c.input.consts.values.literal(mut c.out, root)
+    }
+    let prefix: ?Prefix = c.input.types.installed()
+    if prefix == null {
+        return BodyError.PrefixDamage
+    }
+    var values = Constants{ .. }
+    let part: ?u32 = values->installed_part(
+        c.input.types,
+        prefix.section(std_assets::PrefixSection.Objects),
+        root,
+        ct.type,
+    )
+    if part == null {
+        return c->unported("zig:exprs.zig:constant")
+    }
+    return values.literal(mut c.out, part)
+}

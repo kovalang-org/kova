@@ -1,0 +1,502 @@
+//! Type queries of the recursive walk over the shared declaration rows.
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+enum EngineNameDiagnostics implements std::Equality {
+    All,
+    ImportReported,
+    Speculative,
+}
+
+struct EngineResolveOptions {
+    hole: ?u64 = null,
+    remember_spelling: bool = true,
+    name_diagnostics: EngineNameDiagnostics = EngineNameDiagnostics.All,
+}
+
+// zig: written_types.zig:resolveLocalType
+pub fn (c: mut Engine)->resolve_local_type(
+    written: ast::Name,
+    options: EngineResolveOptions,
+) checked::Type!BodyError {
+    let text: String = written.text(c.src)
+    if text.contains("c::") {
+        return c->unported("zig:c_names.zig:written")
+    }
+    if reader_gap(text) != null {
+        return c->unported("zig:written_types.zig:selfType")
+    }
+    if c.local_names == null {
+        c.local_names = c.input.body_names(c.src)
+    }
+    let reader = WrittenType{ text: text.clone(), start: written.start, at: TypeAt.Local, file: 0 }
+    let first: usize = c.diags.items.len()
+    let lines: usize = engine_lines(c.diags)
+    let scope: List<Scoped> = c.input.type_scope()
+    let t: checked::Type
+    if options.hole == null {
+        t = reader.resolve(c.src, scope, mut c.local_names, mut c.input.types, mut c.diags)
+    } else {
+        t = reader.resolve_over(
+            options.hole,
+            c.src,
+            scope,
+            mut c.local_names,
+            mut c.input.types,
+            mut c.diags,
+        )
+    }
+    if c.input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    for at in first..<c.diags.items.len() {
+        if c.diags.items[at].name == "not-built" {
+            return c->unported("zig:written_types.zig:lengthOf")
+        }
+        if c.diags.items[at].name == "unknown-type" {
+            if options.name_diagnostics == EngineNameDiagnostics.Speculative {
+                c.diags.items->keep_first(first)
+                if c.diags.captured_lines != null {
+                    c.diags.captured_lines->keep_first(lines)
+                }
+                return checked::ERR
+            }
+            if text.contains("::") {
+                return c->unported("zig:written_types.zig:moduleType")
+            }
+        }
+    }
+    if t != checked::ERR {
+        if c.input.unseen_in(c.src, t) != null {
+            return c->unported("zig:written_types.zig:useType")
+        }
+        if (
+            c.input.types.array_item(t.base()) != null
+            && c.input.types.layouts().of(t).size >= MAX_SIZE
+        ) {
+            return c->unported("zig:written_types.zig:withArgs")
+        }
+        if options.remember_spelling && c.input.alias_targets.len() != 0 {
+            var named: ?EngineNamedDecl = null
+            try c.input.named_declaration(c.local_names, text, mut named)
+            if named != null && named.alias {
+                c.rows.spellings->push(EngineEntry<u32>{ key: written.start, value: named.index })
+            }
+        }
+        let i: ?u32 = t.base().named_index()
+        if i != null {
+            c.rows.types->push(i)
+        }
+    }
+    return t
+}
+
+// zig: written_types.zig:spelledIn
+fn (c: Engine).spelled_in(r: TypeRow) String {
+    if c.src.root || c.src.in_std || !c.input.sees_module(c.src, r.src) {
+        return r.name.clone()
+    }
+    let prefix: String = "${last_name(c.src.module)}::"
+    if r.name.len() > prefix.len() && r.name.starts_with(prefix) {
+        return r.name[prefix.len()..].clone()
+    }
+    return r.name.clone()
+}
+
+// zig: types.zig:typeArgsText
+fn (c: Engine).engine_args_text(args: []checked::Type) String {
+    var text: String = ""
+    for i, arg in args {
+        if i > 0 {
+            text->append(", ")
+        }
+        text->append(c.type_name_in(arg))
+    }
+    return text
+}
+
+// zig: types.zig:instanceName
+fn (c: Engine).engine_instance_name(d: TypeRow, args: []checked::Type) String {
+    let shape: ?FuncShape = d.func
+    if shape != null {
+        var name: String = "fn("
+        for i, mode in shape.modes {
+            if i > 0 {
+                name->append(", ")
+            }
+            name->append(mode.word())
+            name->append(c.type_name_in(args[i]))
+        }
+        name->append(")")
+        if shape.ret {
+            name->append(" ${c.type_name_in(args[shape.modes.len()])}")
+        }
+        return name
+    }
+    if d.pointer {
+        if args[0] == checked::VOID {
+            return "AnyPtr"
+        }
+        return "Ptr<${c.type_name_in(args[0])}>"
+    }
+    if d.name == SLICE_DECL {
+        return "[]${c.type_name_in(args[0])}"
+    }
+    if d.array != null {
+        return "[${d.array}]${c.type_name_in(args[0])}"
+    }
+    return "${c.spelled_in(d)}<${c.engine_args_text(args)}>"
+}
+
+// zig: types.zig:typeNameIn
+fn (c: Engine).type_name_in(t: checked::Type) String {
+    let b: checked::Type = t.base()
+    let i: ?u32 = b.named_index()
+    let text: String
+    if i != null {
+        let callable: ?String = c.input.types.c_function_name(t)
+        if callable != null {
+            return callable
+        }
+        let r: TypeRow = c.input.types.row(i)
+        let g: ?u32 = r.generic
+        if g == i && r.name == SLICE_DECL {
+            text = "[]${c.engine_args_text(r.args)}"
+        } else if g == i && r.array != null {
+            text = "${r.name}${c.engine_args_text(r.args)}"
+        } else if g == i {
+            text = "${c.spelled_in(r)}<${c.engine_args_text(r.args)}>"
+        } else {
+            text = c.engine_named_in(r)
+        }
+    } else if b.is_union() {
+        let v: checked::Type = b.union_value()
+        let err: String = c.spelled_in(c.input.types.row(b.union_error().named_index() ?? 0))
+        var result: String = "!${err}"
+        if v != checked::VOID {
+            result = "${c.type_name_in(v)}!${err}"
+        }
+        if t.is_optional() {
+            text = "(${result})"
+        } else {
+            text = own result
+        }
+    } else {
+        return c.input.types.type_name(t)
+    }
+    var out: String = ""
+    for _ in 0..<t.depth() {
+        out->append("?")
+    }
+    out->append(text)
+    return out
+}
+
+// zig: types.zig:satisfies
+fn (types: TypeStore).satisfies(t: checked::Type, to: u32) Has {
+    return types.satisfies_but(t, to, [])
+}
+
+// zig: types.zig:satisfiesBut
+fn (types: TypeStore).satisfies_but(t: checked::Type, to: u32, met: []checked::Type) Has {
+    let target: TypeRow = types.row(to)
+    if target.name == "std::Format" || target.name == "std::AnyThread" {
+        return has_of(
+            t != checked::ERR
+            && !t.is_union()
+            && types.iface_in(t) == null
+            && (target.name == "std::Format" || types.task_thread_bound(t) == null),
+        )
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        // Built-in implementation lines are not part of a type row.
+        if (
+            t != checked::ERR
+            && (target.name == "serde::Serialize" || target.name == "serde::Deserialize")
+        ) {
+            return Has.Unknown
+        }
+        return Has.No
+    }
+    let r: TypeRow = types.row(i)
+    if r.iface != null {
+        return Has.No
+    }
+    if target.name == "std::Error" {
+        return has_of(r.is_error)
+    }
+    if r.param {
+        for p in met {
+            if p == t {
+                return Has.Yes
+            }
+        }
+        for k in r.constraints {
+            if types.reaches(k, to) {
+                return Has.Yes
+            }
+        }
+        return Has.No
+    }
+    let d: TypeRow = types.row(r.decl(i))
+    var answer: Has = Has.No
+    for k in d.implemented {
+        if !types.reaches(k, to) {
+            continue
+        }
+        var ok: Has = Has.Yes
+        for cond in d.conditions {
+            if cond.on != Target.Iface{ index: k } || usize(cond.parameter) >= r.args.len() {
+                continue
+            }
+            let arg: checked::Type = r.args[usize(cond.parameter)]
+            let bound: Target = cond.bound
+            match bound {
+                Target.Iface => ok = ok.and(types.satisfies_but(arg, bound.index, met))
+                Target.Std => ok = ok.and(types.meets(arg, bound))
+            }
+        }
+        if ok == Has.Yes {
+            return Has.Yes
+        }
+        if ok == Has.Unknown {
+            answer = Has.Unknown
+        }
+    }
+    return answer
+}
+
+// zig: types.zig:firstParam
+pub fn (c: Engine).engine_first_param(t: checked::Type) ?checked::Type!BodyError {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let p: ?checked::Type = try c.engine_first_param(b.union_value())
+        if p != null {
+            return p
+        }
+        return try c.engine_first_param(b.union_error())
+    }
+    let r: ?TypeRow = c.input.types.at(b)
+    if r == null {
+        return null
+    }
+    if r.param {
+        return b
+    }
+    if r.open {
+        for a in r.args {
+            let p: ?checked::Type = try c.engine_first_param(a)
+            if p != null {
+                return p
+            }
+        }
+    }
+    return null
+}
+
+// zig: types.zig:itemsOf
+pub fn (c: Engine).engine_run_items_of(t: checked::Type) ?checked::Type {
+    return c.input.types.equality_run_item(t)
+}
+
+// zig: types.zig:slice
+pub fn (c: mut Engine)->engine_slice(item: checked::Type) checked::Type!BodyError {
+    return c.input.types->slice(item)
+}
+
+// zig: types.zig:setOf
+pub fn (c: Engine).engine_set_item(t: checked::Type) ?checked::Type {
+    let r: ?TypeRow = c.input.types.at(t)
+    if r == null || r.param || r.generic == null || c.input.types.row(r.generic).name != "Set" {
+        return null
+    }
+    return r.args[0]
+}
+
+// zig: types.zig:namedIn
+fn (c: Engine).engine_named_in(r: TypeRow) String {
+    let g: ?u32 = r.generic
+    if g != null && !same_types(c.input.types.row(g).args, r.args) {
+        return c.engine_instance_name(c.input.types.row(g), r.args)
+    }
+    return c.spelled_in(r)
+}
+
+pub fn (c: Engine).engine_type_named_text(i: u32) String!BodyError {
+    return c.engine_named_in(c.input.types.row(i))
+}
+
+struct EngineOperandSlot {
+    format: bool,
+    count: usize,
+    result: ?checked::Type,
+    short: checked::Text,
+}
+
+pub fn (c: Engine).engine_operator_slot(
+    op: ast::Operator,
+    left: checked::Type,
+    right: checked::Type,
+) ?u32!BodyError {
+    let found: ?usize = c.input.types.find_operator(c.input.operators, op, left, right)
+    if found != null {
+        return c.input.operators[found].callee.slot
+    }
+    let prefix: ?Prefix = c.input.types.installed()
+    if prefix == null {
+        return null
+    }
+    let l: checked::Type = c.input.types.operator_bare(left)
+    let r: checked::Type = c.input.types.operator_right_key(right)
+    let slot: ?u32!RowError = prefix.operator_slot(operator_key_tag(op), l, r)
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    return slot
+}
+
+// zig: types.zig:unequal
+pub fn (c: mut Engine)->engine_unequal(t: checked::Type) ?checked::Type!BodyError {
+    return try c->engine_unequal_but(t, [])
+}
+
+// zig: types.zig:ordered
+pub fn (c: mut Engine)->engine_ordered(_: checked::Type) bool!BodyError {
+    return c->unported("zig:types.zig:ordered")
+}
+
+// zig: interfaces.zig:conditionWhy
+pub fn (c: mut Engine)->engine_equality_lack(_: checked::Type) ?String!BodyError {
+    return c->unported("zig:interfaces.zig:conditionWhy")
+}
+
+// zig: interfaces.zig:equalityFix
+pub fn (c: mut Engine)->engine_equality_fix(_: checked::Type) String!BodyError {
+    return c->unported("zig:interfaces.zig:equalityFix")
+}
+
+// zig: interfaces.zig:orderFix
+pub fn (c: mut Engine)->engine_order_fix(_: u32) String!BodyError {
+    return c->unported("zig:interfaces.zig:orderFix")
+}
+
+// zig: types.zig:iface
+pub fn (c: mut Engine)->engine_operand_slots(_: checked::Type) List<EngineOperandSlot>!BodyError {
+    return c->unported("zig:types.zig:iface")
+}
+
+// zig: types.zig:firstUnbound
+pub fn (c: mut Engine)->engine_first_unbound(
+    _: checked::Run<checked::Type>,
+    _: checked::Run<?checked::Type>,
+    _: checked::Type,
+) ?checked::Type!BodyError {
+    return c->unported("zig:types.zig:firstUnbound")
+}
+
+struct EnginePointerArgText {
+    message: String,
+    fix: String,
+}
+
+// zig: types.zig:pointerArgText
+pub fn (c: mut Engine)->engine_pointer_arg_text(
+    _: EnginePointerInstance,
+    _: String,
+) EnginePointerArgText!BodyError {
+    return c->unported("zig:types.zig:pointerArgText")
+}
+
+// zig: types.zig:walkIface
+pub fn (c: mut Engine)->engine_walk_iface(_: u32) bool!BodyError {
+    return c->unported("zig:types.zig:walkIface")
+}
+
+// zig: types.zig:cloneBlocker
+pub fn (c: mut Engine)->engine_types_clone_blocker(
+    _: checked::Type,
+    _: []checked::Type,
+) ?EngineCloneBlocker!BodyError {
+    return c->unported("zig:types.zig:cloneBlocker")
+}
+
+// zig: types.zig:mapOf
+pub fn (c: mut Engine)->engine_map_of(_: checked::Type) ?EngineTypesMapOfKey!BodyError {
+    return c->unported("zig:types.zig:mapOf")
+}
+
+// zig: types.zig:unequalBut
+pub fn (c: mut Engine)->engine_unequal_but(
+    t: checked::Type,
+    met: []checked::Type,
+) ?checked::Type!BodyError {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_lanes() {
+        return b
+    }
+    if b.is_union() {
+        let value: ?checked::Type = try c->engine_unequal_but(b.union_value(), met)
+        if value != null {
+            return value
+        }
+        return try c->engine_unequal_but(b.union_error(), met)
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.param {
+        if (info.std_ifaces & EQUALITY_IFACE) != 0 {
+            return null
+        }
+        for ty in met {
+            if ty == b {
+                return null
+            }
+        }
+        return b
+    }
+    if info.iface != null {
+        return b
+    }
+    if info.pointer {
+        if info.generic != i && (try c->engine_function(info.args[0])) != null {
+            return b
+        }
+        return null
+    }
+    if info.array != null && info.generic != i {
+        return try c->engine_unequal_but(info.args[0], met)
+    }
+    let d: TypeRow = c.input.types.row(info.decl(i))
+    if (d.std_ifaces & EQUALITY_IFACE) == 0 {
+        return b
+    }
+    let u: ?EngineUnmet = try c->engine_unmet_condition(i, Target.Std{ tag: EQ_TAG }, met)
+    if u != null {
+        return u.blocker
+    }
+    return null
+}
+
+// zig: types.zig:unmetCondition
+pub fn (c: mut Engine)->engine_unmet_condition(
+    _: u32,
+    _: Target,
+    _: []checked::Type,
+) ?EngineUnmet!BodyError {
+    return c->unported("zig:types.zig:unmetCondition")
+}
+
+struct EngineUnmet {
+    blocker: checked::Type,
+}

@@ -211,3 +211,8 @@ bool kova_host_stack_low(void);
 // after the callback finishes, or an errno if it could not start. Never retry here.
 typedef void (*kova_host_resume)(void *state, const void *options, void *result);
 int32_t kova_host_fresh_stack(kova_host_resume resume, void *state, const void *options, void *result);
+
+// Written type resolution borrows four mutable stores alongside its source and call.
+typedef void (*kova_written_resume)(void *, const void *, void *, void *, void *, void *);
+int32_t kova_host_fresh_written(kova_written_resume resume, void *reader, const void *source,
+                                void *names, void *store, void *diags, void *call);

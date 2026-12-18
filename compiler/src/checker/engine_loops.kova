@@ -1,0 +1,881 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+// zig: loops.zig:LiteralLoop.hold
+pub fn (c: mut Engine)->engine_literal_loop_hold(
+    _: EngineLiteralLoopKey,
+    _: ast::ExprRef,
+    _: checked::Type,
+) !BodyError {
+    return c->unported("zig:loops.zig:LiteralLoop.hold")
+}
+
+// zig: loops.zig:literalValue
+pub fn (c: mut Engine)->engine_literal_value(_: ast::ExprRef) ?checked::Int128!BodyError {
+    return c->unported("zig:loops.zig:literalValue")
+}
+
+// zig: loops.zig:loopStart
+pub fn (c: mut Engine)->engine_loop_start(
+    at: u32,
+    exits: checked::Id<EngineBranches>,
+    is_range: bool,
+    plan: EnginePlan,
+) !BodyError {
+    let depth = u32(c.rows.loops.rows.len() + 1)
+    var ended = List<u32>.new()
+    var none = List<u32>.new()
+    let item: ?[2]u32 = c.ctx.fresh
+    let fresh: ?u32
+    if item != null && item[0] == at {
+        fresh = item[1]
+    } else {
+        fresh = null
+    }
+    for i in 0..<u32(c.rows.locals.rows.len()) {
+        if fresh == i {
+            continue
+        }
+        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+        var flow: EngineFlow = c.flow_at(i, null)
+        if (
+            !l.hidden
+            && !l.caller_param()
+            && flow.pending == null
+            && (c.input.types.moves(l.type) || l.holds.count > 0 || l.group != null)
+        ) {
+            flow.pending = depth
+            c->put_flow_at(i, null, flow)
+        }
+        if !l.writer || l.hidden || !flow.gone || c.ctx.dead {
+            continue
+        }
+        if l.wraps > 0 && flow.moved == null && flow.unset == null {
+            none->push(i)
+        } else {
+            ended->push(i)
+        }
+    }
+    let locals: usize
+    if fresh != null {
+        locals = usize(fresh)
+    } else {
+        locals = c.rows.locals.rows.len()
+    }
+    c.rows.loops.rows->push(
+        EngineLoop{
+            depth: depth,
+            at: at,
+            changes: c.rows.change_log.len(),
+            locals: locals,
+            uses: c.rows.pending_uses.rows.len(),
+            exits: usize(exits.index),
+            is_range: is_range,
+            passes: plan.passes,
+            ended: c.out->add_words(ended),
+            none: c.out->add_words(none),
+            ..
+        },
+    )
+}
+
+// zig: loops.zig:loopEnd
+pub fn (c: mut Engine)->engine_loop_end(exit: ?EngineState, plan: mut EnginePlan) !BodyError {
+    let last: ?EngineLoop = c.rows.loops.rows->pop()
+    if last == null {
+        panic("loop end without header")
+    }
+    let loop_: EngineLoop = last
+    try c->engine_loop_borrows(loop_)
+    let saved: EngineState = try c->engine_save()
+    let back: EngineState = try c->engine_join_states(loop_.continues, saved)
+    if loop_.receive_drain != null {
+        try c->engine_drain_end(loop_.receive_drain, back)
+    }
+    if !back.dead {
+        for j in 0..<loop_.ended.count {
+            let i: u32 = c.out.word_run(loop_.ended)[usize(j)]
+            let f: EngineFlow = c.flow_at(i, back.flows)
+            if f.gone {
+                continue
+            }
+            var live: u32 = 0xffffffff
+            for pass in c.rows.passes[loop_.passes..] {
+                let notes: []EngineNote = (
+                    c.rows.narrowed[usize(pass.notes.start)..<usize(pass.notes.end())]
+                )
+                let n: u32 = try c.engine_live_count(notes, EnginePath{ local: i, .. })
+                if n < live {
+                    live = n
+                }
+            }
+            try c->engine_report_unfinished(
+                i,
+                f.given ?? loop_.at,
+                EngineWriterExit.NextPass,
+                f,
+                live,
+            )
+        }
+        for i in c.out.word_run(loop_.none) {
+            if !c.flow_at(i, back.flows).gone {
+                plan.held->push(i)
+            }
+        }
+        for i in 0..<back.flows.count {
+            if usize(i) >= loop_.locals {
+                break
+            }
+            let f: EngineFlow = c.flow_at(i, back.flows)
+            for j in f.changed.start..<f.changed.end() {
+                let ch: EngineChange = c.rows.flow_changes[usize(j)]
+                for k in loop_.uses..<c.rows.pending_uses.rows.len() {
+                    let u: EnginePendingUse = c.rows.pending_uses.rows[k]
+                    if (
+                        u.local != i
+                        || u.depth > loop_.depth
+                        || (u.assign && !c.engine_writable(c.rows.locals.rows[usize(i)]))
+                    ) {
+                        continue
+                    }
+                    try c->engine_report_held(i, u.at, ch, true)
+                    break
+                }
+            }
+            let m: ?EngineMove = f.moved
+            if m == null {
+                for j in f.parts.start..<f.parts.end() {
+                    let p: EnginePartMove = c.rows.part_moves[usize(j)]
+                    for k in loop_.uses..<c.rows.pending_uses.rows.len() {
+                        let u: EnginePendingUse = c.rows.pending_uses.rows[k]
+                        if (
+                            u.local != i
+                            || u.depth > loop_.depth
+                            || !c.engine_meets(p.names, u.names, u.assign)
+                        ) {
+                            continue
+                        }
+                        let capture: ?EngineCaptureRead
+                        if u.capture {
+                            capture = EngineCaptureRead.Words
+                        } else {
+                            capture = null
+                        }
+                        try c->engine_report_part(
+                            i,
+                            u.at,
+                            p,
+                            u.names,
+                            u.assign,
+                            true,
+                            capture,
+                            f.parts,
+                        )
+                        break
+                    }
+                }
+                continue
+            }
+            for k in loop_.uses..<c.rows.pending_uses.rows.len() {
+                let u: EnginePendingUse = c.rows.pending_uses.rows[k]
+                if u.local != i || u.depth > loop_.depth {
+                    continue
+                }
+                try c->engine_report_moved(i, u.at, m, true)
+                break
+            }
+        }
+    }
+    var after: ?EngineState = null
+    if loop_.breaks != null {
+        after = try c->engine_later_breaks(loop_, loop_.breaks, back)
+    }
+    if exit != null {
+        let both: EngineState = try c->engine_join_states(after, exit)
+        after = try c->engine_join_states(both, back)
+    }
+    try c->engine_restore(
+        after ?? EngineState{ dead: true, flows: checked::Run<checked::Id<EngineFlow>>{ .. } },
+    )
+    for i in 0..<u32(c.rows.locals.rows.len()) {
+        var flow: EngineFlow = c.flow_at(i, null)
+        var changed: bool = false
+        if flow.pending != null && flow.pending >= loop_.depth {
+            flow.pending = null
+            changed = true
+        }
+        for j in flow.fresh.start..<flow.fresh.end() {
+            if c.rows.fresh[usize(j)].depth >= loop_.depth {
+                let start = u32(c.rows.fresh.len())
+                for k in flow.fresh.start..<flow.fresh.end() {
+                    var y: EngineFresh = c.rows.fresh[usize(k)]
+                    if y.depth >= loop_.depth {
+                        y.depth = loop_.depth - 1
+                    }
+                    c.rows.fresh->push(y)
+                }
+                flow.fresh.start = start
+                changed = true
+                break
+            }
+        }
+        if changed {
+            c->put_flow_at(i, null, flow)
+        }
+    }
+    var kept: usize = loop_.uses
+    for j in loop_.uses..<c.rows.pending_uses.rows.len() {
+        let u: EnginePendingUse = c.rows.pending_uses.rows[j]
+        if u.depth >= loop_.depth {
+            continue
+        }
+        c.rows.pending_uses->put(u32(kept), u)
+        kept += 1
+    }
+    c.rows.pending_uses.rows->keep_first(kept)
+}
+
+// zig: loops.zig:laterBreaks
+pub fn (c: mut Engine)->engine_later_breaks(
+    _: EngineLoop,
+    _: EngineState,
+    _: EngineState,
+) EngineState!BodyError {
+    return c->unported("zig:loops.zig:laterBreaks")
+}
+
+// zig: loops.zig:pullValue
+pub fn (c: mut Engine)->engine_pull_value(
+    _: ast::Local,
+    _: ast::ExprRef,
+    _: checked::Type,
+) checked::Type!BodyError {
+    return c->unported("zig:loops.zig:pullValue")
+}
+
+// zig: loops.zig:pullLoop
+pub fn (c: mut Engine)->engine_pull_loop(_: ast::For, _: usize) !BodyError {
+    return c->unported("zig:loops.zig:pullLoop")
+}
+
+// zig: loops.zig:leave
+pub fn (c: mut Engine)->engine_leave(_: u32, _: bool) ?checked::Stmt!BodyError {
+    return c->unported("zig:loops.zig:leave")
+}
+
+// zig: loops.zig:counterType
+pub fn (c: mut Engine)->engine_counter_type(_: u32) !BodyError {
+    return c->unported("zig:loops.zig:counterType")
+}
+
+// zig: loops.zig:forStmt
+pub fn (c: mut Engine)->engine_for_stmt(f: ast::For) ?checked::Stmt!BodyError {
+    match f.header {
+        ast::ForHeader.Cond => {
+            match c.file.arena.expr(f.header.value).kind {
+                ast::ExprKind.Bad => try c->engine_counter_type(f.start)
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let scope: usize = c.rows.locals.rows.len()
+    let outer: usize = c.ctx.block_start
+    c.ctx.block_start = scope
+    let was_header: bool = c.ctx.in_header
+    c.ctx.in_header = true
+    let result: checked::Stmt!BodyError = c->engine_for_scoped(f, scope)
+    c.ctx.in_header = was_header
+    c.ctx.block_start = outer
+    try c->engine_close_scope(scope)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_for_scoped(f: ast::For, scope: usize) checked::Stmt!BodyError {
+    let br: checked::Id<EngineBranches> = try c->engine_branches(
+        EngineAfter{ at: f.start, kind: EngineAfterKind.Loop },
+    )
+    let row: checked::Stmt
+    match f.header {
+        ast::ForHeader.Endless => {
+            let r: EngineRepeated = try c->engine_repeat(f, br, null)
+            try c->engine_pull_loop(f, scope)
+            row = checked::Stmt.Loop{ cond: null, body: r.body, body_end: null }
+        }
+        ast::ForHeader.Cond => {
+            let cond: ast::ExprRef = f.header.value
+            let inner: ast::ExprKind = c.file.arena.expr(cond.strip_parens(c.file.arena)).kind
+            match inner {
+                ast::ExprKind.Bool => {
+                    if inner.value {
+                        let start: u32 = c.file.arena.expr(cond).start
+                        c->engine_report(
+                            start,
+                            "endless-loop",
+                            "a loop that runs until a `break` has no condition, so `for true` is written `for`",
+                            "write `for {`",
+                        )
+                    }
+                }
+                _ => {}
+            }
+            let r: EngineRepeated = try c->engine_repeat(f, br, null)
+            row = checked::Stmt.Loop{ cond: r.cond, body: r.body, body_end: null }
+        }
+        ast::ForHeader.Range => {
+            let r: ast::Range = f.header.value
+            let range: checked::RangeLoop = try c->engine_range(f, r, br)
+            if !r.reversed {
+                try c->engine_pad_loop(f, r, range)
+            }
+            row = checked::Stmt.Range{ range: range }
+        }
+        ast::ForHeader.Each => {
+            let each: ?checked::Stmt = try c->engine_each(f, f.header.value, br)
+            row = each ?? checked::Stmt.Block{ stmts: checked::Run<checked::Stmt>{ .. }, end: null }
+        }
+    }
+    let loc: checked::Loc = c.engine_loc(f.body.end)
+    var result: checked::Stmt = row
+    match result {
+        checked::Stmt.Loop => result.body_end = loc
+        checked::Stmt.Range => result.range.body_end = loc
+        checked::Stmt.Each => result.each.body_end = loc
+        checked::Stmt.Iterate => result.iterate.body_end = c.out->add_loc(loc)
+        _ => {}
+    }
+    try c->engine_close_scope(scope)
+    try c->engine_branches_end(br, false)
+    return result
+}
+
+// zig: loops.zig:repeat
+pub fn (c: mut Engine)->engine_repeat(
+    f: ast::For,
+    br: checked::Id<EngineBranches>,
+    prefix: ?checked::Id<EnginePrefixPass>,
+) EngineRepeated!BodyError {
+    let notes: checked::Run<EngineNote> = try c->engine_notes_here()
+    let span: [2]u32 = [f.start, f.body.end]
+    var plan = EnginePlan{ passes: c.rows.passes.len(), .. }
+    var walks: usize = 0
+    for {
+        // A rollback consumes its type job. Open a fresh job at the same
+        // position for each walk, retaining only the monotone plan.
+        let before: EngineSnapshot = c->snapshot()
+        for x in plan.lost {
+            var n: EngineNote = c.rows.notes.rows[usize(x.index)]
+            n.ended = x.end
+            c.rows.notes->put(x.index, n)
+        }
+        for i in plan.held {
+            var flow: EngineFlow = c.flow_at(i, null)
+            flow.gone = false
+            c->put_flow_at(i, null, flow)
+        }
+        let held: usize = plan.held.len()
+        if prefix != null {
+            var pass: EnginePrefixPass = c.rows.prefixes.rows[usize(prefix.index)]
+            pass.confirmed = false
+            c.rows.prefixes->put(prefix.index, pass)
+        }
+        let walk: EngineRepeated!BodyError = c->engine_walk_loop(f, br, mut plan, prefix)
+        if walk.error != null {
+            try c->rollback(before)
+            return walk.error
+        }
+        var out: EngineRepeated = walk
+        out.before = before.locals
+        let known: usize = plan.lost.len()
+        let back = checked::Run<EnginePass>{
+            start: u32(plan.passes),
+            count: u32(c.rows.passes.len() - plan.passes),
+        }
+        let lost: !BodyError = c.engine_lost_at_start(notes, mut plan.lost, back, span)
+        if lost.error != null {
+            try c->rollback(before)
+            return lost.error
+        }
+        let settled: bool = plan.held.len() == held && plan.lost.len() == known
+        if settled || walks > usize(notes.count) + plan.held.len() + 2 {
+            c.rows.passes->keep_first(plan.passes)
+            c->commit_trial(before)
+            return out
+        }
+        try c->rollback(before)
+        walks += 1
+    }
+}
+
+// zig: loops.zig:snapshotIn
+pub fn (c: mut Engine)->engine_snapshot_in(
+    _: ?checked::Id<EngineBranches>,
+) EngineSnapshot!BodyError {
+    return c->unported("zig:loops.zig:snapshotIn")
+}
+
+// zig: loops.zig:lostAtStart
+pub fn (c: Engine).engine_lost_at_start(
+    before: checked::Run<EngineNote>,
+    lost: mut List<EnginePlanLost>,
+    back: checked::Run<EnginePass>,
+    span: [2]u32,
+) !BodyError {
+    var start = List<EngineNote>.new()
+    for n in c.rows.narrowed[usize(before.start)..<usize(before.end())] {
+        start->push(n)
+    }
+    for x in lost {
+        start[usize(x.index)].ended = x.end
+    }
+    for i, n in start {
+        if n.ended != null || n.path.local == null {
+            continue
+        }
+        if (
+            n.kind != EngineNoteKind.Narrowed
+            && n.kind != EngineNoteKind.NullHere
+            && n.kind != EngineNoteKind.Variant
+        ) {
+            continue
+        }
+        let have: u32 = try c.engine_live_count(start, n.path)
+        for j in back.start..<back.end() {
+            let p: EnginePass = c.rows.passes[usize(j)]
+            let notes: []EngineNote = c.rows.narrowed[usize(p.notes.start)..<usize(p.notes.end())]
+            let end: ?EngineEnd = notes[i].ended
+            if end == null {
+                continue
+            }
+            if (
+                n.kind == EngineNoteKind.Narrowed
+                && (try c.engine_live_count(notes, n.path)) >= have
+            ) {
+                continue
+            }
+            let where: EngineEnd = try c.engine_pass_end(end, p.via, span)
+            lost->push(EnginePlanLost{ index: u32(i), end: where })
+            break
+        }
+    }
+}
+
+// zig: loops.zig:walkLoop
+pub fn (c: mut Engine)->engine_walk_loop(
+    f: ast::For,
+    br: checked::Id<EngineBranches>,
+    plan: mut EnginePlan,
+    prefix: ?checked::Id<EnginePrefixPass>,
+) EngineRepeated!BodyError {
+    let range: bool
+    match f.header {
+        ast::ForHeader.Range, ast::ForHeader.Each => range = true
+        _ => range = false
+    }
+    try c->engine_loop_start(f.start, br, range, plan)
+    let i = u32(c.rows.loops.rows.len() - 1)
+    var loop_: EngineLoop = c.rows.loops.rows[usize(i)]
+    loop_.receive_drain = try c.engine_receive_drain_of(f)
+    c.rows.loops->put(i, loop_)
+    match f.header {
+        ast::ForHeader.Endless => {
+            let body: checked::Run<checked::Stmt> = try c->engine_loop_body(
+                f.body,
+                EngineTests{ .. },
+                null,
+                null,
+            )
+            try c->engine_loop_end(null, mut plan)
+            return EngineRepeated{ body: body, .. }
+        }
+        ast::ForHeader.Cond => {
+            let cond: ast::ExprRef = f.header.value
+            let stmt: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+            if stmt == null {
+                panic("missing loop statement")
+            }
+            let v: EngineCond = try c->engine_condition(cond, EngineTestHead.Loop{ stmt: stmt })
+            try c->engine_where_fails(br, cond, v.tests)
+            let exit: EngineState = try c->engine_save_where_fails(v.tests)
+            let body: checked::Run<checked::Stmt> = try c->engine_loop_body(
+                f.body,
+                v.tests,
+                null,
+                null,
+            )
+            try c->engine_loop_end(exit, mut plan)
+            return EngineRepeated{ cond: v.value, body: body, .. }
+        }
+        ast::ForHeader.Range, ast::ForHeader.Each => {
+            let exit: EngineState = try c->engine_save()
+            let body: checked::Run<checked::Stmt> = try c->engine_loop_body(
+                f.body,
+                EngineTests{ .. },
+                br,
+                prefix,
+            )
+            try c->engine_loop_end(exit, mut plan)
+            return EngineRepeated{ body: body, .. }
+        }
+    }
+}
+
+// zig: loops.zig:loopBody
+pub fn (c: mut Engine)->engine_loop_body(
+    b: ast::Block,
+    tests: EngineTests,
+    last: ?checked::Id<EngineBranches>,
+    prefix: ?checked::Id<EnginePrefixPass>,
+) checked::Run<checked::Stmt>!BodyError {
+    let was_header: bool = c.ctx.in_header
+    c.ctx.in_header = false
+    c.ctx.depth += 1
+    let notes: usize = c.rows.notes.rows.len()
+    let outer: usize = c.ctx.block_start
+    let result: checked::Run<checked::Stmt>!BodyError = c->engine_loop_body_scoped(
+        b,
+        tests,
+        last,
+        prefix,
+    )
+    c.ctx.block_start = outer
+    c.ctx.in_header = was_header
+    c.ctx.depth -= 1
+    c.rows.notes.rows->keep_first(notes)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_loop_body_scoped(
+    b: ast::Block,
+    tests: EngineTests,
+    last: ?checked::Id<EngineBranches>,
+    prefix: ?checked::Id<EnginePrefixPass>,
+) checked::Run<checked::Stmt>!BodyError {
+    try c->engine_enter(tests, true)
+    try c->engine_holds_none(tests, true, null)
+    let scope: usize = c.rows.locals.rows.len()
+    c.ctx.block_start = scope
+    var out = List<checked::Stmt>.new()
+    try c->engine_statements_with_prefix(b.stmts, mut out, prefix)
+    try c->engine_unfinished(scope, b.end, EngineWriterExit.End)
+    if !c.ctx.dead {
+        let notes: checked::Run<EngineNote> = try c->engine_notes_here()
+        c.rows.passes->push(EnginePass{ notes: notes, via: EngineVia.End{ at: b.end } })
+    }
+    if last != null {
+        try c->engine_exit_loop(last, EngineExitWay.Last{ at: null })
+    }
+    try c->engine_close_scope(scope)
+    return c.out->add_stmts(out)
+}
+
+// zig: loops.zig:rangeEnd
+pub fn (c: mut Engine)->engine_range_end(
+    _: ast::Range,
+    _: ?checked::Type,
+) checked::ExprId!BodyError {
+    return c->unported("zig:loops.zig:rangeEnd")
+}
+
+// zig: loops.zig:range
+pub fn (c: mut Engine)->engine_range(
+    _: ast::For,
+    _: ast::Range,
+    _: checked::Id<EngineBranches>,
+) checked::RangeLoop!BodyError {
+    return c->unported("zig:loops.zig:range")
+}
+
+// zig: loops.zig:PrefixPass.enter
+pub fn (c: mut Engine)->engine_prefix_pass_enter(
+    _: checked::Id<EnginePrefixPass>,
+    _: checked::Stmt,
+) !BodyError {
+    return c->unported("zig:loops.zig:PrefixPass.enter")
+}
+
+// zig: loops.zig:runLength
+pub fn (c: mut Engine)->engine_run_length(_: checked::ExprId) ?u32!BodyError {
+    return c->unported("zig:loops.zig:runLength")
+}
+
+// zig: loops.zig:reverseHabit
+pub fn (c: mut Engine)->engine_reverse_habit(e: ast::ExprRef, _: bool) ?ast::ExprRef!BodyError {
+    match c.file.arena.expr(e).kind {
+        ast::ExprKind.Call, ast::ExprKind.MethodCall => {
+            return c->unported("zig:loops.zig:reverseHabit")
+        }
+        _ => return null
+    }
+}
+
+// zig: loops.zig:each
+pub fn (c: mut Engine)->engine_each(
+    f: ast::For,
+    written: ast::Each,
+    br: checked::Id<EngineBranches>,
+) ?checked::Stmt!BodyError {
+    var x: ast::Each = written
+    for at in c.rows.mutable_loops {
+        if at == f.start && x.mut_ == null {
+            x.mut_ = c.file.arena.expr(x.items).start
+        }
+    }
+    let original: ast::ExprRef = x.items.strip_parens(c.file.arena)
+    x.items = (try c->engine_reverse_habit(original, x.go_range == null)) ?? x.items
+    let header: ast::ExprRef = x.items.strip_parens(c.file.arena)
+    match c.file.arena.expr(header).kind {
+        ast::ExprKind.ArrayLit => {}
+        _ => return c->unported("zig:loops.zig:each")
+    }
+    if x.mut_ != null {
+        return c->unported("zig:loops.zig:each")
+    }
+    let frozen: usize = c.rows.frozen.len()
+    let result: ?checked::Stmt!BodyError = c->each_literal(f, x, header, br)
+    c.rows.frozen->keep_first(frozen)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->each_literal(
+    f: ast::For,
+    x: ast::Each,
+    header: ast::ExprRef,
+    br: checked::Id<EngineBranches>,
+) ?checked::Stmt!BodyError {
+    let outer: ?EngineLoopForm = c.ctx.form
+    c.ctx.form = null
+    var untyped: ?EngineLiteralOut = EngineLiteralOut{ .. }
+    let first: checked::ExprId!BodyError = c->engine_loop_array_literal(
+        header,
+        EngineLiteralLoopKey{ at: f.start, array: header },
+        mut untyped,
+    )
+    c.ctx.form = outer
+    if first.error != null {
+        return first.error
+    }
+    try c->engine_path_of(header)
+    let list: checked::ExprId = try c->engine_array_slice(first)
+    if c.out.expr(list).type != checked::ERR {
+        return c->unported("zig:loops.zig:each")
+    }
+    let path: EnginePath = try c->engine_path_of(x.items)
+    try c->engine_items_within(x.items, path)
+    let names: [2]?ast::Name = [x.position, x.item]
+    for n in names {
+        if n == null || n.text(c.src) == "_" {
+            continue
+        }
+        let i: u32 = try c->engine_declare(n, checked::ERR, true, EngineDeclareKind.Local)
+        if untyped != null && n.start == x.item.start {
+            let d: ?usize = untyped.diag
+            if d != null {
+                try c->engine_literal_uses_bind(i, EngineLiteral{ diag: d, literal: header, .. })
+            }
+        }
+    }
+    try c->engine_exit_loop(br, EngineExitWay.Zero)
+    try c->engine_repeat(f, br, null)
+    return null
+}
+
+// zig: loops.zig:iterate
+pub fn (c: mut Engine)->engine_iterate(
+    _: ast::For,
+    _: ast::Each,
+    _: checked::ExprId,
+    _: checked::Id<EngineBranches>,
+) ?checked::Stmt!BodyError {
+    return c->unported("zig:loops.zig:iterate")
+}
+
+// zig: loops.zig:itemsWithin
+pub fn (c: mut Engine)->engine_items_within(
+    items: ast::ExprRef,
+    p: EnginePath,
+) checked::Run<EnginePath>!BodyError {
+    let i: ?u32 = p.local
+    if i == null {
+        return try c->engine_within_of(items)
+    }
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    if l.within.count != 0 {
+        let ws: checked::Run<EnginePath> = try c->engine_views_here(i)
+        if ws.count != 0 {
+            return ws
+        }
+    }
+    if l.lies.count != 0 {
+        return l.lies
+    }
+    var fields = List<checked::Text>.from(c.out.text_run(p.fields))
+    fields->push(c.out->intern("[]"))
+    let names: checked::Run<checked::Text> = c.out->add_text_run(fields)
+    return c->single_within(EnginePath{ local: i, fields: names, text: p.text, .. })
+}
+
+// zig: loops.zig:loopName
+pub fn (c: mut Engine)->engine_loop_name(
+    _: ast::Name,
+    _: checked::Type,
+    _: String,
+    _: EngineItemRole,
+    _: ?String,
+    _: checked::Run<EnginePath>,
+) ?u32!BodyError {
+    return c->unported("zig:loops.zig:loopName")
+}
+
+// zig: loops.zig:literalItemChangeFix
+pub fn (c: mut Engine)->engine_literal_item_change_fix(_: EngineLocal, _: bool) String!BodyError {
+    return c->unported("zig:loops.zig:literalItemChangeFix")
+}
+
+// zig: loops.zig:loopNames
+pub fn (c: mut Engine)->engine_loop_names(
+    _: ast::For,
+    _: ast::Each,
+    _: String,
+    _: EngineLoopNamesKey,
+) bool!BodyError {
+    return c->unported("zig:loops.zig:loopNames")
+}
+
+// zig: loops.zig:mapChanged
+pub fn (c: mut Engine)->engine_map_changed(
+    _: usize,
+    _: EnginePath,
+    _: checked::Run<EnginePath>,
+) bool!BodyError {
+    return c->unported("zig:loops.zig:mapChanged")
+}
+
+// zig: loops.zig:goRangeMessage
+pub fn (c: mut Engine)->engine_go_range_message(_: ast::Each, _: String) String!BodyError {
+    return c->unported("zig:loops.zig:goRangeMessage")
+}
+
+// zig: loops.zig:goRange
+pub fn (c: mut Engine)->engine_go_range(
+    _: ast::For,
+    _: ast::Each,
+    _: String,
+    _: ?String,
+    _: bool,
+) !BodyError {
+    return c->unported("zig:loops.zig:goRange")
+}
+
+// zig: loops.zig:bindsName
+pub fn (c: mut Engine)->engine_binds_name(_: ast::Name) ?String!BodyError {
+    return c->unported("zig:loops.zig:bindsName")
+}
+
+// zig: loops.zig:goReported
+pub fn (c: mut Engine)->engine_go_reported(_: usize, _: ast::For, _: ast::Each) !BodyError {
+    return c->unported("zig:loops.zig:goReported")
+}
+
+// zig: loops.zig:notIterableMessage
+pub fn (c: mut Engine)->engine_not_iterable_message(_: String, _: checked::Type) String!BodyError {
+    return c->unported("zig:loops.zig:notIterableMessage")
+}
+
+// zig: loops.zig:notIterable
+pub fn (c: mut Engine)->engine_not_iterable(
+    _: ast::For,
+    _: ast::Each,
+    _: checked::Type,
+) !BodyError {
+    return c->unported("zig:loops.zig:notIterable")
+}
+
+// zig: loops.zig:mapLoop
+pub fn (c: mut Engine)->engine_map_loop(
+    _: ast::For,
+    _: ast::Each,
+    _: checked::Type,
+    _: bool,
+) !BodyError {
+    return c->unported("zig:loops.zig:mapLoop")
+}
+
+// zig: loops.zig:EntryUses.binds
+pub fn (c: mut Engine)->engine_entry_uses_binds(_: EngineEntryUsesKey, _: String) bool!BodyError {
+    return c->unported("zig:loops.zig:EntryUses.binds")
+}
+
+// zig: loops.zig:EntryUses.changes
+pub fn (c: mut Engine)->engine_entry_uses_changes(
+    _: EngineEntryUsesKey,
+    _: ast::ExprRef,
+) !BodyError {
+    return c->unported("zig:loops.zig:EntryUses.changes")
+}
+
+// zig: loops.zig:EntryUses.assign
+pub fn (c: mut Engine)->engine_entry_uses_assign(_: EngineEntryUsesKey, _: ast::Assign) !BodyError {
+    return c->unported("zig:loops.zig:EntryUses.assign")
+}
+
+// zig: loops.zig:EntryUses.expr
+pub fn (c: mut Engine)->engine_entry_uses_expr(_: EngineEntryUsesKey, _: ast::ExprRef) !BodyError {
+    return c->unported("zig:loops.zig:EntryUses.expr")
+}
+
+// zig: loops.zig:entryName
+pub fn (c: mut Engine)->engine_entry_name() String!BodyError {
+    return c->unported("zig:loops.zig:entryName")
+}
+
+// zig: loops.zig:stepFix
+pub fn (c: mut Engine)->engine_step_fix(
+    _: u32,
+    _: checked::Type,
+    _: String,
+    _: String,
+) String!BodyError {
+    return c->unported("zig:loops.zig:stepFix")
+}
+
+// zig: loops.zig:counts
+pub fn (c: mut Engine)->engine_counts(_: checked::Type) bool!BodyError {
+    return c->unported("zig:loops.zig:counts")
+}
+
+// zig: loops.zig:boundOk
+pub fn (c: mut Engine)->engine_bound_ok(_: ast::ExprRef, _: checked::ExprId) bool!BodyError {
+    return c->unported("zig:loops.zig:boundOk")
+}
+
+// zig: loops.zig:floatRange
+pub fn (c: mut Engine)->engine_float_range(_: ast::ExprRef, _: String) !BodyError {
+    return c->unported("zig:loops.zig:floatRange")
+}
+
+// EntryUses
+struct EngineEntryUsesKey {
+    index: u32,
+}
+
+// LoopNames
+struct EngineLoopNamesKey {
+    index: u32,
+}
+
+// Repeated
+struct EngineRepeated {
+    cond: ?checked::ExprId = null,
+    body: checked::Run<checked::Stmt>,
+    before: EnginePosition = EnginePosition{ rows: 0, undo: 0 },
+}

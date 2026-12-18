@@ -1,0 +1,454 @@
+//! Fixes retain original byte offsets. A kept expression is a gap between
+//! two pieces, never a second copy of the text of a nested expression.
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::checked
+
+struct EngineEdit {
+    start: u32,
+    end: u32,
+    text: String,
+    import_: ?String = null,
+    import_also: ?String = null,
+    io: bool = false,
+    cpu: bool = false,
+    fails: bool = false,
+    lead: String = "write ",
+    note: String = "",
+    also: List<diag::Piece> = List<diag::Piece>.new(),
+    product: bool = false,
+    fragment: bool = false,
+    typed: bool = false,
+    keep: ?[2]u32 = null,
+    after: String = "",
+}
+
+// zig: checker.zig:Edit.of
+pub fn EngineEdit.of(e: ast::Expr, written: own String) EngineEdit {
+    return EngineEdit{ start: e.start, end: e.end, text: own written, .. }
+}
+
+// zig: checker.zig:Edit.around
+pub fn EngineEdit.around(
+    e: ast::Expr,
+    before: own String,
+    kept: ast::Expr,
+    after: own String,
+) EngineEdit {
+    return EngineEdit{
+        start: e.start,
+        end: e.end,
+        text: own before,
+        keep: [kept.start, kept.end],
+        after: own after,
+        ..
+    }
+}
+
+struct EngineFix {
+    text: String,
+    edit: List<diag::Piece> = List<diag::Piece>.new(),
+    typed: bool = false,
+    kept: ?[2]u32 = null,
+}
+
+struct EngineRename {
+    m: u32,
+    to: String,
+}
+
+// zig: tables.zig:qualifiedBy
+fn engine_qualified_by(text: String, name: String) List<usize> {
+    var out = List<usize>.new()
+    let tokens: List<lexer::Token> = lexer::code_tokens(text)
+    for i, t in tokens {
+        if (
+            t.tag == lexer::Tag.Ident
+            && text[usize(t.start)..<usize(t.end)] == name
+            && i + 1 < tokens.len()
+            && tokens[i + 1].tag == lexer::Tag.ColonColon
+            && (i == 0 || tokens[i - 1].tag != lexer::Tag.ColonColon)
+        ) {
+            out->push(usize(t.start))
+        }
+    }
+    return out
+}
+
+// zig: checker.zig:requalify
+fn (c: Engine).engine_requalify(
+    code: String,
+    kept: String,
+    renames: []EngineRename,
+    unsure: mut ?usize,
+) String!RowError {
+    var changes = Map<usize, usize>.new()
+    for i, r in renames {
+        let last: String = c.input.modules.last(r.m)
+        if last == r.to {
+            continue
+        }
+        let other: ?u32 = c.input.scope.lookup(c.input.modules, last)
+        for k in engine_qualified_by(code, last) {
+            if other != null && other != r.m {
+                let after: String = code[(k + last.len() + 2)..]
+                var end: usize = 0
+                for end < after.len() && name_byte(after[end]) {
+                    end += 1
+                }
+                let mine: bool = try c.engine_module_has(r.m, after[..<end])
+                if mine == (try c.engine_module_has(other, after[..<end])) {
+                    if engine_qualified_by(kept, last).len() > 0 {
+                        unsure.* = i
+                        continue
+                    }
+                } else if !mine {
+                    continue
+                }
+            }
+            changes->put(k, i)
+        }
+    }
+    if changes.len() == 0 {
+        return code.clone()
+    }
+    var out: String = ""
+    var start: usize = 0
+    for j in 0..<code.len() {
+        let n: ?usize = changes.get(j)
+        if n != null {
+            let r: EngineRename = renames[n]
+            out->append(code[start..<j])
+            out->append(r.to)
+            start = j + c.input.modules.last(r.m).len()
+        }
+    }
+    out->append(code[start..])
+    return out
+}
+
+// zig: calls.zig:moduleHas
+fn (c: Engine).engine_module_has(m: u32, name: String) bool!RowError {
+    let prefix: ?Prefix = c.input.types.installed()
+    let f: ?u32 = try c.input.function_names.in_module(prefix, c.input.modules, m, name)
+    if f != null {
+        return true
+    }
+    if (try c.input.consts.by_name.in_module(prefix, c.input.modules, m, name)) != null {
+        return true
+    }
+    let t: ?u32 = try c.input.type_names.in_module(prefix, c.input.modules, m, name)
+    return t != null
+}
+
+// zig: checker.zig:typedLiteralText
+// A guarded entry has no Io capability. Recognize the numeric production
+// from the lexer's spans; an array type needs the full expression parser.
+fn engine_typed_literal(code: String) ?[2]String!BodyError {
+    if !code.contains("(") {
+        return null
+    }
+    let lexed: lexer::Lexed = lexer::tokenize(code)
+    let ts: List<lexer::Token> = lexed.tokens
+    var end: usize = ts.len() - 1
+    if end < 4 || usize(ts[end - 1].end) != code.len() {
+        return null
+    }
+    var i: usize = 0
+    for i < end && ts[i].tag == lexer::Tag.Lparen && ts[end - 1].tag == lexer::Tag.Rparen {
+        i += 1
+        end -= 1
+    }
+    if i + 4 > end || ts[end - 1].tag != lexer::Tag.Rparen {
+        return null
+    }
+    if ts[i].tag == lexer::Tag.Lbracket {
+        return BodyError.OutsideSlice
+    }
+    if ts[i].tag != lexer::Tag.Ident || ts[i + 1].tag != lexer::Tag.Lparen {
+        return null
+    }
+    let name: String = code[usize(ts[i].start)..<usize(ts[i].end)]
+    let t: ?checked::Type = checked::Type.from_name(name)
+    if t == null || !t.is_number() {
+        return null
+    }
+    i += 2
+    end -= 1
+    if ts[end - 1].tag == lexer::Tag.Comma {
+        end -= 1
+    }
+    for i < end && ts[i].tag == lexer::Tag.Lparen && ts[end - 1].tag == lexer::Tag.Rparen {
+        i += 1
+        end -= 1
+    }
+    if i + 1 != end || (ts[i].tag != lexer::Tag.Int && ts[i].tag != lexer::Tag.Float) {
+        return null
+    }
+    return [name.clone(), code[usize(ts[i].start)..<usize(ts[i].end)].clone()]
+}
+
+// zig: checker.zig:bitwiseBeside
+fn engine_bitwise_beside(before: String, after: String) bool {
+    let n: usize = before.len()
+    if n > 0 {
+        let last: u8 = before[n - 1]
+        let prev: u8 = byte_before(before, 2)
+        if (
+            last == '^'
+            || last == '~'
+            || (last == '&' && prev != '&')
+            || (last == '|' && prev != '|')
+            || ((last == '<' || last == '>') && prev == last)
+        ) {
+            return true
+        }
+    }
+    return (
+        after.starts_with("^")
+        || (after.starts_with("&") && !after.starts_with("&&"))
+        || (after.starts_with("|") && !after.starts_with("||"))
+        || after.starts_with("<<")
+        || after.starts_with(">>")
+    )
+}
+
+// zig: tables.zig:leftUnused
+fn (c: Engine).engine_left_unused(pieces: mut List<diag::Piece>) String {
+    for m, at in c.input.scope.imports {
+        let bind: ?String = c.input.scope.binds[m]
+        if at == null || u32(m) == ROOT_MODULE || bind == null {
+            continue
+        }
+        let uses: List<usize> = engine_import_uses(c.src.text, bind)
+        if uses.len() == 0 {
+            continue
+        }
+        var gone: usize = 0
+        var written: bool = false
+        for p in pieces {
+            if p.file != null {
+                continue
+            }
+            for k in uses {
+                if usize(p.start) <= k && k < usize(p.end) {
+                    gone += 1
+                }
+            }
+            if only_import_uses(p.text, bind, 0, p.text.len()) {
+                written = true
+            }
+        }
+        if gone < uses.len() || written {
+            continue
+        }
+        let original: [2]u32 = c.src.line_span(at)
+        let line: String = c.src.text[usize(original[0])..<usize(original[1])]
+        let import_line: String = line[..<(line.index_of("\n") ?? line.len())]
+        let span: [2]u32 = import_removal(c.src, at, null, pieces)
+        pieces->push(diag::Piece{ start: span[0], end: span[1], text: "", .. })
+        return ", and remove `${import_line}`: nothing else in this file uses `${bind}`"
+    }
+    return ""
+}
+
+fn (c: Engine).engine_renames(e: EngineEdit, lines: mut List<String>) List<EngineRename> {
+    var renames = List<EngineRename>.new()
+    for k in 0..<2 {
+        let path: ?String
+        if k == 0 {
+            path = e.import_
+        } else {
+            path = e.import_also
+        }
+        if path == null {
+            continue
+        }
+        let m: ?u32 = c.input.modules.find(path)
+        if m == null {
+            panic("a fix names an unknown module")
+        }
+        let bind: FixModule = c.input.scope.fix_module(c.input.modules, path)
+        if bind.import_line != null {
+            lines->push(bind.import_line.clone())
+        }
+        renames->push(EngineRename{ m: m, to: own bind.name })
+    }
+    for k, bind in c.input.scope.binds {
+        if bind == null {
+            continue
+        }
+        let m = u32(k)
+        var known: bool = false
+        for r in renames {
+            if r.m == m || c.input.modules.last(r.m) == c.input.modules.last(m) {
+                known = true
+                break
+            }
+        }
+        if !known {
+            renames->push(EngineRename{ m: m, to: bind.clone() })
+        }
+    }
+    return renames
+}
+
+fn (c: Engine).engine_rename_edit(e: mut EngineEdit, renames: []EngineRename) bool!RowError {
+    var index_: ?usize = null
+    let file: String = c.src.text
+    let replaced: String = file[usize(e.start)..<usize(e.end)]
+    e.text = try c.engine_requalify(e.text, replaced, renames, mut index_)
+    e.after = try c.engine_requalify(e.after, replaced, renames, mut index_)
+    for i in 0..<e.also.len() {
+        let p: diag::Piece = e.also[i]
+        let old: String = file[usize(p.start)..<usize(p.end)]
+        let changed: String = try c.engine_requalify(p.text, old, renames, mut index_)
+        e.also[i].text = own changed
+    }
+    var either: ?usize = null
+    e.note = try c.engine_requalify(e.note, "", renames, mut either)
+    if index_ != null {
+        let r: EngineRename = renames[index_]
+        e.note->append(
+            ", in which each `${c.input.modules.last(r.m)}::` that names `${c.input.modules.path(r.m)}` is `${r.to}::`",
+        )
+        return true
+    }
+    return false
+}
+
+// zig: checker.zig:fixOf
+fn (c: mut Engine)->fix_of(edit: own EngineEdit) EngineFix!BodyError {
+    var e: EngineEdit = own edit
+    var lines = List<String>.new()
+    let renames: List<EngineRename> = c.engine_renames(e, mut lines)
+    let file: String = c.src.text
+    let u: ?EngineUntyped = c.ctx.statement.untyped_let
+    let value: bool
+    if u != null {
+        let v: ast::Expr = c.file.arena.expr(u.value)
+        value = e.start == v.start && e.end == v.end
+    } else {
+        value = false
+    }
+    let keep: ?[2]u32 = e.keep
+    let kept: String
+    if keep != null {
+        kept = file[usize(keep[0])..<usize(keep[1])]
+        var renamed: bool = false
+        for r in renames {
+            let last: String = c.input.modules.last(r.m)
+            if r.to != last && engine_qualified_by(kept, last).len() > 0 {
+                renamed = true
+                break
+            }
+        }
+        let word: String = "try "
+        let starts_try: bool = (
+            e.text.len() < 4
+            && (e.text == "" || word.starts_with(e.text))
+            && kept.starts_with(word[e.text.len()..])
+        )
+        if renamed || value || starts_try || kept.contains("let ") || kept.contains("var ") {
+            e.text = "${e.text}${kept}${e.after}"
+            e.keep = null
+            e.after = ""
+        }
+    } else {
+        kept = ""
+    }
+    let unsure: bool!RowError = c.engine_rename_edit(mut e, renames)
+    if unsure.error != null {
+        return BodyError.PrefixDamage
+    }
+    let left: String = trim_spaces_end(file[..<usize(e.start)])
+    if (
+        e.text.starts_with("try ")
+        && left.ends_with("try")
+        && (left.len() == 3 || !name_byte(left[left.len() - 4]))
+    ) {
+        e.text = e.text[4..].clone()
+    }
+    if u != null && value {
+        let literal: ?[2]String!BodyError = engine_typed_literal(e.text)
+        if literal.error != null {
+            return c->unported("zig:checker.zig:typedLiteralText")
+        }
+        if literal != null {
+            e.start = u.span.start
+            e.end = u.span.end
+            let decl: String = String.over(c.out.text(u.decl))
+            e.text = "${decl}: ${literal[0]} = ${literal[1]}"
+        }
+    }
+    let right: String = trim_spaces_start(file[usize(e.end)..])
+    let wrap: bool
+    if e.product {
+        let last: u8 = byte_before(left, 1)
+        wrap = (
+            last == '*'
+            || last == '/'
+            || last == '%'
+            || right.starts_with(".")
+            || right.starts_with("[")
+            || engine_bitwise_beside(left, right)
+        )
+    } else {
+        wrap = after_operator(left) || before_operator(right)
+    }
+    if !e.fragment && wrap && writes_operator(e.text, kept, e.keep != null, e.after) {
+        if e.keep != null {
+            e.text = "(${e.text}"
+            e.after = "${e.after})"
+        } else {
+            e.text = "(${e.text})"
+        }
+    }
+    var pieces = List<diag::Piece>.new()
+    let k: ?[2]u32 = e.keep
+    if k != null {
+        if e.start < k[0] || e.text.len() > 0 {
+            pieces->push(diag::Piece{ start: e.start, end: k[0], text: e.text.clone(), .. })
+        }
+        if k[1] < e.end || e.after.len() > 0 {
+            pieces->push(diag::Piece{ start: k[1], end: e.end, text: e.after.clone(), .. })
+        }
+    } else {
+        pieces->push(diag::Piece{ start: e.start, end: e.end, text: e.text.clone(), .. })
+    }
+    pieces->append(own e.also)
+    if e.io || e.cpu || e.fails {
+        return c->unported("zig:habits/io.zig:headerEdit")
+    }
+    let imports: String
+    if lines.len() > 0 {
+        var joined: String = lines[0].clone()
+        var names: String = "`${lines[0]}`"
+        if lines.len() == 2 {
+            joined->append("\n${lines[1]}")
+            names->append(" and `${lines[1]}`")
+        }
+        imports = ", with ${names} at the top of the file"
+        pieces->push(c.src.import_piece(c.input.scope.last_import, joined))
+    } else {
+        imports = ""
+    }
+    let unused: String = c.engine_left_unused(mut pieces)
+    let code: String
+    if k != null {
+        code = diag::quote_parts([e.text, kept, e.after])
+    } else {
+        code = e.text
+    }
+    let words: String = "${e.lead}`${code}`${e.note}${imports}${unused}"
+    if e.text.contains("…") || e.after.contains("…") || unsure {
+        return EngineFix{ text: own words, typed: e.typed, .. }
+    }
+    return EngineFix{ text: own words, edit: own pieces, typed: e.typed, kept: k }
+}
+
+// zig: format.zig:replacementStmt
+pub fn (c: mut Engine)->engine_replacement_stmt(_: String, _: u32, _: bool) ?String!BodyError {
+    return c->unported("zig:format.zig:replacementStmt")
+}

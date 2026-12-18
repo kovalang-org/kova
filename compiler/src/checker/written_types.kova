@@ -8,6 +8,8 @@
 //! The reading recurses on the spelling's nesting, which the parser bounds by
 //! its type depth guard.
 
+import c
+import kova_selfhost::host
 import std
 import std::ascii
 import std::math
@@ -19,6 +21,16 @@ import kova_selfhost::lexer
 // declaration a name names in a file, a type alias's target, and the
 // file's imports. Files are the package's, by position.
 pub interface NameScope {
+    // Only the concrete scope can lend its handle to a C callback.
+    fn (n: mut Self)->resolve_fresh(
+        w: mut Written,
+        a: usize,
+        b: usize,
+        src: diag::Source,
+        scope: []Scoped,
+        store: mut TypeStore,
+        diags: mut diag::DiagnosticList,
+    ) checked::Type
     // The declaration the name `text`, as file `file` writes it, names:
     // the package's, or one of the installed `prefix`, not demanded yet.
     // A damaged name bucket is an error, not a miss.
@@ -61,7 +73,7 @@ pub struct WrittenType {
 }
 
 // The reader's state over one spelling.
-struct Written {
+pub struct Written {
     text: String,
     start: u32,
     file: u32,
@@ -262,7 +274,66 @@ fn (w: Written).inner_start(a: usize) u32 {
     return w.start + u32(a)
 }
 
+struct WrittenCall {
+    a: usize,
+    b: usize,
+    scope: List<Scoped>,
+    result: checked::Type = checked::ERR,
+}
+
+#c(blocks)
+pub fn (names: mut Declared)->resolve_fresh(
+    w: mut Written,
+    a: usize,
+    b: usize,
+    src: diag::Source,
+    scope: []Scoped,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    var call = WrittenCall{ a: a, b: b, scope: scope.clone(), .. }
+    let err: i32 = c::kova_host_fresh_written(
+        written_continue,
+        mut w,
+        src,
+        mut names,
+        mut store,
+        mut diags,
+        mut call,
+    )
+    if err != 0 {
+        panic("could not start a thread for a deeply nested written type: ${err}")
+    }
+    return call.result
+}
+
+export fn written_continue(
+    w: mut Written,
+    src: diag::Source,
+    names: mut Declared,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+    call: mut WrittenCall,
+) {
+    call.result = w->resolve_inner(call.a, call.b, src, call.scope, mut names, mut store, mut diags)
+}
+
 fn (w: mut Written)->resolve(
+    a: usize,
+    b: usize,
+    src: diag::Source,
+    scope: []Scoped,
+    names: mut NameScope,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    if host::stack_low() {
+        return names->resolve_fresh(mut w, a, b, src, scope, mut store, mut diags)
+    }
+    return w->resolve_inner(a, b, src, scope, mut names, mut store, mut diags)
+}
+
+fn (w: mut Written)->resolve_inner(
     a: usize,
     b: usize,
     src: diag::Source,

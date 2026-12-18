@@ -1,0 +1,175 @@
+//! Undo replacements before truncating any column. An inner commit must
+//! leave the displaced rows available to an enclosing trial.
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+enum EnginePatch {
+    Expr {
+        id: checked::ExprId,
+        row: checked::Expr,
+    },
+    Stmt {
+        id: checked::StmtId,
+        row: checked::Stmt,
+    },
+    Block {
+        id: checked::BlockId,
+        row: checked::Block,
+    },
+    Loc {
+        id: checked::LocId,
+        row: checked::Loc,
+    },
+    Arm {
+        id: checked::ArmId,
+        row: checked::VariantArm,
+    },
+    SpecName {
+        id: checked::SpecNameId,
+        row: checked::SpecName,
+    },
+    Local {
+        id: checked::LocalId,
+        row: checked::Local,
+    },
+    Diagnostic {
+        warning: bool,
+        at: usize,
+        row: diag::Diagnostic,
+    },
+}
+
+pub fn (c: mut Engine)->patch_expr(id: checked::ExprId, row: checked::Expr) {
+    if c.ctx.trial {
+        c.rows.changes->push(EnginePatch.Expr{ id: id, row: c.out.expr(id) })
+    }
+    c.out->set_expr(id, row)
+}
+
+pub fn (c: mut Engine)->patch_stmt(id: checked::StmtId, row: checked::Stmt) {
+    if c.ctx.trial {
+        c.rows.changes->push(EnginePatch.Stmt{ id: id, row: c.out.stmt(id) })
+    }
+    c.out->set_stmt(id, row)
+}
+
+pub fn (c: mut Engine)->patch_block(id: checked::BlockId, row: checked::Block) {
+    if c.ctx.trial {
+        c.rows.changes->push(EnginePatch.Block{ id: id, row: c.out.block(id) })
+    }
+    c.out->set_block(id, row)
+}
+
+pub fn (c: mut Engine)->patch_loc(id: checked::LocId, row: checked::Loc) {
+    if c.ctx.trial {
+        c.rows.changes->push(EnginePatch.Loc{ id: id, row: c.out.loc(id) })
+    }
+    c.out->set_loc(id, row)
+}
+
+pub fn (c: mut Engine)->patch_arm(id: checked::ArmId, row: checked::VariantArm) {
+    if c.ctx.trial {
+        c.rows.changes->push(EnginePatch.Arm{ id: id, row: c.out.arm(id) })
+    }
+    c.out->set_arm(id, row)
+}
+
+pub fn (c: mut Engine)->patch_spec_name(id: checked::SpecNameId, row: checked::SpecName) {
+    if c.ctx.trial {
+        c.rows.changes->push(EnginePatch.SpecName{ id: id, row: c.out.spec_name(id) })
+    }
+    c.out->set_spec_name(id, row)
+}
+
+pub fn (c: mut Engine)->patch_local(id: checked::LocalId, row: checked::Local) {
+    if c.ctx.trial {
+        c.rows.changes->push(EnginePatch.Local{ id: id, row: c.out.local_row(id) })
+    }
+    c.out->set_local(id, row)
+}
+
+pub fn (c: mut Engine)->patch_diagnostic(warning: bool, at: usize, row: own diag::Diagnostic) {
+    let old: diag::Diagnostic
+    if warning {
+        old = mem::replace(mut c.warnings.items[at], own row)
+    } else {
+        old = mem::replace(mut c.diags.items[at], own row)
+    }
+    if c.ctx.trial {
+        c.rows.changes->push(EnginePatch.Diagnostic{ warning: warning, at: at, row: own old })
+    }
+}
+
+fn (c: mut Engine)->undo_patches(end: usize) {
+    for c.rows.changes.len() > end {
+        let patch: ?EnginePatch = c.rows.changes->pop()
+        if patch != null {
+            match patch {
+                EnginePatch.Expr => c.out->set_expr(patch.id, patch.row)
+                EnginePatch.Stmt => c.out->set_stmt(patch.id, patch.row)
+                EnginePatch.Block => c.out->set_block(patch.id, patch.row)
+                EnginePatch.Loc => c.out->set_loc(patch.id, patch.row)
+                EnginePatch.Arm => c.out->set_arm(patch.id, patch.row)
+                EnginePatch.SpecName => c.out->set_spec_name(patch.id, patch.row)
+                EnginePatch.Local => c.out->set_local(patch.id, patch.row)
+                EnginePatch.Diagnostic => {
+                    if patch.warning {
+                        c.warnings.items[patch.at] = own patch.row
+                    } else {
+                        c.diags.items[patch.at] = own patch.row
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Build a replacement only when a diagnostic actually changes. The old
+// row, including its edit pieces, belongs to the undo log during a retry.
+fn (c: Engine).diagnostic_row(warning: bool, at: usize) diag::Diagnostic in c {
+    if warning {
+        return c.warnings.items[at]
+    }
+    return c.diags.items[at]
+}
+
+fn diagnostic_text(t: ?String) ?String {
+    if t != null {
+        return t.clone()
+    }
+    return null
+}
+
+pub fn (c: Engine).replacement_diagnostic(warning: bool, at: usize) diag::Diagnostic {
+    let d: diag::Diagnostic = c.diagnostic_row(warning, at)
+    var edit = List<diag::Piece>.new()
+    for p in d.edit {
+        edit->push(
+            diag::Piece{
+                start: p.start,
+                end: p.end,
+                text: p.text.clone(),
+                file: diagnostic_text(p.file),
+            },
+        )
+    }
+    return diag::Diagnostic{
+        name: d.name.clone(),
+        warning: d.warning,
+        file: d.file.clone(),
+        line: d.line,
+        col: d.col,
+        source_index: d.source_index,
+        external_line: diagnostic_text(d.external_line),
+        message: d.message.clone(),
+        fix: diagnostic_text(d.fix),
+        edit: own edit,
+        kept: d.kept,
+        cause: d.cause,
+        verify_edit: d.verify_edit,
+        detail: diagnostic_text(d.detail),
+        unreached: diagnostic_text(d.unreached),
+        hides_rest: d.hides_rest,
+    }
+}

@@ -1,0 +1,566 @@
+import kova_selfhost::host
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+// zig: branch_let.zig:Proof.statement
+pub fn (c: mut Engine)->engine_proof_statement(
+    proof: usize,
+    stmt: ast::Ref<ast::Stmt>,
+    incoming: Settled,
+) ?Settled!BodyError {
+    if host::stack_low() {
+        let turn = EngineTurn.ProofStatement{ proof: proof, stmt: stmt, incoming: incoming }
+        let reply: EngineAnswer = try c->engine_fresh_stack(turn)
+        return reply.state
+    }
+    return try c->engine_proof_statement_inner(proof, stmt, incoming)
+}
+
+fn (c: mut Engine)->engine_proof_statement_inner(
+    proof: usize,
+    stmt: ast::Ref<ast::Stmt>,
+    incoming: Settled,
+) ?Settled!BodyError {
+    let s: ast::Stmt = c.file.arena.all_statements()[usize(stmt.index)]
+    match s {
+        ast::Stmt.Assign => {
+            let a: ast::Assign = s.value
+            let target: ast::ExprKind = c.file.arena.expr(a.target.strip_parens(c.file.arena)).kind
+            match target {
+                ast::ExprKind.Name => {
+                    var p: EngineProof = c.rows.proofs.rows[proof]
+                    if c.engine_eql(c.src.spelling(target.text), String.over(c.out.text(p.name))) {
+                        if incoming != Settled.Unset || a.op != null {
+                            return null
+                        }
+                        if !(try c.engine_proof_read(proof, a.value, incoming)) {
+                            return null
+                        }
+                        p.stores += 1
+                        c.rows.proofs->put(u32(proof), p)
+                        return Settled.Set
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast::Stmt.Expr => {
+            let choice: ?ast::Choice = ast::Choice.of(s.value, c.file.arena)
+            if choice != null {
+                return try c->engine_proof_arms(proof, choice, incoming, true)
+            }
+        }
+        ast::Stmt.Lock => {
+            if !(try c.engine_proof_read(proof, s.value.mutex, incoming)) {
+                return null
+            }
+            let body: ast::Block = s.value.body
+            return try c->engine_proof_block(proof, body, incoming)
+        }
+        ast::Stmt.Hold => {
+            if !(try c.engine_proof_read(proof, s.value.value, incoming)) {
+                return null
+            }
+            let body: ast::Block = s.value.body
+            return try c->engine_proof_block(proof, body, incoming)
+        }
+        ast::Stmt.Taskgroup => {
+            let g: ast::TaskGroup = s.value
+            if !(try c.engine_proof_read(proof, g.cap, incoming)) {
+                return null
+            }
+            if g.limit != null && !(try c.engine_proof_read(proof, g.limit, incoming)) {
+                return null
+            }
+            let body: ast::Block = g.body
+            return try c->engine_proof_block(proof, body, incoming)
+        }
+        _ => {}
+    }
+    if !(try c.engine_proof_read(proof, s, incoming)) {
+        return null
+    }
+    if c.engine_leaves(stmt) != null {
+        return Settled.Leaves
+    }
+    return incoming
+}
+
+// zig: branch_let.zig:Init.expression
+pub fn (c: mut Engine)->engine_init_expression(
+    init: usize,
+    walk: usize,
+    e: checked::ExprId,
+) !BodyError {
+    if host::stack_low() {
+        let turn = EngineTurn.InitExpression{ init: init, walk: walk, e: e }
+        try c->engine_fresh_stack(turn)
+        return
+    }
+    try c->engine_init_expression_inner(init, walk, e)
+}
+
+fn (c: mut Engine)->engine_init_expression_inner(
+    _: usize,
+    _: usize,
+    _: checked::ExprId,
+) !BodyError {
+    return c->unported("zig:branch_let.zig:Init.expression")
+}
+
+struct EngineBranchCandidate {
+    decl: ast::Local,
+    spelling: EngineSpelling,
+    choice: ?ast::ExprRef,
+    may_orphan_name: bool,
+    hold_try: ?ast::Hold = null,
+}
+
+// zig: branch_let.zig:check
+pub fn (c: mut Engine)->engine_check(stmts: ast::Stmts, rows: []checked::Stmt) !BodyError {
+    if c.ctx.diagnostic_trial {
+        return
+    }
+    var at: u32 = 0
+    var takes_address: ?bool = null
+    var candidates = List<EngineBranchCandidate>.new()
+    for s in rows {
+        let l: EngineLocal
+        match s {
+            checked::Stmt.Local => l = c.rows.locals.rows[usize(s.local)]
+            _ => continue
+        }
+        if (
+            l.var_start == null
+            || l.writes == 0
+            || l.indirect_writes != 0
+            || l.in_unreachable_code
+            || l.reads + l.moves == 0
+            || l.type == checked::ERR
+        ) {
+            continue
+        }
+        let value: ?checked::ExprId = l.bound
+        let decl: ?ast::Local = l.bound_decl
+        if value == null || decl == null {
+            continue
+        }
+        for at < stmts.count {
+            let ref = ast::Ref<ast::Stmt>{ index: stmts.start + at }
+            if try c.engine_stmt_start(ref) >= decl.start {
+                break
+            }
+            at += 1
+        }
+        if at == stmts.count {
+            continue
+        }
+        let stmt: ast::Stmt = c.file.arena.stmts(stmts)[usize(at)]
+        match stmt {
+            ast::Stmt.Local => {
+                if stmt.value.start != decl.start {
+                    continue
+                }
+            }
+            _ => continue
+        }
+        let tail = ast::Stmts{ start: stmts.start + at + 1, count: stmts.count - at - 1 }
+        let item: ?EngineBranchCandidate = try c->engine_candidate(
+            l,
+            decl,
+            value,
+            tail,
+            mut takes_address,
+        )
+        if item != null {
+            candidates->push(own item)
+        }
+    }
+    for i, item in candidates {
+        let choice: ?ast::ExprRef = item.choice
+        if choice != null {
+            var seen = false
+            for earlier in candidates[0..<i] {
+                if earlier.choice == choice {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                try c->engine_branch_let_report(item, candidates[(i + 1)..])
+            }
+        } else {
+            try c->engine_branch_let_report(item, [])
+        }
+    }
+}
+
+// zig: branch_let.zig:candidate
+pub fn (c: mut Engine)->engine_candidate(
+    l: EngineLocal,
+    decl: ast::Local,
+    init: checked::ExprId,
+    tail: ast::Stmts,
+    takes_address: mut ?bool,
+) ?EngineBranchCandidate!BodyError {
+    let value: ?ast::ExprRef = decl.value
+    if value == null {
+        return null
+    }
+    let node: ast::Expr = c.file.arena.expr(value)
+    if (
+        decl.start >= node.start
+        || node.start >= node.end
+        || usize(node.end) > c.src.text.len()
+        || !c.src.text[usize(decl.start)..].starts_with("var")
+    ) {
+        return null
+    }
+    if (
+        decl.type_name != null
+        && (decl.type_end <= decl.type_name.start || decl.type_end > node.start)
+    ) {
+        return null
+    }
+    let name: String = c.engine_local_name(l)
+    let key: checked::Text = c.out->intern(name)
+    let proof: usize = c.rows.proofs.rows.len()
+    c.rows.proofs.rows->push(
+        EngineProof{
+            name: key,
+            dead_arms: checked::Run<u32>{ count: u32(c.rows.dead_arms.len()), .. },
+            ..
+        },
+    )
+    for k in 0..<tail.count {
+        let ref = ast::Ref<ast::Stmt>{ index: tail.start + k }
+        let choice: ?ast::Choice
+        let s: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+        match s {
+            ast::Stmt.Expr => choice = ast::Choice.of(s.value, c.file.arena)
+            _ => choice = null
+        }
+        let fallback: bool = choice != null && !choice.complete(c.file.arena)
+        let reaches: ?Settled
+        if choice != null {
+            reaches = try c->engine_proof_arms(proof, choice, Settled.Unset, !fallback)
+        } else {
+            reaches = try c->engine_proof_statement(proof, ref, Settled.Unset)
+        }
+        if reaches == null {
+            return null
+        }
+        let stores: u32 = c.rows.proofs.rows[proof].stores
+        if stores == 0 {
+            if reaches == Settled.Leaves && !fallback {
+                return null
+            }
+            continue
+        }
+        if choice == null {
+            match c.file.arena.all_statements()[usize(ref.index)] {
+                ast::Stmt.Lock, ast::Stmt.Hold, ast::Stmt.Taskgroup => {}
+                _ => return null
+            }
+        }
+        if (reaches != Settled.Set && reaches != Settled.Leaves) || stores != l.writes {
+            return null
+        }
+        let id: usize = c.rows.inits.rows.len()
+        c.rows.inits.rows->push(EngineInit{ removing: !fallback, .. })
+        // The checked expression walk has one hook, indexed by the effect it records.
+        try c->engine_init_expression(id, id, init)
+        let effect: EngineInit = c.rows.inits.rows[id]
+        let non_null: bool
+        match c.out.expr(init).kind {
+            checked::ExprKind.Null => non_null = false
+            _ => non_null = true
+        }
+        if (
+            effect.observable
+            || (
+                non_null
+                && l.type.base().named_index() != null
+                && try c->engine_drops_cleanup(l.type)
+            )
+        ) {
+            return null
+        }
+        let delayed: ?ast::ExprRef
+        if fallback {
+            if !(try c.engine_use_expr(key, value)) {
+                return null
+            }
+            let expr_stmt: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+            match expr_stmt {
+                ast::Stmt.Expr => delayed = expr_stmt.value
+                _ => panic("missing choice expression")
+            }
+            if effect.reads {
+                let heads: ast::Run<ast::Branch>
+                let kind: ast::ExprKind = c.file.arena.expr(delayed).kind
+                match kind {
+                    ast::ExprKind.If => heads = kind.value.branches
+                    _ => panic("missing conditional branches")
+                }
+                let gap = ast::Stmts{ start: tail.start, count: k }
+                if (
+                    effect.external_read
+                    || !(try c->engine_stable_gap(gap))
+                    || !(try c->engine_conds(heads, false))
+                ) {
+                    return null
+                }
+                if !(try c->engine_plain(gap)) || !(try c->engine_conds(heads, true)) {
+                    if effect.views {
+                        return null
+                    }
+                    if takes_address == null {
+                        takes_address.* = try c->engine_takes_address()
+                    }
+                    if takes_address == true {
+                        return null
+                    }
+                }
+            }
+        } else {
+            delayed = null
+        }
+        let orphan: bool = !fallback && try c->engine_may_orphan_name(value, id)
+        let spelling: ?EngineSpelling = try c->engine_binding_type(l, decl, init)
+        if spelling == null {
+            return null
+        }
+        var hold_try: ?ast::Hold = null
+        let hold_stmt: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+        match hold_stmt {
+            ast::Stmt.Hold => {
+                match c.file.arena.expr(hold_stmt.value.value.strip_parens(c.file.arena)).kind {
+                    ast::ExprKind.Try => hold_try = hold_stmt.value
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return EngineBranchCandidate{
+            decl: decl,
+            spelling: own spelling,
+            choice: delayed,
+            may_orphan_name: orphan,
+            hold_try: hold_try,
+        }
+    }
+    return null
+}
+
+// zig: branch_let.zig:bindingType
+pub fn (c: mut Engine)->engine_binding_type(
+    _: EngineLocal,
+    _: ast::Local,
+    _: checked::ExprId,
+) ?EngineSpelling!BodyError {
+    return c->unported("zig:branch_let.zig:bindingType")
+}
+
+// zig: branch_let.zig:Proof.block
+pub fn (c: mut Engine)->engine_proof_block(_: usize, _: ast::Block, _: Settled) ?Settled!BodyError {
+    return c->unported("zig:branch_let.zig:Proof.block")
+}
+
+// zig: branch_let.zig:Proof.arms
+pub fn (c: mut Engine)->engine_proof_arms(
+    _: usize,
+    _: ast::Choice,
+    _: Settled,
+    _: bool,
+) ?Settled!BodyError {
+    return c->unported("zig:branch_let.zig:Proof.arms")
+}
+
+// zig: branch_let.zig:Proof.read
+pub fn (c: Engine).engine_proof_read(
+    proof: usize,
+    node: ast::Walkable,
+    incoming: Settled,
+) bool!BodyError {
+    if incoming != Settled.Set {
+        let name: checked::Text = c.rows.proofs.rows[proof].name
+        var v = EngineExpressions{ direct: true, .. }
+        ast::walk(node, c.file.arena, mut v)
+        for e in v.refs {
+            if !(try c.engine_use_expr(name, e)) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// zig: branch_let.zig:Use.expr
+pub fn (c: Engine).engine_use_expr(key: checked::Text, e: ast::ExprRef) bool!BodyError {
+    if host::stack_low() {
+        let turn = ReadTurn.UseExpr{ key: key, e: e }
+        let reply: ReadAnswer = c.read_fresh(turn)
+        if reply.failure != null {
+            return reply.failure
+        }
+        return reply.yes
+    }
+    return try c.engine_use_expr_inner(key, e)
+}
+
+fn (c: Engine).engine_use_expr_inner(key: checked::Text, e: ast::ExprRef) bool!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    let name: String
+    match k {
+        ast::ExprKind.Name => name = c.src.spelling(k.text)
+        ast::ExprKind.Call => name = k.callee.text(c.src)
+        _ => name = ""
+    }
+    if c.engine_eql(name, String.over(c.out.text(key))) {
+        return false
+    }
+    var v = EngineExpressions{ direct: true, .. }
+    c.file.arena.expr(e).children(c.file.arena, mut v)
+    for child in v.refs {
+        if !(try c.engine_use_expr(key, child)) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: branch_let.zig:eql
+pub fn (_: Engine).engine_eql(a: String, b: String) bool {
+    return a == b
+}
+
+// zig: branch_let.zig:stable
+pub fn (c: mut Engine)->engine_stable(_: EngineStableArg0Key) bool!BodyError {
+    return c->unported("zig:branch_let.zig:stable")
+}
+
+// zig: branch_let.zig:stableGap
+pub fn (c: mut Engine)->engine_stable_gap(_: ast::Stmts) bool!BodyError {
+    return c->unported("zig:branch_let.zig:stableGap")
+}
+
+// zig: branch_let.zig:conds
+pub fn (c: mut Engine)->engine_conds(_: ast::Run<ast::Branch>, _: bool) bool!BodyError {
+    return c->unported("zig:branch_let.zig:conds")
+}
+
+// zig: branch_let.zig:Stable.expr
+pub fn (c: mut Engine)->engine_stable_expr(_: EngineStableKey, _: ast::ExprRef) !BodyError {
+    return c->unported("zig:branch_let.zig:Stable.expr")
+}
+
+// zig: branch_let.zig:Stable.assign
+pub fn (c: mut Engine)->engine_stable_assign(_: EngineStableKey, _: ast::Assign) !BodyError {
+    return c->unported("zig:branch_let.zig:Stable.assign")
+}
+
+// zig: branch_let.zig:plain
+pub fn (c: mut Engine)->engine_plain(_: ast::Stmts) bool!BodyError {
+    return c->unported("zig:branch_let.zig:plain")
+}
+
+// zig: branch_let.zig:Plain.expr
+pub fn (c: mut Engine)->engine_plain_expr(_: EnginePlainKey, _: ast::ExprRef) !BodyError {
+    return c->unported("zig:branch_let.zig:Plain.expr")
+}
+
+// zig: branch_let.zig:Plain.literal
+pub fn (c: mut Engine)->engine_plain_literal(_: ast::ExprRef) bool!BodyError {
+    return c->unported("zig:branch_let.zig:Plain.literal")
+}
+
+// zig: branch_let.zig:takesAddress
+pub fn (c: mut Engine)->engine_takes_address() bool!BodyError {
+    return c->unported("zig:branch_let.zig:takesAddress")
+}
+
+// zig: branch_let.zig:takesAddress.Find.expr
+pub fn (c: mut Engine)->engine_takes_address_find_expr(
+    _: EngineTakesAddressFindExprArg0Key,
+    _: ast::ExprRef,
+) !BodyError {
+    return c->unported("zig:branch_let.zig:takesAddress.Find.expr")
+}
+
+// zig: branch_let.zig:Init.call
+pub fn (c: mut Engine)->engine_init_call(_: usize, _: usize, _: checked::Call) !BodyError {
+    return c->unported("zig:branch_let.zig:Init.call")
+}
+
+// zig: branch_let.zig:Init.funcValue
+pub fn (c: mut Engine)->engine_init_func_value(
+    _: usize,
+    _: checked::ExprId,
+    _: checked::Type,
+) !BodyError {
+    return c->unported("zig:branch_let.zig:Init.funcValue")
+}
+
+// zig: branch_let.zig:Init.simpleClone
+pub fn (c: mut Engine)->engine_init_simple_clone(_: usize, _: checked::Type) bool!BodyError {
+    return c->unported("zig:branch_let.zig:Init.simpleClone")
+}
+
+// zig: branch_let.zig:Init.total
+pub fn (c: mut Engine)->engine_init_total(_: EngineFieldTypeCexprKindBinaryKey) bool!BodyError {
+    return c->unported("zig:branch_let.zig:Init.total")
+}
+
+// zig: branch_let.zig:Init.scalar
+pub fn (c: mut Engine)->engine_init_scalar(_: checked::Type) bool!BodyError {
+    return c->unported("zig:branch_let.zig:Init.scalar")
+}
+
+// zig: branch_let.zig:mayOrphanName
+pub fn (c: mut Engine)->engine_may_orphan_name(_: ast::ExprRef, _: usize) bool!BodyError {
+    return c->unported("zig:branch_let.zig:mayOrphanName")
+}
+
+// zig: branch_let.zig:DeclUse.expr
+pub fn (c: mut Engine)->engine_decl_use_expr(_: EngineDeclUseKey, _: ast::ExprRef) !BodyError {
+    return c->unported("zig:branch_let.zig:DeclUse.expr")
+}
+
+// zig: branch_let.zig:report
+pub fn (c: mut Engine)->engine_branch_let_report(
+    _: EngineBranchCandidate,
+    _: []EngineBranchCandidate,
+) !BodyError {
+    return c->unported("zig:branch_let.zig:report")
+}
+
+// DeclUse
+struct EngineDeclUseKey {
+    index: u32,
+}
+
+// @FieldType(C.Expr.Kind, "binary")
+struct EngineFieldTypeCexprKindBinaryKey {
+    index: u32,
+}
+
+// Plain
+struct EnginePlainKey {
+    index: u32,
+}
+
+// anytype
+struct EngineStableArg0Key {
+    index: u32,
+}
+
+// Stable
+struct EngineStableKey {
+    index: u32,
+}
+
+// @This()
+struct EngineTakesAddressFindExprArg0Key {
+    index: u32,
+}

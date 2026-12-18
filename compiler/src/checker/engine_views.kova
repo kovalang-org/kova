@@ -1,0 +1,2541 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::parser
+
+// zig: views.zig:lastName
+pub fn (c: mut Engine)->engine_views_last_name(_: String) String!BodyError {
+    return c->unported("zig:views.zig:lastName")
+}
+
+// zig: views.zig:sameWithin
+pub fn (c: Engine).engine_same_within(a: EnginePath, b: EnginePath) bool {
+    match a.kind {
+        EngineWithinKind.Place => return b.kind == EngineWithinKind.Place && c.engine_path_eql(a, b)
+        EngineWithinKind.Static => return b.kind == EngineWithinKind.Static
+        EngineWithinKind.Temp, EngineWithinKind.Copy => {
+            return (
+                a.kind == b.kind
+                && String.over(c.out.text(a.text)) == String.over(c.out.text(b.text))
+            )
+        }
+    }
+}
+
+// zig: views.zig:viewTypeIn
+pub fn (c: Engine).engine_view_type_in(t: checked::Type) bool {
+    if t == checked::ERR {
+        return false
+    }
+    if t.base().is_union() {
+        return !c.engine_primitive(t.base().union_value())
+    }
+    return !c.engine_primitive(t)
+}
+
+// zig: views.zig:copyOrigin
+pub fn (c: mut Engine)->engine_copy_origin(_: checked::Run<EnginePath>) ?String!BodyError {
+    return c->unported("zig:views.zig:copyOrigin")
+}
+
+// zig: views.zig:withoutTemps
+pub fn (c: mut Engine)->engine_without_temps(
+    _: checked::Run<EnginePath>,
+    _: EnginePath,
+) checked::Run<EnginePath>!BodyError {
+    return c->unported("zig:views.zig:withoutTemps")
+}
+
+// zig: views.zig:viewMeets
+pub fn (c: mut Engine)->engine_view_meets(
+    _: checked::Run<EnginePath>,
+    _: EnginePath,
+    _: checked::Run<EnginePath>,
+    _: ?EnginePlaceOrigin,
+) ?EngineViewMeetKey!BodyError {
+    return c->unported("zig:views.zig:viewMeets")
+}
+
+// zig: views.zig:changesThrough
+pub fn (c: mut Engine)->engine_changes_through(_: u32, _: u32) bool!BodyError {
+    return c->unported("zig:views.zig:changesThrough")
+}
+
+// zig: views.zig:parenAround
+pub fn (c: mut Engine)->engine_paren_around(
+    _: ast::ExprRef,
+    _: ast::ExprRef,
+) ast::ExprRef!BodyError {
+    return c->unported("zig:views.zig:parenAround")
+}
+
+// zig: views.zig:Given.forText
+pub fn (c: mut Engine)->engine_given_for_text(_: EngineGiven) String!BodyError {
+    return c->unported("zig:views.zig:Given.forText")
+}
+
+// zig: views.zig:Given.read
+pub fn (c: Engine).engine_given_read(e: ast::ExprRef, t: checked::Type) EngineGiven!BodyError {
+    return EngineGiven{
+        expr: e.strip_parens(c.file.arena),
+        at: c.file.arena.expr(e).start,
+        param: null,
+        held: EngineHold.Read,
+        receiver: false,
+        type: t,
+        ..
+    }
+}
+
+// zig: views.zig:givenOf
+pub fn (c: mut Engine)->engine_given_of(
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    on_value: bool,
+    receiver_borrowed: bool,
+    args: ast::Run<ast::ExprRef>,
+) checked::Run<EngineGiven>!BodyError {
+    let skip: usize
+    if on_value {
+        skip = 1
+    } else {
+        skip = 0
+    }
+    let arity: usize = args.len() + skip
+    let start: usize = c.rows.given.rows.len()
+    for k in 0..<arity {
+        let callee: ?Callee = c.signature_callee(sig)
+        if callee == null {
+            return c->missing_callee(sig)
+        }
+        let p: ParamType = callee.types.params[k]
+        let receiver: bool = on_value && k == 0
+        let a: ast::ExprRef
+        if receiver {
+            let method_kind: ast::ExprKind = c.file.arena.expr(e).kind
+            match method_kind {
+                ast::ExprKind.MethodCall => a = method_kind.object
+                _ => panic("receiver outside method call")
+            }
+        } else {
+            a = c.file.arena.operands.get(args)[k - skip]
+        }
+        let node: ast::Expr = c.file.arena.expr(a)
+        let kind: ast::ExprKind = node.kind
+        let expr: ast::ExprRef
+        let marked: bool
+        match kind {
+            ast::ExprKind.BorrowMut => {
+                expr = kind.value
+                marked = true
+            }
+            _ => {
+                expr = a
+                marked = false
+            }
+        }
+        let borrowed: bool
+        if receiver {
+            borrowed = receiver_borrowed
+        } else {
+            borrowed = marked
+        }
+        let held: EngineHold
+        if p.owned {
+            if borrowed {
+                held = EngineHold.None
+            } else {
+                held = EngineHold.Own
+            }
+        } else if p.writable {
+            if borrowed {
+                held = EngineHold.Write
+            } else {
+                held = EngineHold.None
+            }
+        } else if borrowed {
+            held = EngineHold.None
+        } else {
+            held = EngineHold.Read
+        }
+        var g = EngineGiven{
+            expr: expr,
+            at: node.start,
+            param: EngineGivenParam{ sig: sig, index: u32(k) },
+            held: held,
+            receiver: receiver,
+            view: callee.view == u32(k),
+            ..
+        }
+        if !receiver && p.name == "_" {
+            let ordinal: String = engine_ordinal(k - skip)
+            g.label = c.out->intern("for its ${ordinal} value")
+        }
+        c.rows.given.rows->push(g)
+    }
+    return checked::Run<EngineGiven>{ start: u32(start), count: u32(arity) }
+}
+
+// zig: views.zig:heldPaths
+pub fn (c: mut Engine)->engine_held_paths(g: EngineGiven) checked::Run<EnginePath>!BodyError {
+    let t: ?checked::Type = g.type
+    if t == null {
+        return try c->engine_paths_held(g, null)
+    }
+    let ws: ?checked::Run<EnginePath> = try c->engine_view_in(g.expr, t)
+    if ws != null {
+        return try c->engine_paths_held(g, ws)
+    }
+    var turn: ?checked::Run<EnginePath> = null
+    if c.engine_view_type(t) {
+        let inner: ast::ExprRef = g.expr.strip_parens(c.file.arena)
+        var n: usize = c.rows.turn_within.len()
+        for n > 0 {
+            n -= 1
+            if c.rows.turn_within[n].key == inner.index {
+                turn = c.rows.turn_within[n].value.lies
+                break
+            }
+        }
+    }
+    return try c->engine_paths_held(g, turn)
+}
+
+// zig: views.zig:turnPaths
+pub fn (c: mut Engine)->engine_turn_paths(g: EngineGiven) checked::Run<EnginePath>!BodyError {
+    let turn: ?checked::Run<EnginePath> = try c->engine_turn_within(g.expr)
+    return try c->engine_paths_held(g, turn)
+}
+
+// zig: views.zig:turnWithin
+pub fn (c: mut Engine)->engine_turn_within(e: ast::ExprRef) ?checked::Run<EnginePath>!BodyError {
+    let inner: ast::ExprRef = e.strip_parens(c.file.arena)
+    let ws: ?checked::Run<EnginePath> = try c->engine_lies_in(inner)
+    if ws != null {
+        return ws
+    }
+    let root: ast::ExprRef = try c.engine_root_of(inner)
+    if root != inner {
+        return try c->engine_lies_in(root)
+    }
+    return null
+}
+
+// zig: views.zig:liesIn
+pub fn (c: mut Engine)->engine_lies_in(e: ast::ExprRef) ?checked::Run<EnginePath>!BodyError {
+    let ws: ?checked::Run<EnginePath> = try c->engine_view_of(e)
+    if ws != null {
+        return ws
+    }
+    let inner: ast::ExprRef = e.strip_parens(c.file.arena)
+    for entry in c.rows.turn_within.reversed() {
+        if entry.key == inner.index {
+            return entry.value.lies
+        }
+    }
+    return null
+}
+
+// zig: views.zig:pathsHeld
+pub fn (c: mut Engine)->engine_paths_held(
+    g: EngineGiven,
+    view: ?checked::Run<EnginePath>,
+) checked::Run<EnginePath>!BodyError {
+    let inner: ast::ExprRef = g.expr.strip_parens(c.file.arena)
+    if view != null {
+        let start: usize = c.rows.paths.len()
+        for i in view.start..<view.end() {
+            var p: EnginePath = c.rows.paths[usize(i)]
+            if p.kind == EngineWithinKind.Place {
+                let text: String = c.engine_source(inner)
+                p.via = c.out->intern(text)
+                c.rows.paths->push(p)
+            }
+        }
+        if c.rows.paths.len() > start {
+            return checked::Run<EnginePath>{
+                start: u32(start),
+                count: u32(c.rows.paths.len() - start),
+            }
+        }
+    }
+    var place: ast::ExprRef = inner
+    for {
+        let kind: ast::ExprKind = c.file.arena.expr(place).kind
+        match kind {
+            ast::ExprKind.Slice => place = kind.object.strip_parens(c.file.arena)
+            _ => break
+        }
+    }
+    var p: EnginePath = try c->engine_path_of(place)
+    if place != inner {
+        let text: String = c.engine_source(inner)
+        p.via = c.out->intern(text)
+    }
+    let start = u32(c.rows.paths.len())
+    c.rows.paths->push(p)
+    return checked::Run<EnginePath>{ start: start, count: 1 }
+}
+
+// zig: views.zig:boundView
+pub fn (c: mut Engine)->engine_bound_view(
+    e: ast::ExprRef,
+    t: checked::Type,
+) ?checked::Run<EnginePath>!BodyError {
+    if try c.engine_copied_view(t) {
+        return null
+    }
+    return try c->engine_view_in(e, t)
+}
+
+// zig: views.zig:copiedView
+pub fn (c: Engine).engine_copied_view(t: checked::Type) bool!BodyError {
+    if t.is_union() {
+        return c.engine_is_plain(t.union_value())
+    }
+    return c.engine_is_plain(t)
+}
+
+// zig: views.zig:viewIn
+pub fn (c: mut Engine)->engine_view_in(
+    e: ast::ExprRef,
+    t: checked::Type,
+) ?checked::Run<EnginePath>!BodyError {
+    if !c.engine_view_type(t) {
+        return null
+    }
+    return try c->engine_view_of(e)
+}
+
+// zig: views.zig:viewOf
+pub fn (c: mut Engine)->engine_view_of(e: ast::ExprRef) ?checked::Run<EnginePath>!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    var n: usize = c.rows.within.len()
+    for n > 0 {
+        n -= 1
+        if c.rows.within[n].key == inner.index {
+            return c.rows.within[n].value
+        }
+    }
+    let k: ast::ExprKind = c.file.arena.expr(inner).kind
+    match k {
+        ast::ExprKind.Name => {
+            let i: ?u32 = c.engine_find_local(c.src.spelling(k.text))
+            if i == null {
+                return null
+            }
+            let ws: checked::Run<EnginePath> = try c->engine_views_here(i)
+            if ws.count > 0 {
+                return ws
+            }
+        }
+        ast::ExprKind.Field => {
+            if k.name.text(c.src) != "error" {
+                return try c->engine_view_of(k.object)
+            }
+        }
+        ast::ExprKind.Try => return try c->engine_view_of(k.value)
+        _ => {}
+    }
+    return null
+}
+
+// zig: views.zig:namedPlace
+pub fn (c: mut Engine)->engine_named_place(e: ast::ExprRef) ?ast::ExprRef!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    match c.file.arena.expr(inner).kind {
+        ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.Index => {}
+        _ => return null
+    }
+    let path: EnginePath = try c->engine_path_of(inner)
+    if path.local == null {
+        return null
+    }
+    return inner
+}
+
+// zig: views.zig:namePlace
+pub fn (c: mut Engine)->engine_name_place(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    sink: EngineSink,
+) bool!BodyError {
+    let t: checked::Type = c.out.expr(v).type
+    let i: ?u32 = t.named_index()
+    if t == checked::ERR || (i != null && c.input.types.row(i).iface != null) {
+        return false
+    }
+    if (try c->engine_view_in(e, t)) != null {
+        return false
+    }
+    let inner: ?ast::ExprRef = try c->engine_named_place(e)
+    if inner == null {
+        let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+        let root: ast::ExprRef = try c.engine_root_of(x)
+        let ws: ?checked::Run<EnginePath> = try c->engine_view_of(root)
+        if ws != null {
+            c.rows.within->push(EngineEntry<checked::Run<EnginePath>>{ key: x.index, value: ws })
+            return true
+        }
+        if (try c.engine_through_item(x)) && (try c->engine_const_of(x)) != null {
+            let run = checked::Run<EnginePath>{ start: u32(c.rows.paths.len()), count: 1 }
+            c.rows.paths->push(EnginePath{ kind: EngineWithinKind.Static, .. })
+            c.rows.within->push(EngineEntry<checked::Run<EnginePath>>{ key: x.index, value: run })
+            return true
+        }
+        return try c->engine_view_of_temp(e, v, sink)
+    }
+    let held: checked::Run<EnginePath> = try c->engine_place_within(inner)
+    c.rows.within->push(EngineEntry<checked::Run<EnginePath>>{ key: inner.index, value: held })
+    c.rows.named->push(inner)
+    return true
+}
+
+// zig: views.zig:writableLet
+pub fn (c: mut Engine)->engine_writable_let(_: ast::Local) checked::Stmt!BodyError {
+    return c->unported("zig:views.zig:writableLet")
+}
+
+// zig: views.zig:removePlaceMode
+pub fn (c: mut Engine)->engine_remove_place_mode(
+    _: ast::Local,
+    _: ?checked::Type,
+    _: checked::Type,
+) !BodyError {
+    return c->unported("zig:views.zig:removePlaceMode")
+}
+
+// zig: views.zig:writablePlace
+pub fn (c: mut Engine)->engine_writable_place(
+    _: ast::Local,
+    _: ast::ExprRef,
+    _: EngineHow,
+    _: ?checked::Type,
+) ?EngineWritablePlace!BodyError {
+    return c->unported("zig:views.zig:writablePlace")
+}
+
+// zig: views.zig:checkWritableType
+pub fn (c: mut Engine)->engine_check_writable_type(
+    _: ast::Local,
+    _: ?checked::Type,
+    _: checked::ExprId,
+    _: bool,
+    _: String,
+) bool!BodyError {
+    return c->unported("zig:views.zig:checkWritableType")
+}
+
+// zig: views.zig:isDefault
+pub fn (c: mut Engine)->engine_views_is_default(_: ast::ExprRef) bool!BodyError {
+    return c->unported("zig:views.zig:isDefault")
+}
+
+// zig: views.zig:sidesCopied
+pub fn (c: mut Engine)->engine_sides_copied(_: ast::ExprRef, _: checked::Type) String!BodyError {
+    return c->unported("zig:views.zig:sidesCopied")
+}
+
+// zig: views.zig:writableSlice
+pub fn (c: mut Engine)->engine_writable_slice(
+    _: ast::Local,
+    _: ast::ExprRef,
+    _: EngineHow,
+    _: ?checked::Type,
+) ?EngineWritablePlace!BodyError {
+    return c->unported("zig:views.zig:writableSlice")
+}
+
+// zig: views.zig:rootOf
+pub fn (c: Engine).engine_root_of(e: ast::ExprRef) ast::ExprRef!BodyError {
+    let arena: ast::Arena = c.file.arena
+    var at: ast::ExprRef = parser::strip_parens(e, arena)
+    for {
+        let k: ast::ExprKind = arena.expr(at).kind
+        match k {
+            ast::ExprKind.Field => {
+                if k.name.text(c.src) == "error" {
+                    return at
+                }
+                at = parser::strip_parens(k.object, arena)
+            }
+            ast::ExprKind.Index => at = parser::strip_parens(k.object, arena)
+            _ => return at
+        }
+    }
+}
+
+// zig: views.zig:viewOfTemp
+pub fn (c: mut Engine)->engine_view_of_temp(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    sink: EngineSink,
+) bool!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let root: ast::ExprRef = try c.engine_root_of(inner)
+    if !(try c.engine_through_item(inner)) {
+        return false
+    }
+    match c.file.arena.expr(root).kind {
+        ast::ExprKind.Name => return false
+        _ => {}
+    }
+    let local: ?checked::Text = sink.local
+    if local == null {
+        return false
+    }
+    let name = String.over(c.out.text(local)).clone()
+    let x: String = c.engine_source(inner)
+    let t: String = c.engine_source(root)
+    let hint: String
+    if name == "items" {
+        hint = "all"
+    } else {
+        hint = "items"
+    }
+    let y: String = try c->engine_fresh_named(hint)
+    let start: u32 = c.file.arena.expr(inner).start
+    let end: u32 = c.file.arena.expr(inner).end
+    let ty: checked::Type = c.out.expr(v).type
+    let o: ?String = try c->engine_with_copy(start, end, [sink.span.start, sink.span.end], ty)
+    let copy: String
+    if o != null {
+        copy = "; or make an owner: `${o}`"
+    } else {
+        copy = ""
+    }
+    let i: ?u32 = c.engine_find_local(name)
+    let first: String
+    if sink.once && i != null && c.ctx.block_start > c.rows.locals.rows[usize(i)].block_start {
+        first = "name the value beside `${name}`'s declaration"
+    } else {
+        first = "name the value first"
+    }
+    let keyword: String
+    if sink.once {
+        keyword = ""
+    } else {
+        keyword = "let "
+    }
+    let value: String = try c->engine_let_text(root)
+    let tail: String = c.src.text[usize(c.file.arena.expr(root).end)..<usize(end)]
+    let fix = "${first}, `let ${y} = ${value}`, then `${keyword}${name} = ${y}${tail}`${copy}"
+    c->engine_report(
+        start,
+        "view-temp",
+        "`${x}` is a view of `${t}`, a value that nothing names, which is dropped at the end of this statement, so `${name}` can't hold it",
+        own fix,
+    )
+    return true
+}
+
+// zig: views.zig:namedTake
+pub fn (c: mut Engine)->engine_named_take(_: ast::ExprRef) ?String!BodyError {
+    return c->unported("zig:views.zig:namedTake")
+}
+
+// zig: views.zig:takeable
+pub fn (c: mut Engine)->engine_takeable(_: EngineLocal) bool!BodyError {
+    return c->unported("zig:views.zig:takeable")
+}
+
+// zig: views.zig:placeWithin
+pub fn (c: mut Engine)->engine_place_within(
+    inner: ast::ExprRef,
+) checked::Run<EnginePath>!BodyError {
+    let p: EnginePath = try c->engine_path_of(inner)
+    let i: ?u32 = p.local
+    if i != null && c.rows.locals.rows[usize(i)].within.count > 0 {
+        let ws: checked::Run<EnginePath> = try c->engine_views_here(i)
+        if ws.count > 0 {
+            return ws
+        }
+    }
+    return try c->engine_within_of(inner)
+}
+
+// zig: views.zig:viewsHere
+pub fn (c: mut Engine)->engine_views_here(i: u32) checked::Run<EnginePath>!BodyError {
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let bound: checked::Run<EngineBound> = c.rows.flows[usize(l.flow.index)].bound
+    if !l.once || l.within.count == 0 || bound.count == 0 {
+        return l.within
+    }
+    let start: usize = c.rows.paths.len()
+    for j in l.within.start..<l.within.end() {
+        let w: EnginePath = c.rows.paths[usize(j)]
+        if w.kind == EngineWithinKind.Place && w.local == i {
+            c.rows.paths->push(w)
+        }
+    }
+    for j in bound.start..<bound.end() {
+        let views: checked::Run<EnginePath> = c.rows.bound_views[usize(j)].views
+        for k in views.start..<views.end() {
+            let w: EnginePath = c.rows.paths[usize(k)]
+            var found: bool = false
+            for q in start..<c.rows.paths.len() {
+                if c.engine_same_within(c.rows.paths[q], w) {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                c.rows.paths->push(w)
+            }
+        }
+    }
+    return checked::Run<EnginePath>{ start: u32(start), count: u32(c.rows.paths.len() - start) }
+}
+
+// zig: views.zig:withinOfValue
+pub fn (c: mut Engine)->engine_within_of_value(
+    _: ast::ExprRef,
+    _: checked::ExprId,
+) checked::Run<EnginePath>!BodyError {
+    return c->unported("zig:views.zig:withinOfValue")
+}
+
+// zig: views.zig:withinOf
+pub fn (c: mut Engine)->engine_within_of(e: ast::ExprRef) checked::Run<EnginePath>!BodyError {
+    let inner: ast::ExprRef = e.strip_parens(c.file.arena)
+    let ws: ?checked::Run<EnginePath> = try c->engine_lies_in(inner)
+    if ws != null {
+        return ws
+    }
+    let k: ast::ExprKind = c.file.arena.expr(inner).kind
+    let fixed: bool
+    match k {
+        ast::ExprKind.String,
+        ast::ExprKind.Null,
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Bool,
+        ast::ExprKind.Char => fixed = true
+        ast::ExprKind.ArrayLit => fixed = k.items.len() == 0
+        _ => fixed = (try c->engine_const_of(inner)) != null
+    }
+    if fixed {
+        return c->single_within(EnginePath{ kind: EngineWithinKind.Static, .. })
+    }
+    let p: EnginePath = try c->engine_path_of(inner)
+    let root: ast::ExprRef = try c.engine_root_of(inner)
+    let viewed: ?checked::Run<EnginePath>
+    if root != inner {
+        viewed = try c->engine_lies_in(root)
+    } else {
+        viewed = null
+    }
+    let i: ?u32 = p.local
+    if i != null {
+        let lies: checked::Run<EnginePath> = c.rows.locals.rows[usize(i)].lies
+        if lies.count == 1 {
+            let w: EnginePath = c.rows.paths[usize(lies.start)]
+            if w.kind == EngineWithinKind.Place {
+                let field: ?EnginePath = try c->engine_field_within(p, w)
+                if field != null {
+                    return c->single_within(field)
+                }
+            }
+        }
+        if lies.count != 0 {
+            return lies
+        }
+        if (try c->engine_off_align_path(p)) != null {
+            return c->single_within(EnginePath{ kind: EngineWithinKind.Copy, text: p.text, .. })
+        }
+        if viewed != null {
+            return viewed
+        }
+        return c->single_within(p)
+    }
+    if viewed != null {
+        return viewed
+    }
+    return c->single_within(EnginePath{ kind: EngineWithinKind.Temp, text: p.text, .. })
+}
+
+fn (c: mut Engine)->single_within(p: EnginePath) checked::Run<EnginePath> {
+    let start = u32(c.rows.paths.len())
+    c.rows.paths->push(p)
+    return checked::Run<EnginePath>{ start: start, count: 1 }
+}
+
+// zig: views.zig:withinText
+pub fn (c: mut Engine)->engine_within_text(_: checked::Run<EnginePath>) String!BodyError {
+    return c->unported("zig:views.zig:withinText")
+}
+
+// zig: views.zig:writeBacking
+pub fn (c: mut Engine)->engine_write_backing(local: u32) !BodyError {
+    let l: EngineLocal = c.rows.locals.rows[usize(local)]
+    if !c.engine_place_in(l) {
+        return
+    }
+    let i: ?u32 = try c->engine_origin_local(l, local)
+    if i != null {
+        try c->engine_write_origins(i)
+    }
+    try c->engine_write_held(local, l.holds)
+}
+
+// zig: views.zig:originLocal
+pub fn (c: mut Engine)->engine_origin_local(_: EngineLocal, _: u32) ?u32!BodyError {
+    return c->unported("zig:views.zig:originLocal")
+}
+
+// zig: views.zig:writeOrigins
+pub fn (c: mut Engine)->engine_write_origins(_: u32) !BodyError {
+    return c->unported("zig:views.zig:writeOrigins")
+}
+
+// zig: views.zig:writeHeld
+pub fn (c: mut Engine)->engine_write_held(_: u32, _: checked::Run<EnginePath>) !BodyError {
+    return c->unported("zig:views.zig:writeHeld")
+}
+
+// zig: views.zig:noteIndirectWrite
+pub fn (c: mut Engine)->engine_note_indirect_write(_: u32) !BodyError {
+    return c->unported("zig:views.zig:noteIndirectWrite")
+}
+
+// zig: views.zig:changedPlace
+pub fn (c: mut Engine)->engine_changed_place(p: EnginePath, at: u32, how: String) !BodyError {
+    if p.local != null {
+        try c->engine_write_backing(p.local)
+    }
+    try c->engine_end_views(p, at, how)
+}
+
+// zig: views.zig:endViews
+pub fn (c: mut Engine)->engine_end_views(p: EnginePath, at: u32, how: String) !BodyError {
+    try c->engine_end_views_with(p, at, how, false)
+}
+
+// zig: views.zig:endViewsWith
+pub fn (c: mut Engine)->engine_end_views_with(
+    p: EnginePath,
+    at: u32,
+    how: String,
+    string_from: bool,
+) !BodyError {
+    if c.ctx.dead {
+        return
+    }
+    let root: ?u32 = p.local
+    if root == null || try c->engine_append_overlap(p, at) {
+        return
+    }
+    let action: checked::Text = c.out->intern(how)
+    let write: ?u32 = try c.engine_at_dest(p)
+    c.rows.change_log->push(EngineSpawnChange{ path: p, at: at, how: action, write: write, .. })
+    if try c->engine_borrow_met(p, at, how) {
+        return
+    }
+    let d: EngineLocal = c.rows.locals.rows[usize(root)]
+    let via: checked::Run<EnginePath>
+    if c.engine_place_in(d) {
+        let each: ?EngineEachItem = d.each
+        let through: ?u32
+        if each != null {
+            through = c.rows.loops.rows[each.loop].at
+        } else {
+            through = null
+        }
+        for i in d.holds.start..<d.holds.end() {
+            let w: EnginePath = c.rows.paths[usize(i)]
+            if w.kind != EngineWithinKind.Place {
+                continue
+            }
+            let changed: EnginePath = try c->engine_field_within(p, w) ?? w
+            let dest: ?u32 = try c.engine_at_dest(w)
+            c.rows.change_log->push(
+                EngineSpawnChange{
+                    path: changed,
+                    at: at,
+                    how: action,
+                    shown: p.text,
+                    through: through,
+                    write: dest,
+                },
+            )
+            if try c->engine_borrow_met_in(w, p, at, how, through) {
+                return
+            }
+        }
+        via = d.holds
+    } else {
+        via = checked::Run<EnginePath>{ .. }
+    }
+    for i in 0..<c.rows.frozen.len() {
+        let fr: EngineFrozen = c.rows.frozen[i]
+        let overlaps: bool
+        if fr.over == EngineOver.Literal || fr.capture != null {
+            overlaps = try c->engine_places_meet(fr.path, p)
+        } else if fr.read_only_list {
+            let held = checked::Run<EnginePath>{ start: u32(c.rows.paths.len()), count: 1 }
+            c.rows.paths->push(fr.path)
+            let from: checked::Run<EnginePath>
+            if d.start < fr.at {
+                from = via
+            } else {
+                from = checked::Run<EnginePath>{ .. }
+            }
+            overlaps = try c->engine_view_meets(held, p, from, null) != null
+        } else {
+            overlaps = try c.engine_path_holds(fr.path, p) || try c.engine_path_holds(p, fr.path)
+        }
+        if !overlaps {
+            continue
+        }
+        let text = String.over(c.out.text(p.text))
+        let list = String.over(c.out.text(fr.list))
+        let path = String.over(c.out.text(fr.path.text))
+        let line: u32 = c.src.line_col(fr.at).line
+        if fr.over == EngineOver.Mutex {
+            let message: String
+            let fix: String
+            if fr.index {
+                message = "`${text}` is ${how} in the `lock` of `${list}` on line ${line}, whose index it is, so it can't change or move: every mention of `${list}` in the block is the same data"
+                fix = "copy the index into a `let` before the `lock`, and index with that; or change `${text}` after the block"
+            } else {
+                let backing: String
+                if fr.held {
+                    backing = ", which lies in `${path}`"
+                } else {
+                    backing = ""
+                }
+                message = "`${text}` is ${how} in the `lock` of `${list}` on line ${line}${backing}, which the block borrows locked, so it can't change or move it"
+                fix = "change or move `${text}` after the block"
+            }
+            c->engine_report(at, "lock-change", own message, own fix)
+            return
+        }
+        if fr.over == EngineOver.Literal {
+            let part: ?ast::ExprRef = fr.part
+            let t: ?checked::Type = fr.part_type
+            if part == null || t == null {
+                panic("a frozen literal has an item and type")
+            }
+            let message = "`${text}` is ${how} while the loop over `${list}` on line ${line} borrows `${path}`"
+            var fix = "make the change outside the loop"
+            if c.input.types.slice_item(t) == null {
+                match c.file.arena.expr(part.strip_parens(c.file.arena)).kind {
+                    ast::ExprKind.Try => {}
+                    _ => {
+                        let source: String = c.engine_source(part)
+                        let copy: ?String = try c->engine_copy_of(source, t)
+                        if copy != null {
+                            fix = "use `${copy}` instead of `${source}` in the array literal, or ${fix}"
+                        }
+                    }
+                }
+            }
+            c->engine_report(at, "loop-change", own message, own fix)
+            return
+        }
+        let capture: ?u32 = fr.capture
+        if capture != null {
+            let l: EngineLocal = c.rows.locals.rows[usize(capture)]
+            let name = String.over(c.out.text(c.out.local_row(l.local).name))
+            let backing: String
+            if fr.path.local != capture {
+                backing = ", which lies in `${path}`"
+            } else {
+                backing = ""
+            }
+            c->engine_report(
+                at,
+                "loop-change",
+                "`${text}` is ${how} in the loop on line ${line}, whose anonymous function argument reads `${name}`${backing}",
+                "make the change after the loop, or have the anonymous function read a copy made before the loop",
+            )
+            return
+        }
+        let reads: String
+        if fr.exclusive {
+            if fr.held {
+                reads = "whose iterator holds a writable borrow of `${path}`"
+            } else {
+                reads = "whose iterator holds it with `mut`"
+            }
+        } else if fr.over == EngineOver.Iterated {
+            if fr.held {
+                reads = "whose iterator reads what lies in `${path}`"
+            } else {
+                reads = "whose iterator reads it"
+            }
+        } else if fr.held {
+            reads = "whose items lie in `${path}`"
+        } else {
+            reads = "which reads its items in place"
+        }
+        let message = "`${text}` is ${how} in the loop over `${list}` on line ${line}, ${reads}, so the loop can't change it"
+        let fix: String
+        if string_from && !fr.exclusive {
+            fix = try c->engine_string_over_alternatives(text.clone())
+        } else if fr.over == EngineOver.Iterated {
+            fix = "make the change after the loop, keeping what it needs in a `var`"
+        } else if fr.over != EngineOver.ListValue || fr.held {
+            fix = "keep the changes in a list, and make them after the loop"
+        } else {
+            fix = "count the indices instead, `for i in 0..<${list}.len() {`, which reads the length once; or keep the changes in another list, and make them after the loop"
+        }
+        c->engine_report(at, "loop-change", own message, own fix)
+        return
+    }
+    for li in 0..<c.rows.locals.rows.len() {
+        var l: EngineLocal = c.rows.locals.rows[li]
+        if l.hidden || l.holds.count == 0 {
+            continue
+        }
+        if c.engine_place_in(l) && try c->engine_changes_through(root, u32(li)) {
+            continue
+        }
+        let met: ?EngineViewMeetKey = try c->engine_view_meets(l.holds, p, via, l.origin)
+        if met == null {
+            continue
+        }
+        var flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
+        var bound = List<u32>.new()
+        var owners = List<checked::Text>.new()
+        var owner_fix: ?checked::Text = null
+        if l.once {
+            for j in flow.bound.start..<flow.bound.end() {
+                let b: EngineBound = c.rows.bound_views[usize(j)]
+                for k in b.views.start..<b.views.end() {
+                    let w: EnginePath = c.rows.paths[usize(k)]
+                    let one = checked::Run<EnginePath>{ start: k, count: 1 }
+                    if (
+                        w.kind == EngineWithinKind.Place
+                        && try c->engine_view_meets(one, p, via, l.origin) != null
+                    ) {
+                        let line: u32 = c.src.line_col(b.at).line
+                        if owner_fix == null {
+                            owner_fix = b.owner_fix
+                        }
+                        if !bound.contains(line) {
+                            bound->push(line)
+                        }
+                        var found = false
+                        for o in owners {
+                            if String.over(c.out.text(o)) == String.over(c.out.text(w.text)) {
+                                found = true
+                                break
+                            }
+                        }
+                        if !found {
+                            owners->push(w.text)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if l.once && bound.len() == 0 && met.q.local != u32(li) {
+            continue
+        }
+        bound->sort()
+        let lines = checked::Run<u32>{
+            start: u32(c.rows.change_lines.len()),
+            count: u32(bound.len()),
+        }
+        for line in bound {
+            c.rows.change_lines->push(line)
+        }
+        var owner: checked::Text = met.q.text
+        if owners.len() != 0 {
+            var joined = ""
+            for i in 0..<owners.len() {
+                if i != 0 {
+                    joined->append("` or `")
+                }
+                joined->append(String.over(c.out.text(owners[i])))
+            }
+            owner = c.out->intern(joined)
+        }
+        let change = EngineChange{
+            at: at,
+            place: p.text,
+            through: met.through,
+            how: action,
+            root: root,
+            owner: owner,
+            bound: lines,
+            owner_fix: owner_fix,
+            replaceable: l.reads == 0 && c.ctx.block_start == l.block_start,
+            string_from: string_from,
+            ..
+        }
+        let start = u32(c.rows.flow_changes.len())
+        var replaced = false
+        for j in flow.changed.start..<flow.changed.end() {
+            let old: EngineChange = c.rows.flow_changes[usize(j)]
+            if !replaced && old.read && old.at == at {
+                c.rows.flow_changes->push(change)
+                replaced = true
+            } else {
+                c.rows.flow_changes->push(old)
+            }
+        }
+        if !replaced {
+            c.rows.flow_changes->push(change)
+        }
+        flow.changed = checked::Run<EngineChange>{
+            start: start,
+            count: u32(c.rows.flow_changes.len()) - start,
+        }
+        l.flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
+        c.rows.flows->push(flow)
+        c.rows.locals->put(u32(li), l)
+    }
+}
+
+// zig: views.zig:heldRead
+pub fn (c: mut Engine)->engine_held_read(
+    i: u32,
+    at: u32,
+    names: checked::Run<checked::Text>,
+) !BodyError {
+    if c.ctx.dead {
+        return
+    }
+    let local: EngineLocal = c.rows.locals.rows[usize(i)]
+    var text = String.over(c.out.text(c.out.local_row(local.local).name)).clone()
+    for n in c.out.text_run(names) {
+        let field = String.over(c.out.text(n))
+        if field == "[]" {
+            text->append("[…]")
+        } else {
+            text->append(".${field}")
+        }
+    }
+    let p = EnginePath{ local: i, fields: names, text: c.out->intern(text), .. }
+    if try c->engine_append_overlap(p, at) {
+        return
+    }
+    for j in 0..<c.rows.frozen.len() {
+        let fr: EngineFrozen = c.rows.frozen[j]
+        if (
+            fr.exclusive
+            && (try c.engine_path_holds(fr.path, p) || try c.engine_path_holds(p, fr.path))
+        ) {
+            let line: u32 = c.src.line_col(fr.at).line
+            let message = "`${text}` is read while the loop over `${String.over(c.out.text(fr.list))}` on line ${line} holds `${String.over(c.out.text(fr.path.text))}` with `mut` until the loop ends"
+            c->engine_report(
+                at,
+                "loop-borrow",
+                own message,
+                "use the item the loop hands out, or read the receiver before or after the loop",
+            )
+            return
+        }
+    }
+    let via: checked::Run<EnginePath>
+    if c.engine_place_in(local) {
+        via = local.holds
+    } else {
+        via = checked::Run<EnginePath>{ .. }
+    }
+    for li in 0..<c.rows.locals.rows.len() {
+        var l: EngineLocal = c.rows.locals.rows[li]
+        if l.hidden || !c.engine_writable(l) || try c->engine_changes_through(i, u32(li)) {
+            continue
+        }
+        let met: ?EngineViewMeetKey = try c->engine_view_meets(l.holds, p, via, l.origin)
+        if met == null {
+            continue
+        }
+        let change = EngineChange{
+            at: at,
+            place: p.text,
+            through: met.through,
+            how: c.out->intern("read"),
+            root: i,
+            owner: met.q.text,
+            read: true,
+            ..
+        }
+        var flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
+        let start: usize = c.rows.flow_changes.len()
+        for j in flow.changed.start..<flow.changed.end() {
+            let old: EngineChange = c.rows.flow_changes[usize(j)]
+            c.rows.flow_changes->push(old)
+        }
+        c.rows.flow_changes->push(change)
+        flow.changed = checked::Run<EngineChange>{
+            start: u32(start),
+            count: flow.changed.count + 1,
+        }
+        l.flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
+        c.rows.flows->push(flow)
+        c.rows.locals->put(u32(li), l)
+        c.ctx.held_read = at
+    }
+}
+
+// zig: views.zig:heldReadValue
+pub fn (c: mut Engine)->engine_held_read_value(e: ast::ExprRef, t: checked::Type) !BodyError {
+    let at: ?u32 = c.ctx.held_read
+    if at == null {
+        return
+    }
+    var root: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    for {
+        let kind: ast::ExprKind = c.file.arena.expr(root).kind
+        match kind {
+            ast::ExprKind.Field => root = parser::strip_parens(kind.object, c.file.arena)
+            ast::ExprKind.Index => root = parser::strip_parens(kind.object, c.file.arena)
+            ast::ExprKind.MethodCall => {
+                if kind.arrow {
+                    return
+                }
+                root = parser::strip_parens(kind.object, c.file.arena)
+            }
+            _ => break
+        }
+    }
+    if c.file.arena.expr(root).start != at {
+        return
+    }
+    match c.file.arena.expr(root).kind {
+        ast::ExprKind.Name => {}
+        _ => return
+    }
+    let value: ?checked::Text
+    if t != checked::ERR && c.engine_is_plain(t) {
+        let text: String = c.engine_source(e)
+        value = c.out->intern(text)
+    } else {
+        value = null
+    }
+    for i in 0..<c.rows.locals.rows.len() {
+        var local: EngineLocal = c.rows.locals.rows[i]
+        var flow: EngineFlow = c.rows.flows[usize(local.flow.index)]
+        let changes: checked::Run<EngineChange> = flow.changed
+        for k in changes.start..<changes.end() {
+            let change: EngineChange = c.rows.flow_changes[usize(k)]
+            if !change.read || change.at != at {
+                continue
+            }
+            let binder: u32
+            if local.binding == null {
+                binder = 0
+            } else {
+                binder = local.binding.match_at
+            }
+            let plain: ?checked::Text
+            if value != null && try c->engine_declared_before(e, binder) {
+                plain = value
+            } else {
+                plain = null
+            }
+            // Older snapshots keep the original change run.
+            flow.changed.start = u32(c.rows.flow_changes.len())
+            for j in changes.start..<changes.end() {
+                var row: EngineChange = c.rows.flow_changes[usize(j)]
+                if j == k {
+                    row.plain = plain
+                }
+                c.rows.flow_changes->push(row)
+            }
+            local.flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
+            c.rows.flows->push(flow)
+            c.rows.locals->put(u32(i), local)
+            break
+        }
+    }
+}
+
+// zig: views.zig:declaredBefore
+pub fn (c: mut Engine)->engine_declared_before(_: ast::ExprRef, _: u32) bool!BodyError {
+    return c->unported("zig:views.zig:declaredBefore")
+}
+
+// zig: views.zig:declaredBefore.Names.expr
+pub fn (c: mut Engine)->engine_declared_before_names_expr(
+    _: EngineDeclaredBeforeNamesExprArg0Key,
+    _: ast::ExprRef,
+) !BodyError {
+    return c->unported("zig:views.zig:declaredBefore.Names.expr")
+}
+
+// zig: views.zig:reportHeld
+pub fn (c: mut Engine)->engine_report_held(_: u32, _: u32, _: EngineChange, _: bool) !BodyError {
+    return c->unported("zig:views.zig:reportHeld")
+}
+
+// zig: views.zig:namedAt
+pub fn (c: mut Engine)->engine_named_at(_: EngineLocal) ?u32!BodyError {
+    return c->unported("zig:views.zig:namedAt")
+}
+
+// zig: views.zig:reportedAtNaming
+pub fn (c: mut Engine)->engine_reported_at_naming(_: u32, _: EngineLocal) bool!BodyError {
+    return c->unported("zig:views.zig:reportedAtNaming")
+}
+
+// zig: views.zig:reportHeldOnce
+pub fn (c: mut Engine)->engine_report_held_once(
+    _: u32,
+    _: u32,
+    _: EngineChange,
+    _: bool,
+) !BodyError {
+    return c->unported("zig:views.zig:reportHeldOnce")
+}
+
+// zig: views.zig:itemsOf
+pub fn (c: mut Engine)->engine_items_of(_: String, _: String) ?String!BodyError {
+    return c->unported("zig:views.zig:itemsOf")
+}
+
+// zig: views.zig:replaceFix
+pub fn (c: mut Engine)->engine_views_replace_fix(
+    _: EngineLocal,
+    _: EngineChange,
+) ?String!BodyError {
+    return c->unported("zig:views.zig:replaceFix")
+}
+
+// zig: views.zig:literalItems
+pub fn (c: mut Engine)->engine_literal_items(_: ast::ExprRef) bool!BodyError {
+    return c->unported("zig:views.zig:literalItems")
+}
+
+// zig: views.zig:ownedVar
+pub fn (c: mut Engine)->engine_owned_var(_: EngineLocal) ?String!BodyError {
+    return c->unported("zig:views.zig:ownedVar")
+}
+
+// zig: views.zig:ownerType
+pub fn (c: mut Engine)->engine_owner_type(_: checked::Type) ?String!BodyError {
+    return c->unported("zig:views.zig:ownerType")
+}
+
+// zig: views.zig:ownerDecl
+pub fn (c: mut Engine)->engine_owner_decl(_: EngineLocal, _: String) ?String!BodyError {
+    return c->unported("zig:views.zig:ownerDecl")
+}
+
+// zig: views.zig:viewMoved
+pub fn (c: mut Engine)->engine_view_moved(
+    _: ast::ExprRef,
+    _: checked::ExprId,
+    _: checked::Run<EnginePath>,
+    _: EngineSink,
+) !BodyError {
+    return c->unported("zig:views.zig:viewMoved")
+}
+
+// zig: views.zig:leftView
+pub fn (c: mut Engine)->engine_left_view(
+    _: ast::ExprRef,
+    _: checked::ExprId,
+) ?checked::Run<EnginePath>!BodyError {
+    return c->unported("zig:views.zig:leftView")
+}
+
+// zig: views.zig:defaultView
+pub fn (c: mut Engine)->engine_default_view(
+    _: ast::ExprRef,
+    _: checked::Run<EnginePath>,
+    _: checked::ExprId,
+    _: checked::ExprId,
+    _: ?EngineSink,
+) checked::ExprId!BodyError {
+    return c->unported("zig:views.zig:defaultView")
+}
+
+// zig: views.zig:viewFirst
+pub fn (c: mut Engine)->engine_view_first(_: ?String, _: String, _: bool) String!BodyError {
+    return c->unported("zig:views.zig:viewFirst")
+}
+
+// zig: views.zig:inFix
+pub fn (c: mut Engine)->engine_in_fix(_: u32, _: EngineSink) ?String!BodyError {
+    return c->unported("zig:views.zig:inFix")
+}
+
+// zig: views.zig:viewHeader
+pub fn (c: mut Engine)->engine_view_header(_: EngineSignature, _: ?String) String!BodyError {
+    return c->unported("zig:views.zig:viewHeader")
+}
+
+// zig: views.zig:exprOfText
+pub fn (c: mut Engine)->engine_expr_of_text(_: ast::ExprRef, _: String) ?ast::ExprRef!BodyError {
+    return c->unported("zig:views.zig:exprOfText")
+}
+
+// zig: views.zig:FindSpan.expr
+pub fn (c: mut Engine)->engine_find_span_expr(_: EngineFindSpanKey, _: ast::ExprRef) !BodyError {
+    return c->unported("zig:views.zig:FindSpan.expr")
+}
+
+// zig: views.zig:arraySubject
+pub fn (c: mut Engine)->engine_array_subject(_: ast::ExprRef) String!BodyError {
+    return c->unported("zig:views.zig:arraySubject")
+}
+
+// zig: views.zig:bindView
+pub fn (c: mut Engine)->engine_bind_view(
+    _: u32,
+    _: ast::ExprRef,
+    _: checked::ExprId,
+    _: checked::Run<EnginePath>,
+    _: bool,
+) !BodyError {
+    return c->unported("zig:views.zig:bindView")
+}
+
+// zig: views.zig:literalView
+pub fn (c: mut Engine)->engine_literal_view(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: checked::ExprRun,
+    _: bool,
+) bool!BodyError {
+    return c->unported("zig:views.zig:literalView")
+}
+
+// zig: views.zig:notCopied
+pub fn (c: mut Engine)->engine_not_copied(_: checked::Type) String!BodyError {
+    return c->unported("zig:views.zig:notCopied")
+}
+
+// zig: views.zig:literalOfLiterals
+pub fn (c: mut Engine)->engine_literal_of_literals(_: checked::ExprId) ?checked::ExprId!BodyError {
+    return c->unported("zig:views.zig:literalOfLiterals")
+}
+
+// zig: views.zig:ownsNothing
+pub fn (c: mut Engine)->engine_owns_nothing(_: checked::ExprId) bool!BodyError {
+    return c->unported("zig:views.zig:ownsNothing")
+}
+
+// zig: views.zig:litOwner
+pub fn (c: mut Engine)->engine_lit_owner(_: ast::ExprRef, _: checked::ExprId) ?String!BodyError {
+    return c->unported("zig:views.zig:litOwner")
+}
+
+// zig: views.zig:ownedLiteral
+pub fn (c: mut Engine)->engine_owned_literal(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: checked::ExprRun,
+) ?String!BodyError {
+    return c->unported("zig:views.zig:ownedLiteral")
+}
+
+// zig: views.zig:viewsOwnedToo
+pub fn (c: mut Engine)->engine_views_owned_too(_: u32) !BodyError {
+    return c->unported("zig:views.zig:viewsOwnedToo")
+}
+
+// zig: views.zig:offAlignmentBinding
+pub fn (c: mut Engine)->engine_off_alignment_binding(
+    _: ast::ExprRef,
+    _: String,
+    _: String,
+) !BodyError {
+    return c->unported("zig:views.zig:offAlignmentBinding")
+}
+
+// zig: views.zig:offAlignmentCall
+pub fn (c: mut Engine)->engine_off_alignment_call(
+    _: ast::ExprRef,
+    _: String,
+    _: String,
+) !BodyError {
+    return c->unported("zig:views.zig:offAlignmentCall")
+}
+
+// zig: views.zig:offAlignmentReturn
+pub fn (c: mut Engine)->engine_off_alignment_return(
+    _: ast::ExprRef,
+    _: String,
+) checked::ExprId!BodyError {
+    return c->unported("zig:views.zig:offAlignmentReturn")
+}
+
+// zig: views.zig:viewReturn
+pub fn (c: mut Engine)->engine_view_return(
+    _: ast::Ref<ast::Stmt>,
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: u32,
+) checked::ExprId!BodyError {
+    return c->unported("zig:views.zig:viewReturn")
+}
+
+// zig: views.zig:givenTwice
+pub fn (c: mut Engine)->engine_given_twice(
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    given: checked::Run<EngineGiven>,
+) bool!BodyError {
+    for first in [EngineHold.Own, EngineHold.Write] {
+        for ka in given.start..<given.end() {
+            let a: EngineGiven = c.rows.given.rows[usize(ka)]
+            if a.held != first {
+                continue
+            }
+            let paths_a: checked::Run<EnginePath> = try c->engine_held_paths(a)
+            for ai in paths_a.start..<paths_a.end() {
+                let path_a: EnginePath = c.rows.paths[usize(ai)]
+                if path_a.local == null {
+                    continue
+                }
+                for kb in given.start..<given.end() {
+                    var b: EngineGiven = c.rows.given.rows[usize(kb)]
+                    if (
+                        kb == ka
+                        || b.held == EngineHold.None
+                        || (first == EngineHold.Write && b.held == EngineHold.Own)
+                    ) {
+                        continue
+                    }
+                    let paths_b: checked::Run<EnginePath> = try c->engine_held_paths(b)
+                    var path_b: ?EnginePath = null
+                    for bi in paths_b.start..<paths_b.end() {
+                        let p: EnginePath = c.rows.paths[usize(bi)]
+                        if try c->engine_places_meet(path_a, p) {
+                            path_b = p
+                            break
+                        }
+                    }
+                    if path_b == null {
+                        let t: ?checked::Type = b.type
+                        if (
+                            b.held == EngineHold.Read
+                            && !b.view
+                            && t != null
+                            && c.engine_primitive(t)
+                            && try c->engine_turn_within(b.expr) != null
+                        ) {
+                            let turn: checked::Run<EnginePath> = try c->engine_turn_paths(b)
+                            for j in turn.start..<turn.end() {
+                                let p: EnginePath = c.rows.paths[usize(j)]
+                                if try c->engine_places_meet(path_a, p) {
+                                    b.copied_at_turn = true
+                                    c.rows.given->put(kb, b)
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    if b.held == EngineHold.Read && !b.view {
+                        let t: ?checked::Type = try c->engine_views_path_type(path_b)
+                        if t != null && c.engine_primitive(t) {
+                            b.copied_at_turn = true
+                            c.rows.given->put(kb, b)
+                            continue
+                        }
+                        if c.rows.in_place.contains(b.expr.strip_parens(c.file.arena)) {
+                            continue
+                        }
+                    }
+                    if a.held == EngineHold.Own {
+                        let t: ?checked::Type = try c->engine_views_path_type(path_a)
+                        if t != null && !try c->engine_moves(t) {
+                            continue
+                        }
+                    }
+                    try c->engine_report_twice(e, sig, a, path_a, b, path_b, kb < ka)
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// zig: views.zig:placesMeet
+pub fn (c: mut Engine)->engine_places_meet(_: EnginePath, _: EnginePath) bool!BodyError {
+    return c->unported("zig:views.zig:placesMeet")
+}
+
+// zig: views.zig:appendOverlap
+pub fn (c: mut Engine)->engine_append_overlap(p: EnginePath, at: u32) bool!BodyError {
+    var use: ?usize = c.ctx.append_use
+    for use != null {
+        let a: EngineAppendUse = c.rows.append_uses[use]
+        use = a.outer
+        let argument: ast::Expr = c.file.arena.expr(a.argument)
+        if at < argument.start || at >= argument.end {
+            continue
+        }
+        if try c->engine_separate_fields(a.out, p) {
+            continue
+        }
+        let root: ?u32 = p.local
+        if root == null {
+            panic("missing root of a local read")
+        }
+        let local: EngineLocal = c.rows.locals.rows[usize(root)]
+        let via: checked::Run<EnginePath>
+        if c.engine_place_in(local) {
+            via = local.holds
+        } else {
+            via = try c->engine_views_here(root)
+        }
+        let named: bool = try c->engine_places_meet(a.out, p)
+        var overlaps_dest: bool = named
+        if !named {
+            for j in via.start..<via.end() {
+                let w: EnginePath = c.rows.paths[usize(j)]
+                if (
+                    w.kind == EngineWithinKind.Place
+                    && try c->engine_places_meet(a.out, w)
+                    && !(try c->engine_separate_fields(a.out, w))
+                ) {
+                    overlaps_dest = true
+                    break
+                }
+            }
+        }
+        if !overlaps_dest {
+            continue
+        }
+        let text = String.over(c.out.text(p.text))
+        let dest = String.over(c.out.text(a.out.text))
+        let what: String
+        if named {
+            what = "`${text}`"
+        } else {
+            what = "`${text}`, a view of `${dest}`"
+        }
+        let message = "`append` writes straight into `${dest}`, so its interpolation can't read or borrow ${what}"
+        c->engine_report(
+            at,
+            "same-value",
+            own message,
+            "compute the `\${…}` value in a `let` before `append`, then interpolate that local; if it's a view of the destination, make an owned copy first",
+        )
+        return true
+    }
+    return false
+}
+
+// zig: views.zig:unionMeet
+pub fn (c: mut Engine)->engine_union_meet(_: EnginePath, _: EnginePath) bool!BodyError {
+    return c->unported("zig:views.zig:unionMeet")
+}
+
+// zig: views.zig:reportTwice
+pub fn (c: mut Engine)->engine_report_twice(
+    _: ast::ExprRef,
+    _: EngineSignature,
+    _: EngineGiven,
+    _: EnginePath,
+    _: EngineGiven,
+    _: EnginePath,
+    _: bool,
+) !BodyError {
+    return c->unported("zig:views.zig:reportTwice")
+}
+
+// zig: views.zig:laterIn
+pub fn (c: mut Engine)->engine_later_in(_: ast::ExprRef, _: u32, _: String) String!BodyError {
+    return c->unported("zig:views.zig:laterIn")
+}
+
+// zig: views.zig:borrowedPart
+pub fn (c: mut Engine)->engine_borrowed_part(
+    x: ast::ExprRef,
+    p: EnginePath,
+) ?EngineBorrowedPart!BodyError {
+    let lit: ast::ExprRef = x.strip_parens(c.file.arena)
+    var values: ?checked::ExprRun = null
+    var n: usize = c.rows.borrowed.len()
+    for n > 0 {
+        n -= 1
+        if c.rows.borrowed[n].key == lit.index {
+            values = c.rows.borrowed[n].value.parts
+            break
+        }
+    }
+    if values == null {
+        return null
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(lit).kind
+    var parts = List<ast::ExprRef>.new()
+    match kind {
+        ast::ExprKind.ArrayLit => {
+            for item in c.file.arena.operands.get(kind.items) {
+                parts->push(item)
+            }
+        }
+        ast::ExprKind.StructLit => {
+            for field in c.file.arena.field_inits.get(kind.value.fields) {
+                parts->push(field.value)
+            }
+        }
+        _ => return null
+    }
+    for i, part in parts {
+        let v: checked::Id<checked::Expr> = c.out.item_run(values)[i]
+        let found: ?EngineBorrowedPart = try c->engine_borrowed_part(part, p)
+        if found != null {
+            return found
+        }
+        let key: u32 = part.strip_parens(c.file.arena).index
+        var borrowed = false
+        for entry in c.rows.borrowed {
+            if entry.key == key {
+                borrowed = true
+                break
+            }
+        }
+        if borrowed {
+            continue
+        }
+        let paths: checked::Run<EnginePath> = try c->engine_within_of(part)
+        for j in paths.start..<paths.end() {
+            let w: EnginePath = c.rows.paths[usize(j)]
+            if w.kind == EngineWithinKind.Place && c.engine_path_eql(w, p) {
+                return EngineBorrowedPart{ expr: part, type: c.out.expr(v).type }
+            }
+        }
+    }
+    return null
+}
+
+// zig: views.zig:copyBeforeBlock
+pub fn (c: mut Engine)->engine_copy_before_block(
+    _: ast::ExprRef,
+    _: EngineGiven,
+    _: EnginePath,
+) ?String!BodyError {
+    return c->unported("zig:views.zig:copyBeforeBlock")
+}
+
+// zig: views.zig:laterUse
+pub fn (c: mut Engine)->engine_later_use(
+    e: ast::ExprRef,
+    g: EngineGiven,
+    mark: usize,
+    by: EngineReaderKey,
+) bool!BodyError {
+    if c.ctx.dead {
+        return false
+    }
+    let paths: checked::Run<EnginePath> = try c->engine_held_paths(g)
+    for i in paths.start..<paths.end() {
+        let p: EnginePath = c.rows.paths[usize(i)]
+        if try c->engine_later_use_of(e, g, p, mark, by, true) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: views.zig:laterChanges
+pub fn (c: mut Engine)->engine_later_changes(
+    e: ast::ExprRef,
+    g: EngineGiven,
+    mark: usize,
+) bool!BodyError {
+    if g.held != EngineHold.Read {
+        panic("expected a read")
+    }
+    if c.ctx.dead {
+        return false
+    }
+    let paths: checked::Run<EnginePath> = try c->engine_turn_paths(g)
+    for i in paths.start..<paths.end() {
+        let p: EnginePath = c.rows.paths[usize(i)]
+        if try c->engine_later_use_of(e, g, p, mark, EngineReaderKey.Call, false) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: views.zig:throughOrigin
+pub fn (c: mut Engine)->engine_through_origin(_: EnginePath) ?EnginePath!BodyError {
+    return c->unported("zig:views.zig:throughOrigin")
+}
+
+// zig: views.zig:ordinaryField
+pub fn (c: mut Engine)->engine_ordinary_field(_: String) bool!BodyError {
+    return c->unported("zig:views.zig:ordinaryField")
+}
+
+// zig: views.zig:fieldWithin
+pub fn (c: mut Engine)->engine_field_within(_: EnginePath, _: EnginePath) ?EnginePath!BodyError {
+    return c->unported("zig:views.zig:fieldWithin")
+}
+
+// zig: views.zig:separateFields
+pub fn (c: mut Engine)->engine_separate_fields(_: EnginePath, _: EnginePath) bool!BodyError {
+    return c->unported("zig:views.zig:separateFields")
+}
+
+// zig: views.zig:laterUseOf
+pub fn (c: mut Engine)->engine_later_use_of(
+    e: ast::ExprRef,
+    g: EngineGiven,
+    p: EnginePath,
+    mark: usize,
+    by: EngineReaderKey,
+    emit: bool,
+) bool!BodyError {
+    let i: ?u32 = p.local
+    if i == null {
+        return false
+    }
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let found_path: EnginePath
+    if g.held == EngineHold.Write {
+        let call: ?EnginePath = try c->engine_call_place(g.expr)
+        if call != null {
+            found_path = call
+        } else if p.via == null {
+            found_path = p
+        } else {
+            found_path = EnginePath{ text: p.text, .. }
+        }
+    } else {
+        found_path = p
+    }
+    let via: ?checked::Text = p.via
+    let whole: String
+    if !emit {
+        whole = ""
+    } else if via != null {
+        whole = "`${String.over(c.out.text(via))}`, a view of `${String.over(c.out.text(p.text))}`"
+    } else {
+        whole = "`${String.over(c.out.text(p.text))}`"
+    }
+    let borrowed_part: ?EngineBorrowedPart = try c->engine_borrowed_part(g.expr, p)
+    let held_from: ast::ExprRef
+    var from: usize = mark
+    if borrowed_part != null {
+        held_from = borrowed_part.expr
+        let key: u32 = g.expr.strip_parens(c.file.arena).index
+        var n: usize = c.rows.borrowed.len()
+        for n > 0 {
+            n -= 1
+            if c.rows.borrowed[n].key == key {
+                if c.rows.borrowed[n].value.mark < mark {
+                    from = c.rows.borrowed[n].value.mark
+                }
+                break
+            }
+        }
+    } else {
+        held_from = g.expr
+    }
+    let later: String
+    let who: String
+    let read: String
+    let why: String
+    match by {
+        EngineReaderKey.Call => {
+            later = "a later argument"
+            who = "the call"
+            read = "borrow"
+            why = "a call borrows its arguments only once all of them have been evaluated"
+        }
+        EngineReaderKey.Op => {
+            later = "the right side of `${by.op.symbol()}`"
+            who = "`${by.op.symbol()}`"
+            read = "read"
+            why = "an operator reads its operands only once both have been evaluated"
+        }
+        EngineReaderKey.Index => {
+            later = String.over(c.out.text(by.later)).clone()
+            who = "`${c.engine_source(g.expr)}[…]`"
+            read = "read"
+            why = String.over(c.out.text(by.why)).clone()
+        }
+        EngineReaderKey.Interp => {
+            later = "a later `\${…}`"
+            who = "the string"
+            read = "read"
+            why = "a string doesn't promise to read a value before it works out the values after it"
+        }
+    }
+    var found: ?EngineMove = null
+    var text = ""
+    var ty: checked::Type = l.type
+    var of_place = false
+    let flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
+    let moved: ?EngineMove = flow.moved
+    if moved != null && try c->engine_later_use_of_later_within(moved.at, held_from, e) {
+        found = moved
+        text = "`${String.over(c.out.text(c.out.local_row(l.local).name))}`"
+    }
+    if found == null {
+        for j in flow.parts.start..<flow.parts.end() {
+            let part: EnginePartMove = c.rows.part_moves[usize(j)]
+            if (
+                c.engine_meets(part.names, p.fields, false)
+                && try c->engine_later_use_of_later_within(part.moved.at, held_from, e)
+            ) {
+                found = part.moved
+                text = String.over(c.out.text(part.text)).clone()
+                ty = part.type
+                break
+            }
+        }
+    }
+    if found == null && c.engine_place_in(l) {
+        for k in l.holds.start..<l.holds.end() {
+            let w: EnginePath = c.rows.paths[usize(k)]
+            let j: ?u32 = w.local
+            if w.kind != EngineWithinKind.Place || j == null || j == i {
+                continue
+            }
+            if try c->engine_frozen_meets(w) {
+                continue
+            }
+            let h: EngineLocal = c.rows.locals.rows[usize(j)]
+            let hf: EngineFlow = c.rows.flows[usize(h.flow.index)]
+            let m: ?EngineMove = hf.moved
+            if m != null && try c->engine_later_use_of_later_within(m.at, held_from, e) {
+                found = m
+                text = "`${String.over(c.out.text(c.out.local_row(h.local).name))}`"
+                ty = h.type
+                of_place = true
+                break
+            }
+            for q in hf.parts.start..<hf.parts.end() {
+                let part: EnginePartMove = c.rows.part_moves[usize(q)]
+                if (
+                    c.engine_meets(part.names, w.fields, false)
+                    && try c->engine_later_use_of_later_within(part.moved.at, held_from, e)
+                ) {
+                    found = part.moved
+                    text = String.over(c.out.text(part.text)).clone()
+                    ty = part.type
+                    of_place = true
+                    break
+                }
+            }
+            if found != null {
+                break
+            }
+        }
+    }
+    let receiver: String
+    if g.receiver {
+        receiver = "`->`"
+    } else {
+        receiver = "`mut`"
+    }
+    if found != null {
+        if !emit {
+            return true
+        }
+        let diag_mark: usize = c.diags.items.len()
+        let key: u64 = try c->engine_move_key(i, found.at)
+        c.rows.reported_moves->push(key)
+        let it: String
+        if whole == text {
+            it = "it"
+        } else if of_place {
+            it = "${whole}, a place in ${text}"
+        } else {
+            it = own whole
+        }
+        let verb: String
+        if g.held == EngineHold.Write {
+            verb = "borrow ${it} with ${receiver}"
+        } else {
+            verb = "${read} ${it}"
+        }
+        let where: String = try c->engine_later_in(g.expr, found.at, later)
+        let message = "${text} is moved ${String.over(c.out.text(found.into))} by ${where}, so ${who} can't ${verb}: ${why}"
+        let fix: String = try c->engine_keep_copy_fix(text, text, null, found, ty)
+        c->engine_report(g.at, "moved", own message, own fix)
+        try c->engine_caused_by(diag_mark, found)
+        return true
+    }
+    let binding: ?EngineBinding = l.binding
+    let handed: bool = binding != null && binding.call != null
+    if g.held == EngineHold.Write && c.engine_place_in(l) {
+        for k in from..<c.rows.borrowed_log.len() {
+            let x: EngineBorrowedPlace = c.rows.borrowed_log[k]
+            if !try c->engine_later_use_of_later_within(x.at, held_from, e) || x.path.local == i {
+                continue
+            }
+            if try c->engine_frozen_meets(x.path) {
+                continue
+            }
+            for j in l.holds.start..<l.holds.end() {
+                let w: EnginePath = c.rows.paths[usize(j)]
+                if (
+                    w.kind != EngineWithinKind.Place
+                    || !(
+                        try c.engine_path_holds(x.path, w)
+                        || (handed && try c.engine_path_holds(w, x.path))
+                    )
+                ) {
+                    continue
+                }
+                if try c->engine_separate_fields(found_path, x.written) {
+                    break
+                }
+                let arrow: String
+                if x.arrow {
+                    arrow = "`->`"
+                } else {
+                    arrow = "`mut`"
+                }
+                let named: String = try c->engine_borrowed_place_named(x)
+                let name = String.over(c.out.text(c.out.local_row(l.local).name))
+                let message = "`${name}` is a place in `${String.over(c.out.text(w.text))}`, found as it is passed, and `${String.over(c.out.text(x.callee))}`, in a later argument, borrows ${named} with ${arrow} and may replace what `${name}` lies in before the call borrows it with ${receiver}"
+                let fix: String
+                if binding != null {
+                    let binder: String = try c->engine_binding_binder_line(binding)
+                    let line: u32 = c.engine_line_of(binding.match_at)
+                    fix = "make the change before ${binder} on line ${line}, while nothing is bound in `${String.over(c.out.text(w.text))}`: bind what `${String.over(c.out.text(x.callee))}` gives with `let` there, and pass that"
+                } else {
+                    fix = "make the change on a line before the call: bind what `${String.over(c.out.text(x.callee))}` gives with `let`, and pass that"
+                }
+                c->engine_report(g.at, "same-value", own message, own fix)
+                return true
+            }
+        }
+    }
+    if g.held == EngineHold.Write {
+        for k in from..<c.rows.borrowed_log.len() {
+            let x: EngineBorrowedPlace = c.rows.borrowed_log[k]
+            if (
+                !try c->engine_later_use_of_later_within(x.at, held_from, e)
+                || String.over(c.out.text(x.callee)).starts_with("c::")
+            ) {
+                continue
+            }
+            let holds: bool = try c.engine_path_holds(x.path, p)
+            if (
+                !holds
+                && (
+                    via == null
+                    || !try c.engine_path_holds(p, x.path)
+                    || !try c->engine_handed_out(g.expr)
+                )
+            ) {
+                continue
+            }
+            if try c->engine_separate_fields(found_path, x.written) {
+                continue
+            }
+            let arrow: String
+            if x.arrow {
+                arrow = "`->`"
+            } else {
+                arrow = "`mut`"
+            }
+            if !holds {
+                let named: String = try c->engine_borrowed_place_named(x)
+                let v = String.over(c.out.text(via ?? checked::EMPTY_TEXT))
+                let message = "`${v}` is a place in `${String.over(c.out.text(p.text))}`, found as it is passed, and `${String.over(c.out.text(x.callee))}`, in a later argument, borrows ${named} with ${arrow} and may move what `${v}` lies in before the call borrows it with ${receiver}"
+                let fix = "make the change on a line before the call: bind what `${String.over(c.out.text(x.callee))}` gives with `let`, and pass that"
+                c->engine_report(g.at, "same-value", own message, own fix)
+                return true
+            }
+            var through_item = false
+            for f in c.out.text_run(p.fields)[usize(x.path.fields.count)..] {
+                if String.over(c.out.text(f)) == "[]" {
+                    through_item = true
+                    break
+                }
+            }
+            if !through_item {
+                if via == null && !g.view {
+                    continue
+                }
+                let t: ?checked::Type = try c->engine_views_path_type(p)
+                if t == null || c.input.types.array_item(t) != null || c.input.types.is_slice(t) {
+                    continue
+                }
+            }
+            let description: String
+            let may: String
+            if through_item {
+                description = "${whole} is found as it is passed"
+                may = "may move or remove it before the call borrows it"
+            } else {
+                description = "the items of `${String.over(c.out.text(p.text))}` are found as `${c.engine_source(g.expr.strip_parens(c.file.arena))}` is passed"
+                may = "may move them, as a push does, before the call borrows them"
+            }
+            let named: String = try c->engine_borrowed_place_named(x)
+            let message = "${description}, and `${String.over(c.out.text(x.callee))}`, in a later argument, borrows ${named} with ${arrow} and ${may} with ${receiver}"
+            let fix = "make the change on a line before the call: bind what `${String.over(c.out.text(x.callee))}` gives with `let`, and pass that"
+            c->engine_report(g.at, "same-value", own message, own fix)
+            return true
+        }
+    }
+    if g.held != EngineHold.Read {
+        return false
+    }
+    for k in from..<c.rows.borrowed_log.len() {
+        let x: EngineBorrowedPlace = c.rows.borrowed_log[k]
+        if !try c->engine_later_use_of_later_within(x.at, held_from, e) {
+            continue
+        }
+        if !try c->engine_places_meet(p, x.path) {
+            continue
+        }
+        if try c->engine_separate_fields(p, x.written) {
+            continue
+        }
+        if !emit {
+            return true
+        }
+        let changed = "`${String.over(c.out.text(x.written.text))}`"
+        let it: String
+        if whole == changed {
+            it = "it"
+        } else {
+            it = own whole
+        }
+        let copied_type: ?checked::Type
+        if borrowed_part != null {
+            copied_type = borrowed_part.type
+        } else {
+            let key: u32 = g.expr.strip_parens(c.file.arena).index
+            var turn: ?EngineTurnWithin = null
+            var n: usize = c.rows.turn_within.len()
+            for n > 0 {
+                n -= 1
+                if c.rows.turn_within[n].key == key {
+                    turn = c.rows.turn_within[n].value
+                    break
+                }
+            }
+            if turn != null {
+                copied_type = turn.type
+            } else if via != null {
+                copied_type = g.type
+            } else {
+                copied_type = try c->engine_views_path_type(p)
+            }
+        }
+        let plain: bool = copied_type != null && !try c->engine_moves(copied_type)
+        let outer: ast::ExprRef
+        if borrowed_part != null {
+            outer = borrowed_part.expr
+        } else {
+            outer = try c->engine_paren_around(e, g.expr)
+        }
+        let copy: ?String = try c->engine_copy_of(c.engine_source(held_from), copied_type)
+        let fixed: String
+        if copy != null {
+            let node: ast::Expr = c.file.arena.expr(e)
+            let part: ast::Expr = c.file.arena.expr(outer)
+            fixed = "${c.src.text[usize(node.start)..<usize(part.start)]}${copy}${c.src.text[usize(part.end)..<usize(node.end)]}"
+        } else {
+            fixed = ""
+        }
+        let fix: String
+        match by {
+            EngineReaderKey.Call => {
+                if copy == null {
+                    fix = "make the change on a line before the call, or after"
+                } else {
+                    let how: String
+                    if (g.view && borrowed_part == null) || plain {
+                        let action: String
+                        if g.receiver {
+                            action = "call it on that"
+                        } else {
+                            action = "pass that"
+                        }
+                        let suggestion: ?String = try c->engine_copy_first(
+                            e,
+                            g.expr,
+                            copied_type,
+                            action,
+                        )
+                        if suggestion == null {
+                            panic("missing copy suggestion")
+                        }
+                        how = own suggestion
+                    } else {
+                        how = "pass a copy: `${fixed}`"
+                    }
+                    fix = "to read it as it was, ${how}; to read it changed, make the change on a line before the call"
+                }
+            }
+            EngineReaderKey.Op => {
+                if copy == null {
+                    fix = "make the change on a line before, or after"
+                } else {
+                    let how: String
+                    if plain {
+                        let suggestion: ?String = try c->engine_copy_first(
+                            e,
+                            g.expr,
+                            copied_type,
+                            "then",
+                        )
+                        if suggestion == null {
+                            panic("missing copy suggestion")
+                        }
+                        how = own suggestion
+                    } else {
+                        how = "copy it: `${fixed}`"
+                    }
+                    let binary: ast::ExprKind = c.file.arena.expr(e).kind
+                    match binary {
+                        ast::ExprKind.Binary => {
+                            let before: String = try c->engine_line_before(e, binary.rhs)
+                            fix = "to read it as it was, ${how}; to read it changed, make the change on a line before: ${before}"
+                        }
+                        _ => panic("expected binary expression")
+                    }
+                }
+            }
+            EngineReaderKey.Index => {
+                var operand: ast::ExprRef = c.file.arena.operands.get(by.operands)[0]
+                for value in c.file.arena.operands.get(by.operands) {
+                    let node: ast::Expr = c.file.arena.expr(value)
+                    if x.at >= node.start && x.at < node.end {
+                        operand = value
+                        break
+                    }
+                }
+                let before: String = try c->engine_line_before(e, operand)
+                fix = "make the change on a line before: ${before}"
+            }
+            EngineReaderKey.Interp => {
+                let as_was: String
+                if plain {
+                    let suggestion: ?String = try c->engine_copy_first(
+                        e,
+                        g.expr,
+                        copied_type,
+                        "then",
+                    )
+                    if suggestion == null {
+                        panic("missing copy suggestion")
+                    }
+                    as_was = own suggestion
+                } else {
+                    let name: String = try c->engine_fresh_named("before")
+                    let call: String = try c->engine_in_call(e, g.expr, name)
+                    as_was = "write it first: `let ${name} = \"\${${c.engine_source(g.expr)}}\"`, then `${call}`"
+                }
+                var operand: ?ast::ExprRef = null
+                for value in c.file.arena.operands.get(by.operands) {
+                    let node: ast::Expr = c.file.arena.expr(value)
+                    if x.at >= node.start && x.at < node.end {
+                        operand = value
+                        break
+                    }
+                }
+                if operand == null {
+                    fix = "to read it as it was, ${as_was}"
+                } else {
+                    let before: String = try c->engine_line_before(e, operand)
+                    fix = "to read it as it was, ${as_was}; to read it changed, make the change on a line before: ${before}"
+                }
+            }
+        }
+        let arrow: String
+        if x.arrow {
+            arrow = "`->`"
+        } else {
+            arrow = "`mut`"
+        }
+        let where: String = try c->engine_later_in(g.expr, x.at, later)
+        let message = "${changed} is borrowed with ${arrow} by `${String.over(c.out.text(x.callee))}` in ${where}, so ${who} can't ${read} ${it}: ${why}"
+        c->engine_report(g.at, "same-value", own message, own fix)
+        return true
+    }
+    return false
+}
+
+// zig: views.zig:laterUseOf.later.within
+pub fn (c: mut Engine)->engine_later_use_of_later_within(
+    _: u32,
+    _: ast::ExprRef,
+    _: ast::ExprRef,
+) bool!BodyError {
+    return c->unported("zig:views.zig:laterUseOf.later.within")
+}
+
+// zig: views.zig:frozenMeets
+pub fn (c: mut Engine)->engine_frozen_meets(_: EnginePath) bool!BodyError {
+    return c->unported("zig:views.zig:frozenMeets")
+}
+
+// zig: views.zig:boundBy
+pub fn (c: mut Engine)->engine_views_bound_by(_: EngineLocal) String!BodyError {
+    return c->unported("zig:views.zig:boundBy")
+}
+
+// zig: views.zig:handedOut
+pub fn (c: mut Engine)->engine_handed_out(_: ast::ExprRef) bool!BodyError {
+    return c->unported("zig:views.zig:handedOut")
+}
+
+// zig: views.zig:handedCall
+pub fn (c: mut Engine)->engine_handed_call(_: ast::ExprRef) ?u32!BodyError {
+    return c->unported("zig:views.zig:handedCall")
+}
+
+// zig: views.zig:partRoot
+pub fn (c: mut Engine)->engine_part_root(_: ast::ExprRef) ast::ExprRef!BodyError {
+    return c->unported("zig:views.zig:partRoot")
+}
+
+// zig: views.zig:holderAt
+pub fn (c: mut Engine)->engine_holder_at(_: EnginePath) ?checked::Type!BodyError {
+    return c->unported("zig:views.zig:holderAt")
+}
+
+// zig: views.zig:pathType
+pub fn (c: mut Engine)->engine_views_path_type(p: EnginePath) ?checked::Type!BodyError {
+    let local: ?u32 = p.local
+    if local == null {
+        return null
+    }
+    var t: checked::Type = c.rows.locals.rows[usize(local)].type
+    for j in 0..<usize(p.fields.count) {
+        let id: checked::Text = c.out.text_run(p.fields)[j]
+        if String.over(c.out.text(id)) == "[]" {
+            if t.base() == checked::STRING {
+                t = checked::TYPE_U8
+            } else {
+                let item: ?checked::Type = c.engine_run_items_of(t)
+                if item == null {
+                    return null
+                }
+                t = item
+            }
+            continue
+        }
+        let s: ?u32 = t.base().named_index()
+        if s == null {
+            return null
+        }
+        let record: usize
+        if c.input.types.row(s).variants != null {
+            let subject = EnginePath{
+                local: p.local,
+                fields: checked::Run<checked::Text>{ start: p.fields.start, count: u32(j) },
+                text: p.text,
+                ..
+            }
+            let notes = checked::Run<EngineNote>{ start: 0, count: u32(c.rows.notes.rows.len()) }
+            let note: ?EngineNote = try c->engine_last_variant(notes, subject)
+            if note == null {
+                return null
+            }
+            let arm: ?checked::ArmId = note.variant
+            if arm == null {
+                panic("missing variant")
+            }
+            record = 1 + usize(c.out.arm(arm).index)
+        } else {
+            record = 0
+        }
+        let name = String.over(c.out.text(id))
+        var start: usize = 0
+        for start < name.len() && name[start] == '|' {
+            start += 1
+        }
+        let fields: []Field = c.input.types.row(s).list(record)
+        let fi: ?u32 = named_field(fields, name[start..])
+        if fi == null {
+            return null
+        }
+        t = fields[usize(fi)].type
+    }
+    return t
+}
+
+// zig: views.zig:lineBefore
+pub fn (c: mut Engine)->engine_line_before(_: ast::ExprRef, _: ast::ExprRef) String!BodyError {
+    return c->unported("zig:views.zig:lineBefore")
+}
+
+// zig: views.zig:copyFirst
+pub fn (c: mut Engine)->engine_copy_first(
+    _: ast::ExprRef,
+    _: ast::ExprRef,
+    _: ?checked::Type,
+    _: String,
+) ?String!BodyError {
+    return c->unported("zig:views.zig:copyFirst")
+}
+
+// zig: views.zig:inCall
+pub fn (c: mut Engine)->engine_in_call(
+    _: ast::ExprRef,
+    _: ast::ExprRef,
+    _: String,
+) String!BodyError {
+    return c->unported("zig:views.zig:inCall")
+}
+
+// zig: views.zig:shapeMismatch
+pub fn (c: mut Engine)->engine_shape_mismatch(
+    _: ast::ExprRef,
+    _: ast::ExprRef,
+    _: checked::ExprId,
+    _: checked::Type,
+    _: EngineTypeText,
+    _: String,
+    _: String,
+) !BodyError {
+    return c->unported("zig:views.zig:shapeMismatch")
+}
+
+// zig: views.zig:shapeFix
+pub fn (c: mut Engine)->engine_shape_fix(_: checked::Type, _: ?checked::Type) String!BodyError {
+    return c->unported("zig:views.zig:shapeFix")
+}
+
+// zig: views.zig:mayFail
+pub fn (c: mut Engine)->engine_may_fail(_: ast::ExprRef, _: ast::ExprRef) String!BodyError {
+    return c->unported("zig:views.zig:mayFail")
+}
+
+// zig: views.zig:returnsOther
+pub fn (c: mut Engine)->engine_returns_other(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: checked::Type,
+    _: EngineTypeText,
+    _: String,
+    _: String,
+) bool!BodyError {
+    return c->unported("zig:views.zig:returnsOther")
+}
+
+// zig: views.zig:borrowArg
+pub fn (c: mut Engine)->engine_borrow_arg(
+    _: ast::ExprRef,
+    _: EngineSignature,
+    _: ast::ExprRef,
+    _: EngineCallParam,
+    _: String,
+    _: ?checked::Run<?checked::Type>,
+) EngineBorrowed!BodyError {
+    return c->unported("zig:views.zig:borrowArg")
+}
+
+// zig: views.zig:borrowSlice
+pub fn (c: mut Engine)->engine_borrow_slice(
+    _: EngineSignature,
+    _: ast::ExprRef,
+    _: u32,
+    _: EngineHow,
+    _: ?checked::Run<?checked::Type>,
+) EngineBorrowed!BodyError {
+    return c->unported("zig:views.zig:borrowSlice")
+}
+
+// zig: views.zig:narrowedMismatch
+pub fn (c: mut Engine)->engine_narrowed_mismatch(
+    _: ast::ExprRef,
+    _: EngineSignature,
+    _: checked::Run<u32>,
+    _: ast::Run<ast::ExprRef>,
+    _: EngineWaiting,
+    _: checked::Type,
+) !BodyError {
+    return c->unported("zig:views.zig:narrowedMismatch")
+}
+
+// zig: views.zig:narrowestFit
+pub fn (c: mut Engine)->engine_narrowest_fit(
+    _: checked::Run<checked::Type>,
+    _: checked::Type,
+    _: EngineSignature,
+    _: ast::Run<ast::ExprRef>,
+    _: []EngineWaiting,
+) checked::Type!BodyError {
+    return c->unported("zig:views.zig:narrowestFit")
+}
+
+// zig: views.zig:fixedCall
+pub fn (c: mut Engine)->engine_fixed_call(_: ast::ExprRef, _: EngineSignature) String!BodyError {
+    return c->unported("zig:views.zig:fixedCall")
+}
+
+// zig: views.zig:ownedPlace
+pub fn (c: mut Engine)->engine_owned_place(_: u32, _: ast::ExprRef) bool!BodyError {
+    return c->unported("zig:views.zig:ownedPlace")
+}
+
+// zig: views.zig:mutArgFix
+pub fn (c: mut Engine)->engine_mut_arg_fix(_: ast::ExprRef, _: u32, _: String) EngineFix!BodyError {
+    return c->unported("zig:views.zig:mutArgFix")
+}
+
+// zig: views.zig:borrowFirst
+pub fn (c: mut Engine)->engine_borrow_first(_: u32) String!BodyError {
+    return c->unported("zig:views.zig:borrowFirst")
+}
+
+// zig: views.zig:BorrowedPlace.named
+pub fn (c: mut Engine)->engine_borrowed_place_named(_: EngineBorrowedPlace) String!BodyError {
+    return c->unported("zig:views.zig:BorrowedPlace.named")
+}
+
+// zig: views.zig:logBorrow
+pub fn (c: mut Engine)->engine_log_borrow(_: EnginePath, _: u32, _: EngineHow) !BodyError {
+    return c->unported("zig:views.zig:logBorrow")
+}
+
+// zig: views.zig:placeExpr
+pub fn (c: mut Engine)->engine_place_expr(_: ast::ExprRef) checked::ExprId!BodyError {
+    return c->unported("zig:views.zig:placeExpr")
+}
+
+// zig: views.zig:foundAtBorrow
+pub fn (c: mut Engine)->engine_found_at_borrow(_: ast::ExprRef) !BodyError {
+    return c->unported("zig:views.zig:foundAtBorrow")
+}
+
+// zig: views.zig:throughItem
+pub fn (c: Engine).engine_through_item(e: ast::ExprRef) bool!BodyError {
+    let arena: ast::Arena = c.file.arena
+    var at: ast::ExprRef = parser::strip_parens(e, arena)
+    for {
+        let k: ast::ExprKind = arena.expr(at).kind
+        match k {
+            ast::ExprKind.Field => at = parser::strip_parens(k.object, arena)
+            ast::ExprKind.Index => return true
+            _ => return false
+        }
+    }
+}
+
+// zig: views.zig:valueOfPlace
+pub fn (c: mut Engine)->engine_value_of_place(
+    _: ast::ExprRef,
+    _: ?checked::Type,
+) checked::ExprId!BodyError {
+    return c->unported("zig:views.zig:valueOfPlace")
+}
+
+// zig: views.zig:inBorrowedPlace
+pub fn (c: Engine).engine_in_borrowed_place(e: ast::ExprRef) bool!BodyError {
+    let place: ?ast::ExprRef = c.ctx.borrowed_place
+    if place == null {
+        return false
+    }
+    var at: ast::ExprRef = place.strip_parens(c.file.arena)
+    for {
+        if at == e {
+            return true
+        }
+        let k: ast::ExprKind = c.file.arena.expr(at).kind
+        match k {
+            ast::ExprKind.Field => at = k.object.strip_parens(c.file.arena)
+            ast::ExprKind.Index => at = k.object.strip_parens(c.file.arena)
+            _ => return false
+        }
+    }
+}
+
+// zig: views.zig:borrowable
+pub fn (c: mut Engine)->engine_borrowable(
+    _: ast::ExprRef,
+    _: EngineHow,
+    _: ?checked::ExprId,
+) bool!BodyError {
+    return c->unported("zig:views.zig:borrowable")
+}
+
+// zig: views.zig:letPlace
+pub fn (c: mut Engine)->engine_let_place(_: EngineLocal) ?EngineLetPlaceResultKey!BodyError {
+    return c->unported("zig:views.zig:letPlace")
+}
+
+// zig: views.zig:borrowAt
+pub fn (c: mut Engine)->engine_borrow_at(
+    _: ast::ExprRef,
+    _: String,
+    _: EngineHow,
+) String!BodyError {
+    return c->unported("zig:views.zig:borrowAt")
+}
+
+// zig: views.zig:borrowedRef
+pub fn (c: mut Engine)->engine_borrowed_ref(
+    _: ast::ExprRef,
+    _: checked::ExprId,
+    _: checked::Type,
+    _: EngineHow,
+) ?EngineBorrowResult!BodyError {
+    return c->unported("zig:views.zig:borrowedRef")
+}
+
+// zig: views.zig:maybePlace
+pub fn (c: mut Engine)->engine_maybe_place(_: checked::ExprId) ?u32!BodyError {
+    return c->unported("zig:views.zig:maybePlace")
+}
+
+// zig: views.zig:maybeWhole
+pub fn (c: mut Engine)->engine_maybe_whole(
+    _: ast::ExprRef,
+    _: u32,
+    _: bool,
+    _: EngineHow,
+) !BodyError {
+    return c->unported("zig:views.zig:maybeWhole")
+}
+
+// zig: views.zig:unnarrowed
+pub fn (c: mut Engine)->engine_unnarrowed(
+    _: checked::Run<checked::Step>,
+    _: u32,
+    _: usize,
+) checked::Type!BodyError {
+    return c->unported("zig:views.zig:unnarrowed")
+}
+
+// zig: views.zig:borrowMismatch
+pub fn (c: mut Engine)->engine_borrow_mismatch(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: checked::Type,
+    _: EngineHow,
+    _: EngineTypeText,
+) !BodyError {
+    return c->unported("zig:views.zig:borrowMismatch")
+}
+
+// zig: views.zig:borrowedChange
+pub fn (c: mut Engine)->engine_borrowed_change(_: EngineBorrow) !BodyError {
+    return c->unported("zig:views.zig:borrowedChange")
+}
+
+// zig: views.zig:endBorrowed
+pub fn (c: mut Engine)->engine_end_borrowed(_: EngineBorrow) !BodyError {
+    return c->unported("zig:views.zig:endBorrowed")
+}
+
+// struct { expr: *const ast.Expr, type: Type }
+struct EngineBorrowedPart {
+    expr: ast::ExprRef,
+    type: checked::Type,
+}
+
+// @This()
+struct EngineDeclaredBeforeNamesExprArg0Key {
+    index: u32,
+}
+
+// FindSpan
+struct EngineFindSpanKey {
+    index: u32,
+}
+
+// struct { place: []const u8, list: []const u8 }
+struct EngineLetPlaceResultKey {
+    index: u32,
+}
+
+// ViewMeet
+struct EngineViewMeetKey {
+    q: EnginePath,
+    through: ?checked::Text = null,
+}

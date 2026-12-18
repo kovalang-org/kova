@@ -10,6 +10,9 @@ import kova_selfhost::std_assets
 import kova_selfhost::target
 
 struct FunctionAdmission {
+    scope: List<Scoped> = List<Scoped>.new(),
+    owner_type: ?checked::Type = null,
+    owner_count: usize = 0,
     callee: ?Callee = null,
     reason: String = "",
     rejected: bool = false,
@@ -133,6 +136,7 @@ fn check_function_signature(
         scope = types->operator_parameters(operands, file, src)
     }
     let receiver_type: ?checked::Type
+    let owner_count: usize = attached.scope.len()
     if written_owner != null {
         scope = own attached.scope
         receiver_type = attached.receiver
@@ -260,7 +264,11 @@ fn check_function_signature(
             return signature_gap("iterator item signature validation")
         }
     }
+    scope->keep_first(generics)
     return FunctionAdmission{
+        scope: scope.clone(),
+        owner_type: receiver_type,
+        owner_count: owner_count,
         callee: Callee{
             slot: slot,
             types: own sig,
@@ -828,6 +836,9 @@ enum ExportEntry implements std::Equality {
 }
 
 struct PackageJob {
+    scope: List<Scoped> = List<Scoped>.new(),
+    owner_type: ?checked::Type = null,
+    owner_count: usize = 0,
     unit: usize,
     decl: usize,
     span: checked::Span,
@@ -850,10 +861,17 @@ struct PackageFunctions {
     by_module: List<List<usize>> = List<List<usize>>.new(),
 }
 
+// tables.Table.Rejected retains the written receiver, even when it names no type.
+struct RejectedAttachment {
+    receiver: String,
+    name: String,
+}
+
 struct PackageSignatures {
     functions: PackageFunctions = PackageFunctions{ .. },
     function_names: Names,
     attached: List<Callee> = List<Callee>.new(),
+    rejected: List<RejectedAttachment> = List<RejectedAttachment>.new(),
     value_fns: Map<u32, String> = Map<u32, String>.new(),
     operators: List<DeclaredOperator> = List<DeclaredOperator>.new(),
     usage: List<CheckGap> = List<CheckGap>.new(),
@@ -879,6 +897,7 @@ fn collect_package_signatures(
     var next_fn: u32 = first_slot
     var test_ordinal: u32 = 0
     var attached = List<Callee>.new()
+    var rejected = List<RejectedAttachment>.new()
     var value_fns = Map<u32, String>.new()
     var operators = List<DeclaredOperator>.new()
     var methods = Set<String>.new()
@@ -903,7 +922,22 @@ fn collect_package_signatures(
                     let entry_module: bool = u.src.root || u.src.is_program()
                     let main_: bool = named_entry && entry_module
                     if named_entry {
-                        if !entry_module {
+                        let dep: ?package::Package = packages.get(u.src.package)
+                        if u.src.in_dependency() && dep != null && u.src.module == dep.name {
+                            let fix: String
+                            if dep.local != null {
+                                fix = "move the program into `cmd/` in the local package, or remove `${dep.name}` from `[deps]`"
+                            } else {
+                                fix = "depend on a version of `${dep.name}` that has no `main`, or remove `${dep.name}` from `[deps]`"
+                            }
+                            diags->add(
+                                u.src,
+                                f.name.start,
+                                "dependency-main",
+                                "`main` starts a program, and `${dep.name}` is a dependency, which is a library: a build's `main` is the one of the package being built",
+                                own fix,
+                            )
+                        } else if !entry_module {
                             diags->add(
                                 u.src,
                                 f.name.start,
@@ -1027,7 +1061,16 @@ fn collect_package_signatures(
                             continue
                         }
                     } else if admission.rejected {
-                        // Check the body for diagnostics, but give it no callable name.
+                        let receiver: ?ast::Name = f.owner
+                        if receiver == null {
+                            panic("missing attachment")
+                        }
+                        rejected->push(
+                            RejectedAttachment{
+                                receiver: receiver.text(u.src).clone(),
+                                name: short.clone(),
+                            },
+                        )
                     } else if owner != null {
                         diagnose_operator_method(u.src, f, callee.types, types, mut diags)
                         let key: String = "${owner}:${short}"
@@ -1079,6 +1122,9 @@ fn collect_package_signatures(
                     }
                     jobs->push(
                         PackageJob{
+                            scope: own admission.scope,
+                            owner_type: admission.owner_type,
+                            owner_count: admission.owner_count,
                             unit: k,
                             decl: i,
                             span: checked::Span{ start: f.start, end: f.end + 1 },
@@ -1172,6 +1218,7 @@ fn collect_package_signatures(
         },
         function_names: own function_names,
         attached: own attached,
+        rejected: own rejected,
         value_fns: own value_fns,
         operators: own operators,
         usage: own usage,

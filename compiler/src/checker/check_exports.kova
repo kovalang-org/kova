@@ -1,5 +1,4 @@
-//! Cold-check admission of C entry signatures. This does not publish ABI
-//! recipes or layouts for the native package image.
+//! Admission and checked C recipes for the supported export signatures.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -380,3 +379,140 @@ const C_LIBRARY_NAMES: [125]String = [
 ]
 
 const C_RESERVED_MACROS: String = " errno stdin stdout stderr assert offsetof complex imaginary noreturn setjmp va_arg va_start va_end va_copy "
+
+// zig: exports.zig:Exported
+struct Exported {
+    sig: u32,
+    info: checked::Export,
+}
+
+// zig: exports.zig:IoExport
+struct IoExport {
+    src: u32,
+    package: ?u32,
+    sig: u32,
+}
+
+// zig: exports.zig:exports
+struct PackageExports {
+    storage: ?checked::Module = null,
+    roots: List<Exported> = List<Exported>.new(),
+    io: List<IoExport> = List<IoExport>.new(),
+}
+
+fn (input: mut BodyInput)->index_exports(jobs: []PackageJob, units: []Unit) {
+    for job in jobs {
+        let callee: ?Callee = job.callee
+        if callee == null {
+            continue
+        }
+        let u: Unit = units[job.unit]
+        let d: ast::Decl = u.file.decls[job.decl]
+        match d {
+            ast::Decl.Func => {
+                let f: ast::Fn = d.value
+                if f.exported == null {
+                    continue
+                }
+                let pkg: ?package::Package = input.packages.get(u.src.package)
+                let header: bool = (
+                    !is_test_file(u.src.name)
+                    && !u.src.in_std
+                    && (pkg == null || pkg.exports(u.src.module))
+                )
+                let params: List<ParamType> = callee.types.params
+                let takes_io: bool = (
+                    params.len() != 0
+                    && input.types.capability(params[params.len() - 1].type) == "std::Io"
+                )
+                if takes_io && header {
+                    input.entries.io->push(
+                        IoExport{ src: u32(job.unit), package: u.src.package, sig: job.slot },
+                    )
+                }
+                if job.export_entry != ExportEntry.None {
+                    input.entries->recipe(u.src, f, callee, input.types, header, takes_io)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (entries: mut PackageExports)->recipe(
+    src: diag::Source,
+    f: ast::Fn,
+    callee: Callee,
+    types: TypeStore,
+    header: bool,
+    takes_io: bool,
+) {
+    if entries.storage == null {
+        entries.storage = checked::Module.new()
+    }
+    let file: checked::Text = entries.storage->intern(src.name)
+    var params = List<checked::ExportParam>.new()
+    for i, p in callee.types.params {
+        if takes_io && i + 1 == callee.types.params.len() {
+            break
+        }
+        let lc: diag::LineCol = src.line_col(f.params[i].name.start)
+        var param = checked::ExportParam{
+            at: checked::Loc{ file: file, line: lc.line, col: lc.col, .. },
+            kind: checked::ExportKind.Value,
+            ..
+        }
+        let item: ?checked::Type = types.slice_item(p.type)
+        if item != null {
+            param.item = item
+            if p.writable {
+                param.kind = checked::ExportKind.MutSlice
+            } else {
+                param.kind = checked::ExportKind.Slice
+            }
+        } else if p.type == checked::STRING {
+            param.kind = checked::ExportKind.String
+        } else if types.raw_pointee(p.type) != null {
+            param.kind = checked::ExportKind.Raw
+            param.optional = p.type.is_optional()
+        } else if p.writable {
+            param.kind = checked::ExportKind.Pointer
+        }
+        params->push(param)
+    }
+    let at: ?u32 = f.exported
+    if at == null {
+        return
+    }
+    var doc: List<checked::Text> = export_doc(mut entries.storage, src, at)
+    var mark: usize = f.marks.len()
+    for doc.len() == 0 && mark != 0 {
+        mark -= 1
+        doc = export_doc(mut entries.storage, src, f.marks[mark].start)
+    }
+    let lc: diag::LineCol = src.line_col(f.name.start)
+    let info = checked::Export{
+        doc: entries.storage.bodies->add_text_run(doc),
+        header: header,
+        params: entries.storage->add_export_params(params),
+        io: takes_io,
+        at: checked::Loc{ file: file, line: lc.line, col: lc.col, .. },
+        line_text: entries.storage->intern(src.line_text(lc.line)),
+        ..
+    }
+    entries.roots->push(Exported{ sig: callee.slot, info: info })
+}
+
+// zig: exports.zig:docOf
+fn export_doc(storage: mut checked::Module, src: diag::Source, at: u32) List<checked::Text> {
+    let end: u32 = src.line_col(at).line
+    var first: u32 = end
+    for first > 1 && src.line_text(first - 1).trim().starts_with("//") {
+        first -= 1
+    }
+    var lines = List<checked::Text>.new()
+    for line in first..<end {
+        lines->push(storage->intern(src.line_text(line).trim()))
+    }
+    return lines
+}

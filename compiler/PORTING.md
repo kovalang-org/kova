@@ -245,10 +245,113 @@ Unsupported declarations, target selection, checking or native stages refuse on 
 - **Objects link under build-local names.** With a shared directory lock held, `ObjectRecord.check` verifies both found and failed lookups, and `pin_object` hard-links (or copies across filesystems) a hit. Refreshing a local file stamp requires the same bytes; a relocated local file always proves them, and the replay must preserve aliases that affect include deduplication. Directory listings and absolute paths cannot be substituted by a move. The sweep takes a non-blocking exclusive lock and throws out stale temporary files and old entries before trimming to the byte cap.
 - **Linux include observation** (`host::run_observed`, `c_build::object_closure`) follows the cold build's real C driver and its children. The host shim owns the syscall stops and their bounded event buffer; Kova consolidates and rechecks the observations. A compiler that cannot be traced still runs, but cannot supply a trace-based cache record. Admission of trusted drivers and options, reconciliation with the depfile, local-file digests and C compile/link orchestration belong to the object builder. [Receipt](tests/c_objects/README.md).
 
+## Recursive body checker
+
+Translate one Kova function per Zig function. Keep recursion, control flow, evaluation order, diagnostics and fixes. Call children directly through the guarded entries, not their `_inner` bodies. Keep the order of occurrences (including holes), not just node identity. `KOVA_SELFHOST_CHECKER=recursive` selects this walk once per package; there is no fallback.
+
+`src/checker/a/b.zig` maps to `checker/engine_a_b.kova`. Tag each definition `// zig: a/b.zig:Type.function` (omit `Type.` at file scope). Use `EngineType` for new types and `engine_snake_case` for functions, including methods; qualify nested names with their enclosing type and collisions with the file stem. Existing unique shared helpers keep their names. Only the maintainer of the checker spine adds shared declarations. Fill bodies in place. When a dependency is missing, `return c->unported("zig:a/b.zig:Type.function")` records the first missing function and returns `BodyError.OutsideSlice`. Never accept a partial result or substitute a panic.
+
+| Zig signature | Kova |
+| --- | --- |
+| `*Checker` | `(c: mut Engine)->` (also carries refusals for free functions) |
+| AST pointer | `ast::ExprRef` or `ast::Ref<T>` in `c.file.arena` |
+| checked pointer | `checked::ExprId` or corresponding row ID in `c.out` |
+| other pointer | stable key into its store; `mut T` only for a disjoint temporary output |
+| slice | `checked::Run<T>` or AST run such as `ast::Stmts`; transient `[]T` only across disjoint borrows |
+| `[]const u8` | `String` at a text boundary, `checked::Text` in rows |
+| `?T` | `?T` |
+| `E!T`, `E!void` | `T!BodyError`, `!BodyError` for fallible walks; propagate with `try`; preserve semantic alternatives as data |
+| allocator, allocation-only error | omit; a refusing stub still needs `!BodyError` |
+| `defer` | lexical cleanup for owned values; save the result, restore scoped state on **both** exits, then propagate errors |
+
+### State map
+
+| `Checker` or body field | Home on `c: Engine` |
+| --- | --- |
+| `arena`, `body_scratch` | owned stores and per-body `rows`; no allocator parameter |
+| `src`, AST, declaration | `src`, `file`, `decl` |
+| `file` scope, `table`, `sig`, `Types`, `facts_key` | `input` (`BodyInput`), including `input.types`, `input.fact_key` |
+| `facts_rows`, `fact_intents`, checked nodes and text | `out.facts`, `out` intent and value columns, `seal` for final publication |
+| `diags`, `warnings`, `const_diags`, `in_constant` | `diags`, `warnings`, `ctx.const_diags`, `ctx.in_constant` |
+| `field_scope`, `err_expr`, `c_call`, `foreign_call`, `test_c_mark`, `unreachable_code`, `list`, `type_hint`, `cpu_initializer`, `anon`, `outline_count`, `callback_ok`, `block_start`, `header` | same name in `ctx` |
+| `locals`, `LocalDecl`, subject `LocalState` | `rows.locals.rows`, flattened `EngineLocal` (`param` includes mode), flow ID into `rows.flows` |
+| `calls`, `generic_uses`, `types`, `formats`, `names`, `consts`, `locks`, `compute_uses`, `anons`, `body_folds`, `expr_aliases` | same name in `rows` |
+| `statement` | `ctx.statement` |
+| `spawn`, `views`, `places`, `flow`, `loop`, `match`, `ownership`, `pointers`, `floats` | scalars flattened into `ctx` (e.g. `spawn_at`, `depth`, `met_err`); logs and columns in `rows` (e.g. `borrowed`, `notes`, `pending_uses`, `loops`) |
+| `capabilities`, `math`, `containers`, `call`, `expect`, `iter`, `twins` | scalars in `ctx` (`lacks`, `conversion`, `search_test`, `want`, `probe`, `iter_sig`, `blocked`); variable data in `rows`, including `prepared`, `arguments`, `outputs`, `bounds` |
+
+### Declaration boundaries
+
+Keep a packet used by one Zig file in its corresponding `engine_*.kova`, including any private keys still used by refusing declarations. Replace those keys locally when filling the functions. A short name alone never identifies a declaration: for example, `iterator_captures` uses `checked::Uses`, sender analysis uses `EngineDrainUses`, and digests use `EngineDigestUses`. A fact index holds occurrences, not declared operators.
+
+`engine_keys.kova` contains cross-file values and their nested payloads. These include type spelling and constraint diagnostics, C signatures and parameters, operation and call results, view readers, and the loop and sender packets. Use existing package data directly (`Unit`, `FileScope`, `Names`, `Scoped`, `Field`, `PackageSignatures`, `TypeStore`, `target::CdataModel`). The declaration table for a body is already on the engine. An `EngineFnTypeKey` names the pointee record in that store. Vector lane constraints use the `TypeRow.lanes` wire byte. A writable collection is passed as `mut`, not as the index of a hypothetical output.
+
+`flow.Plan` crosses into `loops` as `EnginePlan`: `lostAtStart` appends to its private `List<EnginePlanLost>` and `loopEnd` updates its held set. `passes` marks the start of its suffix in `rows.passes` (`EnginePass` = notes and exit route). Prefixes are journaled in `rows.prefixes`. Do not reuse a flow pass for `concurrency.Pass`: `EngineDrainPass` holds runs in `flow_refs`, `drain_tracked` and `drain_uses`. The latter two are append-only and rewind with the snapshot. A run must name its actual backing column.
+
+### Shared checker contracts: static inventory
+
+Counts here are **families**, not completed functions. A carried declaration gives the named operation a representation; it does not mean the checker implements that operation. Read-only inputs travel with `BodyInput` into `Engine`; `rows` are private to a walk.
+
+**Carried (8)**
+
+| Zig readers or writers | Kova representation |
+| --- | --- |
+| `Checker.src`, `file`, `sig` for the current body | `src`, `file`, `decl`, `input.scope`, current parameter and result projection |
+| `Table.by_name`, `type_by_name`, module lookup | `function_names`, `type_names`, `modules`, `packages`, `Names.in_module` over the installed prefix |
+| `Table.list`, `typeAt`, `Types` instance and slice construction | `input.types`, `TypeRow`, nested type jobs |
+| `Table.findAttached`, `findBuiltin`, `operators` for admitted calls | `attached`, `Prefix.builtin_slot`, `operators`, `installed_operators` |
+| `calls.argsAlone`, `freedBy`, `members.indexStep`, `declared_operators.assignment` | `EngineArgsAlone`, `EngineFreedBy`, `EngineIndexStepResultKey`, `EngineAssignmentResultKey` |
+| `flow.intersect`, `narrowPlace`, `loops.lostAtStart` | `rows.tested`, mutable path list, `EnginePlan` and its lost list |
+| `views` paths, `concurrency.Pass`, `iterator_captures.collect` | `rows.paths`, `EngineDrainPass` and its columns, `checked::Bodies.add_iter_captures` |
+| `Checker.diags`, `warnings`, checked expressions, fact intents | diagnostic lists and journal, `out`, `seal` |
+
+**Added (3)**
+
+- `Table.consts.by_name` and `Consts.at`: `input.consts` indexes the installed prefix then local declarations in source order after folding. `constant_at` returns source identity, declaration location, visibility and type; local rows retain the AST declaration and whether it started with `var`. `exprs.findConst` bounds only prefixed keys to 256 bytes. A file's folding slots are not package indices.
+- `Table.rejected`: signature admission retains `RejectedAttachment` pairs in `PackageSignatures`, moved to `input.rejected`. A failed lookup alone does not suppress diagnostics.
+- `loops.LiteralLoop.untyped`: separate `mut ?EngineLiteralOut` through `members.loopArrayLiteral` and `arrayLitOf`. A direct loop supplies a slot; a method call passes null. Only a nonempty untyped array writes its diagnostic index. `literal_uses.bind` associates it with the item, and `use` journals the fix and its typing flag.
+
+**Additional contracts (10)** — the representation and its limits:
+
+| Family | Shared storage and remaining work |
+| --- | --- |
+| Signatures | `package_rows.kova`: `BodyInput.sigs`, `written`, `nominal`, `sig_at` over admitted declarations, interface slots and frozen bytes. `prefix_end` comes from `Indexes.written.end` or `Indexes.nominal.end`. Use `written.start` (all installed slots) for signature and method lookup, including generated slots. |
+| Methods | `method_slots.kova`: `methods` holds ordered context candidates, `first_paired` and first non-cleanup value slots. Pair generation and generic receiver binding are separate operations. |
+| Package trees | `BodyInput.units` holds a recursive check's source and tree snapshot; `package_file` looks up a local file. `Chain.importsStd` keeps edits per chain. No installed source trees. |
+| Constants | `PackageConsts.values` owns copied folded parts. `engine_constants.kova` reads local and installed roots and logs uses. Early resolution still refuses at `Resolver.constType`; local C provenance is not produced. |
+| Field defaults | `engine_field_defaults.kova` reads source leaves and installed folds into a writable slot. `rows.defaults` rewinds values and uses. Generic specialization, publication and `resolveUses` remain unported. |
+| C entries | `check_exports.kova`: `entries.storage` backs recipes and `entries.io` retains package identity. I/O signature validation still refuses. `contextTaker` has a writable optional result; `pointerCall` returns the type and foreign argument run. Both operations remain unported. |
+| Nested publication | `rows.function_values` rewinds and passes successful uses to package authority. `engine_publication.kova` declares optional receipt and census interfaces; their operations refuse by name. |
+| Written types | `engine_written_types.kova`: writable `EngineNamedDecl`, `EngineLength` from constant reads, existing `TypeAt` and `DeclarationRuns`. Operator labels take `[]ParamType`. Symbolic lengths are not integrated into the general reader. |
+| Collections | `anonHeld` and `argsOf` return owned lists; `writeFieldsRest` takes optional strings in field order. `engine_habit_tables.kova` supplies seven ordered tables. Capture and argument producers still refuse. |
+| Diagnostics and dispatch | `engine_results.kova` holds header, edit, alignment, receiver, cleanup, body-read and numeric dispatch payloads. `engine_header` projects an active function or test. The remaining producers still refuse. |
+
+**Refusal screen.** Of 2,569 named refusals before the first body translations, 2,505 need no further shared declaration identified by the scan, 38 use new projections and 26 remain open. With those translations: 2,192 / 38 / 26. Count direct readers and changed signatures once, not every caller that can reach one. This is a source comparison, not execution evidence; file-private packets stay local.
+
+- **Carried:** the tables above, `TypeStore.std_decl`, and parser ranges, powers and counters on `file` rather than `input.scope`.
+- **Projected:** declaration bounds, `EngineSnapshot` growth marks, `checked::HeaderUse`, match coverage pieces and additions, typed entries and edits (file index into `input.units` and `file_scopes`), numeric constraints and constant grants, field words, file/network/TLS habits, clocks, line indentation and handler answers.
+- **Open:** early constant resolution and constant/default type-use publication; generic default specialization and use replay; installed builtin lines and type/constant alias spelling overlays; C function-type and entry indices; deferred own, pointer and interface checks, clone paths and endless-type reports; typed repair and closure edit publication. These need producers, shared identity or rollback, not just return records. Refuse at the corresponding operation until available.
+
+### Working in one checker file
+
+Keep private payloads in their file and qualify keys by Zig declaration. Request changes to shared declarations with the Zig producer, consumer, exact fields and rollback needs; only the shared checker maintainer edits them. Trace every input and writable result, including diagnostic indices. An index alone is not storage.
+
+Translate predicates by meaning. Pair local, borrowed, mutable, owned and discarded cases; exercise rejected moves and legal reinitialization. Preserve shared walkers, order, edits and restoration on refusal. Refuse at the missing operation and compare both streams and rows, not just status. Use a fresh job per walk, journal replacements, mutate only private reference runs and distinguish diagnostic trials from retries. Test recursion beyond stack handoff, including helpers and error paths.
+
+### Trials and snapshots
+
+The outer body job owns publication. Move the live stores back before propagating failure. A nested `c->snapshot()` saves scalar context, diagnostic and warning ends, row positions and a nested type job. Pair it with `c->rollback(before)` on every abandoned path or `c->commit_trial(before)` to retain the trial. Use `c->patch_expr`, `patch_local` and the other `patch_*` methods to replace existing rows, `patch_diagnostic` for a replacement error or warning. Do not publish to seal maps during a trial. Never retain an ID, type, diagnostic edit or cache entry from a rewound suffix; its ordinal can be reused. Append to logs, not to an existing snapshot. Do not patch an older checked row or diagnostic without an undo record.
+
+Instead of `.clone()`:
+
+1. Share immutable `EngineFlow` IDs (zero is empty) and `EngineState` runs of IDs. Append a changed flow and journal the local slot via `c.rows.locals->put(key, value)`. For any `EngineColumn`, append via `rows->push`, replace only via `->put`.
+2. Save an `EngineSignature` variant and key, not the signature. Project again after a mutating call. Only private inference needs a writable copy of type words.
+3. Pass a prepared-call ID and writable slot indices, not a copy of the pending packet. Reproject the arguments after recursion. Never store a view into a growing column.
+
 ## Deferred scalar bodies
 
 - The parser's deferred handle is read at the body check, not at declaration collection. The checker borrows resolved declaration rows and appends to the checked owner's unpublished suffix; the owner records the open job, so a second one cannot start before the first publishes or rolls back. A body whose check reports an error is published as the existing compiler publishes it: the whole tree, one error expression per body where a value failed (an operator over it is that expression too, and a `return` of it is left out), marked erred, without facts, and never lowered. Rollback is only for a job that is abandoned.
-- Each walker (checking, fact sealing, lowering, row writing) has one frame enum on the shared `work::Work<T>` stack and one driver loop that stops at the base it started from: a block's statements, an expression with its hint, an operator's left/right turn, a statement waiting for its value. Children are pushed, never called; a finished expression's value goes to the frame below it. Fact sealing follows the existing fact builder's turns and fills its template columns, with every ID local to the body's packet; an occurrence names an evaluation, not an expression node. Cleanup points share action tails across exits rather than copying a scope's active owners per exit.
+- Fact sealing, lowering, row writing and the default checker retain their frame stacks. Fact sealing follows the existing fact builder's turns and fills its template columns, with every ID local to the body's packet; an occurrence names an evaluation, not an expression node. Cleanup points share action tails across exits rather than copying a scope's active owners per exit.
 - Lowering advances a separate occurrence cursor, reads the binding and return boundaries, and runs each exit's point actions and tail through the selected cleanup bindings. It builds and structurally verifies the existing core graph, without running Plan or Opt. An absent or erred body does not start a graph. Inputs come from the recorded checker seams; see [the slice driver](tests/body_slice/README.md) for the scope and reproduction.
 - Lowering's control flow and compound values (`core/control.kova`, `core/places.kova`, `core/values.kova`): an `if` chain walks its conditions' occurrences first and its arms after them, as the facts order them, so its frame keeps both positions; loops, ranges and `match` (a chain of compares, or one switch where the planning rule for one key's tests chooses it) keep their join and loop targets in frames, a `match`'s state on a stack of open matches. A lowered value is a lane, a place's address read where it lies, or an object in a home of its own (`Repr`); a field read of a binding reads its own bytes in place. Layouts realise the checked value shapes for scalars, records and enums: record extents come from a work list over the declarations, not recursion along nested records, and are kept per body. A plain record declared once adopts its initializer's fresh home as its cell. Release builds write a record literal's scalars widened over the padding after them and copy records field by field, as construction writes them. Recorded images feed it through [the lowering slice](tests/lower_slice/README.md).
 - **A `match` checks its header before any arm body.** The subject's turn starts one coverage scan for number intervals, variant tags or string ordinals. A rejected guard suspends that scan on the checker worklist just before its patterns; it receives temporary error bindings but contributes no coverage. The scan keeps `null` out of the payload intervals; a checked block can serve as both the null block and a payload arm. The receipt compares checked rows for optionals and scalar-payload enums, but leaves their facts unsealed. Result projections and narrowing reads still need the checker flow that produces them.

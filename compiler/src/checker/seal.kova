@@ -294,6 +294,7 @@ pub struct SealWork {
     // How each binding holds its value, kept between bodies.
     bindings: List<SealBinding> = List<SealBinding>.new(),
     // C item carriers whose address is writable; the wire stores this in facts.
+    read_views: Set<u32> = Set<u32>.new(),
     writable_items: Set<u32> = Set<u32>.new(),
 }
 
@@ -307,6 +308,7 @@ pub fn (w: SealWork).peak() usize {
 
 fn (w: mut SealWork)->reset() {
     w.frames->reset(FRAME_BYTES, KEEP_BYTES)
+    w.read_views = Set<u32>.new()
     w.writable_items = Set<u32>.new()
     if w.calls.len() > KEEP_BYTES / 32 {
         w.calls = Map<u32, CallFlow>.new()
@@ -380,6 +382,16 @@ fn (w: SealWork).owns_value(out: checked::Bodies, types: TypeStore, value: check
     let node: checked::Expr = out.expr(payload)
     if types.is_plain(node.type) || types.is_slice(node.type) {
         return false
+    }
+    if w.read_views.contains(payload.index) || w.writable_items.contains(payload.index) {
+        match node.kind {
+            checked::ExprKind.TakenFrom => return true
+            checked::ExprKind.Call => {
+                return node.type.is_union() && !types.is_plain(node.type.union_error())
+            }
+            checked::ExprKind.Payload, checked::ExprKind.ErrorOf => return node.intent.take
+            _ => return false
+        }
     }
     match node.kind {
         checked::ExprKind.Call => {
@@ -2647,6 +2659,15 @@ fn (w: SealWork).expression_mode(
                 mode = checked::Mode.WriteView
             }
         }
+    }
+    if w.writable_items.contains(expr.index) {
+        return checked::Mode.WriteView
+    }
+    if (
+        (mode == checked::Mode.Value || mode == checked::Mode.Copy)
+        && w.read_views.contains(expr.index)
+    ) {
+        return checked::Mode.ReadView
     }
     if injected {
         match mode {

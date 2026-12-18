@@ -1,0 +1,278 @@
+//! Project the live declaration or its cached callee; no parameter lists
+//! are copied across recursive calls.
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+struct EngineResultType {
+    ret: ?checked::Type,
+    place: checked::ResultPlace,
+    view: ?u32,
+    view_error: bool = false,
+    src: ?SourceRef = null,
+    ret_at: ?u32 = null,
+}
+
+pub fn (c: Engine).signature_callee(sig: EngineSignature) ?Callee in c {
+    match sig {
+        EngineSignature.Candidate => return c.input.methods.candidates.get(sig.slot)
+        EngineSignature.Named => return c.input.callees.get(String.over(c.out.text(sig.name)))
+        EngineSignature.Attached => return c.input.attached[usize(sig.slot)]
+        EngineSignature.Installed => return c.input.installed_callees.get(sig.slot)
+        EngineSignature.Qualified => return c.input.qualified.get(sig.key)
+        _ => return null
+    }
+}
+
+// A function value has no declaration row: callThrough synthesizes its
+// formals from the function type. All other keys project a table row.
+pub fn (c: mut Engine)->missing_callee(sig: EngineSignature) BodyError {
+    match sig {
+        EngineSignature.Function => return c->unported("zig:calls.zig:callThrough")
+        _ => return c->unported("zig:tables.zig:Table.sigAt")
+    }
+}
+
+pub fn (c: mut Engine)->signature_result(sig: EngineSignature) EngineResultType!BodyError {
+    match sig {
+        EngineSignature.Current => {
+            var result = EngineResultType{
+                ret: c.input.result,
+                place: c.input.place,
+                view: c.input.view,
+                src: c.input.source_ref,
+                ..
+            }
+            let d: ast::Decl = c.file.decls[c.decl]
+            match d {
+                ast::Decl.Func => {
+                    let ret: ?ast::Name = d.value.ret
+                    if ret != null {
+                        result.ret_at = ret.start
+                    }
+                    result.view_error = (
+                        (d.value.view != null && result.view == null)
+                        || (d.value.place != null && result.place == checked::ResultPlace.None)
+                    )
+                }
+                _ => {}
+            }
+            // An iterator keeps its item type in the original declaration.
+            if c.ctx.iter_sig != null {
+                result.ret = null
+            }
+            return result
+        }
+        _ => {}
+    }
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->missing_callee(sig)
+    }
+    return EngineResultType{
+        ret: callee.types.ret,
+        place: callee.place,
+        view: callee.view,
+        ret_at: callee.types.ret_at,
+        ..
+    }
+}
+
+// zig: tables.zig:Table.head
+pub fn (c: mut Engine)->engine_head(sig: EngineSignature) String!BodyError {
+    match sig {
+        EngineSignature.Current => {
+            let d: ast::Decl = c.file.decls[c.decl]
+            match d {
+                ast::Decl.Func => {
+                    let f: ast::Fn = d.value
+                    let word: String = engine_fn_word(f.iterator_)
+                    let short: String = f.name.text(c.src)
+                    let owner: ?ast::Name = f.owner
+                    if f.on_value {
+                        let param: ast::Param = f.params[0]
+                        let mode: ?ast::Mode = param.mode
+                        let writable: bool = mode != null && mode.kind == ast::ModeKind.Mut
+                        let prefix: String
+                        if writable {
+                            prefix = "mut "
+                        } else if mode != null {
+                            prefix = "own "
+                        } else {
+                            prefix = ""
+                        }
+                        let joint: String
+                        if writable {
+                            joint = "->"
+                        } else {
+                            joint = "."
+                        }
+                        let ty: String
+                        if owner != null {
+                            ty = owner.text(c.src).clone()
+                        } else {
+                            ty = c.type_name_in(c.input.params[0])
+                        }
+                        return "${word} (${param.name.text(c.src)}: ${prefix}${ty})${joint}${short}"
+                    }
+                    if owner != null {
+                        return "${word} ${owner.text(c.src)}.${short}"
+                    }
+                    return "${word} ${short}"
+                }
+                _ => {}
+            }
+        }
+        EngineSignature.Named => {
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee != null && callee.owner == null {
+                let word: String = engine_fn_word(callee.iterator_)
+                return "${word} ${String.over(c.out.text(sig.name))}"
+            }
+        }
+        _ => {}
+    }
+    return c->unported("zig:tables.zig:Table.head")
+}
+
+fn engine_fn_word(iterator_: bool) String {
+    if iterator_ {
+        return "iterator"
+    }
+    return "fn"
+}
+
+// zig: tables.zig:Table.sigAt
+pub fn (c: mut Engine)->engine_signature_at(func: u32) EngineSignature!BodyError {
+    for entry in c.input.callees.entries() {
+        if entry.value.slot == func {
+            return EngineSignature.Named{ name: c.out->intern(entry.key) }
+        }
+    }
+    for i, callee in c.input.attached {
+        if callee.slot == func {
+            return EngineSignature.Attached{ slot: u32(i) }
+        }
+    }
+    if c.input.installed_callees.contains(func) {
+        return EngineSignature.Installed{ slot: func }
+    }
+    if c.input.qualified.contains(u64(func)) {
+        return EngineSignature.Qualified{ key: u64(func) }
+    }
+    if !c.input.fact_key.test_ && func == c.input.fact_key.ordinal {
+        return EngineSignature.Current
+    }
+    return c->unported("zig:tables.zig:Table.sigAt")
+}
+
+// The installed signature's raw name, before qualification for diagnostics.
+pub fn (c: mut Engine)->signature_std_name(slot: u32) String!BodyError {
+    let prefix: ?Prefix = c.input.types.installed()
+    if prefix == null {
+        return c->unported("zig:tables.zig:Table.sigAt")
+    }
+    let row: []u8!RowError = prefix.signature_bytes(slot)
+    if row.error != null {
+        return BodyError.PrefixDamage
+    }
+    var reader = In{ form: RefForm.Image, .. }
+    let bytes: []u8!RowError = reader->bytes(row)
+    if bytes.error != null {
+        return BodyError.PrefixDamage
+    }
+    return String.over(bytes).clone()
+}
+
+// The single-type-parameter diagnostics on a declaration are not in Callee.
+pub fn (c: mut Engine)->signature_single_type_params(_: EngineSignature) usize!BodyError {
+    return c->unported("zig:declarations.zig:usedOnce")
+}
+
+// zig: tables.zig:Table.findBuiltin
+pub fn (c: mut Engine)->engine_find_builtin(_: checked::Type, _: String) ?u32!BodyError {
+    return c->unported("zig:tables.zig:Table.findBuiltin")
+}
+
+// zig: tables.zig:Table.stdType
+pub fn (c: mut Engine)->engine_std_type(_: String) ?u32!BodyError {
+    return c->unported("zig:tables.zig:Table.stdType")
+}
+
+// zig: tables.zig:Table.findAttached
+pub fn (c: mut Engine)->engine_find_attached(_: u32, _: String) ?u32!BodyError {
+    return c->unported("zig:tables.zig:Table.findAttached")
+}
+
+// zig: tables.zig:Table.isRejected
+pub fn (c: Engine).engine_is_rejected(receiver: String, name: String) bool {
+    for r in c.input.rejected {
+        if r.receiver == receiver && r.name == name {
+            return true
+        }
+    }
+    return false
+}
+
+// Callee does not yet carry the result of checking attachment errors.
+pub fn (c: mut Engine)->signature_misdeclared(_: EngineSignature) bool!BodyError {
+    return c->unported("zig:tables.zig:Table.sigAt")
+}
+
+// The seal walker has no signature table. Save the formal modes it needs
+// (facts.zig call) alongside the argument run, in the same journal as the
+// checked expressions so a discarded call cannot affect a later one.
+pub fn (c: mut Engine)->record_call_contract(
+    sig: EngineSignature,
+    call: checked::Call,
+    ret: ?checked::Type,
+) !BodyError {
+    if call.args.count == 0 {
+        return
+    }
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->missing_callee(sig)
+    }
+    let start = u32(c.seal.argument_modes.len())
+    let flow = CallFlow{
+        start: start,
+        origin: callee.view,
+        result: result_mode(callee.view, callee.place, ret ?? checked::VOID),
+        iterating: callee.iterator_,
+    }
+    for i in 0..<usize(call.args.count) {
+        let id: checked::Id<checked::Expr> = c.out.item_run(call.args)[i]
+        let j: usize
+        if call.reversed {
+            j = 1 - i
+        } else {
+            j = i
+        }
+        let current: ?Callee = c.signature_callee(sig)
+        if current == null {
+            return c->missing_callee(sig)
+        }
+        let formal: ParamType = current.types.params[j]
+        let slice: bool = c.input.types.is_slice(c.out.expr(id).type)
+        let mode: checked::Mode
+        if !formal.owned && !formal.writable && c.input.function_type(formal.type) != null {
+            mode = checked::Mode.Callback
+        } else if formal.writable && !slice {
+            mode = checked::Mode.WritePlace
+        } else if formal.writable {
+            mode = checked::Mode.WriteView
+        } else if formal.owned && slice {
+            mode = checked::Mode.ItemRun
+        } else if formal.owned {
+            mode = checked::Mode.Value
+        } else if flow.origin == u32(i) {
+            mode = checked::Mode.ReadPlace
+        } else if c.engine_view_type(formal.type) {
+            mode = checked::Mode.ReadView
+        } else {
+            mode = checked::Mode.Copy
+        }
+        c.seal.argument_modes->push(mode)
+    }
+    c.rows.contracts->push(EngineEntry<CallFlow>{ key: call.args.start, value: flow })
+}

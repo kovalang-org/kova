@@ -2,6 +2,8 @@
 //! boundaries that the command cannot check yet, not errors in the program.
 
 import std
+import std::env
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -150,6 +152,7 @@ pub fn check_package<Observer>(
         types: own types,
         value_fns: own signatures.value_fns,
         attached: own signatures.attached,
+        rejected: own signatures.rejected,
         record_sources: own record_sources,
         modules: own declared.modules,
         packages: request.packages.clone(),
@@ -159,12 +162,20 @@ pub fn check_package<Observer>(
         alias_targets: own declared.aliases,
         ..
     }
+    try input->index_signatures(first_slot, functions.jobs, units, interfaces)
+    try input->index_methods()
+    input->index_exports(functions.jobs, units)
     input->package_call_signatures(functions.jobs, units)
     for u in units {
         input.source_modules->push(u.src.module.clone())
         input.source_files->push(u.src.name.clone())
     }
     var workspace = BodyWorkspace.new()
+    workspace.recursive = env::get("KOVA_SELFHOST_CHECKER", io) == "recursive"
+    if workspace.recursive {
+        input.units = units.clone()
+        input.file_scopes = declared.files.clone()
+    }
     var constants = Map<usize, Constants>.new()
     let constant_gap: ?CheckGap = try check_package_constants(
         units,
@@ -181,6 +192,7 @@ pub fn check_package<Observer>(
     if constant_gap != null {
         return constant_gap
     }
+    try input->index_constants(units, constants)
     // zig: checker.zig:checkImpl
     // Only the errors pass continues into bodies after declaration errors.
     declarations(mut observer, diags.items)
@@ -382,6 +394,9 @@ pub fn check_package<Observer>(
             before,
             errors_end,
         )
+        for slot in workspace.function_values {
+            authority.function_values->add(slot)
+        }
         mark_calls(
             image.module.bodies,
             job,
@@ -429,8 +444,72 @@ pub fn check_package<Observer>(
         mut templates,
         input.operators[0..],
     )
+    if image_gap == null && image.keep {
+        // The last file may or may not bind the package's single header.
+        if input.c != null {
+            mem::swap(mut input.c, mut unbound)
+        }
+        if unbound != null {
+            let header_gap: ?CheckGap = image->publish_header(
+                own unbound,
+                input.types,
+                units,
+                declared.files,
+            )
+            if header_gap != null {
+                return header_gap
+            }
+        }
+    }
     if !release {
         warn_unreached(mut diags.items)
     }
     return image_gap
+}
+
+// The first successful import supplies the source line for link diagnostics.
+fn (image: mut PackageImage)->publish_header(
+    h: own ForeignHeader,
+    types: TypeStore,
+    units: []Unit,
+    scopes: []FileScope,
+) ?CheckGap {
+    for i, scope in scopes {
+        let at: ?u32 = scope.c_import
+        if scope.c != h.number || at == null {
+            continue
+        }
+        let src: diag::Source = units[i].src
+        let lc: diag::LineCol = src.line_col(at)
+        let asked = checked::Where{
+            file: image.module->intern(src.name),
+            line: lc.line,
+            col: lc.col,
+            text: image.module->intern(src.line_text(lc.line)),
+        }
+        if (
+            h.number != 0
+            || types.c_count(h.number, HeaderList.MacroFields) != 0
+            || types.c_count(h.number, HeaderList.Callbacks) != 0
+        ) {
+            return CheckGap.of(src, at, "zig:checker/c_names.zig:headers")
+        }
+        let made: List<checked::HeaderUse>!BodyError = header_rows(
+            mut image.module,
+            [h],
+            types,
+            [asked],
+        )
+        if made.error != null {
+            return CheckGap.of(src, at, "zig:checker/c_names.zig:headers")
+        }
+        for row in made {
+            image.module->add_header(row)
+        }
+        if made.len() != 0 {
+            image.c_tables->push(own h.table)
+        }
+        break
+    }
+    return null
 }

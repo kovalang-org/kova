@@ -1,0 +1,259 @@
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+// zig: habits/encodings.zig:Codec.path
+pub fn (c: mut Engine)->engine_codec_path(_: EngineCodecKey) String!BodyError {
+    return c->unported("zig:habits/encodings.zig:Codec.path")
+}
+
+// zig: habits/encodings.zig:job
+pub fn (c: mut Engine)->engine_job(_: HabitShape) ?EngineJobKey!BodyError {
+    return c->unported("zig:habits/encodings.zig:job")
+}
+
+// zig: habits/encodings.zig:literalCodec
+pub fn (c: mut Engine)->engine_literal_codec(_: ast::ExprRef) ?EngineCodecKey!BodyError {
+    return c->unported("zig:habits/encodings.zig:literalCodec")
+}
+
+// zig: habits/encodings.zig:call
+pub fn (c: mut Engine)->engine_habits_encodings_call(_: HabitShape) bool!BodyError {
+    return c->unported("zig:habits/encodings.zig:call")
+}
+
+// zig: habits/encodings.zig:report
+pub fn (c: mut Engine)->engine_habits_encodings_report(
+    _: ast::ExprRef,
+    _: u32,
+    _: String,
+    _: EngineJobKey,
+    _: ?String,
+) !BodyError {
+    return c->unported("zig:habits/encodings.zig:report")
+}
+
+// zig: habits/encodings.zig:bufferString
+pub fn (c: mut Engine)->engine_buffer_string(e: ast::ExprRef) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let m: ast::ExprKind = node.kind
+    match m {
+        ast::ExprKind.MethodCall => {
+            if m.name.text(c.src) != "toString" || m.args.len() != 1 {
+                return false
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[0]
+            let codec: ?EngineCodecKey = try c->engine_literal_codec(arg)
+            if codec == null {
+                return false
+            }
+            let inner: ast::ExprRef = m.object.strip_parens(c.file.arena)
+            let k: ast::ExprKind = c.file.arena.expr(inner).kind
+            match k {
+                ast::ExprKind.MethodCall => {
+                    let s: ?HabitShape = try c->engine_shape_dot(inner)
+                    if (
+                        s == null
+                        || s.qualifier != "Buffer"
+                        || c.input.scope.binds_name("Buffer")
+                        || try c->engine_names_type("Buffer")
+                        || s.name != "from"
+                        || k.args.len() != 1
+                    ) {
+                        return false
+                    }
+                    let input: ast::ExprRef = c.file.arena.operands.get(k.args)[0]
+                    let t: checked::Type = try c->engine_arg_alone_type(input)
+                    let text: ?String
+                    if try c->engine_byte_arg(input, t) {
+                        text = c.engine_source(input)
+                    } else {
+                        text = null
+                    }
+                    let job = EngineJobKey{ codec: codec, mode: EngineEncodingMode.Encode }
+                    try c->engine_habits_encodings_report(
+                        e,
+                        node.start,
+                        "there is no `Buffer.from(…).toString(…)`",
+                        job,
+                        text,
+                    )
+                    return true
+                }
+                _ => return false
+            }
+        }
+        _ => panic("expected method call")
+    }
+}
+
+// zig: habits/encodings.zig:byteRun
+pub fn (c: mut Engine)->engine_byte_run(_: checked::Type) bool!BodyError {
+    return c->unported("zig:habits/encodings.zig:byteRun")
+}
+
+// zig: habits/encodings.zig:byteArg
+pub fn (c: mut Engine)->engine_byte_arg(_: ast::ExprRef, _: checked::Type) bool!BodyError {
+    return c->unported("zig:habits/encodings.zig:byteArg")
+}
+
+// zig: habits/encodings.zig:hexMethod
+pub fn (c: mut Engine)->engine_hex_method(e: ast::ExprRef, t: checked::Type) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if c.src.in_std {
+                return false
+            }
+            let name: String = call.name.text(c.src).clone()
+            if (
+                (call.args.len() == 0 && name == "hex")
+                || (call.args.len() == 1 && name == "toString")
+            ) {
+                if !try c->engine_byte_run(t) && t != checked::STRING {
+                    return false
+                }
+                let codec: EngineCodecKey
+                if call.args.len() == 0 {
+                    codec = EngineCodecKey.Hex
+                } else {
+                    let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+                    let which: ?EngineCodecKey = try c->engine_literal_codec(arg)
+                    if which == null {
+                        return false
+                    }
+                    codec = which
+                }
+                let receiver: String = c.engine_source(call.object)
+                let message = "`${receiver}` has no function `${name}`"
+                try c->engine_habits_encodings_report(
+                    e,
+                    call.name.start,
+                    message,
+                    EngineJobKey{ codec: codec, mode: EngineEncodingMode.Encode },
+                    receiver,
+                )
+                return true
+            }
+            return false
+        }
+        _ => panic("expected method call")
+    }
+}
+
+// zig: habits/encodings.zig:digestText
+pub fn (c: mut Engine)->engine_digest_text(e: ast::ExprRef, t: checked::Type) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if c.src.in_std {
+                return false
+            }
+            let name: String = call.name.text(c.src)
+            let hexdigest: bool = call.args.len() == 0 && name == "hexdigest"
+            let digest_hex: bool
+            if call.args.len() == 1 && name == "digest" {
+                let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+                digest_hex = (try c->engine_literal_codec(arg)) == EngineCodecKey.Hex
+            } else {
+                digest_hex = false
+            }
+            if !hexdigest && !digest_hex {
+                return false
+            }
+            let named: ?u32 = t.named_index()
+            if named == null {
+                return false
+            }
+            let digest: ?u32 = try c->engine_find_attached(named, "digest")
+            if digest == null {
+                return false
+            }
+            let sig: EngineSignature = try c->engine_signature_at(digest)
+            let signature: ?Callee = c.signature_callee(sig)
+            if signature == null {
+                return c->missing_callee(sig)
+            }
+            let ret: ?checked::Type = signature.types.ret
+            if signature.types.params.len() != 1 || ret == null || !try c->engine_byte_run(ret) {
+                return false
+            }
+            if hexdigest && (try c->engine_find_attached(named, "hexdigest")) != null {
+                return false
+            }
+            let receiver: String = c.engine_source(call.object)
+            let job = EngineJobKey{ codec: EngineCodecKey.Hex, mode: EngineEncodingMode.Encode }
+            try c->engine_habits_encodings_report(
+                e,
+                call.name.start,
+                "a byte digest and its text are separate",
+                job,
+                "${receiver}.digest()",
+            )
+            return true
+        }
+        _ => panic("expected method call")
+    }
+}
+
+// zig: habits/encodings.zig:literalHex
+pub fn (c: mut Engine)->engine_literal_hex(_: EngineHabitArgs) bool!BodyError {
+    return c->unported("zig:habits/encodings.zig:literalHex")
+}
+
+// zig: habits/encodings.zig:integerHex
+pub fn (c: mut Engine)->engine_integer_hex(
+    _: ast::ExprRef,
+    _: EngineSignature,
+    _: ast::ExprRef,
+    _: checked::Type,
+) bool!BodyError {
+    return c->unported("zig:habits/encodings.zig:integerHex")
+}
+
+// zig: habits/encodings.zig:reportInteger
+pub fn (c: mut Engine)->engine_report_integer(
+    _: ast::ExprRef,
+    _: ast::ExprRef,
+    _: String,
+    _: u8,
+) !BodyError {
+    return c->unported("zig:habits/encodings.zig:reportInteger")
+}
+
+// zig: habits/encodings.zig:formatHex
+pub fn (c: mut Engine)->engine_format_hex(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: u32,
+    _: u32,
+) bool!BodyError {
+    return c->unported("zig:habits/encodings.zig:formatHex")
+}
+
+// Codec
+enum EngineCodecKey implements std::Equality {
+    Hex,
+    Base32,
+    Base64,
+    Base64Url,
+}
+
+// Job
+enum EngineEncodingMode implements std::Equality {
+    Encode,
+    Decode,
+    Upper,
+    RawStd,
+    PaddedUrl,
+}
+
+struct EngineJobKey {
+    codec: EngineCodecKey,
+    mode: EngineEncodingMode,
+}

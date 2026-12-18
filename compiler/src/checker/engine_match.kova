@@ -1,0 +1,1378 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// zig: match.zig:Coverage.Added.lines
+pub fn (c: mut Engine)->engine_coverage_added_lines(_: EngineCoverageAdded) List<u32>!BodyError {
+    return c->unported("zig:match.zig:Coverage.Added.lines")
+}
+
+// zig: match.zig:Coverage.add
+pub fn (c: mut Engine)->engine_coverage_add(
+    _: mut EngineCoverage,
+    _: checked::Values,
+    _: u32,
+) EngineCoverageAdded!BodyError {
+    return c->unported("zig:match.zig:Coverage.add")
+}
+
+// zig: match.zig:Coverage.add.lessThan
+pub fn (c: mut Engine)->engine_coverage_add_less_than(
+    _: EngineCoveragePiece,
+    _: EngineCoveragePiece,
+) bool!BodyError {
+    return c->unported("zig:match.zig:Coverage.add.lessThan")
+}
+
+// zig: match.zig:Coverage.missing
+pub fn (c: mut Engine)->engine_coverage_missing(
+    _: EngineCoverage,
+    _: checked::Values,
+) List<checked::Values>!BodyError {
+    return c->unported("zig:match.zig:Coverage.missing")
+}
+
+// zig: match.zig:fallOff
+pub fn (c: Engine).engine_fall_off(stmts: ast::Stmts, end: u32) ?FallOff {
+    if c.first_leave(stmts) != null {
+        return null
+    }
+    let arena: ast::Arena = c.file.arena
+    if stmts.count != 0 {
+        let s: ast::Stmt = arena.stmts(stmts)[usize(stmts.count - 1)]
+        match s {
+            ast::Stmt.Expr => {
+                let e: ast::Expr = arena.expr(s.value)
+                match e.kind {
+                    ast::ExprKind.Bad => return null
+                    _ => {}
+                }
+                let choice: ?ast::Choice = ast::Choice.of(s.value, arena)
+                if choice != null {
+                    if !choice.complete(arena) {
+                        return FallOff{ at: e.start, kind: FallKind.NoElse }
+                    }
+                    for k in 0..<choice.len(arena) {
+                        if !c.engine_arm_live(choice, k) {
+                            continue
+                        }
+                        let b: ast::Block = choice.block(k, arena)
+                        let fall: ?FallOff = c.engine_fall_off(b.stmts, b.end)
+                        if fall != null {
+                            match e.kind {
+                                ast::ExprKind.Match => {
+                                    return match_arm_fall(arena, e.kind.value.arms, k, fall)
+                                }
+                                _ => return fall
+                            }
+                        }
+                    }
+                }
+            }
+            ast::Stmt.For => {
+                match s.value.header {
+                    ast::ForHeader.Endless => {
+                        if s.value.pull(arena) == null {
+                            return FallOff{ at: s.value.start, kind: FallKind.LoopBreaks }
+                        }
+                    }
+                    _ => {}
+                }
+                return FallOff{ at: s.value.start, kind: FallKind.LoopEnds }
+            }
+            _ => {
+                let inner: ?ast::Block = statement_body(s)
+                if inner != null {
+                    return c.engine_fall_off(inner.stmts, inner.end)
+                }
+            }
+        }
+    }
+    return FallOff{ at: end, kind: FallKind.BlockEnd }
+}
+
+fn statement_body(s: ast::Stmt) ?ast::Block {
+    match s {
+        ast::Stmt.Unsafe => return s.value.body
+        ast::Stmt.Taskgroup => return s.value.body
+        ast::Stmt.Lock => return s.value.body
+        ast::Stmt.Hold => return s.value.body
+        _ => return null
+    }
+}
+
+fn (c: Engine).first_leave(stmts: ast::Stmts) ?Leave {
+    for i in 0..<stmts.count {
+        let left: ?Leave = c.engine_leaves(ast::Ref<ast::Stmt>{ index: stmts.start + i })
+        if left != null {
+            return left
+        }
+    }
+    return null
+}
+
+// zig: match.zig:leaves
+pub fn (c: Engine).engine_leaves(ref: ast::Ref<ast::Stmt>) ?Leave {
+    let arena: ast::Arena = c.file.arena
+    let s: ast::Stmt = arena.stmts(ast::Stmts{ start: ref.index, count: 1 })[0]
+    match s {
+        ast::Stmt.Ret => return Leave{ at: s.value.start, kind: LeaveKind.Return }
+        ast::Stmt.Break => return Leave{ at: s.start, kind: LeaveKind.Break }
+        ast::Stmt.Continue => return Leave{ at: s.start, kind: LeaveKind.Continue }
+        ast::Stmt.Panic => return Leave{ at: s.value.start, kind: LeaveKind.Panic }
+        ast::Stmt.For => {
+            match s.value.header {
+                ast::ForHeader.Endless => {
+                    if s.value.pull(arena) == null && !s.value.has_break {
+                        return Leave{ at: s.value.start, kind: LeaveKind.Loop }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast::Stmt.Expr => {
+            let choice: ?ast::Choice = ast::Choice.of(s.value, arena)
+            if choice == null || !choice.complete(arena) || choice.len(arena) == 0 {
+                return null
+            }
+            for k in 0..<choice.len(arena) {
+                if (
+                    c.engine_arm_live(choice, k)
+                    && c.first_leave(choice.block(k, arena).stmts) == null
+                ) {
+                    return null
+                }
+            }
+            let at: u32 = arena.expr(s.value).start
+            match choice {
+                ast::Choice.If => return Leave{ at: at, kind: LeaveKind.If }
+                ast::Choice.Match => return Leave{ at: at, kind: LeaveKind.Match }
+            }
+        }
+        _ => {
+            let inner: ?ast::Block = statement_body(s)
+            if inner != null {
+                return c.first_leave(inner.stmts)
+            }
+        }
+    }
+    return null
+}
+
+// zig: match.zig:armLive
+pub fn (c: Engine).engine_arm_live(choice: ast::Choice, k: usize) bool {
+    let arena: ast::Arena = c.file.arena
+    let node: ast::ExprKind = arena.expr(choice_expr(choice)).kind
+    match node {
+        ast::ExprKind.Match => {
+            let arm: ast::Arm = arena.arms.get(node.value.arms)[k]
+            let at: u32 = arena.patterns.get(arm.patterns)[0].start
+            for dead in c.rows.dead_arms {
+                if dead == at {
+                    return false
+                }
+            }
+        }
+        _ => {}
+    }
+    return true
+}
+
+// zig: match.zig:stmtStart
+pub fn (c: Engine).engine_stmt_start(ref: ast::Ref<ast::Stmt>) u32!BodyError {
+    return statement_start(
+        c.file.arena,
+        c.file.arena.stmts(ast::Stmts{ start: ref.index, count: 1 })[0],
+    )
+}
+
+// zig: match.zig:condition
+pub fn (c: mut Engine)->engine_condition(
+    cond: ast::ExprRef,
+    head: EngineTestHead,
+) EngineCond!BodyError {
+    let lead: String
+    let keyword: String
+    match head {
+        EngineTestHead.Value => panic("expected a condition")
+        EngineTestHead.If => {
+            lead = "an `if` condition is a `bool`"
+            keyword = "if"
+        }
+        EngineTestHead.Loop => {
+            lead = "a `for` condition is a `bool`"
+            keyword = "for"
+        }
+    }
+    var result: EngineCond = try c->engine_operators_test_of(cond, head)
+    let v: checked::ExprId = result.value
+    result.tests.guard = try c->engine_guard_of(v)
+    let ty: checked::Type = c.out.expr(v).type
+    if ty == checked::ERR || ty == checked::BOOL {
+        return result
+    }
+    if ty.is_mask() {
+        try c->engine_not_bool(cond, ty, lead, ["${keyword} ", " {"])
+        return EngineCond{ value: c->engine_err_expr(), tests: result.tests }
+    }
+    let t: String = c.engine_tn(ty)
+    let x: String = try c->engine_bool_of(cond, ty)
+    let empty: ?String = try c->engine_empty_test(cond, ty, false)
+    let node: ast::Expr = c.file.arena.expr(cond)
+    if empty != null {
+        let message = "${lead}, not ${diag::an(t)}: ${diag::an(t)} is tested for empty by its length"
+        let edit = EngineEdit{ start: node.start, end: node.end, text: own empty, .. }
+        try c->engine_report_edit(node.start, "condition-type", own message, own edit)
+        return EngineCond{ value: c->engine_err_expr(), tests: result.tests }
+    }
+    let message = "${lead}, not ${diag::an(t)}"
+    let fix = "compare it, as in `${keyword} ${x} {`"
+    c->engine_report(node.start, "condition-type", own message, own fix)
+    return EngineCond{ value: c->engine_err_expr(), tests: result.tests }
+}
+
+// zig: match.zig:Head.live
+fn (h: EngineHeadKey).engine_head_live(k: usize) bool {
+    match h {
+        EngineHeadKey.If => return true
+        EngineHeadKey.Match => return k >= h.parts.reachable.len() || h.parts.reachable[k]
+    }
+}
+
+// zig: match.zig:head
+pub fn (c: mut Engine)->engine_subject_head(e: ast::ExprRef) EngineHeadKey!BodyError {
+    let node: ast::ExprKind = c.file.arena.expr(e).kind
+    match node {
+        ast::ExprKind.If => {
+            return EngineHeadKey.If{
+                count: usize(node.value.branches.count),
+                conds: List<checked::ExprId>.new(),
+            }
+        }
+        ast::ExprKind.Match => return EngineHeadKey.Match{ parts: try c->engine_match_head(e) }
+        _ => panic("expected a selection")
+    }
+}
+
+// zig: match.zig:beforeBlock
+pub fn (c: mut Engine)->engine_before_block(
+    e: ast::ExprRef,
+    h: mut EngineHeadKey,
+    k: usize,
+) ?EngineTests!BodyError {
+    match h {
+        EngineHeadKey.Match => return null
+        EngineHeadKey.If => {
+            if k >= h.count {
+                return null
+            }
+            let node: ast::ExprKind = c.file.arena.expr(e).kind
+            match node {
+                ast::ExprKind.If => {
+                    let cond_expr: ast::ExprRef = (
+                        c.file.arena.branches.get(node.value.branches)[k].cond
+                    )
+                    let cond: EngineCond = try c->engine_condition(
+                        cond_expr,
+                        EngineTestHead.If{ e: e, k: k },
+                    )
+                    h.conds->push(cond.value)
+                    return cond.tests
+                }
+                _ => panic("expected an if")
+            }
+        }
+    }
+}
+
+// zig: match.zig:startBlock
+pub fn (c: mut Engine)->engine_start_block(h: EngineHeadKey, k: usize) bool!BodyError {
+    let was_unreachable: bool = c.ctx.unreachable_code
+    if !h.engine_head_live(k) {
+        c.ctx.dead = true
+        c.ctx.unreachable_code = true
+    }
+    return was_unreachable
+}
+
+// zig: match.zig:choiceStmt
+pub fn (c: mut Engine)->engine_choice_stmt(e: ast::ExprRef) ?checked::Stmt!BodyError {
+    let choice: ?ast::Choice = ast::Choice.of(e, c.file.arena)
+    if choice == null {
+        panic("expected a selection")
+    }
+    var h: EngineHeadKey = try c->engine_subject_head(e)
+    match h {
+        EngineHeadKey.Match => {
+            if h.parts.habit {
+                return null
+            }
+        }
+        EngineHeadKey.If => {}
+    }
+    var blocks = List<checked::Block>.new()
+    let start: EngineState = try c->engine_save()
+    var ends = List<EngineState>.new()
+    let after: EngineAfter = try c.engine_after_of(e)
+    let br: checked::Id<EngineBranches> = try c->engine_branches(after)
+    var first: ?EngineTests = null
+    let count: usize = choice.len(c.file.arena)
+    for k in 0..<count {
+        let tests: ?EngineTests = try c->engine_before_block(e, mut h, k)
+        if k == 0 {
+            first = tests
+        }
+        let before: EngineState = try c->engine_save()
+        let was_unreachable: bool = try c->engine_start_block(h, k)
+        try c->engine_block_start(br, tests)
+        if tests != null {
+            try c->engine_holds_none(tests, true, null)
+        }
+        let scope: usize = c.rows.locals.rows.len()
+        let outer: usize = c.ctx.block_start
+        c.ctx.block_start = scope
+        let in_match_arm: bool = c.ctx.in_arm
+        match h {
+            EngineHeadKey.Match => {
+                if k < h.parts.tests.len() {
+                    let t: ?EngineTests = h.parts.tests[k]
+                    if t != null {
+                        try c->engine_enter(t, true)
+                    }
+                }
+                try c->engine_narrow_arm(e, h.parts, k)
+                let node: ast::ExprKind = c.file.arena.expr(e).kind
+                match node {
+                    ast::ExprKind.Match => {
+                        let arm: ast::Arm = c.file.arena.arms.get(node.value.arms)[k]
+                        try c->engine_refused_bindings(arm)
+                    }
+                    _ => panic("expected a match")
+                }
+                c.ctx.in_arm = true
+            }
+            EngineHeadKey.If => {}
+        }
+        var out = List<checked::Stmt>.new()
+        let block: ast::Block = choice.block(k, c.file.arena)
+        try c->engine_statements(block.stmts, mut out)
+        c.ctx.in_arm = in_match_arm
+        let stmts: checked::Run<checked::Stmt> = c.out->add_stmts(out)
+        blocks->push(checked::Block{ stmts: stmts, end: c.engine_loc(block.end), .. })
+        try c->engine_unfinished(scope, block.end, EngineWriterExit.End)
+        try c->engine_close_scope(scope)
+        c.ctx.block_start = outer
+        ends->push(try c->engine_save())
+        try c->engine_block_end(br, tests)
+        try c->engine_restore(before)
+        if tests != null {
+            try c->engine_holds_none(tests, false, null)
+        }
+        c.ctx.unreachable_code = was_unreachable
+    }
+    let falls: bool = !choice.complete(c.file.arena) && !c.ctx.dead
+    try c->engine_choice_end(e, h, start, ends, first)
+    try c->engine_branches_end(br, falls)
+    match h {
+        EngineHeadKey.If => {
+            let conds: checked::ExprRun = c.out->add_items(h.conds)
+            return checked::Stmt.If{ conds: conds, blocks: c.out->add_blocks(blocks) }
+        }
+        EngineHeadKey.Match => {
+            let checked_head: ?EngineMatchHeadKey = h.parts.checked
+            if checked_head == null {
+                return null
+            }
+            let run: checked::Run<checked::Block> = c.out->add_blocks(blocks)
+            return checked::Stmt.Match{ match_: try c->engine_match_of(checked_head, run) }
+        }
+    }
+}
+
+// zig: match.zig:refusedBindings
+pub fn (c: mut Engine)->engine_refused_bindings(_: ast::Arm) !BodyError {
+    return c->unported("zig:match.zig:refusedBindings")
+}
+
+// zig: match.zig:wouldBind
+pub fn (c: mut Engine)->engine_would_bind(_: ast::ExprRef) !BodyError {
+    return c->unported("zig:match.zig:wouldBind")
+}
+
+// zig: match.zig:narrowArm
+pub fn (c: mut Engine)->engine_narrow_arm(
+    _: ast::ExprRef,
+    _: EngineMatchPartsKey,
+    _: usize,
+) !BodyError {
+    return c->unported("zig:match.zig:narrowArm")
+}
+
+// zig: match.zig:choiceEnd
+pub fn (c: mut Engine)->engine_choice_end(
+    e: ast::ExprRef,
+    h: EngineHeadKey,
+    start: EngineState,
+    ends: []EngineState,
+    first: ?EngineTests,
+) !BodyError {
+    let choice: ?ast::Choice = ast::Choice.of(e, c.file.arena)
+    if choice == null {
+        panic("expected a selection")
+    }
+    var after: ?EngineState = null
+    let fails: EngineState = try c->engine_save()
+    for k, end in ends {
+        if !h.engine_head_live(k) {
+            continue
+        }
+        let why: Unset
+        match choice {
+            ast::Choice.If => {
+                why = Unset{ kind: UnsetKind.Block, at: choice.block(k, c.file.arena).start, .. }
+            }
+            ast::Choice.Match => {
+                let node: ast::ExprKind = c.file.arena.expr(e).kind
+                match node {
+                    ast::ExprKind.Match => {
+                        let arm: ast::Arm = c.file.arena.arms.get(node.value.arms)[k]
+                        let ps: []ast::Pattern = c.file.arena.patterns.get(arm.patterns)
+                        why = Unset{
+                            kind: UnsetKind.Arm,
+                            at: ps[0].start,
+                            end: ps[ps.len() - 1].end,
+                            ..
+                        }
+                    }
+                    _ => panic("expected a match")
+                }
+            }
+        }
+        after = try c->engine_arrive(after, start, end, why)
+    }
+    let complete: bool = choice.complete(c.file.arena)
+    if !complete {
+        let why = Unset{
+            kind: UnsetKind.NoElse,
+            at: c.file.arena.expr(e).start,
+            multiple: choice.len(c.file.arena) > 1,
+            ..
+        }
+        after = try c->engine_arrive(after, start, fails, why)
+    }
+    if after == null {
+        return
+    }
+    let settled: EngineState = try c->engine_settle(start, after)
+    match h {
+        EngineHeadKey.If => {
+            if h.count == 1 && first != null {
+                let other: EngineState
+                if complete {
+                    other = ends[1]
+                } else {
+                    other = fails
+                }
+                let joined: EngineState = try c->engine_guard_join(first, ends[0], other, settled)
+                try c->engine_restore(joined)
+                return
+            }
+        }
+        EngineHeadKey.Match => {}
+    }
+    try c->engine_restore(settled)
+}
+
+// zig: match.zig:matchOf
+pub fn (c: mut Engine)->engine_match_of(
+    _: EngineMatchHeadKey,
+    _: checked::Run<checked::Block>,
+) checked::Match!BodyError {
+    return c->unported("zig:match.zig:matchOf")
+}
+
+// zig: match.zig:matchHead
+pub fn (c: mut Engine)->engine_match_head(_: ast::ExprRef) EngineMatchPartsKey!BodyError {
+    return c->unported("zig:match.zig:matchHead")
+}
+
+// zig: match.zig:rejectPatternOwn
+pub fn (c: mut Engine)->engine_reject_pattern_own(_: ast::Pattern) !BodyError {
+    return c->unported("zig:match.zig:rejectPatternOwn")
+}
+
+// zig: match.zig:rejectPatternOwn.Owns.expr
+pub fn (c: mut Engine)->engine_reject_pattern_own_owns_expr(
+    _: EngineRejectPatternOwnOwnsExprArg0Key,
+    _: ast::ExprRef,
+) !BodyError {
+    return c->unported("zig:match.zig:rejectPatternOwn.Owns.expr")
+}
+
+// zig: match.zig:lineStart
+pub fn (c: mut Engine)->engine_line_start(_: String, _: u32) u32!BodyError {
+    return c->unported("zig:match.zig:lineStart")
+}
+
+// zig: match.zig:bracedArm
+pub fn (c: mut Engine)->engine_braced_arm(_: String, _: ast::Block) bool!BodyError {
+    return c->unported("zig:match.zig:bracedArm")
+}
+
+// zig: match.zig:armBodyEnd
+pub fn (c: mut Engine)->engine_arm_body_end(_: String, _: ast::Block) u32!BodyError {
+    return c->unported("zig:match.zig:armBodyEnd")
+}
+
+// zig: match.zig:optionalSubject
+pub fn (c: mut Engine)->engine_optional_subject(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: String,
+) bool!BodyError {
+    return c->unported("zig:match.zig:optionalSubject")
+}
+
+// zig: match.zig:errorOf
+pub fn (c: mut Engine)->engine_match_error_of(_: ast::ExprRef) ?ast::ExprRef!BodyError {
+    return c->unported("zig:match.zig:errorOf")
+}
+
+// zig: match.zig:nullArmInPlace
+pub fn (c: mut Engine)->engine_null_arm_in_place(_: ast::ExprRef) EngineFix!BodyError {
+    return c->unported("zig:match.zig:nullArmInPlace")
+}
+
+// zig: match.zig:constantCondition
+pub fn (c: mut Engine)->engine_constant_condition(
+    head: EngineTestHead,
+    holds: bool,
+) EngineFix!BodyError {
+    match head {
+        EngineTestHead.Value => panic("expected a condition")
+        EngineTestHead.Loop => {
+            if holds {
+                return EngineFix{
+                    text: "this condition never ends the loop: test what the loop changes, or, if a `break` or a `return` ends it, write `for {`",
+                    ..
+                }
+            }
+            let s: ast::Stmt = c.file.arena.all_statements()[usize(head.stmt.index)]
+            match s {
+                ast::Stmt.For => {
+                    let gone: ?List<diag::Piece> = try c->engine_statement_gone(
+                        s.value.start,
+                        s.value.body.end + 1,
+                    )
+                    return EngineFix{
+                        text: "remove the loop, which never runs a pass",
+                        edit: own gone ?? List<diag::Piece>.new(),
+                        ..
+                    }
+                }
+                _ => panic("expected a loop")
+            }
+        }
+        EngineTestHead.If => {
+            let node: ast::Expr = c.file.arena.expr(head.e)
+            let choice: ast::If
+            match node.kind {
+                ast::ExprKind.If => choice = node.kind.value
+                _ => panic("expected an if")
+            }
+            let k: usize = head.k
+            let later: bool = k + 1 < choice.branches.len() || choice.else_block != null
+            let branch: ast::Branch = c.file.arena.branches.get(choice.branches)[k]
+            if k > 0 {
+                let block: ast::Block = branch.block
+                if !holds {
+                    let prev: ast::Block = c.file.arena.branches.get(choice.branches)[k - 1].block
+                    let p = diag::Piece{ start: prev.end + 1, end: block.end + 1, text: "", .. }
+                    return EngineFix{
+                        text: "remove this `else if` and its block",
+                        edit: List<diag::Piece>.from([own p]),
+                        ..
+                    }
+                }
+                let start: u32 = try c->engine_if_keyword(branch.cond)
+                var pieces = List<diag::Piece>.new()
+                pieces->push(diag::Piece{ start: start, end: block.start, text: "", .. })
+                let suffix: String
+                if later {
+                    pieces->push(diag::Piece{ start: block.end + 1, end: node.end, text: "", .. })
+                    suffix = ", and remove the blocks after it, which never run"
+                } else {
+                    suffix = ""
+                }
+                let text: String = try c->engine_text(branch.cond)
+                var fix = EngineFix{
+                    text: "write `else` in place of `else if ${text}`${suffix}",
+                    edit: own pieces,
+                    ..
+                }
+                for j in 0..<(k + 1) {
+                    let b: ast::Block = c.file.arena.branches.get(choice.branches)[j].block
+                    if try c->engine_leaving(b) == null {
+                        return fix
+                    }
+                }
+                let lines: ?EngineSpanLinesResultKey = try c->engine_span_lines(
+                    node.start,
+                    node.end,
+                )
+                if lines == null {
+                    return fix
+                }
+                let indent: usize = try c->engine_indent_of(lines.from)
+                let end: u32 = try c->engine_block_rest(lines.to, indent)
+                if end == lines.to {
+                    return fix
+                }
+                fix.edit->push(diag::Piece{ start: lines.to, end: end, text: "", .. })
+                fix.text->append(
+                    ", and remove the code after the `if`, which can't run once every block leaves",
+                )
+                return fix
+            }
+            if !holds && choice.branches.count > 1 {
+                let next: ast::ExprRef = c.file.arena.branches.get(choice.branches)[1].cond
+                let end: u32 = try c->engine_if_keyword(next)
+                let p = diag::Piece{ start: node.start, end: end, text: "", .. }
+                return EngineFix{
+                    text: "remove the `if` and its block, so that the `else if` after it is the `if`",
+                    edit: List<diag::Piece>.from([own p]),
+                    ..
+                }
+            }
+            let runs: ?ast::Block
+            if holds {
+                runs = branch.block
+            } else {
+                runs = choice.else_block
+            }
+            if runs == null || c.only_spaces_and_lines(runs.start + 1, runs.end) {
+                let gone: ?List<diag::Piece> = try c->engine_statement_gone(node.start, node.end)
+                return EngineFix{
+                    text: "remove the `if`",
+                    edit: own gone ?? List<diag::Piece>.new(),
+                    ..
+                }
+            }
+            let words: String
+            if !holds {
+                words = "write the `else` block's body in place of the `if`"
+            } else if later {
+                words = "write the `if` block's body in place of the whole `if`"
+            } else {
+                words = "write the `if` block's body in place of the `if`"
+            }
+            return try c->engine_block_in_place(words, head.e, runs)
+        }
+    }
+}
+
+fn (c: Engine).only_spaces_and_lines(from: u32, to: u32) bool {
+    for ch in c.src.text[usize(from)..<usize(to)].bytes() {
+        if ch != ' ' && ch != '\n' {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: match.zig:ifKeyword
+pub fn (c: mut Engine)->engine_if_keyword(_: ast::ExprRef) u32!BodyError {
+    return c->unported("zig:match.zig:ifKeyword")
+}
+
+// zig: match.zig:spanLines
+pub fn (c: mut Engine)->engine_span_lines(_: u32, _: u32) ?EngineSpanLinesResultKey!BodyError {
+    return c->unported("zig:match.zig:spanLines")
+}
+
+// zig: match.zig:statementGone
+pub fn (c: mut Engine)->engine_statement_gone(_: u32, _: u32) ?List<diag::Piece>!BodyError {
+    return c->unported("zig:match.zig:statementGone")
+}
+
+// zig: match.zig:linesGone
+pub fn (c: mut Engine)->engine_lines_gone(_: u32, _: u32) ?checked::Run<diag::Piece>!BodyError {
+    return c->unported("zig:match.zig:linesGone")
+}
+
+// zig: match.zig:blockInPlace
+pub fn (c: mut Engine)->engine_block_in_place(
+    _: String,
+    _: ast::ExprRef,
+    _: ast::Block,
+) EngineFix!BodyError {
+    return c->unported("zig:match.zig:blockInPlace")
+}
+
+// zig: match.zig:inPlace
+pub fn (c: mut Engine)->engine_match_in_place(
+    _: String,
+    _: ast::Block,
+    _: EngineLinesKey,
+) EngineFix!BodyError {
+    return c->unported("zig:match.zig:inPlace")
+}
+
+// zig: match.zig:blockRest
+pub fn (c: mut Engine)->engine_block_rest(_: u32, _: usize) u32!BodyError {
+    return c->unported("zig:match.zig:blockRest")
+}
+
+// zig: match.zig:leaving
+pub fn (c: mut Engine)->engine_leaving(_: ast::Block) ?Leave!BodyError {
+    return c->unported("zig:match.zig:leaving")
+}
+
+// zig: match.zig:lineEnd
+pub fn (c: mut Engine)->engine_line_end(_: String, _: u32) u32!BodyError {
+    return c->unported("zig:match.zig:lineEnd")
+}
+
+// zig: match.zig:blank
+pub fn (c: mut Engine)->engine_blank(_: String) bool!BodyError {
+    return c->unported("zig:match.zig:blank")
+}
+
+// zig: match.zig:codeLine
+pub fn (c: mut Engine)->engine_code_line(
+    _: String,
+    _: u32,
+    _: EngineCodeLineArg2Key,
+) String!BodyError {
+    return c->unported("zig:match.zig:codeLine")
+}
+
+// zig: match.zig:indentOf
+pub fn (c: mut Engine)->engine_indent_of(_: u32) usize!BodyError {
+    return c->unported("zig:match.zig:indentOf")
+}
+
+// zig: match.zig:nullArm
+pub fn (c: mut Engine)->engine_null_arm(_: ast::Match) ?ast::Arm!BodyError {
+    return c->unported("zig:match.zig:nullArm")
+}
+
+// zig: match.zig:nullPair
+pub fn (c: mut Engine)->engine_null_pair(_: ast::Match) bool!BodyError {
+    return c->unported("zig:match.zig:nullPair")
+}
+
+// zig: match.zig:isNullPattern
+pub fn (c: mut Engine)->engine_is_null_pattern(_: ast::Pattern) bool!BodyError {
+    return c->unported("zig:match.zig:isNullPattern")
+}
+
+// zig: match.zig:nullPattern
+pub fn (c: mut Engine)->engine_null_pattern(
+    _: ast::Match,
+    _: ast::Arm,
+    _: usize,
+    _: bool,
+    _: checked::Type,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:nullPattern")
+}
+
+// zig: match.zig:missingNull
+pub fn (c: mut Engine)->engine_missing_null(
+    _: ast::ExprRef,
+    _: ?ast::Pattern,
+    _: ast::Arm,
+    _: String,
+    _: checked::Type,
+) !BodyError {
+    return c->unported("zig:match.zig:missingNull")
+}
+
+// zig: match.zig:leavesWithLiteral
+pub fn (c: mut Engine)->engine_leaves_with_literal(_: ast::Ref<ast::Stmt>) bool!BodyError {
+    return c->unported("zig:match.zig:leavesWithLiteral")
+}
+
+// zig: match.zig:wildcardLast
+pub fn (c: mut Engine)->engine_wildcard_last(_: ast::Run<ast::Arm>) !BodyError {
+    return c->unported("zig:match.zig:wildcardLast")
+}
+
+// zig: match.zig:matchNull
+pub fn (c: mut Engine)->engine_match_null(_: ast::ExprRef) !BodyError {
+    return c->unported("zig:match.zig:matchNull")
+}
+
+// zig: match.zig:armsAsIf
+pub fn (c: mut Engine)->engine_arms_as_if(
+    _: ast::ExprRef,
+    _: String,
+    _: String,
+    _: checked::Run<diag::Piece>,
+) ?String!BodyError {
+    return c->unported("zig:match.zig:armsAsIf")
+}
+
+// zig: match.zig:editedSpan
+pub fn (c: mut Engine)->engine_edited_span(
+    _: u32,
+    _: u32,
+    _: checked::Run<diag::Piece>,
+) String!BodyError {
+    return c->unported("zig:match.zig:editedSpan")
+}
+
+// zig: match.zig:armNotes
+pub fn (c: mut Engine)->engine_arm_notes(_: checked::Run<checked::Text>) String!BodyError {
+    return c->unported("zig:match.zig:armNotes")
+}
+
+// zig: match.zig:variantBindings
+pub fn (c: mut Engine)->engine_variant_bindings(
+    _: ast::Run<ast::FieldInit>,
+) EngineVariantBindingsResultKey!BodyError {
+    return c->unported("zig:match.zig:variantBindings")
+}
+
+// zig: match.zig:bindingField
+pub fn (c: mut Engine)->engine_binding_field(
+    _: ast::Run<ast::FieldInit>,
+    _: String,
+) ?String!BodyError {
+    return c->unported("zig:match.zig:bindingField")
+}
+
+// zig: match.zig:ArmReferences.field
+pub fn (c: mut Engine)->engine_arm_references_field(
+    _: EngineArmReferencesKey,
+    _: String,
+) ?String!BodyError {
+    return c->unported("zig:match.zig:ArmReferences.field")
+}
+
+// zig: match.zig:ArmReferences.read
+pub fn (c: mut Engine)->engine_arm_references_read(
+    _: EngineArmReferencesKey,
+    _: String,
+) ?String!BodyError {
+    return c->unported("zig:match.zig:ArmReferences.read")
+}
+
+// zig: match.zig:ArmReferences.changes
+pub fn (c: mut Engine)->engine_arm_references_changes(
+    _: EngineArmReferencesChangesArg0Key,
+    _: ast::ExprRef,
+) !BodyError {
+    return c->unported("zig:match.zig:ArmReferences.changes")
+}
+
+// zig: match.zig:ArmReferences.assign
+pub fn (c: mut Engine)->engine_arm_references_assign(
+    _: EngineArmReferencesAssignArg0Key,
+    _: ast::Assign,
+) !BodyError {
+    return c->unported("zig:match.zig:ArmReferences.assign")
+}
+
+// zig: match.zig:ArmReferences.expr
+pub fn (c: mut Engine)->engine_arm_references_expr(
+    _: EngineArmReferencesExprArg0Key,
+    _: ast::ExprRef,
+) !BodyError {
+    return c->unported("zig:match.zig:ArmReferences.expr")
+}
+
+// zig: match.zig:removedHabits
+pub fn (c: mut Engine)->engine_removed_habits(
+    _: ast::ExprRef,
+    _: ast::Match,
+    _: checked::Type,
+    _: ?u32,
+) EngineRemovedKey!BodyError {
+    return c->unported("zig:match.zig:removedHabits")
+}
+
+// zig: match.zig:applyIfLetEdits
+pub fn (c: mut Engine)->engine_apply_if_let_edits(
+    _: []Unit,
+    _: checked::Run<diag::Diagnostic>,
+) !BodyError {
+    return c->unported("zig:match.zig:applyIfLetEdits")
+}
+
+// zig: match.zig:soleReturn
+pub fn (c: mut Engine)->engine_sole_return(_: ast::Block) ?ast::ExprRef!BodyError {
+    return c->unported("zig:match.zig:soleReturn")
+}
+
+// zig: match.zig:scalarReads
+pub fn (c: mut Engine)->engine_scalar_reads(
+    _: EngineArmReferencesKey,
+    _: EngineRecordKey,
+    _: checked::Type,
+    _: ast::ExprRef,
+) bool!BodyError {
+    return c->unported("zig:match.zig:scalarReads")
+}
+
+// zig: match.zig:scalarElse
+pub fn (c: mut Engine)->engine_scalar_else(_: ast::Block, _: checked::Type) bool!BodyError {
+    return c->unported("zig:match.zig:scalarElse")
+}
+
+// zig: match.zig:ifLetEdit
+pub fn (c: mut Engine)->engine_if_let_edit(
+    _: ast::ExprRef,
+    _: ast::Match,
+    _: checked::Type,
+    _: u32,
+) checked::Run<diag::Piece>!BodyError {
+    return c->unported("zig:match.zig:ifLetEdit")
+}
+
+// zig: match.zig:matchArms
+pub fn (c: mut Engine)->engine_match_arms(_: ast::ExprRef) EngineMatchPartsKey!BodyError {
+    return c->unported("zig:match.zig:matchArms")
+}
+
+// zig: match.zig:matchable
+pub fn (c: mut Engine)->engine_matchable(_: checked::Type) bool!BodyError {
+    return c->unported("zig:match.zig:matchable")
+}
+
+// zig: match.zig:overlap
+pub fn (c: mut Engine)->engine_overlap(
+    _: u32,
+    _: EngineCoverageAdded,
+    _: EngineDomainKey,
+) !BodyError {
+    return c->unported("zig:match.zig:overlap")
+}
+
+// zig: match.zig:twoNames
+pub fn (c: mut Engine)->engine_two_names(_: ast::Match, _: ast::Pattern) bool!BodyError {
+    return c->unported("zig:match.zig:twoNames")
+}
+
+// zig: match.zig:countWord
+pub fn (c: mut Engine)->engine_count_word(_: usize) String!BodyError {
+    return c->unported("zig:match.zig:countWord")
+}
+
+// zig: match.zig:spans
+pub fn (c: mut Engine)->engine_spans(
+    _: checked::Run<checked::Values>,
+    _: EngineDomainKey,
+) String!BodyError {
+    return c->unported("zig:match.zig:spans")
+}
+
+// zig: match.zig:armLines
+pub fn (c: mut Engine)->engine_arm_lines(_: checked::Run<u32>) String!BodyError {
+    return c->unported("zig:match.zig:armLines")
+}
+
+// zig: match.zig:incomplete
+pub fn (c: mut Engine)->engine_incomplete(
+    _: ast::ExprRef,
+    _: EngineDomainKey,
+    _: checked::Run<checked::Values>,
+    _: bool,
+) !BodyError {
+    return c->unported("zig:match.zig:incomplete")
+}
+
+// zig: match.zig:onePattern
+pub fn (c: mut Engine)->engine_one_pattern(_: u32) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:onePattern")
+}
+
+// zig: match.zig:pattern
+pub fn (c: mut Engine)->engine_pattern(
+    _: ast::Pattern,
+    _: checked::Type,
+    _: ?EngineOptionalArmKey,
+    _: ast::ExprRef,
+    _: List<EngineMatchStringKey>,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:pattern")
+}
+
+// zig: match.zig:rangeIn
+pub fn (c: mut Engine)->engine_range_in(
+    _: ast::Pattern,
+    _: ast::PatternRange,
+    _: checked::Type,
+    _: ast::ExprRef,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:rangeIn")
+}
+
+// zig: match.zig:valuePattern
+pub fn (c: mut Engine)->engine_value_pattern(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: ast::ExprRef,
+    _: List<EngineMatchStringKey>,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:valuePattern")
+}
+
+// zig: match.zig:optionalHabit
+pub fn (c: mut Engine)->engine_optional_habit(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: EngineOptionalArmKey,
+    _: ast::ExprRef,
+    _: List<EngineMatchStringKey>,
+) ?EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:optionalHabit")
+}
+
+// zig: match.zig:binding
+pub fn (c: mut Engine)->engine_binding(_: ast::ExprRef) ?String!BodyError {
+    return c->unported("zig:match.zig:binding")
+}
+
+// zig: match.zig:okErr
+pub fn (c: mut Engine)->engine_ok_err(_: ast::ExprRef) ?EngineOkErrKey!BodyError {
+    return c->unported("zig:match.zig:okErr")
+}
+
+// zig: match.zig:okErrArms
+pub fn (c: mut Engine)->engine_ok_err_arms(_: ast::Match) bool!BodyError {
+    return c->unported("zig:match.zig:okErrArms")
+}
+
+// zig: match.zig:pairSide
+pub fn (c: mut Engine)->engine_pair_side(_: ast::Match, _: usize) ?EngineOkErrKey!BodyError {
+    return c->unported("zig:match.zig:pairSide")
+}
+
+// zig: match.zig:resultArms
+pub fn (c: mut Engine)->engine_result_arms(
+    _: ast::ExprRef,
+    _: ast::Match,
+    _: checked::Type,
+) !BodyError {
+    return c->unported("zig:match.zig:resultArms")
+}
+
+// zig: match.zig:boundReads
+pub fn (c: mut Engine)->engine_bound_reads(
+    _: ast::Match,
+    _: String,
+    _: List<diag::Piece>,
+) bool!BodyError {
+    return c->unported("zig:match.zig:boundReads")
+}
+
+// zig: match.zig:armWord
+pub fn (c: mut Engine)->engine_arm_word(_: ast::Arm) String!BodyError {
+    return c->unported("zig:match.zig:armWord")
+}
+
+// zig: match.zig:stringPattern
+pub fn (c: mut Engine)->engine_string_pattern(
+    _: ast::ExprRef,
+    _: ast::ExprRef,
+    _: List<EngineMatchStringKey>,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:stringPattern")
+}
+
+// zig: match.zig:stringRange
+pub fn (c: mut Engine)->engine_string_range(
+    _: ast::Pattern,
+    _: ast::PatternRange,
+    _: ast::ExprRef,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:stringRange")
+}
+
+// zig: match.zig:notAPattern
+pub fn (c: mut Engine)->engine_not_a_pattern(
+    _: u32,
+    _: String,
+    _: checked::Type,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:notAPattern")
+}
+
+// zig: match.zig:numberPattern
+pub fn (c: mut Engine)->engine_number_pattern(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: ast::ExprRef,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:numberPattern")
+}
+
+// zig: match.zig:constPattern
+pub fn (c: mut Engine)->engine_const_pattern(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: ast::ExprRef,
+) EngineConstPatternResultKey!BodyError {
+    return c->unported("zig:match.zig:constPattern")
+}
+
+// zig: match.zig:charPattern
+pub fn (c: mut Engine)->engine_char_pattern(
+    _: ast::ExprRef,
+    _: checked::Type,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:charPattern")
+}
+
+// zig: match.zig:patternName
+pub fn (c: mut Engine)->engine_pattern_name(
+    _: ast::ExprRef,
+    _: String,
+    _: ast::ExprRef,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:patternName")
+}
+
+// zig: match.zig:patternMisfit
+pub fn (c: mut Engine)->engine_pattern_misfit(
+    _: ast::ExprRef,
+    _: checked::Type,
+    _: EngineFix,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:patternMisfit")
+}
+
+// zig: match.zig:doesntFit
+pub fn (c: mut Engine)->engine_doesnt_fit(_: ast::ExprRef, _: checked::Type) String!BodyError {
+    return c->unported("zig:match.zig:doesntFit")
+}
+
+// zig: match.zig:openRange
+pub fn (c: mut Engine)->engine_open_range(
+    _: ast::Pattern,
+    _: ast::PatternRange,
+    _: ?checked::Type,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:openRange")
+}
+
+// zig: match.zig:openRanges
+pub fn (c: mut Engine)->engine_open_ranges(_: ast::Match) !BodyError {
+    return c->unported("zig:match.zig:openRanges")
+}
+
+// zig: match.zig:rangePattern
+pub fn (c: mut Engine)->engine_range_pattern(
+    _: ast::Pattern,
+    _: ast::PatternRange,
+    _: checked::Type,
+    _: ast::ExprRef,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:rangePattern")
+}
+
+// zig: match.zig:variantPattern
+pub fn (c: mut Engine)->engine_variant_pattern(
+    _: ast::ExprRef,
+    _: u32,
+    _: ast::ExprRef,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:variantPattern")
+}
+
+// zig: match.zig:variantCall
+pub fn (c: mut Engine)->engine_variant_call(
+    _: ast::ExprRef,
+    _: u32,
+    _: String,
+    _: u32,
+    _: u32,
+    _: ast::Run<ast::ExprRef>,
+    _: ast::ExprRef,
+) EnginePatternKey!BodyError {
+    return c->unported("zig:match.zig:variantCall")
+}
+
+// zig: match.zig:patternVariant
+pub fn (c: mut Engine)->engine_pattern_variant(
+    _: ast::ExprRef,
+    _: u32,
+    _: checked::Type,
+    _: ast::Name,
+) ?u32!BodyError {
+    return c->unported("zig:match.zig:patternVariant")
+}
+
+// zig: match.zig:variantOf
+pub fn (c: mut Engine)->engine_variant_of(
+    _: u32,
+    _: ast::Name,
+    _: EngineVariantUse,
+) ?u32!BodyError {
+    return c->unported("zig:match.zig:variantOf")
+}
+
+// zig: match.zig:variantList
+pub fn (c: mut Engine)->engine_variant_list(_: checked::Type) String!BodyError {
+    return c->unported("zig:match.zig:variantList")
+}
+
+// zig: match.zig:bareVariant
+pub fn (c: mut Engine)->engine_match_bare_variant(
+    _: ast::ExprRef,
+    _: String,
+    _: ?checked::Type,
+) !BodyError {
+    return c->unported("zig:match.zig:bareVariant")
+}
+
+// zig: match.zig:variantEnums
+pub fn (c: mut Engine)->engine_variant_enums(
+    _: String,
+    _: ?checked::Type,
+) checked::Run<checked::Text>!BodyError {
+    return c->unported("zig:match.zig:variantEnums")
+}
+
+// zig: match.zig:variantEnum
+pub fn (c: mut Engine)->engine_variant_enum(_: String, _: ?checked::Type) ?u32!BodyError {
+    return c->unported("zig:match.zig:variantEnum")
+}
+
+// zig: match.zig:seesVariant
+pub fn (c: mut Engine)->engine_sees_variant(_: checked::Type, _: String) bool!BodyError {
+    return c->unported("zig:match.zig:seesVariant")
+}
+
+// zig: match.zig:variantFix
+pub fn (c: mut Engine)->engine_variant_fix(_: String, _: ?checked::Type) ?String!BodyError {
+    return c->unported("zig:match.zig:variantFix")
+}
+
+// zig: match.zig:rejectChoiceValue
+pub fn (c: mut Engine)->engine_reject_choice_value(_: ast::ExprRef) checked::ExprId!BodyError {
+    return c->unported("zig:match.zig:rejectChoiceValue")
+}
+
+// @This()
+struct EngineArmReferencesAssignArg0Key {
+    index: u32,
+}
+
+// @This()
+struct EngineArmReferencesChangesArg0Key {
+    index: u32,
+}
+
+// @This()
+struct EngineArmReferencesExprArg0Key {
+    index: u32,
+}
+
+// ArmReferences
+struct EngineArmReferencesKey {
+    index: u32,
+}
+
+// enum { back, forward }
+struct EngineCodeLineArg2Key {
+    index: u32,
+}
+
+// union(enum) { value: i128, bad, none }
+struct EngineConstPatternResultKey {
+    index: u32,
+}
+
+struct EngineCoverageAdded {
+    new: List<checked::Values>,
+    shared: List<EngineCoveragePiece>,
+}
+
+struct EngineCoverage {
+    pieces: List<EngineCoveragePiece> = List<EngineCoveragePiece>.new(),
+}
+
+// Domain
+struct EngineDomainKey {
+    index: u32,
+}
+
+// Head
+enum EngineHeadKey {
+    If {
+        count: usize,
+        conds: List<checked::ExprId>,
+    },
+    Match {
+        parts: EngineMatchPartsKey,
+    },
+}
+
+// Lines
+struct EngineLinesKey {
+    index: u32,
+}
+
+// MatchHead
+struct EngineMatchHeadKey {
+    index: u32,
+}
+
+// MatchParts
+struct EngineMatchPartsKey {
+    checked: ?EngineMatchHeadKey,
+    reachable: List<bool>,
+    habit: bool = false,
+    tests: List<?EngineTests>,
+    narrows: List<?u32>,
+}
+
+// MatchString
+struct EngineMatchStringKey {
+    index: u32,
+}
+
+// OkErr
+struct EngineOkErrKey {
+    index: u32,
+}
+
+// OptionalArm
+struct EngineOptionalArmKey {
+    index: u32,
+}
+
+// Pattern
+struct EnginePatternKey {
+    index: u32,
+}
+
+struct EngineCoveragePiece {
+    values: checked::Values,
+    line: u32,
+}
+
+// @This()
+struct EngineRejectPatternOwnOwnsExprArg0Key {
+    index: u32,
+}
+
+// Removed
+struct EngineRemovedKey {
+    index: u32,
+}
+
+// struct { from: u32, to: u32, note: ?u32 }
+struct EngineSpanLinesResultKey {
+    from: u32,
+    to: u32,
+    note: ?u32 = null,
+}
+
+// struct { sure: bool, binds: bool }
+struct EngineVariantBindingsResultKey {
+    index: u32,
+}

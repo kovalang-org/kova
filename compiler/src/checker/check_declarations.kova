@@ -1855,6 +1855,83 @@ fn check_declaration_types(
     return null
 }
 
+// tables.Consts: frozen slots first, then declarations in source order, not
+// evaluation order. Never include copies seeded for sibling reads.
+struct PackageConsts {
+    values: Constants = Constants{ .. },
+    stack: List<u32> = List<u32>.new(),
+    resolving: bool = false,
+    by_name: Names = Names{ closed: std_assets::PrefixSection.ConstantsIndex, .. },
+    frozen: u32 = 0,
+    rows: List<ConstantRow> = List<ConstantRow>.new(),
+}
+
+fn (input: mut BodyInput)->index_constants(units: []Unit, folded: Map<usize, Constants>) !RowError {
+    let prefix: ?Prefix = input.types.installed()
+    var table = PackageConsts{ .. }
+    if prefix != null {
+        table.frozen = u32(try prefix.count(std_assets::PrefixSection.Constants))
+    }
+    for file, u in units {
+        let values: ?Constants = folded.get(file)
+        if values == null {
+            continue
+        }
+        var local: usize = 0
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Const => {
+                    let decl: ast::Const = d.value
+                    let key: String = key_of(u.src.prefix(), decl.name.text(u.src))
+                    let slot: u32 = table.frozen + u32(table.rows.len())
+                    if (try input.function_names.get(prefix, key)) == null {
+                        try table.by_name->claim(prefix, key, slot)
+                    }
+                    table.rows->push(
+                        ConstantRow{
+                            start: decl.start,
+                            name_start: decl.name.start,
+                            decl: decl,
+                            written_var: u.src.text[usize(decl.start)..].starts_with("var"),
+                            access: MemberAccess{
+                                src: SourceRef.File{ index: u32(file) },
+                                public: decl.public,
+                                in_test_file: is_test_file(u.src.name),
+                            },
+                            type: values.rows[local].type,
+                            value: table.values->publish_constant(values, local),
+                            state: values.rows[local].state,
+                            used: values.rows[local].read_by_constant,
+                            empty_at: values.rows[local].empty_at,
+                            line: u.src.line_col(decl.name.start).line,
+                            ..
+                        },
+                    )
+                    local += 1
+                }
+                _ => {}
+            }
+        }
+    }
+    input.consts = own table
+}
+
+// zig: tables.zig:Consts.at
+fn (input: BodyInput).constant_at(k: u32) ConstantRow!BodyError {
+    if k >= input.consts.frozen {
+        return input.consts.rows[usize(k - input.consts.frozen)].clone()
+    }
+    let prefix: ?Prefix = input.types.installed()
+    if prefix == null {
+        return BodyError.PrefixDamage
+    }
+    let row: ConstantRow!RowError = prefix.constant_row(k)
+    if row.error != null {
+        return BodyError.PrefixDamage
+    }
+    return row
+}
+
 fn declares_constants(file: ast::File) bool {
     for d in file.decls {
         match d {

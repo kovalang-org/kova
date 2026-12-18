@@ -1,0 +1,122 @@
+import std::testing
+import kova_selfhost::diag
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+test "guarded expression and fold entries preserve a boolean value" {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Bool{ value: true } },
+    )
+    let v: checked::ExprId = try c->engine_expr_any(e, null)
+    testing::expect(c.out.expr(v).type == checked::BOOL)
+    let folded: ?EngineFolded = try c->engine_fold_value(false, v, EngineFoldTypes{ .. })
+    if folded == null {
+        panic("expected a folded literal")
+    }
+    match folded {
+        EngineFolded.Bool => testing::expect(folded.value)
+        _ => panic("expected a boolean")
+    }
+}
+
+test "guarded entries name the inner function on refusal" {
+    var c: Engine = trial_engine()
+    let v = checked::ExprId.of(0)
+    var budget: usize = 2
+    let all_overflow: bool!BodyError = c->engine_all_overflow(
+        v,
+        EngineFoldTypes{ .. },
+        checked::TYPE_U8,
+        mut budget,
+    )
+    testing::expect(all_overflow.error != null && c.refused == "zig:exprs.zig:allOverflow")
+    c.refused = ""
+    let init_expression: !BodyError = c->engine_init_expression(0, 0, v)
+    testing::expect(
+        init_expression.error != null && c.refused == "zig:branch_let.zig:Init.expression",
+    )
+    c.refused = ""
+    let index_expression: !BodyError = c->engine_index_expression(0, v)
+    testing::expect(
+        index_expression.error != null && c.refused == "zig:fact_index.zig:Index.expression",
+    )
+    c.refused = ""
+    let index_statement: !BodyError = c->engine_index_statement(0, checked::StmtId.of(0))
+    testing::expect(
+        index_statement.error != null && c.refused == "zig:fact_index.zig:Index.statementPointer",
+    )
+    c.refused = ""
+    let builder_expression: !BodyError = c->engine_builder_expression(0, v)
+    testing::expect(
+        builder_expression.error != null && c.refused == "zig:facts.zig:Builder.expression",
+    )
+    c.refused = ""
+    let builder_owns_value: bool!BodyError = c->engine_builder_owns_value(v)
+    testing::expect(
+        builder_owns_value.error != null && c.refused == "zig:facts.zig:Builder.ownsValue",
+    )
+    c.refused = ""
+    let resumed: EngineAnswer!BodyError = c->engine_resume(EngineTurn.BuilderOwnsValue{ value: v })
+    testing::expect(resumed.error != null && c.refused == "zig:facts.zig:Builder.ownsValue")
+}
+
+test "a resumed refusal crosses the callback boundary unchanged" {
+    var c: Engine = trial_engine()
+    let turn = EngineTurn.BuilderOwnsValue{ value: checked::ExprId.of(0) }
+    let options = EngineOptions{ turns: List<EngineTurn>.from([turn]) }
+    var result = EngineResult{ .. }
+    engine_continue(mut c, options, mut result)
+    testing::expect(result.failure != null && result.answers.len() == 0)
+    testing::expect(c.refused == "zig:facts.zig:Builder.ownsValue")
+}
+
+test "guarded statement distinguishes an early read from a checker failure" {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: diag::Spelling.span(0, 1) } },
+    )
+    var rows = List<ast::Stmt>.new()
+    rows->push(ast::Stmt.Expr{ value: e })
+    let code: ast::Stmts = c.file.arena->add_stmts(own rows)
+    let ref = ast::Ref<ast::Stmt>{ index: code.start }
+    let name: checked::Text = c.out->intern("x")
+    c.rows.proofs.rows->push(EngineProof{ name: name, dead_arms: checked::Run<u32>{ .. }, .. })
+    let early: ?Settled = try c->engine_proof_statement(0, ref, Settled.Unset)
+    let late: ?Settled = try c->engine_proof_statement(0, ref, Settled.Set)
+    testing::expect(early == null && late == Settled.Set && c.refused == "")
+}
+
+test "deep literal folding returns the first overflow across stacks" {
+    var c: Engine = trial_engine()
+    let one: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 0,
+            end: 1,
+            kind: ast::ExprKind.Int{ magnitude: 1, negative: false, c: null },
+        },
+    )
+    var sum: ast::ExprRef = one
+    var first: ast::ExprRef = one
+    for i in 0..<1500 {
+        sum = c.file.arena->add_expr(
+            ast::Expr{
+                start: 0,
+                end: 1,
+                kind: ast::ExprKind.Binary{
+                    op: ast::BinOp.Add,
+                    op_start: 0,
+                    lhs: sum,
+                    rhs: one,
+                    catch: false,
+                },
+            },
+        )
+        if i == 254 {
+            first = sum
+        }
+    }
+    var over: ?Over = null
+    let value: ?Exact = try c.engine_folded(sum, Range.of(checked::TYPE_U8), mut over)
+    testing::expect(value == null && over != null && over.at == first)
+}

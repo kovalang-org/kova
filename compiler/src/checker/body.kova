@@ -37,6 +37,9 @@ pub struct BodyInput {
     pub span: checked::Span,
     // The body's run-local fact key.
     pub fact_key: checked::FactKey,
+    export_facts: bool = true,
+    receipt: ?EngineReceiptLane = null,
+    facts_census: ?EngineFactsCensus = null,
     // The function's name, as its messages give it.
     pub name: String,
     pub params: List<checked::Type>,
@@ -55,6 +58,10 @@ pub struct BodyInput {
     // The type table: the installed prefix's rows, then the package's.
     // Body-created types stay private until their body is published.
     pub types: TypeStore,
+    written: DeclarationRuns = DeclarationRuns{ .. },
+    nominal: DeclarationRuns = DeclarationRuns{ .. },
+    sigs: List<SignatureRow> = List<SignatureRow>.new(),
+    methods: MethodSlots = MethodSlots{ .. },
     // The first function declared on a value of each type, other than its
     // `cleanup`, by the type's declaration row: the function's name after
     // the dot.
@@ -77,7 +84,11 @@ pub struct BodyInput {
     pub qualified_added: List<u64> = List<u64>.new(),
     // The file's functions attached to its records, in declaration order.
     pub attached: List<Callee> = List<Callee>.new(),
+    rejected: List<RejectedAttachment> = List<RejectedAttachment>.new(),
     // Module identities in the package source table's order.
+    // zig: tables.zig:Table.units
+    units: List<Unit> = List<Unit>.new(),
+    file_scopes: List<FileScope> = List<FileScope>.new(),
     pub source_modules: List<String> = List<String>.new(),
     pub source_files: List<String> = List<String>.new(),
     pub record_sources: Map<u64, RecordFieldSource> = Map<u64, RecordFieldSource>.new(),
@@ -85,6 +96,7 @@ pub struct BodyInput {
     pub packages: package::Packages = package::Packages{ .. },
     pub scope: FileScope = FileScope{ is_test_file: false, .. },
     // Qualified function names in the package and the installed prefix.
+    consts: PackageConsts = PackageConsts{ .. },
     pub function_names: Names = Names{ closed: std_assets::PrefixSection.ByName, .. },
     pub type_names: Names = Names{ closed: std_assets::PrefixSection.TypeByName, .. },
     // The name the file imports `std::ptr` as, where it does.
@@ -100,6 +112,7 @@ pub struct BodyInput {
     // The package's `export fn`s that take `io`, by name: C's entry of one
     // is no `c::` name Kova code calls.
     pub io_exports: List<String> = List<String>.new(),
+    entries: PackageExports = PackageExports{ .. },
     // The interface that gives the function its signature, which a
     // parameter it never reads keeps.
     pub fixed_by: ?String = null,
@@ -108,6 +121,18 @@ pub struct BodyInput {
     pub import_paths: List<String> = List<String>.new(),
     // The names the checked file scope binds for imports.
     pub file_bindings: List<String> = List<String>.new(),
+}
+
+pub fn BodyInput.new(types: own TypeStore) BodyInput {
+    return BodyInput{
+        span: checked::Span{ start: 0, end: 0 },
+        fact_key: checked::FactKey{ ordinal: 0, .. },
+        name: "",
+        params: List<checked::Type>.new(),
+        result: null,
+        types: own types,
+        ..
+    }
 }
 
 // Add a signature on a cache miss. Even with a published receiver, binding
@@ -745,6 +770,7 @@ const STMT_BYTES: usize = 128
 const CHECK_KEEP_BYTES: usize = 16384
 
 pub struct BodyWorkspace {
+    recursive: bool = false,
     presence: PresenceFlow = PresenceFlow{ .. },
     variants: VariantNotes = VariantNotes{ .. },
     closures: ClosureBody = ClosureBody{ .. },
@@ -816,6 +842,7 @@ pub struct BodyWorkspace {
     view_calls: Map<u32, u32> = Map<u32, u32>.new(),
     // Each function a call names, erroneous calls included (`ErrorReach`).
     called: List<u32> = List<u32>.new(),
+    function_values: List<u32> = List<u32>.new(),
     // How each binding holds its value, for the body's facts.
     modes: List<checked::Mode> = List<checked::Mode>.new(),
     fold: FoldWork,
@@ -949,6 +976,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.kept.calls->clear()
     w.view_calls->clear()
     w.called->clear()
+    w.function_values->clear()
     w.fold->reset()
     w.constants.read_fields->clear()
     w.dead_arms->clear()
@@ -1092,13 +1120,12 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
             break
         }
     }
-    let materialized: ast::Decl = file.decls[decl]
     var enclosing = List<EnclosingBody>.new()
-    let walked: checked::Block!BodyError = w->walk(
+    let walked: checked::Block!BodyError = w->check_block(
         mut out,
-        source,
-        file.arena,
-        materialized,
+        mut source,
+        mut file,
+        decl,
         mut input,
         block,
         mut enclosing,
@@ -1115,18 +1142,20 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         }
         return walked.error ?? BodyError.PrefixDamage
     }
-    // A warning's fix this slice doesn't write leaves the body outside it.
-    let warned: !BodyError = w->warn_unused(
-        source,
-        file.arena,
-        materialized,
-        input,
-        mut diagnostics,
-    )
-    if warned.error != null {
-        input->abort_body_types(types)
-        w->abandon(mut out, mark, first_diag, mut diagnostics)
-        return warned.error
+    if !w.recursive {
+        // A warning's fix this slice doesn't write leaves the body outside it.
+        let warned: !BodyError = w->warn_unused(
+            source,
+            file.arena,
+            file.decls[decl],
+            input,
+            mut diagnostics,
+        )
+        if warned.error != null {
+            input->abort_body_types(types)
+            w->abandon(mut out, mark, first_diag, mut diagnostics)
+            return warned.error
+        }
     }
     input.types->publish(types)
     input.qualified_added->clear()
@@ -1150,9 +1179,11 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     if erred || gap != null || w.closures.children.len() != 0 {
         facts = null
     } else {
-        w.modes->clear()
-        for i in 0..<w.decls.len() {
-            w.modes->push(w.binding_mode(input, i))
+        if !w.recursive {
+            w.modes->clear()
+            for i in 0..<w.decls.len() {
+                w.modes->push(w.binding_mode(input, i))
+            }
         }
         facts = w.seal->body(
             mut out,
@@ -1262,17 +1293,50 @@ fn (w: mut BodyWorkspace)->abandon(
     out->rollback(mark)
 }
 
-fn (w: mut BodyWorkspace)->walk(
+fn (w: mut BodyWorkspace)->check_block(
     out: mut checked::Bodies,
-    source: diag::Source,
-    arena: ast::Arena,
-    decl: ast::Decl,
+    source: mut diag::Source,
+    file: mut ast::File,
+    decl_slot: usize,
     input: mut BodyInput,
     block: ast::Block,
     enclosing: mut List<EnclosingBody>,
     diagnostics: mut diag::DiagnosticList,
     io: std::Io,
 ) checked::Block!BodyError {
+    try w->prepare_body(mut out, source, file.decls[decl_slot], input, mut diagnostics)
+    w.body_stmts = block.stmts
+    if w.recursive {
+        return try w->recursive_block(
+            mut out,
+            mut source,
+            mut file,
+            decl_slot,
+            mut input,
+            block,
+            mut diagnostics,
+        )
+    }
+    return try w->walk(
+        mut out,
+        source,
+        file.arena,
+        file.decls[decl_slot],
+        mut input,
+        block,
+        mut enclosing,
+        mut diagnostics,
+        io,
+    )
+}
+
+fn (w: mut BodyWorkspace)->prepare_body(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    decl: ast::Decl,
+    input: BodyInput,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
     match decl {
         ast::Decl.Func => {
             w.c_mark = ast::CcallMark.of(decl.value.marks, source)
@@ -1326,6 +1390,9 @@ fn (w: mut BodyWorkspace)->walk(
                     try w->check_view_result(input)
                 }
             }
+            if w.recursive {
+                return
+            }
             for i, param in decl.value.params {
                 let ty: checked::Type = input.params[i]
                 if w.iterator_body && param.mode != null {
@@ -1371,6 +1438,9 @@ fn (w: mut BodyWorkspace)->walk(
             w.fixed_signature = true
             w.c_mark = ast::CcallMark.of(decl.value.marks, source)
             w.name_at = decl.value.name_start
+            if w.recursive {
+                return
+            }
             for i, p in decl.value.params {
                 try w->declare(
                     mut out,
@@ -1386,8 +1456,20 @@ fn (w: mut BodyWorkspace)->walk(
         }
         _ => panic("deferred body changed declaration kind")
     }
+}
+
+fn (w: mut BodyWorkspace)->walk(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    decl: ast::Decl,
+    input: mut BodyInput,
+    block: ast::Block,
+    enclosing: mut List<EnclosingBody>,
+    diagnostics: mut diag::DiagnosticList,
+    io: std::Io,
+) checked::Block!BodyError {
     let base: usize = w.frames.len()
-    w.body_stmts = block.stmts
     w->open_scope(block, Completion.Body, diagnostics.items.len())
     // The value of the expression that just finished, for the frame below it.
     var value: ?checked::ExprId = null
@@ -3862,6 +3944,40 @@ fn (w: mut BodyWorkspace)->check_local_name(
     param: ?ParamMode,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
+    let earlier: ?usize = w.find_local(source, written.text(source))
+    let line: ?u32
+    let header: bool
+    if earlier != null {
+        line = w.decls[earlier].line
+        header = w.decls[earlier].match_header != null
+    } else {
+        line = null
+        header = false
+    }
+    try check_binding_name(
+        source,
+        input,
+        written,
+        ty,
+        param,
+        line,
+        header,
+        mut diagnostics,
+        mut w.refused,
+    )
+}
+
+fn check_binding_name(
+    source: diag::Source,
+    input: BodyInput,
+    written: ast::Name,
+    ty: checked::Type,
+    param: ?ParamMode,
+    earlier: ?u32,
+    header: bool,
+    diagnostics: mut diag::DiagnosticList,
+    refused: mut String,
+) !BodyError {
     let name: String = written.text(source)
     let what: String
     if param != null {
@@ -3911,15 +4027,14 @@ fn (w: mut BodyWorkspace)->check_local_name(
             "rename it `${ast::to_snake_case(name)}`",
         )
     } else if ast::capability_word(name) != null {
-        w.refused = "a name that is a capability word"
+        refused.* = "a name that is a capability word"
         return BodyError.OutsideSlice
     }
     if checked::Type.from_name(name) == null {
-        let earlier: ?usize = w.find_local(source, name)
         let function: ?u32 = input.functions.get(name)
         if earlier != null {
-            if w.decls[earlier].match_header != null {
-                w.refused = "a later local with the name of a Go `switch` header binding"
+            if header {
+                refused.* = "a later local with the name of a Go `switch` header binding"
                 return BodyError.OutsideSlice
             }
             let subject: String
@@ -3932,7 +4047,7 @@ fn (w: mut BodyWorkspace)->check_local_name(
                 source,
                 written.start,
                 "shadowing",
-                "`${name}` is already declared on line ${w.decls[earlier].line}",
+                "`${name}` is already declared on line ${earlier}",
                 "choose another name: a name means one thing throughout ${subject}",
             )
         } else if function != null {

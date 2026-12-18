@@ -1,0 +1,762 @@
+import std
+import kova_selfhost::lexer
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// zig: typed_locals.zig:Typed.diagnostics
+pub fn (c: mut Engine)->engine_typed_diagnostics(
+    _: EngineTypedLocals,
+    _: mut diag::DiagnosticList,
+) !BodyError {
+    return c->unported("zig:typed_locals.zig:Typed.diagnostics")
+}
+
+// zig: typed_locals.zig:Typed.editedDiagnostics
+pub fn (c: mut Engine)->engine_typed_edited_diagnostics(
+    _: EngineTypedLocals,
+    _: mut diag::DiagnosticList,
+    _: String,
+    _: []diag::Piece,
+) !BodyError {
+    return c->unported("zig:typed_locals.zig:Typed.editedDiagnostics")
+}
+
+// zig: typed_locals.zig:Typed.report
+pub fn (c: mut Engine)->engine_typed_report(
+    _: EngineTypedLocals,
+    _: mut diag::DiagnosticList,
+    _: ?EngineTypedReport,
+) !BodyError {
+    return c->unported("zig:typed_locals.zig:Typed.report")
+}
+
+// zig: typed_locals.zig:Typed.edits
+pub fn (c: mut Engine)->engine_typed_edits(_: EngineTypedLocals) List<EngineFileEdit>!BodyError {
+    return c->unported("zig:typed_locals.zig:Typed.edits")
+}
+
+// zig: typed_locals.zig:Typed.kept
+pub fn (c: mut Engine)->engine_typed_kept(
+    _: EngineTypedLocals,
+    _: EngineTypedEntry,
+    _: usize,
+) bool!BodyError {
+    return c->unported("zig:typed_locals.zig:Typed.kept")
+}
+
+// zig: typed_locals.zig:Typed.insertion
+pub fn (c: mut Engine)->engine_typed_insertion(_: EngineTypedEntry) diag::Piece!BodyError {
+    return c->unported("zig:typed_locals.zig:Typed.insertion")
+}
+
+// zig: typed_locals.zig:declares
+pub fn (c: mut Engine)->engine_declares(_: u32, _: []diag::Piece) bool!BodyError {
+    return c->unported("zig:typed_locals.zig:declares")
+}
+
+// zig: typed_locals.zig:declares.before
+pub fn (c: mut Engine)->engine_declares_before(_: diag::Piece, _: diag::Piece) bool!BodyError {
+    return c->unported("zig:typed_locals.zig:declares.before")
+}
+
+// zig: typed_locals.zig:importLines
+pub fn (c: mut Engine)->engine_import_lines(_: []String) String!BodyError {
+    return c->unported("zig:typed_locals.zig:importLines")
+}
+
+enum EngineMissing {
+    Shown,
+    Left,
+    Type {
+        spelling: EngineSpelling,
+        bytes: ?diag::Piece,
+    },
+}
+
+// zig: typed_locals.zig:record
+pub fn (c: mut Engine)->engine_record(l: ast::Local) !BodyError {
+    if c.src.inferred_types == null || c.ctx.diagnostic_trial {
+        return
+    }
+    let m: EngineMissing = try c->engine_typed_locals_missing(l, null)
+    match m {
+        EngineMissing.Shown => return
+        EngineMissing.Left => {
+            c.ctx.typed_left += 1
+            return
+        }
+        EngineMissing.Type => {
+            let end: u32 = l.name.start + u32(l.name.text(c.src).len())
+            let text = ": ${m.spelling.text}"
+            for i in 0..<c.rows.inferred.len() {
+                let prior: diag::Piece = c.rows.inferred[i]
+                if prior.start == end && prior.end == end {
+                    if prior.text != text {
+                        return c->unported("zig:typed_locals.zig:Typed.kept")
+                    }
+                    return
+                }
+            }
+            if m.spelling.imports.len() != 0 {
+                return c->unported("zig:typed_locals.zig:Typed.edits")
+            }
+            c.rows.inferred->push(diag::Piece{ start: end, end: end, text: own text, .. })
+            if m.bytes != null {
+                c.rows.inferred->push(own m.bytes)
+            }
+        }
+    }
+}
+
+// zig: typed_locals.zig:writtenType
+pub fn (c: mut Engine)->engine_written_type(l: ast::Local) ?EngineSpelling!BodyError {
+    let m: EngineMissing = try c->engine_typed_locals_missing(l, null)
+    match m {
+        EngineMissing.Type => return m.spelling
+        _ => return null
+    }
+}
+
+// zig: typed_locals.zig:localOf
+pub fn (c: Engine).engine_local_of(l: ast::Local) ?EngineLocal!BodyError {
+    for local in c.rows.locals.rows.reversed() {
+        if local.start == l.name.start {
+            return local
+        }
+    }
+    return null
+}
+
+// zig: typed_locals.zig:missing
+pub fn (c: mut Engine)->engine_typed_locals_missing(
+    l: ast::Local,
+    as_type: ?checked::Type,
+) EngineMissing!BodyError {
+    let lv: ?ast::ExprRef = l.value
+    if l.type_name != null || l.pull || lv == null {
+        return EngineMissing.Shown
+    }
+    let local: ?EngineLocal = try c.engine_local_of(l)
+    if local == null {
+        return EngineMissing.Shown
+    }
+    let ty: checked::Type = as_type ?? local.type
+    if ty == checked::ERR {
+        return EngineMissing.Shown
+    }
+    let bound: ?checked::ExprId = local.bound
+    match c.file.arena.expr(lv).kind {
+        ast::ExprKind.BorrowMut => {
+            let binding: ?EngineBinding = local.binding
+            if binding == null || bound == null {
+                return c->unported("zig:typed_locals.zig:placeSpelling")
+            }
+            let place: ?EngineSpelling = try c->engine_place_spelling(
+                ty,
+                bound,
+                l.name.start,
+                binding.maybe,
+            )
+            if place == null {
+                return EngineMissing.Left
+            }
+            return EngineMissing.Type{ spelling: own place, bytes: null }
+        }
+        _ => {}
+    }
+    var inner: ast::ExprRef = lv.strip_parens(c.file.arena)
+    let first: ast::ExprKind = c.file.arena.expr(inner).kind
+    match first {
+        ast::ExprKind.Try => inner = first.value.strip_parens(c.file.arena)
+        _ => {}
+    }
+    let k: ast::ExprKind = c.file.arena.expr(inner).kind
+    var operator: bool = false
+    var hole: ?u64 = null
+    match k {
+        ast::ExprKind.MethodCall => {
+            if c.input.types.capability(ty) == "std::Cpu" && k.name.text(c.src) == "cpu" {
+                return EngineMissing.Shown
+            }
+        }
+        ast::ExprKind.String, ast::ExprKind.Interp => {
+            if ty == checked::STRING {
+                return EngineMissing.Shown
+            }
+        }
+        ast::ExprKind.Bool => {
+            if ty == checked::BOOL {
+                return EngineMissing.Shown
+            }
+        }
+        ast::ExprKind.Binary, ast::ExprKind.Unary => operator = true
+        ast::ExprKind.ArrayLit => hole = u64(k.items.len())
+        _ => {}
+    }
+    if parser::typed_literal(inner, c.file.arena, c.src) != null {
+        return EngineMissing.Shown
+    }
+    let value: ?checked::ExprId
+    if as_type != null {
+        value = null
+    } else {
+        value = bound
+    }
+    let source: String = c.engine_source(inner)
+    if try c->engine_shows(source, l.name.start, ty, !operator) {
+        if operator && value != null {
+            try c->engine_alias_of(value, l.name.start, EngineResolveOptions{ .. }, ty)
+        }
+        return EngineMissing.Shown
+    }
+    let spelling: ?EngineSpelling = try c->engine_spelling(ty, value, l.name.start, hole)
+    if spelling == null {
+        return EngineMissing.Left
+    }
+    var bytes: ?diag::Piece = null
+    if bound != null {
+        match c.out.expr(bound).kind {
+            checked::ExprKind.StrBytes => {
+                match k {
+                    ast::ExprKind.MethodCall => {
+                        if k.name.text(c.src) == "bytes" {
+                            let node: ast::Expr = c.file.arena.expr(inner)
+                            bytes = diag::Piece{
+                                start: node.start,
+                                end: node.end,
+                                text: c.engine_source(k.object),
+                                ..
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return EngineMissing.Type{ spelling: own spelling, bytes: own bytes }
+}
+
+// zig: typed_locals.zig:aliasOf
+pub fn (c: mut Engine)->engine_alias_of(
+    _: checked::ExprId,
+    _: u32,
+    _: EngineResolveOptions,
+    _: checked::Type,
+) ?String!BodyError {
+    return c->unported("zig:typed_locals.zig:aliasOf")
+}
+
+// zig: typed_locals.zig:repeatAlias
+pub fn (c: mut Engine)->engine_repeat_alias(
+    _: EngineAliasSpelling,
+    _: checked::Type,
+) ?String!BodyError {
+    return c->unported("zig:typed_locals.zig:repeatAlias")
+}
+
+// zig: typed_locals.zig:aliasName
+pub fn (c: mut Engine)->engine_alias_name(_: u32, _: checked::Type) ?String!BodyError {
+    return c->unported("zig:typed_locals.zig:aliasName")
+}
+
+// zig: typed_locals.zig:shows
+pub fn (c: mut Engine)->engine_shows(_: String, _: u32, _: checked::Type, _: bool) bool!BodyError {
+    return c->unported("zig:typed_locals.zig:shows")
+}
+
+// zig: typed_locals.zig:namesBack
+pub fn (c: mut Engine)->engine_names_back(
+    _: String,
+    _: u32,
+    _: EngineResolveOptions,
+    _: checked::Type,
+) bool!BodyError {
+    return c->unported("zig:typed_locals.zig:namesBack")
+}
+
+// zig: typed_locals.zig:Spelling.forEdit
+pub fn (c: mut Engine)->engine_spelling_for_edit(
+    _: EngineSpelling,
+    _: EngineEdit,
+) EngineEdit!BodyError {
+    return c->unported("zig:typed_locals.zig:Spelling.forEdit")
+}
+
+// zig: typed_locals.zig:Spelling.forLocal
+pub fn (c: mut Engine)->engine_spelling_for_local(
+    _: EngineSpelling,
+    _: ast::Local,
+    _: EngineEdit,
+) EngineEdit!BodyError {
+    return c->unported("zig:typed_locals.zig:Spelling.forLocal")
+}
+
+// zig: typed_locals.zig:Spelling.asPlace
+pub fn (c: mut Engine)->engine_spelling_as_place(
+    _: EngineSpelling,
+    _: bool,
+) EngineSpelling!BodyError {
+    return c->unported("zig:typed_locals.zig:Spelling.asPlace")
+}
+
+// zig: typed_locals.zig:importAdvice
+pub fn (c: mut Engine)->engine_import_advice(_: checked::Run<checked::Text>) String!BodyError {
+    return c->unported("zig:typed_locals.zig:importAdvice")
+}
+
+// zig: typed_locals.zig:spelling
+pub fn (c: mut Engine)->engine_spelling(
+    _: checked::Type,
+    _: ?checked::ExprId,
+    _: u32,
+    _: ?u64,
+) ?EngineSpelling!BodyError {
+    return c->unported("zig:typed_locals.zig:spelling")
+}
+
+// zig: typed_locals.zig:placeSpelling
+pub fn (c: mut Engine)->engine_place_spelling(
+    _: checked::Type,
+    _: ?checked::ExprId,
+    _: u32,
+    _: bool,
+) ?EngineSpelling!BodyError {
+    return c->unported("zig:typed_locals.zig:placeSpelling")
+}
+
+// zig: typed_locals.zig:Speller.spell
+pub fn (c: mut Engine)->engine_speller_spell(
+    _: EngineSpellerKey,
+    _: checked::Type,
+) ?String!BodyError {
+    return c->unported("zig:typed_locals.zig:Speller.spell")
+}
+
+// zig: typed_locals.zig:Speller.cPointer
+pub fn (c: mut Engine)->engine_speller_c_pointer(_: EngineSpellerKey, _: u32) bool!BodyError {
+    return c->unported("zig:typed_locals.zig:Speller.cPointer")
+}
+
+// zig: typed_locals.zig:Speller.named
+pub fn (c: mut Engine)->engine_speller_named(
+    _: EngineSpellerKey,
+    _: checked::Type,
+    _: u32,
+) ?String!BodyError {
+    return c->unported("zig:typed_locals.zig:Speller.named")
+}
+
+// zig: typed_locals.zig:Speller.functionPart
+pub fn (c: mut Engine)->engine_speller_function_part(
+    _: EngineSpellerKey,
+    _: checked::Type,
+    _: ?EngineSignature,
+    _: ?u32,
+) ?String!BodyError {
+    return c->unported("zig:typed_locals.zig:Speller.functionPart")
+}
+
+// zig: typed_locals.zig:Speller.declared
+pub fn (c: mut Engine)->engine_speller_declared(_: EngineSpellerKey, _: u32) ?String!BodyError {
+    return c->unported("zig:typed_locals.zig:Speller.declared")
+}
+
+// zig: typed_locals.zig:reportRepair
+pub fn (c: mut Engine)->engine_report_repair(
+    _: u32,
+    _: String,
+    _: String,
+    _: EngineFix,
+) !BodyError {
+    return c->unported("zig:typed_locals.zig:reportRepair")
+}
+
+// zig: typed_locals.zig:typeFixes
+pub fn (c: mut Engine)->engine_type_fixes(from: [2]usize, body_end: bool) !BodyError {
+    if c.ctx.diagnostic_trial {
+        return
+    }
+    var k: usize = from[0]
+    for k < c.diags.items.len() {
+        try c->engine_type_fix(false, k, body_end)
+        k += 1
+    }
+    k = from[1]
+    for k < c.warnings.items.len() {
+        try c->engine_type_fix(true, k, body_end)
+        k += 1
+    }
+}
+
+// zig: typed_locals.zig:typeFix
+pub fn (c: mut Engine)->engine_type_fix(warning: bool, k: usize, body_end: bool) !BodyError {
+    for flag in c.rows.typed_fixes.reversed() {
+        if flag.index == k && flag.warning == warning {
+            if !flag.typed {
+                break
+            }
+            return
+        }
+    }
+    let d: diag::Diagnostic = c.diagnostic_row(warning, k)
+    if d.file != c.src.name || d.name == "untyped-local" {
+        return
+    }
+    var sites = List<EngineSiteKey>.new()
+    let f: ?String = d.fix
+    if f != null {
+        var i: usize = 0
+        for i < f.len() {
+            let open: ?usize = f[i..].index_of("`")
+            if open == null {
+                break
+            }
+            let start: usize = i + open + 1
+            let close: ?usize = f[start..].index_of("`")
+            if close == null {
+                break
+            }
+            try c.engine_find_lets(
+                mut sites,
+                EngineSiteKind.Words,
+                0,
+                f,
+                start,
+                start + close,
+                false,
+            )
+            i = start + close + 1
+        }
+    }
+    let detail: ?String = d.detail
+    if detail != null {
+        try c.engine_find_lets(mut sites, EngineSiteKind.Detail, 0, detail, 0, detail.len(), true)
+    }
+    for i, p in d.edit {
+        try c.engine_find_lets(mut sites, EngineSiteKind.Piece, i, p.text, 0, p.text.len(), true)
+    }
+    var in_words = false
+    for s in sites {
+        if s.kind == EngineSiteKind.Words {
+            in_words = true
+            break
+        }
+    }
+    if in_words {
+        try c->engine_changed_lets(mut sites, warning, k)
+    }
+    if sites.len() == 0 {
+        return
+    }
+    let types: List<?EngineTypingKey> = try c->engine_trial(sites, body_end)
+    var x: diag::Diagnostic = c.replacement_diagnostic(warning, k)
+    var pieces = List<List<diag::Piece>>.new()
+    for _ in 0..<(x.edit.len() + 2) {
+        pieces->push(List<diag::Piece>.new())
+    }
+    var added = List<diag::Piece>.new()
+    for i, s in sites {
+        let t: ?EngineTypingKey = types[i]
+        if t == null {
+            continue
+        }
+        var imported = true
+        for m in t.imports {
+            if x.fix == null || !x.fix.contains("import ${m}") {
+                imported = false
+                break
+            }
+        }
+        if !imported {
+            continue
+        }
+        let text = ": ${t.text}"
+        let at: ?u32 = s.file_name_end
+        if at != null {
+            for j, w in sites {
+                let wt: ?EngineTypingKey = types[j]
+                if (
+                    w.kind == EngineSiteKind.Words
+                    && w.text[..<(w.name_end - w.at)] == s.text[..<(s.name_end - s.at)]
+                    && wt != null
+                    && wt.text == t.text
+                ) {
+                    if t.bytes == null {
+                        added->push(diag::Piece{ start: at, end: at, text: own text, .. })
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        let slot: usize
+        match s.kind {
+            EngineSiteKind.Words => slot = 0
+            EngineSiteKind.Detail => slot = 1
+            EngineSiteKind.Piece => slot = s.piece + 2
+            EngineSiteKind.File => panic("missing file offset")
+        }
+        pieces[slot]->push(
+            diag::Piece{ start: u32(s.name_end), end: u32(s.name_end), text: own text, .. },
+        )
+        let b: ?diag::Piece = t.bytes
+        if b != null {
+            pieces[slot]->push(
+                diag::Piece{
+                    start: u32(s.at) + b.start,
+                    end: u32(s.at) + b.end,
+                    text: b.text.clone(),
+                    ..
+                },
+            )
+        }
+    }
+    if pieces[0].len() > 0 && x.fix != null {
+        x.fix = diag::apply_edit(x.fix, pieces[0])
+    }
+    if pieces[1].len() > 0 && x.detail != null {
+        x.detail = diag::apply_edit(x.detail, pieces[1])
+    }
+    for i, more in pieces[2..] {
+        if more.len() > 0 {
+            x.edit[i].text = diag::apply_edit(x.edit[i].text, more)
+        }
+    }
+    x.edit->append(own added)
+    c->patch_diagnostic(warning, k, own x)
+}
+
+// zig: typed_locals.zig:findLets
+pub fn (c: Engine).engine_find_lets(
+    sites: mut List<EngineSiteKey>,
+    kind: EngineSiteKind,
+    piece: usize,
+    text: String,
+    from: usize,
+    to: usize,
+    lines: bool,
+) !BodyError {
+    let code: String = text[from..<to]
+    if !try c.engine_holds(code, "let") && !try c.engine_holds(code, "var") {
+        return
+    }
+    let lexed: lexer::Lexed = lexer::tokenize(code)
+    let tokens: []lexer::Token = lexed.tokens
+    for k, t in tokens {
+        if t.tag != lexer::Tag.KwLet && t.tag != lexer::Tag.KwVar {
+            continue
+        }
+        if (
+            k + 2 >= tokens.len()
+            || tokens[k + 1].tag != lexer::Tag.Ident
+            || tokens[k + 2].tag != lexer::Tag.Equal
+        ) {
+            continue
+        }
+        let pull: bool = k > 0 && tokens[k - 1].tag == lexer::Tag.KwFor
+        if pull && t.tag == lexer::Tag.KwLet {
+            continue
+        }
+        let first: usize
+        if pull {
+            first = k - 1
+        } else {
+            first = k
+        }
+        if lines && first > 0 && tokens[first - 1].tag != lexer::Tag.Newline {
+            continue
+        }
+        let i: usize = from + usize(t.start)
+        let n: usize = from + usize(tokens[k + 1].end)
+        let end: usize
+        if lines {
+            end = n + (text[n..<to].index_of("\n") ?? (to - n))
+        } else {
+            end = to
+        }
+        sites->push(
+            EngineSiteKey{
+                kind: kind,
+                piece: piece,
+                at: i,
+                name_end: n,
+                text: text[i..<end].clone(),
+                ..
+            },
+        )
+    }
+}
+
+// zig: typed_locals.zig:holds
+pub fn (_: Engine).engine_holds(code: String, word: String) bool!BodyError {
+    var i: usize = 0
+    for i < code.len() {
+        if code[i] == word[0] && code[i..].starts_with(word) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// zig: typed_locals.zig:changedLets
+pub fn (c: mut Engine)->engine_changed_lets(
+    _: mut List<EngineSiteKey>,
+    _: bool,
+    _: usize,
+) !BodyError {
+    return c->unported("zig:typed_locals.zig:changedLets")
+}
+
+// zig: typed_locals.zig:RepairSource.deinit
+pub fn (c: mut Engine)->engine_repair_source_deinit(_: EngineRepairSourceKey) !BodyError {
+    return c->unported("zig:typed_locals.zig:RepairSource.deinit")
+}
+
+// zig: typed_locals.zig:RepairSource.append
+pub fn (c: mut Engine)->engine_repair_source_append(
+    _: EngineRepairSourceKey,
+    _: diag::Source,
+    _: String,
+) diag::Source!BodyError {
+    return c->unported("zig:typed_locals.zig:RepairSource.append")
+}
+
+// zig: typed_locals.zig:canCheckRepair
+pub fn (c: mut Engine)->engine_can_check_repair() bool!BodyError {
+    return c->unported("zig:typed_locals.zig:canCheckRepair")
+}
+
+// zig: typed_locals.zig:checkRepair
+pub fn (c: mut Engine)->engine_check_repair(
+    _: String,
+    _: EngineEdit,
+) ?EngineRepairFailure!BodyError {
+    return c->unported("zig:typed_locals.zig:checkRepair")
+}
+
+// zig: typed_locals.zig:trial
+pub fn (c: mut Engine)->engine_trial(_: []EngineSiteKey, _: bool) List<?EngineTypingKey>!BodyError {
+    return c->unported("zig:typed_locals.zig:trial")
+}
+
+// zig: typed_locals.zig:narrowingEnded
+pub fn (c: mut Engine)->engine_narrowing_ended(_: ast::ExprRef) bool!BodyError {
+    return c->unported("zig:typed_locals.zig:narrowingEnded")
+}
+
+// zig: typed_locals.zig:typedName
+pub fn (c: mut Engine)->engine_typed_name(
+    _: String,
+    _: checked::Type,
+    _: String,
+    _: u32,
+) String!BodyError {
+    return c->unported("zig:typed_locals.zig:typedName")
+}
+
+// zig: typed_locals.zig:Binding.edit
+pub fn (c: mut Engine)->engine_binding_edit(
+    _: EngineSpelling,
+    _: u32,
+    _: u32,
+) EngineEdit!BodyError {
+    return c->unported("zig:typed_locals.zig:Binding.edit")
+}
+
+// zig: typed_locals.zig:Binding.importInto
+pub fn (c: mut Engine)->engine_binding_import_into(
+    _: EngineSpelling,
+    _: EngineEdit,
+) bool!BodyError {
+    return c->unported("zig:typed_locals.zig:Binding.importInto")
+}
+
+// zig: typed_locals.zig:binding
+pub fn (c: mut Engine)->engine_typed_locals_binding(
+    _: String,
+    _: String,
+    _: checked::Type,
+    _: String,
+    _: ?checked::ExprId,
+    _: u32,
+) EngineSpelling!BodyError {
+    return c->unported("zig:typed_locals.zig:binding")
+}
+
+// zig: typed_locals.zig:bindingType
+pub fn (c: mut Engine)->engine_typed_locals_binding_type(
+    _: checked::Type,
+    _: String,
+    _: ?checked::ExprId,
+    _: u32,
+) ?EngineSpelling!BodyError {
+    return c->unported("zig:typed_locals.zig:bindingType")
+}
+
+// File indices name the package source and its corresponding scope.
+struct EngineTypedLocals {
+    entries: List<EngineTypedEntry> = List<EngineTypedEntry>.new(),
+    // File in the high word, name offset in the low word; null on disagreement.
+    at: Map<u64, ?u32> = Map<u64, ?u32>.new(),
+    left: u32 = 0,
+}
+
+struct EngineTypedEntry {
+    file: u32,
+    keyword: String,
+    name: ast::Name,
+    type: String,
+    text: String,
+    bytes: ?diag::Piece = null,
+    imports: List<String>,
+}
+
+struct EngineFileEdit {
+    file: u32,
+    pieces: List<diag::Piece>,
+}
+
+// RepairSource
+struct EngineRepairSourceKey {
+    index: u32,
+}
+
+// Site
+enum EngineSiteKind implements std::Equality {
+    Words,
+    Detail,
+    Piece,
+    File,
+}
+
+struct EngineSiteKey {
+    kind: EngineSiteKind,
+    piece: usize = 0,
+    at: usize,
+    name_end: usize,
+    text: String,
+    file_name_end: ?u32 = null,
+}
+
+// Speller
+struct EngineSpellerKey {
+    index: u32,
+}
+
+// struct { name: []const u8, edit: []const diag.Piece }
+struct EngineTypedReport {
+    name: String,
+    edit: List<diag::Piece>,
+}
+
+// Typing
+struct EngineTypingKey {
+    text: String,
+    imports: List<String>,
+    bytes: ?diag::Piece,
+}

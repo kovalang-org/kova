@@ -1,0 +1,414 @@
+import kova_selfhost::host
+import kova_selfhost::diag
+import std
+import kova_selfhost::ast
+import kova_selfhost::parser
+import kova_selfhost::checked
+
+// zig: helpers.zig:isCall
+pub fn (c: Engine).engine_is_call(e: ast::ExprRef) bool {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Call => {
+            let name: String = k.callee.text(c.src)
+            return checked::Type.from_name(name) == null && !name.starts_with("[")
+        }
+        ast::ExprKind.MethodCall => return true
+        ast::ExprKind.PathCall => return !k.value
+        _ => return false
+    }
+}
+
+// zig: helpers.zig:takesType
+pub fn (c: Engine).engine_takes_type(e: ast::ExprRef) bool!BodyError {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.TakesType{ e: e })
+        if reply.failure != null {
+            return reply.failure
+        }
+        return reply.yes
+    }
+    return try c.engine_takes_type_inner(e)
+}
+
+fn (c: Engine).engine_takes_type_inner(e: ast::ExprRef) bool!BodyError {
+    let arena: ast::Arena = c.file.arena
+    let x: ast::ExprRef = parser::strip_parens(e, arena)
+    if parser::needs_context(x, arena) {
+        return true
+    }
+    let k: ast::ExprKind = arena.expr(x).kind
+    match k {
+        ast::ExprKind.Null => return true
+        ast::ExprKind.ArrayLit => {
+            for item in arena.operands.get(k.items) {
+                if !(try c.engine_takes_type(item)) {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => return false
+    }
+}
+
+// zig: helpers.zig:arrayExample
+pub fn (c: Engine).engine_array_example(e: ast::ExprRef) String!BodyError {
+    let arena: ast::Arena = c.file.arena
+    var x: ast::ExprRef = parser::strip_parens(e, arena)
+    var out = "[_]"
+    for {
+        let k: ast::ExprKind = arena.expr(x).kind
+        match k {
+            ast::ExprKind.ArrayLit => {
+                if k.items.len() == 0 {
+                    break
+                }
+                x = parser::strip_parens(arena.operands.get(k.items)[0], arena)
+                let inner: ast::ExprKind = arena.expr(x).kind
+                match inner {
+                    ast::ExprKind.ArrayLit => out->append("[${inner.items.len()}]")
+                    _ => break
+                }
+            }
+            _ => break
+        }
+    }
+    if c.engine_has_null(e) {
+        out->append("?")
+    }
+    out->append(try c.engine_example_type(e))
+    return out
+}
+
+// zig: helpers.zig:hasNull
+fn (c: Engine).engine_has_null(e: ast::ExprRef) bool {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.HasNull{ e: e })
+        return reply.yes
+    }
+    return c.engine_has_null_inner(e)
+}
+
+fn (c: Engine).engine_has_null_inner(e: ast::ExprRef) bool {
+    let arena: ast::Arena = c.file.arena
+    let k: ast::ExprKind = arena.expr(parser::strip_parens(e, arena)).kind
+    match k {
+        ast::ExprKind.Null => return true
+        ast::ExprKind.ArrayLit => {
+            for item in arena.operands.get(k.items) {
+                if c.engine_has_null(item) {
+                    return true
+                }
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+// zig: helpers.zig:exampleType
+pub fn (c: Engine).engine_example_type(e: ast::ExprRef) String!BodyError {
+    let from: ?ast::Ref<ast::FromC> = parser::from_c(e, c.file.arena)
+    if from != null {
+        let t: ?String = c.file.arena.from_c.get(from).type
+        if t != null {
+            return t.clone()
+        }
+    }
+    if c.engine_has_float(e) {
+        return "f64"
+    }
+    if c.engine_has_minus(e) {
+        if try c.engine_literals_hold(e, checked::TYPE_I32) {
+            return "i32"
+        }
+        return "i64"
+    }
+    if try c.engine_literals_hold(e, checked::TYPE_U32) {
+        return "u32"
+    }
+    return "u64"
+}
+
+// zig: helpers.zig:hasFloat
+pub fn (c: Engine).engine_has_float(e: ast::ExprRef) bool {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.HasFloat{ e: e })
+        return reply.yes
+    }
+    return c.engine_has_float_inner(e)
+}
+
+fn (c: Engine).engine_has_float_inner(e: ast::ExprRef) bool {
+    let arena: ast::Arena = c.file.arena
+    let k: ast::ExprKind = arena.expr(e).kind
+    let items: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Float => return true
+        ast::ExprKind.Paren => return c.engine_has_float(k.value)
+        ast::ExprKind.Unary => return c.engine_has_float(k.operand)
+        ast::ExprKind.Binary => return c.engine_has_float(k.lhs) || c.engine_has_float(k.rhs)
+        ast::ExprKind.ArrayLit => items = k.items
+        ast::ExprKind.Call => items = k.args
+        ast::ExprKind.MethodCall => items = k.args
+        ast::ExprKind.PathCall => items = k.args
+        _ => return false
+    }
+    for item in arena.operands.get(items) {
+        if c.engine_has_float(item) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: helpers.zig:hasMinus
+pub fn (c: Engine).engine_has_minus(e: ast::ExprRef) bool {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.HasMinus{ e: e })
+        return reply.yes
+    }
+    return c.engine_has_minus_inner(e)
+}
+
+fn (c: Engine).engine_has_minus_inner(e: ast::ExprRef) bool {
+    let arena: ast::Arena = c.file.arena
+    let k: ast::ExprKind = arena.expr(e).kind
+    let items: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Int => return k.negative
+        ast::ExprKind.Float => return k.negative
+        ast::ExprKind.Paren => return c.engine_has_minus(k.value)
+        ast::ExprKind.Unary => return k.op == ast::UnaryOp.Neg || c.engine_has_minus(k.operand)
+        ast::ExprKind.Binary => return c.engine_has_minus(k.lhs) || c.engine_has_minus(k.rhs)
+        ast::ExprKind.ArrayLit => items = k.items
+        ast::ExprKind.Call => items = k.args
+        ast::ExprKind.MethodCall => items = k.args
+        ast::ExprKind.PathCall => items = k.args
+        _ => return false
+    }
+    for item in arena.operands.get(items) {
+        if c.engine_has_minus(item) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: helpers.zig:narrowed
+pub fn engine_narrowed(t: checked::Type) ?checked::Type {
+    if t.is_optional() {
+        return t.item()
+    }
+    if t.is_union() {
+        return t.union_value()
+    }
+    return null
+}
+
+// zig: helpers.zig:startsWith
+pub fn (c: Engine).engine_starts_with(
+    a: checked::Run<checked::Text>,
+    b: checked::Run<checked::Text>,
+) bool {
+    if b.count > a.count {
+        return false
+    }
+    for i, x in c.out.text_run(b) {
+        if String.over(c.out.text(x)) != String.over(c.out.text(c.out.text_run(a)[i])) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: helpers.zig:meets
+pub fn (c: Engine).engine_meets(
+    moved: checked::Run<checked::Text>,
+    used: checked::Run<checked::Text>,
+    assign: bool,
+) bool {
+    if assign {
+        return moved.count < used.count && c.engine_starts_with(used, moved)
+    }
+    return c.engine_starts_with(used, moved) || c.engine_starts_with(moved, used)
+}
+
+enum EngineLiterals implements std::Equality {
+    Ints,
+    Float,
+    Other,
+}
+
+// zig: helpers.zig:joined
+fn (a: EngineLiterals).engine_joined(b: EngineLiterals) EngineLiterals {
+    if a == EngineLiterals.Other || b == EngineLiterals.Other {
+        return EngineLiterals.Other
+    }
+    if a == EngineLiterals.Float || b == EngineLiterals.Float {
+        return EngineLiterals.Float
+    }
+    return EngineLiterals.Ints
+}
+
+// zig: helpers.zig:literalsIn
+fn (c: Engine).engine_literal_kinds(e: ast::ExprRef) EngineLiterals {
+    if host::stack_low() {
+        let reply: ReadAnswer = c.read_fresh(ReadTurn.LiteralKinds{ e: e })
+        return reply.kinds
+    }
+    return c.engine_literal_kinds_inner(e)
+}
+
+fn (c: Engine).engine_literal_kinds_inner(e: ast::ExprRef) EngineLiterals {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    let items: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Int => {
+            if k.c != null {
+                return EngineLiterals.Other
+            }
+            return EngineLiterals.Ints
+        }
+        ast::ExprKind.Float => {
+            if k.c != null {
+                return EngineLiterals.Other
+            }
+            return EngineLiterals.Float
+        }
+        ast::ExprKind.Paren => return c.engine_literal_kinds(k.value)
+        ast::ExprKind.Unary => return c.engine_literal_kinds(k.operand)
+        ast::ExprKind.Binary => {
+            return c.engine_literal_kinds(k.lhs).engine_joined(c.engine_literal_kinds(k.rhs))
+        }
+        ast::ExprKind.ArrayLit => items = k.items
+        ast::ExprKind.Call => items = k.args
+        ast::ExprKind.MethodCall => items = k.args
+        ast::ExprKind.PathCall => items = k.args
+        _ => return EngineLiterals.Other
+    }
+    return c.engine_all_of(c.file.arena.operands.get(items))
+}
+
+// zig: helpers.zig:allOf
+fn (c: Engine).engine_all_of(es: []ast::ExprRef) EngineLiterals {
+    var result = EngineLiterals.Ints
+    for e in es {
+        result = result.engine_joined(c.engine_literal_kinds(e))
+    }
+    return result
+}
+
+// zig: helpers.zig:floatDefaultOf
+pub fn (c: Engine).engine_float_default_of(es: []ast::ExprRef) bool {
+    return c.engine_all_of(es) == EngineLiterals.Float
+}
+
+// zig: helpers.zig:floatDefault
+pub fn (c: Engine).engine_float_default(e: ast::ExprRef) bool {
+    return c.engine_literal_kinds(e) == EngineLiterals.Float
+}
+
+struct EnginePointerInstance {
+    decl: u32,
+    param: checked::Type,
+    arg: checked::Type,
+    instance: checked::Type,
+}
+
+// zig: helpers.zig:pointerInstance
+pub fn (c: mut Engine)->engine_pointer_instance(_: checked::Type) ?EnginePointerInstance!BodyError {
+    return c->unported("zig:helpers.zig:pointerInstance")
+}
+
+// Collect links in AST visit order so the visitor can update the engine
+// without holding a borrow of its arena across a recursive call.
+struct EngineExpressions implements ast::Visitor {
+    direct: bool = false,
+    refs: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+}
+
+fn (v: mut EngineExpressions)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+    v.refs->push(e)
+    if v.direct {
+        return ast::Walked.Next
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineExpressions)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineExpressions)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineExpressions)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+pub fn (c: Engine).body_expressions(stmts: ast::Stmts) List<ast::ExprRef> {
+    var v = EngineExpressions{ .. }
+    ast::walk(stmts, c.file.arena, mut v)
+    return v.refs
+}
+
+pub fn (c: Engine).engine_local_name(l: EngineLocal) String {
+    let name: ?diag::Spelling = l.name
+    if name == null {
+        return "_"
+    }
+    return c.src.spelling(name).clone()
+}
+
+// zig: helpers.zig:callFree
+pub fn (c: Engine).engine_call_free(e: ast::ExprRef) bool!BodyError {
+    if host::stack_low() {
+        let turn = ReadTurn.CallFree{ e: e }
+        let reply: ReadAnswer = c.read_fresh(turn)
+        if reply.failure != null {
+            return reply.failure
+        }
+        return reply.yes
+    }
+    return try c.engine_call_free_inner(e)
+}
+
+fn (c: Engine).engine_call_free_inner(e: ast::ExprRef) bool!BodyError {
+    let x: ast::ExprRef = e.strip_parens(c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Span,
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Char => return true
+        ast::ExprKind.Unary => return try c.engine_call_free(k.operand)
+        ast::ExprKind.Binary => {
+            return try c.engine_call_free(k.lhs) && try c.engine_call_free(k.rhs)
+        }
+        _ => return try c.engine_is_place(x)
+    }
+}
+
+// zig: helpers.zig:isPlace
+pub fn (c: Engine).engine_is_place(e: ast::ExprRef) bool!BodyError {
+    var p: ast::ExprRef = e.strip_parens(c.file.arena)
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(p).kind
+        match k {
+            ast::ExprKind.Name => return true
+            ast::ExprKind.Field => p = k.object.strip_parens(c.file.arena)
+            ast::ExprKind.Index => {
+                if !try c.engine_call_free(k.index) {
+                    return false
+                }
+                p = k.object.strip_parens(c.file.arena)
+            }
+            _ => return false
+        }
+    }
+}

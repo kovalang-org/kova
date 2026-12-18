@@ -1,0 +1,86 @@
+import kova_selfhost::std_assets
+
+// zig: tables.zig:Table.context_methods
+// zig: tables.zig:Table.first_paired
+// zig: tables.zig:Table.value_fns
+struct MethodSlots {
+    context_methods: Map<String, List<u32>> = Map<String, List<u32>>.new(),
+    candidates: Map<u32, Callee> = Map<u32, Callee>.new(),
+    first_paired: Names = Names{ closed: std_assets::PrefixSection.FirstPaired, .. },
+    value_fns: Map<u32, u32> = Map<u32, u32>.new(),
+}
+
+// zig: tables.zig:Table.indexAttached
+fn (input: mut BodyInput)->index_methods() !RowError {
+    var slots = MethodSlots{ .. }
+    for sig in input.sigs {
+        let f: Callee = sig.callee
+        let owner: ?u32 = f.owner
+        if sig.pair != null && slots.first_paired.package.get(f.short) == null {
+            slots.first_paired.package->put(f.short.clone(), f.slot)
+        }
+        if (
+            f.type_params.len() != sig.owner_type_params
+            && (owner != null || sig.owner_type != null || sig.misdeclared)
+        ) {
+            slots->candidate(f)
+        }
+        if (
+            owner != null
+            && f.on_value
+            && sig.fixed_by != "std::Cleanup"
+            && slots.value_fns.get(owner) == null
+        ) {
+            slots.value_fns->put(owner, f.slot)
+        }
+    }
+    // The local candidate run precedes the installed run for each name.
+    let prefix: ?Prefix = input.types.installed()
+    if prefix != null {
+        for section in [
+            std_assets::PrefixSection.ValueFns,
+            std_assets::PrefixSection.ContextMethods,
+        ] {
+            for i in 0..<try prefix.count(section) {
+                let row: []u8 = try prefix.row(section, i, 0)
+                var c = In{ form: RefForm.Image, .. }
+                for _ in 0..<try c->count(row) {
+                    if section == std_assets::PrefixSection.ValueFns {
+                        let owner: u32 = try c->word(row)
+                        let slot: u32 = try c->word(row)
+                        if owner >= prefix.type_count() || slot >= input.written.start {
+                            return RowError.Malformed
+                        }
+                        if slots.value_fns.get(owner) == null {
+                            slots.value_fns->put(owner, slot)
+                        }
+                    } else {
+                        let name: String = try c->text(row)
+                        for _ in 0..<try c->count(row) {
+                            let slot: u32 = try c->word(row)
+                            if slot >= input.written.start {
+                                return RowError.Malformed
+                            }
+                            let sig: SignatureRow = try prefix.signature_row(slot)
+                            if sig.callee.short != name {
+                                return RowError.Malformed
+                            }
+                            slots->candidate(sig.callee)
+                        }
+                    }
+                }
+                if c.at != row.len() {
+                    return RowError.Malformed
+                }
+            }
+        }
+    }
+    input.methods = own slots
+}
+
+fn (s: mut MethodSlots)->candidate(f: Callee) {
+    var run: List<u32> = s.context_methods.get(f.short).clone() ?? List<u32>.new()
+    run->push(f.slot)
+    s.context_methods->put(f.short.clone(), own run)
+    s.candidates->put(f.slot, f.clone())
+}

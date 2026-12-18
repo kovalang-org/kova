@@ -599,25 +599,43 @@ fn (w: mut BodyWorkspace)->qualified_value(
     return try w->function_value(mut out, mut input.types, callee)
 }
 
-struct InstalledConstant {
+// The installed prefix of declaration data is read lazily from the image.
+// zig: tables.zig:Constant.CFrom
+struct ConstantOrigin {
+    name: String,
+    through: ?String,
+}
+
+// zig: tables.zig:Constant
+struct ConstantRow {
+    start: u32,
+    name_start: u32,
+    // Local AST references are relative to access.src, never the reading file.
+    decl: ?ast::Const = null,
+    written_var: bool = false,
     access: MemberAccess,
     type: checked::Type,
+    // Image object offset in the prefix, otherwise a package ConstPart.
     value: ?u32,
+    state: ConstState = ConstState.Unchecked,
+    used: bool = false,
+    empty_at: ?u32 = null,
+    c_from: ?ConstantOrigin = null,
     line: u32,
 }
 
-fn (p: Prefix).constant_row(slot: u32) InstalledConstant!RowError {
+fn (p: Prefix).constant_row(slot: u32) ConstantRow!RowError {
     let row: []u8 = try p.row(
         std_assets::PrefixSection.Constants,
         usize(slot),
         row_kind("checker.tables.Constant"),
     )
     var c = In{ form: RefForm.Image, .. }
-    try c->word(row)  // declaration start
+    let start: u32 = try c->word(row)
     try c->flag(row)  // declaration visibility
     try c->maybe_word(row)  // export mark
     try c->bytes(row)  // name
-    try c->word(row)  // name start
+    let name_start: u32 = try c->word(row)
     try c->flag(row)  // name already reported
     try c->flag(row)  // missing type
     if try c->flag(row) {
@@ -640,11 +658,24 @@ fn (p: Prefix).constant_row(slot: u32) InstalledConstant!RowError {
     } else {
         folded = null
     }
-    return InstalledConstant{
+    let used: bool = try c->flag(row)
+    let origin: ?ConstantOrigin
+    if try c->flag(row) {
+        origin = ConstantOrigin{ name: try c->text(row), through: try c->maybe_text(row) }
+    } else {
+        origin = null
+    }
+    return ConstantRow{
+        start: start,
+        name_start: name_start,
         access: MemberAccess{ src: source, public: public, in_test_file: test_only },
         type: t,
         value: folded,
+        state: ConstState.Checked,
+        used: used,
+        c_from: own origin,
         line: line,
+        ..
     }
 }
 
@@ -661,7 +692,7 @@ fn (w: mut BodyWorkspace)->installed_constant(
     if prefix == null {
         return BodyError.PrefixDamage
     }
-    let row: InstalledConstant!RowError = prefix.constant_row(slot)
+    let row: ConstantRow!RowError = prefix.constant_row(slot)
     if row.error != null {
         return BodyError.PrefixDamage
     }
@@ -1164,11 +1195,7 @@ fn (w: mut BodyWorkspace)->inherited_run_target(
 // Built-in receivers have no nominal owner in the attached index. The
 // prefix's built-in signature run is the lookup table for those receivers.
 fn (p: Prefix).builtin_slot(owner: String, name: String) ?u32!RowError {
-    let indexes: []u8 = try p.row(
-        std_assets::PrefixSection.Indexes,
-        0,
-        row_kind("checker.std_prefix_rows.Indexes"),
-    )
+    let indexes: []u8 = try p.index_bytes()
     var c = In{ form: RefForm.Image, .. }
     for _ in 0..<6 {
         try c->word(indexes)  // the written and nominal Runs, three words each

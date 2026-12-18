@@ -1,0 +1,1612 @@
+//! Recursive body checking. The stores move in for the walk, not their contents.
+import kova_selfhost::target
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct Engine {
+    cast_probe: ?checked::CastProbe = null,
+    src: diag::Source,
+    file: ast::File,
+    decl: usize,
+    file_name: checked::Text = checked::EMPTY_TEXT,
+    input: BodyInput,
+    out: checked::Bodies,
+    diags: diag::DiagnosticList,
+    warnings: diag::DiagnosticList,
+    seal: SealWork,
+    local_names: ?Declared = null,
+    rows: EngineRows = EngineRows{ .. },
+    ctx: EngineContext = EngineContext{ .. },
+    refused: String = "",
+}
+
+fn (c: mut Engine)->unported(name: String) BodyError {
+    if c.refused == "" {
+        c.refused = name.clone()
+    }
+    return BodyError.OutsideSlice
+}
+
+fn (w: mut BodyWorkspace)->recursive_block(
+    out: mut checked::Bodies,
+    source: mut diag::Source,
+    file: mut ast::File,
+    decl_slot: usize,
+    input: mut BodyInput,
+    block: ast::Block,
+    diagnostics: mut diag::DiagnosticList,
+) checked::Block!BodyError {
+    let empty = BodyInput.new(TypeStore.new(null))
+    var c = Engine{
+        src: mem::replace(mut source, diag::Source.empty()),
+        file: mem::replace(
+            mut file,
+            ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
+        ),
+        decl: decl_slot,
+        file_name: w.file,
+        input: mem::replace(mut input, own empty),
+        out: mem::replace(mut out, checked::Bodies.new()),
+        diags: mem::replace(mut diagnostics, diag::DiagnosticList{ .. }),
+        warnings: mem::replace(mut w.warnings, diag::DiagnosticList{ .. }),
+        seal: mem::replace(mut w.seal, SealWork.new()),
+        ..
+    }
+    c.ctx.export_facts = c.input.export_facts || c.input.facts_census != null
+    c.ctx.header = decl_slot
+    let header: ast::Decl = c.file.decls[decl_slot]
+    match header {
+        ast::Decl.Func => c.ctx.spot = header.value.name.start
+        _ => c.ctx.spot = block.end
+    }
+    c.ctx.test_c_mark = w.c_mark
+    c.ctx.statement.body = block.stmts
+    c.rows.flows->push(EngineFlow{ .. })
+    let result: checked::Run<checked::Stmt>!BodyError = c->engine_top_level(block, w.iterator_body)
+    if result.error == null {
+        w.modes->clear()
+        for i, local in c.rows.locals.rows {
+            w.modes->push(c.engine_local_mode(local, u32(i)))
+        }
+    }
+    source.* = own c.src
+    file.* = own c.file
+    input.* = own c.input
+    out.* = own c.out
+    diagnostics.* = own c.diags
+    w.warnings = own c.warnings
+    w.seal = own c.seal
+    w.refused = own c.refused
+    if result.error != null {
+        return result.error
+    }
+    w->finish_walk(c.ctx, c.rows, out)
+    w.called->append(own c.rows.calls)
+    w.function_values->append(own c.rows.function_values)
+    w.formats->append(own c.rows.formats)
+    w.typed->append(own c.rows.inferred)
+    w.closures.children->append(own c.rows.anons)
+    let done = checked::Block{ stmts: result, end: w.loc(source, block.end), .. }
+    return done
+}
+
+fn (c: mut Engine)->engine_top_level(
+    block: ast::Block,
+    iterator_: bool,
+) checked::Run<checked::Stmt>!BodyError {
+    if iterator_ {
+        c.ctx.iter_sig = EngineSignature.Current
+    }
+    let stmts: ast::Stmts = block.stmts
+    let base: u32 = c.out.next_local().index - u32(c.rows.locals.rows.len())
+    var rows = List<checked::Stmt>.new()
+    for i in 0..<c.input.params.len() {
+        let ty: checked::Type = c.input.params[i]
+        let header: ast::Decl = c.file.decls[c.decl]
+        let p: ast::Param
+        let mode: ParamMode
+        match header {
+            ast::Decl.Func => {
+                p = header.value.params[i]
+                let written: ?ast::Mode = c.input.signature_mode(header.value, i)
+                if (
+                    (c.input.twin && i == 0)
+                    || (written != null && written.kind == ast::ModeKind.Mut)
+                ) {
+                    mode = ParamMode.Mut
+                } else if written == null {
+                    mode = ParamMode.Borrow
+                } else {
+                    mode = ParamMode.Own
+                }
+            }
+            ast::Decl.Test => {
+                p = header.value.params[i]
+                mode = ParamMode.Borrow
+            }
+            _ => panic("expected a function or test")
+        }
+        try c->engine_declare_param(p.name, ty, mode)
+        if !c.input.fact_key.test_ {
+            c.rows.locals.rows[i].alias = try c.input.written_alias(c.src, p.type_name.text(c.src))
+        }
+        if c.input.types.capability(ty) == "std::Io" {
+            if c.input.is_main {
+                c.rows.locals.rows[i].unlimited = EngineUnlimited{
+                    from: EngineLimitSource.Main,
+                    ..
+                }
+            } else if c.input.fact_key.test_ && i == 0 {
+                c.rows.locals.rows[i].unlimited = EngineUnlimited{
+                    from: EngineLimitSource.TestIo,
+                    ..
+                }
+            }
+        }
+    }
+    let errors: usize = c.diags.items.len()
+    let warned: usize = c.warnings.items.len()
+    if c.input.twin {
+        try c->engine_returned_path(stmts)
+    }
+    try c->engine_statements(stmts, mut rows)
+    let header: ast::Decl = c.file.decls[c.decl]
+    let operator_: bool
+    match header {
+        ast::Decl.Func => operator_ = header.value.operator != null
+        _ => operator_ = false
+    }
+    if !operator_ || !try c->engine_check_body(stmts) {
+        try c->engine_require_c_mark()
+    }
+    try c->engine_owns_judged(stmts, errors)
+    try c->engine_unfinished(0, block.end, EngineWriterExit.End)
+    if !c.input.fact_key.test_ {
+        try c->engine_body_end(EngineSignature.Current, stmts, block.end, mut rows)
+    }
+    try c->engine_never_assigned()
+    try c->engine_only_read(errors)
+    try c->engine_outlives_fixes()
+    try c->engine_take_over_fixes()
+    try c->engine_complete_never_null_fixes(errors)
+    try c->engine_warn_unused()
+    try c->engine_habits_digests_check(stmts, errors)
+    try c->engine_text_builders(stmts, errors)
+    try c->engine_type_fixes([errors, warned], true)
+    let locals: checked::Run<checked::Local> = try c->engine_checked_locals()
+    if locals.start != base {
+        panic("incomplete local publication")
+    }
+    return c.out->add_stmts(rows)
+}
+
+// zig: checker.zig:scratchAlloc
+pub fn (c: mut Engine)->engine_scratch_alloc() !BodyError {
+    return c->unported("zig:checker.zig:scratchAlloc")
+}
+
+// zig: checker.zig:appendLocal
+pub fn (c: mut Engine)->engine_append_local(local: EngineLocal) !BodyError {
+    // Reserve the checked slot immediately; capture and move discovery
+    // determine its final flags only at the end of the walk.
+    var d: EngineLocal = local
+    if local.local.index == c.out.next_local().index {
+        d.local = c.out->add_local(
+            checked::Local{ name: checked::EMPTY_TEXT, type: local.type, .. },
+        )
+    }
+    c.rows.locals.rows->push(d)
+}
+
+// zig: checker.zig:freshCpu
+pub fn (c: mut Engine)->engine_fresh_cpu() String!BodyError {
+    return c->unported("zig:checker.zig:freshCpu")
+}
+
+// zig: checker.zig:noteComputeUse
+pub fn (c: mut Engine)->engine_note_compute_use(_: ast::ExprRef) !BodyError {
+    return c->unported("zig:checker.zig:noteComputeUse")
+}
+
+// zig: checker.zig:leastAuthority
+pub fn (c: mut Engine)->engine_least_authority(
+    _: ast::Stmts,
+    _: ast::Run<ast::Param>,
+) ?ast::Name!BodyError {
+    return c->unported("zig:checker.zig:leastAuthority")
+}
+
+// zig: checker.zig:ComputeUses.expr
+pub fn (c: mut Engine)->engine_compute_uses_expr(
+    _: EngineComputeUsesKey,
+    _: ast::ExprRef,
+) !BodyError {
+    return c->unported("zig:checker.zig:ComputeUses.expr")
+}
+
+// zig: checker.zig:LocalDecl.uses
+pub fn (l: EngineLocal).engine_local_decl_uses() u32 {
+    return l.reads + l.writes + l.moves
+}
+
+// zig: checker.zig:LocalDecl.pulled
+pub fn (_: Engine).engine_local_decl_pulled(l: EngineLocal) bool!BodyError {
+    return l.bound != null && l.bound_decl != null && l.bound_decl.pull
+}
+
+// zig: checker.zig:Binding.binder
+pub fn (c: mut Engine)->engine_binding_binder(_: EngineBinding) String!BodyError {
+    return c->unported("zig:checker.zig:Binding.binder")
+}
+
+// zig: checker.zig:Binding.binderLine
+pub fn (c: mut Engine)->engine_binding_binder_line(_: EngineBinding) String!BodyError {
+    return c->unported("zig:checker.zig:Binding.binderLine")
+}
+
+// zig: checker.zig:erredSince
+pub fn (c: Engine).engine_erred_since(n: usize) bool {
+    for d in c.diags.items[n..] {
+        if !d.warning {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: checker.zig:report
+pub fn (c: mut Engine)->engine_report(
+    at: u32,
+    name: own String,
+    message: own String,
+    fix: own ?String,
+) {
+    c.diags->add(c.src, at, own name, own message, own fix)
+}
+
+// zig: checker.zig:requiredMethod
+pub fn (c: mut Engine)->engine_required_method(_: checked::Type, _: ast::Name) ?u32!BodyError {
+    return c->unported("zig:checker.zig:requiredMethod")
+}
+
+// zig: checker.zig:warn
+pub fn (c: mut Engine)->engine_warn(
+    at: u32,
+    name: own String,
+    message: own String,
+    fix: own ?String,
+) {
+    c.warnings->add(c.src, at, own name, own message, own fix)
+    c.warnings.items[c.warnings.items.len() - 1].warning = true
+}
+
+// zig: checker.zig:warnEdit
+pub fn (c: mut Engine)->engine_warn_edit(
+    at: u32,
+    name: own String,
+    message: own String,
+    edit: own EngineEdit,
+) !BodyError {
+    let fix: EngineFix = try c->fix_of(own edit)
+    c->engine_warn_fix(at, own name, own message, own fix)
+}
+
+// zig: checker.zig:warnFix
+pub fn (c: mut Engine)->engine_warn_fix(
+    at: u32,
+    name: own String,
+    message: own String,
+    fix: own EngineFix,
+) {
+    c.warnings->add_edit(c.src, at, own name, own message, own fix.text, own fix.edit)
+    let i: usize = c.warnings.items.len() - 1
+    c.warnings.items[i].kept = fix.kept
+    if fix.typed {
+        c.rows.typed_fixes->push(EngineFixFlag{ index: i, warning: true, typed: true })
+    }
+    c.warnings.items[c.warnings.items.len() - 1].warning = true
+}
+
+// zig: checker.zig:requalify.At.less
+pub fn (c: mut Engine)->engine_requalify_at_less(_: EngineAtKey, _: EngineAtKey) bool!BodyError {
+    return c->unported("zig:checker.zig:requalify.At.less")
+}
+
+// zig: checker.zig:fixIf
+pub fn (c: mut Engine)->engine_fix_if(exact: bool, edit: own EngineEdit) EngineFix!BodyError {
+    let fix: EngineFix = try c->fix_of(own edit)
+    if exact {
+        return fix
+    }
+    return EngineFix{ text: own fix.text, .. }
+}
+
+// zig: checker.zig:reportEdit
+pub fn (c: mut Engine)->engine_report_edit(
+    at: u32,
+    name: own String,
+    message: own String,
+    edit: own EngineEdit,
+) !BodyError {
+    let fix: EngineFix = try c->fix_of(own edit)
+    c->engine_report_fix(at, own name, own message, own fix)
+}
+
+// zig: checker.zig:reportFix
+pub fn (c: mut Engine)->engine_report_fix(
+    at: u32,
+    name: own String,
+    message: own String,
+    fix: own EngineFix,
+) {
+    c.diags->add_edit(c.src, at, own name, own message, own fix.text, own fix.edit)
+    let i: usize = c.diags.items.len() - 1
+    c.diags.items[i].kept = fix.kept
+    if fix.typed {
+        c.rows.typed_fixes->push(EngineFixFlag{ index: i, warning: false, typed: true })
+    }
+}
+
+// LocalDecl.param denotes caller storage, not membership in the signature.
+fn (l: EngineLocal).caller_param() bool {
+    return l.param == ParamMode.Borrow || l.param == ParamMode.Mut
+}
+
+// zig: tables.zig:Param.borrowedCallback
+fn (c: Engine).engine_borrowed_callback(mode: ParamMode, ty: checked::Type) bool {
+    return mode == ParamMode.Borrow && c.input.function_type(ty) != null
+}
+
+// zig: checker.zig:declareParam
+pub fn (c: mut Engine)->engine_declare_param(
+    name: ast::Name,
+    ty: checked::Type,
+    mode: ParamMode,
+) !BodyError {
+    let callback: bool = c.engine_borrowed_callback(mode, ty)
+    if name.text(c.src) == "_" {
+        try c->engine_append_local(
+            EngineLocal{
+                local: c.out.next_local(),
+                name: name.spelling,
+                type: ty,
+                start: name.start,
+                line: c.src.line_col(name.start).line,
+                param: mode,
+                discard: true,
+                hidden: true,
+                block_start: c.ctx.block_start,
+                callback: callback,
+                ..
+            },
+        )
+        return
+    }
+    let i = usize(
+        try c->engine_declare(name, ty, mode != ParamMode.Borrow, EngineDeclareKind.Parameter)
+    )
+    c.rows.locals.rows[i].param = mode
+    c.rows.locals.rows[i].callback = callback
+    c.rows.locals.rows[i].anon_param = c.ctx.anon
+    if mode == ParamMode.Own {
+        let wraps: ?u32 = c.engine_writer_in(ty)
+        if wraps != null {
+            c.rows.locals.rows[i].writer = true
+            c.rows.locals.rows[i].wraps = wraps
+        }
+    }
+}
+
+// zig: checker.zig:bodyEnd
+pub fn (c: mut Engine)->engine_body_end(
+    sig: EngineSignature,
+    stmts: ast::Stmts,
+    end: u32,
+    out: mut List<checked::Stmt>,
+) !BodyError {
+    let result: EngineResultType = try c->signature_result(sig)
+    let ret: ?checked::Type = result.ret
+    if ret == null || ret == checked::ERR {
+        return
+    }
+    if error_only(ret) {
+        let value: checked::ExprId = c->engine_new(ret, checked::ExprKind.Ok{ operand: null })
+        out->push(checked::Stmt.Ret{ value: value, loc: c.engine_loc(end) })
+        return
+    }
+    let fall: ?FallOff = c.engine_fall_off(stmts, end)
+    if fall != null {
+        let name: String = try c->engine_named(sig)
+        missing_return(c.src, name, c.type_name_in(ret), fall, end, mut c.diags)
+    }
+}
+
+// zig: checker.zig:readInPlace
+pub fn (c: Engine).engine_read_in_place(d: EngineLocal) bool {
+    return (
+        !c.engine_mut_by_ref(d)
+        && !c.engine_writable(d)
+        && d.item != null
+        && !c.engine_is_run(d)
+        && d.role != EngineItemRole.Yielded
+        && c.engine_view_type(d.type)
+    )
+}
+
+// zig: checker.zig:mutByRef
+pub fn (c: Engine).engine_mut_by_ref(d: EngineLocal) bool {
+    return (
+        (
+            d.param == ParamMode.Mut
+            || c.engine_mut_item(d)
+            || d.locked != null
+            || d.locked_data != null
+        )
+        && !c.engine_is_run(d)
+    )
+}
+
+// zig: checker.zig:mutItem
+pub fn (_: Engine).engine_mut_item(d: EngineLocal) bool {
+    let each: ?EngineEachItem = d.each
+    return each != null && each.writable
+}
+
+// zig: checker.zig:isRun
+pub fn (_: Engine).engine_is_run(d: EngineLocal) bool {
+    let each: ?EngineEachItem = d.each
+    return each != null && each.run
+}
+
+// zig: checker.zig:loopNamesOf
+pub fn (c: mut Engine)->engine_loop_names_of(_: EngineLocal) String!BodyError {
+    return c->unported("zig:checker.zig:loopNamesOf")
+}
+
+// zig: checker.zig:keptForTask
+pub fn (c: mut Engine)->engine_kept_for_task(_: checked::ExprId, _: u32) bool!BodyError {
+    return c->unported("zig:checker.zig:keptForTask")
+}
+
+// zig: checker.zig:checkedLocals
+pub fn (c: mut Engine)->engine_checked_locals() checked::Run<checked::Local>!BodyError {
+    if c.ctx.trial {
+        panic("local publication during a trial")
+    }
+    let count = u32(c.rows.locals.rows.len())
+    let start: u32 = c.out.next_local().index - count
+    for i, d in c.rows.locals.rows {
+        if d.local.index != start + u32(i) {
+            panic("noncontiguous body locals")
+        }
+        let binding: ?EngineBinding = d.binding
+        let spelling: ?diag::Spelling = d.name
+        let name: checked::Text
+        if d.locked != null || d.locked_data != null {
+            name = c.out->intern("${i}data")
+        } else if binding != null && binding.stands {
+            name = c.out->intern("${i}place")
+        } else if spelling != null {
+            name = c.out->intern(c.src.spelling(spelling))
+        } else {
+            name = c.out.local_row(d.local).name
+        }
+        let writable: bool = c.engine_mut_by_ref(d) || c.engine_writable(d)
+        let in_place: bool = (
+            c.engine_read_in_place(d) || (!writable && !c.ctx.anon && c.input.view == u32(i))
+        )
+        c.out->set_local(
+            d.local,
+            checked::Local{
+                name: name,
+                type: d.type,
+                mutable: d.mutable,
+                once: d.once,
+                by_ref: writable || in_place,
+                read_only: in_place,
+                own_: d.param == ParamMode.Own,
+                parts: d.parts,
+                callback: d.callback,
+                group: d.group != null,
+                lock_: d.lock_,
+            },
+        )
+    }
+    return checked::Run<checked::Local>{ start: start, count: count }
+}
+
+// zig: checker.zig:warnUnused
+pub fn (c: mut Engine)->engine_warn_unused() !BodyError {
+    for i in 0..<c.rows.locals.rows.len() {
+        let l: EngineLocal = c.rows.locals.rows[i]
+        if l.capture {
+            continue
+        }
+        if c.ctx.anon && (l.param == ParamMode.Own || l.param == ParamMode.Mut) {
+            continue
+        }
+        if c.ctx.anon && l.caller_param() && !l.discard && l.reads == 0 {
+            var header = "fn("
+            for k, ty in c.input.params {
+                let p: EngineLocal = c.rows.locals.rows[c.ctx.block_start + k]
+                if k > 0 {
+                    header->append(", ")
+                }
+                if p.discard || p.start == l.start {
+                    header->append("_")
+                } else {
+                    header->append(c.engine_local_name(p))
+                }
+                header->append(": ")
+                if p.param == ParamMode.Mut {
+                    header->append("mut ")
+                } else if p.param == ParamMode.Own {
+                    header->append("own ")
+                }
+                header->append(c.engine_tn(ty))
+            }
+            header->append(")")
+            let ret: ?checked::Type = c.input.result
+            if ret != null {
+                header->append(" ${c.engine_tn(ret)}")
+            }
+            let message = "the parameter `${c.engine_local_name(l)}` is never read"
+            c->engine_warn(
+                l.start,
+                "unused-parameter",
+                own message,
+                "name it `_`, as the function type it is passed for gives it: `${header} {`",
+            )
+            continue
+        }
+        if l.param == ParamMode.Own {
+            try c->engine_warn_unused_own(u32(i))
+            continue
+        }
+        if l.short_decl != null {
+            try c->engine_short_decl_report(l)
+        }
+        if l.discard || l.in_unreachable_code {
+            continue
+        }
+        if try c->engine_held_end(u32(i)) {
+            continue
+        }
+        let name: String = c.engine_local_name(l)
+        let each: ?EngineEachItem = l.each
+        if each != null && each.writable {
+            if l.writes == 0 {
+                let kind: String
+                if each.run {
+                    kind = "run"
+                } else {
+                    kind = "item"
+                }
+                let names: String = try c->engine_loop_names_of(l)
+                let item: String = String.over(c.out.text(l.item ?? checked::EMPTY_TEXT))
+                let fix = "write `for ${names} in ${item} {`, whose ${kind}s are read-only"
+                c->engine_warn(
+                    l.start,
+                    "unchanged-mut",
+                    "this loop's `mut` changes no ${kind}: the body never assigns `${name}`, nor passes it with `mut` or `->`",
+                    own fix,
+                )
+            }
+            continue
+        }
+        let locked: ?LockData = l.locked_data
+        if locked != null {
+            let at: ?u32 = locked.mut_
+            if l.reads == 0 && l.writes == 0 {
+                c->engine_warn(
+                    l.start,
+                    "unused-local",
+                    "this `lock` holds the mutex, but the block never uses its data, `${name}`",
+                    "put the shared resource itself in `${name}` and use it under the lock; for output, use a `std::Mutex<fs::FileWriter>` and call `->write` on its data",
+                )
+            } else if at != null && l.writes == 0 && l.type != checked::ERR {
+                let reads: String
+                if c.rows.locals.rows[i - 1].lock_ == checked::LockKind.Write {
+                    reads = "reads beside other tasks that read"
+                } else {
+                    reads = "only reads"
+                }
+                c->engine_warn(
+                    at,
+                    "unchanged-mut",
+                    "this `lock mut` changes nothing: the block never assigns `${name}`, nor passes it with `mut` or `->`",
+                    "write `lock ${name} {`, which ${reads}",
+                )
+            }
+            continue
+        }
+        let d: ast::Decl = c.file.decls[c.decl]
+        let receiver: ?ast::Name
+        let iterator_: bool
+        match d {
+            ast::Decl.Func => {
+                if d.value.on_value && i == 0 {
+                    receiver = d.value.name
+                } else {
+                    receiver = null
+                }
+                iterator_ = d.value.iterator_
+            }
+            _ => {
+                receiver = null
+                iterator_ = false
+            }
+        }
+        if l.param == ParamMode.Mut && (l.reads > 0 || l.writes > 0) {
+            if l.writes > 0 {
+                continue
+            }
+            if c.input.place != checked::ResultPlace.None && c.input.view == u32(i) {
+                continue
+            }
+            if c.input.fixed_by != null || l.type == checked::ERR {
+                continue
+            }
+            let t: String = c.engine_tn(l.type)
+            let fix: String
+            if receiver != null {
+                let args: String
+                if c.input.params.len() > 1 {
+                    args = "…"
+                } else {
+                    args = ""
+                }
+                fix = "declare it on a read-only value, with a dot: `fn (${name}: ${t}).${receiver.text(c.src)}(${args})`, and call it with `.`"
+            } else if (
+                c.ctx.test_c_mark == ast::CcallMark.Blocks && c.input.function_type(l.type) != null
+            ) {
+                fix = "take `${name}: own ${t}` and pass a declared function without `mut`"
+            } else {
+                fix = "take it read-only: `${name}: ${t}`, and pass it without `mut`"
+            }
+            c->engine_warn(
+                l.start,
+                "unchanged-mut",
+                "`${name}` is taken as `mut`, but never changes",
+                own fix,
+            )
+            continue
+        }
+        let decl: ?ast::Local = l.bound_decl
+        if (
+            try c.engine_local_decl_pulled(l)
+            && l.reads <= 1
+            && l.moves == 0
+            && l.writes == 0
+            && l.type != checked::ERR
+            && decl != null
+        ) {
+            let value: ?ast::ExprRef = decl.value
+            if value == null {
+                panic("missing pull expression")
+            }
+            match c.file.arena.expr(value.strip_parens(c.file.arena)).kind {
+                ast::ExprKind.Try => continue
+                _ => {}
+            }
+            var n = usize(decl.start)
+            for n > 0 && c.src.text[n - 1] == ' ' {
+                n -= 1
+            }
+            if c.src.text[..<n].ends_with("for") {
+                let edit = EngineEdit{
+                    start: u32(n - 3),
+                    end: c.file.arena.expr(value).end,
+                    text: "for ${c.engine_source(value)} != null",
+                    lead: "loop on the test alone: write ",
+                    ..
+                }
+                let fix: EngineFix = try c->fix_of(own edit)
+                c->engine_warn_fix(
+                    l.start,
+                    "unused-item",
+                    "`${name}`, the value of this `for let`, is never read: the loop only tests it for null",
+                    own fix,
+                )
+                continue
+            }
+        }
+        if c.engine_writable(l) && l.writes > 0 {
+            continue
+        }
+        let b: ?EngineBinding = l.binding
+        if b != null && !b.stands && l.reads > 0 && l.type != checked::ERR {
+            if decl == null || decl.value == null {
+                panic("missing binding")
+            }
+            let value: ast::Expr = c.file.arena.expr(decl.value)
+            let place: ast::ExprRef
+            match value.kind {
+                ast::ExprKind.BorrowMut => place = value.kind.value
+                _ => panic("missing writable place")
+            }
+            let prefix: String
+            if decl.place != null && decl.type_name != null {
+                prefix = "let ${name}: ${decl.type_name.text(c.src)} = "
+            } else {
+                prefix = c.src.text[usize(b.match_at)..<usize(value.start)]
+            }
+            let message = "`${name}` is a writable view of `${String.over(c.out.text(b.subject))}`, but nothing changes through it"
+            let edit = EngineEdit{
+                start: b.match_at,
+                end: value.end,
+                text: "${prefix}${c.engine_source(place)}",
+                lead: "drop the `mut`, which names it read-only: write ",
+                ..
+            }
+            try c->engine_warn_edit(l.start, "unchanged-mut", own message, own edit)
+            continue
+        }
+        if l.reads > 0 {
+            let at: ?u32 = l.var_start
+            if at != null && l.writes == 0 && l.type != checked::ERR && l.short_decl == null {
+                let fix = "declare it with `let`: `let${c.src.text[usize(at+3)..<usize(l.decl_end)]}`"
+                c->engine_warn(
+                    at,
+                    "unchanged-var",
+                    "`${name}` is declared with `var`, but never changes",
+                    own fix,
+                )
+            }
+            continue
+        }
+        if l.caller_param() {
+            let message = "the parameter `${name}` is never read"
+            let fixed: ?String = c.input.fixed_by
+            if c.input.fact_key.test_ && !c.ctx.anon {
+                c->engine_warn(
+                    l.start,
+                    "unused-parameter",
+                    "the test's parameter `${name}` is never read",
+                    "remove it, and the parentheses: a test that takes no `io` can't reach the OS",
+                )
+            } else if c.input.is_main {
+                let sig: String = try c->engine_sig_without(i)
+                c->engine_warn(
+                    l.start,
+                    "unused-parameter",
+                    own message,
+                    "leave it out, `${sig}`: start-up passes `main` only what it declares",
+                )
+            } else if fixed != null {
+                let fix = "name it `_`: `${fixed}` gives `${c.input.name}` its signature, which keeps the parameter"
+                c->engine_warn(l.start, "unused-parameter", own message, own fix)
+            } else if try c->engine_runtime_body(EngineSignature.Current) != null {
+                continue
+            } else if receiver != null && l.type == checked::ERR {
+                continue
+            } else if receiver != null {
+                let word: String = engine_fn_word(iterator_)
+                let kind: String
+                if iterator_ {
+                    kind = "iterator"
+                } else {
+                    kind = "function"
+                }
+                let short: String = receiver.text(c.src)
+                let t: String = c.engine_tn(l.type)
+                let fix = "declare the ${kind} on the type, `${word} ${t}.${short}(…)`, or name it `_` if the signature is fixed from outside: `${word} (_: ${t}).${short}(…)`"
+                c->engine_warn(l.start, "unused-parameter", own message, own fix)
+            } else if c.ctx.c_call != null && c.input.types.capability(l.type) == "std::Io" {
+                let call = String.over(c.out.text(c.ctx.c_call)).clone()
+                let sig: String = try c->engine_sig_without(i)
+                c->engine_warn(
+                    l.start,
+                    "unused-parameter",
+                    "the parameter `${name}` is never read: `c::${call}` is C and can't be handed it, so no limit, stop or simulated world of `${name}` reaches that call",
+                    "remove it, here and at each call: `${sig}`. A limit for the C call is a value C takes, as a `std::Duration`; a loop that should end with its `${name}` asks `${name}.cancelled()` where the loop is",
+                )
+            } else {
+                let suffix: String
+                if l.type == checked::ERR {
+                    suffix = ""
+                } else {
+                    suffix = ": `_: ${c.engine_tn(l.type)}`"
+                }
+                c->engine_warn(
+                    l.start,
+                    "unused-parameter",
+                    own message,
+                    "remove it, or name it `_` if the signature is fixed from outside${suffix}",
+                )
+            }
+        } else if l.item != null {
+            let list: String = String.over(c.out.text(l.item))
+            let other: String = String.over(c.out.text(l.other ?? checked::EMPTY_TEXT))
+            let fix: String
+            let role: String
+            if l.role == EngineItemRole.Index {
+                role = "index"
+                fix = "remove it: `for ${other} in ${list} {`"
+            } else {
+                role = "item"
+                if other == "" || other == "_" {
+                    fix = "name it `_`: `for _ in ${list} {`"
+                } else if l.role == EngineItemRole.Item {
+                    fix = "count the indices with a range: `for ${other} in 0..<${list}.len() {`"
+                } else {
+                    fix = "name it `_`: `for ${other}, _ in ${list} {`"
+                }
+            }
+            c->engine_warn(l.start, "unused-item", "the ${role} `${name}` is never read", own fix)
+        } else if l.counter != null {
+            let fix = "name it `_`: `for _ in ${l.counter.range_text(c.src, c.file.arena)} {`"
+            c->engine_warn(
+                l.start,
+                "unused-counter",
+                "the counter `${name}` is never read",
+                own fix,
+            )
+        } else {
+            let message: String
+            if l.writes > 0 {
+                message = "`${name}` is assigned, but its value is never read"
+            } else {
+                message = "`${name}` is never read"
+            }
+            if l.copied_from != null && l.writes > 0 {
+                let from: String = String.over(c.out.text(l.copied_from))
+                let change: String
+                if l.first_change != null {
+                    change = ", `${String.over(c.out.text(l.first_change))}`"
+                } else {
+                    change = ""
+                }
+                let lost = "`${name}` holds a copy of `${from}`, plain data copied where it is bound, and is changed but never read, so the change is lost: `${from}` stays as it was"
+                let fix = "change `${from}` where it lies${change}, and remove `${name}`; or, if the change isn't needed, remove `${name}` and the assignments to it"
+                c->engine_warn(l.start, "unused-local", own lost, own fix)
+                continue
+            }
+            let fix: EngineFix = try c->engine_unused_fix(l)
+            c->engine_warn_fix(l.start, "unused-local", own message, own fix)
+        }
+    }
+}
+
+// zig: checker.zig:warnUnusedOwn
+pub fn (c: mut Engine)->engine_warn_unused_own(i: u32) !BodyError {
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    if l.moves > 0 || l.writes > 0 || try c->engine_holds_cleanup(l.type) {
+        return
+    }
+    let d: ast::Decl = c.file.decls[c.decl]
+    let receiver: ?ast::Name
+    match d {
+        ast::Decl.Func => {
+            if d.value.exported != null {
+                return
+            }
+            if i == 0 && d.value.on_value {
+                receiver = d.value.name
+            } else {
+                receiver = null
+            }
+        }
+        _ => receiver = null
+    }
+    if c.input.fixed_by != null {
+        return
+    }
+    let function: bool = c.input.function_type(l.type) != null
+    if function && c.ctx.test_c_mark == ast::CcallMark.Blocks {
+        return
+    }
+    let t: String = c.engine_tn(l.type)
+    let name: String = c.engine_local_name(l)
+    let fix: String
+    if receiver != null {
+        let short: String = receiver.text(c.src)
+        let args: String
+        if c.input.params.len() > 1 {
+            args = "…"
+        } else {
+            args = ""
+        }
+        fix = "borrow it: declare `${short}` on a borrowed value, `fn (${name}: ${t}).${short}(${args})`, and drop `(own …)` where its callers call it"
+    } else if function {
+        fix = "borrow it: `${name}: ${t}`"
+    } else {
+        fix = "borrow it: `${name}: ${t}`, and drop the `own` its callers write before it"
+    }
+    let what: String
+    if l.discard {
+        what = "this parameter"
+    } else {
+        what = "`${name}`"
+    }
+    if function {
+        c->engine_warn(
+            l.start,
+            "unused-own",
+            "${what} is taken with `own`, but the function never keeps it: it never binds, stores or returns it, or gives it on with `own` or to a task with `spawn`, so `own` only stops its callers from passing an anonymous function",
+            "${fix}, and its callers may pass an anonymous function",
+        )
+        return
+    }
+    c->engine_warn(
+        l.start,
+        "unused-own",
+        "${what} is taken with `own`, but the function never moves it, assigns it or passes it with `mut` or `->`, so the caller gives it away for nothing",
+        own fix,
+    )
+}
+
+// zig: checker.zig:model
+pub fn (c: mut Engine)->engine_model() target::CdataModel!BodyError {
+    return c->unported("zig:checker.zig:model")
+}
+
+// zig: checker.zig:tn
+pub fn (c: Engine).engine_tn(t: checked::Type) String {
+    return c.type_name_in(t)
+}
+
+// zig: checker.zig:named
+pub fn (c: mut Engine)->engine_named(sig: EngineSignature) String!BodyError {
+    match sig {
+        EngineSignature.Current => return c.input.name.clone()
+        EngineSignature.Named => return String.over(c.out.text(sig.name)).clone()
+        _ => {}
+    }
+    return c->unported("zig:checker.zig:named")
+}
+
+// zig: checker.zig:typed
+pub fn engine_typed(name: String, t: checked::Type, written: String) String {
+    return typed(name, t, written)
+}
+
+// zig: checker.zig:mutValue
+pub fn (c: mut Engine)->engine_mut_value(_: String, _: String, _: checked::Type) String!BodyError {
+    return c->unported("zig:checker.zig:mutValue")
+}
+
+// zig: checker.zig:print
+pub fn (c: mut Engine)->engine_print(_: String, _: EnginePrintArg2Key) String!BodyError {
+    return c->unported("zig:checker.zig:print")
+}
+
+// zig: checker.zig:foreignCall
+pub fn (c: mut Engine)->engine_foreign_call(at: u32, name: ?String) {
+    let first: ?checked::ForeignCall = c.ctx.foreign_call
+    if first != null && first.at <= at {
+        return
+    }
+    let text: ?checked::Text
+    if name != null {
+        text = c.out->intern(name)
+    } else {
+        text = null
+    }
+    c.ctx.foreign_call = checked::ForeignCall{ at: at, name: text }
+}
+
+// zig: checker.zig:cCallFixNote
+pub fn (c: mut Engine)->engine_c_call_fix_note() String!BodyError {
+    return c->unported("zig:checker.zig:cCallFixNote")
+}
+
+// zig: checker.zig:requireCMark
+pub fn (c: mut Engine)->engine_require_c_mark() !BodyError {
+    let call: ?checked::ForeignCall = c.ctx.foreign_call
+    if call == null {
+        return
+    }
+    let name: ?checked::Text = call.name
+    let written: String
+    if name != null {
+        written = "c::${String.over(c.out.text(name))}"
+    } else {
+        written = "ptr::call"
+    }
+    let d: ast::Decl = c.file.decls[c.decl]
+    let what: String
+    let at: u32
+    match d {
+        ast::Decl.Func => {
+            if c.ctx.anon || d.value.iterator_ {
+                let subject: String
+                if c.ctx.anon {
+                    subject = "an anonymous function"
+                } else {
+                    subject = "an iterator"
+                }
+                c->engine_report(
+                    call.at,
+                    "c-call-mark",
+                    "${subject} calls C (`${written}`), but can't carry a `#c(…)` mark",
+                    "move the C call into a named `fn` that carries `#c(…)`; use `#c(thread_bound)` if unsure",
+                )
+                return
+            }
+            if c.input.twin || c.ctx.test_c_mark != null {
+                return
+            }
+            what = "`${c.input.name}`"
+            at = d.value.name.start
+        }
+        ast::Decl.Test => {
+            if c.ctx.test_c_mark != null {
+                return
+            }
+            what = "test \"${d.value.name}\""
+            at = d.value.name_start
+        }
+        _ => return
+    }
+    let line: u32 = c.src.line_col(call.at).line
+    c->engine_report(
+        at,
+        "c-call-mark",
+        "${what} calls C (`${written}`, line ${line}) with no `#c(…)` mark",
+        "add on the line above: ${ast::CHOOSE}",
+    )
+}
+
+// zig: checker.zig:loc
+pub fn (c: Engine).engine_loc(at: u32) checked::Loc {
+    let lc: diag::LineCol = c.src.line_col(at)
+    return checked::Loc{ file: c.file_name, line: lc.line, col: lc.col, .. }
+}
+
+// zig: checker.zig:text
+pub fn (c: mut Engine)->engine_text(e: ast::ExprRef) String!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    let inner: ast::ExprRef
+    match k {
+        ast::ExprKind.Paren => inner = k.value
+        _ => inner = e
+    }
+    let node: ast::ExprKind = c.file.arena.expr(inner).kind
+    match node {
+        ast::ExprKind.If => {
+            let cond: ast::ExprRef = c.file.arena.branches.get(node.value.branches)[0].cond
+            let suffix: String
+            if node.value.len() > 1 {
+                suffix = " else { … }"
+            } else {
+                suffix = ""
+            }
+            let text: String = try c->engine_text(cond)
+            return "if ${text} { … }${suffix}"
+        }
+        ast::ExprKind.Match => {
+            let subject: String = try c->engine_text(node.value.subject)
+            return "match ${subject} { … }"
+        }
+        ast::ExprKind.Slice => {
+            if node.colon != null {
+                return try c->engine_colon_slice_text(inner, false)
+            }
+        }
+        _ => {}
+    }
+    return c.engine_source(inner)
+}
+
+// zig: checker.zig:boundText
+pub fn (c: mut Engine)->engine_bound_text(_: ast::ExprRef) String!BodyError {
+    return c->unported("zig:checker.zig:boundText")
+}
+
+// zig: checker.zig:findLocal
+pub fn (c: Engine).engine_find_local(name: String) ?u32 {
+    var i: usize = c.rows.locals.rows.len()
+    for i > 0 {
+        i -= 1
+        let local: EngineLocal = c.rows.locals.rows[i]
+        let spelling: ?diag::Spelling = local.name
+        if !local.hidden && spelling != null && c.src.spelling(spelling) == name {
+            return u32(i)
+        }
+    }
+    return null
+}
+
+// zig: checker.zig:unknownName
+pub fn (c: mut Engine)->engine_unknown_name(_: u32, _: String, _: String) !BodyError {
+    return c->unported("zig:checker.zig:unknownName")
+}
+
+// zig: checker.zig:block
+pub fn (c: mut Engine)->engine_block(_: ast::Block) checked::Run<checked::Stmt>!BodyError {
+    return c->unported("zig:checker.zig:block")
+}
+
+// zig: checker.zig:statements
+pub fn (c: mut Engine)->engine_statements(
+    stmts: ast::Stmts,
+    out: mut List<checked::Stmt>,
+) ?Leave!BodyError {
+    return try c->engine_statements_with_prefix(stmts, mut out, null)
+}
+
+// zig: checker.zig:statementsWithPrefix
+pub fn (c: mut Engine)->engine_statements_with_prefix(
+    stmts: ast::Stmts,
+    out: mut List<checked::Stmt>,
+    prefix: ?checked::Id<EnginePrefixPass>,
+) ?Leave!BodyError {
+    let was_unreachable: bool = c.ctx.unreachable_code
+    let was_list: ?ast::Stmts = c.ctx.list
+    c.ctx.list = stmts
+    let before: ?ast::Ref<ast::Stmt> = c.ctx.statement.before
+    let after: ast::Stmts = c.ctx.statement.after
+    let result: ?Leave!BodyError = c->engine_statements_scoped(stmts, mut out, prefix)
+    c.ctx.statement.after = after
+    c.ctx.statement.before = before
+    c.ctx.list = was_list
+    c.ctx.unreachable_code = was_unreachable
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_statements_scoped(
+    stmts: ast::Stmts,
+    out: mut List<checked::Stmt>,
+    prefix: ?checked::Id<EnginePrefixPass>,
+) ?Leave!BodyError {
+    let first_checked: usize = out.len()
+    let errors: usize = c.diags.items.len()
+    var left: ?Leave = null
+    var guards = List<EngineGuardTry>.new()
+    for k in 0..<stmts.count {
+        let s = ast::Ref<ast::Stmt>{ index: stmts.start + k }
+        if left != null {
+            let at: u32 = try c.engine_stmt_start(s)
+            try c->engine_warn_unreachable(at, left)
+        }
+        let guard: ?EngineGuardTry
+        if k > 0 {
+            let previous = ast::Ref<ast::Stmt>{ index: s.index - 1 }
+            guard = try c->engine_guard_try(previous, s)
+            c.ctx.statement.before = previous
+        } else {
+            guard = null
+            c.ctx.statement.before = null
+        }
+        c.ctx.statement.after = ast::Stmts{ start: s.index + 1, count: stmts.count - k - 1 }
+        let report_counts: [2]usize = [c.diags.items.len(), c.warnings.items.len()]
+        let row: ?checked::Stmt = try c->engine_stmt(s)
+        if row != null {
+            if prefix != null && out.len() == 0 {
+                try c->engine_prefix_pass_enter(prefix, row)
+            }
+            out->push(row)
+        }
+        try c->engine_type_fixes(report_counts, false)
+        if guard != null {
+            var g: EngineGuardTry = guard
+            g.reads = c.rows.locals.rows[usize(g.local)].reads
+            guards->push(g)
+        }
+        if left == null {
+            left = c.engine_leaves(s)
+        }
+    }
+    for g in guards {
+        try c->engine_report_guard_try(g)
+    }
+    if !c.engine_erred_since(errors) {
+        try c->engine_check(stmts, out[first_checked..])
+    }
+    return left
+}
+
+// zig: checker.zig:warnUnreachable
+pub fn (c: mut Engine)->engine_warn_unreachable(at: u32, left: Leave) !BodyError {
+    if c.ctx.unreachable_code {
+        return
+    }
+    c.ctx.unreachable_code = true
+    let line: u32 = c.src.line_col(left.at).line
+    let message: String
+    let what: String
+    match left.kind {
+        LeaveKind.Return => {
+            message = "this line can't be reached: the `return` on line ${line} leaves before it"
+            what = "`return`"
+        }
+        LeaveKind.Break => {
+            message = "this line can't be reached: the `break` on line ${line} leaves before it"
+            what = "`break`"
+        }
+        LeaveKind.Continue => {
+            message = "this line can't be reached: the `continue` on line ${line} leaves before it"
+            what = "`continue`"
+        }
+        LeaveKind.Panic => {
+            message = "this line can't be reached: the `panic` on line ${line} stops the program before it"
+            what = "`panic`"
+        }
+        LeaveKind.Loop => {
+            message = "this line can't be reached: no `break` leaves the loop on line ${line}"
+            what = "loop"
+        }
+        LeaveKind.If => {
+            message = "this line can't be reached: every block of the `if` on line ${line} leaves"
+            what = "`if`"
+        }
+        LeaveKind.Match => {
+            message = "this line can't be reached: every arm of the `match` on line ${line} leaves"
+            what = "`match`"
+        }
+    }
+    c->engine_warn(
+        at,
+        "unreachable",
+        own message,
+        "remove it, or move it before the ${what} on line ${line}",
+    )
+}
+
+// zig: checker.zig:placeHeld
+pub fn (c: mut Engine)->engine_place_held(_: EnginePath, _: EnginePath) ?String!BodyError {
+    return c->unported("zig:checker.zig:placeHeld")
+}
+
+// zig: checker.zig:writable
+pub fn (_: Engine).engine_writable(d: EngineLocal) bool {
+    return d.binding != null || d.writable_in != null
+}
+
+// zig: checker.zig:placeIn
+pub fn (c: Engine).engine_place_in(d: EngineLocal) bool {
+    return c.engine_writable(d) || c.engine_mut_item(d)
+}
+
+// zig: checker.zig:withPlace
+pub fn (c: mut Engine)->engine_with_place(
+    _: checked::Run<EnginePath>,
+    _: EnginePath,
+) checked::Run<EnginePath>!BodyError {
+    return c->unported("zig:checker.zig:withPlace")
+}
+
+// zig: checker.zig:closeScope
+pub fn (c: mut Engine)->engine_close_scope(scope: usize) !BodyError {
+    for i in scope..<c.rows.locals.rows.len() {
+        var l: EngineLocal = c.rows.locals.rows[i]
+        l.hidden = true
+        c.rows.locals->put(u32(i), l)
+    }
+    for i in 0..<scope {
+        var l: EngineLocal = c.rows.locals.rows[i]
+        let outlives: ?EngineOutlives = l.outlives
+        if outlives != null && outlives.uses == null && usize(outlives.holder) >= scope {
+            var o: EngineOutlives = outlives
+            o.uses = l.engine_local_decl_uses()
+            l.outlives = o
+            c.rows.locals->put(u32(i), l)
+        }
+    }
+}
+
+// zig: checker.zig:declare
+pub fn (c: mut Engine)->engine_declare(
+    name: ast::Name,
+    ty: checked::Type,
+    mutable: bool,
+    what: EngineDeclareKind,
+) u32!BodyError {
+    let text: String = name.text(c.src)
+    let parameter: bool = what == EngineDeclareKind.Parameter
+    let mode: ?ParamMode
+    if parameter {
+        mode = ParamMode.Borrow
+    } else {
+        mode = null
+    }
+    let earlier: ?u32 = c.engine_find_local(text)
+    let line: ?u32
+    if earlier != null {
+        let d: EngineLocal = c.rows.locals.rows[usize(earlier)]
+        let short: ?EngineShortDecl = d.short_decl
+        if short != null && short.header {
+            return c->unported("zig:flow.zig:freshNamed")
+        }
+        line = d.line
+    } else {
+        line = null
+    }
+    let cap: ?String = c.input.types.capability(ty)
+    if text != "_" && !(ty == checked::ERR && ast::capability_word(text) != null) {
+        if cap == "std::Capability" {
+            return c->unported("zig:checker.zig:declare")
+        }
+        if cap == null && ast::capability_word(text) != null {
+            return c->unported("zig:declarations.zig:checkName")
+        }
+        try check_binding_name(
+            c.src,
+            c.input,
+            name,
+            ty,
+            mode,
+            line,
+            false,
+            mut c.diags,
+            mut c.refused,
+        )
+    }
+    var t: checked::Type = ty
+    if !parameter {
+        let iface: ?u32 = c.input.types.iface_in(ty)
+        if iface != null {
+            let label: String = c.type_name_in(checked::Type.of_named(iface))
+            c.diags->add(
+                c.src,
+                name.start,
+                "interface-place",
+                "`${text}` can't hold ${diag::an(c.type_name_in(ty))}: an interface value is a borrow of a value that implements `${label}`, which only a parameter holds",
+                "pass the value on itself where ${diag::an(label)} is taken: the call borrows it as one",
+            )
+            t = checked::ERR
+        }
+        if !c.src.in_std && t != checked::ERR && cap == null {
+            let inner: ?String = c.input.types.capability_in(t)
+            if inner != null {
+                let word: String
+                if inner == "std::Cpu" {
+                    word = "cpu"
+                } else if inner == "std::Io" {
+                    word = "io"
+                } else {
+                    return c->unported("zig:checker.zig:declare")
+                }
+                c.diags->add(
+                    c.src,
+                    name.start,
+                    "capability-place",
+                    "`${text}` can't hold ${diag::an(c.type_name_in(ty))}: `${inner}` is a capability, which only a parameter or a local holds, whole",
+                    "use `${word}` itself where it is needed, and pass `${word}` down",
+                )
+                t = checked::ERR
+            }
+        }
+    }
+    let wraps: ?u32
+    if parameter {
+        wraps = null
+    } else {
+        wraps = c.engine_writer_in(t)
+    }
+    let slot = u32(c.rows.locals.rows.len())
+    try c->engine_append_local(
+        EngineLocal{
+            local: c.out.next_local(),
+            name: name.spelling,
+            type: t,
+            start: name.start,
+            line: c.src.line_col(name.start).line,
+            mutable: mutable,
+            param: mode,
+            discard: parameter && text == "_",
+            alias: recorded_alias(c.rows.spellings, name.start),
+            in_unreachable_code: c.ctx.unreachable_code,
+            hidden: parameter && text == "_",
+            block_start: c.ctx.block_start,
+            writer: wraps != null,
+            wraps: wraps ?? 0,
+            ..
+        },
+    )
+    return slot
+}
+
+// zig: checker.zig:isPlain
+pub fn (c: Engine).engine_is_plain(t: checked::Type) bool {
+    return c.input.types.is_plain(t)
+}
+
+// zig: checker.zig:source
+pub fn (c: Engine).engine_source(e: ast::ExprRef) String {
+    return source_of(c.src, c.file.arena, e)
+}
+
+// zig: checker.zig:genericUse
+pub fn (c: mut Engine)->engine_generic_use(
+    callee: u32,
+    args: checked::Run<checked::Type>,
+    callback: bool,
+) !BodyError {
+    let sig: EngineSignature = try c->engine_signature_at(callee)
+    if args.count == 0 {
+        return
+    }
+    let signature: ?Callee = c.signature_callee(sig)
+    if signature == null {
+        return c->missing_callee(sig)
+    }
+    if signature.kind != SignatureKind.Declared {
+        return
+    }
+    let open: bool = c.input.type_parameters.len() != 0
+    if !open && (try c->signature_single_type_params(sig)) == 0 {
+        return
+    }
+    c.rows.generic_uses->push(EngineGenericUse{ callee: callee, args: args, callback: callback })
+}
+
+// zig: checker.zig:WalkField.ptr
+pub fn (c: mut Engine)->engine_walk_field_ptr(_: EngineWalkFieldKey) EngineFieldTypeFkey!BodyError {
+    return c->unported("zig:checker.zig:WalkField.ptr")
+}
+
+// zig: checker.zig:WalkField.fieldType
+pub fn (c: mut Engine)->engine_walk_field_field_type(
+    _: EngineWalkFieldKey,
+) EngineWalkTypeKey!BodyError {
+    return c->unported("zig:checker.zig:WalkField.fieldType")
+}
+
+// zig: checker.zig:grownCounts
+pub fn (c: mut Engine)->engine_grown_counts() EngineSnapshot!BodyError {
+    return c->unported("zig:checker.zig:grownCounts")
+}
+
+// zig: checker.zig:rewindGrown
+pub fn (c: mut Engine)->engine_rewind_grown(_: EngineSnapshot) !BodyError {
+    return c->unported("zig:checker.zig:rewindGrown")
+}
+
+// zig: checker.zig:holdsMap
+pub fn (c: mut Engine)->engine_holds_map(_: EngineWalkTypeKey) bool!BodyError {
+    return c->unported("zig:checker.zig:holdsMap")
+}
+
+// zig: checker.zig:walkFields
+pub fn (c: mut Engine)->engine_walk_fields(
+    _: EngineWalkTypeKey,
+    _: EngineWalkFieldsArg1Key,
+    _: ?String,
+) checked::Run<EngineWalkFieldKey>!BodyError {
+    return c->unported("zig:checker.zig:walkFields")
+}
+
+// Materialize only the final local state. The publication code reads these
+// rows for unused warnings, binding modes and call transport, never a trial.
+fn (w: mut BodyWorkspace)->finish_walk(ctx: EngineContext, rows: EngineRows, out: checked::Bodies) {
+    if ctx.trial {
+        panic("body finished with an open trial")
+    }
+    for i, l in rows.locals.rows {
+        if i == w.decls.len() {
+            w.decls->push(
+                LocalDecl{
+                    name: l.name,
+                    local: l.local,
+                    type: l.type,
+                    start: l.start,
+                    line: l.line,
+                    mutable: l.mutable,
+                    param: l.param,
+                    alias: l.alias,
+                    ..
+                },
+            )
+        }
+        let short: ?EngineShortDecl = l.short_decl
+        if short != null {
+            w.decls[i].short = short.at
+        }
+        w.decls[i].alias = l.alias
+        w.decls[i].named = l.named != null
+        w.decls[i].counter = l.counter
+        w.decls[i].type = l.type
+        w.decls[i].hidden = l.hidden
+        w.decls[i].unreached = l.in_unreachable_code
+        w.decls[i].reads = l.reads
+        w.decls[i].moves = l.moves
+        w.decls[i].writes = l.writes
+        w.decls[i].indirect_writes = l.indirect_writes
+        w.decls[i].once_failed = l.once_failed
+        w.decls[i].value = l.value
+        w.decls[i].assigned_call = l.assigned_expr
+        w.decls[i].callback = l.callback
+        w.decls[i].writable_in = l.writable_in
+        w.decls[i].locked = l.locked_data
+        if l.decl_end > l.start {
+            w.decls[i].declared = LocalSpan{
+                start: l.decl_start ?? (l.var_start ?? l.start),
+                end: l.decl_end,
+            }
+        }
+    }
+    for contract in rows.contracts {
+        w.seal.calls->put(contract.key, contract.value)
+    }
+    for item in rows.read_views {
+        w.seal.read_views->add(item)
+    }
+    for item in rows.writable_items {
+        w.seal.writable_items->add(item)
+    }
+    let call: ?checked::ForeignCall = ctx.foreign_call
+    if call != null {
+        let text: ?checked::Text = call.name
+        let name: ?String
+        if text != null {
+            name = String.over(out.text(text)).clone()
+        } else {
+            name = null
+        }
+        w.foreign = ForeignAt{ at: call.at, name: own name }
+    }
+    w.calls_c = ctx.c_call != null || call != null
+}
+
+pub fn (c: mut Engine)->engine_err_expr() checked::ExprId {
+    let existing: ?checked::ExprId = c.ctx.err_expr
+    if existing != null {
+        return existing
+    }
+    let id: checked::ExprId = c->engine_new(checked::ERR, checked::ExprKind.Bool{ value: false })
+    c.ctx.err_expr = id
+    return id
+}
+
+// zig: types.zig:Types.bindTypeSpelling
+pub fn (c: mut Engine)->engine_bind_type_spelling(t: ?ast::Name, start: u32) !BodyError {
+    if t == null {
+        return
+    }
+    let alias: ?u32 = recorded_alias(c.rows.spellings, t.start)
+    if alias != null {
+        c.rows.spellings->push(EngineEntry<u32>{ key: start, value: alias })
+    }
+}
+
+// Record overload of checker.zig:named.
+pub fn (c: mut Engine)->engine_record_named(_: EngineRecordKey) String!BodyError {
+    return c->unported("zig:checker.zig:named")
+}
+
+// zig: checker.zig:runtimeBody
+pub fn (c: mut Engine)->engine_runtime_body(_: EngineSignature) ?checked::Runtime!BodyError {
+    return c->unported("zig:checker.zig:runtimeBody")
+}
+
+// comptime type
+struct EngineWalkTypeKey {
+    index: u32,
+}
+
+// At
+struct EngineAtKey {
+    index: u32,
+}
+
+// ComputeUses
+struct EngineComputeUsesKey {
+    index: u32,
+}
+
+// fieldType(f)
+struct EngineFieldTypeFkey {
+    index: u32,
+}
+
+// anytype
+struct EnginePrintArg2Key {
+    index: u32,
+}
+
+// WalkField
+struct EngineWalkFieldKey {
+    index: u32,
+}
+
+// anytype
+struct EngineWalkFieldsArg1Key {
+    index: u32,
+}

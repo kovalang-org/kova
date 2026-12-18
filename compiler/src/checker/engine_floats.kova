@@ -1,0 +1,472 @@
+import kova_selfhost::host
+import kova_selfhost::parser
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+// zig: floats.zig:isOperation
+pub fn (c: Engine).engine_is_operation(e: ast::ExprRef) bool!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Paren => return true
+        ast::ExprKind.Binary => return k.op.is_arithmetic()
+        ast::ExprKind.Unary => return k.op == ast::UnaryOp.Neg
+        ast::ExprKind.Call => {
+            if k.args.len() != 1 {
+                return false
+            }
+            let name: String = k.callee.text(c.src)
+            if checked::Type.from_name(name) != null {
+                return true
+            }
+            if !ast::is_type_name(name) {
+                return false
+            }
+            let param: ?checked::Type = c.engine_param_named(name)
+            if param == null {
+                return false
+            }
+            return try c.engine_is_float_param(param)
+        }
+        _ => return false
+    }
+}
+
+// zig: floats.zig:scan
+pub fn (c: mut Engine)->engine_scan(e: ast::ExprRef, v: checked::ExprId) bool!BodyError {
+    return try c->engine_scan_in(e, v, false)
+}
+
+// zig: floats.zig:scanIn
+pub fn (c: mut Engine)->engine_scan_in(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    bare: bool,
+) bool!BodyError {
+    if host::stack_low() {
+        let turn = EngineTurn.ScanIn{ e: e, v: v, bare: bare }
+        let reply: EngineAnswer = try c->engine_fresh_stack(turn)
+        return reply.yes
+    }
+    return try c->engine_scan_in_inner(e, v, bare)
+}
+
+fn (c: mut Engine)->engine_scan_in_inner(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    bare: bool,
+) bool!BodyError {
+    var sources = List<ast::ExprRef>.new()
+    var values = List<checked::ExprId>.new()
+    var side: ast::ExprRef = e
+    var value: checked::ExprId = v
+    var side_bare: bool = bare
+    var found = false
+    for {
+        let x: ast::ExprRef = parser::strip_parens(side, c.file.arena)
+        let k: ast::ExprKind = c.file.arena.expr(x).kind
+        match k {
+            ast::ExprKind.Binary => {
+                if !k.op.is_arithmetic() {
+                    break
+                }
+                let row: checked::Expr = c.out.expr(value)
+                match row.kind {
+                    checked::ExprKind.Binary => {
+                        let probe = EngineCheck{
+                            source: x,
+                            checked: value,
+                            kind: EngineFloatCheckKind.Binary,
+                            at: k.op_start,
+                        }
+                        if try c->engine_check_report(probe, side, row.type, side_bare) {
+                            found = true
+                            break
+                        }
+                        sources->push(k.rhs)
+                        values->push(row.kind.rhs)
+                        side = k.lhs
+                        value = row.kind.lhs
+                        side_bare = true
+                    }
+                    _ => break
+                }
+            }
+            _ => {
+                found = try c->engine_scan_operand(side, value, side_bare)
+                break
+            }
+        }
+    }
+    var i: usize = sources.len()
+    for i != 0 {
+        i -= 1
+        if try c->engine_scan_in(sources[i], values[i], true) {
+            found = true
+        }
+    }
+    return found
+}
+
+// zig: floats.zig:scanOperand
+pub fn (c: mut Engine)->engine_scan_operand(
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    bare: bool,
+) bool!BodyError {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    let row: checked::Expr = c.out.expr(v)
+    match k {
+        ast::ExprKind.Unary => {
+            if k.op != ast::UnaryOp.Neg {
+                return false
+            }
+            match row.kind {
+                checked::ExprKind.Neg => {
+                    let operand: checked::ExprId = row.kind.operand
+                    let probe = EngineCheck{
+                        source: k.operand,
+                        checked: operand,
+                        kind: EngineFloatCheckKind.Neg,
+                        at: k.op_start,
+                    }
+                    if try c->engine_check_report(probe, e, row.type, bare) {
+                        return true
+                    }
+                    return try c->engine_scan_in(k.operand, operand, false)
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Call => {
+            if !(try c.engine_is_operation(x)) {
+                return false
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(k.args)[0]
+            match row.kind {
+                checked::ExprKind.Convert => {
+                    let operand: checked::ExprId = row.kind.operand
+                    let probe = EngineCheck{
+                        source: arg,
+                        checked: operand,
+                        kind: EngineFloatCheckKind.Convert,
+                        at: k.callee.start,
+                    }
+                    if try c->engine_check_report(probe, e, row.type, bare) {
+                        return true
+                    }
+                    return try c->engine_scan_in(arg, operand, true)
+                }
+                _ => {
+                    let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+                    let part: ast::ExprKind = c.file.arena.expr(inner).kind
+                    let at: u32
+                    match part {
+                        ast::ExprKind.Binary => at = part.op_start
+                        ast::ExprKind.Unary => at = part.op_start
+                        _ => at = k.callee.start
+                    }
+                    let probe = EngineCheck{
+                        source: arg,
+                        checked: v,
+                        kind: EngineFloatCheckKind.TypedLiteral,
+                        at: at,
+                    }
+                    if try c->engine_check_report(probe, e, row.type, bare) {
+                        return true
+                    }
+                    return try c->engine_scan_in(arg, v, true)
+                }
+            }
+        }
+        _ => return false
+    }
+}
+
+// zig: floats.zig:Check.failure
+pub fn (c: mut Engine)->engine_check_failure(
+    _: EngineCheck,
+    _: checked::Type,
+    _: mut EngineWidths,
+) ?EngineFailure!BodyError {
+    return c->unported("zig:floats.zig:Check.failure")
+}
+
+// zig: floats.zig:Check.report
+pub fn (c: mut Engine)->engine_check_report(
+    probe: EngineCheck,
+    e: ast::ExprRef,
+    t: checked::Type,
+    bare: bool,
+) bool!BodyError {
+    if !(try c.engine_is_float(t)) {
+        return false
+    }
+    var widths = EngineWidths{ .. }
+    let narrow: ?EngineFailure = try c->engine_check_failure(probe, t, mut widths)
+    var wide: ?EngineFailure = narrow
+    if widths.params[0] != null {
+        wide = try c->engine_check_at_widths(probe, t, mut widths, 3)
+    }
+    let mixed_a: ?EngineFailure
+    let mixed_b: ?EngineFailure
+    if widths.params[1] != null && !widths.more {
+        mixed_a = try c->engine_check_at_widths(probe, t, mut widths, 1)
+    } else {
+        mixed_a = null
+    }
+    if widths.params[1] != null && !widths.more {
+        mixed_b = try c->engine_check_at_widths(probe, t, mut widths, 2)
+    } else {
+        mixed_b = null
+    }
+    let failed: EngineFailure
+    if narrow != null {
+        failed = narrow
+        widths.bits = 0
+    } else if wide != null {
+        failed = wide
+        widths.bits = 3
+    } else if !widths.more && mixed_a != null {
+        failed = mixed_a
+        widths.bits = 1
+    } else if !widths.more && mixed_b != null {
+        failed = mixed_b
+        widths.bits = 2
+    } else {
+        return false
+    }
+    match failed {
+        EngineFailure.Range => {
+            if widths.params[0] == null {
+                try c->engine_f32_range(probe.at, failed.value)
+            } else {
+                let desc: String = try c->engine_widths_description(widths)
+                let message = "${desc}, converting `${scientific(failed.value)}` to `${c.engine_tn(t)}` doesn't fit in `f32`"
+                c->engine_report(
+                    probe.at,
+                    "constant-range",
+                    own message,
+                    "correct the value so it fits in `f32` in that instance",
+                )
+            }
+        }
+        EngineFailure.NonFinite => {
+            let f: f64 = failed.value
+            if (
+                !widths.more
+                && try c->engine_check_agrees(narrow, f)
+                && try c->engine_check_agrees(wide, f)
+                && (
+                    widths.params[1] == null
+                    || (
+                        try c->engine_check_agrees(mixed_a, f)
+                        && try c->engine_check_agrees(mixed_b, f)
+                    )
+                )
+            ) {
+                try c->engine_not_finite(e, probe.at, f, t, bare)
+            } else {
+                let desc: String = try c->engine_widths_description(widths)
+                let detail: String = try c->engine_non_finite_message(f, t)
+                let name: String = try c->engine_non_finite_name(f, t)
+                let fix = "correct the expression, or write `${name}` if that is the value you want in every instance"
+                c->engine_report(probe.at, "not-finite", "${desc}, ${detail}", own fix)
+            }
+        }
+    }
+    return true
+}
+
+// zig: floats.zig:Check.atWidths
+pub fn (c: mut Engine)->engine_check_at_widths(
+    _: EngineCheck,
+    _: checked::Type,
+    _: mut EngineWidths,
+    _: u8,
+) ?EngineFailure!BodyError {
+    return c->unported("zig:floats.zig:Check.atWidths")
+}
+
+// zig: floats.zig:Check.agrees
+pub fn (c: mut Engine)->engine_check_agrees(_: ?EngineFailure, _: f64) bool!BodyError {
+    return c->unported("zig:floats.zig:Check.agrees")
+}
+
+// zig: floats.zig:Widths.width
+pub fn (c: mut Engine)->engine_widths_width(_: EngineWidths, _: u8) checked::Type!BodyError {
+    return c->unported("zig:floats.zig:Widths.width")
+}
+
+// zig: floats.zig:Widths.resolve
+pub fn (c: mut Engine)->engine_widths_resolve(
+    _: mut EngineWidths,
+    _: checked::Type,
+) checked::Type!BodyError {
+    return c->unported("zig:floats.zig:Widths.resolve")
+}
+
+// zig: floats.zig:Widths.description
+pub fn (c: mut Engine)->engine_widths_description(_: EngineWidths) String!BodyError {
+    return c->unported("zig:floats.zig:Widths.description")
+}
+
+// zig: floats.zig:named
+pub fn (c: mut Engine)->engine_floats_named(_: ast::ExprRef, _: f64) bool!BodyError {
+    return c->unported("zig:floats.zig:named")
+}
+
+// zig: floats.zig:notFinite
+pub fn (c: mut Engine)->engine_not_finite(
+    _: ast::ExprRef,
+    _: u32,
+    _: f64,
+    _: checked::Type,
+    _: bool,
+) !BodyError {
+    return c->unported("zig:floats.zig:notFinite")
+}
+
+// zig: floats.zig:valueOfRun
+pub fn (c: mut Engine)->engine_value_of_run(
+    _: ast::ExprRef,
+    _: checked::ExprId,
+    _: mut EngineWidths,
+) ?EngineFloatValue!BodyError {
+    return c->unported("zig:floats.zig:valueOfRun")
+}
+
+// zig: floats.zig:value
+pub fn (c: mut Engine)->engine_floats_value(
+    _: ast::ExprRef,
+    _: checked::ExprId,
+    _: mut EngineWidths,
+) ?EngineFloatValue!BodyError {
+    return c->unported("zig:floats.zig:value")
+}
+
+// zig: floats.zig:known
+pub fn (c: mut Engine)->engine_known(
+    _: checked::ExprId,
+    _: mut EngineWidths,
+) ?EngineFloatValue!BodyError {
+    return c->unported("zig:floats.zig:known")
+}
+
+// zig: floats.zig:isFloat
+pub fn (c: Engine).engine_is_float(t: checked::Type) bool!BodyError {
+    return t.is_float() || (try c.engine_is_float_param(t))
+}
+
+// zig: floats.zig:isFloatParam
+pub fn (c: Engine).engine_is_float_param(t: checked::Type) bool!BodyError {
+    return (c.input.types.numeric_bounds(t) & FLOAT_BOUND) != 0
+}
+
+// zig: floats.zig:fits
+pub fn (c: mut Engine)->engine_floats_fits(
+    _: EngineI256,
+    _: checked::Type,
+) ?EngineFloatValue!BodyError {
+    return c->unported("zig:floats.zig:fits")
+}
+
+// zig: floats.zig:operate
+pub fn (c: mut Engine)->engine_operate(
+    _: ast::BinOp,
+    _: checked::Type,
+    _: EngineFloatValue,
+    _: EngineFloatValue,
+) ?EngineFloatValue!BodyError {
+    return c->unported("zig:floats.zig:operate")
+}
+
+// zig: floats.zig:convert
+pub fn (c: mut Engine)->engine_convert(
+    _: EngineFloatValue,
+    _: checked::Type,
+) ?EngineFloatValue!BodyError {
+    return c->unported("zig:floats.zig:convert")
+}
+
+// zig: floats.zig:isNan
+pub fn (c: mut Engine)->engine_is_nan(_: ast::ExprRef, _: checked::ExprId) bool!BodyError {
+    return c->unported("zig:floats.zig:isNan")
+}
+
+// zig: floats.zig:testText
+pub fn (c: mut Engine)->engine_test_text(_: ast::ExprRef, _: bool) String!BodyError {
+    return c->unported("zig:floats.zig:testText")
+}
+
+// zig: floats.zig:nanTest
+pub fn (c: mut Engine)->engine_nan_test(
+    e: ast::ExprRef,
+    op: ast::BinOp,
+    op_start: u32,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+    lv: checked::ExprId,
+    rv: checked::ExprId,
+    t: checked::Type,
+) bool!BodyError {
+    if !try c.engine_is_float(t) {
+        return false
+    }
+    let truth: String
+    if op == ast::BinOp.Ne {
+        truth = "true"
+    } else {
+        truth = "false"
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+        let side: ?ast::ExprRef
+        if try c->engine_is_nan(r, rv) {
+            side = l
+        } else if try c->engine_is_nan(l, lv) {
+            side = r
+        } else {
+            side = null
+        }
+        if side != null {
+            let message = "`${c.engine_source(e)}` is always ${truth}, since a NaN equals nothing, itself included: the NaN test has one spelling"
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: try c->engine_test_text(side, op == ast::BinOp.Ne),
+                import_: "std::math",
+                lead: "to test for a NaN, write ",
+                ..
+            }
+            try c->engine_report_edit(op_start, "nan-test", own message, own edit)
+            return true
+        }
+    }
+    if op != ast::BinOp.Eq && op != ast::BinOp.Ne && op != ast::BinOp.Le && op != ast::BinOp.Ge {
+        return false
+    }
+    if !try c->engine_same_place(l, r) {
+        return false
+    }
+    let message = "`${c.engine_source(e)}` compares a float with itself, which is ${truth} only for a NaN: the NaN test has one spelling"
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: try c->engine_test_text(l, op != ast::BinOp.Ne),
+        import_: "std::math",
+        ..
+    }
+    try c->engine_report_edit(op_start, "nan-test", own message, own edit)
+    return true
+}
+
+// zig: floats.zig:samePlace
+pub fn (c: mut Engine)->engine_same_place(_: ast::ExprRef, _: ast::ExprRef) bool!BodyError {
+    return c->unported("zig:floats.zig:samePlace")
+}
+
+// zig: floats.zig:sameIndex
+pub fn (c: mut Engine)->engine_same_index(_: ast::ExprRef, _: ast::ExprRef) bool!BodyError {
+    return c->unported("zig:floats.zig:sameIndex")
+}

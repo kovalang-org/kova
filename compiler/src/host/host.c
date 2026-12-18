@@ -1637,3 +1637,19 @@ int32_t kova_host_fresh_stack(kova_host_resume resume, void *state, const void *
     if (pthread_setcancelstate(prior, NULL) != 0) abort();
     return err;
 }
+
+struct written_borrows {
+    kova_written_resume resume;
+    void *reader, *names, *store, *diags;
+};
+
+static void resume_written(void *state, const void *source, void *call) {
+    struct written_borrows *b = state;
+    b->resume(b->reader, source, b->names, b->store, b->diags, call);
+}
+
+int32_t kova_host_fresh_written(kova_written_resume resume, void *reader, const void *source,
+                                void *names, void *store, void *diags, void *call) {
+    struct written_borrows b = {resume, reader, names, store, diags};
+    return kova_host_fresh_stack(resume_written, &b, source, call);
+}
