@@ -204,12 +204,44 @@ pub fn (c: mut Engine)->engine_signed_for(_: checked::Type) checked::Type!BodyEr
 }
 
 // zig: exprs.zig:widerType
-pub fn (c: mut Engine)->engine_wider_type(
-    _: checked::Type,
-    _: checked::Int128,
-    _: checked::Int128,
+pub fn (_: mut Engine)->engine_wider_type(
+    t: checked::Type,
+    lo: checked::Int128,
+    hi: checked::Int128,
 ) ?checked::Type!BodyError {
-    return c->unported("zig:exprs.zig:widerType")
+    let signed: [_]checked::Type = [
+        checked::TYPE_I8,
+        checked::TYPE_I16,
+        checked::TYPE_I32,
+        checked::TYPE_I64,
+    ]
+    let unsigned: [_]checked::Type = [
+        checked::TYPE_U8,
+        checked::TYPE_U16,
+        checked::TYPE_U32,
+        checked::TYPE_U64,
+    ]
+    let low = Exact.of_bits(lo)
+    let high = Exact.of_bits(hi)
+    let signed_first: bool = t.is_signed() || low.negative
+    for pass in 0..<2 {
+        let list: [4]checked::Type
+        if (pass == 0) == signed_first {
+            list = signed
+        } else {
+            list = unsigned
+        }
+        for candidate in list {
+            if (
+                candidate.bits() >= t.bits()
+                && !(low < Exact.of_bound(candidate.min()))
+                && !(Exact.of_bound(candidate.max()) < high)
+            ) {
+                return candidate
+            }
+        }
+    }
+    return null
 }
 
 // zig: exprs.zig:visible
@@ -231,20 +263,82 @@ pub fn (c: mut Engine)->engine_reaches(i: EngineSignature) bool!BodyError {
         && (
             access.public
             || kind != SignatureKind.Declared
-            || c.input.sees_module(c.src, access.src)
-            || (c.src.in_std && access.src.in_std())
+            || try c->engine_sees_own(access.src)
+            || (c.src.in_std && c.engine_source_in_std(access.src))
         )
     )
 }
 
 // zig: exprs.zig:seesField
-pub fn (c: mut Engine)->engine_sees_field(_: u32, _: u32) bool!BodyError {
-    return c->unported("zig:exprs.zig:seesField")
+pub fn (c: mut Engine)->engine_sees_field(s: u32, k: u32) bool!BodyError {
+    if c.input.types.row(s).fields[usize(k)].public {
+        return true
+    }
+    let source: SourceRef = c.input.types.row(s).src
+    return try c->engine_sees_own(source)
 }
 
 // zig: exprs.zig:privateFn
-pub fn (c: mut Engine)->engine_private_fn(_: u32, _: EngineSignature) !BodyError {
-    return c->unported("zig:exprs.zig:privateFn")
+pub fn (c: mut Engine)->engine_private_fn(at: u32, i: EngineSignature) !BodyError {
+    let sig: SignatureRow = try c->signature_declaration(i)
+    let origin: SourceRef = sig.callee.access.src
+    let file: String
+    let module: String
+    let external: bool
+    match origin {
+        SourceRef.File => {
+            let src: diag::Source = c.input.units[usize(origin.index)].src
+            module = src.module.clone()
+            file = src.name.clone()
+            external = src.in_std || engine_of_dep(src)
+        }
+        SourceRef.Std => {
+            let prefix: ?Prefix = c.input.types.installed()
+            if prefix == null || usize(origin.index) >= prefix.std_files().len() {
+                return BodyError.PrefixDamage
+            }
+            module = prefix.std_files().at(usize(origin.index)).module.clone()
+            file = prefix.std_files().at(usize(origin.index)).name.clone()
+            external = true
+        }
+        SourceRef.Object => return c->unported("zig:tables.zig:Table.sigAt")
+    }
+    let fix: String
+    if external {
+        let attached: ?u32 = sig.attached_to()
+        if attached != null {
+            fix = try c->engine_attached_list(attached, "", false)
+        } else {
+            let m: ?u32 = c.input.modules.find(module)
+            if m == null {
+                panic("a declared function has a module")
+            }
+            let list: String = try c->engine_module_functions(m)
+            if list.len() == 0 {
+                fix = "`${module}` marks no function `pub`"
+            } else {
+                fix = "the functions of `${module}` are ${list}"
+            }
+        }
+    } else {
+        let export_word: String
+        if sig.exported {
+            export_word = "export "
+        } else {
+            export_word = ""
+        }
+        let head: String = try c->engine_head(i)
+        fix = "write `pub` before its declaration, at ${file}:${sig.line}: `pub ${export_word}${head}(…)`"
+    }
+    let name: String = try c->engine_named(i)
+    var source = diag::Source.empty()
+    source.module = own module
+    c->engine_report(
+        at,
+        "private",
+        "`${name}` has no `pub`, so only its own module, `${engine_module_name(source)}`, can call it",
+        own fix,
+    )
 }
 
 // zig: exprs.zig:constOf
@@ -1316,15 +1410,15 @@ pub fn (c: Engine).engine_loc_offset(site: checked::Loc) u32!BodyError {
 // zig: exprs.zig:hidden
 pub fn (c: mut Engine)->engine_hidden(s: u32) bool!BodyError {
     c.input.types->demand(s)
-    let info: TypeRow = c.input.types.row(s)
+    let source: SourceRef = c.input.types.row(s).src
     if (
-        info.variants != null
-        || c.input.sees_module(c.src, info.src)
-        || (c.src.in_std && info.src.in_std())
+        c.input.types.row(s).engine_types_is_enum()
+        || try c->engine_sees_own(source)
+        || (c.src.in_std && c.engine_source_in_std(source))
     ) {
         return false
     }
-    for field in info.fields {
+    for field in c.input.types.row(s).fields {
         if !field.public {
             return true
         }
@@ -2298,7 +2392,7 @@ pub fn (c: mut Engine)->engine_expr_of_scoped(
             return value
         }
         ast::ExprKind.MethodCall => {
-            if copy_word(k.name.text(c.src)) {
+            if engine_is_copy_word(k.name.text(c.src)) {
                 return try c->engine_copy_call(e)
             }
             c.ctx.want = want
@@ -2701,11 +2795,27 @@ pub fn (c: mut Engine)->engine_c_fit(
 
 // zig: exprs.zig:sameBits
 pub fn (c: mut Engine)->engine_same_bits(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Int128,
+    e: ast::ExprRef,
+    t: checked::Type,
+    v: checked::Int128,
 ) ?String!BodyError {
-    return c->unported("zig:exprs.zig:sameBits")
+    let span: ?Exact = Exact.of_u64(1).shifted_left(u64(t.bits()))
+    if span == null {
+        panic("integer width exceeds the exact number range")
+    }
+    let value = Exact.of_bits(v)
+    if value < -span.shifted_right(1) || !(value < span) {
+        return null
+    }
+    var low: Exact = value.remainder(span)
+    if low.negative {
+        low = low + span
+    }
+    if Exact.of_bound(t.max()) < low {
+        low = low - span
+    }
+    let text: String = try c->engine_text(e)
+    return "for the same ${t.bits()} bits, `${c.engine_tn(t)}.wrap(${text})`, which is ${low.text()}"
 }
 
 // zig: exprs.zig:floatLiteral
@@ -2919,21 +3029,156 @@ pub fn (c: mut Engine)->engine_call_value(
 
 // zig: exprs.zig:callType
 pub fn (c: mut Engine)->engine_call_type(
-    _: ast::ExprRef,
-    _: ast::Name,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    name: ast::Name,
+    args: ast::Run<ast::ExprRef>,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:exprs.zig:callType")
+    let ty: checked::Type = try c->engine_resolve_type(name)
+    if ty.is_number() || ty.is_lanes() || ty == checked::BOOL {
+        return try c->engine_conversion_to(e, name, args, ty)
+    }
+    if c.engine_array_of(ty) != null && args.len() == 1 {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        match c.file.arena.expr(arg).kind {
+            ast::ExprKind.ArrayLit => return try c->engine_array_lit(arg, ty)
+            _ => {}
+        }
+    }
+    return try c->engine_struct_call(e, ty, name, args)
 }
 
 // zig: exprs.zig:structCall
 pub fn (c: mut Engine)->engine_struct_call(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: ast::Name,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    ty: checked::Type,
+    callee: ast::Name,
+    args: ast::Run<ast::ExprRef>,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:exprs.zig:structCall")
+    if ty == checked::ERR {
+        for j in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->engine_arg_alone(arg)
+        }
+        return c->engine_err_expr()
+    }
+    let s: ?u32 = ty.named_index()
+    if s == null {
+        for j in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->engine_arg_alone(arg)
+        }
+        c->engine_report(
+            callee.start,
+            "type-call",
+            "`${callee.text(c.src)}` names `${c.engine_tn(ty)}`, which is not called",
+            "give a value of the type rather than calling it",
+        )
+        return c->engine_err_expr()
+    }
+    let origin: SourceRef = c.input.types.row(s).src
+    let key = EngineRecordKey{ index: s, .. }
+    if c.input.types.row(s).engine_types_is_enum() {
+        for j in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            try c->engine_arg_alone(arg)
+        }
+        let maker: String
+        if try c->engine_same_module(origin) {
+            let first: String = try c->engine_record_named(key)
+            let second: String = try c->engine_record_named(key)
+            maker = ", or a function that makes one, as in `fn ${first}.from_code(n: u8) ${second}`"
+        } else if !c.engine_editable_source(origin) {
+            maker = ""
+        } else {
+            match origin {
+                SourceRef.File => {
+                    let module: String = c.input.units[usize(origin.index)].src.module
+                    let name: String = c.input.types.row(s).name
+                    maker = ", or a function of `${module}` that makes one, declared there as `fn ${engine_path_last(name)}.from_code(n: u8) ${engine_path_last(name)}`"
+                }
+                _ => panic("editable source must be a file")
+            }
+        }
+        let name: String = try c->engine_record_named(key)
+        let example: String = try c->engine_literal_example(ty)
+        c->engine_report(
+            callee.start,
+            "enum-call",
+            "`${name}` is an enum, which is not called: a value of it is one of its variants, and there is no conversion to an enum",
+            "write a variant, as in `${example}`${maker}",
+        )
+        return c->engine_err_expr()
+    }
+    if try c->engine_hidden(s) {
+        let name: String = try c->engine_record_named(key)
+        let message: String
+        match origin {
+            SourceRef.File => {
+                let src: diag::Source = c.input.units[usize(origin.index)].src
+                if src.in_std {
+                    message = "`${name}` is a type of `std`, which is not called: it is made by a function of its own"
+                } else {
+                    message = "`${name}` is a struct, which is not called, and a field of it has no `pub`, so a literal of it compiles only in its own module, `${engine_module_name(src)}`"
+                }
+            }
+            SourceRef.Std, SourceRef.Object => {
+                message = "`${name}` is a type of `std`, which is not called: it is made by a function of its own"
+            }
+        }
+        var named = false
+        for arg in c.file.arena.operands.get(args) {
+            match c.file.arena.expr(arg).kind {
+                ast::ExprKind.NamedArg => {
+                    named = true
+                    break
+                }
+                _ => {}
+            }
+        }
+        let i: ?u32 = try c->engine_find_attached(s, "new")
+        if i != null && !named {
+            let sig: EngineSignature = try c->engine_signature_at(i)
+            if try c->engine_reaches(sig) {
+                let row: SignatureRow!RowError = c.input.sig_at(i)
+                if row.error != null {
+                    return BodyError.PrefixDamage
+                }
+                if !row.callee.on_value && row.callee.types.params.len() == args.len() {
+                    let ret: checked::Type = row.callee.types.ret ?? checked::VOID
+                    let written: String
+                    if args.len() == 0 {
+                        written = ""
+                    } else {
+                        let values: []ast::ExprRef = c.file.arena.operands.get(args)
+                        let start: u32 = c.file.arena.expr(values[0]).start
+                        let end: u32 = c.file.arena.expr(values[args.len() - 1]).end
+                        written = c.src.text[usize(start)..<usize(end)].clone()
+                    }
+                    let edit = EngineEdit.of(
+                        c.file.arena.expr(e),
+                        "${callee.text(c.src)}.new(${written})",
+                    )
+                    let fix: EngineFix = try c->engine_call_fix(edit, ret)
+                    c->engine_report_fix(callee.start, "struct-call", own message, own fix)
+                    return c->engine_err_expr()
+                }
+            }
+        }
+        let fix: String = try c->engine_made_by_fix(s)
+        c->engine_report(callee.start, "struct-call", own message, own fix)
+        return c->engine_err_expr()
+    }
+    let name: String = try c->engine_record_named(key)
+    let text: String = callee.text(c.src).clone()
+    let record: EngineRecordKey = engine_types_record(s)
+    let fix: EngineFix = try c->engine_positional_literal(e, text, record, args)
+    c->engine_report_fix(
+        callee.start,
+        "struct-call",
+        "`${name}` is a struct, which is made with a literal, not called",
+        own fix,
+    )
+    return c->engine_err_expr()
 }
 
 // zig: exprs.zig:boolOf
@@ -2968,8 +3213,44 @@ pub fn (c: mut Engine)->engine_empty_test(
 }
 
 // zig: exprs.zig:guardFix
-pub fn (c: mut Engine)->engine_guard_fix(_: ast::ExprRef, _: [2]String) String!BodyError {
-    return c->unported("zig:exprs.zig:guardFix")
+pub fn (c: mut Engine)->engine_guard_fix(e: ast::ExprRef, after: [2]String) String!BodyError {
+    let x: String = try c->engine_text(e)
+    let inner: ast::ExprRef = c.engine_past_own(e)
+    let tested: String = try c->engine_text(inner)
+    let path: EnginePath = try c->engine_path_of(e)
+    let p: EnginePath = try c.engine_path_narrowable(path)
+    let stands: bool
+    if p.local != null {
+        let binding: ?EngineBinding = c.rows.locals.rows[usize(p.local)].binding
+        stands = binding != null && binding.stands
+    } else {
+        stands = false
+    }
+    if p.local != null && !stands {
+        let note: ?EngineNote = try c->engine_narrowed_by(e)
+        if note != null {
+            let why: String = try c.engine_why_narrowed(note)
+            let leave: String = try c->engine_guard_leave(tested, EngineGuardLeave.NullValue)
+            return "${why}, which removes one level of `?`, and one is left: test it again, as in `if ${tested} == null { ${leave} }`, then ${after[0]}${x}${after[1]}"
+        }
+        let leave: String = try c->engine_guard_leave(tested, EngineGuardLeave.NullValue)
+        return "test it first, as in `if ${tested} == null { ${leave} }`, then ${after[0]}${x}${after[1]}"
+    }
+    let y: String = try c->engine_fresh_name()
+    let given: String
+    if c.engine_own_mark(e) != null {
+        given = "own ${y}"
+    } else {
+        given = y.clone()
+    }
+    let place: String
+    if stands || try c->engine_is_place_call(inner.strip_parens(c.file.arena)) {
+        place = "mut "
+    } else {
+        place = ""
+    }
+    let leave: String = try c->engine_guard_leave(y, EngineGuardLeave.NullValue)
+    return "bind it and test it first, as in `let ${y} = ${place}${x}`, then `if ${y} == null { ${leave} }`, then ${after[0]}${given}${after[1]}"
 }
 
 // zig: exprs.zig:receiverText
@@ -2991,24 +3272,81 @@ pub fn (c: mut Engine)->engine_default_side(e: ast::ExprRef) String!BodyError {
 }
 
 // zig: exprs.zig:guardLeave
-pub fn (c: mut Engine)->engine_guard_leave(_: String, _: EngineGuardLeave) String!BodyError {
-    return c->unported("zig:exprs.zig:guardLeave")
+pub fn (c: mut Engine)->engine_guard_leave(
+    subject: String,
+    failure: EngineGuardLeave,
+) String!BodyError {
+    if !c.input.scope.is_test_file {
+        return try c->engine_leave_word()
+    }
+    let reason: String
+    let fallback: String
+    match failure {
+        EngineGuardLeave.NullValue => {
+            reason = "is null"
+            fallback = "unexpected null"
+        }
+        EngineGuardLeave.ErrorValue => {
+            reason = "holds an error"
+            fallback = "unexpected error"
+        }
+        EngineGuardLeave.MissingError => {
+            reason = "has no error"
+            fallback = "expected an error"
+        }
+        EngineGuardLeave.ZeroValue => {
+            reason = "is zero"
+            fallback = "unexpected zero"
+        }
+    }
+    for ch in subject.bytes() {
+        let alnum: bool = (
+            (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+        )
+        if !alnum && ch != '_' && ch != '.' {
+            return "panic(\"${fallback}\")"
+        }
+    }
+    return "panic(\"${subject} ${reason}\")"
 }
 
 // zig: exprs.zig:leaveWord
 pub fn (c: mut Engine)->engine_leave_word() String!BodyError {
-    return c->unported("zig:exprs.zig:leaveWord")
+    if !c.input.fact_key.test_ || c.ctx.anon {
+        let result: EngineResultType = try c->signature_result(EngineSignature.Current)
+        if result.ret != null && c.ctx.iter_sig == null {
+            return "return …"
+        }
+    }
+    return "return"
 }
 
 // zig: exprs.zig:optionalUse
 pub fn (c: mut Engine)->engine_optional_use(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: String,
-    _: [2]String,
-    _: bool,
+    e: ast::ExprRef,
+    t: checked::Type,
+    so: String,
+    after: [2]String,
+    reads: bool,
 ) !BodyError {
-    return c->unported("zig:exprs.zig:optionalUse")
+    if try c->engine_not_narrowed(e, t) {
+        return
+    }
+    let other: String
+    if reads {
+        other = "or, for a value to use when it is null, assign a `let` in each block of an `if`"
+    } else {
+        let side: String = try c->engine_default_side(e)
+        other = "or give a default: `${side} ?? …`"
+    }
+    let x: String = try c->engine_text(e)
+    let guard: String = try c->engine_guard_fix(e, after)
+    c->engine_report(
+        c.file.arena.expr(e).start,
+        "optional-value",
+        "`${x}` is ${diag::an(c.engine_tn(t))}, which may be null, so ${so}",
+        "${guard}; ${other}",
+    )
 }
 
 // zig: exprs.zig:resultUse
@@ -3017,13 +3355,91 @@ pub fn (c: mut Engine)->engine_result_use(_: ast::ExprRef, _: checked::Type) !Bo
 }
 
 // zig: exprs.zig:resultGuard
-pub fn (c: mut Engine)->engine_result_guard(_: ast::ExprRef, _: checked::Type) String!BodyError {
-    return c->unported("zig:exprs.zig:resultGuard")
+pub fn (c: mut Engine)->engine_result_guard(e: ast::ExprRef, t: checked::Type) String!BodyError {
+    let x: String = try c->engine_text(e)
+    match c.file.arena.expr(e).kind {
+        ast::ExprKind.Spawn => {
+            return "write `try ${x}`, whose error leaves the function at the `}` and cancels the other tasks; or write the whole result to a place of its type, `${c.engine_tn(t)}`, declared above the block, and test its error after the `}`"
+        }
+        _ => {}
+    }
+    if try c->engine_holds_held_only(t.union_value()) {
+        return try c->engine_held_use(e, t)
+    }
+    let p: EnginePath = try c->engine_path_of(e)
+    let i: ?u32 = p.local
+    if i != null && p.fields.count == 0 {
+        let binding: ?String = try c->engine_try_at_binding(i)
+        if binding != null {
+            let l: EngineLocal = c.rows.locals.rows[usize(i)]
+            if !l.mutable && try c.engine_in_borrowed_place(e) {
+                let decl: ?ast::Local = l.bound_decl
+                if decl != null {
+                    let value: ?ast::ExprRef = decl.value
+                    if value != null && try c->engine_is_place_call(value) {
+                        let call: ?checked::Text = l.call
+                        if call == null {
+                            panic("missing bound call")
+                        }
+                        return "pass its error up and name the place writable where it is bound: `let ${x} = mut try ${String.over(c.out.text(call))}` on line ${l.line}"
+                    }
+                }
+            }
+            return "pass its error up where it is bound: ${binding}, after which `${x}` is the `${c.engine_tn(t.union_value())}`"
+        }
+    }
+    if i == null && c.engine_is_call(e.strip_parens(c.file.arena)) && try c->engine_try_applies(t) {
+        let y: String = try c->engine_fresh_name()
+        if try c->engine_is_place_call(e) {
+            let place: ?ast::ExprRef = try c->engine_place_around(e)
+            if place != null {
+                let replacement: String = c.engine_source(place).replace_all(x, y)
+                return "name the place on the line before, `let ${y} = mut try ${x}`, and write `${replacement}` here"
+            }
+        }
+        return "pass its error up: `let ${y} = try ${x}`, after which `${y}` is the `${c.engine_tn(t.union_value())}`"
+    }
+    if i != null {
+        let leave: String = try c->engine_result_leave(x, t)
+        return "test its error first, as in `if ${x}.error != null { ${leave} }`, after which `${x}` is the `${c.engine_tn(t.union_value())}`"
+    }
+    let y: String = try c->engine_fresh_name()
+    let leave: String = try c->engine_result_leave(y, t)
+    return "bind it and test its error first, as in `let ${y} = ${x}`, then `if ${y}.error != null { ${leave} }`, after which `${y}` is the `${c.engine_tn(t.union_value())}`"
 }
 
 // zig: exprs.zig:placeAround
-pub fn (c: mut Engine)->engine_place_around(_: ast::ExprRef) ?ast::ExprRef!BodyError {
-    return c->unported("zig:exprs.zig:placeAround")
+pub fn (c: mut Engine)->engine_place_around(e: ast::ExprRef) ?ast::ExprRef!BodyError {
+    if try c.engine_in_borrowed_place(e) {
+        return c.ctx.borrowed_place
+    }
+    if (c.input.fact_key.test_ && !c.ctx.anon) || !c.ctx.statement.returning {
+        return null
+    }
+    let result: EngineResultType = try c->signature_result(EngineSignature.Current)
+    if result.place == checked::ResultPlace.None {
+        return null
+    }
+    let value: ?ast::ExprRef = c.ctx.statement.value
+    if value == null {
+        return null
+    }
+    var place: ast::ExprRef = value.strip_parens(c.file.arena)
+    let inner: ast::ExprKind = c.file.arena.expr(place).kind
+    match inner {
+        ast::ExprKind.Try => place = inner.value.strip_parens(c.file.arena)
+        _ => {}
+    }
+    var at: ast::ExprRef = place
+    for at != e {
+        let k: ast::ExprKind = c.file.arena.expr(at).kind
+        match k {
+            ast::ExprKind.Field => at = k.object.strip_parens(c.file.arena)
+            ast::ExprKind.Index => at = k.object.strip_parens(c.file.arena)
+            _ => return null
+        }
+    }
+    return place
 }
 
 // zig: exprs.zig:noError
