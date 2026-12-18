@@ -21,6 +21,80 @@ fn call_scoped(row: checked::Boundary, ty: checked::ValueType) bool {
     )
 }
 
+// At a binding or field read the call frame supplies the requested type.
+// Ordinary addresses already travel as places. A nullable view needs a
+// read of the stored presence and payload address, not a detached copy.
+// zig: values.zig:borrowedArgumentType
+fn (w: mut BodyLowering)->borrowed_argument_type(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    input: checked::ValueType,
+) checked::ValueType!LowerFault {
+    let depth: usize = w.frames.len()
+    if depth == 0 {
+        return input
+    }
+    let parent: LowerFrame = w.frames.top()
+    let wrap: ?checked::OccId
+    let next: LowerFrame
+    match parent {
+        LowerFrame.OptionalSome => {
+            if depth < 2 {
+                return input
+            }
+            wrap = parent.occurrence
+            next = w.frames.items()[depth - 2]
+        }
+        _ => {
+            if !input.source.is_optional() {
+                return input
+            }
+            wrap = null
+            next = parent
+        }
+    }
+    match next {
+        LowerFrame.Call => {
+            let rows: []checked::Boundary = (
+                m.bodies
+                .fact_rows()
+                .boundaries_at(body.facts, next.call.site)
+            )
+            let row: checked::Boundary = rows[usize(next.next - 1)]
+            if row.adjustment != checked::Adjustment.Borrow || row.write_back || row.items != null {
+                return input
+            }
+            let operand: checked::ValueRow = try value_of(m.bodies, body, row.input)
+            let dest: checked::ValueType = try w.call_formal(m, next.call, row, operand.source)
+            if (
+                dest.source != operand.source
+                || (dest.mode != checked::Mode.ReadPlaceLeaf && dest.mode != checked::Mode.ReadView)
+                || !w->nullable_value(m, plan, dest)
+                || try w.copied_argument_type(m, row, dest) != null
+            ) {
+                return input
+            }
+            if wrap != null {
+                // A nullable injection forwards the borrowed payload itself.
+                // As for a direct place request, no tagged home is built.
+                let child = checked::OccId{ index: wrap.index + 1 }
+                if wrap != row.input || !try w.argument_place(m, body, child) {
+                    return input
+                }
+                w.frames->cut(depth - 1)
+                w.frames->push(LowerFrame.Forward{ site: wrap })
+                return checked::ValueType{ source: dest.source.item(), mode: dest.mode }
+            }
+            if !try w.argument_place(m, body, row.input) {
+                return input
+            }
+            return dest
+        }
+        _ => return input
+    }
+}
+
 // zig: translate.zig:argument
 fn (w: mut BodyLowering)->argument(
     m: checked::Module,
@@ -130,10 +204,6 @@ fn (w: mut BodyLowering)->transfer(
         }
         Layout.Lane => return try w->lane_of(layout.lane, v)
         Layout.Object => {
-            if from.source.is_optional() && w->nullable_value(m, plan, from) {
-                // An optional made from a nullable view copies its payload.
-                return try w->transfer_nullable(m, ty, layout, v)
-            }
             let home: ValueId = w->reserve(ty, layout)
             try w->install(m, ty, layout, home, v)
             return home

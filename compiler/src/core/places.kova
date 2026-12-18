@@ -68,6 +68,7 @@ fn needs_drop(m: checked::Module, plan: BodyPlan, ty: checked::ValueType) bool {
 
 // A record of plain data held in its own home: a declaration may adopt a
 // fresh one as its binding's cell.
+// zig: values.zig:plainObject
 fn plain_object(m: checked::Module, plan: BodyPlan, ty: checked::ValueType, layout: Layout) bool {
     if ty.mode != checked::Mode.Value && ty.mode != checked::Mode.Copy {
         return false
@@ -77,7 +78,15 @@ fn plain_object(m: checked::Module, plan: BodyPlan, ty: checked::ValueType, layo
         _ => return false
     }
     let decl: ?checked::TypeDecl = declaration(m, ty.source)
-    return decl != null && decl.slice == null && !needs_drop(m, plan, value_mode(ty))
+    // Descriptors, interfaces and imported records also occupy homes,
+    // but their checked shape is not a Kova object.
+    return (
+        decl != null
+        && decl.slice == null
+        && decl.interface_ == null
+        && decl.c_record == null
+        && !needs_drop(m, plan, value_mode(ty))
+    )
 }
 
 fn value_mode(t: checked::ValueType) checked::ValueType {
@@ -119,7 +128,15 @@ fn (w: mut BodyLowering)->reserve_binding_cells(
         }
         var cell = Cell{ stored: stored, layout: layout, .. }
         if !chooses_cell(m, body, plan, i, cell) {
-            cell.address = w->reserve(stored, layout)
+            let rows: checked::FactRows = m.bodies.fact_rows()
+            if (
+                w.graph.sanitizer != Sanitizer.None
+                && rows.storage_at(body.facts, checked::PlaceId{ index: i }) != null
+            ) {
+                cell.address = w->reserve_cell(stored, layout)
+            } else {
+                cell.address = w->reserve(stored, layout)
+            }
         }
         w.cells->push(cell)
     }
@@ -140,18 +157,8 @@ fn (w: mut BodyLowering)->reserve_binding_cells(
             return Form.Layout.unsupported()
         }
         if layout != cell.layout {
-            let extent: Extent = layout.extent()
-            let home: ValueId = w.graph->slot_address(
-                SlotRow{
-                    size: extent.size,
-                    alignment: extent.alignment,
-                    source: true,
-                    stored: cell.stored.source.word(),
-                    mode: mode_index(owner.mode),
-                    ..
-                },
-            )
-            w.cells[usize(i)].home = home
+            let owned = checked::ValueType{ source: cell.stored.source, mode: owner.mode }
+            w.cells[usize(i)].home = w->reserve_cell(owned, layout)
         }
     }
     try w->reserve_drop_flags(m, body, plan)
@@ -331,6 +338,17 @@ fn chooses_cell(m: checked::Module, body: Lowered, plan: BodyPlan, i: u32, cell:
         }
     }
     return false
+}
+
+// zig: translate.zig:reserveCell
+fn (w: mut BodyLowering)->reserve_cell(ty: checked::ValueType, layout: Layout) ValueId {
+    let address: ValueId = w->reserve(ty, layout)
+    // Graph.slotOf tracks source cells only in sanitized graphs. The slot
+    // just reserved is the one named by the new address.
+    if w.graph.sanitizer != Sanitizer.None {
+        w.graph.slots[w.graph.slots.len() - 1].source = true
+    }
+    return address
 }
 
 // A home for a value of `ty`.
@@ -794,8 +812,14 @@ fn (w: mut BodyLowering)->read_binding(
     if place {
         return Repr.Place{ address: try w->selected(i) }
     }
-    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-    if w.graph.snapshot_copies && try w->same_repr(m, plan, ty, cell.stored) {
+    let input = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let ty: checked::ValueType = try w->borrowed_argument_type(m, body, plan, input)
+    if (
+        w.graph.snapshot_copies
+        && plain_object(m, plan, value_mode(ty), layout)
+        && plain_snapshot(m, ty.source, layout.extent())
+        && try w->same_repr(m, plan, ty, cell.stored)
+    ) {
         return try w->snapshot(m, plan, ty, layout, source, true)
     }
     return try w->read_stored(m, plan, ty, cell.stored, source)
@@ -1054,11 +1078,12 @@ fn (w: mut BodyLowering)->field_read(
     if member == null {
         return LowerFault.BadPlan
     }
-    let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
+    let input = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let ty: checked::ValueType = try w->borrowed_argument_type(m, body, plan, input)
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if layout == null {
         return LowerFault.BadPlan
     }
-    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     let nullable: bool = nullable_layout(ty, layout)
     // A view of the field is its projected place; a nullable one tests the
     // stored presence first.
@@ -1484,6 +1509,7 @@ fn (w: mut BodyLowering)->install(
     try w->install_with_padding(m, ty, layout, home, v, Padding.Preserve)
 }
 
+// zig: values.zig:installWithPadding
 fn (w: mut BodyLowering)->install_with_padding(
     m: checked::Module,
     ty: checked::ValueType,
@@ -1525,6 +1551,12 @@ fn (w: mut BodyLowering)->install_with_padding(
                     }
                     w->zero_bytes(home, layout.extent())
                     return
+                }
+                Repr.Place => {
+                    if ty.source.is_optional() {
+                        try w->optional_of_nullable(m, ty, home, layout.extent(), v.address)
+                        return
+                    }
                 }
                 _ => {}
             }
@@ -1586,7 +1618,7 @@ fn (w: mut BodyLowering)->declare(
                 _ => {}
             }
         }
-        w.cells[usize(i)].address = w->reserve(cell.stored, cell.layout)
+        w.cells[usize(i)].address = w->reserve_cell(cell.stored, cell.layout)
     }
     try w->define(m, body, plan, row, i, input)
 }
