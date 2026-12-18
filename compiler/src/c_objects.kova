@@ -3,7 +3,10 @@
 import std
 import kova_selfhost::c_build
 import kova_selfhost::c_table
+import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::link
 import kova_selfhost::package
 
 // The single-package entry point uses the same slots as a dependency build.
@@ -23,6 +26,7 @@ pub fn compile_package_sources(
 // The first failing slot is the first in link order, not the first to finish.
 // This cold path runs serially; the order of objects and errors does not
 // depend on the compiler job schedule.
+// zig: driver/c_build.zig:sourceObjects
 pub fn compile_c_sources(
     build: package::Cbuild,
     packages: package::Packages,
@@ -30,17 +34,9 @@ pub fn compile_c_sources(
     objects: mut c_build::Objects,
     io: std::Io,
 ) c_build::BatchResult!c_build::CompileError {
-    let here: c_table::Target = c_build::host_target()
-    if (
-        here.os != c_table::Os.Linux
-        || here.arch != c_table::Arch.X8664
-        || flags.machine.len() != 0
-        || flags.cc.len() == 0
-    ) {
-        return c_build::CompileError.Unsupported
-    }
-    var sources = List<c_build::SourceJob>.new()
-    for source in build.sources {
+    let words: List<String> = flags.object_words(c_build::Flavor.Package)
+    var results = List<c_build::CompileResult>.new()
+    for i, source in build.sources {
         let pkg: ?package::Package = packages.get(u32(source.owner))
         if pkg == null || pkg.c_src == null {
             panic("C source without a package manifest")
@@ -49,34 +45,163 @@ pub fn compile_c_sources(
         if pkg.dep {
             job.shown = "${pkg.name}@${pkg.version}"
         }
-        sources->push(own job)
+        let result: c_build::CompileResult!c_build::CompileError = objects->one(words, job, io)
+        if result.error != null {
+            let problem: c_build::CompileError = result.error
+            if problem == c_build::CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
+                return c_build::BatchResult.Rejected{
+                    source: i,
+                    text: "error: there is no C compiler `${words[0]}`, to build the C sources `[c]` lists: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
+                }
+            }
+            return problem
+        }
+        results->push(own result)
     }
-    let words: List<String> = flags.object_words(c_build::Flavor.Package)
-    var result: c_build::BatchResult = try objects->compile(words, sources, io)
-    match result {
-        c_build::BatchResult.Made => {}
-        c_build::BatchResult.Rejected => {
-            let source: package::Csource = build.sources[result.source]
-            let pkg: ?package::Package = packages.get(u32(source.owner))
-            if pkg == null || pkg.c_src == null {
-                panic("C source without a package manifest")
+    // As in sourceObjects, every source has run before diagnostics are selected.
+    var made = List<c_build::CompiledObject>.new()
+    var diags = diag::DiagnosticList.capturing_lines()
+    var first: ?usize = null
+    for i, result in mut results {
+        let source: package::Csource = build.sources[i]
+        let pkg: ?package::Package = packages.get(u32(source.owner))
+        if pkg == null || pkg.c_src == null {
+            panic("C source without a package manifest")
+        }
+        match result {
+            c_build::CompileResult.Made => {
+                if !pkg.dep {
+                    var listed = List<String>.new()
+                    for item in pkg.c.sources {
+                        listed->push(item.value.clone())
+                    }
+                    var links = Set<String>.new()
+                    for path in result.object.inputs {
+                        let left: ?LeftOut = left_out(listed, source.dir, path, io)
+                        if left == null {
+                            continue
+                        }
+                        if left.link != null {
+                            if links.contains(left.link) {
+                                continue
+                            }
+                            links->add(left.link.clone())
+                        }
+                        let e: LeftOutError = left_out_error(
+                            "the C source `${source.path}`",
+                            source.path,
+                            left,
+                        )
+                        diags->add(pkg.c_src, source.at, "c-left-out", own e.message, own e.fix)
+                        first = first ?? i
+                    }
+                }
+                made->push(result.object.clone())
             }
-            let fix: String
-            if pkg.dep {
-                fix = "if the errors name a system header the C compiler doesn't find, install that library's development files; else the C is its author's: ${pkg.another_version()}"
-            } else {
-                fix = "correct the C at the lines above: a source is compiled in `kova.toml`'s directory, where it finds a header beside itself or by its path from there; if they name a system header the C compiler doesn't find, install that library's development files"
+            c_build::CompileResult.Rejected => {
+                let fix: String
+                if pkg.dep {
+                    fix = "if the errors name a system header the C compiler doesn't find, install that library's development files; else the C is its author's: ${pkg.another_version()}"
+                } else {
+                    fix = "correct the C at the lines above: a source is compiled in `kova.toml`'s directory, where it finds a header beside itself or by its path from there; if they name a system header the C compiler doesn't find, install that library's development files"
+                }
+                diags->add(
+                    pkg.c_src,
+                    source.at,
+                    "c-source",
+                    "the C source `${source.path}` doesn't compile: the C compiler's errors are above",
+                    own fix,
+                )
+                diags->render_captured(mut result.text)
+                return c_build::BatchResult.Rejected{ source: i, text: result.text.clone() }
             }
-            var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
-            diags->add(
-                pkg.c_src,
-                source.at,
-                "c-source",
-                "the C source `${source.path}` doesn't compile: the C compiler's errors are above",
-                own fix,
-            )
-            diags->render_captured(mut result.text)
         }
     }
-    return result
+    if first != null {
+        var text = ""
+        diags->render_captured(mut text)
+        return c_build::BatchResult.Rejected{ source: first, text: own text }
+    }
+    return c_build::BatchResult.Made{ objects: own made }
+}
+
+// zig: driver/c_build.zig:packageObjects
+fn package_objects(
+    origins: mut c_build::LinkOrigins,
+    m: checked::Module,
+    tables: []c_table::Table,
+    flags: c_build::Flags,
+    batch: mut c_build::Objects,
+    paths: mut List<String>,
+    io: std::Io,
+) link::ObjectNames!c_build::SystemLinkError {
+    let result: c_build::BatchResult!c_build::CompileError = compile_c_sources(
+        origins.c,
+        origins.packages,
+        flags,
+        mut batch,
+        io,
+    )
+    if result.error != null {
+        return result.error.link_error()
+    }
+    var report = ""
+    match result {
+        c_build::BatchResult.Made => {
+            for object in result.objects {
+                paths->push(object.path.clone())
+            }
+            let names: link::ObjectNames!c_build::SystemLinkError = batch->compile_sides(
+                flags,
+                m,
+                tables,
+                mut paths,
+                mut origins,
+                io,
+            )
+            if names.error == null {
+                return names
+            }
+            match names.error {
+                c_build::SystemLinkError.Diagnostic => report = names.error.text.clone()
+                _ => return names.error
+            }
+        }
+        c_build::BatchResult.Rejected => report = own result.text
+    }
+    if try other_target(batch, flags, io) {
+        let compiler: String = flags.cc.join(" ")
+        report = "error: the C compiler `${compiler}` builds for another kind of target than kova's, whose pointers are 64-bit and bytes little-endian: set `$CC` to a C compiler for such a target\n"
+    }
+    return c_build::SystemLinkError.Diagnostic{ text: own report }
+}
+
+// zig: driver/c_build.zig:otherTarget
+fn other_target(
+    batch: c_build::Objects,
+    flags: c_build::Flags,
+    io: std::Io,
+) bool!c_build::SystemLinkError {
+    let path = "${batch.dir}/target.check.c"
+    let wrote: !std::IoError = c_build::write_link_input(path, c_table::target_check(), io)
+    if wrote.error != null {
+        return c_build::SystemLinkError.File{ why: wrote.error }
+    }
+    var argv: List<String> = flags.object_words(c_build::Flavor.Package)
+    argv->append(["-E", own path])
+    let ran: host::RunResult!host::RunError = host::run_tool(
+        argv,
+        host::RunOptions{ env: batch.env.clone(), .. },
+        io,
+    )
+    if ran.error != null {
+        if ran.error == host::RunError.Interrupted {
+            return c_build::SystemLinkError.Tool{ why: ran.error }
+        }
+        return false
+    }
+    return (
+        ran.term != host::Term.Exited{ code: 0 }
+        && String.over(ran.stderr).contains(c_table::TARGET_MISMATCH)
+    )
 }

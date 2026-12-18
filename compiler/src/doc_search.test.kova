@@ -1,0 +1,246 @@
+import std
+import std::fs
+import kova_selfhost::parser
+import std::testing
+
+fn expect_search_tokens(text: String, expected: []String) {
+    var it = SearchTokens{ .. }
+    for want in expected {
+        let got: ?String = it->next(text)
+        testing::expect(got != null && got == want)
+    }
+    testing::expect(it->next(text) == null)
+}
+
+test "tokens split identifiers and preserve compounds and diagnostic slugs" {
+    expect_search_tokens(
+        "fs::FileReader->read_line HTTPServer.move-after-use []T ?T T!E ?Thing",
+        [
+            "fs",
+            "file_reader",
+            "file",
+            "reader",
+            "read_line",
+            "read",
+            "line",
+            "http_server",
+            "http",
+            "server",
+            "move-after-use",
+            "move",
+            "after",
+            "use",
+            "[]t",
+            "?t",
+            "t!e",
+            "thing",
+        ],
+    )
+}
+
+test "light suffix stemming retains the API spellings" {
+    expect_search_tokens(
+        "sorting sorted reading files String strings parsing writing encoding filtering iterating moved",
+        [
+            "sort",
+            "sort",
+            "read",
+            "file",
+            "string",
+            "string",
+            "parse",
+            "write",
+            "encode",
+            "filter",
+            "iterate",
+            "move",
+        ],
+    )
+}
+
+test "concept spellings agree with the tokenizer" {
+    for pair in SEARCH_CONCEPTS {
+        for terms in pair {
+            for word in terms.split(" ") {
+                var it = SearchTokens{ .. }
+                let got: ?String = it->next(word)
+                testing::expect(got != null && got == word)
+            }
+        }
+    }
+}
+
+fn search_test_doc(target: String, kind: String) SearchDocument {
+    return SearchDocument{
+        target: target.clone(),
+        kind: kind.clone(),
+        summary: "",
+        name: List<String>.from([target.clone()]),
+        ..
+    }
+}
+
+test "build-time tables round trip, rank names and coverage, and discount synonyms" {
+    var b = DocSearchBuilder{ .. }
+    b->add(search_test_doc("map", "struct"))
+    b->add(search_test_doc("dict", "struct"))
+    var payload: SearchDocument = search_test_doc("payload", "section")
+    payload.body->push("dict payload\ndict dict dict dict")
+    b->add(payload)
+    var encoded = List<u8>.new()
+    b->finish().write(mut encoded)
+    let ix: DocSearchIndex = DocSearchIndex.read(encoded)
+    let empty = DocSearchIndex{ .. }
+    let words: List<SearchHit> = ix.ranked(empty, "dict")
+    testing::expect(words[0].id == 1)
+    testing::expect(words[1].id == 0)
+    let both: List<SearchHit> = ix.ranked(empty, "dict payload")
+    testing::expect(both[0].id == 2)
+    let partial: List<SearchHit> = ix.ranked(empty, "dic")
+    testing::expect(partial.len() == 1)
+    testing::expect(partial[0].id == 1)
+}
+
+test "preview cutoff counts non-trailing lines and keeps the result list bounded" {
+    var b = DocSearchBuilder{ .. }
+    var body = ""
+    for _ in 0..<26 {
+        body->append("line\r\n")
+    }
+    var short: SearchDocument = search_test_doc("short", "section")
+    short.summary = "First line\nnot on results line"
+    short.preview = "\r\n${body[..<25 * 6]}\r\n"
+    b->add(short)
+    var long_doc: SearchDocument = search_test_doc("long", "section")
+    long_doc.preview = own body
+    b->add(long_doc)
+    for _ in 0..<15 {
+        b->add(search_test_doc("modulepath", "module"))
+    }
+    let ix: DocSearchIndex = b->finish()
+    let empty = DocSearchIndex{ .. }
+    var out = ""
+    testing::expect(ix.render_doc_search(empty, "short", DocSearchMode.Search, mut out))
+    testing::expect(out.contains("\n--- short ---\nline\r\n"))
+    testing::expect(out.count("line\r\n") + 1 == 25)
+    testing::expect(!out.contains("not on results line"))
+    out->clear()
+    testing::expect(ix.render_doc_search(empty, "long", DocSearchMode.Search, mut out))
+    testing::expect(!out.contains("\n--- "))
+    out->clear()
+    testing::expect(ix.render_doc_search(empty, "modulepath", DocSearchMode.Search, mut out))
+    testing::expect(out.count("\n") == SEARCH_MAX_HITS)
+}
+
+test "a document's score doesn't move with another document's text" {
+    var scores = [2][2]f32.filled([0, 0])
+    for i in 0..<2 {
+        var b = DocSearchBuilder{ .. }
+        b->add(search_test_doc("peek", "function"))
+        var json: SearchDocument = search_test_doc("json", "function")
+        json.body->push("json body json")
+        b->add(json)
+        var other: SearchDocument = search_test_doc("other", "section")
+        if i == 1 {
+            other.body = List<String>.filled(200, "unrelated prose")
+        }
+        b->add(other)
+        let hits: List<SearchHit> = b->finish().ranked(DocSearchIndex{ .. }, "json peek")
+        for id in 0..<2 {
+            for hit in hits {
+                if hit.id == id {
+                    scores[i][id] = hit.score
+                    break
+                }
+            }
+            testing::expect(scores[i][id] > 0)
+        }
+    }
+    testing::expect(scores[0] == scores[1])
+}
+
+test "miss output keeps builtin then local order on ties and only previews the first" {
+    var b = DocSearchBuilder{ .. }
+    for i in 0..<3 {
+        b->add(
+            SearchDocument{
+                target: "std::item${i}",
+                kind: "module",
+                summary: "summary",
+                preview: "body${i}",
+                name: List<String>.from(["item"]),
+                ..
+            },
+        )
+    }
+    let base: DocSearchIndex = b->finish()
+    for i in 0..<4 {
+        b->add(
+            SearchDocument{
+                target: "pkg:item${i}",
+                kind: "module",
+                summary: "summary",
+                preview: "local${i}",
+                name: List<String>.from(["item"]),
+                ..
+            },
+        )
+    }
+    let local: DocSearchIndex = b->finish()
+    var out = ""
+    testing::expect(base.render_doc_search(local, "item", DocSearchMode.Miss, mut out))
+    testing::expect(
+        out
+        == "\nsearch matches:\n1. std::item0  module  summary\n2. std::item1  module  summary\n3. std::item2  module  summary\n4. pkg:item0  module  summary\n5. pkg:item1  module  summary\n\n--- std::item0 ---\nbody0\n",
+    )
+    out->clear()
+    testing::expect(base.render_doc_search(local, "ITEM3", DocSearchMode.Search, mut out))
+    testing::expect(out == "1. pkg:item3  module  summary\n\n--- pkg:item3 ---\nlocal3\n")
+    out->clear()
+    testing::expect(!base.render_doc_search(local, "unknown", DocSearchMode.Miss, mut out))
+    testing::expect(out.len() == 0)
+}
+
+struct SearchFixture implements DocIndexInputs {
+    path: String,
+}
+
+fn (_: SearchFixture).build_search_index(_: std::Io) DocSearchIndex!std::IoError {
+    var b = DocSearchBuilder{ .. }
+    var topic: SearchDocument = search_test_doc("errors", "topic")
+    topic.aliases = List<String>.from(["exception", "panic"])
+    b->add(topic)
+    var symbol: SearchDocument = search_test_doc("String.len", "function")
+    symbol.aliases = api_aliases(symbol.target)
+    b->add(symbol)
+    return b->finish()
+}
+
+fn (fixture: SearchFixture).make_std_index(io: std::Io) List<?parser::Entry>!std::IoError {
+    var file = try fs::FileReader.open(fixture.path, io)
+    let blob: String = try file->read_all(4096, io)
+    let base: DocSearchIndex = DocSearchIndex.read(blob)
+    let local = DocSearchIndex{ .. }
+    testing::expect(base.ranked(local, "panic#")[0].target_match == SEARCH_ALIAS)
+    testing::expect(base.ranked(local, "panic")[0].target_match == SEARCH_NONE)
+    testing::expect(base.ranked(local, "String.is_empty")[0].id == 1)
+    testing::expect(base.ranked(local, "std::STRING.len")[0].target_match == SEARCH_LITERAL)
+    return List<?parser::Entry>.from([null])
+}
+
+test "the generator writes searchable tables before the std file index" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let fixture = SearchFixture{ path: "${root}/search" }
+    let path: String = "${root}/std"
+    try generate_doc_indexes(["index", fixture.path.clone(), path.clone()], fixture, io)
+    var file = try fs::FileReader.open(path, io)
+    let bytes: String = try file->read_all(1024, io)
+    testing::expect(bytes == "\x01\x00\x00\x00\xff\xff\xff\xff")
+    try fs::remove_tree(root, io)
+}
+
+test "inverse document frequency rounds like a single-precision logarithm" {
+    // Both round one unit lower if evaluated with a double-precision log.
+    testing::expect(f32.to_bits(search_idf(3, 2)) == 0x3ef0a452)
+    testing::expect(f32.to_bits(search_idf(1680, 81)) == 0x4041b2da)
+}

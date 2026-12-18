@@ -70,6 +70,9 @@ pub fn (batch: mut Objects)->compile_sides(
             host::RunOptions{ cwd: batch.dir.clone(), env: batch.env.clone(), .. },
             io,
         )
+        if ran.error == host::RunError.System{ errno: 2 } {
+            break
+        }
         if ran.error != null {
             return SystemLinkError.Tool{ why: ran.error }
         }
@@ -79,6 +82,22 @@ pub fn (batch: mut Objects)->compile_sides(
         }
     }
     let ns: Namespace = (own reserved).finish()
+    try batch->check_sides(words, m, tables, files, ns, mut paths, mut origins, io)
+    return ns.object_names()
+}
+
+// zig: driver/c_build.zig:checkSides
+fn (batch: mut Objects)->check_sides(
+    words: []String,
+    m: checked::Module,
+    tables: []c_table::Table,
+    files: []String,
+    ns: Namespace,
+    paths: mut List<String>,
+    origins: mut LinkOrigins,
+    io: std::Io,
+) !SystemLinkError {
+    let headers: []checked::HeaderUse = m.header_rows()
     try origins.check_header_definitions(m, tables)
     var report = ""
     var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
@@ -89,7 +108,7 @@ pub fn (batch: mut Objects)->compile_sides(
         let name: String = side_file_name(shown)
         let directory: String = path::dirname(file)
         let linked: !std::IoError = fs::symlink(directory, "${batch.dir}/${name}.include", io)
-        if linked.error != null {
+        if linked.error != null && linked.error != std::IoError.AlreadyExists {
             return SystemLinkError.File{ why: linked.error }
         }
         let include: String = side_include(shown, file)
@@ -97,6 +116,11 @@ pub fn (batch: mut Objects)->compile_sides(
         try put_side("${batch.dir}/${name}", side.text, io)
         let job = SourceJob{ dir: batch.dir.clone(), path: name.clone(), generated: true, .. }
         let made: CompileResult!CompileError = batch->one(words, job, io)
+        if made.error == CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
+            return SystemLinkError.Diagnostic{
+                text: "error: there is no C compiler `${words[0]}`, to build the C side code: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
+            }
+        }
         if made.error != null {
             return made.error.link_error()
         }
@@ -127,7 +151,6 @@ pub fn (batch: mut Objects)->compile_sides(
         diag::count(mut report, diags.items)
         return SystemLinkError.Diagnostic{ text: own report }
     }
-    return ns.object_names()
 }
 
 pub fn (error: CompileError).link_error() SystemLinkError {

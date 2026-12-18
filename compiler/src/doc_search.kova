@@ -1,0 +1,1199 @@
+//! Ranked documentation search over built-in and local documents.
+
+import std
+import std::ascii
+import std::fs
+import std::math
+import std::mem
+import kova_selfhost::parser
+
+pub enum DocSearchMode implements std::Equality {
+    Search,
+    Miss,
+}
+
+pub struct SearchDocument {
+    pub target: String,
+    pub kind: String,
+    pub summary: String,
+    pub preview: String = "",
+    pub aliases: List<String> = List<String>.new(),
+    pub lead: String = "",
+    pub recipe: bool = false,
+    pub name: List<String>,
+    pub name_key: String = "",
+    pub context: List<String> = List<String>.new(),
+    pub body: List<String> = List<String>.new(),
+}
+
+// zig: src/driver/doc_search.zig:firstLine
+fn search_first_line(text: String) String in text {
+    var end: usize = 0
+    for end < text.len() && text[end] != '\r' && text[end] != '\n' {
+        end += 1
+    }
+    return doc_trim(text[..<end])
+}
+
+fn search_trim(text: String) String in text {
+    var begin: usize = 0
+    var end: usize = text.len()
+    for begin < end && " \t\r\n".bytes().contains(text[begin]) {
+        begin += 1
+    }
+    for end > begin && " \t\r\n".bytes().contains(text[end - 1]) {
+        end -= 1
+    }
+    return text[begin..<end]
+}
+
+struct SearchTokens {
+    pos: usize = 0,
+    parts: usize = 0,
+    compound: bool = false,
+}
+
+fn search_alnum(c: u8) bool {
+    return ascii::is_letter(c) || ascii::is_digit(c)
+}
+
+// Yield the compound first, then its parts. Hyphens survive in diagnostic codes.
+// zig: src/driver/doc_search.zig:next
+fn (it: mut SearchTokens)->next(text: String) ?String {
+    for {
+        it.compound = false
+        if it.parts != 0 {
+            let p: String = text[(it.pos - it.parts)..<it.pos]
+            var end: usize = 1
+            for end < p.len() && search_alnum(p[end]) && !camel_boundary(p, end) {
+                end += 1
+            }
+            var tail: usize = end
+            for tail < p.len() && (p[tail] == '_' || p[tail] == '-') {
+                tail += 1
+            }
+            it.parts = p.len() - tail
+            let word: ?String = search_lower(p[..<end])
+            if word != null && search_useful(word) {
+                return search_stem(word)
+            }
+            continue
+        }
+        for it.pos < text.len() {
+            let rest: String = text[it.pos..]
+            for form in ["[]t", "?t", "t!e"] {
+                if rest.len() < form.len() || !ascii::equal_ignore_case(rest[..<form.len()], form) {
+                    continue
+                }
+                if (
+                    rest.len() > form.len()
+                    && (search_alnum(rest[form.len()]) || rest[form.len()] == '_')
+                ) {
+                    continue
+                }
+                it.pos += form.len()
+                return form.clone()
+            }
+            if search_alnum(rest[0]) {
+                break
+            }
+            it.pos += 1
+        }
+        if it.pos == text.len() {
+            return null
+        }
+        let begin: usize = it.pos
+        it.pos += 1
+        for it.pos < text.len() {
+            let c: u8 = text[it.pos]
+            if (
+                !search_alnum(c)
+                && !(
+                    (c == '_' || c == '-')
+                    && it.pos + 1 < text.len()
+                    && search_alnum(text[it.pos + 1])
+                )
+            ) {
+                break
+            }
+            it.pos += 1
+        }
+        let raw: String = text[begin..<it.pos]
+        var buf = ""
+        var overflow = false
+        for i, c in raw.bytes() {
+            if i != 0 && camel_boundary(raw, i) {
+                if buf.len() == 128 {
+                    overflow = true
+                    break
+                }
+                buf->append("_")
+                it.compound = true
+            }
+            if buf.len() == 128 {
+                overflow = true
+                break
+            }
+            var lower: u8 = c
+            if c >= 'A' && c <= 'Z' {
+                lower += 32
+            }
+            buf->push(lower)
+            if c == '_' || c == '-' {
+                it.compound = true
+            }
+        }
+        if !overflow {
+            if it.compound {
+                it.parts = raw.len()
+                return buf
+            }
+            if search_useful(buf) {
+                return search_stem(buf)
+            }
+        }
+    }
+}
+
+// zig: src/driver/doc_search.zig:lower
+fn search_lower(raw: String) ?String {
+    if raw.len() > 128 {
+        return null
+    }
+    return ascii::lower(raw)
+}
+
+// zig: src/driver/doc_search.zig:camelBoundary
+fn camel_boundary(raw: String, i: usize) bool {
+    return (
+        raw[i] >= 'A'
+        && raw[i] <= 'Z'
+        && (
+            (raw[i - 1] >= 'a' && raw[i - 1] <= 'z')
+            || (
+                raw[i - 1] >= 'A'
+                && raw[i - 1] <= 'Z'
+                && i + 1 < raw.len()
+                && raw[i + 1] >= 'a'
+                && raw[i + 1] <= 'z'
+            )
+        )
+    )
+}
+
+// zig: src/driver/doc_search.zig:useful
+fn search_useful(word: String) bool {
+    if word.len() == 1 {
+        return word[0] == 'c'
+    }
+    for stop in [
+        "a",
+        "an",
+        "and",
+        "are",
+        "be",
+        "can",
+        "do",
+        "from",
+        "how",
+        "is",
+        "it",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "this",
+        "to",
+        "was",
+        "what",
+        "when",
+        "where",
+        "which",
+        "with",
+        "you",
+    ] {
+        if word == stop {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: src/driver/doc_search.zig:stem
+fn search_stem(word: String) String {
+    let restore_e: [_]String = [
+        "clon",
+        "creat",
+        "decod",
+        "declar",
+        "elaps",
+        "encod",
+        "includ",
+        "iterat",
+        "mov",
+        "pars",
+        "replac",
+        "requir",
+        "revers",
+        "serializ",
+        "deserializ",
+        "slic",
+        "truncat",
+        "us",
+        "writ",
+    ]
+    if word.ends_with("string") {
+        return word.clone()
+    }
+    for suffix in ["ing", "ed"] {
+        if word.len() < suffix.len() + 2 || !word.ends_with(suffix) {
+            continue
+        }
+        let base: String = word[..<(word.len() - suffix.len())]
+        for verb in restore_e {
+            if base == verb {
+                return "${base}e"
+            }
+        }
+        if base.len() < 3 {
+            break
+        }
+        let last: u8 = base[base.len() - 1]
+        if base.len() > 3 && last == base[base.len() - 2] && "bdgmnprt".bytes().contains(last) {
+            return base[..<(base.len() - 1)].clone()
+        }
+        return base.clone()
+    }
+    if word.len() > 4 && word.ends_with("ies") {
+        return "${word[..<word.len() - 3]}y"
+    }
+    if (
+        word.len() > 3
+        && word[word.len() - 1] == 's'
+        && !"siu".bytes().contains(word[word.len() - 2])
+    ) {
+        for suffix in ["ches", "shes", "sses", "xes", "zzes"] {
+            if word.ends_with(suffix) {
+                return word[..<(word.len() - 2)].clone()
+            }
+        }
+        return word[..<(word.len() - 1)].clone()
+    }
+    return word.clone()
+}
+
+// Expand one hop only. These spellings are the tokenizer's output.
+const SEARCH_CONCEPTS: [64][2]String = [
+    ["array vec vector array_list arraylist deque", "[]t slice list"],
+    ["dict hashmap hash_map hashtable hash_table dictionary object unordered_map btree_map", "map"],
+    ["hashset hash_set unordered_set btree_set", "set"],
+    [
+        "bisect bisect_left bisect_right lower_bound upper_bound bsearch partition_point search_sorted",
+        "binary_search",
+    ],
+    ["sort_by_key sort_unstable sort_unstable_by stable_sort qsort", "sort"],
+    ["heapq priority_queue binary_heap heapify heappush heappop extract_min", "min_heap max_heap"],
+    ["popleft appendleft unshift push_front pop_front add_first", "pop_first list"],
+    ["retain remove_if delete_func erase_if remove_all", "keep_where filter"],
+    ["contains_key has_key include", "contain"],
+    ["length", "len"],
+    ["with_capacity extend_from_slice append_slice", "reserve append"],
+    ["rev", "reverse"],
+    [
+        "async await future promise errgroup waitgroup wait_group join_set join_handle",
+        "taskgroup spawn concurrency",
+    ],
+    ["goroutine thread concurrent", "taskgroup spawn channel concurrency"],
+    ["mpsc spsc oneshot recv try_recv", "channel sender receiver receive"],
+    [
+        "rwlock rw_lock rw_mutex lock_guard read_lock write_lock sync atomic",
+        "mutex read_write_mutex lock",
+    ],
+    ["context_cancel cancellation_token abort_controller abort_signal", "stop cancel deadline"],
+    ["exception throw catch result unwrap except rescue raise", "error t!e try panic"],
+    ["null nil none option nullable maybe some is_some is_none", "optional ?t"],
+    ["trait protocol typeclass type_class concept", "interface constraint"],
+    ["ref reference lifetime borrow", "view mut ownership"],
+    ["use-after-move", "move"],
+    ["copy gc", "own clone ownership"],
+    ["drop defer finally destructor raii", "cleanup hold"],
+    ["box rc arc pin arena unique_ptr shared_ptr slotmap slot_map", "indirect handle_map"],
+    ["println printf fmt put console_log", "stdout_print stdout print format"],
+    ["eprintln eprint eprintf", "stderr_print stderr print"],
+    ["format_args sprintf fmt_sprintf", "format interpolation"],
+    ["read_dir ls walkdir walk_dir listdir scandir", "readdir walk fs"],
+    ["glob fnmatch", "path_matches"],
+    [
+        "filereader read_file readfile read_to_string open_file openfile fopen slurp read_text",
+        "file_reader read_all read_line",
+    ],
+    ["exactly readfull read_full", "exact read_exact"],
+    ["write_file writefile write_all atomic_write atomicfile", "file_writer file_draft"],
+    ["makedir mkdirall mkdir_all", "mkdir"],
+    ["rmdir unlink rmtree remove_all", "remove remove_tree"],
+    ["symlink_metadata", "lstat"],
+    ["pread pwrite truncate ftruncate seek", "random_access_file read_at write_at"],
+    ["chtime utime utimensat futimen set_modified set_time touch", "set_mtime mtime"],
+    ["fsync fdatasync sync_all sync_data fullfsync durable", "sync sync_dir"],
+    ["filepath pathbuf path_buf basename dirname filepath_join normpath", "path join base parent"],
+    [
+        "json marshal unmarshal encode decode stringify json_parse json_stringify dump load",
+        "serialize deserialize serde",
+    ],
+    ["hexlify unhexlify fromhex encode_to_string decode_string", "hex encode decode"],
+    [
+        "b64encode b64decode atob btoa urlsafe_b64encode urlsafe_b64decode raw_url_encoding",
+        "base64 encode decode",
+    ],
+    ["b32encode b32decode", "base32 encode decode"],
+    ["regex regexp split substr substring split_once", "cut index_of string"],
+    ["strip lstrip rstrip", "trim trim_start trim_end"],
+    [
+        "strip_prefix cut_prefix removeprefix strip_suffix cut_suffix removesuffix",
+        "trim_prefix trim_suffix",
+    ],
+    ["startswith endswith has_prefix has_suffix", "starts_with ends_with"],
+    [
+        "tolower toupper to_lowercase to_uppercase casefold equalfold",
+        "lower upper fold unicode ascii",
+    ],
+    [
+        "grapheme wcwidth wcswidth displaywidth display_width stringwidth string_width runewidth column",
+        "width truncate grapheme unicode",
+    ],
+    ["subprocess exec popen shell fork execve", "process command"],
+    ["exit exit_status exit_code", "main"],
+    ["argv cli argparse getopt clap flagset", "flag env arg"],
+    ["getenv environ environ_map user_home_dir homedir", "env home"],
+    [
+        "server router route fetch request tls serve_http listen_and_serve http_client",
+        "http route client",
+    ],
+    ["listen accept dial socket tcp_stream tcp_listener", "tcp net"],
+    ["ssl openssl open_ssl tls_config root_ca", "tls client_config"],
+    ["unsafe ffi extern pointer cstr cstring c_string", "c-abi ptr export c_string"],
+    ["monotonic perf_counter steady_clock elapse", "instant time"],
+    ["datetime timestamp unix_time system_time wall_clock", "calendar time"],
+    ["sleep_for time_after usleep nanosleep", "sleep duration"],
+    ["os_rng getrandom arc4random secure_random random_bytes", "secret byte random"],
+    ["thread_rng randrange randint intn", "random below predictable_generator"],
+    ["assert_eq unittest test_case pytest mock fake", "test expect world"],
+]
+
+// zig: src/driver/doc_search.zig:hasTerm
+fn search_has_term(words: String, term: String) bool {
+    for word in words.split(" ") {
+        if word == term {
+            return true
+        }
+    }
+    return false
+}
+
+// The generator and reader may target different machines. The four tables
+// have no padding and every integer has the same little-endian encoding.
+// zig: src/driver/doc_search.zig:encode
+fn encode_search_int(n: usize) [4]u8 {
+    return u32.to_little_endian(u32(n))
+}
+
+// zig: src/driver/doc_search.zig:decode
+fn decode_search_int(bytes: []u8) usize {
+    return usize(u32.from_little_endian(bytes[..<4]))
+}
+
+struct SearchRange {
+    offset: u32,
+    len: u32,
+}
+
+// zig: src/driver/doc_search.zig:init
+fn SearchRange.init(offset: usize, len: usize) SearchRange {
+    return SearchRange{ offset: u32(offset), len: u32(len) }
+}
+
+// zig: src/driver/doc_search.zig:get
+fn (r: SearchRange).get<T>(items: []T) []T in items {
+    return items[usize(r.offset)..][..<usize(r.len)]
+}
+
+fn (r: SearchRange).text(ix: DocSearchIndex) String in ix {
+    return String.over(r.get(ix.text.bytes()))
+}
+
+struct SearchRow {
+    target: SearchRange,
+    aliases: SearchRange,
+    lead: SearchRange,
+    name_key: SearchRange,
+    kind: SearchRange,
+    summary: SearchRange,
+    preview: SearchRange,
+    body_len: u32,
+    recipe: bool,
+}
+
+struct SearchTerm {
+    word: SearchRange,
+    postings: SearchRange,
+}
+
+struct SearchPosting {
+    doc: u32,
+    counts: [4]u8,
+}
+
+pub struct DocSearchIndex {
+    rows: List<SearchRow> = List<SearchRow>.new(),
+    text: String = "",
+    terms: List<SearchTerm> = List<SearchTerm>.new(),
+    postings: List<SearchPosting> = List<SearchPosting>.new(),
+}
+
+fn (r: SearchRange).write(out: mut List<u8>) {
+    out->append(encode_search_int(usize(r.offset)))
+    out->append(encode_search_int(usize(r.len)))
+}
+
+// zig: src/driver/doc_search.zig:write
+pub fn (ix: DocSearchIndex).write(out: mut List<u8>) {
+    out->append(encode_search_int(ix.rows.len()))
+    for row in ix.rows {
+        row.target.write(mut out)
+        row.aliases.write(mut out)
+        row.lead.write(mut out)
+        row.name_key.write(mut out)
+        row.kind.write(mut out)
+        row.summary.write(mut out)
+        row.preview.write(mut out)
+        out->append(encode_search_int(usize(row.body_len)))
+        let flag: u8
+        if row.recipe {
+            flag = 1
+        } else {
+            flag = 0
+        }
+        out->push(flag)
+    }
+    out->append(encode_search_int(ix.text.len()))
+    out->append(ix.text.bytes().clone())
+    out->append(encode_search_int(ix.terms.len()))
+    for term in ix.terms {
+        term.word.write(mut out)
+        term.postings.write(mut out)
+    }
+    out->append(encode_search_int(ix.postings.len()))
+    for p in ix.postings {
+        out->append(encode_search_int(usize(p.doc)))
+        out->append(p.counts)
+    }
+}
+
+fn SearchRange.read(bytes: []u8) SearchRange {
+    return SearchRange.init(decode_search_int(bytes), decode_search_int(bytes[4..]))
+}
+
+// Only for the trusted blob from the same build.
+// zig: src/driver/doc_search.zig:read
+pub fn DocSearchIndex.read(bytes: []u8) DocSearchIndex {
+    var at: usize = 0
+    var ix = DocSearchIndex{ .. }
+    let rows: []u8 = take_search_table(bytes, mut at, 61)
+    for i in 0..<(rows.len() / 61) {
+        let r: []u8 = rows[(i * 61)..]
+        ix.rows->push(
+            SearchRow{
+                target: SearchRange.read(r),
+                aliases: SearchRange.read(r[8..]),
+                lead: SearchRange.read(r[16..]),
+                name_key: SearchRange.read(r[24..]),
+                kind: SearchRange.read(r[32..]),
+                summary: SearchRange.read(r[40..]),
+                preview: SearchRange.read(r[48..]),
+                body_len: u32(decode_search_int(r[56..])),
+                recipe: r[60] != 0,
+            },
+        )
+    }
+    ix.text = String.over(take_search_table(bytes, mut at, 1)).clone()
+    let terms: []u8 = take_search_table(bytes, mut at, 16)
+    for i in 0..<(terms.len() / 16) {
+        let t: []u8 = terms[(i * 16)..]
+        ix.terms->push(SearchTerm{ word: SearchRange.read(t), postings: SearchRange.read(t[8..]) })
+    }
+    let postings: []u8 = take_search_table(bytes, mut at, 8)
+    for i in 0..<(postings.len() / 8) {
+        let p: []u8 = postings[(i * 8)..]
+        ix.postings->push(
+            SearchPosting{ doc: u32(decode_search_int(p)), counts: [p[4], p[5], p[6], p[7]] },
+        )
+    }
+    return ix
+}
+
+// zig: src/driver/doc_search.zig:lowerBound
+fn (ix: DocSearchIndex).lower_bound(word: String) usize {
+    var lo: usize = 0
+    var hi: usize = ix.terms.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if ix.terms[mid].word.text(ix) < word {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// zig: src/driver/doc_search.zig:find
+fn (ix: DocSearchIndex).find(word: String) SearchRange {
+    let at: usize = ix.lower_bound(word)
+    if at == ix.terms.len() || word != ix.terms[at].word.text(ix) {
+        return SearchRange.init(0, 0)
+    }
+    return ix.terms[at].postings
+}
+
+// zig: src/driver/doc_search.zig:takeTable
+fn take_search_table(bytes: []u8, at: mut usize, width: usize) []u8 in bytes {
+    let begin: usize = at + 4
+    at.* = begin + decode_search_int(bytes[at..]) * width
+    return bytes[begin..<at]
+}
+
+pub struct DocSearchBuilder {
+    index: DocSearchIndex = DocSearchIndex{ .. },
+    inverted: Map<String, List<SearchPosting>> = Map<String, List<SearchPosting>>.new(),
+    counts: Map<String, [4]u8> = Map<String, [4]u8>.new(),
+}
+
+// zig: src/driver/doc_search.zig:add
+pub fn (b: mut DocSearchBuilder)->add(doc: SearchDocument) {
+    var body_len: usize = 0
+    let lead: String = search_first_line(doc.lead)
+    b.counts->clear()
+    for f in 0..<4 {
+        let n: usize
+        if f == 0 {
+            n = doc.name.len()
+        } else if f == 1 {
+            n = doc.context.len()
+        } else if f == 2 {
+            n = doc.body.len()
+        } else {
+            n = 1
+        }
+        for i in 0..<n {
+            let part: String
+            if f == 0 {
+                part = doc.name[i]
+            } else if f == 1 {
+                part = doc.context[i]
+            } else if f == 2 {
+                part = doc.body[i]
+            } else {
+                part = lead
+            }
+            var it = SearchTokens{ .. }
+            for {
+                let word: ?String = it->next(part)
+                if word == null {
+                    break
+                }
+                if f == 2 {
+                    body_len += 1
+                }
+                b->count_term(word, f)
+            }
+        }
+    }
+    var key = SearchTokens{ .. }
+    let first: ?String = key->next(doc.name_key)
+    let name_key: String
+    if first != null && key.compound {
+        name_key = first.clone()
+    } else {
+        name_key = ""
+    }
+    if name_key.len() != 0 {
+        b->count_term(name_key, 0)
+    }
+    let id: u32 = u32(b.index.rows.len())
+    for pair in b.counts.entries() {
+        b.inverted->at(pair.key)->push(SearchPosting{ doc: id, counts: pair.value })
+    }
+    let preview: String = search_trim(doc.preview)
+    let target: SearchRange = b->store(doc.target)
+    let names: []String = doc.aliases
+    let aliases: SearchRange = b->store(names.join("\x00"))
+    let kind: SearchRange = b->store(doc.kind)
+    let summary: SearchRange = b->store(search_first_line(doc.summary))
+    let lead_range: SearchRange = b->store(lead)
+    let key_range: SearchRange = b->store(name_key)
+    let keep: usize
+    if preview.count("\n") < 25 {
+        keep = preview.len()
+    } else {
+        keep = 0
+    }
+    let preview_range: SearchRange = b->store(preview[..<keep])
+    b.index.rows->push(
+        SearchRow{
+            target: target,
+            aliases: aliases,
+            lead: lead_range,
+            name_key: key_range,
+            kind: kind,
+            summary: summary,
+            preview: preview_range,
+            body_len: u32(body_len),
+            recipe: doc.recipe,
+        },
+    )
+}
+
+// zig: src/driver/doc_search.zig:countTerm
+fn (b: mut DocSearchBuilder)->count_term(word: String, field: usize) {
+    if !b.inverted.contains(word) {
+        b.inverted->put(word.clone(), List<SearchPosting>.new())
+    }
+    if !b.counts.contains(word) {
+        b.counts->put(word.clone(), [0, 0, 0, 0])
+    }
+    if b.counts.at(word)[field] < 255 {
+        b.counts->at(word)[field] += 1
+    }
+}
+
+// zig: src/driver/doc_search.zig:store
+fn (b: mut DocSearchBuilder)->store(text: String) SearchRange {
+    let span: SearchRange = SearchRange.init(b.index.text.len(), text.len())
+    b.index.text->append(text)
+    return span
+}
+
+// zig: src/driver/doc_search.zig:lt
+fn search_word_before(a: String, b: String) bool {
+    return a < b
+}
+
+// zig: src/driver/doc_search.zig:finish
+pub fn (b: mut DocSearchBuilder)->finish() DocSearchIndex {
+    var words = List<String>.new()
+    for pair in b.inverted.entries() {
+        words->push(pair.key.clone())
+    }
+    words->sort_by(search_word_before)
+    for word in words {
+        let span: SearchRange = b->store(word)
+        let postings: List<SearchPosting> = b.inverted.at(word)
+        b.index.terms->push(
+            SearchTerm{
+                word: span,
+                postings: SearchRange.init(b.index.postings.len(), postings.len()),
+            },
+        )
+        for p in postings {
+            b.index.postings->push(p)
+        }
+    }
+    b.inverted->clear()
+    return mem::replace(mut b.index, DocSearchIndex{ .. })
+}
+
+struct SearchScore {
+    value: f32 = 0,
+    coverage: usize = 0,
+}
+
+// Target and final-name matches both order literal above alias above none.
+const SEARCH_NONE: u8 = 0
+const SEARCH_ALIAS: u8 = 1
+const SEARCH_LITERAL: u8 = 2
+const SEARCH_MAX_HITS: usize = 10
+
+struct SearchHit {
+    id: usize,
+    score: f32,
+    target_match: u8,
+    name_match: u8,
+}
+
+// zig: src/driver/doc_search.zig:outranks
+fn (a: SearchHit).outranks(b: SearchHit) bool {
+    if a.target_match != b.target_match {
+        return a.target_match > b.target_match
+    }
+    if a.name_match != b.name_match {
+        return a.name_match > b.name_match
+    }
+    return a.score > b.score
+}
+
+// zig: src/driver/doc_search.zig:exactTarget
+fn exact_search_target(query: String, ix: DocSearchIndex, row: SearchRow, builtin: bool) bool {
+    let target: String = row.target.text(ix)
+    if ascii::equal_ignore_case(query, target) {
+        return true
+    }
+    if !builtin {
+        return target.starts_with("pkg:") && ascii::equal_ignore_case(query, target[4..])
+    }
+    if target.starts_with("std::") {
+        return ascii::equal_ignore_case(query, target[5..])
+    }
+    if query.len() != target.len() + 5 || !ascii::equal_ignore_case(query[..<5], "std::") {
+        return false
+    }
+    let kind: String = row.kind.text(ix)
+    if kind == "topic" || kind == "section" {
+        return false
+    }
+    return ascii::equal_ignore_case(query[5..], target)
+}
+
+// zig: src/driver/doc_search.zig:matchTarget
+fn match_search_target(query: String, ix: DocSearchIndex, row: SearchRow, builtin: bool) u8 {
+    let topic: bool = row.kind.text(ix) == "topic"
+    let empty_fragment: bool = topic && query.ends_with("#")
+    let key: String
+    if empty_fragment {
+        key = query[..<(query.len() - 1)]
+    } else {
+        key = query
+    }
+    if exact_search_target(key, ix, row, builtin) {
+        return SEARCH_LITERAL
+    }
+    if topic && !empty_fragment {
+        return SEARCH_NONE
+    }
+    for alias in row.aliases.text(ix).split("\x00") {
+        if alias.len() != 0 && ascii::equal_ignore_case(key, alias) {
+            return SEARCH_ALIAS
+        }
+    }
+    return SEARCH_NONE
+}
+
+// zig: src/driver/doc_search.zig:apiAliases
+pub fn api_aliases(target: String) List<String> {
+    for pair in [
+        ["String.len", "String.is_empty"],
+        ["fs::Stat", "fs::Metadata"],
+        ["net::ReadHalf", "net::Reader"],
+        ["net::WriteHalf", "net::Writer"],
+    ] {
+        if target == pair[0] {
+            return List<String>.from([pair[1].clone()])
+        }
+    }
+    return List<String>.new()
+}
+
+// zig: src/driver/doc_search.zig:hasPhrase
+fn search_has_phrase(lead: String, query: String) bool {
+    var begin: usize = 0
+    for begin + query.len() <= lead.len() {
+        let end: usize = begin + query.len()
+        if (
+            ascii::equal_ignore_case(lead[begin..<end], query)
+            && (begin == 0 || !search_alnum(lead[begin - 1]))
+            && (end == lead.len() || !search_alnum(lead[end]))
+        ) {
+            return true
+        }
+        begin += 1
+    }
+    return false
+}
+
+// zig: src/driver/doc_search.zig:finalName
+fn search_final_name(text: String) String in text {
+    var i: usize = text.len()
+    for i != 0 {
+        if " \t\r\n.:#>".bytes().contains(text[i - 1]) {
+            return text[i..]
+        }
+        i -= 1
+    }
+    return text
+}
+
+// zig: src/driver/doc_search.zig:finalNameSynonym
+fn final_name_synonym(name: String) String {
+    for pair in SEARCH_CONCEPTS {
+        if !pair[1].contains(" ") && search_has_term(pair[0], name) {
+            return pair[1].clone()
+        }
+    }
+    return ""
+}
+
+struct DocSearch {
+    totals: List<SearchScore>,
+    peak: List<f32>,
+    lead_weight: f32,
+}
+
+// zig: src/driver/doc_search.zig:lookup
+fn (base: DocSearchIndex).search_lookup(local: DocSearchIndex, word: String) [2]SearchRange {
+    return [base.find(word), local.find(word)]
+}
+
+// zig: src/driver/doc_search.zig:addTerm
+fn (s: mut DocSearch)->add_term(
+    base: DocSearchIndex,
+    local: DocSearchIndex,
+    lists: [2]SearchRange,
+    weight: f32,
+    cap: f32,
+) {
+    let df: usize = usize(lists[0].len) + usize(lists[1].len)
+    if df == 0 {
+        return
+    }
+    let factor: f32 = weight * math::min(cap, search_idf(s.totals.len(), df))
+    var offset: usize = 0
+    for side, span in lists {
+        let ix: DocSearchIndex
+        if side == 0 {
+            ix = base
+        } else {
+            ix = local
+        }
+        for p in span.get(ix.postings) {
+            let id: usize = usize(p.doc)
+            let row: SearchRow = ix.rows[id]
+            let body_len: f32 = search_number(usize(row.body_len))
+            // A fixed pivot keeps an unrelated document's length out of this score.
+            let norm: f32 = 0.25 + 0.75 * body_len / 47
+            let name_weight: f32
+            if row.recipe {
+                name_weight = 6.5
+            } else {
+                name_weight = 5
+            }
+            let name: f32
+            if p.counts[0] > 0 {
+                name = name_weight
+            } else {
+                name = 0
+            }
+            let lead: f32
+            if p.counts[3] > 0 {
+                lead = s.lead_weight
+            } else {
+                lead = 0
+            }
+            let value: f32 = (
+                name + search_bm25(p.counts[1], 1) * 1.6 + search_bm25(p.counts[2], norm) + lead
+            )
+            s.peak[offset + id] = math::max(s.peak[offset + id], factor * value)
+        }
+        offset += ix.rows.len()
+    }
+}
+
+// zig: src/driver/doc_search.zig:addPrefixes
+fn (s: mut DocSearch)->add_prefixes(
+    base: DocSearchIndex,
+    local: DocSearchIndex,
+    partial: String,
+    cap: f32,
+) {
+    if partial.len() < 3 {
+        return
+    }
+    var offset: usize = 0
+    for side in 0..<2 {
+        let ix: DocSearchIndex
+        if side == 0 {
+            ix = base
+        } else {
+            ix = local
+        }
+        for term in ix.terms[ix.lower_bound(partial)..] {
+            let word: String = term.word.text(ix)
+            if !word.starts_with(partial) {
+                break
+            }
+            if word.len() == partial.len() {
+                continue
+            }
+            let postings: []SearchPosting = term.postings.get(ix.postings)
+            let factor: f32 = 0.35 * math::min(cap, search_idf(s.totals.len(), postings.len()))
+            for p in postings {
+                let slot: usize = offset + usize(p.doc)
+                s.peak[slot] = math::max(s.peak[slot], factor * 5 * search_bm25(p.counts[0], 1))
+            }
+        }
+        offset += ix.rows.len()
+    }
+}
+
+// zig: src/driver/doc_search.zig:addQueryWord
+fn (s: mut DocSearch)->add_query_word(
+    base: DocSearchIndex,
+    local: DocSearchIndex,
+    word: String,
+) bool {
+    for i in 0..<s.peak.len() {
+        s.peak[i] = 0
+    }
+    let exact: [2]SearchRange = base.search_lookup(local, word)
+    let unlimited: f32 = f32.INF
+    var cap: f32 = unlimited
+    for side, span in exact {
+        let ix: DocSearchIndex
+        if side == 0 {
+            ix = base
+        } else {
+            ix = local
+        }
+        for p in span.get(ix.postings) {
+            if p.counts[0] != 0 {
+                cap = search_idf(s.totals.len(), usize(exact[0].len) + usize(exact[1].len))
+                break
+            }
+        }
+        if cap != unlimited {
+            break
+        }
+    }
+    s->add_term(base, local, exact, 1, unlimited)
+    s->add_prefixes(base, local, word, cap)
+    var expanded = false
+    for pair in SEARCH_CONCEPTS {
+        let foreign: bool = search_has_term(pair[0], word)
+        let kova: bool = search_has_term(pair[1], word)
+        if !foreign && !kova {
+            continue
+        }
+        expanded = true
+        // Only the best alternative contributes to this word's coverage.
+        for side, terms in pair {
+            if side == 0 && !kova {
+                continue
+            }
+            for other in terms.split(" ") {
+                if word != other {
+                    s->add_term(base, local, base.search_lookup(local, other), 0.60, cap)
+                }
+            }
+        }
+    }
+    for i, value in s.peak {
+        if value == 0 {
+            continue
+        }
+        s.totals[i].value += value
+        s.totals[i].coverage += 1
+    }
+    return expanded
+}
+
+// zig: src/driver/doc_search.zig:number
+fn search_number(n: usize) f32 {
+    return f32(n)
+}
+
+// zig: src/driver/doc_search.zig:idf
+fn search_idf(n: usize, df: usize) f32 {
+    // Match the compiler's f32 log on [1, +inf). Rounding an f64 log to
+    // f32 instead can change a tie by one unit in the last place.
+    let x: f32 = 1 + (search_number(n - df) + 0.5) / (search_number(df) + 0.5)
+    if x == 1 {
+        return 0
+    }
+    let bits: u32 = f32.to_bits(x) + 0x004afb0d
+    let k: f32 = f32((bits >> 23) - 127)
+    let f: f32 = f32.from_bits((bits & 0x007fffff) + 0x3f3504f3) - 1
+    let s: f32 = f / (2 + f)
+    let z: f32 = s * s
+    let w: f32 = z * z
+    let even: f32 = w * (0.40000972151756287 + w * 0.24279078841209412)
+    let odd: f32 = z * (0.6666666269302368 + w * 0.2849878668785095)
+    let half_square: f32 = 0.5 * f * f
+    return (
+        k * 0.6931381225585938
+        + (f + ((s * (half_square + (even + odd)) + k * 0.00000905800061445916) - half_square))
+    )
+}
+
+// zig: src/driver/doc_search.zig:bm25
+fn search_bm25(count: u8, norm: f32) f32 {
+    let tf: f32 = search_number(usize(count))
+    return (tf * 2.2) / (tf + 1.2 * norm)
+}
+
+// zig: src/driver/doc_search.zig:ranked
+fn (base: DocSearchIndex).ranked(local: DocSearchIndex, raw_query: String) List<SearchHit> {
+    let query: String = search_trim(raw_query)
+    let count: usize = base.rows.len() + local.rows.len()
+    var hits = List<SearchHit>.new()
+    if count == 0 {
+        return hits
+    }
+    let prose: bool = (
+        query.contains(" ") || query.contains("\t") || query.contains("\r") || query.contains("\n")
+    )
+    let lead_weight: f32
+    if prose {
+        lead_weight = 4
+    } else {
+        lead_weight = 0
+    }
+    var s = DocSearch{
+        totals: List<SearchScore>.filled(count, SearchScore{ .. }),
+        peak: List<f32>.filled(count, 0),
+        lead_weight: lead_weight,
+    }
+    var seen = Set<String>.new()
+    var it = SearchTokens{ .. }
+    for {
+        let word: ?String = it->next(query)
+        if word == null {
+            break
+        }
+        if seen.contains(word) {
+            continue
+        }
+        seen->add(word.clone())
+        if s->add_query_word(base, local, word) && it.compound {
+            it.parts = 0
+        }
+    }
+    let query_terms: f32 = search_number(math::max(1, seen.len()))
+    let query_name: String = search_final_name(query)
+    let synonym: String = final_name_synonym(query_name)
+    for id, total in s.totals {
+        let builtin: bool = id < base.rows.len()
+        let ix: DocSearchIndex
+        let row: SearchRow
+        if builtin {
+            ix = base
+            row = base.rows[id]
+        } else {
+            ix = local
+            row = local.rows[id - base.rows.len()]
+        }
+        let target_match: u8 = match_search_target(query, ix, row, builtin)
+        if total.coverage == 0 && target_match == SEARCH_NONE {
+            continue
+        }
+        let name: String = search_final_name(row.target.text(ix))
+        let name_match: u8
+        if total.coverage != seen.len() {
+            name_match = SEARCH_NONE
+        } else if ascii::equal_ignore_case(name, query_name) {
+            name_match = SEARCH_LITERAL
+        } else if (
+            synonym.len() != 0
+            && (ascii::equal_ignore_case(name, synonym) || row.name_key.text(ix) == synonym)
+        ) {
+            name_match = SEARCH_ALIAS
+        } else {
+            name_match = SEARCH_NONE
+        }
+        let lead_boost: f32
+        if prose && seen.len() > 1 && search_has_phrase(row.lead.text(ix), query) {
+            lead_boost = 1.4
+        } else {
+            lead_boost = 1
+        }
+        let hit = SearchHit{
+            id: id,
+            score: total.value * (1 + search_number(total.coverage) / query_terms) * lead_boost,
+            target_match: target_match,
+            name_match: name_match,
+        }
+        // Insert after equal scores, preserving document order across both indexes.
+        var at: usize = hits.len()
+        for at > 0 && hit.outranks(hits[at - 1]) {
+            at -= 1
+        }
+        if at == SEARCH_MAX_HITS {
+            continue
+        }
+        if hits.len() < SEARCH_MAX_HITS {
+            hits->push(hit)
+        }
+        var end: usize = hits.len() - 1
+        for end > at {
+            hits[end] = hits[end - 1]
+            end -= 1
+        }
+        hits[at] = hit
+    }
+    return hits
+}
+
+// zig: src/driver/doc_search.zig:render
+pub fn (base: DocSearchIndex).render_doc_search(
+    local: DocSearchIndex,
+    query: String,
+    mode: DocSearchMode,
+    out: mut String,
+) bool {
+    let hits: List<SearchHit> = base.ranked(local, query)
+    if hits.len() == 0 {
+        return false
+    }
+    let limit: usize
+    if mode == DocSearchMode.Miss {
+        out->append("\nsearch matches:\n")
+        limit = math::min(hits.len(), 5)
+    } else {
+        limit = hits.len()
+    }
+    for i, hit in hits[..<limit] {
+        let ix: DocSearchIndex
+        let row: SearchRow
+        if hit.id < base.rows.len() {
+            ix = base
+            row = base.rows[hit.id]
+        } else {
+            ix = local
+            row = local.rows[hit.id - base.rows.len()]
+        }
+        out->append(
+            "${i + 1}. ${row.target.text(ix)}  ${row.kind.text(ix)}  ${row.summary.text(ix)}\n",
+        )
+    }
+    let id: usize = hits[0].id
+    let ix: DocSearchIndex
+    let row: SearchRow
+    if id < base.rows.len() {
+        ix = base
+        row = base.rows[id]
+    } else {
+        ix = local
+        row = local.rows[id - base.rows.len()]
+    }
+    let preview: String = row.preview.text(ix)
+    if preview.len() > 0 {
+        out->append("\n--- ${row.target.text(ix)} ---\n${preview}\n")
+    }
+    return true
+}
+
+// The host supplies the guides and std sources from the same build.
+pub interface DocIndexInputs {
+    fn (inputs: Self).build_search_index(io: std::Io) DocSearchIndex!std::IoError
+    fn (inputs: Self).make_std_index(io: std::Io) List<?parser::Entry>!std::IoError
+}
+
+// zig: src/doc_index_gen.zig:main
+pub fn generate_doc_indexes(args: []String, inputs: DocIndexInputs, io: std::Io) !std::IoError {
+    let index: DocSearchIndex = try inputs.build_search_index(io)
+    var file = try fs::FileWriter.open(args[1], fs::IfExists.Truncate, io)
+    var bytes = List<u8>.new()
+    index.write(mut bytes)
+    try file->write(bytes, io)
+    let entries: List<?parser::Entry> = try inputs.make_std_index(io)
+    var std_file = try fs::FileWriter.open(args[2], fs::IfExists.Truncate, io)
+    try std_file->write(parser::encode(entries), io)
+}

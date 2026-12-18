@@ -1,0 +1,304 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::parser
+
+fn api_sample(
+    file: String,
+    module: String,
+    text: String,
+    in_std: bool,
+    io: std::Io,
+) ApiFile!parser::Error {
+    var src = diag::Source.init(file.clone(), text.clone())
+    src.module = module.clone()
+    src.in_std = in_std
+    var diags = diag::DiagnosticList{ .. }
+    let tree: ast::File
+    if in_std {
+        tree = try parser::parse_std(mut src, mut diags, io)
+    } else {
+        tree = try parser::parse(mut src, mut diags, io)
+    }
+    testing::expect(diags.items.len() == 0)
+    return ApiFile{ src: own src, tree: own tree, lexed: lexer::tokenize(text) }
+}
+
+test "structured entries retain only adjacent leading comments and the name's location" (
+    io: std::Io,
+) {
+    let text = r"""
+        // Detached from the declaration.
+
+        // Its first line.
+        //     indented example
+        #must_use
+        pub fn z() u32 { return 1 } // Not documentation for a.
+        pub fn a() {}
+
+        // This is farther from y than the comment below its mark.
+        #must_use
+        // The closest comment.
+        pub fn y() u32 { return 2 }
+
+        """
+    let files: [_]ApiFile = [try api_sample("sample.kova", "std::sample", text, true, io)]
+    let entries: List<ApiEntry> = try extract(files, "")
+    testing::expect(entries.len() == 3)
+    testing::expect(entries[0].name == "a" && entries[0].comments.len() == 0)
+    testing::expect(
+        entries[1].name == "y"
+        && entries[1].comments.len() == 1
+        && entries[1].comments[0] == "The closest comment.",
+    )
+    let z: ApiEntry = entries[2]
+    testing::expect(z.name == "z" && z.module == "std::sample" && z.kind == ApiKind.Function)
+    testing::expect(z.declaration == "pub fn z() u32")
+    testing::expect(
+        z.comments.len() == 2
+        && z.comments[0] == "Its first line."
+        && z.comments[1] == "    indented example",
+    )
+    testing::expect(z.file == "sample.kova" && z.line == 6)
+    testing::expect(
+        z.source.starts_with("// Its first line.\n//     indented example\n#must_use\n"),
+    )
+}
+
+test "std-only modules expose only attachments called without an import" (io: std::Io) {
+    let text = r"""
+        pub struct Internal { pub x: u8 }
+        pub fn Internal.new() Internal { return Internal{ x: 0 } }
+        pub fn helper() {}
+        // Called as f32x8.filled, without importing this module.
+        pub fn f32x8.filled(x: f32) f32x8 {}
+        """
+    let files: [_]ApiFile = [try api_sample("vectors.kova", "std::vectors", text, true, io)]
+    let entries: List<ApiEntry> = try extract(files, "")
+    testing::expect(entries.len() == 1)
+    testing::expect(entries[0].qualified_name == "f32x8.filled")
+    testing::expect(
+        entries[0].comments[0] == "Called as f32x8.filled, without importing this module.",
+    )
+}
+
+fn expect_api_names(entries: []ApiEntry, expected: []String) {
+    testing::expect(entries.len() == expected.len())
+    for i, e in entries {
+        testing::expect(e.qualified_name == expected[i])
+    }
+}
+
+test "only std's capability requirements are filtered by the capability call rule" (io: std::Io) {
+    let text = r"""
+        pub interface Capability {
+            fn (capability: Self).cancelled() bool
+            fn (capability: Self).timed_out() bool
+            fn (capability: Self).world() Ptr<u8>
+        }
+        pub interface Other {
+            fn (x: Self).world() Ptr<u8>
+        }
+        """
+    var files: [_]ApiFile = [try api_sample("io.kova", "std", text, true, io)]
+    let entries: List<ApiEntry> = try extract(files, "")
+    expect_api_names(
+        entries,
+        ["Capability", "Capability.cancelled", "Capability.timed_out", "Other", "Other.world"],
+    )
+    let all_names: [_]String = [
+        "Capability",
+        "Capability.cancelled",
+        "Capability.timed_out",
+        "Capability.world",
+        "Other",
+        "Other.world",
+    ]
+    files[0].src.in_std = false
+    let user: List<ApiEntry> = try extract(files, "")
+    expect_api_names(user, all_names)
+    files[0].src.in_std = true
+    files[0].src.module = "std::other"
+    let submodule: List<ApiEntry> = try extract(files, "")
+    expect_api_names(submodule, all_names)
+}
+
+test "rewriteSliceSpelling converts Slice without touching qualified types or identifiers" {
+    testing::expect(
+        rewrite_slice_spelling("pub fn (xs: mut Slice<T>)->sort_by(less: fn(T, T) bool)")
+        == "pub fn (xs: mut []T)->sort_by(less: fn(T, T) bool)",
+    )
+    testing::expect(
+        rewrite_slice_spelling("pub fn (xs: Slice<T: std::Equality>).ends_with(run: Slice<T>) bool")
+        == "pub fn (xs: [](T: std::Equality)).ends_with(run: []T) bool",
+    )
+    testing::expect(rewrite_slice_spelling("Slice<std::Foo>") == "[]std::Foo")
+    testing::expect(rewrite_slice_spelling("Slice<Slice<u8>>") == "[][]u8")
+    testing::expect(rewrite_slice_spelling("MySlice<T>") == "MySlice<T>")
+}
+
+test "checkDocs catches missing module docs, missing entry docs but fields', and broken qualified links" (
+    io: std::Io,
+) {
+    let fs_text = r"""
+        // `std::fs`: files and paths.
+
+        // Opens files for reading.
+        pub struct FileReader {
+            // Public field with doc.
+            pub fd: i32,
+            pub undocumented_field: u8,
+        }
+
+        // Opens `path` and returns a `fs::FileReader`. See `fs::FileReader.open(p)` and `FileReader->open(p)`.
+        // `n`, `xs[i]`, `x == 0`, `a + b`, `T.parse`, `io.within(d)`, `c::open(path)` and `fs::FileReader.fd + 1` are not links.
+        // See also `example::Parcel<fn(std::fs::FileReader) bool>->get()` and `u32.MAX`.
+        pub fn FileReader.open(path: String) FileReader {
+            return FileReader{ fd: 0, undocumented_field: 0 }
+        }
+
+        pub fn missing_doc() {}
+
+        // Broken links: `fs::NoSuchType`, `std::fs::FileReader->no_such`, ``FileReader->nope``,
+        // `[]T.nope`, `[]u8->nope`, `[N]T.nope`, `[4]u8.nope`, `u32.nope` and `FileReader<fn(T) T>.nope()`.
+        // `std::fs::FileReader.fd.extra` and `std::[]unknown.sort()` are broken too.
+        pub fn bad_links() {}
+
+        """
+    let bare_text = r"""
+        // Doc on function only, no module doc.
+        pub fn helper() {}
+
+        """
+    let pkg_text = r"""
+        // Example package.
+
+        // See `Parcel<T>.get()` for its contents.
+        pub struct Parcel<T> {
+            item: T,
+        }
+
+        // Reads the item. `FileReader.open()` does not resolve without a module qualifier here.
+        pub fn (box: Parcel<T>).get() T in box {
+            return box.item
+        }
+
+        """
+    let files: [_]ApiFile = [
+        try api_sample("std/fs/fs.kova", "std::fs", fs_text, true, io),
+        try api_sample("std/bare/bare.kova", "std::bare", bare_text, true, io),
+        try api_sample("example/example.kova", "example", pkg_text, false, io),
+    ]
+    var modules = List<DocModule>.new()
+    for i, file in files {
+        let one: []ApiFile = files[i..<(i + 1)]
+        let name: String = file.src.module
+        modules->push(
+            DocModule{
+                path: name.clone(),
+                overview: module_doc(one, name),
+                file_first: i,
+                file_end: i + 1,
+                entries: try extract(one, name),
+                ..
+            },
+        )
+    }
+    let issues: List<DocIssue> = check_docs(modules, files)
+    var missing_mod: usize = 0
+    var field_warned = false
+    var missing_fn = false
+    var broken: usize = 0
+    let links: [_]String = [
+        "fs::NoSuchType",
+        "std::fs::FileReader->no_such",
+        "FileReader->nope",
+        "[]T.nope",
+        "[]u8->nope",
+        "[N]T.nope",
+        "[4]u8.nope",
+        "u32.nope",
+        "FileReader<fn(T) T>.nope()",
+        "std::fs::FileReader.fd.extra",
+        "std::[]unknown.sort()",
+        "FileReader.open()",
+    ]
+    for issue in issues {
+        match issue.kind {
+            DocIssueKind.MissingModuleDoc => {
+                testing::expect(issue.module == "std::bare")
+                missing_mod += 1
+            }
+            DocIssueKind.MissingDoc => {
+                if issue.symbol == "FileReader.undocumented_field" {
+                    field_warned = true
+                }
+                if issue.symbol == "missing_doc" {
+                    missing_fn = true
+                }
+            }
+            DocIssueKind.BrokenLink => {
+                testing::expect(issue.link == links[broken])
+                testing::expect(
+                    files[issue.src].src.text[usize(issue.offset)..].starts_with(issue.link),
+                )
+                broken += 1
+            }
+        }
+    }
+    testing::expect(missing_mod == 1 && !field_warned && missing_fn && broken == links.len())
+}
+
+test "leadingModuleDoc distinguishes module overviews from declaration comments" {
+    let a = diag::Source.init("a.kova", "// Module overview.\n// Second line.\n\npub fn f() {}\n")
+    let first: DocComments = leading_module_doc(a)
+    testing::expect(
+        first.lines.len() == 2
+        && first.lines[0] == "Module overview."
+        && first.lines[1] == "Second line.",
+    )
+    let b = diag::Source.init("b.kova", "// Before import.\nimport std::fs\npub fn f() {}\n")
+    let second: DocComments = leading_module_doc(b)
+    testing::expect(second.lines.len() == 1 && second.lines[0] == "Before import.")
+    let c = diag::Source.init("c.kova", "// Doc for f, not module.\npub fn f() {}\n")
+    testing::expect(leading_module_doc(c).lines.len() == 0)
+    let d = diag::Source.init(
+        "d.kova",
+        "// Copyright.\n//\n// Licence.\n\n// Overview.\n\n// Doc for f.\npub fn f() {}\n",
+    )
+    let licence: DocComments = leading_module_doc(d)
+    testing::expect(licence.lines.len() == 1 && licence.lines[0] == "Overview.")
+    let e = diag::Source.init("e.kova", "// Licence.\n\n// Overview.")
+    let only: DocComments = leading_module_doc(e)
+    testing::expect(only.lines.len() == 1 && only.lines[0] == "Overview.")
+    let f = diag::Source.init("f.kova", "// Copyright 2026 A.\n\nimport std\n")
+    testing::expect(leading_module_doc(f).lines.len() == 0)
+}
+
+test "dependency lookup excludes private types' attachments and keeps scalar operator forms" (
+    io: std::Io,
+) {
+    let text = r"""
+        pub struct Span { pub ticks: i32 }
+        struct Hidden {}
+        pub fn Hidden.new() Hidden { return Hidden{} }
+        pub type Repetitions = i32
+        pub fn (a: Span) * (n: Repetitions) Span { return Span{ ticks: a.ticks * n } }
+        pub fn (a: Span).count() i32 { return a.ticks }
+        """
+    let files: [_]ApiFile = [try api_sample("span.kova", "example", text, false, io)]
+    let entries: List<ApiEntry> = try extract_dependency(files, "")
+    expect_api_names(
+        entries,
+        ["Repetitions", "Span", "Span * Repetitions", "Span.count", "Span.ticks"],
+    )
+    testing::expect(entries[2].operator_forms == "n * a, a *= n")
+    testing::expect(has_attachments(entries, "Span") && !has_attachments(entries, "Hidden"))
+    let symbol: ?SymbolPath = SymbolPath.parse("example::Span->count")
+    testing::expect(symbol != null && symbol.arrow && symbol.lookup(entries).len() == 1)
+    var printed = ""
+    print_api(mut printed, entries)
+    testing::expect(printed.contains("example: pub fn (a: Span).count() i32\n"))
+}

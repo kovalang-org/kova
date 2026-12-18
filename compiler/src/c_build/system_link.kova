@@ -56,7 +56,7 @@ pub fn (program: SystemProgram).system_link(
 ) host::RunResult!SystemLinkError {
     try check_native_c_route(machine, flags, false)
     let object: List<u8> = try system_object(machine, fragments, names)
-    return try program.link_system_object(flags, fragments, object, env, io)
+    return try program.link_system_object(flags, fragments, names, object, env, io)
 }
 
 // Cold native link for a single package without C headers or Kova C exports.
@@ -160,7 +160,14 @@ pub fn (program: SystemProgram).link_package(
         mut definitions,
         io,
     )
-    let ran: host::RunResult = try program.link_system_object(flags, fragments, object, env, io)
+    let ran: host::RunResult = try program.link_system_object(
+        flags,
+        fragments,
+        names,
+        object,
+        env,
+        io,
+    )
     if ran.term != host::Term.Exited{ code: 0 } {
         return program.inputs.link_failure(
             origins,
@@ -257,12 +264,18 @@ pub fn check_native_c_route(machine: target::Target, flags: Flags, library: bool
     }
 }
 
+// zig: system_cc.zig:writeObject
 fn system_object(
     machine: target::Target,
     fragments: image::Packet<image::Image>,
     names: link::ObjectNames,
 ) List<u8>!SystemLinkError {
     let object: List<u8>!link::ObjectError = link::write_elf_object(fragments, machine.arch, names)
+    if object.error == link::ObjectError.InvalidImage {
+        return SystemLinkError.Diagnostic{
+            text: "error[native-link]: cannot write the native Kova object (InvalidImage); ${host::BUG_REPORT}\n",
+        }
+    }
     if object.error != null {
         return SystemLinkError.Object{ why: object.error }
     }
@@ -272,6 +285,7 @@ fn system_object(
 fn (program: SystemProgram).link_system_object(
     flags: Flags,
     fragments: image::Packet<image::Image>,
+    names: link::ObjectNames,
     object: []u8,
     env: List<String>,
     io: std::Io,
@@ -280,7 +294,7 @@ fn (program: SystemProgram).link_system_object(
     if wrote.error != null {
         return SystemLinkError.File{ why: wrote.error }
     }
-    let argv: List<String> = program.system_words(flags, fragments)
+    let argv: List<String> = program.system_words(flags, fragments, names)
     let run: host::RunResult!host::RunError = host::run_tool(
         argv,
         host::RunOptions{ env: env, .. },
@@ -295,24 +309,10 @@ fn (program: SystemProgram).link_system_object(
 fn (program: SystemProgram).system_words(
     flags: Flags,
     fragments: image::Packet<image::Image>,
+    names: link::ObjectNames,
 ) List<String> {
     var argv: List<String> = flags.link_words()
-    let rows: image::Image = fragments.rows
-    for frag in rows.fragments() {
-        for symbol in rows.symbols(frag) {
-            match symbol.linkage {
-                image::Linkage.Exported => {
-                    let name: image::Name = symbol.linkage.definition.name
-                    if fragments.bytes(name.scope) == "C".bytes() {
-                        let label = String.over(fragments.bytes(name.spelling))
-                        argv->push("-Wl,--undefined=${label}")
-                        argv->push("-Wl,--export-dynamic-symbol=${label}")
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    append_export_roots(mut argv, fragments, names, false, true)
     argv->append([
         "-Wl,--gc-sections",
         "-Wl,-z,nostart-stop-gc",
@@ -338,4 +338,38 @@ fn (program: SystemProgram).system_words(
 pub fn write_link_input(path: String, bytes: []u8, io: std::Io) !std::IoError {
     var file = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
     try file->write(bytes, io)
+}
+
+// zig: system_cc.zig:appendExportRoots
+fn append_export_roots(
+    argv: mut List<String>,
+    fragments: image::Packet<image::Image>,
+    names: link::ObjectNames,
+    library: bool,
+    dynamic: bool,
+) {
+    let rows: image::Image = fragments.rows
+    for frag in rows.fragments() {
+        for symbol in rows.symbols(frag) {
+            match symbol.linkage {
+                image::Linkage.Exported => {
+                    let name: image::Name = symbol.linkage.definition.name
+                    let scope = String.over(fragments.bytes(name.scope))
+                    let label: String
+                    if scope == "C" {
+                        label = String.over(fragments.bytes(name.spelling)).clone()
+                    } else if library && scope == "C bridge" {
+                        label = names.private(fragments.bytes(name.spelling))
+                    } else {
+                        continue
+                    }
+                    argv->push("-Wl,--undefined=${label}")
+                    if !library && dynamic {
+                        argv->push("-Wl,--export-dynamic-symbol=${label}")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }

@@ -5,7 +5,15 @@
 //! state a command that starts programs needs was taken before the runtime started
 //! (`host::LaunchState.taken`).
 
+import std
+import std::ascii
+import std::env
+import std::fs
+import std::stderr
+import std::stdout
 import kova_selfhost::host
+import kova_selfhost::hosted
+import kova_selfhost::std_assets
 
 // What a helper run did not do, for a status: it ends the process itself where it succeeds.
 // Null where `args` names no helper, and the command line is the CLI's.
@@ -17,6 +25,9 @@ pub fn helper(args: []String) ?u8 {
     if command == host::GUARD_FLAG {
         host::guard_main(args)
         return 125
+    }
+    if command == hosted::HELPER_FLAG {
+        return hosted::helper_main(args)
     }
     if command == host::QEMU_FLAG && host::runs_on_linux() {
         return reported(exec_qemu(args))
@@ -119,4 +130,227 @@ pub fn start() Started!host::LaunchError {
         return Started{ launch: own launch, program_env: host::program_env() }
     }
     return Started{ launch: null, program_env: host::environment() }
+}
+
+// zig: main.zig:run
+pub fn run_cli(args: []String, started: Started, io: std::Io) u8 {
+    if args.len() < 2 {
+        return show_usage("", 2, io)
+    }
+    let leading_help: bool = help_flag(args[1]) || args[1] == "help"
+    let at: usize
+    if leading_help {
+        at = 2
+    } else {
+        at = 1
+    }
+    if args.len() == at {
+        return show_usage("", 0, io)
+    }
+    let word: String = args[at]
+    if word == "--internal-std-pack" {
+        return unported("zig:driver/std_pack.zig:write", io)
+    }
+    if word == "--internal-std-prefix-image" {
+        return unported("zig:driver/std_units.zig:writePrefixImage", io)
+    }
+    let command: String
+    if word == "--internal-llvm" {
+        command = "build"
+    } else if word == "--internal-llvm-tests" {
+        command = "test"
+    } else {
+        let parsed: ?String = cli_command(word, io)
+        if parsed == null {
+            return show_usage("", 2, io)
+        }
+        command = own parsed
+    }
+    let words: []String = args[(at + 1)..]
+    if leading_help {
+        return show_usage(command, 0, io)
+    }
+    for arg in words {
+        if arg == "--" {
+            break
+        }
+        if help_flag(arg) {
+            return show_usage(command, 0, io)
+        }
+    }
+    let llvm: bool = word == "--internal-llvm" || word == "--internal-llvm-tests"
+    if llvm && (env::get("KOVA_INTERNAL_LLVM_IR", io) ?? "") == "" {
+        stderr::print("error[llvm-oracle]: set KOVA_INTERNAL_LLVM_IR to the output .ll path\n", io)
+        return 2
+    }
+    if command == "check" && words.len() != 0 && words[0] == "--internal-check-batch" {
+        if words.len() < 2 {
+            stderr::print("error: `--internal-check-batch` needs at least one target\n", io)
+            return 2
+        }
+        return unported("zig:driver/diagnose.zig:checkBatch", io)
+    }
+    // These commands parse at their inventory and build boundaries.
+    if command == "check" {
+        return check_command(words, io)
+    }
+    if !llvm {
+        if command == "test" {
+            return test_command(args[0], words, started, io)
+        }
+        if command == "build" || command == "run" {
+            return build_command(command, words, started, io)
+        }
+    }
+    let line: CommandLine = parse_command_line(command, words, io)
+    let opts: BuildOptions
+    match line {
+        CommandLine.Done => return line.status
+        CommandLine.Refused => return unported(line.reason, io)
+        CommandLine.Parsed => opts = own line.options
+    }
+    if llvm {
+        let status: ?u8 = opts.target_status(command, io)
+        if status != null {
+            return status
+        }
+        return unported("zig:driver/route.zig:image", io)
+    }
+    if command == "doc" {
+        let std_dir: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
+        if std_dir == null {
+            return unported("zig:build.zig:docTopicsModule", io)
+        }
+        let assets: DocAssets!std::IoError = DocAssets.load(std_dir, io)
+        if assets.error != null {
+            return unported("zig:build.zig:docTopicsModule", io)
+        }
+        let cwd: ?String!std::IoError = fs::realpath(".", io)
+        if cwd.error != null || cwd == null {
+            return unported("zig:main.zig:run", io)
+        }
+        var out = ""
+        var err = ""
+        let code: u8!std::IoError = assets.run_doc(
+            opts.doc_mode,
+            opts.doc_target,
+            cwd,
+            mut out,
+            mut err,
+            io,
+        )
+        if code.error != null {
+            return unported("zig:driver/doc.zig:run", io)
+        }
+        let said = Said{ out: own out, err: own err, status: code }
+        return said.write_command(true, io)
+    }
+    let result: Said
+    if command == "init" {
+        result = init_package(opts.path.clone() ?? ".", opts.package_name, std::Stop.new(), io)
+    } else if command == "add" {
+        result = add_package(opts.dependency.clone() ?? "", io)
+    } else {
+        let commit: String = source_commit(io)
+        result = Said{ out: "kova 0.1.0${commit}\n", .. }
+    }
+    return result.write_command(keeps_stdout(args), io)
+}
+
+fn unported(reason: String, io: std::Io) u8 {
+    return print_refusal(reason, "command line", io)
+}
+
+// zig: main.zig:keepsStdout
+fn keeps_stdout(args: []String) bool {
+    if args.len() < 2 {
+        return false
+    }
+    match args[1] {
+        "run", "init", "add", "build", "--internal-llvm", "doc" => return true
+        "test" => return args[2..].contains("--list")
+        _ => return false
+    }
+}
+
+fn (said: Said).write_command(keep: bool, io: std::Io) u8 {
+    if keep {
+        stderr::print(said.err, io)
+    } else if said.err != "" && !write_stdout(said.err, io) {
+        return 1
+    }
+    if !write_stdout(said.out, io) {
+        return 1
+    }
+    return said.status
+}
+
+fn write_stdout(text: String, io: std::Io) bool {
+    let written: !std::IoError = stdout::print(text, io)
+    if written.error != null {
+        stderr::print(
+            "error: could not write to stdout: ${host::Cause.of(written.error).name()}\n",
+            io,
+        )
+        return false
+    }
+    return true
+}
+
+// zig: main.zig:sourceCommit
+fn source_commit(io: std::Io) String {
+    let file: ?String = std_assets::installed_path("commit", io)
+    if file == null {
+        return ""
+    }
+    let opened: fs::FileReader!std::IoError = fs::FileReader.open(file, io)
+    if opened.error != null {
+        return ""
+    }
+    var reader: fs::FileReader = own opened
+    let text: String!std::IoError = reader->read_all(256, io)
+    if text.error != null {
+        return ""
+    }
+    var sha = ""
+    for word in text.replace_all("\n", " ").split(" ") {
+        if word == "" {
+            continue
+        }
+        if sha != "" {
+            if word == "modified" {
+                return " (commit ${sha}, modified)"
+            }
+            break
+        }
+        if word.len() < 12 {
+            return ""
+        }
+        for b in word.bytes() {
+            if !ascii::is_hex_digit(b) {
+                return ""
+            }
+        }
+        sha = word[..<12].clone()
+    }
+    if sha == "" {
+        return ""
+    }
+    return " (commit ${sha})"
+}
+
+// zig: main.zig:showUsage
+fn show_usage(command: String, status: u8, io: std::Io) u8 {
+    let text: String
+    match command {
+        "doc" => text = DOC_USAGE
+        "build" => text = BUILD_USAGE
+        _ => text = USAGE
+    }
+    if status != 0 {
+        stderr::print(text, io)
+    } else if !write_stdout(text, io) {
+        return 1
+    }
+    return status
 }

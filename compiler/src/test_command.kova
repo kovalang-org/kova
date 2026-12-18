@@ -29,43 +29,32 @@ struct TestOptions {
 }
 
 pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) u8 {
-    var given: ?String = null
-    var opts = TestOptions{ fresh: env::get("KOVA_TEST_FRESH", io) == "1", .. }
-    var run = TestRun{ .. }
-    for arg in args {
-        let taken: ?u8 = run->take(arg, io)
-        let mode: core::Sanitizer = sanitizer_option(arg)
-        if taken != null {
-            if taken != 0 {
-                return taken
-            }
-            // No pass is cached for a run with its own seed or heap.
-            opts.fresh = opts.fresh || run.seed != null || run.checked_heap
-        } else if mode != core::Sanitizer.None && opts.sanitizer == core::Sanitizer.None {
-            opts.sanitizer = mode
-            opts.fresh = true
-        } else if arg == "--no-cache" {
-            opts.fresh = true
-        } else if arg == "--target=linux-x86_64" {
-            continue
-        } else if arg == "--release" {
-            opts.release = true
-        } else if arg == "--list" {
-            opts.list = true
-        } else if arg.starts_with("--name=") {
-            opts.name = arg.trim_prefix("--name=").clone()
-        } else if arg.starts_with("--internals=") {
-            opts.internals->push(arg.trim_prefix("--internals=").clone())
-            opts.fresh = true
-        } else if arg.starts_with("-") {
-            return print_refusal("test option `${arg}`", "command line", io)
-        } else if given != null {
-            return print_refusal("test arguments after the target", "command line", io)
-        } else {
-            given = arg.clone()
-        }
+    let line: CommandLine = parse_command_line("test", args, io)
+    let parsed: BuildOptions
+    match line {
+        CommandLine.Done => return line.status
+        CommandLine.Refused => return unported(line.reason, io)
+        CommandLine.Parsed => parsed = own line.options
     }
-    let input: String = own given ?? "."
+    let status: ?u8 = parsed.test_status(io)
+    if status != null {
+        return status
+    }
+    let run: TestRun = parsed.test_run
+    let opts = TestOptions{
+        release: parsed.release,
+        fresh: parsed.fresh
+        || env::get("KOVA_TEST_FRESH", io) == "1"
+        || run.seed != null
+        || run.checked_heap
+        || parsed.sanitizer != core::Sanitizer.None
+        || parsed.internals.len() != 0,
+        list: parsed.list_tests,
+        name: own parsed.test_name,
+        internals: own parsed.internals,
+        sanitizer: parsed.sanitizer,
+    }
+    let input: String = own parsed.path ?? "."
     let result: u8!std::IoError = test_selected(exe, input, opts, run, started, io)
     if result.error != null {
         return print_refusal("test file operation: ${result.error}", input, io)
@@ -120,25 +109,10 @@ fn test_selected(
         return print_refusal("test target other than x86-64 Linux", input, io)
     }
     let stdlib: ?checker::Prefix
-    if !opts.list || opts.internals.len() != 0 {
+    if !opts.list {
         stdlib = installed_std(io)
     } else {
         stdlib = null
-    }
-    if opts.internals.len() != 0 {
-        if stdlib == null {
-            return print_refusal("std module catalog for test internals", input, io)
-        }
-        let modules: []String = stdlib.std_files().modules()
-        for module in opts.internals {
-            if !modules.contains(module) {
-                stderr::print(
-                    "error: `--internals=${module}` names no module of `std`: write `--internals=std::tls`, a module whose code the tests see as its own files do and whose panics name its own lines\n",
-                    io,
-                )
-                return 2
-            }
-        }
     }
     let selected: TargetSelection = try select_command_target(input, "test", io)
     let chosen: CommandTarget

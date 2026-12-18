@@ -1,0 +1,1532 @@
+//! The syntax-level public surface of a package, for documentation and symbol lookup.
+
+import std
+import std::ascii
+import std::math
+import std::path
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::parser
+import kova_selfhost::target
+
+pub const DOC_COMMAND: String = "doc"
+pub const STD_HEADER: String = "# Kova standard library API. Use `kova doc <name>` for details.\n"
+
+pub enum ApiKind implements std::Equality {
+    Struct,
+    Enum,
+    Interface,
+    Alias,
+    Builtin,
+    Const,
+    Function,
+    Iterator,
+    Field,
+    Variant,
+    Requirement,
+}
+
+// zig: src/api.zig:isType
+pub fn (kind: ApiKind).is_type() bool {
+    match kind {
+        ApiKind.Struct, ApiKind.Enum, ApiKind.Interface, ApiKind.Alias, ApiKind.Builtin => {
+            return true
+        }
+        _ => return false
+    }
+}
+
+pub struct ApiEntry {
+    pub module: String,
+    pub kind: ApiKind,
+    pub name: String,
+    pub owner: ?String,
+    pub declaration: String,
+    pub writable: ?String = null,
+    pub operator_forms: ?String = null,
+    pub c_call_mark: ?ast::CcallMark,
+    pub comments: List<String>,
+    // Byte offsets of comment text after the slashes and optional space.
+    pub offsets: List<u32>,
+    pub file: String,
+    pub line: u32,
+    pub name_start: u32,
+    pub qualified_name: String,
+    pub source: String,
+}
+
+pub struct ApiFile {
+    pub src: diag::Source,
+    pub tree: ast::File,
+    pub lexed: lexer::Lexed,
+}
+
+// zig: src/api.zig:extract
+pub fn extract(files: []ApiFile, fallback: String) List<ApiEntry>!parser::FormatError {
+    return try collect_api(files, fallback)
+}
+
+// zig: src/api.zig:collect
+fn collect_api(files: []ApiFile, fallback: String) List<ApiEntry>!parser::FormatError {
+    var c = ApiCollector{ src: diag::Source.empty(), .. }
+    // Only imports and type aliases are needed across callbacks into the formatter.
+    for f in files {
+        var scope = ApiScope{ module: f.src.module.clone(), .. }
+        for imp in f.tree.imports {
+            scope.imports->push(ApiName{ module: imp.path.clone(), name: imp.binds(f.src).clone() })
+        }
+        for d in f.tree.decls {
+            match d {
+                ast::Decl.Alias => {
+                    scope.aliases->push(
+                        ApiAlias{
+                            name: d.value.name.text(f.src).clone(),
+                            text: d.value.target.text(f.src).clone(),
+                        },
+                    )
+                }
+                _ => {}
+            }
+        }
+        c.scopes->push(own scope)
+    }
+    for i, f in files {
+        if target::is_test(f.src.name) {
+            continue
+        }
+        c.file = i
+        c.src = f.src.clone()
+        if f.src.module.len() > 0 {
+            c.module = f.src.module.clone()
+        } else {
+            c.module = fallback.clone()
+        }
+        c.std_only = f.src.in_std && checker::std_only_of(f.src.module) != null
+        try parser::surface(f.src.clone(), f.lexed.clone(), f.tree, mut c)
+    }
+    c.entries->sort_by(ApiEntry.before)
+    return c.entries
+}
+
+// zig: src/api.zig:extractDependency
+pub fn extract_dependency(files: []ApiFile, fallback: String) List<ApiEntry>!parser::FormatError {
+    var entries: List<ApiEntry> = try collect_api(files, fallback)
+    var kept: usize = 0
+    for i in 0..<entries.len() {
+        let e: ApiEntry = entries[i]
+        if e.kind == ApiKind.Function || e.kind == ApiKind.Iterator {
+            let attached: ?String = e.owner
+            if attached != null {
+                let name: String = ast::attachment_base(attached)
+                var lo: usize = 0
+                var hi: usize = kept
+                var type_public = false
+                for lo < hi {
+                    let mid: usize = (lo + hi) / 2
+                    let order: i32 = compare_name(e.module, name, entries[mid])
+                    if order == 0 {
+                        type_public = (
+                            entries[mid].kind == ApiKind.Struct || entries[mid].kind == ApiKind.Enum
+                        )
+                        break
+                    }
+                    if order < 0 {
+                        hi = mid
+                    } else {
+                        lo = mid + 1
+                    }
+                }
+                if !ast::function_is_public(true, type_public) {
+                    continue
+                }
+            }
+        }
+        if kept != i {
+            entries->swap(kept, i)
+        }
+        kept += 1
+    }
+    entries->keep_first(kept)
+    return entries
+}
+
+fn api_order(a: String, b: String) i32 {
+    if a < b {
+        return -1
+    }
+    if a > b {
+        return 1
+    }
+    return 0
+}
+
+// zig: src/api.zig:compareName
+fn compare_name(module: String, name: String, e: ApiEntry) i32 {
+    let order: i32 = api_order(module, e.module)
+    if order != 0 {
+        return order
+    }
+    return api_order(name, e.qualified_name)
+}
+
+// zig: src/api.zig:lessThan
+fn (a: ApiEntry).before(b: ApiEntry) bool {
+    let order: i32 = compare_name(a.module, a.qualified_name, b)
+    if order == 0 {
+        return a.declaration < b.declaration
+    }
+    return order < 0
+}
+
+pub struct SymbolPath {
+    pub module: ?String = null,
+    pub name: String,
+    pub member: ?String = null,
+    pub arrow: bool = false,
+}
+
+// zig: src/api.zig:parse
+pub fn SymbolPath.parse(text: String) ?SymbolPath {
+    var path = SymbolPath{ name: "", .. }
+    var first: usize = 0
+    var args: ?usize = null
+    var i: usize = 0
+    for i < text.len() {
+        let tail: String = text[i..]
+        if tail.starts_with("::") {
+            if path.member != null || args != null {
+                return null
+            }
+            path.module = text[..<i].clone()
+            i += 2
+            first = i
+        } else if tail[0] == '.' || tail.starts_with("->") {
+            if path.member != null {
+                return null
+            }
+            path.name = text[first..<(args ?? i)].clone()
+            path.arrow = tail[0] == '-'
+            if path.arrow {
+                i += 2
+            } else {
+                i += 1
+            }
+            first = i
+            path.member = ""
+            args = null
+        } else if tail[0] == '<' && args == null && i > first {
+            args = i
+            let end: ?usize = type_args_end(text, i)
+            if end == null {
+                return null
+            }
+            i = end
+        } else {
+            if args != null || tail[0] == '>' || tail[0] == '<' {
+                return null
+            }
+            i += 1
+        }
+    }
+    let last: String = text[first..<(args ?? text.len())]
+    if path.member != null {
+        path.member = last.clone()
+    } else {
+        path.name = last.clone()
+    }
+    return path
+}
+
+// zig: src/api.zig:lookup
+pub fn (path: SymbolPath).lookup(entries: []ApiEntry) []ApiEntry in entries {
+    let normalized: ?String
+    if path.member != null {
+        normalized = array_owner(path.name)
+    } else {
+        normalized = null
+    }
+    let name: String
+    if normalized != null {
+        name = normalized
+    } else {
+        name = path.name
+    }
+    var first: usize = 0
+    var end: usize = entries.len()
+    for first < end {
+        let mid: usize = (first + end) / 2
+        if path.compare(name, entries[mid]) > 0 {
+            first = mid + 1
+        } else {
+            end = mid
+        }
+    }
+    for end < entries.len() && path.compare(name, entries[end]) == 0 {
+        end += 1
+    }
+    return entries[first..<end]
+}
+
+// zig: src/api.zig:compare
+fn (key: SymbolPath).compare(name: String, entry: ApiEntry) i32 {
+    let member: ?String = key.member
+    if member == null {
+        return api_order(name, entry.qualified_name)
+    }
+    let head_order: i32 = compare_owner(name, entry)
+    if head_order != 0 {
+        return head_order
+    }
+    return api_order(member, entry.qualified_name[(name.len() + 1)..])
+}
+
+// zig: src/api.zig:typeArgsEnd
+fn type_args_end(text: String, open: usize) ?usize {
+    var depth: usize = 1
+    for i in (open + 1)..<text.len() {
+        if text[i] == '<' {
+            depth += 1
+        }
+        if text[i] == '>' && text[i - 1] != '-' {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+    }
+    return null
+}
+
+// zig: src/api.zig:compareOwner
+fn compare_owner(owner: String, entry: ApiEntry) i32 {
+    let name: String = entry.qualified_name
+    let head: i32 = api_order(owner, name[..<math::min(name.len(), owner.len())])
+    if head != 0 {
+        return head
+    }
+    if name.len() == owner.len() {
+        return 1
+    }
+    return 46 - i32(name[owner.len()])
+}
+
+// zig: src/api.zig:hasAttachments
+pub fn has_attachments(entries: []ApiEntry, owner: String) bool {
+    var lo: usize = 0
+    var hi: usize = entries.len()
+    for lo < hi {
+        let mid: usize = (lo + hi) / 2
+        let order: i32 = compare_owner(owner, entries[mid])
+        if order == 0 {
+            return true
+        }
+        if order < 0 {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    return false
+}
+
+// zig: src/api.zig:print
+pub fn print_api(out: mut String, entries: []ApiEntry) {
+    for e in entries {
+        let header: ?String = e.writable
+        if header != null {
+            for comment in e.comments {
+                out->append("// ${comment}\n")
+            }
+        }
+        let mark: ?ast::CcallMark = e.c_call_mark
+        if mark != null {
+            match mark {
+                ast::CcallMark.Blocks => out->append("#c(blocks)\n")
+                ast::CcallMark.NeverBlocks => out->append("#c(never_blocks)\n")
+                ast::CcallMark.ThreadBound => out->append("#c(thread_bound)\n")
+            }
+        }
+        out->append("${e.module}: ")
+        match e.kind {
+            ApiKind.Field, ApiKind.Variant, ApiKind.Requirement => out->append("${e.owner ?? ""}: ")
+            _ => {}
+        }
+        out->append("${e.declaration}\n")
+        if header != null {
+            out->append("${e.module}: ${header}\n")
+        }
+    }
+}
+
+struct ApiAlias {
+    name: String,
+    text: String,
+}
+
+struct ApiName {
+    module: String,
+    name: String,
+}
+
+struct ApiScope {
+    module: String,
+    imports: List<ApiName> = List<ApiName>.new(),
+    aliases: List<ApiAlias> = List<ApiAlias>.new(),
+}
+
+struct ApiCollector implements parser::SurfaceSink {
+    src: diag::Source,
+    module: String = "",
+    std_only: bool = false,
+    entries: List<ApiEntry> = List<ApiEntry>.new(),
+    file: usize = 0,
+    scopes: List<ApiScope> = List<ApiScope>.new(),
+}
+
+// zig: src/api.zig:function
+fn (c: mut ApiCollector)->function(
+    f: ast::Fn,
+    lead: u32,
+    end: u32,
+    line: String,
+) !parser::FormatError {
+    let index: usize = c.entries.len()
+    let op: ?ast::Operator = f.operator
+    if op != null {
+        let left: String = ast::attachment_base(f.params[0].type_name.text(c.src))
+        let label: String
+        if op.binary() != null {
+            label = "${left} ${op.symbol()} ${ast::attachment_base(f.params[1].type_name.text(c.src))}"
+        } else {
+            label = "-${left}"
+        }
+        c->add_entry(ApiKind.Function, null, label, f.name.start, lead, end, f.marks, line)
+        if index != c.entries.len() {
+            let forms: ?String = c.operator_forms(f, op)
+            c.entries[index].operator_forms = own forms
+        }
+        return
+    }
+    let kind: ApiKind
+    if f.iterator_ {
+        kind = ApiKind.Iterator
+    } else {
+        kind = ApiKind.Function
+    }
+    let attached: ?ast::Name = f.owner
+    let owner: ?String
+    if attached != null {
+        owner = attached.text(c.src).clone()
+    } else {
+        owner = null
+    }
+    let name: String = f.name.text(c.src).clone()
+    c->add_entry(kind, owner, name, f.name.start, lead, end, f.marks, line)
+    if index == c.entries.len() || f.also_mut(c.src) == null {
+        return
+    }
+    let header: ?ast::FnHeader = f.writable_header(c.src)
+    if header != null {
+        let raw = "pub ${header.render(c.src)}"
+        if c.src.in_std {
+            c.entries[index].writable = rewrite_slice_spelling(raw)
+        } else {
+            c.entries[index].writable = own raw
+        }
+    }
+}
+
+// zig: src/api.zig:operatorForms
+fn (c: ApiCollector).operator_forms(f: ast::Fn, op: ast::Operator) ?String {
+    if op == ast::Operator.Eq {
+        return "!="
+    }
+    if op == ast::Operator.Lt {
+        return "<=, >, >="
+    }
+    let ret: ?ast::Name = f.ret
+    if ret == null {
+        return null
+    }
+    let bin: ?ast::BinOp = op.binary()
+    if bin == null {
+        return null
+    }
+    let lhs: ast::Param = f.params[0]
+    let rhs: ast::Param = f.params[1]
+    let plain: String = ast::without_type_constraints(lhs.type_name.text(c.src))
+    if bin.syntax().assignment == null {
+        return null
+    }
+    let left: ?ApiName = c.alias_target(plain).scoped(c.scopes)
+    let result: ?ApiName = c.alias_target(ret.text(c.src)).scoped(c.scopes)
+    if left == null || result == null || left.name != result.name || left.module != result.module {
+        return null
+    }
+    let right: String = rhs.type_name.text(c.src)
+    let t: ?checked::Type = checked::Type.from_name(c.alias_target(right).text)
+    var scalar = false
+    if t != null {
+        scalar = t.is_number()
+    } else {
+        let base: String = ast::attachment_base(plain)
+        if base.len() != plain.len() {
+            for arg in plain[(base.len() + 1)..<(plain.len() - 1)].split(", ") {
+                if arg == right {
+                    scalar = true
+                    break
+                }
+            }
+        }
+    }
+    let x: String = lhs.name.text(c.src)
+    let y: String = rhs.name.text(c.src)
+    if op == ast::Operator.Mul && scalar {
+        return "${y} * ${x}, ${x} *= ${y}"
+    }
+    return "${x} ${op.symbol()}= ${y}"
+}
+
+struct ApiWrittenType {
+    file: usize,
+    text: String,
+}
+
+// zig: src/api.zig:scoped
+fn (w: ApiWrittenType).scoped(scopes: []ApiScope) ?ApiName {
+    let base: String = ast::attachment_base(w.text)
+    let sep: ?usize = base.index_of("::")
+    if sep == null {
+        return ApiName{ module: scopes[w.file].module.clone(), name: w.text.clone() }
+    }
+    for imp in scopes[w.file].imports {
+        if imp.name == base[..<sep] {
+            return ApiName{ module: imp.module.clone(), name: w.text[(sep + 2)..].clone() }
+        }
+    }
+    return null
+}
+
+// zig: src/api.zig:aliasTarget
+fn (c: ApiCollector).alias_target(spelling: String) ApiWrittenType {
+    var written = ApiWrittenType{ file: c.file, text: spelling.clone() }
+    for _ in 0..<1024 {
+        let next: ?ApiWrittenType = c.through_alias(written)
+        if next == null {
+            return written
+        }
+        written = own next
+    }
+    return ApiWrittenType{ file: c.file, text: spelling.clone() }
+}
+
+// zig: src/api.zig:throughAlias
+fn (c: ApiCollector).through_alias(written: ApiWrittenType) ?ApiWrittenType {
+    if written.text.contains("<") {
+        return null
+    }
+    let dest: ?ApiName = written.scoped(c.scopes)
+    if dest == null {
+        return null
+    }
+    for i, scope in c.scopes {
+        if scope.module != dest.module {
+            continue
+        }
+        for a in scope.aliases {
+            if a.name == dest.name {
+                return ApiWrittenType{ file: i, text: a.text.clone() }
+            }
+        }
+    }
+    return null
+}
+
+fn (c: mut ApiCollector)->add(
+    kind: parser::SurfaceKind,
+    attached: ?String,
+    name: ast::Name,
+    lead: u32,
+    end: u32,
+    marks: []ast::Mark,
+    text: String,
+) !parser::FormatError {
+    let k: ApiKind
+    match kind {
+        parser::SurfaceKind.Struct => k = ApiKind.Struct
+        parser::SurfaceKind.Enum => k = ApiKind.Enum
+        parser::SurfaceKind.Interface => k = ApiKind.Interface
+        parser::SurfaceKind.Alias => k = ApiKind.Alias
+        parser::SurfaceKind.Builtin => k = ApiKind.Builtin
+        parser::SurfaceKind.Const => k = ApiKind.Const
+        parser::SurfaceKind.Field => k = ApiKind.Field
+        parser::SurfaceKind.Variant => k = ApiKind.Variant
+        parser::SurfaceKind.Requirement => k = ApiKind.Requirement
+    }
+    let label: String = name.text(c.src).clone()
+    c->add_entry(k, attached, label, name.start, lead, end, marks, text)
+}
+
+fn doc_builtin(name: String) bool {
+    if name == "String" {
+        return true
+    }
+    let t: ?checked::Type = checked::Type.from_name(name)
+    return t != null && (t.is_number() || t.is_lanes() || t == checked::BOOL)
+}
+
+// zig: src/api.zig:add
+fn (c: mut ApiCollector)->add_entry(
+    kind: ApiKind,
+    owner: ?String,
+    name: String,
+    at: u32,
+    lead: u32,
+    end: u32,
+    marks: []ast::Mark,
+    declaration: String,
+) {
+    if c.std_only {
+        if kind != ApiKind.Function && kind != ApiKind.Iterator {
+            return
+        }
+        if owner == null || !doc_builtin(owner) {
+            return
+        }
+    }
+    if (
+        kind == ApiKind.Requirement
+        && c.src.in_std
+        && c.src.module == "std"
+        && owner == "Capability"
+        && name != "format"
+        && name != "cancelled"
+        && name != "timed_out"
+    ) {
+        return
+    }
+    let slice: bool = c.src.in_std && kind == ApiKind.Struct && c.module == "std" && name == "Slice"
+    let entry_kind: ApiKind
+    let entry_name: String
+    if slice {
+        entry_kind = ApiKind.Builtin
+        entry_name = "[]T"
+    } else {
+        entry_kind = kind
+        entry_name = name.clone()
+    }
+    let entry_owner: ?String
+    if owner != null {
+        entry_owner = normalize_owner(c.src.in_std, owner).clone()
+    } else {
+        entry_owner = null
+    }
+    let qualified: String
+    if entry_owner != null {
+        qualified = "${ast::attachment_base(entry_owner)}.${entry_name}"
+    } else {
+        qualified = entry_name.clone()
+    }
+    var comments: DocComments = leading_comments(c.src, lead)
+    let shown: String
+    if c.src.in_std && kind == ApiKind.Interface && c.module == "std" && name == "Clone" {
+        shown = "pub constraint Clone"
+    } else if c.src.in_std {
+        let rewritten: String = rewrite_slice_spelling(declaration)
+        if slice && rewritten.starts_with("pub struct ") {
+            shown = "pub builtin ${rewritten.trim_prefix("pub struct ")}"
+        } else {
+            shown = own rewritten
+        }
+    } else {
+        shown = declaration.clone()
+    }
+    var i: usize = marks.len()
+    for i > 0 && comments.lines.len() == 0 {
+        i -= 1
+        comments = leading_comments(c.src, marks[i].start)
+    }
+    var mark: ?ast::CcallMark = null
+    for m in marks {
+        mark = m.c_call(c.src)
+        if mark != null {
+            break
+        }
+    }
+    c.entries->push(
+        ApiEntry{
+            module: c.module.clone(),
+            kind: entry_kind,
+            name: own entry_name,
+            owner: own entry_owner,
+            declaration: own shown,
+            c_call_mark: mark,
+            comments: own comments.lines,
+            offsets: own comments.offsets,
+            file: c.src.name.clone(),
+            line: c.src.line_col(at).line,
+            name_start: at,
+            qualified_name: own qualified,
+            source: source_slice(c.src, lead, marks, end),
+            ..
+        },
+    )
+}
+
+// zig: src/api.zig:normalizeOwner
+fn normalize_owner(in_std: bool, owner: String) String in owner {
+    if !in_std {
+        return owner
+    }
+    if owner == "Slice" || owner.starts_with("Slice<") {
+        return "[]T"
+    }
+    if owner.starts_with("?(") {
+        return "?T"
+    }
+    return owner
+}
+
+// zig: src/api.zig:rewriteSliceSpelling
+pub fn rewrite_slice_spelling(text: String) String {
+    if !text.contains("Slice<") {
+        return text.clone()
+    }
+    var out = ""
+    var i: usize = 0
+    for i < text.len() {
+        let found: ?usize = text[i..].index_of("Slice<")
+        if found == null {
+            out->append(text[i..])
+            break
+        }
+        let pos: usize = i + found
+        let inner_at: usize = pos + "Slice<".len()
+        if pos > 0 && doc_ident_byte(text[pos - 1]) {
+            out->append(text[i..<inner_at])
+            i = inner_at
+            continue
+        }
+        var depth: usize = 1
+        var j: usize = inner_at
+        for j < text.len() && depth > 0 {
+            if text[j] == '<' {
+                depth += 1
+            } else if text[j] == '>' {
+                depth -= 1
+            }
+            j += 1
+        }
+        if depth != 0 {
+            out->append(text[i..])
+            break
+        }
+        out->append(text[i..<pos])
+        let inner: String = rewrite_slice_spelling(text[inner_at..<(j - 1)])
+        if has_single_colon(inner) {
+            out->append("[](${inner})")
+        } else {
+            out->append("[]${inner}")
+        }
+        i = j
+    }
+    return out
+}
+
+// zig: src/api.zig:hasSingleColon
+fn has_single_colon(text: String) bool {
+    var i: usize = 0
+    for i < text.len() {
+        if text[i] != ':' {
+            i += 1
+            continue
+        }
+        if i + 1 < text.len() && text[i + 1] == ':' {
+            i += 2
+            continue
+        }
+        return true
+    }
+    return false
+}
+
+// zig: src/api.zig:sourceSlice
+pub fn source_slice(src: diag::Source, lead: u32, marks: []ast::Mark, end: u32) String {
+    var first_at: u32 = lead
+    for m in marks {
+        first_at = math::min(first_at, m.start)
+    }
+    var first_line: u32 = src.line_col(first_at).line
+    if (
+        doc_trim(src.text[usize(src.line_starts[usize(first_line - 1)])..<usize(first_at)]).len()
+        == 0
+    ) {
+        for first_line > 1 && doc_left(src.line_text(first_line - 1)).starts_with("//") {
+            first_line -= 1
+        }
+    }
+    let end_offset: u32
+    if end > 0 && usize(end) <= src.text.len() {
+        end_offset = end - 1
+    } else {
+        end_offset = math::min(first_at, u32(math::max(src.text.len(), 1) - 1))
+    }
+    let last_line: u32 = math::max(first_line, src.line_col(end_offset).line)
+    let first = usize(src.line_starts[usize(first_line - 1)])
+    var stop: usize = src.text.len()
+    if usize(last_line) < src.line_starts.len() {
+        stop = usize(src.line_starts[usize(last_line)])
+    }
+    for stop > first && (src.text[stop - 1] == '\r' || src.text[stop - 1] == '\n') {
+        stop -= 1
+    }
+    return dedent(src.text[first..<stop])
+}
+
+fn trim_doc_cr(raw: String) String in raw {
+    var end: usize = raw.len()
+    for end > 0 && raw[end - 1] == '\r' {
+        end -= 1
+    }
+    return raw[..<end]
+}
+
+// zig: src/api.zig:dedent
+fn dedent(text: String) String {
+    var min_indent: ?usize = null
+    for raw in text.split("\n") {
+        let line: String = trim_doc_cr(raw)
+        if doc_trim(line).len() == 0 {
+            continue
+        }
+        let indent: usize = line.len() - doc_left(line).len()
+        min_indent = math::min(min_indent ?? indent, indent)
+    }
+    let strip: usize = min_indent ?? 0
+    if strip == 0 {
+        return text.clone()
+    }
+    var out = ""
+    var first = true
+    for raw in text.split("\n") {
+        if !first {
+            out->append("\n")
+        }
+        first = false
+        let line: String = trim_doc_cr(raw)
+        if line.len() >= strip {
+            out->append(line[strip..])
+        } else {
+            out->append(doc_left(line))
+        }
+    }
+    return out
+}
+
+pub struct DocComments {
+    pub lines: List<String> = List<String>.new(),
+    pub offsets: List<u32> = List<u32>.new(),
+}
+
+pub struct ModuleOverview {
+    pub comments: List<String> = List<String>.new(),
+    pub offsets: List<u32> = List<u32>.new(),
+    // Index in the files passed to module_doc.
+    pub src: ?usize = null,
+}
+
+fn (doc: own DocComments).overview(i: usize) ModuleOverview {
+    return ModuleOverview{ comments: own doc.lines, offsets: own doc.offsets, src: i }
+}
+
+// zig: src/api.zig:moduleDoc
+pub fn module_doc(files: []ApiFile, mod_path: String) ModuleOverview {
+    let sep: ?usize = mod_path.last_index_of("::")
+    let last: String
+    if sep != null {
+        last = mod_path[(sep + 2)..]
+    } else {
+        last = mod_path
+    }
+    let preferred = "${last}.kova"
+    var indices = List<usize>.new()
+    for i, f in files {
+        if target::is_test(f.src.name) {
+            continue
+        }
+        if f.src.module.len() == 0 || f.src.module == mod_path {
+            indices->push(i)
+        }
+    }
+    var primary: ?usize = null
+    let candidates: [_]String = [own preferred, "lib.kova", "main.kova"]
+    for candidate in candidates {
+        for i in indices {
+            let src: diag::Source = files[i].src
+            if path::basename(src.name) == candidate {
+                if primary == null {
+                    primary = i
+                }
+                let doc: DocComments = leading_module_doc(src)
+                if doc.lines.len() > 0 {
+                    return (own doc).overview(i)
+                }
+            }
+        }
+    }
+    if mod_path != "std" {
+        if indices.len() == 1 {
+            let i: usize = indices[0]
+            return leading_module_doc(files[i].src).overview(i)
+        }
+        let tag = "`${mod_path}`"
+        for i in indices {
+            let doc: DocComments = leading_module_doc(files[i].src)
+            if doc.lines.len() > 0 && doc.lines[0].starts_with(tag) {
+                return (own doc).overview(i)
+            }
+        }
+    }
+    if primary == null && indices.len() > 0 {
+        primary = indices[0]
+    }
+    return ModuleOverview{ src: primary, .. }
+}
+
+// zig: src/api.zig:leadingModuleDoc
+pub fn leading_module_doc(src: diag::Source) DocComments {
+    var overview: ?[2]u32 = null
+    var block: ?u32 = null
+    var n: u32 = 1
+    for usize(n) <= src.line_starts.len() {
+        let line: String = doc_left(src.line_text(n))
+        if line.starts_with("//") {
+            if block == null {
+                block = n
+            }
+            n += 1
+            continue
+        }
+        let is_import: bool = line.starts_with("import ") || line.starts_with("import\t")
+        if block != null && (line.len() == 0 || is_import) && !is_licence(src, block) {
+            overview = [block, n]
+        }
+        block = null
+        if line.len() != 0 {
+            break
+        }
+        n += 1
+    }
+    if block != null && !is_licence(src, block) {
+        overview = [block, n]
+    }
+    if overview == null {
+        return DocComments{ .. }
+    }
+    return comment_lines(src, overview[0], overview[1])
+}
+
+// zig: src/api.zig:isLicence
+fn is_licence(src: diag::Source, first: u32) bool {
+    let text: String = doc_left(doc_left(src.line_text(first))[2..])
+    for word in ["copyright", "spdx-license-identifier", "licensed "] {
+        if text.len() >= word.len() && ascii::equal_ignore_case(text[..<word.len()], word) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: src/api.zig:commentLines
+fn comment_lines(src: diag::Source, first: u32, end: u32) DocComments {
+    var comments = DocComments{ .. }
+    for n in first..<end {
+        let line: String = src.line_text(n)
+        let text: String = doc_left(line)[2..].trim_prefix(" ")
+        comments.lines->push(text.clone())
+        comments.offsets->push(src.line_starts[usize(n - 1)] + u32(line.len() - text.len()))
+    }
+    return comments
+}
+
+// zig: src/api.zig:leadingComments
+fn leading_comments(src: diag::Source, at: u32) DocComments {
+    let line: u32 = src.line_col(at).line
+    if doc_trim(src.text[usize(src.line_starts[usize(line - 1)])..<usize(at)]).len() != 0 {
+        return DocComments{ .. }
+    }
+    var first: u32 = line
+    for first > 1 && doc_left(src.line_text(first - 1)).starts_with("//") {
+        first -= 1
+    }
+    return comment_lines(src, first, line)
+}
+
+fn doc_ident_byte(ch: u8) bool {
+    return ascii::is_letter(ch) || ascii::is_digit(ch) || ch == '_'
+}
+
+// zig: src/api.zig:isIdent
+fn doc_ident(text: String) bool {
+    if text.len() == 0 {
+        return false
+    }
+    if !ascii::is_letter(text[0]) && text[0] != '_' {
+        return false
+    }
+    for ch in text[1..].bytes() {
+        if !doc_ident_byte(ch) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: src/api.zig:arrayOwner
+fn array_owner(lhs: String) ?String {
+    var i: usize = 0
+    var owner: ?String = null
+    for lhs[i..].starts_with("[") {
+        let close: ?usize = lhs[i..].index_of("]")
+        if close == null {
+            return null
+        }
+        let size: String = lhs[(i + 1)..<(i + close)]
+        for ch in size.bytes() {
+            if !doc_ident_byte(ch) {
+                return null
+            }
+        }
+        if owner == null {
+            if size.len() == 0 {
+                owner = "[]T"
+            } else {
+                owner = "[N]T"
+            }
+        }
+        i += close + 1
+    }
+    if owner == null {
+        return null
+    }
+    let item: String = lhs[i..]
+    if doc_ident(item) && ((item[0] >= 'A' && item[0] <= 'Z') || doc_builtin(item)) {
+        return owner
+    }
+    return null
+}
+
+// Modules of the same package share the same run of parsed files. Overview
+// indices are relative to this run; issue indices refer to the full list.
+pub struct DocModule {
+    pub path: String,
+    pub std_only: bool = false,
+    pub overview: ModuleOverview = ModuleOverview{ .. },
+    pub file_first: usize = 0,
+    pub file_end: usize,
+    pub check: bool = true,
+    pub entries: List<ApiEntry> = List<ApiEntry>.new(),
+}
+
+pub enum DocIssueKind implements std::Equality {
+    MissingModuleDoc,
+    MissingDoc,
+    BrokenLink,
+}
+
+pub struct DocIssue {
+    pub kind: DocIssueKind,
+    pub module: String,
+    pub src: usize,
+    pub offset: u32,
+    pub symbol: String,
+    pub link: String = "",
+}
+
+// zig: src/api.zig:checkDocs
+pub fn check_docs(modules: []DocModule, files: []ApiFile) List<DocIssue> {
+    var issues = List<DocIssue>.new()
+    for m in modules {
+        if !m.check {
+            continue
+        }
+        let overview: ModuleOverview = m.overview
+        let src: ?usize = overview.src
+        if src != null {
+            if !m.std_only && !has_non_empty_comment(overview.comments) {
+                issues->push(
+                    DocIssue{
+                        kind: DocIssueKind.MissingModuleDoc,
+                        module: m.path.clone(),
+                        src: m.file_first + src,
+                        offset: 0,
+                        symbol: m.path.clone(),
+                        ..
+                    },
+                )
+            }
+            let file: usize = m.doc_file(files, files[m.file_first + src].src.name)
+            check_comment_links(
+                modules,
+                m.path,
+                files,
+                file,
+                m.path,
+                overview.comments,
+                overview.offsets,
+                mut issues,
+            )
+        }
+        for e in m.entries {
+            let file: usize = m.doc_file(files, e.file)
+            if !has_non_empty_comment(e.comments) && needs_doc(modules, m, files, e) {
+                issues->push(
+                    DocIssue{
+                        kind: DocIssueKind.MissingDoc,
+                        module: m.path.clone(),
+                        src: file,
+                        offset: e.name_start,
+                        symbol: e.qualified_name.clone(),
+                        ..
+                    },
+                )
+            }
+            check_comment_links(
+                modules,
+                m.path,
+                files,
+                file,
+                e.qualified_name,
+                e.comments,
+                e.offsets,
+                mut issues,
+            )
+        }
+    }
+    return issues
+}
+
+// zig: src/api.zig:needsDoc
+fn needs_doc(modules: []DocModule, m: DocModule, files: []ApiFile, e: ApiEntry) bool {
+    match e.kind {
+        ApiKind.Field, ApiKind.Variant => return false
+        ApiKind.Function, ApiKind.Iterator => return !implements_requirement(modules, m, files, e)
+        _ => return true
+    }
+}
+
+// zig: src/api.zig:implementsRequirement
+fn implements_requirement(modules: []DocModule, m: DocModule, files: []ApiFile, e: ApiEntry) bool {
+    let attached: ?String = e.owner
+    if attached == null {
+        return false
+    }
+    let owner: String = ast::attachment_base(attached)
+    for f in files[m.file_first..<m.file_end] {
+        if target::is_test(f.src.name) {
+            continue
+        }
+        if f.src.module.len() > 0 && f.src.module != m.path {
+            continue
+        }
+        for d in f.tree.decls {
+            let name: ast::Name
+            let interfaces: []ast::Path
+            match d {
+                ast::Decl.Struct => {
+                    name = d.value.name
+                    interfaces = d.value.implements_
+                }
+                ast::Decl.Enum => {
+                    name = d.value.name
+                    interfaces = d.value.implements_
+                }
+                ast::Decl.Builtin => {
+                    name = d.value.name
+                    interfaces = d.value.implements_
+                }
+                _ => continue
+            }
+            if ast::attachment_base(name.text(f.src)) != owner {
+                continue
+            }
+            for iface in interfaces {
+                let sep: ?usize = iface.text.last_index_of("::")
+                let type_name: String
+                let module: String
+                if sep != null {
+                    type_name = iface.text[(sep + 2)..]
+                    let qualified: ?String = qualified_module(modules, f, iface.text[..<sep])
+                    if qualified == null {
+                        continue
+                    }
+                    module = own qualified
+                } else {
+                    type_name = iface.text
+                    module = m.path.clone()
+                }
+                let symbol = SymbolPath{ name: type_name.clone(), member: e.name.clone(), .. }
+                if (
+                    has_requirement(modules, module, symbol)
+                    || (sep == null && has_requirement(modules, "std", symbol))
+                ) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// zig: src/api.zig:hasRequirement
+fn has_requirement(modules: []DocModule, module: String, symbol: SymbolPath) bool {
+    for m in modules {
+        if m.path != module {
+            continue
+        }
+        for r in symbol.lookup(m.entries) {
+            if r.kind == ApiKind.Requirement {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// zig: src/api.zig:docFile
+fn (m: DocModule).doc_file(files: []ApiFile, name: String) usize {
+    for i in m.file_first..<m.file_end {
+        if files[i].src.name == name {
+            return i
+        }
+    }
+    panic("documentation entry has no source file")
+}
+
+fn doc_space(ch: u8) bool {
+    return ch == ' ' || ch == '\t' || ch == '\r'
+}
+
+// zig: src/api.zig:hasNonEmptyComment
+fn has_non_empty_comment(lines: []String) bool {
+    for line in lines {
+        for ch in line.bytes() {
+            if !doc_space(ch) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// zig: src/api.zig:docModule
+fn doc_module(modules: []DocModule, name: String) ?String in modules {
+    var alias: ?usize = null
+    for i, m in modules {
+        if m.std_only {
+            continue
+        }
+        if m.path == name {
+            return m.path
+        }
+        if m.path.starts_with("std::") && m.path[5..] == name {
+            alias = i
+        }
+    }
+    if alias == null {
+        return null
+    }
+    return modules[alias].path
+}
+
+// zig: src/api.zig:hasDocSymbol
+fn has_doc_symbol(modules: []DocModule, module: String, symbol: SymbolPath) bool {
+    let std_root: bool = module == "std"
+    for m in modules {
+        if m.std_only && !std_root {
+            continue
+        }
+        if !m.std_only && m.path != module {
+            continue
+        }
+        if symbol.lookup(m.entries).len() != 0 {
+            return true
+        }
+        if std_root && symbol.member == null && has_attachments(m.entries, symbol.name) {
+            return true
+        }
+    }
+    if !std_root {
+        return false
+    }
+    let member: ?String = symbol.member
+    if member != null {
+        return is_numeric_type_const(symbol.name, member)
+    }
+    return is_compiler_std_symbol(symbol.name)
+}
+
+// zig: src/api.zig:resolvesDocLink
+fn resolves_doc_link(
+    modules: []DocModule,
+    current: String,
+    file: ApiFile,
+    symbol: SymbolPath,
+) bool {
+    let qualifier: ?String = symbol.module
+    if qualifier != null {
+        let module: ?String = qualified_module(modules, file, qualifier)
+        if module == null {
+            return false
+        }
+        return has_doc_symbol(modules, module, symbol)
+    }
+    return (
+        has_doc_symbol(modules, current, symbol)
+        || (current != "std" && has_doc_symbol(modules, "std", symbol))
+    )
+}
+
+// zig: src/api.zig:qualifiedModule
+fn qualified_module(modules: []DocModule, file: ApiFile, qualifier: String) ?String {
+    for imp in file.tree.imports {
+        if imp.binds(file.src) == qualifier {
+            return imp.path.clone()
+        }
+    }
+    return doc_module(modules, qualifier).clone()
+}
+
+// zig: src/api.zig:checkCommentLinks
+fn check_comment_links(
+    modules: []DocModule,
+    module: String,
+    files: []ApiFile,
+    file: usize,
+    symbol: String,
+    lines: []String,
+    offsets: []u32,
+    issues: mut List<DocIssue>,
+) {
+    for n, line in lines {
+        var i: usize = 0
+        for i < line.len() {
+            let found: ?usize = line[i..].index_of("`")
+            if found == null {
+                break
+            }
+            let open: usize = i + found
+            i = tick_run_end(line, open)
+            let first: usize = i
+            let width: usize = first - open
+            var closed = false
+            for {
+                let at: ?usize = line[i..].index_of("`")
+                if at == null {
+                    break
+                }
+                let close: usize = i + at
+                i = tick_run_end(line, close)
+                if i - close == width {
+                    closed = true
+                    break
+                }
+            }
+            if !closed {
+                break
+            }
+            let raw: String = line[first..<(i - width)]
+            let link: ?DocLink = doc_link_target(raw)
+            if link == null {
+                continue
+            }
+            let parsed: ?SymbolPath = SymbolPath.parse(link.text)
+            if link.qualified {
+                if doc_module(modules, link.text) != null {
+                    continue
+                }
+            } else if parsed == null || !is_relative_doc_link(modules, parsed) {
+                continue
+            }
+            if parsed == null || !resolves_doc_link(modules, module, files[file], parsed) {
+                issues->push(
+                    DocIssue{
+                        kind: DocIssueKind.BrokenLink,
+                        module: module.clone(),
+                        src: file,
+                        offset: offsets[n] + u32(first),
+                        symbol: symbol.clone(),
+                        link: raw.clone(),
+                    },
+                )
+            }
+        }
+    }
+}
+
+// zig: src/api.zig:tickRunEnd
+fn tick_run_end(line: String, first: usize) usize {
+    var end: usize = first
+    for end < line.len() && line[end] == '`' {
+        end += 1
+    }
+    return end
+}
+
+struct DocLink {
+    text: String,
+    qualified: bool,
+}
+
+// zig: src/api.zig:docLinkTarget
+fn doc_link_target(raw: String) ?DocLink {
+    var first: usize = 0
+    for first < raw.len() && doc_space(raw[first]) {
+        first += 1
+    }
+    var end: usize = raw.len()
+    for end > first && doc_space(raw[end - 1]) {
+        end -= 1
+    }
+    let text: String = raw[first..<end]
+    if text.len() == 0 || text.contains("://") || text.starts_with("c::") {
+        return null
+    }
+    var qualified = false
+    var i: usize = 0
+    for i < text.len() {
+        match text[i] {
+            '<' => {
+                let next: ?usize = type_args_end(text, i)
+                if next == null {
+                    return null
+                }
+                i = next
+            }
+            '(', '{' => {
+                let close: u8
+                if text[i] == '(' {
+                    close = ')'
+                } else {
+                    close = '}'
+                }
+                if text[text.len() - 1] != close {
+                    return null
+                }
+                i = doc_right(text[..<i]).len()
+                break
+            }
+            ' ', '\t' => {
+                let rest: String = doc_left(text[i..])
+                if rest.len() == 0 || (rest[0] != '(' && rest[0] != '{') {
+                    return null
+                }
+                i = text.len() - rest.len()
+            }
+            ':' => {
+                if text[i..].starts_with("::") {
+                    if i == 0 || text[i..].starts_with(":::") {
+                        return null
+                    }
+                    qualified = true
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            '-' => {
+                if !text[i..].starts_with("->") {
+                    return null
+                }
+                i += 2
+            }
+            '.', '[', ']', '?' => i += 1
+            _ => {
+                if !doc_ident_byte(text[i]) {
+                    return null
+                }
+                i += 1
+            }
+        }
+    }
+    if i == 0 || text[0] == ':' || text[i - 1] == ':' {
+        return null
+    }
+    return DocLink{ text: text[..<i].clone(), qualified: qualified }
+}
+
+// zig: src/api.zig:isRelativeDocLink
+fn is_relative_doc_link(modules: []DocModule, symbol: SymbolPath) bool {
+    let member: ?String = symbol.member
+    if member == null || !doc_ident(member) {
+        return false
+    }
+    let name: String = symbol.name
+    if array_owner(name) != null || name == "?T" || doc_builtin(name) {
+        return true
+    }
+    if !doc_ident(name) {
+        return false
+    }
+    let upper: bool = name[0] >= 'A' && name[0] <= 'Z'
+    if name.len() > 1 && upper {
+        return true
+    }
+    let head = SymbolPath{ name: name.clone(), .. }
+    for m in modules {
+        for entry in head.lookup(m.entries) {
+            if entry.kind.is_type() {
+                return true
+            }
+        }
+        if name.len() == 1 && upper {
+            continue
+        }
+        if (m.std_only || m.path == "std") && has_attachments(m.entries, name) {
+            return true
+        }
+    }
+    return false
+}
+
+pub const COMPILER_STD_INTERFACES: [8]String = [
+    "Equality",
+    "Order",
+    "Hash",
+    "Cleanup",
+    "Number",
+    "Integer",
+    "Float",
+    "Signed",
+]
+
+// zig: src/api.zig:isCompilerStdSymbol
+fn is_compiler_std_symbol(name: String) bool {
+    for n in COMPILER_STD_INTERFACES {
+        if name == n {
+            return true
+        }
+    }
+    for n in ["Vector", "FloatVector", "SignedVector", "IntegerVector"] {
+        if name == n {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: src/api.zig:isNumericTypeConst
+fn is_numeric_type_const(lhs: String, rhs: String) bool {
+    for t in ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"] {
+        if lhs == t {
+            return rhs == "MIN" || rhs == "MAX"
+        }
+    }
+    if lhs == "f32" || lhs == "f64" {
+        return rhs == "MAX" || rhs == "INF" || rhs == "NAN" || rhs == "EPSILON"
+    }
+    return false
+}

@@ -1,0 +1,713 @@
+import std
+import std::fs
+import std::path
+import std::testing
+import kova_selfhost::diag
+import kova_selfhost::ast
+import kova_selfhost::package
+import kova_selfhost::lexer
+
+fn test_doc_assets(io: std::Io) DocAssets!std::IoError {
+    // The compiler package can be tested in place or from a build directory.
+    let cwd: ?String = try fs::realpath(".", io)
+    if cwd == null {
+        return std::IoError.NotFound
+    }
+    var dir: String = own cwd
+    for {
+        let library: String = package::join(dir, "lib/std")
+        if try fs::stat(package::join(library, "API.txt"), io) != null {
+            return try DocAssets.load(library, io)
+        }
+        let ancestor: String = path::dirname(dir)
+        if ancestor == dir {
+            return std::IoError.NotFound
+        }
+        dir = ancestor.clone()
+    }
+}
+
+struct DocResult {
+    code: u8,
+    out: String,
+    err: String,
+}
+
+// zig: src/driver/doc.zig:runDocTest
+fn (assets: DocAssets).run_doc_test(
+    dir: String,
+    mode: String,
+    name: ?String,
+    io: std::Io,
+) DocResult!std::IoError {
+    var out = ""
+    var err = ""
+    let code: u8 = try assets.run_doc(mode, name, dir, mut out, mut err, io)
+    return DocResult{ code: code, out: own out, err: own err }
+}
+
+// Share the parsed library between exact lookups in a table.
+fn (assets: DocAssets).test_workspace(io: std::Io) DocWorkspace!std::IoError {
+    var err = ""
+    let ws: ?DocWorkspace = try assets.load_workspace(null, mut err, LocalMode.Lookup, io)
+    if ws == null {
+        panic("no documentation workspace")
+    }
+    return ws
+}
+
+fn (ws: DocWorkspace).page(
+    assets: DocAssets,
+    name: String,
+    src: bool,
+    io: std::Io,
+) DocResult!std::IoError {
+    let q: DocTarget = parse_doc_target(name)
+    var out = ""
+    var err = ""
+    let code: u8 = try ws.finish_lookup(
+        assets,
+        name,
+        q,
+        ws.resolve_matches(q),
+        src,
+        mut out,
+        mut err,
+        io,
+    )
+    return DocResult{ code: code, out: own out, err: own err }
+}
+
+test "shell words quote redirections, globs and apostrophes" {
+    for pair in [
+        ["std::List.push", "std::List.push"],
+        ["topic:ownership#views", "topic:ownership#views"],
+        ["std::fs::RandomAccessFile->write_at", "'std::fs::RandomAccessFile->write_at'"],
+        ["std::[]T.sort", "'std::[]T.sort'"],
+        ["exit code", "'exit code'"],
+        ["it's", "'it'\\''s'"],
+    ] {
+        testing::expect(doc_shell_word(pair[0]) == pair[1])
+    }
+}
+
+test "bare doc prints the overview body without frontmatter" (io: std::Io) {
+    let assets: DocAssets = try test_doc_assets(io)
+    let topics: List<DocTopic> = try assets.topics()
+    let ov: ?DocTopic = topic_overview(topics)
+    if ov == null {
+        panic("missing overview")
+    }
+    testing::expect(
+        ov.find_section("rosetta-stone") != null && ov.find_section("standard-library") != null,
+    )
+    let result: DocResult = try assets.run_doc_test("/", "overview", null, io)
+    testing::expect(result.code == 0 && result.err == "" && result.out == "${ov.body}\n")
+}
+
+test "each interface and constraint has a page under std:: and bare" (io: std::Io) {
+    let assets: DocAssets = try test_doc_assets(io)
+    let ws: DocWorkspace = try assets.test_workspace(io)
+    for name in COMPILER_STD_INTERFACES {
+        for qualifier in ["std::", ""] {
+            let found: DocResult = try ws.page(assets, "${qualifier}${name}", false, io)
+            testing::expect(found.code == 0)
+        }
+    }
+}
+
+test "std has full doc coverage and backticked qualified links resolve" (io: std::Io) {
+    let assets: DocAssets = try test_doc_assets(io)
+    let result: DocResult = try assets.run_doc_test(assets.std_dir, "lint", null, io)
+    testing::expect(result.code == 0)
+}
+
+test "JSON carries lexer words, ordered span units and raw string marks" {
+    var out = ""
+    try write_json(mut out, [], [])
+    var words = ""
+    for w in lexer::RESERVED_WORDS {
+        words->append("      \"${w}\",\n")
+    }
+    testing::expect(out.contains(words.trim_suffix(",\n")))
+    var units = ""
+    for u in lexer::span_units() {
+        units->append("      \"${u.name}\",\n")
+    }
+    testing::expect(out.contains(units.trim_suffix(",\n")))
+    testing::expect(
+        out.contains("\"prefix\": \"${lexer::RAW_PREFIX}\"")
+        && out.contains("\"hash\": \"${lexer::RAW_HASH}\""),
+    )
+}
+
+test "list std and list outside packages match the standard API" (io: std::Io) {
+    let assets: DocAssets = try test_doc_assets(io)
+    let api: String = try package::read_file(package::join(assets.std_dir, "API.txt"), io)
+    let explicit: DocResult = try assets.run_doc_test("/", "list", "std", io)
+    testing::expect(explicit.code == 0 && explicit.err == "" && !explicit.out.contains("Slice<"))
+    testing::expect(explicit.out == api)
+    let implicit: DocResult = try assets.run_doc_test("/", "list", null, io)
+    testing::expect(implicit.out == api)
+}
+
+test "exact lookup of std modules, built-ins, slices, writable forms, fields, variants and iterators" (
+    io: std::Io,
+) {
+    let assets: DocAssets = try test_doc_assets(io)
+    let ws: DocWorkspace = try assets.test_workspace(io)
+    let fs_bare: DocResult = try ws.page(assets, "fs", false, io)
+    let fs_qual: DocResult = try ws.page(assets, "std::fs", false, io)
+    testing::expect(fs_bare.code == 0)
+    testing::expect(fs_bare.out == fs_qual.out)
+    testing::expect(fs_bare.out.starts_with("module std::fs\n"))
+    testing::expect(fs_bare.out.contains("pub struct FileReader"))
+    testing::expect(fs_bare.out.contains("pub fn mkdir("))
+    let slice_type: DocResult = try ws.page(assets, "[]T", false, io)
+    testing::expect(slice_type.code == 0)
+    testing::expect(slice_type.out.contains("pub builtin []T"))
+    testing::expect(slice_type.out.contains("pub fn (xs: mut [](T: std::Order))->sort()"))
+    testing::expect(slice_type.out.contains("pub fn (xs: mut []T)->sort_by(less: fn(T, T) bool)"))
+    testing::expect(!slice_type.out.contains("Slice<"))
+    let sort_arrow: DocResult = try ws.page(assets, "[]T->sort", false, io)
+    let sort_dot: DocResult = try ws.page(assets, "[]T.sort", false, io)
+    testing::expect(sort_arrow.code == 0)
+    testing::expect(sort_arrow.out == sort_dot.out)
+    testing::expect(sort_arrow.out.contains("pub fn (xs: mut [](T: std::Order))->sort()"))
+    let sort_by: DocResult = try ws.page(assets, "[]T->sort_by", false, io)
+    testing::expect(sort_by.code == 0)
+    testing::expect(sort_by.out.contains("pub fn (xs: mut []T)->sort_by(less: fn(T, T) bool)"))
+    let sort_concrete: DocResult = try ws.page(assets, "std::[]u8->sort", false, io)
+    testing::expect(sort_concrete.code == 0)
+    testing::expect(sort_arrow.out == sort_concrete.out)
+    let filled: DocResult = try ws.page(assets, "[4]u8.filled", false, io)
+    testing::expect(filled.code == 0)
+    testing::expect(filled.out.starts_with("std: pub fn [N]T.filled("))
+    let wrap: DocResult = try ws.page(assets, "u32.wrap", false, io)
+    let wrap_generic: DocResult = try ws.page(assets, "u32.wrap<u64>", false, io)
+    testing::expect(wrap_generic.code == 0)
+    testing::expect(wrap.out == wrap_generic.out)
+    let list_push: DocResult = try ws.page(assets, "List.push", false, io)
+    testing::expect(list_push.code == 0)
+    testing::expect(list_push.out.contains("pub fn (xs: mut List<T>)->push("))
+    let list_qual_arg: DocResult = try ws.page(assets, "List<std::fs::FileReader>.push", false, io)
+    testing::expect(list_qual_arg.code == 0)
+    testing::expect(list_push.out == list_qual_arg.out)
+    let hm_at: DocResult = try ws.page(assets, "HandleMap.at", false, io)
+    testing::expect(hm_at.code == 0)
+    testing::expect(hm_at.out.contains("pub fn (m: HandleMap<T>).at(h: Handle<T>) T in m"))
+    testing::expect(hm_at.out.contains("pub fn (m: mut HandleMap<T>)->at(h: Handle<T>) mut T in m"))
+    let reader: DocResult = try ws.page(assets, "fs::FileReader", false, io)
+    testing::expect(reader.code == 0)
+    testing::expect(reader.out.contains("pub fn FileReader.open("))
+    let open_fn: DocResult = try ws.page(assets, "fs::FileReader.open", false, io)
+    testing::expect(open_fn.code == 0)
+    testing::expect(open_fn.out.contains("std::fs: pub fn FileReader.open("))
+    let monday: DocResult = try ws.page(assets, "Weekday.Monday", false, io)
+    testing::expect(monday.code == 0)
+    testing::expect(monday.out.starts_with("std::time: Weekday: Monday\n"))
+    let cut_before: DocResult = try ws.page(assets, "Cut.before", false, io)
+    testing::expect(cut_before.code == 0)
+    testing::expect(cut_before.out.starts_with("std: Cut: pub before: String\n"))
+    let hm_values: DocResult = try ws.page(assets, "HandleMap.values", false, io)
+    testing::expect(hm_values.code == 0)
+    testing::expect(hm_values.out.contains("pub iterator (m: HandleMap<T>).values()"))
+    testing::expect(hm_values.out.contains("pub iterator (m: mut HandleMap<T>)->values()"))
+}
+
+test "recover a dotted module qualifier in lookup and --src" (io: std::Io) {
+    let assets: DocAssets = try test_doc_assets(io)
+    let ws: DocWorkspace = try assets.test_workspace(io)
+    for pair in [
+        ["flags.Parser", "flags::Parser"],
+        ["std::flags.Parser", "std::flags::Parser"],
+        ["net.Listener", "net::Listener"],
+        ["net.Connection", "net::Connection"],
+        ["fs.FileReader", "fs::FileReader"],
+        ["fs.FileWriter", "fs::FileWriter"],
+        ["fs.RandomAccessFile", "fs::RandomAccessFile"],
+    ] {
+        let dotted: DocResult = try ws.page(assets, pair[0], false, io)
+        let qualified: DocResult = try ws.page(assets, pair[1], false, io)
+        testing::expect(dotted.code == 0 && dotted.out == qualified.out && dotted.err == "")
+    }
+    let dotted: DocResult = try ws.page(assets, "std::time.sleep", true, io)
+    let qualified: DocResult = try ws.page(assets, "time::sleep", true, io)
+    testing::expect(qualified.out.starts_with("// std/time/time.kova:"))
+    testing::expect(dotted.code == 0 && dotted.out == qualified.out && dotted.err == "")
+}
+
+test "kova doc finds compiler-provided stubs in std" (io: std::Io) {
+    let assets: DocAssets = try test_doc_assets(io)
+    let ws: DocWorkspace = try assets.test_workspace(io)
+    for pair in [
+        ["u32.wrap", "pub fn u32.wrap<T: std::Integer>(x: T) u32"],
+        ["u32.checked", "pub fn u32.checked<T: std::Number>(x: T) ?u32"],
+        ["f64.to_bits", "pub fn f64.to_bits(x: f64) u64"],
+        ["f64.from_bits", "pub fn f64.from_bits(n: u64) f64"],
+        ["i32.from_little_endian", "pub fn i32.from_little_endian(bytes: []u8) i32"],
+        ["String.from", "pub fn String.from(bytes: own List<u8>) String"],
+        ["String.over", "pub fn String.over(bytes: []u8) String in bytes"],
+        ["String.len", "pub fn (s: String).len() usize"],
+        ["[N]T.filled", "pub fn [N]T.filled(x: T) [N]T"],
+        ["ptr::read", "pub fn read<T>(p: Ptr<T>) T"],
+        ["ptr::of", "pub fn of<T>(place: T) Ptr<T>"],
+        ["ptr::cast", "pub fn cast<T, U>(p: Ptr<T>) Ptr<U>"],
+        ["mask32x8.select", "pub fn (m: mask32x8).select<V: std::Vector>(a: V, b: V) V"],
+    ] {
+        let res: DocResult = try ws.page(assets, pair[0], false, io)
+        testing::expect(res.code == 0 && res.out.contains(pair[1]))
+    }
+    let source: DocResult = try ws.page(assets, "[N]T.filled", true, io)
+    testing::expect(
+        source.code == 0 && source.out.ends_with("#compiler\npub fn [N]T.filled(x: T) [N]T\n"),
+    )
+}
+
+test "offline search ranks guides and symbols and previews the first match" (io: std::Io) {
+    var assets: DocAssets = try test_doc_assets(io)
+    assets.search_index = try assets.build_search_index(io)
+    let sorted: DocResult = try assets.run_doc_test("/", "search", "sorting array", io)
+    testing::expect(sorted.code == 0 && sorted.err == "")
+    testing::expect(sorted.out.starts_with("1. collections#sorting  section  Sorting\n"))
+    testing::expect(sorted.out.contains(". []T->sort  function  pub fn"))
+    testing::expect(sorted.out.contains("\n10. "))
+    testing::expect(sorted.out.contains("\n--- collections#sorting ---\n## Sorting\n"))
+    testing::expect(sorted.out.ends_with("}\n```\n"))
+    for row in [
+        ["read file", "files-and-os#reading-files", "fs::FileReader "],
+        ["hashmap", "collections#maps", "Map "],
+        ["dict", "collections#maps", "Map "],
+        ["async await", "concurrency#task-groups", ""],
+        ["use-after-move", "ownership#moves", ""],
+        ["moved", "ownership#moves", ""],
+        ["bisect", "collections#binary-search", "[]T.binary_search "],
+        ["println", "stdout::print ", ""],
+    ] {
+        let res: DocResult = try assets.run_doc_test("/", "search", row[0], io)
+        testing::expect(res.code == 0 && res.err == "")
+        let list: String = res.out[..<(res.out.index_of("\n--- ") ?? res.out.len())]
+        testing::expect(list.contains(". ${row[1]}"))
+        if row[2].len() != 0 {
+            testing::expect(list.contains(". ${row[2]}"))
+        }
+    }
+    for pair in [
+        ["async await", "1. concurrency#task-groups "],
+        ["std::base32", "1. std::base32  module"],
+        ["taskgroup", "1. concurrency#task-groups  section"],
+        ["taskgroup#", "1. concurrency  topic"],
+        ["testing#", "1. tests  topic"],
+        ["cli#", "1. cli  topic"],
+        ["Map.get", "1. Map.get  function"],
+        ["std::json::Value", "1. json::Value  enum"],
+        ["[]T.binary_search", "1. []T.binary_search  function"],
+    ] {
+        let res: DocResult = try assets.run_doc_test("/", "search", pair[0], io)
+        testing::expect(res.code == 0 && res.out.starts_with(pair[1]))
+        if pair[0] == "async await" || pair[0] == "std::base32" {
+            testing::expect(!res.out.contains("\n--- "))
+        }
+    }
+    for query in ["?T", "T!E"] {
+        let res: DocResult = try assets.run_doc_test("/", "search", query, io)
+        testing::expect(res.code == 0 && res.out.contains(". errors#"))
+    }
+    for query in ["!?...", "雪。☃", "x".repeat(32768)] {
+        let res: DocResult = try assets.run_doc_test("/", "search", query, io)
+        testing::expect(res.code == 1 && res.out == "" && res.err == "no documentation matches\n")
+    }
+}
+
+test "miss exits 1 with inline search results, capped suggestions and search hint" (io: std::Io) {
+    var assets: DocAssets = try test_doc_assets(io)
+    assets.search_index = try assets.build_search_index(io)
+    let ws: DocWorkspace = try assets.test_workspace(io)
+    let miss: DocResult = try ws.page(assets, "List.psuh", false, io)
+    testing::expect(
+        miss.code == 1 && miss.out == "" && miss.err.contains("error: `List.psuh` not found"),
+    )
+    testing::expect(miss.err.contains("did you mean:") && miss.err.contains("List.push"))
+    testing::expect(miss.err.contains("try: kova doc --search List.psuh"))
+    for pair in [
+        ["strings#length", "String.len"],
+        ["testing#", "tests"],
+        ["ownership#parameter-modes", "ownership#modes"],
+        ["std::LineReader", "files-and-os#reading-lines"],
+        ["io::Io.within", "Io.within"],
+    ] {
+        let res: DocResult = try ws.page(assets, pair[0], false, io)
+        testing::expect(res.code == 1 && res.out == "")
+        let marker = "\nsearch matches:\n"
+        let at: ?usize = res.err.index_of(marker)
+        if at == null {
+            panic("no inline search results")
+        }
+        let top: String = res.err[(at + marker.len())..]
+        var found = false
+        for i, line in top.split("\n") {
+            if i == 3 {
+                break
+            }
+            if line.contains(". ${pair[1]}  ") {
+                found = true
+            }
+        }
+        testing::expect(found)
+    }
+    let broad: DocResult = try ws.page(assets, "List.p", false, io)
+    testing::expect(broad.code == 1 && broad.err.count("\n  ") == 5)
+    let writable: DocResult = try ws.page(assets, "HandleMap.at", true, io)
+    testing::expect(writable.code == 0 && writable.out.contains("#also_mut\n"))
+    let iter: DocResult = try ws.page(assets, "HandleMap.values", true, io)
+    testing::expect(iter.code == 0 && iter.out.contains("pub iterator (m: HandleMap<T>).values()"))
+    let mod: DocResult = try ws.page(assets, "fs", true, io)
+    testing::expect(mod.code == 1 && mod.err.contains("is a module"))
+}
+
+test "topic, section, alias suggestions, module collisions and JSON metadata" (io: std::Io) {
+    var assets: DocAssets = try test_doc_assets(io)
+    assets.search_index = try assets.build_search_index(io)
+    let ws: DocWorkspace = try assets.test_workspace(io)
+    let bare: DocResult = try ws.page(assets, "ownership", false, io)
+    let scoped: DocResult = try ws.page(assets, "topic:ownership", false, io)
+    testing::expect(bare.code == 0 && bare.err == "" && bare.out == scoped.out)
+    testing::expect(
+        bare.out.starts_with("# Ownership and Views\n") && !bare.out.contains("aliases:"),
+    )
+    let views: DocResult = try ws.page(assets, "ownership#views", false, io)
+    let section: DocResult = try ws.page(assets, "topic:ownership#views", false, io)
+    testing::expect(
+        views.code == 0 && views.out == section.out && views.out.starts_with("## Views\n"),
+    )
+    testing::expect(views.out.contains("first_word") && !views.out.contains("## Cleanup"))
+    let cli: DocResult = try ws.page(assets, "cli", false, io)
+    let empty: DocResult = try ws.page(assets, "cli#", false, io)
+    testing::expect(empty.code == 0 && empty.err == "" && empty.out == cli.out)
+    for pair in [
+        ["collections#sorting", "## Sorting\n"],
+        ["http-tls", "# HTTP and TLS\n"],
+        ["tests", "# Tests and Simulation\n"],
+        ["http", "module std::http\n"],
+        ["testing", "module std::testing\n"],
+    ] {
+        let result: DocResult = try ws.page(assets, pair[0], false, io)
+        testing::expect(result.code == 0 && result.out.starts_with(pair[1]))
+    }
+    for pair in [
+        ["ownership#viwes", "ownership#views"],
+        ["ownrship", "ownership"],
+        ["borrow", "ownership"],
+        ["sorting", "collections#sorting"],
+        ["ownrship#views", "ownership#views"],
+    ] {
+        let result: DocResult = try ws.page(assets, pair[0], false, io)
+        testing::expect(
+            result.code == 1 && result.out == "" && result.err.contains("  ${pair[1]}\n"),
+        )
+        testing::expect(result.err.contains("try: kova doc --search ${pair[0]}"))
+    }
+    for query in ["ownership", "ownership#views"] {
+        let result: DocResult = try ws.page(assets, query, true, io)
+        testing::expect(result.code == 1 && result.err.contains("documentation topic"))
+    }
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/src", io)
+    try put_product("${dir}/kova.toml", "name = \"errors\"\nversion = \"0.1.0\"\n", io)
+    try put_product(
+        "${dir}/src/errors.kova",
+        "// Custom errors package.\npub fn boom() u32 { return 1 }\n",
+        io,
+    )
+    let ambiguous: DocResult = try assets.run_doc_test(dir, "lookup", "errors", io)
+    testing::expect(
+        ambiguous.code == 1
+        && ambiguous.err.contains("kova doc topic:errors")
+        && ambiguous.err.contains("kova doc pkg:errors"),
+    )
+    let pkg: DocResult = try assets.run_doc_test(dir, "lookup", "pkg:errors", io)
+    testing::expect(pkg.code == 0 && pkg.out.starts_with("module errors\n"))
+    let topic: DocResult = try assets.run_doc_test(dir, "lookup", "topic:errors", io)
+    testing::expect(topic.code == 0 && topic.out.starts_with("# Errors, Optionals and Panics\n"))
+    try fs::remove_tree(dir, io)
+    let plain: DocResult = try assets.run_doc_test("/", "json", null, io)
+    let explicit: DocResult = try assets.run_doc_test("/", "json", "std", io)
+    testing::expect(plain.code == 0 && explicit.code == 0 && plain.out == explicit.out)
+    testing::expect(ws.topics.len() >= 18 && ws.modules.len() > 0)
+    let ownership: ?DocTopic = find_topic(ws.topics, "ownership")
+    if ownership == null {
+        panic("missing ownership guide")
+    }
+    testing::expect(ownership.summary.len() > 0 && ownership.aliases.len() > 0)
+    for part in [
+        "\"title\": \"Ownership and Views\"",
+        "\"section\": \"language\"",
+        "\"slug\": \"views\"",
+        "\"heading\": \"Views\"",
+        "first_word",
+        "\"body\": \"# Ownership and Views\\n",
+    ] {
+        testing::expect(plain.out.contains(part))
+    }
+}
+
+test "package scoping, internal visibility, dependencies, ambiguity, source and JSON" (
+    io: std::Io,
+) {
+    let dir: String = try fs::mkdtemp(io)
+    for sub in [
+        "src",
+        "src/api",
+        "src/internal",
+        "json",
+        "json/src",
+        "json/src/extra",
+        "json/src/secret",
+    ] {
+        try fs::mkdir("${dir}/${sub}", io)
+    }
+    try put_product(
+        "${dir}/json/kova.toml",
+        "name = \"json\"\nversion = \"2.1.0\"\npublic = [\"extra\"]\n",
+        io,
+    )
+    try put_product("${dir}/json/src/json.kova", r"""
+        // Third-party JSON library overview.
+
+        // Parses a third-party JSON value.
+        pub fn decode_fast(text: String) String { return text }
+        struct Secret { value: u32, }
+        pub fn (s: Secret).peek() u32 { return s.value }
+        pub struct Packet { pub value: u32, }
+        pub fn (p: Packet).peek() u32 { return p.value }
+
+        """, io)
+    try put_product("${dir}/json/src/extra/extra.kova", "pub fn bonus() u32 { return 7 }\n", io)
+    try put_product(
+        "${dir}/json/src/secret/secret.kova",
+        "pub fn hidden_dep_fn() u32 { return 9 }\n\n// unindexablecanary\npub const PROBE: u32 = 0\n",
+        io,
+    )
+    try put_product("${dir}/kova.toml", r"""
+        name = "demo"
+        version = "0.1.0"
+        public = ["api"]
+
+        [deps]
+        json = { path = "json" }
+        missing_dep = { git = "https://example.com/missing", version = "1.0.0", hash = "b3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+
+        """, io)
+    let add = "// Adds two numbers.\npub fn add(x: u32, y: u32) u32 {\n    return x + y\n}\n"
+    try put_product("${dir}/src/demo.kova", "// Demo root module overview.\n\n${add}", io)
+    try put_product(
+        "${dir}/src/api/api.kova",
+        "// Public API module.\n\npub struct Widget {\n    pub id: u32,\n}\n",
+        io,
+    )
+    try put_product(
+        "${dir}/src/internal/internal.kova",
+        "// Internal helper module.\n\npub fn helper() u32 { return 42 }\n",
+        io,
+    )
+    var assets: DocAssets = try test_doc_assets(io)
+    assets.search_index = try assets.build_search_index(io)
+    var err = ""
+    let ws: ?DocWorkspace = try assets.load_workspace(dir, mut err, LocalMode.Lookup, io)
+    if ws == null {
+        panic("missing package")
+    }
+    let internal: DocResult = try ws.page(assets, "demo::internal", false, io)
+    testing::expect(
+        internal.code == 0 && internal.out.starts_with("module demo::internal (internal)\n"),
+    )
+    testing::expect(
+        internal.out.contains("Internal helper module.")
+        && internal.out.contains("pub fn helper() u32"),
+    )
+    for source in [false, true] {
+        let ambiguous: DocResult = try ws.page(assets, "json", source, io)
+        let flag: String
+        if source {
+            flag = "--src "
+        } else {
+            flag = ""
+        }
+        testing::expect(ambiguous.code == 1 && ambiguous.out == "")
+        testing::expect(
+            ambiguous.err.contains("kova doc ${flag}std::json")
+            && ambiguous.err.contains("kova doc ${flag}pkg:json"),
+        )
+    }
+    let dep: DocResult = try ws.page(assets, "pkg:json", false, io)
+    testing::expect(
+        dep.code == 0
+        && dep.out.contains("Third-party JSON library overview.")
+        && dep.out.contains("pub fn decode_fast(text: String) String"),
+    )
+    let miss: DocResult = try ws.page(assets, "json::decode_fas", false, io)
+    testing::expect(
+        miss.code == 1
+        && miss.out == ""
+        && miss.err.contains("\nsearch matches:\n1. pkg:json::decode_fast  function"),
+    )
+    let standard: DocResult = try ws.page(assets, "std::json", false, io)
+    testing::expect(standard.code == 0 && standard.out.starts_with("module std::json\n"))
+    let extra: DocResult = try ws.page(assets, "json::extra", false, io)
+    testing::expect(extra.code == 0 && extra.out.contains("pub fn bonus() u32"))
+    let secret: DocResult = try ws.page(assets, "json::secret", false, io)
+    testing::expect(secret.code == 1)
+    for pair in [
+        ["Widget", "pkg:demo::api::Widget  struct"],
+        ["helper", "pkg:demo::internal::helper  function (internal)"],
+        ["decode_fast", "pkg:json::decode_fast  function"],
+        ["bonus", "pkg:json::extra::bonus  function"],
+    ] {
+        let result: DocResult = try assets.run_doc_test(dir, "search", pair[0], io)
+        testing::expect(
+            result.code == 0
+            && result.out.contains(". ${pair[1]}")
+            && result.err.contains("missing_dep"),
+        )
+    }
+    let hidden: DocResult = try assets.run_doc_test(dir, "search", "unindexablecanary", io)
+    testing::expect(hidden.code == 1 && hidden.out == "")
+    let uncached: DocResult = try ws.page(assets, "missing_dep", false, io)
+    testing::expect(
+        uncached.code == 1
+        && uncached.err.contains("not in the local cache")
+        && uncached.err.contains("kova check"),
+    )
+    let other: DocResult = try ws.page(assets, "no_such_symbol_xyz", false, io)
+    testing::expect(other.code == 1 && other.err.contains("note: dependency `missing_dep`"))
+    let list: DocResult = try assets.run_doc_test(dir, "list", null, io)
+    testing::expect(list.code == 0 && list.out.contains("demo: pub fn add(x: u32, y: u32) u32"))
+    let src: DocResult = try ws.page(assets, "demo::add", true, io)
+    testing::expect(src.code == 0 && src.out == "// src/demo.kova:4\n${add}")
+    var json = ""
+    try write_json(mut json, ws.topics, ws.modules)
+    testing::expect(json.contains("\"version\": 1") && json.contains("\"module\": \"std\""))
+    testing::expect(
+        json.contains("\"module\": \"json::extra\"")
+        && !json.contains("\"module\": \"json::secret\""),
+    )
+    testing::expect(
+        !json.contains("\"qualified_name\": \"Secret.peek\"")
+        && json.contains("\"qualified_name\": \"Packet.peek\""),
+    )
+    testing::expect(json.contains("\"qualified_name\": \"HandleMap.at\"") && json.contains("->at("))
+    try fs::remove_tree(dir, io)
+}
+
+test "source selection requests declaration checking for package wire methods only" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/src", io)
+    try put_product("${dir}/kova.toml", "name = \"example\"\nversion = \"0.1.0\"\n", io)
+    try put_product("${dir}/src/types.kova", r"""
+        import std
+
+        struct Solo implements std::serde::Serialize, std::serde::Deserialize {
+            id: u64 #key("id"),
+        }
+
+        """, io)
+    let assets: DocAssets = try test_doc_assets(io)
+    for query in ["Solo.serialize", "Solo.deserialize"] {
+        let result: DocResult = try assets.run_doc_test(dir, "src", query, io)
+        testing::expect(result.code == UNPORTED && result.out == "")
+    }
+    testing::expect(!parse_doc_target("topic:Solo.serialize").wants_written())
+    testing::expect(!parse_doc_target("std::Solo.serialize").wants_written())
+    try fs::remove_tree(dir, io)
+}
+
+test "written and private source, declaration errors and mixed ambiguity" (io: std::Io) {
+    var wm = WrittenMethod{
+        module: "app::auto",
+        type_name: "Solo",
+        method: "serialize",
+        src: diag::Source.init("src/types.kova", "import std\n\nstruct Solo {}\n"),
+        line: 3,
+        public: true,
+        written: true,
+        erred: false,
+        source: "fn (v: Solo).serialize(s: mut serde::Serializer) !serde::SerializeError {\n    try serde::write_field(mut s, \"id\", v.id)\n}\n",
+        decl_start: 12,
+        decl_end: 26,
+        decl_marks: List<ast::Mark>.new(),
+    }
+    var diags = diag::DiagnosticList.capturing_lines()
+    var out = ""
+    var err = ""
+    testing::expect(render_written_method(mut out, mut err, wm, diags, [], io) == 0)
+    testing::expect(err == "" && out.starts_with("// written by kova from src/types.kova:3\n"))
+    testing::expect(out.contains("try serde::write_field(mut s, \"id\", v.id)"))
+    out->clear()
+    wm.method = "deserialize"
+    wm.source = "fn Solo.deserialize(d: mut serde::Deserializer) Solo!serde::DeserializeError { panic(\"missing\") }"
+    testing::expect(
+        render_written_method(mut out, mut err, wm, diags, [], io) == 0
+        && out.contains("fn Solo.deserialize("),
+    )
+    out->clear()
+    wm.erred = true
+    wm.method = "serialize"
+    diags->add(wm.src, 12, "missing-key", "missing key", null)
+    testing::expect(render_written_method(mut out, mut err, wm, diags, [], io) == 1)
+    testing::expect(out == "" && err.contains("error[missing-key]"))
+    err->clear()
+    wm.erred = false
+    wm.type_name = "Clash"
+    let ws = DocWorkspace{ current_pkg: "app", .. }
+    testing::expect(ws.written_module_matches(wm, ws.effective_written_module(wm), "auto"))
+    let generated: WrittenMethod = wm.clone()
+    wm.module = "app::hand"
+    wm.written = false
+    wm.public = false
+    let text = "// Private hand-written serializer.\nfn (v: Clash).serialize(s: mut std::serde::Serializer) !std::serde::SerializeError {\n    try s->write_uint(v.raw)\n}"
+    wm.src = diag::Source.init("src/types.kova", text.clone())
+    wm.line = 2
+    wm.decl_start = 36
+    wm.decl_end = u32(text.len())
+    testing::expect(render_written_method(mut out, mut err, wm, diags, [], io) == 0)
+    testing::expect(out == "// src/types.kova:2\n${text}\n")
+    ws.report_ambiguous_src_candidates(
+        mut err,
+        "Clash.serialize",
+        [SrcCandidate.Written{ index: 0 }, SrcCandidate.Written{ index: 1 }],
+        [],
+        [wm, generated],
+    )
+    testing::expect(
+        err.contains("kova doc --src app::hand::Clash.serialize")
+        && err.contains("kova doc --src app::auto::Clash.serialize"),
+    )
+}
+
+test "lint reports all three warning kinds, and lookup notes only the first three omitted files" (
+    io: std::Io,
+) {
+    let assets: DocAssets = try test_doc_assets(io)
+    let absent: DocResult = try assets.run_doc_test("/", "lint", null, io)
+    testing::expect(absent.code == 1 && absent.err.contains("no `kova.toml`"))
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/src", io)
+    try put_product("${dir}/kova.toml", "name = \"example\"\nversion = \"0.1.0\"\n", io)
+    try put_product(
+        "${dir}/src/example.kova",
+        "pub fn one() {}\n\n// See `example::unknown`.\npub fn two() {}\n",
+        io,
+    )
+    let result: DocResult = try assets.run_doc_test(dir, "lint", null, io)
+    try fs::remove_tree(dir, io)
+    testing::expect(result.code == 1 && result.out == "")
+    for code in ["missing-module-doc", "missing-doc", "broken-doc-link"] {
+        testing::expect(result.err.contains("warning[${code}]"))
+    }
+    var err = ""
+    note_left_out(mut err, "example", ["a", "b", "c", "d", "e"])
+    testing::expect(
+        err
+        == "note: package `example` has errors, so its docs leave out a, b, c and 2 more; `kova check` shows them\n",
+    )
+}

@@ -56,23 +56,21 @@ fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::
         target.probe = true
         return target.run(args[1], mut inv, io)
     }
-    var given: ?String = null
-    for arg in args {
-        if arg == "--release" {
-            target.release = true
-        } else if arg == "--fixes" {
-            target.fixes = true
-        } else if arg == "--no-cache" {
-            target.fresh = true
-        } else if arg.starts_with("-") {
-            return refuse("check option `${arg}`", "command line", mut inv, io)
-        } else if given != null {
-            stderr::print("usage: kova check [--release] [--no-cache] [path]\n", io)
-            return 2
-        } else {
-            given = arg.clone()
-        }
+    let line: CommandLine = parse_command_line("check", args, io)
+    let opts: BuildOptions
+    match line {
+        CommandLine.Done => return line.status
+        CommandLine.Refused => return refuse(line.reason, "command line", mut inv, io)
+        CommandLine.Parsed => opts = own line.options
     }
+    let status: ?u8 = opts.check_status(mut inv, io)
+    if status != null {
+        return status
+    }
+    target.release = opts.release
+    target.fresh = opts.fresh
+    target.fixes = opts.test_run.fixes
+    let given: ?String = own opts.path
     return target.run(own given ?? ".", mut inv, io)
 }
 
@@ -364,6 +362,7 @@ enum CheckAttempt {
         rewrites: List<SourceRewrite>,
         module: ?checked::Module,
         has_main: bool,
+        headers_pending: bool,
         pack: ?std_assets::Pack,
     },
     Refused {
@@ -514,7 +513,26 @@ fn (input: CheckInput).attempt(
     // without errors: an erroneous package's report needs no image.
     var emission_gap: ?checker::CheckGap = null
     for u in mut units {
-        if input.program && u.src.is_program() && emission_gap == null {
+        // Dependency entry points require the declaration checker's library diagnostic.
+        if u.src.in_dependency() {
+            let dep: ?package::Package = read.packages.get(u.src.package)
+            if dep != null && u.src.module == dep.name {
+                for decl in u.file.decls {
+                    match decl {
+                        ast::Decl.Func => {
+                            if decl.value.owner == null && decl.value.name.text(u.src) == "main" {
+                                return check_refusal(
+                                    u.src.name,
+                                    "zig:checker/declarations.zig:collect",
+                                )
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if input.tests && input.program && u.src.is_program() && emission_gap == null {
             emission_gap = checker::CheckGap{
                 reason: "cmd program emission",
                 file: u.src.name.clone(),
@@ -610,6 +628,9 @@ fn (input: CheckInput).attempt(
     if c_header.error != null {
         return check_refusal(input.dir, "C declaration table could not be read")
     }
+    // Checking consumes the header. Until its rows are published, only the
+    // package source compilation can proceed, never image emission.
+    let headers_pending: bool = input.program && !input.tests && c_header != null
     var templates = PrefixTemplates{ .. }
     if input.program {
         // Instances link from the written pack as they are made (std_instances).
@@ -652,6 +673,17 @@ fn (input: CheckInput).attempt(
         }
         return CheckAttempt.Refused{ gap: gap.clone() }
     }
+    // A focused build uses commands, not all, as its main roots. Development
+    // summaries are already withheld; never publish a mislabeled fresh lane.
+    if (
+        input.program
+        && !input.tests
+        && input.roots != null
+        && seam::checking_bodies(io)
+        && (!input.summaries || checker::has_error(reports.items))
+    ) {
+        return check_refusal(input.dir, "zig:checker/body_receipt.zig:Dump.begin")
+    }
     let lanes: ?usize = receipt->write_checked_bodies(reports.items, input.summaries, io)
     for i in 0..<units.len() {
         sources[i] = mem::replace(mut units[i].src, diag::Source.empty())
@@ -667,7 +699,12 @@ fn (input: CheckInput).attempt(
     let has_main: bool = image.main != null
     var pack: ?std_assets::Pack = null
     let module: ?checked::Module
-    if input.program && inv.records == "" && !checker::unreached_or_error(reports.items) {
+    if (
+        input.program
+        && !headers_pending
+        && inv.records == ""
+        && !checker::unreached_or_error(reports.items)
+    ) {
         let library: ?checker::Prefix = mem::replace(mut image.library, null)
         if library != null {
             pack = mem::replace(mut image.pack, null)
@@ -683,6 +720,7 @@ fn (input: CheckInput).attempt(
         rewrites: own rewrites,
         module: own module,
         has_main: has_main,
+        headers_pending: headers_pending,
         pack: own pack,
     }
 }

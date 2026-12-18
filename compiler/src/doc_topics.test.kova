@@ -1,0 +1,160 @@
+import std
+import std::ascii
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::package
+
+test "slugify produces clean URL-style lowercase hyphen slugs" {
+    testing::expect(slugify("Moves and `own`") == "moves-and-own")
+    testing::expect(slugify("Views and `in`") == "views-and-in")
+    testing::expect(slugify("Sorting") == "sorting")
+    testing::expect(slugify("Panic tests") == "panic-tests")
+    testing::expect(
+        slugify("Recursive and shared data (`indirect`, `HandleMap`)")
+        == "recursive-and-shared-data-indirect-handlemap",
+    )
+    testing::expect(slugify("Dev mode vs `--release`") == "dev-mode-vs-release")
+    testing::expect(slugify("`#c(...)` wrapper marks") == "c-wrapper-marks")
+    testing::expect(
+        slugify("Exact keys, Presence, and omit_null") == "exact-keys-presence-and-omit-null",
+    )
+}
+
+test "parseTopic strips frontmatter, parses aliases, and ignores headings in fenced blocks" {
+    let sample = r"""
+        ---
+        id: demo
+        title: Demo Topic
+        section: language
+        summary: Short summary
+        aliases: [alpha, beta, "gamma"]
+        ---
+
+        # Demo Topic
+
+        Intro line.
+
+        ## First `part`
+
+        Body one.
+
+        ```text
+        ## Not a heading
+        ```
+
+        ### Subheading stays inside First
+
+          ## Second ##
+
+        Body two.
+        """
+    let topic: DocTopic = try parse_topic("demo.md", sample)
+    testing::expect(topic.id == "demo" && topic.title == "Demo Topic")
+    testing::expect(topic.section == "language" && topic.summary == "Short summary")
+    testing::expect(
+        topic.aliases.len() == 3
+        && topic.aliases[0] == "alpha"
+        && topic.aliases[1] == "beta"
+        && topic.aliases[2] == "gamma",
+    )
+    testing::expect(topic.body.starts_with("# Demo Topic\n") && !topic.body.contains("summary:"))
+    testing::expect(topic.sections.len() == 2)
+    let one: DocSection = topic.sections[0]
+    testing::expect(one.slug == "first-part" && one.heading == "First `part`")
+    testing::expect(
+        one.body.contains("## Not a heading")
+        && one.body.contains("### Subheading stays inside First"),
+    )
+    testing::expect(topic.sections[1].slug == "second" && topic.sections[1].body == "Body two.")
+    testing::expect(
+        !one.mentions_diagnostic("Not a heading") && one.mentions_diagnostic("Body one."),
+    )
+    testing::expect(topic.find_section("second") != null)
+}
+
+test "all guides parse cleanly, contain no em dashes, and do not clash with std or builtins" (
+    io: std::Io,
+) {
+    let assets: DocAssets = try test_doc_assets(io)
+    for guide in assets.guides {
+        testing::expect(!guide.text.contains("—"))
+    }
+    let topics: List<DocTopic> = try load_all_topics(assets.guides)
+    testing::expect(topics.len() >= 18 && topic_overview(topics) != null)
+    var diags = diag::DiagnosticList{ .. }
+    let files: List<package::File> = try package::std_files(assets.std_dir, mut diags, io)
+    testing::expect(files.len() > 0)
+    var seen_ids = Set<String>.new()
+    var seen_aliases = Set<String>.new()
+    for t in topics {
+        testing::expect(t.file.ends_with(".md") && t.file.trim_suffix(".md") == t.id)
+        testing::expect(!seen_ids.contains(t.id))
+        seen_ids->add(t.id.clone())
+        testing::expect(
+            t.title.len() > 0
+            && t.section.len() > 0
+            && t.summary.len() > 0
+            && t.body.len() > 0
+            && t.sections.len() > 0,
+        )
+        var slugs = Set<String>.new()
+        for sec in t.sections {
+            testing::expect(
+                sec.slug.len() > 0 && sec.heading.len() > 0 && !slugs.contains(sec.slug),
+            )
+            slugs->add(sec.slug.clone())
+            for alias in sec.aliases {
+                let key: String = ascii::lower(alias)
+                testing::expect(!seen_aliases.contains(key))
+                seen_aliases->add(own key)
+            }
+        }
+        testing::expect(checked::Type.from_name(t.id) == null)
+        for b in [
+            "String",
+            "List",
+            "Map",
+            "Set",
+            "Ptr",
+            "AnyPtr",
+            "[]T",
+            "?T",
+            "Io",
+            "Cpu",
+            "Handle",
+            "HandleMap",
+            "MinHeap",
+            "MaxHeap",
+            "Channel",
+            "Mutex",
+            "ReadWriteMutex",
+            "Stop",
+            "Signal",
+            "Duration",
+            "Instant",
+            "Timestamp",
+            "IoError",
+        ] {
+            testing::expect(t.id != b)
+        }
+        for f in files {
+            testing::expect(t.id != f.module)
+            let sep: ?usize = f.module.last_index_of("::")
+            if sep != null {
+                testing::expect(t.id != f.module[(sep + 2)..])
+            }
+        }
+    }
+}
+
+test "the guide's exit statuses say where to report a bug in kova" (io: std::Io) {
+    let assets: DocAssets = try test_doc_assets(io)
+    for guide in assets.guides {
+        if guide.file == "cli.md" {
+            testing::expect(guide.text.contains("https://github.com/kovalang-org/kova/issues "))
+            return
+        }
+    }
+    panic("missing CLI guide")
+}

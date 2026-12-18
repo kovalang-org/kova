@@ -2,6 +2,9 @@
 //! inputs are selected from the freshly emitted image's interface.
 
 import std
+import std::fs
+import std::stderr
+import kova_selfhost::image
 import kova_selfhost::host
 import kova_selfhost::link
 
@@ -12,8 +15,9 @@ pub enum NativeLinkFault implements std::Error {
     Unsupported {
         reason: String,
     },
-    RuntimeIndex {
-        path: String,
+    MissingBundle,
+    Diagnostic {
+        text: String,
     },
     Link {
         cause: link::LinkError,
@@ -34,9 +38,20 @@ pub fn (p: NativeProbe).link_fault() ?NativeLinkFault {
 // Consume an ordered cold image. Refuse holes before opening any
 // runtime inputs, even if no remaining relocation targets those holes.
 // `compiler` is the expected install digest, not a value read from its index.
-// This Linux route uses the installed index, not a captured link, warm link
-// cache or archive fallback.
+// The installed index is optional. Its miss binds the installed archives.
 pub fn (p: own NativeProbe).elf(
+    bin: String,
+    backend: host::IoBackend,
+    compiler: [32]u8,
+    rows: mut link::Placement,
+    io: std::Io,
+) List<u8>!NativeLinkFault {
+    return try (own p).link_native(link::X86_64_LINUX_MUSL, bin, backend, compiler, mut rows, io)
+}
+
+// zig: driver/native_build.zig:linkNative
+fn (p: own NativeProbe).link_native(
+    machine: link::Machine,
     bin: String,
     backend: host::IoBackend,
     compiler: [32]u8,
@@ -47,7 +62,6 @@ pub fn (p: own NativeProbe).elf(
     if fault != null {
         return fault
     }
-    let machine: link::Machine = link::X86_64_LINUX_MUSL
     let mode: host::Runtime
     if p.release {
         mode = host::Runtime.Release
@@ -66,22 +80,161 @@ pub fn (p: own NativeProbe).elf(
         face,
         io,
     )
-    if runtime == null {
-        return NativeLinkFault.RuntimeIndex{ path: own path }
+    if runtime != null {
+        return try link_with(
+            machine,
+            own p.emitted,
+            own runtime,
+            List<List<u8>>.new(),
+            mut rows,
+            !p.release,
+        )
     }
-    let opened: link::Link!link::LinkError = link::Link.program(
+    var archives = List<List<u8>>.new()
+    let crt: link::Source = try load_bundle(machine, bin, inputs, mut archives, io)
+    let encoded: List<u8>!link::LinkError = crt.encode_objects()
+    if encoded.error != null {
+        return bundle_error("InvalidObject")
+    }
+    let data: ?List<u8> = machine.derive(own encoded, archives.clone(), face, mut rows)
+    if data == null {
+        return try link_with(machine, own p.emitted, own crt, own archives, mut rows, !p.release)
+    }
+    let bound: link::Source!link::LinkError = link::decode(own data)
+    if bound.error != null {
+        return NativeLinkFault.Diagnostic{
+            text: "error[native-link]: the runtime's bound objects don't read back; ${host::BUG_REPORT}\n",
+        }
+    }
+    return try link_with(
         machine,
         own p.emitted,
-        own runtime,
+        own bound,
         List<List<u8>>.new(),
+        mut rows,
+        !p.release,
+    )
+}
+
+// zig: native/static_link.zig:Bundle.load
+fn load_bundle(
+    machine: link::Machine,
+    bin: String,
+    inputs: []String,
+    archives: mut List<List<u8>>,
+    io: std::Io,
+) link::Source!NativeLinkFault {
+    let first: List<u8> = try bundle_bytes(bin, inputs[0], io)
+    let n: usize = first.len()
+    var packet: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
+        image::Image.new(),
+        own first,
+    )
+    if packet.error != null {
+        return bundle_error("InvalidObject")
+    }
+    let scope: image::Span!image::WireError = packet->append_bytes("C")
+    if scope.error != null {
+        return bundle_error("InvalidObject")
+    }
+    var startup = link::Link.new(machine)
+    let id: u32 = startup->add_source(link::Source.of(own packet))
+    let f: u32!link::LinkError = startup->read_elf(id, scope, 0, n)
+    if f.error != null || startup.start_symbol(link::ObjectRef{ source: id, fragment: f }) == null {
+        return bundle_error("InvalidObject")
+    }
+    for path in inputs[1..] {
+        archives->push(try bundle_bytes(bin, path, io))
+    }
+    return startup.source(id).clone()
+}
+
+fn bundle_error(reason: String) NativeLinkFault {
+    return NativeLinkFault.Diagnostic{
+        text: "error[native-link]: cannot read the installed static runtime bundle (${reason})\n",
+    }
+}
+
+// zig: native/static_link.zig:Bundle.bytes
+fn bundle_bytes(bin: String, path: String, io: std::Io) List<u8>!NativeLinkFault {
+    var file: fs::FileReader!std::IoError = fs::FileReader.open("${bin}/${path}", io)
+    if file.error != null {
+        if file.error == std::IoError.NotFound {
+            return NativeLinkFault.MissingBundle
+        }
+        return bundle_error(host::Cause.of(file.error).name())
+    }
+    let data: String!std::IoError = file->read_all(64 << 20, io)
+    if data.error != null {
+        return bundle_error(host::Cause.of(data.error).name())
+    }
+    return List<u8>.from(data)
+}
+
+// zig: driver/native_build.zig:linkWith
+fn link_with(
+    machine: link::Machine,
+    fragments: own image::Packet<image::Image>,
+    runtime: own link::Source,
+    archives: own List<List<u8>>,
+    rows: mut link::Placement,
+    symbols: bool,
+) List<u8>!NativeLinkFault {
+    let opened: link::Link!link::LinkError = link::Link.program(
+        machine,
+        own fragments,
+        own runtime,
+        own archives,
     )
     if opened.error != null {
-        return NativeLinkFault.Link{ cause: own opened.error }
+        if opened.error == link::LinkError.InvalidImage {
+            return NativeLinkFault.Diagnostic{
+                text: "error[native-link]: the native image has no C `main`; ${host::BUG_REPORT}\n",
+            }
+        }
+        return bundle_error("InvalidObject")
     }
     var program: link::Link = own opened
-    let bytes: List<u8>!link::LinkError = program->write_elf(mut rows, !p.release)
+    let bytes: List<u8>!link::LinkError = program->write_elf(mut rows, symbols)
     if bytes.error != null {
         return NativeLinkFault.Link{ cause: own bytes.error }
     }
     return bytes
+}
+
+fn report_native_link(command: String, fault: NativeLinkFault, io: std::Io) u8 {
+    match fault {
+        NativeLinkFault.MissingBundle => {
+            stderr::print(
+                "native ${command} blocked: the installed static runtime bundle is missing\nnote: kova checked this code but can't build it; ${host::BUG_REPORT} with the source, the command and what `kova version` prints\n",
+                io,
+            )
+            return 125
+        }
+        NativeLinkFault.Diagnostic => stderr::print(fault.text, io)
+        NativeLinkFault.Link => stderr::print(link_error_text(fault.cause), io)
+        _ => return print_refusal("zig:core/build.zig:fragments", "${fault}", io)
+    }
+    return 1
+}
+
+// zig: driver/native_build.zig:Image.output
+fn link_error_text(cause: link::LinkError) String {
+    let message: String
+    match cause {
+        link::LinkError.UndefinedSymbol => {
+            message = "no definition for `${cause.scope}::${cause.spelling}`"
+        }
+        link::LinkError.DuplicateSymbol => {
+            message = "duplicate definition of `${cause.scope}::${cause.spelling}`"
+        }
+        link::LinkError.UnsupportedRelocation => {
+            message = "an input needs the relocation `${cause.name}`, which kova's linker doesn't write"
+        }
+        link::LinkError.BranchRange => {
+            return "error[target-limit]: the image has ${cause.size >> 20} MiB of code, past the 128 MiB a direct arm64 branch spans; kova doesn't write the veneers that would bridge it\n"
+        }
+        _ => message = "cannot link the native image (${cause})"
+    }
+    return "error[native-link]: ${message}; ${host::BUG_REPORT}\n"
 }

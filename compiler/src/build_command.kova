@@ -90,7 +90,11 @@ fn build_selected(
             return print_refusal("compiler control `${cut.before}`", input, io)
         }
     }
-    let selected: TargetSelection = try select_command_target(input, command, io)
+    let resolved: ?ResolvedTarget = try resolve_target(input, command, io)
+    if resolved == null {
+        return 1
+    }
+    let selected: TargetSelection = try resolved.select_sources(command, io)
     let chosen: CommandTarget
     match selected {
         TargetSelection.MissingManifest => {
@@ -107,16 +111,22 @@ fn build_selected(
     let package_c: bool = (
         manifest != null && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0)
     )
+    let roots: ?SelectedRoots
+    if resolved.layout_scope != null {
+        roots = SelectedRoots{ with_tests: false, .. }
+    } else {
+        roots = null
+    }
     let trial = CheckInput{
         dir: chosen.dir.clone(),
         local: own chosen.local,
+        roots: own roots,
         release: release,
         report_format: release,
         inputs: SourceInputs.new(),
-        program: !package_c || sanitizer != core::Sanitizer.None,
-        // A development run can replay bodies from an earlier build.
-        summaries: command == "run" && !release,
-        sanitized: sanitizer != core::Sanitizer.None,
+        program: true,
+        summaries: !release && (command == "run" || resolved.layout_scope != null),
+        sanitized: package_c || sanitizer != core::Sanitizer.None,
         ..
     }
     let file: ?String = env::get("KOVA_SELFHOST_INVENTORY", io)
@@ -143,16 +153,17 @@ fn build_selected(
                     io,
                 )
             }
-            if (
-                package_c
-                && manifest != null
-                && attempt.has_main
-                && sanitizer == core::Sanitizer.None
-            ) {
-                if chosen.banner != null {
-                    stderr::print(chosen.banner, io)
+            if attempt.headers_pending {
+                if (
+                    manifest != null
+                    && package_c
+                    && attempt.has_main
+                    && sanitizer == core::Sanitizer.None
+                ) {
+                    try announce_package(resolved.root, io)
+                    return try compile_before_headers(manifest, release, entries, io)
                 }
-                return try build_package_c(manifest, release, entries, io)
+                return unported("zig:checker/c_names.zig:headers", io)
             }
             let m: ?checked::Module = attempt.module
             if m == null {
@@ -161,9 +172,7 @@ fn build_selected(
                 }
                 return print_refusal("executable needs `fn main`", input, io)
             }
-            if chosen.banner != null {
-                stderr::print(chosen.banner, io)
-            }
+            try announce_package(resolved.root, io)
             return try build_image(
                 command,
                 m,
@@ -189,12 +198,17 @@ fn build_selected(
 fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
     for unit in units {
         for imp in unit.file.imports {
+            if imp.path == "c" {
+                if !tests {
+                    continue
+                }
+                return checker::CheckGap.of(unit.src, imp.start, "zig:checker/c_names.zig:headers")
+            }
             if imp.path == "std" {
                 continue
             }
             let admitted: bool = (
-                imp.path.starts_with("std::")
-                || (tests && test_image_import(unit.src, imp.path, units))
+                imp.path.starts_with("std::") || test_image_import(unit.src, imp.path, units)
             )
             if !admitted {
                 return checker::CheckGap.of(unit.src, imp.start, "executable import `${imp.path}`")
@@ -228,6 +242,82 @@ fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
     return null
 }
 
+// zig: driver/native_build.zig:usesProgramC
+fn uses_program_c(m: checked::Module, manifest: ?package::Manifest) bool {
+    if manifest != null && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0) {
+        return true
+    }
+    for h in m.header_rows() {
+        if !h.in_std {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: native/machine.zig:Machine.written
+fn written_machine(t: target::Target, inputs: bool) ?link::Machine {
+    if !inputs {
+        return null
+    }
+    if t == target::LINUX_ARM64 {
+        return link::ARM64_LINUX_MUSL
+    }
+    if t == target::MACOS_ARM64 {
+        return link::Machine{ target: t, libc: target::Libc.System }
+    }
+    if t == target::LINUX_X86_64 {
+        return link::X86_64_LINUX_MUSL
+    }
+    return null
+}
+
+// zig: native/machine.zig:Machine.gnu
+fn gnu_machine(t: target::Target) ?link::Machine {
+    if t == target::LINUX_ARM64 || t == target::LINUX_X86_64 {
+        return link::Machine{ target: t, libc: target::Libc.Gnu }
+    }
+    return null
+}
+
+// zig: native/machine.zig:Machine.hostGnu
+fn host_gnu(t: target::Target, here: link::Machine) ?link::Machine {
+    if here.libc != target::Libc.Gnu || t != here.target {
+        return null
+    }
+    return gnu_machine(t)
+}
+
+// zig: native/machine.zig:Machine.system
+fn system_target(t: target::Target) ?link::Machine {
+    if t == target::MACOS_ARM64 {
+        return link::Machine{ target: t, libc: target::Libc.System }
+    }
+    return null
+}
+
+// zig: driver/route.zig:systemMachine
+fn system_machine(
+    t: target::Target,
+    here: link::Machine,
+    sanitized: bool,
+    library: bool,
+) ?link::Machine {
+    let gnu: ?link::Machine = host_gnu(t, here)
+    if gnu != null {
+        return gnu
+    }
+    if (sanitized || library) && t != here.target {
+        return null
+    }
+    let system: ?link::Machine = system_target(t)
+    if system != null {
+        return system
+    }
+    return written_machine(t, host::writes(here.target, here.libc, t.os))
+}
+
+// zig: driver/route.zig:image
 fn build_image(
     command: String,
     m: checked::Module,
@@ -244,7 +334,7 @@ fn build_image(
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
     let checks: bool = manifest == null || manifest.checks
-    let settings: NativeSettings!core::ParseError = command_native_settings(
+    var settings: NativeSettings!core::ParseError = command_native_settings(
         release,
         sanitizer,
         checks,
@@ -253,26 +343,55 @@ fn build_image(
     if settings.error != null {
         return print_refusal("compiler control `KOVA_INTERNAL_OPT`: ${settings.error}", name, io)
     }
+    let here = link::Machine{ target: target::LINUX_X86_64, libc: target::Libc.Gnu }
+    let sanitized: bool = sanitizer != core::Sanitizer.None
+    let system: bool = uses_program_c(m, manifest) || sanitized
+    let machine: ?link::Machine
+    if system {
+        machine = system_machine(here.target, here, sanitized, false)
+    } else {
+        machine = written_machine(here.target, host::writes(here.target, here.libc, here.target.os))
+    }
+    if machine == null {
+        return print_refusal("zig:driver/route.zig:writeGap", name, io)
+    }
+    settings.plan.system_link = system
     let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, pack, null)
     let site: String = "${name}.kova"
     if probe.error != null {
-        return print_refusal("native image: ${probe.error}", site, io)
+        return print_refusal("zig:core/build.zig:fragments", "${site}: ${probe.error}", io)
     }
     for hole in probe.holes {
-        return print_refusal("native body ${hole.key}: ${hole.fault}", site, io)
+        return print_refusal(
+            "zig:core/build.zig:fragments",
+            "${site}: ${hole.key}: ${hole.fault}",
+            io,
+        )
     }
     if seam::result_hashes_only(io) {
         return 0
     }
-    if sanitizer != core::Sanitizer.None {
-        let request = SanitizedLink{
-            fragments: own probe.emitted,
-            sanitizer: sanitizer,
-            release: release,
-            site: site.clone(),
-            ..
+    if system {
+        let product: SanitizedProduct
+        if sanitized {
+            let request = SanitizedLink{
+                fragments: own probe.emitted,
+                sanitizer: sanitizer,
+                release: release,
+                site: site.clone(),
+                ..
+            }
+            product = try request.link_image(m, manifest, io)
+        } else {
+            let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
+            if bin == null {
+                return print_refusal("zig:driver/native_build.zig:gnuRuntime", site, io)
+            }
+            if manifest == null {
+                return print_refusal("zig:driver/c_build.zig:packageObjects", site, io)
+            }
+            product = try build_package_c(manifest, machine, m, [], probe.emitted, release, bin, io)
         }
-        let product: SanitizedProduct = try request.link_image(m, manifest, io)
         match product {
             SanitizedProduct.Stopped => return product.status
             SanitizedProduct.Made => {
@@ -302,6 +421,39 @@ fn build_image(
             return print_refusal(gap, "${site}:main", io)
         }
     }
+    return try link_written(
+        command,
+        own probe,
+        machine,
+        m,
+        dir,
+        name,
+        out,
+        release,
+        sanitizer,
+        started,
+        program_args,
+        io,
+    )
+}
+
+// zig: driver/route.zig:link
+fn link_written(
+    command: String,
+    probe: own NativeProbe,
+    machine: link::Machine,
+    m: checked::Module,
+    dir: String,
+    name: String,
+    out: ?String,
+    release: bool,
+    sanitizer: core::Sanitizer,
+    started: Started,
+    program_args: []String,
+    io: std::Io,
+) u8!std::IoError {
+    let site = "${name}.kova"
+    let eligibility: Eligibility = select(m, Entry.Program, machine.target, false)
     // The declaration image and static runtime are bootstrap install inputs.
     // The expected runtime identity comes from that install's configuration,
     // not from the index we are about to validate.
@@ -315,15 +467,16 @@ fn build_image(
         )
     }
     var placement = link::Placement.off()
-    let product: List<u8>!NativeLinkFault = (own probe).elf(
+    let product: List<u8>!NativeLinkFault = (own probe).link_native(
+        machine,
         bin,
-        host::IoBackend.Auto,
+        eligibility.runtime_backend(),
         digest,
         mut placement,
         io,
     )
     if product.error != null {
-        return print_refusal("native link: ${product.error}", site, io)
+        return report_native_link(command, product.error, io)
     }
     return try finish_executable(
         command,

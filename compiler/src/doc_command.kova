@@ -1,0 +1,2681 @@
+//! Documentation lookup, rendering and export.
+import std
+import std::ascii
+import std::fs
+import std::json
+import std::math
+import std::path
+import std::serde
+import kova_selfhost::ast
+import kova_selfhost::c_build
+import kova_selfhost::checker
+import kova_selfhost::target
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::package
+import kova_selfhost::parser
+import kova_selfhost::c_table
+
+// The guides and standard sources come from the compiler installation.
+pub struct DocAssets {
+    pub guides: List<RawDoc>,
+    pub std_dir: String,
+    pub search_index: ?DocSearchIndex = null,
+}
+
+// Bootstrap builds read the same source tree that supplies the std prefix.
+// zig: build.zig:docTopicsModule
+fn DocAssets.load(std_dir: String, io: std::Io) DocAssets!std::IoError {
+    let dir: String = package::join(std_dir, "../../docs")
+    let entries: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+    if entries == null {
+        return std::IoError.NotFound
+    }
+    var names = List<String>.new()
+    for entry in entries {
+        if entry.kind == fs::Kind.File && entry.name.ends_with(".md") {
+            names->push(entry.name.clone())
+        }
+    }
+    sort_strings(mut names)
+    var guides = List<RawDoc>.new()
+    for name in names {
+        let text: String = try package::read_file(package::join(dir, name), io)
+        guides->push(RawDoc{ file: name.clone(), text: own text })
+    }
+    return DocAssets{ guides: own guides, std_dir: std_dir.clone(), .. }
+}
+
+struct ModuleDoc {
+    path: String,
+    package: String,
+    dep_version: ?String = null,
+    is_std: bool = false,
+    std_only: bool = false,
+    internal: bool = false,
+    overview: ModuleOverview = ModuleOverview{ .. },
+    file_first: usize,
+    file_end: usize,
+    entries: List<ApiEntry>,
+}
+
+// zig: src/driver/doc.zig:forCheck
+fn (m: own ModuleDoc).for_check(check: bool) DocModule {
+    return DocModule{
+        path: own m.path,
+        std_only: m.std_only,
+        overview: own m.overview,
+        file_first: m.file_first,
+        file_end: m.file_end,
+        check: check,
+        entries: own m.entries,
+    }
+}
+
+struct DocWorkspace {
+    topics: List<DocTopic> = List<DocTopic>.new(),
+    modules: List<ModuleDoc> = List<ModuleDoc>.new(),
+    files: List<ApiFile> = List<ApiFile>.new(),
+    in_package: bool = false,
+    current_pkg: ?String = null,
+    missing_deps: List<package::Missing> = List<package::Missing>.new(),
+    check_deps: List<package::Found> = List<package::Found>.new(),
+}
+
+fn doc_root(cwd: String, err: mut String, io: std::Io) ?String!std::IoError {
+    var dir: String = cwd.clone()
+    for try fs::stat(package::join(dir, "kova.toml"), io) == null {
+        let up_dir: String = path::dirname(dir).clone()
+        if up_dir.len() == 0 || up_dir == dir {
+            return null
+        }
+        dir = own up_dir
+    }
+    if dir != cwd {
+        var diags = diag::DiagnosticList{ .. }
+        let m: ?package::Manifest = try package::read_manifest(dir, mut diags, io)
+        if m != null {
+            err->append("package ${m.name} at ${dir}\n")
+        }
+    }
+    return dir
+}
+
+// zig: src/driver/doc.zig:run
+pub fn (assets: DocAssets).run_doc(
+    mode: String,
+    target: ?String,
+    cwd: String,
+    out: mut String,
+    err: mut String,
+    io: std::Io,
+) u8!std::IoError {
+    let std_only: bool = (mode == "list" || mode == "json") && target != null
+    let dir: ?String
+    if std_only {
+        dir = null
+    } else {
+        dir = try doc_root(cwd, mut err, io)
+    }
+    match mode {
+        "lint" => return try assets.run_lint(dir, mut err, io)
+        "search" => return try assets.run_search(dir, target.clone() ?? "", mut out, mut err, io)
+        "list" => {
+            if dir != null {
+                return try list_dir(dir, mut out, mut err, io)
+            }
+            return try assets.list_embedded_std(mut out, io)
+        }
+        "json" => return try assets.run_json(dir, std_only, mut out, mut err, io)
+        "overview" => return try assets.run_overview(mut out)
+        "lookup", "src" => {
+            return try assets.run_lookup(
+                dir,
+                target.clone() ?? "",
+                mode == "src",
+                mut out,
+                mut err,
+                io,
+            )
+        }
+        _ => panic("invalid documentation mode")
+    }
+}
+
+// zig: src/driver/doc.zig:isStdSource
+fn is_std_source(dir: String, basename: String, io: std::Io) bool!std::IoError {
+    if basename != "std" {
+        return false
+    }
+    if try fs::stat(package::join(dir, "kova.toml"), io) == null {
+        return false
+    }
+    return try fs::stat(package::join(dir, "src"), io) == null
+}
+
+// zig: src/driver/doc.zig:listEmbeddedStd
+fn (assets: DocAssets).list_embedded_std(out: mut String, io: std::Io) u8!std::IoError {
+    var ws = DocWorkspace{ .. }
+    try assets.load_std_embedded(mut ws, io)
+    out->append(STD_HEADER)
+    print_all_entries(mut out, ws.modules)
+    return 0
+}
+
+// zig: src/driver/doc.zig:listDir
+fn list_dir(dir: String, out: mut String, err: mut String, io: std::Io) u8!std::IoError {
+    let loaded: ?DocDir = try load_doc_dir(dir, mut err, io)
+    if loaded == null {
+        return 1
+    }
+    let entries: List<ApiEntry>!parser::FormatError = extract(loaded.parsed, loaded.basename)
+    if entries.error != null {
+        return std::IoError.Other
+    }
+    if loaded.of_std {
+        out->append(STD_HEADER)
+    }
+    print_api(mut out, entries)
+    return 0
+}
+
+// zig: src/driver/doc.zig:printAllEntries
+fn print_all_entries(out: mut String, mods: []ModuleDoc) {
+    for m in mods {
+        print_api(mut out, m.entries)
+    }
+}
+
+fn (assets: DocAssets).topics() List<DocTopic>!std::IoError {
+    let topics: List<DocTopic>!TopicError = load_all_topics(assets.guides)
+    if topics.error != null {
+        return std::IoError.Other
+    }
+    return topics
+}
+
+// zig: src/driver/doc.zig:runJson
+fn (assets: DocAssets).run_json(
+    dir: ?String,
+    std_only: bool,
+    out: mut String,
+    err: mut String,
+    io: std::Io,
+) u8!std::IoError {
+    if std_only {
+        var ws = DocWorkspace{ topics: try assets.topics(), .. }
+        try assets.load_std_embedded(mut ws, io)
+        try write_json(mut out, ws.topics, ws.modules)
+    } else {
+        let ws: ?DocWorkspace = try assets.load_workspace(dir, mut err, LocalMode.Lookup, io)
+        if ws == null {
+            return 1
+        }
+        try write_json(mut out, ws.topics, ws.modules)
+    }
+    return 0
+}
+
+// zig: src/driver/doc.zig:runLint
+fn (assets: DocAssets).run_lint(dir: ?String, err: mut String, io: std::Io) u8!std::IoError {
+    var ws: ?DocWorkspace = try load_local_workspace(dir, mut err, LocalMode.Lint, io)
+    if ws == null {
+        return 1
+    }
+    if ws.missing_deps.len() > 0 {
+        for missing in ws.missing_deps {
+            report_uncached_dep(mut err, "error", missing)
+        }
+        return 1
+    }
+    let count: usize = ws.modules.len()
+    if count == 0 || !ws.modules[0].is_std {
+        try assets.load_std_embedded(mut ws, io)
+    }
+    var modules = List<DocModule>.new()
+    for i in 0..<ws.modules.len() {
+        let m: ModuleDoc = ws.modules->remove_at(0)
+        let check: bool = i < count && m.dep_version == null && !m.internal
+        modules->push((own m).for_check(check))
+    }
+    let issues: List<DocIssue> = check_docs(modules, ws.files)
+    var diags = diag::DiagnosticList.capturing_lines()
+    for issue in issues {
+        let src: diag::Source = ws.files[issue.src].src
+        match issue.kind {
+            DocIssueKind.MissingModuleDoc => {
+                diags->add(
+                    src,
+                    issue.offset,
+                    "missing-module-doc",
+                    "`${issue.module}` has no module overview",
+                    "add a comment beginning // `${issue.module}` above the first `import` or declaration, then a blank line",
+                )
+            }
+            DocIssueKind.MissingDoc => {
+                diags->add(
+                    src,
+                    issue.offset,
+                    "missing-doc",
+                    "`${issue.module}::${issue.symbol}` has no doc comment",
+                    "add a `//` comment directly above the declaration or its marks",
+                )
+            }
+            DocIssueKind.BrokenLink => {
+                diags->add(
+                    src,
+                    issue.offset,
+                    "broken-doc-link",
+                    "`${issue.link}` does not resolve to a public symbol or module",
+                    "name a public symbol or module, or remove the backticks if this is not a link",
+                )
+            }
+        }
+        diags.items[diags.items.len() - 1].warning = true
+    }
+    diags->render_captured(mut err)
+    if issues.len() == 0 {
+        return 0
+    }
+    return 1
+}
+
+struct JsonTopicSection implements serde::Serialize {
+    slug: String #key("slug"),
+    heading: String #key("heading"),
+    aliases: List<String> #key("aliases"),
+    body: String #key("body"),
+}
+
+struct JsonTopic implements serde::Serialize {
+    id: String #key("id"),
+    title: String #key("title"),
+    section: String #key("section"),
+    summary: String #key("summary"),
+    aliases: List<String> #key("aliases"),
+    sections: List<JsonTopicSection> #key("sections"),
+    body: String #key("body"),
+}
+
+struct JsonEntry implements serde::Serialize {
+    kind: String #key("kind"),
+    name: String #key("name"),
+    owner: ?String #key("owner"),
+    qualified_name: String #key("qualified_name"),
+    declaration: String #key("declaration"),
+    writable: ?String #key("writable"),
+    operator_forms: ?String #key("operator_forms"),
+    c_call_mark: ?String #key("c_call_mark"),
+    comments: List<String> #key("comments"),
+    file: String #key("file"),
+    line: u32 #key("line"),
+}
+
+struct JsonModule implements serde::Serialize {
+    module: String #key("module"),
+    package: String #key("package"),
+    visibility: String #key("visibility"),
+    doc: List<String> #key("doc"),
+    entries: List<JsonEntry> #key("entries"),
+}
+
+struct JsonRaw implements serde::Serialize {
+    prefix: String #key("prefix"),
+    hash: String #key("hash"),
+}
+
+struct JsonSyntax implements serde::Serialize {
+    reserved_words: List<String> #key("reserved_words"),
+    span_units: List<String> #key("span_units"),
+    raw_string: JsonRaw #key("raw_string"),
+}
+
+struct JsonExport implements serde::Serialize {
+    version: u32 #key("version"),
+    topics: List<JsonTopic> #key("topics"),
+    modules: List<JsonModule> #key("modules"),
+    syntax: JsonSyntax #key("syntax"),
+}
+
+fn (k: ApiKind).doc_kind() String {
+    match k {
+        ApiKind.Struct => return "struct"
+        ApiKind.Enum => return "enum"
+        ApiKind.Interface => return "interface"
+        ApiKind.Alias => return "alias"
+        ApiKind.Builtin => return "builtin"
+        ApiKind.Const => return "const"
+        ApiKind.Function => return "function"
+        ApiKind.Iterator => return "iterator"
+        ApiKind.Field => return "field"
+        ApiKind.Variant => return "variant"
+        ApiKind.Requirement => return "requirement"
+    }
+}
+
+// zig: src/driver/doc.zig:writeJson
+fn write_json(out: mut String, topics: []DocTopic, mods: []ModuleDoc) !std::IoError {
+    var json_topics = List<JsonTopic>.new()
+    for t in topics {
+        var secs = List<JsonTopicSection>.new()
+        for s in t.sections {
+            secs->push(
+                JsonTopicSection{
+                    slug: s.slug.clone(),
+                    heading: s.heading.clone(),
+                    aliases: s.aliases.clone(),
+                    body: s.body.clone(),
+                },
+            )
+        }
+        json_topics->push(
+            JsonTopic{
+                id: t.id.clone(),
+                title: t.title.clone(),
+                section: t.section.clone(),
+                summary: t.summary.clone(),
+                aliases: t.aliases.clone(),
+                sections: own secs,
+                body: t.body.clone(),
+            },
+        )
+    }
+    var json_mods = List<JsonModule>.new()
+    for m in mods {
+        var entries = List<JsonEntry>.new()
+        for e in m.entries {
+            entries->push(
+                JsonEntry{
+                    kind: e.kind.doc_kind(),
+                    name: e.name.clone(),
+                    owner: e.owner.clone(),
+                    qualified_name: e.qualified_name.clone(),
+                    declaration: e.declaration.clone(),
+                    writable: e.writable.clone(),
+                    operator_forms: e.operator_forms.clone(),
+                    c_call_mark: e.doc_mark(),
+                    comments: e.comments.clone(),
+                    file: e.file.clone(),
+                    line: e.line,
+                },
+            )
+        }
+        let visibility: String
+        if m.internal {
+            visibility = "internal"
+        } else {
+            visibility = "public"
+        }
+        json_mods->push(
+            JsonModule{
+                module: m.path.clone(),
+                package: m.package.clone(),
+                visibility: own visibility,
+                doc: m.overview.comments.clone(),
+                entries: own entries,
+            },
+        )
+    }
+    var words = List<String>.new()
+    for word in lexer::RESERVED_WORDS {
+        words->push(word.clone())
+    }
+    var units = List<String>.new()
+    for u in lexer::span_units() {
+        units->push(u.name.clone())
+    }
+    let syntax = JsonSyntax{
+        reserved_words: own words,
+        span_units: own units,
+        raw_string: JsonRaw{ prefix: lexer::RAW_PREFIX, hash: lexer::RAW_HASH },
+    }
+    let payload = JsonExport{
+        version: 1,
+        topics: own json_topics,
+        modules: own json_mods,
+        syntax: own syntax,
+    }
+    let text: String!serde::SerializeError = json::serialize_indented(payload, 2)
+    if text.error != null {
+        return std::IoError.Other
+    }
+    out->append(text)
+    out->append("\n")
+}
+
+// zig: src/driver/doc.zig:runOverview
+fn (assets: DocAssets).run_overview(out: mut String) u8!std::IoError {
+    let topics: List<DocTopic> = try assets.topics()
+    let ov: ?DocTopic = topic_overview(topics)
+    if ov == null {
+        panic("missing documentation overview")
+    }
+    out->append("${ov.body}\n")
+    return 0
+}
+
+// zig: src/driver/doc.zig:loadStdEmbedded
+fn (assets: DocAssets).load_std_embedded(ws: mut DocWorkspace, io: std::Io) !std::IoError {
+    var diags = diag::DiagnosticList.capturing_lines()
+    var files: List<package::File> = try package::std_files(assets.std_dir, mut diags, io)
+    // Embedded names include the std directory; disk reads stay relative to it.
+    for f in mut files {
+        f.path = "std/${f.path}"
+        f.root = false
+    }
+    let parsed: List<ApiFile> = try parse_doc_files(
+        assets.std_dir,
+        files,
+        package::Local{ .. },
+        true,
+        mut diags,
+        io,
+    )
+    if diags.items.len() != 0 {
+        return std::IoError.Other
+    }
+    let entries: List<ApiEntry>!parser::FormatError = extract(parsed, "std")
+    if entries.error != null {
+        return std::IoError.Other
+    }
+    ws->build_std_module_docs(own parsed, entries)
+}
+
+// zig: src/driver/doc.zig:buildStdModuleDocs
+fn (ws: mut DocWorkspace)->build_std_module_docs(parsed: own List<ApiFile>, entries: []ApiEntry) {
+    var names = List<String>.new()
+    for f in parsed {
+        if !names.contains(f.src.module) {
+            names->push(f.src.module.clone())
+        }
+    }
+    sort_strings(mut names)
+    for m in names {
+        let selected: List<ApiEntry> = slice_entries_for_module(entries, m)
+        let std_only: bool = checker::std_only_of(m) != null
+        if std_only && selected.len() == 0 {
+            continue
+        }
+        let overview: ModuleOverview
+        if std_only {
+            overview = ModuleOverview{ .. }
+        } else {
+            overview = module_doc(parsed, m)
+        }
+        ws.modules->push(
+            ModuleDoc{
+                path: m.clone(),
+                package: "std",
+                is_std: true,
+                std_only: std_only,
+                overview: own overview,
+                file_first: ws.files.len(),
+                file_end: ws.files.len() + parsed.len(),
+                entries: own selected,
+                ..
+            },
+        )
+    }
+    ws.files->append(own parsed)
+}
+
+// zig: src/driver/doc.zig:loadStdFromDisk
+fn load_std_from_disk(dir: String, err: mut String, io: std::Io) ?DocWorkspace!std::IoError {
+    let loaded: ?DocDir = try load_doc_dir(dir, mut err, io)
+    if loaded == null {
+        return null
+    }
+    let entries: List<ApiEntry>!parser::FormatError = extract(loaded.parsed, "std")
+    if entries.error != null {
+        return std::IoError.Other
+    }
+    var ws = DocWorkspace{ in_package: true, current_pkg: "std", .. }
+    ws->build_std_module_docs(own loaded.parsed, entries)
+    return ws
+}
+
+struct DocDir {
+    basename: String,
+    of_std: bool,
+    parsed: List<ApiFile>,
+}
+
+fn doc_no_files(err: mut String, dir: String, diags: mut diag::DiagnosticList) {
+    if diags.items.len() > 0 {
+        diags->render_captured(mut err)
+    } else {
+        err->append("error: there are no `.kova` files in `${dir}`\n")
+    }
+}
+
+// zig: src/driver/doc.zig:loadDocDir
+fn load_doc_dir(dir: String, err: mut String, io: std::Io) ?DocDir!std::IoError {
+    let absolute: ?String = try fs::realpath(dir, io)
+    if absolute == null {
+        return std::IoError.NotFound
+    }
+    let basename: String = path::basename(absolute)
+    let of_std: bool = try is_std_source(dir, basename, io)
+    var diags = diag::DiagnosticList.capturing_lines()
+    let files: List<package::File>
+    if of_std {
+        files = try package::std_files(dir, mut diags, io)
+    } else {
+        files = try package::files(dir, mut diags, io)
+    }
+    if files.len() == 0 {
+        doc_no_files(mut err, dir, mut diags)
+        return null
+    }
+    let parsed: List<ApiFile> = try parse_doc_files(
+        dir,
+        files,
+        package::Local{ .. },
+        of_std,
+        mut diags,
+        io,
+    )
+    if report_diagnostics(mut err, mut diags) {
+        return null
+    }
+    return DocDir{ basename: basename.clone(), of_std: of_std, parsed: own parsed }
+}
+
+// zig: src/driver/doc.zig:parseDocFiles
+fn parse_doc_files(
+    dir: String,
+    files: []package::File,
+    local: package::Local,
+    of_std: bool,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) List<ApiFile>!std::IoError {
+    var read: Read = try read_sources(dir, files, local, [], of_std, io)
+    var tokens = List<lexer::Lexed>.new()
+    var declared = parser::Habits.new()
+    for src in read.sources {
+        let lexed: lexer::Lexed = lexer::tokenize(src.text)
+        declared->merge(parser::declared_habits(src.text, lexed.tokens))
+        tokens->push(own lexed)
+    }
+    var parsed = List<ApiFile>.new()
+    for read.sources.len() > 0 {
+        var lexed: lexer::Lexed = tokens->remove_at(0)
+        var source: diag::Source = read.sources->remove_at(0)
+        let tree: ast::File!parser::Error
+        if of_std {
+            tree = parser::parse_std_tokens(mut source, mut lexed.tokens, mut diags, false, io)
+        } else {
+            tree = parser::parse_in(mut source, mut lexed.tokens, mut diags, declared, false, io)
+        }
+        if tree.error != null {
+            continue
+        }
+        parsed->push(ApiFile{ src: own source, tree: own tree, lexed: own lexed })
+    }
+    return parsed
+}
+
+// zig: src/driver/doc.zig:reportDiagnostics
+fn report_diagnostics(out: mut String, diags: mut diag::DiagnosticList) bool {
+    if diags.items.len() == 0 {
+        return false
+    }
+    diag::sort(mut diags.items)
+    diag::drop_hidden(mut diags.items)
+    diags->render_captured(mut out)
+    return true
+}
+
+enum LocalMode implements std::Equality {
+    Lookup,
+    Search,
+    Written,
+    Lint,
+}
+
+// zig: src/driver/doc.zig:loadWorkspace
+fn (assets: DocAssets).load_workspace(
+    dir: ?String,
+    err: mut String,
+    mode: LocalMode,
+    io: std::Io,
+) ?DocWorkspace!std::IoError {
+    var ws: ?DocWorkspace = try load_local_workspace(dir, mut err, mode, io)
+    if ws == null {
+        return null
+    }
+    ws.topics = try assets.topics()
+    if ws.modules.len() == 0 || !ws.modules[0].is_std {
+        try assets.load_std_embedded(mut ws, io)
+        ws->sort_modules()
+    }
+    return ws
+}
+
+// zig: src/driver/doc.zig:loadLocalWorkspace
+fn load_local_workspace(
+    dir: ?String,
+    err: mut String,
+    mode: LocalMode,
+    io: std::Io,
+) ?DocWorkspace!std::IoError {
+    if dir == null {
+        if mode != LocalMode.Lint {
+            return DocWorkspace{ .. }
+        }
+        err->append(
+            "error: no `kova.toml` at or above the working directory; run `kova doc --lint` in a package\n",
+        )
+        return null
+    }
+    if try is_std_source(dir, path::basename(dir), io) {
+        if mode == LocalMode.Search {
+            return DocWorkspace{ .. }
+        }
+        return try load_std_from_disk(dir, mut err, io)
+    }
+    var ws = DocWorkspace{ in_package: true, .. }
+    var manifest_diags = diag::DiagnosticList.capturing_lines()
+    let m: ?package::Manifest = try package::read_manifest(dir, mut manifest_diags, io)
+    let broken: bool = mode != LocalMode.Lint && error_places(manifest_diags.items).len() > 0
+    if broken {
+        err->append(
+            "note: `kova.toml` has errors, so the package is left out of the docs; `kova check` shows them\n",
+        )
+    }
+    if m != null {
+        ws.current_pkg = m.name.clone()
+        var diags = diag::DiagnosticList.capturing_lines()
+        let local: package::Local
+        if broken {
+            local = package::Local{ .. }
+        } else {
+            var layout = package::Layout.new()
+            local = try package::local_files(dir, package::Programs.None, mut layout, mut diags, io)
+        }
+        if local.files.len() > 0 {
+            let parsed: List<ApiFile> = try parse_doc_files(
+                dir,
+                local.files,
+                local,
+                false,
+                mut diags,
+                io,
+            )
+            if mode == LocalMode.Lint && report_diagnostics(mut err, mut diags) {
+                return null
+            }
+            try ws->docs_without_errors(
+                mut err,
+                own parsed,
+                local.package,
+                diags.items,
+                m.name,
+                null,
+            )
+        } else if mode == LocalMode.Lint {
+            doc_no_files(mut err, dir, mut diags)
+            return null
+        } else {
+            note_left_out(mut err, m.name, error_places(diags.items))
+        }
+        let scope: package::Scope
+        if mode == LocalMode.Written {
+            scope = package::Scope.Graph
+        } else {
+            scope = package::Scope.Direct
+        }
+        let cached: package::Resolved = try (own m).resolve_cached(scope, io)
+        for d in cached.found {
+            if d.package.via != null {
+                continue
+            }
+            var dep_diags = diag::DiagnosticList.capturing_lines()
+            let files: List<package::File> = try d.public_files(1, mut dep_diags, io)
+            if files.len() == 0 {
+                continue
+            }
+            var dep = package::Local{ .. }
+            dep.found->push(d.clone())
+            let parsed: List<ApiFile> = try parse_doc_files(
+                ".",
+                files,
+                dep,
+                false,
+                mut dep_diags,
+                io,
+            )
+            try ws->docs_without_errors(
+                mut err,
+                own parsed,
+                d.package,
+                dep_diags.items,
+                d.package.name,
+                d.package.version,
+            )
+        }
+        ws.missing_deps = own cached.missing
+        if mode == LocalMode.Written {
+            ws.check_deps = own cached.found
+        }
+    } else if mode == LocalMode.Lint {
+        if report_diagnostics(mut err, mut manifest_diags) {
+            return null
+        }
+    }
+    ws->sort_modules()
+    return ws
+}
+
+// zig: src/driver/doc.zig:docsWithoutErrors
+fn (ws: mut DocWorkspace)->docs_without_errors(
+    err: mut String,
+    parsed: own List<ApiFile>,
+    pkg: ?package::Package,
+    diags: []diag::Diagnostic,
+    name: String,
+    dep_version: ?String,
+) !std::IoError {
+    let places: List<String> = error_places(diags)
+    note_left_out(mut err, name, places)
+    try ws->build_package_module_docs(without_places(own parsed, places), pkg, name, dep_version)
+}
+
+// zig: src/driver/doc.zig:errorPlaces
+fn error_places(diags: []diag::Diagnostic) List<String> {
+    var places = List<String>.new()
+    for d in diags {
+        if d.warning {
+            continue
+        }
+        if !places.contains(d.file) {
+            places->push(d.file.clone())
+        }
+    }
+    sort_strings(mut places)
+    return places
+}
+
+// zig: src/driver/doc.zig:withoutPlaces
+fn without_places(parsed: own List<ApiFile>, places: []String) List<ApiFile> {
+    if places.len() == 0 {
+        return parsed
+    }
+    var kept = List<ApiFile>.new()
+    var remaining: List<ApiFile> = own parsed
+    for remaining.len() > 0 {
+        let f: ApiFile = remaining->remove_at(0)
+        if !places.contains(f.src.name) {
+            kept->push(own f)
+        }
+    }
+    return kept
+}
+
+// zig: src/driver/doc.zig:noteLeftOut
+fn note_left_out(err: mut String, name: String, places: []String) {
+    if places.len() == 0 {
+        return
+    }
+    let shown: usize
+    if places.len() > 3 {
+        shown = 3
+    } else {
+        shown = places.len()
+    }
+    err->append("note: package `${name}` has errors, so its docs leave out ")
+    for i, p in places[..<shown] {
+        if i != 0 {
+            err->append(", ")
+        }
+        err->append(p)
+    }
+    if places.len() > shown {
+        err->append(" and ${places.len()-shown} more")
+    }
+    err->append("; `kova check` shows them\n")
+}
+
+// zig: src/driver/doc.zig:buildPackageModuleDocs
+fn (ws: mut DocWorkspace)->build_package_module_docs(
+    parsed: own List<ApiFile>,
+    pkg: ?package::Package,
+    fallback: String,
+    version: ?String,
+) !std::IoError {
+    let entries: List<ApiEntry>!parser::FormatError
+    if version != null {
+        entries = extract_dependency(parsed, fallback)
+    } else {
+        entries = extract(parsed, fallback)
+    }
+    if entries.error != null {
+        return std::IoError.Other
+    }
+    var names = List<String>.new()
+    for f in parsed {
+        if target::is_test(f.src.name) {
+            continue
+        }
+        let m: String
+        if f.src.module.len() > 0 {
+            m = f.src.module.clone()
+        } else {
+            m = fallback.clone()
+        }
+        if !names.contains(m) {
+            names->push(own m)
+        }
+    }
+    sort_strings(mut names)
+    for m in names {
+        let name: String
+        if pkg != null {
+            name = pkg.name.clone()
+        } else {
+            name = fallback.clone()
+        }
+        ws.modules->push(
+            ModuleDoc{
+                path: m.clone(),
+                package: own name,
+                dep_version: version.clone(),
+                internal: pkg != null && !pkg.exports(m),
+                overview: module_doc(parsed, m),
+                file_first: ws.files.len(),
+                file_end: ws.files.len() + parsed.len(),
+                entries: slice_entries_for_module(entries, m),
+                ..
+            },
+        )
+    }
+    ws.files->append(own parsed)
+}
+
+// zig: src/driver/doc.zig:sliceEntriesForModule
+fn slice_entries_for_module(entries: []ApiEntry, mod_path: String) List<ApiEntry> {
+    var out = List<ApiEntry>.new()
+    for e in entries {
+        if e.module == mod_path {
+            out->push(e.clone())
+        }
+    }
+    return out
+}
+
+// zig: src/driver/doc.zig:sortStrings
+fn sort_strings(items: mut []String) {
+    items->sort_by(doc_string_before)
+}
+
+// zig: src/driver/doc.zig:lt
+fn doc_string_before(a: String, b: String) bool {
+    return a < b
+}
+
+// zig: src/driver/doc.zig:sortModules
+fn (ws: mut DocWorkspace)->sort_modules() {
+    ws.modules->sort_by(ModuleDoc.before)
+}
+
+// zig: src/driver/doc.zig:lt
+fn (a: ModuleDoc).before(b: ModuleDoc) bool {
+    if a.is_std != b.is_std {
+        return a.is_std
+    }
+    return a.path < b.path
+}
+
+enum DocScope implements std::Equality {
+    Any,
+    StdOnly,
+    PkgOnly,
+    TopicOnly,
+}
+
+struct DocTarget {
+    scope: DocScope,
+    body: String,
+    topic_id: String,
+    section_slug: ?String = null,
+    symbol: SymbolPath,
+}
+
+// zig: src/driver/doc.zig:parseTarget
+fn parse_doc_target(raw: String) DocTarget {
+    let scope: DocScope
+    var body_start: usize = 0
+    if raw.starts_with("pkg:") {
+        scope = DocScope.PkgOnly
+        body_start = 4
+    } else if raw.starts_with("topic:") {
+        scope = DocScope.TopicOnly
+        body_start = 6
+    } else if raw == "std" || raw.starts_with("std::") {
+        scope = DocScope.StdOnly
+    } else {
+        scope = DocScope.Any
+    }
+    let body: String = raw[body_start..]
+    if scope == DocScope.Any || scope == DocScope.TopicOnly {
+        let hash: ?usize = body.index_of("#")
+        if hash != null {
+            let id: String = body[..<hash]
+            return DocTarget{
+                scope: DocScope.TopicOnly,
+                body: body.clone(),
+                topic_id: id.clone(),
+                section_slug: body[(hash + 1)..].clone(),
+                symbol: SymbolPath{ name: id.clone(), .. },
+            }
+        }
+    }
+    return DocTarget{
+        scope: scope,
+        body: body.clone(),
+        topic_id: body.clone(),
+        symbol: SymbolPath.parse(body) ?? SymbolPath{ name: body.clone(), .. },
+        ..
+    }
+}
+
+enum DocMatch {
+    Topic {
+        topic: DocTopic,
+    },
+    Section {
+        id: String,
+        section: DocSection,
+    },
+    Module {
+        mod: usize,
+    },
+    Entry {
+        mod: usize,
+        entry: ApiEntry,
+    },
+    Builtin {
+        mod: usize,
+        owner: String,
+    },
+}
+
+// zig: src/driver/doc.zig:scopeAllows
+fn (scope: DocScope).allows(m: ModuleDoc) bool {
+    match scope {
+        DocScope.Any => return true
+        DocScope.StdOnly => return m.is_std
+        DocScope.PkgOnly => return !m.is_std
+        DocScope.TopicOnly => return false
+    }
+}
+
+// zig: src/driver/doc.zig:moduleMatches
+fn (scope: DocScope).module_matches(m: ModuleDoc, query: String) bool {
+    if !scope.allows(m) || m.std_only {
+        return false
+    }
+    if m.path == query {
+        return true
+    }
+    return (
+        scope != DocScope.PkgOnly
+        && m.is_std
+        && m.path.starts_with("std::")
+        && !query.contains("::")
+        && m.path[5..] == query
+    )
+}
+
+// zig: src/driver/doc.zig:resolveMatches
+fn (ws: DocWorkspace).resolve_matches(q: DocTarget) List<DocMatch> {
+    var matches = List<DocMatch>.new()
+    if q.body.len() == 0 {
+        return matches
+    }
+    let slug: ?String = q.section_slug
+    if slug != null {
+        let t: ?DocTopic = find_topic(ws.topics, q.topic_id)
+        if t != null {
+            if slug.len() == 0 {
+                matches->push(DocMatch.Topic{ topic: t.clone() })
+            } else {
+                let sec: ?DocSection = t.find_section(slug)
+                if sec != null {
+                    matches->push(DocMatch.Section{ id: t.id.clone(), section: sec.clone() })
+                }
+            }
+        }
+        return matches
+    }
+    if q.scope == DocScope.TopicOnly {
+        let t: ?DocTopic = find_topic(ws.topics, q.body)
+        if t != null {
+            matches->push(DocMatch.Topic{ topic: t.clone() })
+        }
+        return matches
+    }
+    let member: ?String = q.symbol.member
+    if member != null {
+        if member.len() == 0 || q.symbol.name.len() == 0 {
+            return matches
+        }
+    } else {
+        if q.symbol.module == null && q.scope == DocScope.Any {
+            let t: ?DocTopic = find_topic(ws.topics, q.body)
+            if t != null {
+                matches->push(DocMatch.Topic{ topic: t.clone() })
+            }
+        }
+        for i, m in ws.modules {
+            if q.scope.module_matches(m, q.body) {
+                matches->push(DocMatch.Module{ mod: i })
+            }
+        }
+    }
+    ws.append_symbols(mut matches, q.scope, q.symbol)
+    return matches
+}
+
+// zig: src/driver/doc.zig:appendSymbols
+fn (ws: DocWorkspace).append_symbols(
+    matches: mut List<DocMatch>,
+    scope: DocScope,
+    symbol: SymbolPath,
+) {
+    for i, m in ws.modules {
+        if !scope.allows(m) {
+            continue
+        }
+        let std_root: bool = m.is_std && (m.std_only || m.path == "std")
+        let mp: ?String = symbol.module
+        if mp != null && !scope.module_matches(m, mp) && !(m.std_only && mp == "std") {
+            continue
+        }
+        let cur: ?String = ws.current_pkg
+        let pkg_root: bool = cur != null && !m.is_std && m.dep_version == null && m.path == cur
+        let types_only: bool = (
+            mp == null && symbol.member == null && !pkg_root && !(std_root && !m.std_only)
+        )
+        var found = false
+        for e in symbol.lookup(m.entries) {
+            if types_only && !e.kind.is_type() {
+                continue
+            }
+            matches->push(DocMatch.Entry{ mod: i, entry: e.clone() })
+            found = true
+        }
+        if !found && std_root && symbol.member == null && has_attachments(m.entries, symbol.name) {
+            matches->push(DocMatch.Builtin{ mod: i, owner: symbol.name.clone() })
+        }
+    }
+}
+
+// zig: src/driver/doc.zig:recoverSymbol
+fn (ws: DocWorkspace).recover_symbol(q: DocTarget) List<DocMatch> {
+    var matches = List<DocMatch>.new()
+    if q.scope == DocScope.TopicOnly {
+        return matches
+    }
+    let sep: ?usize = q.body.index_of(".")
+    if sep != null {
+        let mp: String = q.body[..<sep]
+        if !mp.contains("<") {
+            var tail: ?SymbolPath = SymbolPath.parse(q.body[(sep + 1)..])
+            if tail != null && tail.module == null && tail.name.len() != 0 {
+                let scope: DocScope
+                if mp == "std" && q.scope == DocScope.Any {
+                    scope = DocScope.StdOnly
+                } else {
+                    scope = q.scope
+                }
+                tail.module = mp.clone()
+                ws.append_symbols(mut matches, scope, tail)
+            }
+        }
+        if matches.len() != 0 {
+            return matches
+        }
+    }
+    if q.scope == DocScope.PkgOnly {
+        return matches
+    }
+    let name: String = q.symbol.name
+    if q.symbol.member != null && name.len() != 0 && name[0] >= 'a' && name[0] <= 'z' {
+        var symbol: SymbolPath = q.symbol.clone()
+        symbol.name = "${ascii::upper(name[..<1])}${name[1..]}"
+        ws.append_symbols(mut matches, DocScope.StdOnly, symbol)
+    } else if q.symbol.member == null && q.symbol.module == null && q.scope == DocScope.Any {
+        for i, m in ws.modules {
+            if !m.is_std {
+                continue
+            }
+            for e in m.entries {
+                if e.owner == null || (e.kind != ApiKind.Function && e.kind != ApiKind.Iterator) {
+                    continue
+                }
+                if e.name == q.body {
+                    matches->push(DocMatch.Entry{ mod: i, entry: e.clone() })
+                }
+            }
+        }
+    }
+    return matches
+}
+
+// zig: src/driver/doc.zig:recoverSection
+fn (ws: DocWorkspace).recover_section(q: DocTarget) List<DocMatch> {
+    var matches = List<DocMatch>.new()
+    if q.scope == DocScope.PkgOnly {
+        return matches
+    }
+    for t in ws.topics {
+        for s in t.sections {
+            if s.aliases.contains(q.body) {
+                matches->push(DocMatch.Section{ id: t.id.clone(), section: s.clone() })
+            }
+        }
+    }
+    if matches.len() != 0 || q.scope != DocScope.Any || !is_diagnostic_spelling(q.body) {
+        return matches
+    }
+    let span = "`${q.body}`"
+    for t in ws.topics {
+        for s in t.sections {
+            if s.mentions_diagnostic(span) {
+                matches->push(DocMatch.Section{ id: t.id.clone(), section: s.clone() })
+            }
+        }
+    }
+    return matches
+}
+
+// zig: src/driver/doc.zig:isDiagnosticSpelling
+fn is_diagnostic_spelling(text: String) bool {
+    if text.len() == 0 || text[0] < 'a' || text[0] > 'z' || !text.contains("-") {
+        return false
+    }
+    for c in text.bytes() {
+        if (c < 'a' || c > 'z') && !ascii::is_digit(c) && c != '-' {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: src/driver/doc.zig:needsPackage
+fn (ws: DocWorkspace).needs_package(q: DocTarget) bool {
+    if ws.in_package || q.scope == DocScope.TopicOnly || q.scope == DocScope.StdOnly {
+        return false
+    }
+    let sep: ?usize = q.body.index_of("::")
+    if sep == null || sep == 0 {
+        return false
+    }
+    let root: String = q.body[..<sep]
+    for c in root.bytes() {
+        if !ascii::is_letter(c) && !ascii::is_digit(c) && c != '_' {
+            return false
+        }
+    }
+    for m in ws.modules {
+        if !m.is_std || !m.path.starts_with("std::") {
+            continue
+        }
+        let short: String = m.path[5..]
+        if root == short[..<(short.index_of("::") ?? short.len())] {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: src/driver/doc.zig:runLookup
+fn (assets: DocAssets).run_lookup(
+    dir: ?String,
+    raw: String,
+    show_src: bool,
+    out: mut String,
+    err: mut String,
+    io: std::Io,
+) u8!std::IoError {
+    let q: DocTarget = parse_doc_target(raw)
+    let written: bool = show_src && q.wants_written()
+    let mode: LocalMode
+    if written {
+        mode = LocalMode.Written
+    } else {
+        mode = LocalMode.Lookup
+    }
+    let ws: ?DocWorkspace = try assets.load_workspace(dir, mut err, mode, io)
+    if ws == null {
+        return 1
+    }
+    let matches: List<DocMatch> = ws.resolve_matches(q)
+    if written && dir != null && ws.should_check_written(q, matches) {
+        return try ws.run_written_src_lookup(assets, dir, raw, q, matches, mut out, mut err, io)
+    }
+    return try ws.finish_lookup(assets, raw, q, own matches, show_src, mut out, mut err, io)
+}
+
+// zig: src/driver/doc.zig:finishLookup
+fn (ws: DocWorkspace).finish_lookup(
+    assets: DocAssets,
+    raw: String,
+    q: DocTarget,
+    exact: own List<DocMatch>,
+    show_src: bool,
+    out: mut String,
+    err: mut String,
+    io: std::Io,
+) u8!std::IoError {
+    var matches: List<DocMatch> = own exact
+    if matches.len() == 0 {
+        matches = ws.recover_symbol(q)
+    }
+    if matches.len() == 0 {
+        matches = ws.recover_section(q)
+    }
+    if matches.len() == 0 {
+        let missing: ?package::Missing = ws.matching_uncached_dep(q)
+        if missing != null {
+            report_uncached_dep(mut err, "error", missing)
+            return 1
+        }
+        try ws.report_miss(assets, mut err, raw, q, io)
+        return 1
+    }
+    if matches.len() > 1 {
+        ws.report_ambiguous(mut err, raw, matches, show_src)
+        return 1
+    }
+    let m: DocMatch = matches[0]
+    if show_src {
+        return ws.render_src(mut out, mut err, m)
+    }
+    match m {
+        DocMatch.Topic => render_topic(mut out, m.topic)
+        DocMatch.Section => render_topic_section(mut out, m.section)
+        DocMatch.Module => render_module(mut out, ws.modules[m.mod])
+        DocMatch.Entry => render_entry(mut out, ws.modules[m.mod], m.entry)
+        DocMatch.Builtin => render_builtin_owner(mut out, ws.modules[m.mod], m.owner)
+    }
+    return 0
+}
+
+// zig: src/driver/doc.zig:runSearch
+fn (assets: DocAssets).run_search(
+    dir: ?String,
+    query: String,
+    out: mut String,
+    err: mut String,
+    io: std::Io,
+) u8!std::IoError {
+    let ws: ?DocWorkspace = try load_local_workspace(dir, mut err, LocalMode.Search, io)
+    if ws == null {
+        return 1
+    }
+    let found: bool = try ws.render_search(assets, query, DocSearchMode.Search, mut out, io)
+    for missing in ws.missing_deps {
+        report_uncached_dep(mut err, "note", missing)
+    }
+    if !found {
+        err->append("no documentation matches\n")
+        return 1
+    }
+    return 0
+}
+
+// zig: src/driver/doc.zig:renderSearch
+fn (ws: DocWorkspace).render_search(
+    assets: DocAssets,
+    query: String,
+    mode: DocSearchMode,
+    out: mut String,
+    io: std::Io,
+) bool!std::IoError {
+    var builder = DocSearchBuilder{ .. }
+    builder->index_modules(ws.modules, true)
+    let local: DocSearchIndex = builder->finish()
+    let base: ?DocSearchIndex = assets.search_index
+    if base != null {
+        return base.render_doc_search(local, query, mode, mut out)
+    }
+    let built: DocSearchIndex = try assets.build_search_index(io)
+    return built.render_doc_search(local, query, mode, mut out)
+}
+
+// zig: src/driver/doc.zig:buildSearchIndex
+pub fn (assets: DocAssets).build_search_index(io: std::Io) DocSearchIndex!std::IoError {
+    var builder = DocSearchBuilder{ .. }
+    for topic in try assets.topics() {
+        var context = List<String>.from([topic.id.clone(), topic.title.clone()])
+        context->append(topic.aliases.clone())
+        builder->add(
+            SearchDocument{
+                target: topic.id.clone(),
+                kind: "topic",
+                summary: topic.summary.clone(),
+                aliases: topic.aliases.clone(),
+                name: List<String>.from([topic.id.clone(), topic.title.clone()]),
+                context: topic.aliases.clone(),
+                body: List<String>.from([topic.summary.clone(), topic.body.clone()]),
+                ..
+            },
+        )
+        var preview = ""
+        for sec in topic.sections {
+            preview->clear()
+            render_topic_section(mut preview, sec)
+            builder->add(
+                SearchDocument{
+                    target: "${topic.id}#${sec.slug}",
+                    kind: "section",
+                    summary: sec.heading.clone(),
+                    preview: preview.clone(),
+                    aliases: sec.aliases.clone(),
+                    lead: sec.body.clone(),
+                    recipe: topic.section == "recipes",
+                    name: List<String>.from([sec.heading.clone(), sec.slug.replace_all("-", "")]),
+                    name_key: replace_separators(sec.slug, "-"),
+                    context: context.clone(),
+                    body: List<String>.from([sec.body.clone()]),
+                },
+            )
+        }
+    }
+    var ws = DocWorkspace{ .. }
+    try assets.load_std_embedded(mut ws, io)
+    builder->index_modules(ws.modules, false)
+    return builder->finish()
+}
+
+// zig: src/driver/doc.zig:indexModules
+fn (builder: mut DocSearchBuilder)->index_modules(modules: []ModuleDoc, local: bool) {
+    var preview = ""
+    for m in modules {
+        if local && m.is_std {
+            continue
+        }
+        let short: String = m.path.trim_prefix("std::")
+        let label: String
+        if m.is_std {
+            label = m.path.clone()
+        } else {
+            label = "pkg:${m.path}"
+        }
+        if !m.std_only {
+            let kind: String
+            if m.internal {
+                kind = "module (internal)"
+            } else {
+                kind = "module"
+            }
+            let summary: String
+            if m.overview.comments.len() > 0 {
+                summary = m.overview.comments[0].clone()
+            } else {
+                summary = ""
+            }
+            builder->add(
+                SearchDocument{
+                    target: label.clone(),
+                    kind: kind,
+                    summary: summary,
+                    name: List<String>.from([m.path.clone()]),
+                    body: m.overview.comments.clone(),
+                    ..
+                },
+            )
+        }
+        for e in m.entries {
+            let name: String
+            if e.owner != null && e.declaration.contains(")->") {
+                name = "${e.qualified_name[..<e.qualified_name.len()-e.name.len()-1]}->${e.name}"
+            } else {
+                name = e.qualified_name.clone()
+            }
+            let key: String
+            if m.std_only || (m.is_std && m.path == "std") {
+                key = own name
+            } else if m.is_std {
+                key = "${short}::${name}"
+            } else {
+                key = "${label}::${name}"
+            }
+            preview->clear()
+            render_symbol(mut preview, m, e)
+            let aliases: List<String>
+            if m.is_std {
+                aliases = api_aliases(key)
+            } else {
+                aliases = List<String>.new()
+            }
+            let lead: String
+            if e.comments.len() > 0 {
+                lead = e.comments[0].clone()
+            } else {
+                lead = ""
+            }
+            let kind: String
+            if m.internal {
+                kind = "${e.kind.doc_kind()} (internal)"
+            } else {
+                kind = e.kind.doc_kind()
+            }
+            builder->add(
+                SearchDocument{
+                    target: key.clone(),
+                    kind: kind,
+                    summary: e.declaration.clone(),
+                    preview: preview.clone(),
+                    aliases: aliases,
+                    lead: lead,
+                    name: List<String>.from([e.name.clone()]),
+                    name_key: replace_separators(key, ":.- >"),
+                    context: List<String>.from([
+                        m.path.clone(),
+                        e.qualified_name.clone(),
+                        e.declaration.clone(),
+                        e.writable.clone() ?? "",
+                    ]),
+                    body: e.comments.clone(),
+                    ..
+                },
+            )
+        }
+    }
+}
+
+// zig: src/driver/doc.zig:replaceSeparators
+fn replace_separators(text: String, separators: String) String {
+    var key = ""
+    var i: usize = 0
+    for i < text.len() {
+        if separators.bytes().contains(text[i]) {
+            i += 1
+            continue
+        }
+        let first: usize = i
+        for i < text.len() && !separators.bytes().contains(text[i]) {
+            i += 1
+        }
+        if key.len() != 0 {
+            key->append("_")
+        }
+        key->append(text[first..<i])
+    }
+    return key
+}
+
+// zig: src/driver/doc.zig:wantsWritten
+fn (q: DocTarget).wants_written() bool {
+    let member: ?String = q.symbol.member
+    if member == null {
+        return false
+    }
+    if q.symbol.name.len() == 0 || q.scope == DocScope.StdOnly || q.scope == DocScope.TopicOnly {
+        return false
+    }
+    return member == "serialize" || member == "deserialize"
+}
+
+// zig: src/driver/doc.zig:shouldCheckWritten
+fn (ws: DocWorkspace).should_check_written(q: DocTarget, matches: []DocMatch) bool {
+    let cur: ?String = ws.current_pkg
+    if cur == null {
+        return false
+    }
+    if cur == "std" {
+        var all_std = true
+        for m in ws.modules {
+            if !m.is_std {
+                all_std = false
+                break
+            }
+        }
+        if all_std {
+            return false
+        }
+    }
+    let mp: ?String = q.symbol.module
+    if mp != null && matches.len() == 1 {
+        let e: DocMatch = matches[0]
+        match e {
+            DocMatch.Entry => {
+                let m: ModuleDoc = ws.modules[e.mod]
+                if !m.is_std && e.entry.kind == ApiKind.Function && m.path == mp {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    return true
+}
+
+struct WrittenMethod {
+    module: String,
+    type_name: String,
+    method: String,
+    src: diag::Source,
+    line: u32,
+    public: bool,
+    written: bool,
+    erred: bool,
+    source: String,
+    decl_start: u32,
+    decl_end: u32,
+    decl_marks: List<ast::Mark>,
+}
+
+struct WrittenLookup {
+    methods: List<WrittenMethod> = List<WrittenMethod>.new(),
+    diags: diag::DiagnosticList = diag::DiagnosticList{ .. },
+}
+
+enum SrcCandidate {
+    Syntax {
+        index: usize,
+    },
+    Written {
+        index: usize,
+    },
+}
+
+// zig: src/driver/doc.zig:runWrittenSrcLookup
+fn (ws: DocWorkspace).run_written_src_lookup(
+    assets: DocAssets,
+    dir: String,
+    raw: String,
+    q: DocTarget,
+    matches: []DocMatch,
+    out: mut String,
+    err: mut String,
+    io: std::Io,
+) u8!std::IoError {
+    let lookup: ?WrittenLookup = try ws.find_written_methods(dir, q, io)
+    if lookup == null {
+        return unported("zig:checker.zig:writtenMethods", io)
+    }
+    var candidates = List<SrcCandidate>.new()
+    for i in 0..<matches.len() {
+        candidates->push(SrcCandidate.Syntax{ index: i })
+    }
+    for i, wm in lookup.methods {
+        let effective: String = ws.effective_written_module(wm)
+        var already = false
+        if !wm.written {
+            for m in matches {
+                match m {
+                    DocMatch.Entry => {
+                        let mod: ModuleDoc = ws.modules[m.mod]
+                        let e: ApiEntry = m.entry
+                        if (
+                            !mod.is_std
+                            && (e.kind == ApiKind.Function || e.kind == ApiKind.Iterator)
+                            && mod.path == effective
+                            && e.file == wm.src.name
+                            && e.line == wm.line
+                            && e.name == wm.method
+                        ) {
+                            already = true
+                            break
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !already {
+            candidates->push(SrcCandidate.Written{ index: i })
+        }
+    }
+    if candidates.len() == 0 {
+        return try ws.finish_lookup(
+            assets,
+            raw,
+            q,
+            List<DocMatch>.new(),
+            true,
+            mut out,
+            mut err,
+            io,
+        )
+    }
+    if candidates.len() > 1 {
+        ws.report_ambiguous_src_candidates(mut err, raw, candidates, matches, lookup.methods)
+        return 1
+    }
+    let c: SrcCandidate = candidates[0]
+    match c {
+        SrcCandidate.Syntax => return ws.render_src(mut out, mut err, matches[c.index])
+        SrcCandidate.Written => {
+            return render_written_method(
+                mut out,
+                mut err,
+                lookup.methods[c.index],
+                lookup.diags,
+                ws.missing_deps,
+                io,
+            )
+        }
+    }
+}
+
+// zig: src/driver/doc.zig:findWrittenMethods
+fn (ws: DocWorkspace).find_written_methods(
+    dir: String,
+    q: DocTarget,
+    io: std::Io,
+) ?WrittenLookup!std::IoError {
+    var load_diags = diag::DiagnosticList{ .. }
+    var layout = package::Layout.new()
+    var local: package::Local = try package::local_files(
+        dir,
+        package::Programs.None,
+        mut layout,
+        mut load_diags,
+        io,
+    )
+    for i, d in ws.check_deps {
+        var dep_diags = diag::DiagnosticList{ .. }
+        let dep_files: List<package::File> = try d.files(u32(i + 1), mut dep_diags, io)
+        local.found->push(d.clone())
+        if dep_files.len() == 0 {
+            continue
+        }
+        local.files->append(own dep_files)
+    }
+    var read: Read = try read_sources(dir, local.files, local, [], false, io)
+    var lexed = List<lexer::Lexed>.new()
+    var declared = parser::Habits.new()
+    for src in read.sources {
+        let tokens: lexer::Lexed = lexer::tokenize(src.text)
+        declared->merge(parser::declared_habits(src.text, tokens.tokens))
+        lexed->push(own tokens)
+    }
+    var diags = diag::DiagnosticList.capturing_lines()
+    var units = List<checker::Unit>.new()
+    for i in 0..<lexed.len() {
+        var src: diag::Source = read.sources->remove_at(0)
+        let file: ast::File!parser::Error = parser::parse_in(
+            mut src,
+            mut lexed[i].tokens,
+            mut diags,
+            declared,
+            false,
+            io,
+        )
+        if file.error != null {
+            continue
+        }
+        units->push(checker::Unit{ src: own src, file: own file, .. })
+    }
+    if !has_type_decl(units, read.packages, q.symbol.name) {
+        return WrittenLookup{ .. }
+    }
+    let reader = c_build::Reader{
+        build: [32]u8.filled(0),
+        inputs: c_build::Inputs.from_process(io),
+        macos_sdk: c_build::MacosSdk.new(),
+        ..
+    }
+    let headers: Headers!c_table::ReadError = read_headers(
+        reader,
+        c_build::host_target(),
+        dir,
+        mut units,
+        read.packages,
+        false,
+        io,
+    )
+    if headers.error != null {
+        return std::IoError.Other
+    }
+    for h in headers.diagnostics {
+        diags.items->push(h.diagnostic.clone())
+    }
+    let methods: ?List<WrittenMethod> = doc_written_methods(
+        units,
+        read.packages,
+        mut diags,
+        q.symbol.name,
+        q.symbol.member.clone() ?? "",
+        io,
+    )
+    if methods == null {
+        return null
+    }
+    var filtered = List<WrittenMethod>.new()
+    for wm in methods {
+        if wm.src.in_dependency() {
+            let dep: ?package::Package = read.packages.get(wm.src.package)
+            if dep == null || dep.via != null || !wm.public || !dep.exports(wm.module) {
+                continue
+            }
+        }
+        let effective: String = ws.effective_written_module(wm)
+        let mp: ?String = q.symbol.module
+        if mp != null && !ws.written_module_matches(wm, effective, mp) {
+            continue
+        }
+        filtered->push(wm.clone())
+    }
+    return WrittenLookup{ methods: own filtered, diags: own diags }
+}
+
+// The declaration checker must include reached std units before collecting methods.
+fn doc_written_methods(
+    _: []checker::Unit,
+    _: package::Packages,
+    _: mut diag::DiagnosticList,
+    _: String,
+    _: String,
+    _: std::Io,
+) ?List<WrittenMethod> {
+    return null
+}
+
+// zig: src/driver/doc.zig:hasTypeDecl
+fn has_type_decl(units: []checker::Unit, packages: package::Packages, name: String) bool {
+    for u in units {
+        let pkg: ?package::Package = packages.get(u.src.package)
+        if pkg != null && pkg.via != null {
+            continue
+        }
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Struct => {
+                    if d.value.name.text(u.src) == name {
+                        return true
+                    }
+                }
+                ast::Decl.Enum => {
+                    if d.value.name.text(u.src) == name {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return false
+}
+
+// zig: src/driver/doc.zig:effectiveWrittenModule
+fn (ws: DocWorkspace).effective_written_module(wm: WrittenMethod) String {
+    if wm.module.len() > 0 {
+        return wm.module.clone()
+    }
+    return ws.current_pkg.clone() ?? ""
+}
+
+// zig: src/driver/doc.zig:writtenModuleMatches
+fn (ws: DocWorkspace).written_module_matches(
+    wm: WrittenMethod,
+    effective: String,
+    mp: String,
+) bool {
+    if effective == mp {
+        return true
+    }
+    for m in ws.modules {
+        if !m.is_std && m.path == mp {
+            return false
+        }
+    }
+    let pkg: ?String = ws.current_pkg
+    if !wm.src.in_dependency() && pkg != null {
+        if (
+            effective.len() > pkg.len() + 2
+            && effective.starts_with(pkg)
+            && effective[pkg.len()..].starts_with("::")
+            && effective[(pkg.len() + 2)..] == mp
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: src/driver/doc.zig:reportAmbiguousSrcCandidates
+fn (ws: DocWorkspace).report_ambiguous_src_candidates(
+    err: mut String,
+    raw: String,
+    candidates: []SrcCandidate,
+    matches: []DocMatch,
+    methods: []WrittenMethod,
+) {
+    err->append("error: `${raw}` is ambiguous; use one of:\n")
+    var cmds = List<String>.new()
+    for c in candidates {
+        let cmd: String
+        match c {
+            SrcCandidate.Syntax => cmd = ws.disambiguated_command(matches[c.index], true)
+            SrcCandidate.Written => {
+                let wm: WrittenMethod = methods[c.index]
+                let mp: String = ws.canonical_pkg_module_path(ws.effective_written_module(wm))
+                cmd = "kova doc --src ${mp}::${wm.type_name}.${wm.method}"
+            }
+        }
+        if !cmds.contains(cmd) {
+            cmds->push(own cmd)
+        }
+    }
+    for cmd in cmds {
+        err->append("  ${cmd}\n")
+    }
+}
+
+// zig: src/checker.zig:declarationError
+fn (wm: WrittenMethod).declaration_error(d: diag::Diagnostic) bool {
+    if d.warning || d.file != wm.src.name {
+        return false
+    }
+    var first: u32 = wm.decl_start
+    if wm.decl_marks.len() > 0 && wm.decl_marks[0].start < first {
+        first = wm.decl_marks[0].start
+    }
+    return d.line >= wm.src.line_col(first).line && d.line <= wm.src.line_col(wm.decl_end).line
+}
+
+// zig: src/driver/doc.zig:renderWrittenMethod
+fn render_written_method(
+    out: mut String,
+    err: mut String,
+    wm: WrittenMethod,
+    diags: diag::DiagnosticList,
+    missing_deps: []package::Missing,
+    io: std::Io,
+) u8 {
+    if !wm.written {
+        let text: String = source_slice(wm.src, wm.decl_start, wm.decl_marks, wm.decl_end)
+        out->append("// ${wm.src.name}:${wm.line}\n${text}\n")
+        return 0
+    }
+    if wm.erred {
+        var relevant = diag::DiagnosticList{ captured_lines: diags.captured_lines.clone(), .. }
+        for d in diags.items {
+            if wm.declaration_error(d) {
+                relevant.items->push(d.clone())
+            }
+        }
+        if !report_diagnostics(mut err, mut relevant) {
+            err->append(
+                "error: cannot generate `${wm.type_name}.${wm.method}` because `${wm.type_name}` has declaration errors\n",
+            )
+        }
+        for missing in missing_deps {
+            report_uncached_dep(mut err, "note", missing)
+        }
+        return 1
+    }
+    let formatted: String = format_written_source(wm.source, io)
+    out->append("// written by kova from ${wm.src.name}:${wm.line}\n${formatted}")
+    if !formatted.ends_with("\n") {
+        out->append("\n")
+    }
+    return 0
+}
+
+// zig: src/driver/doc.zig:formatWrittenSource
+fn format_written_source(text: String, io: std::Io) String {
+    var diags = diag::DiagnosticList{ .. }
+    var src = diag::Source.init("<written>", text.clone())
+    let tree: ast::File!parser::Error = parser::parse(mut src, mut diags, io)
+    if tree.error != null || diags.items.len() > 0 {
+        return text.clone()
+    }
+    let formatted: String!parser::FormatError = parser::format(mut src, tree)
+    if formatted.error != null {
+        return text.clone()
+    }
+    return formatted
+}
+
+// zig: src/driver/doc.zig:matchingUncachedDep
+fn (ws: DocWorkspace).matching_uncached_dep(q: DocTarget) ?package::Missing in ws {
+    if q.scope == DocScope.StdOnly || q.scope == DocScope.TopicOnly {
+        return null
+    }
+    let first: String = q.body[..<(q.body.index_of("::") ?? q.body.len())]
+    for m in ws.missing_deps {
+        if m.direct && m.name == first {
+            return m
+        }
+    }
+    return null
+}
+
+// zig: src/driver/doc.zig:reportUncachedDep
+fn report_uncached_dep(err: mut String, level: String, missing: package::Missing) {
+    err->append(
+        "${level}: dependency `${missing.name}` ${missing.version} is not in the local cache; run `kova check` in the package directory to fetch it\n",
+    )
+}
+
+// zig: src/driver/doc.zig:disambiguatedCommand
+fn (ws: DocWorkspace).disambiguated_command(m: DocMatch, show_src: bool) String {
+    let flag: String
+    if show_src {
+        flag = "--src "
+    } else {
+        flag = ""
+    }
+    let text: String
+    match m {
+        DocMatch.Topic => text = "topic:${m.topic.id}"
+        DocMatch.Section => text = "topic:${m.id}#${m.section.slug}"
+        DocMatch.Module => text = ws.canonical_module_target(ws.modules[m.mod])
+        DocMatch.Entry => {
+            let mod: ModuleDoc = ws.modules[m.mod]
+            if mod.std_only {
+                text = "std::${m.entry.qualified_name}"
+            } else {
+                text = "${ws.canonical_module_target(mod)}::${m.entry.qualified_name}"
+            }
+        }
+        DocMatch.Builtin => text = "std::${m.owner}"
+    }
+    return "kova doc ${flag}${doc_shell_word(text)}"
+}
+
+// zig: src/driver/doc.zig:format
+fn doc_shell_word(text: String) String {
+    var bare: bool = text.len() != 0 && text[0] != '#'
+    for b in text.bytes() {
+        if !ascii::is_letter(b) && !ascii::is_digit(b) && !"-._/:#".bytes().contains(b) {
+            bare = false
+            break
+        }
+    }
+    if bare {
+        return text.clone()
+    }
+    let quoted: String = text.replace_all("'", "'\\''")
+    return "'${quoted}'"
+}
+
+// zig: src/driver/doc.zig:canonicalModuleTarget
+fn (ws: DocWorkspace).canonical_module_target(m: ModuleDoc) String {
+    if m.is_std {
+        return m.path.clone()
+    }
+    return ws.canonical_pkg_module_path(m.path)
+}
+
+// zig: src/driver/doc.zig:canonicalPkgModulePath
+fn (ws: DocWorkspace).canonical_pkg_module_path(mp: String) String {
+    let root: String = mp[..<(mp.index_of("::") ?? mp.len())]
+    var shadows_std: bool = root == "std"
+    for other in ws.modules {
+        if (
+            other.is_std
+            && !other.std_only
+            && other.path.starts_with("std::")
+            && other.path[5..] == root
+        ) {
+            shadows_std = true
+            break
+        }
+    }
+    if shadows_std || find_topic(ws.topics, root) != null {
+        return "pkg:${mp}"
+    }
+    return mp.clone()
+}
+
+// zig: src/driver/doc.zig:reportAmbiguous
+fn (ws: DocWorkspace).report_ambiguous(
+    err: mut String,
+    raw: String,
+    matches: []DocMatch,
+    show_src: bool,
+) {
+    err->append("error: `${raw}` is ambiguous; use one of:\n")
+    var cmds = List<String>.new()
+    for m in matches {
+        let cmd: String = ws.disambiguated_command(m, show_src)
+        if !cmds.contains(cmd) {
+            cmds->push(own cmd)
+        }
+    }
+    for cmd in cmds {
+        err->append("  ${cmd}\n")
+    }
+}
+
+// zig: src/driver/doc.zig:renderSrc
+fn (ws: DocWorkspace).render_src(out: mut String, err: mut String, m: DocMatch) u8 {
+    match m {
+        DocMatch.Topic => {
+            err->append(
+                "error: `${m.topic.id}` is a documentation topic; `--src` expects a code symbol\n",
+            )
+        }
+        DocMatch.Section => {
+            err->append(
+                "error: `${m.id}#${m.section.slug}` is a documentation topic section; `--src` expects a code symbol\n",
+            )
+        }
+        DocMatch.Module => {
+            let mp: String = ws.modules[m.mod].path
+            err->append(
+                "error: `${mp}` is a module; `--src` expects a symbol (for example, a type or function inside `${mp}`)\n",
+            )
+        }
+        DocMatch.Builtin => {
+            err->append(
+                "error: `${m.owner}` is a built-in type with no source declaration; inspect one of its methods instead\n",
+            )
+        }
+        DocMatch.Entry => {
+            out->append("// ${m.entry.file}:${m.entry.line}\n${m.entry.source}\n")
+            return 0
+        }
+    }
+    return 1
+}
+
+// zig: src/driver/doc.zig:renderTopic
+fn render_topic(out: mut String, t: DocTopic) {
+    out->append("${t.body}\n")
+}
+
+// zig: src/driver/doc.zig:renderTopicSection
+fn render_topic_section(out: mut String, s: DocSection) {
+    out->append("## ${s.heading}\n")
+    if s.body.len() > 0 {
+        out->append("\n${s.body}\n")
+    }
+}
+
+fn (e: ApiEntry).doc_mark() ?String {
+    match e.c_call_mark {
+        ast::CcallMark.NeverBlocks => return "never_blocks"
+        ast::CcallMark.Blocks => return "blocks"
+        ast::CcallMark.ThreadBound => return "thread_bound"
+        null => return null
+    }
+}
+
+// zig: src/driver/doc.zig:renderModule
+fn render_module(out: mut String, m: ModuleDoc) {
+    out->append("module ${m.path}")
+    if m.internal {
+        out->append(" (internal)")
+    }
+    let v: ?String = m.dep_version
+    if v != null {
+        out->append(" (dependency ${m.package} ${v})")
+    }
+    out->append("\n")
+    if m.overview.comments.len() > 0 {
+        out->append("\n")
+        for line in m.overview.comments {
+            out->append("${line}\n")
+        }
+    }
+    var any = false
+    var types_started = false
+    for e in m.entries {
+        if e.owner != null || !e.kind.is_type() {
+            continue
+        }
+        if !types_started {
+            out->append("\nTypes:\n")
+            types_started = true
+            any = true
+        }
+        out->append("  ${e.declaration}\n")
+    }
+    var consts_started = false
+    for e in m.entries {
+        if e.owner != null || e.kind != ApiKind.Const {
+            continue
+        }
+        if !consts_started {
+            out->append("\nConstants:\n")
+            consts_started = true
+            any = true
+        }
+        out->append("  ${e.declaration}\n")
+    }
+    var fns_started = false
+    for e in m.entries {
+        if e.owner != null || (e.kind != ApiKind.Function && e.kind != ApiKind.Iterator) {
+            continue
+        }
+        if !fns_started {
+            out->append("\nFunctions:\n")
+            fns_started = true
+            any = true
+        }
+        let mark: ?String = e.doc_mark()
+        if mark != null {
+            out->append("  #c(${mark})\n")
+        }
+        out->append("  ${e.declaration}\n")
+        let writable: ?String = e.writable
+        if writable != null {
+            out->append("  ${writable}\n")
+        }
+        let forms: ?String = e.operator_forms
+        if forms != null {
+            out->append("    also: ${forms}\n")
+        }
+    }
+    if !any {
+        out->append("\n(no public declarations)\n")
+    }
+}
+
+// zig: src/driver/doc.zig:renderEntry
+fn render_entry(out: mut String, m: ModuleDoc, e: ApiEntry) {
+    render_symbol(mut out, m, e)
+    if e.kind.is_type() {
+        render_type_members(mut out, m, e.name)
+    }
+}
+
+// zig: src/driver/doc.zig:renderSymbol
+fn render_symbol(out: mut String, m: ModuleDoc, e: ApiEntry) {
+    let mark: ?String = e.doc_mark()
+    if mark != null {
+        out->append("#c(${mark})\n")
+    }
+    out->append(m.path)
+    if m.internal {
+        out->append(" (internal)")
+    }
+    out->append(": ")
+    match e.kind {
+        ApiKind.Field, ApiKind.Variant, ApiKind.Requirement => {
+            out->append("${e.owner.clone() ?? ""}: ")
+        }
+        _ => {}
+    }
+    out->append("${e.declaration}\n")
+    let writable: ?String = e.writable
+    if writable != null {
+        out->append(m.path)
+        if m.internal {
+            out->append(" (internal)")
+        }
+        out->append(": ${writable}\n")
+    }
+    let forms: ?String = e.operator_forms
+    if forms != null {
+        out->append("  also: ${forms}\n")
+    }
+    if e.comments.len() > 0 {
+        out->append("\n")
+        for line in e.comments {
+            out->append("${line}\n")
+        }
+    }
+}
+
+// zig: src/driver/doc.zig:renderBuiltinOwner
+fn render_builtin_owner(out: mut String, m: ModuleDoc, owner: String) {
+    out->append("std: pub builtin ${owner}\n")
+    render_type_members(mut out, m, owner)
+}
+
+struct MemberSection {
+    title: String,
+    kind: ApiKind,
+    body: bool,
+}
+
+// zig: src/driver/doc.zig:renderTypeMembers
+fn render_type_members(out: mut String, m: ModuleDoc, type_name: String) {
+    let sections: [_]MemberSection = [
+        MemberSection{ title: "Fields", kind: ApiKind.Field, body: true },
+        MemberSection{ title: "Variants", kind: ApiKind.Variant, body: true },
+        MemberSection{ title: "Requirements", kind: ApiKind.Requirement, body: true },
+        MemberSection{ title: "Methods", kind: ApiKind.Function, body: false },
+    ]
+    for sec in sections {
+        var members = List<ApiEntry>.new()
+        for e in m.entries {
+            let owner: ?String = e.owner
+            if owner == null || ast::attachment_base(owner) != type_name {
+                continue
+            }
+            if e.kind != sec.kind && (sec.body || e.kind != ApiKind.Iterator) {
+                continue
+            }
+            members->push(e.clone())
+        }
+        if members.len() == 0 {
+            continue
+        }
+        if sec.body {
+            members->sort_by(ApiEntry.declared_before)
+        }
+        out->append("\n${sec.title}:\n")
+        for e in members {
+            let mark: ?String = e.doc_mark()
+            if mark != null {
+                out->append("  #c(${mark})\n")
+            }
+            out->append("  ${e.declaration}\n")
+            let writable: ?String = e.writable
+            if writable != null {
+                out->append("  ${writable}\n")
+            }
+            if !sec.body {
+                continue
+            }
+            for line in e.comments {
+                if line.len() == 0 {
+                    out->append("\n")
+                } else {
+                    out->append("    ${line}\n")
+                }
+            }
+        }
+    }
+}
+
+// zig: src/driver/doc.zig:declaredBefore
+fn (a: ApiEntry).declared_before(b: ApiEntry) bool {
+    if a.file != b.file {
+        return a.file < b.file
+    }
+    return a.name_start < b.name_start
+}
+
+struct DocSuggestion {
+    label: String,
+    score: u32,
+}
+
+// zig: src/driver/doc.zig:reportMiss
+fn (ws: DocWorkspace).report_miss(
+    assets: DocAssets,
+    err: mut String,
+    raw: String,
+    q: DocTarget,
+    io: std::Io,
+) !std::IoError {
+    err->append("error: `${raw}` not found\n")
+    if ws.needs_package(q) {
+        err->append("to see a dependency's docs, run `cd <package dir> && kova doc <target>`\n")
+    }
+    try ws.render_search(assets, raw, DocSearchMode.Miss, mut err, io)
+    let suggestions: List<DocSuggestion> = ws.find_suggestions(raw)
+    if suggestions.len() > 0 {
+        err->append("\ndid you mean:\n")
+        for s in suggestions {
+            err->append("  ${s.label}\n")
+        }
+    }
+    if raw.len() > 0 {
+        err->append("\ntry: kova doc --search ${doc_shell_word(raw)}\n")
+    }
+    for missing in ws.missing_deps {
+        if missing.direct {
+            report_uncached_dep(mut err, "note", missing)
+        }
+    }
+}
+
+// zig: src/driver/doc.zig:findSuggestions
+fn (ws: DocWorkspace).find_suggestions(raw: String) List<DocSuggestion> {
+    let q: DocTarget = parse_doc_target(raw)
+    let norm: String = q.normalized_query()
+    var candidates = List<DocSuggestion>.new()
+    if norm.len() == 0 {
+        return candidates
+    }
+    var seen = Set<String>.new()
+    if q.scope == DocScope.Any || q.scope == DocScope.TopicOnly {
+        for t in ws.topics {
+            let slug: ?String = q.section_slug
+            if slug != null {
+                for sec in t.sections {
+                    let label = "${t.id}#${sec.slug}"
+                    let score: ?u32 = score_topic_section_candidate(
+                        q.topic_id,
+                        slug,
+                        norm,
+                        t.id,
+                        sec.slug,
+                        label,
+                    )
+                    if score != null {
+                        add_suggestion(mut candidates, mut seen, label, score)
+                    }
+                }
+            } else if q.symbol.member == null && q.symbol.module == null {
+                let label: String = ws.display_topic_name(q.scope, t.id)
+                let score: ?u32 = score_topic_candidate(q.symbol.name, t)
+                if score != null {
+                    add_suggestion(mut candidates, mut seen, label, score)
+                }
+                for sec in t.sections {
+                    let sc: ?u32 = score_bare_section_candidate(q.symbol.name, sec.slug)
+                    if sc != null {
+                        add_suggestion(mut candidates, mut seen, "${t.id}#${sec.slug}", sc)
+                    }
+                }
+            }
+        }
+    }
+    for m in ws.modules {
+        if !q.scope.allows(m) {
+            continue
+        }
+        if !m.std_only {
+            let label: String = ws.display_module_name(m)
+            if q.symbol.member == null {
+                let score: ?u32 = q.score_candidate(norm, label, m.path, null, null)
+                if score != null {
+                    add_suggestion(mut candidates, mut seen, label, score)
+                }
+            }
+        }
+        for e in m.entries {
+            let label: String = ws.display_entry_name(m, e)
+            let score: ?u32 = q.score_candidate(norm, label, m.path, e.owner, e.name)
+            if score != null {
+                add_suggestion(mut candidates, mut seen, label, score)
+            }
+        }
+    }
+    candidates->sort_by(DocSuggestion.before)
+    candidates->keep_first(math::min(candidates.len(), 5))
+    return candidates
+}
+
+// zig: src/driver/doc.zig:lt
+fn (a: DocSuggestion).before(b: DocSuggestion) bool {
+    if a.score != b.score {
+        return a.score < b.score
+    }
+    return a.label < b.label
+}
+
+// zig: src/driver/doc.zig:addSuggestion
+fn add_suggestion(list: mut List<DocSuggestion>, seen: mut Set<String>, label: String, score: u32) {
+    if seen.contains(label) {
+        return
+    }
+    seen->add(label.clone())
+    list->push(DocSuggestion{ label: label.clone(), score: score })
+}
+
+// zig: src/driver/doc.zig:normalizedQuery
+fn (q: DocTarget).normalized_query() String {
+    let member: ?String = q.symbol.member
+    if member != null {
+        let mp: ?String = q.symbol.module
+        if mp != null {
+            return "${mp}::${q.symbol.name}.${member}"
+        }
+        return "${q.symbol.name}.${member}"
+    }
+    return q.body.clone()
+}
+
+// zig: src/driver/doc.zig:displayModuleName
+fn (ws: DocWorkspace).display_module_name(m: ModuleDoc) String {
+    return ws.canonical_module_target(m)
+}
+
+// zig: src/driver/doc.zig:displayTopicName
+fn (ws: DocWorkspace).display_topic_name(scope: DocScope, id: String) String {
+    if scope == DocScope.TopicOnly {
+        return "topic:${id}"
+    }
+    for m in ws.modules {
+        if DocScope.Any.module_matches(m, id) {
+            return "topic:${id}"
+        }
+    }
+    return id.clone()
+}
+
+fn doc_prefix(text: String, part: String) bool {
+    return part.len() <= text.len() && ascii::equal_ignore_case(text[..<part.len()], part)
+}
+
+fn doc_contains(text: String, part: String) bool {
+    return part.len() == 0 || ascii::lower(text).contains(ascii::lower(part))
+}
+
+// zig: src/driver/doc.zig:scoreTopicCandidate
+fn score_topic_candidate(query: String, t: DocTopic) ?u32 {
+    if query.len() == 0 {
+        return null
+    }
+    if ascii::equal_ignore_case(query, t.id) {
+        return 2
+    }
+    for alias in t.aliases {
+        if ascii::equal_ignore_case(query, alias) {
+            return 18
+        }
+    }
+    if query.len() >= 3 && doc_prefix(t.id, query) {
+        return 24
+    }
+    let d: u32 = edit_distance_ignore_case(query, t.id)
+    let max_d: u32 = math::max(2, u32(math::min(query.len(), t.id.len())) / 3)
+    if query.len() >= 2 && d <= max_d {
+        return 20 + d * 5
+    }
+    if query.len() >= 4 && doc_contains(t.id, query) {
+        return 65
+    }
+    return null
+}
+
+// zig: src/driver/doc.zig:scoreBareSectionCandidate
+fn score_bare_section_candidate(query: String, slug: String) ?u32 {
+    if query.len() < 3 {
+        return null
+    }
+    if ascii::equal_ignore_case(query, slug) {
+        return 8
+    }
+    if query.len() >= 4 && doc_prefix(slug, query) {
+        return 42
+    }
+    let d: u32 = edit_distance_ignore_case(query, slug)
+    let max_d: u32 = math::max(1, u32(math::min(query.len(), slug.len())) / 4)
+    if query.len() >= 4 && d <= max_d {
+        return 28 + d * 5
+    }
+    return null
+}
+
+// zig: src/driver/doc.zig:scoreTopicSectionCandidate
+fn score_topic_section_candidate(
+    q_topic: String,
+    q_slug: String,
+    norm: String,
+    id: String,
+    slug: String,
+    label: String,
+) ?u32 {
+    if ascii::equal_ignore_case(norm, label) {
+        return 1
+    }
+    let td: u32 = edit_distance_ignore_case(q_topic, id)
+    let sd: u32 = edit_distance_ignore_case(q_slug, slug)
+    if td <= 2 {
+        if ascii::equal_ignore_case(q_slug, slug) {
+            return 4 + td * 4
+        }
+        let max_sd: u32 = math::max(2, u32(q_slug.len()) / 2)
+        if q_slug.len() > 0 && sd <= max_sd {
+            return 14 + td * 4 + sd * 4
+        }
+        if q_slug.len() >= 3 && doc_contains(slug, q_slug) {
+            return 32 + td * 4
+        }
+    }
+    let full_d: u32 = edit_distance_ignore_case(norm, label)
+    let max_full: u32 = math::max(2, u32(norm.len()) / 3)
+    if full_d <= max_full {
+        return 50 + full_d * 4
+    }
+    return null
+}
+
+// zig: src/driver/doc.zig:displayEntryName
+fn (ws: DocWorkspace).display_entry_name(m: ModuleDoc, e: ApiEntry) String {
+    if m.is_std && (m.path == "std" || m.std_only) {
+        return e.qualified_name.clone()
+    }
+    if m.is_std && m.path.starts_with("std::") {
+        let short: String = m.path[5..]
+        for other in ws.modules {
+            if !other.is_std && other.path == short {
+                return "${m.path}::${e.qualified_name}"
+            }
+        }
+        return "${short}::${e.qualified_name}"
+    }
+    return "${ws.canonical_module_target(m)}::${e.qualified_name}"
+}
+
+// zig: src/driver/doc.zig:scoreCandidate
+fn (q: DocTarget).score_candidate(
+    norm: String,
+    label: String,
+    mp: String,
+    owner: ?String,
+    name: ?String,
+) ?u32 {
+    if ascii::equal_ignore_case(norm, label) {
+        return 1
+    }
+    let member: ?String = q.symbol.member
+    if member != null {
+        if owner == null || name == null {
+            return null
+        }
+        let base: String = ast::attachment_base(owner)
+        if ascii::equal_ignore_case(q.symbol.name, base) {
+            if ascii::equal_ignore_case(member, name) {
+                return 2
+            }
+            let d: u32 = edit_distance_ignore_case(member, name)
+            let max_d: u32 = math::max(2, u32(member.len()) / 2)
+            if d <= max_d {
+                return 10 + d * 4
+            }
+            if doc_contains(name, member) {
+                return 30
+            }
+        }
+        let full_d: u32 = edit_distance_ignore_case(norm, label)
+        let max_full: u32 = math::max(2, u32(norm.len()) / 3)
+        if full_d <= max_full {
+            return 40 + full_d * 4
+        }
+        return null
+    }
+    let mod: ?String = q.symbol.module
+    if mod != null {
+        let matches: bool = (
+            ascii::equal_ignore_case(mp, mod)
+            || (mp.starts_with("std::") && ascii::equal_ignore_case(mp[5..], mod))
+        )
+        if matches && owner == null && name != null {
+            if ascii::equal_ignore_case(q.symbol.name, name) {
+                return 2
+            }
+            let d: u32 = edit_distance_ignore_case(q.symbol.name, name)
+            let max_d: u32 = math::max(2, u32(q.symbol.name.len()) / 2)
+            if d <= max_d {
+                return 12 + d * 4
+            }
+            if doc_contains(name, q.symbol.name) {
+                return 32
+            }
+        }
+    }
+    if name != null {
+        if owner == null {
+            if ascii::equal_ignore_case(q.symbol.name, name) {
+                return 5
+            }
+            if q.symbol.name.len() >= 3 && doc_prefix(name, q.symbol.name) {
+                return 25
+            }
+            let d: u32 = edit_distance_ignore_case(q.symbol.name, name)
+            let max_d: u32 = math::max(1, u32(math::min(q.symbol.name.len(), name.len())) / 3)
+            if q.symbol.name.len() >= 3 && d <= max_d {
+                return 35 + d * 5
+            }
+        }
+    } else {
+        let i: ?usize = mp.last_index_of("::")
+        let offset: usize
+        if i != null {
+            offset = i + 2
+        } else {
+            offset = 0
+        }
+        let tail: String = mp[offset..]
+        if ascii::equal_ignore_case(q.symbol.name, tail) {
+            return 4
+        }
+        let d: u32 = edit_distance_ignore_case(q.symbol.name, tail)
+        if d <= 2 && q.symbol.name.len() >= 2 {
+            return 20 + d * 5
+        }
+    }
+    let full_d: u32 = edit_distance_ignore_case(norm, label)
+    let max_full: u32 = math::max(2, u32(norm.len()) / 3)
+    if full_d <= max_full {
+        return 50 + full_d * 4
+    }
+    if norm.len() >= 4 && doc_contains(label, norm) {
+        return 70
+    }
+    return null
+}
+
+// zig: src/driver/doc.zig:editDistanceIgnoreCase
+fn edit_distance_ignore_case(a: String, b: String) u32 {
+    if a.len() == 0 {
+        return u32(b.len())
+    }
+    if b.len() == 0 {
+        return u32(a.len())
+    }
+    if a.len() > 64 || b.len() > 64 {
+        if a.len() > b.len() {
+            return u32(a.len() - b.len())
+        }
+        return u32(b.len() - a.len())
+    }
+    var prev = [65]u32.filled(0)
+    var curr = [65]u32.filled(0)
+    for j in 0..<(b.len() + 1) {
+        prev[j] = u32(j)
+    }
+    let lower_b: String = ascii::lower(b)
+    for i, ca in ascii::lower(a).bytes() {
+        curr[0] = u32(i + 1)
+        for j, cb in lower_b.bytes() {
+            let cost: u32
+            if ca == cb {
+                cost = 0
+            } else {
+                cost = 1
+            }
+            curr[j + 1] = math::min(math::min(prev[j + 1] + 1, curr[j] + 1), prev[j] + cost)
+        }
+        prev = curr
+    }
+    return prev[b.len()]
+}

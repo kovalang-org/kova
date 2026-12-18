@@ -1,0 +1,424 @@
+//! Markdown guides: frontmatter, sections and lookup.
+
+import std
+import std::ascii
+import std::math
+
+pub struct RawDoc {
+    pub file: String,
+    pub text: String,
+}
+
+pub struct DocSection {
+    pub slug: String,
+    pub heading: String,
+    pub body: String,
+    pub aliases: List<String> = List<String>.new(),
+}
+
+pub struct DocTopic {
+    pub file: String,
+    pub id: String,
+    pub title: String,
+    pub section: String,
+    pub summary: String,
+    pub aliases: List<String>,
+    pub body: String,
+    pub sections: List<DocSection>,
+}
+
+pub enum TopicError implements std::Error {
+    MissingFrontmatter,
+    UnterminatedFrontmatter,
+    MissingRequiredField,
+    InvalidSectionAlias,
+}
+
+// zig: src/driver/doc_topics.zig:loadAll
+pub fn load_all_topics(raw_files: []RawDoc) List<DocTopic>!TopicError {
+    var topics = List<DocTopic>.new()
+    for raw in raw_files {
+        topics->push(try parse_topic(raw.file, raw.text))
+    }
+    topics->sort_by(DocTopic.before)
+    return topics
+}
+
+// zig: src/driver/doc_topics.zig:lt
+fn (a: DocTopic).before(b: DocTopic) bool {
+    return a.id < b.id
+}
+
+// zig: src/driver/doc_topics.zig:findTopic
+pub fn find_topic(topics: []DocTopic, id: String) ?DocTopic in topics {
+    for t in topics {
+        if t.id == id {
+            return t
+        }
+    }
+    return null
+}
+
+// zig: src/driver/doc_topics.zig:findSection
+pub fn (topic: DocTopic).find_section(slug: String) ?DocSection in topic {
+    for s in topic.sections {
+        if s.slug == slug {
+            return s
+        }
+    }
+    return null
+}
+
+// zig: src/driver/doc_topics.zig:mentionsDiagnostic
+pub fn (section: DocSection).mentions_diagnostic(span: String) bool {
+    var fence: ?DocFence = null
+    for line in section.body.split("\n") {
+        if fence != null {
+            if is_closing_fence(line, fence) {
+                fence = null
+            }
+        } else {
+            fence = opening_fence(line)
+            if fence == null && line.contains(span) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// zig: src/driver/doc_topics.zig:overview
+pub fn topic_overview(topics: []DocTopic) ?DocTopic in topics {
+    return find_topic(topics, "overview")
+}
+
+fn doc_line_end(text: String, pos: usize) usize {
+    let n: ?usize = text[pos..].index_of("\n")
+    if n != null {
+        return pos + n
+    }
+    return text.len()
+}
+
+// zig: src/driver/doc_topics.zig:parseTopic
+pub fn parse_topic(file: String, raw: String) DocTopic!TopicError {
+    let first: ?usize = raw.index_of("\n")
+    if first == null || trim_cr(raw[..<first]) != "---" {
+        return TopicError.MissingFrontmatter
+    }
+    var pos: usize = first + 1
+    var body_start: ?usize = null
+    var id: String = ""
+    var title: String = ""
+    var section: String = ""
+    var summary: String = ""
+    var aliases = List<String>.new()
+    var in_aliases_list = false
+    var in_section_aliases = false
+    var section_aliases = Map<String, List<String>>.new()
+    for pos <= raw.len() {
+        let end: usize = doc_line_end(raw, pos)
+        let line: String = trim_cr(raw[pos..<end])
+        pos = end + 1
+        if line == "---" {
+            body_start = math::min(pos, raw.len())
+            break
+        }
+        let trimmed: String = doc_trim(line)
+        if trimmed.len() == 0 || trimmed.starts_with("#") {
+            continue
+        }
+        if in_aliases_list && trimmed.starts_with("- ") {
+            let item: String = unquote_doc(doc_trim(trimmed[2..]))
+            if item.len() > 0 {
+                aliases->push(item.clone())
+            }
+            continue
+        }
+        in_aliases_list = false
+        let colon: ?usize = trimmed.index_of(":")
+        if colon != null {
+            let key: String = doc_trim(trimmed[..<colon])
+            let val: String = doc_trim(trimmed[(colon + 1)..])
+            if in_section_aliases && line.len() > trimmed.len() {
+                var names = List<String>.new()
+                parse_inline_list(val, mut names)
+                if section_aliases.contains(key) || names.len() == 0 {
+                    return TopicError.InvalidSectionAlias
+                }
+                section_aliases->put(key.clone(), own names)
+                continue
+            }
+            in_section_aliases = key == "section_aliases"
+            match key {
+                "id" => id = unquote_doc(val).clone()
+                "title" => title = unquote_doc(val).clone()
+                "section" => section = unquote_doc(val).clone()
+                "summary" => summary = unquote_doc(val).clone()
+                "aliases" => {
+                    if val.len() == 0 {
+                        in_aliases_list = true
+                    } else {
+                        parse_inline_list(val, mut aliases)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if body_start == null {
+        return TopicError.UnterminatedFrontmatter
+    }
+    if id.len() == 0 || title.len() == 0 || section.len() == 0 || summary.len() == 0 {
+        return TopicError.MissingRequiredField
+    }
+    let body: String = trim_blank_edges(raw[body_start..])
+    var sections: List<DocSection> = parse_sections(body)
+    for sec in mut sections {
+        let names: ?List<String> = section_aliases->remove(sec.slug)
+        if names != null {
+            sec.aliases = own names
+        }
+    }
+    if section_aliases.len() != 0 {
+        return TopicError.InvalidSectionAlias
+    }
+    return DocTopic{
+        file: file.clone(),
+        id: own id,
+        title: own title,
+        section: own section,
+        summary: own summary,
+        aliases: own aliases,
+        body: body.clone(),
+        sections: own sections,
+    }
+}
+
+struct DocHeader {
+    heading: String,
+    slug: String,
+    line_start: usize,
+    content_start: usize,
+}
+
+// zig: src/driver/doc_topics.zig:parseSections
+fn parse_sections(body: String) List<DocSection> {
+    var headers = List<DocHeader>.new()
+    var fence: ?DocFence = null
+    var pos: usize = 0
+    for pos < body.len() {
+        let end: usize = doc_line_end(body, pos)
+        let line: String = trim_cr(body[pos..<end])
+        let next: usize = math::min(end + 1, body.len())
+        if fence != null {
+            if is_closing_fence(line, fence) {
+                fence = null
+            }
+        } else {
+            fence = opening_fence(line)
+            if fence == null {
+                let text: ?String = heading_text(line)
+                if text != null {
+                    let heading: String = trim_trailing_hashes(text)
+                    if heading.len() > 0 {
+                        headers->push(
+                            DocHeader{
+                                heading: heading.clone(),
+                                slug: slugify(heading),
+                                line_start: pos,
+                                content_start: next,
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        pos = next
+    }
+    var sections = List<DocSection>.new()
+    for i, h in headers {
+        var end: usize = body.len()
+        if i + 1 < headers.len() {
+            end = headers[i + 1].line_start
+        }
+        let text: String
+        if h.content_start <= end {
+            text = trim_blank_edges(body[h.content_start..<end]).clone()
+        } else {
+            text = ""
+        }
+        sections->push(
+            DocSection{ slug: h.slug.clone(), heading: h.heading.clone(), body: own text, .. },
+        )
+    }
+    return sections
+}
+
+// zig: src/driver/doc_topics.zig:slugify
+pub fn slugify(heading: String) String {
+    var out = List<u8>.new()
+    var need_dash = false
+    for c in heading.bytes() {
+        if ascii::is_letter(c) || ascii::is_digit(c) {
+            if need_dash && out.len() > 0 {
+                out->push('-')
+            }
+            need_dash = false
+            if c >= 'A' && c <= 'Z' {
+                out->push(c + 32)
+            } else {
+                out->push(c)
+            }
+        } else if c == ' ' || c == '\t' || c == '-' || c == '_' {
+            need_dash = true
+        }
+    }
+    return String.from(own out)
+}
+
+// zig: src/driver/doc_topics.zig:parseInlineList
+fn parse_inline_list(raw: String, out: mut List<String>) {
+    let brackets: bool = raw.starts_with("[") && raw.ends_with("]")
+    let edge: usize
+    if brackets {
+        edge = 1
+    } else {
+        edge = 0
+    }
+    for part in raw[edge..<(raw.len() - edge)].split(",") {
+        let item: String = unquote_doc(doc_trim(part))
+        if item.len() > 0 {
+            out->push(item.clone())
+        }
+    }
+}
+
+// zig: src/driver/doc_topics.zig:unquote
+fn unquote_doc(s: String) String in s {
+    if s.len() >= 2 && (s[0] == '"' || s[0] == '\'') && s[0] == s[s.len() - 1] {
+        return s[1..<(s.len() - 1)]
+    }
+    return s
+}
+
+// zig: src/driver/doc_topics.zig:trimCr
+fn trim_cr(line: String) String in line {
+    return line.trim_suffix("\r")
+}
+
+// zig: src/driver/doc_topics.zig:trimBlankEdges
+fn trim_blank_edges(text: String) String in text {
+    var first: usize = 0
+    for first < text.len() && (text[first] == '\n' || text[first] == '\r') {
+        first += 1
+    }
+    var end: usize = text.len()
+    for (
+        end > first
+        && (
+            text[end - 1] == '\n'
+            || text[end - 1] == '\r'
+            || text[end - 1] == ' '
+            || text[end - 1] == '\t'
+        )
+    ) {
+        end -= 1
+    }
+    return text[first..<end]
+}
+
+fn doc_left(s: String) String in s {
+    var i: usize = 0
+    for i < s.len() && (s[i] == ' ' || s[i] == '\t') {
+        i += 1
+    }
+    return s[i..]
+}
+
+fn doc_right(s: String) String in s {
+    var i: usize = s.len()
+    for i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t') {
+        i -= 1
+    }
+    return s[..<i]
+}
+
+fn doc_trim(s: String) String in s {
+    return doc_right(doc_left(s))
+}
+
+// zig: src/driver/doc_topics.zig:headingText
+fn heading_text(line: String) ?String in line {
+    var i: usize = 0
+    for i < line.len() && line[i] == ' ' {
+        i += 1
+    }
+    let left: String = line[i..]
+    if i > 3 || left.len() < 3 || !left.starts_with("##") {
+        return null
+    }
+    if left[2] != ' ' && left[2] != '\t' {
+        return null
+    }
+    return doc_trim(left[3..])
+}
+
+// zig: src/driver/doc_topics.zig:trimTrailingHashes
+fn trim_trailing_hashes(heading: String) String in heading {
+    var end: usize = heading.len()
+    for end > 0 && heading[end - 1] == '#' {
+        end -= 1
+    }
+    if end < heading.len() && (end == 0 || heading[end - 1] == ' ' || heading[end - 1] == '\t') {
+        return doc_right(heading[..<end])
+    }
+    return heading
+}
+
+struct DocFence {
+    ch: u8,
+    len: usize,
+}
+
+// zig: src/driver/doc_topics.zig:openingFence
+fn opening_fence(line: String) ?DocFence {
+    var i: usize = 0
+    for i < line.len() && i < 3 && line[i] == ' ' {
+        i += 1
+    }
+    if i >= line.len() {
+        return null
+    }
+    let ch: u8 = line[i]
+    if ch != '`' && ch != '~' {
+        return null
+    }
+    var n: usize = 0
+    for i + n < line.len() && line[i + n] == ch {
+        n += 1
+    }
+    if n < 3 {
+        return null
+    }
+    if ch == '`' && line[(i + n)..].contains("`") {
+        return null
+    }
+    return DocFence{ ch: ch, len: n }
+}
+
+// zig: src/driver/doc_topics.zig:isClosingFence
+fn is_closing_fence(line: String, fence: DocFence) bool {
+    var i: usize = 0
+    for i < line.len() && i < 3 && line[i] == ' ' {
+        i += 1
+    }
+    var n: usize = 0
+    for i + n < line.len() && line[i + n] == fence.ch {
+        n += 1
+    }
+    if n < fence.len {
+        return false
+    }
+    return doc_trim(line[(i + n)..]).len() == 0
+}
