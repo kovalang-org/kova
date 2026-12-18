@@ -2544,13 +2544,177 @@ pub fn (c: mut Engine)->engine_arguments_beside(
 
 // zig: calls.zig:ownItems
 pub fn (c: mut Engine)->engine_own_items(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: ast::ExprRef,
-    _: ?checked::Type,
-    _: EngineSink,
+    call: ast::ExprRef,
+    sig: EngineSignature,
+    arg: ast::ExprRef,
+    want: ?checked::Type,
+    sink: EngineSink,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:calls.zig:ownItems")
+    let want_item: ?checked::Type
+    if want != null {
+        want_item = c.input.types.slice_item(want)
+    } else {
+        want_item = null
+    }
+    // A literal that isn't an array's is one item.
+    let inner: ast::ExprRef = arg.strip_parens(c.file.arena)
+    let arg_kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    var hint: ?checked::Type = want
+    if try c.engine_takes_type(arg) {
+        match arg_kind {
+            ast::ExprKind.ArrayLit => {}
+            _ => hint = want_item
+        }
+    }
+    let operand: ast::ExprRef = past_own(c.file.arena, arg)
+    let read: checked::ExprId = try c->engine_expr(operand, hint)
+    let v: checked::ExprId = try c->engine_calls_string_bytes(read, want)
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return v
+    }
+    if want != null {
+        try c->engine_bytes_borrowed(arg, v, want)
+    }
+    let x: String = try c->engine_text(operand)
+    let from_list: bool = try c->engine_is_list_from(sig)
+    if want_item != null && t == want_item {
+        // The item is taken where the fix gives it: `xs->push(own x)`.
+        let given: String = try c->engine_given_text(arg, t)
+        let signature: ?Callee = c.signature_callee(sig)
+        if signature == null {
+            return c->missing_callee(sig)
+        }
+        let append: bool = signature.short == "append"
+        let params: []ParamType = signature.types.params
+        let param: String = params[params.len() - 1].name.clone()
+        let call_kind: ast::ExprKind = c.file.arena.expr(call).kind
+        let object: ?ast::ExprRef
+        match call_kind {
+            ast::ExprKind.MethodCall => object = call_kind.object
+            _ => object = null
+        }
+        let fix: String
+        if append && object != null {
+            fix = "one item is added with `push`: `${c.engine_source(object)}->push(${given})`"
+        } else {
+            let fixed: String = try c->engine_in_call(call, arg, "[${given}]")
+            fix = "give it in an array: `${fixed}`"
+        }
+        let name: String = try c->engine_named(sig)
+        c->engine_report(
+            c.file.arena.expr(arg).start,
+            "type-mismatch",
+            "`${name}` takes the items of an array, a list or a slice for `${param}`, and `${x}` is one `${c.engine_tn(t)}`",
+            own fix,
+        )
+        return c->engine_err_expr()
+    }
+    var items_sink: EngineSink = sink
+    items_sink.items = true
+    // Of a type that doesn't fit, nothing is moved, as in moveValueOf.
+    if try c->misfit(v, want, sink) {
+        items_sink.none = true
+    }
+    let item: ?checked::Type = c.input.types.slice_item(t)
+    if item != null {
+        // The body's own items, passed on.
+        let kind: checked::ExprKind = c.out.expr(v).kind
+        match kind {
+            checked::ExprKind.Local => {
+                if c.rows.locals.rows[usize(kind.local)].param == ParamMode.Own {
+                    if !items_sink.none {
+                        let errors: usize = c.diags.items.len()
+                        try c->engine_move(kind.local, inner, items_sink, v)
+                        try c->engine_check_mark(arg, v, items_sink, errors)
+                        var row: checked::Expr = c.out.expr(v)
+                        row.intent.items = checked::ItemsIntent.Forward
+                        c->patch_expr(v, row)
+                    }
+                    return v
+                }
+            }
+            _ => {}
+        }
+        if !try c->engine_moves(item) {
+            // Its items are copied: nothing is given up.
+            let mark: ?ast::ExprRef = own_mark(c.file.arena, arg)
+            if mark != null {
+                try c->engine_own_nothing(mark, EngineOwnReason.View)
+            }
+            return v
+        }
+        // Its error is the word's.
+        let mark: ?ast::ExprRef = own_mark(c.file.arena, arg)
+        if mark != null {
+            try c->engine_judge(mark)
+        }
+        let copy: ?String = try c->engine_copy_of(x, t)
+        let fix: String
+        if copy == null {
+            let advice: ?String = try c->engine_no_copy(t)
+            if advice == null {
+                panic("expected copy advice for a view of moving items")
+            }
+            fix = "give the items away where they are owned: ${advice}"
+        } else if from_list {
+            fix = "write `${copy}`, a list of a clone of each item, in place of `${c.engine_source(call)}`"
+        } else {
+            let fixed: String = try c->engine_in_call(call, arg, copy)
+            fix = "give clones: `${fixed}`"
+        }
+        let name: String = try c->engine_named(sig)
+        c->engine_report(
+            c.file.arena.expr(arg).start,
+            "own-view",
+            "`${x}` is a view of `${c.engine_tn(item)}`s, and `${name}` takes its items with `own`: a view can't give away items another value owns",
+            own fix,
+        )
+        return c->engine_err_expr()
+    }
+    let array_item: ?checked::Type = c.input.types.array_item(t)
+    if array_item != null {
+        try c->move_out(arg, v, items_sink)
+        let slice: checked::Type = try c->engine_slice(array_item)
+        let run: checked::ExprId = c->engine_new(slice, checked::ExprKind.OwnItems{ operand: v })
+        var row: checked::Expr = c.out.expr(run)
+        row.intent.items = checked::ItemsIntent.Array
+        c->patch_expr(run, row)
+        return run
+    }
+    let list: ?RunItems = c.input.types.run_items(t)
+    if list != null {
+        if from_list {
+            let fix: String
+            match arg_kind {
+                ast::ExprKind.Name => {
+                    let copy: ?String = try c->engine_copy_of(x, t)
+                    if copy != null {
+                        fix = "to move it, `let ys = own ${x}`; to copy it, `${copy}`"
+                    } else {
+                        fix = "to move it, `let ys = own ${x}`"
+                    }
+                }
+                _ => fix = "write `${x}` in place of `${c.engine_source(call)}`"
+            }
+            let name: String = try c->engine_named(sig)
+            c->engine_report(
+                c.file.arena.expr(arg).start,
+                "list-from",
+                "`${x}` is ${diag::an(c.engine_tn(t))} already, and `${name}` makes a list of the items of an array",
+                own fix,
+            )
+            return c->engine_err_expr()
+        }
+        try c->move_out(arg, v, items_sink)
+        let slice: checked::Type = try c->engine_slice(list.item)
+        let run: checked::ExprId = c->engine_new(slice, checked::ExprKind.OwnItems{ operand: v })
+        var row: checked::Expr = c.out.expr(run)
+        row.intent.items = checked::ItemsIntent.List
+        c->patch_expr(run, row)
+        return run
+    }
+    return v
 }
 
 // zig: calls.zig:borrowedArg
@@ -3428,10 +3592,52 @@ pub fn (c: mut Engine)->engine_method_call(e: ast::ExprRef) ?EngineMethod!BodyEr
 
 // zig: calls.zig:builtinOwn
 pub fn (c: mut Engine)->engine_builtin_own(
-    _: ast::ExprRef,
-    _: ?EngineMethod,
+    e: ast::ExprRef,
+    r: ?EngineMethod,
 ) ?EngineMethod!BodyError {
-    return c->unported("zig:calls.zig:builtinOwn")
+    if r == null {
+        return r
+    }
+    match r {
+        EngineMethod.Call => return r
+        EngineMethod.Value => {}
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let g: ?ast::ExprRef = own_mark(c.file.arena, call.object)
+            if g == null {
+                return r
+            }
+            let give: ast::Expr = c.file.arena.expr(g)
+            let kind: ast::ExprKind = give.kind
+            match kind {
+                ast::ExprKind.Give => {
+                    let x: String = c.engine_source(kind.value)
+                    try c->engine_judge(g)
+                    let object: ast::Expr = c.file.arena.expr(call.object)
+                    let name: String = call.name.text(c.src)
+                    let message = "`${name}` borrows the value it is called on, so `${x}` is not given away: `own` stands only where a value is taken"
+                    try c->engine_report_edit(
+                        give.start,
+                        "own-param",
+                        own message,
+                        EngineEdit{
+                            start: object.start,
+                            end: object.end,
+                            text: own x,
+                            lead: "remove `own` and the parentheses: ",
+                            ..
+                        },
+                    )
+                }
+                _ => panic("expected own mark")
+            }
+        }
+        _ => panic("expected method call")
+    }
+    return r
 }
 
 // zig: calls.zig:moduleOnLocal
@@ -3456,10 +3662,66 @@ pub fn (c: mut Engine)->engine_call_on_value(_: ast::ExprRef, _: EngineSignature
 
 // zig: calls.zig:primitiveTypeCall
 pub fn (c: mut Engine)->engine_primitive_type_call(
-    _: ast::ExprRef,
-    _: checked::Type,
+    e: ast::ExprRef,
+    t: checked::Type,
 ) EngineResolvedMethod!BodyError {
-    return c->unported("zig:calls.zig:primitiveTypeCall")
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let name: String = call.name.text(c.src).clone()
+            let i: ?u32 = try c->engine_std_on_builtin(t, name)
+            if i != null {
+                let sig: EngineSignature = try c->engine_signature_at(i)
+                let signature: ?Callee = c.signature_callee(sig)
+                if signature == null {
+                    return c->missing_callee(sig)
+                }
+                if signature.on_value {
+                    try c->engine_call_on_value(e, sig)
+                    return EngineResolvedMethod{ .. }
+                }
+                if call.arrow {
+                    let args: ast::Run<ast::ExprRef> = call.args
+                    for k in 0..<args.len() {
+                        let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+                        try c->engine_arg_alone(a)
+                    }
+                    let message = "`${name}` is called on the type, with `.`: `->` borrows a value it may change"
+                    let start: u32 = c.file.arena.expr(call.object).end
+                    let end: u32 = call.name.start
+                    if c.src.text[usize(start)..<usize(end)] == "->" {
+                        try c->engine_report_edit(
+                            end,
+                            "extra-arrow",
+                            own message,
+                            EngineEdit{ start: start, end: end, text: ".", .. },
+                        )
+                    } else {
+                        c->engine_report(end, "extra-arrow", own message, "replace `->` with `.`")
+                    }
+                    return EngineResolvedMethod{ .. }
+                }
+                let bound: checked::Run<?checked::Type> = try c->engine_bound_by(i, t, false)
+                return EngineResolvedMethod{
+                    target: EngineMethodTarget{ func: sig, receiver: null, bound: bound, .. },
+                    ..
+                }
+            }
+            if try c->engine_operator_call(e, null, t) {
+                return EngineResolvedMethod{ .. }
+            }
+            let builtin: ?EngineMethod
+            if t == checked::STRING {
+                builtin = try c->engine_string_type_call(e)
+            } else if t.is_lanes() {
+                builtin = try c->engine_vectors_type_call(e, t)
+            } else {
+                builtin = try c->engine_number_type_call(e, t)
+            }
+            return EngineResolvedMethod{ builtin: builtin, .. }
+        }
+        _ => panic("expected method call")
+    }
 }
 
 // zig: calls.zig:typeHasFunction
@@ -4691,10 +4953,251 @@ pub fn (c: mut Engine)->engine_retired_scalar_reader(_: String) ?checked::Type!B
 
 // zig: calls.zig:ptrCall
 pub fn (c: mut Engine)->engine_ptr_call(
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:calls.zig:ptrCall")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let name: String = call.name.text(c.src).clone()
+            if !c.src.in_std || try c->engine_is_form(name) {
+                return try c->engine_pointers_call(e, want)
+            }
+            let args: ast::Run<ast::ExprRef> = call.args
+            let form: String
+            let count: usize
+            match name {
+                "nowhere" => {
+                    form = "ptr::nowhere()"
+                    count = 0
+                }
+                "item" => {
+                    form = "ptr::item(p, i)"
+                    count = 2
+                }
+                "move_out" => {
+                    form = "ptr::move_out(p)"
+                    count = 1
+                }
+                "take_run_item" => {
+                    form = "ptr::take_run_item(ptr::add(items.items, i))"
+                    count = 1
+                }
+                "move_in" => {
+                    form = "ptr::move_in(p, value)"
+                    count = 2
+                }
+                "resize" => {
+                    form = "ptr::resize(p, count)"
+                    count = 2
+                }
+                "sub" => {
+                    form = "ptr::sub(p, i)"
+                    count = 2
+                }
+                "free" => {
+                    form = "ptr::free(p)"
+                    count = 1
+                }
+                "move_items" => {
+                    form = "ptr::move_items(to, from, count)"
+                    count = 3
+                }
+                "drops" => {
+                    form = "ptr::drops(p)"
+                    count = 1
+                }
+                "try_fill_bytes" => {
+                    form = "ptr::try_fill_bytes(p, count, value)"
+                    count = 3
+                }
+                _ => {
+                    for k in 0..<args.len() {
+                        let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+                        try c->engine_arg_alone(a)
+                    }
+                    c->engine_report(
+                        call.name.start,
+                        "unknown-function",
+                        "`std::ptr` has no function `${name}`",
+                        "the functions of `std::ptr` are `read`, `write`, `copy`, `add`, `of`, `read_string`, `read_bytes`, `cast` and `call`, and `std`'s own `nowhere`, `item`, `move_out`, `move_in`, `move_items`, `resize`, `sub`, `free`, `drops` and `try_fill_bytes`",
+                    )
+                    return c->engine_err_expr()
+                }
+            }
+            if args.len() != count {
+                for k in 0..<args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+                    try c->engine_arg_alone(a)
+                }
+                let plural: String
+                if count == 1 {
+                    plural = ""
+                } else {
+                    plural = "s"
+                }
+                c->engine_report(
+                    node.start,
+                    "argument-count",
+                    "`ptr::${name}` takes ${count} value${plural}, but is given ${args.len()}",
+                    "write `${form}`",
+                )
+                return c->engine_err_expr()
+            }
+            if name == "nowhere" {
+                let w: checked::Type = want ?? checked::ERR
+                if c.input.types.pointee(w) == null {
+                    if w != checked::ERR {
+                        c->engine_report(
+                            node.start,
+                            "type-mismatch",
+                            "`ptr::nowhere()` is a raw pointer, and ${diag::an(c.engine_tn(w))} is wanted here",
+                            "give it where a `Ptr<T>` is wanted, as a field of that type",
+                        )
+                    }
+                    return c->engine_err_expr()
+                }
+                return c->engine_new(w, checked::ExprKind.PtrNull)
+            }
+            let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+            let p: ?checked::ExprId = try c->engine_pointer_arg(first, name)
+            if p == null {
+                for k in 1..<args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+                    try c->engine_arg_alone(a)
+                }
+                return c->engine_err_expr()
+            }
+            let pt: checked::Type = c.out.expr(p).type
+            let to: ?checked::Type = c.input.types.pointee(pt)
+            if to == null {
+                panic("pointerArg must return a pointer")
+            }
+            if name == "take_run_item" {
+                let take: ?checked::RunItem = try c->engine_run_item(p)
+                if take == null {
+                    c->engine_report(
+                        node.start,
+                        "item-run",
+                        "a run take needs the next item of an owning slice parameter",
+                        "give `ptr::add(items.items, i)` in the run's forward traversal",
+                    )
+                    return c->engine_err_expr()
+                }
+                var local: EngineLocal = c.rows.locals.rows[usize(take.run)]
+                local.moves += 1
+                c.rows.locals->put(take.run, local)
+                let v: checked::ExprId = c->engine_new(to, checked::ExprKind.PtrRead{ operand: p })
+                var row: checked::Expr = c.out.expr(v)
+                row.run_item = take
+                c->patch_expr(v, row)
+                return v
+            }
+            if name == "move_out" {
+                if try c->engine_moves_plain(e, to, "read") {
+                    return c->engine_err_expr()
+                }
+                return c->engine_new(to, checked::ExprKind.PtrRead{ operand: p })
+            }
+            if name == "drops" {
+                return c->engine_new(checked::BOOL, checked::ExprKind.PtrDrops{ type: to })
+            }
+            if name == "item" || name == "resize" || name == "sub" || name == "try_fill_bytes" {
+                let second: ast::ExprRef = c.file.arena.operands.get(args)[1]
+                let n: checked::ExprId = try c->engine_expr(second, checked::USIZE)
+                let seed: ?checked::ExprId
+                if args.len() == 3 {
+                    seed = try c->engine_expr(c.file.arena.operands.get(args)[2], to)
+                } else {
+                    seed = null
+                }
+                let nt: checked::Type = c.out.expr(n).type
+                if nt == checked::ERR {
+                    return c->engine_err_expr()
+                }
+                if nt != checked::USIZE {
+                    c->engine_report(
+                        c.file.arena.expr(second).start,
+                        "type-mismatch",
+                        "`ptr::${name}` takes a `usize` after the pointer, and `${c.engine_source(second)}` is ${diag::an(c.engine_tn(nt))}",
+                        "write `${form}`",
+                    )
+                    return c->engine_err_expr()
+                }
+                if seed != null {
+                    let t: checked::Type = c.out.expr(seed).type
+                    if t == checked::ERR {
+                        return c->engine_err_expr()
+                    }
+                    if t != to {
+                        let third: ast::ExprRef = c.file.arena.operands.get(args)[2]
+                        c->engine_report(
+                            c.file.arena.expr(third).start,
+                            "type-mismatch",
+                            "`${c.engine_source(first)}` points to ${diag::an(c.engine_tn(to))}, and `${c.engine_source(third)}` is ${diag::an(c.engine_tn(t))}",
+                            "give a value of the type the pointer points to",
+                        )
+                        return c->engine_err_expr()
+                    }
+                    return c->engine_new(
+                        checked::BOOL,
+                        checked::ExprKind.PtrTryFillBytes{
+                            ptr: p,
+                            count: n,
+                            seed: seed,
+                            loc: c.engine_loc(node.start),
+                        },
+                    )
+                }
+                if name == "item" {
+                    // A view of memory no place names, as a literal is: nothing ends it.
+                    let run = checked::Run<EnginePath>{ start: u32(c.rows.paths.len()), count: 1 }
+                    c.rows.paths->push(EnginePath{ kind: EngineWithinKind.Static, .. })
+                    c.rows.within->push(
+                        EngineEntry<checked::Run<EnginePath>>{ key: e.index, value: run },
+                    )
+                    return c->engine_new(to, checked::ExprKind.PtrAt{ ptr: p, index: n })
+                }
+                if name == "sub" {
+                    // Use the same wrapping byte offset as a package's ptr::add, negated.
+                    let z: checked::ExprId = c->engine_new(
+                        checked::USIZE,
+                        checked::ExprKind.Int{ value: checked::Int128{ low: 0, high: 0 } },
+                    )
+                    let back: checked::ExprId = c->engine_new(
+                        checked::USIZE,
+                        checked::ExprKind.Binary{
+                            op: ast::BinOp.SubWrap,
+                            lhs: z,
+                            rhs: n,
+                            loc: c.engine_loc(node.start),
+                        },
+                    )
+                    return c->engine_new(
+                        pt,
+                        checked::ExprKind.PtrAdd{ ptr: p, index: back, wraps: true },
+                    )
+                }
+                return c->engine_new(
+                    pt,
+                    checked::ExprKind.PtrResize{ ptr: p, count: n, loc: c.engine_loc(node.start) },
+                )
+            }
+            for k in 1..<args.len() {
+                let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+                try c->engine_arg_alone(a)
+            }
+            c->engine_report(
+                node.start,
+                "operand-type",
+                "`ptr::${name}` gives no value",
+                "call it on a line of its own",
+            )
+            return c->engine_err_expr()
+        }
+        _ => panic("expected a path call")
+    }
 }
 
 // zig: calls.zig:runItem
@@ -4722,8 +5225,113 @@ pub fn (c: mut Engine)->engine_pointer_arg(_: ast::ExprRef, _: String) ?checked:
 }
 
 // zig: calls.zig:ptrStmt
-pub fn (c: mut Engine)->engine_ptr_stmt(_: ast::ExprRef) ?checked::Stmt!BodyError {
-    return c->unported("zig:calls.zig:ptrStmt")
+pub fn (c: mut Engine)->engine_ptr_stmt(e: ast::ExprRef) ?checked::Stmt!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let name: String = call.name.text(c.src).clone()
+            if !c.src.in_std || try c->engine_is_form(name) {
+                return try c->engine_pointers_stmt(e)
+            }
+            let is_move: bool = name == "move_in"
+            if name == "move_items" {
+                return try c->engine_move_items(e)
+            }
+            if name == "adopt_run" {
+                return try c->engine_adopt_run(e)
+            }
+            if !is_move && name != "free" {
+                let v: checked::ExprId = try c->engine_ptr_call(e, null)
+                let value: checked::Expr = c.out.expr(v)
+                if value.type == checked::ERR {
+                    return null
+                }
+                match value.kind {
+                    checked::ExprKind.PtrRead => return checked::Stmt.Eval{ value: v }
+                    _ => {}
+                }
+                try c->engine_unused_value(e)
+                return null
+            }
+            let args: ast::Run<ast::ExprRef> = call.args
+            let count: usize
+            if is_move {
+                count = 2
+            } else {
+                count = 1
+            }
+            if args.len() != count {
+                for k in 0..<args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+                    try c->engine_arg_alone(a)
+                }
+                let plural: String
+                let fix: String
+                if is_move {
+                    plural = "s"
+                    fix = "write `ptr::move_in(p, value)`"
+                } else {
+                    plural = ""
+                    fix = "write `ptr::free(p)`"
+                }
+                c->engine_report(
+                    node.start,
+                    "argument-count",
+                    "`ptr::${name}` takes ${count} value${plural}, but is given ${args.len()}",
+                    own fix,
+                )
+                return null
+            }
+            let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+            let p: ?checked::ExprId = try c->engine_pointer_arg(first, name)
+            if p == null {
+                if is_move {
+                    try c->engine_arg_alone(c.file.arena.operands.get(args)[1])
+                }
+                return null
+            }
+            if !is_move {
+                return checked::Stmt.PtrFree{ ptr: p }
+            }
+            let to: ?checked::Type = c.input.types.pointee(c.out.expr(p).type)
+            if to == null {
+                panic("pointerArg must return a pointer")
+            }
+            let second: ast::ExprRef = c.file.arena.operands.get(args)[1]
+            if try c->engine_moves_plain(e, to, "write") {
+                try c->engine_arg_alone(second)
+                return null
+            }
+            let into: checked::Text = c.out->intern(
+                "into the place `${c.engine_source(first)}` points to",
+            )
+            let v: checked::ExprId = try c->engine_move_value(
+                second,
+                to,
+                EngineSink{
+                    into: into,
+                    span: checked::Span{ start: node.start, end: node.end },
+                    ..
+                },
+            )
+            let t: checked::Type = c.out.expr(v).type
+            if t == checked::ERR {
+                return null
+            }
+            if t != to {
+                c->engine_report(
+                    c.file.arena.expr(second).start,
+                    "type-mismatch",
+                    "`${c.engine_source(first)}` points to ${diag::an(c.engine_tn(to))}, and `${c.engine_source(second)}` is ${diag::an(c.engine_tn(t))}",
+                    "write a value of the type the pointer points to",
+                )
+                return null
+            }
+            return checked::Stmt.PtrWrite{ ptr: p, value: v }
+        }
+        _ => panic("expected a path call")
+    }
 }
 
 // zig: calls.zig:moveItems

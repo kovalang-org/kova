@@ -575,12 +575,77 @@ pub fn (c: mut Engine)->engine_repeatable_lookup(_: ast::ExprRef) bool!BodyError
 
 // zig: members.zig:indexStep
 pub fn (c: mut Engine)->engine_index_step(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: u32,
-    _: checked::Type,
+    object: ast::ExprRef,
+    index_: ast::ExprRef,
+    open: u32,
+    t: checked::Type,
 ) ?EngineIndexStepResultKey!BodyError {
-    return c->unported("zig:members.zig:indexStep")
+    let text: String = try c->engine_text(object)
+    let i: ?u32 = t.named_index()
+    if i != null {
+        let row: TypeRow = c.input.types.row(i)
+        let len: ?u64 = row.array
+        if len != null && row.is_instance(i) {
+            let item: checked::Type = row.args[0]
+            let subscript: ?checked::ExprId = try c->engine_index_value(index_, text)
+            if subscript == null {
+                return null
+            }
+            // A constant index past the end can't be right.
+            let kind: checked::ExprKind = c.out.expr(subscript).kind
+            match kind {
+                checked::ExprKind.Int => {
+                    let value: Exact = Exact.of_bits(kind.value)
+                    if value >= Exact.of_u64(len) {
+                        let last: String
+                        let fix: String
+                        if len == 0 {
+                            last = "-1"
+                            fix = "an array of no items has no item to index"
+                        } else {
+                            last = "${len - 1}"
+                            fix = "index from 0 to ${last}"
+                        }
+                        c->engine_report(
+                            c.file.arena.expr(index_).start,
+                            "index-range",
+                            "`${text}` is ${diag::an(c.engine_tn(t))}, whose last item is at ${last}, and the index is ${value.text()}",
+                            own fix,
+                        )
+                        return null
+                    }
+                }
+                _ => {}
+            }
+            return EngineIndexStepResultKey{
+                step: checked::Index{
+                    index: subscript,
+                    of: checked::IndexOf.Array,
+                    loc: c.engine_loc(open),
+                },
+                item: item,
+            }
+        }
+    }
+    let run: ?RunItems = c.input.types.run_items(t)
+    if run == null {
+        if c.input.types.damaged() != null {
+            return BodyError.PrefixDamage
+        }
+        panic("indexStep expects a list, slice or array")
+    }
+    let subscript: ?checked::ExprId = try c->engine_index_value(index_, text)
+    if subscript == null {
+        return null
+    }
+    return EngineIndexStepResultKey{
+        step: checked::Index{
+            index: subscript,
+            of: checked::IndexOf.List{ items: run.items, count: run.count },
+            loc: c.engine_loc(open),
+        },
+        item: run.item,
+    }
 }
 
 // zig: members.zig:indexValue
@@ -894,8 +959,10 @@ pub fn (c: mut Engine)->engine_uncloned(_: checked::Type) ?checked::Type!BodyErr
 }
 
 // zig: members.zig:cloneBlocker
-pub fn (c: mut Engine)->engine_clone_blocker(_: checked::Type) ?EngineCloneBlocker!BodyError {
-    return c->unported("zig:members.zig:cloneBlocker")
+pub fn (c: mut Engine)->engine_clone_blocker(t: checked::Type) ?EngineCloneBlocker!BodyError {
+    let item: checked::Type = c.input.types.slice_item(t) ?? t
+    let met: [0]checked::Type = []
+    return try c->engine_types_clone_blocker(item, met)
 }
 
 // zig: members.zig:cloneBoundFix
@@ -1090,11 +1157,130 @@ pub fn (c: mut Engine)->engine_attached_list(_: u32, _: String, _: bool) String!
 
 // zig: members.zig:structOf
 pub fn (c: mut Engine)->engine_struct_of(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: ast::Name,
+    object: ast::ExprRef,
+    t: checked::Type,
+    name: ast::Name,
 ) ?u32!BodyError {
-    return c->unported("zig:members.zig:structOf")
+    let word: String = name.text(c.src).clone()
+    let s: ?u32 = t.named_index()
+    if s != null {
+        if c.input.types->demand(s) == null {
+            return BodyError.PrefixDamage
+        }
+        let info: TypeRow = c.input.types.row(s)
+        let is_interface: bool = info.iface != null
+        let param: bool = info.param
+        if try c->engine_required_of_type(s, object, name, false) {
+            return null
+        }
+        if is_interface {
+            // An interface with no functions of its own has only `format`.
+            let fix: String
+            if try c->engine_interface_method_count(s) == 0 {
+                let named: String = try c.engine_type_named_text(s)
+                fix = "read `${word}` where the value's type is known, in the caller, and pass it in: `${named}` has only `format`, which every interface has"
+            } else {
+                let options: String = try c->engine_attached_list(s, word, false)
+                fix = "call a function that gives `${word}`; ${options}"
+            }
+            let x: String = try c->engine_text(object)
+            let named: String = try c.engine_type_named_text(s)
+            c->engine_report(
+                name.start,
+                "no-field",
+                "`${x}` is ${diag::an(named)}, an interface, which has functions and no fields",
+                own fix,
+            )
+            return null
+        }
+        if c.input.types.array_item(t) != null {
+            let x: String = try c->engine_text(object)
+            let fix: String
+            if word == "len" || word == "length" || word == "size" || word == "count" {
+                fix = "the number of items is `${x}.len()`"
+            } else {
+                fix = "an array has `len()`; `${x}[i]` reads an item, `${x}[a..<b]` is a slice, and `for x in ${x}` reads each"
+            }
+            let named: String = try c.engine_type_named_text(s)
+            c->engine_report(
+                name.start,
+                "no-field",
+                "`${x}` is ${diag::an(named)}, an array, which has no fields",
+                own fix,
+            )
+            return null
+        }
+        if !param {
+            return s
+        }
+        let x: String = try c->engine_text(object)
+        let named: String = try c.engine_type_named_text(s)
+        c->engine_report(
+            name.start,
+            "type-parameter",
+            "`${x}` is ${diag::an(named)}, a type parameter, which has no fields: a body can move or drop a value of it, and needs `std::Clone` to copy it",
+            "read `${word}` where the type is known, in the caller, and pass it in as a parameter of its own",
+        )
+        return null
+    }
+    if t == checked::STRING {
+        let x: String = try c->engine_text(object)
+        for habit in ["len", "length", "size", "count"] {
+            if word != habit {
+                continue
+            }
+            try c->engine_report_edit(
+                name.start,
+                "not-a-field",
+                "a `String` has no field `${word}`: its length in bytes is the function `len()`",
+                EngineEdit{
+                    start: c.file.arena.expr(object).start,
+                    end: name.start + u32(word.len()),
+                    text: "${x}.len()",
+                    ..
+                },
+            )
+            return null
+        }
+        let fix: String = try c->engine_string_has(x)
+        c->engine_report(
+            name.start,
+            "no-field",
+            "`${x}` is a `String`, which has no fields",
+            own fix,
+        )
+        return null
+    }
+    if t.is_optional() {
+        try c->engine_optional_use(
+            object,
+            t,
+            "its fields can't be read",
+            ["read `", ".${word}`"],
+            true,
+        )
+        return null
+    }
+    if t.is_vector() {
+        let x: String = try c->engine_text(object)
+        let message = "`${x}` is ${diag::an(c.engine_tn(t))}, whose lanes have no names: only a struct has fields"
+        let source: String = try c->engine_text(object)
+        c->engine_report(
+            name.start,
+            "no-field",
+            own message,
+            "store its lanes in an array and index that: `${source}.store(mut lanes)`, with `var lanes: [${t.lane_count()}]${c.engine_tn(t.lane())} = …`",
+        )
+        return null
+    }
+    let x: String = try c->engine_text(object)
+    c->engine_report(
+        name.start,
+        "no-field",
+        "`${x}` is ${diag::an(c.engine_tn(t))}, and only a struct has fields",
+        "remove `.${word}`",
+    )
+    return null
 }
 
 // zig: members.zig:variantMember
