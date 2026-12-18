@@ -429,11 +429,11 @@ test "ET_REL extends the count, names and symbol section indexes independently" 
         const sections = try a.alloc(image.Section, n);
         @memset(sections, .{ .permissions = .code, .bytes = &.{} });
         const symbols: []const image.Symbol = if (n >= reserve) &.{
-            .{ .linkage = .{ .local = .{ .section = reserve - 2 } } },
-            .{ .linkage = .{ .local = .{ .section = reserve - 1 } } },
-            .{ .linkage = .{ .local = .{ .section = elf.SHN_ABS - 1 } } },
-            .{ .linkage = .{ .local = .{ .section = elf.SHN_COMMON - 1 } } },
-            .{ .linkage = .{ .local = .{ .section = n - 1 } } },
+            .{ .linkage = .{ .local = .{ .section = reserve - 2, .size = 0 } } },
+            .{ .linkage = .{ .local = .{ .section = reserve - 1, .size = 0 } } },
+            .{ .linkage = .{ .local = .{ .section = elf.SHN_ABS - 1, .size = 0 } } },
+            .{ .linkage = .{ .local = .{ .section = elf.SHN_COMMON - 1, .size = 0 } } },
+            .{ .linkage = .{ .local = .{ .section = n - 1, .size = 0 } } },
             .{ .linkage = .{ .imported = .init("C", "other") } },
         } else &.{};
         var object: std.Io.Writer.Allocating = .init(a);

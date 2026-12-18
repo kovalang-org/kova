@@ -1248,6 +1248,7 @@ test {
     _ = @import("native/elf.zig");
     _ = @import("image/elf_names.zig");
     _ = @import("native/elf_object.zig");
+    _ = @import("native/elf_relocatable.zig");
     _ = @import("native/macho_relocatable.zig");
     _ = @import("native/macho_object.zig");
     _ = @import("native/macho.zig");
