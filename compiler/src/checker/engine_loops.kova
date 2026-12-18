@@ -323,8 +323,120 @@ pub fn (c: mut Engine)->engine_pull_value(
 }
 
 // zig: loops.zig:pullLoop
-pub fn (c: mut Engine)->engine_pull_loop(_: ast::For, _: usize) !BodyError {
-    return c->unported("zig:loops.zig:pullLoop")
+pub fn (c: mut Engine)->engine_pull_loop(f: ast::For, scope: usize) !BodyError {
+    let s: []ast::Stmt = c.file.arena.stmts(f.body.stmts)
+    if f.pull(c.file.arena) != null || s.len() < 2 {
+        return
+    }
+    let binding: ast::Stmt = s[0]
+    let next_stmt: ast::Stmt = s[1]
+    let l: ast::Local
+    let guard_id: ast::ExprRef
+    match binding {
+        ast::Stmt.Local => l = binding.value
+        _ => return
+    }
+    match next_stmt {
+        ast::Stmt.Expr => guard_id = next_stmt.value
+        _ => return
+    }
+    let value: ?ast::ExprRef = l.value
+    if value == null || l.mutable || l.type_name != null {
+        return
+    }
+    let guard: ast::Expr = c.file.arena.expr(guard_id)
+    let branch: ast::Branch
+    match guard.kind {
+        ast::ExprKind.If => {
+            let form: ast::If = guard.kind.value
+            if form.branches.len() != 1 || form.else_block != null {
+                return
+            }
+            branch = c.file.arena.branches.get(form.branches)[0]
+        }
+        _ => return
+    }
+    if branch.block.stmts.count != 1 {
+        return
+    }
+    match c.file.arena.stmts(branch.block.stmts)[0] {
+        ast::Stmt.Break => {}
+        _ => return
+    }
+    let cond: ast::ExprKind = c.file.arena.expr(branch.cond.strip_parens(c.file.arena)).kind
+    let name: String = l.name.text(c.src)
+    match cond {
+        ast::ExprKind.Binary => {
+            if cond.op != ast::BinOp.Eq {
+                return
+            }
+            let lhs: ast::ExprKind = c.file.arena.expr(cond.lhs).kind
+            match lhs {
+                ast::ExprKind.Name => {
+                    if c.src.spelling(lhs.text) != name {
+                        return
+                    }
+                }
+                _ => return
+            }
+            match c.file.arena.expr(cond.rhs).kind {
+                ast::ExprKind.Null => {}
+                _ => return
+            }
+        }
+        _ => return
+    }
+    // A non-optional value already has the null test's or the binding's error.
+    var found: ?usize = null
+    for i in scope..<c.rows.locals.rows.len() {
+        let d: EngineLocal = c.rows.locals.rows[i]
+        let bound: ?ast::Local = d.bound_decl
+        if d.bound != null && bound != null && bound.start == l.start {
+            found = i
+            break
+        }
+    }
+    if found == null {
+        return
+    }
+    let d: EngineLocal = c.rows.locals.rows[found]
+    if !d.type.is_optional() || d.type.is_union() {
+        return
+    }
+    let tested: bool = d.reads <= 1 && d.moves == 0 && d.writes == 0
+    let written: String = c.engine_source(value)
+    let value_node: ast::Expr = c.file.arena.expr(value)
+    let head: String
+    let message: String
+    if tested {
+        match value_node.kind {
+            ast::ExprKind.Binary => head = "for (${written}) != null {"
+            _ => head = "for ${written} != null {"
+        }
+        message = "this loop works a value out at the start of each pass, ends where it is null and reads `${name}` only in the null test: that is the loop with a condition, which says it in the loop's head"
+    } else {
+        head = "for let ${name} = ${written} {"
+        message = "this loop binds `${name}` at the start of each pass and ends where it is null: that is `for let`, which says it in the loop's head"
+    }
+    let end: u32 = guard.end
+    let src: String = c.src.text
+    let commented: bool = (
+        src[usize(f.start)..<usize(value_node.start)].contains("//")
+        || src[usize(value_node.end)..<usize(end)].contains("//")
+    )
+    let edit = EngineEdit{
+        start: f.start,
+        end: end,
+        text: own head,
+        note: ", in place of the `for {`, the `let` and the null test",
+        ..
+    }
+    if commented {
+        let fix: EngineFix = try c->fix_of(own edit)
+        c->engine_report(f.start, "pull-loop", own message, own fix.text)
+        return
+    }
+    try c->engine_report_edit(f.start, "pull-loop", own message, own edit)
 }
 
 // zig: loops.zig:leave
