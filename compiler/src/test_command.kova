@@ -14,6 +14,9 @@ import kova_selfhost::checker
 import kova_selfhost::core
 import kova_selfhost::diag
 import kova_selfhost::host
+import kova_selfhost::hosted
+import kova_selfhost::image
+import kova_selfhost::target
 import kova_selfhost::link
 import kova_selfhost::package
 import kova_selfhost::seam
@@ -21,6 +24,8 @@ import kova_selfhost::std_assets
 
 struct TestOptions {
     release: bool = false,
+    timeout: ?u32,
+    fragments: bool,
     fresh: bool,
     list: bool = false,
     name: ?String = null,
@@ -43,6 +48,8 @@ pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) 
     let run: TestRun = parsed.test_run
     let opts = TestOptions{
         release: parsed.release,
+        timeout: parsed.test_timeout,
+        fragments: parsed.fragments,
         fresh: parsed.fresh
         || env::get("KOVA_TEST_FRESH", io) == "1"
         || run.seed != null
@@ -247,9 +254,6 @@ fn test_selected(
                 try stdout::print("${lead}0 tests: 0 passed, 0 failed\n", io)
                 return 0
             }
-            if !opts.fresh {
-                return print_refusal("test pass cache; use --no-cache", input, io)
-            }
             let absolute: ?String = try fs::realpath(chosen.dir, io)
             if absolute == null {
                 return std::IoError.NotFound
@@ -269,7 +273,8 @@ fn test_selected(
                 replay,
                 discovery,
                 manifest,
-                started.program_env,
+                started,
+                opts,
                 io,
             )
         }
@@ -283,7 +288,8 @@ fn execute_test_image(
     replay: TestReplay,
     discovery: ?TestDiscovery,
     manifest: ?package::Manifest,
-    program_env: []String,
+    started: Started,
+    opts: TestOptions,
     io: std::Io,
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
@@ -307,71 +313,34 @@ fn execute_test_image(
     for hole in probe.holes {
         return print_refusal("native test body ${hole.key}: ${hole.fault}", site, io)
     }
-    if replay.sanitizer != core::Sanitizer.None {
-        let request = SanitizedLink{
-            fragments: own probe.emitted,
-            sanitizer: replay.sanitizer,
-            release: replay.release,
-            tests: true,
-            site: site.clone(),
-        }
-        let product: SanitizedProduct = try request.link_image(m, manifest, io)
-        match product {
-            SanitizedProduct.Stopped => return product.status
-            SanitizedProduct.Made => {
-                return try run_test_image(
-                    m,
-                    product.contents,
-                    replay,
-                    site,
-                    discovery,
-                    program_env,
-                    io,
-                )
-            }
-        }
+    let machine: ?link::Machine = hosted_machine(target::LINUX_X86_64)
+    let state: ?host::LaunchState = started.launch
+    if state == null {
+        return unported("zig:driver/run_tests.zig:runWithCore", io)
     }
-    let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
-    let digest: ?[32]u8 = bootstrap_runtime_digest(io)
-    if bin == null || digest == null {
-        return print_refusal(
-            "bootstrap runtime; set KOVA_SELFHOST_RUNTIME_BIN and KOVA_SELFHOST_RUNTIME_ID",
-            site,
-            io,
-        )
-    }
-    var placement = link::Placement.off()
-    let bytes: List<u8>!NativeLinkFault = (own probe).elf(
-        bin,
-        host::IoBackend.Auto,
-        digest,
-        mut placement,
-        io,
+    let eligibility: Eligibility = select(m, Entry.Tests, target::LINUX_X86_64, false)
+    let backend: host::IoBackend = eligibility.runtime_backend()
+    let in_memory: bool = (
+        machine != null
+        && replay.sanitizer == core::Sanitizer.None
+        && !reads_own_file(pipeline.plan, m)
     )
-    if bytes.error != null {
-        return print_refusal("native test link: ${bytes.error}", site, io)
-    }
-    return try run_test_image(m, bytes, replay, site, discovery, program_env, io)
-}
-
-fn run_test_image(
-    m: checked::Module,
-    bytes: []u8,
-    replay: TestReplay,
-    site: String,
-    discovery: ?TestDiscovery,
-    program_env: []String,
-    io: std::Io,
-) u8!std::IoError {
-    let temp: host::Temp = try host::Temp.make(program_env, "kova-test", io)
-    let result: u8!std::IoError = test_temporary(
+    let temp: host::Temp = try host::Temp.make(started.program_env, "kova-test", io)
+    let result: u8!std::IoError = pipeline->run_with_core(
         m,
-        temp.path,
-        bytes,
-        replay,
+        settings,
+        own probe,
         site,
+        replay,
         discovery,
-        program_env,
+        manifest,
+        state,
+        started.program_env,
+        temp.path,
+        machine,
+        in_memory,
+        backend,
+        opts,
         io,
     )
     (own temp).finish(io)
@@ -381,173 +350,336 @@ fn run_test_image(
     return result
 }
 
-enum WrittenOutcome {
-    Ran {
-        result: host::RunResult,
-    },
-    Failed {
-        why: host::RunError,
-    },
-}
-
-// zig: src/driver/run_tests.zig:runWrittenTest
-fn run_written_test(
+// zig: core/build.zig:fragments
+// All hosted roots come first, including the tests without a world. Replace
+// the written roots, their table and C main, retaining the private bodies.
+fn (b: mut NativeBackend)->hosted_tests(
     m: checked::Module,
-    dir: String,
-    i: usize,
-    replay: TestReplay,
-    program_env: []String,
-    slots: own std::Receiver<bool>,
-    cpu: std::Cpu,
-) WrittenOutcome {
-    let row: checked::Test = m.test_rows()[i]
-    let source = String.over(m.text(row.file))
-    let seed: u64 = replay.run.seed ?? test_seed(String.over(m.text(row.name)))
-    var args = List<String>.from(["${dir}/tests", "${i}", "${seed}", "${dir}/panic-${i}"])
-    // A real test runs in its module's directory; a simulated one loads
-    // its world's files from the `testdata` there.
-    var cwd = ""
-    match row.io {
-        checked::TestIo.None => {}
-        checked::TestIo.Real => cwd = package::join(replay.dir, path::dirname(source))
-        checked::TestIo.Simulated => {
-            args->push("${package::join(replay.dir, path::dirname(source))}/testdata")
+    plan: core::Plan,
+    settings: NativeSettings,
+    code: image::Packet<image::Image>,
+) image::Packet<image::Image>!NativeFault {
+    var out: ImageBuild = new_image(settings.plan)
+    out.optimise = settings.optimise
+    let pool: image::Span!image::WireError = out.out->append_bytes(code.pool())
+    if pool.error != null {
+        return NativeFault.PackWire{ fault: pool.error }
+    }
+    b.bindings.hosted = true
+    b.bindings->open(core::BindingSpace.Copies)
+    var first: usize = 2
+    for i, row in m.test_rows() {
+        if has_entry(row, false) {
+            first += 1
         }
-    }
-    let result: host::RunResult!host::RunError = host::run(
-        args,
-        host::RunOptions{ cwd: cwd, env: program_env.clone(), program: true, .. },
-    )
-    slots.receive(cpu)
-    if result.error != null {
-        return WrittenOutcome.Failed{ why: result.error }
-    }
-    return WrittenOutcome.Ran{ result: own result }
-}
-
-// zig: src/driver/run_tests.zig:Runner.work
-fn run_written_tests(
-    m: checked::Module,
-    dir: String,
-    replay: TestReplay,
-    program_env: []String,
-    cpu: std::Cpu,
-) List<WrittenOutcome> {
-    // Each send reserves one CPU until the child exits. A timed watch reaps
-    // all adopted children, so only untimed tests can share this process.
-    let slots = std::Channel<bool>.new(cpu.parallelism())
-    var outcomes = List<WrittenOutcome>.new()
-    taskgroup (cpu) {
-        for i in 0..<m.test_rows().len() {
-            if slots.sender.send(true, cpu).error != null {
-                break
-            }
-            // The group commits results in launch order, not completion order.
-            outcomes->push(
-                spawn run_written_test(m, dir, i, replay, program_env, slots.receiver.clone(), cpu),
-            )
+        let identity: ?checked::Text = row.identity
+        if identity == null {
+            return native_unported("zig:core/plan.zig:testName")
         }
+        let loc: checked::Loc = row.loc ?? checked::Loc{ file: row.file, line: 1, col: 1, .. }
+        let input: core::TestInput = plan.test_input_at(i)
+        let id: u32 = b.inputs->bind_written_test(input)
+        b.bindings->add(core::BindingSpace.Copies, "core test", m.text(identity))
+        var g = core::Graph.new()
+        var p = core::Payloads.new()
+        core::lower_written_test(
+            plan.test_entry(i),
+            input,
+            m.text(loc.file),
+            loc.line,
+            loc.col,
+            settings.plan,
+            mut g,
+            mut p,
+        )
+        try b->compile(
+            g,
+            p,
+            core::NoLayouts{},
+            id,
+            core::BindingSpace.Copies,
+            u32(i),
+            null,
+            mut out,
+        )
     }
-    return outcomes
+    let copied: !image::WireError = append_hosted(mut out.out, code, first)
+    if copied.error != null {
+        return NativeFault.PackWire{ fault: copied.error }
+    }
+    return out.out
 }
 
-fn test_temporary(
+// zig: driver/run_tests.zig:runWithCore
+fn (pipeline: mut NativePipeline)->run_with_core(
     m: checked::Module,
-    dir: String,
-    bytes: []u8,
-    replay: TestReplay,
+    settings: NativeSettings,
+    probe: own NativeProbe,
     input: String,
+    replay: TestReplay,
     discovery: ?TestDiscovery,
+    manifest: ?package::Manifest,
+    state: host::LaunchState,
     program_env: []String,
+    dir: String,
+    machine: ?link::Machine,
+    in_memory: bool,
+    backend: host::IoBackend,
+    opts: TestOptions,
     io: std::Io,
 ) u8!std::IoError {
-    let file = "${dir}/tests"
-    try write_temporary(file, bytes, io)
-    // Commit the report only after every root yielded a verdict we support.
+    let timeout: ?u32 = opts.timeout
+    let fragments: usize = probe.emitted.rows.fragments().len()
+    let options = hosted::TestOptions{
+        machine: machine ?? link::X86_64_LINUX_MUSL,
+        mode: runtime_mode(replay.release),
+        checked_heap: replay.run.checked_heap,
+        timeout: timeout,
+        ..
+    }
+    var run = hosted::TestRun{
+        state: state.clone(),
+        options: options,
+        code: image::Packet<image::Image>.new(image::Image.new()),
+        jobs: List<hosted::TestJob>.new(),
+        ..
+    }
+    if in_memory {
+        let code: image::Packet<image::Image>!NativeFault = pipeline.native->hosted_tests(
+            m,
+            pipeline.plan,
+            settings,
+            probe.emitted,
+        )
+        if code.error != null {
+            return unported("zig:core/build.zig:fragments", io)
+        }
+        run.code = own code
+        run.graph = hosted::TestGraph.of(run.code)
+        if !opts.fresh && !replay.release && timeout == null && !opts.fragments {
+            return unported("zig:driver/test_cache.zig:Cache.open", io)
+        }
+    } else {
+        let file = "${dir}/tests"
+        if replay.sanitizer != core::Sanitizer.None {
+            let request = SanitizedLink{
+                fragments: own probe.emitted,
+                sanitizer: replay.sanitizer,
+                release: replay.release,
+                tests: true,
+                site: input.clone(),
+            }
+            let product: SanitizedProduct = try request.link_image(m, manifest, io)
+            match product {
+                SanitizedProduct.Stopped => return product.status
+                SanitizedProduct.Made => try write_temporary(file, product.contents, io)
+            }
+        } else {
+            let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
+            let digest: ?[32]u8 = bootstrap_runtime_digest(io)
+            if bin == null || digest == null {
+                return unported("zig:driver/native_build.zig:linkNative", io)
+            }
+            var placement = link::Placement.off()
+            let bytes: List<u8>!NativeLinkFault = (own probe).elf(
+                bin,
+                backend,
+                digest,
+                mut placement,
+                io,
+            )
+            if bytes.error != null {
+                return unported("zig:driver/native_build.zig:linkNative", io)
+            }
+            try write_temporary(file, bytes, io)
+        }
+        run.written = hosted::WrittenTests{ executable: own file, fragments: fragments, .. }
+    }
+    var order = List<usize>.new()
+    for i, row in m.test_rows() {
+        let seed: u64 = replay.run.seed ?? test_seed(String.over(m.text(row.name)))
+        let capability: image::TestIo!image::WireError = test_io(
+            mut run.code,
+            replay.dir,
+            String.over(m.text(row.file)),
+            row.io,
+        )
+        if capability.error != null {
+            return unported("zig:driver/run_tests.zig:testIo", io)
+        }
+        var launch = image::Test{ seed: seed, capability: capability, backend: backend, .. }
+        if row.panics != null {
+            let note: image::Span!image::WireError = run.code->append_bytes("${dir}/panic-${i}")
+            if note.error != null {
+                return unported("zig:driver/run_tests.zig:runWithCore", io)
+            }
+            launch.note = note
+        }
+        run.jobs->push(hosted::TestJob{ launch: launch, .. })
+        order->push(i)
+    }
+    let os = hosted::LinuxHost{}
+    let cpu = io.cpu()
+    let workers: usize = hosted::worker_count(order.len(), timeout, cpu)
+    let graph: ?hosted::TestGraph = run.graph
+    let plain: bool = !replay.run.checked_heap && replay.sanitizer == core::Sanitizer.None
+    if (
+        order.len() != 0
+        && graph != null
+        && hosted::forks_tests(in_memory, plain, timeout, graph, program_env)
+    ) {
+        let pool: hosted::TestPool!hosted::LaunchFailure = hosted::start_servers(
+            os,
+            state,
+            run.code,
+            run.entries,
+            graph,
+            order,
+            options,
+            backend,
+            workers,
+        )
+        if pool.error == null {
+            run.pool = own pool
+        }
+    }
+    let queue = std::Channel<usize>.new(order.len())
+    for i in order {
+        if queue.sender.send(i, io).error != null {
+            return std::IoError.Cancelled
+        }
+    }
+    (own queue.sender).close()
+    let events = std::Channel<hosted::TestEvent>.new(workers)
+    var results = List<?hosted::TestEvent>.filled(order.len(), null)
     var report: String = replay.lead.clone()
     var passes: usize = 0
+    var emitted: usize = 0
     let tests: []checked::Test = m.test_rows()
-    let cpu = io.cpu()
-    let outcomes: List<WrittenOutcome> = run_written_tests(m, dir, replay, program_env, cpu)
-    if outcomes.len() != tests.len() {
-        return std::IoError.Cancelled
-    }
-    for i, row in tests {
-        let name: String = String.over(m.text(row.name))
-        let source: String = String.over(m.text(row.file))
-        let at: ?checked::Loc = row.loc
-        if at == null {
-            return print_refusal("test source location", source, io)
+    taskgroup (io) {
+        for worker in 0..<workers {
+            spawn test_worker(run, worker, queue.receiver, events.sender.clone(), io)
         }
-        let site = "${source}:${at.line}"
-        let want: ?checked::TestPanics = row.panics
-        let note = "${dir}/panic-${i}"
-        let outcome: WrittenOutcome = outcomes[i]
-        let result: host::RunResult
-        match outcome {
-            WrittenOutcome.Failed => {
-                return print_refusal("written test launch: ${outcome.why}", site, io)
+        (own events.sender).close()
+        for i, row in tests {
+            for results[i] == null {
+                let event: ?hosted::TestEvent = events.receiver.receive(io)
+                if event == null {
+                    return std::IoError.Cancelled
+                }
+                match event {
+                    hosted::TestEvent.Started, hosted::TestEvent.Idle => continue
+                    hosted::TestEvent.Done => results[event.index] = own event
+                    hosted::TestEvent.Failed => results[event.index] = own event
+                }
             }
-            WrittenOutcome.Ran => result = outcome.result
-        }
-        let term: host::Term = result.term
-        let success: bool
-        match term {
-            host::Term.Exited => success = term.code == 0
-            _ => success = false
-        }
-        let panic_text: String
-        if (want != null || !success) && try fs::stat(note, io) != null {
-            panic_text = try package::read_file(note, io)
-        } else {
-            panic_text = ""
-        }
-        let passed: bool
-        if want == null {
-            passed = success
-        } else {
-            passed = panic_text != "" && panic_text.starts_with(String.over(m.text(want.text)))
-        }
-        if passed {
-            passes += 1
-            report->append("pass  ${source} \"${name}\"\n")
-            test_output(mut report, result.stderr, TestOutput.DebugOnly)
-        } else {
-            // A failure with no panic shows what the test wrote, as an error
-            // that left it through a `try` does; one that wrote nothing would
-            // show how it ended instead.
-            if (
-                want != null || (panic_text == "" && result.stdout.len() + result.stderr.len() == 0)
-            ) {
-                return print_refusal("failed test report", site, io)
+            let event: ?hosted::TestEvent = results[i]
+            if event == null {
+                panic("missing test event")
             }
-            if panic_text == "expect failed" && !plain_expect_panic(m, result.stderr) {
-                return print_refusal("comparison expectation failure report", site, io)
+            let outcome: hosted::TestOutcome
+            match event {
+                hosted::TestEvent.Done => outcome = event.outcome
+                hosted::TestEvent.Failed => {
+                    return unported("zig:driver/run_tests.zig:Runner.one", io)
+                }
+                _ => panic("missing test outcome")
             }
-            // A dev trace counts the frames of an overflow, and on the test's own thread that
-            // count depends on the stack its launcher used first. Zig runs the image in the
-            // in-memory helper's forked server, on top of the helper's frames; this written
-            // image starts on a fresh stack, so it counts a frame more or less.
-            if (
-                panic_text == "stack overflow"
-                && replay.sanitizer == core::Sanitizer.None
-                && String.over(result.stderr).contains("in test \"")
-            ) {
-                return print_refusal("stack overflow depth on the test's thread", site, io)
-            }
-            report->append("FAIL  ${source} \"${name}\"\n")
-            test_output(mut report, result.stdout, TestOutput.Stdout)
-            test_output(mut report, result.stderr, TestOutput.Stderr)
-            // A replay keeps a simulated test's seed, and any test's under `--seed=N`.
+            let name: String = String.over(m.text(row.name))
+            let source: String = String.over(m.text(row.file))
             let simulated: bool = row.io == checked::TestIo.Simulated
             let kept: ?u64
             if simulated || replay.run.seed != null {
-                kept = replay.run.seed ?? test_seed(name)
+                kept = run.jobs[i].launch.seed
             } else {
                 kept = null
             }
+            let result: host::RunResult
+            match outcome {
+                hosted::TestOutcome.TimedOut => {
+                    report->append("FAIL  ${source} \"${name}\"\n      test timed out\n")
+                    try replay.write(mut report, source, name, kept, simulated, io)
+                    continue
+                }
+                hosted::TestOutcome.Unsent => {
+                    let spelling = String.over(run.code.bytes(outcome.name.spelling))
+                    let scope = String.over(run.code.bytes(outcome.name.scope))
+                    try stdout::print(
+                        "${report}error: kova sent test \"${name}\" no definition of `${spelling}` (${scope}), which its code names, so the test didn't run; ${host::BUG_REPORT} with this message\n",
+                        io,
+                    )
+                    return 1
+                }
+                hosted::TestOutcome.Ran => {
+                    emitted = outcome.fragments
+                    result = outcome.result
+                }
+            }
+            let want: ?checked::TestPanics = row.panics
+            let note = "${dir}/panic-${i}"
+            let panic_text: String
+            if want != null && try fs::stat(note, io) != null {
+                panic_text = try package::read_file(note, io)
+            } else {
+                panic_text = ""
+            }
+            let message: ?String
+            if want == null {
+                message = null
+            } else {
+                message = panic_outcome(
+                    String.over(m.text(want.text)),
+                    result.term,
+                    panic_text,
+                    String.over(result.stderr),
+                )
+            }
+            if (
+                (want != null && message == null)
+                || (want == null && result.term == host::Term.Exited{ code: 0 })
+            ) {
+                passes += 1
+                report->append("pass  ${source} \"${name}\"\n")
+                test_output(mut report, result.stderr, TestOutput.DebugOnly)
+                continue
+            }
+            // Debug lines and other stderr can precede the panic. Match its
+            // location from the start of that line, not the start of stderr.
+            let output = String.over(result.stderr)
+            var offset: usize = 0
+            for line in output.split("\n") {
+                if (
+                    line.starts_with("panic: expect failed at ")
+                    && !plain_expect_panic(m, result.stderr[offset..])
+                ) {
+                    return unported("zig:checker/expect.zig:check", io)
+                }
+                offset += line.len() + 1
+            }
+            report->append("FAIL  ${source} \"${name}\"\n")
+            if want != null && message != null {
+                report->append(
+                    "      wanted a panic whose message starts with ${String.over(m.text(want.written))}; ${message}\n",
+                )
+            }
+            test_output(mut report, result.stdout, TestOutput.Stdout)
+            test_output(mut report, result.stderr, TestOutput.Stderr)
+            if want == null && result.stdout.len() == 0 && result.stderr.len() == 0 {
+                match result.term {
+                    host::Term.Exited => {
+                        report->append("      exited with code ${result.term.code}\n")
+                    }
+                    host::Term.Signal => {
+                        report->append("      killed by signal ${result.term.number}\n")
+                    }
+                    _ => report->append("      stopped\n")
+                }
+            }
             try replay.write(mut report, source, name, kept, simulated, io)
         }
+    }
+    if opts.fragments {
+        stderr::print("native selected test: ${emitted} emitted fragments\n", io)
     }
     test_summary(mut report, tests.len(), passes, input, discovery)
     try stdout::print(report, io)
@@ -557,10 +689,65 @@ fn test_temporary(
     return 0
 }
 
+// zig: driver/run_tests.zig:testIo
+fn test_io(
+    code: mut image::Packet<image::Image>,
+    dir: String,
+    source: String,
+    capability: checked::TestIo,
+) image::TestIo!image::WireError {
+    let module_dir: String = package::join(dir, path::dirname(source))
+    match capability {
+        checked::TestIo.None => return image::TestIo.None
+        checked::TestIo.Real => return image::TestIo.Real{ cwd: try code->append_bytes(module_dir) }
+        checked::TestIo.Simulated => {
+            return image::TestIo.Simulated{
+                testdata: try code->append_bytes("${module_dir}/testdata"),
+            }
+        }
+    }
+}
+
+// zig: driver/run_tests.zig:panicOutcome
+fn panic_outcome(want: String, term: host::Term, panicked: String, errors: String) ?String {
+    for marker in [
+        "ERROR: AddressSanitizer",
+        "ERROR: LeakSanitizer",
+        "WARNING: ThreadSanitizer",
+        ": runtime error: ",
+    ] {
+        if errors.contains(marker) {
+            return "a sanitizer reported an error"
+        }
+    }
+    if panicked != "" {
+        if panicked.starts_with(want) {
+            return null
+        }
+        return "its panic's message doesn't start with that"
+    }
+    match term {
+        host::Term.Exited => return "it ended with no panic"
+        host::Term.Signal => return "it ended by signal ${term.number}, with no panic"
+        _ => return "it ended with no panic"
+    }
+}
+
 fn test_seed(name: String) u64 {
     var hash: u64 = 0xcbf29ce484222325
     for byte in name.bytes() {
         hash = (hash ^ u64(byte)) *% 0x100000001b3
     }
     return hash
+}
+
+// stage0: a spawn cannot convert LinuxHost to the borrowed Linux interface.
+fn test_worker(
+    run: hosted::TestRun,
+    worker: usize,
+    order: std::Receiver<usize>,
+    events: own std::Sender<hosted::TestEvent>,
+    io: std::Io,
+) {
+    run.work(hosted::LinuxHost{}, worker, order, events, io)
 }

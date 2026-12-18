@@ -14,7 +14,6 @@ import kova_selfhost::checker
 import kova_selfhost::core
 import kova_selfhost::diag
 import kova_selfhost::host
-import kova_selfhost::image
 import kova_selfhost::link
 import kova_selfhost::package
 import kova_selfhost::seam
@@ -184,7 +183,7 @@ fn build_selected(
                 sanitizer,
                 manifest,
                 started,
-                opts.program_args,
+                opts,
                 io,
             )
         }
@@ -329,7 +328,7 @@ fn build_image(
     sanitizer: core::Sanitizer,
     manifest: ?package::Manifest,
     started: Started,
-    program_args: []String,
+    opts: BuildOptions,
     io: std::Io,
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
@@ -403,9 +402,8 @@ fn build_image(
                     release,
                     sanitizer,
                     product.contents,
-                    true,
                     started,
-                    program_args,
+                    opts,
                     io,
                 )
             }
@@ -415,10 +413,20 @@ fn build_image(
     if fault != null {
         return print_refusal("native link: ${fault}", site, io)
     }
-    if command == "run" {
-        let gap: ?String = probe.run_image_gap()
-        if gap != null {
-            return print_refusal(gap, "${site}:main", io)
+    if command == "run" && !reads_own_file(pipeline.plan, m) {
+        let hosted: ?link::Machine = hosted_machine(here.target)
+        if hosted != null {
+            return pipeline->run_hosted(
+                m,
+                settings,
+                own probe.emitted,
+                hosted,
+                name,
+                opts,
+                manifest,
+                started,
+                io,
+            )
         }
     }
     return try link_written(
@@ -432,7 +440,7 @@ fn build_image(
         release,
         sanitizer,
         started,
-        program_args,
+        opts,
         io,
     )
 }
@@ -449,7 +457,7 @@ fn link_written(
     release: bool,
     sanitizer: core::Sanitizer,
     started: Started,
-    program_args: []String,
+    opts: BuildOptions,
     io: std::Io,
 ) u8!std::IoError {
     let site = "${name}.kova"
@@ -486,9 +494,8 @@ fn link_written(
         release,
         sanitizer,
         product,
-        m.prefix_function_rows().len() != 0,
         started,
-        program_args,
+        opts,
         io,
     )
 }
@@ -501,14 +508,13 @@ fn finish_executable(
     release: bool,
     sanitizer: core::Sanitizer,
     product: []u8,
-    stream: bool,
     started: Started,
-    program_args: []String,
+    opts: BuildOptions,
     io: std::Io,
 ) u8!std::IoError {
     let site = "${name}.kova"
     if command == "run" {
-        let ran: u8!std::IoError = run_written(name, product, started, program_args, stream, io)
+        let ran: u8!std::IoError = run_written(name, product, started, opts, io)
         if ran.error != null {
             return print_refusal("written program launch: ${ran.error}", site, io)
         }
@@ -529,87 +535,6 @@ fn finish_executable(
     }
     try stdout::print(written, io)
     return 0
-}
-
-// A scalar image can return a status or report a language panic with the
-// written runtime. Refuse other runtime imports before linking or launching.
-fn (probe: NativeProbe).run_image_gap() ?String {
-    let packet: image::Packet<image::Image> = probe.emitted
-    let fragments: []image::Fragment = packet.rows.fragments()
-    var bodies = Map<[2]String, usize>.new()
-    var callers = List<List<usize>>.new()
-    var unproven = List<usize>.filled(fragments.len(), 0)
-    for i, fragment in fragments {
-        callers->push(List<usize>.new())
-        for symbol in packet.rows.symbols(fragment) {
-            match symbol.linkage {
-                image::Linkage.Global => {
-                    let name: image::Name = symbol.linkage.definition.name
-                    if written_run_body(String.over(packet.bytes(name.scope))) {
-                        bodies->put(
-                            [
-                                String.over(packet.bytes(name.scope)).clone(),
-                                String.over(packet.bytes(name.spelling)).clone(),
-                            ],
-                            i,
-                        )
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    for i, fragment in fragments {
-        for symbol in packet.rows.symbols(fragment) {
-            match symbol.linkage {
-                image::Linkage.Imported => {
-                    let name: image::Name = symbol.linkage.name
-                    let scope: String = String.over(packet.bytes(name.scope))
-                    let spelling: String = String.over(packet.bytes(name.spelling))
-                    if written_run_body(scope) {
-                        let callee: ?usize = bodies.get([scope.clone(), spelling.clone()])
-                        if callee == null {
-                            return "unresolved run body `${spelling}`"
-                        }
-                        callers[callee]->push(i)
-                        unproven[i] += 1
-                        continue
-                    }
-                    if written_run_runtime(scope, spelling) {
-                        continue
-                    }
-                    return "hosted run import `${spelling}`"
-                }
-                _ => {}
-            }
-        }
-    }
-    // Recursive calls can overflow without importing a fault reporter. Peel
-    // the leaves first; any body left depends on a cycle and needs hosted run.
-    var ready = List<usize>.new()
-    for i, count in unproven {
-        if count == 0 {
-            ready->push(i)
-        }
-    }
-    var left: usize = fragments.len()
-    for {
-        let leaf: ?usize = ready->pop()
-        if leaf == null {
-            break
-        }
-        left -= 1
-        for caller in callers[leaf] {
-            unproven[caller] -= 1
-            if unproven[caller] == 0 {
-                ready->push(caller)
-            }
-        }
-    }
-    if left != 0 {
-        return "recursive run call graph"
-    }
-    return null
 }
 
 fn bootstrap_runtime_digest(io: std::Io) ?[32]u8 {
@@ -670,85 +595,6 @@ fn (outputs: mut BuildOutputs)->publish_staged(
         return result.error
     }
     return outputs.paths()
-}
-
-fn run_written(
-    name: String,
-    bytes: []u8,
-    started: Started,
-    program_args: []String,
-    stream: bool,
-    io: std::Io,
-) u8!std::IoError {
-    let temp: host::Temp = try host::Temp.make(started.program_env, "kova-run", io)
-    let file: String = "${temp.path}/${name}"
-    let result: u8!std::IoError
-    if stream {
-        result = run_std_temporary(file, name, bytes, started, program_args, io)
-    } else {
-        result = run_temporary(file, name, bytes, started.program_env, program_args, io)
-    }
-    (own temp).finish(io)
-    if result.error != null {
-        return result.error
-    }
-    return result
-}
-
-fn run_temporary(
-    file: String,
-    name: String,
-    bytes: []u8,
-    program_env: []String,
-    program_args: []String,
-    io: std::Io,
-) u8!std::IoError {
-    try write_temporary(file, bytes, io)
-    // As Zig's `runExecutable`: the program sees its name, then the words after `--`.
-    var argv = List<String>.from([name.clone()])
-    for arg in program_args {
-        argv->push(arg.clone())
-    }
-    let result: host::RunResult!host::RunError = host::run_resolved_tool(
-        argv,
-        file,
-        host::RunOptions{
-            env: program_env.clone(),
-            program: true,
-            stdin: host::Stream.Inherit,
-            ..
-        },
-    )
-    let site: String = "${name}.kova:main"
-    if result.error != null {
-        return print_refusal("written program launch: ${result.error}", site, io)
-    }
-    let term: host::Term = result.term
-    let report: String = String.over(result.stderr)
-    if (
-        result.stdout.len() == 0
-        && term == host::Term.Signal{ number: host::signal_number(10) }
-        && report.starts_with("panic: ")
-    ) {
-        stderr::print(report, io)
-        return term.program_status()
-    }
-    match term {
-        host::Term.Exited => {
-            // Only written runtime calls reach a launch, and they report no
-            // fault on a normal exit: what they wrote, such as the error
-            // `main` returns and its trace, is the program's output.
-            try stdout::print(String.over(result.stdout), io)
-            stderr::print(report, io)
-            return term.program_status()
-        }
-        _ => {
-            if report != "" || result.stdout.len() != 0 {
-                return print_refusal("hosted runtime output or fault report", site, io)
-            }
-            return print_refusal("hosted runtime fault report", site, io)
-        }
-    }
 }
 
 fn write_temporary(file: String, bytes: []u8, io: std::Io) !std::IoError {

@@ -1,0 +1,420 @@
+//! Program launch for a native image or a written executable.
+
+import std
+import std::stderr
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::hosted
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::package
+import kova_selfhost::std_assets
+import kova_selfhost::target
+
+// zig: driver/route.zig:hostedMachine
+fn hosted_machine(t: target::Target) ?link::Machine {
+    if !host::runs_on_linux() || t != target::LINUX_X86_64 {
+        return null
+    }
+    return link::Machine{ target: t, libc: target::Libc.Gnu }
+}
+
+// The cold plan retains the scanned rows, including the flags of packed bodies.
+// zig: core/plan.zig:scan
+fn reads_own_file(plan: core::Plan, m: checked::Module) bool {
+    for job in plan.entry_rows() {
+        let f: checked::Function = planned_function(plan, m, job.function)
+        let flags: ?std_assets::PackFlags = f.pack_flags
+        if flags != null && flags.own_file {
+            return true
+        }
+        if f.runtime == checked::Runtime.Os && m.text(f.name) == "process_executable".bytes() {
+            return true
+        }
+    }
+    return false
+}
+
+fn runtime_mode(release: bool) image::RuntimeMode {
+    if release {
+        return image::RuntimeMode.Release
+    }
+    return image::RuntimeMode.Dev
+}
+
+// zig: core/plan.zig:mainStatus
+fn main_status(result: ?core::Lane, root_error: bool) image::ExitStatus {
+    if result != null || root_error {
+        return image::ExitStatus.ReturnedU8
+    }
+    return image::ExitStatus.Zero
+}
+
+// zig: driver/route.zig:image
+fn (w: mut NativePipeline)->run_hosted(
+    m: checked::Module,
+    settings: NativeSettings,
+    code: own image::Packet<image::Image>,
+    machine: link::Machine,
+    name: String,
+    opts: BuildOptions,
+    manifest: ?package::Manifest,
+    started: Started,
+    io: std::Io,
+) u8 {
+    let state: ?host::LaunchState = started.launch
+    if state == null {
+        return unported("zig:host/hosted.zig:launchProgram", io)
+    }
+    let shape: ?u32 = w.plan.entry_rows()[0].shape
+    if shape == null {
+        return unported("zig:core/build.zig:startup", io)
+    }
+    let result: ?core::Lane = w.plan.shapes.shape(shape).result
+    let eligibility: Eligibility = select(m, Entry.Program, machine.target, false)
+    let adapter: image::Packet<image::Image>!NativeFault = w.native->hosted_startup(
+        w.plan,
+        m,
+        settings,
+        result,
+        code,
+    )
+    if adapter.error != null {
+        return unported("zig:core/build.zig:startup", io)
+    }
+    let packet: image::Packet<image::Request>!image::WireError = program_packet(
+        own adapter,
+        name,
+        opts,
+        w.plan.root_args != null,
+        main_status(result, w.plan.root_error),
+        eligibility.runtime_backend(),
+    )
+    if packet.error != null {
+        return unported("zig:host/hosted.zig:launchProgram", io)
+    }
+    if !eligibility.write_io_note(m, manifest, io) {
+        return unported("zig:driver/c_build.zig:writeIoNote", io)
+    }
+    hold host::SignalScope.begin() {
+        let term: host::Term!hosted::LaunchFailure = hosted::launch_program(
+            hosted::LinuxHost{},
+            state,
+            machine,
+            packet,
+        )
+        if term.error != null {
+            return unported("zig:host/hosted.zig:launchProgram", io)
+        }
+        return program_status(term, opts.report_run_fault, io)
+    }
+}
+
+// zig: driver/c_build.zig:writeIoNote
+fn (e: Eligibility).write_io_note(
+    m: checked::Module,
+    manifest: ?package::Manifest,
+    io: std::Io,
+) bool {
+    var places = List<SitePlace>.new()
+    for site in e.note_sites() {
+        let src: checked::SourceRef = site.at.src
+        let row: checked::SourceRow
+        match src {
+            checked::SourceRef.File => return false
+            checked::SourceRef.Row => row = m.source(src.id)
+        }
+        let file = String.over(m.text(row.name))
+        let source = diag::Source.init(file.clone(), String.over(m.text(row.text)).clone())
+        let at: diag::LineCol = source.line_col(site.at.at)
+        var place = SitePlace{ file: file.clone(), line: at.line, col: at.col, .. }
+        if row.package != null && manifest != null {
+            if row.package != 0 {
+                return false
+            }
+            place.package = manifest.name.clone()
+        }
+        places->push(own place)
+    }
+    stderr::print(e.note(places, m), io)
+    return true
+}
+
+fn program_packet(
+    code: own image::Packet<image::Image>,
+    name: String,
+    opts: BuildOptions,
+    args: bool,
+    status: image::ExitStatus,
+    backend: host::IoBackend,
+) image::Packet<image::Request>!image::WireError {
+    var argv = List<image::Span>.new()
+    if args {
+        argv->push(try code->append_bytes(name))
+        for arg in opts.program_args {
+            argv->push(try code->append_bytes(arg))
+        }
+    }
+    let data = List<u8>.from(code.pool())
+    let rows = image::Request{
+        image: own code.rows,
+        root: image::Ref{ fragment: 0, symbol: 0 },
+        mode: runtime_mode(opts.release),
+        checked_heap: opts.checked_heap,
+        entry: image::Entry.Program{
+            program: image::Program{ status: status, argv: own argv, backend: backend },
+        },
+    }
+    return try image::Packet<image::Request>.over(own rows, own data)
+}
+
+// zig: native/report.zig:hardFault
+fn hard_fault(sig: i32) bool {
+    // SIGSEGV, SIGILL, SIGBUS, SIGFPE and SIGTRAP on Linux.
+    return sig == 11 || sig == 4 || sig == 7 || sig == 8 || sig == 5
+}
+
+// zig: driver/native_build.zig:programStatus
+fn program_status(term: host::Term, faults: bool, io: std::Io) u8 {
+    match term {
+        host::Term.Signal => {
+            if faults && hard_fault(term.number) {
+                stderr::print("\nnative program crashed\n", io)
+            }
+        }
+        _ => {}
+    }
+    return term.program_status()
+}
+
+fn run_written(
+    name: String,
+    bytes: []u8,
+    started: Started,
+    opts: BuildOptions,
+    io: std::Io,
+) u8!std::IoError {
+    let temp: host::Temp = try host::Temp.make(started.program_env, "kova-run", io)
+    let result: u8!std::IoError = run_executable(
+        "${temp.path}/${name}",
+        name,
+        bytes,
+        started,
+        opts,
+        io,
+    )
+    (own temp).finish(io)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+// zig: driver/native_build.zig:runExecutable
+fn run_executable(
+    file: String,
+    name: String,
+    bytes: []u8,
+    started: Started,
+    opts: BuildOptions,
+    io: std::Io,
+) u8!std::IoError {
+    if !opts.report_run_fault {
+        return try run_std_temporary(file, name, bytes, started, opts.program_args, io)
+    }
+    let launch: ?host::LaunchState = started.launch
+    if launch == null {
+        return unported("zig:driver/native_build.zig:runExecutable", io)
+    }
+    try write_temporary(file, bytes, io)
+    var words = List<String>.from([name.clone()])
+    words->append(opts.program_args.clone())
+    let argv: List<String> = host::file_args(host::self_path(), launch, file, words, null)
+    let child: host::Child!host::SystemError = host::Child.start(
+        argv,
+        host::Spawn{ env: started.program_env.clone(), .. },
+    )
+    if child.error != null {
+        return unported("zig:driver/native_build.zig:runExecutable", io)
+    }
+    var running: host::Child = own child
+    let tracked: host::Tracked = host::Tracked.of(running.id(), false)
+    let term: host::Term!host::SystemError = running->wait()
+    (own tracked).untrack()
+    if term.error != null {
+        return unported("zig:driver/native_build.zig:runExecutable", io)
+    }
+    return program_status(term, opts.report_run_fault, io)
+}
+
+// zig: core/build.zig:startup
+// The cold emitter has already bound all private entries and emitted C main.
+// Share its root call, real world, result display and cleanup graphs. Only the
+// process prologue and the common C exit belong to the helper instead.
+fn (b: mut NativeBackend)->hosted_startup(
+    plan: core::Plan,
+    m: checked::Module,
+    settings: NativeSettings,
+    result: ?core::Lane,
+    code: image::Packet<image::Image>,
+) image::Packet<image::Image>!NativeFault {
+    let spec: ?core::Startup!core::PlanFault = plan.startup_spec(m)
+    if spec.error != null {
+        return NativeFault.Plan{ fault: spec.error }
+    }
+    if spec == null {
+        return native_unported("zig:core/build.zig:startup")
+    }
+    var display: ?u32 = spec.display_index()
+    if display != null {
+        display = plan.display_base() + display
+    }
+    var old = core::Graph.new()
+    var p = core::Payloads.new()
+    spec.lower(result, settings.plan.trace, false, false, false, display, mut old, mut p)
+    var lanes = List<core::Lane>.new()
+    if plan.root_args != null {
+        lanes->append([core::Lane.Ptr, core::WORD])
+    }
+    let status: ?core::Lane
+    if plan.root_error {
+        status = core::STATUS
+    } else {
+        status = result
+    }
+    let id = u32(b.inputs.shapes.rows.len())
+    let params = core::Run<core::Lane>{
+        start: u32(b.inputs.shapes.lanes.len()),
+        count: u32(lanes.len()),
+    }
+    b.inputs.shapes.lanes->append(lanes.clone())
+    b.inputs.shapes.rows->push(core::Shape{ params: params, result: status, foreign: true, .. })
+    var r = core::Rewriter.start(core::Graph.new(), old, 0, [])
+    r.g->start(lanes)
+    r.g.trace = old.trace
+    for slot in old.slot_rows() {
+        r.g->add_slot(slot)
+    }
+    let blocks: []core::Basic = old.block_rows()
+    for i, block in blocks {
+        if block.term == null {
+            return native_unported("zig:core/build.zig:startup")
+        }
+        match block.term {
+            core::Term.Ret => continue
+            _ => r->add_block(old, core::BlockId{ index: u32(i) }, [])
+        }
+    }
+    for i, block in blocks {
+        let term: ?core::Term = block.term
+        if term == null {
+            panic("unterminated startup")
+        }
+        match term {
+            core::Term.Ret => continue
+            _ => {}
+        }
+        var first = usize(block.insts.start)
+        if i == 0 {
+            // Skip start; the helper also supplies native_argv and its word count.
+            first += 1
+            for j in 0..<lanes.len() {
+                let value: ?core::ValueId = old.inst_rows()[first].result
+                if value == null {
+                    panic("missing argv")
+                }
+                r->bind(value, core::ValueId{ index: u32(j) })
+                first += 1
+            }
+        } else {
+            r.g->begin(r.m.block(core::BlockId{ index: u32(i) }))
+        }
+        for inst in old.inst_rows()[first..<block.insts.end()] {
+            r->write(old, mut p, inst.result, inst.op)
+        }
+        match term {
+            core::Term.Jump => {
+                let target: ?core::Term = old.basic(term.to).term
+                if target != null {
+                    match target {
+                        core::Term.Ret => {
+                            let value: ?core::ValueId
+                            if status != null {
+                                value = r.m.value(p.values(term.args)[0])
+                            } else {
+                                value = null
+                            }
+                            r.g->end(core::Term.Ret{ value: value })
+                            continue
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        r->end(mut p, term, [])
+    }
+    var physical = core::Graph.new()
+    if r.g.transport_homes(mut p, plan, null, mut physical) {
+        r.g = own physical
+    }
+    var out: ImageBuild = new_image(settings.plan)
+    out.optimise = settings.optimise
+    let pool: image::Span!image::WireError = out.out->append_bytes(code.pool())
+    if pool.error != null {
+        return NativeFault.PackWire{ fault: pool.error }
+    }
+    b.bindings.hosted = true
+    b.bindings->open(core::BindingSpace.Copies)
+    b.bindings->add(core::BindingSpace.Copies, "core entry", "main")
+    try b->compile(r.g, p, core::NoLayouts{}, id, core::BindingSpace.Copies, 0, null, mut out)
+    let copied: !image::WireError = append_hosted(mut out.out, code, 1)
+    if copied.error != null {
+        return NativeFault.PackWire{ fault: copied.error }
+    }
+    return out.out
+}
+
+// The written emitter binds libc operations to C. In a hosted image
+// runtimeEntry binds those imports through the loaded runtime instead.
+fn append_hosted(
+    out: mut image::Packet<image::Image>,
+    code: image::Packet<image::Image>,
+    first: usize,
+) !image::WireError {
+    let runtime: image::Span = try out->append_bytes("runtime")
+    for f in code.rows.fragments()[first..] {
+        var symbols = List<image::Symbol>.from(code.rows.symbols(f))
+        for i in 0..<symbols.len() {
+            let binding: image::Linkage = symbols[i].linkage
+            match binding {
+                image::Linkage.Imported => {
+                    let scope = String.over(code.bytes(binding.name.scope))
+                    if written_run_body(scope) || scope == "runtime" {
+                        continue
+                    }
+                    if written_run_runtime(scope, String.over(code.bytes(binding.name.spelling))) {
+                        symbols[i].linkage = image::Linkage.Imported{
+                            name: image::Name{
+                                scope: runtime,
+                                spelling: binding.name.spelling,
+                                hash: binding.name.hash,
+                            },
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        try out.rows->append_fragment(
+            code.rows.sections(f),
+            symbols,
+            code.rows.fixups(f),
+            code.rows.inlined_digests(f),
+            f.from_pack,
+        )
+    }
+}
