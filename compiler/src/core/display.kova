@@ -19,6 +19,7 @@ pub fn (v: mut VerifyInputs)->bind_display_entries(base: u32, count: u32) {
 }
 
 // Lower a display entry of a completed Plan, or its visit on the walk.
+// zig: display.zig:emit
 pub fn (w: mut BodyLowering)->lower_display(
     m: checked::Module,
     plan: Plan,
@@ -29,33 +30,16 @@ pub fn (w: mut BodyLowering)->lower_display(
     calls: mut Prototypes,
 ) Signature!LowerFault {
     w->clear_job()
-    if sanitizer != 0 {
-        return Form.Sanitizer.unsupported()
-    }
     let visit: ?u32 = entry.visit
     if visiting {
         if visit == null {
             return LowerFault.BadPlan
         }
-        w.graph->start(VISIT_INPUTS[0..])
-        let turn: VisitTurn = w.graph->start_visit(plan.visit_base() + visit)
-        var path = WalkVisit{ turn: turn, .. }
-        try w->display_body(
-            m,
-            plan,
-            entry,
-            targets,
-            entry_input(1),
-            entry_input(2),
-            mut path,
-            mut calls,
-        )
-        w.graph->finish_visit(path, turn)
-        let sig = Signature{ inputs: u32(VISIT_INPUTS.len()), .. }
-        try w->verify_recipe(sig)
-        return sig
+        return try w->display_visit(m, plan, entry, targets, sanitizer, visit, mut calls)
     }
     w.graph->start(DISPLAY_INPUTS[0..])
+    w.graph.sanitizer = sanitizer_from_tag(sanitizer)
+    let sig: Signature = display_signature()
     if visit == null {
         var path = WalkVisit{ .. }
         try w->display_body(
@@ -69,11 +53,40 @@ pub fn (w: mut BodyLowering)->lower_display(
             mut calls,
         )
     } else {
-        // Display is the first runner when present.
-        w->walk_stub(plan.walk_base(), plan.visit_base() + visit)
+        w->recipe_stub(plan.runner_entry(RecipeRunner.Display), plan.visit_base() + visit, sig)
     }
-    let sig: Signature = display_signature()
     try w->finish_recipe(sig, null)
+    return sig
+}
+
+// zig: display.zig:emitVisit
+fn (w: mut BodyLowering)->display_visit(
+    m: checked::Module,
+    plan: Plan,
+    entry: DisplayEntry,
+    targets: CallTargets,
+    sanitizer: u8,
+    visit: u32,
+    calls: mut Prototypes,
+) Signature!LowerFault {
+    w.graph->start(VISIT_INPUTS[0..])
+    w.graph.sanitizer = sanitizer_from_tag(sanitizer)
+    w.graph.checked = plan.settings.checks
+    let turn: VisitTurn = w.graph->start_visit(plan.visit_base() + visit)
+    var path = WalkVisit{ turn: turn, .. }
+    try w->display_body(
+        m,
+        plan,
+        entry,
+        targets,
+        entry_input(1),
+        entry_input(2),
+        mut path,
+        mut calls,
+    )
+    w.graph->finish_visit(path, turn)
+    let sig = Signature{ inputs: u32(VISIT_INPUTS.len()), .. }
+    try w->verify_recipe(sig)
     return sig
 }
 
@@ -85,14 +98,12 @@ pub fn (w: mut BodyLowering)->lower_format_dispatch(
     calls: mut Prototypes,
 ) Signature!LowerFault {
     w->clear_job()
-    if sanitizer != 0 {
-        return Form.Sanitizer.unsupported()
-    }
     let word: ?u32 = entry.display_word
     if word == null {
         return LowerFault.BadPlan
     }
     w.graph->start(DISPLAY_INPUTS[0..])
+    w.graph.sanitizer = sanitizer_from_tag(sanitizer)
     w->display_dynamic(entry_input(1), entry_input(0), word, mut calls)
     let sig: Signature = display_signature()
     try w->finish_recipe(sig, null)
@@ -101,6 +112,7 @@ pub fn (w: mut BodyLowering)->lower_format_dispatch(
 
 // A witness's display receives the output first and the address of the
 // implementing value's exact stored bytes second, without a copy.
+// zig: display.zig:dynamic
 fn (w: mut BodyLowering)->display_dynamic(
     out: ValueId,
     pair: ValueId,
@@ -112,6 +124,7 @@ fn (w: mut BodyLowering)->display_dynamic(
     let data: ValueId = w->read(Lane.Ptr, pair)
     let table: ValueId = w.graph->load(Lane.Ptr, pair, width)
     let code: ValueId = w.graph->load(Lane.Ptr, table, width * word)
+    w.graph->expose(out)
     let args: Run<ValueId> = w.payloads->add_values([out, data])
     let call: CallId = w.payloads->add_call(CallRow{ args: args, prototype: proto, .. })
     w.graph->effect(Op.CallIndirect{ code: code, call: call })
@@ -125,18 +138,10 @@ pub fn (w: mut BodyLowering)->lower_display_runner(
     calls: mut Prototypes,
 ) Signature!LowerFault {
     w->clear_job()
-    if sanitizer != 0 {
-        return Form.Sanitizer.unsupported()
-    }
     if !plan.runners[RecipeRunner.Display.index()] {
         return LowerFault.BadPlan
     }
-    let prototype: u32 = calls->scalar_prototype(VISIT_INPUTS[0..<4], null, false)
-    w.graph->start(WALK_INPUTS[0..])
-    w->walk_runner(prototype)
-    let sig = Signature{ inputs: u32(WALK_INPUTS.len()), .. }
-    try w->finish_recipe(sig, null)
-    return sig
+    return try w->lower_runner(RecipeRunner.Display, sanitizer, mut calls)
 }
 
 fn (w: mut BodyLowering)->display_body(
@@ -196,13 +201,20 @@ fn (w: mut BodyLowering)->display_body(
             }
             // The wrapper's output and input are reversed for the formatter.
             let self: ValueId = try w->display_operand(m, plan, entry.ty, step.formal, input)
-            w->display_call(target.entry, self, out)
+            w->call_pair(target.entry, self, out)
         }
         DisplayStep.Dynamic => w->display_dynamic(out, input, step.word, mut calls)
     }
 }
 
-fn (w: mut BodyLowering)->display_call(callee: u32, first: ValueId, second: ValueId) {
+// zig: display.zig:call
+fn (w: mut BodyLowering)->display_call(callee: u32, out: ValueId, input: ValueId) {
+    w.graph->expose(out)
+    w.graph->expose(input)
+    w->call_pair(callee, out, input)
+}
+
+fn (w: mut BodyLowering)->call_pair(callee: u32, first: ValueId, second: ValueId) {
     let args: Run<ValueId> = w.payloads->add_values([first, second])
     let call: CallId = w.payloads->add_call(CallRow{ callee: callee, args: args, .. })
     w.graph->effect(Op.Call{ call: call })
