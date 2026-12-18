@@ -231,7 +231,8 @@ class Check(unittest.TestCase):
 
 class NativeProbes(unittest.TestCase):
     def verdict(self, statuses, code=1, target='linux-arm64', machine='aarch64'):
-        def run(argv, **_):
+        def run(argv, *, env, **_):
+            self.assertEqual(env['KOVA_PROBE_RELEASE'], 'kova')
             timings = Path(next(a for a in argv if a.startswith('--timings='))[len('--timings='):])
             timings.write_text('probe\tstatus\twall_s\tcpu_s\n' + ''.join(f'{n}\t{s}\t1\t1\n' for n, s in statuses.items()))
             # The runner skips what the probes' headers keep from this machine itself: nothing is named here.
@@ -464,6 +465,10 @@ class Filter(unittest.TestCase):
 
 
 class Native(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(tc, 'compiler', return_value=('digest', 'compiler: zig-target')))
+        self.enterContext(patch.object(tc, 'verify_compilers'))
+
     def test_a_filtered_run_passes_its_words_on_and_runs_no_difftest_or_unit_tests(self):
         argvs = []
 

@@ -1,13 +1,36 @@
 """Parse the producer's verdict, not just the exit status or a line prefix."""
 
 from collections import Counter
+import hashlib
 import json
 import re
+import subprocess
+
+
+def compiler_digest(path):
+    with path.open('rb') as binary:
+        return hashlib.file_digest(binary, 'sha256').hexdigest()
+
+
+def verify_compilers(identities):
+    for path, (digest, _) in identities.items():
+        if compiler_digest(path) != digest:
+            raise ValueError(f'compiler changed during the run: {path}')
+
+
+def compiler(path, role):
+    digest = compiler_digest(path)
+    result = subprocess.run([path, '--version'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            timeout=10, text=True, errors='replace')
+    version = ' '.join(result.stdout.split())
+    if result.returncode or not version:
+        version = f'--version exit {result.returncode}: {version or "no output"}'
+    return digest, f'compiler: {role} {path.name} sha256={digest} version={version}'
 
 
 # The lines of a command's log that REPORT.md and test.py's receipts show verbatim.
 SUMMARY = re.compile(
-    r'^\s*(?:Build Summary:|native-probes:|incremental:|(?:check|fragment) cache:|std pack:|'
+    r'^\s*(?:compiler:|Build Summary:|native-probes:|incremental:|(?:check|fragment) cache:|std pack:|'
     r'(?:checked-heap |sanitized-runtime |written-static |release-compile |check )?cases:|'
     r'written-static actions:|[\w-]+ (?:outcomes|runs): \d+ passed|[a-z]+-[a-z0-9_]+ cases: \d+|target (?:cases|host|ratchet|probes|units|tls-suites|times):|'
     r'facts census:|CLI smoke:|difftest:|\{"summary":|wycheproof:|x509_diff:|limbo:|openssl:|bogo:|'

@@ -99,6 +99,7 @@ import time
 from remote_run import PAGE_SIZES
 
 sys.path.append(str(Path(__file__).resolve().parent / 'gate'))
+from verdicts import compiler, verify_compilers  # noqa: E402
 from chunks import FILTER_FORMS, case_filter, select  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -606,6 +607,11 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
     if built.returncode:
         return built.returncode
     kova, zig = str(ROOT / 'zig-out/bin/kova'), shutil.which('zig') or 'zig'
+    identities = {}
+    for name in ('kova', 'kova-threads'):
+        path = Path(kova).with_name(name)
+        identities[path] = compiler(path, 'zig-target')
+        print(identities[path][1], flush=True)
     # The case runner and the probes that run its cases need, on Linux, a cgroup v2 subtree of their own.
     scope = DELEGATED
     with tempfile.TemporaryDirectory(prefix='kova-target-') as scratch:
@@ -654,6 +660,7 @@ def run_native(target, jobs=None, tls=False, selected=None, sampled=False):
     if tls:
         with part('tls-suites'):
             ok &= native_tls(target, native, kova)
+    verify_compilers(identities)
     return int(not ok)
 
 
@@ -688,7 +695,7 @@ def native_probes(target, native, scope, kova, zig, scratch, words=None):
     by_design = {p.name for p in runner.platform_skips(runner.discover(PROBES, None, listing=True))}
     ran = subprocess.run([*scope, sys.executable, str(ROOT / 'tests/probes/run.py'), kova, zig, '--jobs=3',
                           f'--timings={timings}', *([f'--filter={",".join(words)}'] if words else [])],
-                         cwd=ROOT)
+                         cwd=ROOT, env=dict(os.environ, KOVA_PROBE_RELEASE=kova))
     if not timings.is_file():
         print(f'target probes: {target}: FAIL: the probe runner wrote no timings (exit {ran.returncode})')
         return False

@@ -35,6 +35,7 @@ def main_run(main, base='b' * 40, paths=PATHS, **verdicts):
     main.mkdir(parents=True)
     (main / 'plan.json').write_text(json.dumps({'version': PLAN_VERSION, 'candidate': SHA, 'options': cfg}))
     g = Gate(main, cfg, SHA)
+    g.compilers['core'] = ['compiler: zig-release kova sha256=abc version=kova']
     for lane, (run, why) in plan(cfg, SUPPORT).items():
         verdict = verdicts.get(lane.replace('-', '_'), 'pass' if run else 'skip')
         if verdict == 'skip':
@@ -146,6 +147,7 @@ class Reuse(unittest.TestCase):
               patch('batch.case_classes', return_value={'hello': {'class': 'eligible'}}),
               patch('batch.python_tests', side_effect=lambda gate: ran.append('python-tests') or True),
               patch('batch.CaseLanes', side_effect=cases),
+              patch('batch.kova_check'), patch('batch.pack_cases'),
               patch('batch.soundness_checks'), patch('batch.route_checks') as route,
               patch.object(g, 'check', side_effect=check)):
             batch(g)
@@ -162,6 +164,7 @@ class Reuse(unittest.TestCase):
         self.assertEqual((g.directory / 'ordinary-cases.jsonl').read_text(), (self.main / 'ordinary-cases.jsonl').read_text())
         g.report(elapsed=1)
         report = (g.directory / 'REPORT.md').read_text()
+        self.assertIn('compiler: zig-release kova sha256=abc version=kova', report)
         self.assertIn('| core | pass (reused from main) | — | — | — | — | — |', report)
         self.assertIn('| eligible | 1 |', report)
         self.assertIn(f'{len(cfg["reuse"]["lanes"])} reused from main', g.summary(elapsed=1)[0])

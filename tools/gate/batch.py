@@ -27,7 +27,7 @@ import threading
 import time
 
 sys.dont_write_bytecode = True
-from chunks import CASE_JOBS, case_paths, CLASSES, CaseLanes, Lane, case_rows, check_rows, class_counts, diagnostic_only, select
+from chunks import compiler, CASE_JOBS, case_paths, CLASSES, CaseLanes, Lane, case_rows, check_rows, class_counts, diagnostic_only, select
 from extras import BENCHMARKS, benchmark_tiers
 from preflight import EVERY_MACHINE, TIME, TIMEOUT, check_tool_capabilities, required_tools
 import verdicts
@@ -242,11 +242,17 @@ class Gate:
         self.config = config
         self.rank = lane_rank(config)
         self.sha = sha
-        self.env = {k: v for k, v in os.environ.items() if k not in {'CC', 'KOVA_HEAVY_DIR'} and not k.startswith('KOVA_INTERNAL_')}
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in {'CC', 'KOVA_HEAVY_DIR', 'KOVA_PROBE_RELEASE'} and not k.startswith('KOVA_INTERNAL_')}
         self.env.update(TMPDIR=str(self.tmp), PYTHONDONTWRITEBYTECODE='1', LC_ALL='C',
                         NO_COLOR='1', GOMAXPROCS='2', GOFLAGS='-p=2')
         self.verdicts = {}
         self.receipts = {}
+        self.compilers = {}
+        self.identities = {}
+        self.compiler_roles = {self.tmp / name / 'bin/kova': 'zig-' + name for name in ('debug', 'release', 'std-pack')}
+        self.compiler_roles[self.prefix / 'bin/kova-threads'] = 'zig-release'
+        self.compiler_roles[self.tmp / 'candidate/bin/kova'] = 'candidate'
         self.reused = set()
         self.interrupted = None
         self.stopping = None
@@ -257,6 +263,42 @@ class Gate:
         self.commands, self.build_slots = host_slots()
         self.slots, self.builds = Slots(self.commands), Slots(self.build_slots)
         self.needs = {}  # lane → the lanes it waited for, for the critical path
+
+    def stage_compiler(self, source):
+        # Probes and C table parity locate their fixtures relative to the real
+        # executable. Keep the supplied install intact and pin its bytes once.
+        target = compiler(self, self.prefix)
+        target.parent.mkdir(parents=True)
+        shutil.copy2(source, target)
+        with target.open('rb') as binary:
+            if binary.read(4) != b'\x7fELF':
+                raise ValueError(f'--candidate needs the compiler binary, not a script: {source}')
+        for name in ('cases', 'kova-threads', 'c-table-fixture'):
+            target.with_name(name).symlink_to(self.prefix / 'bin' / name)
+        for name in ('include', 'lib'):
+            (target.parent.parent / name).symlink_to(self.prefix / name)
+        runtime = source.with_name('kova-runtime')
+        if runtime.exists():
+            target.with_name('kova-runtime').symlink_to(runtime)
+
+    def record_compiler(self, lane, path):
+        with self.lock:
+            if path not in self.identities:
+                self.identities[path] = verdicts.compiler(path, self.compiler_roles[path])
+            _, line = self.identities[path]
+            lines = self.compilers.setdefault(lane, [])
+            if line not in lines:
+                lines.append(line)
+
+    def used_candidate(self, lane):
+        return any(line.startswith('compiler: candidate ') for line in self.compilers.get(lane, ()))
+
+    def verify_compilers(self):
+        verdicts.verify_compilers(self.identities)
+        if self.config.get('compiler'):
+            for lane, (state, _) in self.verdicts.items():
+                if state == 'pass' and group(lane) in CANDIDATE_LANES and not self.used_candidate(lane):
+                    raise ValueError(f'{lane}: no candidate compiler recorded')
 
     def preflight(self):
         self.tools = required_tools(self.config, self.env)
@@ -288,6 +330,7 @@ class Gate:
         main = Path(self.config['reuse']['directory'])
         receipts = os.path.relpath(main / self.config['reuse']['receipts'] / lane, self.directory)
         self.reused.add(lane)
+        self.compilers[lane] = self.config['reuse'].get('compilers', {}).get(lane, [])
         self.verdicts[lane] = ('pass', [f'reused from main {main.name}: [receipts]({receipts}/)'])
         if (main / lane).is_dir():
             link(main / lane, self.directory / lane)
@@ -329,10 +372,22 @@ class Gate:
         with self.admitted(lane, kind, cpus):
             if prepare:
                 prepare()
+            for arg in argv:
+                if arg in self.compiler_roles:
+                    if self.config.get('compiler') and group(lane) in CANDIDATE_LANES and self.compiler_roles[arg] != 'candidate':
+                        raise ValueError(f'{lane}: expected the candidate, got {arg}')
+                    self.record_compiler(lane, arg)
+                    if lane in THREADED and (lane != 'facts-probes' or label == 'native'):
+                        self.record_compiler(lane, self.prefix / 'bin/kova-threads')
             if self.verbose:
                 print(f'{lane}/{label}: {kind} (log: {log})', flush=True)
             start = time.monotonic() - self.started
             rc = self.spawn(cmd, log, cwd=cwd, env=env)
+            # The install runs this compiler to generate the std packs and prefix image.
+            if argv[:2] == ['zig', 'build'] and {'install', 'kova-threads', 'check-docs'}.intersection(argv):
+                installed = argv[argv.index('-p') + 1] / 'bin/kova'
+                if not rc or installed.is_file():
+                    self.record_compiler(lane, installed)
             end = time.monotonic() - self.started
         if self.interrupted:
             self.check_interrupt()
@@ -440,6 +495,9 @@ class Gate:
         cpu = sum(s.cpu or 0 for steps in self.receipts.values() for s in steps)
         lines = [f'{state.upper()} {elapsed:.0f}s wall · {cpu:.0f}s CPU · ' + ', '.join(counts)]
         walls = {lane: sum(s.wall or 0 for s in steps) for lane, steps in self.receipts.items()}
+        if self.config.get('compiler'):
+            tested = sorted(lane for lane in self.verdicts if self.used_candidate(lane))
+            lines.append('  candidate compiler: ' + (', '.join(tested) or 'not exercised'))
         if state == 'pass' and walls:
             lines.append('  ' + ' · '.join(f'{lane} {wall:.0f}s' for lane, wall in
                                            sorted(walls.items(), key=lambda item: -item[1])))
@@ -487,6 +545,8 @@ class Gate:
                  '', '| Lane | Verdict | Start | End | Wall | CPU | Peak RSS |', '|---|---|---:|---:|---:|---:|---:|']
         for lane, (verdict, _) in sorted(self.verdicts.items()):
             steps = self.receipts.get(lane, [])
+            if cfg.get('compiler') and verdict == 'pass':
+                verdict += ' (candidate)' if self.used_candidate(lane) else ' (reference only)'
             verdict += ' (reused from main)' if lane in self.reused else ''
             lines.append(f'| {lane} | {verdict} | {at(lane, 0)} | {at(lane, 1)} | {cost(steps, "wall")} | '
                          f'{cost(steps, "cpu")} | {rss(steps)} |')
@@ -503,6 +563,7 @@ class Gate:
         lines += ['', '## Verdict lines', '']
         for lane, (verdict, details) in sorted(self.verdicts.items()):
             lines += [f'### {lane}: {verdict}', '']
+            lines += [f'- {line}' for line in self.compilers.get(lane, ())]
             lines += [f'- {detail}' for detail in details]
             for s in sorted(self.receipts.get(lane, []), key=lambda step: step.label):
                 log = artifacts / lane / f'{s.label}.log'
@@ -549,6 +610,7 @@ class Gate:
         # What `reuse` reads: each lane's verdict and CPU-s (None if no command ran), and who judged them.
         write(self.directory / 'verdicts.json', json.dumps({
             'driver': DRIVER, 'receipts': str(artifacts),
+            'compilers': {lane: self.compilers.get(lane, []) for lane in sorted(self.verdicts)},
             'lanes': {lane: [verdict, sum(s.cpu or 0 for s in steps) if (steps := self.receipts.get(lane)) else None]
                       for lane, (verdict, _) in sorted(self.verdicts.items())},
             # Seconds after the run started: each lane's first command start and last command end.
@@ -580,8 +642,8 @@ def sample_lines(cfg, lanes):
 
 def case_classes(g, prefix, scope):
     g.start('case-classes')
-    step = g.run('case-classes', 'run', [prefix / 'bin/cases', prefix / 'bin/kova',
-                                      g.root / 'tests/cases', '--list'])
+    # --list ignores the runner's compiler argument.
+    step = g.run('case-classes', 'run', [prefix / 'bin/cases', '-', g.root / 'tests/cases', '--list'])
     if errors := step.errors():
         g.alarm('case-classes', 'run', errors)
         raise ValueError(f'case-classes: {errors}')
@@ -828,6 +890,8 @@ def plan(cfg, support):
         rows[lane] = triggered(lane, why)
     rows['threaded-fixture'] = ((True, 'ReleaseSafe -Dverify-lowered=true kova-threads')
                                 if any(rows[lane][0] for lane in THREADED) else (False, 'no threaded probes run'))
+    if cfg.get('compiler'):
+        rows['kova-check'] = (True, '`kova check` of every selected case on the candidate')
     if only := cfg.get('only'):
         needed = prerequisites(only, full=full)
         if only == target_cases().IN_PLACE_LANE:  # a target's machine: its lane, and what every machine runs
@@ -855,6 +919,12 @@ def conformance_targets():
 THREADED = ('native-probes', 'facts-probes')
 CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap', 'written-static',
               'release-compile')
+CANDIDATE_LANES = {
+    'kova-check', 'difftest', 'check-docs', 'native-probes', 'native-accept', 'bench', 'tls-suites',
+    'c-table-parity', 'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
+    'value-fuzz', 'matrix', *CASE_LANES, *STD_CASES,
+}
+
 # The ordinary pass: together these lanes write ordinary-cases.jsonl, checked against the case inventory.
 ORDINARY = ('cases', 'cases-diagnostics')
 
@@ -927,6 +997,10 @@ def target_lane(g, lane, tls=False, sample=False):
                    + (r'; a sample: \d+ of the \d+ cases .+' if sample else ''))
                   for p in native.passes),
                 ('target probes:', rf'target probes: {name}: \d+ passed, .+'), ('difftest:', verdicts.DIFFTEST)]
+    g.compilers[lane] = [line for line in step.summary if line.startswith('compiler: zig-target ')]
+    for binary in ('kova', 'kova-threads'):
+        start = f'compiler: zig-target {binary} '
+        required.append((start, start + r'sha256=[0-9a-f]{64} version=.+'))
     if native.units:
         required.append(('target units:', rf'target units: {name}: passed'))
     if tls:
@@ -1027,7 +1101,9 @@ def reuse(cfg, support, main):
         reused -= needed
     if not reused:
         return None
-    return dict(directory=str(main), receipts=receipts, lanes={lane: verdicts[lane][1] for lane in sorted(reused)})
+    return dict(directory=str(main), receipts=receipts,
+                compilers={lane: saved['compilers'][lane] for lane in reused},
+                lanes={lane: verdicts[lane][1] for lane in sorted(reused)})
 
 
 def link(source, target):
@@ -1078,6 +1154,8 @@ def headline(cfg, changed, head, *, dry=False):
     """One line: the tier, base to candidate, the changed paths' routes, and any scope."""
     title = tier_title(cfg) + (' (dry run)' if dry else '')
     line = routing().headline(title, changed, routing().matches(changed), head[:12])
+    if cfg.get('compiler'):
+        line += f" · compiler {cfg['compiler']}"
     return line + (f' · only {cfg["only"]}' if cfg.get('only') else '')
 
 
@@ -1122,7 +1200,7 @@ def batch(g):
     prefix = g.prefix
     debug = g.tmp / 'debug'
     packed = g.tmp / 'std-pack'
-    kova = prefix / 'bin/kova'
+    kova = compiler(g, prefix)
     support = Support.at(g.sha)
     rows = plan(cfg, support)
     reused = (cfg.get('reuse') or {}).get('lanes', {})
@@ -1233,12 +1311,25 @@ def batch(g):
     if 'test-slow' in runs:
         checks['test-slow'] = partial(zig, 'test-slow', 'test-slow', into=debug, optimize='Debug', units=True)
     if 'check-docs' in runs:
-        checks['check-docs'] = partial(
-            g.check, 'check-docs', [sys.executable, ROOT / 'tools/check_docs.py', kova], cwd=ROOT,
-            validate=lambda lines: [verdicts.require(lines, verdicts.CHECK_DOCS)]) if 'release-build' in runs else partial(
+        if 'release-build' not in runs and not cfg.get('compiler'):
+            checks['check-docs'] = partial(
                 g.check, 'check-docs', ['zig', 'build', 'check-docs', '--summary', 'all',
-                                      '-p', debug, '-Dverify-lowered=true'],
+                                       '-p', debug, '-Dverify-lowered=true'],
                 validate=lambda lines: [verdicts.build(lines), verdicts.require(lines, verdicts.CHECK_DOCS)])
+        else:
+            def docs():
+                if 'release-build' not in runs:
+                    # Standalone check-docs also runs the integration tests in build.zig.
+                    g.start('check-docs')
+                    step = g.run('check-docs', 'integration', [sys.executable, ROOT / 'tools/check_docs_integration.py', kova])
+                    if errors := step.errors():
+                        g.alarm('check-docs', 'integration', errors)
+                        g.finish('check-docs', errors)
+                        return False
+                return g.check('check-docs', [sys.executable, ROOT / 'tools/check_docs.py', kova], cwd=ROOT,
+                               validate=lambda lines: [verdicts.require(lines, verdicts.CHECK_DOCS)])
+
+            checks['check-docs'] = docs
     if 'native-probes' in runs:
         flags, every = probe_plan(cfg, support)
         # A slot for each probe it runs at once: a command's scope gets an even share of the CPUs, and a probe's
@@ -1291,7 +1382,7 @@ def batch(g):
                                        g.artifacts / 'c-table-parity/fixture', kova], cwd=ROOT,
             validate=lambda lines: [verdicts.require(lines, verdicts.C_TABLE_PARITY)])
     soundness_checks(g, kova, checks, runs)
-    route_checks(g, kova, checks, runs)
+    route_checks(g, prefix / 'bin/kova', checks, runs)
     for lane in (*REMOTE_TARGET_LANES, 'macos-arm64'):
         if lane in runs:
             checks[lane] = partial(target_lane, g, lane, tls=bool(cfg.get('tls_suites')), sample=sampled(cfg, lane))
@@ -1378,7 +1469,7 @@ def dispatch(g, jobs, needs, stops):
 def pack_cases(g, prefix, scope, lane):
     """Use this machine's ReleaseFast install, including the native packs."""
     g.start(lane)
-    kova = prefix / 'bin/kova'
+    kova = compiler(g, prefix)
     failures = []
     if lane == 'std-pack':
         # Most snapshots request release code. Prove that development tests and builds
@@ -1411,7 +1502,7 @@ def std_case_pass(g, prefix, scope, lane, label):
             env['KOVA_INTERNAL_NO_STD_PACK'] = '1'
     elif lane == 'std-pack-diff':
         env['KOVA_INTERNAL_STD_PACK_DIFF'] = '1'
-    runner, kova = prefix / 'bin/cases', prefix / 'bin/kova'
+    runner, kova = prefix / 'bin/cases', compiler(g, prefix)
     report = g.artifacts / lane / ('cases.jsonl' if label == 'run' else f'{label}.jsonl')
     diff = lane != 'std-pack'
     native = target_cases().NATIVE.get(target_cases().host_target())
@@ -1453,7 +1544,7 @@ def std_case_pass(g, prefix, scope, lane, label):
 def kova_check(g, prefix, scope, lane='kova-check'):
     """Check each case against its snapshot, or compare warm development checks with cold."""
     g.start(lane)
-    runner, kova = prefix / 'bin/cases', prefix / 'bin/kova'
+    runner, kova = prefix / 'bin/cases', compiler(g, prefix)
     env = {}
     if lane in ('check-cache', 'fragment-cache'):
         what = lane.replace('-', ' ')
@@ -1744,9 +1835,12 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
 
     handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
+        if config.get('compiler'):
+            g.stage_compiler(Path(config['compiler']))
         g.preflight()
         batch(g)
         g.check_interrupt()
+        g.verify_compilers()
         if git('rev-parse', 'HEAD') != sha or git('status', '--porcelain'):
             raise ValueError('candidate changed during the run')
         error = None

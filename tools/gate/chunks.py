@@ -96,6 +96,10 @@ class Lane:
     env: dict | None = None
 
 
+def compiler(gate, prefix):
+    return (gate.tmp / 'candidate' if gate.config.get('compiler') else prefix) / 'bin/kova'
+
+
 def run_chunk(gate, lane, label, targets, jobs):
     receipt = gate.artifacts / lane.name / f'{label}.jsonl'
     prefix = gate.prefix / 'bin'
@@ -103,7 +107,7 @@ def run_chunk(gate, lane, label, targets, jobs):
     # longer name in another chunk or a different lane partition.
     with TemporaryDirectory(prefix='chunk-', dir=gate.tmp) as scratch:
         cases = Path(scratch) / 'cases'
-        argv = [prefix / 'cases', prefix / 'kova', cases, f'--jobs={min(jobs, len(targets))}',
+        argv = [prefix / 'cases', compiler(gate, gate.prefix), cases, f'--jobs={min(jobs, len(targets))}',
                 f'--report={receipt}']
         if lane.route:
             argv.append(f'--mode={lane.route}')

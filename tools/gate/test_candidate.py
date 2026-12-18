@@ -1,0 +1,142 @@
+"""Exercise the compiler arguments of the actual lane commands without building the suites."""
+
+from contextlib import redirect_stdout
+import hashlib
+import io
+import json
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import batch
+
+
+CANDIDATE = batch.CANDIDATE_LANES
+REFERENCE = {'core', 'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value'}
+
+
+def executable(path, name, rc):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!/bin/sh\nif [ "$1" = --version ]; then echo "kova {name}"; exit 0; fi\nexit {rc}\n')
+    path.chmod(0o755)
+
+
+class Candidate(unittest.TestCase):
+    def test_every_lane_has_a_role(self):
+        other = {'zig-fmt', 'debug-units', 'release-units', 'test-slow', 'python-tests', 'runtime-conformance',
+                 'release-build', 'std-pack-build', 'threaded-fixture', 'case-containment', 'case-classes',
+                 'linux-arm64', 'linux-arm64-16k', 'macos-arm64'}
+        self.assertEqual(set(batch.available_lanes('full')), CANDIDATE | REFERENCE | other)
+        self.assertFalse(CANDIDATE & (REFERENCE | other))
+
+    def test_install_records_the_compiler_that_builds_the_std_files(self):
+        with TemporaryDirectory() as tmp:
+            g = batch.Gate(Path(tmp), {}, 'commit')
+            path = g.prefix / 'bin/kova'
+            executable(path, 'release', 0)
+            executable(path.with_name('zig'), 'zig', 0)
+            g.env['PATH'] = f"{path.parent}:{g.env['PATH']}"
+            with patch.object(batch.target_cases(), 'DELEGATED', []):
+                step = g.run('release-build', 'run', ['zig', 'build', 'install', '-p', g.prefix])
+            self.assertEqual(step.rc, 0)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(g.compilers['release-build'], [f'compiler: zig-release kova sha256={digest} version=kova release'])
+
+    def test_missing_or_changed_candidate_cannot_pass(self):
+        with TemporaryDirectory() as tmp:
+            g = batch.Gate(Path(tmp), {'compiler': 'external'}, 'commit')
+            g.finish('cases')
+            with self.assertRaisesRegex(ValueError, 'no candidate'):
+                g.verify_compilers()
+            path = batch.compiler(g, g.prefix)
+            executable(path, 'first', 0)
+            g.record_compiler('cases', path)
+            executable(path, 'second', 0)
+            with self.assertRaisesRegex(ValueError, 'compiler changed'):
+                g.verify_compilers()
+
+    def commands(self, g):
+        # Stop each suite at its first compiler command, but still dispatch the
+        # other lanes so a single refusal cannot hide a wrong compiler choice.
+        commands = {}
+        run = g.run
+
+        def capture(lane, label, argv, **kwargs):
+            binaries = [arg for arg in argv if isinstance(arg, Path) and arg.name == 'kova']
+            if binaries:
+                binary, = binaries
+                self.assertEqual(commands.setdefault(lane, binary), binary)
+                if lane == 'native-probes':
+                    self.assertEqual(kwargs['env']['KOVA_PROBE_RELEASE'], str(binary))
+                if g.config.get('compiler') and batch.group(lane) in CANDIDATE:
+                    # Feed the real refusal back through each suite's own verdict logic.
+                    step = run(lane, label, [binary, 'check'])
+                    self.assertEqual(step.rc, 1, lane)
+                    return step
+            return batch.Step(lane, label, 1 if binaries else 0, 1, 1, ['cases: cgroup v2 containment ready'])
+
+        def dispatch(gate, jobs, needs, stops):
+            for install in ('debug', 'release', 'std-pack'):
+                executable(g.tmp / install / 'bin/kova', install, 0)
+            executable(g.prefix / 'bin/kova-threads', 'threads', 0)
+            for lane, job in jobs.items():
+                if lane == 'case lanes' or batch.group(lane) in CANDIDATE | REFERENCE:
+                    job()
+
+        paths = {}
+        for name, text in [('hello', 'run: hello'), ('bad', 'error[x]')]:
+            paths[name] = g.directory / name
+            paths[name].mkdir()
+            (paths[name] / 'expected.txt').write_text(text)
+        files = ''.join(f'tests/cases/programs/{name}/expected.txt\0' for name in paths)
+        with (patch('batch.git', side_effect=['', files, '']), patch('batch.case_paths', return_value=paths),
+              patch('batch.Support.at', return_value=batch.Support(False, False)),
+              patch('batch.dispatch', side_effect=dispatch), patch.object(g, 'run', side_effect=capture)):
+            batch.batch(g)
+        self.assertEqual(set(map(batch.group, commands)), CANDIDATE | REFERENCE)
+        return commands
+
+    def test_refusing_compiler_fails_candidate_lanes_only(self):
+        with (TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),
+              patch.object(batch.target_cases(), 'DELEGATED', [])):
+            root = Path(tmp)
+            broken = root / 'kova'
+            shutil.copy2(shutil.which('false'), broken)
+            digest = hashlib.sha256(broken.read_bytes()).hexdigest()
+            for external in (False, True):
+                folder = root / str(external)
+                folder.mkdir()
+                cfg = dict(base='base', full=True, lanes=batch.routing().gate_lanes(None, full=True),
+                           heap_filter=['hello'], sanitized_filter=['hello'], ownership_fuzz=1, slowest=1)
+                if external:
+                    cfg['compiler'] = str(broken)
+                g = batch.Gate(folder, cfg, 'commit')
+                g.tools = {'zig': Path('zig')}
+                if external:
+                    g.stage_compiler(broken)
+                    broken.unlink()  # the original path no longer identifies the executable
+                commands = self.commands(g)
+                # Stand in for each consumer with a single check. Use the real
+                # command runner, exit-status verdict, and report writer.
+                for lane, binary in commands.items():
+                    red = external and batch.group(lane) in CANDIDATE
+                    if red:
+                        self.assertEqual(g.verdicts[lane][0], 'FAIL', lane)
+                    else:
+                        self.assertTrue(g.check(lane, [binary, 'check'], validate=lambda _: []), lane)
+                g.verify_compilers()
+                g.report()
+                saved = json.loads((folder / 'verdicts.json').read_text())
+                report = (folder / 'REPORT.md').read_text()
+                for lane in commands:
+                    red = external and batch.group(lane) in CANDIDATE
+                    self.assertEqual(saved['lanes'][lane][0], 'FAIL' if red else 'pass', lane)
+                    line = saved['compilers'][lane][0]
+                    self.assertIn(line, report)
+                    if red:
+                        self.assertTrue(line.startswith(f'compiler: candidate kova sha256={digest} version='), line)
+                    else:
+                        self.assertIn('compiler: zig-', line)
+                self.assertIn('zig-release kova-threads', saved['compilers']['native-probes'][1])

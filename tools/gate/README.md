@@ -10,8 +10,8 @@
 
 ```sh
 python3 tools/test.py fast [--base REF] [--filter CASE[,CASE...]] [--only STEP]
-python3 tools/test.py main [--at SHA | --branch REF] [--only LANE] [--no-wait]
-python3 tools/test.py full [--at SHA | --branch REF] [--only LANE] [--no-wait]
+python3 tools/test.py main [--at SHA | --branch REF] [--only LANE] [--candidate KOVA] [--no-wait]
+python3 tools/test.py full [--at SHA | --branch REF] [--only LANE] [--candidate KOVA] [--no-wait]
 ```
 
 Run these from the repository root; don't wrap them in `heavy.sh`. Use `--dry-run` to see the plan without running checks, or `-v` for paths, commands and details. By default, a pass prints a summary; a failure names the failing check and shows an excerpt from its log.
@@ -64,6 +64,21 @@ Each run creates a fresh, detached checkout in system scratch space and removes 
 The baseline is `refs/kova-test/main-green` or `refs/kova-test/full-green`. If a ref is missing, a run compares with the repository's first commit and marks nothing green. A passing whole run advances its tier's ref; a lane-only or branch run does not, nor does a whole run that left lanes to other machines (planned as not run here, which its verdict line names): its pass is this machine's share of the tier, not the tier's. The driver uses the baseline's saved `ordinary-cases.jsonl` if available and never rebuilds the baseline. Reports, lane logs and receipts are in the Git common directory, under `kova-test/<tier>/<sha>/` (with `-<lane>` or `-branch` appended for those selections). A completed verdict is reused only if the same driver judged it; otherwise the run plans anew. An interrupted run on the same commit resumes with its saved plan in a fresh checkout: previously red cases and checks are tried first, then the rest run fresh. `SIGINT` or `SIGTERM` stops active check commands and leaves the run incomplete.
 
 A whole `full` run on a commit that has a whole `main` run takes each lane `main` passed with the same plan. `main`'s verdicts count only if they were judged by the same driver code (`tools/test.py` and `tools/gate/`, recorded with each lane's verdict and CPU time in `verdicts.json`), which then plans both runs; the plans are compared lane by lane, without the reasons a lane was triggered; a lane's plan names everything its commands and selection depend on besides the commit and the baselines it compares with. A lane planned differently (`sanitized-runtime`, the fuzzers and `native-probes`; `checking-heap` when the green baselines differ), red, skipped or missing in `main` runs again, and so do the lanes a running lane needs: builds, containment, the case inventory and the Debug install; `cases` and `cases-diagnostics` run or are reused together. `--dry-run` lists reused lanes as `reuse` with their CPU time in `main`. The report marks them `reused from main`, links their receipts in `main`'s directory, and hard-links what later runs read (`ordinary-cases.jsonl`, each lane's kept folder).
+
+### Testing another compiler
+
+On x86-64 Linux, `--candidate KOVA` takes the path to the native compiler binary (not a wrapper), for example `python3 tools/test.py main --candidate ./install/bin/kova`. It changes the compiler, not which lanes the diff selects. The driver copies the binary once and links its sibling `kova-runtime` if present. Supply any bootstrap environment the executable needs as for direct use (see [compiler/PORTING.md](../../compiler/PORTING.md)). The run gets fresh receipts, never borrows a pass and never advances a green ref. Without the option the checks use their usual Zig builds.
+
+| Role with `--candidate` | Lanes and tools |
+|---|---|
+| Candidate | `kova-check`, `cases`, `cases-diagnostics`, `checking-heap`, `sanitized-runtime`, `written-static`, `difftest`, `check-docs`, `native-probes`, `c-table-parity`, `ownership-fuzz`, `value-fuzz`, `tls-suites`, `bench` |
+| Candidate in `full` | `release-compile`, `std-pack`, `std-pack-diff`, `std-prefix-diff`, `incremental`, `check-cache`, `fragment-cache`, `native-accept`, `hand-probes`, `matrix` |
+| Reference tooling | `release-build`, `std-pack-build`, `threaded-fixture`, `case-containment`, `case-classes`. The Zig installs use their own compiler to generate std packs and the prefix image. Zig supplies the case runners (including Debug for `kova-check`), the C table fixture, headers and library, and `kova-threads` for threaded probe variants only. |
+| Zig-only checks | `zig-fmt`, `debug-units`, `release-units`, `test-slow`, the LLVM oracle (`core`, `core-acceptance`, `core-lox`) and facts checks (`facts`, `facts-probes`, `facts-matrix`, `facts-value`) |
+| Other machines, reference only | `linux-arm64`, `linux-arm64-16k`, `macos-arm64` build and identify their own Zig compilers on the target. |
+| No Kova compiler under test | `python-tests`, `runtime-conformance` |
+
+`verdicts.json` maps each lane to its compiler lines under `compilers` (empty if none). The lane's section in `REPORT.md` shows the same SHA-256 and `--version` output, including on failure or reuse. A lane with two compilers lists both. The driver checks the digests again before accepting a run. Zig-only checks must be replaced or retired when the Zig compiler goes away; their passes say nothing about the candidate. The table distinguishes candidate passes from reference-only passes; the terminal summary names the lanes that used the candidate. Run the driver tests with `python3 tools/test.py fast --only py-gate`.
 
 ## Checks
 

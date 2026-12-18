@@ -215,7 +215,7 @@ class Receipts(unittest.TestCase):
               patch('batch.case_classes', return_value={}) as classes,
               patch('batch.CaseLanes') as cases,
               patch.object(g, 'check', side_effect=checks) as check,
-              patch('batch.soundness_checks') as soundness):
+              patch('batch.route_checks'), patch('batch.soundness_checks') as soundness):
             cases.return_value.run.return_value = {'cases': {}, 'cases-diagnostics': {}}
             batch(g)
         return check, classes, soundness
@@ -490,6 +490,9 @@ class Receipts(unittest.TestCase):
                 g.config.update(base='main', slowest=1)
                 work = g.tmp / 'hand-probes'
                 kova = g.prefix / 'bin/kova'
+                kova.parent.mkdir(parents=True, exist_ok=True)
+                kova.write_text('#!/bin/sh\necho kova\n')
+                kova.chmod(0o755)
                 tools = self.root / 'tools/soundness'
                 tools.mkdir(parents=True, exist_ok=True)
                 programs = '2 programs: ' + ('expected-reject 1, pass 1' if rc == 0 else 'fail 1, pass 1')

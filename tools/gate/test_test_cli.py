@@ -1891,7 +1891,8 @@ class PythonTests(unittest.TestCase):
 
 
 class TargetLane(unittest.TestCase):
-    def verdict(self, rc, summary, lane='linux-arm64', tls=False, sample=False):
+    def verdict(self, rc, summary, lane='linux-arm64', tls=False, sample=False, binaries=('kova', 'kova-threads')):
+        summary = summary + [f'compiler: zig-target {binary} sha256={93:064x} version=kova' for binary in binaries]
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             g = Gate(Path(tmp), {}, 'commit')
             with patch.object(g, 'run', return_value=Step(lane, 'run', rc, 1, 1, summary)) as run, \
@@ -1921,6 +1922,7 @@ class TargetLane(unittest.TestCase):
                   '0 skipped for a missing tool; paired-c-abi: passed')
         difftest = self.difftest
         self.assertEqual(self.verdict(0, [host, cases, probes, difftest]), ('pass', []))
+        self.assertEqual(self.verdict(0, [host, cases, probes, difftest], binaries=('kova',))[0], 'FAIL')
         self.assertEqual(self.verdict(0, [host, cases, probes, difftest], tls=True), ('pass', []))  # none in the VM
         self.assertEqual(self.verdict(1, [host, cases, probes, difftest])[0], 'FAIL')
         self.assertEqual(self.verdict(0, [cases, probes, difftest])[0], 'FAIL')  # no host: not the VM's verdict
@@ -2126,6 +2128,18 @@ class IntegratedRun(unittest.TestCase):
         with (self.root / 'run.lock').open() as reader, self.assertRaises(BlockingIOError):
             fcntl.flock(reader, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return self.outcomes.pop(0)
+
+    def test_external_compiler_never_uses_or_publishes_saved_passes(self):
+        self.outcomes = ['pass', 'pass', 'FAIL']
+        args = ['main', '--candidate', sys.executable]
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(args), 0)
+            self.assertEqual(engine.call_args.args[1]['compiler'], sys.executable)
+            self.assertEqual(t.main(args), 0)
+            self.assertEqual(t.main(['full', '--candidate', sys.executable]), 1)
+            self.assertNotIn('reuse', engine.call_args.args[1])
+            self.assertEqual(len({call.args[0] for call in engine.call_args_list}), 3)
+            self.git.assert_not_called()
 
     def test_resumes_the_same_commit_and_saves_a_verdict(self):
         self.outcomes = ['incomplete', 'pass']

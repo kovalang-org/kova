@@ -49,6 +49,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 # ── Routing: which change runs which check ───────────────────────────────────────────────────
 # The single table for fast and the batch engine. A route matches a
@@ -306,7 +307,7 @@ FULL_ONLY = ('incremental', 'check-cache', 'fragment-cache', 'native-accept', 'r
 SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 # The case modes whose main lane runs a fixed set: a route that leaves one to main has the lane add its routed cases.
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
-FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
+FAST_ONLY = ('py-gate', 'units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
              'compiler-receipts', 'command-ratchet', 'seam-fixtures', 'fixture-schema', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
@@ -742,7 +743,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     wants_fuzz = 'value-fuzz' in extra or only == 'value-fuzz'
     core_change = any(re.match(CORE_SOURCE, path) for path in changed.paths)
     core_sections = routed_sections(changed.paths, shared_change=core_change) if only in (None, 'core') else ()
-    suites = python_suites(changed)
+    suites = {'tools/gate': ['--only=py-gate']} if only == 'py-gate' else python_suites(changed)
     selfhost_units = suites.pop('tools/selfhost', [])
     if selfhost_units or only == 'selfhost':
         add('selfhost-units', (selfhost_units or ['--only=selfhost'])[0],
@@ -1535,6 +1536,15 @@ def integrated(args):
                 raise ValueError(f'{sha} is not an ancestor of main and does not change the tooling for {only}')
     root = receipt_root()
     suffix = f'-{only}' if only else '-branch' if args.branch else ''
+    if args.candidate:
+        # Even identical compiler bytes can be paired with different runtime files.
+        # Never resume, borrow or publish a pass for an external install.
+        if not X86_LINUX:
+            raise ValueError('--candidate needs x86-64 Linux')
+        candidate = args.candidate.absolute()
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            raise ValueError(f'not an executable: {candidate}')
+        suffix += '-candidate-' + uuid.uuid4().hex
     directory = root / tier / (sha + suffix)
     ref = f'refs/kova-test/{tier}-green'
     report = directory / 'REPORT.md'
@@ -1549,11 +1559,13 @@ def integrated(args):
             previous = root / tier / base / 'ordinary-cases.jsonl'
             changed = changes(base, worktree=False, end=sha)
             config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
+            if args.candidate:
+                config['compiler'] = str(candidate)
             if config['full'] and not only:
                 config['lane_order'] = batch.timed_lane_order(batch.green_full_receipts(root))
             main = root / 'main' / sha
             # A whole `full` takes the lanes `main` already passed on this commit, planned the same.
-            if tier == 'full' and not (only or args.branch) and (main / 'plan.json').is_file():
+            if tier == 'full' and not (only or args.branch or args.candidate) and (main / 'plan.json').is_file():
                 if reuse := batch.reuse(config, batch.Support.at(sha), main):
                     config['reuse'] = reuse
         return config, changed
@@ -1579,7 +1591,7 @@ def integrated(args):
         config, changed = prepare()
         with detached(sha) as checkout, batch.in_checkout(checkout):
             verdict = batch.execute(directory, config, changed, sha, lock.fileno(), verbose=args.verbose)
-        if verdict == 'pass' and not only and not args.branch:
+        if verdict == 'pass' and not (only or args.branch or args.candidate):
             if left := batch.left_to_others(config, batch.Support.at(sha)):
                 print(f'{ref} not moved: this machine passed its share of {tier}, not {", ".join(left)}')
             else:
@@ -1625,6 +1637,7 @@ def main(argv=None):
         source.add_argument('--at', metavar='SHA', help='commit to check (default: tip of main)')
         source.add_argument('--branch', metavar='REF', help='run every lane on this commit, which need not be on main')
         parser.add_argument('--only', choices=batch.available_lanes(tier), help='run this lane and its prerequisites')
+        parser.add_argument('--candidate', type=Path, metavar='KOVA', help='test this installed kova on x86-64 Linux')
         parser.add_argument('--no-wait', action='store_true', help='exit 75 instead of waiting while another run holds the lock')
     for parser in (fast_parser, main_parser, full_parser):
         parser.add_argument('--dry-run', action='store_true', help='print the plan and why; run no checks')
