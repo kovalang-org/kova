@@ -68,6 +68,28 @@ fn (types: TypeStore).engine_unify(
 }
 
 // zig: calls.zig:applied
+pub fn (c: mut Engine)->engine_applied(
+    params: checked::Run<checked::Type>,
+    bound: checked::Run<?checked::Type>,
+    t: checked::Type,
+) ?checked::Type!BodyError {
+    if params.count == 0 {
+        return t
+    }
+    var args = List<checked::Type>.new()
+    for k, p in c.out.type_run(params) {
+        let b: ?checked::Type = c.rows.bounds.rows[usize(bound.start) + k]
+        if b == null && c.engine_mentions(t, p) {
+            return null
+        }
+        args->push(b ?? p)
+    }
+    let to: checked::Run<checked::Type> = c.out->add_types(args)
+    return try c->engine_types_subst(t, params, to)
+}
+
+// Kept for moves, views and declared operators until they pass the checker.
+// zig: calls.zig:applied
 fn (types: mut TypeStore)->engine_applied(
     params: []checked::Type,
     bound: []?checked::Type,
@@ -96,7 +118,7 @@ fn (c: mut Engine)->engine_as_slice(v: checked::ExprId, expected: checked::Type)
     if t == checked::STRING {
         return c->engine_calls_string_bytes(v, want)
     }
-    if t == checked::ERR || !c.input.types.is_slice(want) || c.input.types.is_slice(t) {
+    if t == checked::ERR || !c.engine_types_is_slice(want) || c.engine_types_is_slice(t) {
         return v
     }
     let array: ?EngineTypesArrayOf = c.engine_array_of(t)
@@ -258,7 +280,8 @@ pub fn (c: mut Engine)->engine_call_through(e: ast::ExprRef) ?checked::Call!Body
             if foreign {
                 return try c->engine_called(e, at, name, t, call.args)
             }
-            if c.engine_types_func_of(t) == null {
+            let f: ?EngineTypesFuncOf = c.engine_types_func_of(t)
+            if f == null {
                 for j in 0..<call.args.len() {
                     let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
                     try c->engine_arg_alone(a)
@@ -287,7 +310,12 @@ pub fn (c: mut Engine)->engine_call_through(e: ast::ExprRef) ?checked::Call!Body
             }
             // The synthetic signature uses the function type's formals and result,
             // and the written callee's name and source from e. It has no type parameters.
-            let sig = EngineSignature.Function{ type: t }
+            let projected: Callee = c.engine_function_signature(name, f)
+            let sig = EngineSignature.ProjectedFunction{
+                projection: u32(c.rows.function_signatures.len()),
+                type: t,
+            }
+            c.rows.function_signatures->push(own projected)
             let bound: checked::Run<?checked::Type> = checked::Run<?checked::Type>{
                 start: u32(c.rows.bounds.rows.len()),
                 count: 0,
@@ -360,23 +388,32 @@ pub fn (c: mut Engine)->engine_bound_by(
 }
 
 // zig: calls.zig:calleeName
-pub fn (c: mut Engine)->engine_callee_name(_: ast::ExprRef, _: checked::Call) String!BodyError {
-    return c->unported("zig:calls.zig:calleeName")
+pub fn (c: mut Engine)->engine_callee_name(e: ast::ExprRef, call: checked::Call) String!BodyError {
+    if call.through != null {
+        let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+        let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+        match kind {
+            ast::ExprKind.Call => return kind.callee.text(c.src).clone()
+            _ => panic("expected a call through a function value")
+        }
+    }
+    let written: ?String = try c->engine_written_callee(call.func, e)
+    if written != null {
+        return written
+    }
+    let sig: EngineSignature = try c->engine_signature_at(call.func)
+    return try c->engine_named(sig)
 }
 
 // zig: calls.zig:callRet
 pub fn (c: mut Engine)->engine_call_ret(call: checked::Call) ?checked::Type!BodyError {
     let v: ?checked::Id<checked::Expr> = call.through
     if v != null {
-        let row: ?TypeRow = c.input.types.at(c.out.expr(v).type)
-        if row == null {
+        let f: ?EngineTypesFuncOf = c.engine_types_func_of(c.out.expr(v).type)
+        if f == null {
             panic("expected a function value")
         }
-        let shape: FuncShape = row.shape()
-        if !shape.ret {
-            return null
-        }
-        return row.args[shape.modes.len()]
+        return f.ret
     }
     let sig: EngineSignature = try c->engine_signature_at(call.func)
     let result: EngineResultType = try c->signature_result(sig)
@@ -385,7 +422,8 @@ pub fn (c: mut Engine)->engine_call_ret(call: checked::Call) ?checked::Type!Body
         return r
     }
     let params: List<checked::Type> = try c->engine_call_parameters(sig)
-    return c.input.types->subst(r, params, c.out.type_run(call.type_args))
+    let from: checked::Run<checked::Type> = c.out->add_types(params)
+    return try c->engine_types_subst(r, from, call.type_args)
 }
 
 // zig: calls.zig:stringBytesCall
@@ -1560,11 +1598,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 declared: EngineGivenParam{ sig: sig, index: u32(j + skip) },
                 type: generic_type,
             }
-            let known: ?checked::Type = c.input.types->engine_applied(
-                c.out.type_run(tps),
-                c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
-                p.type,
-            )
+            let known: ?checked::Type = try c->engine_applied(tps, bound, p.type)
             if known != null {
                 p.type = known
             }
@@ -1836,8 +1870,8 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 ast::ExprKind.Name => c.ctx.callback_ok = takes_func && !owned
                 _ => c.ctx.callback_ok = false
             }
-            let items: bool = owned && c.input.types.is_slice(generic_type)
-            let task_slice: bool = own_x && c.input.types.is_slice(p.type)
+            let items: bool = owned && c.engine_types_is_slice(generic_type)
+            let task_slice: bool = own_x && c.engine_types_is_slice(p.type)
             let value: checked::ExprId
             if known == null {
                 to.none = !ok
@@ -1897,11 +1931,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                         c.rows.bounds->put(bound.start + u32(k), inferred_type)
                     }
                 }
-                let applied: ?checked::Type = c.input.types->engine_applied(
-                    c.out.type_run(tps),
-                    c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
-                    p.type,
-                )
+                let applied: ?checked::Type = try c->engine_applied(tps, bound, p.type)
                 if applied == null {
                     if actual_type != checked::ERR {
                         let expected: EngineTypeText = try c->engine_type_at(p.type, sig, param_at)
@@ -2067,27 +2097,27 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     fix = own suggestion
                 } else if try c->engine_body_for_text(p.type, t) {
                     let x: String = try c->engine_text(arg)
-                    let example: String = try c->engine_in_call(
+                    let example: String = c.engine_call_example(
                         e,
                         arg,
                         "try ${x}->read_all(1024 * 1024, io_request)",
                     )
                     fix = "the body is still on the wire: read it whole, as in `${example}`, through an `io` with a time limit"
                 } else if p.type == checked::TYPE_U8 && boolean {
-                    let example: String = try c->engine_in_call(e, arg, "','")
+                    let example: String = c.engine_call_example(e, arg, "','")
                     fix = "pass a `u8`: a byte, as in `${example}`, or a number from 0 to 255"
                 } else if try c->engine_converts(t, p.type) {
                     let verb: String = try c->engine_convert_verb(arg, "it")
                     let conversion: String = try c->engine_converted(p.type, arg)
-                    let example: String = try c->engine_in_call(e, arg, conversion)
+                    let example: String = c.engine_call_example(e, arg, conversion)
                     fix = "${verb}, as in `${example}`"
                 } else if p.type == checked::BOOL && (t.is_number() || t.is_optional()) {
                     let comparison: String = try c->engine_bool_of(arg, t)
-                    let example: String = try c->engine_in_call(e, arg, comparison)
+                    let example: String = c.engine_call_example(e, arg, comparison)
                     fix = "compare it, as in `${example}`"
                 } else if p.type == checked::TYPE_U8 && t == checked::STRING {
                     let x: String = try c->engine_text(arg)
-                    let example: String = try c->engine_in_call(e, arg, "${x}[i]")
+                    let example: String = c.engine_call_example(e, arg, "${x}[i]")
                     fix = "pass a byte of it, as in `${example}`"
                 } else if p.type.is_number() {
                     let zero: String
@@ -2097,7 +2127,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                         zero = "0"
                     }
                     let target: String = c.engine_tn(p.type)
-                    let example: String = try c->engine_in_call(e, arg, zero)
+                    let example: String = c.engine_call_example(e, arg, zero)
                     fix = "pass ${diag::an(target)}, as in `${example}`; there is no conversion from `${c.engine_tn(t)}`"
                 } else if t.is_int() && try c.engine_is_std_type(p.type, "std::Duration") {
                     let x: String = try c->engine_text(arg)
@@ -2295,7 +2325,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
         let v: checked::Id<checked::Expr> = c.rows.outputs.rows[usize(out.start + view_at)]
         let ws: checked::Run<EnginePath> = try c->engine_within_of_value(arg, v)
         if result_place != checked::ResultPlace.None {
-            let field: ?String = try c->engine_copy_origin(ws)
+            let field: ?String = c.engine_copy_origin_text(ws)
             if field != null {
                 try c->engine_off_alignment_call(e, name, field)
                 return null
@@ -2304,7 +2334,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
         if (
             c.engine_view_type(ret)
             || result_place != checked::ResultPlace.None
-            || (try c->engine_copy_origin(ws)) != null
+            || c.engine_copy_origin_text(ws) != null
         ) {
             c.rows.within->push(EngineEntry<checked::Run<EnginePath>>{ key: e.index, value: ws })
         } else if c.engine_primitive(ret) {
@@ -2611,7 +2641,7 @@ pub fn (c: mut Engine)->engine_own_items(
         if append && object != null {
             fix = "one item is added with `push`: `${c.engine_source(object)}->push(${given})`"
         } else {
-            let fixed: String = try c->engine_in_call(call, arg, "[${given}]")
+            let fixed: String = c.engine_call_example(call, arg, "[${given}]")
             fix = "give it in an array: `${fixed}`"
         }
         let name: String = try c->engine_named(sig)
@@ -2673,7 +2703,7 @@ pub fn (c: mut Engine)->engine_own_items(
         } else if from_list {
             fix = "write `${copy}`, a list of a clone of each item, in place of `${c.engine_source(call)}`"
         } else {
-            let fixed: String = try c->engine_in_call(call, arg, copy)
+            let fixed: String = c.engine_call_example(call, arg, copy)
             fix = "give clones: `${fixed}`"
         }
         let name: String = try c->engine_named(sig)
@@ -2777,8 +2807,14 @@ pub fn (c: mut Engine)->engine_borrowed_arg(
 }
 
 // zig: calls.zig:borrowFixKind
-pub fn (c: mut Engine)->engine_borrow_fix_kind(_: String) ?EngineBorrowFix!BodyError {
-    return c->unported("zig:calls.zig:borrowFixKind")
+fn engine_borrow_fix_kind(code: String) ?EngineBorrowFix {
+    if parser::is_one_of(code, ["move-parameter", "move-field"]) {
+        return EngineBorrowFix.Move
+    }
+    if code == "view-store" {
+        return EngineBorrowFix.View
+    }
+    return null
 }
 
 // zig: calls.zig:letBorrow
@@ -2822,7 +2858,7 @@ pub fn (c: mut Engine)->engine_let_borrow(i: u32, l: ast::Local, errors_at: usiz
     var found = List<usize>.new()
     var has_move = false
     for k in errors_at..<c.diags.items.len() {
-        let kind: ?EngineBorrowFix = try c->engine_borrow_fix_kind(c.diags.items[k].name.clone())
+        let kind: ?EngineBorrowFix = engine_borrow_fix_kind(c.diags.items[k].name)
         if kind == null {
             continue
         }
@@ -3020,11 +3056,11 @@ pub fn (c: Engine).engine_parts_borrowable(arg: ast::ExprRef, param: checked::Ty
     } else {
         t = param
     }
-    match c.file.arena.expr(arg.strip_parens(c.file.arena)).kind {
+    match c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind {
         ast::ExprKind.StructLit => return true
         ast::ExprKind.ArrayLit => {
             return (
-                c.input.types.is_slice(t)
+                c.engine_types_is_slice(t)
                 || c.engine_array_of(t) != null
                 || try c.engine_is_param(t)
             )
@@ -3144,7 +3180,7 @@ pub fn (c: mut Engine)->engine_valueless_met(
         let what = "`${shown}`, a C struct reached only through a pointer here, with no value of its own"
         let fix: String
         if use == EngineCallUse.Value {
-            let t: checked::Type = try c->engine_valueless_subst(behind, params, args)
+            let t: checked::Type = try c->engine_types_subst(behind, params, args)
             fix = "declare a function that uses `${c.engine_tn(t)}` directly instead of a type parameter, and pass its name here"
         } else {
             let pointer: String = own record.pointer_shown ?? "?Ptr<${shown}>"
@@ -3156,14 +3192,6 @@ pub fn (c: mut Engine)->engine_valueless_met(
         return false
     }
     return true
-}
-
-fn (c: mut Engine)->engine_valueless_subst(
-    _: checked::Type,
-    _: checked::Run<checked::Type>,
-    _: checked::Run<checked::Type>,
-) checked::Type!BodyError {
-    return c->unported("zig:types.zig:subst")
 }
 
 // zig: calls.zig:pointerTo
@@ -3385,8 +3413,34 @@ pub fn (c: mut Engine)->engine_constraints_met(
 }
 
 // zig: calls.zig:headerFix
-pub fn (c: mut Engine)->engine_header_fix(_: checked::Type, _: String) ?String!BodyError {
-    return c->unported("zig:calls.zig:headerFix")
+pub fn (c: mut Engine)->engine_header_fix(a: checked::Type, iface: String) ?String!BodyError {
+    // A default has no signature; tests and anonymous functions have no receiver.
+    if c.ctx.header == null || c.input.fact_key.test_ || c.ctx.anon {
+        return null
+    }
+    let sig: SignatureRow = try c->signature_declaration(EngineSignature.Current)
+    let owner: ?u32 = sig.attached_to()
+    if owner == null {
+        return null
+    }
+    let params: []checked::Type = sig.callee.type_params[0..<usize(sig.owner_type_params)]
+    if !params.contains(a) {
+        return null
+    }
+    var head = ""
+    for k, p in params {
+        if k == 0 {
+            head->append("<")
+        } else {
+            head->append(", ")
+        }
+        head->append(c.engine_tn(p))
+        if p == a {
+            head->append(": ${iface}")
+        }
+    }
+    let of: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: owner })
+    return "constrain `${c.engine_tn(a)}` by it on this function's header, `${of}${head}>`, as each function of a type states what its own body needs"
 }
 
 // zig: calls.zig:typeArgIs
@@ -3502,7 +3556,7 @@ pub fn (c: mut Engine)->engine_method_call(e: ast::ExprRef) ?EngineMethod!BodyEr
         var append = false
         if borrowing != null && args.len() == 1 {
             let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
-            match c.file.arena.expr(arg.strip_parens(c.file.arena)).kind {
+            match c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind {
                 ast::ExprKind.Interp => {
                     let builtin: ?u32 = try c->engine_find_builtin(checked::STRING, "append")
                     let sig: ?Callee = c.signature_callee(t.func)
@@ -4695,14 +4749,8 @@ pub fn (c: mut Engine)->engine_value_call(
     let param = "`${current.types.params[0].name}`"
     let short: String = current.short.clone()
     let formal: checked::Type = current.types.params[0].type
-    let want: checked::Type = (
-        c.input.types->engine_applied(
-            decl.params,
-            c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
-            formal,
-        )
-        ?? checked::ERR
-    )
+    let params: checked::Run<checked::Type> = c.out->add_types(decl.params)
+    let want: checked::Type = (try c->engine_applied(params, bound, formal)) ?? checked::ERR
     let name: String = try c->engine_named(sig)
     let how = EngineHow{
         arrow: true,
@@ -4803,8 +4851,8 @@ pub fn (c: mut Engine)->engine_other_module(name: String, what: EngineLookup) ?u
     for k in 0..<c.input.modules.paths.len() {
         let m = u32(k)
         if (
-            try c->engine_lookup_std_only(m)
-            || try c->engine_lookup_of_file() == m
+            c.input.modules.std_only(m)
+            || c.input.modules.of_file(c.src) == m
             || !try c->engine_lookup_can_import(m)
         ) {
             continue
@@ -4839,7 +4887,7 @@ pub fn (c: mut Engine)->engine_other_module(name: String, what: EngineLookup) ?u
                 }
             }
         }
-        if try c->engine_lookup_imported(m) {
+        if c.engine_imported(m) {
             return m
         }
         if found == null {
@@ -4849,20 +4897,8 @@ pub fn (c: mut Engine)->engine_other_module(name: String, what: EngineLookup) ?u
     return found
 }
 
-fn (c: mut Engine)->engine_lookup_std_only(_: u32) bool!BodyError {
-    return c->unported("zig:tables.zig:Modules.stdOnly")
-}
-
-fn (c: mut Engine)->engine_lookup_of_file() ?u32!BodyError {
-    return c->unported("zig:tables.zig:Modules.ofFile")
-}
-
 fn (c: mut Engine)->engine_lookup_can_import(_: u32) bool!BodyError {
     return c->unported("zig:declarations.zig:canImport")
-}
-
-fn (c: mut Engine)->engine_lookup_imported(_: u32) bool!BodyError {
-    return c->unported("zig:tables.zig:FileScope.imported")
 }
 
 // zig: calls.zig:similarFunction
@@ -5763,8 +5799,32 @@ pub fn (c: mut Engine)->engine_move_items(_: ast::ExprRef) ?checked::Stmt!BodyEr
 }
 
 // zig: calls.zig:typePath
-pub fn (c: mut Engine)->engine_type_path(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:calls.zig:typePath")
+pub fn (c: mut Engine)->engine_type_path(e: ast::ExprRef) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            for i in 0..<call.args.len() {
+                let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                try c->engine_arg_alone(arg)
+            }
+            let module: String = call.module.text(c.src).clone()
+            let name: String = call.name.text(c.src).clone()
+            let message = "`::` follows a module, and `${module}` is a type: `.` follows a type"
+            let at: u32 = call.name.start - 2
+            if try c->engine_type_has_function(module, name) {
+                let fixed = "${module}.${c.src.text[usize(call.name.start)..<usize(node.end)]}"
+                return try c->engine_report_edit(
+                    at,
+                    "type-path",
+                    own message,
+                    EngineEdit.of(node, own fixed),
+                )
+            }
+            c->engine_report(at, "type-path", own message, "write `${module}.${name}(…)`")
+        }
+        _ => panic("expected a path call")
+    }
 }
 
 // zig: calls.zig:pathModule
@@ -6130,12 +6190,93 @@ pub fn (c: mut Engine)->engine_swapped_print(
 
 // zig: calls.zig:memFix
 pub fn (c: mut Engine)->engine_mem_fix(
-    _: ast::ExprRef,
-    _: String,
-    _: checked::Run<checked::Text>,
-    _: checked::Type,
+    e: ast::ExprRef,
+    name: String,
+    args: checked::Run<checked::Text>,
+    first: checked::Type,
 ) ?EngineFix!BodyError {
-    return c->unported("zig:calls.zig:memFix")
+    let m: ?u32 = c.input.modules.engine_modules_find("std::mem")
+    if m == null {
+        panic("expected std::mem")
+    }
+    let import_it: String = c.engine_import_it(m)
+    var vars = List<diag::Piece>.new()
+    var note = ""
+    var exact = true
+    for k, arg in c.out.text_run(args) {
+        if k >= 2 || (k == 1 && name != "swap") {
+            break
+        }
+        let x = String.over(c.out.text(arg))
+        let i: ?u32 = c.engine_find_local(x)
+        if i == null {
+            continue
+        }
+        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+        if l.caller_param() && !l.mutable {
+            exact = false
+            note->append(
+                ", with `${x}` taken as `mut`, `${x}: mut ${c.engine_tn(l.type)}`, which its callers pass with `mut`",
+            )
+            continue
+        }
+        if (
+            l.mutable
+            || l.caller_param()
+            || l.start < 4
+            || c.src.text[usize(l.start - 4)..<usize(l.start)] != "let "
+            || c.engine_types_is_slice(l.type)
+        ) {
+            continue
+        }
+        vars->push(diag::Piece{ start: l.start - 4, end: l.start - 1, text: "var", .. })
+        note->append(", and declare `${x}` with `var`")
+    }
+    let code: String
+    if name == "swap" {
+        if args.count != 2 {
+            return EngineFix{ text: "write `mem::swap(mut a, mut b)`${import_it}", .. }
+        }
+        let a = String.over(c.out.text(c.out.text_run(args)[0]))
+        let b = String.over(c.out.text(c.out.text_run(args)[1]))
+        code = "mem::swap(mut ${a}, mut ${b})"
+    } else if name == "replace" || name == "exchange" {
+        if args.count != 2 {
+            return EngineFix{ text: "write `mem::replace(mut slot, new)`${import_it}", .. }
+        }
+        let a = String.over(c.out.text(c.out.text_run(args)[0]))
+        let b = String.over(c.out.text(c.out.text_run(args)[1]))
+        code = "mem::replace(mut ${a}, ${b})"
+    } else if name == "take" {
+        let slot: String
+        if args.count == 1 {
+            slot = String.over(c.out.text(c.out.text_run(args)[0])).clone()
+        } else {
+            slot = "slot"
+        }
+        let v: ?String = try c->engine_leave_value(first)
+        if v == null {
+            return EngineFix{
+                text: "write `mem::replace(mut ${slot}, …)`, with a value to leave in its place${import_it}",
+                ..
+            }
+        }
+        code = "mem::replace(mut ${slot}, ${v})"
+        note = ", which leaves `${v}` in its place${note}"
+    } else {
+        return null
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own code,
+        import_: "std::mem",
+        note: own note,
+        also: own vars,
+        ..
+    }
+    return try c->engine_fix_if(exact, own edit)
 }
 
 // zig: calls.zig:argsAlone
@@ -6174,17 +6315,69 @@ pub fn (c: mut Engine)->engine_calls_args_alone(
 
 // zig: calls.zig:placeLevels
 pub fn (c: mut Engine)->engine_place_levels(
-    _: checked::ExprId,
+    v: checked::ExprId,
 ) checked::Run<checked::Type>!BodyError {
-    return c->unported("zig:calls.zig:placeLevels")
+    var steps = List<checked::PathStep>.new()
+    var base: checked::ExprId = v
+    var trailing: usize = 0
+    var outer = true
+    for {
+        let k: checked::ExprKind = c.out.expr(base).kind
+        match k {
+            checked::ExprKind.Payload => {
+                steps->push(checked::PathStep.Payload)
+                if outer {
+                    trailing += 1
+                }
+                base = k.operand
+            }
+            checked::ExprKind.Field => {
+                steps->push(engine_field_step(k.arm, k.index))
+                outer = false
+                base = k.object
+            }
+            checked::ExprKind.ListIndex => {
+                steps->push(checked::PathStep.Item{ at: k.at })
+                outer = false
+                base = k.object
+            }
+            _ => break
+        }
+    }
+    var out = List<checked::Type>.new()
+    out->push(c.out.expr(v).type)
+    let root: checked::ExprKind = c.out.expr(base).kind
+    match root {
+        checked::ExprKind.Local => {
+            steps->reverse()
+            for i in 0..<trailing {
+                out->push(try c->engine_unnarrowed(steps, root.local, steps.len() - i - 1))
+            }
+        }
+        _ => {}
+    }
+    return c.out->add_types(out)
 }
 
 // zig: calls.zig:untyped
-pub fn (c: mut Engine)->engine_untyped(_: ast::ExprRef, _: String) !BodyError {
-    return c->unported("zig:calls.zig:untyped")
+pub fn (c: mut Engine)->engine_untyped(e: ast::ExprRef, fix: String) !BodyError {
+    let at: u32 = c.file.arena.expr(e).start
+    let k: ?ast::Ref<ast::FromC> = parser::from_c(e, c.file.arena)
+    if k != null {
+        let message: String = c.engine_untyped_c_message(k)
+        let hint = "${fix} (C's type is `${c.file.arena.from_c.get(k).c_type}`)"
+        c->engine_report(at, "untyped-literal", own message, own hint)
+        return
+    }
+    c->engine_report(at, "untyped-literal", "a number literal needs a type here", fix.clone())
 }
 
 // zig: calls.zig:untypedC
+pub fn (c: Engine).engine_untyped_c_message(k: ast::Ref<ast::FromC>) String {
+    let name: String = c.file.arena.from_c.get(k).name
+    return "`c::${name}` is a number from `c.h` and takes its type from where it stands; nothing here gives one"
+}
+
 pub fn (c: mut Engine)->engine_untyped_c(_: ast::Ref<ast::FromC>) String!BodyError {
     return c->unported("zig:calls.zig:untypedC")
 }

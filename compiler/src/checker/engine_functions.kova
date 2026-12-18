@@ -517,10 +517,56 @@ pub fn (c: mut Engine)->engine_concrete_parameter_fix(
 
 // zig: functions.zig:callbackInterfaceFix
 pub fn (c: mut Engine)->engine_callback_interface_fix(
-    _: checked::ExprId,
-    _: checked::Type,
+    value: checked::ExprId,
+    wanted: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:functions.zig:callbackInterfaceFix")
+    let kind: checked::ExprKind = c.out.expr(value).kind
+    let func: u32
+    match kind {
+        checked::ExprKind.Func => func = kind.func
+        _ => return null
+    }
+    let from: ?EngineTypesFuncOf = c.engine_types_func_of(c.out.expr(value).type)
+    if from == null {
+        return null
+    }
+    let to: ?EngineTypesFuncOf
+    if wanted.is_optional() {
+        to = c.engine_types_func_of(wanted.item())
+    } else {
+        to = c.engine_types_func_of(wanted)
+    }
+    if to == null || from.ret != to.ret || from.count != to.count {
+        return null
+    }
+    let a: ?FuncShape = c.input.types.row(from.index).func
+    let b: ?FuncShape = c.input.types.row(to.index).func
+    if a == null || b == null {
+        panic("expected function types")
+    }
+    for i, mode in a.modes {
+        if mode != b.modes[i] {
+            return null
+        }
+    }
+    var mismatch: ?usize = null
+    for k in 0..<from.count {
+        let given: checked::Type = c.input.types.row(from.index).args[k]
+        let expected: checked::Type = c.input.types.row(to.index).args[k]
+        if given == expected {
+            continue
+        }
+        if mismatch != null || !try c->engine_concrete_for(given, expected) {
+            return null
+        }
+        mismatch = k
+    }
+    if mismatch == null {
+        return null
+    }
+    let sig: EngineSignature = try c->engine_signature_at(func)
+    let concrete: checked::Type = c.input.types.row(to.index).args[mismatch]
+    return try c->engine_concrete_parameter_fix(sig, mismatch, concrete)
 }
 
 // zig: functions.zig:matchType
@@ -772,7 +818,7 @@ pub fn (c: mut Engine)->engine_anon_header(a: ast::Anon, f: EngineTypesFuncOf) S
         if k > 0 {
             out->append(", ")
         }
-        let word: String = try c->engine_header_mode_word(mode)
+        let word: String = mode.engine_mode_word()
         out->append("${name}: ${word}${c.engine_tn(pt)}")
     }
     out->append(")")
@@ -781,10 +827,6 @@ pub fn (c: mut Engine)->engine_anon_header(a: ast::Anon, f: EngineTypesFuncOf) S
         out->append(" ${c.engine_tn(ret)}")
     }
     return out
-}
-
-fn (c: mut Engine)->engine_header_mode_word(_: ParamMode) String!BodyError {
-    return c->unported("zig:tables.zig:modeWord")
 }
 
 // zig: functions.zig:paramName
@@ -808,14 +850,118 @@ pub fn (c: mut Engine)->engine_amend_anon_fix(
 
 // zig: functions.zig:headerDiffers
 pub fn (c: mut Engine)->engine_header_differs(
-    _: ast::Anon,
-    _: EngineTypesFuncOf,
-    _: checked::Type,
-    _: String,
-    _: String,
-    _: String,
+    a: ast::Anon,
+    f: EngineTypesFuncOf,
+    t: checked::Type,
+    callee: String,
+    param: String,
+    header: String,
 ) bool!BodyError {
-    return c->unported("zig:functions.zig:headerDiffers")
+    let fix = "write `${header} { … }`"
+    let takes = "`${callee}` takes `${c.engine_tn(t)}` for ${param}"
+    if a.params.len() != f.count {
+        var at: u32 = a.body.start
+        if a.params.len() > f.count {
+            at = c.file.arena.anon_params.get(a.params)[f.count].name.start
+        }
+        let plural: String
+        if f.count == 1 {
+            plural = ""
+        } else {
+            plural = "s"
+        }
+        c->engine_report(
+            at,
+            "anonymous-header",
+            "${takes}, a function of ${f.count} value${plural}, and this anonymous function takes ${a.params.len()}",
+            own fix,
+        )
+        return true
+    }
+    for i in 0..<f.count {
+        let q: ast::Param = c.file.arena.anon_params.get(a.params)[i]
+        let pt: checked::Type = c.input.types.row(f.index).args[i]
+        let shape: ?FuncShape = c.input.types.row(f.index).func
+        if shape == null {
+            panic("expected a function type")
+        }
+        let m: ParamMode = shape.modes[i]
+        let written: checked::Type = try c->engine_resolve_type(q.type_name)
+        if written == checked::ERR {
+            return true
+        }
+        let mode: ParamMode
+        let at: u32
+        if q.mode != null {
+            at = q.mode.start
+            if q.mode.kind == ast::ModeKind.Mut {
+                mode = ParamMode.Mut
+            } else {
+                mode = ParamMode.Own
+            }
+        } else {
+            mode = ParamMode.Borrow
+            at = q.type_name.start
+        }
+        if written != pt {
+            c->engine_report(
+                q.type_name.start,
+                "anonymous-header",
+                "${takes}, whose parameter ${i + 1} is ${diag::an(c.engine_tn(pt))}, and this anonymous function's `${q.name.text(c.src)}` is ${diag::an(c.engine_tn(written))}",
+                own fix,
+            )
+            return true
+        }
+        if mode != m {
+            let expected: String = try c->engine_header_mode_said(m)
+            let actual: String = try c->engine_header_mode_said(mode)
+            c->engine_report(
+                at,
+                "anonymous-header",
+                "${takes}, which takes its parameter ${i + 1} ${expected}, and this anonymous function takes `${q.name.text(c.src)}` ${actual}",
+                own fix,
+            )
+            return true
+        }
+    }
+    let ret: ?checked::Type
+    let at: u32
+    if a.ret != null {
+        at = a.ret.start
+        ret = try c->engine_resolve_type(a.ret)
+    } else {
+        ret = null
+        at = a.body.start
+    }
+    if ret == checked::ERR {
+        return true
+    }
+    if ret != f.ret {
+        let gives: String
+        if f.ret != null {
+            gives = "returns ${diag::an(c.engine_tn(f.ret))}"
+        } else {
+            gives = "returns nothing"
+        }
+        let this: String
+        if ret != null {
+            this = "returns ${diag::an(c.engine_tn(ret))}"
+        } else {
+            this = "returns nothing"
+        }
+        c->engine_report(
+            at,
+            "anonymous-header",
+            "${takes}, which ${gives}, and this anonymous function ${this}",
+            own fix,
+        )
+        return true
+    }
+    return false
+}
+
+fn (c: mut Engine)->engine_header_mode_said(_: ParamMode) String!BodyError {
+    return c->unported("zig:tables.zig:modeSaid")
 }
 
 // zig: functions.zig:passesOn
