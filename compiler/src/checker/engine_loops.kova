@@ -16,14 +16,14 @@ pub fn (c: mut Engine)->engine_literal_loop_hold(
 // zig: loops.zig:literalValue
 pub fn (c: Engine).engine_literal_value(e: ast::ExprRef) ?checked::Int128 {
     let arena: ast::Arena = c.file.arena
-    var inner: ast::ExprRef = e.strip_parens(arena)
+    var inner: ast::ExprRef = parser::strip_parens(e, arena)
     let kind: ast::ExprKind = arena.expr(inner).kind
     match kind {
         ast::ExprKind.Call => {
             if checked::Type.from_name(kind.callee.text(c.src)) == null || kind.args.len() != 1 {
                 return null
             }
-            inner = arena.operands.get(kind.args)[0].strip_parens(arena)
+            inner = parser::strip_parens(arena.operands.get(kind.args)[0], arena)
         }
         _ => {}
     }
@@ -315,11 +315,58 @@ pub fn (c: mut Engine)->engine_later_breaks(
 
 // zig: loops.zig:pullValue
 pub fn (c: mut Engine)->engine_pull_value(
-    _: ast::Local,
-    _: ast::ExprRef,
-    _: checked::Type,
+    l: ast::Local,
+    lv: ast::ExprRef,
+    t: checked::Type,
 ) checked::Type!BodyError {
-    return c->unported("zig:loops.zig:pullValue")
+    if t == checked::ERR || (t.is_optional() && !t.is_union()) {
+        return t
+    }
+    let x: String = l.name.text(c.src).clone()
+    let v: String = try c->engine_text(lv)
+    let loop: String = "`for let` loops until its value is null"
+    let node: ast::Expr = c.file.arena.expr(lv)
+    if t.is_union() && t.union_value().is_optional() {
+        let out = "write the loop out, `for {` with `let ${x} = ${v}` first in its body, then its error tested, `if ${x}.error != null { … }`, then `if ${x} == null { break }`"
+        let message = "`${v}` is ${diag::an(c.engine_tn(t))}, whose error is tested before its null, and ${loop}"
+        if try c->engine_try_applies(t) {
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "try ${v}",
+                lead: "pass its error up: write ",
+                note: "; or, to handle it here, ${out}",
+                ..
+            }
+            try c->engine_report_edit(node.start, "pull-value", own message, own edit)
+        } else {
+            c->engine_report(node.start, "pull-value", own message, own out)
+        }
+        return checked::ERR
+    }
+    let message = "`${v}` is ${diag::an(c.engine_tn(t))}, which is never null, and ${loop}"
+    var end = usize(l.start)
+    for end > 0 && c.src.text[end - 1] == ' ' {
+        end -= 1
+    }
+    if t == checked::BOOL && c.src.text[..<end].ends_with("for") {
+        let edit = EngineEdit{
+            start: u32(end - 3),
+            end: node.end,
+            text: "for ${v}",
+            lead: "to loop while it holds, write ",
+            ..
+        }
+        try c->engine_report_edit(node.start, "pull-value", own message, own edit)
+    } else {
+        c->engine_report(
+            node.start,
+            "pull-value",
+            own message,
+            "to loop while a condition holds, write `for cond {`; to work a value out each pass, `for {` with `let ${x} = ${v}` in its body, and `break` where the loop ends",
+        )
+    }
+    return checked::ERR
 }
 
 // zig: loops.zig:pullLoop
@@ -363,7 +410,9 @@ pub fn (c: mut Engine)->engine_pull_loop(f: ast::For, scope: usize) !BodyError {
         ast::Stmt.Break => {}
         _ => return
     }
-    let cond: ast::ExprKind = c.file.arena.expr(branch.cond.strip_parens(c.file.arena)).kind
+    let cond: ast::ExprKind = (
+        c.file.arena.expr(parser::strip_parens(branch.cond, c.file.arena)).kind
+    )
     let name: String = l.name.text(c.src)
     match cond {
         ast::ExprKind.Binary => {
@@ -590,7 +639,9 @@ fn (c: mut Engine)->engine_for_scoped(f: ast::For, scope: usize) checked::Stmt!B
         }
         ast::ForHeader.Cond => {
             let cond: ast::ExprRef = f.header.value
-            let inner: ast::ExprKind = c.file.arena.expr(cond.strip_parens(c.file.arena)).kind
+            let inner: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(cond, c.file.arena)).kind
+            )
             match inner {
                 ast::ExprKind.Bool => {
                     if inner.value {
@@ -1137,7 +1188,7 @@ pub fn (c: mut Engine)->engine_reverse_habit(
             expr.start,
             "reverse-loop",
             "walk a run backwards with `.reversed()`",
-            EngineEdit.of(expr, own text),
+            EngineEdit{ start: expr.start, end: expr.end, text: own text, .. },
         )
     }
     let name = ast::Name{ start: expr.start, spelling: c.src->synthesize_spelling("reversed") }
@@ -1168,10 +1219,10 @@ pub fn (c: mut Engine)->engine_each(
             x.mut_ = c.file.arena.expr(x.items).start
         }
     }
-    let original: ast::ExprRef = x.items.strip_parens(c.file.arena)
+    let original: ast::ExprRef = parser::strip_parens(x.items, c.file.arena)
     let replacement: ?ast::ExprRef = try c->engine_reverse_habit(original, x.go_range == null)
     x.items = replacement ?? x.items
-    let header: ast::ExprRef = x.items.strip_parens(c.file.arena)
+    let header: ast::ExprRef = parser::strip_parens(x.items, c.file.arena)
     let outer: ?EngineLoopForm = c.ctx.form
     let kind: ast::ExprKind = c.file.arena.expr(header).kind
     var form_call: bool = false
@@ -1321,7 +1372,7 @@ fn (c: mut Engine)->each_scoped(
         list_e = x.items
         loc_at = c.file.arena.expr(x.items).start
     }
-    var place_e: ast::ExprRef = list_e.strip_parens(c.file.arena)
+    var place_e: ast::ExprRef = parser::strip_parens(list_e, c.file.arena)
     let literal: bool
     match c.file.arena.expr(place_e).kind {
         ast::ExprKind.ArrayLit => literal = x.mut_ == null
@@ -1330,7 +1381,7 @@ fn (c: mut Engine)->each_scoped(
     for {
         let k: ast::ExprKind = c.file.arena.expr(place_e).kind
         match k {
-            ast::ExprKind.Slice => place_e = k.object.strip_parens(c.file.arena)
+            ast::ExprKind.Slice => place_e = parser::strip_parens(k.object, c.file.arena)
             _ => break
         }
     }
@@ -1338,21 +1389,11 @@ fn (c: mut Engine)->each_scoped(
     let list: checked::ExprId = try c->engine_array_slice(first)
     let text: String = c.engine_source(header)
     let ty: checked::Type = c.out.expr(list).type
-    var found: ?RunItems = null
+    let found: ?EngineTypesListOf
     if ty != checked::ERR {
-        let named: ?u32 = ty.named_index()
-        if named != null {
-            let row: TypeRow = c.input.types.row(named)
-            let fields: ?checked::ListFields = c.input.types.list_fields(row, false)
-            if fields != null {
-                let elem: ?checked::Type = c.input.types.pointee(
-                    row.fields[usize(fields.items)].type,
-                )
-                if elem != null {
-                    found = RunItems{ item: elem, items: fields.items, count: fields.count }
-                }
-            }
-        }
+        found = c.engine_types_list_of(ty)
+    } else {
+        found = null
     }
     let invalid: bool = ty != checked::ERR && found == null
     let map_loop: bool = invalid && (try c->engine_map_of(ty)) != null
@@ -1627,7 +1668,7 @@ pub fn (c: mut Engine)->engine_iterate(
     first: checked::ExprId,
     br: checked::Id<EngineBranches>,
 ) ?checked::Stmt!BodyError {
-    let header: ast::ExprRef = x.items.strip_parens(c.file.arena)
+    let header: ast::ExprRef = parser::strip_parens(x.items, c.file.arena)
     let header_node: ast::Expr = c.file.arena.expr(header)
     let first_type: checked::Type = c.out.expr(first).type
     let kind: checked::ExprKind = c.out.expr(first).kind

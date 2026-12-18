@@ -1,27 +1,367 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
 
 // zig: go_forms.zig:ret
-pub fn (c: mut Engine)->engine_ret(_: ast::Ref<ast::Stmt>) !BodyError {
-    return c->unported("zig:go_forms.zig:ret")
+pub fn (c: mut Engine)->engine_ret(ref: ast::Ref<ast::Stmt>) !BodyError {
+    let stmt: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+    let r: ast::Return
+    match stmt {
+        ast::Stmt.Ret => r = stmt.value.clone()
+        _ => panic("expected a return statement")
+    }
+    let first: ?ast::ExprRef = r.value
+    if first == null {
+        panic("missing first return value")
+    }
+    let last: ast::ExprRef = r.go_more[r.go_more.len() - 1]
+    let two: bool = r.go_more.len() == 1
+    var types = List<checked::Type>.new()
+    for i in 0..<(r.go_more.len() + 1) {
+        let v: ast::ExprRef
+        if i == 0 {
+            v = first
+        } else {
+            v = r.go_more[i - 1]
+        }
+        if c.engine_is_nil(v) {
+            types->push(checked::ERR)
+            continue
+        }
+        match c.file.arena.expr(v).kind {
+            ast::ExprKind.Bool => {
+                types->push(checked::ERR)
+                continue
+            }
+            _ => {}
+        }
+        let want: ?checked::Type
+        if parser::needs_context(v, c.file.arena) {
+            want = checked::ERR
+        } else {
+            want = null
+        }
+        let id: checked::ExprId = try c->engine_expr_any(v, want)
+        types->push(c.out.expr(id).type)
+    }
+    let at: u32 = c.file.arena.expr(first).start
+    let lead = "a `return` gives one value"
+    if c.input.fact_key.test_ && !c.ctx.anon {
+        c->engine_report(
+            at,
+            "multi-return",
+            "${lead}, and a test returns none",
+            "write `return` alone, which ends the test as a pass",
+        )
+        return
+    }
+    let sig = EngineSignature.Current
+    let fn_name: String = try c->engine_named(sig)
+    // Only a return can carry go_more. In an iterator it returns no item.
+    let result: ?checked::Type
+    if c.ctx.iter_sig == null {
+        result = c.input.result
+    } else {
+        result = null
+    }
+    if result == null {
+        c->engine_report(
+            at,
+            "multi-return",
+            "${lead}, and `${fn_name}` returns none",
+            "write `return` alone",
+        )
+        return
+    }
+    let returns = "${lead}, and `${fn_name}` returns ${diag::an(c.engine_tn(result))}"
+    let end: u32 = c.file.arena.expr(last).end
+    if result.is_union() && two {
+        let holds = "${returns}, which holds a `${c.engine_tn(result.union_value())}` or an error"
+        if c.engine_is_nil(last) {
+            let edit = EngineEdit{
+                start: r.start,
+                end: end,
+                text: "return ${c.engine_source(first)}",
+                fragment: true,
+                ..
+            }
+            try c->engine_report_edit(
+                at,
+                "multi-return",
+                "${holds}: Go's `nil` error is the value alone",
+                own edit,
+            )
+            return
+        }
+        let t: checked::Type = types[1]
+        if t != checked::ERR && t == result.union_error() {
+            let edit = EngineEdit{
+                start: r.start,
+                end: end,
+                text: "return ${c.engine_source(last)}",
+                fragment: true,
+                ..
+            }
+            try c->engine_report_edit(
+                at,
+                "multi-return",
+                "${holds}: a failure returns the error alone",
+                own edit,
+            )
+            return
+        }
+        let err: String = c.engine_tn(result.union_error())
+        let variant: String = c.engine_first_variant(result.union_error()) ?? "Variant"
+        c->engine_report(
+            at,
+            "multi-return",
+            "${holds}: a failure returns the error alone, a variant of `${err}`, and a success the value alone",
+            "return the error, as in `return ${err}.${variant}`; or the value, `return ${c.engine_source(first)}`",
+        )
+        return
+    }
+    if result.is_optional() && two {
+        let k: ast::ExprKind = c.file.arena.expr(last).kind
+        match k {
+            ast::ExprKind.Bool => {
+                let holds = "${returns}, which holds a `${c.engine_tn(result.item())}` or null"
+                if k.value {
+                    let text: String = c.engine_source(first)
+                    let edit = EngineEdit{
+                        start: r.start,
+                        end: end,
+                        text: "return ${text}",
+                        fragment: true,
+                        ..
+                    }
+                    try c->engine_report_edit(
+                        at,
+                        "multi-return",
+                        "${holds}: Go's `${text}, true` is the value alone",
+                        own edit,
+                    )
+                } else {
+                    let edit = EngineEdit{
+                        start: r.start,
+                        end: end,
+                        text: "return null",
+                        fragment: true,
+                        ..
+                    }
+                    try c->engine_report_edit(
+                        at,
+                        "multi-return",
+                        "${holds}: Go's `false` is `null`",
+                        own edit,
+                    )
+                }
+                return
+            }
+            _ => {}
+        }
+        if types[1] == checked::BOOL {
+            let ok: String = c.engine_source(last)
+            let value: String = c.engine_source(first)
+            c->engine_report(
+                at,
+                "multi-return",
+                "${returns}, which holds a `${c.engine_tn(result.item())}` or null: Go's `${value}, ${ok}` is the value where `${ok}` is true, and null where not",
+                "write `if ${ok} { return ${value} }`, then `return null`, on lines of their own",
+            )
+            return
+        }
+    }
+    let slot: ?u32 = result.named_index()
+    if slot != null {
+        let info: TypeRow = c.input.types.row(slot)
+        if info.variants == null && !info.param && info.fields.len() == r.go_more.len() + 1 {
+            var literal = "${c.engine_tn(result)}{ "
+            for i, f in info.fields {
+                let v: ast::ExprRef
+                if i == 0 {
+                    v = first
+                } else {
+                    v = r.go_more[i - 1]
+                    literal->append(", ")
+                }
+                literal->append("${f.name}: ${c.engine_source(v)}")
+            }
+            literal->append(" }")
+            let count: usize = info.fields.len()
+            c->engine_report(
+                at,
+                "multi-return",
+                "${returns}, a struct of ${count} fields",
+                "return the struct, as in `return ${literal}`",
+            )
+            return
+        }
+    }
+    let head: String = try c->engine_head(sig)
+    c->engine_report(
+        at,
+        "multi-return",
+        "${returns}, one value",
+        "return one value; to give ${r.go_more.len() + 1}, declare a struct of them and return it, as in `return Pair{ a: x, b: y }`, with `${head}(…) Pair {`",
+    )
 }
 
 // zig: go_forms.zig:assign
-pub fn (c: mut Engine)->engine_assign(_: ast::Assign, _: ast::Ref<ast::GoMore>) !BodyError {
-    return c->unported("zig:go_forms.zig:assign")
+pub fn (c: mut Engine)->engine_assign(a: ast::Assign, ref: ast::Ref<ast::GoMore>) !BodyError {
+    let more: ast::GoMore = c.file.arena.go_more.get(ref).clone()
+    var texts = List<String>.new()
+    var first_type: checked::Type = checked::ERR
+    for i in 0..<(more.targets.len() + 1) {
+        let t: ast::ExprRef
+        if i == 0 {
+            t = a.target
+        } else {
+            t = more.targets[i - 1]
+        }
+        let v: checked::ExprId = try c->engine_expr_any(t, null)
+        if i == 0 {
+            first_type = c.out.expr(v).type
+        }
+        texts->push(c.engine_source(t))
+    }
+    for i in 0..<(more.values.len() + 1) {
+        let v: ast::ExprRef
+        if i == 0 {
+            v = a.value
+        } else {
+            v = more.values[i - 1]
+        }
+        let want: ?checked::Type
+        if parser::needs_context(v, c.file.arena) {
+            want = checked::ERR
+        } else {
+            want = null
+        }
+        try c->engine_expr_any(v, want)
+    }
+    let message = "there is no assignment of several values: an assignment changes one place"
+    if more.targets.len() == 1 && more.values.len() == 1 {
+        let last: ast::ExprRef = more.values[0]
+        if c.engine_source(a.value) == texts[1] && c.engine_source(last) == texts[0] {
+            let start: u32 = c.file.arena.expr(a.target).start
+            let end: u32 = c.file.arena.expr(last).end
+            let whole: ast::ExprRef = c.file.arena->add_expr(
+                ast::Expr{ start: start, end: end, kind: ast::ExprKind.Bad },
+            )
+            let x: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(a.target, c.file.arena)).kind
+            )
+            let y: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(more.targets[0], c.file.arena)).kind
+            )
+            match x {
+                ast::ExprKind.Index => {
+                    match y {
+                        ast::ExprKind.Index => {
+                            if c.engine_source(x.object) == c.engine_source(y.object) {
+                                let edit = EngineEdit{
+                                    start: start,
+                                    end: end,
+                                    text: "${c.engine_source(x.object)}->swap(${c.engine_source(x.index)}, ${c.engine_source(y.index)})",
+                                    note: ", which swaps them",
+                                    fragment: true,
+                                    ..
+                                }
+                                try c->engine_report_edit(
+                                    a.op_start,
+                                    "multi-assign",
+                                    own message,
+                                    own edit,
+                                )
+                                return
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            let copies: ?[2]String = try c->engine_param_copies(texts)
+            if copies != null {
+                c->engine_report(
+                    a.op_start,
+                    "multi-assign",
+                    own message,
+                    "a parameter taken read-only can't change: copy them into `var`s and swap those, as `var ${texts[0]}_copy = ${copies[0]}` and `var ${texts[1]}_copy = ${copies[1]}`, then `mem::swap(mut ${texts[0]}_copy, mut ${texts[1]}_copy)`, and read the copies after it",
+                )
+                return
+            }
+            let names: [2]checked::Text = [c.out->intern(texts[0]), c.out->intern(texts[1])]
+            let run: checked::Run<checked::Text> = c.out->add_text_run(names)
+            let fix: ?EngineFix = try c->engine_mem_fix(whole, "swap", run, first_type)
+            if fix == null {
+                panic("missing swap fix")
+            }
+            c->engine_report_fix(a.op_start, "multi-assign", own message, own fix)
+            return
+        }
+        let next: String = try c->engine_fresh_named("next")
+        c->engine_report(
+            a.op_start,
+            "multi-assign",
+            own message,
+            "write one assignment a line, the second value kept first: `let ${next} = ${c.engine_source(last)}`, then `${texts[0]} = ${c.engine_source(a.value)}` and `${texts[1]} = ${next}`",
+        )
+        return
+    }
+    c->engine_report(
+        a.op_start,
+        "multi-assign",
+        own message,
+        "write one assignment a line; where a value reads a place assigned before it, keep the value in a `let` first",
+    )
 }
 
 // zig: go_forms.zig:paramCopies
-pub fn (c: mut Engine)->engine_param_copies(_: checked::Run<checked::Text>) ?[2]String!BodyError {
-    return c->unported("zig:go_forms.zig:paramCopies")
+pub fn (c: mut Engine)->engine_param_copies(names: []String) ?[2]String!BodyError {
+    var param = false
+    var copies: [2]String = ["", ""]
+    for j, n in names {
+        let i: ?u32 = c.engine_find_local(n)
+        if i == null {
+            return null
+        }
+        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+        if (l.param == ParamMode.Borrow || l.param == ParamMode.Mut) && !l.mutable {
+            param = true
+        }
+        let copy: ?String = try c->engine_copy_of(n, l.type)
+        if copy == null {
+            return null
+        }
+        copies[j] = own copy
+    }
+    if param {
+        return copies
+    }
+    return null
 }
 
 // zig: go_forms.zig:isNil
-pub fn (c: mut Engine)->engine_is_nil(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:go_forms.zig:isNil")
+pub fn (c: Engine).engine_is_nil(e: ast::ExprRef) bool {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Null => return true
+        ast::ExprKind.Name => return c.src.spelling(k.text) == "nil"
+        _ => return false
+    }
 }
 
 // zig: go_forms.zig:firstVariant
-pub fn (c: mut Engine)->engine_first_variant(_: checked::Type) ?String!BodyError {
-    return c->unported("zig:go_forms.zig:firstVariant")
+pub fn (c: Engine).engine_first_variant(t: checked::Type) ?String {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let variants: ?List<Variant> = c.input.types.row(i).variants
+    if variants == null || variants.len() == 0 {
+        return null
+    }
+    return variants[0].name.text.clone()
 }

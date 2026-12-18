@@ -1,6 +1,7 @@
 import kova_selfhost::host
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::diag
 
 // zig: branch_let.zig:Proof.statement
 pub fn (c: mut Engine)->engine_proof_statement(
@@ -164,7 +165,7 @@ fn (c: mut Engine)->engine_init_expression_inner(
                     checked::Piece.Bytes => {}
                     checked::Piece.Value => {
                         let t: checked::Type = c.out.expr(p.expr).type
-                        if !try c->engine_init_scalar(t) || p.places != null {
+                        if !c.engine_init_scalar(t) || p.places != null {
                             state.observable = true
                             c.rows.inits->put(u32(init), state)
                             return
@@ -175,14 +176,14 @@ fn (c: mut Engine)->engine_init_expression_inner(
         }
         checked::ExprKind.Clone => {
             let t: checked::Type = c.out.expr(kind.operand).type
-            if !try c->engine_init_simple_clone(init, t) {
+            if !c.engine_init_simple_clone(t) {
                 state.observable = true
                 c.rows.inits->put(u32(init), state)
                 return
             }
         }
         checked::ExprKind.Binary => {
-            if !try c->engine_init_total(kind.op, kind.lhs, kind.rhs) {
+            if !c.engine_init_total(kind.op, kind.lhs, kind.rhs) {
                 state.observable = true
                 c.rows.inits->put(u32(init), state)
                 return
@@ -433,12 +434,12 @@ pub fn (c: mut Engine)->engine_candidate(
                 let gap = ast::Stmts{ start: tail.start, count: k }
                 if (
                     effect.external_read
-                    || !(try c->engine_stable_gap(gap))
-                    || !(try c->engine_conds(heads, false))
+                    || !c.engine_stable_gap(gap)
+                    || !c.engine_conds(heads, Engine.engine_stable)
                 ) {
                     return null
                 }
-                if !(try c->engine_plain(gap)) || !(try c->engine_conds(heads, true)) {
+                if !c.engine_plain(gap) || !c.engine_conds(heads, Engine.engine_plain) {
                     if effect.views {
                         return null
                     }
@@ -453,7 +454,7 @@ pub fn (c: mut Engine)->engine_candidate(
         } else {
             delayed = null
         }
-        let orphan: bool = !fallback && try c->engine_may_orphan_name(value, id)
+        let orphan: bool = !fallback && try c.engine_may_orphan_name(value, id)
         let spelling: ?EngineSpelling = try c->engine_binding_type(l, decl, init)
         if spelling == null {
             return null
@@ -482,11 +483,27 @@ pub fn (c: mut Engine)->engine_candidate(
 
 // zig: branch_let.zig:bindingType
 pub fn (c: mut Engine)->engine_binding_type(
-    _: EngineLocal,
-    _: ast::Local,
-    _: checked::ExprId,
+    local: EngineLocal,
+    decl: ast::Local,
+    init: checked::ExprId,
 ) ?EngineSpelling!BodyError {
-    return c->unported("zig:branch_let.zig:bindingType")
+    let n: ?ast::Name = decl.type_name
+    if n == null {
+        return try c->engine_spelling(local.type, init, local.start, null)
+    }
+    let written: String = c.src.text[usize(n.start)..<usize(decl.type_end)]
+    if !n.text(c.src).starts_with("[_]") {
+        return EngineSpelling{ text: written.clone(), .. }
+    }
+    let array: ?EngineTypesArrayOf = c.engine_array_of(local.type)
+    if array == null {
+        return null
+    }
+    let at: ?usize = written.index_of("_")
+    if at == null {
+        return null
+    }
+    return EngineSpelling{ text: "${written[..<at]}${array.len}${written[(at + 1)..]}", .. }
 }
 
 // zig: branch_let.zig:Proof.block
@@ -632,44 +649,161 @@ pub fn (_: Engine).engine_eql(a: String, b: String) bool {
     return a == b
 }
 
-// zig: branch_let.zig:stable
-pub fn (c: mut Engine)->engine_stable(_: EngineStableArg0Key) bool!BodyError {
-    return c->unported("zig:branch_let.zig:stable")
+// The arena can walk assignments directly. Suspend on expressions to pass
+// the source alongside the arena to the expression hook.
+struct EngineStable implements ast::Visitor {
+    accept: fn(Engine, ast::ExprRef) bool,
+    current: ?ast::ExprRef = null,
 }
 
-// zig: branch_let.zig:stableGap
-pub fn (c: mut Engine)->engine_stable_gap(_: ast::Stmts) bool!BodyError {
-    return c->unported("zig:branch_let.zig:stableGap")
-}
-
-// zig: branch_let.zig:conds
-pub fn (c: mut Engine)->engine_conds(_: ast::Run<ast::Branch>, _: bool) bool!BodyError {
-    return c->unported("zig:branch_let.zig:conds")
-}
-
-// zig: branch_let.zig:Stable.expr
-pub fn (c: mut Engine)->engine_stable_expr(_: EngineStableKey, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:branch_let.zig:Stable.expr")
+fn (v: mut EngineStable)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+    v.current = e
+    return ast::Walked.Stop
 }
 
 // zig: branch_let.zig:Stable.assign
-pub fn (c: mut Engine)->engine_stable_assign(_: EngineStableKey, _: ast::Assign) !BodyError {
-    return c->unported("zig:branch_let.zig:Stable.assign")
+fn (v: mut EngineStable)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    v.current = null
+    return ast::Walked.Stop
+}
+
+fn (_: mut EngineStable)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineStable)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+// zig: branch_let.zig:stable
+fn (c: Engine).engine_stable(node: ast::Walkable) bool {
+    var v = EngineStable{ accept: Engine.engine_stable_expr, .. }
+    var w = ast::Walker.new()
+    if node.parts(mut w, c.file.arena, mut v) == ast::Walked.Stop {
+        return false
+    }
+    for w->visit(c.file.arena, mut v) == ast::Walked.Stop {
+        let e: ?ast::ExprRef = v.current
+        let accept: fn(Engine, ast::ExprRef) bool = v.accept
+        if e == null || !accept(c, e) {
+            return false
+        }
+        c.file.arena.expr(e).parts(mut w, c.file.arena, mut v)
+    }
+    return true
+}
+
+// zig: branch_let.zig:stableGap
+fn (c: Engine).engine_stable_gap(stmts: ast::Stmts) bool {
+    for i in 0..<stmts.count {
+        let s: ast::Stmt = c.file.arena.all_statements()[usize(stmts.start + i)]
+        match s {
+            ast::Stmt.Lock, ast::Stmt.Hold, ast::Stmt.Taskgroup, ast::Stmt.For => return false
+            _ => {
+                if !c.engine_stable(s) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+// zig: branch_let.zig:conds
+fn (c: Engine).engine_conds(
+    branches: ast::Run<ast::Branch>,
+    ok: fn(Engine, ast::Walkable) bool,
+) bool {
+    for b in c.file.arena.branches.get(branches) {
+        if !ok(c, b.cond) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: branch_let.zig:Stable.expr
+fn (c: Engine).engine_stable_expr(e: ast::ExprRef) bool {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.BorrowMut, ast::ExprKind.Give, ast::ExprKind.Spawn => return false
+        ast::ExprKind.MethodCall => return !k.arrow
+        ast::ExprKind.PathCall => {
+            let m: String = k.module.text(c.src)
+            return !c.engine_eql(m, "c") && !c.engine_eql(m, "ptr")
+        }
+        _ => return true
+    }
 }
 
 // zig: branch_let.zig:plain
-pub fn (c: mut Engine)->engine_plain(_: ast::Stmts) bool!BodyError {
-    return c->unported("zig:branch_let.zig:plain")
+fn (c: Engine).engine_plain(node: ast::Walkable) bool {
+    var v = EnginePlain{}
+    return ast::walk(node, c.file.arena, mut v) != ast::Walked.Stop
 }
 
+struct EnginePlain implements ast::Visitor {}
+
 // zig: branch_let.zig:Plain.expr
-pub fn (c: mut Engine)->engine_plain_expr(_: EnginePlainKey, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:branch_let.zig:Plain.expr")
+fn (_: mut EnginePlain)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Span,
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Char,
+        ast::ExprKind.Name,
+        ast::ExprKind.Null,
+        ast::ExprKind.DotVariant,
+        ast::ExprKind.Paren,
+        ast::ExprKind.Unary,
+        ast::ExprKind.Field => {}
+        ast::ExprKind.Binary => {
+            match k.op {
+                ast::BinOp.Eq,
+                ast::BinOp.Ne,
+                ast::BinOp.Lt,
+                ast::BinOp.Le,
+                ast::BinOp.Gt,
+                ast::BinOp.Ge => {
+                    if !engine_plain_literal(k.lhs, arena) && !engine_plain_literal(k.rhs, arena) {
+                        return ast::Walked.Stop
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => return ast::Walked.Stop
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EnginePlain)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EnginePlain)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EnginePlain)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: branch_let.zig:Plain.literal
-pub fn (c: mut Engine)->engine_plain_literal(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:branch_let.zig:Plain.literal")
+fn engine_plain_literal(e: ast::ExprRef, arena: ast::Arena) bool {
+    match arena.expr(e.strip_parens(arena)).kind {
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Span,
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Char,
+        ast::ExprKind.Null => return true
+        _ => return false
+    }
 }
 
 // zig: branch_let.zig:takesAddress
@@ -691,25 +825,19 @@ pub fn (c: mut Engine)->engine_init_call(_: usize, _: usize, _: checked::Call) !
 }
 
 // zig: branch_let.zig:Init.funcValue
-pub fn (c: mut Engine)->engine_init_func_value(
-    _: usize,
-    _: checked::ExprId,
-    _: checked::Type,
-) !BodyError {
-    return c->unported("zig:branch_let.zig:Init.funcValue")
-}
+pub fn (_: Engine).engine_init_func_value(_: checked::ExprId, _: checked::Type) {}
 
 // zig: branch_let.zig:Init.simpleClone
-pub fn (c: mut Engine)->engine_init_simple_clone(_: usize, _: checked::Type) bool!BodyError {
-    return c->unported("zig:branch_let.zig:Init.simpleClone")
+pub fn (c: Engine).engine_init_simple_clone(t: checked::Type) bool {
+    if c.engine_init_scalar(t) {
+        return true
+    }
+    let item: ?checked::Type = c.engine_run_items_of(t.base())
+    return item != null && c.engine_init_scalar(item)
 }
 
 // zig: branch_let.zig:Init.total
-fn (c: mut Engine)->engine_init_total(
-    op: ast::BinOp,
-    lhs: checked::ExprId,
-    rhs: checked::ExprId,
-) bool!BodyError {
+fn (c: Engine).engine_init_total(op: ast::BinOp, lhs: checked::ExprId, rhs: checked::ExprId) bool {
     let left: checked::Expr = c.out.expr(lhs)
     let right: checked::Expr = c.out.expr(rhs)
     match op {
@@ -759,7 +887,7 @@ fn (c: mut Engine)->engine_init_total(
         ast::BinOp.Gt,
         ast::BinOp.Ge => {
             // Non-scalar comparisons may call a written equality or ordering hook.
-            if try c->engine_init_scalar(left.type) {
+            if c.engine_init_scalar(left.type) {
                 return true
             }
             match left.kind {
@@ -776,12 +904,13 @@ fn (c: mut Engine)->engine_init_total(
 }
 
 // zig: branch_let.zig:Init.scalar
-pub fn (c: mut Engine)->engine_init_scalar(_: checked::Type) bool!BodyError {
-    return c->unported("zig:branch_let.zig:Init.scalar")
+pub fn (_: Engine).engine_init_scalar(ty: checked::Type) bool {
+    let t: checked::Type = ty.base()
+    return t.is_number() || t.is_lanes() || t == checked::BOOL || t == checked::STRING
 }
 
 // zig: branch_let.zig:mayOrphanName
-pub fn (c: mut Engine)->engine_may_orphan_name(value: ast::ExprRef, init: usize) bool!BodyError {
+pub fn (c: Engine).engine_may_orphan_name(value: ast::ExprRef, init: usize) bool!BodyError {
     let uses: checked::Run<EngineEntry<u32>> = c.rows.inits.rows[init].uses
     for slot in uses.start..<uses.end() {
         let use_: EngineEntry<u32> = c.rows.use_counts.rows[usize(slot)]
@@ -792,7 +921,7 @@ pub fn (c: mut Engine)->engine_may_orphan_name(value: ast::ExprRef, init: usize)
     var v = EngineExpressions{ .. }
     ast::walk(value, c.file.arena, mut v)
     for e in v.refs {
-        if try c->engine_decl_use_expr(e) {
+        if try c.engine_decl_use_expr(e) {
             return true
         }
     }
@@ -800,31 +929,132 @@ pub fn (c: mut Engine)->engine_may_orphan_name(value: ast::ExprRef, init: usize)
 }
 
 // zig: branch_let.zig:DeclUse.expr
-pub fn (c: mut Engine)->engine_decl_use_expr(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:branch_let.zig:DeclUse.expr")
+pub fn (c: Engine).engine_decl_use_expr(e: ast::ExprRef) bool!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Name => {
+            let i: ?u32 = try c.engine_find_const(c.src.spelling(k.text))
+            if i != null {
+                let constant: ConstantRow = try c.input.constant_at(i)
+                return !constant.access.public && !constant.used
+            }
+        }
+        ast::ExprKind.PathCall => return true
+        _ => {}
+    }
+    return false
 }
 
 // zig: branch_let.zig:report
 pub fn (c: mut Engine)->engine_branch_let_report(
-    _: EngineBranchCandidate,
-    _: []EngineBranchCandidate,
+    first: EngineBranchCandidate,
+    later: []EngineBranchCandidate,
 ) !BodyError {
-    return c->unported("zig:branch_let.zig:report")
-}
-
-// Plain
-struct EnginePlainKey {
-    index: u32,
-}
-
-// anytype
-struct EngineStableArg0Key {
-    index: u32,
-}
-
-// Stable
-struct EngineStableKey {
-    index: u32,
+    let value: ?ast::ExprRef = first.decl.value
+    if value == null {
+        panic("missing initializer")
+    }
+    let name: String = first.decl.name.text(c.src).clone()
+    let initial = EngineEdit{
+        start: first.decl.start,
+        end: c.file.arena.expr(value).end,
+        text: "let ${name}: ${first.spelling.text}",
+        ..
+    }
+    var edit: EngineEdit = try c->engine_spelling_for_edit(first.spelling, initial)
+    let choice: ?ast::ExprRef = first.choice
+    if choice == null {
+        edit.note = ", with no starting value; keep the assignments in the branches"
+        var message: String = "the starting value of `${name}` is never read: every path that reaches it assigns it once in the branches"
+        let base: EngineFix
+        if first.may_orphan_name {
+            base = EngineFix{
+                text: "write `${edit.text}` without a starting value, keep the branch assignments, and address any names left unused by removing the starting value",
+                ..
+            }
+        } else {
+            base = try c->fix_of(own edit)
+        }
+        var fix: EngineFix = own base
+        let h: ?ast::Hold = first.hold_try
+        if h != null {
+            let k: ast::ExprKind = c.file.arena.expr(h.value.strip_parens(c.file.arena)).kind
+            let tried: String
+            match k {
+                ast::ExprKind.Try => tried = c.engine_source(k.value)
+                _ => panic("missing held try")
+            }
+            message = "the starting value of `${name}` is never read: the `try` of the `hold` on line ${c.engine_line_of(h.start)} leaves where `${tried}` fails, and its block assigns `${name}` where it doesn't"
+            var t: checked::Type = checked::ERR
+            for local in c.rows.locals.rows {
+                if local.hold_ != null && local.start == h.start {
+                    t = local.type
+                }
+            }
+            let advice: String = try c->engine_tested_hold(tried, t)
+            fix.text->append("; or, to give `${name}` a value where `${tried}` fails, ${advice}")
+        }
+        c->engine_report_fix(first.decl.start, "branch-let", own message, own fix)
+        return
+    }
+    let node: ast::Expr = c.file.arena.expr(choice)
+    let line: u32 = c.src.line_starts[usize(c.src.line_col(node.start).line - 1)]
+    let indent: String = c.src.text[usize(line)..<usize(node.start)]
+    var fallback: String = " else {\n${indent}    ${name} = ${c.engine_source(value)}\n"
+    var advice: String = ""
+    var names: String = "`${name}`"
+    var has_imports = true
+    for item in later {
+        if item.choice != choice {
+            continue
+        }
+        let n: String = item.decl.name.text(c.src)
+        let binding: String = "let ${n}: ${item.spelling.text}"
+        names->append(", `${n}`")
+        advice->append(", `${binding}`")
+        let v: ?ast::ExprRef = item.decl.value
+        if v == null {
+            panic("missing initializer")
+        }
+        fallback->append("${indent}    ${n} = ${c.engine_source(v)}\n")
+        edit.also->push(
+            diag::Piece{
+                start: item.decl.start,
+                end: c.file.arena.expr(v).end,
+                text: own binding,
+                ..
+            },
+        )
+        for path in item.spelling.imports {
+            if edit.import_ == null {
+                edit.import_ = path.clone()
+            } else if c.engine_eql(edit.import_, path) {
+                continue
+            } else if edit.import_also == null {
+                edit.import_also = path.clone()
+            } else if !c.engine_eql(edit.import_also, path) {
+                has_imports = false
+            }
+        }
+    }
+    fallback->append("${indent}}")
+    edit.also->push(diag::Piece{ start: node.end, end: node.end, text: own fallback, .. })
+    let message: String
+    if advice.len() == 0 {
+        edit.note = ", and move the default to a final `else`: `${name} = ${c.engine_source(value)}`"
+        message = "`${name}` is chosen once: the `if` either assigns it or keeps its default"
+    } else {
+        edit.note = "${advice}, and assign their starting values in a final `else`"
+        message = "these locals are chosen once: the `if` either assigns them or keeps their defaults (${names})"
+    }
+    var fix: EngineFix = try c->fix_of(own edit)
+    if !has_imports {
+        fix = EngineFix{
+            text: "declare ${names} with `let` and their types but no values, and assign their starting values in a final `else`",
+            ..
+        }
+    }
+    c->engine_report_fix(first.decl.start, "branch-let", own message, own fix)
 }
 
 // @This()
