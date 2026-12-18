@@ -1,3 +1,4 @@
+import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
 
@@ -42,8 +43,8 @@ pub fn (c: mut Engine)->engine_format_into(
 // zig: habits/formats.zig:placeholder
 pub fn (c: mut Engine)->engine_placeholder(
     _: List<u8>,
-    _: EngineValueKey,
-    _: EngineOptionsKey,
+    _: EngineFormatValue,
+    _: EngineFormatOptions,
     _: EngineStyleKey,
 ) bool!BodyError {
     return c->unported("zig:habits/formats.zig:placeholder")
@@ -51,29 +52,26 @@ pub fn (c: mut Engine)->engine_placeholder(
 
 // zig: habits/formats.zig:hole
 pub fn (c: mut Engine)->engine_hole(
-    _: EngineValueKey,
-    _: EngineOptionsKey,
+    _: EngineFormatValue,
+    _: EngineFormatOptions,
     _: EngineStyleKey,
 ) ?String!BodyError {
     return c->unported("zig:habits/formats.zig:hole")
 }
 
 // zig: habits/formats.zig:Options.Takes.fits
-pub fn (c: mut Engine)->engine_options_takes_fits(
-    _: EngineTakesKey,
-    _: checked::Type,
-) bool!BodyError {
+pub fn (c: mut Engine)->engine_options_takes_fits(_: FormatTakes, _: checked::Type) bool!BodyError {
     return c->unported("zig:habits/formats.zig:Options.Takes.fits")
 }
 
 // zig: habits/formats.zig:Options.empty
-pub fn (c: mut Engine)->engine_options_empty(_: EngineOptionsKey) bool!BodyError {
+pub fn (c: mut Engine)->engine_options_empty(_: EngineFormatOptions) bool!BodyError {
     return c->unported("zig:habits/formats.zig:Options.empty")
 }
 
 // zig: habits/formats.zig:Options.write
 pub fn (c: mut Engine)->engine_options_write(
-    _: EngineOptionsKey,
+    _: EngineFormatOptions,
     _: checked::Type,
     _: bool,
 ) ?String!BodyError {
@@ -91,7 +89,7 @@ pub fn (c: mut Engine)->engine_brace_spec(
 // zig: habits/formats.zig:readOptions
 pub fn (c: mut Engine)->engine_read_options(
     _: String,
-    _: EngineOptionsKey,
+    _: EngineFormatOptions,
     _: EngineStyleKey,
 ) bool!BodyError {
     return c->unported("zig:habits/formats.zig:readOptions")
@@ -137,21 +135,71 @@ pub fn (c: mut Engine)->engine_text_call(_: HabitShape) bool!BodyError {
 
 // zig: habits/formats.zig:one
 pub fn (c: mut Engine)->engine_habits_formats_one(
-    _: EngineValueKey,
-    _: ?EngineOptionsKey,
+    _: EngineFormatValue,
+    _: ?EngineFormatOptions,
     _: EngineStyleKey,
 ) ?String!BodyError {
     return c->unported("zig:habits/formats.zig:one")
 }
 
 // zig: habits/formats.zig:radixOptions
-pub fn (c: mut Engine)->engine_radix_options(_: String) ?EngineOptionsKey!BodyError {
+pub fn (c: mut Engine)->engine_radix_options(_: String) ?EngineFormatOptions!BodyError {
     return c->unported("zig:habits/formats.zig:radixOptions")
 }
 
 // zig: habits/formats.zig:toText
-pub fn (c: mut Engine)->engine_to_text(_: ast::ExprRef, _: checked::Type) bool!BodyError {
-    return c->unported("zig:habits/formats.zig:toText")
+pub fn (c: mut Engine)->engine_to_text(e: ast::ExprRef, t: checked::Type) bool!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let name: String = call.name.text(c.src).clone()
+            if t == checked::STRING || t == checked::ERR {
+                return false
+            }
+            let fixed: bool = name == "toFixed"
+            if !fixed && !(name == "to_string" || name == "toString") {
+                return false
+            }
+            if call.args.len() > 1 || (fixed && call.args.len() != 1) {
+                return false
+            }
+            try c->engine_calls_args_alone(call.args)
+            let arg: String
+            if call.args.len() == 1 {
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+                arg = c.engine_source(a.strip_parens(c.file.arena))
+            } else {
+                arg = ""
+            }
+            var o: ?EngineFormatOptions = null
+            if fixed {
+                let places: ?usize = format_decimal(arg)
+                if places != null && places <= 255 {
+                    o = EngineFormatOptions{ places: own arg, float: true, .. }
+                }
+            } else if call.args.len() == 1 {
+                o = try c->engine_radix_options(arg)
+            } else {
+                o = EngineFormatOptions{ .. }
+            }
+            let x: String = c.engine_source(call.object)
+            let missing = "`${x}` is ${diag::an(c.engine_tn(t))}, which has no function `${name}`"
+            let v = EngineFormatValue{ text: own x, type: t, .. }
+            let literal: ?String = try c->engine_habits_formats_one(v, o, EngineStyleKey.Braces)
+            if fixed && literal != null {
+                c->engine_report(
+                    call.name.start,
+                    "string-format",
+                    "${missing}: ${FORMAT_MESSAGE}",
+                    "write `${literal}`, which rounds a tie to even, `0.12` of `0.125`, where `toFixed` rounds it away from zero",
+                )
+                return true
+            }
+            try c->engine_report_text(e, call.name.start, missing, literal)
+            return true
+        }
+        _ => panic("expected method call")
+    }
 }
 
 // struct { index: ?usize = null, name: ?[]const u8 = null, options: Options }
@@ -160,8 +208,17 @@ struct EngineBraceSpecResultKey {
 }
 
 // Options
-struct EngineOptionsKey {
-    index: u32,
+struct EngineFormatOptions {
+    fill: String = "",
+    alignment: ?u8 = null,
+    plus: bool = false,
+    alternate: bool = false,
+    zero: bool = false,
+    width: String = "",
+    places: ?String = null,
+    kind: String = "",
+    float: bool = false,
+    takes: FormatTakes = FormatTakes.Any,
 }
 
 // struct { len: usize, options: ?Options }
@@ -169,12 +226,9 @@ struct EnginePercentSpecResultKey {
     index: u32,
 }
 
-// Takes
-struct EngineTakesKey {
-    index: u32,
-}
-
 // Value
-struct EngineValueKey {
-    index: u32,
+struct EngineFormatValue {
+    text: String,
+    type: checked::Type,
+    literal: ?String = null,
 }

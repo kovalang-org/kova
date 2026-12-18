@@ -1,3 +1,4 @@
+import std
 import kova_selfhost::parser
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -361,12 +362,15 @@ pub fn (c: mut Engine)->engine_sign_test(
 }
 
 // zig: habits/math.zig:Twice.of
-pub fn (c: mut Engine)->engine_twice_of(_: EngineTwiceKey, _: EngineArgKey) String!BodyError {
+pub fn (c: mut Engine)->engine_twice_of(_: mut EngineTwice, _: EngineArgKey) String!BodyError {
     return c->unported("zig:habits/math.zig:Twice.of")
 }
 
 // zig: habits/math.zig:Twice.fix
-pub fn (c: mut Engine)->engine_twice_fix(_: EngineTwiceKey, _: EngineEdit) EngineFix!BodyError {
+pub fn (c: mut Engine)->engine_twice_fix(
+    _: mut EngineTwice,
+    _: own EngineEdit,
+) EngineFix!BodyError {
     return c->unported("zig:habits/math.zig:Twice.fix")
 }
 
@@ -432,16 +436,109 @@ pub fn (c: mut Engine)->engine_round_digits(
     return c->unported("zig:habits/math.zig:roundDigits")
 }
 
+enum EngineRecipe implements std::Equality {
+    Fract,
+    Signum,
+    Degrees,
+    Radians,
+}
+
 // zig: habits/math.zig:recipeCall
 pub fn (c: mut Engine)->engine_recipe_call(
-    _: HabitShape,
-    _: ast::Run<ast::ExprRef>,
-    _: ?EngineArgKey,
-    _: String,
-    _: u32,
-    _: String,
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+    on: ?EngineArgKey,
+    lead: String,
+    at: u32,
+    code: String,
 ) bool!BodyError {
-    return c->unported("zig:habits/math.zig:recipeCall")
+    let name: String = s.name
+    let r: EngineRecipe
+    if parser::eql_loose(name, "fract") {
+        r = EngineRecipe.Fract
+    } else if parser::eql_loose(name, "signum") || parser::eql_loose(name, "sign") {
+        r = EngineRecipe.Signum
+    } else if parser::eql_loose(name, "todegrees") || parser::eql_loose(name, "degrees") {
+        r = EngineRecipe.Degrees
+    } else if parser::eql_loose(name, "toradians") || parser::eql_loose(name, "radians") {
+        r = EngineRecipe.Radians
+    } else {
+        return false
+    }
+    if s.form == HabitForm.Bare && on == null && !(name == "fract" || name == "signum") {
+        return false
+    }
+    var given: usize = args.len()
+    if on != null {
+        given += 1
+    }
+    if given != 1 {
+        return false
+    }
+    let x: EngineArgKey
+    if on != null {
+        x = on
+    } else {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        x = try c->engine_arg_of(a)
+    }
+    let t: ?checked::Type = x.t
+    if t != null && (t == checked::ERR || !t.is_float()) {
+        return false
+    }
+    let message: String = try c->engine_because(
+        lead,
+        "`${name}` is not built, and is written with what is",
+    )
+    var twice = EngineTwice{ e: s.node, .. }
+    let v: String = try c->engine_twice_of(mut twice, x)
+    let f64_only: bool = t == null || t == checked::TYPE_F64
+    let node: ast::Expr = c.file.arena.expr(s.node)
+    match r {
+        EngineRecipe.Fract => {
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "${v} - math::trunc(${v})",
+                import_: "std::math",
+                ..
+            }
+            let fix: EngineFix = try c->engine_twice_fix(mut twice, own edit)
+            c->engine_report_fix(at, code.clone(), own message, own fix)
+        }
+        EngineRecipe.Signum => {
+            c->engine_report(
+                at,
+                code.clone(),
+                own message,
+                "write an `if`: `if ${v} > 0.0 { 1.0 } else if ${v} < 0.0 { -1.0 } else { ${v} }`, which gives a zero and a NaN back",
+            )
+        }
+        EngineRecipe.Degrees, EngineRecipe.Radians => {
+            let factor: String
+            if r == EngineRecipe.Degrees {
+                factor = "180.0 / math::PI"
+            } else {
+                factor = "math::PI / 180.0"
+            }
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "${v} * (${factor})",
+                import_: "std::math",
+                product: true,
+                ..
+            }
+            let fix: EngineFix
+            if f64_only {
+                fix = try c->engine_twice_fix(mut twice, own edit)
+            } else {
+                fix = EngineFix{ text: "write `${v} * f32(${factor})`", .. }
+            }
+            c->engine_report_fix(at, code.clone(), own message, own fix)
+        }
+    }
+    return true
 }
 
 // zig: habits/math.zig:typePath
@@ -621,8 +718,11 @@ struct EngineHasCallFindExprArg0Key {
 }
 
 // Twice
-struct EngineTwiceKey {
-    index: u32,
+struct EngineTwice {
+    e: ast::ExprRef,
+    names: List<String> = List<String>.new(),
+    values: List<String> = List<String>.new(),
+    args: List<EngineArgKey> = List<EngineArgKey>.new(),
 }
 
 // Where
