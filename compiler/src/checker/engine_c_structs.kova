@@ -259,8 +259,40 @@ pub fn (c: mut Engine)->engine_one_space(_: String) String!BodyError {
 }
 
 // zig: c_structs.zig:borrowedBool
-pub fn (c: mut Engine)->engine_borrowed_bool(_: ast::ExprRef, _: checked::ExprId) bool!BodyError {
-    return c->unported("zig:c_structs.zig:borrowedBool")
+pub fn (c: mut Engine)->engine_borrowed_bool(
+    place: ast::ExprRef,
+    v: checked::ExprId,
+) bool!BodyError {
+    let f: checked::ExprKind = c.out.expr(v).kind
+    match f {
+        checked::ExprKind.Field => {
+            if f.arm != null {
+                return false
+            }
+            let s: ?u32 = c.out.expr(f.object).type.named_index()
+            if s == null {
+                return false
+            }
+            let row: TypeRow = c.input.types.row(s)
+            let fd: Field = row.fields[usize(f.index)]
+            // Every field of a C record has C placement. Kept rows store
+            // that membership on the record, not on each field.
+            if row.c_record != null && fd.type == checked::BOOL {
+                let x: String = c.engine_source(place)
+                let stem: String = fd.name.clone()
+                let y: String = try c->engine_fresh_named(stem)
+                c->engine_report(
+                    c.file.arena.expr(place).start,
+                    "not-built",
+                    "`${x}` is a `bool` of a C struct, which C may leave at any byte and is read as \"not zero\", and borrowing one with `mut` is not built yet",
+                    "pass a copy and assign it back: `var ${y} = ${x}`, `mut ${y}`, then `${x} = ${y}`",
+                )
+                return true
+            }
+        }
+        _ => {}
+    }
+    return false
 }
 
 // zig: c_structs.zig:offAlign
@@ -301,7 +333,7 @@ pub fn (c: mut Engine)->engine_off_align_steps(
                     }
                     let base: u64 = known ?? record.layout.align
                     let place: EngineCfieldKey = try c->record_field_place(ref)
-                    known = try c->engine_gcd(base, place.offset)
+                    known = engine_gcd(base, place.offset)
                     need = place.alignment
                     size = place.size
                 }
@@ -314,17 +346,18 @@ pub fn (c: mut Engine)->engine_off_align_steps(
                     return null
                 }
                 let arm: u32 = c.out.arm(step.arm).index
-                t = row.list(1 + usize(arm))[usize(step.index)].type
+                t = row.engine_variant_record(arm)[usize(step.index)].type
             }
             checked::PathStep.Item => {
                 let a: ?u64 = known
-                let row: ?TypeRow = c.input.types.at(t)
-                if a != null && row != null && c.input.types.array_item(t) != null {
-                    let len: u64 = row.array ?? 0
-                    if len != 0 {
-                        size /= len
+                if a != null {
+                    let array: ?EngineTypesArrayOf = c.engine_array_of(t)
+                    if array != null {
+                        if array.len != 0 {
+                            size /= array.len
+                        }
+                        known = engine_gcd(a, size)
                     }
-                    known = try c->engine_gcd(a, size)
                 }
                 let item: ?checked::Type = c.engine_alignment_indexed(t)
                 if item == null {
@@ -349,14 +382,72 @@ pub fn (c: mut Engine)->engine_off_align_steps(
     return null
 }
 
+// zig: types.zig:TypeInfo.variantRecord
+fn (s: TypeRow).engine_variant_record(v: u32) []Field in s {
+    let variants: ?List<Variant> = s.variants
+    if variants == null {
+        panic("expected variant record")
+    }
+    return variants[usize(v)].fields
+}
+
 // zig: c_structs.zig:gcd
-pub fn (c: mut Engine)->engine_gcd(_: u64, _: u64) u64!BodyError {
-    return c->unported("zig:c_structs.zig:gcd")
+fn engine_gcd(a: u64, b: u64) u64 {
+    if b == 0 {
+        return a
+    }
+    let bit: u64 = b & (0 -% b)
+    if bit < a {
+        return bit
+    }
+    return a
+}
+
+// zig: checked.zig:FieldAccess.step
+fn engine_field_step(arm: ?checked::ArmId, k: u32) checked::PathStep {
+    if arm != null {
+        return checked::PathStep.VariantField{ arm: arm, index: k }
+    }
+    return checked::PathStep.Field{ field: k }
 }
 
 // zig: c_structs.zig:offAlignOf
-pub fn (c: mut Engine)->engine_off_align_of(_: checked::ExprId) ?EngineOffAlign!BodyError {
-    return c->unported("zig:c_structs.zig:offAlignOf")
+pub fn (c: mut Engine)->engine_off_align_of(v: checked::ExprId) ?EngineOffAlign!BodyError {
+    var steps = List<checked::PathStep>.new()
+    var base: checked::ExprId = v
+    for {
+        let row: checked::Expr = c.out.expr(base)
+        let k: checked::ExprKind = row.kind
+        match k {
+            checked::ExprKind.Field => {
+                steps->push(engine_field_step(k.arm, k.index))
+                base = k.object
+            }
+            checked::ExprKind.ListIndex => {
+                steps->push(checked::PathStep.Item{ at: k.at })
+                base = k.object
+            }
+            checked::ExprKind.Payload => {
+                steps->push(checked::PathStep.Payload)
+                base = k.operand
+            }
+            checked::ExprKind.ArraySlice => base = k.operand
+            checked::ExprKind.BorrowedSlice => base = k.operand
+            checked::ExprKind.PlaceBound => base = k.then
+            checked::ExprKind.Ref => return try c->engine_off_align(k.local, k.path)
+            _ => {
+                steps->reverse()
+                let before: checked::BodyMark = c.out.extent()
+                let run: checked::Run<checked::PathStep> = c.out->add_steps(steps)
+                let off: ?EngineOffAlign!BodyError = c->engine_off_align_steps(row.type, run)
+                c.out->rewind_to(before)
+                if off.error != null {
+                    return off.error
+                }
+                return off
+            }
+        }
+    }
 }
 
 // zig: c_structs.zig:offAlignPath
@@ -392,15 +483,19 @@ pub fn (c: mut Engine)->engine_off_align_path(p: EnginePath) ?EngineOffAlign!Bod
             }
             t = payload
         }
-        let row: ?TypeRow = c.input.types.at(t)
-        if row == null || row.variants != null {
+        let i: ?u32 = t.named_index()
+        if i == null {
+            return null
+        }
+        let row: TypeRow = c.input.types.row(i)
+        if row.engine_is_enum() {
             return null
         }
         var start: usize = 0
         for start < name.len() && name[start] == '|' {
             start += 1
         }
-        let field: ?u32 = named_field(row.fields, name[start..])
+        let field: ?u32 = c.engine_type_info_field(i, name[start..])
         if field == null {
             return null
         }
@@ -416,6 +511,17 @@ pub fn (c: mut Engine)->engine_off_align_path(p: EnginePath) ?EngineOffAlign!Bod
         return off.error
     }
     return off
+}
+
+// zig: types.zig:TypeInfo.isEnum
+fn (s: TypeRow).engine_is_enum() bool {
+    return s.variants != null
+}
+
+// zig: types.zig:TypeInfo.field
+fn (c: Engine).engine_type_info_field(i: u32, name: String) ?u32 {
+    let record: EngineRecordKey = engine_types_record(i)
+    return engine_record_field(c.input.types.row(record.index).fields, name)
 }
 
 // Keep the TypeStore entry until member and flow checking use the engine.
