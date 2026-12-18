@@ -1,5 +1,6 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::diag
 
 // zig: type_args.zig:ofCall
 pub fn (c: Engine).engine_of_call(e: ast::ExprRef) ?ast::Ref<ast::TypeArgs>!BodyError {
@@ -50,8 +51,21 @@ pub fn (c: mut Engine)->engine_unheld(sig: EngineSignature) ?checked::Type!BodyE
 }
 
 // zig: type_args.zig:cut
-pub fn (c: mut Engine)->engine_type_args_cut(_: [2]u32, _: u32, _: u32) EngineFix!BodyError {
-    return c->unported("zig:type_args.zig:cut")
+pub fn (c: mut Engine)->engine_type_args_cut(
+    whole: [2]u32,
+    start: u32,
+    end: u32,
+) EngineFix!BodyError {
+    let all: String = c.src.text
+    let text = "${all[usize(whole[0])..<usize(start)]}${all[usize(end)..<usize(whole[1])]}"
+    if !text.contains("\n") {
+        return try c->fix_of(EngineEdit{ start: whole[0], end: whole[1], text: own text, .. })
+    }
+    return EngineFix{
+        text: "write `${text}`",
+        edit: List<diag::Piece>.from([diag::Piece{ start: start, end: end, text: "", .. }]),
+        ..
+    }
 }
 
 // zig: type_args.zig:nameEnd
@@ -71,7 +85,7 @@ pub fn (c: Engine).engine_name_end(e: ast::ExprRef) u32!BodyError {
 // zig: type_args.zig:listOf
 pub fn (c: mut Engine)->engine_type_args_list_of(
     _: EngineSignature,
-    _: checked::Run<?checked::Type>,
+    _: []?checked::Type,
 ) String!BodyError {
     return c->unported("zig:type_args.zig:listOf")
 }
@@ -164,12 +178,91 @@ pub fn (c: mut Engine)->engine_unclaimed(e: ast::ExprRef, errors: usize) !BodyEr
 
 // zig: type_args.zig:seedValue
 pub fn (c: mut Engine)->engine_seed_value(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: checked::Run<?checked::Type>,
-    _: ?ast::Ref<ast::TypeArgs>,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    bound: checked::Run<?checked::Type>,
+    written: ?ast::Ref<ast::TypeArgs>,
 ) bool!BodyError {
-    return c->unported("zig:type_args.zig:seedValue")
+    let callee: String = c.engine_source(e).clone()
+    let free: ?checked::Type = try c->engine_unheld(sig)
+    if written != null {
+        try c->engine_claim(written)
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    if written == null {
+        if free == null {
+            return true
+        }
+        // The wanted function type suggests an edit; it does not bind the value.
+        var guess: List<?checked::Type> = List<?checked::Type>.from(
+            c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
+        )
+        let projected: ?Callee = c.signature_callee(sig)
+        if projected == null {
+            return c->missing_callee(sig)
+        }
+        let slot: u32 = projected.slot
+        let declaration: EngineCallDeclaration = try c->engine_call_declaration(slot)
+        let s: ?Callee = c.signature_callee(sig)
+        if s == null {
+            return c->missing_callee(sig)
+        }
+        let want: ?checked::Type = c.ctx.type_hint
+        let fi: ?u32
+        if want == null {
+            fi = null
+        } else {
+            fi = want.named_index()
+        }
+        if want != null && fi != null && c.input.types.is_func(want) {
+            let f: TypeRow = c.input.types.row(fi)
+            let shape: ?FuncShape = f.func
+            if shape != null && shape.modes.len() == s.types.params.len() {
+                for i, p in s.types.params {
+                    c.input.types.engine_unify(declaration.params, mut guess, p.type, f.args[i])
+                }
+                let ret: ?checked::Type = s.types.ret
+                if ret != null && shape.ret {
+                    c.input.types.engine_unify(
+                        declaration.params,
+                        mut guess,
+                        ret,
+                        f.args[shape.modes.len()],
+                    )
+                }
+            }
+        }
+        let name: String = c.engine_tn(free)
+        let params: String = try c->engine_param_names(sig)
+        let message = "no parameter of `${callee}` holds `${name}`, so it is named with its type arguments, ${params}, as a value too: a function type wanted here doesn't give them"
+        if !guess[declaration.owner_params..].contains(null) {
+            let args: String = try c->engine_type_args_list_of(sig, guess)
+            let edit = EngineEdit.of(node, "${callee}${args}")
+            try c->engine_report_edit(node.start, "type-arguments", own message, own edit)
+        } else {
+            let args: String = try c->engine_type_args_list_of(sig, guess)
+            c->engine_report(
+                node.start,
+                "type-arguments",
+                own message,
+                "write them after its name, `${callee}${args}`, with a type for each",
+            )
+        }
+        return false
+    }
+    let ta: ast::TypeArgs = c.file.arena.type_args.get(written)
+    if free == null {
+        let args: String = c.src.text[usize(ta.start)..<usize(ta.end)]
+        let message = "`${callee}` takes its type arguments from the function type wanted where it goes, so `${args}` is never written after it: a type argument is written only for a type parameter no parameter holds"
+        let start: u32 = ta.start
+        let fix: EngineFix = try c->engine_type_args_cut([node.start, ta.end], node.end, ta.end)
+        c->engine_report_fix(start, "type-argument-call", own message, own fix)
+        return false
+    }
+    if ta.colons {
+        try c->engine_colons([node.start, ta.end], written)
+    }
+    return try c->engine_fill(sig, callee, written, bound, EngineCallUse.Value)
 }
 
 // zig: type_args.zig:fill
@@ -275,16 +368,60 @@ pub fn (c: mut Engine)->engine_anon_gives(
 }
 
 // zig: type_args.zig:onLocal
-pub fn (c: mut Engine)->engine_on_local(_: ast::ExprRef, _: bool) !BodyError {
-    return c->unported("zig:type_args.zig:onLocal")
+pub fn (c: mut Engine)->engine_on_local(e: ast::ExprRef, holds_function: bool) !BodyError {
+    let ref: ?ast::Ref<ast::TypeArgs> = try c.engine_of_call(e)
+    if ref == null {
+        return
+    }
+    try c->engine_claim(ref)
+    if !holds_function {
+        return
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let ta: ast::TypeArgs = c.file.arena.type_args.get(ref)
+    let end: u32 = try c.engine_name_end(e)
+    let callee: String = c.src.text[usize(node.start)..<usize(end)]
+    let args: String = c.src.text[usize(ta.start)..<usize(ta.end)]
+    let message = "`${callee}` is a local, whose function type gives every type, so `${args}` is never written after it"
+    let start: u32 = ta.start
+    let fix: EngineFix = try c->engine_type_args_cut([node.start, node.end], end, ta.end)
+    c->engine_report_fix(start, "type-argument-call", own message, own fix)
 }
 
 // zig: type_args.zig:value
 pub fn (c: mut Engine)->engine_type_args_value(
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:type_args.zig:value")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let kind: ast::ExprKind = node.kind
+    match kind {
+        ast::ExprKind.TypedValue => {
+            let value: ast::ExprRef = kind.value
+            let args: ast::Ref<ast::TypeArgs> = kind.type_args
+            let outer: ?ast::ExprRef = c.ctx.written
+            c.ctx.written = e
+            let result: checked::ExprId!BodyError = c->engine_expr(value, want)
+            let unclaimed: bool = c.ctx.written != null
+            c.ctx.written = outer
+            if result.error != null {
+                return result.error
+            }
+            let v: checked::ExprId = result
+            if !unclaimed || c.out.expr(v).type == checked::ERR {
+                return v
+            }
+            let ta: ast::TypeArgs = c.file.arena.type_args.get(args)
+            let x: String = c.engine_source(value).clone()
+            let text: String = c.src.text[usize(ta.start)..<usize(ta.end)]
+            let message = "`${x}` is no generic function, so `${text}` is never written after it"
+            let at: u32 = ta.start
+            let edit = EngineEdit.of(node, own x)
+            try c->engine_report_edit(at, "type-argument-call", own message, own edit)
+            return c->engine_err_expr()
+        }
+        _ => panic("expected a typed value")
+    }
 }
 
 // zig: type_args.zig:parseHabit

@@ -1,0 +1,52 @@
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+test "a local call claims written type arguments before judging its callee" {
+    for text in ["f<u8>()", "f<u8>(\n    x,\n)"] {
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("body.kova", text.clone())
+        let args: ast::Ref<ast::TypeArgs> = c.file.arena.type_args->add(
+            ast::TypeArgs{
+                list: List<ast::Name>.from([ast::Name.span(2, 4)]),
+                text: diag::Spelling.span(1, 5),
+                start: 1,
+                end: 5,
+                ..
+            },
+        )
+        let e: ast::ExprRef = c.file.arena->add_expr(
+            ast::Expr{
+                start: 0,
+                end: u32(text.len()),
+                kind: ast::ExprKind.Call{
+                    callee: ast::Name.span(0, 1),
+                    args: ast::Run<ast::ExprRef>{ .. },
+                    type_args: args,
+                },
+            },
+        )
+        let before: EngineSnapshot = c->snapshot()
+        try c->engine_on_local(e, false)
+        try c->engine_unclaimed(e, 0)
+        testing::expect(c.rows.claimed.contains(args.index) && c.diags.items.len() == 0)
+        try c->rollback(before)
+        testing::expect(!c.rows.claimed.contains(args.index))
+
+        try c->engine_on_local(e, true)
+        testing::expect(c.rows.claimed.contains(args.index) && c.diags.items.len() == 1)
+        let diagnostic: diag::Diagnostic = c.diags.items[0]
+        testing::expect(diagnostic.name == "type-argument-call")
+        testing::expect(
+            diagnostic.message
+            == "`f` is a local, whose function type gives every type, so `<u8>` is never written after it",
+        )
+        let edit: []diag::Piece = diagnostic.edit
+        testing::expect(edit.len() == 1)
+        if text.contains("\n") {
+            testing::expect(edit[0].start == 1 && edit[0].end == 5 && edit[0].text == "")
+        } else {
+            testing::expect(edit[0].start == 0 && edit[0].end == 7 && edit[0].text == "f()")
+        }
+    }
+}
