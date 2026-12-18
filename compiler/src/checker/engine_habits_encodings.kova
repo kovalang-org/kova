@@ -1,11 +1,17 @@
 import std
 import kova_selfhost::parser
 import kova_selfhost::ast
+import kova_selfhost::diag
 import kova_selfhost::checked
 
 // zig: habits/encodings.zig:Codec.path
-pub fn (c: mut Engine)->engine_codec_path(_: EngineCodecKey) String!BodyError {
-    return c->unported("zig:habits/encodings.zig:Codec.path")
+fn (codec: EngineCodecKey).engine_codec_path() String {
+    match codec {
+        EngineCodecKey.Hex => return "std::hex"
+        EngineCodecKey.Base32 => return "std::base32"
+        EngineCodecKey.Base64 => return "std::base64"
+        EngineCodecKey.Base64Url => return "std::base64url"
+    }
 }
 
 // zig: habits/encodings.zig:job
@@ -190,7 +196,7 @@ pub fn (c: mut Engine)->engine_habits_encodings_call(
         }
         let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
         let t: checked::Type = try c->engine_arg_alone_type(a)
-        if i == 0 && (args.len() == 1 || buffer) && try c->engine_byte_arg(a, t) {
+        if i == 0 && (args.len() == 1 || buffer) && c.engine_byte_arg(a, t) {
             arg = c.engine_source(a)
         }
     }
@@ -201,13 +207,148 @@ pub fn (c: mut Engine)->engine_habits_encodings_call(
 
 // zig: habits/encodings.zig:report
 pub fn (c: mut Engine)->engine_habits_encodings_report(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: EngineJobKey,
-    _: ?String,
+    e: ast::ExprRef,
+    at: u32,
+    missing: String,
+    j: EngineJobKey,
+    arg: ?String,
 ) !BodyError {
-    return c->unported("zig:habits/encodings.zig:report")
+    let path: String = j.codec.engine_codec_path()
+    let m: ?u32 = c.input.modules.engine_modules_find(path)
+    if m == null {
+        panic("expected the encoding module")
+    }
+    let bind: FixModule = try c.engine_fix_module(m)
+    let name: String
+    let fallback: String
+    let action: String
+    if j.mode == EngineEncodingMode.Decode {
+        name = "decode"
+        fallback = "text"
+        action = "decoding text to bytes"
+    } else {
+        name = "encode"
+        fallback = "bytes"
+        action = "encoding bytes as text"
+    }
+    let input: String = arg.clone() ?? own fallback
+    let ordinary = "${bind.name}::${name}(${input})"
+    let msg = "${missing}: ${action} lives in `${path}`"
+    let hint: String = try c->engine_habit_module_hint(bind)
+    let node: ast::Expr = c.file.arena.expr(e)
+    match j.mode {
+        EngineEncodingMode.RawStd => {
+            c->engine_report(
+                at,
+                "encoding-habit",
+                own msg,
+                "write `let padded = ${ordinary}`, then `padded.trim_suffix(\"==\").trim_suffix(\"=\")` (add `.clone()` for an owner)${hint}; decoding already takes unpadded text",
+            )
+        }
+        EngineEncodingMode.PaddedUrl => {
+            c->engine_report(
+                at,
+                "encoding-habit",
+                own msg,
+                "write `let t: String = ${ordinary}`, `let pad: String = \"=\".repeat((4 - t.len() % 4) % 4)`, then `\"\${t}\${pad}\"`${hint}",
+            )
+        }
+        EngineEncodingMode.Upper => {
+            let a: ?u32 = c.input.modules.engine_modules_find("std::ascii")
+            if a == null {
+                panic("expected the ASCII module")
+            }
+            let ascii: FixModule = try c.engine_fix_module(a)
+            let text = "${ascii.name}::upper(${ordinary})"
+            if arg == null || (bind.import_line != null && ascii.import_line != null) {
+                let extra: String = try c->engine_habit_module_hint(ascii)
+                c->engine_report(at, "encoding-habit", own msg, "write `${text}`${hint}${extra}")
+            } else {
+                let needed: String
+                if bind.import_line == null {
+                    needed = "std::ascii"
+                } else {
+                    needed = path.clone()
+                }
+                var edit = EngineEdit{ start: node.start, end: node.end, text: own text, .. }
+                edit.import_ = own needed
+                try c->engine_report_edit(at, "encoding-habit", own msg, own edit)
+            }
+        }
+        EngineEncodingMode.Encode, EngineEncodingMode.Decode => {
+            let note: String
+            if j.mode == EngineEncodingMode.Decode {
+                note = "; handle its `std::DecodeError` or pass it up with `try` where the function returns that error"
+            } else {
+                note = ""
+            }
+            let alone: ?ast::ExprRef = c.ctx.statement.alone
+            let needs_handler: bool
+            if (
+                j.mode == EngineEncodingMode.Decode
+                && alone != null
+                && parser::strip_parens(alone, c.file.arena) == e
+            ) {
+                if !c.ctx.statement.alone_ret {
+                    needs_handler = true
+                } else {
+                    let result: checked::Type = c.input.result ?? checked::VOID
+                    needs_handler = (
+                        !result.is_union()
+                        || !try c.engine_is_std_type(result.union_error(), "std::DecodeError")
+                    )
+                }
+            } else {
+                needs_handler = false
+            }
+            if arg == null || needs_handler {
+                c->engine_report(at, "encoding-habit", own msg, "write `${ordinary}`${hint}${note}")
+                return
+            }
+            let replacement = diag::Piece{
+                start: node.start,
+                end: node.end,
+                text: ordinary.clone(),
+                ..
+            }
+            let line: ?String = try c->engine_habit_import_line(bind)
+            if line != null {
+                let swap: ?EngineHabitImportSwap = try c->engine_habit_replace_unused_import(
+                    replacement,
+                    line,
+                )
+                if swap != null {
+                    let fix = EngineFix{
+                        text: "write `${ordinary}` and replace `${swap.old_line}` with `${line}`${note}",
+                        edit: own swap.edit,
+                        ..
+                    }
+                    c->engine_report_fix(at, "encoding-habit", own msg, own fix)
+                    return
+                }
+            }
+            var edit = EngineEdit{ start: node.start, end: node.end, text: own ordinary, .. }
+            edit.import_ = own path
+            edit.note = own note
+            try c->engine_report_edit(at, "encoding-habit", own msg, own edit)
+        }
+    }
+}
+
+fn (c: mut Engine)->engine_habit_import_line(_: FixModule) ?String!BodyError {
+    return c->unported("zig:tables.zig:FixModule.importLine")
+}
+
+struct EngineHabitImportSwap {
+    edit: List<diag::Piece>,
+    old_line: String,
+}
+
+fn (c: mut Engine)->engine_habit_replace_unused_import(
+    _: diag::Piece,
+    _: String,
+) ?EngineHabitImportSwap!BodyError {
+    return c->unported("zig:tables.zig:FileScope.replaceUnusedImport")
 }
 
 // zig: habits/encodings.zig:bufferString
@@ -245,7 +386,7 @@ pub fn (c: mut Engine)->engine_buffer_string(e: ast::ExprRef) bool!BodyError {
                     let input: ast::ExprRef = c.file.arena.operands.get(k.args)[0]
                     let t: checked::Type = try c->engine_arg_alone_type(input)
                     let text: ?String
-                    if try c->engine_byte_arg(input, t) {
+                    if c.engine_byte_arg(input, t) {
                         text = c.engine_source(input)
                     } else {
                         text = null
@@ -268,13 +409,20 @@ pub fn (c: mut Engine)->engine_buffer_string(e: ast::ExprRef) bool!BodyError {
 }
 
 // zig: habits/encodings.zig:byteRun
-pub fn (c: mut Engine)->engine_byte_run(_: checked::Type) bool!BodyError {
-    return c->unported("zig:habits/encodings.zig:byteRun")
+pub fn (c: Engine).engine_byte_run(t: checked::Type) bool {
+    let item: ?checked::Type = c.engine_slice_item(t)
+    if item != null {
+        return item == checked::TYPE_U8
+    }
+    return c.engine_run_items_of(t) == checked::TYPE_U8
 }
 
 // zig: habits/encodings.zig:byteArg
-pub fn (c: mut Engine)->engine_byte_arg(_: ast::ExprRef, _: checked::Type) bool!BodyError {
-    return c->unported("zig:habits/encodings.zig:byteArg")
+pub fn (c: Engine).engine_byte_arg(e: ast::ExprRef, t: checked::Type) bool {
+    match c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind {
+        ast::ExprKind.BorrowMut, ast::ExprKind.Give => return false
+        _ => return t == checked::STRING || c.engine_byte_run(t)
+    }
 }
 
 // zig: habits/encodings.zig:hexMethod
@@ -291,7 +439,7 @@ pub fn (c: mut Engine)->engine_hex_method(e: ast::ExprRef, t: checked::Type) boo
                 (call.args.len() == 0 && name == "hex")
                 || (call.args.len() == 1 && name == "toString")
             ) {
-                if !try c->engine_byte_run(t) && t != checked::STRING {
+                if !c.engine_byte_run(t) && t != checked::STRING {
                     return false
                 }
                 let codec: EngineCodecKey
@@ -357,7 +505,7 @@ pub fn (c: mut Engine)->engine_digest_text(e: ast::ExprRef, t: checked::Type) bo
                 return c->missing_callee(sig)
             }
             let ret: ?checked::Type = signature.types.ret
-            if signature.types.params.len() != 1 || ret == null || !try c->engine_byte_run(ret) {
+            if signature.types.params.len() != 1 || ret == null || !c.engine_byte_run(ret) {
                 return false
             }
             if hexdigest && (try c->engine_find_attached(named, "hexdigest")) != null {
@@ -397,7 +545,7 @@ pub fn (c: mut Engine)->engine_integer_hex(
     match sig {
         EngineSignature.Current => in_std = c.src.in_std
         // A synthetic signature for a local function value has only its bare name.
-        EngineSignature.Function => return false
+        EngineSignature.Function, EngineSignature.ProjectedFunction => return false
         _ => {
             try c->project_signature(sig)
             let callee: ?Callee = c.signature_callee(sig)

@@ -81,8 +81,12 @@ pub fn (c: Engine).engine_side_test(
 }
 
 // zig: habits/containers.zig:searchTestOf
-pub fn (c: mut Engine)->engine_search_test_of(_: ast::ExprRef) ?EngineSearchTestKey!BodyError {
-    return c->unported("zig:habits/containers.zig:searchTestOf")
+pub fn (c: Engine).engine_search_test_of(call: ast::ExprRef) ?EngineSearchTestKey {
+    let t: ?EngineSearchTestKey = c.ctx.search_test
+    if t == null || t.call != parser::strip_parens(call, c.file.arena) {
+        return null
+    }
+    return t
 }
 
 // zig: habits/containers.zig:copyCall
@@ -336,14 +340,167 @@ pub fn (c: mut Engine)->engine_is_search(_: String) bool!BodyError {
 
 // zig: habits/containers.zig:searchFix
 pub fn (c: mut Engine)->engine_search_fix(
-    _: String,
-    _: String,
-    _: ast::ExprRef,
-    _: []ast::ExprRef,
-    _: []checked::Type,
-    _: checked::Type,
+    x: String,
+    name: String,
+    e: ast::ExprRef,
+    args: []ast::ExprRef,
+    types: []checked::Type,
+    item: checked::Type,
 ) EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:searchFix")
+    let position: bool = parser::is_one_of(
+        name,
+        ["find", "position", "Index", "IndexFunc", "findIndex", "indexOf", "index"],
+    )
+    let where = "`${x}.index_where(test)` gives the position of the first item a test passes, `fn(x: ${c.engine_tn(item)}) bool`, null where there is none"
+    if args.len() != 1 {
+        if position {
+            return EngineFix{
+                text: "`${x}.index_of(x)` gives the position of the first item equal to `x`, null where there is none; ${where}",
+                ..
+            }
+        }
+        return EngineFix{
+            text: "`${x}.contains(x)` tells whether an item is equal to `x`; whether any item passes a test is `${x}.index_where(test) != null`",
+            ..
+        }
+    }
+    let first: ast::ExprRef = args[0]
+    let arg: String = c.engine_source(first)
+    let asked: ?EngineSearchTestKey
+    if position {
+        asked = c.engine_search_test_of(e)
+    } else {
+        asked = null
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(parser::strip_parens(first, c.file.arena)).kind
+    let anon: bool
+    match kind {
+        ast::ExprKind.Anon => anon = true
+        _ => anon = false
+    }
+    let t: checked::Type = types[0]
+    let node: ast::Expr = c.file.arena.expr(e)
+    if anon || c.engine_types_func_of(t) != null {
+        if asked != null {
+            let count: String
+            let op: String
+            let note: String
+            if asked.holds {
+                count = "any"
+                op = "!="
+                note = ", true where an item passes the test"
+            } else {
+                count = "no"
+                op = "=="
+                note = ", true where no item passes the test"
+            }
+            if arg.contains("\n") {
+                return EngineFix{
+                    text: "whether ${count} item passes a test is `${x}.index_where(test) ${op} null`: call `${x}.index_where` with the same test, and compare what it gives with `null`",
+                    ..
+                }
+            }
+            let test_node: ast::Expr = c.file.arena.expr(asked.e)
+            let edit = EngineEdit{
+                start: test_node.start,
+                end: test_node.end,
+                text: "${x}.index_where(${arg}) ${op} null",
+                note: own note,
+                ..
+            }
+            return try c->fix_of(own edit)
+        }
+        if position {
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "${x}.index_where(${arg})",
+                note: ", which gives the position of the first item the test passes, null where there is none; the item is `${x}[i]`",
+                ..
+            }
+            return try c->fix_of(own edit)
+        }
+        if arg.contains("\n") {
+            return EngineFix{
+                text: "whether any item passes a test is `${x}.index_where(test) != null`: call `${x}.index_where` with the same test, and compare what it gives with `null`",
+                ..
+            }
+        }
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "${x}.index_where(${arg}) != null",
+            note: ", true where an item passes the test",
+            ..
+        }
+        return try c->fix_of(own edit)
+    }
+    let ours: String
+    if position {
+        ours = "index_of"
+    } else {
+        ours = "contains"
+    }
+    let literal: bool
+    match kind {
+        ast::ExprKind.Int, ast::ExprKind.Float => literal = true
+        _ => literal = false
+    }
+    if t != item && t != checked::ERR && !literal {
+        if item == checked::TYPE_U8 && t == checked::STRING {
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "String.over(${x}).${ours}(${arg})",
+                note: ", the bytes read as a `String`, whose search takes a part",
+                ..
+            }
+            return try c->fix_of(own edit)
+        }
+        return EngineFix{
+            text: "`${x}.${ours}(x)` takes an item, ${diag::an(c.engine_tn(item))}, and `${arg}` is ${diag::an(c.engine_tn(t))}: give it ${diag::an(c.engine_tn(item))}",
+            ..
+        }
+    }
+    if try c->engine_unequal(item) != null {
+        let by_test: String
+        if position {
+            by_test = own where
+        } else {
+            by_test = "whether any item passes a test, `fn(x: ${c.engine_tn(item)}) bool`, is `${x}.index_where(test) != null`"
+        }
+        return EngineFix{
+            text: "`${x}.${ours}(x)` needs items that `==` compares, and `${c.engine_tn(item)}` doesn't: ${by_test}",
+            ..
+        }
+    }
+    if asked != null {
+        let prefix: String
+        let note: String
+        if asked.holds {
+            prefix = ""
+            note = ", true where an item is equal to it"
+        } else {
+            prefix = "!"
+            note = ", true where no item is equal to it"
+        }
+        let test_node: ast::Expr = c.file.arena.expr(asked.e)
+        let edit = EngineEdit{
+            start: test_node.start,
+            end: test_node.end,
+            text: "${prefix}${x}.contains(${arg})",
+            note: own note,
+            ..
+        }
+        return try c->fix_of(own edit)
+    }
+    var edit = EngineEdit{ start: node.start, end: node.end, text: "${x}.${ours}(${arg})", .. }
+    if position {
+        edit.note = ", which gives the position of the first item equal to it, null where there is none"
+    } else {
+        edit.note = ", true where an item is equal to it"
+    }
+    return try c->fix_of(own edit)
 }
 
 // zig: habits/containers.zig:list
@@ -456,10 +613,89 @@ pub fn (c: mut Engine)->engine_redundant_sort_comparator(
 
 // zig: habits/containers.zig:naturalSortComparator
 pub fn (c: mut Engine)->engine_natural_sort_comparator(
-    _: ast::ExprRef,
-    _: checked::Call,
+    e: ast::ExprRef,
+    call: checked::Call,
 ) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:naturalSortComparator")
+    if call.through != null {
+        return false
+    }
+    let called: ast::ExprKind = c.file.arena.expr(e).kind
+    let args: ast::Run<ast::ExprRef>
+    match called {
+        ast::ExprKind.MethodCall => args = called.args
+        _ => return false
+    }
+    let sig: EngineSignature = try c->engine_signature_at(call.func)
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->unported("zig:tables.zig:Table.sigAt")
+    }
+    if !callee.access.src.in_std() || try c->signature_std_name(call.func) != "[]T.sort_by" {
+        return false
+    }
+    let arg: ast::ExprRef = parser::strip_parens(c.file.arena.operands.get(args)[0], c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(arg).kind
+    let a: ast::Anon
+    match kind {
+        ast::ExprKind.Anon => a = kind.value
+        _ => return false
+    }
+    if a.reported != null || a.params.len() != 2 || a.body.stmts.count != 1 {
+        return false
+    }
+    let stmt: ast::Stmt = c.file.arena.all_statements()[usize(a.body.stmts.start)]
+    let result: ast::ExprRef
+    match stmt {
+        ast::Stmt.Ret => {
+            let value: ?ast::ExprRef = stmt.value.value
+            if value == null {
+                return false
+            }
+            result = parser::strip_parens(value, c.file.arena)
+        }
+        _ => return false
+    }
+    let cmp: ast::ExprKind = c.file.arena.expr(result).kind
+    match cmp {
+        ast::ExprKind.Binary => {
+            let lhs: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(cmp.lhs, c.file.arena)).kind
+            )
+            let rhs: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(cmp.rhs, c.file.arena)).kind
+            )
+            let l: diag::Spelling
+            let r: diag::Spelling
+            match lhs {
+                ast::ExprKind.Name => l = lhs.text
+                _ => return false
+            }
+            match rhs {
+                ast::ExprKind.Name => r = rhs.text
+                _ => return false
+            }
+            let first: diag::Spelling
+            let second: diag::Spelling
+            match cmp.op {
+                ast::BinOp.Lt => {
+                    first = l
+                    second = r
+                }
+                ast::BinOp.Gt => {
+                    first = r
+                    second = l
+                }
+                _ => return false
+            }
+            let params: []ast::Param = c.file.arena.anon_params.get(a.params)
+            return (
+                c.src.spelling(first) == params[0].name.text(c.src)
+                && c.src.spelling(second) == params[1].name.text(c.src)
+                && try c->engine_ordered(c.out.type_run(call.type_args)[0])
+            )
+        }
+        _ => return false
+    }
 }
 
 // zig: habits/containers.zig:changedCopy
@@ -569,13 +805,53 @@ fn (c: mut Engine)->engine_search_arg(
 
 // zig: habits/containers.zig:searchArgFix
 pub fn (c: mut Engine)->engine_search_arg_fix(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Type,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    want: checked::Type,
 ) ?EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:searchArgFix")
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        match sig {
+            EngineSignature.Function, EngineSignature.ProjectedFunction => return null
+            _ => return c->unported("zig:tables.zig:Table.sigAt")
+        }
+    }
+    if !callee.access.src.in_std() {
+        return null
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    let object: ast::ExprRef
+    match k {
+        ast::ExprKind.MethodCall => object = k.object
+        _ => return null
+    }
+    let position: bool = callee.short == "index_of"
+    let name: String = try c->signature_std_name(callee.slot)
+    if name == "[]T.binary_search" && c.engine_types_func_of(t) == null {
+        return EngineFix{ text: try c->engine_binary_search_arg_fix(e), .. }
+    }
+    if (
+        parser::is_one_of(name, ["[]T.index_of", "[]T.contains"])
+        && c.engine_types_func_of(t) != null
+    ) {
+        let verb: String
+        if position {
+            verb = "indexOf"
+        } else {
+            verb = "includes"
+        }
+        let x: String = c.engine_source(object)
+        return try c->engine_search_fix(x, verb, e, [arg], [t], want)
+    }
+    if (
+        parser::is_one_of(name, ["[]T.starts_with", "[]T.ends_with"])
+        && c.engine_slice_item(want) == t
+    ) {
+        return try c->engine_one_run(arg)
+    }
+    return null
 }
 
 // zig: habits/containers.zig:oneRun

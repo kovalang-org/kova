@@ -1,5 +1,7 @@
 import std::ascii
 import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::parser
 import kova_selfhost::checked
 
 // zig: habits/crypto.zig:renamedType
@@ -29,10 +31,6 @@ pub fn (c: mut Engine)->engine_constructor_fix(
     _: bool,
 ) EngineFix!BodyError {
     return c->unported("zig:habits/crypto.zig:constructorFix")
-}
-
-fn (c: mut Engine)->engine_habit_last_name(_: String) String!BodyError {
-    return c->unported("zig:tables.zig:lastName")
 }
 
 // zig: habits/crypto.zig:streamConstructor
@@ -96,13 +94,13 @@ fn (c: mut Engine)->engine_stream_constructor(
     } else {
         let i: ?u32 = try c->engine_table_find_type(s.qualifier)
         if i != null {
-            if (try c->engine_stream_of(i)) == null || s.form != HabitForm.Path {
+            if c.engine_stream_of(i) == null || s.form != HabitForm.Path {
                 return false
             }
         } else if try c->engine_written_types_names_type(s.qualifier) {
             return false
         }
-        algorithm = try c->engine_habit_last_name(s.qualifier)
+        algorithm = engine_path_last(s.qualifier).clone()
     }
     let stream: ?String = engine_stream_name(algorithm)
     if (
@@ -147,8 +145,12 @@ fn engine_stream_name(name: String) ?String {
 }
 
 // zig: habits/crypto.zig:streamOf
-pub fn (c: mut Engine)->engine_stream_of(_: u32) ?String!BodyError {
-    return c->unported("zig:habits/crypto.zig:streamOf")
+fn (c: Engine).engine_stream_of(i: u32) ?String {
+    let info: TypeRow = c.input.types.row(i)
+    if !info.src.in_std() || !info.name.starts_with("crypto::") {
+        return null
+    }
+    return engine_stream_name(engine_path_last(info.name))
 }
 
 // zig: habits/crypto.zig:opensslStreamCall
@@ -167,8 +169,104 @@ pub fn (c: mut Engine)->engine_literal_stream(_: EngineHabitMethod) ?String!Body
 }
 
 // zig: habits/crypto.zig:namedHashCall
-pub fn (c: mut Engine)->engine_named_hash_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:namedHashCall")
+fn (c: mut Engine)->engine_named_hash_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let name: String
+    if s.name == "Sum" {
+        name = engine_path_last(s.qualifier).clone()
+    } else if s.name.starts_with("Sum") {
+        name = "sha${s.name[3..]}"
+    } else {
+        name = s.name.clone()
+    }
+    let prose: String
+    let size: String
+    match name {
+        "md5" => {
+            prose = "MD5"
+            size = "16"
+        }
+        "sha1" => {
+            prose = "SHA-1"
+            size = "20"
+        }
+        "sha256" => {
+            prose = "SHA-256"
+            size = "32"
+        }
+        "sha384" => {
+            prose = "SHA-384"
+            size = "48"
+        }
+        "sha512" => {
+            prose = "SHA-512"
+            size = "64"
+        }
+        _ => return false
+    }
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let why: String
+    if name == "md5" || name == "sha1" {
+        why = ", for a format that requires ${prose}: it no longer resists collisions; use `crypto::sha256` when collision resistance matters"
+    } else {
+        why = ""
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    let message = "${missing}: the ${prose} of bytes is `crypto::${name}(bytes)`, a `[${size}]u8`${why}"
+    let m: ?u32 = c.input.modules.engine_modules_find("std::crypto")
+    if m == null {
+        panic("expected the crypto module")
+    }
+    let crypto: FixModule = try c.engine_fix_module(m)
+    let at: u32 = s.engine_shape_missing_at()
+    if args.len() != 1 {
+        let hint: String = try c->engine_habit_module_hint(crypto)
+        c->engine_report(
+            at,
+            "unknown-function",
+            own message,
+            "write `${crypto.name}::${name}(bytes)`${hint}",
+        )
+        return true
+    }
+    let arg: String = c.engine_source(c.file.arena.operands.get(args)[0])
+    let text = "${crypto.name}::${name}(${arg})"
+    let note = ", a `[${size}]u8`, which `List<u8>.from(…)` makes a list where one is needed"
+    let node: ast::Expr = c.file.arena.expr(s.node)
+    let replacement = diag::Piece{ start: node.start, end: node.end, text: text.clone(), .. }
+    let line: ?String = try c->engine_habit_import_line(crypto)
+    if line != null {
+        let swap: ?EngineHabitImportSwap = try c->engine_habit_replace_unused_import(
+            replacement,
+            line,
+        )
+        if swap != null {
+            let fix = EngineFix{
+                text: "write `${text}`${note}, and replace `${swap.old_line}` with `${line}`",
+                edit: own swap.edit,
+                ..
+            }
+            c->engine_report_fix(at, "unknown-function", own message, own fix)
+            return true
+        }
+    }
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own text,
+        import_: "std::crypto",
+        note: own note,
+        ..
+    }
+    try c->engine_report_edit(at, "unknown-function", own message, own edit)
+    return true
 }
 
 // zig: habits/crypto.zig:variantHabit
@@ -345,12 +443,17 @@ pub fn (c: mut Engine)->engine_hash_bits(_: String) ?String!BodyError {
 }
 
 // zig: habits/crypto.zig:algorithmText
-pub fn (c: mut Engine)->engine_algorithm_text(
-    _: String,
-    _: ?String,
-    _: String,
-) EngineAlgorithmKey!BodyError {
-    return c->unported("zig:habits/crypto.zig:algorithmText")
+fn engine_algorithm_text(family: String, hash: ?String, form: String) EngineAlgorithmKey {
+    if hash != null {
+        return EngineAlgorithmKey{
+            code: "crypto::SignatureAlgorithm.${family}Sha${hash}${form}",
+            note: "",
+        }
+    }
+    return EngineAlgorithmKey{
+        code: "alg",
+        note: ", `alg` `crypto::SignatureAlgorithm.${family}Sha256${form}`, `${family}Sha384${form}` or `${family}Sha512${form}` by the hash",
+    }
 }
 
 // zig: habits/crypto.zig:argText
@@ -364,8 +467,89 @@ pub fn (c: mut Engine)->engine_parts_verify_call(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/crypto.zig:goVerifyCall
-pub fn (c: mut Engine)->engine_go_verify_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:goVerifyCall")
+fn (c: mut Engine)->engine_go_verify_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    let message = "${missing}: a signature is checked by its key, a `crypto::PublicKey`, as `key.verify(alg, message, signature)`, given the message, which the algorithm hashes, not its hash"
+    let q: String = engine_path_last(s.qualifier)
+    let rsa: bool = q == "rsa"
+    let ecdsa: bool = q == "ecdsa"
+    let at: u32 = s.engine_shape_missing_at()
+    if !(rsa || ecdsa) || args.len() < 3 {
+        c->engine_report(
+            at,
+            "unknown-function",
+            own message,
+            "make the key with `crypto::PublicKey.rsa(modulus, exponent)`, `crypto::PublicKey.p256(x, y)` or `crypto::PublicKey.p384(x, y)`, then write `try key.verify(crypto::SignatureAlgorithm.EcdsaSha256Der, message, signature)`, or `key.verify(…).error == null` for a `bool`, the algorithm one of `crypto::SignatureAlgorithm`'s",
+        )
+        return true
+    }
+    let key: String = c.engine_source(c.file.arena.operands.get(args)[0])
+    let pss: bool = parser::eql_loose(s.name, "verifypss")
+    let raw: bool = ecdsa && parser::eql_loose(s.name, "verify")
+    let alg: EngineAlgorithmKey
+    if ecdsa {
+        let format: String
+        if raw {
+            format = "Raw"
+        } else {
+            format = "Der"
+        }
+        alg = engine_algorithm_text("Ecdsa", null, format)
+    } else {
+        let scheme: String
+        if pss {
+            scheme = "RsaPss"
+        } else {
+            scheme = "RsaPkcs1"
+        }
+        let hash: String = c.engine_source(c.file.arena.operands.get(args)[1])
+        let bits: ?String = try c->engine_hash_bits(hash)
+        alg = engine_algorithm_text(scheme, bits, "")
+    }
+    let digest: String
+    if rsa {
+        digest = try c->engine_arg_text(s, 2, "digest")
+    } else {
+        digest = c.engine_source(c.file.arena.operands.get(args)[1])
+    }
+    let sig: String
+    if raw {
+        sig = "rs"
+    } else if rsa {
+        sig = try c->engine_arg_text(s, 3, "signature")
+    } else {
+        sig = c.engine_source(c.file.arena.operands.get(args)[2])
+    }
+    let note: String
+    if raw {
+        note = ", and `rs` r then s, each the curve's size"
+    } else if pss {
+        note = ", RSA-PSS's salt the hash's length"
+    } else {
+        note = ""
+    }
+    let call: String
+    if ecdsa {
+        call = "${key}.verify(${alg.code}, message, ${sig}).error == null"
+    } else {
+        call = "try ${key}.verify(${alg.code}, message, ${sig})"
+    }
+    c->engine_report(
+        at,
+        "unknown-function",
+        own message,
+        "write `${call}`, `${key}` a `crypto::PublicKey` and `message` the bytes `${digest}` is the hash of${alg.note}${note}",
+    )
+    return true
 }
 
 // zig: habits/crypto.zig:Named.variant
@@ -428,7 +612,8 @@ struct EngineNamedAlgorithm {
 
 // Algorithm
 struct EngineAlgorithmKey {
-    index: u32,
+    code: String,
+    note: String,
 }
 
 // struct { name: []const u8, why: []const u8 }

@@ -1,3 +1,5 @@
+import c
+import kova_selfhost::host
 import kova_selfhost::parser
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -260,9 +262,9 @@ pub fn (c: mut Engine)->engine_assign_join(
 
 // zig: habits/strings.zig:selfJoin
 pub fn (c: mut Engine)->engine_self_join(a: ast::Assign) ?ast::ExprRef!BodyError {
-    let value: ast::ExprRef = a.value.strip_parens(c.file.arena)
+    let value: ast::ExprRef = parser::strip_parens(a.value, c.file.arena)
     let dest: ast::ExprRef = (
-        a.target.whole_write(c.file.arena) ?? a.target.strip_parens(c.file.arena)
+        a.target.whole_write(c.file.arena) ?? parser::strip_parens(a.target, c.file.arena)
     )
     if a.op != null {
         return null
@@ -272,8 +274,9 @@ pub fn (c: mut Engine)->engine_self_join(a: ast::Assign) ?ast::ExprRef!BodyError
         ast::ExprKind.Binary => {
             if (
                 k.op != ast::BinOp.Add
-                || !try c->engine_stable_place(dest)
-                || c.engine_source(dest) != c.engine_source(k.lhs.strip_parens(c.file.arena))
+                || !c->engine_stable_place(dest)
+                || c.engine_source(dest)
+                    != c.engine_source(parser::strip_parens(k.lhs, c.file.arena))
             ) {
                 return null
             }
@@ -283,9 +286,29 @@ pub fn (c: mut Engine)->engine_self_join(a: ast::Assign) ?ast::ExprRef!BodyError
     }
 }
 
+export fn engine_stable_place_continue(state: mut Engine, e: ast::ExprRef, answer: mut ReadAnswer) {
+    answer.yes = state->engine_stable_place(e)
+}
+
+#c(blocks)
 // zig: habits/strings.zig:stablePlace
-pub fn (c: mut Engine)->engine_stable_place(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:stablePlace")
+fn (c: mut Engine)->engine_stable_place(e: ast::ExprRef) bool {
+    if host::stack_low() {
+        var answer = ReadAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_stable_place_continue, mut c, e, mut answer)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return answer.yes
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Name => return true
+        ast::ExprKind.Field => {
+            return c->engine_stable_place(parser::strip_parens(k.object, c.file.arena))
+        }
+        _ => return false
+    }
 }
 
 // zig: habits/strings.zig:appendText
@@ -393,7 +416,7 @@ pub fn (c: mut Engine)->engine_habits_strings_method(
         && !(parser::eql_loose(name, "fold") && args.len() > 0)
     ) {
         let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
-        let kind: ?String = try c->engine_case_name(name, ours)
+        let kind: ?String = engine_case_name(name, ours)
         if kind != null {
             var texts = List<checked::Text>.new()
             texts->push(c.out->intern(x))
@@ -441,16 +464,210 @@ pub fn (c: mut Engine)->engine_habits_strings_method(
     return try c->engine_habits_strings_named(e, missing, name, at, x, args)
 }
 
+const ENGINE_STRING_NAMES: [42][2]String = [
+    ["find", "index_of"],
+    ["indexOf", "index_of"],
+    ["IndexByte", "index_of"],
+    ["Index", "index_of"],
+    ["index", "index_of"],
+    ["find_last", "last_index_of"],
+    ["rfind", "last_index_of"],
+    ["rindex", "last_index_of"],
+    ["LastIndex", "last_index_of"],
+    ["LastIndexByte", "last_index_of"],
+    ["lastIndexOf", "last_index_of"],
+    ["includes", "contains"],
+    ["Contains", "contains"],
+    ["has_prefix", "starts_with"],
+    ["HasPrefix", "starts_with"],
+    ["startsWith", "starts_with"],
+    ["startswith", "starts_with"],
+    ["has_suffix", "ends_with"],
+    ["HasSuffix", "ends_with"],
+    ["endsWith", "ends_with"],
+    ["endswith", "ends_with"],
+    ["split_once", "cut"],
+    ["partition", "cut"],
+    ["Cut", "cut"],
+    ["rsplit_once", "cut_last"],
+    ["rpartition", "cut_last"],
+    ["trim_left", "trim_start"],
+    ["TrimLeft", "trim_start"],
+    ["lstrip", "trim_start"],
+    ["trimStart", "trim_start"],
+    ["trim_right", "trim_end"],
+    ["TrimRight", "trim_end"],
+    ["rstrip", "trim_end"],
+    ["trimEnd", "trim_end"],
+    ["strip", "trim"],
+    ["TrimSpace", "trim"],
+    ["TrimPrefix", "trim_prefix"],
+    ["TrimSuffix", "trim_suffix"],
+    ["replace", "replace_all"],
+    ["replaceAll", "replace_all"],
+    ["ReplaceAll", "replace_all"],
+    ["Repeat", "repeat"],
+]
+
+const ENGINE_STRING_TAKE_NAMES: [6][2]String = [
+    ["strip_prefix", "prefix"],
+    ["CutPrefix", "prefix"],
+    ["removeprefix", "prefix"],
+    ["strip_suffix", "suffix"],
+    ["CutSuffix", "suffix"],
+    ["removesuffix", "suffix"],
+]
+
 // zig: habits/strings.zig:named
 pub fn (c: mut Engine)->engine_habits_strings_named(
-    _: ast::ExprRef,
-    _: String,
-    _: String,
-    _: u32,
-    _: String,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    missing: String,
+    name: String,
+    name_at: u32,
+    x: String,
+    args: ast::Run<ast::ExprRef>,
 ) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:named")
+    for t in ENGINE_STRING_TAKE_NAMES {
+        if t[0] != name {
+            continue
+        }
+        let part: String
+        if args.len() == 1 {
+            part = try c->engine_text_of(c.file.arena.operands.get(args)[0])
+        } else {
+            part = "part"
+        }
+        let ask: String
+        let verb: String
+        if t[1] == "prefix" {
+            ask = "starts_with"
+            verb = "starts"
+        } else {
+            ask = "ends_with"
+            verb = "ends"
+        }
+        c->engine_report(
+            name_at,
+            "unknown-function",
+            "${missing}: whether a string ${verb} with a part is `${ask}`, and the string without it `trim_${t[1]}`, which gives it whole where the part isn't there",
+            "test it on a line of its own, `if ${x}.${ask}(${part}) {`, then take it: `${x}.trim_${t[1]}(${part})`",
+        )
+        return true
+    }
+    var named_ours: ?String = null
+    for n in ENGINE_STRING_NAMES {
+        if n[0] == name {
+            named_ours = n[1].clone()
+            break
+        }
+    }
+    if named_ours == null {
+        return false
+    }
+    let fits: bool = args.len() == 1 || (args.len() == 2 && named_ours == "index_of")
+    let asked: ?EngineSearchTestKey
+    if fits && named_ours.ends_with("index_of") {
+        asked = c.engine_search_test_of(e)
+    } else {
+        asked = null
+    }
+    let ours: String
+    if asked != null {
+        ours = "contains"
+    } else {
+        ours = own named_ours
+    }
+    let what: String = try c->engine_what(ours)
+    let message = "${missing}: ${what}"
+    if asked != null {
+        let from: String
+        if args.len() == 2 {
+            let at: String = try c->engine_bound_text(c.file.arena.operands.get(args)[1])
+            from = "[${at}..]"
+        } else {
+            from = ""
+        }
+        let neg: String
+        if asked.holds {
+            neg = ""
+        } else {
+            neg = "!"
+        }
+        let part: String = try c->engine_text_of(c.file.arena.operands.get(args)[0])
+        let test_node: ast::Expr = c.file.arena.expr(asked.e)
+        let edit = EngineEdit{
+            start: test_node.start,
+            end: test_node.end,
+            text: "${neg}${x}${from}.contains(${part})",
+            ..
+        }
+        try c->engine_report_edit(name_at, "unknown-function", own message, own edit)
+        return true
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let takes_part: bool = !ours.starts_with("trim") || ours.ends_with("fix")
+    if ours == "replace_all" {
+        if args.len() == 2 {
+            let old: String = try c->engine_text_of(c.file.arena.operands.get(args)[0])
+            let replacement: String = try c->engine_text_of(c.file.arena.operands.get(args)[1])
+            try c->engine_report_edit(
+                name_at,
+                "unknown-function",
+                own message,
+                EngineEdit.of(node, "${x}.replace_all(${old}, ${replacement})"),
+            )
+        } else {
+            c->engine_report(
+                name_at,
+                "unknown-function",
+                own message,
+                "write `${x}.replace_all(old, new)`",
+            )
+        }
+    } else if ours == "index_of" && args.len() == 2 {
+        let at: String = try c->engine_bound_text(c.file.arena.operands.get(args)[1])
+        let part: String = try c->engine_text_of(c.file.arena.operands.get(args)[0])
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "${x}[${at}..].index_of(${part})",
+            note: ", a search from `${at}`, whose answer counts from it",
+            ..
+        }
+        try c->engine_report_edit(name_at, "unknown-function", own message, own edit)
+    } else if takes_part && args.len() == 1 {
+        let part: String = try c->engine_text_of(c.file.arena.operands.get(args)[0])
+        try c->engine_report_edit(
+            name_at,
+            "unknown-function",
+            own message,
+            EngineEdit.of(node, "${x}.${ours}(${part})"),
+        )
+    } else if !takes_part && args.len() == 0 {
+        try c->engine_report_edit(
+            name_at,
+            "unknown-function",
+            own message,
+            EngineEdit.of(node, "${x}.${ours}()"),
+        )
+    } else if !takes_part {
+        let side: String
+        if ours == "trim_end" {
+            side = "suffix"
+        } else {
+            side = "prefix"
+        }
+        let arg: String = c.engine_source(c.file.arena.operands.get(args)[0])
+        c->engine_report(
+            name_at,
+            "unknown-function",
+            own message,
+            "write `${x}.${ours}()`, which takes whitespace off; a given part, once, is `${x}.trim_${side}(${arg})`",
+        )
+    } else {
+        c->engine_report(name_at, "unknown-function", own message, "write `${x}.${ours}(part)`")
+    }
+    return true
 }
 
 // zig: habits/strings.zig:known
@@ -479,19 +696,93 @@ pub fn (c: mut Engine)->engine_go_count(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/strings.zig:caseName
-pub fn (c: mut Engine)->engine_case_name(_: String, _: String) ?String!BodyError {
-    return c->unported("zig:habits/strings.zig:caseName")
+fn engine_case_name(name: String, ours: String) ?String {
+    if !parser::is_one_of(ours, ["lower", "upper", "equal_ignore_case", "case_fold"]) {
+        return null
+    }
+    if (
+        parser::eql_loose(name, "toasciilowercase")
+        || parser::eql_loose(name, "toasciiuppercase")
+        || parser::eql_loose(name, "eqignoreasciicase")
+    ) {
+        return null
+    }
+    return ours.clone()
 }
 
 // zig: habits/strings.zig:caseFix
-pub fn (c: mut Engine)->engine_case_fix(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: String,
-    _: checked::Run<checked::Text>,
+fn (c: mut Engine)->engine_case_fix(
+    e: ast::ExprRef,
+    at: u32,
+    missing: String,
+    ours: String,
+    texts: checked::Run<checked::Text>,
 ) !BodyError {
-    return c->unported("zig:habits/strings.zig:caseFix")
+    let does: String
+    let ascii: String
+    let params: String
+    match ours {
+        "lower" => {
+            does = "text a person wrote is made lower case by `unicode::lower`"
+            ascii = "ascii::lower"
+            params = "s"
+        }
+        "upper" => {
+            does = "text a person wrote is made upper case by `unicode::upper`"
+            ascii = "ascii::upper"
+            params = "s"
+        }
+        "case_fold" => {
+            does = "text a person wrote is folded for matching without case by `unicode::case_fold`"
+            ascii = "ascii::lower"
+            params = "s"
+        }
+        _ => {
+            does = "whether two texts a person wrote are equal ignoring case is `unicode::equal_ignore_case`"
+            ascii = "ascii::equal_ignore_case"
+            params = "a, b"
+        }
+    }
+    let message = "${missing}: ${does}; protocol text (a header name, hex, a DNS name) uses `${ascii}`, which knows the case of ASCII's letters alone"
+    let path = "std::unicode"
+    let m: ?u32 = c.input.modules.engine_modules_find(path)
+    if m == null {
+        panic("expected the Unicode module")
+    }
+    let bind: FixModule = try c.engine_fix_module(m)
+    let wants: usize
+    if ours == "equal_ignore_case" {
+        wants = 2
+    } else {
+        wants = 1
+    }
+    if c.out.text_run(texts).len() != wants {
+        let hint: String = try c->engine_habit_module_hint(bind)
+        c->engine_report(
+            at,
+            "unknown-function",
+            own message,
+            "write `${bind.name}::${ours}(${params})`, or `${ascii}(${params})` for protocol text${hint}",
+        )
+        return
+    }
+    var args = ""
+    for i, text in c.out.text_run(texts) {
+        if i != 0 {
+            args->append(", ")
+        }
+        args->append(String.over(c.out.text(text)))
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${bind.name}::${ours}(${args})",
+        import_: own path,
+        note: ", or `${ascii}(${args})` for protocol text",
+        ..
+    }
+    try c->engine_report_edit(at, "unknown-function", own message, own edit)
 }
 
 const ENGINE_ASCII_NAMES: [36][2]String = [
@@ -571,6 +862,10 @@ pub fn (c: mut Engine)->engine_ascii_fix(
     texts: []String,
 ) !BodyError {
     let path: String = "std::ascii"
+    let m: ?u32 = c.input.modules.engine_modules_find(path)
+    if m == null {
+        panic("expected the ASCII module")
+    }
     let params: String
     if ours == "is_valid" {
         params = "bytes"
@@ -587,13 +882,14 @@ pub fn (c: mut Engine)->engine_ascii_fix(
     } else {
         wants = 1
     }
-    let bind: FixModule = c.input.scope.fix_module(c.input.modules, path)
+    let bind: FixModule = try c.engine_fix_module(m)
     if texts.len() != wants {
+        let hint: String = try c->engine_habit_module_hint(bind)
         c->engine_report(
             at,
             "unknown-function",
             message.clone(),
-            "write `${bind.name}::${ours}(${params})`${bind.hint()}",
+            "write `${bind.name}::${ours}(${params})`${hint}",
         )
         return
     }
@@ -620,8 +916,76 @@ pub fn (c: mut Engine)->engine_ascii_fix(
 }
 
 // zig: habits/strings.zig:asciiCall
-pub fn (c: mut Engine)->engine_ascii_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:asciiCall")
+fn (c: mut Engine)->engine_ascii_call(s: HabitShape, args: ast::Run<ast::ExprRef>) bool!BodyError {
+    let ours: ?String = engine_ascii_name(s.name)
+    if ours == null || s.name == ours {
+        return false
+    }
+    let m: ?u32 = s.module_id
+    if (
+        ours == "case_fold"
+        && parser::eql_loose(s.name, "fold")
+        && (m == null || c.input.modules.engine_module_path(m) != "std::unicode")
+    ) {
+        return false
+    }
+    let in_ascii: bool = m != null && c.input.modules.engine_module_path(m) == "std::ascii"
+    if !in_ascii {
+        let kind: ?String = engine_case_name(s.name, ours)
+        if kind != null {
+            let missing: String = try c->engine_shape_missing(s)
+            let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+            try c->engine_case_fix(s.node, s.engine_shape_missing_at(), missing, kind, a.texts)
+            return true
+        }
+    }
+    if try c->engine_std_fn("std::ascii", ours) == null {
+        return false
+    }
+    let valid: bool = ours == "is_valid"
+    if s.name == "valid" && !in_ascii {
+        return false
+    }
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    var texts = List<String>.new()
+    if valid || ours == "is_hex_digit" {
+        if args.len() == 1 {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+            let kind: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+            )
+            match kind {
+                ast::ExprKind.BorrowMut, ast::ExprKind.Give => {}
+                _ => {
+                    let t: checked::Type = c.out.type_run(a.types)[0]
+                    let text: String = String.over(c.out.text(c.out.text_run(a.texts)[0]))
+                    let char: bool
+                    match kind {
+                        ast::ExprKind.Char => char = true
+                        _ => char = false
+                    }
+                    if valid && t == checked::TYPE_U8 {
+                        texts->push("[${text}]")
+                    } else if (
+                        valid
+                        && (t == checked::STRING || c.engine_run_items_of(t) == checked::TYPE_U8)
+                    ) {
+                        texts->push(text.clone())
+                    } else if !valid && (t == checked::TYPE_U8 || char) {
+                        texts->push(text.clone())
+                    }
+                }
+            }
+        }
+    } else {
+        for text in c.out.text_run(a.texts) {
+            texts->push(String.over(c.out.text(text)).clone())
+        }
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    let message = "${missing}: ${engine_ascii_what(ours)}"
+    try c->engine_ascii_fix(s.node, s.engine_shape_missing_at(), message, ours, texts)
+    return true
 }
 
 // zig: habits/strings.zig:asciiOf
