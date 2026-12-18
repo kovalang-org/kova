@@ -132,8 +132,21 @@ pub fn (c: mut Engine)->engine_discarded_call(_: checked::Call) checked::Call!Bo
 }
 
 // zig: statements.zig:dropsResult
-pub fn (c: mut Engine)->engine_drops_result(_: ast::ExprRef, _: checked::Call) bool!BodyError {
-    return c->unported("zig:statements.zig:dropsResult")
+pub fn (c: mut Engine)->engine_drops_result(e: ast::ExprRef, call: checked::Call) bool!BodyError {
+    if try c->engine_drops_marked(e, call, null) {
+        return true
+    }
+    let name: String = try c->engine_callee_name(e, call)
+    let ret: ?checked::Type = try c->engine_call_ret(call)
+    if ret == null || !ret.is_union() {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let message: String = "`${name}` returns ${diag::an(c.engine_tn(ret))}, and its error can't be dropped unseen"
+    let source: String = c.engine_source(e)
+    let fix: EngineFix = try c->engine_drop_fix(source, ret, node.start, node.end)
+    c->engine_report_fix(node.start, "dropped-error", own message, own fix)
+    return true
 }
 
 // zig: statements.zig:dropFix
@@ -543,11 +556,45 @@ pub fn (c: mut Engine)->engine_once_local(l: ast::Local) checked::Stmt!BodyError
 
 // zig: statements.zig:optionalOperand
 pub fn (c: mut Engine)->engine_optional_operand(
-    _: ast::ExprRef,
-    _: u32,
-    _: ?checked::Type,
+    value: ast::ExprRef,
+    op: u32,
+    want: ?checked::Type,
 ) ?checked::ExprId!BodyError {
-    return c->unported("zig:statements.zig:optionalOperand")
+    let x: String = try c->engine_text(value)
+    let fix: String = "remove `??` and what follows it"
+    if parser::needs_context(value, c.file.arena) {
+        let start: u32 = c.file.arena.expr(value).start
+        c->engine_report(
+            start,
+            "not-optional",
+            "`${x}` is a number, which is never null, so `??` has nothing to default",
+            own fix,
+        )
+        return null
+    }
+    let v: checked::ExprId = try c->engine_expr_any(value, want)
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return null
+    }
+    if t.is_union() {
+        let message: String = "`${x}` is ${diag::an(c.engine_tn(t))}, a value or an error, and `??` takes an optional: a default would throw the error away"
+        let guard: String = try c->engine_result_guard(value, t)
+        c->engine_report(op, "result-default", own message, own guard)
+        return null
+    }
+    if !t.is_optional() {
+        let n: ?EngineNote = try c->engine_narrowed_by(value)
+        if n != null {
+            let message: String = "`${x}` is ${diag::an(c.engine_tn(t))} here: ${try c.engine_why_narrowed(n)}, so `??` has nothing to default"
+            c->engine_report(op, "not-optional", own message, own fix)
+            return null
+        }
+        let message: String = "`${x}` is ${diag::an(c.engine_tn(t))}, which is never null, so `??` has nothing to default"
+        c->engine_report(op, "not-optional", own message, own fix)
+        return null
+    }
+    return v
 }
 
 // zig: statements.zig:catchDefault
@@ -2804,11 +2851,64 @@ pub fn (c: mut Engine)->engine_try_value(
 
 // zig: statements.zig:questionValue
 pub fn (c: mut Engine)->engine_question_value(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: EngineTryAt,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    at: EngineTryAt,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:statements.zig:questionValue")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let q: ast::ExprKind = node.kind
+    match q {
+        ast::ExprKind.Question => {
+            let t: checked::Type = c.out.expr(v).type
+            if !t.is_union() {
+                if !t.is_optional() {
+                    let x: String = try c->engine_text(q.operand)
+                    let message: String = "there is no `?` after a value, and `${x}` is ${diag::an(c.engine_tn(t))}, never null or an error"
+                    let edit = EngineEdit{
+                        start: node.start,
+                        end: node.end,
+                        text: own x,
+                        note: " alone",
+                        ..
+                    }
+                    try c->engine_report_edit(q.at, "unwrap", own message, own edit)
+                } else {
+                    let u: ast::Unwrap = c.file.arena.unwraps.get(q.unwrap)
+                    c.diags->add_detail(
+                        c.src,
+                        q.at,
+                        "unwrap",
+                        u.message.clone(),
+                        u.fix.clone(),
+                        u.detail.clone(),
+                    )
+                }
+                return c->engine_err_expr()
+            }
+            let errors: usize = c.diags.items.len()
+            let value: checked::ExprId = try c->engine_try_of(e, q.operand, v, at)
+            if c.diags.items.len() > errors {
+                for i in errors..<c.diags.items.len() {
+                    var d: diag::Diagnostic = c.replacement_diagnostic(false, i)
+                    d.message = "there is no `?` after a value, and `try`, which passes an error up, can't here: ${d.message}"
+                    c->patch_diagnostic(false, i, own d)
+                }
+                return value
+            }
+            let x: String = try c->engine_text(q.operand)
+            let message: String = "there is no `?` after a value: `${x}` is ${diag::an(c.engine_tn(t))}, and `try` before a call passes its error up"
+            let text: String
+            if q.chained {
+                text = "(try ${x})"
+            } else {
+                text = "try ${x}"
+            }
+            let edit = EngineEdit{ start: node.start, end: node.end, text: own text, .. }
+            try c->engine_report_edit(q.at, "question-try", own message, own edit)
+            return value
+        }
+        _ => panic("expected a question expression")
+    }
 }
 
 // zig: statements.zig:tryOf
