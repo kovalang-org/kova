@@ -260,3 +260,78 @@ fn find_on_path(search: String, name: String, cwd: String, io: std::Io) ?String 
 pub fn executable(path: String) bool {
     return c::kova_host_executable(path.bytes(), path.len())
 }
+
+// The descriptor pins the inode; the opening stamp also detects in-place edits.
+pub struct PinnedFile implements std::Cleanup {
+    fd: i32,
+    pub initial: FileStamp,
+}
+
+pub struct FileStamp {
+    words: [7]i64,
+}
+
+pub fn (stamp: FileStamp).regular() bool {
+    return stamp.words[0] == 5
+}
+
+pub fn (stamp: FileStamp).size() u64 {
+    return u64(stamp.words[2])
+}
+
+// Inode, size and both parts of mtime and ctime, excluding the kind.
+// zig: driver/test_cache.zig:sameFile
+pub fn (stamp: FileStamp).same_file(other: FileStamp) bool {
+    return stamp.words[1..] == other.words[1..]
+}
+
+#c(blocks)
+fn file_stamp(path: String, fd: i32) FileStamp!SystemError {
+    var words = [7]i64.filled(0)
+    try file_errno(c::kova_host_stat(path.bytes(), path.len(), fd, mut words, words.len()))
+    return FileStamp{ words: words }
+}
+
+#c(blocks)
+pub fn PinnedFile.open(path: String) PinnedFile!SystemError {
+    if path.contains("\x00") {
+        return SystemError{ errno: 22 }
+    }
+    let fd: i32 = c::kova_host_open_read(path.bytes(), path.len())
+    if fd < 0 {
+        return SystemError{ errno: -fd }
+    }
+    let stamp: FileStamp!SystemError = file_stamp("", fd)
+    if stamp.error != null {
+        c::kova_host_close(fd)
+        return stamp.error
+    }
+    return PinnedFile{ fd: fd, initial: stamp }
+}
+
+pub fn (file: PinnedFile).descriptor() i32 {
+    return file.fd
+}
+
+pub fn (file: PinnedFile).stat() FileStamp!SystemError {
+    return try file_stamp("", file.fd)
+}
+
+pub fn (file: PinnedFile).current(path: String) bool {
+    let stamp: FileStamp!SystemError = file_stamp(path, -1)
+    return stamp.error == null && file.initial.same_file(stamp)
+}
+
+#c(blocks)
+pub fn (file: PinnedFile).read_at(offset: u64, buffer: mut []u8) usize!SystemError {
+    let n: i64 = c::kova_host_read_at(file.fd, mut buffer, buffer.len(), offset)
+    if n < 0 {
+        return SystemError{ errno: i32(-n) }
+    }
+    return usize(n)
+}
+
+#c(never_blocks)
+fn (file: mut PinnedFile)->cleanup() {
+    c::kova_host_close(file.fd)
+}

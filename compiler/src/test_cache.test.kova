@@ -1,0 +1,176 @@
+import std
+import std::fs
+import std::hex
+import std::testing
+import kova_selfhost::host
+import kova_selfhost::hosted
+import kova_selfhost::image
+import kova_selfhost::store
+
+fn pass_fixture<T>(value: own ?T) T {
+    if value == null {
+        panic("missing pass fixture")
+    }
+    return value
+}
+
+fn pass_image(body: String) image::Packet<image::Image>!image::WireError {
+    var packet = image::Packet<image::Image>.new(image::Image.new())
+    let bytes: image::Span = try packet->append_bytes(body)
+    let section = image::Section{ permissions: image::Permissions.Code, bytes: bytes, .. }
+    try packet.rows->append_fragment([section], [], [], [], false)
+    return packet
+}
+
+fn open_pass_fixture(dir: String, code: image::Packet<image::Image>, io: std::Io) TestCache {
+    let blobs: store::Blobs = pass_fixture(store::Blobs.open(dir, 1 << 30, io))
+    let graph: hosted::TestGraph = pass_fixture(hosted::TestGraph.of(code))
+    return pass_fixture(
+        TestCache.pin(
+            own blobs,
+            1 << 22,
+            [32]u8.filled(7),
+            "example",
+            code,
+            graph,
+            host::IoBackend.Auto,
+            "${dir}/runtime",
+            [1, 2, 3, 4, 5, 6, 7],
+            io,
+        ),
+    )
+}
+
+fn check_pass_cache(dir: String, io: std::Io) !std::IoError {
+    let runtime = "${dir}/runtime"
+    try put_product(runtime, "runtime", io)
+    let code: image::Packet<image::Image>!image::WireError = pass_image("a")
+    let edit: image::Packet<image::Image>!image::WireError = pass_image("b")
+    if code.error != null || edit.error != null {
+        panic("bad fragment")
+    }
+    testing::expect(
+        TestCache.open([32]u8.filled(7), null, [], code, null, host::IoBackend.Auto, io) == null,
+    )
+    var cache: TestCache = open_pass_fixture(dir, code, io)
+    var launch = image::Test{ seed: 42, .. }
+    let key: store::Key = pass_fixture(cache->key(code, [0], 0, null, mut launch, io))
+    // Zig Cache.key and Passes.open: build 07 repeated, one code section containing 'a'.
+    testing::expect(
+        hex::encode(cache.passes.set)
+        == "c472f67b2ca0b0c8bfeb438c701bf40b3b067b1bafebf74465d23ac68d2b7202",
+    )
+    testing::expect(
+        hex::encode(key) == "391ec26ca6c76027d69a21b55fc1551e71e8c0c07be7c4610598144896e7814b",
+    )
+    testing::expect(!cache->has(key))
+    cache->remember(key)
+    (own cache).close(io)
+
+    var hit: TestCache = open_pass_fixture(dir, code, io)
+    let again: store::Key = pass_fixture(hit->key(code, [0], 0, null, mut launch, io))
+    testing::expect(hit->has(again))
+    testing::expect(hit->key(code, [0], 0, "panic", mut launch, io) != key)
+    launch.seed += 1
+    testing::expect(hit->key(code, [0], 0, null, mut launch, io) != key)
+    launch.seed -= 1
+    (own hit).close(io)
+
+    var changed: TestCache = open_pass_fixture(dir, edit, io)
+    let different: store::Key = pass_fixture(changed->key(edit, [0], 0, null, mut launch, io))
+    testing::expect(!changed->has(different))
+    changed->remember(different)
+    testing::expect(changed.runtime_file.descriptor() >= 0 && changed.current())
+    try put_product("${dir}/next", "changed", io)
+    try fs::rename("${dir}/next", runtime, io)
+    testing::expect(!changed.current())
+    (own changed).close(io)
+    var replaced: TestCache = open_pass_fixture(dir, code, io)
+    let other: store::Key = pass_fixture(replaced->key(code, [0], 0, null, mut launch, io))
+    testing::expect(!replaced->has(other) && !replaced->has(different))
+    (own replaced).close(io)
+
+    var packet: image::Packet<image::Image> = own code
+    let fixture = "${dir}/testdata"
+    let span: image::Span!image::WireError = packet->append_bytes(fixture)
+    if span.error != null {
+        panic("bad fixture path")
+    }
+    var sim: TestCache = open_pass_fixture(dir, packet, io)
+    launch.capability = image::TestIo.Real{ cwd: span }
+    testing::expect(sim->key(packet, [0], 0, null, mut launch, io) == null)
+    launch.capability = image::TestIo.Simulated{ testdata: span }
+    testing::expect(sim->key(packet, [0], 0, null, mut launch, io) != null)
+    match launch.capability {
+        image::TestIo.Simulated => testing::expect(launch.capability.testdata.len == 0)
+        _ => panic("lost simulated capability")
+    }
+    try fs::symlink("missing", fixture, io)
+    launch.capability = image::TestIo.Simulated{ testdata: span }
+    testing::expect(sim->key(packet, [0], 0, null, mut launch, io) == null)
+    (own sim).close(io)
+}
+
+test "test pass keys and invalidation" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    try check_pass_cache(dir, io)
+    try fs::remove_tree(dir, io)
+}
+
+test "test pass exclusions" {
+    testing::expect(cache_environment(["KOVA_TEST_FRESH=0"]))
+    for entry in ["KOVA_TEST_FRESH=1", "mImALLoC_x=1", "KOVA_INTERNAL_FAULT=1", "LD_PRELOAD="] {
+        testing::expect(!cache_environment([entry]))
+    }
+    testing::expect(reusable_panic(null) && reusable_panic("expected"))
+    for reason in ["stack overflow", "out of memory!", "the system can't open"] {
+        testing::expect(!reusable_panic(reason))
+    }
+    testing::expect(host_dependent("kova_native_debug_ref"))
+    testing::expect(host_dependent("kova_native_fmt_pointer"))
+}
+
+fn stamped(byte: u8, used: u32) TestPass {
+    return TestPass{ key: [32]u8.filled(byte), used: used }
+}
+
+test "test pass set retention and damage" {
+    let now: u32 = 10 * PASS_WEEK
+    let stored: [_]TestPass = [
+        stamped(1, now - 100),
+        stamped(2, now - 900),
+        stamped(3, now - 30),
+        stamped(4, now - 200),
+        stamped(5, now - 1000),
+        stamped(7, now - PASS_WEEK),
+    ]
+    let keys: [_]store::Key = [stamped(6, 0).key, stored[1].key, stamped(6, 0).key]
+    let all: List<TestPass> = Passes.merge(stored, keys, now, 8)
+    testing::expect(all.len() == 6 && all[5].key == keys[0] && all[1].used == now)
+    let capped: List<TestPass> = Passes.merge(stored, keys, now, 4)
+    let expected: [_]TestPass = [stored[0], stamped(2, now), stored[2], stamped(6, now)]
+    let bytes: List<u8> = Passes.encode(capped)
+    testing::expect(bytes == Passes.encode(expected))
+    testing::expect(bytes == Passes.encode(Passes.decode(bytes)))
+    testing::expect(Passes.decode(bytes[..<(bytes.len() - 1)]).len() == 0)
+    testing::expect(Passes.decode(Passes.encode([stored[1], stored[0]])).len() == 0)
+    testing::expect(Passes.decode(Passes.encode([stored[0], stored[0]])).len() == 0)
+    let ahead: [_]TestPass = [stamped(1, now + 52 * PASS_WEEK), stamped(2, now - 5)]
+    let aged: List<TestPass> = Passes.merge(ahead, [], now, 8)
+    testing::expect(aged[0].used == now)
+    let later: List<TestPass> = Passes.merge(aged, [ahead[1].key], now + 10, 1)
+    testing::expect(later.len() == 1 && later[0].key == ahead[1].key)
+    var passes = Passes{
+        set: [32]u8.filled(0),
+        stored: Passes.decode(Passes.encode([stamped(1, now - 59), stamped(2, now - 60)])),
+        now: now,
+        most: PASS_CAP,
+        ..
+    }
+    testing::expect(!passes->reuse(stored[2].key))
+    testing::expect(passes->reuse(stored[0].key) && !passes.write)
+    testing::expect(passes->reuse(stored[1].key) && passes.write)
+    passes.write = false
+    passes->add(stored[2].key)
+    testing::expect(passes.write && passes.mine.len() == 3)
+}
