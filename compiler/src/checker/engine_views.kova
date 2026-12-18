@@ -836,13 +836,84 @@ pub fn (c: mut Engine)->engine_writable_place(
 
 // zig: views.zig:checkWritableType
 pub fn (c: mut Engine)->engine_check_writable_type(
-    _: ast::Local,
-    _: ?checked::Type,
-    _: checked::ExprId,
-    _: bool,
-    _: String,
+    l: ast::Local,
+    declared: ?checked::Type,
+    value: checked::ExprId,
+    maybe: bool,
+    note: String,
 ) bool!BodyError {
-    return c->unported("zig:views.zig:checkWritableType")
+    if declared == null {
+        return true
+    }
+    if declared == checked::ERR {
+        return false
+    }
+    if l.mutable {
+        return true
+    }
+    let ty: checked::Type = c.out.expr(value).type
+    let pl: ?ast::Place = l.place
+    if declared == ty && pl != null && pl.maybe == maybe {
+        return true
+    }
+    let written: ?ast::Name = l.type_name
+    if written == null || l.value == null {
+        return BodyError.WrongDeclaration
+    }
+    var at: u32 = written.start
+    if pl != null && pl.start < at {
+        at = pl.start
+    }
+    let s: ?EngineSpelling = try c->engine_place_spelling(ty, value, at, maybe)
+    let actual: String
+    if s != null {
+        actual = s.text.clone()
+    } else if maybe {
+        actual = "?mut ${c.engine_tn(ty.item())}"
+    } else {
+        actual = "mut ${c.engine_tn(ty)}"
+    }
+    let lv: ast::Expr = c.file.arena.expr(l.value)
+    let kind: ast::ExprKind = lv.kind
+    let place: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => place = kind.value
+        _ => return BodyError.WrongDeclaration
+    }
+    let node: ast::Expr = c.file.arena.expr(place)
+    let missing_mut: bool = lv.start == node.start
+    let x: String = c.engine_source(place.strip_parens(c.file.arena))
+    let message = "`${l.name.text(c.src)}` names `${x}` with type `${actual}`: a writable `let` writes its place's exact type${note}"
+    if s != null {
+        var edit = EngineEdit{
+            start: at,
+            end: l.type_end,
+            text: own actual,
+            lead: "write the place's type: ",
+            ..
+        }
+        if missing_mut {
+            edit.end = node.end
+            edit.text = "${s.text}${c.src.text[usize(l.type_end)..<usize(node.start)]}mut ${c.engine_source(place)}"
+            edit.lead = "write its type and put `mut` before the place: "
+        }
+        if s.imports.len() > 0 {
+            edit.import_ = s.imports[0].clone()
+        }
+        if s.imports.len() > 1 {
+            edit.import_also = s.imports[1].clone()
+        }
+        try c->engine_report_edit(at, "type-mismatch", own message, own edit)
+    } else {
+        let fix: String
+        if missing_mut {
+            fix = "omit the type and add `mut` before the place to infer its type"
+        } else {
+            fix = "omit the type to infer it from the place"
+        }
+        c->engine_report(at, "type-mismatch", own message, own fix)
+    }
+    return false
 }
 
 // zig: views.zig:isDefault
@@ -1808,12 +1879,301 @@ pub fn (c: mut Engine)->engine_off_alignment_return(
 
 // zig: views.zig:viewReturn
 pub fn (c: mut Engine)->engine_view_return(
-    _: ast::Ref<ast::Stmt>,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: u32,
+    r: ast::Ref<ast::Stmt>,
+    e: ast::ExprRef,
+    ret: checked::Type,
+    k: u32,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:views.zig:viewReturn")
+    let said: EngineSaid = try c.engine_said()
+    let stmt: ast::Stmt = c.file.arena.all_statements()[usize(r.index)]
+    let start: u32
+    match stmt {
+        ast::Stmt.Ret => start = stmt.value.start
+        _ => return BodyError.WrongDeclaration
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let sink = EngineSink{
+        into: c.out->intern(said.into),
+        span: checked::Span{ start: start, end: node.end },
+        to: EngineDestination.Ret,
+        ..
+    }
+    let inner: ast::ExprRef = e.strip_parens(c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let default: bool
+    match kind {
+        ast::ExprKind.Binary => default = kind.op == ast::BinOp.Default
+        _ => default = false
+    }
+    if ast::Choice.of(inner, c.file.arena) != null {
+        return try c->engine_move_result(e, ret, sink)
+    }
+    let errors: usize = c.diags.items.len()
+    let v: checked::ExprId
+    if default {
+        v = try c->engine_move_result(e, ret, sink)
+    } else {
+        let value: checked::ExprId = try c->engine_expr_any(past_own(c.file.arena, e), ret)
+        v = try c->engine_whole_slice(e, value, ret)
+    }
+    let ty: checked::Type = c.out.expr(v).type
+    if ty == checked::ERR || ret == checked::ERR {
+        return v
+    }
+    // Coercion chooses whether a narrowed optional is a value or an error.
+    let coerced: checked::ExprId = try c->coerce(v, ret)
+    var failed = false
+    if coerced != v {
+        match c.out.expr(coerced).kind {
+            checked::ExprKind.Fail => failed = true
+            _ => {}
+        }
+    }
+    if failed || !c.engine_view_type(ty) {
+        if !default {
+            try c->move_out(e, v, sink)
+        }
+        return coerced
+    }
+    let ws: checked::Run<EnginePath> = try c->engine_within_of_value(e, v)
+    let field: ?String = try c->engine_copy_origin(ws)
+    let returned: checked::ExprId
+    if default {
+        returned = v
+    } else {
+        returned = coerced
+    }
+    if c.out.expr(coerced).type != ret {
+        return returned
+    }
+    var result: checked::Type = ret
+    if ret.is_union() {
+        result = ret.union_value()
+    }
+    if (
+        field != null
+        && c.input.types.slice_in(result) == null
+        && c.input.types.array_item(result.base()) == null
+    ) {
+        return try c->engine_off_alignment_return(e, field)
+    }
+    let sig = EngineSignature.Current
+    let p: String = c.engine_local_name(c.rows.locals.rows[usize(k)])
+    let x: String = c.engine_source(inner)
+    // A whole run or string borrowed implicitly owns its own type, unlike explicit bytes().
+    var whole: ?checked::Type = null
+    let value_kind: checked::ExprKind = c.out.expr(v).kind
+    match value_kind {
+        checked::ExprKind.AsSlice => whole = c.out.expr(value_kind.operand).type
+        checked::ExprKind.ArraySlice => whole = c.out.expr(value_kind.operand).type
+        checked::ExprKind.StrBytes => {
+            var explicit = false
+            match kind {
+                ast::ExprKind.MethodCall => explicit = kind.name.text(c.src) == "bytes"
+                _ => {}
+            }
+            if !explicit {
+                whole = c.out.expr(value_kind.operand).type
+            }
+        }
+        _ => {}
+    }
+    var owner: String = try c->engine_view_header(sig, null)
+    if whole != null {
+        let item: checked::Type = (
+            c.input.types.list_item(whole) ?? (c.input.types.array_item(whole) ?? checked::TYPE_U8)
+        )
+        owner = owner.replace_all("List<${c.engine_tn(item)}>", c.engine_tn(whole))
+    }
+    for i in ws.start..<ws.end() {
+        let q: EnginePath = c.rows.paths[usize(i)]
+        match q.kind {
+            EngineWithinKind.Static => continue
+            EngineWithinKind.Place => {
+                let j: ?u32 = q.local
+                if j == null {
+                    return BodyError.WrongDeclaration
+                }
+                if j == k {
+                    continue
+                }
+                let l: EngineLocal = c.rows.locals.rows[usize(j)]
+                let text = String.over(c.out.text(q.text)).clone()
+                let is_view: bool = (
+                    (try c->engine_view_of(e)) != null && !(whole != null && x == text)
+                )
+                let ct: checked::Type = whole ?? ty
+                var copied: ?String = try c->engine_lit_owner(e, v)
+                if copied == null && (is_view || l.caller_param()) {
+                    copied = try c->engine_copy_of(x, ct)
+                }
+                let copy = "`${own copied ?? x.clone()}`"
+                let name: String = c.engine_local_name(l)
+                if usize(j) < c.input.params.len() && l.caller_param() {
+                    let fn_name: String = try c->engine_named(sig)
+                    let message: String
+                    if x == text {
+                        message = "`${fn_name}` ${said.gives} a view into `${p}`, and `${x}` is the parameter `${name}`"
+                    } else {
+                        message = "`${fn_name}` ${said.gives} a view into `${p}`, and `${x}` lies in the parameter `${name}`"
+                    }
+                    var both = false
+                    for a in ws.start..<ws.end() {
+                        let o: EnginePath = c.rows.paths[usize(a)]
+                        if o.kind == EngineWithinKind.Place && o.local == k {
+                            both = true
+                            break
+                        }
+                    }
+                    if both && default {
+                        let n: String = try c->engine_named(sig)
+                        c->engine_report(
+                            node.start,
+                            "view-lies",
+                            "`${n}` ${said.gives} a view into `${p}`, and `${x}` may lie in the parameter `${name}` instead: a view ${said.word}ed lies in one parameter",
+                            "${said.word} an owner, ${copy}, from `${owner}`; or give a default that lies in `${p}`, or a literal",
+                        )
+                    } else if both {
+                        let n: String = try c->engine_named(sig)
+                        c->engine_report(
+                            node.start,
+                            "view-lies",
+                            "`${n}` ${said.gives} a view into `${p}`, and `${x}` lies in the parameter `${name}` too: a view ${said.word}ed lies in one parameter",
+                            "${said.word} an owner, ${copy}, from `${owner}`",
+                        )
+                    } else {
+                        let header: String = try c->engine_view_header(sig, name)
+                        c->engine_report(
+                            node.start,
+                            "view-lies",
+                            own message,
+                            "name the parameter it lies in: `${header}`; or ${said.word} an owner, ${copy}, from `${owner}`",
+                        )
+                    }
+                } else {
+                    let at: ?u32 = l.owned_at
+                    let owns: String
+                    if at != null {
+                        owns = "which is given an owner on line ${at}: on that path ${said.body} drops it as it ${said.ends}"
+                    } else if l.locked_data != null {
+                        owns = "which is the data the mutex keeps, borrowed by this `lock`'s block alone"
+                    } else {
+                        owns = "which ${said.body} owns and drops as it ${said.ends}"
+                    }
+                    let cv: ?EngineCopied = l.copied
+                    let own_fix = "${said.word} an owner, ${copy}, from `${owner}`, without `in ${p}`"
+                    if (
+                        cv != null
+                        && x.starts_with(name)
+                        && (x.len() == name.len() || x[name.len()] == '.' || x[name.len()] == '[')
+                    ) {
+                        let fix: String
+                        let place_id: ?checked::Text = cv.place
+                        if place_id != null {
+                            let place = String.over(c.out.text(place_id))
+                            let read = "${place}${x[name.len()..]}"
+                            let test_first: String
+                            if place.ends_with("]") {
+                                test_first = ", once a test shows `${place}` is there"
+                            } else {
+                                test_first = ""
+                            }
+                            fix = "read it where it lies, in place of `${name}`: `${said.word} ${read}`${test_first}; or ${own_fix}"
+                        } else {
+                            fix = own_fix.clone()
+                        }
+                        let lies: String
+                        if x.len() == name.len() {
+                            lies = "`${x}` holds a copy"
+                        } else {
+                            lies = "`${x}` lies in `${name}`, which holds a copy"
+                        }
+                        let n: String = try c->engine_named(sig)
+                        c->engine_report(
+                            node.start,
+                            "view-lies",
+                            "`${n}` ${said.gives} a view into `${p}`, and ${lies}: a `let` given a view of plain data copies it, and ${said.body} drops the copy as it ${said.ends}",
+                            own fix,
+                        )
+                        return c->engine_err_expr()
+                    }
+                    let n: String = try c->engine_named(sig)
+                    let message: String
+                    if x == text && (at != null || l.locked_data != null) {
+                        message = "`${n}` ${said.gives} a view into `${p}`, and `${x}` ${owns[6..]}"
+                    } else if x == text {
+                        message = "`${n}` ${said.gives} a view into `${p}`, and `${x}` is a value ${said.body} owns, which it drops as it ${said.ends}"
+                    } else {
+                        message = "`${n}` ${said.gives} a view into `${p}`, and `${x}` lies in `${text}`, ${owns}"
+                    }
+                    c->engine_report(node.start, "view-lies", own message, own own_fix)
+                }
+                return c->engine_err_expr()
+            }
+            EngineWithinKind.Temp => {
+                let t = String.over(c.out.text(q.text)).clone()
+                if t == x && c.engine_erred_since(errors) {
+                    return c->engine_err_expr()
+                }
+                if t == x {
+                    let lit: ?checked::ExprId = try c->engine_literal_of_literals(v)
+                    if lit != null {
+                        let lt: checked::Type = c.out.expr(lit).type
+                        if c.input.types.view_copies(lt, 0) {
+                            continue
+                        }
+                        let n: String = try c->engine_named(sig)
+                        let why: String = try c->engine_not_copied(lt)
+                        c->engine_report(
+                            node.start,
+                            "view-lies",
+                            "`${n}` ${said.gives} a view into `${p}`, and `${x}` is a new value: a struct literal that owns nothing is returned as a view only where its type's fields are numbers, `bool`s, `String`s, optionals of them, or such structs or enums, and ${why}",
+                            "${said.owners} from `${owner}`, without `in ${p}`",
+                        )
+                        return c->engine_err_expr()
+                    }
+                }
+                let n: String = try c->engine_named(sig)
+                let message: String
+                if t == x {
+                    message = "`${n}` ${said.gives} a view into `${p}`, and `${x}` is a new value, which ${said.dropper} would never drop"
+                } else {
+                    message = "`${n}` ${said.gives} a view into `${p}`, and `${x}` lies in `${t}`, a value that nothing names, which is dropped as this line ends"
+                }
+                c->engine_report(
+                    node.start,
+                    "view-lies",
+                    own message,
+                    "${said.owners} from `${owner}`, without `in ${p}`",
+                )
+                return c->engine_err_expr()
+            }
+            EngineWithinKind.Copy => {
+                let t = String.over(c.out.text(q.text)).clone()
+                let copy: ?String
+                if whole == null {
+                    copy = try c->engine_copy_of(x, ty)
+                } else {
+                    copy = null
+                }
+                let n: String = try c->engine_named(sig)
+                let fix: String
+                if copy != null {
+                    fix = "use `${owner}` without `in ${p}` and ${said.word} a copy: `${said.word} ${copy}`"
+                } else {
+                    fix = "${said.owners} from `${owner}`, without `in ${p}`"
+                }
+                c->engine_report(
+                    node.start,
+                    "view-lies",
+                    "`${n}` ${said.gives} a view into `${p}`, and `${x}` lies in a copy of `${t}`, which C put off its alignment, and the copy is dropped as this line ends",
+                    own fix,
+                )
+                return c->engine_err_expr()
+            }
+        }
+    }
+    return returned
 }
 
 // zig: views.zig:givenTwice
@@ -3212,10 +3572,23 @@ pub fn (c: Engine).engine_through_item(e: ast::ExprRef) bool!BodyError {
 
 // zig: views.zig:valueOfPlace
 pub fn (c: mut Engine)->engine_value_of_place(
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    place: ast::ExprRef,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:views.zig:valueOfPlace")
+    let outer: ?ast::ExprRef = c.ctx.borrowed_place
+    let inner: ast::ExprRef = place.strip_parens(c.file.arena)
+    if !c.engine_is_call(inner) {
+        match c.file.arena.expr(inner).kind {
+            ast::ExprKind.Try => {}
+            _ => c.ctx.borrowed_place = place
+        }
+    }
+    let result: checked::ExprId!BodyError = c->engine_expr(place, want)
+    c.ctx.borrowed_place = outer
+    if result.error != null {
+        return result.error
+    }
+    return result
 }
 
 // zig: views.zig:inBorrowedPlace
