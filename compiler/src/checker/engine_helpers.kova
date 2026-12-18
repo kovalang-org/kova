@@ -13,6 +13,19 @@ pub fn engine_module_name(src: diag::Source) String {
     return src.module.clone()
 }
 
+// zig: types.zig:Capability.publicMethod
+fn (cap: EngineCapability).public_method(name: String) bool {
+    match name {
+        "format", "cancelled", "timed_out" => return true
+        _ => {}
+    }
+    match cap {
+        EngineCapability.Io => return name == "within" || name == "until" || name == "cpu"
+        EngineCapability.Cpu => return name == "until" || name == "parallelism"
+        EngineCapability.Capability => return false
+    }
+}
+
 // zig: helpers.zig:isCall
 pub fn (c: Engine).engine_is_call(e: ast::ExprRef) bool {
     let k: ast::ExprKind = c.file.arena.expr(e).kind
@@ -202,6 +215,66 @@ fn (c: Engine).engine_has_minus_inner(e: ast::ExprRef) bool {
         }
     }
     return false
+}
+
+// zig: helpers.zig:classifyPlain
+pub fn (c: mut Engine)->engine_classify_plain(t: checked::Type) Plain!BodyError {
+    let p: Plain = try c->engine_plain_at(t)
+    if p == Plain.Cycle {
+        return Plain.Unknown
+    }
+    return p
+}
+
+// zig: helpers.zig:plainAt
+fn (c: mut Engine)->engine_plain_at(t: checked::Type) Plain!BodyError {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: checked::Type = b.union_value()
+        let v: Plain = try c->engine_plain_at(value)
+        match v {
+            Plain.Plain, Plain.Unknown => {}
+            Plain.Cycle => return Plain.Cycle
+            _ => return Plain.Result{ type: value }
+        }
+        let err: checked::Type = b.union_error()
+        let p: Plain = try c->engine_plain_at(err)
+        match p {
+            Plain.Plain => return v
+            Plain.Unknown => return Plain.Unknown
+            Plain.Cycle => return Plain.Cycle
+            _ => return Plain.Result{ type: err }
+        }
+    }
+    // A bare error sentinel is plain for recovery, unlike an erred field.
+    if b == checked::STRING {
+        return Plain.Str
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return Plain.Plain
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let row: TypeRow = c.input.types.row(i)
+    let frozen: bool = i < c.input.types.frozen_len()
+    match row.held {
+        HeldState.Known => return row.held.held.plain
+        HeldState.Walking => {
+            if !frozen {
+                return Plain.Cycle
+            }
+        }
+        HeldState.Unknown => {
+            if !frozen && row.settled {
+                return c->unported("zig:helpers.zig:heldOf")
+            }
+        }
+    }
+    // No walk is started on this refusal. An unfrozen row needs its scoped
+    // walking marker only when plainNamed enters its fields.
+    return c->unported("zig:helpers.zig:plainNamed")
 }
 
 // zig: helpers.zig:narrowed
