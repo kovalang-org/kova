@@ -557,11 +557,172 @@ pub fn (c: mut Engine)->engine_catch_default(_: ast::ExprRef) checked::ExprId!Bo
 
 // zig: statements.zig:coalesce
 pub fn (c: mut Engine)->engine_coalesce(
-    _: ast::ExprRef,
-    _: ?checked::Type,
-    _: ?EngineSink,
+    e: ast::ExprRef,
+    want: ?checked::Type,
+    original: ?EngineSink,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:statements.zig:coalesce")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let b: ast::ExprKind = node.kind
+    let left_operand: ast::ExprRef
+    let rhs: ast::ExprRef
+    let op_start: u32
+    match b {
+        ast::ExprKind.Binary => {
+            if b.catch {
+                return try c->engine_catch_default(e)
+            }
+            left_operand = b.lhs
+            rhs = b.rhs
+            op_start = b.op_start
+        }
+        _ => panic("expected a binary expression")
+    }
+    var sink: EngineSink = (
+        original
+        ?? EngineSink{
+            into: c.out->intern("into the value of `??`"),
+            span: checked::Span{ start: node.start, end: node.end },
+            ..
+        }
+    )
+    sink.to = EngineDestination.Default
+    sink.string_from = false
+    if try c.engine_is_null(left_operand) {
+        let context: ?checked::Type
+        if parser::needs_context(rhs, c.file.arena) {
+            context = checked::ERR
+        } else {
+            context = null
+        }
+        try c->engine_expr(rhs, context)
+        let text: String = try c->engine_text(rhs)
+        let message = "the left side of `??` is `null`, so the value is always `${text}`"
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own text,
+            note: " alone",
+            ..
+        }
+        let start: u32 = c.file.arena.expr(left_operand).start
+        try c->engine_report_edit(start, "null-default", own message, own edit)
+        return c->engine_err_expr()
+    }
+    let outer: ?ast::ExprRef = c.ctx.statement.defaulted
+    let outer_typed: bool = c.ctx.statement.typed
+    c.ctx.statement.defaulted = e
+    c.ctx.statement.typed = want != null && want != checked::ERR
+    let lhs: ast::ExprRef = past_own(c.file.arena, left_operand)
+    let operand: ?checked::ExprId!BodyError = c->engine_optional_operand(lhs, op_start, null)
+    c.ctx.statement.defaulted = outer
+    c.ctx.statement.typed = outer_typed
+    if operand.error != null {
+        return operand.error
+    }
+    let opt: ?checked::ExprId = operand
+    if opt != null && want != null {
+        let from: checked::Type = c.out.expr(opt).type
+        let to: ?checked::Type = try c->engine_void_target(from, want)
+        if to != null {
+            let init: ?EngineInitializer = c.ctx.initializer
+            let base: String
+            if init != null {
+                base = "${init.local.name.text(c.src)}_ptr"
+            } else {
+                base = "typed"
+            }
+            let name: String = try c->engine_fresh_named(base)
+            let bind = "let ${name}: ${c.engine_tn(to.optional())} = ptr::cast(${c.engine_source(lhs)})"
+            let message = "the `AnyPtr` on the left of `??` must be cast before defaulting to this pointer type"
+            let left: ast::Expr = c.file.arena.expr(lhs)
+            if init != null {
+                let start: u32 = init.local.start
+                let line: u32 = line_start(c.src.text, start)
+                let indent: String = c.src.text[usize(line)..<usize(start)]
+                let value: ?ast::ExprRef = init.local.value
+                if value == null {
+                    panic("expected a local initializer")
+                }
+                var n: usize = 0
+                for n < indent.len() && (indent[n] == ' ' || indent[n] == '\t') {
+                    n += 1
+                }
+                if value.strip_parens(c.file.arena) == e && n == indent.len() {
+                    var edit = EngineEdit{
+                        start: left.start,
+                        end: left.end,
+                        text: own name,
+                        import_: "std::ptr",
+                        note: " after `${bind}`",
+                        ..
+                    }
+                    edit.also->push(
+                        diag::Piece{ start: start, end: start, text: "${bind}\n${indent}", .. },
+                    )
+                    try c->engine_report_edit(
+                        left.start,
+                        "pointer-cast-needed",
+                        own message,
+                        own edit,
+                    )
+                    return c->engine_err_expr()
+                }
+            }
+            let fix = "bind `${bind}` first, then use `${name}` before `??`"
+            c->engine_report(left.start, "pointer-cast-needed", own message, own fix)
+            return c->engine_err_expr()
+        }
+    }
+    let item: checked::Type
+    let left_view: ?checked::Run<EnginePath>
+    if opt != null {
+        item = c.out.expr(opt).type.item()
+        left_view = try c->engine_left_view(left_operand, opt)
+        let probe: checked::ExprId = c->engine_new(
+            item,
+            checked::ExprKind.Default{ optional: opt, alt: opt },
+        )
+        if try c->misfit(probe, want, sink) {
+            sink.none = true
+        }
+        if left_view == null {
+            try c->move_out(left_operand, opt, sink)
+        }
+    } else {
+        item = checked::ERR
+        left_view = null
+    }
+    let before: EngineState = try c->engine_save()
+    let notes: usize = c.rows.notes.rows.len()
+    let destination: ?EngineSink
+    if left_view != null {
+        destination = null
+    } else {
+        destination = sink
+    }
+    let alt: ?checked::ExprId!BodyError = c->engine_default_value(
+        rhs,
+        item,
+        left_operand,
+        destination,
+    )
+    c.rows.notes.rows->keep_first(notes)
+    if alt.error != null {
+        return alt.error
+    }
+    try c->engine_skippable(before, Unset{ kind: UnsetKind.RightSide, at: op_start, .. })
+    if opt == null || alt == null {
+        return c->engine_err_expr()
+    }
+    let made: checked::ExprId = c->engine_new(
+        item,
+        checked::ExprKind.Default{ optional: opt, alt: alt },
+    )
+    let result: checked::ExprId = try c->coerce(made, want)
+    if left_view != null {
+        return try c->engine_default_view(e, left_view, made, result, original)
+    }
+    return result
 }
 
 // zig: statements.zig:defaultValue
@@ -879,7 +1040,7 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
     }
     let l: EngineLocal = c.rows.locals.rows[usize(i)]
     let whole: bool = path.len() == 0 && run == null
-    let view: bool = l.param == ParamMode.Mut || c.engine_writable(l)
+    let view: bool = c.engine_mut_param(l) || c.engine_writable(l)
     let target_start: u32 = c.file.arena.expr(a.target).start
     if whole && !l.once && c.input.types.is_slice(l.type) {
         try c->engine_arg_alone(a.value)
@@ -2446,8 +2607,15 @@ pub fn (c: mut Engine)->engine_try_at_binds(_: EngineTryAt) bool!BodyError {
 }
 
 // zig: statements.zig:TryAt.drops
-pub fn (c: mut Engine)->engine_try_at_drops(_: EngineTryAt) bool!BodyError {
-    return c->unported("zig:statements.zig:TryAt.drops")
+pub fn (c: Engine).engine_try_at_drops(at: EngineTryAt) bool {
+    return (
+        at.place == EngineTryPlace.Line
+        || (
+            at.place == EngineTryPlace.Local
+            && c.out.text(at.rest).len() == 0
+            && String.over(c.out.text(at.name)) == "_"
+        )
+    )
 }
 
 // zig: statements.zig:tryAt
@@ -2645,12 +2813,160 @@ pub fn (c: mut Engine)->engine_question_value(
 
 // zig: statements.zig:tryOf
 pub fn (c: mut Engine)->engine_try_of(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: EngineTryAt,
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
+    v: checked::ExprId,
+    at: EngineTryAt,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:statements.zig:tryOf")
+    let t: checked::Type = c.out.expr(v).type
+    var call: ?checked::Call = null
+    if c.engine_is_call(operand.strip_parens(c.file.arena)) {
+        let kind: checked::ExprKind = c.out.expr(v).kind
+        match kind {
+            checked::ExprKind.Call => call = kind.call
+            _ => {}
+        }
+    }
+    if call == null {
+        try c->engine_try_operand(e, operand, t)
+        return c->engine_err_expr()
+    }
+    let start: u32 = c.file.arena.expr(e).start
+    let x: String = try c->engine_text(operand)
+    if !t.is_union() {
+        if t.is_optional() && t.item().is_union() {
+            let y: String = try c->engine_fresh_name()
+            let leave: String = try c->engine_guard_leave(y, EngineGuardLeave.NullValue)
+            c->engine_report(
+                start,
+                "try-operand",
+                "`${x}` is ${diag::an(c.engine_tn(t))}, an optional result, which is tested for null before its error",
+                "bind it, `let ${y} = ${x}`, and test it for null first, as in `if ${y} == null { ${leave} }`; then test its error",
+            )
+        } else {
+            c->engine_report(
+                start,
+                "try-operand",
+                "`${x}` is ${diag::an(c.engine_tn(t))}, which holds no error, so there is nothing for `try` to pass up",
+                "remove `try`: `${x}`",
+            )
+        }
+        return c->engine_err_expr()
+    }
+    let ret: ?checked::Type
+    if !c.input.fact_key.test_ || c.ctx.anon {
+        let sig = EngineSignature.Current
+        let result: EngineResultType = try c->signature_result(sig)
+        if result.ret == checked::ERR {
+            return c->engine_err_expr()
+        }
+        if (
+            c.engine_try_at_drops(at)
+            && (try c->engine_used_up_of(t)) != null
+            && !try c->engine_try_applies(t)
+            && !c.src.in_std
+            && !c.ctx.dead
+        ) {
+            return try c->engine_failed_try(e, v)
+        }
+        let r: checked::Type = result.ret ?? checked::VOID
+        let placed: bool = (
+            at.writes
+            || (at.place == EngineTryPlace.Ret && result.place != checked::ResultPlace.None)
+        )
+        if (
+            placed
+            && (try c->engine_is_place_call(operand))
+            && (!r.is_union() || t.union_error() != r.union_error())
+        ) {
+            try c->engine_place_try(e, operand, t, sig)
+            return try c->engine_failed_try(e, v)
+        }
+        if c.ctx.iter_sig != null {
+            try c->engine_iterator_try(start, x)
+            return try c->engine_failed_try(e, v)
+        }
+        if !r.is_union() {
+            try c->engine_try_outside(e, operand, t, at, sig)
+            return try c->engine_failed_try(e, v)
+        }
+        ret = r
+        if t.union_error() != r.union_error() {
+            if try c->engine_try_fix(e, operand, v, r.union_error()) {
+                return try c->engine_failed_try(e, v)
+            }
+            let callee: EngineSignature = try c->engine_signature_at(call.func)
+            let in_std: bool
+            match callee {
+                EngineSignature.Current => in_std = c.src.in_std
+                _ => {
+                    let target: ?Callee = c.signature_callee(callee)
+                    if target == null {
+                        return c->missing_callee(callee)
+                    }
+                    in_std = target.access.src.in_std()
+                }
+            }
+            let read: ?EngineBodyRead
+            if (
+                call.through == null
+                && in_std
+                && (try c->signature_std_name(call.func)) == "json::deserialize"
+                && try c.engine_is_std_type(r.union_error(), "std::IoError")
+            ) {
+                read = try c->engine_body_read(operand)
+            } else {
+                read = null
+            }
+            let never_wraps = "and `try` passes up only an error of the function's own type, never wrapping one"
+            if read != null {
+                let name: String = try c->engine_named(sig)
+                let message = "`${x}` may hold ${diag::an(c.engine_tn(t.union_error()))}, but `${name}` returns errors of `${c.engine_tn(r.union_error())}`, ${never_wraps}"
+                let fix: String = try c->engine_read_json_fix(
+                    c.engine_source(operand),
+                    read.req,
+                    read.args,
+                )
+                c->engine_report(start, "try-wrap", own message, own fix)
+                return try c->engine_failed_try(e, v)
+            }
+            let y: String = try c->engine_try_name(at)
+            let f: EngineWrapFix = try c->engine_wrap_fix(t, r, y)
+            let name: String = try c->engine_named(sig)
+            let message = "`${x}` may hold ${diag::an(c.engine_tn(t.union_error()))}, but `${name}` returns errors of `${c.engine_tn(r.union_error())}`, ${never_wraps}"
+            let detail: String = try c->engine_written_out(at, y, x, t, f.leave)
+            c.diags->add_detail(c.src, start, "try-wrap", own message, own f.lead, own detail)
+            return try c->engine_failed_try(e, v)
+        }
+    } else {
+        ret = null
+    }
+    let value: checked::Type = t.union_value()
+    if (
+        value == checked::VOID
+        && at.place != EngineTryPlace.Line
+        && !(at.place == EngineTryPlace.Ret && ret != null && ret.union_value() == checked::VOID)
+    ) {
+        let name: String = try c->engine_callee_name(operand, call)
+        let tail: String
+        if at.place == EngineTryPlace.Ret {
+            tail = ", then `return` and a value"
+        } else {
+            tail = ""
+        }
+        c->engine_report(
+            start,
+            "try-void",
+            "`${name}` returns nothing or an error, ${diag::an(c.engine_tn(t))}, so `try ${x}` gives no value",
+            "write `try ${x}` on a line of its own${tail}",
+        )
+        return c->engine_err_expr()
+    }
+    if ret == null {
+        c->engine_formatted(t.union_error())
+    }
+    let loc: checked::Loc = c.engine_loc(start)
+    return c->engine_new(value, checked::ExprKind.Try{ operand: v, ret: ret, loc: loc })
 }
 
 // zig: statements.zig:failedTry
