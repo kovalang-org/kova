@@ -13,6 +13,7 @@ import std::stderr
 import std::stdout
 import kova_selfhost::host
 import kova_selfhost::hosted
+import kova_selfhost::seam
 import kova_selfhost::std_assets
 
 // What a helper run did not do, for a status: it ends the process itself where it succeeds.
@@ -142,8 +143,31 @@ pub fn start() Started!host::LaunchError {
     return Started{ launch: null, program_env: host::environment() }
 }
 
-// zig: main.zig:run
+// zig: main.zig:isCheckBatch
+fn is_check_batch(args: []String) bool {
+    return args.len() >= 3 && args[1] == "check" && args[2] == "--internal-check-batch"
+}
+
+// zig: main.zig:runCli
 pub fn run_cli(args: []String, started: Started, io: std::Io) u8 {
+    var hashes: ?seam::FragmentHashes = null
+    if !is_check_batch(args) {
+        hashes = seam::FragmentHashes.begin(io)
+    }
+    let status: u8 = run_command(args, started, mut hashes, io)
+    if hashes == null {
+        return status
+    }
+    return hashes->finish(status, io)
+}
+
+// zig: main.zig:run
+fn run_command(
+    args: []String,
+    started: Started,
+    hashes: mut ?seam::FragmentHashes,
+    io: std::Io,
+) u8 {
     if args.len() < 2 {
         return show_usage("", 2, io)
     }
@@ -193,7 +217,7 @@ pub fn run_cli(args: []String, started: Started, io: std::Io) u8 {
         stderr::print("error[llvm-oracle]: set KOVA_INTERNAL_LLVM_IR to the output .ll path\n", io)
         return 2
     }
-    if command == "check" && words.len() != 0 && words[0] == "--internal-check-batch" {
+    if is_check_batch(args) {
         if words.len() < 2 {
             stderr::print("error: `--internal-check-batch` needs at least one target\n", io)
             return 2
@@ -205,6 +229,11 @@ pub fn run_cli(args: []String, started: Started, io: std::Io) u8 {
         return check_command(words, io)
     }
     if !llvm {
+        // Only the image commands can observe their packets. Never replace
+        // their evidence (or a missing observation) with an empty dump here.
+        if command == "test" || command == "build" || command == "run" {
+            hashes.* = null
+        }
         if command == "test" {
             return test_command(args[0], words, started, io)
         }

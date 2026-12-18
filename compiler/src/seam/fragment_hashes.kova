@@ -1,0 +1,386 @@
+//! Emission evidence. Positions describe the complete packet, before a hosted
+//! test picks its reachable fragments. The key column is not a payload hash.
+
+import std
+import std::env
+import std::fs
+import std::hex
+import std::stderr
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::image
+import kova_selfhost::std_assets
+import kova_selfhost::store
+
+pub struct FragmentPlan {
+    pub library: bool = false,
+    pub system_link: bool = false,
+    pub tests: bool = false,
+    pub written_tests: bool = false,
+    pub hosted_program: bool = false,
+    pub prefix: ?FragmentPrefix = null,
+}
+
+// The prefix differential also compares the plan. Keep its text, not a
+// second copy of the module or any references into it.
+pub struct FragmentPrefix {
+    pub release: bool,
+    pub own_file: bool,
+    pub handoffs: usize,
+    pub raw_pointers: bool,
+    roots: List<String> = List<String>.new(),
+    modules: List<String> = List<String>.new(),
+    headers: List<String> = List<String>.new(),
+}
+
+// zig: driver/fragment_hashes.zig:noteFragments
+pub fn FragmentPrefix.of(
+    plan: core::Plan,
+    m: checked::Module,
+    slots: std_assets::HeaderSlots,
+    tests: bool,
+    own_file: bool,
+    handoffs: usize,
+    raw_pointers: bool,
+) FragmentPrefix!core::PlanFault {
+    var out = FragmentPrefix{
+        release: plan.settings.release,
+        own_file: own_file,
+        handoffs: handoffs,
+        raw_pointers: raw_pointers,
+        ..
+    }
+    for i, root in plan.root_functions() {
+        let f: checked::Function = try plan.function_row(m, root)
+        let file = String.over(m.text(f.file))
+        let name = String.over(m.text(f.identity ?? f.name))
+        let mode: String
+        if tests {
+            match m.test_rows()[i].io {
+                checked::TestIo.None => mode = "none"
+                checked::TestIo.Real => mode = "real"
+                checked::TestIo.Simulated => mode = "simulated"
+            }
+        } else {
+            mode = "program"
+        }
+        out.roots->push("${i}\t${file}\t${name}\t${mode}")
+    }
+    let called: List<bool> = std_c_called(m, slots)
+    for i, name in slots.names() {
+        if called[i] {
+            out.modules->push(name.clone())
+        }
+    }
+    for header in m.header_rows() {
+        let shown = String.over(m.text(header.shown))
+        for name in m.bodies.text_run(header.names) {
+            out.headers->push("${shown}\t${String.over(m.text(name))}")
+        }
+    }
+    return out
+}
+
+// zig: std_c.zig:called
+fn std_c_called(m: checked::Module, slots: std_assets::HeaderSlots) List<bool> {
+    var out = List<bool>.filled(slots.names().len(), false)
+    for row in m.prefix_function_rows() {
+        note_std_c(m, slots, row.function, mut out)
+    }
+    for f in m.function_rows() {
+        note_std_c(m, slots, f, mut out)
+    }
+    return out
+}
+
+fn note_std_c(
+    m: checked::Module,
+    slots: std_assets::HeaderSlots,
+    f: checked::Function,
+    out: mut []bool,
+) {
+    if !f.reached || f.generic {
+        return
+    }
+    let flags: ?std_assets::PackFlags = f.pack_flags
+    if flags != null {
+        for i in 0..<out.len() {
+            if ((flags.c >> u32(i)) & 1) != 0 {
+                out[i] = true
+            }
+        }
+    } else if f.in_std && fragment_calls_c(m.bodies, f.body) {
+        let slot: ?usize = slots.module_of(String.over(m.text(f.file)))
+        if slot == null {
+            panic("std function calls C without a header slot")
+        }
+        out[slot] = true
+    }
+}
+
+// zig: std_c.zig:callsC
+fn fragment_calls_c(bodies: checked::Bodies, id: checked::BodyId) bool {
+    let body: checked::Body = bodies.body(id)
+    if body.calls_c {
+        return true
+    }
+    for a in bodies.anon_run(body.anons) {
+        if fragment_calls_c(bodies, a.body) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: core/plan.zig:hostedTests
+fn (p: FragmentPlan).hosted_tests() bool {
+    return p.tests && !p.system_link && !p.written_tests
+}
+
+// zig: core/plan.zig:hosted
+fn (p: FragmentPlan).hosted() bool {
+    return p.hosted_tests() || p.hosted_program
+}
+
+// zig: driver/fragment_hashes.zig:imageForm
+fn (p: FragmentPlan).image_form() String {
+    if p.library {
+        return "library"
+    }
+    if p.system_link {
+        return "pic"
+    }
+    if p.hosted() {
+        return "hosted"
+    }
+    return "written"
+}
+
+pub struct FragmentHashes {
+    dest: ?String = null,
+    only: bool = false,
+    all_fragments: bool = false,
+    qualify_images: bool = false,
+    prefix_diff: bool = false,
+    emitted_images: usize = 0,
+    lines: List<String> = List<String>.new(),
+}
+
+// zig: main.zig:runCli
+pub fn FragmentHashes.begin(io: std::Io) FragmentHashes {
+    let dest: ?String = env::get("KOVA_INTERNAL_RESULT_HASHES", io)
+    if dest == null {
+        return FragmentHashes{ .. }
+    }
+    let prefix: bool = env::get("KOVA_INTERNAL_STD_PREFIX_DIFF", io) != null
+    return FragmentHashes{
+        dest: own dest,
+        only: result_hashes_only(io),
+        all_fragments: env::get("KOVA_INTERNAL_RESULT_HASHES_ALL", io) != null,
+        qualify_images: prefix || env::get("KOVA_INTERNAL_STD_PACK_DIFF", io) != null,
+        prefix_diff: prefix,
+        ..
+    }
+}
+
+// zig: result_hashes.zig:digest
+fn fragment_digest(h: store::Blake3) [8]u8 {
+    let full: [32]u8 = h.digest()
+    var short = [8]u8.filled(0)
+    for i in 0..<8 {
+        short[i] = full[i]
+    }
+    return short
+}
+
+fn storage_tag(storage: image::Storage) String {
+    match storage {
+        image::Storage.Ordinary => return "ordinary"
+        image::Storage.ThreadLocal => return "thread_local"
+    }
+}
+
+fn permission_tag(permissions: image::Permissions) String {
+    match permissions {
+        image::Permissions.Code => return "code"
+        image::Permissions.ReadOnly => return "read_only"
+        image::Permissions.Writable => return "writable"
+    }
+}
+
+fn symbol_name(packet: image::Packet<image::Image>, name: image::Name) String {
+    let scope = String.over(packet.bytes(name.scope))
+    let spelling = String.over(packet.bytes(name.spelling))
+    return "${scope}|${spelling}"
+}
+
+// zig: driver/fragment_hashes.zig:hashSymbol
+fn hash_symbol(h: mut store::Blake3, packet: image::Packet<image::Image>, sym: image::Symbol) {
+    h->update("sym|${storage_tag(sym.storage)}|")
+    let local: ?image::LocalCode = sym.local_code
+    if local != null {
+        h->update(packet.bytes(local.role))
+    }
+    h->update("|")
+    match sym.linkage {
+        image::Linkage.Local => {
+            let r: image::Range = sym.linkage.range
+            h->update("L${r.section}:${r.offset}:${r.size}")
+        }
+        image::Linkage.Global => {
+            let d: image::Definition = sym.linkage.definition
+            let r: image::Range = d.range
+            h->update("G${r.section}:${r.offset}:${r.size}|")
+            h->update(symbol_name(packet, d.name))
+        }
+        image::Linkage.Exported => {
+            let d: image::Definition = sym.linkage.definition
+            let r: image::Range = d.range
+            h->update("E${r.section}:${r.offset}:${r.size}|")
+            h->update(symbol_name(packet, d.name))
+        }
+        image::Linkage.Imported => {
+            h->update("I")
+            h->update(symbol_name(packet, sym.linkage.name))
+        }
+    }
+    h->update([0])
+}
+
+// zig: driver/fragment_hashes.zig:noteFragments
+pub fn (s: mut FragmentHashes)->note_fragments(
+    p: FragmentPlan,
+    packet: image::Packet<image::Image>,
+) ?String {
+    if s.dest == null {
+        return null
+    }
+    let form: String = p.image_form()
+    s.emitted_images += 1
+    let prefix: String
+    if s.qualify_images {
+        prefix = "${s.emitted_images}:"
+    } else {
+        prefix = ""
+    }
+    if s.prefix_diff {
+        let info: ?FragmentPrefix = p.prefix
+        if info == null {
+            return s->unported("zig:driver/fragment_hashes.zig:noteFragments")
+        }
+        s.lines->push(
+            "image\t${prefix}${form}\trelease=${info.release} system=${p.system_link} own-file=${info.own_file} handoffs=${info.handoffs} raw-pointers=${info.raw_pointers}",
+        )
+        for root in info.roots {
+            s.lines->push("root\t${prefix}${root}")
+        }
+        for name in info.modules {
+            s.lines->push("std-c\t${prefix}${name}")
+        }
+        for header in info.headers {
+            s.lines->push("c\t${prefix}${header}")
+        }
+    }
+    for ordinal, f in packet.rows.fragments() {
+        var code = store::Blake3.new()
+        var data = store::Blake3.new()
+        var pc = store::Blake3.new()
+        var fix = store::Blake3.new()
+        for sec in packet.rows.sections(f) {
+            let align: u64 = u64(1) << u64(sec.alignment_log)
+            let head = "${permission_tag(sec.permissions)}|${align}|${sec.zero_fill}|${storage_tag(sec.storage)}|"
+            let bytes: []u8 = packet.bytes(sec.bytes)
+            if sec.pc_table {
+                pc->update(head)
+                pc->update(bytes)
+            } else if sec.permissions == image::Permissions.Code {
+                code->update(head)
+                code->update(bytes)
+            } else {
+                data->update(head)
+                data->update(bytes)
+            }
+        }
+        let symbols: []image::Symbol = packet.rows.symbols(f)
+        for sym in symbols {
+            hash_symbol(mut fix, packet, sym)
+        }
+        for x in packet.rows.fixups(f) {
+            fix->update("fixup|${x.section}|${x.offset}|${x.kind}|${x.addend}|")
+            if usize(x.symbol) < symbols.len() {
+                hash_symbol(mut fix, packet, symbols[usize(x.symbol)])
+            }
+        }
+        let hc: [8]u8 = fragment_digest(code)
+        let hd: [8]u8 = fragment_digest(data)
+        let hf: [8]u8 = fragment_digest(fix)
+        let hp: [8]u8 = fragment_digest(pc)
+        var all = store::Blake3.new()
+        all->update(hc)
+        all->update(hd)
+        all->update(hf)
+        all->update(hp)
+        let payload: String = hex::encode(fragment_digest(all))
+        s.lines->push("frag-order\t${s.emitted_images}\t${form}\t${ordinal}\t${payload}")
+        var name: ?image::Name = null
+        for sym in symbols {
+            match sym.linkage {
+                image::Linkage.Global => name = sym.linkage.definition.name
+                image::Linkage.Exported => name = sym.linkage.definition.name
+                _ => continue
+            }
+            break
+        }
+        if name == null {
+            continue
+        }
+        // All-fragment comparisons discard keys. A selective dump needs
+        // observed keys to know which non-pack symbols to include.
+        let source: String
+        if f.from_pack {
+            source = "pack"
+        } else if s.prefix_diff && !s.all_fragments {
+            continue
+        } else if !s.all_fragments {
+            return s->unported("zig:driver/fragment_hashes.zig:observedFragmentKey")
+        } else {
+            source = "raw"
+        }
+        let label: String = symbol_name(packet, name)
+        let hashes = "${payload}\t${hex::encode(hc)}\t${hex::encode(hd)}\t${hex::encode(hf)}\t${hex::encode(hp)}"
+        s.lines->push("frag\t${form}\t${prefix}${label}\t${source}:${form}:${label}\t${hashes}")
+    }
+    return null
+}
+
+fn (s: mut FragmentHashes)->unported(reason: own String) String {
+    // Never publish a partial observation.
+    s.dest = null
+    return reason
+}
+
+// zig: result_hashes.zig:less
+fn fragment_less(a: String, b: String) bool {
+    return a < b
+}
+
+// zig: result_hashes.zig:State.write
+fn (s: mut FragmentHashes)->write(dest: String, io: std::Io) !std::IoError {
+    s.lines[0..]->sort_by(fragment_less)
+    var rows = ""
+    for line in s.lines {
+        rows->append(line)
+        rows->append("\n")
+    }
+    try write_dump(dest, rows, fs::IfExists.Truncate, io)
+}
+
+// zig: main.zig:runCli
+pub fn (s: mut FragmentHashes)->finish(status: u8, io: std::Io) u8 {
+    let dest: ?String = s.dest.clone()
+    if dest != null && s->write(dest, io).error != null && s.only {
+        stderr::print("error: could not write ${dest}\n", io)
+        return 1
+    }
+    return status
+}
