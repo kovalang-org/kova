@@ -433,6 +433,281 @@ pub fn (c: Engine).engine_types_func_of(t: checked::Type) ?EngineTypesFuncOf {
     return EngineTypesFuncOf{ index: i, count: n, ret: ret }
 }
 
+struct EngineSubstitution {
+    from: checked::Run<checked::Type>,
+    to: checked::Run<checked::Type>,
+    result: checked::Type = checked::ERR,
+    failure: ?BodyError = null,
+}
+
+export fn engine_subst_continue(c: mut Engine, t: checked::Type, job: mut EngineSubstitution) {
+    let result: checked::Type!BodyError = c->engine_types_subst_inner(t, job.from, job.to)
+    if result.error != null {
+        job.failure = result.error
+    } else {
+        job.result = result
+    }
+}
+
+#c(blocks)
+// zig: types.zig:subst
+pub fn (c: mut Engine)->engine_types_subst(
+    t: checked::Type,
+    from: checked::Run<checked::Type>,
+    to: checked::Run<checked::Type>,
+) checked::Type!BodyError {
+    if host::stack_low() {
+        var job = EngineSubstitution{ from: from, to: to, .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_subst_continue, mut c, t, mut job)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if job.failure != null {
+            return job.failure
+        }
+        return job.result
+    }
+    return try c->engine_types_subst_inner(t, from, to)
+}
+
+fn (c: mut Engine)->engine_types_subst_inner(
+    t: checked::Type,
+    from: checked::Run<checked::Type>,
+    to: checked::Run<checked::Type>,
+) checked::Type!BodyError {
+    if t == checked::ERR {
+        return checked::ERR
+    }
+    if from.count == 0 || !c.engine_types_is_open(t) {
+        return t
+    }
+    let b: checked::Type = t.base()
+    var r: checked::Type = b
+    if b.is_union() {
+        let v: checked::Type = try c->engine_types_subst(b.union_value(), from, to)
+        let e: checked::Type = try c->engine_types_subst(b.union_error(), from, to)
+        r = v.error_union(e)
+    } else {
+        let i: ?u32 = b.named_index()
+        if i == null {
+            panic("an open type that names no row")
+        }
+        let info: TypeRow = c.input.types.row(i)
+        if info.param {
+            for k, f in c.out.type_run(from) {
+                if f == b {
+                    r = c.out.type_run(to)[k]
+                    break
+                }
+            }
+        } else {
+            let count: usize = info.args.len()
+            var args = List<checked::Type>.new()
+            for k in 0..<count {
+                let a: checked::Type = c.input.types.row(i).args[k]
+                args->push(try c->engine_types_subst(a, from, to))
+            }
+            if c.input.types.row(i).func != null {
+                return c->unported("zig:types.zig:function")
+            }
+            return c->unported("zig:types.zig:instance")
+        }
+    }
+    if r != checked::ERR && u32(r.depth()) + u32(t.depth()) > u32(checked::MAX_DEPTH) {
+        return c->unported("zig:types.zig:tooDeep")
+    }
+    for _ in 0..<t.depth() {
+        r = r.optional()
+    }
+    return r
+}
+
+// zig: types.zig:isOpen
+pub fn (c: Engine).engine_types_is_open(t: checked::Type) bool {
+    if t == checked::ERR {
+        return false
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return c.engine_types_is_open(b.union_value()) || c.engine_types_is_open(b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    return i != null && c.input.types.row(i).open
+}
+
+struct EngineTypeRead {
+    t: checked::Type,
+    param: ?checked::Type = null,
+}
+
+struct EngineTypeRequest {
+    turns: List<EngineTypeRead>,
+}
+
+struct EngineTypeAnswer {
+    iface: ?u32 = null,
+    mentions: bool = false,
+}
+
+export fn engine_type_read_continue(
+    pending: mut EngineTypeRequest,
+    c: Engine,
+    out: mut EngineTypeAnswer,
+) {
+    let req: ?EngineTypeRead = pending.turns->pop()
+    if req == null {
+        panic("missing type query")
+    }
+    if req.param == null {
+        out.iface = c.engine_iface_in_inner(req.t)
+    } else {
+        out.mentions = c.engine_mentions_inner(req.t, req.param)
+    }
+}
+
+#c(blocks)
+// zig: types.zig:ifaceIn
+pub fn (c: Engine).engine_iface_in(t: checked::Type) ?u32 {
+    if host::stack_low() {
+        var req = EngineTypeRequest{
+            turns: List<EngineTypeRead>.from([EngineTypeRead{ t: t, .. }]),
+        }
+        var out = EngineTypeAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_type_read_continue, mut req, c, mut out)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return out.iface
+    }
+    return c.engine_iface_in_inner(t)
+}
+
+fn (c: Engine).engine_iface_in_inner(t: checked::Type) ?u32 {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: ?u32 = c.engine_iface_in(b.union_value())
+        if value != null {
+            return value
+        }
+        return c.engine_iface_in(b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.iface != null {
+        return i
+    }
+    if info.generic == i || info.func != null {
+        return null
+    }
+    for a in info.args {
+        let k: ?u32 = c.engine_iface_in(a)
+        if k != null {
+            return k
+        }
+    }
+    return null
+}
+
+#c(blocks)
+// zig: types.zig:mentions
+pub fn (c: Engine).engine_mentions(t: checked::Type, param: checked::Type) bool {
+    if host::stack_low() {
+        var req = EngineTypeRequest{
+            turns: List<EngineTypeRead>.from([EngineTypeRead{ t: t, param: param }]),
+        }
+        var out = EngineTypeAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_type_read_continue, mut req, c, mut out)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return out.mentions
+    }
+    return c.engine_mentions_inner(t, param)
+}
+
+fn (c: Engine).engine_mentions_inner(t: checked::Type, param: checked::Type) bool {
+    if t == checked::ERR {
+        return false
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return (
+            c.engine_mentions(b.union_value(), param) || c.engine_mentions(b.union_error(), param)
+        )
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return false
+    }
+    if b == param {
+        return true
+    }
+    for a in c.input.types.row(i).args {
+        if c.engine_mentions(a, param) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: types.zig:Capability.named
+fn engine_capability_named(name: String) ?EngineCapability {
+    match name {
+        "std::Io" => return EngineCapability.Io
+        "std::Cpu" => return EngineCapability.Cpu
+        "std::Capability" => return EngineCapability.Capability
+        _ => return null
+    }
+}
+
+// zig: types.zig:Capability.typeName
+pub fn (k: EngineCapability).engine_capability_type_name() String {
+    match k {
+        EngineCapability.Io => return "std::Io"
+        EngineCapability.Cpu => return "std::Cpu"
+        EngineCapability.Capability => return "std::Capability"
+    }
+}
+
+// zig: types.zig:TypeInfo.capability
+fn (info: TypeRow).engine_info_capability() ?EngineCapability {
+    if info.param || !info.src.in_std() {
+        return null
+    }
+    return engine_capability_named(info.name)
+}
+
+// zig: types.zig:Types.capability
+pub fn (c: Engine).engine_types_capability(t: checked::Type) ?EngineCapability {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    return c.input.types.row(i).engine_info_capability()
+}
+
+// zig: types.zig:isStrings
+pub fn (c: Engine).engine_types_is_strings(t: checked::Type) bool {
+    let item: ?checked::Type = c.engine_slice_item(t)
+    return item != null && item == checked::STRING
+}
+
+// zig: types.zig:isIo
+pub fn (c: Engine).engine_types_is_io(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = c.input.types.row(i)
+    return info.src.in_std() && info.name == "std::Io"
+}
+
 // zig: types.zig:mutexOf
 pub fn (c: Engine).engine_mutex_of(t: checked::Type) ?MutexInfo {
     let i: ?u32 = t.named_index()
@@ -672,11 +947,6 @@ pub fn (c: mut Engine)->engine_equality_lack(_: checked::Type) ?String!BodyError
     return c->unported("zig:interfaces.zig:conditionWhy")
 }
 
-// zig: interfaces.zig:equalityFix
-pub fn (c: mut Engine)->engine_equality_fix(_: checked::Type) String!BodyError {
-    return c->unported("zig:interfaces.zig:equalityFix")
-}
-
 // zig: interfaces.zig:orderFix
 pub fn (c: mut Engine)->engine_order_fix(_: u32) String!BodyError {
     return c->unported("zig:interfaces.zig:orderFix")
@@ -710,8 +980,27 @@ pub fn (c: mut Engine)->engine_pointer_arg_text(
 }
 
 // zig: types.zig:walkIface
-pub fn (c: mut Engine)->engine_walk_iface(_: u32) bool!BodyError {
-    return c->unported("zig:types.zig:walkIface")
+pub fn (c: mut Engine)->engine_walk_iface(i: u32) bool!BodyError {
+    // The prefix indexes module paths; local std rows carry declared names.
+    for name in ["serde::Serialize", "serde::Deserialize"] {
+        let key: String
+        if c.input.types.installed() != null {
+            key = "std::${name}"
+        } else {
+            key = name.clone()
+        }
+        let found: ?u32!RowError = c.input.types.std_decl(key)
+        if found.error != null {
+            return BodyError.PrefixDamage
+        }
+        if found == i {
+            if c.input.types->demand(i) == null {
+                return BodyError.PrefixDamage
+            }
+            return true
+        }
+    }
+    return false
 }
 
 struct EngineCloneWalk {
@@ -981,6 +1270,57 @@ fn (a: Target).engine_target_eql(b: Target) bool {
     return a == b
 }
 
+// zig: types.zig:unmetLine
+pub fn (c: mut Engine)->engine_unmet_line(
+    indexes: EngineTypeIndexes,
+    l: EngineLineOf,
+    on: Target,
+    met: []checked::Type,
+) ?EngineUnmet!BodyError {
+    let a: ?checked::Type = l.arg
+    if a == null {
+        return null
+    }
+    let conditions: []Condition = indexes.lines[usize(l.line)].conditions
+    if a.is_optional() {
+        match on {
+            Target.Iface => {
+                if try c->engine_walk_iface(on.index) {
+                    for cond in conditions {
+                        if cond.on.engine_target_eql(on) {
+                            return EngineUnmet{
+                                decl: 0,
+                                line: l.line,
+                                cond: cond,
+                                arg: a,
+                                blocker: a,
+                                nested: true,
+                            }
+                        }
+                    }
+                }
+            }
+            Target.Std => {}
+        }
+    }
+    for cond in conditions {
+        if cond.on.engine_target_eql(on) {
+            let blocker: ?checked::Type = try c->engine_types_lacking(a, cond.bound, met, [])
+            if blocker != null {
+                return EngineUnmet{
+                    decl: 0,
+                    line: l.line,
+                    cond: cond,
+                    arg: a,
+                    blocker: blocker,
+                    ..
+                }
+            }
+        }
+    }
+    return null
+}
+
 // zig: types.zig:unmetCondition
 pub fn (c: mut Engine)->engine_unmet_condition(
     i: u32,
@@ -1005,7 +1345,7 @@ pub fn (c: mut Engine)->engine_unmet_condition(
             blocker = try c->engine_types_lacking(arg, cond.bound, met, [])
         }
         if blocker != null {
-            return EngineUnmet{ decl: d, cond: cond, arg: arg, blocker: blocker }
+            return EngineUnmet{ decl: d, cond: cond, arg: arg, blocker: blocker, .. }
         }
     }
     return null
@@ -1154,9 +1494,11 @@ fn (c: mut Engine)->engine_unhashed_but_inner(
 
 struct EngineUnmet {
     decl: u32,
+    line: ?u32 = null,
     cond: Condition,
     arg: checked::Type,
     blocker: checked::Type,
+    nested: bool = false,
 }
 
 // zig: types.zig:whyLacks

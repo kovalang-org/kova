@@ -86,3 +86,55 @@ test "clone stack handoff restores the path and reports the unmet Order bound" {
     let blocked: ?EngineCloneBlocker = walk.answer
     testing::expect(blocked != null && blocked.type == checked::BOOL && blocked.bound == bound)
 }
+
+test "substitution keeps both optional layers and the error of a result" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.File{ index: 0 }
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, .. },
+    )
+    let err: checked::Type = c.input.types->append(
+        TypeRow{ name: "Failure", src: src, is_error: true, .. },
+    )
+    let from: checked::Run<checked::Type> = c.out->add_types([param])
+    let to: checked::Run<checked::Type> = c.out->add_types([checked::BOOL.optional()])
+    let t: checked::Type = param.optional().error_union(err).optional()
+    let result: checked::Type = try c->engine_types_subst(t, from, to)
+    testing::expect(result == checked::BOOL.optional().optional().error_union(err).optional())
+    testing::expect(c.refused == "")
+}
+
+test "substitution checks optional depth before composing the result" {
+    var c: Engine = trial_engine()
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+    )
+    var nested: checked::Type = checked::BOOL
+    for _ in 0..<checked::MAX_DEPTH {
+        nested = nested.optional()
+    }
+    let from: checked::Run<checked::Type> = c.out->add_types([param])
+    let to: checked::Run<checked::Type> = c.out->add_types([nested])
+    let result: checked::Type!BodyError = c->engine_types_subst(param.optional(), from, to)
+    testing::expect(result.error != null && c.refused == "zig:types.zig:tooDeep")
+}
+
+test "sealed capabilities require a concrete standard declaration" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.Std{ index: 0 }
+    for name in ["std::Io", "std::Cpu", "std::Capability"] {
+        let t: checked::Type = c.input.types->append(TypeRow{ name: name.clone(), src: src, .. })
+        let cap: ?EngineCapability = c.engine_types_capability(t)
+        testing::expect(cap != null && cap.engine_capability_type_name() == name)
+        testing::expect(c.engine_types_is_io(t) == (name == "std::Io"))
+        testing::expect(c.engine_types_capability(t.optional()) == null)
+    }
+    let local: checked::Type = c.input.types->append(
+        TypeRow{ name: "std::Io", src: SourceRef.File{ index: 0 }, .. },
+    )
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "std::Io", src: src, param: true, .. },
+    )
+    testing::expect(!c.engine_types_is_io(local) && c.engine_types_capability(local) == null)
+    testing::expect(c.engine_types_is_io(param) && c.engine_types_capability(param) == null)
+}

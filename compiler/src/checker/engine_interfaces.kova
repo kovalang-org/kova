@@ -1,6 +1,11 @@
 import kova_selfhost::diag
 import kova_selfhost::checked
 
+// zig: interfaces.zig:StdIface.name
+pub fn engine_std_iface_name(tag: u8) String {
+    return STD_TAG_NAMES[usize(tag)].clone()
+}
+
 struct EngineStdUnmet {
     why: String,
     fix: String,
@@ -131,10 +136,64 @@ pub fn (c: mut Engine)->engine_lack_text(t: checked::Type, tag: u8) ?String!Body
             if u != t.base() {
                 return "it holds ${diag::an(c.type_name_in(u))}, which has no `clone`"
             }
-            return c->unported("zig:interfaces.zig:unclonedWhy")
+            return try c->engine_uncloned_why(u)
         }
     }
     return null
+}
+
+// zig: interfaces.zig:unclonedWhy
+fn (c: mut Engine)->engine_uncloned_why(u: checked::Type) ?String!BodyError {
+    let i: ?u32 = u.named_index()
+    if i == null {
+        return null
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.param || info.iface != null {
+        return null
+    }
+    if c.engine_mutex_of(u) != null {
+        return "a copy of a lock is never wanted"
+    }
+    let site: ?FieldSite = try c->engine_handle_pointer(i)
+    if site != null {
+        let f: Field = c.input.types.row(i).list(usize(site.list))[usize(site.index)]
+        return "it holds a raw pointer, `${f.name}`, and a copy would be a second way into the C object it reaches"
+    }
+    let owner: ?EngineForeignOwner = try c->engine_c_owner(i)
+    if owner != null {
+        return c.engine_c_owner_why(i, owner)
+    }
+    if c.input.types.row(i).drops {
+        return "it implements `std::Cleanup` and writes no `clone`: a resource has no meaningful copy"
+    }
+    return null
+}
+
+// zig: interfaces.zig:cOwnerWhy
+pub fn (c: Engine).engine_c_owner_why(i: u32, owner: EngineForeignOwner) String {
+    let info: TypeRow = c.input.types.row(i)
+    let name: String = c.engine_named_in(info)
+    match owner {
+        EngineForeignOwner.Field => {
+            let f: Field = info.list(usize(owner.site.list))[usize(owner.site.index)]
+            let written: ?String = f.c_written
+            if written == null {
+                panic("a C field has no written type")
+            }
+            return "`${name}` holds a type of `c.h`, `${f.name}: ${written}`, so it has one owner on every target: a C type may hold a pointer on one target and not on the next"
+        }
+        EngineForeignOwner.Arg => {
+            let g: ?u32 = info.generic
+            if g == null {
+                panic("a C type argument has no generic declaration")
+            }
+            let k: usize = usize(owner.index)
+            let arg: String = c.type_name_in(info.args[k])
+            let param: String = c.type_name_in(c.input.types.row(g).args[k])
+            return "`${name}` is given a C struct, `${arg}`, for `${param}`, so it has one owner on every target: a C type may hold a pointer on one target and not on the next"
+        }
+    }
 }
 
 // zig: interfaces.zig:conditionWhy
@@ -191,6 +250,65 @@ pub fn (c: Engine).engine_condition_why(u: EngineUnmet) String {
     }
     let said: String = d.said_text(c.input.types, on)
     return "`${c.spelled_in(d)}` ${has} if `${said}`, and its `${p}` is ${subject}, which ${lacks}${holds}"
+}
+
+// zig: interfaces.zig:equalityFix
+pub fn (c: mut Engine)->engine_equality_fix(t: checked::Type) String!BodyError {
+    if t.is_lanes() {
+        let tag: String = SPELLINGS[usize(t.word())]
+        return "${diag::an(tag)}'s `==` gives a mask, one `bool` per lane: two are equal where `(a == b).all()`"
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return "`==` works on the numbers, `bool`, `String`, and each struct or enum that names `std::Equality`: pass one of those"
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let info: TypeRow = c.input.types.row(i)
+    let name: String = c.engine_named_in(info)
+    if info.func != null {
+        return "`${name}` is a function type, which has no `==`: to tell functions apart, hold an enum with a variant for each, and `match` on it"
+    }
+    if info.c_record != null {
+        if info.fields.len() > 0 {
+            let field: String = info.fields[0].name
+            return "a C struct has no `==`, its padding being whatever C left there: compare the fields that decide, as `a.${field} == b.${field}`"
+        }
+        return "a C struct has no `==`, its padding being whatever C left there: compare what decides"
+    }
+    let d: u32 = info.engine_types_decl(i)
+    if info.iface != null {
+        return "`${name}` is an interface, whose value has only its functions: compare what one of them gives"
+    }
+    let decl: TypeRow = c.input.types.row(d)
+    let variants: ?List<Variant> = decl.variants
+    if decl.src.in_std() && decl.engine_types_is_enum() && variants != null {
+        return "`${name}` has no `==`: tell its variants apart with `match`, an arm for each, as `match x { ${name}.${variants[0].name.text} => … }`"
+    }
+    if !c.engine_editable_source(decl.src) {
+        return "`${name}` has no `==`: compare what its functions give"
+    }
+    var fields = true
+    if variants != null {
+        fields = false
+        for v in variants {
+            if v.fields.len() > 0 {
+                fields = true
+                break
+            }
+        }
+    }
+    let how: String
+    if !decl.engine_types_is_enum() {
+        how = "the fields"
+    } else if fields {
+        how = "the variants and their fields"
+    } else {
+        how = "the variants"
+    }
+    let line: String = c.input.types.implements_line(d, "std::Equality")
+    return "add `std::Equality` to `${c.spelled_in(decl)}`'s line: `${line}`; the compiler then writes its `==`, which compares ${how}"
 }
 
 // zig: interfaces.zig:hashFix
