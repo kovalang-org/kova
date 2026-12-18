@@ -1,6 +1,7 @@
 import std
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::parser
 
 // zig: habits/containers.zig:searchTest
 pub fn (c: mut Engine)->engine_search_test(
@@ -116,8 +117,59 @@ pub fn (c: mut Engine)->engine_clone_loop(
 }
 
 // zig: habits/containers.zig:copyFrom
-pub fn (c: mut Engine)->engine_copy_from(_: ast::ExprRef, _: checked::Type) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:copyFrom")
+pub fn (c: mut Engine)->engine_copy_from(e: ast::ExprRef, t: checked::Type) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let name: String = call.name.text(c.src).clone()
+            if !parser::is_one_of(name, ["copy_from_slice", "clone_from_slice", "copy_from"]) {
+                return false
+            }
+            let item: ?checked::Type = c.engine_run_items_of(t)
+            if item == null {
+                return false
+            }
+            for j in 0..<call.args.len() {
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
+                try c->engine_arg_alone(a)
+            }
+            let message = "`${c.engine_tn(t)}` has no function `${name}`: the items of a list, an array or a slice are copied over a run of another's with `=`, for plain data"
+            let object: ast::ExprRef = call.object.strip_parens(c.file.arena)
+            if !c.engine_is_plain(item) && call.args.len() == 1 {
+                let src: String = c.engine_source(c.file.arena.operands.get(call.args)[0])
+                let fix: String = try c->engine_clone_loop(object, src, item)
+                c->engine_report(call.name.start, "unknown-function", own message, own fix)
+                return true
+            }
+            let alone: bool = c.ctx.statement.alone == e && !c.ctx.statement.alone_ret
+            let suffix: String
+            match c.file.arena.expr(object).kind {
+                ast::ExprKind.Slice => suffix = ""
+                _ => suffix = "[..]"
+            }
+            let src: String
+            if call.args.len() == 1 {
+                src = c.engine_source(c.file.arena.operands.get(call.args)[0])
+            } else {
+                src = "src"
+            }
+            let text = "${c.engine_source(object)}${suffix} = ${src}"
+            if call.args.len() != 1 || !alone {
+                c->engine_report(
+                    call.name.start,
+                    "unknown-function",
+                    own message,
+                    "write `${text}` on a line of its own",
+                )
+                return true
+            }
+            let edit = EngineEdit{ start: node.start, end: node.end, text: own text, .. }
+            try c->engine_report_edit(call.name.start, "unknown-function", own message, own edit)
+            return true
+        }
+        _ => return false
+    }
 }
 
 // zig: habits/containers.zig:filledHabit

@@ -171,8 +171,209 @@ pub fn (c: mut Engine)->engine_to_bits(e: ast::ExprRef, t: checked::Type) bool!B
 }
 
 // zig: habits/math.zig:powerHabit
-pub fn (c: mut Engine)->engine_power_habit(_: ast::ExprRef, _: ?checked::Type) !BodyError {
-    return c->unported("zig:habits/math.zig:powerHabit")
+pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    var found: ?ast::Ref<ast::Power> = null
+    for i, power in c.file.powers {
+        if (
+            c.file.arena.expr(power.base).start == node.start
+            && c.file.arena.expr(power.exponent).end == node.end
+        ) {
+            found = ast::Ref<ast::Power>{ index: u32(i) }
+            break
+        }
+    }
+    if found == null {
+        return
+    }
+    let r: ast::Power = c.file.powers[usize(found.index)]
+    let base_ref: ast::ExprRef = r.base
+    let exp_ref: ast::ExprRef = r.exponent
+    let base_v: ?checked::ExprId = try c->engine_alone_value(base_ref)
+    let base_any: ?checked::Type
+    if base_v != null {
+        base_any = c.out.expr(base_v).type
+    } else {
+        base_any = null
+    }
+    let exp_any: ?checked::Type = try c->engine_alone_type(exp_ref)
+    if exp_any != null && c.input.types.pointee(exp_any) != null {
+        let x: String = try c->engine_text(base_ref)
+        let y: String = try c->engine_text(exp_ref)
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "${x} * ptr::read(${y})",
+            import_: "std::ptr",
+            ..
+        }
+        let message = "`${y}` is a raw pointer, so this is C's `${x} * *${y}`, and what a raw pointer points to is read with `ptr::read(p)`"
+        let fix: EngineFix = try c->fix_of(own edit)
+        return try c->engine_write(found, message, fix)
+    }
+    if base_any != null && !base_any.is_number() {
+        return
+    }
+    let base_t: ?checked::Type = try c->engine_habits_math_number(base_any)
+    let exp_t: ?checked::Type = try c->engine_habits_math_number(exp_any)
+    let base: ast::ExprKind = c.file.arena.expr(base_ref.strip_parens(c.file.arena)).kind
+    var t: ?checked::Type = base_t
+    if t == null {
+        if want != null && want.is_number() {
+            t = want
+        } else {
+            t = exp_t
+        }
+    }
+    match base {
+        ast::ExprKind.Float => {
+            if t == null || !t.is_float() {
+                t = checked::TYPE_F64
+            }
+        }
+        _ => {}
+    }
+    let n: ?u64 = try c->engine_whole_literal(exp_ref)
+    let x: String = try c->engine_base_text(base_ref)
+    let y: String = try c->engine_text(exp_ref)
+    let called: bool = try c->engine_has_call(base_ref)
+    let bind: String
+    if called {
+        bind = try c->engine_fresh_name()
+    } else {
+        bind = own x
+    }
+    let two: bool
+    match base {
+        ast::ExprKind.Int => two = base.magnitude == 2 && !base.negative
+        _ => two = false
+    }
+    let shift: bool = (
+        t != null
+        && t.is_int()
+        && two
+        && !(try c->engine_is_negative(exp_ref))
+        && (n == null || n != 2)
+    )
+    if !shift && n != null && n >= 2 && n <= 4 && !(n > 2 && t != null && t.is_float()) {
+        let why: String
+        if n == 2 {
+            why = "a square is the number times itself"
+        } else {
+            why = "a small whole power is the number multiplied by itself"
+        }
+        var twice = EngineTwice{ e: e, .. }
+        let once: String = try c->engine_twice_of(
+            mut twice,
+            EngineArgKey{ e: base_ref, t: base_t, v: base_v },
+        )
+        var product = ""
+        for k in 0..<n {
+            if k != 0 {
+                product->append(" * ")
+            }
+            product->append(once)
+        }
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own product,
+            product: true,
+            ..
+        }
+        let fix: EngineFix = try c->engine_twice_fix(mut twice, own edit)
+        return try c->engine_write(found, why, fix)
+    }
+    if t == null {
+        return
+    }
+    let tn: String = c.engine_tn(t)
+    let first: String
+    if called {
+        let text: String = try c->engine_text(base_ref)
+        first = "bind `${text}` on the line before, as `let ${bind} = ${text}`, and "
+    } else {
+        first = ""
+    }
+    if t.is_int() {
+        let literal: EngineHabitsMathLiteralResultKey = try c->engine_habits_math_literal(exp_ref)
+        var below: ?String = null
+        match literal {
+            EngineHabitsMathLiteralResultKey.NegativeWhole => below = "${literal.value}"
+            _ => {
+                let u: ast::ExprKind = c.file.arena.expr(exp_ref.strip_parens(c.file.arena)).kind
+                match u {
+                    ast::ExprKind.Unary => {
+                        if u.op == ast::UnaryOp.Neg {
+                            below = try c->engine_bound_text(u.operand)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if below != null {
+            let p: String = try c->engine_fresh_named("p")
+            let fix = EngineFix{
+                text: "${first}write it in `f64`: `var ${p}: f64 = 1.0`, then `for _ in 0..<${below} { ${p} *= f64(${bind}) }`, and `1.0 / ${p}` in its place",
+                ..
+            }
+            return try c->engine_write(
+                found,
+                "a power below 0 is a fraction, which no integer holds",
+                fix,
+            )
+        }
+        if shift {
+            let k: String
+            if exp_t == null || exp_t == t {
+                k = own y
+            } else {
+                k = "${tn}(${y})"
+            }
+            let edit = EngineEdit{ start: node.start, end: node.end, text: "${tn}(1) << ${k}", .. }
+            let fix: EngineFix = try c->fix_of(own edit)
+            return try c->engine_write(found, "a power of 2 is a shift", fix)
+        }
+        let count: String
+        if n != null {
+            count = "${n}"
+        } else {
+            count = try c->engine_bound_text(exp_ref)
+        }
+        let p: String = try c->engine_fresh_named("p")
+        let fix = EngineFix{
+            text: "${first}write `var ${p}: ${tn} = 1`, then `for _ in 0..<${count} { ${p} *= ${bind} }`, and `${p}` in its place",
+            ..
+        }
+        return try c->engine_write(
+            found,
+            "an integer power is the number multiplied in a loop",
+            fix,
+        )
+    }
+    let exponent: String
+    if exp_t == null || exp_t == checked::TYPE_F64 {
+        exponent = own y
+    } else {
+        exponent = "f64(${y})"
+    }
+    let text: String = try c->engine_text(base_ref)
+    let pow: String
+    if t == checked::TYPE_F32 {
+        pow = "f32(math::pow(f64(${text}), ${exponent}))"
+    } else {
+        pow = "math::pow(${text}, ${exponent})"
+    }
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own pow,
+        import_: "std::math",
+        ..
+    }
+    let fix: EngineFix = try c->fix_of(own edit)
+    return try c->engine_write(found, "a power is `math::pow(base, exponent)`", fix)
 }
 
 // zig: habits/math.zig:powerLoop
@@ -707,9 +908,15 @@ struct EngineMathLineBefore {
     indent: String,
 }
 
-// union(enum) { whole: u64, negative_whole: u64, fraction, none }
-struct EngineHabitsMathLiteralResultKey {
-    index: u32,
+enum EngineHabitsMathLiteralResultKey {
+    Whole {
+        value: u64,
+    },
+    NegativeWhole {
+        value: u64,
+    },
+    Fraction,
+    None,
 }
 
 // @This()
