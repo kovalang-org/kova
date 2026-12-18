@@ -1,0 +1,106 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::diag
+import kova_selfhost::host
+
+struct ApplyFixture implements ApplyPackage {
+    path: String,
+    release: bool = false,
+    other_error: bool = false,
+    verified: usize = 0,
+    dev: usize = 0,
+}
+
+fn (p: mut ApplyFixture)->diagnose_apply(
+    formatting: ApplyFormatting,
+    as_release: bool,
+    said: mut String,
+    io: std::Io,
+) ?ApplySnapshot!host::FileFailure {
+    said->append("formatting output\n")
+    let text: String!std::IoError = get_product(p.path, io)
+    if text.error != null {
+        panic("missing source")
+    }
+    var ds = List<diag::Diagnostic>.new()
+    if text == "s" {
+        ds->push(apply_diagnostic("own-missing", "src/main.kova", 0, [applied_piece(0, 0, "own ")]))
+    } else {
+        testing::expect(text == "own s")
+    }
+    if as_release {
+        testing::expect((formatting == ApplyFormatting.Report) == p.release)
+        testing::expect(formatting != ApplyFormatting.Off)
+        if !p.other_error {
+            ds->push(apply_diagnostic("debug-print", "src/main.kova", 0, []))
+        }
+    } else {
+        testing::expect(formatting == ApplyFormatting.Off)
+        p.dev += 1
+    }
+    if p.other_error {
+        ds->push(apply_diagnostic("type", "src/main.kova", 0, []))
+    }
+    var unused_error: diag::Diagnostic = apply_diagnostic("unused-own", "src/main.kova", 0, [])
+    unused_error.warning = true
+    ds->push(own unused_error)
+    return ApplySnapshot{
+        checked: FixSnapshot{
+            diags: own ds,
+            sources: List<diag::Source>.from([diag::Source.init("src/main.kova", text.clone())]),
+            ..
+        },
+        unparsed: List<String>.new(),
+    }
+}
+
+fn (p: mut ApplyFixture)->verify_apply(_: mut FixSnapshot, _: std::Io) bool!host::FileFailure {
+    p.verified += 1
+    return true
+}
+
+// The two successive checks in tooling/dev_apply_check_mode and dev_apply_other_errors.
+test "apply rechecks the written file and counts errors in the requested mode" (io: std::Io) {
+    try check_apply_modes(false, 0, "passes 2, applied 1, left 0\n", io)
+    try check_apply_modes(true, 1, "passes 2, applied 1, left 0, 1 other error\n", io)
+}
+
+fn check_apply_modes(other: bool, status: u8, summary: String, io: std::Io) !std::IoError {
+    let dir: String = try fs::mkdtemp(io)
+    try fs::mkdir("${dir}/src", io)
+    var p = ApplyFixture{ path: "${dir}/src/main.kova", other_error: other, .. }
+    try put_product(p.path, "s", io)
+    var out = ""
+    let dev: u8!host::FileFailure = apply_fixes(
+        mut p,
+        dir,
+        List<String>.from(["own-missing"]),
+        false,
+        false,
+        mut out,
+        io,
+    )
+    testing::expect(
+        dev.error == null && dev == status && out == "applied 1 src/main.kova\n${summary}",
+    )
+    testing::expect(p.verified == 2 && p.dev == 2)
+    out = ""
+    p.release = true
+    let release: u8!host::FileFailure = apply_fixes(
+        mut p,
+        dir,
+        List<String>.from(["own-missing"]),
+        true,
+        false,
+        mut out,
+        io,
+    )
+    testing::expect(
+        release.error == null
+        && release == 1
+        && out == "passes 1, applied 0, left 0, 2 other errors\n",
+    )
+    testing::expect(p.verified == 3 && p.dev == 2)
+    try fs::remove_tree(dir, io)
+}

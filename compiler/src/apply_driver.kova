@@ -1,0 +1,135 @@
+//! Run `check --apply` against successive snapshots of the open package.
+
+import std
+import kova_selfhost::checker
+import kova_selfhost::host
+
+pub enum ApplyFormatting implements std::Equality {
+    Write,
+    Report,
+    Off,
+}
+
+pub struct ApplySnapshot {
+    pub checked: FixSnapshot,
+    pub unparsed: List<String>,
+}
+
+// Each diagnosis starts with fresh discovery state for the same target.
+// Keep its dependencies alive through tentative edit verification. Return
+// null on a failed check, with any non-diagnostic output in `said`.
+pub interface ApplyPackage {
+    fn (p: mut Self)->diagnose_apply(
+        formatting: ApplyFormatting,
+        as_release: bool,
+        said: mut String,
+        io: std::Io,
+    ) ?ApplySnapshot!host::FileFailure
+
+    // Run check_fixes with report off and release on, without changing
+    // warning flags. A refused trial must stop the pass before it writes.
+    fn (p: mut Self)->verify_apply(checked: mut FixSnapshot, io: std::Io) bool!host::FileFailure
+}
+
+// zig: driver/fixes.zig:applyFixes
+pub fn apply_fixes(
+    p: mut ApplyPackage,
+    dir: String,
+    codes: own List<String>,
+    release: bool,
+    of_std: bool,
+    out: mut String,
+    io: std::Io,
+) u8!host::FileFailure {
+    var passes = ApplyPasses.new(own codes)
+    let formatting: ApplyFormatting
+    if release {
+        formatting = ApplyFormatting.Report
+    } else {
+        formatting = ApplyFormatting.Write
+    }
+    for {
+        var said = ""
+        var d: ?ApplySnapshot = try p->diagnose_apply(formatting, true, mut said, io)
+        if d == null {
+            out->append(said)
+            return 1
+        }
+        if !of_std && !(try p->verify_apply(mut d.checked, io)) {
+            return 1
+        }
+        // Discover all edits in release mode, but only fail a development
+        // check for errors it also reports without rewriting the files.
+        if release {
+            for x in mut d.checked.diags {
+                x.warning = false
+            }
+        } else if checker::has_error(d.checked.diags) {
+            var discard = ""
+            let dev: ?ApplySnapshot = try p->diagnose_apply(
+                ApplyFormatting.Off,
+                false,
+                mut discard,
+                io,
+            )
+            if dev == null {
+                return 1
+            }
+            for x in mut d.checked.diags {
+                if x.warning {
+                    continue
+                }
+                x.warning = true
+                for y in dev.checked.diags {
+                    if (
+                        !y.warning
+                        && y.line == x.line
+                        && y.col == x.col
+                        && y.file == x.file
+                        && y.name == x.name
+                    ) {
+                        x.warning = false
+                        break
+                    }
+                }
+            }
+        }
+        // advance excludes dependencies from its editable source index.
+        var unparsed = List<String>.new()
+        for f in d.checked.sources {
+            if !f.in_dependency() {
+                for u in d.unparsed {
+                    if u == f.name {
+                        unparsed->push(u.clone())
+                    }
+                }
+            }
+        }
+        let next: ApplyStep = passes->advance(own d.checked.diags, d.checked.sources, own unparsed)
+        match next {
+            ApplyStep.Done => {
+                out->append(next.outcome.report)
+                return u8(next.outcome.failed())
+            }
+            ApplyStep.Write => {
+                var sources = List<SourceRewrite>.new()
+                for f in next.files {
+                    let path: String
+                    if of_std {
+                        path = f.file.trim_prefix("std/")
+                    } else {
+                        path = f.file
+                    }
+                    sources->push(
+                        SourceRewrite{
+                            sub_path: path.clone(),
+                            name: f.file.clone(),
+                            text: f.text.clone(),
+                        },
+                    )
+                }
+                try write_sources(dir, sources, std::Stop.new(), io)
+            }
+        }
+    }
+}
