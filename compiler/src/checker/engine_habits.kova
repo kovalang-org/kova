@@ -78,8 +78,12 @@ pub fn (c: mut Engine)->engine_shape_path(e: ast::ExprRef, module_id: ?u32) Habi
 }
 
 // zig: habits.zig:Shape.what
-pub fn (c: mut Engine)->engine_shape_what(_: HabitShape) String!BodyError {
-    return c->unported("zig:habits.zig:Shape.what")
+pub fn (_: mut Engine)->engine_shape_what(s: HabitShape) String!BodyError {
+    match s.form {
+        HabitForm.Bare => return s.name.clone()
+        HabitForm.Dot => return "${s.qualifier}.${s.name}"
+        HabitForm.Path => return "${s.qualifier}::${s.name}"
+    }
 }
 
 // zig: habits.zig:Shape.missing
@@ -163,6 +167,29 @@ fn engine_loose_form(name: String, buf: mut []u8) ?usize {
     return n
 }
 
+// zig: tables.zig:Table.find
+fn (c: Engine).engine_habit_find(name: String) ?u32!BodyError {
+    let prefix: ?Prefix = c.input.types.installed()
+    let slot: ?u32!RowError = c.input.function_names.get(prefix, name)
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    return slot
+}
+
+// A habit only needs the function index, not its signature.
+// zig: calls.zig:moduleFn
+fn (c: Engine).engine_habit_module_slot(m: u32, name: String) ?u32!BodyError {
+    let prefix: String = c.input.modules.prefixes[usize(m)]
+    if prefix.len() == 0 {
+        return try c.engine_habit_find(name)
+    }
+    if prefix.len() + 2 + name.len() > 256 {
+        return null
+    }
+    return try c.engine_habit_find("${prefix}::${name}")
+}
+
 // zig: habits.zig:call
 pub fn (c: mut Engine)->engine_habits_call(shape: HabitShape, want: ?checked::Type) bool!BodyError {
     let n: usize = c.diags.items.len()
@@ -181,7 +208,7 @@ pub fn (c: mut Engine)->engine_habits_call(shape: HabitShape, want: ?checked::Ty
         s.qualifier != "" && s.module_id == null && try c->engine_names_type(s.qualifier)
     )
     let m: ?u32 = s.module_id
-    let has: bool = m != null && (try c->engine_module_fn(m, s.name)) != null
+    let has: bool = m != null && (try c.engine_habit_module_slot(m, s.name)) != null
     // Zig's call_index unions every, exact and loose matches. Scan the same
     // ordered table for those rows, normalizing the name only once.
     var buf: [22]u8 = [22]u8.filled(0)  // Length of the longest loose name in CALL_ROWS.
@@ -276,7 +303,9 @@ fn (c: mut Engine)->engine_call_handler(handler: String, s: HabitShape) bool!Bod
         "paths.chdir_call" => return try c->engine_chdir_call(s)
         "paths.realpath_call" => return try c->engine_realpath_call(s)
         "paths.abs_call" => return try c->engine_abs_call(s)
-        "paths.names_call" => return try c->engine_names_call(s)
+        "paths.names_call" => {
+            return try c->engine_names_call(s, s.engine_habit_operands(c.file.arena))
+        }
         "locks.lock_call" => return try c->engine_lock_call(s)
         "concurrency.wait_all" => return try c->engine_wait_all(s)
         "concurrency.concurrent" => return try c->engine_concurrent(s)
@@ -291,7 +320,9 @@ fn (c: mut Engine)->engine_call_handler(handler: String, s: HabitShape) bool!Bod
         "time.signal_send" => return try c->engine_signal_send(s)
         "time.deadline_io" => return try c->engine_deadline_io(s)
         "time.signal_type" => return try c->engine_signal_type(s)
-        "encodings.call" => return try c->engine_habits_encodings_call(s)
+        "encodings.call" => {
+            return try c->engine_habits_encodings_call(s, s.engine_habit_operands(c.file.arena))
+        }
         "checksum.one_shot" => return try c->engine_one_shot(s)
         "checksum.go" => return try c->engine_go(s)
         "checksum.hasher" => return try c->engine_hasher(s)
@@ -320,7 +351,7 @@ fn (c: mut Engine)->engine_call_handler(handler: String, s: HabitShape) bool!Bod
         "io.random_call" => return try c->engine_random_call(s)
         "io.old_random_constructor" => return try c->engine_old_random_constructor(s)
         "io.entropy_call" => return try c->engine_entropy_call(s)
-        "io.print_call" => return try c->engine_print_call(s)
+        "io.print_call" => return try c->engine_print_call(s, s.engine_habit_operands(c.file.arena))
         "io.stream_write_call" => return try c->engine_stream_write_call(s)
         "io.console_call" => return try c->engine_console_call(s)
         "io.printed_call" => return try c->engine_printed_call(s)
@@ -355,9 +386,11 @@ fn (c: mut Engine)->engine_call_handler(handler: String, s: HabitShape) bool!Bod
         "basics.expect_panic" => return try c->engine_expect_panic(s)
         "basics.fail_test" => return try c->engine_fail_test(s)
         "basics.expect_equal" => return try c->engine_expect_equal(s)
-        "basics.construct" => return try c->engine_construct(s)
-        "basics.constant" => return try c->engine_habits_basics_constant(s)
-        _ => panic("unknown call habit handler")
+        "basics.construct" => {
+            return try c->engine_construct(s, s.engine_habit_operands(c.file.arena))
+        }
+        // The only remaining handler in CALL_ROWS is basics.constant.
+        _ => return try c->engine_habits_basics_constant(s)
     }
 }
 

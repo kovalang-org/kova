@@ -209,9 +209,128 @@ pub fn (c: mut Engine)->engine_executable_call(_: HabitShape) bool!BodyError {
     return c->unported("zig:habits/process.zig:executableCall")
 }
 
+// zig: tables.zig:FileScope.lookup
+fn (c: Engine).engine_habit_lookup(name: String) ?u32 {
+    var found: ?u32 = null
+    for i in 0..<c.input.scope.binds.len() {
+        let bind: ?String = c.input.scope.binds[i]
+        if bind == null || bind != name {
+            continue
+        }
+        let at: ?u32 = c.input.scope.imports[i]
+        if at == null {
+            panic("missing import position")
+        }
+        if found == null {
+            found = u32(i)
+        } else {
+            let previous: ?u32 = c.input.scope.imports[usize(found)]
+            if previous == null {
+                panic("missing import position")
+            }
+            if at < previous {
+                found = u32(i)
+            }
+        }
+    }
+    if found != null {
+        return found
+    }
+    return c.input.modules.find(name)
+}
+
 // zig: habits/process.zig:selfFieldHabit
-pub fn (c: mut Engine)->engine_self_field_habit(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/process.zig:selfFieldHabit")
+pub fn (c: mut Engine)->engine_self_field_habit(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let f: ast::ExprKind = node.kind
+    let q: String
+    let name: String
+    match f {
+        ast::ExprKind.Field => {
+            if f.arrow != null || f.colons {
+                return false
+            }
+            let object: ast::ExprKind = c.file.arena.expr(f.object.strip_parens(c.file.arena)).kind
+            match object {
+                ast::ExprKind.Name => q = c.src.spelling(object.text).clone()
+                _ => return false
+            }
+            let m: ?u32 = c.engine_habit_lookup(q)
+            if m != null && m >= c.input.modules.user {
+                return false
+            }
+            name = f.name.text(c.src).clone()
+        }
+        _ => panic("expected field")
+    }
+    let message = "there is no `${q}.${name}`"
+    if (q == "os" && name == "environ") || (q == "process" && name == "env") {
+        try c->engine_report_edit(
+            node.start,
+            "unknown-name",
+            "${message}: the whole environment is `env::all(io)`, a `Map<String, String>` copied from it; one variable is `env::get(name, io)`",
+            EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "env::all(io)",
+                import_: "std::env",
+                io: true,
+                ..
+            },
+        )
+        return true
+    }
+    let go_args: bool = q == "os" && name == "Args"
+    let node_args: bool = q == "process" && name == "argv"
+    if go_args || node_args || (q == "sys" && name == "argv") {
+        let source: String = c.engine_source(e)
+        try c->engine_args_habit(e, node.start, "unknown-name", source, node_args)
+        return true
+    }
+    if q == "process" && name == "pid" {
+        try c->engine_report_edit(
+            node.start,
+            "unknown-name",
+            "${message}: this program's process id is `process::pid(io)`, a `u32`",
+            EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "process::pid(io)",
+                import_: "std::process",
+                io: true,
+                ..
+            },
+        )
+        return true
+    }
+    if q == "process" && name == "ppid" {
+        c->engine_report(
+            node.start,
+            "unknown-name",
+            "${message}: a pid this program didn't start may be reused under it, so the parent's has no function",
+            "give this program what it needs of its parent as an argument or an environment variable; this program's own is `process::pid(io)`",
+        )
+        return true
+    }
+    if (q == "sys" && name == "executable") || (q == "process" && name == "execPath") {
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "process::executable(io)",
+            import_: "std::process",
+            io: true,
+            ..
+        }
+        let fix: EngineFix = try c->engine_run_fix(e, edit, "executable")
+        c->engine_report_fix(
+            node.start,
+            "unknown-name",
+            "${message}: this program's own file, absolute, is `process::executable(io)`, which fails where the OS can't tell it",
+            own fix,
+        )
+        return true
+    }
+    return false
 }
 
 // zig: habits/process.zig:stdioCall
@@ -259,11 +378,28 @@ pub fn (c: mut Engine)->engine_exit_method(_: EngineHabitMethod) bool!BodyError 
 
 // zig: habits/process.zig:processFieldHabit
 pub fn (c: mut Engine)->engine_process_field_habit(
-    _: u32,
-    _: ast::ExprRef,
-    _: ast::Name,
+    s: u32,
+    object: ast::ExprRef,
+    name: ast::Name,
 ) bool!BodyError {
-    return c->unported("zig:habits/process.zig:processFieldHabit")
+    let info: TypeRow = c.input.types.row(s)
+    if !info.src.in_std() {
+        return false
+    }
+    let word: String = name.text(c.src).clone()
+    if (try c->engine_habit_type_field(s, word)) != null {
+        return false
+    }
+    let x: String = c.engine_source(object.strip_parens(c.file.arena))
+    let span: [2]u32 = [c.file.arena.expr(object).start, name.start + u32(word.len())]
+    let typ: String = c.input.types.row(s).name.clone()
+    if typ == "process::Output" {
+        return try c->engine_habits_process_exit_habit(name, "${x}.exit", span, typ, true)
+    }
+    if typ == "process::Exit" {
+        return try c->engine_habits_process_exit_habit(name, x, span, typ, true)
+    }
+    return false
 }
 
 // zig: habits/process.zig:exitHabit
