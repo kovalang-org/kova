@@ -517,12 +517,321 @@ pub fn (c: mut Engine)->engine_remove_place_mode(
 
 // zig: views.zig:writablePlace
 pub fn (c: mut Engine)->engine_writable_place(
-    _: ast::Local,
-    _: ast::ExprRef,
-    _: EngineHow,
-    _: ?checked::Type,
+    l: ast::Local,
+    place: ast::ExprRef,
+    how: EngineHow,
+    declared: ?checked::Type,
 ) ?EngineWritablePlace!BodyError {
-    return c->unported("zig:views.zig:writablePlace")
+    let name: String = l.name.text(c.src).clone()
+    let inner: ast::ExprRef = place.strip_parens(c.file.arena)
+    let node: ast::Expr = c.file.arena.expr(inner)
+    let kind: ast::ExprKind = node.kind
+    let whole: ast::ExprRef
+    match kind {
+        ast::ExprKind.Slice => whole = kind.object
+        _ => whole = inner
+    }
+    match kind {
+        ast::ExprKind.Slice, ast::ExprKind.Field, ast::ExprKind.Index => {
+            if !try c->engine_stand_borrowed(whole) {
+                return null
+            }
+        }
+        _ => {}
+    }
+    let backing: ?u32 = (try c->engine_path_of(whole)).local
+    if l.value == null {
+        return BodyError.WrongDeclaration
+    }
+    let lv: ast::Expr = c.file.arena.expr(l.value)
+    let missing_mut: bool = lv.start == c.file.arena.expr(place).start
+    if backing != null && missing_mut && !c.rows.locals.rows[usize(backing)].mutable {
+        let v: checked::Id<checked::Expr> = try c->engine_place_expr(place)
+        let t: checked::Type = c.out.expr(v).type
+        if t != checked::ERR {
+            try c->engine_remove_place_mode(l, declared, t)
+        }
+        return null
+    }
+    if backing == null {
+        let x: String = c.engine_source(inner)
+        let literal: bool = parser::needs_context(inner, c.file.arena)
+        let what: String
+        if c.engine_is_call(inner) {
+            what = "the result of a call"
+        } else {
+            match kind {
+                ast::ExprKind.Try => what = "the result of a call"
+                ast::ExprKind.Bool,
+                ast::ExprKind.Null,
+                ast::ExprKind.String,
+                ast::ExprKind.Char,
+                ast::ExprKind.StructLit,
+                ast::ExprKind.ArrayLit => what = "a literal"
+                _ => {
+                    if literal {
+                        what = "a literal"
+                    } else {
+                        what = "a value worked out here"
+                    }
+                }
+            }
+        }
+        let plain_message = "`mut` after a `let`'s `=` is followed by a place the function can change: a `var`, a `mut` parameter or a field or an item of one; `${x}` is ${what}, which nothing else names"
+        if literal && declared == null {
+            if l.pull {
+                try c->engine_report_edit(
+                    node.start,
+                    "borrow-value",
+                    own plain_message,
+                    EngineEdit{
+                        start: lv.start,
+                        end: lv.end,
+                        text: own x,
+                        lead: "drop the `mut`: write ",
+                        ..
+                    },
+                )
+            } else {
+                let example: String = try c.engine_example_type(inner)
+                c->engine_report(
+                    node.start,
+                    "borrow-value",
+                    own plain_message,
+                    "hold it in a `var` of its type, which owns it and can change, as in `var ${name}: ${example} = ${x}`",
+                )
+            }
+            return null
+        }
+        let v: checked::ExprId
+        if c.engine_is_call(inner) {
+            v = try c->engine_expr_any(place, null)
+        } else if c.engine_views_is_default(inner) {
+            v = try c->engine_coalesce(
+                inner,
+                null,
+                EngineSink{
+                    span: checked::Span{ start: node.start, end: node.end },
+                    none: true,
+                    ..
+                },
+            )
+        } else if literal {
+            v = try c->engine_value_of_place(place, declared)
+        } else {
+            v = try c->engine_value_of_place(place, null)
+        }
+        let ty: checked::Type = c.out.expr(v).type
+        if ty == checked::ERR {
+            return null
+        }
+        if whole == inner && try c->engine_is_place_call(inner) {
+            return try c->engine_named_call(l, inner, v, declared)
+        }
+        if missing_mut {
+            try c->engine_remove_place_mode(l, declared, ty)
+            return null
+        }
+        if ty.is_union() {
+            try c->engine_result_use(inner, ty)
+            return null
+        }
+        let vk: checked::ExprKind = c.out.expr(v).kind
+        var called: ?EngineSignature = null
+        match vk {
+            checked::ExprKind.Call => {
+                if vk.call.through == null {
+                    called = try c->engine_signature_at(vk.call.func)
+                }
+            }
+            _ => {}
+        }
+        let message: String
+        if called != null {
+            let sig: ?Callee = c.signature_callee(called)
+            if sig == null {
+                return c->missing_callee(called)
+            }
+            let view: ?u32 = sig.view
+            if view != null {
+                let ret: ?checked::Type = sig.types.ret
+                if ret == null {
+                    return BodyError.WrongDeclaration
+                }
+                let param: String = sig.types.params[usize(view)].name.clone()
+                let callee: String = try c->engine_named(called)
+                message = "`mut` before a call names the place it hands out, and `${callee}` returns a read-only view, `${c.engine_tn(ret)} in ${param}`: a function hands out a place with `mut` on its result's type"
+            } else {
+                let callee: String = try c->engine_named(called)
+                message = "`mut` before a call names the place it hands out, and `${callee}` returns a new value, which nothing else names"
+            }
+        } else {
+            message = own plain_message
+        }
+        let value: String
+        let original: bool
+        if try c->engine_view_in(inner, ty) != null {
+            value = (try c->engine_copy_of(x, ty)) ?? x.clone()
+            original = value == x
+        } else {
+            let sides: EngineCopiedSides = try c->engine_sides_copied(inner, ty)
+            original = sides.original
+            value = own sides.text
+        }
+        var held: checked::Type = ty
+        if !original {
+            let item: ?checked::Type = c.input.types.slice_item(ty)
+            if item != null {
+                let g: ?u32!RowError = c.input.types.std_decl("List")
+                if g.error != null || g == null {
+                    return BodyError.PrefixDamage
+                }
+                held = c.input.types->instance(g, [item])
+                if c.input.types.damaged() != null {
+                    return BodyError.PrefixDamage
+                }
+            }
+        }
+        if l.pull {
+            try c->engine_report_edit(
+                node.start,
+                "borrow-value",
+                own message,
+                EngineEdit{
+                    start: lv.start,
+                    end: lv.end,
+                    text: own x,
+                    lead: "drop the `mut`: write ",
+                    ..
+                },
+            )
+            return null
+        }
+        if try c->engine_write_error(inner, v, node.start, "borrow-value", message) {
+            return null
+        }
+        let initial_edit: EngineEdit
+        let tn: ?ast::Name = l.type_name
+        if tn != null {
+            initial_edit = EngineEdit{
+                start: l.start,
+                end: lv.end,
+                text: "var ${name}: ${tn.text(c.src)} = ${value}",
+                typed: true,
+                ..
+            }
+        } else {
+            let checked_value: ?checked::ExprId
+            if held == ty {
+                checked_value = v
+            } else {
+                checked_value = null
+            }
+            let binding: EngineSpelling = try c->engine_typed_locals_binding(
+                "var",
+                name,
+                held,
+                value,
+                checked_value,
+                l.name.start,
+            )
+            initial_edit = try c->engine_binding_edit(binding, l.start, lv.end)
+        }
+        var edit: EngineEdit = own initial_edit
+        edit.lead = "hold it in a `var`, which owns it and can change: write "
+        try c->engine_report_edit(node.start, "borrow-value", own message, own edit)
+        return null
+    }
+    if inner != whole {
+        return try c->engine_writable_slice(l, place, how, declared)
+    }
+    let v: checked::Id<checked::Expr> = try c->engine_place_expr(place)
+    if c.out.expr(v).type == checked::ERR || !try c->engine_borrowable(place, how, v) {
+        return null
+    }
+    // Recover the place's type before narrowing, except at the optional of a `?mut V`.
+    var base: checked::Id<checked::Expr> = v
+    for {
+        let k: checked::ExprKind = c.out.expr(base).kind
+        match k {
+            checked::ExprKind.Payload => {
+                if c.engine_maybe_place(k.operand) != null {
+                    break
+                }
+                base = k.operand
+            }
+            _ => break
+        }
+    }
+    let maybe: ?u32 = c.engine_maybe_place(base)
+    if maybe != null {
+        try c->engine_maybe_whole(inner, maybe, false, how)
+        return null
+    }
+    let want: checked::Type = c.out.expr(base).type
+    if want == checked::ERR {
+        return null
+    }
+    let note: String
+    if base != v {
+        note = "; this `let` ends the narrowing"
+    } else {
+        note = ""
+    }
+    if !try c->engine_check_writable_type(l, declared, base, false, note) {
+        return null
+    }
+    let borrow: ?EngineBorrowResult = try c->engine_borrowed_ref(place, v, want, how)
+    if borrow == null {
+        return null
+    }
+    let off: ?EngineOffAlign = try c->engine_off_align_of(borrow.value)
+    if off != null {
+        let x: String = c.engine_source(inner)
+        let root: ast::ExprRef = try c.engine_root_of(inner)
+        let fix: String
+        if c.engine_is_call(root) {
+            fix = "name `${c.engine_source(root)}` with a writable `let` first; copy its field into a `var`, change that, and assign it back to the field"
+        } else {
+            fix = "copy it into a `var`, change that, and assign it back: `var ${name} = ${x}`, then `${x} = ${name}`"
+        }
+        let where: String = try c->engine_lies(off)
+        c->engine_report(
+            node.start,
+            "off-alignment",
+            "`${x}` is a field C put off its alignment: ${where}, and ${diag::an(c.engine_tn(want))} is aligned to ${off.need}, so no name can change it where it lies",
+            own fix,
+        )
+        return null
+    }
+    let by = EngineNarrowedBy.Let{ name: c.out->intern(name) }
+    if try c->engine_borrowed_narrowed(
+        place,
+        place,
+        ast::Run<ast::ExprRef>{ .. },
+        borrow.borrowing,
+        by,
+    ) {
+        return null
+    }
+    let lies: checked::Run<EnginePath> = try c->engine_within_of(place)
+    let field: ?String = try c->engine_copy_origin(lies)
+    if field != null {
+        try c->engine_off_alignment_binding(inner, name, field)
+        return null
+    }
+    let path: EnginePath = borrow.borrowing.path
+    try c->engine_changed_place(path, borrow.borrowing.end.at, "named by a writable `let`")
+    try c->engine_end_borrowed(borrow.borrowing)
+    let holds: checked::Run<EnginePath> = try c->engine_with_place(lies, path)
+    return EngineWritablePlace{
+        value: borrow.value,
+        type: want,
+        lies: lies,
+        holds: holds,
+        origin: EnginePlaceOrigin{ path: path, exact: true },
+        ..
+    }
 }
 
 // zig: views.zig:checkWritableType
@@ -537,12 +846,25 @@ pub fn (c: mut Engine)->engine_check_writable_type(
 }
 
 // zig: views.zig:isDefault
-pub fn (c: mut Engine)->engine_views_is_default(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:views.zig:isDefault")
+pub fn (c: Engine).engine_views_is_default(e: ast::ExprRef) bool {
+    let kind: ast::ExprKind = c.file.arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Binary => return kind.op == ast::BinOp.Default && !kind.catch
+        _ => return false
+    }
+}
+
+// A rebuilt default can have the same spelling but no longer be the original span.
+struct EngineCopiedSides {
+    text: String,
+    original: bool,
 }
 
 // zig: views.zig:sidesCopied
-pub fn (c: mut Engine)->engine_sides_copied(_: ast::ExprRef, _: checked::Type) String!BodyError {
+pub fn (c: mut Engine)->engine_sides_copied(
+    _: ast::ExprRef,
+    _: checked::Type,
+) EngineCopiedSides!BodyError {
     return c->unported("zig:views.zig:sidesCopied")
 }
 
@@ -2597,16 +2919,7 @@ fn (c: mut Engine)->engine_borrow_arg_scoped(
                 }
             }
         }
-        var inferred = List<?checked::Type>.from(
-            c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
-        )
-        c.input.types.engine_unify(params, mut inferred, how.want, actual)
-        for k, t in inferred {
-            if c.rows.bounds.rows[usize(bound.start) + k] != t {
-                c.rows.bounds->put(bound.start + u32(k), t)
-            }
-        }
-        how.want = c.input.types->engine_applied(params, inferred, how.want) ?? checked::ERR
+        how.want = c->engine_borrow_want(params, bound, how.want, actual)
     }
     let result: ?EngineBorrowResult = try c->engine_borrowed_ref(place, v, how.want, how)
     if result == null {
@@ -2617,13 +2930,159 @@ fn (c: mut Engine)->engine_borrow_arg_scoped(
 
 // zig: views.zig:borrowSlice
 pub fn (c: mut Engine)->engine_borrow_slice(
-    _: EngineSignature,
-    _: ast::ExprRef,
-    _: EngineCallParam,
-    _: EngineHow,
-    _: ?checked::Run<?checked::Type>,
+    sig: EngineSignature,
+    place: ast::ExprRef,
+    p: EngineCallParam,
+    initial: EngineHow,
+    bound: ?checked::Run<?checked::Type>,
 ) EngineBorrowed!BodyError {
-    return c->unported("zig:views.zig:borrowSlice")
+    var how: EngineHow = initial
+    let inner: ast::ExprRef = place.strip_parens(c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let whole: ast::ExprRef
+    match kind {
+        ast::ExprKind.Slice => whole = kind.object
+        _ => whole = inner
+    }
+    let mark: usize = c.rows.borrowed_log.len()
+    if !try c->engine_borrowable(whole, how, null) {
+        return EngineBorrowed.Failed
+    }
+    let v: checked::Id<checked::Expr> = try c->engine_place_expr(whole)
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return EngineBorrowed.Failed
+    }
+    let start: u32 = c.file.arena.expr(place).start
+    if t == checked::STRING {
+        let x: String = c.engine_source(whole)
+        let bytes: checked::Type = try c->engine_slice(checked::TYPE_U8)
+        let copy: ?String = try c->engine_copy_of("${x}.bytes()", bytes)
+        if copy == null {
+            return BodyError.WrongDeclaration
+        }
+        c->engine_report(
+            start,
+            "string-bytes",
+            "the bytes of a `String` can't change, so `${c.engine_source(inner)}` can't be borrowed with `mut`",
+            "copy the bytes into a list, `var bytes = ${copy}`, and pass `mut bytes`; `String.from(own bytes)` makes a string of them after",
+        )
+        return EngineBorrowed.Failed
+    }
+    let array: ?checked::Type = c.input.types.array_item(t)
+    let item: ?checked::Type = c.input.types.buffer_item(t)
+    if item == null {
+        let called: String = try c->engine_named(sig)
+        let expected: String = (try c->engine_type_at(p.type, sig, how.type_at)).with_article()
+        let actual: String = (try c->engine_value_type(v)).with_article()
+        let message = "`${called}` takes ${expected} for ${String.over(c.out.text(how.param))}, but `${c.engine_source(whole)}` is ${actual}"
+        let wanted: ?checked::Type = c.input.types.slice_item(p.type)
+        if wanted == null {
+            return BodyError.WrongDeclaration
+        }
+        c->engine_report(
+            start,
+            "type-mismatch",
+            own message,
+            "pass a `List<${c.engine_tn(wanted)}>` or an array of them, or a part of one, as `mut xs[a..<b]`",
+        )
+        return EngineBorrowed.Failed
+    }
+    if inner == whole && c.input.types.is_slice(t) {
+        if bound != null {
+            how.want = try c->engine_slice_want(sig, bound, p.type, t)
+        }
+        let direct: ?EngineBorrowResult = try c->engine_borrowed_ref(whole, v, how.want, how)
+        if direct == null {
+            return EngineBorrowed.Failed
+        }
+        return EngineBorrowed.Borrow{ result: direct }
+    }
+    let borrow: ?EngineBorrowResult = try c->engine_borrowed_ref(whole, v, t, how)
+    if borrow == null || try c->engine_items_off(whole, borrow.value) {
+        return EngineBorrowed.Failed
+    }
+    let viewed: checked::ExprId
+    if inner != whole {
+        viewed = try c->engine_slice_of(inner, v, mark)
+    } else if array != null {
+        viewed = try c->engine_array_slice(v)
+    } else {
+        let slice: checked::Type = try c->engine_slice(item)
+        viewed = c->engine_new(slice, checked::ExprKind.AsSlice{ operand: v })
+    }
+    let ty: checked::Type = c.out.expr(viewed).type
+    if ty == checked::ERR {
+        return EngineBorrowed.Failed
+    }
+    if bound != null {
+        how.want = try c->engine_slice_want(sig, bound, p.type, ty)
+    }
+    if how.want == checked::ERR {
+        return EngineBorrowed.Failed
+    }
+    if ty != how.want {
+        let called: String = try c->engine_named(sig)
+        let expected: String = (try c->engine_type_at(how.want, sig, how.type_at)).with_article()
+        let actual: checked::Type
+        if inner != whole {
+            actual = ty
+        } else {
+            actual = t
+        }
+        let message = "`${called}` takes ${expected} for ${String.over(c.out.text(how.param))}, but `${c.engine_source(inner)}` is ${diag::an(c.engine_tn(actual))}"
+        let wanted: ?RunItems = c.input.types.run_items(how.want)
+        if wanted == null {
+            return BodyError.WrongDeclaration
+        }
+        c->engine_report(
+            start,
+            "type-mismatch",
+            own message,
+            "pass a list or a slice of `${c.engine_tn(wanted.item)}`: a place borrowed with `mut` is never converted, as the callee writes it",
+        )
+        return EngineBorrowed.Failed
+    }
+    let slice: checked::ExprId = c->engine_new(
+        how.want,
+        checked::ExprKind.BorrowedSlice{ operand: viewed },
+    )
+    let value: checked::Id<checked::Expr> = try c->engine_made_for(borrow.value, slice)
+    return EngineBorrowed.Borrow{
+        result: EngineBorrowResult{ value: value, borrowing: borrow.borrowing },
+    }
+}
+
+fn (c: mut Engine)->engine_slice_want(
+    sig: EngineSignature,
+    bound: checked::Run<?checked::Type>,
+    written: checked::Type,
+    actual: checked::Type,
+) checked::Type!BodyError {
+    let signature: ?Callee = c.signature_callee(sig)
+    if signature == null {
+        return c->missing_callee(sig)
+    }
+    let params: List<checked::Type> = signature.type_params.clone()
+    return c->engine_borrow_want(params, bound, written, actual)
+}
+
+fn (c: mut Engine)->engine_borrow_want(
+    params: []checked::Type,
+    bound: checked::Run<?checked::Type>,
+    written: checked::Type,
+    actual: checked::Type,
+) checked::Type {
+    var inferred = List<?checked::Type>.from(
+        c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
+    )
+    c.input.types.engine_unify(params, mut inferred, written, actual)
+    for k, t in inferred {
+        if c.rows.bounds.rows[usize(bound.start) + k] != t {
+            c.rows.bounds->put(bound.start + u32(k), t)
+        }
+    }
+    return c.input.types->engine_applied(params, inferred, written) ?? checked::ERR
 }
 
 // zig: views.zig:narrowedMismatch
@@ -2781,15 +3240,319 @@ pub fn (c: Engine).engine_in_borrowed_place(e: ast::ExprRef) bool!BodyError {
 
 // zig: views.zig:borrowable
 pub fn (c: mut Engine)->engine_borrowable(
-    _: ast::ExprRef,
-    _: EngineHow,
-    _: ?checked::ExprId,
+    place: ast::ExprRef,
+    how: EngineHow,
+    existing: ?checked::ExprId,
 ) bool!BodyError {
-    return c->unported("zig:views.zig:borrowable")
+    let inner: ast::ExprRef = place.strip_parens(c.file.arena)
+    if !try c->engine_stand_borrowed(inner) {
+        return false
+    }
+    let p: EnginePath = try c->engine_path_of(inner)
+    let x: String = c.engine_source(inner)
+    let start: u32 = c.file.arena.expr(inner).start
+    let change: String
+    if how.change != null {
+        change = String.over(c.out.text(how.change)).clone()
+    } else if how.each != null {
+        change = "be changed by a loop's `mut`"
+    } else if how.let_ != null {
+        change = "be changed through a writable `let`"
+    } else if how.arrow {
+        change = "be borrowed with `->`"
+    } else {
+        change = "be borrowed with `mut`"
+    }
+    let lead: String
+    if how.arrow {
+        lead = ""
+    } else if how.each != null {
+        lead = "for ${String.over(c.out.text(how.each))} in mut "
+    } else if how.let_ != null {
+        lead = "let ${String.over(c.out.text(how.let_))} = mut "
+    } else {
+        lead = "mut "
+    }
+    let use: String
+    if how.each != null {
+        use = "loop over"
+    } else if how.let_ != null {
+        use = "change"
+    } else {
+        use = "pass"
+    }
+    let i: ?u32 = p.local
+    if i == null {
+        var v: ?checked::ExprId = existing
+        if v == null {
+            let want: ?checked::Type
+            if parser::needs_context(place, c.file.arena) {
+                want = how.want
+            } else {
+                want = null
+            }
+            v = try c->engine_value_of_place(place, want)
+        }
+        let ty: checked::Type = c.out.expr(v).type
+        if ty == checked::ERR {
+            return false
+        }
+        let what: String
+        if c.engine_is_call(inner) {
+            what = "the result of a call"
+        } else {
+            match c.file.arena.expr(inner).kind {
+                ast::ExprKind.Try => what = "the result of a call"
+                ast::ExprKind.Bool, ast::ExprKind.Null, ast::ExprKind.StructLit => {
+                    what = "a literal"
+                }
+                _ => {
+                    if parser::needs_context(inner, c.file.arena) {
+                        what = "a literal"
+                    } else {
+                        what = "a value worked out here"
+                    }
+                }
+            }
+        }
+        let y: String = try c->engine_fresh_name()
+        let holding: String
+        if try c->engine_view_in(inner, ty) != null {
+            let copy: String = (try c->engine_copy_of(x, ty)) ?? x.clone()
+            holding = "var ${y} = ${copy}"
+        } else if c.engine_is_call(inner) {
+            holding = "var ${y} = ${x}"
+        } else {
+            holding = "var ${y}: ${c.engine_tn(ty)} = ${x}"
+        }
+        let message: String
+        if how.arrow {
+            message = "with `->`, the call borrows the value it is called on to change it, which must be a place the caller can name: a `var`, a `mut` parameter or a field of one; `${x}` is ${what}, so a change to it would be lost"
+        } else if how.each != null {
+            message = "`mut` after a loop's `in` is followed by a place the function can change: a `var`, a `mut` parameter or a field of one; `${x}` is ${what}, so a change to it would be lost"
+        } else {
+            message = "`mut` is followed by a place the caller can name: a `var`, a `mut` parameter or a field of one; `${x}` is ${what}, so a change to it would be lost"
+        }
+        if try c->engine_place_error(inner, message) {
+            return false
+        }
+        let next_use: String
+        if how.arrow {
+            next_use = "write `${y}->${String.over(c.out.text(how.short))}(…)`"
+        } else if how.each != null {
+            next_use = "write `for ${String.over(c.out.text(how.each))} in mut ${y} {`"
+        } else {
+            next_use = "pass `mut ${y}`"
+        }
+        c->engine_report(
+            start,
+            "borrow-value",
+            own message,
+            "hold it in a `var` first, as in `${holding}`, then ${next_use}",
+        )
+        return false
+    }
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let t: String = c.engine_tn(l.type)
+    let name: String = c.engine_local_name(l)
+    if l.param == ParamMode.Own {
+        let item: ?checked::Type = c.input.types.slice_item(l.type)
+        if item != null {
+            let called: String = try c->engine_named(EngineSignature.Current)
+            let fix = "move them into a list and pass that: `var ys = List<${c.engine_tn(item)}>.from(${name})`, then `${lead}ys${x[name.len()..]}`"
+            c->engine_report(
+                start,
+                "own-items",
+                "`${name}` holds the items `${called}` takes with `own`, which a body reads and passes on, so it can't ${change}",
+                own fix,
+            )
+            return false
+        }
+    }
+    if l.item != null && (l.each == null || !l.each.writable) {
+        let list = String.over(c.out.text(l.item)).clone()
+        if l.role != EngineItemRole.Item {
+            let message: String
+            if l.role == EngineItemRole.Yielded {
+                message = "`${name}` is an item `${list}` gives, which the loop holds for its pass, so it can't ${change}"
+            } else {
+                message = "`${name}` is the index of an item of `${list}`, which the loop gives each pass, so it can't ${change}"
+            }
+            let copy: String = (try c->engine_copy_of(name, l.type)) ?? name.clone()
+            c->engine_report(
+                start,
+                "borrow-item",
+                own message,
+                "copy it into a `var` and pass that: `var ${name}_copy = ${copy}`",
+            )
+            return false
+        }
+        let kind: String
+        let item: String
+        if c.engine_is_run(l) {
+            kind = "a run"
+            item = "run"
+        } else {
+            kind = "an item"
+            item = "item"
+        }
+        let fix: String
+        if l.literal_item {
+            fix = try c->engine_literal_item_change_fix(l, false)
+        } else {
+            let vars: String = try c->engine_loop_names_of(l)
+            fix = "write `for ${vars} in mut ${list} {`, which makes each ${item} a place the body can change"
+        }
+        let vars: String = try c->engine_loop_names_of(l)
+        c->engine_report(
+            start,
+            "borrow-item",
+            "`${name}` is ${kind} of `${list}`, which `for ${vars} in ${list}` reads in place, so it can't ${change}",
+            own fix,
+        )
+        return false
+    }
+    if l.counter != null {
+        c->engine_report(
+            start,
+            "borrow-counter",
+            "`${name}` is the counter of a range loop, which counts up by one, so it can't ${change}",
+            "copy it into a `var` and pass that: `var ${name}_copy = ${name}`",
+        )
+        return false
+    }
+    if l.capture {
+        try c->engine_capture_change(start, name, change)
+        return false
+    }
+    if l.locked_data != null && l.locked_data.mut_ == null {
+        try c->engine_lock_read(start, l, change)
+        return false
+    }
+    if l.caller_param() && !l.mutable {
+        let message = "`${name}` is a parameter taken read-only, so it can't ${change}"
+        let decl: ast::Decl = c.file.decls[c.decl]
+        var receiver: ?ast::Name = null
+        match decl {
+            ast::Decl.Func => {
+                if i == 0 && decl.value.on_value {
+                    receiver = decl.value.name
+                }
+            }
+            _ => {
+                c->engine_report(
+                    start,
+                    "borrow-parameter",
+                    own message,
+                    "leave the test parameter unchanged; for a writable world, create a local `var` with `testing::World.new(seed)`",
+                )
+                return false
+            }
+        }
+        let copy: ?String = try c->engine_copy_of(name, l.type)
+        let copy_type: String = try c->engine_copy_type(l.type)
+        let take: String
+        if receiver != null {
+            let short: String = receiver.text(c.src).clone()
+            let mut_value: String = try c->engine_mut_value(short, name, l.type)
+            take = "${mut_value}, so its callers call it with `->` too"
+        } else if l.type == checked::ERR {
+            take = "take it as `mut`, so its callers pass it with `mut` too"
+        } else {
+            take = "take it as `mut`, `${name}: mut ${t}`, so its callers pass it with `mut` too"
+        }
+        let fix: String
+        let idx: ?u32 = l.type.named_index()
+        if (
+            (idx != null && c.input.types.row(idx).iface != null)
+            || try c->engine_is_generator(l.type)
+            || copy == null
+        ) {
+            fix = own take
+        } else {
+            let typed_copy: String = engine_typed("${name}_copy", l.type, copy_type)
+            fix = "${take}; or copy it into a `var` and ${use} that: `var ${typed_copy} = ${copy}`"
+        }
+        c->engine_report(start, "borrow-parameter", own message, own fix)
+        return false
+    }
+    if try c.engine_local_decl_pulled(l) && !c.engine_writable(l) {
+        c->engine_report(
+            start,
+            "borrow-let",
+            "`${name}` is the value of `for let`, a `let` new each pass, so it can't ${change}",
+            "change a copy, declared in the body: `var ${name}_copy = ${name}`",
+        )
+        return false
+    }
+    if try c->engine_read_only_place(start, i, "borrow-let", change, null, null) {
+        return false
+    }
+    if !l.mutable {
+        let var_type: String = (try c->engine_owner_type(l.type)) ?? t.clone()
+        let owned: ?String = try c->engine_owned_var(l)
+        let fix: String
+        if owned != null {
+            fix = own owned
+        } else if l.once {
+            fix = "declare it with `var` and a starting value: `var ${engine_typed(name, l.type, var_type)} = …`"
+        } else {
+            fix = "declare it with `var` on line ${l.line}: `var ${engine_typed(name, l.type, var_type)} = …`"
+        }
+        let k: ?usize = l.unset_error
+        if l.once && k != null {
+            let at: diag::LineCol = c.src.line_col(start)
+            if c.diags.items[k].line == at.line && c.diags.items[k].col == at.col {
+                var d: diag::Diagnostic = c.replacement_diagnostic(false, k)
+                d.fix = own fix
+                c->patch_diagnostic(false, k, own d)
+                var local: EngineLocal = c.rows.locals.rows[usize(i)]
+                local.unset_borrowed = true
+                c.rows.locals->put(i, local)
+                return false
+            }
+        }
+        var of_get = false
+        if l.bound != null && l.bound_decl != null && l.bound_decl.value != null {
+            let value: ast::ExprRef = l.bound_decl.value.strip_parens(c.file.arena)
+            match c.file.arena.expr(value).kind {
+                ast::ExprKind.MethodCall => of_get = true
+                _ => {}
+            }
+        }
+        let at: ?EngineLetPlace = try c->engine_let_place(l)
+        let where: String
+        if at != null {
+            let suffix: String
+            if x.starts_with(name) {
+                suffix = x[name.len()..].clone()
+            } else {
+                suffix = ""
+            }
+            let borrow: String = try c->engine_borrow_at(inner, "${at.place}${suffix}", how)
+            let writable: String
+            if how.let_ == null && !of_get {
+                writable = "or name it writable on line ${l.line}, `let ${name} = mut ${at.place}`, and change it through `${name}`; "
+            } else {
+                writable = ""
+            }
+            where = "change it where it lies, in `${at.list}`: `${borrow}`; ${writable}or, to change a copy and leave `${at.list}` as it is, ${fix}"
+        } else {
+            where = own fix
+        }
+        c->engine_report(
+            start,
+            "borrow-let",
+            "`${name}` is declared with `let`, so it can't ${change}: `let` is deeply immutable",
+            own where,
+        )
+        return false
+    }
+    return true
 }
 
 // zig: views.zig:letPlace
-pub fn (c: mut Engine)->engine_let_place(_: EngineLocal) ?EngineLetPlaceResultKey!BodyError {
+pub fn (c: mut Engine)->engine_let_place(_: EngineLocal) ?EngineLetPlace!BodyError {
     return c->unported("zig:views.zig:letPlace")
 }
 
@@ -2813,8 +3576,18 @@ pub fn (c: mut Engine)->engine_borrowed_ref(
 }
 
 // zig: views.zig:maybePlace
-pub fn (c: mut Engine)->engine_maybe_place(_: checked::ExprId) ?u32!BodyError {
-    return c->unported("zig:views.zig:maybePlace")
+pub fn (c: Engine).engine_maybe_place(e: checked::ExprId) ?u32 {
+    let kind: checked::ExprKind = c.out.expr(e).kind
+    match kind {
+        checked::ExprKind.Local => {
+            let binding: ?EngineBinding = c.rows.locals.rows[usize(kind.local)].binding
+            if binding != null && binding.maybe {
+                return kind.local
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 // zig: views.zig:maybeWhole
@@ -2874,8 +3647,9 @@ struct EngineFindSpanKey {
 }
 
 // struct { place: []const u8, list: []const u8 }
-struct EngineLetPlaceResultKey {
-    index: u32,
+struct EngineLetPlace {
+    place: String,
+    list: String,
 }
 
 // ViewMeet

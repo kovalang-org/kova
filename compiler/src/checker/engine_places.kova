@@ -4,12 +4,153 @@ import kova_selfhost::checked
 
 // zig: places.zig:placeReturn
 pub fn (c: mut Engine)->engine_place_return(
-    _: ast::Ref<ast::Stmt>,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: u32,
+    r: ast::Ref<ast::Stmt>,
+    e: ast::ExprRef,
+    ret: checked::Type,
+    k: u32,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:places.zig:placeReturn")
+    let sig = EngineSignature.Current
+    let inner: ast::ExprRef = e.strip_parens(c.file.arena)
+    let v: checked::Id<checked::Expr> = try c->engine_expr_any(inner, ret)
+    let ty: checked::Type = c.out.expr(v).type
+    if ty == checked::ERR || ret == checked::ERR {
+        return v
+    }
+    let maybe: bool = c.input.place == checked::ResultPlace.Maybe
+    match c.file.arena.expr(inner).kind {
+        ast::ExprKind.Null => {
+            if maybe {
+                return try c->coerce(v, ret)
+            }
+        }
+        _ => {}
+    }
+    let coerced: checked::Id<checked::Expr> = try c->coerce(v, ret)
+    let node: ast::Expr = c.file.arena.expr(e)
+    if coerced != v {
+        match c.out.expr(coerced).kind {
+            checked::ExprKind.Fail => {
+                let stmt: ast::Stmt = c.file.arena.all_statements()[usize(r.index)]
+                let start: u32
+                match stmt {
+                    ast::Stmt.Ret => start = stmt.value.start
+                    _ => return BodyError.WrongDeclaration
+                }
+                let sink = EngineSink{
+                    into: c.out->intern("into the returned value"),
+                    span: checked::Span{ start: start, end: node.end },
+                    to: EngineDestination.Ret,
+                    ..
+                }
+                try c->move_out(e, v, sink)
+                return coerced
+            }
+            _ => {}
+        }
+    }
+    let within: checked::Run<EnginePath> = try c->engine_within_of_value(inner, v)
+    let field: ?String = try c->engine_copy_origin(within)
+    if field != null {
+        return try c->engine_off_alignment_return(e, field)
+    }
+    let m: String = c.engine_local_name(c.rows.locals.rows[usize(k)])
+    if !maybe && ty == ret && try c->engine_maybe_value(inner, v) {
+        let item: String = c.engine_tn(ret.item())
+        let name: String = try c->engine_named(sig)
+        let written: String = try c->engine_result_text(sig)
+        c->engine_report(
+            node.start,
+            "maybe-place",
+            "`${c.engine_source(e)}` is a `?mut ${item}`, a place that may be absent, not a place that holds a `?${item}`, so `${name}` can't hand it out as `${written} in ${m}`",
+            "hand out the place or none: make the result `?mut ${item} in ${m}`",
+        )
+        return c->engine_err_expr()
+    }
+    let why: ?String = try c->engine_not_inside(inner, k)
+    let iterator_: bool
+    let decl: ast::Decl = c.file.decls[c.decl]
+    match decl {
+        ast::Decl.Func => iterator_ = decl.value.iterator_
+        _ => return BodyError.WrongDeclaration
+    }
+    if why == null {
+        let reaches_ret: bool = c.out.expr(coerced).type == ret
+        if iterator_ && ty != ret && reaches_ret {
+            let name: String = try c->engine_named(sig)
+            let t: String = c.engine_tn(ret)
+            c->engine_report(
+                node.start,
+                "place-return",
+                "`${name}` yields a writable place of type `${t}`, and converting `${c.engine_source(e)}` to that type would yield a copy, not a place",
+                "yield a field or an item of `${m}` whose type is already `${t}`",
+            )
+            return c->engine_err_expr()
+        }
+        if !maybe && ty != ret && reaches_ret && ret.is_optional() && ret.item() == ty {
+            let item: String = c.engine_tn(ty)
+            let name: String = try c->engine_named(sig)
+            let written: String = try c->engine_result_text(sig)
+            c->engine_report(
+                node.start,
+                "place-return",
+                "`${name}` returns `${written} in ${m}`, a place that holds a `?${item}`, and `${c.engine_source(e)}` is a place that holds a `${item}`, so converting it would return a copy, not a place",
+                "hand out the `${item}`: make the result `mut ${item} in ${m}`",
+            )
+            return c->engine_err_expr()
+        }
+        if iterator_ && reaches_ret {
+            try c->engine_end_yield(inner, coerced)
+        }
+        let root: ast::ExprRef = try c->engine_place_root(inner)
+        try c->engine_wrote(root)
+        let n: ?String = try c->engine_root_name(inner)
+        if n != null {
+            let i: ?u32 = c.engine_find_local(n)
+            if i != null {
+                var local: EngineLocal = c.rows.locals.rows[usize(i)]
+                if c.engine_writable(local) {
+                    local.writes += 1
+                    c.rows.locals->put(i, local)
+                }
+                try c->engine_note_indirect_write(i)
+            }
+        }
+        return coerced
+    }
+    let written: String = try c->engine_result_text(sig)
+    let x: String = c.engine_source(inner)
+    let fix: String
+    if c.input.twin {
+        let row: SignatureRow!RowError = c.input.sig_at(c.input.fact_key.ordinal)
+        if row.error != null || row.pair == null {
+            return c->unported("zig:tables.zig:Table.sigAt")
+        }
+        let pair: EngineSignature = try c->engine_signature_at(row.pair)
+        let dot: String = try c->engine_named(pair)
+        let name: String = try c->engine_named(sig)
+        if iterator_ {
+            c->engine_report(
+                node.start,
+                "place-return",
+                "`${name}` yields `${written} in ${m}`, a writable place for the loop's pass, and `${x}` is ${why}",
+                "in `${dot}`'s body, yield a field or item of `${m}` through a writable path; for example, `yield ${m}.…`",
+            )
+            return c->engine_err_expr()
+        }
+        fix = "`${name}` is checked from this body, of `${dot}`: return a place inside `${m}`, a field or an item of it, as `return ${m}.…`, which `${dot}` reads and `${name}` hands out"
+    } else if c.input.types.is_slice(ret) {
+        fix = "return a place inside `${m}`, a field or an item of it, as `return ${m}.…`; or return a read-only view: drop the `mut` from the result type, `${c.engine_tn(ret)} in ${m}`"
+    } else {
+        fix = "return a place inside `${m}`, a field or an item of it, as `return ${m}.…`; or return a copy: drop the `mut` from the result type, `${c.engine_tn(ret)}`"
+    }
+    let name: String = try c->engine_named(sig)
+    c->engine_report(
+        node.start,
+        "place-return",
+        "`${name}` returns `${written} in ${m}`, a place inside `${m}` that the caller changes, and `${x}` is ${why}",
+        own fix,
+    )
+    return c->engine_err_expr()
 }
 
 // zig: places.zig:maybeValue
