@@ -390,6 +390,7 @@ struct EngineContext {
     passed_value: ?checked::ExprId = null,
     probe: ?ast::ExprRef = null,
     iter_sig: ?EngineSignature = null,
+    yielding: bool = false,
     in_anon: bool = false,
     spot: ?u32 = null,
     blocked: ?EngineIteratorBlock = null,
@@ -437,4 +438,41 @@ pub fn (c: mut Engine)->copy_flows(
         c.rows.flow_refs->push(id)
     }
     return checked::Run<checked::Id<EngineFlow>>{ start: start, count: flows.count }
+}
+
+// The iterator body returns nothing. A yield checks a return against the
+// declared item, even after iterator-error rejected an error union.
+pub fn (c: Engine).engine_current_result() ?checked::Type {
+    let ret: ?checked::Type = c.input.result
+    if c.ctx.iter_sig == null {
+        return ret
+    }
+    if !c.ctx.yielding {
+        return null
+    }
+    if ret != null && ret.is_union() {
+        return ret.union_value()
+    }
+    return ret
+}
+
+// Each distinct error is kept in first-spawn order. A snapshot may still
+// refer to the old run, so publish a new run through the local journal.
+pub fn (c: mut Engine)->engine_group_error(i: u32, err: checked::Type) {
+    var local: EngineLocal = c.rows.locals.rows[usize(i)]
+    var group: ?EngineGroup = local.group
+    if group == null {
+        panic("expected a task group")
+    }
+    let prior: []checked::Type = c.out.type_run(group.errors)
+    for t in prior {
+        if t == err {
+            return
+        }
+    }
+    var errors = List<checked::Type>.from(prior)
+    errors->push(err)
+    group.errors = c.out->add_types(errors)
+    local.group = group
+    c.rows.locals->put(i, local)
 }

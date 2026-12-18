@@ -247,7 +247,7 @@ Unsupported declarations, target selection, checking or native stages refuse on 
 
 ## Recursive body checker
 
-Translate one Kova function per Zig function. Keep recursion, control flow, evaluation order, diagnostics and fixes. Call children directly through the guarded entries, not their `_inner` bodies. Keep the order of occurrences (including holes), not just node identity. `KOVA_SELFHOST_CHECKER=recursive` selects this walk once per package; there is no fallback.
+Translate one Kova function per Zig function. Keep recursion, control flow, evaluation order, diagnostics and fixes. Call children directly through the guarded entries, not their `_inner` bodies. `EngineTurn.TestIn` resumes `engine_test_in` and returns the condition including its tests in `EngineAnswer.cond`. Keep the order of occurrences (including holes), not just node identity. `KOVA_SELFHOST_CHECKER=recursive` selects this walk once per package; there is no fallback.
 
 `src/checker/a/b.zig` maps to `checker/engine_a_b.kova`. Tag each definition `// zig: a/b.zig:Type.function` (omit `Type.` at file scope). Use `EngineType` for new types and `engine_snake_case` for functions, including methods; qualify nested names with their enclosing type and collisions with the file stem. Existing unique shared helpers keep their names. Only the maintainer of the checker spine adds shared declarations. Fill bodies in place. When a dependency is missing, `return c->unported("zig:a/b.zig:Type.function")` records the first missing function and returns `BodyError.OutsideSlice`. Never accept a partial result or substitute a panic.
 
@@ -277,8 +277,8 @@ Translate one Kova function per Zig function. Keep recursion, control flow, eval
 | `locals`, `LocalDecl`, subject `LocalState` | `rows.locals.rows`, flattened `EngineLocal` (`param` includes mode; `engine_mut_param` also includes writable loop items, even runs, and lock data without making them caller parameters), flow ID into `rows.flows`. A present `EngineCopied` marks a copied view even when its `place` is null (no in-place read suggestion). `UnsetKind.RightSide` stores the `&&`, `||` or `??` operator start in `Unset.at`. |
 | `calls`, `generic_uses`, `types`, `formats`, `names`, `consts`, `locks`, `compute_uses`, `anons`, `body_folds`, `expr_aliases` | same name in `rows` |
 | `statement` | `ctx.statement` |
-| `spawn`, `views`, `places`, `flow`, `loop`, `match`, `ownership`, `pointers`, `floats` | scalars flattened into `ctx` (e.g. `spawn_at`, `depth`, `met_err`); logs and columns in `rows` (e.g. `borrowed`, `notes`, `pending_uses`, `loops`) |
-| `capabilities`, `math`, `containers`, `call`, `expect`, `iter`, `twins` | scalars in `ctx` (`lacks`, `conversion`, `search_test`, `want`, `probe`, `iter_sig`, `blocked`); variable data in `rows`, including `prepared`, `arguments`, `outputs`, `bounds` |
+| `spawn`, `views`, `places`, `flow`, `loop`, `match`, `ownership`, `pointers`, `floats` | scalars flattened into `ctx` (e.g. `spawn_at`, `depth`, `met_err`); logs and columns in `rows` (e.g. `borrowed`, `notes`, `pending_uses`, `loops`). `engine_group_error` journals a new distinct `EngineGroup.errors` run via the group local; read it with `out.type_run`. |
+| `capabilities`, `math`, `containers`, `call`, `expect`, `iter`, `twins` | scalars in `ctx` (`lacks`, `conversion`, `search_test`, `want`, `probe`, `iter_sig`, `yielding`, `blocked`); variable data in `rows`, including `prepared`, `arguments`, `outputs`, `bounds`. Scope `ctx.yielding` around yield return checking; `engine_current_result()` distinguishes the item from the body result. |
 
 ### Declaration boundaries
 
@@ -323,7 +323,7 @@ Counts here are **families**, not completed functions. A carried declaration giv
 | C entries | `check_exports.kova`: `entries.storage` backs recipes and `entries.io` retains package identity. I/O signature validation still refuses. `contextTaker` has a writable optional result; `pointerCall` returns the type and foreign argument run. Both operations remain unported. |
 | Nested publication | `rows.function_values` rewinds and passes successful uses to package authority. `engine_publication.kova` declares optional receipt and census interfaces; their operations refuse by name. |
 | Written types | `engine_written_types.kova`: writable `EngineNamedDecl`, `EngineLength` from constant reads, existing `TypeAt` and `DeclarationRuns`. Operator labels take `[]ParamType`. Symbolic lengths are not integrated into the general reader. |
-| Collections | `anonHeld` and `argsOf` return owned lists; `writeFieldsRest` takes optional strings in field order. `engine_habit_tables.kova` supplies seven ordered tables. Capture and argument producers still refuse. |
+| Collections | `anonHeld` and `argsOf` return owned lists; `writeFieldsRest` takes optional strings in field order. `engine_habit_tables.kova` supplies seven ordered tables. Set `HabitShape.module_id` for a known path, then call `c.engine_habit_context(mut s, want)` before matching rows. Pass `s` to handlers; `module` is a path, not the module ID. Capture and argument producers still refuse. |
 | Diagnostics and dispatch | `engine_results.kova` holds header, edit, alignment, receiver, cleanup, body-read and numeric dispatch payloads. `engine_header` projects an active function or test. The remaining producers still refuse. |
 
 **Refusal screen.** Of 2,569 named refusals before the first body translations, 2,505 need no further shared declaration identified by the scan, 38 use new projections and 26 remain open. With those translations: 2,192 / 38 / 26. Count direct readers and changed signatures once, not every caller that can reach one. This is a source comparison, not execution evidence; file-private packets stay local.
@@ -340,7 +340,7 @@ Translate predicates by meaning. Pair local, borrowed, mutable, owned and discar
 
 ### Trials and snapshots
 
-The outer body job owns publication. Move the live stores back before propagating failure. A nested `c->snapshot()` saves scalar context, diagnostic and warning ends, row positions and a nested type job. Pair it with `c->rollback(before)` on every abandoned path or `c->commit_trial(before)` to retain the trial. Use `c->patch_expr`, `patch_local` and the other `patch_*` methods to replace existing rows, `patch_diagnostic` for a replacement error or warning. Do not publish to seal maps during a trial. Never retain an ID, type, diagnostic edit or cache entry from a rewound suffix; its ordinal can be reused. Append to logs, not to an existing snapshot. Do not patch an older checked row or diagnostic without an undo record.
+The outer body job owns publication. Move the live stores back before propagating failure. A nested `c->snapshot()` saves scalar context, diagnostic and warning ends, row positions and a nested type job. Pair it with `c->rollback(before)` on every abandoned path or `c->commit_trial(before)` to retain the trial. Use `c->patch_ast_expr` for syntax replacements, `c->patch_expr`, `patch_local` and the other `patch_*` methods to replace existing rows, `patch_diagnostic` for a replacement error or warning. Do not publish to seal maps during a trial. Never retain an ID, type, diagnostic edit or cache entry from a rewound suffix; its ordinal can be reused. Append to logs, not to an existing snapshot. Do not patch an older checked row or diagnostic without an undo record.
 
 Instead of `.clone()`:
 

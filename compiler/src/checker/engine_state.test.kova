@@ -1,0 +1,57 @@
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+test "recursive trials rewind syntax, yield context and distinct group errors" {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Bad },
+    )
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: null,
+            type: checked::VOID,
+            start: 0,
+            line: 1,
+            group: EngineGroup{
+                cap: checked::EMPTY_TEXT,
+                loops: 0,
+                body: ast::Stmts{ .. },
+                enclosing: 0,
+                ..
+            },
+            ..
+        },
+    )
+    let first: checked::Type = checked::Type.of_named(0)
+    let second: checked::Type = checked::Type.of_named(1)
+    c.input.result = checked::BOOL.error_union(first)
+    testing::expect(c.engine_current_result() == c.input.result)
+    c.ctx.iter_sig = EngineSignature.Current
+    testing::expect(c.engine_current_result() == null)
+    c->engine_group_error(0, first)
+    let outer: EngineSnapshot = c->snapshot()
+    c.ctx.yielding = true
+    testing::expect(c.engine_current_result() == checked::BOOL)
+    c->patch_ast_expr(e, ast::Expr{ start: 1, end: 2, kind: ast::ExprKind.Bool{ value: true } })
+    let inner: EngineSnapshot = c->snapshot()
+    c->patch_ast_expr(e, ast::Expr{ start: 2, end: 3, kind: ast::ExprKind.Bad })
+    c->engine_group_error(0, second)
+    c->engine_group_error(0, first)
+    c->commit_trial(inner)
+    let both: ?EngineGroup = c.rows.locals.rows[0].group
+    testing::expect(
+        both != null && both.errors.count == 2 && c.out.type_run(both.errors)[1] == second,
+    )
+    testing::expect(c.file.arena.expr(e).start == 2)
+    try c->rollback(outer)
+    testing::expect(!c.ctx.yielding && c.engine_current_result() == null)
+    testing::expect(c.file.arena.expr(e).start == 0)
+    let restored: ?EngineGroup = c.rows.locals.rows[0].group
+    testing::expect(
+        restored != null
+        && restored.errors.count == 1
+        && c.out.type_run(restored.errors)[0] == first,
+    )
+}
