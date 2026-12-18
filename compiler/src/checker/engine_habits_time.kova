@@ -132,11 +132,106 @@ pub fn (c: mut Engine)->engine_holdable(_: String) bool!BodyError {
 
 // zig: habits/time.zig:refusedSignals
 pub fn (c: mut Engine)->engine_refused_signals(
-    _: String,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::ExprRun,
+    name: String,
+    args: ast::Run<ast::ExprRef>,
+    out: checked::ExprRun,
 ) !BodyError {
-    return c->unported("zig:habits/time.zig:refusedSignals")
+    if c.src.in_std {
+        return
+    }
+    let stop: bool = name == "std::Stop.on"
+    if stop {
+        if args.count != 2 {
+            return
+        }
+    } else if args.count != 1 || name != "testing::World.signal" {
+        return
+    }
+    let t: ?u32 = try c->engine_std_type("std::Signal")
+    if t == null {
+        return
+    }
+    let written: ast::Expr = c.file.arena.expr(
+        c.file.arena.operands.get(args)[0].strip_parens(c.file.arena),
+    )
+    var v: checked::ExprKind = c.out.expr(c.out.item_run(out)[0]).kind
+    match v {
+        checked::ExprKind.ArraySlice => v = c.out.expr(v.operand).kind
+        _ => {}
+    }
+    var items: ast::Run<ast::ExprRef> = args
+    var values: checked::ExprRun = out
+    if stop {
+        let kind: ast::ExprKind = written.kind
+        match kind {
+            ast::ExprKind.ArrayLit => items = kind.items
+            _ => return
+        }
+        match v {
+            checked::ExprKind.ArrayLit => values = v.items
+            checked::ExprKind.BorrowedItems => values = v.items
+            _ => return
+        }
+    } else {
+        items.count = 1
+        values.count = 1
+    }
+    if items.count != values.count {
+        return
+    }
+    // The list with only the signals `on` holds, the fix where it holds one.
+    var kept: String = ""
+    for j in 0..<usize(items.count) {
+        let item: ast::ExprRef = c.file.arena.operands.get(items)[j]
+        let x: checked::ExprId = c.out.item_run(values)[j]
+        if (try c->engine_refusal_of(t, x)) == null {
+            if kept.len() > 0 {
+                kept->append(", ")
+            }
+            kept->append(c.engine_source(item))
+        }
+    }
+    for j in 0..<usize(items.count) {
+        let item: ast::ExprRef = c.file.arena.operands.get(items)[j]
+        let x: checked::ExprId = c.out.item_run(values)[j]
+        let r: ?EngineRefusalKey = try c->engine_refusal_of(t, x)
+        if r == null {
+            continue
+        }
+        let at: u32 = c.file.arena.expr(item).start
+        let what: String = "`${c.engine_source(item)}` (${r.c})"
+        if !stop {
+            c->engine_report(
+                at,
+                "signal-refused",
+                "`sim.signal` sends what a `std::Stop.on` holds, and it can't hold ${what}: ${r.why}",
+                "send a signal a `std::Stop.on` of the test lists, as `sim.signal(std::Signal.Terminate)` for `kill`'s",
+            )
+            continue
+        }
+        let message: String = "`std::Stop.on` can't hold ${what}: ${r.why}"
+        if kept.len() == 0 {
+            c->engine_report(
+                at,
+                "signal-refused",
+                own message,
+                "list the signals the stop is for, as `std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)` for Ctrl-C's and `kill`'s",
+            )
+            continue
+        }
+        try c->engine_report_edit(
+            at,
+            "signal-refused",
+            own message,
+            EngineEdit{
+                start: written.start,
+                end: written.end,
+                text: "[${kept}]",
+                note: ", the signals it holds",
+                ..
+            },
+        )
+    }
 }
 
 // zig: habits/time.zig:refusalOf
@@ -254,8 +349,11 @@ pub fn (c: mut Engine)->engine_stop_habit(_: EngineHabitMethod) bool!BodyError {
 }
 
 // zig: habits/time.zig:isCancelCall
-pub fn (c: mut Engine)->engine_is_cancel_call(_: String) bool!BodyError {
-    return c->unported("zig:habits/time.zig:isCancelCall")
+pub fn (c: mut Engine)->engine_is_cancel_call(name: String) bool!BodyError {
+    return try c->engine_is_one_of_loose(
+        name,
+        ["cancel", "cancelall", "stop", "stopall", "abort", "shutdown", "kill", "terminate"],
+    )
 }
 
 // zig: habits/time.zig:isCancelledHabit
@@ -299,9 +397,10 @@ struct EngineOsKey {
     index: u32,
 }
 
-// Refusal
+// zig: habits/time.zig:Refusal
 struct EngineRefusalKey {
-    index: u32,
+    c: String,
+    why: String,
 }
 
 // Signal
