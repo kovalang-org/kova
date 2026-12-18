@@ -1,0 +1,247 @@
+//! A call operand installed for its formal (Zig `argument`, `callOperand`,
+//! `transfer`). One rule for every adjustment: the formal's layout decides.
+//! A lane is read, an addressed formal takes a place or the copy the facts
+//! authorize, and any other formal gets a home of its own where the value is
+//! installed. Planning has already refused an operand that doesn't install.
+
+import kova_selfhost::checked
+
+// A borrow or copy that the callee keeps only until it returns: no `in`
+// result, task group, item run or write-back (Zig `callScoped`).
+fn call_scoped(row: checked::Boundary, ty: checked::ValueType) bool {
+    return (
+        (row.adjustment == checked::Adjustment.Borrow || row.adjustment == checked::Adjustment.Copy)
+        && row.borrow_result == null
+        && row.borrow_group == null
+        && row.items == null
+        && !row.write_back
+        && ty.mode != checked::Mode.WritePlace
+        && ty.mode != checked::Mode.WriteView
+    )
+}
+
+fn (w: mut BodyLowering)->argument(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    row: checked::Boundary,
+    input: checked::ValueRow,
+    ty: checked::ValueType,
+    v: Repr,
+) ValueId!LowerFault {
+    let from = checked::ValueType{ source: input.source, mode: input.mode }
+    let copied: ?checked::ValueType = try w.copied_argument_type(m, row, ty)
+    if copied != null {
+        return try w->copied_argument(m, plan, copied, ty, from, v)
+    }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    match layout {
+        Layout.Address => {
+            match v {
+                Repr.Place => return v.address
+                Repr.Absent => {
+                    if nullable_layout(ty, layout) {
+                        return w.graph->emit(Lane.Ptr, Op.Pnull)
+                    }
+                }
+                _ => {}
+            }
+            // A nullable view formal is lent no optional object here: Zig
+            // evaluates a covered operand as its payload's place, and
+            // converts the rest as a read does.
+            if nullable_layout(ty, layout) {
+                return Form.ArgumentPlace.unsupported()
+            }
+            // A place-less value: the copy the facts authorize. A value
+            // read from a place, or a pending owner's home, would lend
+            // that place instead.
+            let rows: checked::FactRows = m.bodies.fact_rows()
+            if (
+                input.backing == checked::Backing.Place
+                || try w.owner_home(m, body, row, ty)
+                || !materializes_argument(rows, body.facts, row)
+            ) {
+                return Form.ArgumentPlace.unsupported()
+            }
+            return try w->materialize_argument(m, plan, layout.stored, from, v)
+        }
+        _ => return try w->call_operand(m, plan, ty, from, layout, v)
+    }
+}
+
+// A by-value operand needs storage of the caller's own. A detached plain
+// read already is that copy: it keeps its evaluation point.
+fn (w: mut BodyLowering)->call_operand(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    from: checked::ValueType,
+    layout: Layout,
+    v: Repr,
+) ValueId!LowerFault {
+    match v {
+        Repr.Object => {
+            if (
+                v.snapshot
+                && ty.source == from.source
+                && plain_object(m, plan, value_mode(ty), layout)
+                && !try w.converts_wrapper(m, ty, from)
+            ) {
+                return v.address
+            }
+        }
+        _ => {}
+    }
+    return try w->transfer(m, plan, ty, from, layout, v)
+}
+
+// A lane is read, an object installed in a fresh home of the formal's type.
+fn (w: mut BodyLowering)->transfer(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    from: checked::ValueType,
+    layout: Layout,
+    v: Repr,
+) ValueId!LowerFault {
+    if try w.converts_wrapper(m, ty, from) {
+        // The read is already a fresh home of the formal's type.
+        let source: ?ValueId = v.address()
+        if source == null {
+            return LowerFault.BadFacts
+        }
+        let view: Repr = try w->read_stored(m, plan, ty, from, source)
+        match view {
+            Repr.Object => return view.address
+            _ => return try w->transfer(m, plan, ty, ty, layout, view)
+        }
+    }
+    match layout {
+        Layout.Lane => return try w->lane_of(layout.lane, v)
+        Layout.Object => {
+            if from.source.is_optional() && w->nullable_value(m, plan, from) {
+                // An optional made from a nullable view copies its payload.
+                return Form.ArgumentPlace.unsupported()
+            }
+            let home: ValueId = w->reserve(ty, layout)
+            try w->install(m, ty, layout, home, v)
+            return home
+        }
+        _ => return LowerFault.BadFacts
+    }
+}
+
+// The copy the facts authorize for an addressed formal: the callee borrows
+// it, while the operand keeps its owner. A detached plain read already is
+// that copy. A String is copied as a view: its bytes stay the owner's.
+fn (w: mut BodyLowering)->materialize_argument(
+    m: checked::Module,
+    plan: BodyPlan,
+    source: checked::Type,
+    from: checked::ValueType,
+    v: Repr,
+) ValueId!LowerFault {
+    let stored = checked::ValueType{ source: source, .. }
+    match v {
+        Repr.Object => {
+            if (
+                v.snapshot
+                && from.source == stored.source
+                && from.mode == stored.mode
+                && !needs_drop(m, plan, stored)
+            ) {
+                return v.address
+            }
+        }
+        _ => {}
+    }
+    let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+    var copy: checked::ValueType = stored
+    if stored.source == checked::STRING {
+        copy.mode = checked::Mode.ReadView
+    }
+    let copied: ?Layout = w->value_layout(m, plan, copy.source, copy.mode)
+    if layout == null || copied == null {
+        return Form.Layout.unsupported()
+    }
+    let home: ValueId = w->reserve(stored, layout)
+    try w->install(m, copy, copied, home, v)
+    return home
+}
+
+// A primitive read through a place that a later operand may change, copied
+// now into a home of its own type, which the view formal reads.
+fn (w: mut BodyLowering)->copied_argument(
+    m: checked::Module,
+    plan: BodyPlan,
+    stored: checked::ValueType,
+    ty: checked::ValueType,
+    from: checked::ValueType,
+    v: Repr,
+) ValueId!LowerFault {
+    let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+    let formal: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null || formal == null {
+        return Form.Layout.unsupported()
+    }
+    let home: ValueId = try w->transfer(m, plan, stored, from, layout, v)
+    if formal.is_address() {
+        return home
+    }
+    let copy = Repr.Object{ address: home, reusable: false, snapshot: false }
+    return try w->transfer(m, plan, ty, stored, formal, copy)
+}
+
+fn (w: BodyLowering).copied_argument_type(
+    m: checked::Module,
+    row: checked::Boundary,
+    ty: checked::ValueType,
+) ?checked::ValueType!LowerFault {
+    let copied: ?checked::ValueType!PlanFault = w.types.plan.copied_argument_type(m, row, ty)
+    if copied.error != null {
+        return LowerFault.BadPlan
+    }
+    return copied
+}
+
+// A pending owner's home the caller keeps through the call, which the
+// formal borrows in place (Zig `argumentOwnerHome`).
+fn (w: BodyLowering).owner_home(
+    m: checked::Module,
+    body: Lowered,
+    row: checked::Boundary,
+    ty: checked::ValueType,
+) bool!LowerFault {
+    let home: ?checked::PlaceId!PlanFault = w.types.plan.argument_owner_home(m, body.facts, row, ty)
+    if home.error != null {
+        return LowerFault.BadPlan
+    }
+    return home != null
+}
+
+// An optional or result object whose leaves differ from the formal's in
+// view-ness only: it converts as a read does.
+fn (w: BodyLowering).converts_wrapper(
+    m: checked::Module,
+    ty: checked::ValueType,
+    from: checked::ValueType,
+) bool!LowerFault {
+    let wrapper: bool!PlanFault = w.types.plan.wrapper_of_other_leaves(m, ty, from)
+    if wrapper.error != null {
+        return LowerFault.BadPlan
+    }
+    return wrapper
+}
+
+// A value held as its payload's address or null.
+fn (w: mut BodyLowering)->nullable_value(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+) bool {
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    return layout != null && nullable_layout(ty, layout)
+}
