@@ -59,7 +59,6 @@ fn declaration_gap(
         }
     }
     let heads: List<TypeHead> = type_heads(units)
-    var private_aliases = Set<String>.new()
     for h in heads {
         let src: diag::Source = units[h.unit].src
         let name: String = h.declared_name
@@ -88,23 +87,6 @@ fn declaration_gap(
             omitted[h.unit]->add(h.decl_start)
             continue
         }
-        if h.alias && !h.public {
-            private_aliases->add(name.clone())
-            for u in units {
-                if !same_module(src, u.src) && declaration_word(u.src.text, name) {
-                    let gap: CheckGap = CheckGap.of(
-                        src,
-                        h.name_start,
-                        "cross-module visibility of a private alias",
-                    )
-                    if inventory->stop(gap, "declaration contents") {
-                        return gap
-                    }
-                    omitted[h.unit]->add(h.decl_start)
-                    break
-                }
-            }
-        }
     }
     var constants = Map<String, ExportSite>.new()
     for k in 0..<units.len() {
@@ -123,7 +105,6 @@ fn declaration_gap(
                 declared,
                 types,
                 prefix,
-                private_aliases,
                 native,
                 mut constants,
                 mut cross_constants,
@@ -302,7 +283,6 @@ fn declaration_form_gap(
     declared: Declared,
     types: Names,
     prefix: ?Prefix,
-    private_aliases: Set<String>,
     native: bool,
     constants: mut Map<String, ExportSite>,
     cross_constants: mut List<CrossConstant>,
@@ -316,10 +296,8 @@ fn declaration_form_gap(
                 declared,
                 types,
                 prefix,
-                native,
                 s.start,
                 s.params,
-                s.implements_,
                 s.conditions,
             )
             if line != null {
@@ -339,7 +317,7 @@ fn declaration_form_gap(
                     "exported struct in native or generic declarations",
                 )
             }
-            return field_form_gap(s.fields, u, s.public, false, native, private_aliases)
+            return field_form_gap(s.fields, u, false, native)
         }
         ast::Decl.Enum => {
             let e: ast::Enum = d.value
@@ -348,10 +326,8 @@ fn declaration_form_gap(
                 declared,
                 types,
                 prefix,
-                native,
                 e.start,
                 e.params,
-                e.implements_,
                 e.conditions,
             )
             if line != null {
@@ -384,39 +360,21 @@ fn declaration_form_gap(
                         "enum tuple, variant name or duplicate variant diagnostics",
                     )
                 }
-                let gap: ?CheckGap = field_form_gap(
-                    v.fields,
-                    u,
-                    e.public,
-                    true,
-                    native,
-                    private_aliases,
-                )
+                let gap: ?CheckGap = field_form_gap(v.fields, u, true, native)
                 if gap != null {
                     return gap
                 }
                 variants->add(name.clone())
             }
         }
-        ast::Decl.Alias => {
-            let a: ast::Alias = d.value
-            if a.public && mentions_private_alias(a.target.text(u.src), private_aliases) {
-                return CheckGap.of(u.src, a.start, "type alias admission")
-            }
-        }
         ast::Decl.Const => {
             let c: ast::Const = d.value
             let name: String = c.name.text(u.src)
             let key: String = key_of(u.src.prefix(), name)
-            let written: ?ast::Name = c.type_name
             if c.exported != null {
-                return CheckGap.of(
-                    u.src,
-                    c.start,
-                    "multi-file, exported or conflicting constant declarations",
-                )
+                return CheckGap.of(u.src, c.start, "zig:exports.zig:constants")
             }
-            if !c.name_reported && !ast::is_constant_name(name) {
+            if !c.name_reported {
                 report_constant_name(u.src, c.name, mut diags)
             }
             let first: ?ExportSite = constants.get(key)
@@ -439,37 +397,9 @@ fn declaration_form_gap(
                     ExportSite{ file: usize(file), line: u.src.line_col(c.name.start).line },
                 )
             }
-            if constant_needs_package_scope(units, file, c, declared, mut cross_constants) {
-                return CheckGap.of(
-                    u.src,
-                    c.name.start,
-                    "multi-file, exported or conflicting constant declarations",
-                )
-            }
-            if (
-                c.public
-                && written != null
-                && mentions_private_alias(written.text(u.src), private_aliases)
-            ) {
-                return CheckGap.of(u.src, written.start, "private alias in a public constant")
-            }
-        }
-        ast::Decl.Func => {
-            let f: ast::Fn = d.value
-            if f.public && private_aliases.len() != 0 {
-                for p in f.params {
-                    if mentions_private_alias(p.type_name.text(u.src), private_aliases) {
-                        return CheckGap.of(
-                            u.src,
-                            p.type_name.start,
-                            "private alias in a public signature",
-                        )
-                    }
-                }
-                let ret: ?ast::Name = f.ret
-                if ret != null && mentions_private_alias(ret.text(u.src), private_aliases) {
-                    return CheckGap.of(u.src, ret.start, "private alias in a public signature")
-                }
+            let missing: ?String = sibling_constant_reads(units, file, c, mut cross_constants)
+            if missing != null {
+                return CheckGap.of(u.src, c.name.start, missing.clone())
             }
         }
         ast::Decl.Builtin => return CheckGap.of(u.src, d.value.start, "builtin declarations")
@@ -519,47 +449,16 @@ fn (u: Unit).record_line_gap(
     declared: Declared,
     types: Names,
     prefix: ?Prefix,
-    native: bool,
     start: u32,
     params: []ast::TypeParam,
-    paths: []ast::Path,
     conditions: []ast::Condition,
 ) ?CheckGap!RowError {
-    if native && params.len() != 0 {
-        return CheckGap.of(u.src, start, "native generic declaration metadata")
-    }
     let imports_std: bool = declared.imported(file, "std")
     if !try plain_type_params(params, u.src, types, prefix, imports_std) {
-        return CheckGap.of(u.src, start, "generic declaration bounds or parameter names")
+        return CheckGap.of(u.src, start, "zig:declarations.zig:constrain")
     }
     if conditions.len() != 0 {
-        return CheckGap.of(u.src, conditions[0].start, "conditional interface implementations")
-    }
-    var seen = Set<String>.new()
-    for p in paths {
-        if seen.contains(p.text) {
-            return CheckGap.of(u.src, p.start, "repeated interface implementation")
-        }
-        seen->add(p.text.clone())
-        if p.text == "std::Error" || p.text == "std::Equality" || cold_std_interface(p.text) {
-            if !imports_std {
-                return CheckGap.of(
-                    u.src,
-                    p.start,
-                    "interface implementation without its `std` import",
-                )
-            }
-            continue
-        }
-        if imports_std && p.text == "std::Clone" {
-            // A type without a cleanup hook cannot name `std::Clone`.
-            continue
-        }
-        // An interface of the package: its table is in the image.
-        if p.segments == 1 {
-            continue
-        }
-        return CheckGap.of(u.src, p.start, "interface conformance for `${p.text}`")
+        return CheckGap.of(u.src, conditions[0].start, "zig:interfaces.zig:lineConditions")
     }
     return null
 }
@@ -573,40 +472,14 @@ fn line_names(paths: []ast::Path, wanted: String) bool {
     return false
 }
 
-fn cold_std_interface(name: String) bool {
-    return (
-        derived_interface(name) != 0
-        || name == "std::Cleanup"
-        || name == "std::Format"
-        || name == "std::Order"
-    )
-}
-
-// Collect signatures after declaration admission projected out unsupported
-// forms. Each surviving record line naming `std` consumes its root import.
-fn derived_interface(name: String) u8 {
-    match name {
-        "std::Equality" => return EQUALITY_IFACE
-        "std::Hash" => return HASH_BOUND
-        _ => return 0
-    }
-}
-
-fn field_form_gap(
-    fields: []ast::Field,
-    u: Unit,
-    public: bool,
-    variant: bool,
-    native: bool,
-    private_aliases: Set<String>,
-) ?CheckGap {
+fn field_form_gap(fields: []ast::Field, u: Unit, variant: bool, native: bool) ?CheckGap {
     var seen = Set<String>.new()
     for f in fields {
         let name: String = f.name.text(u.src)
         let text: String = f.type_name.text(u.src)
         let reason: String
         if f.default != null && (native || variant) {
-            reason = "field default evaluation"
+            reason = "zig:exprs.zig:fieldDefault"
         } else if native && f.optional_indirect != null {
             reason = "an optional indirect field's diagnostics"
         } else if f.marked && (native || f.key == null) {
@@ -620,8 +493,6 @@ fn field_form_gap(
             reason = "field name or duplicate field diagnostics"
         } else if native && f.indirect_ {
             reason = "indirect fields in the native declaration image"
-        } else if public && (variant || f.public) && mentions_private_alias(text, private_aliases) {
-            reason = "private alias in a public field"
         } else if text.contains("own ") {
             reason = "owned function parameters in field type spellings"
         } else {
@@ -633,17 +504,12 @@ fn field_form_gap(
     return null
 }
 
-fn mentions_private_alias(text: String, aliases: Set<String>) bool {
-    for alias in aliases.items() {
-        if declaration_word(text, alias) {
-            return true
-        }
-    }
-    return false
-}
-
+// zig: declarations.zig:checkConstName
 fn report_constant_name(src: diag::Source, at: ast::Name, diags: mut diag::DiagnosticList) {
     let name: String = at.text(src)
+    if ast::is_constant_name(name) {
+        return
+    }
     let renamed: String = ast::to_constant_name(name)
     if ast::is_constant_name(renamed) {
         diags->add(
@@ -672,33 +538,22 @@ struct CrossConstant {
 }
 
 // A body or a constant initializer can read a folded value from a sibling.
-// Types are read before value checking, so lengths still cannot cross files.
-// A read folds to the literal it stands for, so an executable reads a
-// sibling as a check does.
-fn constant_needs_package_scope(
+// Qualified reads belong to moduleConst at the use, never to this file's
+// bare-name table. A declaration in another module cannot shadow a sibling.
+fn sibling_constant_reads(
     units: []Unit,
     file: u32,
     c: ast::Const,
-    declared: Declared,
     cross_constants: mut List<CrossConstant>,
-) bool {
+) ?String {
     let src: diag::Source = units[usize(file)].src
     let name: String = c.name.text(src)
-    // Every constant a file works out is copied to its siblings' tables,
-    // whatever its type.
-    let local_reads: bool = c.type_name != null
     for k, u in units {
-        if k == usize(file) || !u.src.text.contains(name) {
+        if k == usize(file) || !same_module(src, u.src) || !u.src.text.contains(name) {
             continue
         }
-        let same: bool = same_module(src, u.src)
-        let can_read: bool = (
-            local_reads && same && (!is_test_file(src.name) || is_test_file(u.src.name))
-        )
         let tokens: List<lexer::Token> = declaration_code_tokens(u.src.text)
         var prev: ?lexer::Token = null
-        var qualifier: ?lexer::Token = null
-        var qualified_head = false
         var read: ?ast::Name = null
         var initializer = false
         for i, token in tokens {
@@ -706,10 +561,6 @@ fn constant_needs_package_scope(
                 continue
             }
             let before: ?lexer::Token = prev
-            let head: ?lexer::Token = qualifier
-            let full_path: bool = qualified_head
-            qualified_head = qualifier != null && qualifier.tag == lexer::Tag.ColonColon
-            qualifier = prev
             prev = token
             if token.tag != lexer::Tag.Ident || token_text(u.src.text, token) != name {
                 continue
@@ -717,38 +568,29 @@ fn constant_needs_package_scope(
             if before != null {
                 if (
                     before.tag == lexer::Tag.ColonColon
-                    && head != null
-                    && head.tag == lexer::Tag.Ident
-                ) {
-                    if full_path {
-                        return true
-                    }
-                    let path: String = token_text(u.src.text, head)
-                    if path == "c" && declared.files[k].c_import != null {
-                        continue
-                    }
-                    let m: ?u32 = declared.files[k].lookup(declared.modules, path)
-                    if m == null || declared.modules.path(m) == src.module {
-                        return true
-                    }
-                    continue
-                }
-                if (
-                    before.tag == lexer::Tag.Dot
+                    || before.tag == lexer::Tag.Dot
                     || before.tag == lexer::Tag.Arrow
                     || token_text(u.src.text, before) == "const"
                 ) {
                     continue
                 }
             }
-            if same && tokens[next_import_token(tokens, i + 1)].tag != lexer::Tag.ColonColon {
-                if !can_read {
-                    return true
+            if tokens[next_import_token(tokens, i + 1)].tag != lexer::Tag.ColonColon {
+                if c.type_name == null {
+                    return "zig:exprs.zig:missingType"
+                }
+                if is_test_file(src.name) && !is_test_file(u.src.name) {
+                    return "zig:exprs.zig:seesConst"
                 }
                 if inside_constant_value(u.file, token.start) {
                     initializer = true
                 } else if !inside_checked_body(u.file, token.start) {
-                    return true
+                    if !inside_field_default(u.file, token.start) {
+                        return "zig:declarations.zig:constLength"
+                    }
+                    // Defaults are checked with the field, not seeded into
+                    // the constant initializer's table.
+                    continue
                 } else if initializer {
                     continue
                 }
@@ -766,7 +608,7 @@ fn constant_needs_package_scope(
             )
         }
     }
-    return false
+    return null
 }
 
 // Interpolation counts (`WIDTH$` and `.PLACES$`) are references too. The
@@ -839,6 +681,26 @@ fn inside_constant_value(file: ast::File, at: u32) bool {
                 let value: ast::Expr = file.arena.expr(d.value.value)
                 if value.start <= at && at < value.end {
                     return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fn inside_field_default(file: ast::File, at: u32) bool {
+    for d in file.decls {
+        match d {
+            ast::Decl.Struct => {
+                for f in d.value.fields {
+                    let ref: ?ast::ExprRef = f.default
+                    if ref != null {
+                        let value: ast::Expr = file.arena.expr(ref)
+                        if value.start <= at && at < value.end {
+                            return true
+                        }
+                    }
                 }
             }
             _ => {}
@@ -924,12 +786,10 @@ fn resolved_declaration_gap(
         let alias: ?checked::Type = declared.alias(i)
         if (
             alias != null
-            && (
-                !declaration_type_ready(alias, src, units, store)
-                || (row.public && private_type(alias, store))
-            )
+            && alias != checked::ERR
+            && !declaration_type_ready(alias, src, units, store)
         ) {
-            return CheckGap.of(src, row.name_start, "type alias admission")
+            return CheckGap.of(src, row.name_start, "zig:declarations.zig:resolveOver")
         }
         let d: ast::Decl = u.file.decls[a.index]
         for k in 0..<row.lists() {
@@ -959,11 +819,6 @@ fn resolved_declaration_gap(
                             written[n].type_name.start,
                             "indirect-type",
                         )
-                    )
-                    || (
-                        row.public
-                        && (row.variants != null || f.public)
-                        && private_type(f.type, store)
                     )
                 ) {
                     return CheckGap.of(
@@ -1009,11 +864,7 @@ fn resolved_declaration_gap(
                                 == null
                         )
                     ) {
-                        return CheckGap.of(
-                            u.src,
-                            f.name.start,
-                            "field default evaluation beyond fitting literals",
-                        )
+                        return CheckGap.of(u.src, f.name.start, "zig:exprs.zig:fieldDefault")
                     }
                 }
                 if row.exported {
@@ -1714,6 +1565,7 @@ fn publish_record_lines(
     at: []DeclAt,
     declared: Declared,
     types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
 ) ?CheckGap!RowError {
     for j, a in at {
@@ -1732,52 +1584,18 @@ fn publish_record_lines(
             continue
         }
         var row: TypeRow = types.row(i).clone()
-        for p in paths {
-            let where: Path = Path{ start: p.start, text: p.text.clone(), segments: p.segments }
-            row.written_implements->push(where.clone())
-            if p.text == "std::Cleanup" {
-                continue
-            }
-            let bit: u8 = derived_interface(p.text)
-            if p.text == "std::Order" {
-                row.std_ifaces |= ORDER_IFACE
-                row.std_at[1] = p.start
-            } else if bit != 0 {
-                row.std_ifaces |= bit
-                if bit == EQUALITY_IFACE {
-                    row.std_at[0] = p.start
-                } else {
-                    row.std_at[2] = p.start
-                }
-            } else if p.text != "std::Error" && p.text != "std::Clone" && p.text != "std::Format" {
-                let iface: ?u32 = try declared.lookup(types.installed(), u32(a.unit), p.text)
-                if (
-                    iface == null
-                    || iface < first
-                    || types.row(iface).iface == null
-                    || (types.row(iface).in_test_file && !is_test_file(u.src.name))
-                ) {
-                    let gap: CheckGap = CheckGap.of(
-                        u.src,
-                        p.start,
-                        "interface conformance for `${p.text}`",
-                    )
-                    if inventory->stop(gap, "interface conformance") {
-                        return gap
-                    }
-                    continue
-                }
-                row.implemented->push(iface)
-                row.implements_at->push(own where)
-            }
-        }
-        if row.drops {
-            for path in paths {
-                if path.text == "std::Clone" {
-                    row.std_ifaces |= CLONE_BOUND
-                    row.std_at[5] = path.start
-                }
-            }
+        let gap: ?CheckGap = try check_implements(
+            units,
+            u32(a.unit),
+            paths,
+            declared,
+            mut types,
+            mut row,
+            mut diags,
+            mut inventory,
+        )
+        if gap != null {
+            return gap
         }
         types->edit(i, own row)
     }
@@ -2013,6 +1831,7 @@ fn check_declaration_types(
         at,
         declared,
         mut types,
+        mut diags,
         mut inventory,
     )
     if iface_gap != null {
@@ -2113,18 +1932,6 @@ fn check_package_constants(
                 }
             }
         }
-        for c in workspace.constants.rows {
-            if c.public && private_type(c.type, input.types) {
-                let gap: CheckGap = CheckGap.of(
-                    u.src,
-                    c.name.start,
-                    "private type in a public constant",
-                )
-                if inventory->stop(gap, "constant visibility and dependent checks") {
-                    return gap
-                }
-            }
-        }
         constants->put(k, mem::replace(mut workspace.constants, Constants{ .. }))
     }
     share_body_constants(units, cross_constants, mut constants)
@@ -2190,7 +1997,7 @@ fn constant_scope_gap(units: []Unit, read: CrossConstant) CheckGap {
     return CheckGap.of(
         units[read.read_in].src,
         read.name.start,
-        "multi-file, exported or conflicting constant declarations",
+        "zig:declarations.zig:checkConstant",
     )
 }
 

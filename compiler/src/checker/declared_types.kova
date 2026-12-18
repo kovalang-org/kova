@@ -211,6 +211,14 @@ pub fn (d: mut Declared)->collect_types(
                 ast::Decl.Const => {
                     let written: ?ast::Name = decl.value.type_name
                     if written != null {
+                        if decl.value.public {
+                            var e = Exposer{
+                                name: decl.value.name.text(u.src).clone(),
+                                part: "its type",
+                                ..
+                            }
+                            try e->written(written, u32(k), units, d, store, mut diags)
+                        }
                         let w = WrittenType{
                             text: written.text(u.src).clone(),
                             start: written.start,
@@ -229,6 +237,14 @@ pub fn (d: mut Declared)->collect_types(
         let decl: ast::Decl = units[a.unit].file.decls[a.index]
         match decl {
             ast::Decl.Alias => {
+                if decl.value.public {
+                    var e = Exposer{
+                        name: decl.value.name.text(units[a.unit].src).clone(),
+                        part: "its target",
+                        ..
+                    }
+                    try e->written(decl.value.target, u32(a.unit), units, d, store, mut diags)
+                }
                 d->expand_alias(
                     first + u32(j),
                     units[a.unit].src,
@@ -250,6 +266,30 @@ pub fn (d: mut Declared)->collect_types(
         let decl: ast::Decl = units[a.unit].file.decls[a.index]
         let src: diag::Source = units[a.unit].src
         let file = u32(a.unit)
+        let row: TypeRow = store.row(i)
+        if row.public {
+            for k in 0..<row.lists() {
+                for f in written_fields(decl, k) {
+                    let label: String = f.name.text(src)
+                    let variants: ?List<Variant> = row.variants
+                    let label_name: String
+                    let part: String
+                    if variants != null {
+                        label_name = row.own_name()
+                        part = "the field `${label}` of `${row.own_name()}.${variants[k - 1].name.text}`"
+                    } else if (
+                        f.public && !(row.exported && f.type_name.text(src).starts_with("c::"))
+                    ) {
+                        label_name = "${row.own_name()}.${label}"
+                        part = "its type"
+                    } else {
+                        continue
+                    }
+                    var e = Exposer{ name: own label_name, part: own part, .. }
+                    try e->written(f.type_name, file, units, d, store, mut diags)
+                }
+            }
+        }
         match decl {
             ast::Decl.Struct => {
                 let fields: List<Field> = struct_types(
@@ -335,6 +375,14 @@ pub fn (d: mut Declared)->expand_alias(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) ?checked::Type {
+    let row: TypeRow = store.row(i)
+    // The written reader calls here before replacing a bare named type
+    // with its alias target. Check the original declaration even on a hit.
+    let unit: ?u32 = row.src.declaration_unit()
+    if unit != null && !d.modules.sees_type(reader, row, unit) {
+        d.private_type_error(reader, start, i, unit, mut store, mut diags)
+        return checked::ERR
+    }
     let cached: ?checked::Type = d.alias(i)
     if cached != null {
         return cached
@@ -398,4 +446,174 @@ fn is_path_byte(b: u8) bool {
     return (
         (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 58
     )
+}
+
+// A declaration exposes the names it writes, not the expanded targets of
+// aliases. Keep one set across the parameters and result of a signature.
+struct Exposer {
+    name: String,
+    part: String,
+    reported: Set<u32> = Set<u32>.new(),
+}
+
+// zig: declarations.zig:exposes
+fn (e: mut Exposer)->exposes(
+    src: diag::Source,
+    text: String,
+    start: u32,
+    i: u32,
+    units: []Unit,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    let row: TypeRow = types.row(i)
+    let unit: ?u32 = row.src.declaration_unit()
+    if row.public || unit == null || e.reported.contains(i) {
+        return
+    }
+    let home: diag::Source = units[usize(unit)].src
+    if !same_module(src, home) {
+        return
+    }
+    e.reported->add(i)
+    let end: u32 = row.name_start + u32(last_name(text).len())
+    let declared: String = "pub ${home.text[usize(row.decl_start)..<usize(end)]}"
+    let file: ?String
+    if home.name != src.name {
+        file = home.name.clone()
+    } else {
+        file = null
+    }
+    diags->add_edit(
+        src,
+        start,
+        "private-in-pub",
+        "`${e.name}` has `pub`, and ${e.part} names `${text}`, which has none: another module could use `${e.name}` but not name `${text}`",
+        "write `${declared}`, at ${home.name}:${row.line}",
+        List<diag::Piece>.from([
+            diag::Piece{ start: row.decl_start, end: end, text: declared.clone(), file: own file },
+        ]),
+    )
+}
+
+// The written reader returns the expanded type. Look up its paths in the
+// same file scope without demanding another row or expanding aliases again.
+fn (e: mut Exposer)->written(
+    at: ast::Name,
+    file: u32,
+    units: []Unit,
+    names: Declared,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) !RowError {
+    let src: diag::Source = units[usize(file)].src
+    let text: String = at.text(src)
+    var k: usize = 0
+    for k < text.len() {
+        if !is_path_byte(text[k]) {
+            k += 1
+            continue
+        }
+        let a: usize = k
+        for k < text.len() && is_path_byte(text[k]) {
+            k += 1
+        }
+        let path: String = text[a..<k]
+        let i: ?u32 = try names.lookup(types.installed(), file, path)
+        if i != null && i >= types.frozen_len() {
+            e->exposes(src, path, at.start + u32(a), i, units, types, mut diags)
+        }
+    }
+}
+
+fn (e: mut Exposer)->signature(
+    f: ast::Fn,
+    file: u32,
+    units: []Unit,
+    names: Declared,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) !RowError {
+    for p in f.params {
+        try e->written(p.type_name, file, units, names, types, mut diags)
+    }
+    let ret: ?ast::Name = f.ret
+    if ret != null {
+        try e->written(ret, file, units, names, types, mut diags)
+    }
+}
+
+// zig: written_types.zig:seesType
+fn (m: Modules).sees_type(src: diag::Source, row: TypeRow, unit: u32) bool {
+    if row.public || row.param {
+        return true
+    }
+    let home: ?u32 = m.origins[usize(unit)].module
+    if home == null {
+        return src.module.len() == 0
+    }
+    let in_std: bool = home < m.user
+    return (
+        (in_std == src.in_std && m.path(home) == src.module)
+        || (in_std && src.internals.contains(m.path(home)))
+    )
+}
+
+// zig: written_types.zig:privateType
+fn (d: Declared).private_type_error(
+    src: diag::Source,
+    start: u32,
+    i: u32,
+    file: u32,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    let name: String = store.row(i).name.clone()
+    let origin: UnitOrigin = d.modules.origins[usize(file)]
+    let home: ?u32 = origin.module
+    if home == null {
+        panic("a directory has no foreign module")
+    }
+    let module: String = d.modules.path(home)
+    let in_std: bool = home < d.modules.user
+    let package_id: ?u32 = d.modules.packages[usize(home)]
+    let fix: ?String
+    if in_std && module == "std" {
+        store->demand_all()
+        var near = Nearest{ name: last_name(name).clone(), .. }
+        near->add_std_types(store)
+        fix = near.fix()
+    } else if in_std || (package_id != null && package_id != 0) {
+        store->demand_all()
+        var list = ""
+        for k in 0..<store.len() {
+            let t: TypeRow = store.row(k)
+            if !t.public || !t.is_decl(k) {
+                continue
+            }
+            let unit: ?u32 = t.src.declaration_unit()
+            if unit == null || d.modules.origins[usize(unit)].module != home {
+                continue
+            }
+            if list.len() != 0 {
+                list->append(", ")
+            }
+            list->append("`${t.name}`")
+        }
+        if list.len() == 0 {
+            fix = "`${module}` marks no type `pub`: use its functions"
+        } else {
+            fix = "use a type `${module}` marks `pub`: ${list}"
+        }
+    } else {
+        let path: String = d.modules.file_names[origin.start..<origin.end]
+        fix = "write `pub` before its declaration, at ${path}:${store.row(i).line}"
+    }
+    let message: String
+    if in_std {
+        message = "`${name}` is `std`'s own, and a program can't name it"
+    } else {
+        message = "`${name}` has no `pub`, so only its own module, `${module}`, sees it"
+    }
+    diags->add(src, start, "private", own message, own fix)
 }
