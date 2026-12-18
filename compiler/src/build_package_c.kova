@@ -87,6 +87,15 @@ fn compile_before_headers(
     return unported("zig:checker/c_names.zig:headers", io)
 }
 
+// The backend is selected for this entry: a test itself can require threads
+// even when none of the program's functions do.
+struct SystemRuntime {
+    entry: Entry,
+    backend: host::IoBackend,
+    release: bool,
+    checked_heap: bool,
+}
+
 // zig: driver/native_build.zig:compileNativeCc
 fn build_package_c(
     manifest: package::Manifest,
@@ -94,12 +103,12 @@ fn build_package_c(
     m: checked::Module,
     tables: []c_table::Table,
     fragments: image::Packet<image::Image>,
-    release: bool,
+    runtime: SystemRuntime,
     bin: String,
     io: std::Io,
 ) SanitizedProduct!std::IoError {
     let entries: List<String> = host::environment()
-    let cc: ?PackageCompiler = try PackageCompiler.startable(entries, release, io)
+    let cc: ?PackageCompiler = try PackageCompiler.startable(entries, runtime.release, io)
     if cc == null {
         return SanitizedProduct.Stopped{ status: 1 }
     }
@@ -112,6 +121,7 @@ fn build_package_c(
         tables,
         fragments,
         cc.flags,
+        runtime,
         bin,
         scratch.path,
         path,
@@ -159,13 +169,13 @@ fn compile_with(
     tables: []c_table::Table,
     fragments: image::Packet<image::Image>,
     flags: c_build::Flags,
+    runtime: SystemRuntime,
     bin: String,
     dir: String,
     path: String,
     entries: []String,
     io: std::Io,
 ) !c_build::SystemLinkError {
-    let eligibility: Eligibility = select(m, Entry.Program, machine.target, false)
     let root: package::Package = manifest.package(false)
     let c: package::Cbuild = package::c_build([root], manifest.dir, io)
     var origins = c_build::LinkOrigins{
@@ -184,13 +194,7 @@ fn compile_with(
         mut paths,
         io,
     )
-    let runtime: String = try gnu_runtime(
-        bin,
-        machine.target,
-        flags.release,
-        eligibility.runtime_backend(),
-        io,
-    )
+    let runtime_object: String = try gnu_runtime(bin, machine.target, runtime, io)
     let called: List<String> = c_build::std_c_imports(fragments)
     let std_root: String = env::get("KOVA_SELFHOST_STD_SOURCE", io) ?? ""
     let built: c_build::StdBuild!c_build::CompileError = batch->std_c(std_root, called, flags, io)
@@ -225,7 +229,7 @@ fn compile_with(
         output: path.clone(),
         kova_object: "${dir}/kova-code.o",
         inputs: c_build::LinkObjects{
-            runtime: own runtime,
+            runtime: own runtime_object,
             package_objects: own paths,
             std_objects: own support,
         },
@@ -253,17 +257,24 @@ fn compile_with(
 fn gnu_runtime(
     bin: String,
     t: target::Target,
-    release: bool,
-    backend: host::IoBackend,
+    runtime: SystemRuntime,
     io: std::Io,
 ) String!c_build::SystemLinkError {
     let mode: host::Runtime
-    if release {
+    if runtime.release {
         mode = host::Runtime.Release
     } else {
         mode = host::Runtime.Dev
     }
-    let path = "${bin}/${host::gnu_runtime(t.arch, mode, backend, host::Variant.Program)}"
+    let variant: host::Variant
+    if runtime.entry == Entry.Library {
+        variant = host::Variant.Library
+    } else if runtime.checked_heap {
+        variant = host::Variant.CheckedHeap
+    } else {
+        variant = host::Variant.Program
+    }
+    let path = "${bin}/${host::gnu_runtime(t.arch, mode, runtime.backend, variant)}"
     let info: ?fs::Stat!std::IoError = fs::stat(path, io)
     if info.error != null || info == null {
         return c_build::SystemLinkError.Diagnostic{
