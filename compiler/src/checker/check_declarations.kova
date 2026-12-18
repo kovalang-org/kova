@@ -298,7 +298,6 @@ fn declaration_form_gap(
                 prefix,
                 s.start,
                 s.params,
-                s.conditions,
             )
             if line != null {
                 return line
@@ -328,7 +327,6 @@ fn declaration_form_gap(
                 prefix,
                 e.start,
                 e.params,
-                e.conditions,
             )
             if line != null {
                 return line
@@ -451,14 +449,10 @@ fn (u: Unit).record_line_gap(
     prefix: ?Prefix,
     start: u32,
     params: []ast::TypeParam,
-    conditions: []ast::Condition,
 ) ?CheckGap!RowError {
     let imports_std: bool = declared.imported(file, "std")
     if !try plain_type_params(params, u.src, types, prefix, imports_std) {
         return CheckGap.of(u.src, start, "zig:declarations.zig:constrain")
-    }
-    if conditions.len() != 0 {
-        return CheckGap.of(u.src, conditions[0].start, "zig:interfaces.zig:lineConditions")
     }
     return null
 }
@@ -473,38 +467,17 @@ fn line_names(paths: []ast::Path, wanted: String) bool {
 }
 
 fn field_form_gap(fields: []ast::Field, u: Unit, variant: bool, native: bool) ?CheckGap {
-    var seen = Set<String>.new()
     for f in fields {
-        let name: String = f.name.text(u.src)
-        let text: String = f.type_name.text(u.src)
-        let reason: String
         if f.default != null && (native || variant) {
-            reason = "zig:exprs.zig:fieldDefault"
-        } else if native && f.optional_indirect != null {
-            reason = "an optional indirect field's diagnostics"
-        } else if f.marked && (native || f.key == null) {
-            reason = "field mark recovery or native wire metadata"
-        } else if (
-            name == "error"
-            || checked::Type.from_name(name) != null
-            || !ast::is_snake_case(name)
-            || seen.contains(name)
-        ) {
-            reason = "field name or duplicate field diagnostics"
-        } else if native && f.indirect_ {
-            reason = "indirect fields in the native declaration image"
-        } else if text.contains("own ") {
-            reason = "owned function parameters in field type spellings"
-        } else {
-            seen->add(name.clone())
-            continue
+            return CheckGap.of(u.src, f.name.start, "zig:exprs.zig:fieldDefault")
         }
-        return CheckGap.of(u.src, f.name.start, own reason)
+        if f.marked && (native || f.key == null) {
+            return CheckGap.of(u.src, f.name.start, "field mark recovery or native wire metadata")
+        }
     }
     return null
 }
 
-// zig: declarations.zig:checkConstName
 fn report_constant_name(src: diag::Source, at: ast::Name, diags: mut diag::DiagnosticList) {
     let name: String = at.text(src)
     if ast::is_constant_name(name) {
@@ -728,18 +701,6 @@ fn inside_checked_body(file: ast::File, at: u32) bool {
     return false
 }
 
-// Whether `name` was reported on the line of `offset`, as the parser reports
-// `indirect` before a type that never holds its own declaration.
-fn reported_at(items: []diag::Diagnostic, src: diag::Source, offset: u32, name: String) bool {
-    let line: u32 = src.line_col(offset).line
-    for d in items {
-        if d.name == name && d.file == src.name && d.line == line && !d.warning {
-            return true
-        }
-    }
-    return false
-}
-
 fn reported(items: []diag::Diagnostic, name: String) bool {
     for d in items {
         if d.name == name {
@@ -792,65 +753,9 @@ fn resolved_declaration_gap(
             return CheckGap.of(src, row.name_start, "zig:declarations.zig:resolveOver")
         }
         let d: ast::Decl = u.file.decls[a.index]
-        for k in 0..<row.lists() {
-            let written: []ast::Field = written_fields(d, k)
-            for n, f in row.list(k) {
-                let mark: ?u32 = written[n].optional_indirect
-                if (
-                    (
-                        mark == null
-                        && f.invalid_result != null
-                        && !row.exported
-                        && row.args.len() == 0
-                    )
-                    || f.type == checked::ERR
-                ) {
-                    continue
-                }
-                if (
-                    !declaration_type_ready(f.type, src, units, store)
-                    || (
-                        mark == null
-                        && f.is_indirect
-                        && !indirect_record(f.type, store)
-                        && !reported_at(
-                            diags.items,
-                            src,
-                            written[n].type_name.start,
-                            "indirect-type",
-                        )
-                    )
-                ) {
-                    return CheckGap.of(
-                        src,
-                        f.start,
-                        "field type, visibility or indirect storage validation",
-                    )
-                }
-                if (
-                    mark != null
-                    && !fix_optional_indirect(
-                        src,
-                        mark,
-                        written[n],
-                        f.type,
-                        row,
-                        d,
-                        store,
-                        mut diags,
-                    )
-                ) {
-                    return CheckGap.of(src, mark, "an optional indirect field's diagnostics")
-                }
-            }
-        }
         let clone_gap: ?CheckGap = check_derived_clone(src, row, mut diags)
         if clone_gap != null {
             return clone_gap
-        }
-        let comparison_gap: ?CheckGap = derived_comparison_gap(u.src, row, store)
-        if comparison_gap != null {
-            return comparison_gap
         }
         match d {
             ast::Decl.Struct => {
@@ -936,108 +841,139 @@ fn rejected_field_result(t: checked::Type) ?checked::Type {
     return null
 }
 
-// The collector leaves `ERR` in these fields. Choose a repair only after
-// forward references have their fields, so it cannot introduce a layout cycle.
-fn repair_result_fields(
-    units: []Unit,
-    first: u32,
-    declarations: []DeclAt,
-    store: TypeStore,
-    before: usize,
-    diags: mut diag::DiagnosticList,
-) ?usize {
-    if diags.items.len() == before {
-        return null
+// The store keeps qualified names. A fix is source in the declaring file,
+// so shorten names from its module, including nested type arguments.
+fn field_type_name(t: checked::Type, src: diag::Source, units: []Unit, store: TypeStore) String {
+    if src.root || src.in_std || store.c_function_name(t) != null {
+        return store.type_name(t)
     }
-    var repaired = Set<usize>.new()
-    for j, a in declarations {
-        let owner: u32 = first + u32(j)
-        let row: TypeRow = store.row(owner)
-        if row.exported || row.args.len() != 0 {
-            continue
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let err: String = field_type_name(b.union_error(), src, units, store)
+        if b.union_value() == checked::VOID {
+            return "!${err}"
         }
-        let u: Unit = units[a.unit]
-        for k in 0..<row.lists() {
-            let written: []ast::Field = written_fields(u.file.decls[a.index], k)
-            for n, f in row.list(k) {
-                let result: ?checked::Type = f.invalid_result
-                if result == null {
-                    continue
-                }
-                let name: String = store.type_name(result)
-                if (
-                    name != written[n].type_name.text(u.src)
-                    || (
-                        row.public
-                        && (row.variants != null || f.public)
-                        && private_type(result, store)
-                    )
-                ) {
-                    // Leave spelling and visibility interactions to their own checks.
-                    continue
-                }
-                let lc: diag::LineCol = u.src.line_col(written[n].type_name.start)
-                for p in before..<diags.items.len() {
-                    let item: diag::Diagnostic = diags.items[p]
-                    if (
-                        item.name == "result-place"
-                        && item.file == u.src.name
-                        && item.line == lc.line
-                        && item.col == lc.col
-                        && item.message.starts_with("a field can't hold ")
-                    ) {
-                        diags.items[p].message = "a field can't be ${diag::an(name)}: a value or an error is only the return type of a function or the type of a local"
-                        diags.items[p].fix = result_field_fix(owner, f, result.base(), store)
-                        repaired->add(p)
-                        break
-                    }
-                }
-            }
-        }
+        return "${field_type_name(b.union_value(), src, units, store)}!${err}"
     }
-    // Other declaration diagnostics leave their field `ERR`, which later
-    // checks pass over without another error.
-    for p in before..<diags.items.len() {
-        let item: diag::Diagnostic = diags.items[p]
-        if (
-            !repaired.contains(p)
-            && item.name == "result-place"
-            && item.message.starts_with("a field can't hold ")
-        ) {
-            return p
-        }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return store.type_name(t)
     }
-    return null
+    let r: TypeRow = store.row(i)
+    let decl: TypeRow = store.row(r.decl(i))
+    let home: ?diag::Source = record_source(units, decl.src)
+    let name: String
+    if home != null && same_module(src, home) {
+        name = decl.own_name()
+    } else {
+        name = decl.name
+    }
+    var prefix: String = ""
+    for _ in 0..<t.depth() {
+        prefix->append("?")
+    }
+    if r.generic == null {
+        return "${prefix}${name}"
+    }
+    let shape: ?FuncShape = decl.func
+    var args: String = ""
+    for k, a in r.args {
+        let arg: String = field_type_name(a, src, units, store)
+        if shape != null && k == shape.modes.len() {
+            return "${prefix}fn(${args}) ${arg}"
+        }
+        if k > 0 {
+            args->append(", ")
+        }
+        if shape != null {
+            args->append(shape.modes[k].word())
+        }
+        args->append(arg)
+    }
+    if shape != null {
+        return "${prefix}fn(${args})"
+    }
+    if decl.pointer {
+        if r.args[0] == checked::VOID {
+            return "${prefix}AnyPtr"
+        }
+        return "${prefix}Ptr<${args}>"
+    }
+    if decl.name == SLICE_DECL {
+        return "${prefix}[]${args}"
+    }
+    if decl.array != null {
+        return "${prefix}[${decl.array}]${args}"
+    }
+    return "${prefix}${name}<${args}>"
 }
 
-fn result_field_fix(owner: u32, field: Field, result: checked::Type, store: TypeStore) String {
+const FINITE_LAYOUT_FIX: String = "keep the `export struct` finite, with numbers, `bool` or other finite `export struct`s; if C needs the recursive value, keep it in a separate Kova type and name that type directly in `export fn` signatures: C sees an opaque pointer"
+
+// Choose advice after forward references have their fields.
+struct ResultField {
+    owner: u32,
+    file: u32,
+    at: u32,
+    indirect_: bool,
+    result: checked::Type,
+}
+
+// zig: interfaces.zig:ResultField.diagnose
+fn (r: ResultField).diagnose(units: []Unit, store: TypeStore, diags: mut diag::DiagnosticList) {
+    let src: diag::Source = units[usize(r.file)].src
+    let name: String = field_type_name(r.result, src, units, store)
+    diags->add(
+        src,
+        r.at,
+        "result-place",
+        "a field can't be ${diag::an(name)}: a value or an error is only the return type of a function or the type of a local",
+        r.result_field_fix(src, units, store),
+    )
+}
+
+fn (r: ResultField).result_field_fix(src: diag::Source, units: []Unit, store: TypeStore) String {
+    let result: checked::Type = r.result.base()
     let success: checked::Type = result.union_value()
     let failure: checked::Type = result.union_error()
-    let can_hold_error: bool = !field.is_indirect && finite_result_part(owner, failure, store)
-    if !field.is_indirect && finite_result_part(owner, success, store) {
-        let value: String = store.type_name(success)
+    let can_hold_error: bool = r.can_hold(failure, store)
+    if r.can_hold(success, store) {
+        let value: String = field_type_name(success, src, units, store)
         let fix: String = "hold ${diag::an(value)}, and test the result before storing it"
         if can_hold_error {
-            return "${fix}; or hold the error, ${diag::an(store.type_name(failure))}"
+            return "${fix}; or hold the error, ${diag::an(field_type_name(failure, src, units, store))}"
         }
         return fix
     }
     if can_hold_error {
-        return "hold the error, `?${store.type_name(failure)}`, and test the result before storing it"
+        return "hold the error, `?${field_type_name(failure, src, units, store)}`, and test the result before storing it"
+    }
+    if store.row(r.owner).exported {
+        return FINITE_LAYOUT_FIX
     }
     return "test the result before storing it, and represent the outcomes you need with a finite layout"
 }
 
-fn finite_result_part(owner: u32, t: checked::Type, store: TypeStore) bool {
-    if t == checked::VOID || t == checked::ERR || store.is_slice(t) || store.capability(t) != null {
+// zig: interfaces.zig:ResultField.canHold
+fn (r: ResultField).can_hold(t: checked::Type, store: TypeStore) bool {
+    let owner: u32 = r.owner
+    if t == checked::VOID || t == checked::ERR || r.indirect_ {
         return false
+    }
+    if store.row(owner).exported && !export_scalar(t) && !store.export_struct(t) {
+        return false
+    }
+    if store.slice_in(t) != null || store.iface_in(t) != null || store.capability_in(t) != null {
+        return false
+    }
+    for p in store.row(owner).args {
+        if store.mentions_parameter(t, p) {
+            return false
+        }
     }
     let i: ?u32 = t.base().named_index()
     if i == null {
         return true
-    }
-    if store.row(i).iface != null {
-        return false
     }
     var todo = List<u32>.from([i])
     var seen = Set<u32>.new()
@@ -1086,19 +1022,18 @@ fn written_fields(d: ast::Decl, k: usize) []ast::Field in d {
 
 // The parser knows why this field is refused; its resolved type determines
 // whether removing `indirect` or moving the storage can make a valid field.
+// zig: interfaces.zig:fixOptionalIndirect
 fn fix_optional_indirect(
+    units: []Unit,
     src: diag::Source,
     at: u32,
     field: ast::Field,
     t: checked::Type,
     owner: TypeRow,
-    d: ast::Decl,
+    params: []ast::TypeParam,
     store: TypeStore,
     diags: mut diag::DiagnosticList,
-) bool {
-    if owner.exported || t == checked::ERR || !t.is_optional() {
-        return false
-    }
+) {
     let lc: diag::LineCol = src.line_col(at)
     for k in 0..<diags.items.len() {
         let item: diag::Diagnostic = diags.items[k]
@@ -1110,11 +1045,18 @@ fn fix_optional_indirect(
         ) {
             continue
         }
+        if owner.exported {
+            diags.items[k].fix = FINITE_LAYOUT_FIX
+            return
+        }
+        if t == checked::ERR || !t.is_optional() {
+            return
+        }
         let base: checked::Type = t.base()
         let row: ?TypeRow = store.at(base)
         let name: String = field.name.text(src)
         if row != null && row.array != null {
-            let payload: String = store.type_name(row.args[0])
+            let payload: String = field_type_name(row.args[0], src, units, store)
             if row.array > 0 && t.depth() == 1 {
                 diags.items[k].fix = "hold the items elsewhere with `${name}: List<${payload}>`; a list has no fixed length, and an empty list stands for `null`"
             } else {
@@ -1123,17 +1065,17 @@ fn fix_optional_indirect(
         } else if indirect_record(base, store) {
             if t.depth() > 1 {
                 diags.items[k].fix = "use an enum with a variant for each absent state, and an `indirect` field for the value"
-                return true
+                return
             }
-            let params: []ast::TypeParam
-            match d {
-                ast::Decl.Struct => params = d.value.params
-                ast::Decl.Enum => params = d.value.params
-                _ => return false
+            let text: String = field.type_name.text(src)
+            let payload: String
+            if text.starts_with("?c::") {
+                payload = text[1..]
+            } else {
+                payload = field_type_name(base, src, units, store)
             }
-            let payload: String = store.type_name(base)
-            let args: String = tail_params(params, src, payload, false)
-            let head: String = tail_params(params, src, payload, true)
+            let args: String = tail_params(params, src, base, owner, store, false)
+            let head: String = tail_params(params, src, base, owner, store, true)
             let public: String
             if owner.public && (owner.variants != null || field.public) {
                 public = "pub "
@@ -1145,7 +1087,8 @@ fn fix_optional_indirect(
             base.is_number()
             || base == checked::BOOL
             || base == checked::STRING
-            || (row != null && (row.pointer || row.func != null))
+            || store.pointee(base) != null
+            || (row != null && row.func != null)
         ) {
             diags.items[k].fix = "hold the optional directly: `${name}: ${field.type_name.text(src)}`"
             if at < field.type_name.start && src.text[usize(at)..].starts_with("indirect") {
@@ -1162,16 +1105,22 @@ fn fix_optional_indirect(
         } else {
             diags.items[k].fix = "use a field type with a finite layout; `indirect` can only hold a record with a layout"
         }
-        return true
+        return
     }
-    return false
 }
 
-fn tail_params(params: []ast::TypeParam, src: diag::Source, payload: String, bounds: bool) String {
+fn tail_params(
+    params: []ast::TypeParam,
+    src: diag::Source,
+    base: checked::Type,
+    owner: TypeRow,
+    store: TypeStore,
+    bounds: bool,
+) String {
     var out: String = ""
-    for p in params {
+    for i, p in params {
         let name: String = p.name.text(src)
-        if !declaration_word(payload, name) {
+        if !store.mentions_parameter(base, owner.args[i]) {
             continue
         }
         if out.len() == 0 {
@@ -1213,8 +1162,19 @@ fn check_derived_clone(src: diag::Source, row: TypeRow, diags: mut diag::Diagnos
     return null
 }
 
-// Compute the same clause edit whether Clone is derived or its named hook
-// is missing. Conditional clauses have not been admitted at this boundary.
+// zig: interfaces.zig:clauseEnd
+fn (row: TypeRow).clause_end(pos: usize) usize {
+    let path: Path = row.written_implements[pos]
+    var end: usize = usize(path.start) + path.text.len()
+    for part in row.written_conditions {
+        if usize(part.on) == pos {
+            end = usize(part.end)
+        }
+    }
+    return end
+}
+
+// zig: interfaces.zig:removeCloneLine
 fn remove_clone_line(
     src: diag::Source,
     row: TypeRow,
@@ -1228,12 +1188,11 @@ fn remove_clone_line(
     for pos < paths.len() && paths[pos].start != path.start {
         pos += 1
     }
-    let end: usize = usize(path.start) + path.text.len()
-    if (
-        pos == paths.len()
-        || end >= src.text.len()
-        || src.text[usize(path.start)..<end] != path.text
-    ) {
+    if pos == paths.len() {
+        return false
+    }
+    let end: usize = row.clause_end(pos)
+    if end >= src.text.len() {
         return false
     }
     let after: usize = end + usize(src.text[end] == ',')
@@ -1258,8 +1217,7 @@ fn remove_clone_line(
     } else if pos + 1 < paths.len() {
         last = usize(paths[pos + 1].start)
     } else {
-        let previous: Path = paths[pos - 1]
-        first = usize(previous.start) + previous.text.len() + (after - end)
+        first = row.clause_end(pos - 1) + (after - end)
         last = after
     }
     diags->add_edit(
@@ -1386,40 +1344,23 @@ fn indirect_record(t: checked::Type, store: TypeStore) bool {
         return false
     }
     let r: TypeRow = store.row(i)
+    if r.c_record != null {
+        let layout: ?ForeignLayout = store.record_layout(t)
+        return (
+            layout != null
+            && layout.unbuilt == null
+            && layout.signature == null
+            && layout.callback == null
+        )
+    }
     return (
-        store.row(r.decl(i)).declared_name != null
+        r.func == null
+        && r.alias == null
         && r.array == null
         && r.iface == null
         && !r.param
         && !r.pointer
     )
-}
-
-// Check only types named on the declaration, not their fields: a public
-// type can have a private representation.
-fn private_type(t: checked::Type, types: TypeStore) bool {
-    let b: checked::Type = t.base()
-    if b.is_union() {
-        return private_type(b.union_value(), types) || private_type(b.union_error(), types)
-    }
-    let i: ?u32 = b.named_index()
-    if i == null {
-        return false
-    }
-    let row: TypeRow = types.row(i)
-    let k: u32 = row.decl(i)
-    let decl: TypeRow = types.row(k)
-    if k >= types.frozen_len() && decl.declared_name != null && !decl.public {
-        return true
-    }
-    if row.generic != i {
-        for arg in row.args {
-            if private_type(arg, types) {
-                return true
-            }
-        }
-    }
-    return false
 }
 
 // These marks are live only for compiler-written serde functions. That
@@ -1597,6 +1538,22 @@ fn publish_record_lines(
         if gap != null {
             return gap
         }
+        let parts: []ast::Condition = conditions_of(d)
+        if parts.len() != 0 {
+            let failed: ?CheckGap = try line_conditions(
+                units,
+                u32(a.unit),
+                paths,
+                parts,
+                declared,
+                mut types,
+                mut row,
+                mut diags,
+            )
+            if failed != null {
+                return failed
+            }
+        }
         types->edit(i, own row)
     }
     return null
@@ -1692,82 +1649,6 @@ fn derived_field(t: checked::Type, bit: u8, optional: bool, store: TypeStore) bo
     )
 }
 
-fn derived_comparison_gap(src: diag::Source, row: TypeRow, store: TypeStore) ?CheckGap {
-    let bits: u8 = row.std_ifaces & (EQUALITY_IFACE | HASH_BOUND)
-    if bits == 0 {
-        return null
-    }
-    if bits == HASH_BOUND {
-        return CheckGap.of(src, row.std_at[2], "`std::Hash` without `std::Equality`")
-    }
-    for k in 0..<row.lists() {
-        for f in row.list(k) {
-            // A field whose type was already reported compares and hashes
-            // without another error.
-            if f.type == checked::ERR {
-                continue
-            }
-            if (
-                !derived_field(f.type, EQUALITY_IFACE, true, store)
-                || ((bits & HASH_BOUND) != 0 && !derived_field(f.type, HASH_BOUND, true, store))
-            ) {
-                return CheckGap.of(src, f.start, "field requirements of derived equality or hash")
-            }
-        }
-    }
-    return null
-}
-
-// Custom definitions need the signature conformance path instead of field
-// derivation. The signature table now tells us which type owns each one.
-fn custom_declaration_comparisons(
-    units: []Unit,
-    signatures: PackageSignatures,
-    types: TypeStore,
-    inventory: mut CheckInventory,
-) ?CheckGap {
-    for op in signatures.operators {
-        if op.op != ast::Operator.Eq {
-            continue
-        }
-        let i: ?u32 = op.callee.types.params[0].type.named_index()
-        if i == null {
-            continue
-        }
-        let row: TypeRow = types.row(types.row(i).decl(i))
-        let origin: ?u32 = row.src.declaration_unit()
-        if (row.std_ifaces & EQUALITY_IFACE) != 0 && origin != null {
-            let gap: CheckGap = CheckGap.of(
-                units[usize(origin)].src,
-                row.std_at[0],
-                "conformance of a hand-written equality operator",
-            )
-            if inventory->stop(gap, "derived comparisons and dependent bodies") {
-                return gap
-            }
-        }
-    }
-    for f in signatures.attached {
-        let owner: ?u32 = f.owner
-        if owner == null || f.short != "hash" {
-            continue
-        }
-        let row: TypeRow = types.row(owner)
-        let origin: ?u32 = row.src.declaration_unit()
-        if (row.std_ifaces & EQUALITY_IFACE) != 0 && origin != null {
-            let gap: CheckGap = CheckGap.of(
-                units[usize(origin)].src,
-                row.name_start,
-                "conformance of a hand-written hash function",
-            )
-            if inventory->stop(gap, "derived comparisons and dependent bodies") {
-                return gap
-            }
-        }
-    }
-    return null
-}
-
 fn (row: SourceRef).declaration_unit() ?u32 {
     match row {
         SourceRef.File => return row.index
@@ -1785,29 +1666,16 @@ fn check_declaration_types(
     let first_type: u32 = types.len()
     let before_types: usize = diags.items.len()
     try declared->collect_types(units, mut types, mut diags)
-    let at: List<DeclAt> = declared_at(units)
-    let unresolved: ?usize = repair_result_fields(
-        units,
-        first_type,
-        at,
-        types,
-        before_types,
-        mut diags,
-    )
-    var first_diag: ?usize = unresolved
-    if inventory.incomplete && diags.items.len() != before_types {
-        first_diag = first_diag ?? before_types
+    if declared.collection_gap != null {
+        return declared.collection_gap.clone()
     }
-    if first_diag != null {
-        let gap: CheckGap = diagnostic_gap(diags.items[first_diag], "declaration type diagnostics")
-        if inventory.incomplete {
-            inventory->unreached(
-                gap.site(),
-                "declaration types that depend on omitted declarations",
-            )
-        } else if inventory->stop(gap, "declaration checks that need resolved types") {
-            return gap
-        }
+    let at: List<DeclAt> = declared_at(units)
+    if inventory.incomplete && diags.items.len() != before_types {
+        let gap: CheckGap = diagnostic_gap(
+            diags.items[before_types],
+            "declaration type diagnostics",
+        )
+        inventory->unreached(gap.site(), "declaration types that depend on omitted declarations")
     }
     let cycle_gap: ?CheckGap = report_cycles(units, first_type, mut types, mut diags)
     if cycle_gap != null && inventory->stop(cycle_gap, "dependent declaration and body checks") {

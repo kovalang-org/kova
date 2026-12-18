@@ -9,8 +9,8 @@
 //!
 //! Other steps of the pass write other columns of these rows, and are not
 //! here: the rules on the declarations' names (their spelling, a duplicate, a
-//! built-in's name, a type parameter's shadowing) and on fields' and
-//! variants' names; implementations and constraints apart from `std::Error`;
+//! built-in's name, a type parameter's shadowing) and on variants'
+//! names; implementations and constraints apart from `std::Error`;
 //! conditions; interfaces' functions; marks; and a constant's value and the
 //! rules on its type.
 
@@ -80,6 +80,7 @@ pub fn (d: mut Declared)->collect_types(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) !RowError {
+    d.collection_gap = null
     d.homes = List<Home>.new()
     for u in units {
         d.homes->push(Home.of(u.src))
@@ -261,69 +262,276 @@ pub fn (d: mut Declared)->collect_types(
     d.alias_sources = Map<u32, diag::Source>.new()
 
     // The fields, of a struct and of each variant of an enum.
+    var results = List<ResultField>.new()
     for j, a in at {
         let i: u32 = first + u32(j)
         let decl: ast::Decl = units[a.unit].file.decls[a.index]
-        let src: diag::Source = units[a.unit].src
-        let file = u32(a.unit)
-        let row: TypeRow = store.row(i)
-        if row.public {
-            for k in 0..<row.lists() {
-                for f in written_fields(decl, k) {
-                    let label: String = f.name.text(src)
-                    let variants: ?List<Variant> = row.variants
-                    let label_name: String
-                    let part: String
-                    if variants != null {
-                        label_name = row.own_name()
-                        part = "the field `${label}` of `${row.own_name()}.${variants[k - 1].name.text}`"
-                    } else if (
-                        f.public && !(row.exported && f.type_name.text(src).starts_with("c::"))
-                    ) {
-                        label_name = "${row.own_name()}.${label}"
-                        part = "its type"
-                    } else {
-                        continue
-                    }
-                    var e = Exposer{ name: own label_name, part: own part, .. }
-                    try e->written(f.type_name, file, units, d, store, mut diags)
-                }
-            }
-        }
+        let params: []ast::TypeParam
         match decl {
-            ast::Decl.Struct => {
-                let fields: List<Field> = struct_types(
-                    decl.value,
-                    src,
-                    file,
-                    scopes[j],
-                    mut d,
-                    mut store,
-                    mut diags,
-                )
-                var r: TypeRow = store.row(i).clone()
-                r.fields = own fields
-                store->edit(i, own r)
-            }
-            ast::Decl.Enum => {
-                let variants: List<Variant> = enum_types(
-                    decl.value,
-                    src,
-                    file,
-                    scopes[j],
-                    mut d,
-                    mut store,
-                    mut diags,
-                )
-                var r: TypeRow = store.row(i).clone()
-                r.variants = own variants
-                store->edit(i, own r)
-            }
-            _ => {}
+            ast::Decl.Struct => params = decl.value.params
+            ast::Decl.Enum => params = decl.value.params
+            _ => continue
         }
+        // Resolving a type can append instances and move the store's rows.
+        var row: TypeRow = store.row(i).clone()
+        let name: String = row.own_name()
+        for k in 0..<row.lists() {
+            let fields: []ast::Field = written_fields(decl, k)
+            if fields.len() == 0 {
+                continue
+            }
+            let owner: String
+            if row.variants != null {
+                owner = "${name}.${row.variants[k - 1].name.text}"
+            } else {
+                owner = name
+            }
+            let out: List<Field> = try d->resolve_fields(
+                units,
+                u32(a.unit),
+                i,
+                row,
+                owner,
+                fields,
+                params,
+                scopes[j],
+                mut store,
+                mut results,
+                mut diags,
+            )
+            if d.collection_gap != null {
+                return
+            }
+            if row.variants != null {
+                row.variants[k - 1].fields = own out
+            } else {
+                row.fields = own out
+            }
+        }
+        store->edit(i, own row)
     }
     store->fill_pending(first)
+    for result in results {
+        result.diagnose(units, store, mut diags)
+    }
     try store.prefix_status()
+}
+
+// zig: declarations.zig:checkFieldName
+fn check_field_name(src: diag::Source, field: ast::Name, diags: mut diag::DiagnosticList) {
+    let name: String = field.text(src)
+    if name == "error" {
+        diags->add(
+            src,
+            field.start,
+            "reserved-name",
+            "a field can't be named `error`: `x.error` is the error of a value or an error, `T!E`, and reads one way",
+            "rename it `cause`",
+        )
+    } else if checked::Type.from_name(name) != null {
+        diags->add(
+            src,
+            field.start,
+            "reserved-name",
+            "`${name}` is a type, so it can't name a field",
+            "choose another name",
+        )
+    } else if !ast::is_snake_case(name) {
+        diags->add(
+            src,
+            field.start,
+            "naming",
+            "the name of a field is lowercase `snake_case`, and `${name}` is not",
+            "rename it `${ast::to_snake_case(name)}`",
+        )
+    }
+}
+
+// zig: helpers.zig:namesC
+fn names_c(text: String) bool {
+    var from: usize = 0
+    for from < text.len() {
+        let hit: ?usize = text[from..].index_of("c::")
+        if hit == null {
+            break
+        }
+        let at: usize = from + hit
+        if at == 0 || !ident_byte(text[at - 1]) {
+            return true
+        }
+        from = at + 1
+    }
+    return false
+}
+
+// zig: interfaces.zig:resolveFields
+fn (d: mut Declared)->resolve_fields(
+    units: []Unit,
+    file: u32,
+    i: u32,
+    row: TypeRow,
+    owner: String,
+    fields: []ast::Field,
+    params: []ast::TypeParam,
+    scope: []Scoped,
+    store: mut TypeStore,
+    results: mut List<ResultField>,
+    diags: mut diag::DiagnosticList,
+) List<Field>!RowError {
+    let src: diag::Source = units[usize(file)].src
+    var out = List<Field>.new()
+    out->reserve(fields.len())
+    for k, f in fields {
+        let name: String = f.name.text(src)
+        let text: String = f.type_name.text(src)
+        check_field_name(src, f.name, mut diags)
+        for prev in fields[0..<k] {
+            if prev.name.text(src) == name {
+                diags->add(
+                    src,
+                    f.name.start,
+                    "duplicate-field",
+                    "`${owner}` already has a field `${name}`, on line ${src.line_col(prev.name.start).line}",
+                    "rename one of them, or remove one",
+                )
+                break
+            }
+        }
+        let variant: bool = row.variants != null
+        let c_name: bool = text.starts_with("c::")
+        let has_c: bool = names_c(text)
+        var reader = Written{ from: i, .. }
+        if row.public && (variant || f.public) && !(row.exported && c_name) {
+            let exposure: Exposer
+            if variant {
+                exposure = Exposer{
+                    name: row.own_name(),
+                    part: "the field `${name}` of `${owner}`",
+                    ..
+                }
+            } else {
+                exposure = Exposer{ name: "${owner}.${name}", part: "its type", .. }
+            }
+            if has_c {
+                reader.exposed = ForeignExposure{
+                    name: exposure.name.clone(),
+                    part: exposure.part.clone(),
+                    public: true,
+                    header: null,
+                    exported_module: d.files[usize(file)].exported_module,
+                }
+            }
+            var e: Exposer = own exposure
+            try e->written(f.type_name, file, units, d, store, mut diags)
+        }
+        let written = WrittenType{
+            text: text.clone(),
+            start: f.type_name.start,
+            at: TypeAt.Field,
+            file: file,
+        }
+        let t: checked::Type = reader->resolve_over(
+            written,
+            null,
+            src,
+            scope,
+            mut d,
+            mut store,
+            mut diags,
+        )
+        if reader.gap != null {
+            d.collection_gap = own reader.gap
+            return out
+        }
+        let mark: ?u32 = f.optional_indirect
+        if mark != null {
+            fix_optional_indirect(units, src, mark, f, t, row, params, store, mut diags)
+        }
+        var field = Field{
+            name: name.clone(),
+            start: f.name.start,
+            type: t,
+            public: f.public,
+            is_indirect: f.indirect_,
+            ..
+        }
+        if t.base().is_union() {
+            results->push(
+                ResultField{
+                    owner: i,
+                    file: file,
+                    at: written.start,
+                    indirect_: f.indirect_,
+                    result: t,
+                },
+            )
+            field.invalid_result = t
+            field.type = checked::ERR
+        }
+        if c_name {
+            field.c_name = Name{ text: text.clone(), start: written.start }
+        }
+        if has_c {
+            field.c_written = text.clone()
+        }
+        let value: ?ast::ExprRef = f.default
+        if value != null {
+            field.default = ObjectRef{ id: value.index }
+        }
+        let ii: ?u32 = store.iface_in(field.type)
+        if ii != null {
+            let iface: String = field_type_name(checked::Type.of_named(ii), src, units, store)
+            let bound: String
+            if iface == "std::Format" {
+                bound = "<W>"
+            } else {
+                bound = "<W: ${iface}>"
+            }
+            diags->add(
+                src,
+                written.start,
+                "interface-place",
+                "a field can't hold ${diag::an(text)}: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
+                "hold a value of the type that implements it; or make `${owner}` generic over it, as in `${name}: W` with `${bound}` after the struct's name",
+            )
+            field.type = checked::ERR
+        }
+        let target: ?TypeRow = store.at(field.type)
+        if f.indirect_ && target != null && target.param {
+            diags->add(
+                src,
+                written.start,
+                "indirect-type",
+                "`indirect` holds a field's value elsewhere, so that a struct or an enum can hold itself, and the type parameter `${text}` may be any type",
+                "remove `indirect`: `${name}: ${text}`; a generic type that holds itself marks the field of its own type, as in `next: indirect ${row.own_name()}<${store.args_text(row.args)}>`",
+            )
+            field.is_indirect = false
+        }
+        if (
+            f.indirect_
+            && field.type != checked::ERR
+            && target == null
+            && field.c_written != null
+            && !text.starts_with("?")
+        ) {
+            let shown: String
+            if !field.type.is_number() && store.pointee(field.type.base()) != null {
+                shown = "a C pointer"
+            } else {
+                shown = "`${field_type_name(field.type, src, units, store)}`"
+            }
+            diags->add(
+                src,
+                written.start,
+                "not-built",
+                "`indirect ${text}` is not built yet: `${text}` is ${shown} here, and `indirect` holds a struct or an enum",
+                "hold it in a struct of the package's, `struct Held { value: ${text} }`, and write `${name}: indirect Held`",
+            )
+            field.is_indirect = false
+        }
+        out->push(own field)
+    }
+    return out
 }
 
 // A row per type parameter of a declaration in `src`, the package's file

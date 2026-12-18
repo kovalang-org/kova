@@ -101,6 +101,7 @@ pub struct Written {
     spelling: ?EngineAliasSpelling = null,
     references: List<EngineAliasReference> = List<EngineAliasReference>.new(),
     names_c: bool = false,
+    exposed: ?ForeignExposure = null,
     from: ?u32 = null,
     used: Set<u32> = Set<u32>.new(),
     gap: ?CheckGap = null,
@@ -576,6 +577,15 @@ fn (w: mut Written)->named(
     return names->lookup_written(mut w, a, b, args, has_args, src, scope, mut store, mut diags)
 }
 
+// Unlike a body input, the declaration resolver holds the package header
+// across files. Only pass it to the C reader for a file that imports it.
+fn (names: Declared).bound_header(file: u32) ?ForeignHeader in names {
+    if names.files[usize(file)].c == null {
+        return null
+    }
+    return names.header
+}
+
 // zig: declarations.zig:resolveOver.Names.lookup
 pub fn (names: mut Declared)->lookup_written(
     w: mut Written,
@@ -627,7 +637,37 @@ pub fn (names: mut Declared)->lookup_written(
         return checked::ERR
     }
     if text.starts_with("c::") {
-        return w->unported(src, start, "zig:c_names.zig:written")
+        if usize(w.file) >= names.files.len() {
+            return w->unported(src, start, "zig:c_names.zig:written")
+        }
+        let file: FileScope = names.files[usize(w.file)]
+        if file.c != null && (names.header == null || names.header.number != file.c) {
+            return w->unported(src, start, "zig:c_names.zig:written")
+        }
+        var work = BodyWorkspace.new()
+        let t: checked::Type!BodyError = work->c_written(
+            src,
+            file,
+            SourceRef.File{ index: w.file },
+            names.bound_header(w.file),
+            ast::Name.span(start, start + u32(text.len())),
+            w.exposed,
+            mut store,
+            mut diags,
+        )
+        if t.error != null {
+            match t.error {
+                BodyError.PrefixDamage => store.bad_bucket = true
+                _ => {
+                    if work.refused.starts_with("zig:") {
+                        return w->unported(src, start, own work.refused)
+                    }
+                    return w->unported(src, start, "zig:c_names.zig:written")
+                }
+            }
+            return checked::ERR
+        }
+        return t
     }
     let candidate: ?u32!RowError = names.lookup(store.installed(), w.file, text)
     if candidate.error != null {

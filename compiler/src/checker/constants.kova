@@ -66,8 +66,7 @@ pub fn (c: Constants).find(name: String) ?u32 {
     return c.by_name.get(name)
 }
 
-// The constants `file` declares, each with the type written on its name
-// (see `constant_type`).
+// Collect names before resolving any initializer so forward reads have slots.
 fn Constants.of(file: ast::File, src: diag::Source, _: mut BodyInput) Constants {
     var out = Constants{ .. }
     for slot, d in file.decls {
@@ -108,7 +107,64 @@ pub fn (w: mut BodyWorkspace)->check_constants(
     diags: mut diag::DiagnosticList,
 ) List<String> {
     w.constants = Constants.of(file, src, mut input)
-    return w->check_prepared_constants(mut out, src, file, mut input, mut diags)
+    // A standalone body reads the frame checker's constants, including the
+    // source location of an empty container rather than a concrete call slot.
+    for row in mut w.constants.rows {
+        input->frame_constant_type(src, file.arena, mut row)
+    }
+    w.functions = input.functions.clone()
+    let mark: checked::BodyMark = out->mark()
+    w.file = out->intern(src.name)
+    w.in_constant = true
+    for k in 0..<w.constants.rows.len() {
+        if w.constants.rows[k].state != ConstState.Unchecked {
+            continue
+        }
+        w->reset()
+        w.constants.started->clear()
+        let first: usize = diags.items.len()
+        let checked: !BodyError = w->frame_constant(
+            mut out,
+            src,
+            file.arena,
+            mut input,
+            u32(k),
+            mut diags,
+        )
+        if checked.error != null {
+            // What the nest reported goes with it, and every constant it
+            // started is outside the slice.
+            w.frames->cut(0)
+            diags.items->keep_first(first)
+            for j in w.constants.started {
+                w.constants.rows[usize(j)].state = ConstState.Refused
+                w.constants.rows[usize(j)].why = w.refused.clone()
+            }
+            w.constants.stack->clear()
+        }
+    }
+    w.in_constant = false
+    w.functions = Map<String, u32>.new()
+    out->rollback(mark)
+    var refused = List<String>.new()
+    for row in w.constants.rows {
+        if row.state == ConstState.Refused {
+            refused->push("${src.spelling(row.name.spelling)}: ${row.why}")
+        }
+    }
+    return refused
+}
+
+fn (w: mut BodyWorkspace)->frame_constant(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    k: u32,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    try w->begin_constant(src, arena, input, k, mut diags)
+    try w->constant_frames(mut out, src, arena, mut input, mut diags)
 }
 
 fn (w: mut BodyWorkspace)->check_prepared_constants(
@@ -979,6 +1035,22 @@ fn (w: mut BodyWorkspace)->frame_constant_expr(
     diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
     w->push_constant_expr(arena, input, e, t)
+    let value: ?checked::ExprId = try w->constant_frames(mut out, src, arena, mut input, mut diags)
+    if value == null {
+        return BodyError.OutsideSlice
+    }
+    return value
+}
+
+// A complete declaration consumes its value in ConstEnd. An initializer
+// evaluated on its own returns the expression to the declaration checker.
+fn (w: mut BodyWorkspace)->constant_frames(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
     var value: ?checked::ExprId = null
     for w.frames.len() != 0 {
         let frame: CheckFrame = w.frames->pop(0)
@@ -1017,9 +1089,6 @@ fn (w: mut BodyWorkspace)->frame_constant_expr(
             }
             _ => value = try w->start(mut out, src, arena, mut input, frame, mut diags)
         }
-    }
-    if value == null {
-        return BodyError.OutsideSlice
     }
     return value
 }
