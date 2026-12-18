@@ -384,11 +384,114 @@ pub fn (c: mut Engine)->engine_value_of_run(
 
 // zig: floats.zig:value
 pub fn (c: mut Engine)->engine_floats_value(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: mut EngineWidths,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    widths: mut EngineWidths,
 ) ?EngineFloatValue!BodyError {
-    return c->unported("zig:floats.zig:value")
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(
+            EngineTurn.FloatValue{ e: e, v: v, widths: widths },
+        )
+        let reply: ?EngineFloatAnswer = answer.float_value
+        if reply == null {
+            panic("expected a float value answer")
+        }
+        widths.* = reply.widths
+        return reply.value
+    }
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    let row: checked::Expr = c.out.expr(v)
+    match k {
+        ast::ExprKind.Int => {
+            if k.c == null {
+                return try c->engine_known(v, mut widths)
+            }
+        }
+        ast::ExprKind.Float => {
+            if k.c == null {
+                return try c->engine_known(v, mut widths)
+            }
+        }
+        ast::ExprKind.Name, ast::ExprKind.PathCall => {
+            if (try c->engine_const_of(x)) != null {
+                return try c->engine_known(v, mut widths)
+            }
+        }
+        ast::ExprKind.Field => {
+            let object: ast::ExprKind = c.file.arena.expr(k.object).kind
+            match object {
+                ast::ExprKind.Name => {
+                    if checked::Type.from_name(c.src.spelling(object.text)) != null {
+                        return try c->engine_known(v, mut widths)
+                    }
+                    match row.kind {
+                        checked::ExprKind.TypeConstant => return try c->engine_known(v, mut widths)
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast::ExprKind.Unary => {
+            if k.op == ast::UnaryOp.Neg {
+                match row.kind {
+                    checked::ExprKind.Neg => {
+                        let operand: ?EngineFloatValue = try c->engine_floats_value(
+                            k.operand,
+                            row.kind.operand,
+                            mut widths,
+                        )
+                        if operand == null {
+                            return null
+                        }
+                        match operand {
+                            EngineFloatValue.Float => {
+                                return EngineFloatValue.Float{ value: -operand.value }
+                            }
+                            EngineFloatValue.Int => {
+                                let negated: Exact = -operand.value
+                                let bits: checked::Int128 = negated.bits()
+                                let high: u64 = 0 -% u64(negated.negative)
+                                let n = EngineI256{ limbs: [bits.low, bits.high, high, high] }
+                                return try c->engine_floats_fits(n, row.type)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ast::ExprKind.Binary => {
+            match row.kind {
+                checked::ExprKind.Binary => return try c->engine_value_of_run(x, v, mut widths)
+                _ => {}
+            }
+        }
+        ast::ExprKind.Call => {
+            if try c.engine_is_operation(x) {
+                let arg: ast::ExprRef = c.file.arena.operands.get(k.args)[0]
+                match row.kind {
+                    checked::ExprKind.Convert => {
+                        let operand: ?EngineFloatValue = try c->engine_floats_value(
+                            arg,
+                            row.kind.operand,
+                            mut widths,
+                        )
+                        if operand == null {
+                            return null
+                        }
+                        let t: checked::Type = try c.engine_widths_resolve(mut widths, row.type)
+                        return try c->engine_convert(operand, t)
+                    }
+                    // The conversion's literal already has its type.
+                    _ => return try c->engine_floats_value(arg, v, mut widths)
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 // zig: floats.zig:known
