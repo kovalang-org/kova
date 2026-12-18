@@ -202,7 +202,10 @@ pub fn (c: mut Engine)->engine_append_local(local: EngineLocal) !BodyError {
 
 // zig: checker.zig:freshCpu
 pub fn (c: mut Engine)->engine_fresh_cpu() String!BodyError {
-    return c->unported("zig:checker.zig:freshCpu")
+    if try c->engine_name_free("cpu", checked::Run<checked::Text>{ .. }) {
+        return "cpu"
+    }
+    return try c->engine_fresh_named("cpu_work")
 }
 
 // zig: checker.zig:noteComputeUse
@@ -267,8 +270,30 @@ pub fn (c: mut Engine)->engine_report(
 }
 
 // zig: checker.zig:requiredMethod
-pub fn (c: mut Engine)->engine_required_method(_: checked::Type, _: ast::Name) ?u32!BodyError {
-    return c->unported("zig:checker.zig:requiredMethod")
+pub fn (c: mut Engine)->engine_required_method(t: checked::Type, name: ast::Name) ?u32!BodyError {
+    let text: String = name.text(c.src).clone()
+    let s: ?u32 = t.named_index()
+    let found: ?u32
+    if s != null {
+        found = try c->engine_find_attached(s, text)
+    } else {
+        found = try c->engine_find_builtin(t, text)
+    }
+    if found == null {
+        let label: String = "${c.engine_tn(t)}.${text}"
+        c->engine_missing_builtin(name.start, label)
+    }
+    return found
+}
+
+// zig: checker.zig:missingBuiltin
+fn (c: mut Engine)->engine_missing_builtin(at: u32, name: String) {
+    c->engine_report(
+        at,
+        "missing-builtin",
+        "`std` is missing `${name}`, which this compiler requires",
+        "restore the declaration in `std` or use the standard library that comes with this compiler",
+    )
 }
 
 // zig: checker.zig:warn
@@ -1175,8 +1200,29 @@ pub fn (c: mut Engine)->engine_unknown_name(_: u32, _: String, _: String) !BodyE
 }
 
 // zig: checker.zig:block
-pub fn (c: mut Engine)->engine_block(_: ast::Block) checked::Run<checked::Stmt>!BodyError {
-    return c->unported("zig:checker.zig:block")
+pub fn (c: mut Engine)->engine_block(b: ast::Block) checked::Run<checked::Stmt>!BodyError {
+    let scope: usize = c.rows.locals.rows.len()
+    let outer: usize = c.ctx.block_start
+    c.ctx.block_start = scope
+    let result: checked::Run<checked::Stmt>!BodyError = c->engine_block_scoped(b, scope)
+    c.ctx.block_start = outer
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_block_scoped(
+    b: ast::Block,
+    scope: usize,
+) checked::Run<checked::Stmt>!BodyError {
+    let notes: usize = c.rows.notes.rows.len()
+    var out = List<checked::Stmt>.new()
+    try c->engine_statements(b.stmts, mut out)
+    try c->engine_unfinished(scope, b.end, EngineWriterExit.End)
+    try c->engine_close_scope(scope)
+    c.rows.notes.rows->keep_first(notes)
+    return c.out->add_stmts(out)
 }
 
 // zig: checker.zig:statements
@@ -1625,9 +1671,22 @@ pub fn (c: mut Engine)->engine_bind_type_spelling(t: ?ast::Name, start: u32) !Bo
     }
 }
 
-// Record overload of checker.zig:named.
-pub fn (c: mut Engine)->engine_record_named(_: EngineRecordKey) String!BodyError {
-    return c->unported("zig:checker.zig:named")
+// zig: checker.zig:named
+// Record overload.
+pub fn (c: mut Engine)->engine_record_named(r: EngineRecordKey) String!BodyError {
+    if c.input.types->demand(r.index) == null {
+        return BodyError.PrefixDamage
+    }
+    let of: String = try c.engine_type_named_text(r.index)
+    let v: ?u32 = r.variant
+    if v == null {
+        return of
+    }
+    let variants: ?List<Variant> = c.input.types.row(r.index).variants
+    if variants == null || usize(v) >= variants.len() {
+        return BodyError.PrefixDamage
+    }
+    return "${of}.${variants[usize(v)].name.text}"
 }
 
 // zig: checker.zig:runtimeBody
