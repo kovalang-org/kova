@@ -1,0 +1,682 @@
+//! An inbound C call has two prototypes. The C entry owns the conversions
+//! from its public lanes to the private body, including NULL checks.
+
+import std::math
+import kova_selfhost::checked
+
+pub struct InboundEntry {
+    pub function: u32,
+    pub shape: u32,
+    recipe: u32,
+}
+
+struct InboundRecipe {
+    operands: List<ForeignOperand> = List<ForeignOperand>.new(),
+    params: List<InboundParam> = List<InboundParam>.new(),
+    result: checked::ExportRet,
+    private_result: checked::ValueType,
+    io: ?checked::ValueType = null,
+}
+
+struct InboundParam {
+    convert: InboundConversion,
+    null_fail: ?InboundFail = null,
+}
+
+enum InboundConversion {
+    Value {
+        c: Lane,
+        private: Lane,
+    },
+    Address,
+    Nullable {
+        formal: checked::ValueType,
+    },
+    Run {
+        formal: checked::ValueType,
+    },
+    Record,
+    Handle {
+        formal: checked::ValueType,
+        take: bool,
+    },
+}
+
+struct InboundFail {
+    site: checked::Loc,
+    message: String,
+}
+
+// zig: c_entry.zig:lanes
+fn (param: InboundParam).lanes() usize {
+    match param.convert {
+        InboundConversion.Run => return 2
+        _ => return 1
+    }
+}
+
+// zig: c_entry.zig:recipe
+fn (p: mut Plan)->inbound_recipe(
+    m: checked::Module,
+    f: checked::Function,
+    private: Shape,
+    result_home: bool,
+) ?InboundRecipe!PlanFault {
+    let decl: ?checked::Export = f.exported
+    if decl == null {
+        return null
+    }
+    let body: checked::Body = m.bodies.body(f.body)
+    let facts_id: ?checked::FactsId = body.facts
+    if facts_id == null {
+        return null
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(facts_id)
+    let sig: checked::Signature = rows.template(facts.template).signature
+    let start: u32 = sig.formals.start
+    var hidden: u32 = 0
+    if result_home {
+        hidden += 1
+    }
+    var count: u32 = decl.params.count + hidden
+    if decl.io {
+        count += 1
+    }
+    if count != private.params.count || (decl.ret != checked::ExportRet.Value && !result_home) {
+        return null
+    }
+    let result = checked::ValueType{ source: f.ret ?? checked::VOID, mode: sig.result.mode }
+    var r = InboundRecipe{ result: decl.ret, private_result: result, .. }
+    for i, param in m.export_param_run(decl.params) {
+        let lane: Lane = p.shapes.param_lanes(private)[usize(hidden) + i]
+        let formal: checked::ValueType = binding_type(
+            rows,
+            facts,
+            checked::BindingId{ index: start + u32(i) },
+        )
+        let convert: InboundConversion
+        var failure: ?InboundFail = null
+        match param.kind {
+            checked::ExportKind.Value => {
+                let scalar: ?Lane = try p.entry_lane(m, formal)
+                if scalar != null {
+                    if scalar != lane {
+                        return null
+                    }
+                    convert = InboundConversion.Value{ c: scalar, private: scalar }
+                } else {
+                    let record: ?ValueLayout = try p.value_layout(
+                        m,
+                        checked::ValueType{ source: formal.source, .. },
+                    )
+                    let layout: ?ValueLayout = try p.value_layout(m, formal)
+                    if (
+                        record == null
+                        || layout == null
+                        || !record.is_home()
+                        || (!layout.is_home() && layout != ValueLayout.Address)
+                        || try p->record_value(m, formal.source) == null
+                    ) {
+                        return null
+                    }
+                    convert = InboundConversion.Record
+                }
+            }
+            checked::ExportKind.Pointer => {
+                convert = InboundConversion.Address
+                failure = try p.inbound_fail(m, f, param, u32(i))
+            }
+            checked::ExportKind.Raw => {
+                if param.optional {
+                    let passing: ?PointerHold = try p.c_pointer(m, formal)
+                    if passing == null {
+                        return null
+                    }
+                    match passing {
+                        PointerHold.Lane => convert = InboundConversion.Address
+                        PointerHold.Home => convert = InboundConversion.Nullable{ formal: formal }
+                    }
+                } else {
+                    convert = InboundConversion.Address
+                    failure = try p.inbound_fail(m, f, param, u32(i))
+                }
+            }
+            checked::ExportKind.Handle => {
+                let take: bool = param.mode == checked::ParamMode.Own
+                let layout: ?ValueLayout = try p.value_layout(m, formal)
+                if param.optional && layout == null {
+                    return null
+                }
+                if param.optional && layout == ValueLayout.NullableAddress {
+                    convert = InboundConversion.Address
+                } else if param.optional || take {
+                    if layout == null || !layout.is_home() {
+                        return null
+                    }
+                    convert = InboundConversion.Handle{ formal: formal, take: take }
+                } else {
+                    convert = InboundConversion.Address
+                }
+                if !param.optional {
+                    failure = try p.inbound_fail(m, f, param, u32(i))
+                }
+            }
+            checked::ExportKind.String, checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
+                let run: ?RunLayout = try p.run_layout(m, formal)
+                if (
+                    run == null
+                    || run.inline_count != null
+                    || (formal.source == checked::STRING && formal.mode == checked::Mode.Value)
+                ) {
+                    return null
+                }
+                convert = InboundConversion.Run{ formal: formal }
+                failure = try p.inbound_fail(m, f, param, u32(i))
+            }
+        }
+        match convert {
+            InboundConversion.Value => r.operands->push(ForeignOperand.Scalar{ lane: convert.c })
+            _ => {
+                if lane != Lane.Ptr {
+                    return null
+                }
+                match convert {
+                    InboundConversion.Record => {
+                        r.operands->push(ForeignOperand.Record{ source: formal.source })
+                    }
+                    InboundConversion.Run => {
+                        r.operands->append([
+                            ForeignOperand.Scalar{ lane: Lane.Ptr },
+                            ForeignOperand.Scalar{ lane: WORD },
+                        ])
+                    }
+                    _ => r.operands->push(ForeignOperand.Scalar{ lane: Lane.Ptr })
+                }
+            }
+        }
+        r.params->push(InboundParam{ convert: convert, null_fail: own failure })
+    }
+    if decl.io {
+        let real: checked::ValueType = binding_type(
+            rows,
+            facts,
+            checked::BindingId{ index: start + decl.params.count },
+        )
+        if try p.value_layout(m, real) == null {
+            return null
+        }
+        r.io = real
+    }
+    return r
+}
+
+// A callback gets a fresh recipe; no other entry observes the chosen signedness.
+// zig: c_entry.zig:adopt
+fn (r: mut InboundRecipe)->adopt(shapes: Prototypes, c: Shape) bool {
+    let lanes: []Lane = shapes.param_lanes(c)
+    var lane: usize = 0
+    var records: usize = 0
+    for i in 0..<r.params.len() {
+        let convert: InboundConversion = r.params[i].convert
+        match convert {
+            InboundConversion.Record => {
+                if shapes.record_at(c, lane) == null {
+                    return false
+                }
+                records += 1
+                lane += 1
+                continue
+            }
+            _ => {}
+        }
+        let n: usize = r.params[i].lanes()
+        if lane + n > lanes.len() || shapes.record_at(c, lane) != null {
+            return false
+        }
+        match convert {
+            InboundConversion.Value => {
+                let actual: Lane = lanes[lane]
+                if !same_c_lane(actual, convert.private) {
+                    return false
+                }
+                r.params[i].convert = InboundConversion.Value{ c: actual, private: convert.private }
+                r.operands[lane] = ForeignOperand.Scalar{ lane: actual }
+            }
+            _ => {
+                for j in lane..<(lane + n) {
+                    let operand: ForeignOperand = r.operands[j]
+                    match operand {
+                        ForeignOperand.Scalar => {
+                            if operand.lane != lanes[j] {
+                                return false
+                            }
+                        }
+                        ForeignOperand.Record => return false
+                    }
+                }
+            }
+        }
+        lane += n
+    }
+    var declared: usize = 0
+    for i in 0..<lanes.len() {
+        if shapes.record_at(c, i) != null {
+            declared += 1
+        }
+    }
+    return lane == lanes.len() && records == declared
+}
+
+// zig: c_type_spelling.zig:typeName
+fn (p: Plan).c_type_name(m: checked::Module, t: checked::Type) String!PlanFault {
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return checked::BUILTIN_NAMES[usize(t.word())].clone()
+    }
+    let row: checked::TypeDecl = try p.type_row(m, i)
+    let name = String.over(m.text(row.name))
+    let sep: ?usize = name.last_index_of("::")
+    if sep != null {
+        return name[(sep + 2)..].clone()
+    }
+    return name.clone()
+}
+
+// zig: c_type_spelling.zig:rawTypeName
+fn (p: Plan).raw_type_name(m: checked::Module, t: checked::Type) String!PlanFault {
+    let to: ?checked::Type = try p.pointee(m, checked::ValueType{ source: t, .. })
+    if to == null {
+        return p.bad()
+    }
+    let k: ?u32 = to.named_index()
+    if k != null {
+        let decl: checked::TypeDecl = try p.type_row(m, k)
+        if decl.c_signature != null {
+            return String.over(m.text(decl.name)).clone()
+        }
+    }
+    if to == checked::VOID {
+        return "AnyPtr"
+    }
+    let pointer: ?checked::Type = try p.pointee(m, checked::ValueType{ source: to, .. })
+    var typedef: bool = false
+    let inner: String
+    if pointer != null {
+        let index: ?u32 = pointer.named_index()
+        if index != null {
+            let decl: checked::TypeDecl = try p.type_row(m, index)
+            typedef = decl.c_signature != null && decl.export_fn == null
+        }
+        inner = try p.raw_type_name(m, to)
+    } else {
+        inner = try p.c_type_name(m, to)
+    }
+    if to.is_optional() && !typedef {
+        return "Ptr<?${inner}>"
+    }
+    return "Ptr<${inner}>"
+}
+
+// zig: c_entry.zig:fail
+fn (p: Plan).inbound_fail(
+    m: checked::Module,
+    f: checked::Function,
+    param: checked::ExportParam,
+    i: u32,
+) InboundFail!PlanFault {
+    let local: checked::Local = m.bodies.local(m.bodies.body(f.body), i)
+    let name = String.over(m.text(local.name))
+    let named: bool = name.len() != 0 && name != "_"
+    let said: String
+    if named {
+        said = "`${name}`"
+    } else {
+        said = "parameter ${i + 1}"
+    }
+    let function = String.over(m.text(f.name))
+    let message: String
+    match param.kind {
+        checked::ExportKind.String, checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
+            let kind: String
+            if param.kind == checked::ExportKind.String {
+                kind = "String"
+            } else {
+                let item: String = try p.c_type_name(m, param.item)
+                if param.kind == checked::ExportKind.MutSlice {
+                    kind = "mut []${item}"
+                } else {
+                    kind = "[]${item}"
+                }
+            }
+            let length: String
+            if named {
+                length = "a length `${name}_len`"
+            } else {
+                length = "its length"
+            }
+            message = "NULL for ${said} and ${length} other than 0, where `${function}` takes a `${kind}`"
+        }
+        _ => {
+            let ty: String
+            let left: String
+            if param.kind == checked::ExportKind.Raw {
+                ty = try p.raw_type_name(m, local.type)
+                if ty.starts_with("export") || ty.starts_with("AnyPtr") {
+                    left = "an `"
+                } else {
+                    left = "a `"
+                }
+            } else {
+                ty = try p.c_type_name(m, local.type)
+                if param.kind == checked::ExportKind.Pointer {
+                    left = "a `mut "
+                } else {
+                    match param.mode {
+                        checked::ParamMode.Borrow => left = "a `"
+                        checked::ParamMode.Mut => left = "a `mut "
+                        checked::ParamMode.Own => left = "an `own "
+                    }
+                }
+            }
+            message = "NULL for ${said}, where `${function}` takes ${left}${ty}`"
+        }
+    }
+    return InboundFail{ site: param.at, message: own message }
+}
+
+// zig: c_entry.zig:arguments
+fn (w: mut BodyLowering)->inbound_arguments(
+    m: checked::Module,
+    r: InboundRecipe,
+    args: mut List<ValueId>,
+) !LowerFault {
+    var lane: u32 = 0
+    for param in r.params {
+        let input: ValueId = entry_input(lane)
+        let failure: ?InboundFail = param.null_fail
+        if failure != null {
+            let nil: ValueId = w.graph->null_address()
+            let missing: ValueId = w.graph->compare(Comparison.Eq, input, nil)
+            let bad: BlockId = w.graph->block([])
+            let good: BlockId = w.graph->block([])
+            if param.lanes() == 2 {
+                // A null base is valid for an empty run.
+                let counted: BlockId = w.graph->block([])
+                w.graph->end(Term.Branch{ cond: missing, yes: counted, no: good })
+                w.graph->begin(counted)
+                let zero: ValueId = w.graph->constant(WORD, 0)
+                let nonempty: ValueId = w.graph->compare(Comparison.Ne, entry_input(lane + 1), zero)
+                w.graph->end(Term.Branch{ cond: nonempty, yes: bad, no: good })
+            } else {
+                w.graph->end(Term.Branch{ cond: missing, yes: bad, no: good })
+            }
+            w.graph->begin(bad)
+            let site: SiteId = w->site(m.bodies, failure.site)
+            let reason = PanicReason.Message{ text: w.payloads->add_data(failure.message) }
+            let payload: PanicId = w.payloads->add_panic(PanicRow{ site: site, reason: reason })
+            w.graph->end(Term.Panic{ payload: payload })
+            w.graph->begin(good)
+        }
+        let convert: InboundConversion = param.convert
+        match convert {
+            InboundConversion.Value => {
+                if convert.c == convert.private {
+                    args->push(input)
+                } else {
+                    args->push(w.graph->emit(convert.private, Op.Convert{ value: input }))
+                }
+            }
+            InboundConversion.Address, InboundConversion.Record => args->push(input)
+            InboundConversion.Nullable => {
+                let v: Repr = try w->from_c_pointer(m, convert.formal, input)
+                args->push(try v.inbound_address())
+            }
+            InboundConversion.Run => {
+                let ty: checked::ValueType = convert.formal
+                let run: ?RunLayout = w.types->lower_run(m, ty.source, ty.mode)
+                if run == null {
+                    return LowerFault.BadPlan
+                }
+                let view: Repr = try w->descriptor_view(
+                    m,
+                    recipe_plan(),
+                    ty,
+                    run,
+                    input,
+                    entry_input(lane + 1),
+                )
+                args->push(try view.inbound_address())
+            }
+            InboundConversion.Handle => {
+                args->push(try w->handle_argument(m, convert.formal, convert.take, input))
+            }
+        }
+        lane += u32(param.lanes())
+    }
+}
+
+fn (v: Repr).inbound_address() ValueId!LowerFault {
+    let address: ?ValueId = v.address()
+    if address == null {
+        return LowerFault.BadPlan
+    }
+    return address
+}
+
+fn (w: mut BodyLowering)->inbound_layout(
+    m: checked::Module,
+    ty: checked::ValueType,
+) Layout!LowerFault {
+    let layout: ?Layout = w.types->layout(m, ty.source, ty.mode)
+    if layout == null {
+        return LowerFault.BadPlan
+    }
+    return layout
+}
+
+// zig: c_entry.zig:handleArgument
+fn (w: mut BodyLowering)->handle_argument(
+    m: checked::Module,
+    formal: checked::ValueType,
+    take: bool,
+    box: ValueId,
+) ValueId!LowerFault {
+    let shape: ValueShape!PlanFault = w.types.plan.value_shape(m, formal)
+    if shape.error != null {
+        return LowerFault.BadPlan
+    }
+    let payload: checked::ValueType
+    match shape {
+        ValueShape.Optional => payload = shape.payload
+        _ => {
+            let stored = checked::ValueType{ source: formal.source, .. }
+            let value: Repr = try w->read_stored(m, recipe_plan(), formal, stored, box)
+            w.graph->free(mut w.payloads, box)
+            return try value.inbound_address()
+        }
+    }
+    let extent: Extent = (try w->inbound_layout(m, formal)).extent()
+    let home: ValueId = w.graph->storage(extent.size, extent.alignment)
+    w->zero_bytes(home, extent)
+    let yes: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    let nil: ValueId = w.graph->null_address()
+    let present: ValueId = w.graph->compare(Comparison.Ne, box, nil)
+    w.graph->end(Term.Branch{ cond: present, yes: yes, no: done })
+    w.graph->begin(yes)
+    let layout: Layout = try w->inbound_layout(m, payload)
+    let stored = checked::ValueType{ source: payload.source, .. }
+    let value: Repr = try w->read_stored(m, recipe_plan(), payload, stored, box)
+    try w->install(m, payload, layout, home, value)
+    let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
+    if niche.error != null {
+        return LowerFault.BadPlan
+    }
+    if niche == Niche.None {
+        let tag: ValueId = w->item_address(home, layout.extent().size)
+        w->write(tag, w.graph->constant(Lane.Bool, 1))
+    }
+    if take {
+        w.graph->free(mut w.payloads, box)
+    }
+    w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+    w.graph->begin(done)
+    return home
+}
+
+// zig: roots.zig:realIo
+fn (w: mut BodyLowering)->real_io(m: checked::Module, ty: checked::ValueType) ValueId!LowerFault {
+    let layout: Layout = try w->inbound_layout(m, ty)
+    let stored: Layout
+    match layout {
+        Layout.Address => {
+            stored = try w->inbound_layout(m, checked::ValueType{ source: layout.stored, .. })
+        }
+        _ => stored = layout
+    }
+    let extent: Extent = stored.extent()
+    let addr: ValueId = w.graph->storage(extent.size, extent.alignment)
+    if layout.is_address() {
+        w.graph->expose(addr)
+    }
+    w->zero_bytes(addr, extent)
+    return addr
+}
+
+// zig: build.zig:exportSite
+fn (p: Plan).export_site(m: checked::Module, slot: u32) checked::Loc!LowerFault {
+    let f: checked::Function!PlanFault = p.function_row(m, slot)
+    if f.error != null {
+        return LowerFault.BadPlan
+    }
+    let decl: ?checked::Export = f.exported
+    if decl == null {
+        return LowerFault.BadPlan
+    }
+    return checked::Loc{ file: decl.at.file, line: decl.at.line, col: decl.at.col, .. }
+}
+
+// zig: build.zig:box
+fn (w: mut BodyLowering)->inbound_box(extent: Extent, at: ValueId) ValueId!LowerFault {
+    let nil: ValueId = w.graph->null_address()
+    let one: ValueId = w.graph->constant(WORD, 1)
+    let item = Extent{ size: math::max(extent.size, 1), alignment: extent.alignment }
+    return try w->resize_items(nil, one, item, at)
+}
+
+// zig: build.zig:adapter
+pub fn (w: mut BodyLowering)->adapter(
+    m: checked::Module,
+    p: Plan,
+    entry: InboundEntry,
+) !LowerFault {
+    w->clear_job()
+    let shape: Shape = p.shapes.shape(entry.shape)
+    w.graph->start(p.shapes.param_lanes(shape))
+    w.graph.sanitizer = sanitizer_from_tag(p.settings.sanitizer)
+    w.graph.checked = p.settings.checks
+    let target: ?u32 = p.c_callee(entry.function)
+    if target == null {
+        return LowerFault.BadPlan
+    }
+    let spec: PlanEntry = p.entries[usize(target)]
+    let id: ?u32 = spec.shape
+    if id == null {
+        return LowerFault.BadPlan
+    }
+    let private: Shape = p.shapes.shape(id)
+    let r: InboundRecipe = p.foreign.inbound[usize(entry.recipe)]
+    let loc: checked::Loc = try p.export_site(m, entry.function)
+    let site: SiteId = w->site(m.bodies, loc)
+    let at: ?ValueId
+    if r.result != checked::ExportRet.Value {
+        let path = String.over(m.text(loc.file))
+        let text: String = "${path}:${loc.line}:${loc.col}"
+        at = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: w.payloads->add_data(text) })
+    } else {
+        at = null
+    }
+    var args = List<ValueId>.new()
+    let home: ?ValueId
+    if spec.result_home {
+        let extent: Extent = (try w->inbound_layout(m, r.private_result)).extent()
+        if r.result == checked::ExportRet.Handle {
+            if at == null {
+                return LowerFault.BadPlan
+            }
+            home = try w->inbound_box(extent, at)
+        } else {
+            home = w.graph->storage(u32(align_to(u64(extent.size), 8)), extent.alignment)
+        }
+        args->push(home)
+    } else {
+        home = null
+    }
+    try w->inbound_arguments(m, r, mut args)
+    let world: ?checked::ValueType = r.io
+    if world != null {
+        args->push(try w->real_io(m, world))
+    }
+    let reentry: ?ValueId = w->runtime_value(Lane.Bool, runtime("c_enter"), [])
+    if reentry == null {
+        return LowerFault.BadPlan
+    }
+    let values: Run<ValueId> = w.payloads->add_values(args[0..])
+    let call: CallId = w.payloads->add_call(CallRow{ callee: target, args: values, site: site, .. })
+    let op = Op.Call{ call: call }
+    let result: ?Lane = private.result
+    let value: ?ValueId
+    if home == null && result != null {
+        value = w.graph->emit(result, op)
+    } else {
+        w.graph->effect(op)
+        value = null
+    }
+    w->runtime_value(null, runtime("c_leave"), [reentry])
+    let sig = Signature{ inputs: shape.params.count, result: shape.result }
+    match r.result {
+        checked::ExportRet.Value => {}
+        checked::ExportRet.Handle => return try w->finish_recipe(sig, home)
+        checked::ExportRet.Optional => {
+            if home == null || at == null {
+                return LowerFault.BadPlan
+            }
+            let ty: checked::ValueType = r.private_result
+            let result_shape: ValueShape!PlanFault = p.value_shape(m, ty)
+            if result_shape.error != null {
+                return LowerFault.BadPlan
+            }
+            let payload: checked::ValueType
+            match result_shape {
+                ValueShape.Optional => payload = result_shape.payload
+                _ => return LowerFault.BadPlan
+            }
+            let yes: BlockId = w.graph->block([])
+            let no: BlockId = w.graph->block([])
+            let repr = Repr.Object{ address: home, reusable: false, snapshot: false }
+            let present: ValueId = try w->optional_present(m, ty.source, ty.mode, repr)
+            w.graph->end(Term.Branch{ cond: present, yes: yes, no: no })
+            w.graph->begin(no)
+            let nil: ValueId = w.graph->null_address()
+            w.graph->end(Term.Ret{ value: nil })
+            w.graph->begin(yes)
+            let extent: Extent = (try w->inbound_layout(m, payload)).extent()
+            let boxed: ValueId = try w->inbound_box(extent, at)
+            w->copy_bytes(boxed, home, extent)
+            return try w->finish_recipe(sig, boxed)
+        }
+    }
+    if home != null {
+        return try w->finish_recipe(sig, home)
+    }
+    if value != null && shape.result != result {
+        let lane: ?Lane = shape.result
+        if lane == null {
+            return LowerFault.BadPlan
+        }
+        let converted: ValueId = w.graph->emit(lane, Op.Convert{ value: value })
+        return try w->finish_recipe(sig, converted)
+    }
+    try w->finish_recipe(sig, value)
+}

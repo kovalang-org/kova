@@ -27,6 +27,7 @@ pub struct ForeignCallbackPlan {
     function: u32,
     pub forward: ?u32 = null,
     pub shape: u32,
+    pub entry: ?InboundEntry = null,
 }
 
 struct ForeignPlans {
@@ -35,6 +36,9 @@ struct ForeignPlans {
     declarations: List<ForeignImportPlan> = List<ForeignImportPlan>.new(),
     imports: List<u32> = List<u32>.new(),
     exports: List<u32> = List<u32>.new(),
+    inbound: List<InboundRecipe> = List<InboundRecipe>.new(),
+    public_entries: List<InboundEntry> = List<InboundEntry>.new(),
+    unresolved: List<PlanGap> = List<PlanGap>.new(),
     callbacks: List<ForeignCallbackPlan> = List<ForeignCallbackPlan>.new(),
     addresses: Map<String, ForeignAddress> = Map<String, ForeignAddress>.new(),
     bridges: Map<String, ForeignBridge> = Map<String, ForeignBridge>.new(),
@@ -50,6 +54,9 @@ fn (f: mut ForeignPlans)->clear() {
     f.declarations->clear()
     f.imports->clear()
     f.exports->clear()
+    f.inbound->clear()
+    f.public_entries->clear()
+    f.unresolved->clear()
     f.callbacks->clear()
     f.addresses->clear()
     f.callback_targets->clear()
@@ -463,6 +470,9 @@ pub enum ForeignProblem implements std::Equality {
     Disputed,
     Adapter,
     Callback,
+    MissingTarget,
+    ExportSignature,
+    CallbackSignature,
     Pointer,
 }
 
@@ -475,6 +485,9 @@ pub fn (problem: ForeignProblem).text() String {
         ForeignProblem.Disputed => return "C record its compilers pass differently"
         ForeignProblem.Adapter => return "C import adapter"
         ForeignProblem.Callback => return "C callback prototype"
+        ForeignProblem.MissingTarget => return "C function address has no checked target"
+        ForeignProblem.ExportSignature => return "C export signature"
+        ForeignProblem.CallbackSignature => return "C callback signature"
         ForeignProblem.Pointer => return "c_pointer_call"
     }
 }
@@ -493,6 +506,7 @@ fn (p: mut Plan)->foreign_gap(
             problem: reason,
             record: record,
             returned: record != null && record == result,
+            passed: null,
         },
     )
 }
@@ -505,11 +519,27 @@ fn (p: mut Plan)->c_gap(
     reason: ForeignProblem,
     typed: ForeignTypes,
 ) !PlanFault {
+    p->gap(s, site, try p.c_reason(m, reason, typed, null))
+}
+
+fn (p: Plan).c_reason(
+    m: checked::Module,
+    reason: ForeignProblem,
+    typed: ForeignTypes,
+    passed: ?u32,
+) GapReason!PlanFault {
     let record: ?checked::Type = try p.disputed(m, typed)
+    let problem: ForeignProblem
     if record != null {
-        p->foreign_gap(s, site, ForeignProblem.Disputed, record, typed.result)
+        problem = ForeignProblem.Disputed
     } else {
-        p->foreign_gap(s, site, reason, null, null)
+        problem = reason
+    }
+    return GapReason.Foreign{
+        problem: problem,
+        record: record,
+        returned: record != null && record == typed.result,
+        passed: passed,
     }
 }
 
@@ -614,8 +644,7 @@ fn (p: mut Plan)->import_adapter(
     sig: checked::ExportFn,
 ) !PlanFault {
     let key = String.over(m.text(bridge))
-    p.foreign.recipes += 1
-    p.discovery->push("C bridge:${key}")
+    p->c_discovery("C bridge:${key}")
     let found: ?ForeignBridge = p.foreign.bridges.get(key).clone()
     if found == null {
         p->foreign_gap(s, site, ForeignProblem.Adapter, null, null)
@@ -674,15 +703,13 @@ fn (p: mut Plan)->import_adapter(
     if proto == null || !p.shapes.same_lanes(p.shapes.shape(proto), p.shapes.shape(shape)) {
         return try p->c_gap(m, s, site, ForeignProblem.Callback, typed)
     }
-    p.foreign.addresses->put(
-        String.over(m.text(symbol)).clone(),
-        ForeignAddress.Entry{ ordinal: u32(p.foreign.callbacks.len()) },
-    )
-    p.foreign.callbacks->push(
-        ForeignCallbackPlan{ symbol: symbol, function: 0, forward: target, shape: proto },
+    try p->c_entry(
+        m,
+        ForeignCallbackPlan{ symbol: symbol, function: 0, forward: target, shape: proto, .. },
     )
 }
 
+// zig: plan.zig:cSymbol
 fn (p: mut Plan)->c_symbol(
     m: checked::Module,
     s: Scanned,
@@ -691,8 +718,7 @@ fn (p: mut Plan)->c_symbol(
     name: String,
     typed: ForeignTypes,
 ) !PlanFault {
-    p.foreign.recipes += 1
-    p.discovery->push("C binding:${name}")
+    p->c_discovery("C binding:${name}")
     let index: u32 = try p->c_import(name)
     if try p->imported(m, s, site, index, typed) == null {
         return
@@ -704,8 +730,54 @@ fn (p: mut Plan)->c_symbol(
     p.foreign.addresses->put(symbol.clone(), ForeignAddress.Symbol{ ordinal: ordinal })
 }
 
-// A checked C function address either asks for a header callback or names
-// the same import a direct call would. Export-function adapters are separate.
+// zig: plan.zig:discoveryRecipe
+fn (p: mut Plan)->c_discovery(key: own String) {
+    for seen in p.discovery {
+        if seen == key {
+            return
+        }
+    }
+    p.foreign.recipes += 1
+    p.discovery->push(own key)
+}
+
+fn (p: mut Plan)->request_callback(m: checked::Module, slot: u32) !PlanFault {
+    p->request(slot)
+    let f: checked::Function = try p.function_row(m, slot)
+    let identity: ?checked::Text = f.identity
+    let name: checked::Text
+    if identity != null {
+        name = identity
+    } else {
+        name = f.name
+    }
+    p->c_discovery("export:${String.over(m.text(name))}")
+}
+
+// zig: plan.zig:cEntry
+fn (p: mut Plan)->c_entry(m: checked::Module, row: ForeignCallbackPlan) !PlanFault {
+    if row.forward == null {
+        try p->request_callback(m, row.function)
+        p.foreign.callback_targets->add(row.function)
+    }
+    p.foreign.addresses->put(
+        String.over(m.text(row.symbol)).clone(),
+        ForeignAddress.Entry{ ordinal: u32(p.foreign.callbacks.len()) },
+    )
+    p.foreign.callbacks->push(row)
+}
+
+// zig: plan.zig:functionTypes
+fn function_types(m: checked::Module, f: checked::Function) ForeignTypes {
+    var typed = ForeignTypes{ result: f.ret, .. }
+    let body: checked::Body = m.bodies.body(f.body)
+    for i in 0..<f.params {
+        typed.params->push(m.bodies.local(body, i).type)
+    }
+    return typed
+}
+
+// zig: plan.zig:callback
 fn (p: mut Plan)->c_address(
     m: checked::Module,
     s: Scanned,
@@ -732,28 +804,22 @@ fn (p: mut Plan)->c_address(
             let sig: checked::FnType = m.fn_type(row.type)
             let f: checked::Function = try p.function_row(m, row.func)
             let shape: ?u32 = try p->entry_prototype(m, sig, f)
-            if shape == null || sig.variadic {
-                return p.unported(PlanForm.ForeignCallback)
+            if shape == null || p.shapes.shape(shape).variadic {
+                try p->request_callback(m, row.func)
+                p->c_discovery("callback:${symbol}")
+                return try p->callback_gap(m, s, site, function_types(m, f), row.func)
             }
-            p->request(row.func)
-            if !p.foreign.callback_targets.contains(row.func) {
-                p.foreign.callback_targets->add(row.func)
-                p.discovery->push("export:${String.over(p.identity(m, row.func))}")
-            }
-            p.foreign.addresses->put(
-                symbol.clone(),
-                ForeignAddress.Entry{ ordinal: u32(p.foreign.callbacks.len()) },
-            )
-            p.foreign.callbacks->push(
+            return try p->c_entry(
+                m,
                 ForeignCallbackPlan{ symbol: row.symbol, function: row.func, shape: shape, .. },
             )
-            return
         }
     }
     let image: ?checked::Image = m.image
     if image != null {
         for entry in m.fn_entry_run(image.fn_entries) {
             if m.text(entry.symbol) == symbol.bytes() {
+                p->c_discovery("C function adapter:${symbol}")
                 let target: checked::FnEntryTarget = entry.target
                 let sig: checked::ExportFn = m.export_fn(entry.type)
                 match target {
@@ -770,85 +836,179 @@ fn (p: mut Plan)->c_address(
                             signature_types(m, sig),
                         )
                     }
-                    checked::FnEntryTarget.Kova => return p.unported(PlanForm.ForeignCallback)
+                    checked::FnEntryTarget.Kova => {
+                        let proto: ?u32 = try p->export_type(m, sig)
+                        if proto == null {
+                            try p->request_callback(m, target.func)
+                            return try p->callback_gap(
+                                m,
+                                s,
+                                site,
+                                signature_types(m, sig),
+                                target.func,
+                            )
+                        }
+                        return try p->c_entry(
+                            m,
+                            ForeignCallbackPlan{
+                                symbol: name,
+                                function: target.func,
+                                shape: proto,
+                                ..
+                            },
+                        )
+                    }
                 }
             }
         }
     }
-    if p.foreign.by_name.get(symbol) != null {
-        return try p->c_symbol(m, s, site, symbol, symbol, ForeignTypes{ .. })
+    for header in m.header_rows() {
+        for ext in m.extern_run(header.externs) {
+            if m.text(ext.name) == symbol.bytes() {
+                return try p->c_symbol(m, s, site, symbol, symbol, ForeignTypes{ .. })
+            }
+        }
     }
-    return p.unported(PlanForm.ForeignCallback)
+    p.foreign.unresolved->push(
+        PlanGap{
+            function: s.function,
+            occurrence: site,
+            lexical: s.lexical,
+            reason: GapReason.Foreign{
+                problem: ForeignProblem.MissingTarget,
+                record: null,
+                returned: false,
+                passed: null,
+            },
+        },
+    )
 }
 
-// Qualify the scalar inbound subset against the private ABI after discovery.
-fn (p: Plan).scalar_c_entry(m: checked::Module, slot: u32, c_shape_id: ?u32) bool!PlanFault {
-    let f: checked::Function = try p.function_row(m, slot)
-    let exported: ?checked::Export = f.exported
-    if exported == null || f.in_std || exported.io || exported.ret != checked::ExportRet.Value {
-        return false
-    }
-    let id: ?u32 = p.entry_of(slot)
-    if id == null {
-        return p.bad()
-    }
-    let e: PlanEntry = p.entries[usize(id)]
-    let shape: ?u32 = e.shape
-    // Zig does not check an inbound ABI if the private entry already failed.
-    if shape == null {
-        return true
-    }
-    if e.result_home {
-        return false
-    }
-    let private: Shape = p.shapes.shape(shape)
-    let lanes: []Lane = p.shapes.param_lanes(private)
-    let params: []checked::ExportParam = m.export_param_run(exported.params)
-    if params.len() != lanes.len() {
-        return false
-    }
-    let c_params: []Lane
-    let c_result: ?Lane
-    if c_shape_id != null {
-        let foreign: Shape = p.shapes.shape(c_shape_id)
-        c_params = p.shapes.param_lanes(foreign)
-        c_result = foreign.result
-        if c_params.len() != lanes.len() || !same_c_lane(c_result, private.result) {
-            return false
-        }
-    } else {
-        c_params = lanes
-    }
-    let rows: checked::FactRows = m.bodies.fact_rows()
-    let facts_id: ?checked::FactsId = m.bodies.body(f.body).facts
-    if facts_id == null {
-        return p.bad()
-    }
-    let facts: checked::Facts = rows.facts(facts_id)
-    let formals: checked::Range = rows.template(facts.template).signature.formals
-    if usize(formals.len) != lanes.len() {
-        return p.bad()
-    }
-    for i, param in params {
-        let formal: ?checked::ValueRow = rows.value(
-            facts,
-            binding_occurrence(formals.start + u32(i)),
-        )
-        if formal == null {
+fn (p: mut Plan)->callback_gap(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    typed: ForeignTypes,
+    passed: u32,
+) !PlanFault {
+    p->gap(s, site, try p.c_reason(m, ForeignProblem.Callback, typed, passed))
+}
+
+// zig: plan.zig:addExport
+fn (p: mut Plan)->add_export(slot: u32) {
+    p->request(slot)
+    p.foreign.exports->push(slot)
+}
+
+pub fn (p: Plan).export_rows() []InboundEntry in p {
+    return p.foreign.public_entries[0..]
+}
+
+// zig: plan.zig:checkCEntries
+fn (p: mut Plan)->check_c_entries(m: checked::Module) !PlanFault {
+    for i in 0..<p.foreign.exports.len() {
+        let slot: u32 = p.foreign.exports[i]
+        let f: checked::Function = try p.function_row(m, slot)
+        let id: ?u32 = p.entry_of(slot)
+        if id == null {
             return p.bad()
         }
-        let ty = checked::ValueType{ source: formal.source, mode: formal.mode }
-        if (
-            param.kind != checked::ExportKind.Value
-            || try p.entry_lane(m, ty) != lanes[i]
-            || !same_c_lane(c_params[i], lanes[i])
-        ) {
-            return false
+        let entry: PlanEntry = p.entries[usize(id)]
+        let shape: ?u32 = entry.shape
+        if shape == null {
+            continue
+        }
+        let private: Shape = p.shapes.shape(shape)
+        if !f.in_std {
+            let r: ?InboundRecipe = try p->inbound_recipe(m, f, private, entry.result_home)
+            if r != null {
+                let proto: ?u32 = try p->export_shape(
+                    m,
+                    f,
+                    private,
+                    entry.result_home,
+                    r.operands[0..],
+                )
+                if proto != null {
+                    let recipe = u32(p.foreign.inbound.len())
+                    p.foreign.inbound->push(own r)
+                    p.foreign.public_entries->push(
+                        InboundEntry{ function: slot, shape: proto, recipe: recipe },
+                    )
+                    continue
+                }
+            }
+        }
+        let reason: GapReason = try p.c_reason(
+            m,
+            ForeignProblem.ExportSignature,
+            function_types(m, f),
+            null,
+        )
+        p->gap_entry(slot, reason)
+    }
+    for i in 0..<p.foreign.callbacks.len() {
+        let row: ForeignCallbackPlan = p.foreign.callbacks[i]
+        if row.forward != null {
+            continue
+        }
+        let f: checked::Function = try p.function_row(m, row.function)
+        let id: ?u32 = p.entry_of(row.function)
+        if id == null {
+            return p.bad()
+        }
+        let entry: PlanEntry = p.entries[usize(id)]
+        let shape: ?u32 = entry.shape
+        if shape == null {
+            continue
+        }
+        let private: Shape = p.shapes.shape(shape)
+        let proto: Shape = p.shapes.shape(row.shape)
+        var r: ?InboundRecipe = try p->inbound_recipe(m, f, private, entry.result_home)
+        if r != null && r->adopt(p.shapes, proto) {
+            let recipe = u32(p.foreign.inbound.len())
+            p.foreign.inbound->push(own r)
+            p.foreign.callbacks[i].entry = InboundEntry{
+                function: row.function,
+                shape: row.shape,
+                recipe: recipe,
+            }
+        }
+        let record: ?abi::Value = proto.record_result
+        let result_ok: bool
+        if entry.result_home {
+            let ret: ?checked::Type = f.ret
+            if ret == null {
+                return p.bad()
+            }
+            if record == null {
+                result_ok = false
+            } else {
+                let classified: ?abi::Value = try p->record_value(m, ret)
+                result_ok = p.shapes.same_record(record, classified)
+            }
+        } else if proto.result != null {
+            result_ok = (
+                record == null
+                && private.result != null
+                && same_c_lane(proto.result, private.result)
+            )
+        } else {
+            result_ok = private.result == null
+        }
+        if p.foreign.callbacks[i].entry == null || !result_ok || proto.variadic {
+            let reason: GapReason = try p.c_reason(
+                m,
+                ForeignProblem.CallbackSignature,
+                function_types(m, f),
+                null,
+            )
+            p->gap_entry(row.function, reason)
         }
     }
-    return true
 }
 
+// zig: c_entry.zig:sameWidth
 fn same_c_lane(want: ?Lane, have: ?Lane) bool {
     if want == have {
         return true
@@ -1234,7 +1394,7 @@ pub fn (p: mut Plan)->plan_c_handoff(m: checked::Module, eligible: bool) !PlanFa
 }
 
 // A null parameter lane denotes a by-value record. The header says which
-// operands are records, the checked call says which Kova types hold them.
+// operands are records, the checked call says which Kova types passing them.
 struct ForeignPrototype {
     params: Run<?Lane>,
     result: ?Lane,
