@@ -24,8 +24,6 @@ pub struct PackageImage {
     functions: List<checked::Function> = List<checked::Function>.new(),
     // The signature of each of `functions`, as instantiation reads it.
     sigs: List<PublishedSignature> = List<PublishedSignature>.new(),
-    // Whether a function of `functions` is generic, so has instances.
-    generic: bool = false,
     // The functions and instances the image reaches, once its types are.
     walk: ?WitnessReplay = null,
     // The functions that implement an interface, by position in `functions`.
@@ -38,7 +36,8 @@ pub struct PackageImage {
     // The written std pack of a development build, which instances link
     // from (std_instances); the command takes it back for the link.
     pub pack: ?std_assets::Pack = null,
-    // The functions made for each type the package made (type_functions).
+    // The functions made for each type a compiled body holds
+    // (type_functions).
     type_fns: Map<u32, TypeFunctions> = Map<u32, TypeFunctions>.new(),
     // What keeps a type's functions from being made (type_functions).
     type_gaps: Map<u32, String> = Map<u32, String>.new(),
@@ -108,7 +107,6 @@ pub fn (image: mut PackageImage)->publish(
         // are compiled.
         if callee.type_params.len() != 0 {
             row.generic = true
-            image.generic = true
         }
     } else {
         sig = PublishedSignature{ name: name.clone(), short: name.clone(), .. }
@@ -190,6 +188,11 @@ fn (image: mut PackageImage)->publish_types(
     image.prefix_types = types.frozen_len()
     for slot in 0..<image.prefix_types {
         if types.holds(slot) {
+            let gap: ?String = image.type_gaps.get(slot)
+            if gap != null {
+                let row: TypeRow = types.row(slot).clone()
+                return CheckGap.of(units[0].src, 0, "executable type layout `${row.name}`: ${gap}")
+            }
             image.layouts->push(slot)
         }
     }
@@ -326,18 +329,21 @@ fn (image: mut PackageImage)->instantiate(
     }
     image.demand_template_types(mut types, first_template)
     reach->note_package_interfaces(types, image.sigs)
-    // An interface value takes its table from the walk.
-    if image.generic || reach.has_borrows() {
-        reach.std_pack = mem::replace(mut image.pack, null)
-        reach->resolve_reached(mut image.module.bodies, mut types, image.sigs, roots)
-        image->type_functions(mut reach, mut types, mut templates)
-        reach->resolve_rest(mut image.module.bodies, mut types, image.sigs)
-        image.pack = mem::replace(mut reach.std_pack, null)
-    } else {
-        reach->close_calls(roots)
-    }
+    // As Zig's `instantiate`, every image is walked, whether or not it
+    // calls a generic function or gives an interface value: the types its
+    // bodies hold get their functions either way.
+    reach.std_pack = mem::replace(mut image.pack, null)
+    reach->resolve_reached(mut image.module.bodies, mut types, image.sigs, roots)
+    image->type_functions(mut reach, mut types, mut templates)
+    reach->resolve_rest(mut image.module.bodies, mut types, image.sigs)
+    image.pack = mem::replace(mut reach.std_pack, null)
     reach->keep_implementing(image.implementing[0..])
     return reach
+}
+
+// The functions made for type `slot`, which a compiled body holds.
+pub fn (image: PackageImage).type_functions_of(slot: u32) ?TypeFunctions {
+    return image.type_fns.get(slot)
 }
 
 pub fn (image: PackageImage).installed_demands() Set<u32> {

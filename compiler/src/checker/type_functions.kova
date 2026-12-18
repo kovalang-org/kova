@@ -20,11 +20,13 @@ const EQ_OPERATOR: u8 = 5
 const LT_OPERATOR: u8 = 6
 
 // After the walk drains what `main` or the tests reach, as Zig's
-// `instantiate` does after its drain: each type a compiled body holds
-// that the package made from a generic declaration of `std`, in slot
-// order, gets the instances of its `==`, `<`, `hash`, `cleanup` and
-// `clone` its values need, each drained before the next. One made may
-// hold more types, so they are read again until none is left. A type
+// `instantiate` does after its drain: each type a compiled body holds, in
+// slot order, gets the `==`, `<`, `hash`, `cleanup` and `clone` its values
+// need, each instance drained before the next. That is every held type of
+// the installed `std` (the prefix lays its types out before any program
+// holds them, so their rows name no functions until a program does), and
+// each type the package made from a generic declaration of `std`. One made
+// may hold more types, so they are read again until none is left. A type
 // whose functions this port can't find is recorded in `type_gaps` and
 // refused by its layout. An instance only these functions reach is `lazy`:
 // one that can't be copied stays a template, which core refuses to call,
@@ -57,11 +59,21 @@ fn (image: mut PackageImage)->make_all_type_functions(
     var done = Set<u32>.new()
     for {
         var made: bool = false
-        var k: u32 = types.frozen_len()
+        var k: u32 = 0
         for k < types.published_len() {
             if reach.held.contains(k) && !done.contains(k) {
                 done->add(k)
                 made = true
+                // A held row of the prefix the walk hasn't read yet, as a
+                // field of one it has: read it, and hold what it holds,
+                // as Zig's `holdAll` does.
+                if !types.holds(k) {
+                    if types->demand(k) == null {
+                        continue
+                    }
+                    reach.pending_types->push(k)
+                    reach->drain(mut image.module.bodies, mut types, image.sigs[0..])
+                }
                 image->make_type_functions(mut reach, mut types, mut templates, k)
             }
             k += 1
@@ -79,7 +91,13 @@ fn (image: mut PackageImage)->make_type_functions(
     k: u32,
 ) {
     let row: TypeRow = types.row(k).clone()
-    if row.open || row.param || row.iface != null || !row.is_instance(k) || !row.src.in_std() {
+    if row.open || row.param || row.iface != null {
+        return
+    }
+    // The package's own declarations: this port finds functions only in
+    // the installed `std`, and the layout of a local type that writes one
+    // is refused.
+    if k >= types.frozen_len() && (!row.is_instance(k) || !row.src.in_std()) {
         return
     }
     let owner: u32 = row.decl(k)
@@ -245,11 +263,17 @@ fn (image: mut PackageImage)->implement(
     if f == null {
         return null
     }
+    let args: List<checked::Type> = types.row(k).args.clone()
+    // Zig `instantiateImplementation`: a type with no arguments is
+    // compared, hashed, dropped and cloned by the function itself.
+    if args.len() == 0 {
+        reach->admit_call(image.sigs[0..], f, checked::Range{ .. }, true)
+        return f
+    }
     let first: usize = image.sigs.len()
     image->load_templates(mut reach, library, mut templates, List<u32>.from([f]))
     image.demand_template_types(mut types, first)
     let signature: ?usize = reach.local_slot(f)
-    let args: List<checked::Type> = types.row(k).args.clone()
     if signature == null || image.sigs[signature].type_params.len() != args.len() {
         return FunctionGap.NoTemplate
     }
