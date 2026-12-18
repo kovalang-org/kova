@@ -10,6 +10,9 @@ struct ExportSite {
     line: u32,
 }
 
+// zig: src/checker/exports.zig:exports
+// The declaration walk checks names and transport in source order. Only
+// accepted entries are materialized by index_exports after collection.
 fn check_export_signature(
     units: []Unit,
     file: usize,
@@ -25,9 +28,11 @@ fn check_export_signature(
     let testing: bool = is_test_file(src.name) || src.in_std
     let header: bool = !testing && (pkg == null || pkg.exports(src.module))
     let name: String = f.name.text(src)
-    let gap: ?String = check_export_transport(f, src, sig, types, mut diags)
-    if gap != null {
-        return gap.clone()
+    if names.len() == 0 {
+        let gap: ?String = seed_header_types(units, types, packages, mut names, mut diags)
+        if gap != null {
+            return gap.clone()
+        }
     }
     if !testing {
         report_export_names(f, src, pkg, header, mut diags)
@@ -46,7 +51,184 @@ fn check_export_signature(
             names->put(own key, ExportSite{ file: file, line: src.line_col(f.name.start).line })
         }
     }
+    let gives_io: bool = sig.takes_io(types)
+    if gives_io {
+        export_io_ok(src, pkg, f, header, mut diags)
+    }
+    for i, p in sig.params {
+        if gives_io && i + 1 == sig.params.len() {
+            break
+        }
+        let written: ast::Param = f.params[i]
+        // An exported handle transfers its box even for a plain payload.
+        // A signature recovered as a borrow cannot describe that call.
+        if types.callback_handle(p.type) && export_mode(written, p) == ParamMode.Own && !p.owned {
+            return unported_c("zig:declarations.zig:signature")
+        }
+        let kind: ?checked::ExportKind = types.param_kind(src, written, p, mut diags)
+        if kind != null && header {
+            types.shown_in_header(
+                units,
+                packages,
+                src,
+                written.type_name.start,
+                p.type,
+                mut names,
+                mut diags,
+            )
+        }
+    }
+    types.result_kind(src, f, sig, mut diags)
+    let ret: ?checked::Type = sig.ret
+    let written_ret: ?ast::Name = f.ret
+    if header && ret != null && written_ret != null {
+        types.shown_in_header(units, packages, src, written_ret.start, ret, mut names, mut diags)
+    }
     return null
+}
+
+// Declaration checks return their first missing Zig callee to the walk.
+fn unported_c(name: String) String {
+    return name.clone()
+}
+
+// The declaration walk already checks exported fields. Seed the header's
+// type namespace before visiting the first function, including nested types.
+fn seed_header_types(
+    units: []Unit,
+    types: TypeStore,
+    packages: package::Packages,
+    names: mut Map<String, ExportSite>,
+    diags: mut diag::DiagnosticList,
+) ?String {
+    let first: u32 = types.frozen_len()
+    for j, site in declared_at(units) {
+        let i: u32 = first + u32(j)
+        let r: TypeRow = types.row(i)
+        if !r.exported {
+            continue
+        }
+        let u: Unit = units[site.unit]
+        let src: diag::Source = u.src
+        // resolveFields records a C name even when resolution diagnosed
+        // the field. Without it the header walk would silently miss it.
+        for k, field in written_fields(u.file.decls[site.index], 0) {
+            if field.type_name.text(src).starts_with("c::") && r.fields[k].c_name == null {
+                return unported_c("zig:interfaces.zig:resolveFields")
+            }
+        }
+        let pkg: ?package::Package = packages.get(src.package)
+        if pkg != null && !pkg.exports(src.module) {
+            continue
+        }
+        if src.in_dependency() {
+            types.c_fields(src, pkg, r, mut diags)
+        } else {
+            types.header_name(units, packages, src, r.name_start, i, mut names, mut diags)
+        }
+    }
+    return null
+}
+
+// zig: src/checker/exports.zig:cFields
+fn (types: TypeStore).c_fields(
+    src: diag::Source,
+    pkg: ?package::Package,
+    r: TypeRow,
+    diags: mut diag::DiagnosticList,
+) {
+    let header: String
+    if pkg == null {
+        header = "the library's header"
+    } else {
+        header = "${pkg.name}.h"
+    }
+    for field in r.fields {
+        let c: ?Name = field.c_name
+        if c == null {
+            continue
+        }
+        let what: String = "`${last_name(r.name)}` is an `export struct` ${header} defines, and its field `${field.name}` is a `${c.text}`"
+        types.c_in_export(src, c.start, c.text, field.type, what, header, true, mut diags)
+    }
+}
+
+// zig: src/checker/exports.zig:shown
+fn (types: TypeStore).shown_in_header(
+    units: []Unit,
+    packages: package::Packages,
+    src: diag::Source,
+    at: u32,
+    t: checked::Type,
+    names: mut Map<String, ExportSite>,
+    diags: mut diag::DiagnosticList,
+) {
+    let i: ?u32 = t.base().named_index()
+    if i != null && (types.callback_handle(t) || types.export_struct(t)) {
+        types.header_name(units, packages, src, at, i, mut names, mut diags)
+    }
+}
+
+// zig: src/checker/exports.zig:headerName
+fn (types: TypeStore).header_name(
+    units: []Unit,
+    packages: package::Packages,
+    src: diag::Source,
+    at: u32,
+    i: u32,
+    names: mut Map<String, ExportSite>,
+    diags: mut diag::DiagnosticList,
+) {
+    let r: TypeRow = types.row(i)
+    let origin: SourceRef = r.src
+    let file: usize
+    match origin {
+        SourceRef.File => file = usize(origin.index)
+        _ => return
+    }
+    let name: String = last_name(r.name)
+    // Function keys contain a NUL, so a bare type name is disjoint.
+    let first: ?ExportSite = names.get(name)
+    if first != null {
+        if first.file != file || first.line != r.line {
+            let other: diag::Source = units[first.file].src
+            let here: diag::Source = units[file].src
+            diags->add(
+                src,
+                at,
+                "export-name",
+                "the header would name two types `${name}`, of `${other.module}`, at ${other.name}:${first.line}, and of `${here.module}`, at ${here.name}:${r.line}, and C has one name space for types",
+                "rename one of them",
+            )
+        }
+        return
+    }
+    names->put(name.clone(), ExportSite{ file: file, line: r.line })
+    if r.exported {
+        let here: diag::Source = units[file].src
+        let pkg: ?package::Package = packages.get(here.package)
+        if !here.in_dependency() || (pkg != null && !pkg.exports(here.module)) {
+            types.c_fields(here, pkg, r, mut diags)
+        }
+        types.nested_names(units, packages, here, r, mut names, mut diags)
+    }
+}
+
+// zig: src/checker/exports.zig:nestedNames
+fn (types: TypeStore).nested_names(
+    units: []Unit,
+    packages: package::Packages,
+    src: diag::Source,
+    r: TypeRow,
+    names: mut Map<String, ExportSite>,
+    diags: mut diag::DiagnosticList,
+) {
+    for field in r.fields {
+        let i: ?u32 = field.type.named_index()
+        if !field.is_indirect && i != null && types.export_struct(field.type) {
+            types.header_name(units, packages, src, field.start, i, mut names, mut diags)
+        }
+    }
 }
 
 fn export_scope(src: diag::Source, pkg: ?package::Package) String {
@@ -135,72 +317,383 @@ fn report_export_names(
     }
 }
 
-fn check_export_transport(
-    f: ast::Fn,
+fn (sig: SignatureTypes).takes_io(types: TypeStore) bool {
+    let n: usize = sig.params.len()
+    return n != 0 && types.capability(sig.params[n - 1].type) == "std::Io"
+}
+
+// zig: src/checker/exports.zig:ioOk
+fn export_io_ok(
     src: diag::Source,
-    sig: SignatureTypes,
-    types: TypeStore,
+    pkg: ?package::Package,
+    f: ast::Fn,
+    header: bool,
     diags: mut diag::DiagnosticList,
-) ?String {
-    if f.iterator_ || f.place != null || f.view != null {
-        return "C export of an iterator or borrowed result"
+) bool {
+    if header {
+        return true
     }
-    for k, p in sig.params {
-        let written: ast::Param = f.params[k]
-        let text: String = written.type_name.text(src)
-        if text.contains("c::") || types.names_c_record(p.type) {
-            return "C export of a signature naming a C type"
+    let p: ast::Param = f.params[f.params.len() - 1]
+    let callback: String = "a callback that needs I/O records what it needs into its context, and its caller does the I/O after C returns"
+    let name: String = f.name.text(src)
+    let remove: String = "remove `${p.name.text(src)}: ${p.type_name.text(src)}`: ${callback}"
+    if is_test_file(src.name) {
+        diags->add(
+            src,
+            p.name.start,
+            "export-io",
+            "`${name}` is an `export fn` of a test file, which C calls only through a function pointer, and only C's call of an `export fn` by name gives it the `io` it declares",
+            own remove,
+        )
+    } else {
+        let listed: String
+        if pkg != null && src.module.starts_with("${pkg.name}::") {
+            listed = src.module[(pkg.name.len() + 2)..].clone()
+        } else {
+            listed = src.module.clone()
         }
-        let t: checked::Type = p.type
-        if t == checked::ERR {
-            continue
+        diags->add(
+            src,
+            p.name.start,
+            "export-io",
+            "`${name}` is an `export fn` of `${src.module}`, a module the header doesn't show, so C calls it only through a function pointer, and only C's call of an `export fn` by name gives it the `io` it declares",
+            "list `\"${listed}\"` in `public` in `kova.toml`, so C calls `${name}` by name; or ${remove}",
+        )
+    }
+    return false
+}
+
+const WHAT_C_PASSES: String = "take numbers, `bool`, `String`, slices of numbers, an `export struct`, or a struct or an enum of this package, which C holds as a handle; each but `String` may be borrowed with `mut` to change"
+const WHAT_RETURNS: String = "return a number, a `bool`, an `export struct`, a struct or an enum of this package, which C gets a handle to, or nothing; give C the rest through a `mut` parameter it passes"
+
+fn export_mode(p: ast::Param, sp: ParamType) ParamMode {
+    let mode: ?ast::Mode = p.mode
+    if mode != null && mode.kind == ast::ModeKind.Own {
+        return ParamMode.Own
+    }
+    if sp.writable {
+        return ParamMode.Mut
+    }
+    return ParamMode.Borrow
+}
+
+// zig: src/checker/exports.zig:paramKind
+fn (types: TypeStore).param_kind(
+    src: diag::Source,
+    p: ast::Param,
+    sp: ParamType,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExportKind {
+    let t: checked::Type = sp.type
+    if t == checked::ERR {
+        return null
+    }
+    // The entry and the corresponding function pointer have the same ABI.
+    let mode: ParamMode = export_mode(p, sp)
+    let kind: ?checked::ExportKind = types.callback_kind(mode, t)
+    if kind != null {
+        return kind
+    }
+    let name: String = p.name.text(src)
+    let text: String = p.type_name.text(src)
+    let written: ?ast::Mode = p.mode
+    if types.callback_handle(t) && written != null {
+        var i: usize = 0
+        for i < text.len() && text[i] != '?' {
+            i += 1
         }
-        if types.capability(t) != null {
-            return "C export capability validation"
-        }
-        let mode: ?ast::Mode = written.mode
-        if mode != null && mode.kind == ast::ModeKind.Own {
-            return "ownership in a C export signature"
-        }
-        if export_scalar(t) || (t == checked::STRING && !p.writable) {
-            continue
-        }
-        let item: ?checked::Type = types.slice_item(t)
-        if item != null && export_scalar(item) {
-            continue
-        }
-        let pointer: ?checked::Type = types.raw_pointee(t)
-        if pointer != null && !p.writable {
-            continue
-        }
-        if (
-            !p.writable
-            && t.depth() == 1
-            && types.slice_item(t.base()) == checked::Type.from_name("u8")
-        ) {
-            let name: String = p.name
+        let plain: String = text[(i + 1)..]
+        diags->add(
+            src,
+            written.start,
+            "export-type",
+            "the body borrows a handle from C with `mut` to change the value it points to, and C keeps the pointer itself, so the body can't make `${name}` null",
+            "take `${name}: mut ${plain}`, which panics at the entry on NULL, or `${name}: ${text}` to read one that may be NULL; to give C a new handle or none, return `${text}`",
+        )
+    } else if mode == ParamMode.Own && written != null {
+        if sp.owned {
             diags->add(
                 src,
-                written.type_name.start,
+                written.start,
+                "export-type",
+                "C gives up only a handle, one of our structs or enums, and `${text}` isn't one",
+                "take it borrowed, `${name}: ${text}`, and copy what the body keeps",
+            )
+        }
+    } else if t.depth() <= 1 && types.pointee(t.base()) != null && written != null {
+        diags->add(
+            src,
+            written.start,
+            "export-type",
+            "C passes a raw pointer as it is, and `mut` would pass the address of `${name}`",
+            "take `${name}: ${text}`",
+        )
+    } else if t == checked::STRING {
+        diags->add(
+            src,
+            p.name.start,
+            "export-type",
+            "an `export fn` can't borrow a `String` from C to change it: what it borrows from C to write is a buffer",
+            "take `${name}: mut []u8` to fill C's buffer, or `${name}: String` to read",
+        )
+    } else {
+        let item: ?checked::Type = types.slice_item(t)
+        if item != null {
+            diags->add(
+                src,
+                p.type_name.start,
+                "export-type",
+                "C passes a slice of numbers or `bool` only, and `${text}` holds `${types.type_name(item)}`",
+                WHAT_C_PASSES,
+            )
+        } else if (
+            !sp.writable && t.is_optional() && types.slice_item(t.item()) == checked::TYPE_U8
+        ) {
+            diags->add(
+                src,
+                p.type_name.start,
                 "not-built",
                 "an `export fn` cannot take `?[]u8`: the C entry point does not turn a nullable buffer into an optional slice",
                 "write `${name}: ?Ptr<u8>, ${name}_len: usize` for a C buffer that may be NULL; use `import std::ptr`, test `${name}` for `null`, then copy the bytes with `ptr::read_bytes(${name}, ${name}_len)`",
             )
-            continue
-        }
-        return "C export parameter transport"
-    }
-    let ret: ?checked::Type = sig.ret
-    let written: ?ast::Name = f.ret
-    if ret != null && written != null {
-        if written.text(src).contains("c::") || types.names_c_record(ret) {
-            return "C export of a signature naming a C type"
-        }
-        if ret != checked::ERR && !export_scalar(ret) {
-            return "C export result transport"
+        } else {
+            types.unsupported_export(src, p.type_name.start, t, sp, mut diags)
         }
     }
     return null
+}
+
+// zig: src/checker/exports.zig:resultKind
+fn (types: TypeStore).result_kind(
+    src: diag::Source,
+    f: ast::Fn,
+    sig: SignatureTypes,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExportRet {
+    let t: ?checked::Type = sig.ret
+    let ret: ?ast::Name = f.ret
+    if t == null || ret == null || t == checked::ERR || export_scalar(t) || types.export_struct(t) {
+        return checked::ExportRet.Value
+    }
+    if f.view == null && types.callback_handle(t) {
+        return types.callback_result(t)
+    }
+    let at: u32 = ret.start
+    if t.is_union() {
+        let v: checked::Type = t.union_value()
+        var fix: String = "return a status C reads, as `i32`, 0 for success"
+        if v != checked::VOID {
+            fix = "${fix}, and give the value through a `mut` parameter, as `out: mut ${types.type_name(v)}`"
+        }
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "an `export fn` can't return `${types.type_name(t)}`: C has no error union, so the function turns the error into what its C API promises",
+            own fix,
+        )
+        return null
+    }
+    var item: ?checked::Type = types.slice_item(t)
+    if t == checked::STRING {
+        item = checked::TYPE_U8
+    }
+    if f.view != null || item != null {
+        let message: String
+        if f.view != null {
+            message = "an `export fn` doesn't return a view: C would hold a pointer into what the function borrowed from it"
+        } else {
+            message = "an `export fn` doesn't return `${types.type_name(t)}`: C would hold a pointer into this library's memory, and have to give it back"
+        }
+        let fix: String
+        if item != null {
+            var text: String = "export fn ${f.name.text(src)}("
+            for p in f.params {
+                text->append("${p.render(src)}, ")
+            }
+            let each: String
+            if item == checked::TYPE_U8 {
+                each = "bytes"
+            } else {
+                each = "items"
+            }
+            fix = "fill the caller's buffer and return the count of ${each} the whole needs, which C compares with its buffer's length: `${text}out: mut []${types.type_name(item)}) usize`"
+        } else {
+            fix = "return a number, or write into a `mut []u8` C passes"
+        }
+        diags->add(src, at, "export-type", own message, own fix)
+    } else {
+        types.unsupported_export(src, at, t, null, mut diags)
+    }
+    return null
+}
+
+// zig: src/checker/exports.zig:unsupported
+fn (types: TypeStore).unsupported_export(
+    src: diag::Source,
+    at: u32,
+    t: checked::Type,
+    param: ?ParamType,
+    diags: mut diag::DiagnosticList,
+) {
+    let name: String = types.type_name(t)
+    let verb: String
+    let fix: String
+    let holder: String
+    if param == null {
+        verb = "returns"
+        fix = WHAT_RETURNS
+        holder = "return that struct"
+    } else {
+        verb = "takes"
+        fix = WHAT_C_PASSES
+        holder = "take that struct"
+    }
+    if param != null && t.depth() <= 1 && types.is_func(t.base()) {
+        let bare: String = types.type_name(t.base())
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "C passes a function as a pointer, which an `export fn` type says, and `${name}` is a function value of this language, which C can't call",
+            "take `${param.name}: ?export ${bare}`, the type of an `export fn` C can call, and call it with `ptr::call(${param.name}, …)`",
+        )
+        return
+    }
+    if t.is_optional() {
+        diags->add(
+            src,
+            at,
+            "not-built",
+            "an `export fn` that ${verb} `${name}`, which C sees as a pointer that may be NULL, is not built yet",
+            own fix,
+        )
+        return
+    }
+    if types.pointee(t) != null {
+        diags->add(
+            src,
+            at,
+            "not-built",
+            "an `export fn` that ${verb} `${name}`, which C sees as a pointer, is not built yet",
+            own fix,
+        )
+        return
+    }
+    let item: ?checked::Type = types.list_item(t)
+    if item != null {
+        let each: String = types.type_name(item)
+        let message: String = "C has no `List`: a list's items cross as a slice, a pointer and a length, and this `export fn` ${verb} `${name}`"
+        if param == null {
+            diags->add(
+                src,
+                at,
+                "export-type",
+                own message,
+                "take a `mut []${each}` C fills, and return the count of items written",
+            )
+            return
+        }
+        let p: String = param.name
+        var bytes = List<u8>.new()
+        var first = true
+        for b in p.bytes() {
+            if b == '_' {
+                first = true
+                continue
+            }
+            if first && b >= 'a' && b <= 'z' {
+                bytes->push(b - 32)
+            } else {
+                bytes->push(b)
+            }
+            first = false
+        }
+        let record: String = String.from(own bytes)
+        let mode: String
+        if param.writable {
+            mode = "mut "
+        } else {
+            mode = ""
+        }
+        diags->add(
+            src,
+            at,
+            "export-type",
+            own message,
+            "take `${p}: []${each}` for its items, or `${p}: mut []${each}` to change them; for a context C hands back to a callback, a struct that holds the list, `struct ${record} { items: ${name} }`, taken as `${p}: ${mode}${record}`",
+        )
+        return
+    }
+    let cap: ?String = types.capability(t)
+    if cap != null {
+        if param == null {
+            diags->add(
+                src,
+                at,
+                "export-type",
+                "an `export fn` can't return `${name}`: C holds no capability",
+                WHAT_RETURNS,
+            )
+        } else if cap != "std::Io" {
+            diags->add(
+                src,
+                at,
+                "export-type",
+                "C's call of an `export fn` gives it only the `io` it declares last, and `${param.name}` is `${name}`",
+                "take `io: std::Io` last in its place, and derive `let ${param.name} = io.cpu()` in the body",
+            )
+        }
+        return
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        diags->add(src, at, "export-type", "C can't be given `${name}`", own fix)
+        return
+    }
+    let info: TypeRow = types.row(i)
+    let decl: TypeRow = types.row(info.decl(i))
+    if info.func != null {
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "a function pointer given to C is not in the first version, and this `export fn` ${verb} `${name}`",
+            "call the function in the body, and take or return what it works on",
+        )
+    } else if decl.src.in_std() && (decl.name == "Map" || decl.name == "Set") {
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "a `${name}` crossing to C is not in the first version",
+            own fix,
+        )
+    } else if info.array != null {
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "C passes an array as a pointer and a length, and `${name}` is a fixed size",
+            "take a slice, `[]T`, or `mut []T` to change the items",
+        )
+    } else if info.generic != null && !info.src.in_std() {
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "the header names the type of a handle once, and `${name}` is an instance of a generic type",
+            "hold it in a field of a struct with no type parameters, and ${holder}",
+        )
+    } else {
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "C holds a handle to a struct or an enum of this package, and `${name}` is `std`'s",
+            "hold it in a field of a struct of this package, and ${holder}",
+        )
+    }
 }
 
 fn export_scalar(t: checked::Type) bool {
@@ -393,7 +886,6 @@ struct IoExport {
     sig: u32,
 }
 
-// zig: exports.zig:exports
 struct PackageExports {
     storage: ?checked::Module = null,
     roots: List<Exported> = List<Exported>.new(),
@@ -420,19 +912,23 @@ fn (input: mut BodyInput)->index_exports(jobs: []PackageJob, units: []Unit) {
                     && !u.src.in_std
                     && (pkg == null || pkg.exports(u.src.module))
                 )
-                let params: List<ParamType> = callee.types.params
-                let takes_io: bool = (
-                    params.len() != 0
-                    && input.types.capability(params[params.len() - 1].type) == "std::Io"
-                )
-                if takes_io && header {
+                if job.export_entry == ExportEntry.None {
+                    continue
+                }
+                let gives_io: bool = callee.types.takes_io(input.types)
+                if gives_io && header {
                     input.entries.io->push(
                         IoExport{ src: u32(job.unit), package: u.src.package, sig: job.slot },
                     )
                 }
-                if job.export_entry != ExportEntry.None {
-                    input.entries->recipe(u.src, f, callee, input.types, header, takes_io)
-                }
+                input.entries->recipe(
+                    u.src,
+                    f,
+                    callee,
+                    input.types,
+                    header && !u.src.in_dependency(),
+                    gives_io,
+                )
             }
             _ => {}
         }
@@ -457,26 +953,27 @@ fn (entries: mut PackageExports)->recipe(
             break
         }
         let lc: diag::LineCol = src.line_col(f.params[i].name.start)
+        let mode: ParamMode = export_mode(f.params[i], p)
+        let kind: ?checked::ExportKind = types.callback_kind(mode, p.type)
+        if kind == null {
+            return
+        }
         var param = checked::ExportParam{
             at: checked::Loc{ file: file, line: lc.line, col: lc.col, .. },
-            kind: checked::ExportKind.Value,
+            kind: kind,
             ..
         }
-        let item: ?checked::Type = types.slice_item(p.type)
-        if item != null {
-            param.item = item
-            if p.writable {
-                param.kind = checked::ExportKind.MutSlice
-            } else {
-                param.kind = checked::ExportKind.Slice
+        if kind == checked::ExportKind.Handle {
+            if mode == ParamMode.Own {
+                param.mode = checked::ParamMode.Own
+            } else if mode == ParamMode.Mut {
+                param.mode = checked::ParamMode.Mut
             }
-        } else if p.type == checked::STRING {
-            param.kind = checked::ExportKind.String
-        } else if types.raw_pointee(p.type) != null {
-            param.kind = checked::ExportKind.Raw
             param.optional = p.type.is_optional()
-        } else if p.writable {
-            param.kind = checked::ExportKind.Pointer
+        } else if kind == checked::ExportKind.Raw {
+            param.optional = p.type.is_optional()
+        } else {
+            param.item = types.slice_item(p.type) ?? checked::TYPE_U8
         }
         params->push(param)
     }
@@ -491,6 +988,17 @@ fn (entries: mut PackageExports)->recipe(
         doc = export_doc(mut entries.storage, src, f.marks[mark].start)
     }
     let lc: diag::LineCol = src.line_col(f.name.start)
+    let result: checked::ExportRet
+    let ret: ?checked::Type = callee.types.ret
+    if ret != null && ret != checked::ERR {
+        let kind: ?checked::ExportRet = types.callback_result(ret)
+        if kind == null {
+            return
+        }
+        result = kind
+    } else {
+        result = checked::ExportRet.Value
+    }
     let info = checked::Export{
         doc: entries.storage.bodies->add_text_run(doc),
         header: header,
@@ -498,7 +1006,7 @@ fn (entries: mut PackageExports)->recipe(
         io: takes_io,
         at: checked::Loc{ file: file, line: lc.line, col: lc.col, .. },
         line_text: entries.storage->intern(src.line_text(lc.line)),
-        ..
+        ret: result,
     }
     entries.roots->push(Exported{ sig: callee.slot, info: info })
 }

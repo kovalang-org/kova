@@ -1,0 +1,99 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "signature recovery keeps writable origins and test header fixes" (io: std::Io) {
+    var src = diag::Source.init(
+        "places.test.kova",
+        "fn lookup(x: mut u32) ?mut u32 in x { return null }\nfn missing(x: mut u32) mut u32 { return x }\nfn read(x: u32) mut u32 in x { return x }\ntest \"derived\" (x: u32, cpu: std::Cpu) panics \"oops\" {}\ntest \"wrong\" (x: mut u32) {}\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    testing::expect(diags.items.len() == 0 && file.decls.len() == 5)
+    var types = TypeStore.new(null)
+    var names = Declared.of(Modules.of([], []))
+    for k, d in file.decls {
+        match d {
+            ast::Decl.Func => {
+                let sig: ResolvedSignature = resolve_signature(
+                    d.value,
+                    src,
+                    0,
+                    [],
+                    null,
+                    mut names,
+                    false,
+                    false,
+                    mut types,
+                    mut diags,
+                )
+                if k == 0 {
+                    testing::expect(sig.view == 0 && sig.place == checked::ResultPlace.Maybe)
+                    testing::expect(
+                        !sig.view_error && sig.types.ret == sig.types.params[0].type.optional(),
+                    )
+                } else {
+                    testing::expect(sig.view_error && sig.place == checked::ResultPlace.None)
+                }
+            }
+            ast::Decl.Test => {
+                let t: ?checked::Type = test_param(d.value, src, 0, mut names, mut types, mut diags)
+                testing::expect(t == checked::ERR)
+            }
+            _ => panic("unexpected declaration")
+        }
+    }
+    testing::expect(diags.items.len() == 4)
+    testing::expect(diags.items[0].name == "place-in" && diags.items[0].edit[0].text == " in x")
+    testing::expect(diags.items[1].name == "place-in" && diags.items[1].edit[0].text == "mut ")
+    testing::expect(
+        diags.items[2].fix
+        == "write `test \"derived\" (io: std::Io) panics \"oops\" {`, and derive `let cpu = io.cpu()` in the body",
+    )
+    testing::expect(diags.items[3].message.contains("`x: mut u32`"))
+}
+
+test "static interface results share Self and reject Self as an error or place" (io: std::Io) {
+    var src = diag::Source.init(
+        "factory.kova",
+        "interface Factory {\n    fn Self.zero() Self\n    fn Self.one() Self\n    fn Self.fail() Self!Self\n    fn Self.borrow() mut Self\n}\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    testing::expect(diags.items.len() == 0)
+    var types = TypeStore.new(null)
+    var names = Declared.of(Modules.of([], []))
+    let d: ast::Decl = file.decls[0]
+    match d {
+        ast::Decl.Interface => {
+            for k, f in d.value.fns {
+                let sig: ResolvedSignature = resolve_signature(
+                    f,
+                    src,
+                    0,
+                    [],
+                    null,
+                    mut names,
+                    false,
+                    true,
+                    mut types,
+                    mut diags,
+                )
+                if k == 2 {
+                    testing::expect(sig.types.ret == checked::ERR)
+                } else {
+                    testing::expect(sig.types.ret == checked::Type.of_named(0))
+                }
+                testing::expect(sig.view_error == (k == 3))
+            }
+        }
+        _ => panic("expected an interface")
+    }
+    testing::expect(types.len() == 1 && types.row(0).param)
+    testing::expect(diags.items.len() == 2)
+    testing::expect(diags.items[0].name == "not-built" && diags.items[0].col == 25)
+    testing::expect(diags.items[1].name == "place-in" && diags.items[1].edit.len() == 1)
+}

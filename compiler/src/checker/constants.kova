@@ -1,12 +1,9 @@
-//! A file's constants, each worked out once, in declaration order, before
-//! any body is checked. A constant whose value reads one not worked out yet
-//! works that one out first; one that reads itself, directly or through
-//! others, is a cycle. The checks of their values are frames on the body
-//! checker's stack, so a chain of constants is as deep as it is written.
-//!
-//! The checked rows of a constant's value are scratch: the pass rolls them
-//! back, and each body reads a constant as the literal it stands for.
+//! Constants are checked by the expression checker in a fresh context.
+//! Only folded literal trees survive rollback of the scratch body.
 
+import std::mem
+import kova_selfhost::std_assets
+import kova_selfhost::parser
 import std
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -48,6 +45,9 @@ pub struct Constant {
 // out, innermost last.
 pub struct Constants {
     pub rows: List<Constant> = List<Constant>.new(),
+    used_types: List<u32> = List<u32>.new(),
+    declarations: List<ConstantDecl> = List<ConstantDecl>.new(),
+    resolving: bool = false,
     by_name: Map<String, u32> = Map<String, u32>.new(),
     stack: List<u32> = List<u32>.new(),
     // The folded values of array and record constants (see `ConstPart`).
@@ -68,14 +68,14 @@ pub fn (c: Constants).find(name: String) ?u32 {
 
 // The constants `file` declares, each with the type written on its name
 // (see `constant_type`).
-fn Constants.of(file: ast::File, src: diag::Source, input: mut BodyInput) Constants {
+fn Constants.of(file: ast::File, src: diag::Source, _: mut BodyInput) Constants {
     var out = Constants{ .. }
-    for d in file.decls {
+    for slot, d in file.decls {
         match d {
             ast::Decl.Const => {
                 let name: String = src.spelling(d.value.name.spelling)
                 let written: ?ast::Name = d.value.type_name
-                var row = Constant{
+                let row = Constant{
                     name: d.value.name,
                     written: d.value.value,
                     annotation: written,
@@ -83,34 +83,13 @@ fn Constants.of(file: ast::File, src: diag::Source, input: mut BodyInput) Consta
                     public: d.value.public,
                     ..
                 }
-                if d.value.missing_type || written == null {
-                    row.state = ConstState.Refused
-                    row.why = "a constant with no type written"
-                } else {
-                    input->constant_type(src, written, file.arena, d.value.value, mut row)
-                }
+                out.declarations->push(ConstantDecl{ slot: slot, .. })
                 if out.by_name.get(name) == null {
                     out.by_name->put(name.clone(), u32(out.rows.len()))
                 }
                 out.rows->push(own row)
             }
             _ => {}
-        }
-    }
-    for i in 0..<out.rows.len() {
-        var scan = NameScan{ .. }
-        ast::walk(out.rows[i].written, file.arena, mut scan)
-        for e in scan.named {
-            let kind: ast::ExprKind = file.arena.expr(e).kind
-            match kind {
-                ast::ExprKind.Name => {
-                    let k: ?u32 = out.by_name.get(src.spelling(kind.text))
-                    if k != null {
-                        out.rows[usize(k)].read_by_constant = true
-                    }
-                }
-                _ => {}
-            }
         }
     }
     return out
@@ -139,99 +118,197 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
     input: mut BodyInput,
     diags: mut diag::DiagnosticList,
 ) List<String> {
-    w.functions = input.functions.clone()
     let mark: checked::BodyMark = out->mark()
-    w.file = out->intern(src.name)
-    w.in_constant = true
-    for k in 0..<w.constants.rows.len() {
-        if w.constants.rows[k].state != ConstState.Unchecked {
+    let saved: PackageConsts = mem::replace(mut input.consts, PackageConsts{ .. })
+    var c = Engine{
+        src: src.clone(),
+        file: file.clone(),
+        decl: 0,
+        file_name: out->intern(src.name),
+        input: mem::replace(mut input, BodyInput.new(TypeStore.new(null))),
+        out: mem::replace(mut out, checked::Bodies.new()),
+        diags: mem::replace(mut diags, diag::DiagnosticList{ .. }),
+        warnings: diag::DiagnosticList{ .. },
+        seal: SealWork.new(),
+        ..
+    }
+    c.input.consts.values = mem::replace(mut w.constants, Constants{ .. })
+    let setup: !BodyError = c->prepare_constant_rows()
+    var refused = List<String>.new()
+    for k in 0..<c.input.consts.values.rows.len() {
+        if c.input.consts.values.rows[k].state != ConstState.Unchecked {
             continue
         }
-        w->reset()
-        w.constants.started->clear()
-        let first: usize = diags.items.len()
-        let checked: !BodyError = w->run_constant(
-            mut out,
-            src,
-            file.arena,
-            mut input,
-            u32(k),
-            mut diags,
-        )
-        if checked.error != null {
-            // What the nest reported goes with it, and every constant it
-            // started is outside the slice.
-            w.frames->cut(0)
-            diags.items->keep_first(first)
-            for j in w.constants.started {
-                w.constants.rows[usize(j)].state = ConstState.Refused
-                w.constants.rows[usize(j)].why = w.refused.clone()
+        let first: usize = c.diags.items.len()
+        c.refused = ""
+        let result: !BodyError = c->check_constant(k)
+        if result.error != null || setup.error != null {
+            c.diags.items->keep_first(first)
+            if c.refused == "" {
+                c->unported("zig:declarations.zig:checkConstant")
             }
-            w.constants.stack->clear()
+            c.input.consts.values.rows[k].state = ConstState.Refused
+            c.input.consts.values.rows[k].why = c.refused.clone()
+            refused->push(c.refused.clone())
         }
     }
-    w.in_constant = false
-    w.functions = Map<String, u32>.new()
+    w.constants = own c.input.consts.values
+    c.input.consts = own saved
+    input.* = own c.input
+    out.* = own c.out
     out->rollback(mark)
-    var refused = List<String>.new()
-    for row in w.constants.rows {
-        if row.state == ConstState.Refused {
-            refused->push("${src.spelling(row.name.spelling)}: ${row.why}")
-        }
-    }
+    diags.* = own c.diags
     return refused
 }
 
-// Work out constant `k` and those its value reads first, on the frame
-// stack from its current top.
-fn (w: mut BodyWorkspace)->run_constant(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    arena: ast::Arena,
-    input: mut BodyInput,
-    k: u32,
-    diags: mut diag::DiagnosticList,
-) !BodyError {
-    let base: usize = w.frames.len()
-    try w->begin_constant(src, arena, input, k, mut diags)
-    var value: ?checked::ExprId = null
-    for w.frames.len() > base {
-        let frame: CheckFrame = w.frames->pop(base)
-        if value != null {
-            let v: checked::ExprId = value
-            value = null
-            // An array literal's items are turns of the body's array runs.
-            match frame {
-                CheckFrame.ArrayRun => {
-                    value = try w->array_item_ready(
-                        mut out,
-                        src,
-                        arena,
-                        mut input,
-                        frame.run,
-                        v,
-                        mut diags,
-                    )
-                }
-                _ => value = try w->give(mut out, src, arena, mut input, frame, v, mut diags)
-            }
-            continue
+// Use the same slot namespace as body reads, including the installed prefix.
+fn (c: mut Engine)->prepare_constant_rows() !BodyError {
+    let prefix: ?Prefix = c.input.types.installed()
+    if prefix != null {
+        let n: usize!RowError = prefix.count(std_assets::PrefixSection.Constants)
+        if n.error != null {
+            return BodyError.PrefixDamage
         }
-        match frame {
-            CheckFrame.RunLiteral => {
-                value = try w->start_array_run(
-                    mut out,
-                    src,
-                    arena,
-                    mut input,
-                    frame.node,
-                    frame.want,
-                    frame.borrowed,
-                    mut diags,
+        c.input.consts.frozen = u32(n)
+    }
+    for i, row in c.input.consts.values.rows {
+        let key: String = key_of(c.src.prefix(), row.name.text(c.src))
+        let slot: u32 = c.input.consts.frozen + u32(i)
+        let claimed: ?u32!RowError = c.input.consts.by_name->claim(prefix, key, slot)
+        if claimed.error != null {
+            return BodyError.PrefixDamage
+        }
+        let root: ?u32
+        if row.state == ConstState.Checked && row.type != checked::ERR && row.folded == null {
+            let text: ?String = row.text
+            if text != null {
+                c.input.consts.values.parts->push(ConstPart.Text{ bytes: text.clone() })
+            } else {
+                c.input.consts.values.parts->push(
+                    ConstPart.Scalar{ type: row.type, bits: row.value },
                 )
             }
-            _ => value = try w->start(mut out, src, arena, mut input, frame, mut diags)
+            root = u32(c.input.consts.values.parts.len() - 1)
+        } else {
+            root = row.folded
         }
+        c.input.consts.rows->push(
+            ConstantRow{
+                start: row.name.start,
+                name_start: row.name.start,
+                access: MemberAccess{
+                    src: c.input.source_ref,
+                    public: row.public,
+                    in_test_file: c.input.scope.is_test_file,
+                },
+                type: row.type,
+                value: root,
+                state: row.state,
+                line: c.src.line_col(row.name.start).line,
+                ..
+            },
+        )
+    }
+}
+
+// zig: declarations.zig:checkConstant
+fn (c: mut Engine)->check_constant(k: usize) !BodyError {
+    if c.input.consts.values.rows[k].state != ConstState.Unchecked {
+        return
+    }
+    try c->const_type(k)
+    c.input.consts.values.rows[k].state = ConstState.Checking
+    c.input.consts.values.stack->push(u32(k))
+    let outer: usize = c.decl
+    c.decl = c.input.consts.values.declarations[k].slot
+    let ctx: EngineContext = mem::replace(mut c.ctx, EngineContext{ .. })
+    let rows: EngineRows = mem::replace(mut c.rows, EngineRows{ .. })
+    c.rows.flows->push(EngineFlow{ .. })
+    c.ctx.spot = c.input.consts.values.rows[k].name.start
+    let d: ast::Decl = c.file.decls[c.decl].clone()
+    let result: checked::ExprId!BodyError
+    let declared_type: checked::Type = c.input.consts.rows[k].type
+    match d {
+        ast::Decl.Const => result = c->declaration_constant(d.value, declared_type)
+        _ => panic("constant declaration expected")
+    }
+    c.input.consts.values.stack->pop()
+    c.decl = outer
+    c.ctx = ctx
+    if result.error == null {
+        c.input.consts.values.used_types->append(mem::replace(mut c.rows.types, List<u32>.new()))
+    }
+    c.rows = own rows
+    if result.error != null {
+        c.input.consts.values.rows[k].state = ConstState.Unchecked
+        return result.error
+    }
+    let t: checked::Type = c.out.expr(result).type
+    let root: ?u32
+    if t != checked::ERR {
+        root = c.input.consts.values->store_literal(c.out, result)
+    } else {
+        root = null
+    }
+    c.input.consts.rows[k].type = t
+    c.input.consts.rows[k].value = root
+    c.input.consts.rows[k].state = ConstState.Checked
+    c.input.consts.values.rows[k].type = t
+    let kind: checked::ExprKind = c.out.expr(result).kind
+    match kind {
+        checked::ExprKind.Int => c.input.consts.values.rows[k].value = kind.value
+        checked::ExprKind.Bool => {
+            if kind.value {
+                c.input.consts.values.rows[k].value = checked::Int128.of_u64(1)
+            }
+        }
+        checked::ExprKind.String => {
+            c.input.consts.values.rows[k].text = String.over(c.out.text(kind.text)).clone()
+        }
+        _ => c.input.consts.values.rows[k].folded = root
+    }
+    c.input.consts.values.rows[k].state = ConstState.Checked
+}
+
+// zig: exprs.zig:constRead
+// Prepare a dependency before expr constructs its read with constant_named.
+fn (c: mut Engine)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
+    if slot < c.input.consts.frozen || !(try c.engine_const_visible(slot)) {
+        return
+    }
+    let k: usize = usize(slot - c.input.consts.frozen)
+    try c->const_type(k)
+    if (
+        c.input.consts.values.resolving
+        && c.input.types.aggregate_const_type(c.input.consts.rows[k].type)
+    ) {
+        c->engine_report(
+            c.file.arena.expr(e).start,
+            "constant-value",
+            "an array length must be computed without struct or enum values",
+            "write an integer constant using only numbers and built-in operators",
+        )
+        return
+    }
+    if k >= c.input.consts.values.rows.len() {
+        return
+    }
+    c.input.consts.values.rows[k].read_by_constant = true
+    match c.input.consts.values.rows[k].state {
+        ConstState.Unchecked => try c->check_constant(k)
+        ConstState.Checking => {
+            c.input.consts.values.constant_cycle(
+                c.src,
+                u32(k),
+                c.file.arena.expr(e).start,
+                mut c.diags,
+            )
+        }
+        ConstState.Refused => {
+            let why: String = c.input.consts.values.rows[k].why.clone()
+            return c->unported(why)
+        }
+        ConstState.Checked => {}
     }
 }
 
@@ -262,6 +339,15 @@ fn (w: mut BodyWorkspace)->begin_constant(
         return
     }
     w.frames->push(CheckFrame.ConstEnd{ k: k, errors: diags.items.len() })
+    w->push_constant_expr(arena, input, written, t)
+}
+
+fn (w: mut BodyWorkspace)->push_constant_expr(
+    arena: ast::Arena,
+    input: BodyInput,
+    written: ast::ExprRef,
+    t: checked::Type,
+) {
     let literal: ast::ExprRef = written.strip_parens(arena)
     if input.types.array_item(t) != null && is_array_lit(arena, literal) {
         w.frames->push(
@@ -435,20 +521,29 @@ fn (w: BodyWorkspace).constant_cycle(
     at: u32,
     diags: mut diag::DiagnosticList,
 ) {
+    w.constants.constant_cycle(src, k, at, mut diags)
+}
+
+fn (values: Constants).constant_cycle(
+    src: diag::Source,
+    k: u32,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) {
     var from: usize = 0
-    for i, held in w.constants.stack {
+    for i, held in values.stack {
         if held == k {
             from = i
             break
         }
     }
     var chain: String = ""
-    for j in w.constants.stack[(from + 1)..] {
-        chain->append("`${src.spelling(w.constants.rows[usize(j)].name.spelling)}`, which uses ")
+    for j in values.stack[(from + 1)..] {
+        chain->append("`${src.spelling(values.rows[usize(j)].name.spelling)}`, which uses ")
     }
-    let name: String = src.spelling(w.constants.rows[usize(k)].name.spelling)
+    let name: String = src.spelling(values.rows[usize(k)].name.spelling)
     let fix: String
-    if w.constants.stack.len() - from == 1 {
+    if values.stack.len() - from == 1 {
         fix = "write its value with literals and other constants"
     } else {
         fix = "write the value of one of them with literals alone"
@@ -663,4 +758,598 @@ fn (w: BodyWorkspace).not_constant(
         "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${expr_text(src, arena, e)}` ${what}",
         own fix,
     )
+}
+
+const CONST_CALL_FIX: String = "write a literal and pin it with a test that computes the value; or make it once, in `main` or in a constructor, and pass it to what needs it"
+const CONST_FIX: String = "write the value itself; or compute it where it is needed, with a `let` in the function"
+const DEFAULT_FIX: String = "write a constant, or remove the default and give the field in the literal"
+
+// zig: exprs.zig:constant
+fn (c: mut Engine)->declaration_constant(
+    d: ast::Const,
+    t: checked::Type,
+) checked::ExprId!BodyError {
+    c.ctx.in_constant = true
+    if d.missing_type {
+        try c->missing_constant_type(d)
+        return c->engine_err_expr()
+    }
+    if t == checked::ERR {
+        return c->engine_err_expr()
+    }
+    let x: ast::ExprRef = d.value.strip_parens(c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(x).kind
+    let name: String = d.name.text(c.src).clone()
+    let at: u32 = c.file.arena.expr(d.value).start
+    let written: ?ast::Name = d.type_name
+    let passes: bool
+    match kind {
+        ast::ExprKind.Call => {
+            if (
+                kind.callee.text(c.src).starts_with("[")
+                && parser::typed_literal(x, c.file.arena, c.src) != null
+            ) {
+                let arg: ast::ExprRef = c.file.arena.operands.get(kind.args)[0]
+                let ty: String = (written ?? kind.callee).text(c.src).clone()
+                c->engine_report(
+                    at,
+                    "constant-value",
+                    "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${c.engine_source(d.value)}` converts an array: a constant's type is the one written on its name",
+                    "write the literal alone: `const ${name}: ${ty} = ${c.engine_source(arg)}`",
+                )
+                return c->engine_err_expr()
+            }
+            passes = false
+        }
+        ast::ExprKind.Name => passes = true
+        ast::ExprKind.PathCall => passes = kind.value
+        ast::ExprKind.ArrayLit => passes = kind.items.count == 0
+        _ => passes = c.constant_is_new(x) || c.constant_empty_from(x) != null
+    }
+    if c.input.types.std_container(t) && !passes {
+        let ty: String
+        if written != null {
+            ty = written.text(c.src).clone()
+        } else {
+            ty = c.engine_tn(t)
+        }
+        c->engine_report(
+            at,
+            "constant-value",
+            "a constant `List`, `Map` or `Set` is an empty one, `${ty}.new()`, which allocates nothing, and `${c.engine_source(d.value)}` is not",
+            constant_function_fix(name, ty),
+        )
+        return c->engine_err_expr()
+    }
+    if !(try c->constant_form(d.value, t, false)) {
+        return c->engine_err_expr()
+    }
+    let before: usize = c.diags.items.len()
+    let v: checked::ExprId = try c->constant_expr(d.value, t)
+    let actual: checked::Type = c.out.expr(v).type
+    if actual == checked::ERR || c.engine_erred_since(before) {
+        return c->engine_err_expr()
+    }
+    if actual != t {
+        let fix: String
+        if converts(actual, t) {
+            let verb: String = try c->engine_convert_verb(d.value, "the value")
+            let conversion_text: String = try c->engine_converted(t, d.value)
+            fix = "${verb}, as in `const ${name}: ${c.engine_tn(t)} = ${conversion_text}`, or declare `${name}: ${c.engine_tn(actual)}`"
+        } else {
+            fix = "declare `${name}: ${c.engine_tn(actual)}`"
+        }
+        let ty: EngineTypeText = try c->engine_type_at(
+            t,
+            EngineSignature.Current,
+            (written ?? d.name).start,
+        )
+        let value: EngineTypeText = try c->engine_value_type(v)
+        c->engine_report(
+            at,
+            "type-mismatch",
+            "`${name}` is declared ${ty.quoted()}, but its value is ${value.with_article()}",
+            own fix,
+        )
+        return c->engine_err_expr()
+    }
+    var parts = EngineConstParts{ outer_at: at, .. }
+    try c->constant_parts(mut parts, v)
+    if !parts.valid {
+        return c->engine_err_expr()
+    }
+    let errors: usize = c.diags.items.len()
+    let folded: ?checked::ExprId = try c->fold_initializer(v)
+    if folded != null {
+        return folded
+    }
+    if errors == c.diags.items.len() {
+        c->engine_report(
+            at,
+            "constant-value",
+            "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${c.engine_source(d.value)}` is not one",
+            CONST_FIX,
+        )
+    }
+    return c->engine_err_expr()
+}
+
+// A checked initializer can still need an unported conversion during
+// folding. Accept only a complete value from the frame folder in that case.
+fn (c: mut Engine)->fold_initializer(v: checked::ExprId) ?checked::ExprId!BodyError {
+    var needed: ?checked::Type = null
+    let before: usize = c.diags.items.len()
+    let result: ?checked::ExprId!BodyError = c->fold_constant(v, EngineFoldTypes{ .. }, mut needed)
+    if result.error == null {
+        return result
+    }
+    if c.refused == "" || c.diags.items.len() != before {
+        return result.error
+    }
+    var work = FoldWork.new()
+    let retry: ?Folded = work->value(c.out, v, FoldMode.Probe, c.src, mut c.diags)
+    if retry == null {
+        return result.error
+    }
+    let kind: checked::ExprKind
+    match retry {
+        Folded.Int => kind = checked::ExprKind.Int{ value: retry.value.bits() }
+        Folded.Bool => kind = checked::ExprKind.Bool{ value: retry.value }
+        _ => return result.error
+    }
+    c.refused = ""
+    let t: checked::Type = c.out.expr(v).type
+    return c->engine_new(t, kind)
+}
+
+fn constant_function_fix(name: String, ty: String) String {
+    let local: String = ast::to_snake_case(name)
+    return "make it once, as `let ${local}: ${ty} = …` in `main` or in a constructor, and pass `${local}` to what needs it"
+}
+
+fn (c: mut Engine)->constant_expr(e: ast::ExprRef, t: checked::Type) checked::ExprId!BodyError {
+    var scan = ConstantReads{ .. }
+    ast::walk(e, c.file.arena, mut scan)
+    let before: usize = c.diags.items.len()
+    for ref in scan.named {
+        let kind: ast::ExprKind = c.file.arena.expr(ref).kind
+        match kind {
+            ast::ExprKind.Name => {
+                let slot: ?u32 = try c.engine_find_const(c.src.spelling(kind.text))
+                if slot != null {
+                    try c->prepare_const_read(ref, slot)
+                }
+            }
+            _ => {}
+        }
+    }
+    if c.engine_erred_since(before) {
+        return c->engine_err_expr()
+    }
+    let value: checked::ExprId = try c->initializer_expr(e, t)
+    if c.input.consts.values.stack.len() != 0 {
+        let k: usize = usize(c.input.consts.values.stack[c.input.consts.values.stack.len() - 1])
+        let origin: ?ConstantOrigin = try c.constant_origin(scan.direct)
+        c.input.consts.rows[k].c_from = origin.clone()
+        c.input.consts.values.declarations[k].origin = own origin
+    }
+    return value
+}
+
+// Retry an unported expression with the frame checker. Keep the recursive
+// checker's named refusal if neither checker can handle it.
+fn (c: mut Engine)->initializer_expr(e: ast::ExprRef, t: checked::Type) checked::ExprId!BodyError {
+    let before: usize = c.diags.items.len()
+    let result: checked::ExprId!BodyError = c->engine_expr(e, t)
+    if result.error == null {
+        return result
+    }
+    if c.refused == "" {
+        return result.error
+    }
+    c.diags.items->keep_first(before)
+    var w = BodyWorkspace.new()
+    w.file = c.file_name
+    w.in_constant = true
+    w.constants = mem::replace(mut c.input.consts.values, Constants{ .. })
+    let retry: checked::ExprId!BodyError = w->frame_constant_expr(
+        mut c.out,
+        c.src,
+        c.file.arena,
+        mut c.input,
+        e,
+        t,
+        mut c.diags,
+    )
+    c.input.consts.values = own w.constants
+    if retry.error != null {
+        return result.error
+    }
+    c.refused = ""
+    return retry
+}
+
+fn (w: mut BodyWorkspace)->frame_constant_expr(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    e: ast::ExprRef,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    w->push_constant_expr(arena, input, e, t)
+    var value: ?checked::ExprId = null
+    for w.frames.len() != 0 {
+        let frame: CheckFrame = w.frames->pop(0)
+        if value != null {
+            let v: checked::ExprId = value
+            value = null
+            // An array literal's items are turns of the body's array runs.
+            match frame {
+                CheckFrame.ArrayRun => {
+                    value = try w->array_item_ready(
+                        mut out,
+                        src,
+                        arena,
+                        mut input,
+                        frame.run,
+                        v,
+                        mut diags,
+                    )
+                }
+                _ => value = try w->give(mut out, src, arena, mut input, frame, v, mut diags)
+            }
+            continue
+        }
+        match frame {
+            CheckFrame.RunLiteral => {
+                value = try w->start_array_run(
+                    mut out,
+                    src,
+                    arena,
+                    mut input,
+                    frame.node,
+                    frame.want,
+                    frame.borrowed,
+                    mut diags,
+                )
+            }
+            _ => value = try w->start(mut out, src, arena, mut input, frame, mut diags)
+        }
+    }
+    if value == null {
+        return BodyError.OutsideSlice
+    }
+    return value
+}
+
+// zig: exprs.zig:missingType
+fn (c: mut Engine)->missing_constant_type(d: ast::Const) !BodyError {
+    let typed_node: ?ast::ExprRef = parser::typed_literal(d.value, c.file.arena, c.src)
+    var value: ast::ExprRef = d.value
+    var ty: ?String = null
+    if typed_node != null {
+        let k: ast::ExprKind = c.file.arena.expr(typed_node).kind
+        match k {
+            ast::ExprKind.Call => {
+                value = c.file.arena.operands.get(k.args)[0]
+                ty = k.callee.text(c.src).clone()
+            }
+            _ => panic("typed literal expected")
+        }
+    } else {
+        ty = parser::literal_type(value, c.file.arena, c.src)
+        if d.exported != null && ty == "usize" {
+            ty = "u64"
+        }
+        if ty == null {
+            let before: usize = c.diags.items.len()
+            let id: checked::ExprId = try c->constant_expr(value, checked::ERR)
+            let t: checked::Type = c.out.expr(id).type
+            if t != checked::ERR && before == c.diags.items.len() {
+                if try c->not_constant_type(c.file.arena.expr(value).start, d, t) {
+                    return
+                }
+                let k: ast::ExprKind = c.file.arena.expr(value.strip_parens(c.file.arena)).kind
+                match k {
+                    ast::ExprKind.StructLit => ty = k.value.type_name.text(c.src).clone()
+                    _ => ty = c.engine_tn(t)
+                }
+            }
+            c.diags.items->keep_first(before)
+        }
+    }
+    if !(try c->constant_form(value, checked::ERR, false)) {
+        return
+    }
+    let name: String = d.name.text(c.src).clone()
+    let keyword: String
+    if d.exported != null {
+        keyword = "export const"
+    } else if d.public {
+        keyword = "pub const"
+    } else {
+        keyword = "const"
+    }
+    let message: String = "`${name}` has no type: a constant's type is always written, because nothing is inferred outside a function body"
+    if ty == null {
+        c->engine_report(
+            d.name.start,
+            "missing-type",
+            own message,
+            "write the type of its value after the name, as in `${keyword} ${name}: … = ${c.engine_source(value)}`",
+        )
+        return
+    }
+    let from: ?ast::Ref<ast::FromC> = parser::from_c(value, c.file.arena)
+    let suffix: String
+    if from != null && parser::needs_context(value, c.file.arena) {
+        suffix = " (C's type is `${c.file.arena.from_c.get(from).c_type}`)"
+    } else {
+        suffix = ""
+    }
+    let written: String = ": ${ty} = ${c.engine_source(value)}"
+    let edit = diag::Piece{
+        start: d.name.start + u32(name.len()),
+        end: c.file.arena.expr(d.value).end,
+        text: written.clone(),
+        ..
+    }
+    c->engine_report_fix(
+        d.name.start,
+        "missing-type",
+        own message,
+        EngineFix{
+            text: "write its type after the name: `${keyword} ${name}${written}`${suffix}",
+            edit: List<diag::Piece>.from([own edit]),
+            ..
+        },
+    )
+}
+
+// zig: exprs.zig:constForm
+fn (c: mut Engine)->constant_form(
+    e: ast::ExprRef,
+    want: checked::Type,
+    field: bool,
+) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Char,
+        ast::ExprKind.Span,
+        ast::ExprKind.Bad => return true
+        ast::ExprKind.Null => {
+            if field {
+                return true
+            }
+        }
+        ast::ExprKind.Paren => return try c->constant_form(k.value, want, field)
+        ast::ExprKind.ArrayLit => {
+            let t: checked::Type = c.input.types.array_item(want) ?? checked::ERR
+            var ok = true
+            for i in 0..<k.items.count {
+                let x: ast::ExprRef = c.file.arena.operands.get(k.items)[usize(i)]
+                ok = try c->constant_form(x, t, field) && ok
+            }
+            return ok
+        }
+        ast::ExprKind.Unary => {
+            let t: checked::Type
+            if k.op == ast::UnaryOp.Not {
+                t = checked::BOOL
+            } else {
+                t = want
+            }
+            return try c->constant_form(k.operand, t, field)
+        }
+        ast::ExprKind.Binary => {
+            if k.op != ast::BinOp.Default {
+                let t: checked::Type
+                if k.op == ast::BinOp.And || k.op == ast::BinOp.Or {
+                    t = checked::BOOL
+                } else if k.op.is_comparison() {
+                    t = checked::ERR
+                } else {
+                    t = want
+                }
+                return (
+                    try c->constant_form(k.lhs, t, field) && try c->constant_form(k.rhs, t, field)
+                )
+            }
+        }
+        ast::ExprKind.Name => {
+            if (try c.engine_find_const(c.src.spelling(k.text))) != null {
+                return true
+            }
+        }
+        ast::ExprKind.PathCall => {
+            if k.value {
+                let module: String = k.module.text(c.src).clone()
+                if module == "c" {
+                    return true
+                }
+                let m: ?u32 = c.input.scope.lookup(c.input.modules, module)
+                if m != null {
+                    let found: ?u32!RowError = c.input.consts.by_name.in_module(
+                        c.input.types.installed(),
+                        c.input.modules,
+                        m,
+                        k.name.text(c.src),
+                    )
+                    if found.error != null {
+                        return BodyError.PrefixDamage
+                    }
+                    if found != null {
+                        return true
+                    }
+                }
+            }
+        }
+        ast::ExprKind.Call => {
+            let name: String = k.callee.text(c.src).clone()
+            if (
+                checked::Type.from_name(name) != null
+                || (field && c.engine_param_named(name) != null)
+            ) {
+                for i in 0..<k.args.count {
+                    let a: ast::ExprRef = c.file.arena.operands.get(k.args)[usize(i)]
+                    if !(try c->constant_form(a, checked::ERR, field)) {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+        ast::ExprKind.Field => {
+            let object: ast::ExprKind = c.file.arena.expr(k.object).kind
+            match object {
+                ast::ExprKind.Name => {
+                    let name: String = c.src.spelling(object.text).clone()
+                    if (
+                        checked::Type.from_name(name) != null
+                        || (
+                            !c.input.consts.values.resolving
+                            && try c->engine_written_types_names_type(name)
+                        )
+                    ) {
+                        return true
+                    }
+                }
+                _ => {
+                    if (try c->engine_primitive_named(k.object)) != null {
+                        return true
+                    }
+                }
+            }
+        }
+        ast::ExprKind.StructLit => {
+            if !c.input.consts.values.resolving {
+                var ok = true
+                for i in 0..<k.value.fields.count {
+                    let x: ast::ExprRef = (
+                        c.file.arena.field_inits.get(k.value.fields)[usize(i)].value
+                    )
+                    ok = try c->constant_form(x, checked::ERR, field) && ok
+                }
+                return ok
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            if (
+                c.constant_is_new(e)
+                && (c.input.types.std_container(want) || c.container_call(e, "new") != null)
+            ) {
+                return true
+            }
+        }
+        _ => {}
+    }
+    let x: String = c.engine_source(e)
+    let written: ?String = c.constant_empty_from(e)
+    if written != null {
+        let empty: String = "${written}.new()"
+        let of: String
+        if field {
+            of = "a field's default"
+        } else {
+            of = "a constant's value"
+        }
+        try c->engine_report_edit(
+            node.start,
+            "constant-value",
+            "${of} calls no function, and `${x}` calls one: an empty list is `${empty}`, which allocates nothing and is a constant",
+            EngineEdit.of(node, own empty),
+        )
+        return false
+    }
+    let what: String
+    var missing: ?String = null
+    match k {
+        ast::ExprKind.PathCall => {
+            if k.value {
+                what = "names no constant of `${k.module.text(c.src)}`"
+            } else {
+                what = "calls a function, and nothing runs at compile time"
+            }
+        }
+        ast::ExprKind.Call, ast::ExprKind.MethodCall => {
+            if c.engine_is_call(e) {
+                what = "calls a function, and nothing runs at compile time"
+            } else {
+                what = "is not one"
+            }
+        }
+        ast::ExprKind.Interp => what = "interpolates, which makes a new `String` when it runs"
+        ast::ExprKind.Null => what = "stands for no value, and a constant always has one"
+        ast::ExprKind.Name => {
+            let n: String = c.src.spelling(k.text).clone()
+            if (try c->engine_find_fn(n)) != null {
+                what = "names the function `${n}`, which is no constant"
+            } else {
+                what = "names no constant"
+                missing = own n
+            }
+        }
+        _ => what = "is not one"
+    }
+    if field {
+        c->engine_report(
+            node.start,
+            "constant-value",
+            "a field's default must be constant: `${x}` ${what}",
+            DEFAULT_FIX,
+        )
+        return false
+    }
+    let fix: String
+    if c.engine_is_call(e) {
+        fix = CONST_CALL_FIX
+    } else if missing != null {
+        var spelled: String = missing.clone()
+        if !ast::is_constant_name(missing) {
+            spelled = ast::to_constant_name(missing)
+        }
+        if !ast::is_constant_name(spelled) {
+            spelled = "VALUE"
+        }
+        let here: String
+        if spelled == missing {
+            here = ""
+        } else {
+            here = ", and write `${spelled}` here"
+        }
+        if want == checked::ERR {
+            fix = "declare it as `const ${spelled}` with the type and value it needs${here}; or write the value itself"
+        } else {
+            let example: String
+            if want == checked::BOOL {
+                example = "false"
+            } else if want.is_number() {
+                example = "0"
+            } else {
+                example = try c->engine_value_example(want)
+            }
+            fix = "declare it, as in `const ${spelled}: ${c.engine_tn(want)} = ${example}`${here}; or write the value itself"
+        }
+    } else {
+        match k {
+            ast::ExprKind.Null => {
+                fix = "write its value; a value that may be missing is a `?T` in the function that needs it"
+            }
+            _ => fix = CONST_FIX
+        }
+    }
+    c->engine_report(
+        node.start,
+        "constant-value",
+        "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${x}` ${what}",
+        own fix,
+    )
+    return false
 }

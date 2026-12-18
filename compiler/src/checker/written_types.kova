@@ -13,6 +13,8 @@ import kova_selfhost::host
 import std
 import std::ascii
 import std::math
+import kova_selfhost::ast
+import kova_selfhost::package
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::lexer
@@ -21,6 +23,17 @@ import kova_selfhost::lexer
 // declaration a name names in a file, a type alias's target, and the
 // file's imports. Files are the package's, by position.
 pub interface NameScope {
+    fn (n: mut Self)->lookup_written(
+        w: mut Written,
+        a: usize,
+        b: usize,
+        args: []checked::Type,
+        has_args: bool,
+        src: diag::Source,
+        scope: []Scoped,
+        store: mut TypeStore,
+        diags: mut diag::DiagnosticList,
+    ) checked::Type
     // Only the concrete scope can lend its handle to a C callback.
     fn (n: mut Self)->resolve_fresh(
         w: mut Written,
@@ -74,15 +87,30 @@ pub struct WrittenType {
 
 // The reader's state over one spelling.
 pub struct Written {
-    text: String,
-    start: u32,
-    file: u32,
-    saw_alias: bool = false,
+    text: String = "",
+    start: u32 = 0,
+    file: u32 = 0,
+    // A signature shares these across its parameters and result.
+    in_interface: ?String = null,
+    on_self: bool = false,
+    plain_fn: ?PlainFn = null,
+    packages: package::Packages = package::Packages{ .. },
+    // Keep the spelling separate from the resolved type: two aliases of
+    // the same type can have different bindings in the reader's module.
+    alias: ?u32 = null,
+    spelling: ?EngineAliasSpelling = null,
+    references: List<EngineAliasReference> = List<EngineAliasReference>.new(),
+    names_c: bool = false,
+    from: ?u32 = null,
+    used: Set<u32> = Set<u32>.new(),
+    gap: ?CheckGap = null,
     // The items of the literal a constant's `[_]` counts.
     hole: ?u64 = null,
+    given: bool = false,
 }
 
 // Reads `w`, reporting a type written wrong; `checked::ERR` after an error.
+// zig: declarations.zig:resolve
 pub fn (w: WrittenType).resolve(
     src: diag::Source,
     scope: []Scoped,
@@ -103,8 +131,30 @@ pub fn (w: WrittenType).resolve_over(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
-    var r = Written{ text: w.text.clone(), start: w.start, file: w.file, hole: hole, .. }
+    var r = Written{ .. }
+    return r->resolve_over(w, hole, src, scope, mut names, mut store, mut diags)
+}
+
+// zig: declarations.zig:resolveOver
+fn (r: mut Written)->resolve_over(
+    w: WrittenType,
+    hole: ?u64,
+    src: diag::Source,
+    scope: []Scoped,
+    names: mut NameScope,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    r.text = w.text.clone()
+    r.start = w.start
+    r.file = w.file
+    r.hole = hole
+    r.given = hole != null
+    r.alias = null
+    r.references->clear()
+    r.names_c = false
     let t: checked::Type = r->resolve(0, w.text.len(), src, scope, mut names, mut store, mut diags)
+    r.spelling = r.resolved_spelling(t, store)
     if t == checked::ERR {
         return t
     }
@@ -114,8 +164,8 @@ pub fn (w: WrittenType).resolve_over(
             if item != null {
                 let resolved: String = store.type_name(t)
                 let shown: String
-                if r.saw_alias && w.text != resolved {
-                    shown = "`${w.text}` (`${resolved}`)"
+                if r.spelling != null && r.spelling.text != resolved {
+                    shown = "`${r.spelling.text}` (`${resolved}`)"
                 } else {
                     shown = "`${resolved}`"
                 }
@@ -488,6 +538,28 @@ fn (w: mut Written)->resolve_inner(
     return t
 }
 
+fn (w: Written).resolved_spelling(t: checked::Type, store: TypeStore) ?EngineAliasSpelling {
+    if t == checked::ERR || w.alias == null {
+        return null
+    }
+    if w.references.len() == 0 {
+        return EngineAliasSpelling{ text: w.text.clone(), declaration: w.alias, .. }
+    }
+    return EngineAliasSpelling{
+        text: w.text.clone(),
+        declaration: null,
+        references: w.references.clone(),
+        repeatable: !store.is_open(t) && !w.names_c,
+    }
+}
+
+fn (w: mut Written)->unported(src: diag::Source, start: u32, name: own String) checked::Type {
+    if w.gap == null {
+        w.gap = CheckGap.of(src, start, own name)
+    }
+    return checked::ERR
+}
+
 // Look up a name and check the count of any written type arguments without applying them.
 fn (w: mut Written)->named(
     a: usize,
@@ -497,6 +569,22 @@ fn (w: mut Written)->named(
     src: diag::Source,
     scope: []Scoped,
     names: mut NameScope,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    w.names_c = w.names_c || starts(w.text, a, b, "c::")
+    return names->lookup_written(mut w, a, b, args, has_args, src, scope, mut store, mut diags)
+}
+
+// zig: declarations.zig:resolveOver.Names.lookup
+pub fn (names: mut Declared)->lookup_written(
+    w: mut Written,
+    a: usize,
+    b: usize,
+    args: []checked::Type,
+    has_args: bool,
+    src: diag::Source,
+    scope: []Scoped,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -522,8 +610,24 @@ fn (w: mut Written)->named(
     if builtin != null {
         return builtin
     }
-    if text == "String" {
-        return checked::STRING
+    if text == "Self" {
+        report_self_type(src, start, w.in_interface, w.on_self, mut diags)
+        return checked::ERR
+    }
+    // Header names are scoped before the spelling is read. An alias never
+    // inherits the caller's scope, and may not hide a C name.
+    if text.starts_with("c::") && names.expanding.len() != 0 {
+        diags->add(
+            src,
+            start,
+            "c-in-type-alias",
+            "`${text}` is a C name, which must stay visible in public and generic types",
+            "write the `c::` type directly where it is used, or wrap it in a Kova struct",
+        )
+        return checked::ERR
+    }
+    if text.starts_with("c::") {
+        return w->unported(src, start, "zig:c_names.zig:written")
     }
     let candidate: ?u32!RowError = names.lookup(store.installed(), w.file, text)
     if candidate.error != null {
@@ -560,21 +664,81 @@ fn (w: mut Written)->named(
         )
         return checked::ERR
     }
-    // `std::Io` without `import std`: the import is the fix, and the name
-    // still reads as the type it will be.
-    if text.starts_with("std::") && !names.imported(w.file, "std") {
-        var edit = List<diag::Piece>.new()
-        edit->push(src.import_piece(names.last_import(w.file), "import std"))
-        diags->add_edit(
-            src,
-            start,
-            "missing-import",
-            "`std` is not imported in this file",
-            "add `import std` at the top of the file",
-            own edit,
-        )
+    let split: ?usize = text.index_of("::")
+    if split == null {
+        if is_builtin_name(text) && found != null && !store.row(found).src.in_std() {
+            return checked::ERR
+        }
+        if text == "String" && found == null {
+            return checked::STRING
+        }
+    } else {
+        let head: String = text[..<split]
+        let bare: String = text[(split + 2)..]
+        let f: FileScope = names.files[usize(w.file)]
+        for bad in f.bad_imports {
+            if bad.name == head && bad.handles_uses {
+                return checked::ERR
+            }
+        }
+        if numeric_constraint(text) != 0 {
+            diags->add(
+                src,
+                start,
+                "numeric-type",
+                "`${text}` is a numeric constraint, not a type: it constrains a type parameter, as an interface value would have no arithmetic",
+                "declare a type parameter constrained by it, as `<T: ${text}>` after the name of the function or the struct, and write `T` here",
+            )
+            return checked::ERR
+        }
+        let lanes: ?u8 = lane_bound(text)
+        if lanes != null && lanes != 0 {
+            diags->add(
+                src,
+                start,
+                "std-constraint",
+                "`${text}` is `std`'s own constraint, for the functions of `std::simd`, not a type",
+                "write one vector type, as `f32x8`",
+            )
+            return checked::ERR
+        }
+        let module: ?u32 = f.lookup(names.modules, head)
+        if is_builtin_name(bare) && module == 0 {
+            diags->add(
+                src,
+                start,
+                "builtin-path",
+                "`${bare}` is a built-in container, written bare in every file: there is no `std::${bare}`",
+                "write `${bare}`",
+            )
+            if bare == "String" {
+                return checked::STRING
+            }
+            if found == null {
+                return checked::ERR
+            }
+        } else if head == "std" {
+            if !names.imported(w.file, "std") && !reported_std_import(src, diags) {
+                names.require_std(w.file, src, start, mut diags)
+            }
+        }
+        // Non-std imports need the parser's qualified sites: a dotted-path
+        // repair can itself add the import. The declaration caller checks
+        // them with the file, not from this recovered spelling alone.
     }
     if found == null {
+        if (
+            !has_args
+            && w.plain_fn != null
+            && is_param_shaped(text)
+            && names.other_module_type(w.file, src, text, w.packages, mut store) == null
+        ) {
+            if !w.plain_fn.reported {
+                undeclared_param(src, start, text, w.plain_fn, mut diags)
+                w.plain_fn.reported = true
+            }
+            return checked::ERR
+        }
         unknown_type(
             src,
             start,
@@ -586,10 +750,46 @@ fn (w: mut Written)->named(
         )
         return checked::ERR
     }
-    if !has_args {
+    if (
+        found != w.from
+        && (names.expanding.len() == 0 || found != names.expanding[names.expanding.len() - 1])
+    ) {
+        w.used->add(found)
+    }
+    let unit: ?u32 = store.row(found).src.declaration_unit()
+    if unit != null {
+        let info: TypeRow = store.row(found)
+        if info.in_test_file && !is_test_file(src.name) {
+            let origin: UnitOrigin = names.modules.origins[usize(unit)]
+            let path: String = names.modules.file_names[origin.start..<origin.end]
+            let shown: String
+            if origin.module == names.modules.of_file(src) {
+                shown = info.own_name()
+            } else {
+                shown = info.name.clone()
+            }
+            diags->add(
+                src,
+                start,
+                "test-only",
+                "`${shown}` is declared in the test file ${path}, and an ordinary file can't use what a test file declares",
+                "move `${shown}` to an ordinary file of the module",
+            )
+        }
+        if !names.modules.sees_type(src, info, unit) {
+            names.private_type_error(src, start, found, unit, mut store, mut diags)
+            return checked::ERR
+        }
+    }
+    if text.len() != w.text.len() {
+        w.references->push(
+            EngineAliasReference{ text: text.clone(), index: found, constant: false },
+        )
+    }
+    if !has_args && store.row(found).alias != null {
         let alias: ?checked::Type = names->expand_alias(found, src, start, mut store, mut diags)
         if alias != null {
-            w.saw_alias = true
+            w.alias = found
             return store->demand_type(alias)
         }
     }
@@ -1059,7 +1259,39 @@ fn Written.slice_of(
     return store->slice(item)
 }
 
-// `[N]item`: `N` is an integer literal.
+// zig: written_types.zig:holeLength
+fn (w: Written).hole_length(
+    text: String,
+    item: String,
+    at: u32,
+    hole: ?u64,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) ?u64 {
+    if hole != null {
+        return hole
+    }
+    if w.given {
+        diags->add(
+            src,
+            at + 1,
+            "array-length",
+            "`_` stands only for the length of the outer array, the literal's own, and `${text}` is inside it",
+            "write the inner length, as in `[_][2]u8`",
+        )
+    } else {
+        diags->add(
+            src,
+            at + 1,
+            "array-length",
+            "`_` in `${text}` is the length of the array literal the type is given for, and there is none here",
+            "write the length, as in `[4]${item}`; for a length known only as the program runs, hold the items in a `List<${item}>`",
+        )
+    }
+    return null
+}
+
+// `[N]item`: the first array consumes the literal's length before its item is read.
 fn (w: mut Written)->array(
     a: usize,
     b: usize,
@@ -1069,6 +1301,8 @@ fn (w: mut Written)->array(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
+    let hole: ?u64 = w.hole
+    w.hole = null
     var close: usize = a
     for k in a..<b {
         if w.text[k] == ']' {
@@ -1089,8 +1323,11 @@ fn (w: mut Written)->array(
     )
     let len_text: String = w.text[(a + 1)..<close]
     let n: ?u64
-    if len_text == "_" && a == 0 && w.hole != null {
-        n = w.hole
+    if len_text == "_" {
+        n = w.hole_length(w.text[a..<b], w.text[(close + 1)..<b], at, hole, src, mut diags)
+        if n == null {
+            return checked::ERR
+        }
     } else if len_text.len() > 0 && ascii::is_digit(len_text[0]) {
         if lexer::span_literal(len_text) != lexer::SpanLiteral.None {
             diags->add(
@@ -1119,14 +1356,7 @@ fn (w: mut Written)->array(
             _ => return checked::ERR
         }
     } else {
-        diags->add(
-            src,
-            at + 1,
-            "not-built",
-            "an array's length other than an integer literal is not read by this checker yet",
-            null,
-        )
-        return checked::ERR
+        return w->unported(src, at + 1, "zig:declarations.zig:constLength")
     }
     if item == checked::ERR {
         return checked::ERR
@@ -1153,8 +1383,21 @@ fn (w: mut Written)->array(
         )
         return checked::ERR
     }
-    if store.is_slice(item) {
-        let of: String = store.type_name(store.row(item.named_index() ?? 0).args[0])
+    let iface: ?u32 = store.iface_in(item)
+    if iface != null {
+        let name: String = store.type_name(checked::Type.of_named(iface))
+        diags->add(
+            src,
+            at,
+            "interface-place",
+            "an array can't hold items of `${shown}`: an interface value is a borrow of a value that implements `${name}`, which only a parameter holds",
+            "hold items of the type that implements `${name}`, or of an enum with a variant for each such type",
+        )
+        return checked::ERR
+    }
+    let viewed: ?checked::Type = store.slice_in(item)
+    if viewed != null {
+        let of: String = store.type_name(viewed)
         diags->add(
             src,
             at,
@@ -1987,4 +2230,164 @@ fn callback_int_text(t: checked::Type) String {
         return "int${t.bits()}_t"
     }
     return "uint${t.bits()}_t"
+}
+
+fn reported_std_import(src: diag::Source, diags: diag::DiagnosticList) bool {
+    for item in diags.items {
+        if (
+            item.name == "missing-import"
+            && item.file == src.name
+            && item.source_index == src.source_index
+            && item.message == "`std` is not imported in this file"
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: written_types.zig:selfType
+fn report_self_type(
+    src: diag::Source,
+    start: u32,
+    iface: ?String,
+    on_self: bool,
+    diags: mut diag::DiagnosticList,
+) {
+    if iface != null && on_self {
+        diags->add(
+            src,
+            start,
+            "not-built",
+            "`Self` in a function an interface requires of the type itself, `fn Self.f(…)`, is written only as its result, `Self` or `Self!E`: anywhere else it is not built yet",
+            "name a concrete type here; a function that takes a value of the type that implements `${iface}` is declared on that value, as `fn (x: Self).f(…)`",
+        )
+    } else if iface != null {
+        diags->add(
+            src,
+            start,
+            "not-built",
+            "`Self` beside the value a function of an interface is declared on, as a parameter's type or the result's, is not built yet",
+            "name a concrete type; a function that takes two values of one type that implements `${iface}` is a plain function with a type parameter, as `fn same<T: ${iface}>(a: T, b: T) bool`",
+        )
+    } else {
+        diags->add(
+            src,
+            start,
+            "self-type",
+            "`Self` names the type that implements an interface, and only inside the interface, as in `fn (x: Self).f(…)` or `fn Self.f(…) Self` there: outside one it names no type",
+            "name the type itself, as `Point` in `fn (p: Point).len() u32` or `fn Point.new() Point`",
+        )
+    }
+}
+
+struct PlainFn {
+    name: ast::Name,
+    last_param: ?ast::Name = null,
+    reported: bool = false,
+}
+
+// zig: declarations.zig:isParamShaped
+fn is_param_shaped(name: String) bool {
+    if name.len() == 0 || name[0] < 'A' || name[0] > 'Z' {
+        return false
+    }
+    for b in name[1..].bytes() {
+        if !ascii::is_digit(b) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: declarations.zig:undeclaredParam
+fn undeclared_param(
+    src: diag::Source,
+    at: u32,
+    text: String,
+    f: PlainFn,
+    diags: mut diag::DiagnosticList,
+) {
+    let start: u32 = f.name.start
+    var end: u32 = start + u32(f.name.text(src).len())
+    let last: ?ast::Name = f.last_param
+    let written: String
+    if last != null {
+        var k: usize = usize(last.start) + last.text(src).len()
+        var depth: usize = 0
+        for k < src.text.len() {
+            if src.text[k] == '<' {
+                depth += 1
+            } else if src.text[k] == '>' {
+                if depth == 0 {
+                    break
+                }
+                depth -= 1
+            }
+            k += 1
+        }
+        if k == src.text.len() {
+            diags->add(src, at, "unknown-type", "there is no type `${text}`", null)
+            return
+        }
+        end = u32(k + 1)
+        written = "${src.text[usize(start)..<k]}, ${text}>"
+    } else {
+        written = "${f.name.text(src)}<${text}>"
+    }
+    var pieces = List<diag::Piece>.new()
+    pieces->push(diag::Piece{ start: start, end: end, text: written.clone(), .. })
+    diags->add_edit(
+        src,
+        at,
+        "unknown-type",
+        "there is no type `${text}`, and a generic function declares each type parameter it names, in `<>` after its name",
+        "write `${written}`",
+        own pieces,
+    )
+}
+
+// zig: written_types.zig:otherModuleType
+fn (d: Declared).other_module_type(
+    file: u32,
+    src: diag::Source,
+    name: String,
+    packages: package::Packages,
+    store: mut TypeStore,
+) ?u32 {
+    var found: ?u32 = null
+    let f: FileScope = d.files[usize(file)]
+    for k, prefix in d.modules.prefixes {
+        let m = u32(k)
+        if (
+            d.modules.std_only(m)
+            || d.modules.of_file(src) == m
+            || !can_import(src, d.modules, m, packages)
+        ) {
+            continue
+        }
+        let key: String = key_of(prefix, name)
+        if prefix.len() > 0 && key.len() > 256 {
+            continue
+        }
+        let i: ?u32!RowError = d.types.get(store.installed(), key)
+        if i.error != null {
+            store.bad_bucket = true
+            return null
+        }
+        if (
+            i != null
+            && store->demand(i) != null
+            && store.row(i).public
+            && (!store.row(i).in_test_file || f.is_test_file)
+        ) {
+            if f.imported(m) {
+                return m
+            }
+            if found == null {
+                found = m
+            }
+        }
+    }
+    return found
 }

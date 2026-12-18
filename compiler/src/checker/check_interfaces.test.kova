@@ -1,0 +1,154 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "conditions keep the resolved bound and isolate a failed target" (io: std::Io) {
+    var src = diag::Source.init(
+        "pair.kova",
+        "import std\nstruct Pair<T> implements std::Equality if T: std::Equality, std::Hash if U: std::Hash {\n    value: T,\n}\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    let d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    let decl: ast::Decl = units[0].file.decls[0]
+    let paths: []ast::Path = implements_of(decl)
+    let origin = SourceRef.File{ index: 0 }
+    var types = TypeStore.new(null)
+    let t: checked::Type = types->append(TypeRow{ name: "T", src: origin, param: true, .. })
+    var row = TypeRow{
+        name: "Pair",
+        src: origin,
+        generic: 1,
+        args: List<checked::Type>.from([t]),
+        ..
+    }
+    for path in paths {
+        row->add_std_interface(units[0].src, path, path.text, mut diags)
+    }
+    let gap: ?CheckGap = try line_conditions(
+        units,
+        0,
+        paths,
+        conditions_of(decl),
+        d,
+        mut types,
+        mut row,
+        mut diags,
+    )
+    testing::expect(gap == null && row.written_conditions.len() == 2)
+    testing::expect(
+        row.conditions.len() == 1 && row.conditions[0].bound == Target.Std{ tag: EQ_TAG },
+    )
+    testing::expect(
+        row.condition_errors.len() == 1 && row.condition_errors[0] == Target.Std{ tag: HASH_TAG },
+    )
+    testing::expect(diags.items.len() == 1 && diags.items[0].name == "unknown-type-parameter")
+    testing::expect(diags.items[0].edit[0].text == "T")
+}
+
+test "an extra clone bound needs a condition at the interface" {
+    let src = diag::Source.init(
+        "main.kova",
+        "pub struct Resource<T> implements std::Cleanup, std::Clone {\n",
+    )
+    let origin = SourceRef.File{ index: 0 }
+    var types = TypeStore.new(null)
+    let t: checked::Type = types->append(TypeRow{ name: "T", src: origin, param: true, .. })
+    let p: checked::Type = types->append(
+        TypeRow{ name: "T", src: origin, param: true, std_ifaces: CLONE_BOUND, .. },
+    )
+    var row = TypeRow{
+        name: "Resource",
+        src: origin,
+        generic: 2,
+        args: List<checked::Type>.from([t]),
+        std_ifaces: CLONE_BOUND,
+        ..
+    }
+    row.std_at[usize(CLONE_TAG)] = 48
+    let g = Callee{
+        slot: 1,
+        types: SignatureTypes{ .. },
+        type_params: List<checked::Type>.from([p]),
+        short: "clone",
+        ..
+    }
+    var needs = List<LineNeed>.new()
+    var diags = diag::DiagnosticList{ .. }
+    added_needs(src, 0, types, row, g, g.short, "std::Clone", mut needs, mut diags)
+    line_exact(src, types, row, Target.Std{ tag: CLONE_TAG }, needs, null, mut diags)
+    testing::expect(diags.items.len() == 1 && diags.items[0].name == "unstated-condition")
+    testing::expect(
+        diags.items[0].message.contains(
+            "`Resource<T>.clone`, a function of it, needs `T: std::Clone`",
+        ),
+    )
+    testing::expect(diags.items[0].edit[0].text == " if T: std::Clone")
+}
+
+test "derived comparisons distinguish field failures from a written equality" (io: std::Io) {
+    var src = diag::Source.init(
+        "key.kova",
+        "import std\nstruct Key implements std::Equality, std::Hash {\n    amount: ?f64,\n}\nfn (a: Key) == (b: Key) bool {\n    return a.amount == b.amount\n}\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    let d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    var types = TypeStore.new(null)
+    var row = TypeRow{ name: "Key", src: SourceRef.File{ index: 0 }, .. }
+    for path in implements_of(units[0].file.decls[0]) {
+        row->add_std_interface(units[0].src, path, path.text, mut diags)
+    }
+    row.fields->push(Field{ name: "amount", start: 63, type: checked::TYPE_F64.optional(), .. })
+    let t: checked::Type = types->append(own row)
+    let at: List<DeclAt> = declared_at(units)
+    testing::expect(derived_fields(units, 0, at, types, mut diags) == null)
+    testing::expect(diags.items.len() == 1 && diags.items[0].name == "field-hash")
+    diags.items->clear()
+    let a = ParamType{ name: "a", type: t, writable: false, owned: false, start: 0 }
+    let b = ParamType{ name: "b", type: t, writable: false, owned: false, start: 0 }
+    let c = Callee{
+        slot: 3,
+        types: SignatureTypes{
+            params: List<ParamType>.from([own a, own b]),
+            ret: checked::BOOL,
+            ..
+        },
+        ..
+    }
+    let jobs: [_]PackageJob = [
+        PackageJob{
+            unit: 0,
+            decl: 1,
+            span: checked::Span{ start: 0, end: 0 },
+            slot: 3,
+            callee: c.clone(),
+            ..
+        },
+    ]
+    let operators: [_]DeclaredOperator = [
+        DeclaredOperator{ op: ast::Operator.Eq, name: "Key == Key", callee: own c, .. },
+    ]
+    var fixed = Map<u32, String>.new()
+    check_std_functions(
+        units,
+        0,
+        d,
+        0,
+        jobs,
+        Map<String, usize>.new(),
+        operators,
+        mut types,
+        mut fixed,
+        mut diags,
+    )
+    testing::expect(types.row(0).own_eq && fixed.get(3) == "std::Equality")
+    testing::expect(derived_fields(units, 0, at, types, mut diags) == null)
+    testing::expect(diags.items.len() == 1 && diags.items[0].name == "missing-function")
+    testing::expect(diags.items[0].message.contains("can't write its `hash`"))
+}

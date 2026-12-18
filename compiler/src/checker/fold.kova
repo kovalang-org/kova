@@ -10,6 +10,8 @@
 //! value nests as deep as it is written.
 
 import std
+import std::math
+import kova_selfhost::lexer
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -266,6 +268,7 @@ pub fn (a: Exact).bitwise(op: ast::BinOp, b: Exact) Exact {
 }
 
 // Whether integer type `t` holds `x`.
+// zig: exprs.zig:intFits
 pub fn (x: Exact).fits(t: checked::Type) bool {
     return !(x < Exact.of_bound(t.min())) && !(Exact.of_bound(t.max()) < x)
 }
@@ -1587,4 +1590,657 @@ fn (f: mut FoldWork)->whole_in(
         }
     }
     return null
+}
+
+// zig: exprs.zig:fold
+fn (c: mut Engine)->fold_constant(
+    v: checked::ExprId,
+    types: EngineFoldTypes,
+    needed: mut ?checked::Type,
+) ?checked::ExprId!BodyError {
+    let row: checked::Expr = c.out.expr(v)
+    let t: checked::Type = try c->engine_fold_types_ty(types, true, row.type)
+    if t == checked::ERR {
+        return null
+    }
+    let k: checked::ExprKind = row.kind
+    match k {
+        checked::ExprKind.Call => {
+            if try c.empty_container(k.call, row.type) {
+                let id: ?checked::LocId = k.call.loc
+                let loc: checked::Loc
+                if id != null {
+                    loc = c.out.loc(id)
+                } else {
+                    loc = c.engine_loc(0)
+                }
+                let empty: ?checked::ExprId = try c->empty_value(t, loc)
+                if empty != null {
+                    return empty
+                }
+            }
+        }
+        checked::ExprKind.PtrNull, checked::ExprKind.Null => return c->engine_new(t, k)
+        checked::ExprKind.StructLit => {
+            if !(try c.engine_is_std_type(t, "std::Duration")) {
+                if try c->heap_field(
+                    t,
+                    null,
+                    k.loc,
+                    "struct",
+                    "remove the default and give the field in the literal",
+                ) {
+                    return null
+                }
+                let fields: ?checked::ExprRun = try c->fold_items(k.fields, types, mut needed)
+                if fields == null {
+                    return null
+                }
+                return c->engine_new(
+                    t,
+                    checked::ExprKind.StructLit{
+                        fields: fields,
+                        loc: k.loc,
+                        view: k.view,
+                        borrowed: k.borrowed,
+                    },
+                )
+            }
+        }
+        checked::ExprKind.Wrap => {
+            let inner: ?checked::ExprId = try c->fold_constant(k.operand, types, mut needed)
+            if inner == null {
+                return null
+            }
+            return c->engine_new(t, checked::ExprKind.Wrap{ operand: inner })
+        }
+        checked::ExprKind.Variant => {
+            if try c->heap_field(
+                t,
+                k.index,
+                k.loc,
+                "variant",
+                "choose a variant with no allocation, or remove the default and give the field in the literal",
+            ) {
+                return null
+            }
+            let fields: ?checked::ExprRun = try c->fold_items(k.fields, types, mut needed)
+            if fields == null {
+                return null
+            }
+            return c->engine_new(
+                t,
+                checked::ExprKind.Variant{
+                    index: k.index,
+                    fields: fields,
+                    loc: k.loc,
+                    borrowed: k.borrowed,
+                },
+            )
+        }
+        checked::ExprKind.ArrayLit => {
+            let fields: ?checked::ExprRun = try c->fold_items(k.items, types, mut needed)
+            if fields == null {
+                return null
+            }
+            return c->engine_new(t, checked::ExprKind.ArrayLit{ items: fields })
+        }
+        _ => {}
+    }
+    let r: ?EngineFolded = try c->engine_fold_value(true, v, types)
+    if r == null {
+        return null
+    }
+    match r {
+        EngineFolded.Int => return c->engine_new(t, checked::ExprKind.Int{ value: r.value.bits() })
+        EngineFolded.Float => {
+            return c->engine_new(t, checked::ExprKind.Float{ bits: f64.to_bits(r.value) })
+        }
+        EngineFolded.Bool => {
+            return c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: r.value })
+        }
+        EngineFolded.StringValue => {
+            return c->engine_new(checked::STRING, checked::ExprKind.String{ text: r.value })
+        }
+        EngineFolded.Span => {
+            let bits = checked::Int128{ low: u64.wrap(r.value), high: u64.wrap(r.value >> 63) }
+            let n: checked::ExprId = c->engine_new(
+                checked::TYPE_I64,
+                checked::ExprKind.Int{ value: bits },
+            )
+            match k {
+                checked::ExprKind.StructLit => return try c->engine_span_of(n, k.loc)
+                _ => panic("span constructor expected")
+            }
+        }
+        EngineFolded.Deferred => {
+            if needed == null {
+                needed.* = r.param
+            }
+            return c->engine_new(t, k)
+        }
+        EngineFolded.Overflow => panic("declaration overflow should have been reported")
+    }
+}
+
+// zig: exprs.zig:emptyContainer
+fn (c: Engine).empty_container(call: checked::Call, t: checked::Type) bool!BodyError {
+    if call.through != null || call.args.count != 0 {
+        return false
+    }
+    let sig: SignatureRow!RowError = c.input.sig_at(call.func)
+    if sig.error != null {
+        return BodyError.PrefixDamage
+    }
+    return (
+        sig.callee.access.src.in_std()
+        && sig.name.ends_with(".new")
+        && c.input.types.std_container(t)
+    )
+}
+
+// zig: exprs.zig:emptyValue
+fn (c: mut Engine)->empty_value(t: checked::Type, at: checked::Loc) ?checked::ExprId!BodyError {
+    if c.input.types.pointee(t) != null {
+        return c->engine_new(t, checked::ExprKind.PtrNull)
+    }
+    if t.is_int() {
+        return c->engine_new(t, checked::ExprKind.Int{ value: checked::Int128{ .. } })
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let row: TypeRow = c.input.types.row(i).clone()
+    if !row.src.in_std() || row.variants != null || row.param {
+        return null
+    }
+    var fields = List<checked::ExprId>.new()
+    for f in row.fields {
+        let value: ?checked::ExprId = try c->empty_value(f.type, at)
+        if value == null {
+            return null
+        }
+        fields->push(value)
+    }
+    let run: checked::ExprRun = c.out->add_items(fields)
+    return c->engine_new(
+        t,
+        checked::ExprKind.StructLit{ fields: run, loc: at, view: false, borrowed: false },
+    )
+}
+
+// zig: exprs.zig:isNew
+fn (c: Engine).constant_is_new(e: ast::ExprRef) bool {
+    let k: ast::ExprKind = c.file.arena.expr(e.strip_parens(c.file.arena)).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            match c.file.arena.expr(k.object.strip_parens(c.file.arena)).kind {
+                ast::ExprKind.Name => {
+                    return !k.arrow && k.args.count == 0 && k.name.text(c.src) == "new"
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// zig: exprs.zig:emptyFrom
+fn (c: Engine).constant_empty_from(e: ast::ExprRef) ?String {
+    let root: ast::ExprRef = e.strip_parens(c.file.arena)
+    let written: ?String = c.container_call(root, "from")
+    if written == null {
+        return null
+    }
+    let k: ast::ExprKind = c.file.arena.expr(root).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.args.count != 1 {
+                return null
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(k.args)[0].strip_parens(c.file.arena)
+            let a: ast::ExprKind = c.file.arena.expr(arg).kind
+            match a {
+                ast::ExprKind.ArrayLit => {
+                    if a.items.count == 0 {
+                        return written
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// zig: exprs.zig:containerCall
+fn (c: Engine).container_call(e: ast::ExprRef, name: String) ?String {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.arrow || k.name.text(c.src) != name {
+                return null
+            }
+            let object: ast::ExprKind = c.file.arena.expr(k.object.strip_parens(c.file.arena)).kind
+            match object {
+                ast::ExprKind.Name => {
+                    let written: String = c.src.spelling(object.text)
+                    let base: String = written.trim_prefix("std::")
+                    if (
+                        base.starts_with("List<")
+                        || base.starts_with("Map<")
+                        || base.starts_with("Set<")
+                    ) {
+                        return written.clone()
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// zig: exprs.zig:heapField
+fn (c: mut Engine)->heap_field(
+    t: checked::Type,
+    variant: ?u32,
+    at: ?checked::Loc,
+    what: String,
+    fix: String,
+) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = c.input.types.row(i).clone()
+    let fields: []Field
+    if variant != null && info.variants != null {
+        fields = info.variants[usize(variant)].fields
+    } else {
+        fields = info.fields
+    }
+    for f in fields {
+        if f.is_indirect && at != null {
+            let message: String = "this ${what}'s `indirect` field `${f.name}` needs a heap allocation, which `..` never hides"
+            let offset: u32 = try c.engine_loc_offset(at)
+            c->engine_report(offset, "field-default", own message, fix.clone())
+            return true
+        }
+    }
+    return false
+}
+
+// zig: exprs.zig:foldItems
+fn (c: mut Engine)->fold_items(
+    values: checked::ExprRun,
+    types: EngineFoldTypes,
+    needed: mut ?checked::Type,
+) ?checked::ExprRun!BodyError {
+    var items = List<checked::ExprId>.new()
+    var ok = true
+    for i in 0..<values.count {
+        let v: checked::ExprId = c.out.item_run(values)[usize(i)]
+        let folded: ?checked::ExprId = try c->fold_constant(v, types, mut needed)
+        if folded == null {
+            ok = false
+        } else {
+            items->push(folded)
+        }
+    }
+    if !ok {
+        return null
+    }
+    return c.out->add_items(items)
+}
+
+// zig: exprs.zig:floatToInt
+// The upper *exclusive* bound is exact, even for i64 and u64.
+pub fn float_to_int(f: f64, t: checked::Type) ?checked::Int128 {
+    if !t.is_int() {
+        return null
+    }
+    let whole: f64 = math::trunc(f)
+    let min: f64 = -f64(t.min().magnitude)
+    let limit: f64 = f64(t.max().magnitude) + 1.0
+    if !(whole >= min && whole < limit) {
+        return null
+    }
+    if whole < 0.0 {
+        return Exact.literal(u64(-whole), true).bits()
+    }
+    return checked::Int128.of_u64(u64(whole))
+}
+
+// zig: exprs.zig:foldToInt
+pub fn (c: mut Engine)->fold_to_int(
+    reporting: bool,
+    x: EngineFolded,
+    from: checked::Type,
+    t: checked::Type,
+    site: checked::Loc,
+) ?EngineFolded!BodyError {
+    match x {
+        EngineFolded.Bool => return EngineFolded.Int{ value: Exact.of_u64(u64(x.value)) }
+        EngineFolded.Int => {
+            if x.value.fits(t) {
+                return x
+            }
+            if reporting {
+                let text: String = "`${c.engine_tn(t)}(${x.value.text()})`"
+                try c->engine_int_range(x.value, [], t, site, text, null)
+            }
+        }
+        EngineFolded.Float => {
+            let n: ?checked::Int128 = float_to_int(x.value, t)
+            if n != null {
+                return EngineFolded.Int{ value: Exact.of_bits(n) }
+            }
+            if reporting {
+                let fix: String
+                if math::is_finite(x.value) {
+                    fix = "correct the value, or use a type that holds it"
+                } else {
+                    fix = "use a finite value: no integer type holds NaN or infinity"
+                }
+                let at: u32 = try c.engine_loc_offset(site)
+                let ty: String = c.engine_tn(t)
+                c->engine_report(
+                    at,
+                    "constant-range",
+                    "`${ty}(${float_text(x.value)})`, of ${diag::an(c.engine_tn(from))}, doesn't fit in `${ty}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}",
+                    own fix,
+                )
+            }
+        }
+        _ => panic("expected an integer conversion operand")
+    }
+    return null
+}
+
+// zig: exprs.zig:allOverflow
+pub fn (c: mut Engine)->all_overflow(
+    v: checked::ExprId,
+    types: EngineFoldTypes,
+    param: checked::Type,
+    budget: mut usize,
+) bool!BodyError {
+    let split: ?OverflowSplit = OverflowSplit.of(c.input.types, 0, param)
+    if split == null {
+        return false
+    }
+    var any = false
+    var probe: EngineFoldTypes = types
+    for i in 0..<(checked::INTEGERS.len() + checked::FLOATS.len()) {
+        let member: checked::Type
+        if i < checked::INTEGERS.len() {
+            member = checked::INTEGERS[i]
+        } else {
+            member = checked::FLOATS[i - checked::INTEGERS.len()]
+        }
+        if !numeric_admits(split.numeric, member) || (split.hashable && !member.is_int()) {
+            continue
+        }
+        if budget == 0 {
+            return false
+        }
+        budget.* -= 1
+        any = true
+        let binding = EngineFoldBinding{ parent: types.binding, param: param, member: member }
+        let prior: ?usize = c.fold_binding(binding)
+        if prior == null {
+            c.rows.fold_bindings->push(binding)
+            probe.binding = c.rows.fold_bindings.len()
+        } else {
+            probe.binding = prior
+        }
+        let value: ?EngineFolded = try c->engine_fold_step(false, v, probe)
+        if value == null {
+            return false
+        }
+        match value {
+            EngineFolded.Overflow => {}
+            EngineFolded.Deferred => {
+                if !(try c->engine_all_overflow(v, probe, value.param, mut budget)) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return any
+}
+
+fn (c: Engine).fold_binding(binding: EngineFoldBinding) ?usize {
+    for i, b in c.rows.fold_bindings {
+        if b.parent == binding.parent && b.param == binding.param && b.member == binding.member {
+            return i + 1
+        }
+    }
+    return null
+}
+
+// zig: exprs.zig:intConversionFails
+pub fn (c: mut Engine)->int_conversion_fails(
+    t: checked::Type,
+    arg: ast::ExprRef,
+    operand: checked::ExprId,
+    site: checked::Loc,
+) bool!BodyError {
+    let from: checked::Type = c.out.expr(operand).type
+    if (
+        !t.is_int()
+        || !from.is_number()
+        || (from.is_int() && t.holds_all(from))
+        || c.input.consts.stack.len() != 0
+        || c.input.consts.values.stack.len() != 0
+    ) {
+        return false
+    }
+    let x: ?EngineFolded = try c->engine_fold_value(false, operand, EngineFoldTypes{ .. })
+    if x == null || (try c->fold_to_int(false, x, from, t, site)) != null {
+        return false
+    }
+    if !(try c->engine_scan(arg, operand)) {
+        try c->fold_to_int(true, x, from, t, site)
+    }
+    return true
+}
+
+fn (x: EngineFolded).nanos() Exact {
+    match x {
+        EngineFolded.Int => return x.value
+        EngineFolded.Span => {
+            return Exact.of_bits(
+                checked::Int128{ low: u64.wrap(x.value), high: u64.wrap(x.value >> 63) },
+            )
+        }
+        _ => panic("expected a span or count")
+    }
+}
+
+// zig: exprs.zig:foldSpanBinary
+pub fn (c: mut Engine)->fold_span_binary(
+    op: ast::BinOp,
+    l: EngineFolded,
+    r: EngineFolded,
+    site: checked::Loc,
+) ?EngineFolded!BodyError {
+    let a: Exact = l.nanos()
+    let b: Exact = r.nanos()
+    if op.is_comparison() {
+        return try c->engine_fold_binary(
+            true,
+            op,
+            EngineFolded.Int{ value: a },
+            EngineFolded.Int{ value: b },
+            checked::TYPE_I64,
+            site,
+            false,
+        )
+    }
+    let text: String = "`${l.folded_text()} ${op.symbol()} ${r.folded_text()}`"
+    let x: Exact
+    match op {
+        ast::BinOp.Add => x = a + b
+        ast::BinOp.Sub => x = a - b
+        ast::BinOp.Mul => x = a * b
+        ast::BinOp.Div => {
+            let at: u32 = try c.engine_loc_offset(site)
+            if b.is_zero() {
+                c->engine_report(
+                    at,
+                    "constant-range",
+                    "${text} divides by zero",
+                    "correct the value",
+                )
+                return null
+            }
+            x = a.quotient(b)
+            match l {
+                EngineFolded.Span => {
+                    match r {
+                        EngineFolded.Span => {
+                            if Exact.of_bound(checked::TYPE_I64.max()) < x {
+                                c->engine_report(
+                                    at,
+                                    "constant-range",
+                                    "${text} is ${x.text()}, past the largest count a span divided by a span gives, an `i64`",
+                                    "correct the value",
+                                )
+                                return null
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => panic("expected span arithmetic")
+    }
+    return try c->engine_folded_span(x, site, text)
+}
+
+// zig: exprs.zig:foldedText
+fn (x: EngineFolded).folded_text() String {
+    match x {
+        EngineFolded.Span => return lexer::span_text(x.value)
+        EngineFolded.Int => return x.value.text()
+        _ => panic("expected a span or count")
+    }
+}
+
+// zig: exprs.zig:foldedFloat
+pub fn (c: mut Engine)->folded_float(
+    reporting: bool,
+    x: f64,
+    t: checked::Type,
+    site: checked::Loc,
+) ?EngineFolded!BodyError {
+    let v: f64
+    if t == checked::TYPE_F32 {
+        // A checked f32 conversion traps on overflow. At the midpoint
+        // above f32.MAX, round to infinity before narrowing.
+        let limit: f64 = f64.from_bits(0x47EFFFFFF0000000)
+        if x >= limit {
+            v = f64.INF
+        } else if x <= -limit {
+            v = -f64.INF
+        } else {
+            v = f64(f32(x))
+        }
+    } else {
+        v = x
+    }
+    if math::is_finite(v) {
+        return EngineFolded.Float{ value: v }
+    }
+    if reporting {
+        let at: u32 = try c.engine_loc_offset(site)
+        let message: String = c.non_finite_message(v, t)
+        let fix: String = "write `${c.non_finite_name(v,t)}`"
+        c->engine_report(at, "not-finite", own message, own fix)
+    }
+    return null
+}
+
+// zig: exprs.zig:nonFiniteName
+fn (c: Engine).non_finite_name(x: f64, t: checked::Type) String {
+    let ty: String = c.engine_tn(t)
+    if math::is_nan(x) {
+        return "${ty}.NAN"
+    }
+    if x < 0.0 {
+        return "-${ty}.INF"
+    }
+    return "${ty}.INF"
+}
+
+// zig: exprs.zig:nonFiniteMessage
+fn (c: Engine).non_finite_message(x: f64, t: checked::Type) String {
+    let what: String
+    if math::is_nan(x) {
+        what = "not a number"
+    } else {
+        what = "an infinity"
+    }
+    return "this value of ${diag::an(c.engine_tn(t))} is ${what}, and a value that isn't finite is written by its name"
+}
+
+// zig: exprs.zig:f32Range
+pub fn (c: mut Engine)->f32_range(at: u32, x: f64) {
+    c->engine_report(
+        at,
+        "constant-range",
+        "`f32(${float_text(x)})` doesn't fit in `f32`, which holds about -3.4e38 to 3.4e38",
+        "correct the value, or keep it an `f64`",
+    )
+}
+
+// zig: exprs.zig:floatText
+fn float_text(x: f64) String {
+    if math::is_nan(x) {
+        return "nan"
+    }
+    if math::is_inf(x) {
+        if x < 0.0 {
+            return "-inf"
+        }
+        return "inf"
+    }
+    if x <= -1e15 {
+        return "-${scientific(-x)}"
+    }
+    if x >= 1e15 {
+        return scientific(x)
+    }
+    let text: String = "${x}"
+    let e: ?usize = text.index_of("e")
+    if e == null {
+        return text.trim_suffix(".0").clone()
+    }
+    let power: ?i64 = i64.parse(text[(e + 1)..])
+    if power == null {
+        panic("invalid float exponent")
+    }
+    let mantissa: String = text[..<e].trim_prefix("-")
+    let digits: String = mantissa.replace_all(".", "")
+    let sign: String
+    if x < 0.0 {
+        sign = "-"
+    } else {
+        sign = ""
+    }
+    if power < 0 {
+        return "${sign}0.${"0".repeat(usize(-power-1))}${digits}"
+    }
+    let split: usize = usize(power) + 1
+    if split >= digits.len() {
+        return "${sign}${digits}${"0".repeat(split-digits.len())}"
+    }
+    return "${sign}${digits[..<split]}.${digits[split..]}"
 }

@@ -19,7 +19,7 @@ struct FunctionAdmission {
     operands: List<OperatorParam> = List<OperatorParam>.new(),
 }
 
-fn signature_gap(reason: own String) FunctionAdmission {
+fn unported_signature(reason: own String) FunctionAdmission {
     return FunctionAdmission{ reason: own reason, .. }
 }
 
@@ -38,16 +38,23 @@ fn check_function_signature(
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) FunctionAdmission!RowError {
+    // Writable twins share a body and require adjacent slots in the declaration table.
+    if f.also_mut(src) != null && !f.synthetic_twin {
+        return unported_signature("zig:twins.zig:expand")
+    }
+    if f.synthetic_twin {
+        return unported_signature("zig:twins.zig:signature")
+    }
     let gap: ?String = function_gap(src, f, native)
     if gap != null {
-        return signature_gap(gap.clone())
+        return unported_signature(gap.clone())
     }
     if names.unimported_signature_type(src, file, f) {
-        return signature_gap("`missing-import` for a type named through a module other than `std`")
+        return unported_signature("zig:declarations.zig:resolveOver")
     }
     let generic_gap: ?String = try names.generic_function_gap(src, f, file, types)
     if generic_gap != null {
-        return signature_gap(generic_gap.clone())
+        return unported_signature(generic_gap.clone())
     }
     let operator: ?ast::Operator = f.operator
     let operands: List<OperatorParam>
@@ -63,7 +70,7 @@ fn check_function_signature(
         )
         for p in operands {
             if p.unresolved {
-                return signature_gap("zig:declarations.zig:constrain")
+                return unported_signature("zig:declarations.zig:constrain")
             }
         }
     } else {
@@ -85,7 +92,7 @@ fn check_function_signature(
         )
         let owner_gap: ?String = attached.gap
         if owner_gap != null {
-            return signature_gap(owner_gap.clone())
+            return unported_signature(owner_gap.clone())
         }
     } else {
         attached = Attachment{ .. }
@@ -114,11 +121,7 @@ fn check_function_signature(
                                 "rename the function or the field `${short}`, on ${other.name}:${line}, so that `${short}` and `${short}()` don't both exist",
                             )
                         }
-                        _ => {
-                            return signature_gap(
-                                "an attached function colliding with an installed field",
-                            )
-                        }
+                        _ => return unported_signature("zig:declarations.zig:collect")
                     }
                     break
                 }
@@ -126,10 +129,7 @@ fn check_function_signature(
         }
     }
     if f.on_value && written_owner == null {
-        return signature_gap("missing attached receiver type")
-    }
-    if f.on_value && f.arrow != f.params[0].is_mut() {
-        return signature_gap("attached receiver mode and separator validation")
+        return unported_signature("zig:generics.zig:attachTo")
     }
     var scope: List<Scoped> = generic_function_scope(f, src, usize(file), mut types)
     if operator != null {
@@ -150,16 +150,16 @@ fn check_function_signature(
         && !bind_signature_c(f, src, file, header, mut types, mut scope)
     ) {
         try types.prefix_status()
-        return signature_gap("a C type outside the checked signature slice")
+        return unported_signature("zig:c_names.zig:written")
     }
     if scope.len() != generics && (f.public || f.exported != null) {
         let pkg: ?package::Package = packages.get(src.package)
         if pkg == null || pkg.exports(src.module) {
-            return signature_gap("a C type in an exposed signature")
+            return unported_signature("zig:c_names.zig:written")
         }
     }
     let before_types: usize = diags.items.len()
-    let sig: SignatureTypes = signature_types_on(
+    let resolved: ResolvedSignature = resolve_signature(
         f,
         src,
         file,
@@ -167,22 +167,16 @@ fn check_function_signature(
         receiver_type,
         mut names,
         is_main,
+        false,
         mut types,
         mut diags,
     )
     try types.prefix_status()
+    let sig: SignatureTypes = resolved.types
     var poison = false
     for j in before_types..<diags.items.len() {
         let name: String = diags.items[j].name.clone()
-        if name == "own-plain" || name == "capability-mode" {
-            // These errors recover with a borrow. Special headers also
-            // use the written mode to validate their receiver or result.
-            if f.view != null || f.iterator_ || f.on_value {
-                return signature_gap(
-                    "parameter mode recovery in a view, iterator or receiver signature",
-                )
-            }
-        } else if name != "missing-import" {
+        if name != "own-plain" && name != "capability-mode" && name != "missing-import" {
             // Any other error leaves its type `ERR`, as the existing compiler's
             // reader does. The body is still checked against the poisoned
             // signature, which gives later stages no facts.
@@ -194,16 +188,16 @@ fn check_function_signature(
     }
     for k, p in sig.params {
         if p.type == checked::ERR && !poison && !(k == 0 && f.on_value && attached.rejected) {
-            return signature_gap("an unresolved parameter type")
+            return unported_signature("zig:declarations.zig:resolveOver")
         }
     }
     if !is_main && sig.ret == checked::ERR && !poison {
-        return signature_gap("an unresolved function result type")
+        return unported_signature("zig:declarations.zig:resolveOver")
     }
     if written_owner == null {
         let type_gap: ?String = sig.generic_signature_gap(scope[0..<generics], types)
         if type_gap != null {
-            return signature_gap(type_gap.clone())
+            return unported_signature(type_gap.clone())
         }
     }
     if (
@@ -211,7 +205,7 @@ fn check_function_signature(
         && !is_test_file(src.name)
         && !entry_signature(f, src, sig, types, poison, mut diags)
     ) {
-        return signature_gap("entry point signature validation")
+        return unported_signature("zig:declarations.zig:checkMain")
     }
     if sig.params.len() != 0 && !f.on_value && operator == null && f.exported == null {
         let receiver: ?u32 = local_receiver(sig.params[0].type, src, units, types)
@@ -219,16 +213,10 @@ fn check_function_signature(
             (receiver != null && written_owner == null)
             || (owner != null && sig.params[0].type == receiver_type)
         ) {
-            return signature_gap("function attachment validation")
+            return unported_signature("zig:declarations.zig:collect")
         }
     }
-    if !is_main && (f.owner != null || f.name.text(src) != "main") && operator == null {
-        sig.check_capability_parameters(f, src, types, mut diags)
-    }
-    if sig.has_interface_placement(types) {
-        return signature_gap("interface placement in a signature")
-    }
-    if f.marks.len() != 0 && f.marks[0].c_call(src) == ast::CcallMark.Blocks {
+    if resolved.c_call_mark == ast::CcallMark.Blocks {
         let label: String
         if written_owner != null {
             label = "${written_owner.text(src)}.${f.name.text(src)}"
@@ -236,33 +224,13 @@ fn check_function_signature(
             label = f.name.text(src).clone()
         }
         if !sig.check_blocks_signature(f, src, label, types, mut diags) {
-            return signature_gap("unported transport under `#c(blocks)`")
+            return unported_signature("zig:declarations.zig:checkBlocksTransport")
         }
     }
     let public: bool = f.public && !attached.rejected && (owner == null || types.row(owner).public)
     if public {
         var e = Exposer{ name: shown_name(f, src), part: "its signature", .. }
         try e->signature(f, file, units, names, types, mut diags)
-    }
-    let view: ?u32 = view_parameter(f, src)
-    if f.view != null && (view == null || f.ret == null) {
-        return signature_gap("view origin validation")
-    }
-    let place: checked::ResultPlace
-    let written_place: ?ast::Place = f.place
-    if written_place != null {
-        if view == null || written_place.maybe || !sig.params[usize(view)].writable {
-            return signature_gap("writable result signature validation")
-        }
-        place = checked::ResultPlace.Whole
-    } else {
-        place = checked::ResultPlace.None
-    }
-    if f.iterator_ {
-        let ret: ?ast::Name = f.ret
-        if ret == null || ret.text(src).contains("!") {
-            return signature_gap("iterator item signature validation")
-        }
     }
     scope->keep_first(generics)
     return FunctionAdmission{
@@ -271,14 +239,15 @@ fn check_function_signature(
         owner_count: owner_count,
         callee: Callee{
             slot: slot,
-            types: own sig,
+            types: own resolved.types,
             type_params: generic_scope_types(scope[0..<generics]),
             short: f.name.text(src).clone(),
             owner: owner,
             on_value: f.on_value,
             iterator_: f.iterator_,
-            view: view,
-            place: place,
+            view: resolved.view,
+            place: resolved.place,
+            must_use: resolved.must_use,
             access: MemberAccess{
                 src: SourceRef.File{ index: file },
                 public: public,
@@ -294,15 +263,11 @@ fn check_function_signature(
 
 fn function_gap(src: diag::Source, f: ast::Fn, native: bool) ?String {
     if f.bodyless || f.local != null {
-        return "local or bodyless function admission"
+        return "zig:declarations.zig:collect"
     }
-    if f.marks.len() != 0 {
-        if f.marks.len() != 1 || f.marks[0].c_call(src) == null {
-            return "function marks other than a single `#c` mark"
-        }
-        if native && !admitted_c_mark(f.marks, src) {
-            return "blocking C marks in the native package image"
-        }
+    let mark: ?ast::CcallMark = ast::CcallMark.of(f.marks, src)
+    if native && mark != null && mark != ast::CcallMark.NeverBlocks {
+        return "blocking C marks in the native package image"
     }
     let name: String = f.name.text(src)
     if (
@@ -313,7 +278,7 @@ fn function_gap(src: diag::Source, f: ast::Fn, native: bool) ?String {
             || ast::capability_word(name) != null
         )
     ) {
-        return "function name validation"
+        return "zig:declarations.zig:checkName"
     }
     return null
 }
@@ -1164,8 +1129,7 @@ fn collect_package_signatures(
                     } else {
                         test_names->put(own key, TestSite{ unit: k, start: t.start })
                     }
-                    let before: usize = diags.items.len()
-                    let type: ?checked::Type = test_signature(
+                    let type: ?checked::Type = test_param(
                         t,
                         u.src,
                         u32(k),
@@ -1174,17 +1138,17 @@ fn collect_package_signatures(
                         mut diags,
                     )
                     try types.prefix_status()
-                    if type == checked::ERR {
-                        let gap: CheckGap = CheckGap.of(
+                    if (
+                        t.params.len() != 0
+                        && ast::CcallMark.of(t.marks, u.src) == ast::CcallMark.Blocks
+                    ) {
+                        diags->add(
                             u.src,
-                            t.start,
-                            "test parameter or mark validation",
+                            t.params[0].name.start,
+                            "blocks-io",
+                            "test \"${t.name}\" can't take `io` under `#c(blocks)`, which can run on another thread",
+                            "move the C call into a named `fn` marked `#c(blocks)` and call it from the test, or use `#c(thread_bound)` to keep the C work on this thread",
                         )
-                        if inventory->stop(gap, "test body") {
-                            return gap
-                        }
-                        diags.items->keep_first(before)
-                        continue
                     }
                     jobs->push(
                         PackageJob{
@@ -1366,7 +1330,23 @@ fn (sig: SignatureTypes).has_interface_placement(types: TypeStore) bool {
 
 // Tests borrow at most one value from the runner. A panic expectation is
 // runner metadata, not part of the body's signature.
-fn test_signature(
+// zig: declarations.zig:testHeader
+fn test_header(t: ast::Test, wants_cpu: bool) String {
+    let panics: String
+    let x: ?ast::Panics = t.panics
+    if x != null {
+        panics = " panics ${x.written}"
+    } else {
+        panics = ""
+    }
+    if wants_cpu {
+        return "write `test \"${t.name}\" (io: std::Io)${panics} {`, and derive `let cpu = io.cpu()` in the body"
+    }
+    return "write `test \"${t.name}\" (sim: testing::World)${panics} {` for a simulated world, or `(io: std::Io)` for the real OS"
+}
+
+// zig: declarations.zig:testParam
+fn test_param(
     t: ast::Test,
     src: diag::Source,
     file: u32,
@@ -1374,37 +1354,64 @@ fn test_signature(
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) ?checked::Type {
-    if t.params.len() > 1 || (t.marks.len() != 0 && !admitted_c_mark(t.marks, src)) {
-        return checked::ERR
-    }
     if t.params.len() == 0 {
         return null
     }
-    let p: ast::Param = t.params[0]
-    if p.mode != null {
+    var wants_cpu = false
+    for p in t.params {
+        let text: String = p.type_name.text(src)
+        if p.name.text(src) == "cpu" || text == "std::Scheduler" || text == "std::Cpu" {
+            wants_cpu = true
+            break
+        }
+    }
+    let fix: String
+    if wants_cpu {
+        fix = test_header(t, true)
+    } else {
+        fix = "${test_header(t, false)}; or take no parameter and make what the test needs in its body"
+    }
+    if t.params.len() > 1 {
+        diags->add(
+            src,
+            t.params[1].name.start,
+            "test-parameter",
+            "a test takes one parameter at most, `sim: testing::World` or `io: std::Io`, which the test runner passes",
+            own fix,
+        )
         return checked::ERR
     }
-    let name: String = p.name.text(src)
-    let before: usize = diags.items.len()
+    let p: ast::Param = t.params[0]
+    let text: String = p.type_name.text(src)
     let ty: checked::Type = WrittenType{
-        text: p.type_name.text(src).clone(),
+        text: text.clone(),
         start: p.type_name.start,
         at: TypeAt.Param,
         file: file,
     }.resolve(src, [], mut names, mut types, mut diags)
-    if diags.items.len() != before {
-        return checked::ERR
-    }
-    if name == "io" && types.capability(ty) == "std::Io" {
+    if ty == checked::ERR {
         return ty
     }
+    let name: String = p.name.text(src)
     let i: ?u32 = ty.named_index()
-    if name == "sim" && i != null {
-        let row: TypeRow = types.row(i)
-        if row.src.in_std() && row.name == "testing::World" {
+    if p.mode == null {
+        if types.capability(ty) == "std::Io" && name == "io" {
             return ty
         }
+        if i != null && name == "sim" {
+            let row: TypeRow = types.row(i)
+            if row.src.in_std() && row.name == "testing::World" {
+                return ty
+            }
+        }
     }
+    diags->add(
+        src,
+        p.type_name.start,
+        "test-parameter",
+        "a test's parameter is `sim: testing::World` or `io: std::Io`, which the test runner passes, and this one is `${p.render(src)}`",
+        own fix,
+    )
     return checked::ERR
 }
 

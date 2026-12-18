@@ -277,3 +277,105 @@ fn rest_gap(text: String) bool {
     }
     return true
 }
+
+// zig: exprs.zig:ConstParts.at
+fn (c: Engine).part_offset(outer: u32, loc: ?checked::Loc) u32!BodyError {
+    if loc != null && String.over(c.out.text(loc.file)) == c.src.name {
+        return try c.engine_loc_offset(loc)
+    }
+    return outer
+}
+
+// zig: exprs.zig:ConstParts.expression
+// Inspect both operands even if evaluation will short circuit.
+fn (c: mut Engine)->constant_parts(parts: mut EngineConstParts, v: checked::ExprId) !BodyError {
+    if !parts.valid {
+        return
+    }
+    let row: checked::Expr = c.out.expr(v)
+    let k: checked::ExprKind = row.kind
+    let outer: u32 = parts.outer_at
+    let origin: ?checked::LocId = row.origin
+    var loc: ?checked::Loc = null
+    if origin != null {
+        loc = c.out.loc(origin)
+    }
+    match k {
+        checked::ExprKind.StructLit => loc = k.loc
+        checked::ExprKind.Variant => loc = k.loc
+        checked::ExprKind.Neg => loc = k.loc
+        checked::ExprKind.Binary => loc = k.loc
+        checked::ExprKind.Convert => loc = k.loc
+        _ => {}
+    }
+    parts.outer_at = try c.part_offset(outer, loc)
+    match k {
+        checked::ExprKind.StructLit,
+        checked::ExprKind.Variant,
+        checked::ExprKind.ArrayLit,
+        checked::ExprKind.Wrap,
+        checked::ExprKind.Null,
+        checked::ExprKind.Func => {
+            if try c->not_constant_type(parts.outer_at, null, row.type) {
+                parts.valid = false
+                parts.outer_at = outer
+                return
+            }
+        }
+        _ => {}
+    }
+    var run = checked::ExprRun{ .. }
+    match k {
+        checked::ExprKind.ArrayLit => run = k.items
+        checked::ExprKind.StructLit => run = k.fields
+        checked::ExprKind.Variant => run = k.fields
+        checked::ExprKind.Wrap => try c->constant_parts(mut parts, k.operand)
+        checked::ExprKind.Field => try c->constant_parts(mut parts, k.object)
+        checked::ExprKind.Neg => try c->constant_parts(mut parts, k.operand)
+        checked::ExprKind.Not => try c->constant_parts(mut parts, k.operand)
+        checked::ExprKind.BitNot => try c->constant_parts(mut parts, k.operand)
+        checked::ExprKind.Convert => try c->constant_parts(mut parts, k.operand)
+        checked::ExprKind.WrapConvert => try c->constant_parts(mut parts, k.operand)
+        checked::ExprKind.Binary => {
+            try c->constant_parts(mut parts, k.lhs)
+            try c->constant_parts(mut parts, k.rhs)
+        }
+        checked::ExprKind.Call => {
+            if !(try c.empty_container(k.call, row.type)) {
+                try c->constant_call(mut parts, k.call)
+            }
+        }
+        checked::ExprKind.Func => constant_func_value(k.func, row.type)
+        _ => {}
+    }
+    for i in 0..<run.count {
+        let item: checked::ExprId = c.out.item_run(run)[usize(i)]
+        try c->constant_parts(mut parts, item)
+    }
+    parts.outer_at = outer
+}
+
+// zig: exprs.zig:ConstParts.funcValue
+fn constant_func_value(_: u32, _: checked::Type) {}
+
+// zig: exprs.zig:ConstParts.call
+fn (c: mut Engine)->constant_call(parts: mut EngineConstParts, call: checked::Call) !BodyError {
+    if !parts.valid {
+        return
+    }
+    let id: ?checked::LocId = call.loc
+    let loc: ?checked::Loc
+    if id != null {
+        loc = c.out.loc(id)
+    } else {
+        loc = null
+    }
+    let at: u32 = try c.part_offset(parts.outer_at, loc)
+    c->engine_report(
+        at,
+        "constant-value",
+        "this expression calls a function, and nothing runs at compile time",
+        CONST_CALL_FIX,
+    )
+    parts.valid = false
+}

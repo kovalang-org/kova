@@ -40,10 +40,52 @@ pub fn signature_types(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) SignatureTypes {
-    return signature_types_on(f, src, file, scope, null, mut names, is_main, mut store, mut diags)
+    let in_interface: bool = scope.len() != 0 && scope[0].name == "Self"
+    let receiver: ?checked::Type
+    if in_interface {
+        receiver = scope[0].type
+    } else if f.on_value {
+        // Standalone readers have no attachment row. Reconstruct its checked type
+        // without reporting the attachment's errors twice.
+        let p: ast::Param = f.params[0]
+        var dropped = diag::DiagnosticList{ .. }
+        receiver = WrittenType{
+            text: ast::without_type_constraints(p.type_name.text(src)),
+            start: p.type_name.start,
+            at: TypeAt.Param,
+            file: file,
+        }.resolve(src, scope, mut names, mut store, mut dropped)
+    } else {
+        receiver = null
+    }
+    let resolved: ResolvedSignature = resolve_signature(
+        f,
+        src,
+        file,
+        scope,
+        receiver,
+        mut names,
+        is_main,
+        in_interface,
+        mut store,
+        mut diags,
+    )
+    return resolved.types
 }
 
-fn signature_types_on(
+// Keep declaration recovery and result provenance beside the shared parameter table.
+struct ResolvedSignature {
+    types: SignatureTypes,
+    view: ?u32,
+    place: checked::ResultPlace,
+    shape_error: bool,
+    view_error: bool,
+    must_use: bool,
+    c_call_mark: ?ast::CcallMark,
+}
+
+// zig: declarations.zig:signature
+fn resolve_signature(
     f: ast::Fn,
     src: diag::Source,
     file: u32,
@@ -51,9 +93,14 @@ fn signature_types_on(
     receiver: ?checked::Type,
     names: mut NameScope,
     is_main: bool,
+    in_interface: bool,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
-) SignatureTypes {
+) ResolvedSignature {
+    if f.iterator_ {
+        check_iterator_declaration(f, src, mut diags)
+    }
+    let on_self: bool = in_interface && f.on_self(src)
     var out = SignatureTypes{ .. }
     for k, p in f.params {
         let text: String = src.spelling(p.type_name.spelling)
@@ -65,16 +112,8 @@ fn signature_types_on(
             && f.params[k - 1].type_name.start == p.type_name.start
             && src.spelling(f.params[k - 1].type_name.spelling) == text
         )
-        if k == 0 && f.on_value && receiver != null {
-            t = receiver
-        } else if k == 0 && f.on_value {
-            var dropped = diag::DiagnosticList{ .. }
-            t = WrittenType{
-                text: ast::without_type_constraints(text),
-                start: p.type_name.start,
-                at: TypeAt.Param,
-                file: file,
-            }.resolve(src, scope, mut names, mut store, mut dropped)
+        if k == 0 && f.on_value {
+            t = receiver ?? (checked::Type.from_name(text) ?? checked::ERR)
         } else if shared {
             t = out.params[k - 1].type
         } else {
@@ -123,16 +162,53 @@ fn signature_types_on(
             out.params->push(own row)
             continue
         }
+        let iface_index: ?u32 = store.iface_in(t)
+        if iface_index != null && !(k == 0 && f.on_value) {
+            let iface: String = signature_spelling(src, store.row(iface_index).name)
+            if mode != null && mode.kind == ast::ModeKind.Own {
+                diags->add(
+                    src,
+                    mode.start,
+                    "not-built",
+                    "an owned interface value, `${name}: own ${text}`, is not built yet: an interface value is a borrow of a value that implements `${iface}`",
+                    "take it read-only, `${name}: ${text}`, or `mut`; to take any implementing value with `own`, take a type parameter: `${any_of(iface)}` after the function's name and `${name}: own W`",
+                )
+                row.type = checked::ERR
+                out.params->push(own row)
+                continue
+            }
+            if t != checked::Type.of_named(iface_index) {
+                diags->add(
+                    src,
+                    p.type_name.start,
+                    "interface-place",
+                    "a parameter can't be ${diag::an(text)}: an interface is the whole of a parameter's type, a borrow of a value that implements `${iface}`",
+                    "take a type parameter in its place: `${any_of(iface)}` after the function's name, and `W` for `${iface}` in `${text}`",
+                )
+                row.type = checked::ERR
+                out.params->push(own row)
+                continue
+            }
+        }
         if mode != null && mode.kind == ast::ModeKind.Own && t != checked::ERR {
-            own_plain(name, text, t, mode.start, src, store, mut diags, mut row)
+            if f.exported != null && store.callback_handle(t) {
+                row.owned = true
+            } else {
+                own_plain(name, text, t, mode.start, src, store, mut diags, mut row)
+            }
         }
         out.params->push(own row)
     }
+    if f.operator == null && !(f.owner == null && !src.in_std && f.name.text(src) == "main") {
+        out.check_capability_parameters(f, src, store, mut diags)
+    }
+    let shape_error: bool = signature_shape(f, src, mut diags)
     var ret_text: ?String = null
     var ret_start: u32 = 0
     let r: ?ast::Name = f.ret
     if r != null {
         let text: String = src.spelling(r.spelling)
+        out.ret_at = r.start
         let bang: ?usize = text.index_of("!")
         if is_main && text[0..<(bang ?? text.len())] == "int" {
             // `u8!` is as long as `int`'s last two bytes and its `!`, so `E`
@@ -150,7 +226,6 @@ fn signature_types_on(
     let rt: ?String = ret_text
     if rt != null {
         let text: String = rt
-        out.ret_at = ret_start
         if text == "void" {
             let cut: u32
             if ret_start > 0 && src.text[usize(ret_start) - 1] == ' ' {
@@ -160,25 +235,93 @@ fn signature_types_on(
             }
             var edit = List<diag::Piece>.new()
             edit->push(diag::Piece{ start: cut, end: ret_start + 4, text: "", .. })
+            let brace: String
+            if in_interface {
+                brace = ""
+            } else {
+                brace = " {"
+            }
             diags->add_edit(
                 src,
                 ret_start,
                 "void-return",
                 "there is no `void`: a function that returns nothing has no return type, and one that may fail writes the error type alone, as `!ParseError`",
-                "leave the return type out: `${header_without_return(f, src)} {`",
+                "leave the return type out: `${header_without_return(f, src)}${brace}`",
                 own edit,
             )
             out.ret = checked::ERR
         } else {
-            out.ret = WrittenType{
-                text: text.clone(),
-                start: ret_start,
-                at: TypeAt.Ret,
-                file: file,
-            }.resolve(src, scope, mut names, mut store, mut diags)
+            let pl: ?ast::Place = f.place
+            let start: usize = usize(pl != null && pl.maybe)
+            let bare: String = text[start..]
+            let self_ret: bool = on_self && (bare == "Self" || bare.starts_with("Self!"))
+            let error_self: ?usize
+            if self_ret && text.len() > 5 {
+                error_self = self_word(text[5..])
+            } else {
+                error_self = null
+            }
+            if error_self != null {
+                diags->add(
+                    src,
+                    ret_start + 5 + u32(error_self),
+                    "not-built",
+                    "`Self` in a function an interface requires of the type itself, `fn Self.f(…)`, is written only as its result, `Self` or `Self!E`: anywhere else it is not built yet",
+                    "give it an error type of its own, as `E` in `Self!E`",
+                )
+                out.ret = checked::ERR
+            } else {
+                let written = WrittenType{
+                    text: text.clone(),
+                    start: ret_start,
+                    at: TypeAt.Ret,
+                    file: file,
+                }
+                if self_ret {
+                    let self_type: checked::Type = store->static_self(file)
+                    out.ret = written.resolve(
+                        src,
+                        [Scoped{ name: "Self", type: self_type }],
+                        mut names,
+                        mut store,
+                        mut diags,
+                    )
+                } else {
+                    out.ret = written.resolve(src, scope, mut names, mut store, mut diags)
+                }
+            }
+            let i: ?u32 = store.iface_in(out.ret)
+            if i != null {
+                let iface: String = signature_spelling(src, store.row(i).name)
+                diags->add(
+                    src,
+                    ret_start,
+                    "interface-place",
+                    "a function can't return ${diag::an(text)}: an interface value is a borrow of a value that implements `${iface}`, which ends with the call it is passed to",
+                    "return the type that implements `${iface}`, or a type parameter, as `W` with `${any_of(iface)}` after the function's name",
+                )
+                out.ret = checked::ERR
+            }
         }
     }
-    slice_return(f, src, out, store, mut diags)
+    let op: ?ast::Operator = f.operator
+    let shown: String
+    if op != null {
+        shown = operator_label(op, out, store)
+    } else {
+        shown = shown_name(f, src)
+    }
+    let view: ?u32 = signature_view(f, src, shown, mut diags)
+    let place: checked::ResultPlace = place_of(
+        src,
+        f,
+        view,
+        shown,
+        in_interface,
+        on_self,
+        mut diags,
+    )
+    let slice_error: bool = slice_return(f, src, shown, out, store, mut diags)
     // An iterator's parameters are read-only; its result is the type of its items.
     if f.iterator_ {
         for i in 0..<out.params.len() {
@@ -190,7 +333,75 @@ fn signature_types_on(
             out.ret = ret.union_value()
         }
     }
-    return out
+    var must_use = false
+    if src.in_std {
+        for mark in f.marks {
+            if mark.name.text(src) == "must_use" {
+                must_use = true
+                break
+            }
+        }
+    }
+    return ResolvedSignature{
+        types: own out,
+        view: view,
+        place: place,
+        shape_error: shape_error,
+        view_error: (f.view != null && view == null)
+        || slice_error
+        || (f.place != null && place == checked::ResultPlace.None),
+        must_use: must_use,
+        c_call_mark: ast::CcallMark.of(f.marks, src),
+    }
+}
+
+// zig: types.zig:Types.staticSelf
+fn (store: mut TypeStore)->static_self(file: u32) checked::Type {
+    for i in store.frozen_len()..<store.len() {
+        let row: TypeRow = store.row(i)
+        if row.param && row.name == "Self" {
+            return checked::Type.of_named(i)
+        }
+    }
+    return store->append(
+        TypeRow{ name: "Self", src: SourceRef.File{ index: file }, param: true, open: true, .. },
+    )
+}
+
+// zig: written_types.zig:selfWord
+fn self_word(text: String) ?usize {
+    var from: usize = 0
+    for from < text.len() {
+        let hit: ?usize = text[from..].index_of("Self")
+        if hit == null {
+            break
+        }
+        let k: usize = from + hit
+        if (
+            (k == 0 || !ident_byte(text[k - 1]))
+            && (k + 4 == text.len() || !ident_byte(text[k + 4]))
+        ) {
+            return k
+        }
+        from = k + 1
+    }
+    return null
+}
+
+fn signature_spelling(src: diag::Source, name: String) String {
+    let prefix: String = "${last_name(src.module)}::"
+    if !src.root && !src.in_std && name.starts_with(prefix) {
+        return name[prefix.len()..].clone()
+    }
+    return name.clone()
+}
+
+// zig: interfaces.zig:anyOf
+fn any_of(iface: String) String {
+    if iface == "std::Format" {
+        return "<W>"
+    }
+    return "<W: ${iface}>"
 }
 
 // `own` on a parameter `name` of `t`, written `text`: it takes the value of
@@ -257,18 +468,19 @@ fn own_plain(
 fn slice_return(
     f: ast::Fn,
     src: diag::Source,
+    shown: String,
     sig: SignatureTypes,
     store: TypeStore,
     diags: mut diag::DiagnosticList,
-) {
+) bool {
     let ret: ?checked::Type = sig.ret
     let r: ?ast::Name = f.ret
     if ret == null || r == null || f.view != null {
-        return
+        return false
     }
     let of: ?checked::Type = store.slice_in(ret)
     if of == null {
-        return
+        return false
     }
     // A parameter the items can lie in: a list, a slice, or a string's bytes.
     var borrowed: ?String = null
@@ -297,9 +509,10 @@ fn slice_return(
         src,
         r.start,
         "slice-return",
-        "`${shown_name(f, src)}` returns a slice, `${text}`, a view of items another value holds, so it returns one only inside a parameter, which `in` names after the return type",
+        "`${shown}` returns a slice, `${text}`, a view of items another value holds, so it returns one only inside a parameter, which `in` names after the return type",
         own fix,
     )
+    return true
 }
 
 // A function's name as its errors show it: `Point.len` for one declared
@@ -365,4 +578,327 @@ fn entry_without(f: ast::Fn, src: diag::Source, skip: usize) String {
         return "pub ${text}"
     }
     return text.clone()
+}
+
+// zig: declarations.zig:placeOf
+fn place_of(
+    src: diag::Source,
+    f: ast::Fn,
+    view: ?u32,
+    shown: String,
+    in_interface: bool,
+    on_self: bool,
+    diags: mut diag::DiagnosticList,
+) checked::ResultPlace {
+    let pl: ?ast::Place = f.place
+    let ret: ?ast::Name = f.ret
+    if pl == null || ret == null {
+        return checked::ResultPlace.None
+    }
+    let text: String = ret.text(src)
+    let written: String
+    let value: String
+    if pl.maybe {
+        value = text[1..].clone()
+        written = "?mut ${value}"
+    } else {
+        value = text.clone()
+        written = "mut ${text}"
+    }
+    var edit = List<diag::Piece>.new()
+    if on_self && declaration_word(text, "Self") {
+        var to: u32 = pl.start + 3
+        for usize(to) < src.text.len() && src.text[usize(to)] == ' ' {
+            to += 1
+        }
+        let start: u32
+        if pl.maybe {
+            start = ret.start
+        } else {
+            start = pl.start
+        }
+        edit->push(diag::Piece{ start: start, end: to, text: "", .. })
+        diags->add_edit(
+            src,
+            pl.start,
+            "place-in",
+            "`${shown}` returns `${written}`, a place, and a function an interface requires of the type itself gives a value, `Self` or `Self!E`: no parameter holds a `Self` for the place to lie in",
+            "return the value: `${value}`, without `mut`",
+            own edit,
+        )
+        return checked::ResultPlace.None
+    }
+    if view == null {
+        if f.view != null {
+            return checked::ResultPlace.None
+        }
+        let end: u32
+        if f.bodyless || in_interface {
+            end = f.end
+        } else {
+            let brace: ?usize = src.text[usize(ret.start)..].index_of("{")
+            if brace == null {
+                return checked::ResultPlace.None
+            }
+            var at: usize = usize(ret.start) + brace
+            for at > 0 && src.text[at - 1] == ' ' {
+                at -= 1
+            }
+            end = u32(at)
+        }
+        for p in f.params {
+            if p.is_mut() {
+                let m: String = p.name.text(src)
+                edit->push(diag::Piece{ start: end, end: end, text: " in ${m}", .. })
+                diags->add_edit(
+                    src,
+                    pl.start,
+                    "place-in",
+                    "`${shown}` returns `${written}`, a place, and names no parameter it lies in",
+                    "name the `mut` parameter it lies in after the type: `${written} in ${m}`",
+                    own edit,
+                )
+                return checked::ResultPlace.None
+            }
+        }
+        diags->add(
+            src,
+            pl.start,
+            "place-in",
+            "`${shown}` returns `${written}`, a place, and names no parameter it lies in: a place handed out lies in a `mut` parameter",
+            "take the value it lies in with `mut` and name it, `${written} in m`; or return a copy, `${text}`, without `mut`",
+        )
+        return checked::ResultPlace.None
+    }
+    let p: ast::Param = f.params[usize(view)]
+    if pl.maybe && text.len() > 1 && text[1] == '?' {
+        diags->add(
+            src,
+            pl.start,
+            "not-built",
+            "`${written}` hands out a place that may be absent and holds an optional, which is not built",
+            "hand out the optional's place, `mut ${value}`, which the caller tests and sets",
+        )
+        return checked::ResultPlace.None
+    }
+    if p.is_mut() {
+        if pl.maybe {
+            return checked::ResultPlace.Maybe
+        }
+        return checked::ResultPlace.Whole
+    }
+    if p.mode != null {
+        return checked::ResultPlace.None
+    }
+    edit->push(diag::Piece{ start: p.type_name.start, end: p.type_name.start, text: "mut ", .. })
+    let name: String = p.name.text(src)
+    let header: String
+    if f.on_value && view == 0 {
+        if !f.arrow {
+            edit->push(diag::Piece{ start: f.sep_start, end: f.sep_start + 1, text: "->", .. })
+        }
+        header = "fn (${name}: mut ${p.type_name.text(src)})->${f.name.text(src)}"
+    } else {
+        header = "${name}: mut ${p.type_name.text(src)}"
+    }
+    diags->add_edit(
+        src,
+        pl.start,
+        "place-in",
+        "`${shown}` returns `${written} in ${name}`, a place the caller changes, and `${name}` is read-only",
+        "take `${name}` with `mut`: `${header}`; or return a read-only view, `${text} in ${name}`",
+        own edit,
+    )
+    return checked::ResultPlace.None
+}
+
+fn signature_view(
+    f: ast::Fn,
+    src: diag::Source,
+    shown: String,
+    diags: mut diag::DiagnosticList,
+) ?u32 {
+    let v: ?ast::Name = f.view
+    if v == null || f.ret == null {
+        return null
+    }
+    let name: String = v.text(src)
+    for k, p in f.params {
+        if p.name.text(src) == name {
+            let mode: ?ast::Mode = p.mode
+            if mode != null && mode.kind == ast::ModeKind.Own {
+                var fixed = ast::FnHeader.of(f, src)
+                fixed.elide = true
+                fixed.view = null
+                diags->add(
+                    src,
+                    v.start,
+                    "view-own",
+                    "`${name}` is taken with `own`, so `${shown}` drops it as it returns, and a view of it would outlive it",
+                    "take it read-only, `${name}: ${p.type_name.text(src)}`, which the caller keeps; or return an owner: `${fixed.render(src)}`",
+                )
+                return null
+            }
+            return u32(k)
+        }
+    }
+    var list = ""
+    for k, p in f.params {
+        if k > 0 {
+            if k + 1 == f.params.len() {
+                list->append(" or ")
+            } else {
+                list->append(", ")
+            }
+        }
+        list->append("`in ${p.name.text(src)}`")
+    }
+    let fix: String
+    if f.params.len() == 0 {
+        fix = "a function with no parameters returns an owner: remove `in ${name}`"
+    } else {
+        fix = "name the parameter the result lies in: ${list}; or return an owner: remove `in ${name}`"
+    }
+    diags->add(
+        src,
+        v.start,
+        "view-parameter",
+        "`${shown}` has no parameter `${name}`, and `in` names the parameter a returned view lies in",
+        own fix,
+    )
+    return null
+}
+
+fn signature_shape(f: ast::Fn, src: diag::Source, diags: mut diag::DiagnosticList) bool {
+    if !f.on_value || f.arrow == f.params[0].is_mut() {
+        return false
+    }
+    let value: ast::Param = f.params[0]
+    let name: String = value.name.text(src)
+    let short: String = f.name.text(src)
+    var both = ast::FnHeader.of(f, src)
+    var receiver: ast::Param = value
+    receiver.mode = ast::Mode{ kind: ast::ModeKind.Mut, start: 0 }
+    both.value = receiver
+    both.elide = true
+    both.ret = null
+    let header: String = both.render(src)
+    if f.arrow {
+        both.value = value
+        let dot: String = both.render(src)
+        let mode: ?ast::Mode = value.mode
+        if mode != null && mode.kind == ast::ModeKind.Own {
+            diags->add(
+                src,
+                f.sep_start,
+                "arrow-declaration",
+                "`->` marks a function that may change the value it is declared on, which it borrows with `->`, and `${name}` is taken with `own`: the caller gives it away",
+                "declare it with a dot: `${dot}`; or, for the caller to keep `${name}` and see the changes, take it as `mut`: `${header}`",
+            )
+        } else {
+            diags->add(
+                src,
+                f.sep_start,
+                "arrow-declaration",
+                "`->` marks a function that may change the value it is declared on, and `${name}` is taken read-only",
+                "take it as `mut`: `${header}`; or, if `${short}` doesn't change it, declare it with a dot: `${dot}`",
+            )
+        }
+    } else {
+        let base: String
+        if name == "_" {
+            base = value_name(value.type_name.text(src))
+        } else {
+            base = name.clone()
+        }
+        let args: String
+        if f.params.len() > 1 {
+            args = "…"
+        } else {
+            args = ""
+        }
+        diags->add(
+            src,
+            f.sep_start,
+            "arrow-declaration",
+            "`${name}` is taken as `mut`, so `${short}` is declared with `->`, as its call is written: `${base}->${short}(${args})`",
+            "write `${header}`",
+        )
+    }
+    return true
+}
+
+// zig: iterators.zig:declaration
+fn check_iterator_declaration(f: ast::Fn, src: diag::Source, diags: mut diag::DiagnosticList) {
+    let place: ?ast::Place = f.place
+    let writable: bool = f.on_value && f.arrow && f.params[0].is_mut() && place != null
+    if writable && place != null {
+        let fix: String
+        if place.maybe {
+            fix = "declare the iterator with `.`, a read-only receiver and a nonoptional item `T in receiver`, then put `#also_mut` above it"
+        } else {
+            var dot = ast::FnHeader.of(f, src)
+            var receiver: ast::Param = f.params[0]
+            receiver.mode = null
+            dot.value = receiver
+            dot.place = null
+            fix = "write `${dot.render(src)}` with this body, and put `#also_mut` above it"
+        }
+        diags->add(
+            src,
+            f.name.start,
+            "also-mut",
+            "a writable iterator is declared by `#also_mut`, not by a separate `->` header",
+            own fix,
+        )
+    }
+    let short: String = f.name.text(src)
+    for k, p in f.params {
+        let m: ?ast::Mode = p.mode
+        if m == null || (k == 0 && writable && m.kind == ast::ModeKind.Mut) {
+            continue
+        }
+        let word: String
+        if m.kind == ast::ModeKind.Mut {
+            word = "mut"
+        } else {
+            word = "own"
+        }
+        let param: String = "${p.name.text(src)}: ${p.type_name.text(src)}"
+        let fixed: String
+        if k == 0 && f.on_value && f.arrow {
+            fixed = "iterator (${param}).${short}(…)"
+        } else {
+            fixed = param.clone()
+        }
+        diags->add(
+            src,
+            m.start,
+            "iterator-param",
+            "an iterator reads its parameters, which its loop holds read-only to its end, and `${p.name.text(src)}` is taken with `${word}`",
+            "take it read-only: `${fixed}`; a walk that changes what it walks is a function that hands out a place, in a `for let`",
+        )
+    }
+    let ret: ?ast::Name = f.ret
+    if ret == null {
+        diags->add(
+            src,
+            f.name.start,
+            "iterator-item",
+            "an iterator names the type of the items it gives after its parameters, and `${short}` names none",
+            "write the item's type after `)`, as in `iterator (c: C).${short}() u32 {`; with `in c` after it, each item is a view of `c`",
+        )
+        return
+    }
+    let text: String = ret.text(src)
+    let bang: ?usize = text.index_of("!")
+    if bang != null {
+        diags->add(
+            src,
+            ret.start,
+            "iterator-error",
+            "an iterator can't fail, and `${short}` gives `${text}`, a value or an error",
+            "give `${text[..<bang]}`, and handle each error in the body; a walk that may fail is a function that gives `?${text}`, null past the end, looped over with `for let x = try …`",
+        )
+    }
 }

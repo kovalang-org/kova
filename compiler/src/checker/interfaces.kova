@@ -660,3 +660,1141 @@ fn (input: BodyInput).unmet_fix(t: checked::Type, k: u32) ?String {
     }
     return "give a struct or an enum that implements `${iface}`"
 }
+
+// A requirement on one argument, with the function or field that needs it.
+struct LineNeed {
+    parameter: u32,
+    bound: Target,
+    by: String,
+    field: bool = false,
+}
+
+fn (row: TypeRow).line_type(types: TypeStore) String {
+    let name: String = row.own_name()
+    if row.generic == null {
+        return name
+    }
+    return "${name}<${types.args_text(row.args)}>"
+}
+
+// TypeStore keeps qualified names. Inside the declaring module the same
+// prefix is absent, including within an argument, an optional or a result.
+fn (row: TypeRow).line_spelling(text: String) String {
+    let prefix: String = row.name.trim_suffix(row.own_name())
+    if prefix.len() == 0 || row.src.in_std() || !text.contains(prefix) {
+        return text.clone()
+    }
+    var out = ""
+    var start: usize = 0
+    for start < text.len() {
+        let pos: ?usize = text[start..].index_of(prefix)
+        if pos == null {
+            break
+        }
+        let at: usize = start + pos
+        let end: usize = at + prefix.len()
+        out->append(text[start..<at])
+        if at > 0 && !" ,<[(?!]".contains(text[(at - 1)..<at]) {
+            out->append(prefix)
+        }
+        start = end
+    }
+    out->append(text[start..])
+    return out
+}
+
+// zig: interfaces.zig:targetName
+fn (types: TypeStore).line_name(on: Target, row: TypeRow) String {
+    match on {
+        Target.Std => return STD_TAG_NAMES[usize(on.tag)].clone()
+        Target.Iface => return row.line_spelling(types.row(on.index).name)
+    }
+}
+
+// zig: interfaces.zig:implies
+fn (types: TypeStore).implies(a: Target, b: Target) bool {
+    match a {
+        Target.Std => return a == b
+        Target.Iface => {
+            match b {
+                Target.Std => return false
+                Target.Iface => return types.reaches(a.index, b.index)
+            }
+        }
+    }
+}
+
+// zig: interfaces.zig:givenBy
+fn (types: TypeStore).given_by(p: checked::Type, bound: Target) bool {
+    let param: TypeRow = types.row(generic_parameter_index(p))
+    match bound {
+        Target.Std => return (param.std_ifaces & std_bit(bound.tag)) != 0
+        Target.Iface => {
+            for c in param.constraints {
+                if types.reaches(c, bound.index) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+}
+
+// zig: interfaces.zig:addedNeeds
+fn added_needs(
+    src: diag::Source,
+    at: u32,
+    types: TypeStore,
+    row: TypeRow,
+    g: Callee,
+    short: String,
+    iface: String,
+    out: mut List<LineNeed>,
+    diags: mut diag::DiagnosticList,
+) {
+    if row.generic == null || g.type_params.len() < row.args.len() {
+        return
+    }
+    let by: String = "`${row.line_type(types)}.${short}`"
+    for p, arg in row.args {
+        let theirs: TypeRow = types.row(generic_parameter_index(arg))
+        let i: ?u32 = g.type_params[p].named_index()
+        if i == null {
+            continue
+        }
+        let mine: TypeRow = types.row(i)
+        var unsaid: ?String = null
+        if mine.is_error && !theirs.is_error {
+            unsaid = "std::Error"
+        }
+        var extended = false
+        for k in mine.constraints {
+            if (types.row(k).std_ifaces & ANY_THREAD) != 0 {
+                extended = true
+                break
+            }
+        }
+        if (
+            (mine.std_ifaces & ANY_THREAD) != 0
+            && (theirs.std_ifaces & ANY_THREAD) == 0
+            && !extended
+        ) {
+            unsaid = "std::AnyThread"
+        }
+        for n, name in NUMERIC_NAMES {
+            let bit: u8 = std_bit(u8(n))
+            if (mine.numeric & bit) != 0 && (theirs.numeric & bit) == 0 {
+                unsaid = name.clone()
+            }
+        }
+        if unsaid != null {
+            let name: String = row.own_name()
+            diags->add(
+                src,
+                at,
+                "not-built",
+                "${by} gives `${name}` the function of `${iface}`, and adds the constraint `${unsaid}` to `${mine.name}`, which no condition can say: a condition names interfaces",
+                "constrain `${theirs.name}` by `${unsaid}` where `${name}` declares it, so every instance has it; or remove `${unsaid}` here",
+            )
+            continue
+        }
+        if mine.numeric == 0 {
+            for tag in [EQ_TAG, ORD_TAG, HASH_TAG, CLONE_TAG] {
+                if (
+                    (mine.std_ifaces & std_bit(tag)) != 0 && (theirs.std_ifaces & std_bit(tag)) == 0
+                ) {
+                    out->push(
+                        LineNeed{
+                            parameter: u32(p),
+                            bound: Target.Std{ tag: tag },
+                            by: by.clone(),
+                            ..
+                        },
+                    )
+                }
+            }
+        }
+        for k in mine.constraints {
+            let bound = Target.Iface{ index: k }
+            if !types.given_by(arg, bound) {
+                out->push(LineNeed{ parameter: u32(p), bound: bound, by: by.clone(), .. })
+            }
+        }
+    }
+}
+
+// zig: interfaces.zig:saidText
+fn (row: TypeRow).said_text(types: TypeStore, on: Target) String {
+    var text = ""
+    var last: ?u32 = null
+    for c in row.conditions {
+        if c.on != on {
+            continue
+        }
+        if last != c.parameter {
+            if last != null {
+                text->append(" && ")
+            }
+            let arg: checked::Type = row.args[usize(c.parameter)]
+            text->append("${types.type_name(arg)}:")
+        } else {
+            text->append(" &")
+        }
+        text->append(" ${types.line_name(c.bound, row)}")
+        last = c.parameter
+    }
+    return text
+}
+
+fn (p: Path).written_in(src: diag::Source) bool {
+    let end: usize = usize(p.start) + p.text.len()
+    return end <= src.text.len() && src.text[usize(p.start)..<end] == p.text
+}
+
+// zig: interfaces.zig:removal
+fn (row: TypeRow).condition_removal(src: diag::Source, c: Condition) ?diag::Piece {
+    let part: WrittenCondition = row.written_conditions[usize(c.part.id)]
+    let bounds: []Path = part.param.constraints
+    var at: ?usize = null
+    for j, b in bounds {
+        if !b.written_in(src) {
+            return null
+        }
+        if b.start == c.at {
+            at = j
+        }
+    }
+    if at == null {
+        return null
+    }
+    if bounds.len() > 1 {
+        if at > 0 {
+            let prev: Path = bounds[at - 1]
+            return diag::Piece{
+                start: prev.start + u32(prev.text.len()),
+                end: c.at + u32(bounds[at].text.len()),
+                text: "",
+                ..
+            }
+        }
+        return diag::Piece{ start: bounds[0].start, end: bounds[1].start, text: "", .. }
+    }
+    for x in row.conditions {
+        let other: WrittenCondition = row.written_conditions[usize(x.part.id)]
+        if other.on == part.on && x.part != c.part {
+            if other.start < part.start {
+                break
+            }
+            return diag::Piece{
+                start: part.param.name.start,
+                end: other.param.name.start,
+                text: "",
+                ..
+            }
+        }
+    }
+    return diag::Piece{ start: part.after, end: part.end, text: "", .. }
+}
+
+// zig: interfaces.zig:reflowed
+fn reflowed(src: diag::Source, at: u32, pieces: own List<diag::Piece>) List<diag::Piece> {
+    let start: u32 = src.line_span(at)[0]
+    let line: String = src.line_text(src.line_col(at).line)
+    if !line.ends_with(" {") || line.ends_with(", {") {
+        return pieces
+    }
+    var width: usize = line.len()
+    for i in 0..<pieces.len() {
+        let p: diag::Piece = pieces[i]
+        if p.start < start || p.end > start + u32(line.len()) || p.start != p.end {
+            return pieces
+        }
+        width += p.text.len()
+    }
+    let pos: ?usize = line.index_of(" implements ")
+    if width <= 100 || pos == null {
+        return pieces
+    }
+    let kw: usize = pos + " implements".len()
+    var out = List<diag::Piece>.new()
+    let first: u32 = start + u32(kw)
+    out->push(diag::Piece{ start: first, end: first + 1, text: "\n    ", .. })
+    var depth: usize = 0
+    for i in (kw + 1)..<(line.len() - 2) {
+        if line[i] == '<' {
+            depth += 1
+        } else if line[i] == '>' && depth > 0 {
+            depth -= 1
+        } else if line[i] == ',' && depth == 0 && line[i + 1] == ' ' {
+            let cut: u32 = start + u32(i) + 1
+            out->push(diag::Piece{ start: cut, end: cut + 1, text: "\n    ", .. })
+        }
+    }
+    let end: u32 = start + u32(line.len()) - 2
+    out->push(diag::Piece{ start: end, end: end + 1, text: ",\n", .. })
+    for p in pieces {
+        var merged = false
+        for j in 0..<out.len() {
+            if out[j].start == p.start {
+                out[j].text = "${p.text}${out[j].text}"
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            out->push(p.clone())
+        }
+    }
+    return out
+}
+
+fn (row: TypeRow).target_path(on: Target) ?Path {
+    match on {
+        Target.Iface => {
+            for j, k in row.implemented {
+                if k == on.index {
+                    return row.implements_at[j].clone()
+                }
+            }
+            return null
+        }
+        Target.Std => {
+            return Path{
+                start: row.std_at[usize(on.tag)],
+                text: STD_TAG_NAMES[usize(on.tag)].clone(),
+                segments: 2,
+            }
+        }
+    }
+}
+
+fn (types: TypeStore).needs_include(needs: []LineNeed, parameter: u32, bound: Target) bool {
+    for n in needs {
+        if n.parameter == parameter && types.implies(n.bound, bound) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: interfaces.zig:lineExact
+fn line_exact(
+    src: diag::Source,
+    types: TypeStore,
+    row: TypeRow,
+    on: Target,
+    needed: []LineNeed,
+    written: ?String,
+    diags: mut diag::DiagnosticList,
+) {
+    if row.generic == null || row.condition_errors.contains(on) {
+        return
+    }
+    let name: String = row.own_name()
+    let iface: String = types.line_name(on, row)
+    let path: ?Path = row.target_path(on)
+    let at: u32
+    if path != null {
+        at = path.start
+    } else {
+        at = row.name_start
+    }
+    var parts = List<u32>.new()
+    var params = List<u32>.new()
+    for c in row.conditions {
+        if c.on == on {
+            if !parts.contains(c.part.id) {
+                parts->push(c.part.id)
+            }
+            if !params.contains(c.parameter) {
+                params->push(c.parameter)
+            }
+        }
+    }
+    var missing = List<LineNeed>.new()
+    for n in needed {
+        if types.given_by(row.args[usize(n.parameter)], n.bound) {
+            continue
+        }
+        var said = false
+        for c in row.conditions {
+            if c.on == on && c.parameter == n.parameter && types.implies(c.bound, n.bound) {
+                said = true
+                break
+            }
+        }
+        if !said && !types.needs_include(missing, n.parameter, n.bound) {
+            missing->push(n.clone())
+            if !params.contains(n.parameter) {
+                params->push(n.parameter)
+            }
+        }
+    }
+    if missing.len() > 0 {
+        var whole = ""
+        var edit = List<diag::Piece>.new()
+        var exact: bool = path != null && path.written_in(src)
+        for j, p in params {
+            let param: String = types.type_name(row.args[usize(p)])
+            if j == 0 {
+                whole->append("if ${param}:")
+            } else {
+                whole->append(" && ${param}:")
+            }
+            var sep = " "
+            for c in row.conditions {
+                if c.on == on && c.parameter == p {
+                    whole->append("${sep}${types.line_name(c.bound, row)}")
+                    sep = " & "
+                }
+            }
+            let had: bool = sep != " "
+            var added = ""
+            for m in missing {
+                if m.parameter == p {
+                    added->append("${sep}${types.line_name(m.bound, row)}")
+                    sep = " & "
+                }
+            }
+            if added.len() == 0 {
+                continue
+            }
+            whole->append(added)
+            var part_end: ?u32 = null
+            if had {
+                for id in parts {
+                    let part: WrittenCondition = row.written_conditions[usize(id)]
+                    if part.param.name.text == param {
+                        part_end = part.end
+                        break
+                    }
+                }
+                if part_end == null {
+                    exact = false
+                }
+            }
+            let end: u32
+            let patch: String
+            if part_end != null {
+                end = part_end
+                patch = own added
+            } else if parts.len() > 0 || edit.len() > 0 {
+                if parts.len() > 0 {
+                    end = row.written_conditions[usize(parts[parts.len() - 1])].end
+                } else {
+                    end = edit[0].start
+                }
+                patch = " && ${param}:${added}"
+            } else if path != null {
+                end = path.start + u32(path.text.len())
+                patch = " if ${param}:${added}"
+            } else {
+                exact = false
+                continue
+            }
+            var merged = false
+            for k in 0..<edit.len() {
+                if edit[k].start == end {
+                    edit[k].text->append(patch)
+                    merged = true
+                    break
+                }
+            }
+            if !merged {
+                edit->push(diag::Piece{ start: end, end: end, text: own patch, .. })
+            }
+        }
+        let m: LineNeed = missing[0]
+        let param: String = types.type_name(row.args[usize(m.parameter)])
+        let bound: String = types.line_name(m.bound, row)
+        let says: String
+        if parts.len() == 0 {
+            says = "for every instance"
+        } else {
+            says = "if `${row.said_text(types, on)}`"
+        }
+        let who: String
+        if m.field {
+            let action: String
+            if on == Target.Std{ tag: HASH_TAG } {
+                action = "hashes"
+            } else if written == "deserialize" {
+                action = "reads"
+            } else {
+                match on {
+                    Target.Iface => action = "writes"
+                    Target.Std => action = "compares"
+                }
+            }
+            let op: String = written.clone() ?? "=="
+            who = "the `${op}` the compiler writes for it ${action} ${m.by}, which needs `${param}: ${bound}`"
+        } else {
+            who = "${m.by}, a function of it, needs `${param}: ${bound}`"
+        }
+        let message: String = "`${name}`'s line says it implements `${iface}` ${says}, and ${who}: the line says each need of its functions, so a reader sees which instances implement it"
+        let fix: String = "write `${iface} ${whole}` on `${name}`'s line"
+        if exact && edit.len() > 0 {
+            diags->add_edit(
+                src,
+                at,
+                "unstated-condition",
+                own message,
+                own fix,
+                reflowed(src, at, own edit),
+            )
+        } else {
+            diags->add(src, at, "unstated-condition", own message, own fix)
+        }
+    }
+    for c in row.conditions {
+        if c.on != on {
+            continue
+        }
+        let arg: checked::Type = row.args[usize(c.parameter)]
+        let param: String = types.type_name(arg)
+        let bound: String = types.line_name(c.bound, row)
+        let message: String
+        if types.given_by(arg, c.bound) {
+            message = "`${name}` constrains `${param}` by `${bound}` where it declares it, so every instance meets `${param}: ${bound}`: the condition says nothing"
+        } else {
+            if types.needs_include(needed, c.parameter, c.bound) {
+                continue
+            }
+            let none: String
+            if written != null {
+                none = "the `${written}` the compiler writes for `${name}` reads no field that needs `${param}: ${bound}`"
+            } else {
+                none = "no function that gives `${name}` `${iface}` needs `${param}: ${bound}`"
+            }
+            message = "${none}, so the instances whose `${param}` lacks it implement `${iface}` too: the line says they don't"
+        }
+        let piece: ?diag::Piece = row.condition_removal(src, c)
+        if piece != null {
+            let cut: String = src.text[usize(piece.start)..<usize(piece.end)].trim()
+            diags->add_edit(
+                src,
+                c.at,
+                "unneeded-condition",
+                own message,
+                "remove `${cut}` from `${name}`'s line",
+                List<diag::Piece>.from([own piece]),
+            )
+        } else {
+            diags->add(
+                src,
+                c.at,
+                "unneeded-condition",
+                own message,
+                "remove `${bound}` from the condition after `${iface}`",
+            )
+        }
+    }
+}
+
+fn (row: TypeRow).field_record(k: usize) String {
+    let variants: ?List<Variant> = row.variants
+    if k == 0 || variants == null {
+        return row.own_name()
+    }
+    return "${row.own_name()}.${variants[k - 1].name.text}"
+}
+
+// zig: types.zig:needsWalk
+fn (types: TypeStore).field_requirements(
+    t: checked::Type,
+    params: []checked::Type,
+    bound: Target,
+    owner: u32,
+    by: String,
+    out: mut List<LineNeed>,
+    seen: mut Set<u32>,
+) {
+    if t == checked::ERR {
+        return
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        types.field_requirements(b.union_value(), params, bound, owner, by, mut out, mut seen)
+        types.field_requirements(b.union_error(), params, bound, owner, by, mut out, mut seen)
+        return
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return
+    }
+    let info: TypeRow = types.row(i)
+    if info.param {
+        for k, p in params {
+            if p == b {
+                for n in out {
+                    if n.parameter == u32(k) && n.bound == bound {
+                        return
+                    }
+                }
+                out->push(LineNeed{ parameter: u32(k), bound: bound, by: by.clone(), field: true })
+                return
+            }
+        }
+        return
+    }
+    if info.iface != null || info.pointer {
+        return
+    }
+    if info.array != null && info.generic != i {
+        types.field_requirements(info.args[0], params, bound, owner, by, mut out, mut seen)
+        return
+    }
+    let decl: u32 = info.decl(i)
+    let d: TypeRow = types.row(decl)
+    if bound == Target.Std{ tag: CLONE_TAG } {
+        if seen.contains(i) {
+            return
+        }
+        seen->add(i)
+        if !info.drops {
+            if info.func != null || d.name == SLICE_DECL || types.handle(i) || types.c_owner(i) {
+                return
+            }
+            for k in 0..<info.lists() {
+                for f in info.list(k) {
+                    types.field_requirements(f.type, params, bound, owner, by, mut out, mut seen)
+                }
+            }
+            return
+        }
+    } else if decl == owner && same_types(info.args, params) {
+        return
+    }
+    var on: ?Target = null
+    match bound {
+        Target.Std => {
+            if (d.std_ifaces & std_bit(bound.tag)) != 0 {
+                on = bound
+            }
+        }
+        Target.Iface => {
+            for k in d.implemented {
+                if types.reaches(k, bound.index) {
+                    on = Target.Iface{ index: k }
+                    break
+                }
+            }
+        }
+    }
+    for c in d.conditions {
+        if c.on == on && usize(c.parameter) < info.args.len() {
+            types.field_requirements(
+                info.args[usize(c.parameter)],
+                params,
+                c.bound,
+                owner,
+                by,
+                mut out,
+                mut seen,
+            )
+        }
+    }
+}
+
+// zig: interfaces.zig:fieldNeeds
+fn (types: TypeStore).field_needs(owner: u32, tag: u8) List<LineNeed> {
+    let row: TypeRow = types.row(owner)
+    var out = List<LineNeed>.new()
+    if row.generic != null {
+        for k in 0..<row.lists() {
+            for f in row.list(k) {
+                var seen = Set<u32>.new()
+                let by: String = "`${row.field_record(k)}.${f.name}`, ${diag::an(row.line_spelling(types.type_name(f.type)))}"
+                types.field_requirements(
+                    f.type,
+                    row.args,
+                    Target.Std{ tag: tag },
+                    owner,
+                    by,
+                    mut out,
+                    mut seen,
+                )
+            }
+        }
+    }
+    return out
+}
+
+// zig: interfaces.zig:neededIf
+fn (types: TypeStore).needed_if(owner: u32, tag: u8) String {
+    let row: TypeRow = types.row(owner)
+    if (
+        row.generic == null
+        || !((tag == EQ_TAG && !row.own_eq) || (tag == HASH_TAG && !row.own_hash))
+    ) {
+        return ""
+    }
+    let needs: List<LineNeed> = types.field_needs(owner, tag)
+    var text = ""
+    for j, p in row.args {
+        var first = true
+        for n in needs {
+            if n.parameter != u32(j) || types.given_by(p, n.bound) {
+                continue
+            }
+            if first {
+                if text.len() == 0 {
+                    text->append(" if ")
+                } else {
+                    text->append(" && ")
+                }
+                text->append("${types.type_name(p)}:")
+                first = false
+            } else {
+                text->append(" &")
+            }
+            text->append(" ${types.line_name(n.bound, row)}")
+        }
+    }
+    return text
+}
+
+// zig: interfaces.zig:saidIf
+fn (row: TypeRow).said_if(types: TypeStore, on: Target) String {
+    let text: String = row.said_text(types, on)
+    if text.len() == 0 {
+        return ""
+    }
+    return " if ${text}"
+}
+
+// zig: interfaces.zig:implementsLine
+fn (types: TypeStore).implements_line(owner: u32, add: String) String {
+    let row: TypeRow = types.row(owner)
+    var bits: u8 = row.std_ifaces
+    var error_type: bool = row.is_error
+    var others = ""
+    for text in add.split(", ") {
+        if text == "std::Error" {
+            error_type = true
+            continue
+        }
+        var known = false
+        for n, name in STD_TAG_NAMES {
+            if text == name {
+                bits |= std_bit(u8(n))
+                known = true
+                break
+            }
+        }
+        if !known {
+            others->append(", ${text}")
+        }
+    }
+    var list = ""
+    if error_type {
+        list->append(", std::Error")
+    }
+    if row.drops {
+        list->append(", std::Cleanup")
+    }
+    for j, k in row.implemented {
+        let on = Target.Iface{ index: k }
+        list->append(", ${row.implements_at[j].text}${row.said_if(types, on)}")
+    }
+    for j, name in STD_TAG_NAMES {
+        let bit: u8 = std_bit(u8(j))
+        if (bits & bit) == 0 {
+            continue
+        }
+        list->append(", ${name}")
+        if (row.std_ifaces & bit) != 0 {
+            list->append(row.said_if(types, Target.Std{ tag: u8(j) }))
+        } else {
+            list->append(types.needed_if(owner, u8(j)))
+        }
+    }
+    list->append(others)
+    var header = ""
+    if row.public {
+        header->append("pub ")
+    }
+    if row.variants == null {
+        header->append("struct")
+    } else {
+        header->append("enum")
+    }
+    return "${header} ${row.line_type(types)} implements ${list[2..]} {"
+}
+
+// zig: interfaces.zig:stdFnHeader
+fn (row: TypeRow).std_fn_header(types: TypeStore, tag: u8) String {
+    let t: String = row.line_type(types)
+    match tag {
+        HASH_TAG => return "fn (a: ${t}).hash() u64"
+        3 => return "fn (x: ${t}).format(out: mut String)"
+        EQ_TAG => return "fn (a: ${t}) == (b: ${t}) bool"
+        _ => return "fn (a: ${t}) < (b: ${t}) bool"
+    }
+}
+
+// zig: interfaces.zig:hashHow
+fn (row: TypeRow).hash_how() String {
+    let what: String = "equal for the values its `==` finds equal, so from the fields it compares and no others"
+    if row.variants != null {
+        return "${what}, as a `match` that returns another number's `.hash()` in each arm"
+    }
+    if row.fields.len() == 1 {
+        return "${what}, as `a.${row.fields[0].name}.hash()`"
+    }
+    if row.fields.len() > 1 {
+        return "${what}, as `a.${row.fields[0].name}.hash() / 2 + a.${row.fields[1].name}.hash() / 2` where it compares those two: halved, since a sum of two hashes may overflow, which panics"
+    }
+    return what
+}
+
+// A failed condition points at the argument that blocked the comparison,
+// not necessarily the type of the field itself.
+struct ComparisonLack {
+    blocker: ?checked::Type = null,
+    refusal: ?String = null,
+}
+
+// zig: types.zig:unmetCondition
+fn (types: TypeStore).comparison_condition(i: u32, tag: u8, met: []checked::Type) ComparisonLack {
+    let row: TypeRow = types.row(i)
+    let decl: TypeRow = types.row(row.decl(i))
+    let on = Target.Std{ tag: tag }
+    for c in decl.conditions {
+        if c.on != on || usize(c.parameter) >= row.args.len() {
+            continue
+        }
+        let arg: checked::Type = row.args[usize(c.parameter)]
+        let bound: Target = c.bound
+        let lack: ComparisonLack
+        match bound {
+            Target.Iface => {
+                let has: Has = types.satisfies_but(arg, bound.index, met)
+                if has == Has.Unknown {
+                    return ComparisonLack{ refusal: "zig:types.zig:satisfiesBut", .. }
+                }
+                if has == Has.No {
+                    return ComparisonLack{ blocker: arg, .. }
+                }
+                continue
+            }
+            Target.Std => {
+                if bound.tag == EQ_TAG {
+                    lack = types.unequal_but(arg, met)
+                } else if bound.tag == HASH_TAG {
+                    if tag == HASH_TAG && !decl.own_hash {
+                        lack = types.unhashed_field(arg, met)
+                    } else {
+                        lack = types.unhashed_but(arg, met)
+                    }
+                } else {
+                    if met.contains(arg) {
+                        continue
+                    }
+                    let has: Has = types.meets(arg, bound)
+                    if has == Has.Unknown {
+                        return ComparisonLack{ refusal: "zig:types.zig:lacking", .. }
+                    }
+                    if has == Has.No {
+                        if bound.tag == CLONE_TAG {
+                            return ComparisonLack{ refusal: "zig:types.zig:cloneBlocker", .. }
+                        }
+                        return ComparisonLack{ blocker: arg, .. }
+                    }
+                    continue
+                }
+            }
+        }
+        if lack.blocker != null || lack.refusal != null {
+            return lack
+        }
+    }
+    return ComparisonLack{ .. }
+}
+
+// zig: types.zig:unequalBut
+fn (types: TypeStore).unequal_but(t: checked::Type, met: []checked::Type) ComparisonLack {
+    let ok = ComparisonLack{ .. }
+    if t == checked::ERR {
+        return ok
+    }
+    let b: checked::Type = t.base()
+    let missing = ComparisonLack{ blocker: b, .. }
+    if b.is_lanes() {
+        return missing
+    }
+    if b.is_union() {
+        let value: ComparisonLack = types.unequal_but(b.union_value(), met)
+        if value.blocker != null || value.refusal != null {
+            return value
+        }
+        return types.unequal_but(b.union_error(), met)
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return ok
+    }
+    let info: TypeRow = types.row(i)
+    if info.param {
+        if (info.std_ifaces & EQUALITY_IFACE) != 0 || met.contains(b) {
+            return ok
+        }
+        return missing
+    }
+    if info.iface != null {
+        return missing
+    }
+    if info.pointer {
+        if info.generic != i && types.c_function(b) != null {
+            return missing
+        }
+        return ok
+    }
+    if info.array != null && info.generic != i {
+        return types.unequal_but(info.args[0], met)
+    }
+    if (types.row(info.decl(i)).std_ifaces & EQUALITY_IFACE) == 0 {
+        return missing
+    }
+    return types.comparison_condition(i, EQ_TAG, met)
+}
+
+// zig: types.zig:unhashedField
+fn (types: TypeStore).unhashed_field(t: checked::Type, met: []checked::Type) ComparisonLack {
+    if t == checked::ERR {
+        return ComparisonLack{ .. }
+    }
+    if t.is_optional() {
+        return types.unhashed_field(t.item(), met)
+    }
+    return types.unhashed_but(t, met)
+}
+
+// zig: types.zig:unhashedBut
+fn (types: TypeStore).unhashed_but(t: checked::Type, met: []checked::Type) ComparisonLack {
+    if t == checked::ERR || t.is_int() || t == checked::BOOL || t == checked::STRING {
+        return ComparisonLack{ .. }
+    }
+    let missing = ComparisonLack{ blocker: t, .. }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return missing
+    }
+    let info: TypeRow = types.row(i)
+    if info.param {
+        if (info.std_ifaces & HASH_BOUND) != 0 || met.contains(t) {
+            return ComparisonLack{ .. }
+        }
+        return missing
+    }
+    if info.iface != null {
+        return missing
+    }
+    if info.array != null && info.generic != i {
+        return types.unhashed_but(info.args[0], met)
+    }
+    if (types.row(info.decl(i)).std_ifaces & HASH_BOUND) == 0 {
+        return missing
+    }
+    return types.comparison_condition(i, HASH_TAG, met)
+}
+
+fn (r: TypeRow).editable(units: []Unit) bool {
+    let file: ?u32 = r.src.declaration_unit()
+    return file != null && !units[usize(file)].src.in_std && !units[usize(file)].src.in_dependency()
+}
+
+// zig: interfaces.zig:equalityFix
+fn (types: TypeStore).field_equality_fix(units: []Unit, t: checked::Type, reader: TypeRow) String {
+    if t.is_lanes() {
+        return "${diag::an(types.type_name(t))}'s `==` gives a mask, one `bool` per lane: two are equal where `(a == b).all()`"
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return "`==` works on the numbers, `bool`, `String`, and each struct or enum that names `std::Equality`: pass one of those"
+    }
+    let info: TypeRow = types.row(i)
+    let name: String = reader.line_spelling(info.name)
+    if info.func != null {
+        return "`${name}` is a function type, which has no `==`: to tell functions apart, hold an enum with a variant for each, and `match` on it"
+    }
+    if info.c_record != null {
+        if info.fields.len() > 0 {
+            let field: String = info.fields[0].name
+            return "a C struct has no `==`, its padding being whatever C left there: compare the fields that decide, as `a.${field} == b.${field}`"
+        }
+        return "a C struct has no `==`, its padding being whatever C left there: compare what decides"
+    }
+    let d: u32 = info.decl(i)
+    let decl: TypeRow = types.row(d)
+    if info.iface != null {
+        return "`${name}` is an interface, whose value has only its functions: compare what one of them gives"
+    }
+    let variants: ?List<Variant> = decl.variants
+    if decl.src.in_std() && variants != null && variants.len() > 0 {
+        return "`${name}` has no `==`: tell its variants apart with `match`, an arm for each, as `match x { ${name}.${variants[0].name.text} => … }`"
+    }
+    if !decl.editable(units) {
+        return "`${name}` has no `==`: compare what its functions give"
+    }
+    var how = "the fields"
+    if variants != null {
+        how = "the variants"
+        for v in variants {
+            if v.fields.len() > 0 {
+                how = "the variants and their fields"
+                break
+            }
+        }
+    }
+    let target: String = reader.line_spelling(decl.name)
+    let line: String = types.implements_line(d, "std::Equality")
+    return "add `std::Equality` to `${target}`'s line: `${line}`; the compiler then writes its `==`, which compares ${how}"
+}
+
+// zig: interfaces.zig:hashFix
+fn (types: TypeStore).field_hash_fix(units: []Unit, t: checked::Type, reader: TypeRow) String {
+    let pass: String = "`std::Hash` is implemented by the integers, `bool`, `String`, each struct or enum that names it, and arrays of these"
+    if t.is_float() {
+        return "${pass}; not by a float, which isn't equal to itself when it is NaN: pass one of those, as an integer that counts what the float measures"
+    }
+    if t.is_lanes() {
+        return "${diag::an(types.type_name(t))} is no key: its `==` gives a mask, one `bool` per lane; key on what decides, a number of its lanes, or a struct of the package's whose fields hold them"
+    }
+    if t.is_optional() {
+        return "an optional has no hash of its own, but a field of one hashes its item: hold it in a struct that names `std::Hash`, as `struct Slot implements std::Equality, std::Hash { value: ${types.type_name(t)} }`"
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return "${pass}: pass one of those"
+    }
+    let info: TypeRow = types.row(i)
+    if info.c_record != null {
+        if info.fields.len() > 0 {
+            return "a C struct has no hash, its padding being whatever C left there: key on the fields that decide, as `${info.fields[0].name}`, or on a struct of the package's that holds them"
+        }
+        return "a C struct has no hash, its padding being whatever C left there: key on what decides"
+    }
+    let d: u32 = info.decl(i)
+    let decl: TypeRow = types.row(d)
+    if decl.src.in_std() && decl.name == "List" && info.generic != i {
+        let item: checked::Type = info.args[0]
+        var fix: String = "a `List` has no hash: hold the items in an array, `[N]${reader.line_spelling(types.type_name(item))}`, when every value has the same count, N"
+        if item == checked::TYPE_U8 {
+            fix->append("; or in a `String` when they are text")
+        }
+        return fix
+    }
+    if !decl.editable(units) || info.iface != null || info.func != null {
+        return "${pass}: pass one of those"
+    }
+    let name: String = reader.line_spelling(decl.name)
+    if decl.own_eq {
+        let line: String = types.implements_line(d, "std::Hash")
+        return "give `${name}` a hash: `${line}`, and, since it writes its own `==`, `${decl.std_fn_header(types, HASH_TAG)} { … }`, ${decl.hash_how()}"
+    }
+    let add: String
+    let what: String
+    if (decl.std_ifaces & EQUALITY_IFACE) != 0 {
+        add = "std::Hash"
+        what = "hash"
+    } else {
+        add = "std::Equality, std::Hash"
+        what = "==` and `hash"
+    }
+    return "add `${add}` to `${name}`'s line: `${types.implements_line(d, add)}`; the compiler then writes its `${what}` from the fields"
+}
+
+// zig: interfaces.zig:fieldComparisonLack
+fn (types: TypeStore).field_comparison_lack(
+    reader: TypeRow,
+    t: checked::Type,
+    what: String,
+) String {
+    let i: ?u32 = t.base().named_index()
+    if i != null && types.row(i).array != null && types.row(i).is_instance(i) {
+        return "whose items are `${reader.line_spelling(types.type_name(types.row(i).args[0]))}`s, which have no ${what}"
+    }
+    return "which has no ${what}"
+}
+
+// zig: interfaces.zig:derivedFields
+fn derived_fields(
+    units: []Unit,
+    first: u32,
+    at: []DeclAt,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap {
+    for j, a in at {
+        let row: TypeRow = types.row(first + u32(j))
+        if row.iface != null {
+            continue
+        }
+        let eq: bool = (row.std_ifaces & EQUALITY_IFACE) != 0 && !row.own_eq
+        let hash: bool = (row.std_ifaces & HASH_BOUND) != 0 && !row.own_hash && !row.own_eq
+        if !eq && !hash {
+            continue
+        }
+        let src: diag::Source = units[a.unit].src
+        let name: String = row.own_name()
+        for k in 0..<row.lists() {
+            let record: String = row.field_record(k)
+            for f in row.list(k) {
+                if eq {
+                    let lack: ComparisonLack = types.unequal_but(f.type, row.args)
+                    let refusal: ?String = lack.refusal
+                    if refusal != null {
+                        return unported(refusal.clone(), src, f.start)
+                    }
+                    let b: ?checked::Type = lack.blocker
+                    if b != null {
+                        let why: String = types.field_comparison_lack(row, f.type, "`==`")
+                        let fix: String = types.field_equality_fix(units, b, row)
+                        diags->add(
+                            src,
+                            f.start,
+                            "field-equality",
+                            "`${name}` implements `std::Equality`, whose `==` the compiler writes to compare every field, and `${record}.${f.name}` is ${diag::an(row.line_spelling(types.type_name(f.type)))}, ${why}",
+                            "${fix}; or write `${row.std_fn_header(types, EQ_TAG)} { … }`, which compares the fields that decide",
+                        )
+                        continue
+                    }
+                }
+                if hash {
+                    let lack: ComparisonLack = types.unhashed_field(f.type, row.args)
+                    let refusal: ?String = lack.refusal
+                    if refusal != null {
+                        return unported(refusal.clone(), src, f.start)
+                    }
+                    let b: ?checked::Type = lack.blocker
+                    if b == null {
+                        continue
+                    }
+                    let held: checked::Type = f.type.base()
+                    let fix: String
+                    if b.is_float() {
+                        let place: String
+                        if held == b {
+                            place = "hold it"
+                        } else {
+                            place = "hold the `${types.type_name(b)}` in `${row.line_spelling(types.type_name(f.type))}`"
+                        }
+                        fix = "${place} as an integer that counts what it measures; or remove `std::Hash` from `${name}`'s line: a float isn't equal to itself when it is NaN, so it can't be part of a key"
+                    } else {
+                        fix = types.field_hash_fix(units, b, row)
+                    }
+                    let why: String = types.field_comparison_lack(row, held, "hash")
+                    diags->add(
+                        src,
+                        f.start,
+                        "field-hash",
+                        "`${name}` implements `std::Hash`, whose `hash` the compiler writes from every field, and `${record}.${f.name}` is ${diag::an(row.line_spelling(types.type_name(f.type)))}, ${why}",
+                        own fix,
+                    )
+                }
+            }
+        }
+    }
+    return null
+}

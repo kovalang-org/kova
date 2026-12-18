@@ -23,10 +23,19 @@ enum ConstPart {
         first: u32,
         count: u32,
     },
-    // A variant of an enum with no fields.
+    Pointer {
+        type: checked::Type,
+    },
+    // A variant, with optional source coordinates for its constructor.
     Variant {
         type: checked::Type,
         index: u32,
+        first: u32,
+        count: u32,
+        file: ?String,
+        line: u32,
+        col: u32,
+        in_std: bool,
     },
     // `file`, `line` and `col` are where its literal was written.
     Record {
@@ -38,20 +47,6 @@ enum ConstPart {
         col: u32,
         in_std: bool,
     },
-}
-
-// Whether a constant can be of type `t`: an integer, `bool`, `String`, an
-// array of those or of plain records, or a plain record (see
-// `constant_record`), each of them nested in the others.
-fn (input: BodyInput).constant_value_type(src: diag::Source, t: checked::Type) bool {
-    if scalar(t) || t == checked::STRING {
-        return true
-    }
-    let item: ?checked::Type = input.types.array_item(t)
-    if item != null {
-        return input.constant_value_type(src, item)
-    }
-    return input.constant_record(src, t) || input.constant_enum(src, t)
 }
 
 // Whether `t` is an enum of the package, visible from `src`, none of whose
@@ -154,7 +149,18 @@ fn (w: mut BodyWorkspace)->fold_part(
                 w.refused = "a constant variant with fields"
                 return BodyError.OutsideSlice
             }
-            return w->add_part(ConstPart.Variant{ type: node.type, index: kind.index })
+            return w->add_part(
+                ConstPart.Variant{
+                    type: node.type,
+                    index: kind.index,
+                    first: 0,
+                    count: 0,
+                    file: null,
+                    line: 0,
+                    col: 0,
+                    in_std: false,
+                },
+            )
         }
         _ => {}
     }
@@ -241,6 +247,10 @@ fn (c: Constants).made_kids(out: mut checked::Bodies, at: u32) checked::ExprRun 
             first = part.first
             count = part.count
         }
+        ConstPart.Variant => {
+            first = part.first
+            count = part.count
+        }
         ConstPart.Record => {
             first = part.first
             count = part.count
@@ -265,9 +275,14 @@ fn (c: Constants).made_part(
 ) checked::Expr {
     let part: ConstPart = c.parts[usize(at)]
     match part {
+        ConstPart.Pointer => {
+            return checked::Expr{ type: part.type, kind: checked::ExprKind.PtrNull, .. }
+        }
         ConstPart.Scalar => {
             let kind: checked::ExprKind
-            if part.type == checked::BOOL {
+            if part.type.is_float() {
+                kind = checked::ExprKind.Float{ bits: part.bits.low }
+            } else if part.type == checked::BOOL {
                 kind = checked::ExprKind.Bool{ value: part.bits.low != 0 }
             } else {
                 kind = checked::ExprKind.Int{ value: part.bits }
@@ -290,12 +305,24 @@ fn (c: Constants).made_part(
             }
         }
         ConstPart.Variant => {
+            let loc: ?checked::Loc
+            let file: ?String = part.file
+            if file != null {
+                loc = checked::Loc{
+                    file: out->intern(file),
+                    line: part.line,
+                    col: part.col,
+                    in_std: part.in_std,
+                }
+            } else {
+                loc = null
+            }
             return checked::Expr{
                 type: part.type,
                 kind: checked::ExprKind.Variant{
                     index: part.index,
-                    fields: checked::ExprRun{ .. },
-                    loc: null,
+                    fields: run,
+                    loc: loc,
                     borrowed: false,
                 },
                 ..
@@ -330,7 +357,19 @@ fn (dest: mut Constants)->copy_part(from: Constants, at: u32) u32 {
     match part {
         ConstPart.Scalar => copied = ConstPart.Scalar{ type: part.type, bits: part.bits }
         ConstPart.Text => copied = ConstPart.Text{ bytes: part.bytes.clone() }
-        ConstPart.Variant => copied = ConstPart.Variant{ type: part.type, index: part.index }
+        ConstPart.Pointer => copied = ConstPart.Pointer{ type: part.type }
+        ConstPart.Variant => {
+            copied = ConstPart.Variant{
+                type: part.type,
+                index: part.index,
+                first: dest->copy_kids(from, part.first, part.count),
+                count: part.count,
+                file: part.file.clone(),
+                line: part.line,
+                col: part.col,
+                in_std: part.in_std,
+            }
+        }
         ConstPart.Array => {
             copied = ConstPart.Array{
                 type: part.type,
@@ -639,4 +678,89 @@ fn (values: Constants).literal(out: mut checked::Bodies, root: u32) checked::Exp
     var expr: checked::Expr = values.made_part(mut out, root, run)
     expr.constant_array = values.parts[usize(root)].is_folded_array()
     return out->add_expr(expr)
+}
+
+// Copy a fully folded tree out of the scratch expression and text stores.
+fn (values: mut Constants)->store_literal(out: checked::Bodies, id: checked::ExprId) u32 {
+    let row: checked::Expr = out.expr(id)
+    let t: checked::Type = row.type
+    let k: checked::ExprKind = row.kind
+    let part: ConstPart
+    match k {
+        checked::ExprKind.Int => part = ConstPart.Scalar{ type: t, bits: k.value }
+        checked::ExprKind.Float => {
+            part = ConstPart.Scalar{ type: t, bits: checked::Int128.of_u64(k.bits) }
+        }
+        checked::ExprKind.Bool => {
+            let n: u64
+            if k.value {
+                n = 1
+            } else {
+                n = 0
+            }
+            part = ConstPart.Scalar{ type: t, bits: checked::Int128.of_u64(n) }
+        }
+        checked::ExprKind.String => {
+            part = ConstPart.Text{ bytes: String.over(out.text(k.text)).clone() }
+        }
+        checked::ExprKind.PtrNull => part = ConstPart.Pointer{ type: t }
+        checked::ExprKind.ArrayLit => {
+            part = ConstPart.Array{
+                type: t,
+                first: values->store_items(out, k.items),
+                count: k.items.count,
+            }
+        }
+        checked::ExprKind.StructLit => {
+            part = ConstPart.Record{
+                type: t,
+                first: values->store_items(out, k.fields),
+                count: k.fields.count,
+                file: String.over(out.text(k.loc.file)).clone(),
+                line: k.loc.line,
+                col: k.loc.col,
+                in_std: k.loc.in_std,
+            }
+        }
+        checked::ExprKind.Variant => {
+            let first: u32 = values->store_items(out, k.fields)
+            let loc: ?checked::Loc = k.loc
+            if loc == null {
+                part = ConstPart.Variant{
+                    type: t,
+                    index: k.index,
+                    first: first,
+                    count: k.fields.count,
+                    file: null,
+                    line: 0,
+                    col: 0,
+                    in_std: false,
+                }
+            } else {
+                part = ConstPart.Variant{
+                    type: t,
+                    index: k.index,
+                    first: first,
+                    count: k.fields.count,
+                    file: String.over(out.text(loc.file)).clone(),
+                    line: loc.line,
+                    col: loc.col,
+                    in_std: loc.in_std,
+                }
+            }
+        }
+        _ => panic("expected a folded literal")
+    }
+    values.parts->push(own part)
+    return u32(values.parts.len() - 1)
+}
+
+fn (values: mut Constants)->store_items(out: checked::Bodies, run: checked::ExprRun) u32 {
+    var roots = List<u32>.new()
+    for id in out.item_run(run) {
+        roots->push(values->store_literal(out, id))
+    }
+    let first: u32 = u32(values.kids.len())
+    values.kids->append(own roots)
+    return first
 }

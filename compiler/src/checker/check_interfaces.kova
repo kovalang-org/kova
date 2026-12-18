@@ -4,6 +4,7 @@ import std
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::std_assets
 
 struct CheckedInterfaces {
     gap: ?CheckGap = null,
@@ -42,13 +43,62 @@ fn interface_method_index(jobs: []PackageJob, units: []Unit) Map<String, usize> 
         match d {
             ast::Decl.Func => {
                 if d.value.operator == null {
-                    out->put("${c.owner}:${c.short}", j)
+                    if c.twin {
+                        out->put("${c.owner}->${c.short}", j)
+                    } else {
+                        out->put("${c.owner}:${c.short}", j)
+                    }
                 }
             }
             _ => {}
         }
     }
     return out
+}
+
+// zig: twins.zig:forMark
+fn method_for_mark(methods: Map<String, usize>, owner: u32, want: PublishedSignature) ?usize {
+    if want.on_value && want.params.len() > 0 && want.params[0].writable {
+        let twin: ?usize = methods.get("${owner}->${want.short}")
+        if twin != null {
+            return twin
+        }
+    }
+    return methods.get("${owner}:${want.short}")
+}
+
+// Installed interfaces keep both the table slots and static requirements in
+// signature order. A static requirement has no dispatch slot.
+fn (library: Prefix).conformance_slots(owner: u32) List<SignatureRow>!RowError {
+    var slots = List<SignatureRow>.new()
+    var statics = List<SignatureRow>.new()
+    for j in 0..<try library.count(std_assets::PrefixSection.Signatures) {
+        let id = u32(j)
+        var c = In{ form: RefForm.Image, .. }
+        if try c->template_owner_word(try library.signature_bytes(id)) != owner {
+            continue
+        }
+        let sig: SignatureRow = try library.signature_row(id)
+        if sig.callee.kind == SignatureKind.Dispatch && sig.callee.short != "format" {
+            slots->push(own sig)
+        } else if sig.callee.kind == SignatureKind.Required {
+            statics->push(own sig)
+        }
+    }
+    for sig in statics {
+        slots->push(sig.clone())
+    }
+    return slots
+}
+
+struct InterfaceMarks {
+    must_use: Set<u32> = Set<u32>.new(),
+    reader_read: Set<u32> = Set<u32>.new(),
+}
+
+fn (c: mut Callee)->inherit_marks(marks: InterfaceMarks) {
+    c.must_use = c.must_use || marks.must_use.contains(c.slot)
+    c.reader_read = c.reader_read || marks.reader_read.contains(c.slot)
 }
 
 fn check_package_interfaces(
@@ -150,7 +200,57 @@ fn check_package_interfaces(
         out->add_slot(mut signatures, own format, null, 0)
         next_slot += 1
     }
-    let jobs: []PackageJob = signatures.functions.jobs[0..]
+    var marks = InterfaceMarks{ .. }
+    let result: CheckedInterfaces = try package_conformance(
+        units,
+        first,
+        at,
+        full,
+        declared,
+        mut types,
+        signatures.functions.jobs,
+        signatures.operators,
+        mut diags,
+        mut inventory,
+        mut marks,
+        own out,
+    )
+    if marks.must_use.len() != 0 || marks.reader_read.len() != 0 {
+        for k in 0..<signatures.functions.jobs.len() {
+            var c: ?Callee = signatures.functions.jobs[k].callee.clone()
+            if c != null {
+                c->inherit_marks(marks)
+                signatures.functions.jobs[k].callee = own c
+            }
+        }
+        for k in 0..<signatures.attached.len() {
+            signatures.attached[k]->inherit_marks(marks)
+        }
+    }
+    return result
+}
+
+// The kept checker reports a gap at the declaration, before there is a body engine.
+fn unported(name: own String, src: diag::Source, at: u32) CheckGap {
+    return CheckGap.of(src, at, own name)
+}
+
+// zig: interfaces.zig:conformance
+fn package_conformance(
+    units: []Unit,
+    first: u32,
+    at: []DeclAt,
+    full: Map<u32, List<InterfaceMember>>,
+    declared: Declared,
+    types: mut TypeStore,
+    jobs: []PackageJob,
+    operators: []DeclaredOperator,
+    diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
+    marks: mut InterfaceMarks,
+    initial: own CheckedInterfaces,
+) CheckedInterfaces!RowError {
+    var out: CheckedInterfaces = own initial
     let methods: Map<String, usize> = interface_method_index(jobs, units)
     for j, a in at {
         let owner: u32 = first + u32(j)
@@ -162,19 +262,32 @@ fn check_package_interfaces(
                 break
             }
             let line: Path = row.implements_at[n]
+            let on = Target.Iface{ index: k }
+            let iface: String = types.line_name(on, row)
+            var needed = List<LineNeed>.new()
+            var complete = true
             let slots: ?List<InterfaceMember> = full.get(k)
             let home: ?u32 = types.row(k).src.declaration_unit()
             let library: ?Prefix = types.installed()
             if k < first && library != null {
-                let dispatch: List<u32> = try library.dispatch_slots(k)
-                for id in dispatch {
-                    let want: PublishedSignature = try library.table_signature(id)
-                    if want.short == "format" {
-                        continue
+                if (
+                    (iface == "serde::Serialize" && !methods.contains("${owner}:serialize"))
+                    || (iface == "serde::Deserialize" && !methods.contains("${owner}:deserialize"))
+                ) {
+                    let gap: CheckGap = unported("zig:wire.zig:validate", src, line.start)
+                    if inventory->stop(gap, "compiler-written interface methods") {
+                        out.gap = gap.clone()
+                        return out
                     }
-                    let found: ?usize = methods.get("${owner}:${want.short}")
+                    continue
+                }
+                let installed: List<SignatureRow> = try library.conformance_slots(k)
+                for sig in installed {
+                    let want: PublishedSignature = sig.callee.conformance_shape()
+                    let found: ?usize = method_for_mark(methods, owner, want)
                     let job: ?PackageJob
                     if found == null {
+                        complete = false
                         job = null
                     } else {
                         job = jobs[found].clone()
@@ -189,10 +302,20 @@ fn check_package_interfaces(
                         null,
                         want,
                         job,
+                        iface,
+                        mut needed,
                         types,
                         mut out.fixed_by,
                         mut diags,
                     )
+                    if gap == null && job != null {
+                        if sig.callee.must_use {
+                            marks.must_use->add(job.slot)
+                        }
+                        if sig.callee.reader_read {
+                            marks.reader_read->add(job.slot)
+                        }
+                    }
                     if (
                         gap != null
                         && inventory->stop(gap, "interface conformance and dependent checks")
@@ -201,11 +324,14 @@ fn check_package_interfaces(
                         return out
                     }
                 }
+                if complete {
+                    line_exact(src, types, row, on, needed, null, mut diags)
+                }
                 continue
             }
             if slots == null || home == null {
                 // An omitted interface cannot be treated as empty.
-                let gap: CheckGap = CheckGap.of(src, line.start, "zig:interfaces.zig:interfaceSigs")
+                let gap: CheckGap = unported("zig:interfaces.zig:interfaceSigs", src, line.start)
                 if inventory->stop(gap, "interface conformance and dependent checks") {
                     out.gap = gap.clone()
                     return out
@@ -217,9 +343,10 @@ fn check_package_interfaces(
                     if slot.sig.on_value != on_value {
                         continue
                     }
-                    let found: ?usize = methods.get("${owner}:${slot.sig.short}")
+                    let found: ?usize = method_for_mark(methods, owner, slot.sig)
                     let job: ?PackageJob
                     if found == null {
+                        complete = false
                         job = null
                     } else {
                         job = jobs[found].clone()
@@ -234,6 +361,8 @@ fn check_package_interfaces(
                         slot.decl,
                         slot.sig,
                         job,
+                        iface,
+                        mut needed,
                         types,
                         mut out.fixed_by,
                         mut diags,
@@ -247,11 +376,9 @@ fn check_package_interfaces(
                     }
                 }
             }
-        }
-        let bound: ?CheckGap = check_thread_line(src, owner, row, types, mut diags)
-        if bound != null && inventory->stop(bound, "thread-bound diagnostics") {
-            out.gap = bound.clone()
-            return out
+            if complete {
+                line_exact(src, types, row, on, needed, null, mut diags)
+            }
         }
         let gap: ?CheckGap = check_compiler_requirements(
             units,
@@ -260,13 +387,39 @@ fn check_package_interfaces(
             row,
             jobs,
             methods,
-            signatures.operators,
             types,
             mut out.fixed_by,
             mut diags,
         )
         if gap != null && inventory->stop(gap, "interface conformance and dependent checks") {
             out.gap = gap.clone()
+            return out
+        }
+        check_std_functions(
+            units,
+            u32(a.unit),
+            declared,
+            owner,
+            jobs,
+            methods,
+            operators,
+            mut types,
+            mut out.fixed_by,
+            mut diags,
+        )
+    }
+    let derived: ?CheckGap = derived_fields(units, first, at, types, mut diags)
+    if derived != null && inventory->stop(derived, "derived comparisons and dependent bodies") {
+        out.gap = derived.clone()
+        return out
+    }
+    for j, a in at {
+        let owner: u32 = first + u32(j)
+        let row: TypeRow = types.row(owner)
+        let src: diag::Source = units[a.unit].src
+        let bound: ?CheckGap = check_thread_line(src, owner, row, types, mut diags)
+        if bound != null && inventory->stop(bound, "thread-bound diagnostics") {
+            out.gap = bound.clone()
             return out
         }
     }
@@ -290,7 +443,7 @@ fn interface_members(
     var seen = Map<String, u32>.new()
     for f in it.fns {
         let short: String = f.name.text(src)
-        let gap: CheckGap = CheckGap.of(src, f.start, "zig:declarations.zig:signature")
+        let gap: CheckGap = unported("zig:declarations.zig:signature", src, f.start)
         if short == "format" || (!ast::is_snake_case(short) && f.operator == null) {
             return gap
         }
@@ -555,10 +708,10 @@ fn report_interface_receiver(
 
 fn (c: Callee).conformance_shape() PublishedSignature {
     let place: u8
-    if c.place != checked::ResultPlace.None {
-        place = 1
-    } else {
-        place = 0
+    match c.place {
+        checked::ResultPlace.None => place = 0
+        checked::ResultPlace.Whole => place = 1
+        checked::ResultPlace.Maybe => place = 2
     }
     return PublishedSignature{
         name: c.short.clone(),
@@ -583,6 +736,8 @@ fn check_interface_member(
     decl: ?ast::Fn,
     want: PublishedSignature,
     job: ?PackageJob,
+    iface: String,
+    needed: mut List<LineNeed>,
     types: TypeStore,
     fixed_by: mut Map<u32, String>,
     diags: mut diag::DiagnosticList,
@@ -607,18 +762,32 @@ fn check_interface_member(
         let d: ast::Decl = u.file.decls[job.decl]
         match d {
             ast::Decl.Func => {
-                if adds_interface_bounds(d.value, u.src) {
-                    return CheckGap.of(u.src, d.value.start, "zig:interfaces.zig:addedNeeds")
-                }
+                added_needs(
+                    u.src,
+                    d.value.name.start,
+                    types,
+                    row,
+                    c,
+                    c.short,
+                    iface,
+                    mut needed,
+                    mut diags,
+                )
             }
             _ => panic("a method job has a declaration")
         }
-        fixed_by->put(c.slot, line.text.clone())
+        fixed_by->put(c.slot, iface.clone())
         let got: PublishedSignature = c.conformance_shape()
+        let bound: ?checked::Type
+        if !want.on_value && result == checked::Type.of_named(owner) {
+            bound = job.owner_type ?? checked::ERR
+        } else {
+            bound = result
+        }
         if (
             got.erred()
             || want.erred()
-            || (got.same_shape(want, result) && c.type_params.len() == row.args.len())
+            || (got.same_shape(want, bound) && c.type_params.len() == job.owner_count)
         ) {
             return null
         }
@@ -629,14 +798,12 @@ fn check_interface_member(
     if want.erred() {
         return null
     }
-    // Until type names can be spelled in the implementation's import scope,
-    // don't use a different module's written types in a repair.
-    if decl == null || !same_module(src, iface_src) || (row.args.len() != 0 && !want.on_value) {
-        return CheckGap.of(src, line.start, "zig:interfaces.zig:conformance")
+    if decl == null {
+        return unported("zig:ast.zig:FnHeader.of", src, line.start)
     }
     var text: diag::Source = iface_src.clone()
     var h: ast::FnHeader = ast::FnHeader.of(decl, iface_src)
-    let written: String = types.type_name(checked::Type.of_named(owner))
+    let written: String = row.line_type(types)
     if want.on_value {
         var value: ast::Param = decl.params[0]
         value.name.spelling = text->synthesize_spelling(shown_value)
@@ -649,14 +816,15 @@ fn check_interface_member(
         h.owner = written.clone()
     }
     for i in 0..<h.params.len() {
-        let spelling: String = types.type_name(want.params[i + usize(want.on_value)].type)
+        let spelling: String = row.line_spelling(
+            types.type_name(want.params[i + usize(want.on_value)].type),
+        )
         h.params[i].type_name.spelling = text->synthesize_spelling(spelling)
     }
     if result != null {
-        h.ret = types.type_name(result)
+        h.ret = row.line_spelling(types.type_name(result))
     }
     let expected: String = h.render(text)
-    let iface: String = line.text
     let short: String = want.short
     if job == null {
         diags->add(
@@ -675,12 +843,13 @@ fn check_interface_member(
                 let at: u32 = src.line_col(line.start).line
                 let actual: String = ast::FnHeader.of(f, u.src).render(u.src)
                 let required: String = ast::FnHeader.of(decl, iface_src).render(iface_src)
+                let fix: String = mismatch_fix(u.src, f, c, want, result, expected)
                 diags->add(
                     u.src,
                     f.name.start,
                     "mismatched-function",
                     "`${name}.${short}` is declared `${actual}`, and `${iface}`, which `${name}` implements at ${src.name}:${at}, gives `${required}`",
-                    "declare it `${expected}`",
+                    own fix,
                 )
             }
             _ => panic("a method job has a declaration")
@@ -689,9 +858,277 @@ fn check_interface_member(
     return null
 }
 
-// Compiler interfaces provide requirements without a dispatch table. Unlike
-// the default `format` available to every type, naming it requests a written
-// override. Order's operator signature is checked by operator registration.
+fn mismatch_fix(
+    src: diag::Source,
+    f: ast::Fn,
+    c: ?Callee,
+    want: PublishedSignature,
+    result: ?checked::Type,
+    expected: String,
+) String {
+    let short: String = want.short
+    if c != null && c.twin {
+        if want.place == 0 {
+            return "remove `#also_mut` and replace `.${short}` with `${expected}`"
+        }
+        return "change `.${short}` so its twin matches `${expected}`, or remove `#also_mut` and declare that signature instead"
+    }
+    if (
+        c != null
+        && want.on_value
+        && want.params.len() > 0
+        && want.params[0].writable
+        && f.also_mut(src) == null
+    ) {
+        let header: ?ast::FnHeader = f.writable_header(src)
+        if header != null && c.types.params.len() > 0 {
+            let place: ?ast::Place = header.place
+            if place != null {
+                var writable: PublishedSignature = c.conformance_shape()
+                writable.params[0].writable = true
+                writable.place = 1 + u8(place.maybe)
+                if writable.same_shape(want, result) {
+                    return "put `#also_mut` above `.${short}`, or replace it with `${expected}`"
+                }
+            }
+        }
+    }
+    return "declare it `${expected}`"
+}
+
+// The comparison index and the method index both lead to the declaring job.
+fn comparison_job(
+    jobs: []PackageJob,
+    operators: []DeclaredOperator,
+    types: TypeStore,
+    owner: u32,
+    op: ast::Operator,
+) ?usize {
+    let t: checked::Type = checked::Type.of_named(owner)
+    let k: ?usize = types.find_operator(operators, op, t, t)
+    if k == null {
+        return null
+    }
+    let slot: u32 = operators[k].callee.slot
+    for j, job in jobs {
+        if job.slot == slot {
+            return j
+        }
+    }
+    panic("comparison without its declaration")
+}
+
+fn check_std_functions(
+    units: []Unit,
+    file: u32,
+    declared: Declared,
+    owner: u32,
+    jobs: []PackageJob,
+    methods: Map<String, usize>,
+    operators: []DeclaredOperator,
+    types: mut TypeStore,
+    fixed_by: mut Map<u32, String>,
+    diags: mut diag::DiagnosticList,
+) {
+    let row: TypeRow = types.row(owner)
+    if row.iface != null || row.alias != null {
+        return
+    }
+    let src: diag::Source = units[usize(file)].src
+    let name: String = row.own_name()
+    let eq: ?usize = comparison_job(jobs, operators, types, owner, ast::Operator.Eq)
+    let own_eq: bool = eq != null && (row.std_ifaces & EQUALITY_IFACE) != 0
+    var own_hash = false
+    for j, short in ["==", "<", "hash", "format"] {
+        let tag = u8(j)
+        let iface: String = STD_TAG_NAMES[j]
+        let found: ?usize
+        if tag == EQ_TAG {
+            found = eq
+        } else if tag == ORD_TAG {
+            found = comparison_job(jobs, operators, types, owner, ast::Operator.Lt)
+        } else {
+            found = methods.get("${owner}:${short}")
+        }
+        if (row.std_ifaces & std_bit(tag)) == 0 {
+            if found == null {
+                continue
+            }
+            let job: PackageJob = jobs[found]
+            if fixed_by.contains(job.slot) && short != "format" {
+                continue
+            }
+            let u: Unit = units[job.unit]
+            let decl: ast::Decl = u.file.decls[job.decl]
+            let start: u32
+            match decl {
+                ast::Decl.Func => start = decl.value.name.start
+                _ => panic("method without its declaration")
+            }
+            let line: String = types.implements_line(owner, iface)
+            if tag == EQ_TAG || tag == ORD_TAG {
+                let suffix: String
+                if declared.imported(file, "std") {
+                    suffix = ""
+                } else {
+                    suffix = ", with `import std` at the top of the file"
+                }
+                diags->add(
+                    u.src,
+                    start,
+                    "unnamed-interface",
+                    "`${name}` declares `${short}`, but doesn't name `${iface}`",
+                    "name it: `${line}`${suffix}; or use a named function",
+                )
+            } else {
+                let calls: String
+                if tag == HASH_TAG {
+                    calls = "`.hash()` calls"
+                } else {
+                    calls = "`\${…}` and `.format(mut out)` call"
+                }
+                diags->add(
+                    u.src,
+                    start,
+                    "unnamed-interface",
+                    "`${short}` is the function of `${iface}`, which ${calls}, and `${name}` doesn't name `${iface}`",
+                    "name it: `${line}`; or rename the function",
+                )
+            }
+            continue
+        }
+        let at: u32 = row.std_at[j]
+        let header: String = row.std_fn_header(types, tag)
+        if tag == HASH_TAG && (row.std_ifaces & EQUALITY_IFACE) == 0 {
+            let line: String = types.implements_line(owner, "std::Equality")
+            let fix: String
+            if found != null && eq != null {
+                fix = "add `std::Equality` to `${name}`'s line: `${line}`, which names the `==` it writes"
+            } else if found != null {
+                fix = "add `std::Equality` to `${name}`'s line: `${line}`, and write `${row.std_fn_header(types, EQ_TAG)} { … }`, which compares the fields its `hash` reads; or remove `${name}.hash` too, and the compiler writes both from the fields"
+            } else if eq != null {
+                fix = "add `std::Equality` to `${name}`'s line: `${line}`, which names the `==` it writes, and write `${header} { … }`, ${row.hash_how()}"
+            } else {
+                fix = "add `std::Equality` to `${name}`'s line: `${line}`; the compiler then writes its `==` from the fields its `hash` reads"
+            }
+            diags->add(
+                src,
+                at,
+                "missing-interface",
+                "`${name}` implements `std::Hash` and not `std::Equality`: a map finds a key by its hash, then by `==`, and needs both",
+                own fix,
+            )
+        }
+        let on = Target.Std{ tag: tag }
+        if found == null {
+            if tag == ORD_TAG {
+                diags->add(
+                    src,
+                    at,
+                    "missing-operator",
+                    "`${name}` implements `std::Order`, but does not declare `<`",
+                    "declare it: `${header} { … }`, true when `a` comes before `b`",
+                )
+            } else if short == "format" {
+                diags->add(
+                    src,
+                    at,
+                    "missing-function",
+                    "`${name}` names `std::Format`, which a type names only to write its own `format`, and `${name}` has none",
+                    "declare it: `${header} { … }`, which appends the bytes to `out`; or remove `std::Format` from `${name}`'s line, and the compiler writes `${name}` as a literal",
+                )
+            } else if tag == HASH_TAG && own_eq {
+                diags->add(
+                    src,
+                    at,
+                    "missing-function",
+                    "`${name}` writes its own `==`, so the compiler can't write its `hash`, which must be equal for the values its `==` finds equal",
+                    "declare it: `${header} { … }`, ${row.hash_how()}",
+                )
+            } else {
+                line_exact(src, types, row, on, types.field_needs(owner, tag), short, mut diags)
+            }
+            continue
+        }
+        let job: PackageJob = jobs[found]
+        let c: ?Callee = job.callee
+        if c == null {
+            panic("method without its signature")
+        }
+        fixed_by->put(c.slot, iface.clone())
+        let u: Unit = units[job.unit]
+        let decl: ast::Decl = u.file.decls[job.decl]
+        let f: ast::Fn
+        match decl {
+            ast::Decl.Func => f = decl.value
+            _ => panic("method without its declaration")
+        }
+        if tag == HASH_TAG {
+            own_hash = true
+            if (row.std_ifaces & EQUALITY_IFACE) != 0 && !own_eq {
+                diags->add(
+                    u.src,
+                    f.name.start,
+                    "own-hash",
+                    "`${name}` writes its own `hash`, and the compiler writes its `==` from the fields: the two could disagree, and values `==` finds equal must hash alike",
+                    "remove `${name}.hash`: the compiler writes it from the fields its `==` compares; or write `==` too: `${row.std_fn_header(types, EQ_TAG)} { … }`, which compares the fields `hash` reads",
+                )
+            }
+        }
+        if short == "format" {
+            added_constraint(u.src, f.name.start, types, row, c, iface, mut diags)
+        } else {
+            var needed = List<LineNeed>.new()
+            added_needs(u.src, f.name.start, types, row, c, short, iface, mut needed, mut diags)
+            line_exact(src, types, row, on, needed, null, mut diags)
+        }
+        if tag == EQ_TAG || tag == ORD_TAG || c.conformance_shape().erred() {
+            continue
+        }
+        let params: []ParamType = c.types.params
+        let ok: bool = (
+            c.type_params.len() == job.owner_count
+            && c.on_value
+            && c.view == null
+            && params.len() > 0
+            && !params[0].writable
+            && !params[0].owned
+        )
+        let wanted: String
+        if tag == HASH_TAG {
+            if ok && params.len() == 1 && c.types.ret == checked::TYPE_U64 {
+                continue
+            }
+            wanted = "fn (a: Self).hash() u64"
+        } else {
+            if (
+                ok
+                && params.len() == 2
+                && c.types.ret == null
+                && params[1].writable
+                && params[1].type == checked::STRING
+            ) {
+                continue
+            }
+            wanted = "fn (x: Self).format(out: mut String)"
+        }
+        let actual: String = ast::FnHeader.of(f, u.src).render(u.src)
+        diags->add(
+            u.src,
+            f.name.start,
+            "mismatched-function",
+            "`${name}.${short}` is declared `${actual}`, and `${iface}`, which `${name}` implements, gives `${wanted}`",
+            "declare it `${header}`",
+        )
+    }
+    if own_eq || own_hash {
+        var updated: TypeRow = row.clone()
+        updated.own_eq = own_eq
+        updated.own_hash = own_hash
+        types->edit(owner, own updated)
+    }
+}
+
 fn check_compiler_requirements(
     units: []Unit,
     src: diag::Source,
@@ -699,35 +1136,18 @@ fn check_compiler_requirements(
     row: TypeRow,
     jobs: []PackageJob,
     methods: Map<String, usize>,
-    operators: []DeclaredOperator,
     types: TypeStore,
     fixed_by: mut Map<u32, String>,
     diags: mut diag::DiagnosticList,
 ) ?CheckGap {
     let name: String = row.declared_name.clone() ?? row.name.clone()
     let self_type: checked::Type = checked::Type.of_named(owner)
-    let written: String = types.type_name(self_type)
+    let written: String = row.line_type(types)
     for path in row.written_implements {
         let iface: String = path.text
-        if iface == "std::Order" {
-            let at: ?usize = types.find_operator(operators, ast::Operator.Lt, self_type, self_type)
-            if at != null {
-                fixed_by->put(operators[at].callee.slot, iface.clone())
-            } else {
-                diags->add(
-                    src,
-                    path.start,
-                    "missing-operator",
-                    "`${name}` implements `std::Order`, but does not declare `<`",
-                    "declare it: `fn (a: ${written}) < (b: ${written}) bool { … }`, true when `a` comes before `b`",
-                )
-            }
-            continue
-        }
         let short: String
         match iface {
             "std::Cleanup" => short = "cleanup"
-            "std::Format" => short = "format"
             "std::Clone" => {
                 if !row.drops {
                     continue
@@ -776,23 +1196,10 @@ fn check_compiler_requirements(
                         "write `fn (x: mut ${written})->cleanup() { … }`, which frees what it holds; or remove `std::Cleanup`: without it a value is freed with its fields",
                     )
                 }
-                "format" => {
-                    diags->add(
-                        src,
-                        path.start,
-                        "missing-function",
-                        "`${name}` names `std::Format`, which a type names only to write its own `format`, and `${name}` has none",
-                        "declare it: `fn (x: ${written}).format(out: mut String) { … }`, which appends the bytes to `out`; or remove `std::Format` from `${name}`'s line, and the compiler writes `${name}` as a literal",
-                    )
-                }
                 _ => {
                     let message: String = "`${name}` names `std::Clone` but writes no `clone`: the compiler can't copy a cleanup type from its fields"
                     if !remove_clone_line(src, row, path, "missing-function", message, mut diags) {
-                        return CheckGap.of(
-                            src,
-                            path.start,
-                            "a cleanup type naming `std::Clone` without a hook",
-                        )
+                        return unported("zig:interfaces.zig:checkCloneLine", src, path.start)
                     }
                 }
             }
@@ -808,8 +1215,30 @@ fn check_compiler_requirements(
         match decl {
             ast::Decl.Func => {
                 let f: ast::Fn = decl.value
-                if adds_interface_bounds(f, u.src) {
-                    return CheckGap.of(u.src, f.start, "zig:interfaces.zig:addedNeeds")
+                if short == "clone" {
+                    var needed = List<LineNeed>.new()
+                    added_needs(
+                        u.src,
+                        f.name.start,
+                        types,
+                        row,
+                        c,
+                        short,
+                        iface,
+                        mut needed,
+                        mut diags,
+                    )
+                    line_exact(
+                        src,
+                        types,
+                        row,
+                        Target.Std{ tag: CLONE_TAG },
+                        needed,
+                        null,
+                        mut diags,
+                    )
+                } else {
+                    added_constraint(u.src, f.name.start, types, row, c, iface, mut diags)
                 }
                 let g: PublishedSignature = c.conformance_shape()
                 let receiver_mut: bool = short == "cleanup"
@@ -820,18 +1249,7 @@ fn check_compiler_requirements(
                     owned: false,
                     start: 0,
                 }
-                var params: List<ParamType> = List<ParamType>.from([own mut_self])
-                if short == "format" {
-                    params->push(
-                        ParamType{
-                            name: "out",
-                            type: checked::STRING,
-                            writable: true,
-                            owned: false,
-                            start: 0,
-                        },
-                    )
-                }
+                let params: List<ParamType> = List<ParamType>.from([own mut_self])
                 let required = PublishedSignature{
                     name: "",
                     short: short.clone(),
@@ -841,7 +1259,7 @@ fn check_compiler_requirements(
                 }
                 let result: ?checked::Type
                 if short == "clone" {
-                    result = self_type
+                    result = job.owner_type ?? self_type
                 } else {
                     result = null
                 }
@@ -862,15 +1280,6 @@ fn check_compiler_requirements(
                         if gap != null {
                             return gap.clone()
                         }
-                    } else if short == "format" {
-                        let actual: String = ast::FnHeader.of(f, u.src).render(u.src)
-                        diags->add(
-                            u.src,
-                            f.name.start,
-                            "mismatched-function",
-                            "`${name}.format` is declared `${actual}`, and `std::Format`, which `${name}` implements, gives `fn (x: Self).format(out: mut String)`",
-                            "declare it `fn (x: ${written}).format(out: mut String)`",
-                        )
                     } else {
                         let who: String = c.hook_value_name()
                         diags->add(
@@ -887,26 +1296,9 @@ fn check_compiler_requirements(
             _ => panic("a method job has a declaration")
         }
     }
-    // Cleanup may be the name of an ordinary local requirement. Format
-    // always overrides the compiler's default and must be named explicitly.
-    for short in ["cleanup", "format"] {
-        let at: ?usize = methods.get("${owner}:${short}")
-        if at != null {
-            let c: ?Callee = jobs[at].callee
-            if (
-                c != null
-                && (
-                    !fixed_by.contains(c.slot)
-                    || (short == "format" && fixed_by.get(c.slot) != "std::Format")
-                )
-            ) {
-                return CheckGap.of(
-                    src,
-                    row.name_start,
-                    "an unnamed compiler interface hook `${short}`",
-                )
-            }
-        }
+    let cleanup: ?usize = methods.get("${owner}:cleanup")
+    if cleanup != null && !fixed_by.contains(jobs[cleanup].slot) {
+        return unported("zig:interfaces.zig:checkCleanups", src, row.name_start)
     }
     let clone_at: ?usize = methods.get("${owner}:clone")
     if row.drops && clone_at != null && (row.std_ifaces & CLONE_BOUND) == 0 {
@@ -928,20 +1320,12 @@ fn check_compiler_requirements(
                     || c.type_params.len() != 0
                     || row.args.len() != 0
                 ) {
-                    return CheckGap.of(
-                        src,
-                        row.name_start,
-                        "an unnamed Clone hook with unchecked signature or bounds",
-                    )
+                    return unported("zig:interfaces.zig:checkCloneLine", src, row.name_start)
                 }
                 let path: Path = row.written_implements[row.written_implements.len() - 1]
                 let end: usize = usize(path.start) + path.text.len()
                 if end >= src.text.len() || src.text[usize(path.start)..<end] != path.text {
-                    return CheckGap.of(
-                        src,
-                        row.name_start,
-                        "an unnamed Clone hook with an unspelled implementation line",
-                    )
+                    return unported("zig:interfaces.zig:checkCloneLine", src, row.name_start)
                 }
                 let comma: bool = src.text[end] == ','
                 let pos: u32 = u32(end) + u32(comma)
@@ -1017,7 +1401,7 @@ fn report_cleanup_shape(
         wrong->push("returns nothing, as `cleanup` can't fail and nothing reads a result")
     }
     if wrong.len() == 0 {
-        return CheckGap.of(src, f.start, "an unsupported cleanup hook signature")
+        return unported("zig:interfaces.zig:checkCleanups", src, f.start)
     }
     var reason = ""
     for i, why in wrong {
@@ -1051,9 +1435,53 @@ fn interface_uses(fixed: Map<u32, String>) Set<u32> {
     return used
 }
 
-fn adds_interface_bounds(f: ast::Fn, src: diag::Source) bool {
-    let owner: ?ast::Name = f.owner
-    return owner != null && owner.text(src).contains(": ")
+// zig: interfaces.zig:addedConstraint
+fn added_constraint(
+    src: diag::Source,
+    at: u32,
+    types: TypeStore,
+    row: TypeRow,
+    g: Callee,
+    iface: String,
+    diags: mut diag::DiagnosticList,
+) {
+    if row.generic == null || g.type_params.len() < row.args.len() {
+        return
+    }
+    for p, arg in row.args {
+        let theirs: TypeRow = types.row(generic_parameter_index(arg))
+        let i: ?u32 = g.type_params[p].named_index()
+        if i == null {
+            continue
+        }
+        let mine: TypeRow = types.row(i)
+        var added: ?String = null
+        for j, text in STD_TAG_NAMES {
+            let bit: u8 = std_bit(u8(j))
+            if (mine.std_ifaces & bit) != 0 && (theirs.std_ifaces & bit) == 0 {
+                added = text.clone()
+            }
+        }
+        for k in mine.constraints {
+            if !theirs.constraints.contains(k) {
+                added = types.line_name(Target.Iface{ index: k }, row)
+            }
+        }
+        if mine.is_error && !theirs.is_error {
+            added = "std::Error"
+        }
+        if added != null {
+            let name: String = row.own_name()
+            diags->add(
+                src,
+                at,
+                "unconditional-interface",
+                "`${row.line_type(types)}.${g.short}` gives `${name}` the function of `${iface}`, and adds the constraint `${added}` to `${mine.name}`: every type implements `${iface}`, so no instance can lack it",
+                "constrain `${theirs.name}` by `${added}` where `${name}` declares it, so every instance has it; or remove `${added}` here",
+            )
+            return
+        }
+    }
 }
 
 // zig: interfaces.zig:namedTwice
@@ -1502,23 +1930,107 @@ fn check_implements(
     return null
 }
 
-fn (d: Declared).implemented_name(
+struct InterfaceName {
+    target: ?Target = null,
+    is_error: bool = false,
+    gap: ?CheckGap = null,
+}
+
+fn std_target(text: String) ?Target {
+    for n, name in STD_TAG_NAMES {
+        if name == text {
+            return Target.Std{ tag: u8(n) }
+        }
+    }
+    return null
+}
+
+fn line_numeric(text: String) bool {
+    return (
+        numeric_constraint(text) != 0
+        || ["std::Vector", "std::FloatVector", "std::SignedVector", "std::IntegerVector"].contains(
+            text,
+        )
+    )
+}
+
+// zig: interfaces.zig:interfaceNamed
+fn (d: Declared).interface_named(
     units: []Unit,
     file: u32,
     p: ast::Path,
+    what: String,
     types: mut TypeStore,
-    row: mut TypeRow,
     diags: mut diag::DiagnosticList,
-) ?CheckGap!RowError {
+) InterfaceName!RowError {
     let src: diag::Source = units[usize(file)].src
-    if p.text == "std::Error" || is_std_iface(p.text) {
+    let none = InterfaceName{ .. }
+    if try d.send_sync(file, src, p, what, types, mut diags) {
+        return none
+    }
+    if try d.names_drop(file, p, types) {
+        diags->add(
+            src,
+            p.start,
+            "unknown-type",
+            "there is no `${p.text}`: the interface of a type that frees something of its own as a value of it goes out of scope is `std::Cleanup`, which only `implements` names",
+            "remove `${p.text}` after ${what}",
+        )
+        return none
+    }
+    if try d.names_copy(file, p.text, types) {
+        diags->add(
+            src,
+            p.start,
+            "plain-marker",
+            "no interface marks plain data, so `${p.text}` names none: whether a type is plain data follows from its fields",
+            "remove `${p.text}` after ${what}; where a second value of a type that owns something is needed, `.clone()` gives one",
+        )
+        return none
+    }
+    if numeric_constraint(p.text) != 0 {
+        diags->add(
+            src,
+            p.start,
+            "numeric-implements",
+            "only the built-in numbers meet `${p.text}`, which is a numeric constraint, not an interface: declared operators do not grant it",
+            "remove `${p.text}` after ${what}; a function that works on numbers takes a type parameter constrained by it, as `<T: ${p.text}>`",
+        )
+        return none
+    }
+    if line_numeric(p.text) {
+        diags->add(
+            src,
+            p.start,
+            "numeric-implements",
+            "only the vector types meet `${p.text}`, a constraint of `std::simd`'s functions, which is no interface: a type of a program has no lanes",
+            "remove `${p.text}` after ${what}",
+        )
+        return none
+    }
+    let known: ?Target = std_target(p.text)
+    if p.text == "std::Error" || known != null {
         d.require_std(file, src, p.start, mut diags)
-        if p.text == "std::Error" {
-            row.is_error = true
-        } else {
-            row->add_std_interface(src, p, p.text, mut diags)
+        return InterfaceName{ target: known, is_error: p.text == "std::Error", .. }
+    }
+    let bare: String = p.text.trim_prefix("std::")
+    if is_builtin_name(bare) {
+        let local: ?u32 = try d.lookup(types.installed(), file, p.text)
+        if (
+            bare != p.text
+            || local == null
+            || local < types.frozen_len()
+            || types.row(local).src.in_std()
+        ) {
+            diags->add(
+                src,
+                p.start,
+                "not-an-interface",
+                "`${bare}` is a built-in container, a type, and ${what} names an interface",
+                NOT_INTERFACE_FIX,
+            )
+            return none
         }
-        return null
     }
     let habit: ?String = interface_habit(p.text)
     if habit != null && p.text.starts_with("std::") {
@@ -1529,18 +2041,96 @@ fn (d: Declared).implemented_name(
             "there is no interface `${p.text}`",
             "write `${habit}`",
         )
-        return null
+        return none
+    }
+    let cap: ?String = capability_source(p.text)
+    if !src.in_std && cap != null {
+        diags->add(
+            src,
+            p.start,
+            "capability-implements",
+            "only `std` declares what extends `${p.text}`, a capability, of which ${cap}",
+            "remove `${p.text}` after ${what}",
+        )
+        return none
+    }
+    if p.text == "std::Cleanup" {
+        diags->add(
+            src,
+            p.start,
+            "not-built",
+            "`std::Cleanup` in ${what} is not built yet: a type implements it, and nothing else names it",
+            "remove `std::Cleanup` there: a value of any type is freed as it goes out of scope already, and its `cleanup` runs then if it has one",
+        )
+        return none
+    }
+    if (
+        p.text.starts_with("std::")
+        && !(src.in_std && cap != null)
+        && !try d.std_stream(file, p.text, mut types)
+    ) {
+        diags->add(
+            src,
+            p.start,
+            "not-built",
+            "`${p.text}` is not built yet",
+            types->near_std_ifaces(p.text),
+        )
+        return none
     }
     let i: ?u32 = try d.lookup(types.installed(), file, p.text)
     if p.segments > 1 {
         let sep: ?usize = p.text.index_of("::")
         let m: ?u32 = d.files[usize(file)].lookup(d.modules, p.text[..<(sep ?? 0)])
         if i == null || m == null || !d.files[usize(file)].imported(m) {
-            return CheckGap.of(src, p.start, "zig:written_types.zig:moduleType")
+            return InterfaceName{
+                gap: unported("zig:written_types.zig:moduleType", src, p.start),
+                ..
+            }
         }
     }
     if i == null {
-        return CheckGap.of(src, p.start, "zig:interfaces.zig:interfaceNamed")
+        var near = Nearest.of(p.text)
+        types->demand_all()
+        for j in 0..<types.len() {
+            if !types.holds(j) || types.row(j).iface == null {
+                continue
+            }
+            let t: TypeRow = types.row(j)
+            let home: ?u32 = t.src.declaration_unit()
+            if (
+                home != null
+                && !src.root
+                && !src.in_std
+                && units[usize(home)].src.module == src.module
+            ) {
+                near->add(t.own_name(), t.own_name())
+            } else {
+                near->add(t.name, t.name)
+            }
+        }
+        let suffix: String
+        let comma: String
+        if !d.imported(file, "std") {
+            suffix = ", with `import std` at the top of the file"
+            comma = ","
+        } else {
+            suffix = ""
+            comma = ""
+        }
+        let suggestion: ?String = near.fix()
+        let fix: String
+        if suggestion != null {
+            fix = suggestion.clone()
+        } else if habit == null {
+            fix = "declare it, as in `interface ${p.text} { fn (x: Self).name() u32 }`, with the functions a type gives to implement it"
+        } else if habit != "std::Format" {
+            fix = "write `${habit}`${suffix}"
+        } else {
+            fix = "remove `${p.text}`: every type has the compiler's `format`, which writes a value as a literal; to write its own, name `std::Format`${suffix}${comma} and declare `format`, as in `fn (x: Point).format(out: mut String)`"
+        }
+        diags->add(src, p.start, "unknown-interface", "there is no interface `${p.text}`", own fix)
+        return none
     }
     if types->demand(i) == null {
         return RowError.Malformed
@@ -1555,10 +2145,10 @@ fn (d: Declared).implemented_name(
                 src,
                 p.start,
                 "not-an-interface",
-                "`${p.text}` is ${info.declaration_kind()}, at ${home.name}:${info.line}, and `implements` names an interface",
+                "`${p.text}` is ${info.declaration_kind()}, at ${home.name}:${info.line}, and ${what} names an interface",
                 NOT_INTERFACE_FIX,
             )
-            return null
+            return none
         }
         if info.in_test_file && !is_test_file(src.name) {
             diags->add(
@@ -1577,7 +2167,7 @@ fn (d: Declared).implemented_name(
     if alias {
         let target: ?checked::Type = d.alias(i)
         if target == null || target.named_index() == null {
-            return null
+            return none
         }
         k = target.named_index() ?? i
         let text: String = types.row(k).name
@@ -1588,23 +2178,53 @@ fn (d: Declared).implemented_name(
                 p.start,
                 "capability-implements",
                 "`${p.text}` names `${text}`: only `std` declares what extends it, a capability, of which ${source}",
-                "remove `${p.text}` after `implements`",
+                "remove `${p.text}` after ${what}",
             )
-            return null
+            return none
         }
-        if text == "std::Error" {
-            row.is_error = true
-            return null
-        }
-        if is_std_iface(text) {
-            row->add_std_interface(src, p, text, mut diags)
-            return null
+        if text == "std::Error" || is_std_iface(text) {
+            return InterfaceName{ target: std_target(text), is_error: text == "std::Error", .. }
         }
     } else {
         k = i
     }
     if types.row(k).iface == null {
-        return CheckGap.of(src, p.start, "zig:interfaces.zig:interfaceNamed")
+        return InterfaceName{ gap: unported("zig:written_types.zig:moduleType", src, p.start), .. }
+    }
+    return InterfaceName{ target: Target.Iface{ index: k }, .. }
+}
+
+fn (d: Declared).implemented_name(
+    units: []Unit,
+    file: u32,
+    p: ast::Path,
+    types: mut TypeStore,
+    row: mut TypeRow,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap!RowError {
+    let src: diag::Source = units[usize(file)].src
+    let found: InterfaceName = try d.interface_named(
+        units,
+        file,
+        p,
+        "`implements`",
+        mut types,
+        mut diags,
+    )
+    if found.is_error {
+        row.is_error = true
+    }
+    let target: ?Target = found.target
+    if target == null {
+        return found.gap.clone()
+    }
+    let k: u32
+    match target {
+        Target.Std => {
+            row->add_std_interface(src, p, STD_TAG_NAMES[usize(target.tag)], mut diags)
+            return null
+        }
+        Target.Iface => k = target.index
     }
     if row.implemented.contains(k) {
         named_twice(mut diags, src, row.own_name(), p, "implements")
@@ -1652,7 +2272,7 @@ fn check_thread_line(
             (types.row(iface).std_ifaces & ANY_THREAD) != 0
             && types.task_thread_bound(checked::Type.of_named(owner)) != null
         ) {
-            return CheckGap.of(src, row.implements_at[n].start, "zig:interfaces.zig:checkAnyThread")
+            return unported("zig:interfaces.zig:checkAnyThread", src, row.implements_at[n].start)
         }
     }
     if (row.std_ifaces & ANY_THREAD) == 0 {
@@ -1692,10 +2312,261 @@ fn check_thread_line(
             if b != null {
                 match b {
                     ThreadBound.Param => continue
-                    _ => return CheckGap.of(src, at, "zig:interfaces.zig:threadWhy")
+                    _ => return unported("zig:interfaces.zig:threadWhy", src, at)
                 }
             }
         }
     }
     return null
+}
+
+// zig: interfaces.zig:lineConditions
+pub fn line_conditions(
+    units: []Unit,
+    file: u32,
+    paths: []ast::Path,
+    parts: []ast::Condition,
+    d: Declared,
+    types: mut TypeStore,
+    row: mut TypeRow,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap!RowError {
+    let read: LineConditions = try conditions_of_line(
+        units,
+        file,
+        row,
+        paths,
+        parts,
+        d,
+        mut types,
+        mut diags,
+    )
+    row.conditions = own read.conditions
+    row.condition_errors = own read.failed
+    row.written_conditions = own read.written
+    return read.gap.clone()
+}
+
+struct LineConditions {
+    conditions: List<Condition> = List<Condition>.new(),
+    failed: List<Target> = List<Target>.new(),
+    written: List<WrittenCondition> = List<WrittenCondition>.new(),
+    gap: ?CheckGap = null,
+}
+
+fn (t: Target).conditional() bool {
+    match t {
+        Target.Iface => return true
+        Target.Std => return t.tag != 3 && t.tag != 4
+    }
+}
+
+fn (r: TypeRow).line_target(path: ast::Path) ?Target {
+    for j, at in r.implements_at {
+        if at.start == path.start {
+            return Target.Iface{ index: r.implemented[j] }
+        }
+    }
+    for j, name in STD_TAG_NAMES {
+        if (
+            name == path.text && (r.std_ifaces & (u8(1) << u8(j))) != 0 && r.std_at[j] == path.start
+        ) {
+            let t = Target.Std{ tag: u8(j) }
+            if t.conditional() {
+                return t
+            }
+        }
+    }
+    return null
+}
+
+// zig: interfaces.zig:conditionsOf
+fn conditions_of_line(
+    units: []Unit,
+    file: u32,
+    info: TypeRow,
+    paths: []ast::Path,
+    parts: []ast::Condition,
+    d: Declared,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) LineConditions!RowError {
+    let src: diag::Source = units[usize(file)].src
+    let name: String = info.own_name()
+    var out = LineConditions{ .. }
+    for j, part in parts {
+        let param: String = part.param.name.text(src)
+        let start: u32 = part.param.name.start
+        var bounds = List<Path>.new()
+        for b in part.param.constraints {
+            bounds->push(Path{ start: b.start, text: b.text.clone(), segments: b.segments })
+        }
+        out.written->push(
+            WrittenCondition{
+                on: part.on,
+                param: WrittenParam{
+                    name: Name{ text: param.clone(), start: start },
+                    constraints: own bounds,
+                },
+                start: part.start,
+                end: part.end,
+                after: part.after,
+            },
+        )
+        let path: ast::Path = paths[usize(part.on)]
+        let on: ?Target = info.line_target(path)
+        if on == null {
+            let every: bool = (
+                path.text == "std::Cleanup" || path.text == "std::Error" || is_std_iface(path.text)
+            )
+            var first = true
+            for prior in parts[..<j] {
+                if prior.on == part.on {
+                    first = false
+                    break
+                }
+            }
+            if every && first {
+                diags->add(
+                    src,
+                    part.start,
+                    "unconditional-interface",
+                    "`${path.text}` holds for every instance of a type or for none, so no condition follows it: a condition follows a module's interface, `std::Equality`, `std::Order` or `std::Hash`",
+                    "remove the condition after `${path.text}`",
+                )
+            }
+            continue
+        }
+        if info.generic == null {
+            out.failed->push(on)
+            diags->add(
+                src,
+                start,
+                "unknown-type-parameter",
+                "`${name}` has no type parameters, so `${param}` names none: a condition says which instances of a generic type implement an interface",
+                "remove the condition",
+            )
+            continue
+        }
+        var parameter: ?u32 = null
+        var names = ""
+        for k, a in info.args {
+            let i: ?u32 = a.named_index()
+            if i == null {
+                return RowError.Malformed
+            }
+            let text: String = types.row(i).name
+            if text == param {
+                parameter = u32(k)
+                break
+            }
+            if k > 0 {
+                if k + 1 == info.args.len() {
+                    names->append(" or ")
+                } else {
+                    names->append(", ")
+                }
+            }
+            names->append("`${text}`")
+        }
+        if parameter == null {
+            out.failed->push(on)
+            let message: String = "`${param}` is no type parameter of `${name}`: a condition names one of the type's own, whose type arguments it tests"
+            if info.args.len() == 1 {
+                let only: String = types.row(info.args[0].named_index() ?? 0).name
+                diags->add_edit(
+                    src,
+                    start,
+                    "unknown-type-parameter",
+                    own message,
+                    "write `${only}`",
+                    List<diag::Piece>.from([
+                        diag::Piece{
+                            start: start,
+                            end: start + u32(param.len()),
+                            text: only.clone(),
+                            ..
+                        },
+                    ]),
+                )
+            } else {
+                diags->add(
+                    src,
+                    start,
+                    "unknown-type-parameter",
+                    own message,
+                    "write ${names} in its place",
+                )
+            }
+            continue
+        }
+        let before: usize = diags.items.len()
+        for b in part.param.constraints {
+            if line_numeric(b.text) {
+                diags->add(
+                    src,
+                    b.start,
+                    "numeric-implements",
+                    "a condition names interfaces, and `${b.text}` is none: it constrains a type parameter where the type declares it, for every instance",
+                    "write `${param}: ${b.text}` where `${name}` declares `${param}`, or name an interface here",
+                )
+                continue
+            }
+            let found: InterfaceName = try d.interface_named(
+                units,
+                file,
+                b,
+                "a condition",
+                mut types,
+                mut diags,
+            )
+            if found.gap != null {
+                out.gap = found.gap.clone()
+                return out
+            }
+            if found.is_error {
+                diags->add(
+                    src,
+                    b.start,
+                    "unconditional-interface",
+                    "a type argument that is an error type gives an instance nothing a condition can name: `std::Error` constrains a type parameter where the type declares it",
+                    "write `${param}: std::Error` where `${name}` declares `${param}`, or remove it here",
+                )
+                continue
+            }
+            let bound: ?Target = found.target
+            if bound == null {
+                continue
+            }
+            if !bound.conditional() {
+                match bound {
+                    Target.Std => {
+                        let text: String = STD_TAG_NAMES[usize(bound.tag)]
+                        diags->add(
+                            src,
+                            b.start,
+                            "unconditional-interface",
+                            "every type implements `${text}`, so a condition that names it says nothing",
+                            "remove `${text}` here",
+                        )
+                    }
+                    Target.Iface => {}
+                }
+                continue
+            }
+            out.conditions->push(
+                Condition{
+                    on: on,
+                    parameter: parameter,
+                    bound: bound,
+                    at: b.start,
+                    part: ObjectRef{ id: u32(j) },
+                },
+            )
+        }
+        if diags.items.len() > before {
+            out.failed->push(on)
+        }
+    }
+    return out
 }

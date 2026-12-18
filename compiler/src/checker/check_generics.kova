@@ -6,6 +6,319 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
+// zig: numeric.zig:habit
+fn numeric_habit(text: String) ?String {
+    if numeric_constraint(text) != 0 {
+        return null
+    }
+    match last_name(text) {
+        "Number", "Num", "Numeric" => return "std::Number"
+        "Integer", "Int", "PrimInt", "Integral", "BinaryInteger", "Unsigned" => {
+            return "std::Integer"
+        }
+        "Float", "Real", "FloatingPoint" => return "std::Float"
+        "Signed", "SignedNumeric" => return "std::Signed"
+        _ => return null
+    }
+}
+
+// zig: vectors.zig:Lanes.of
+fn lane_bound(text: String) ?u8 {
+    match text {
+        "std::Vector" => return 0
+        "std::FloatVector" => return 1
+        "std::SignedVector" => return 2
+        "std::IntegerVector" => return 3
+        _ => return null
+    }
+}
+
+// zig: declarations.zig:numericOn
+fn (row: mut TypeRow)->numeric_on(bound: u8) {
+    row.numeric |= bound
+    row.std_ifaces |= EQUALITY_IFACE | ORDER_IFACE
+    if bound == INTEGER_BOUND {
+        row.std_ifaces |= HASH_BOUND
+    }
+}
+
+// zig: declarations.zig:numericMet
+fn (row: mut TypeRow)->numeric_met(
+    units: []Unit,
+    src: diag::Source,
+    p: ast::TypeParam,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    if row.numeric == 0 || row.constraint_error {
+        return
+    }
+    var first: usize = 0
+    for k, c in p.constraints {
+        if numeric_constraint(c.text) != 0 || numeric_habit(c.text) != null {
+            first = k
+            break
+        }
+    }
+    let bound: ast::Path = p.constraints[first]
+    var integers: bool = false
+    var any: bool = false
+    for t in checked::INTEGERS {
+        if numeric_admits(row.numeric, t) {
+            integers = true
+            any = true
+            break
+        }
+    }
+    for t in checked::FLOATS {
+        if numeric_admits(row.numeric, t) {
+            any = true
+            break
+        }
+    }
+    let other: ?String
+    if row.is_error {
+        other = "std::Error"
+    } else if row.constraints.len() != 0 {
+        let info: TypeRow = types.row(row.constraints[0])
+        let file: ?u32 = info.src.declaration_unit()
+        if file != null && same_module(src, units[usize(file)].src) {
+            other = info.own_name()
+        } else {
+            other = info.name.clone()
+        }
+    } else {
+        other = null
+    }
+    let name: String = p.name.text(src)
+    if any && other == null {
+        if !integers {
+            for c in p.constraints {
+                if c.text == "std::Hash" {
+                    row.constraint_error = true
+                    diags->add(
+                        src,
+                        c.start,
+                        "unmet-constraint",
+                        "no type meets both `std::Float` and `std::Hash`: a float has no `std::Hash`, as it isn't equal to itself when it is NaN",
+                        "remove `std::Hash`; for a map's key, constrain `${name}` by `std::Integer` in place of `std::Float`, which extends it",
+                    )
+                    break
+                }
+            }
+        }
+        return
+    }
+    row.constraint_error = true
+    if other != null {
+        diags->add(
+            src,
+            bound.start,
+            "unmet-constraint",
+            "no type meets both `${bound.text}` and `${other}`: only the built-in numbers meet `${bound.text}`, and a number implements no interface",
+            "remove `${other}` or `${bound.text}` from `${name}`'s constraints",
+        )
+    } else {
+        diags->add(
+            src,
+            bound.start,
+            "unmet-constraint",
+            "no number meets all of `${name}`'s constraints: an integer is no float",
+            "keep `std::Integer` or `std::Float`, and remove the other from `${name}`'s constraints",
+        )
+    }
+}
+
+// zig: declarations.zig:constrain
+pub fn (d: Declared).constrain(
+    units: []Unit,
+    file: u32,
+    params: []ast::TypeParam,
+    scope: []Scoped,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap!RowError {
+    let src: diag::Source = units[usize(file)].src
+    let what = "a type parameter's constraint"
+    for j, p in params {
+        if p.constraints.len() == 0 {
+            continue
+        }
+        let name: String = p.name.text(src)
+        let i: u32 = generic_parameter_index(scope[j].type)
+        var row: TypeRow = types.row(i).clone()
+        row.constraints->clear()
+        for c in p.constraints {
+            let text: String = c.text
+            if !src.in_std && capability_source(text) != null {
+                diags->add(
+                    src,
+                    c.start,
+                    "capability-place",
+                    "a capability can't constrain `${name}`: `${text}` is a capability, which only a parameter or a local holds, so no type argument is one",
+                    "${capability_take_fix(text)}, as the last parameter, in place of a value of `${name}`",
+                )
+                row.constraint_error = true
+                continue
+            }
+            if try d.names_copy(file, text, types) {
+                diags->add(
+                    src,
+                    c.start,
+                    "plain-constraint",
+                    "no constraint names plain data, so `${text}` is no interface: `${name}` always moves, whatever type it is given",
+                    "remove `${text}` from `${name}`'s constraints; if the body needs a second value, use `std::Clone` and write `x.clone()`, which copies plain data without allocating",
+                )
+                continue
+            }
+            if try d.send_sync(file, src, c, what, types, mut diags) {
+                row.constraint_error = true
+                continue
+            }
+            if try d.names_drop(file, c, types) {
+                diags->add(
+                    src,
+                    c.start,
+                    "unknown-type",
+                    "there is no `${text}`: the interface of a type that frees something of its own as a value of it goes out of scope is `std::Cleanup`, which only `implements` names",
+                    "remove `${text}` after ${what}",
+                )
+                row.constraint_error = true
+                continue
+            }
+            let lanes: ?u8 = lane_bound(text)
+            if lanes != null {
+                row.lanes = lanes
+                if !src.in_std {
+                    diags->add(
+                        src,
+                        c.start,
+                        "std-constraint",
+                        "`${text}` is `std`'s own, for the functions of `std::simd`: a function of a program takes one vector type, as no function is generic over the lane count",
+                        "remove the type parameter `${name}`, and write one vector type, as `f32x8`, where it is named; `simd::`'s functions take any vector already",
+                    )
+                    row.constraint_error = true
+                }
+                continue
+            }
+            let numeric: u8 = numeric_constraint(text)
+            if numeric != 0 {
+                d.require_std(file, src, c.start, mut diags)
+                row->numeric_on(numeric)
+                continue
+            }
+            let habit: ?String = numeric_habit(text)
+            if habit != null && (try d.lookup(types.installed(), file, text)) == null {
+                let message: String
+                if text.ends_with("Unsigned") {
+                    message = "there is no interface `${text}`: it would grant nothing `std::Integer` doesn't, and the numeric constraints are `std::Number`, `std::Integer`, `std::Float` and `std::Signed`"
+                } else {
+                    message = "there is no interface `${text}`: the numeric constraints are `std::Number`, `std::Integer`, `std::Float` and `std::Signed`"
+                }
+                if d.imported(file, "std") {
+                    var edit = List<diag::Piece>.new()
+                    edit->push(
+                        diag::Piece{
+                            start: c.start,
+                            end: c.start + u32(text.len()),
+                            text: habit.clone(),
+                            ..
+                        },
+                    )
+                    diags->add_edit(
+                        src,
+                        c.start,
+                        "unknown-interface",
+                        own message,
+                        "write `${habit}`",
+                        own edit,
+                    )
+                } else {
+                    diags->add(
+                        src,
+                        c.start,
+                        "unknown-interface",
+                        own message,
+                        "write `${habit}`, with `import std` at the top of the file",
+                    )
+                }
+                row->numeric_on(numeric_constraint(habit))
+                continue
+            }
+            if (
+                text.starts_with("std::")
+                && text != "std::Error"
+                && text != "std::Cleanup"
+                && !is_std_iface(text)
+                && interface_habit(text) == null
+                && !try d.std_stream(file, text, mut types)
+            ) {
+                let remove: String = "remove `${text}`, and write the operations it would grant for one type, in a function that isn't generic"
+                let near: ?String = types->near_std_ifaces(text)
+                let fix: String
+                if near != null {
+                    fix = "${near} otherwise ${remove}"
+                } else {
+                    fix = own remove
+                }
+                diags->add(
+                    src,
+                    c.start,
+                    "not-built",
+                    "`${text}` is not built yet, so it can't constrain `${name}`",
+                    own fix,
+                )
+                row.constraint_error = true
+                continue
+            }
+            if (
+                text == "std::Format"
+                || (
+                    interface_habit(text) == "std::Format"
+                    && (try d.lookup(types.installed(), file, text)) == null
+                )
+            ) {
+                diags->add(
+                    src,
+                    c.start,
+                    "format-constraint",
+                    "every type implements `std::Format`, so `${name}` has it already: `\${x}` and `x.format(mut out)` work on a value of any type",
+                    "remove `${text}` from `${name}`'s constraints",
+                )
+                continue
+            }
+            if text == "std::Error" || is_std_iface(text) {
+                d.require_std(file, src, c.start, mut diags)
+                if text == "std::Error" {
+                    row.is_error = true
+                } else {
+                    row.std_ifaces |= compiler_interface_bound(text)
+                }
+                continue
+            }
+            let k: ?u32 = try d.lookup(types.installed(), file, text)
+            if k == null {
+                return CheckGap.of(src, c.start, "zig:interfaces.zig:interfaceNamed")
+            }
+            if types->demand(k) == null {
+                return RowError.Malformed
+            }
+            if (
+                types.row(k).iface == null || (types.row(k).in_test_file && !is_test_file(src.name))
+            ) {
+                return CheckGap.of(src, c.start, "zig:interfaces.zig:interfaceNamed")
+            }
+            if !row.constraints.contains(k) {
+                row.constraints->push(k)
+            }
+            row.std_ifaces |= types.row(k).std_ifaces & ANY_THREAD
+        }
+        row->numeric_met(units, src, p, types, mut diags)
+        types->edit(i, own row)
+    }
+    return null
+}
+
 fn (declared: Declared).generic_function_gap(
     src: diag::Source,
     f: ast::Fn,
@@ -33,39 +346,36 @@ fn (declared: Declared).generic_function_gap(
             || seen.contains(name)
             || (try declared.lookup(types.installed(), file, name)) != null
         ) {
-            return "generic function type parameter name validation"
+            return "zig:interfaces.zig:typeParams"
         }
         seen->add(name.clone())
         if p.constraints.len() == 0 {
             continue
         }
-        var seen_bounds = Set<String>.new()
+        // The signature collector still separates admission from allocation.
+        // Its scope builder has neither the file scopes nor the diagnostic list.
+        if !declared.imported(file, "std") {
+            return "zig:declarations.zig:collect"
+        }
         var numeric: u8 = 0
-        var interfaces: u8 = 0
         for c in p.constraints {
-            let bound: String = c.text
-            if numeric_constraint(bound) == 0 && compiler_interface_bound(bound) == 0 {
-                if p.constraints.len() != 1 {
-                    return "combined bounds on a generic function type parameter"
-                }
-                return "generic function bound `${bound}`"
+            let n: u8 = numeric_constraint(c.text)
+            if n == 0 && compiler_interface_bound(c.text) == 0 && c.text != "std::Error" {
+                return "zig:declarations.zig:collect"
             }
-            if seen_bounds.contains(bound) {
-                return "a duplicate generic function bound"
-            }
-            seen_bounds->add(bound.clone())
-            numeric |= numeric_constraint(bound)
-            interfaces |= compiler_interface_bound(bound)
+            numeric |= n
         }
         if (
             numeric != 0
-            && p.constraints.len() != 1
-            && !(numeric == (INTEGER_BOUND | SIGNED_BOUND) && interfaces == 0)
+            && (
+                declares_error_bound(p.constraints)
+                || (
+                    (numeric & FLOAT_BOUND) != 0
+                    && ((numeric & INTEGER_BOUND) != 0 || line_names(p.constraints, "std::Hash"))
+                )
+            )
         ) {
-            return "combined bounds on a generic function type parameter"
-        }
-        if !declared.imported(file, "std") {
-            return "a generic function bound without its `std` import"
+            return "zig:declarations.zig:collect"
         }
     }
     return null
@@ -85,13 +395,11 @@ fn generic_function_scope(
         let slot: u32 = generic_parameter_index(scope[k].type)
         var row: TypeRow = types.row(slot).clone()
         for bound in p.constraints {
-            row.numeric |= numeric_constraint(bound.text)
-            row.std_ifaces |= compiler_interface_bound(bound.text)
-        }
-        if row.numeric != 0 {
-            row.std_ifaces = EQUALITY_IFACE | ORDER_IFACE
-            if (row.numeric & INTEGER_BOUND) != 0 {
-                row.std_ifaces |= HASH_BOUND
+            let numeric: u8 = numeric_constraint(bound.text)
+            if numeric != 0 {
+                row->numeric_on(numeric)
+            } else {
+                row.std_ifaces |= compiler_interface_bound(bound.text)
             }
         }
         types->edit(slot, own row)

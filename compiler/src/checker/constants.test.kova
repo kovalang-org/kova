@@ -1,0 +1,130 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "declaration constants resolve forward lengths and report cycles" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init(
+        "values.kova",
+        "const TABLE: [SIZE]u8 = [1, 2]\nconst SIZE: usize = 2\nconst CYCLE: [CYCLE]u8 = []\nconst A: u32 = B\nconst B: u32 = A\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    c.input.consts.values = Constants.of(c.file, c.src, mut c.input)
+    c.input.types->append(
+        TypeRow{ name: SLICE_DECL, src: SourceRef.Std{ index: 0 }, generic: 0, .. },
+    )
+    try c->prepare_constant_rows()
+    try c->const_type(0)
+    let t: checked::Type = c.input.consts.rows[0].type
+    testing::expect(c.input.types.array_item(t) == checked::TYPE_U8)
+    testing::expect(c.input.consts.rows[1].used && c.input.consts.values.rows[1].value.low == 2)
+    try c->const_type(2)
+    try c->check_constant(3)
+    testing::expect(c.diags.items.len() == 2)
+    testing::expect(
+        c.diags.items[0].name == "constant-cycle" && c.diags.items[1].name == "constant-cycle",
+    )
+    testing::expect(c.input.consts.values.stack.len() == 0)
+}
+
+test "declaration defaults coerce optionals and reject indirect storage" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("values.kova", "const X: u32 = 5\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let decl: ast::Decl = c.file.decls[0]
+    let e: ast::ExprRef
+    match decl {
+        ast::Decl.Const => e = decl.value.value
+        _ => panic("expected constant")
+    }
+    var field = Field{ name: "count", start: 0, type: checked::TYPE_U32.optional(), .. }
+    let value: ConstantDefault = try c->field_default(field, e)
+    testing::expect(!value.specialize && c.out.expr(value.value).type == field.type)
+    field.is_indirect = true
+    let bad: ConstantDefault = try c->field_default(field, e)
+    testing::expect(
+        c.out.expr(bad.value).type == checked::ERR && c.diags.items[0].name == "field-default",
+    )
+}
+
+test "constant scalar conversions preserve limits and span diagnostics" {
+    testing::expect(float_to_int(-128.75, checked::TYPE_I8) == Exact.literal(128, true).bits())
+    testing::expect(float_to_int(-129.0, checked::TYPE_I8) == null)
+    testing::expect(float_to_int(-0.5, checked::TYPE_U64) == checked::Int128.of_u64(0))
+    testing::expect(float_to_int(-1.0, checked::TYPE_U64) == null)
+    testing::expect(
+        float_to_int(-9223372036854775808.0, checked::TYPE_I64)
+        == Exact.of_bound(checked::TYPE_I64.min()).bits(),
+    )
+    testing::expect(float_to_int(9223372036854775808.0, checked::TYPE_I64) == null)
+    testing::expect(
+        float_to_int(18446744073709549568.0, checked::TYPE_U64)
+        == checked::Int128.of_u64(18446744073709549568),
+    )
+    testing::expect(float_to_int(18446744073709551616.0, checked::TYPE_U64) == null)
+    testing::expect(float_to_int(f64.NAN, checked::TYPE_U64) == null)
+    testing::expect(float_to_int(f64.INF, checked::TYPE_I64) == null)
+    testing::expect(float_text(1e15) == "1e15" && float_text(-1e-9) == "-0.000000001")
+    var c: Engine = trial_engine()
+    let site: checked::Loc = c.engine_loc(0)
+    let short = EngineFolded.Span{ value: i64.MIN }
+    let divisor = EngineFolded.Span{ value: -1 }
+    let count: ?EngineFolded = try c->fold_span_binary(ast::BinOp.Div, short, divisor, site)
+    testing::expect(count == null && c.diags.items[0].message.contains("past the largest count"))
+    let overflow: ?EngineFolded = try c->folded_float(true, 1e100, checked::TYPE_F32, site)
+    testing::expect(overflow == null && c.diags.items[1].name == "not-finite")
+    let small: ?EngineFolded = try c->fold_to_int(
+        true,
+        EngineFolded.Float{ value: 300.0 },
+        checked::TYPE_F64,
+        checked::TYPE_U8,
+        site,
+    )
+    testing::expect(small == null && c.diags.items[2].message.contains("`u8(300)`"))
+}
+
+test "private constants name public alternatives in dependency order" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("use.kova", "SECRET")
+    var home: diag::Source = diag::Source.init(
+        "dep.kova",
+        "const SECRET: u8 = 0\npub const FIRST: u8 = 1\npub const SECOND: u8 = 2\n",
+    )
+    home.module = "dep::config"
+    home.package_path = "config.kova"
+    home.package = 1
+    home.root = false
+    let file: ast::File = try parser::parse(mut home, mut c.diags, io)
+    let slot: SourceRef = SourceRef.File{ index: 0 }
+    for d in file.decls {
+        match d {
+            ast::Decl.Const => {
+                c.input.consts.rows->push(
+                    ConstantRow{
+                        start: d.value.start,
+                        name_start: d.value.name.start,
+                        decl: d.value,
+                        access: MemberAccess{ src: slot, public: d.value.public, .. },
+                        type: checked::TYPE_U8,
+                        value: null,
+                        line: 1,
+                        ..
+                    },
+                )
+            }
+            _ => panic("expected constant")
+        }
+    }
+    c.input.source_modules->push(home.module.clone())
+    c.input.units->push(Unit{ src: own home, file: own file, .. })
+    let visible: bool = try c->sees_const(0, ast::Name.span(0, 6))
+    testing::expect(!visible && c.diags.items.len() == 1)
+    testing::expect(
+        c.diags.items[0].fix
+        == "use a constant `dep::config` marks `pub`: `config::FIRST`, `config::SECOND`",
+    )
+}

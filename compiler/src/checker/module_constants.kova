@@ -39,3 +39,138 @@ fn (input: BodyInput).installed_constant_named(
     )
     return constant.error == null && constant != null
 }
+
+// zig: exprs.zig:seesConst
+pub fn (c: mut Engine)->sees_const(k: u32, name: ast::Name) bool!BodyError {
+    let ct: ConstantRow = try c.input.constant_at(k)
+    let src: SourceRef = ct.access.src
+    if ct.access.public || c.input.sees_module(c.src, src) {
+        return true
+    }
+    let file: String
+    let module: String
+    let dependency: bool
+    match src {
+        SourceRef.File => {
+            let i = usize(src.index)
+            if i >= c.input.units.len() {
+                return c->unported("zig:tables.zig:ofDep")
+            }
+            file = c.input.units[i].src.name.clone()
+            module = c.input.units[i].src.module.clone()
+            dependency = c.input.units[i].src.in_dependency()
+        }
+        SourceRef.Std => {
+            let prefix: ?Prefix = c.input.types.installed()
+            if prefix == null || usize(src.index) >= prefix.std_files().len() {
+                return BodyError.PrefixDamage
+            }
+            let unit: StdFile = prefix.std_files().at(usize(src.index))
+            file = unit.name.clone()
+            module = unit.module.clone()
+            dependency = false
+        }
+        _ => return BodyError.PrefixDamage
+    }
+    let home: String
+    if module == "" {
+        home = "this module"
+    } else {
+        home = module.clone()
+    }
+    let n: String = name.text(c.src).clone()
+    let fix: String
+    if dependency {
+        var list: String = ""
+        for other in c.input.consts.rows {
+            let slot: ?u32 = other.access.src.declaration_unit()
+            let decl: ?ast::Const = other.decl
+            if !other.access.public || slot == null || decl == null {
+                continue
+            }
+            let source: diag::Source = c.input.units[usize(slot)].src
+            if source.module != module || source.in_std {
+                continue
+            }
+            if list.len() != 0 {
+                list->append(", ")
+            }
+            list->append("`${last_name(module)}::${decl.name.text(source)}`")
+        }
+        if list.len() == 0 {
+            fix = "`${module}` marks no constant `pub`: write the value you need as a constant of your own"
+        } else {
+            fix = "use a constant `${module}` marks `pub`: ${list}"
+        }
+    } else {
+        let decl: ?ast::Const = ct.decl
+        let slot: ?u32 = src.declaration_unit()
+        let declared: String
+        if decl != null && slot != null {
+            declared = decl.name.text(c.input.units[usize(slot)].src).clone()
+        } else {
+            declared = n.clone()
+        }
+        fix = "write `pub` before its declaration, at ${file}:${ct.line}: `pub const ${declared}: …`"
+    }
+    c->engine_report(
+        name.start,
+        "private",
+        "`${n}` has no `pub`, so only its own module, `${home}`, can use it",
+        own fix,
+    )
+    return false
+}
+
+// zig: declarations.zig:CFromC.expr
+fn (v: mut ConstantReads)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.Int => {
+            if v.direct == null {
+                v.direct = k.c
+            }
+        }
+        ast::ExprKind.Float => {
+            if v.direct == null {
+                v.direct = k.c
+            }
+        }
+        ast::ExprKind.Name => v.named->push(e)
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+struct ConstantReads implements ast::Visitor {
+    named: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+    direct: ?ast::Ref<ast::FromC> = null,
+}
+
+fn (_: mut ConstantReads)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut ConstantReads)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut ConstantReads)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (c: Engine).constant_origin(direct: ?ast::Ref<ast::FromC>) ?ConstantOrigin!BodyError {
+    if direct != null {
+        return ConstantOrigin{ name: c.file.arena.from_c.get(direct).name.clone(), through: null }
+    }
+    for slot in c.rows.consts {
+        let row: ConstantRow = try c.input.constant_at(slot)
+        let origin: ?ConstantOrigin = row.c_from
+        if origin != null && slot >= c.input.consts.frozen {
+            let k: usize = usize(slot - c.input.consts.frozen)
+            let name: String = c.input.consts.values.rows[k].name.text(c.src)
+            return ConstantOrigin{ name: origin.name.clone(), through: name.clone() }
+        }
+    }
+    return null
+}

@@ -1,4 +1,8 @@
 import std::testing
+import kova_selfhost::ast
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::diag
 
 test "a C float's digits, as the existing compiler spells them: the shortest that read back, in scientific notation" {
     testing::expect(scientific(0.0) == "0e0")
@@ -21,4 +25,72 @@ test "a C float's digits, as the existing compiler spells them: the shortest tha
     testing::expect(scientific(1.7976931348623157e308) == "1.7976931348623157e308")
     testing::expect(scientific(2.2250738585072014e-308) == "2.2250738585072014e-308")
     testing::expect(scientific(5e-324) == "5e-324")
+}
+
+test "C type names preserve nullable pointers and diagnose exposed aliases" {
+    // KCR1: typedef int n; typedef void **p;
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0])
+    wire->append([2, 0, 0, 0, 1, 0, 0, 0, 'n', 1, 0, 0, 0, 'p'])
+    wire->append([2, 32, 0, 1, 2, 0, 0])
+    wire->append([21]u8.filled(0))
+    wire->append([4, 4, 0])
+    wire->append([63]u8.filled(0))
+    let size: usize = wire.len()
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+    let h: ForeignHeader = ForeignHeader.of(0, "sample", "c.h", "c.h", null, own table)
+    let src: diag::Source = diag::Source.init("sample.kova", "c::n c::p c::long")
+    let file = FileScope{ is_test_file: false, c: 0, .. }
+    let exposed = ForeignExposure{
+        name: "read",
+        part: "its signature",
+        public: true,
+        header: "sample.h",
+        exported_module: true,
+    }
+    var types: TypeStore = boxed()
+    var work = BodyWorkspace.new()
+    var diags = diag::DiagnosticList{ .. }
+    let n: checked::Type = try work->c_written(
+        src,
+        file,
+        FILE,
+        h,
+        ast::Name.span(0, 4),
+        exposed,
+        mut types,
+        mut diags,
+    )
+    testing::expect(n == checked::TYPE_I32 && types.c_name_use(0, "n") == true)
+    testing::expect(diags.items.len() == 1 && diags.items[0].name == "c-in-export")
+    testing::expect(diags.items[0].edit[0].text == "i32")
+    let p: checked::Type = try work->c_written(
+        src,
+        file,
+        FILE,
+        h,
+        ast::Name.span(5, 9),
+        null,
+        mut types,
+        mut diags,
+    )
+    let inner: ?checked::Type = types.pointee(p.base())
+    testing::expect(
+        p.is_optional()
+        && inner != null
+        && inner.is_optional()
+        && types.pointee(inner.base()) == checked::VOID,
+    )
+    let bad: checked::Type = try work->c_written(
+        src,
+        file,
+        FILE,
+        h,
+        ast::Name.span(10, 17),
+        null,
+        mut types,
+        mut diags,
+    )
+    testing::expect(bad == checked::ERR && diags.items.len() == 2)
+    testing::expect(diags.items[1].name == "c-habit" && diags.items[1].edit[0].text == "i64")
 }

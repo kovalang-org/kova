@@ -599,14 +599,6 @@ fn (input: BodyInput).c_type_receiver(
     )
 }
 
-fn (h: ForeignHeader).record_name_at(id: c_table::TypeId) ?String {
-    let ct: c_table::Ctype = h.table.type_at(id)
-    match ct {
-        c_table::Ctype.Record => return h.text(ct.name)
-        _ => return null
-    }
-}
-
 // Resolve a C type for its type method, with the written-type error before
 // any argument errors. A bad method name is reported *after* its arguments.
 fn (w: mut BodyWorkspace)->c_method_type(
@@ -615,82 +607,17 @@ fn (w: mut BodyWorkspace)->c_method_type(
     p: ForeignPath,
     diags: mut diag::DiagnosticList,
 ) checked::Type!BodyError {
-    let h: ?ForeignHeader = input.c
-    if h == null {
-        panic("a C type method without a header")
-    }
-    let spelling: ?String = h.record_spelling(p.name)
-    if spelling != null {
-        return try w->c_record_type(mut input, spelling, p.module_at)
-    }
-    let td: ?u32 = h.typedefs.get(p.name)
-    let id: c_table::TypeId
-    if td != null {
-        id = h.table.typedefs()[usize(td)].value.type_
-    } else {
-        let slot: ?u32
-        if p.name.starts_with("enum_") {
-            slot = h.enums.get("enum ${p.name[5..]}")
-        } else {
-            slot = null
-        }
-        if slot == null {
-            let error: ?diag::Diagnostic = try h.not_found(
-                src,
-                p.at,
-                p.name,
-                false,
-                true,
-                0,
-                "",
-                mut w.refused,
-            )
-            if error != null {
-                diags.items->push(own error)
-            }
-            return checked::ERR
-        }
-        id = h.table.enums()[usize(slot)].value.type_
-    }
-    var to: c_table::TypeId = id
-    var pointers: usize = 0
-    for {
-        let ct: c_table::Ctype = h.table.type_at(to)
-        match ct {
-            c_table::Ctype.Pointer => {
-                to = ct.to
-                pointers += 1
-            }
-            _ => break
-        }
-    }
-    let record: ?String = h.record_name_at(to)
-    let base: checked::Type
-    match h.table.type_at(to) {
-        c_table::Ctype.Record => base = checked::ERR
-        c_table::Ctype.Function => {
-            w.refused = "a C function pointer's typedef"
-            return BodyError.OutsideSlice
-        }
-        _ => {
-            if !h.allowed(src, p.at, p.name, to, mut diags) {
-                return checked::ERR
-            }
-            base = h.type_of(to) ?? checked::ERR
-        }
-    }
-    let header: u32 = h.number
-    var t: checked::Type = base
-    if record != null {
-        t = try w->c_record_type(mut input, record, p.module_at)
-    }
-    for _ in 0..<pointers {
-        t = try input.types->c_pointer(t)
-    }
-    if td != null {
-        input.types->use_c_name(header, p.name, true)
-    }
-    return t
+    let name = ast::Name.span(p.module_at, p.at + u32(p.name.len()))
+    return try w->c_written(
+        src,
+        input.scope,
+        input.source_ref,
+        input.c,
+        name,
+        null,
+        mut input.types,
+        mut diags,
+    )
 }
 
 fn (w: mut BodyWorkspace)->c_type_method(
@@ -736,13 +663,7 @@ fn (w: mut BodyWorkspace)->c_type_method(
             }
             let record: ?ForeignLayout = input.types.record_layout(t)
             if record != null && record.unbuilt != null {
-                diags->add(
-                    src,
-                    p.at,
-                    "not-built",
-                    "${record.unbuilt} not built yet",
-                    "until it is, hold the pointer C hands over, `?Ptr<${name}>`, or wrap it in C: a function of the package's C sources, declared in `c.h`, that takes and gives the numbers of its fields",
-                )
+                unbuilt_record(src, p.at, record.unbuilt, name, mut diags)
                 return w->err(mut out)
             }
             let kind: checked::ExprKind

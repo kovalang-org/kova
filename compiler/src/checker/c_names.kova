@@ -121,6 +121,319 @@ pub fn (h: ForeignHeader).type_of(id: c_table::TypeId) ?checked::Type {
     }
 }
 
+// zig: src/checker/c_names.zig:Exposed
+struct ForeignExposure {
+    name: String,
+    part: String,
+    public: bool,
+    header: ?String,
+    // The declaring package exposes this module to other packages.
+    exported_module: bool,
+}
+
+// zig: src/checker/c_names.zig:written
+fn (w: mut BodyWorkspace)->c_written(
+    src: diag::Source,
+    file: FileScope,
+    origin: SourceRef,
+    h: ?ForeignHeader,
+    name: ast::Name,
+    exposed: ?ForeignExposure,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) checked::Type!BodyError {
+    if file.c == null || h == null {
+        for rejected in file.bad_imports {
+            if rejected.name == "c" {
+                return checked::ERR
+            }
+        }
+        var edit = List<diag::Piece>.new()
+        edit->push(src.import_piece(file.last_import, "import c"))
+        diags->add_edit(
+            src,
+            name.start,
+            "missing-import",
+            "`c` is not imported in this file",
+            "add `import c` at the top of the file",
+            own edit,
+        )
+        return checked::ERR
+    }
+    let text: String = name.text(src)
+    let bare: String = text[3..]
+    let at: u32 = name.start + 3
+    let spelling: ?String = h.record_spelling(bare)
+    if spelling != null {
+        let t: checked::Type = try w->c_record_with_header(
+            mut types,
+            h,
+            origin,
+            spelling,
+            name.start,
+        )
+        if exposed == null {
+            return t
+        }
+        let shown: ?String = exposed.header
+        if shown != null {
+            diags->add(
+                src,
+                name.start,
+                "c-in-export",
+                "`${exposed.name}` is an `export fn` of a public module, which ${shown} declares, and ${exposed.part} names `${text}`, a C struct of this package's `c.h`, which ${shown} can't include: the header is one file for every target",
+                "declare an `export struct` of the fields C's callers need, and copy them from the `${text}`",
+            )
+        } else if exposed.public && exposed.exported_module {
+            diags->add(
+                src,
+                name.start,
+                "c-in-pub",
+                "`${exposed.name}` has `pub` in a module other packages import, and ${exposed.part} names `${text}`, a C struct of this package's `c.h`: `c::` names stay inside the package, so its API is the same on every target",
+                "remove `pub`, or hold the fields other packages need in a struct of this package's own",
+            )
+        }
+        return t
+    }
+    let td: ?u32 = h.typedefs.get(bare)
+    var id: ?c_table::TypeId = null
+    if td != null {
+        id = h.table.typedefs()[usize(td)].value.type_
+    } else if bare.starts_with("enum_") {
+        let slot: ?u32 = h.enums.get("enum ${bare[5..]}")
+        if slot != null {
+            id = h.table.enums()[usize(slot)].value.type_
+        }
+    }
+    if id == null {
+        let here: ?String = basic_c_type(h.table.target(), bare)
+        if here != null {
+            diags->add_edit(
+                src,
+                name.start,
+                "c-habit",
+                "`${text}` is no name of `c.h`: C's `${bare}` is `${here}` here, the integer or float of its width and sign",
+                "write `${here}`, or the name of a typedef the library declares for it",
+                c_type_edit(name.start, text, here),
+            )
+        } else {
+            let error: ?diag::Diagnostic = try h.not_found(
+                src,
+                at,
+                bare,
+                false,
+                true,
+                0,
+                "",
+                mut w.refused,
+            )
+            if error != null {
+                diags.items->push(own error)
+            }
+        }
+        return checked::ERR
+    }
+    let t: ?checked::Type = try w->c_type_here(h, origin, src, at, bare, id, mut types, mut diags)
+    if t == null {
+        return checked::ERR
+    }
+    if td != null {
+        types->use_c_name(h.number, bare, true)
+    }
+    if exposed == null {
+        return t
+    }
+    let shown: ?String = exposed.header
+    if shown != null {
+        let what: String = "`${exposed.name}` is an `export fn` of a public module, which ${shown} declares, and ${exposed.part} names `${text}`"
+        let gap: ?String = types.c_in_export(
+            src,
+            name.start,
+            text,
+            t,
+            what,
+            shown,
+            false,
+            mut diags,
+        )
+        if gap != null {
+            w.refused = gap.clone()
+            return BodyError.OutsideSlice
+        }
+    } else if exposed.public && exposed.exported_module {
+        let fix: String
+        if t.is_number() {
+            fix = "write `${number_name(t)}`, the type it is on this target, or remove `pub`"
+        } else {
+            fix = "remove `pub`, or keep the C type behind a type of the package"
+        }
+        diags->add(
+            src,
+            name.start,
+            "c-in-pub",
+            "`${exposed.name}` has `pub` in a module other packages import, and ${exposed.part} names `${text}`, a type of this package's `c.h`: `c::` names stay inside the package, so its API is the same on every target",
+            own fix,
+        )
+    }
+    return t
+}
+
+fn c_type_edit(at: u32, text: String, here: String) List<diag::Piece> {
+    var edit = List<diag::Piece>.new()
+    edit->push(diag::Piece{ start: at, end: at + u32(text.len()), text: here.clone(), .. })
+    return edit
+}
+
+// zig: src/checker/c_names.zig:unbuiltRecord
+fn unbuilt_record(
+    src: diag::Source,
+    at: u32,
+    why: String,
+    shown: String,
+    diags: mut diag::DiagnosticList,
+) {
+    diags->add(
+        src,
+        at,
+        "not-built",
+        "${why} not built yet",
+        "until it is, hold the pointer C hands over, `?Ptr<${shown}>`, or wrap it in C: a function of the package's C sources, declared in `c.h`, that takes and gives the numbers of its fields",
+    )
+}
+
+// zig: src/checker/c_names.zig:basicType
+fn basic_c_type(target: c_table::Target, name: String) ?String {
+    match name {
+        "int", "signed" => return "i32"
+        "long" => {
+            if target.os == c_table::Os.Windows {
+                return "i32"
+            }
+            return "i64"
+        }
+        "short" => return "i16"
+        "char" => return "u8"
+        "float" => return "f32"
+        "double" => return "f64"
+        "unsigned" => return "u32"
+        _ => return null
+    }
+}
+
+// zig: src/checker/c_names.zig:typeHere
+fn (w: mut BodyWorkspace)->c_type_here(
+    h: ForeignHeader,
+    origin: SourceRef,
+    src: diag::Source,
+    at: u32,
+    name: String,
+    id: c_table::TypeId,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) ?checked::Type!BodyError {
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Pointer => {
+            let t: ?checked::Type = try w->pointer_here(h, origin, at, ct.to, mut types)
+            if t != null {
+                return t
+            }
+        }
+        _ => {}
+    }
+    if !h.allowed(src, at, name, id, mut diags) {
+        return null
+    }
+    return h.type_of(id)
+}
+
+// zig: src/checker/c_names.zig:pointerHere
+fn (w: mut BodyWorkspace)->pointer_here(
+    h: ForeignHeader,
+    origin: SourceRef,
+    at: u32,
+    id: c_table::TypeId,
+    types: mut TypeStore,
+) ?checked::Type!BodyError {
+    let ct: c_table::Ctype = h.table.type_at(id)
+    let to: ?checked::Type
+    match ct {
+        c_table::Ctype.Void => to = checked::VOID
+        c_table::Ctype.Function => {
+            // The existing interner builds the pointer as well as its pointee.
+            if !h.scalar_signature(h.table.signature(ct.signature)) {
+                w.refused = unported_c("zig:c_callbacks.zig:fnType")
+                return BodyError.OutsideSlice
+            }
+            return try types->c_function_pointer(h, origin, ct.signature)
+        }
+        c_table::Ctype.Record => {
+            to = try w->c_record_with_header(mut types, h, origin, h.text(ct.name), at)
+        }
+        c_table::Ctype.Pointer => to = try w->pointer_here(h, origin, at, ct.to, mut types)
+        _ => to = h.type_of(id)
+    }
+    if to == null {
+        return null
+    }
+    return try types->c_pointer(to)
+}
+
+// zig: src/checker/c_names.zig:inExport
+fn (types: TypeStore).c_in_export(
+    src: diag::Source,
+    at: u32,
+    text: String,
+    t: checked::Type,
+    what: String,
+    header: String,
+    field: bool,
+    diags: mut diag::DiagnosticList,
+) ?String {
+    let message: String = "${what}, a name of this package's `c.h`, which ${header} can't include: the header is one file for every target"
+    if t.named_index() != null {
+        diags->add(
+            src,
+            at,
+            "c-in-export",
+            own message,
+            "declare an `export struct` of the fields C's callers need, and copy them from the `${text}`",
+        )
+    } else if !t.is_number() {
+        if types.c_function(t) != null {
+            if field {
+                diags->add(
+                    src,
+                    at,
+                    "c-in-export",
+                    own message,
+                    "an `export struct` holds no function pointer yet: keep the struct C reads to numbers, and take the callback as a parameter of an `export fn`, of an `export fn` type",
+                )
+                return null
+            }
+            return unported_c("zig:fn_pointers.zig:writtenFor")
+        }
+        diags->add(
+            src,
+            at,
+            "c-in-export",
+            own message,
+            "keep the C pointer inside the package: hold it in a struct of the package's, which the header shows as a handle",
+        )
+    } else {
+        let here: String = number_name(t)
+        diags->add_edit(
+            src,
+            at,
+            "c-in-export",
+            own message,
+            "`${text}` is `${here}` on this target: write `${here}`",
+            c_type_edit(at, text, here),
+        )
+    }
+    return null
+}
+
 // The name a type of `type_of` has, as a literal's C type records it.
 fn type_tag(t: checked::Type) String {
     if t == checked::VOID {

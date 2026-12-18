@@ -1,7 +1,9 @@
+import std
 import std::testing
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 
 test "a result written directly in a field is not storage" {
     let src = diag::Source.init("field.kova", "result: u32!Fault")
@@ -34,4 +36,78 @@ test "a result written directly in a field is not storage" {
     )
     testing::expect(collected[0].type == checked::ERR)
     testing::expect(diags.items.len() == 1 && diags.items[0].name == "result-place")
+}
+
+test "a resolved spelling keeps alias bindings, not just the target type" (io: std::Io) {
+    var source = diag::Source.init("aliases.kova", "type Count = u32\n")
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut source, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own source, file: own file, .. }]
+    var names = Declared.of(Modules.of([], units))
+    names.files->push(FileScope{ is_test_file: false, .. })
+    var store = TypeStore.new(null)
+    try names->collect_types(units, mut store, mut diags)
+    var r = Written{ .. }
+    for text in ["Count", "?Count", "u32"] {
+        let src = diag::Source.init("read.kova", text.clone())
+        let written = WrittenType{ text: text.clone(), start: 0, at: TypeAt.Local, file: 0 }
+        let t: checked::Type = r->resolve_over(
+            written,
+            null,
+            src,
+            [],
+            mut names,
+            mut store,
+            mut diags,
+        )
+        testing::expect(t.base() == checked::TYPE_U32)
+        let spelling: ?EngineAliasSpelling = r.spelling
+        if text == "Count" {
+            testing::expect(spelling != null && spelling.declaration == 0)
+        } else if text == "?Count" {
+            testing::expect(
+                spelling != null
+                && spelling.declaration == null
+                && spelling.references.len() == 1
+                && spelling.references[0].index == 0,
+            )
+        } else {
+            testing::expect(spelling == null)
+        }
+    }
+    testing::expect(diags.items.len() == 0 && r.used.contains(0))
+}
+
+test "an undeclared parameter is repaired once across the signature" {
+    let src = diag::Source.init("generic.kova", "fn f<T>(a: N1) N1 {}")
+    var r = Written{
+        plain_fn: PlainFn{ name: ast::Name.span(3, 4), last_param: ast::Name.span(5, 6), .. },
+        ..
+    }
+    var names = Declared.of(Modules.of([], []))
+    names.files->push(FileScope{ is_test_file: false, .. })
+    names.homes->push(Home.of(src))
+    var store = TypeStore.new(null)
+    var diags = diag::DiagnosticList{ .. }
+    for start in [_]u32([11, 15]) {
+        let w = WrittenType{ text: "N1", start: start, at: TypeAt.Param, file: 0 }
+        testing::expect(
+            r->resolve_over(w, null, src, [], mut names, mut store, mut diags) == checked::ERR,
+        )
+    }
+    testing::expect(diags.items.len() == 1 && diags.items[0].edit[0].text == "f<T, N1>")
+}
+
+test "the literal length belongs only to the first array" {
+    let src = diag::Source.init("array.kova", "[_][_]u32")
+    var names = Declared.of(Modules.of([], []))
+    var store = TypeStore.new(null)
+    var diags = diag::DiagnosticList{ .. }
+    var r = Written{ .. }
+    let w = WrittenType{ text: src.text.clone(), start: 0, at: TypeAt.Local, file: 0 }
+    testing::expect(r->resolve_over(w, 2, src, [], mut names, mut store, mut diags) == checked::ERR)
+    testing::expect(
+        diags.items.len() == 1 && diags.items[0].name == "array-length" && diags.items[0].col == 5,
+    )
+    testing::expect(r.gap == null)
 }
