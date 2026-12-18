@@ -353,8 +353,57 @@ pub fn (c: mut Engine)->engine_callback_local_fix(
 }
 
 // zig: statements.zig:writableLocal
-pub fn (c: mut Engine)->engine_writable_local(_: ast::Local) checked::Stmt!BodyError {
-    return c->unported("zig:statements.zig:writableLocal")
+pub fn (c: mut Engine)->engine_writable_local(l: ast::Local) checked::Stmt!BodyError {
+    let lv: ?ast::ExprRef = l.value
+    if lv == null {
+        panic("expected a writable initializer")
+    }
+    let k: ast::ExprKind = c.file.arena.expr(lv).kind
+    let place: ast::ExprRef
+    match k {
+        ast::ExprKind.BorrowMut => place = k.value
+        _ => panic("expected a writable place")
+    }
+    let result: checked::Stmt = try c->engine_writable_let(l)
+    if l.mutable {
+        let local: EngineLocal
+        match result {
+            checked::Stmt.Local => local = c.rows.locals.rows[usize(result.local)]
+            _ => panic("expected a local binding")
+        }
+        let s: ?EngineSpelling
+        if local.type != checked::ERR {
+            let binding: ?EngineBinding = local.binding
+            if binding == null || local.bound == null {
+                panic("expected a bound place")
+            }
+            s = try c->engine_place_spelling(local.type, local.bound, l.name.start, binding.maybe)
+        } else {
+            s = null
+        }
+        let annotation: String
+        if s != null {
+            annotation = ": ${s.text}"
+        } else {
+            annotation = ""
+        }
+        let name: String = l.name.text(c.src).clone()
+        var edit = EngineEdit{
+            start: l.start,
+            end: c.file.arena.expr(lv).end,
+            text: "let ${name}${annotation} = ${c.engine_source(lv)}",
+            ..
+        }
+        if s != null {
+            edit = try c->engine_spelling_for_edit(s, edit)
+            edit.typed = true
+        }
+        edit.lead = "name the place with `let`: write "
+        edit.note = "; or, for a `var` of its own, give it a copy of the place"
+        let message = "`${name}` is declared `var`, the function's own, and `mut ${c.engine_source(place.strip_parens(c.file.arena))}` is a writable view of a place another name owns: a view is bound with `let`"
+        try c->engine_report_edit(l.start, "view-var", own message, own edit)
+    }
+    return result
 }
 
 // zig: statements.zig:isStop
@@ -391,8 +440,25 @@ pub fn (c: mut Engine)->engine_narrow_result(
 }
 
 // zig: statements.zig:onceLocal
-pub fn (c: mut Engine)->engine_once_local(_: ast::Local) checked::Stmt!BodyError {
-    return c->unported("zig:statements.zig:onceLocal")
+pub fn (c: mut Engine)->engine_once_local(l: ast::Local) checked::Stmt!BodyError {
+    let tn: ?ast::Name = l.type_name
+    if tn == null {
+        panic("expected a type on an uninitialized local")
+    }
+    let declared: checked::Type = try c->engine_resolve_type(tn)
+    try c->engine_bind_type_spelling(tn, l.name.start)
+    let i: u32 = try c->engine_declare(l.name, declared, false, EngineDeclareKind.Local)
+    var local: EngineLocal = c.rows.locals.rows[usize(i)]
+    local.once = true
+    local.list = c.ctx.list
+    local.after = c.ctx.statement.after
+    var flow: EngineFlow = c.rows.flows[usize(local.flow.index)]
+    flow.unset = Unset{ kind: UnsetKind.Declared, at: l.name.start, .. }
+    flow.gone = true
+    local.flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
+    c.rows.flows->push(flow)
+    c.rows.locals->put(i, local)
+    return checked::Stmt.Local{ local: i, value: null }
 }
 
 // zig: statements.zig:optionalOperand

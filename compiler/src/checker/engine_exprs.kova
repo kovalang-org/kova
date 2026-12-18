@@ -2522,8 +2522,58 @@ pub fn (c: mut Engine)->engine_expr_of_scoped(
 }
 
 // zig: exprs.zig:spreadLength
-pub fn (c: mut Engine)->engine_spread_length(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:exprs.zig:spreadLength")
+pub fn (c: mut Engine)->engine_spread_length(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let f: ast::ExprKind = node.kind
+    let object: ast::ExprRef
+    match f {
+        ast::ExprKind.Field => {
+            object = f.object.strip_parens(c.file.arena)
+            if f.name.text(c.src) != "length" {
+                return false
+            }
+        }
+        _ => panic("expected a field")
+    }
+    let array: ast::ExprKind = c.file.arena.expr(object).kind
+    let item: ast::ExprRef
+    match array {
+        ast::ExprKind.ArrayLit => {
+            if array.items.len() != 1 {
+                return false
+            }
+            item = c.file.arena.operands.get(array.items)[0]
+        }
+        _ => return false
+    }
+    let spread: ast::ExprKind = c.file.arena.expr(item).kind
+    let x: ast::ExprRef
+    match spread {
+        ast::ExprKind.Spread => x = spread.value
+        _ => return false
+    }
+    let t: checked::Type = try c->engine_arg_alone_type(x)
+    if t == checked::ERR {
+        return true
+    }
+    let text: String = try c->engine_default_side(x)
+    let source: String = c.engine_source(x)
+    if t == checked::STRING {
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "utf8::count(${source})",
+            import_: "std::utf8",
+            ..
+        }
+        let message = "there is no `[...${source}].length`: a `String` holds UTF-8, and `utf8::count` counts its code points"
+        try c->engine_report_edit(node.start, "utf8-habit", own message, own edit)
+    } else {
+        let message = "there is no spread, as `[...${source}]`: a slice, an array or a list is used as it is"
+        let edit = EngineEdit{ start: node.start, end: node.end, text: "${text}.len()", .. }
+        try c->engine_report_edit(node.start, "pack", own message, own edit)
+    }
+    return true
 }
 
 // zig: exprs.zig:repeatArray
@@ -2566,12 +2616,73 @@ pub fn (c: mut Engine)->engine_same_bits(
 
 // zig: exprs.zig:floatLiteral
 pub fn (c: mut Engine)->engine_float_literal(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: f64,
-    _: bool,
+    e: ast::ExprRef,
+    t: checked::Type,
+    v: f64,
+    negative: bool,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:exprs.zig:floatLiteral")
+    if math::is_inf(v) {
+        let holds: String
+        if t == checked::TYPE_F32 {
+            holds = "about -3.4e38 to 3.4e38"
+        } else {
+            holds = "about -1.8e308 to 1.8e308"
+        }
+        let node: ast::Expr = c.file.arena.expr(e)
+        let k: ast::ExprKind = node.kind
+        let from_c: bool
+        let past: bool
+        match k {
+            ast::ExprKind.Float => {
+                from_c = k.c != null
+                // The lexer validated the decimal digits; null here means overflow.
+                past = f64.parse(c.src.spelling(k.digits)) == null
+            }
+            ast::ExprKind.Int => {
+                from_c = k.c != null
+                past = false
+            }
+            _ => {
+                from_c = true
+                past = false
+            }
+        }
+        let text: String = try c->engine_text(e)
+        let message = "`${text}` doesn't fit in `${c.engine_tn(t)}`, which holds ${holds}"
+        if past && !from_c {
+            let name: String
+            if t == checked::TYPE_F32 {
+                name = "f32(f64.INF)"
+            } else {
+                name = "f64.INF"
+            }
+            let replacement: String
+            if negative {
+                replacement = "-${name}"
+            } else {
+                replacement = name.clone()
+            }
+            let edit = EngineEdit{ start: node.start, end: node.end, text: own replacement, .. }
+            let detail = "${message}: it rounds to an infinity, and a value that isn't finite is written by its name"
+            try c->engine_report_edit(node.start, "literal-range", own detail, own edit)
+            return c->engine_err_expr()
+        }
+        let fix: String
+        if t == checked::TYPE_F32 {
+            fix = "use a type that holds it, such as `f64`"
+        } else {
+            fix = "the largest type is `f64`"
+        }
+        c->engine_report(node.start, "literal-range", own message, own fix)
+        return c->engine_err_expr()
+    }
+    let value: f64
+    if negative {
+        value = -v
+    } else {
+        value = v
+    }
+    return c->engine_new(t, checked::ExprKind.Float{ bits: f64.to_bits(value) })
 }
 
 // zig: exprs.zig:floatForInt
@@ -2757,8 +2868,12 @@ pub fn (c: mut Engine)->engine_receiver_text(_: ast::ExprRef) String!BodyError {
 }
 
 // zig: exprs.zig:defaultSide
-pub fn (c: mut Engine)->engine_default_side(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:exprs.zig:defaultSide")
+pub fn (c: mut Engine)->engine_default_side(e: ast::ExprRef) String!BodyError {
+    let x: String = try c->engine_text(e)
+    match c.file.arena.expr(e.strip_parens(c.file.arena)).kind {
+        ast::ExprKind.Binary => return "(${x})"
+        _ => return x
+    }
 }
 
 // zig: exprs.zig:guardLeave
