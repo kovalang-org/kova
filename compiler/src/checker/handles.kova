@@ -1,0 +1,485 @@
+// A handle's pointer is used where it lies (docs/c-abi.md, C Types and
+// Handles; Zig's pointers.zig `inPlace`, `addressOf`, `cast`, `changes`).
+// A handle is a struct or enum of the package that holds a raw pointer in
+// place (`TypeStore.handle`). Its pointer field may be compared, passed to
+// a `ptr::` or `c::` call, or read through; a copy anywhere else is a
+// second way into the C object, which `mut` and `lock` on the handle can't
+// see (`handle-pointer`). `ptr::write` through it changes the handle, which
+// must then be a place the function may change (`c-changes`).
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// `v`, a checked read or place, unless it reads a handle's pointer where
+// it doesn't lie: then reported, and true. `node` is the value as written.
+fn (w: mut BodyWorkspace)->handle_in_place(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let holder: ?checked::Type = try w->handle_read(out, input, v)
+    if holder == null {
+        return w.whole_read(out, src, arena, input, node, v, mut diags)
+    }
+    let inner: ast::ExprRef = node.strip_parens(arena)
+    let x: String = source_of(src, arena, inner)
+    let held: String = input.type_text(holder)
+    let at: u32 = arena.expr(node).start
+    // `ptr::of` and `ptr::cast` of it have their own error.
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent != null {
+        match parent {
+            CheckFrame.Pointer => {
+                match parent.pointer.rule {
+                    PtrRule.Address => {
+                        diags->add(
+                            src,
+                            arena.expr(parent.pointer.node).start,
+                            "handle-pointer",
+                            "`${x}` is `${held}`'s pointer, used where it lies: its address is a second way to it, which `ptr::read` copies out, and `mut` and `lock` on the handle can't see",
+                            "give C the pointer itself, `${x}`; where C writes one there during the call, pass the field, `mut ${x}`",
+                        )
+                        return true
+                    }
+                    PtrRule.Cast => {
+                        diags->add(
+                            src,
+                            at,
+                            "handle-pointer",
+                            "`${x}` is a pointer into `${held}`, a handle: casting it would copy the pointer away from the handle",
+                            "use the pointer in place at its declared type, or wrap the operation in C and pass the field directly to that wrapper",
+                        )
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if input.lies_in_place(src, arena, parent, inner) {
+            return false
+        }
+    }
+    let name: String = root_name(src, arena, inner)
+    diags->add(
+        src,
+        at,
+        "handle-pointer",
+        "`${x}` is `${held}`'s pointer, used where it lies: a copy would be a second way into the C object, which `mut` and `lock` on `${name}` can't see",
+        "use it in place, in a comparison or as an argument of a `ptr::` call, and test it again where a narrowing is needed; or declare the helper on the handle, `fn (${name}: mut ${held})->…()`",
+    )
+    return true
+}
+
+// Whether `inner`, checked under `parent`, is used where it lies: an
+// operand of a comparison, the value a field or an item is read from, an
+// argument of C or of a C function pointer, or a `mut` place `std` borrows,
+// as `mem::replace(mut h.p, null)`; to a function of the program's, it
+// would be a copy. An argument of `std::ptr` is decided by its rule.
+fn (input: BodyInput).lies_in_place(
+    src: diag::Source,
+    arena: ast::Arena,
+    parent: CheckFrame,
+    inner: ast::ExprRef,
+) bool {
+    match parent {
+        CheckFrame.Binary => return parent.binary.op.is_comparison()
+        CheckFrame.Call => return input.std_place_arg(src, arena, parent.call, inner)
+        CheckFrame.Member, CheckFrame.IndexBase, CheckFrame.Foreign => return true
+        CheckFrame.FnPointerHead => return true
+        CheckFrame.Pointer => return parent.pointer.rule != PtrRule.Deref
+        _ => return false
+    }
+}
+
+// `v`, a field or an item read of `node`, unless it reads whole, where it
+// doesn't lie, a C value that stays where it is: an `indirect` field of a
+// `c::` type, whose address C may keep (`indirect-copy`); or a C struct
+// that holds a raw pointer, in a handle, as the handle's pointer is
+// (`handle-pointer`). Then reported, and true.
+fn (w: BodyWorkspace).whole_read(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let read: checked::Expr = out.expr(v)
+    let kind: checked::ExprKind = read.kind
+    let object: checked::ExprId
+    var stays: bool = false
+    match kind {
+        checked::ExprKind.Field => {
+            object = kind.object
+            let row: ?u32 = out.expr(object).type.base().named_index()
+            if row != null && kind.arm == null {
+                let fields: []Field = input.types.row(row).fields
+                let k = usize(kind.index)
+                stays = k < fields.len() && fields[k].is_indirect && fields[k].c_written != null
+            }
+        }
+        checked::ExprKind.ListIndex => object = kind.object
+        _ => return false
+    }
+    var met = List<u32>.new()
+    let c_struct: bool = (
+        read.type != checked::ERR
+        && input.types.c_record_items(read.type)
+        && input.types.holds_pointer(read.type, mut met)
+    )
+    if !stays && !c_struct {
+        return false
+    }
+    let inner: ast::ExprRef = node.strip_parens(arena)
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent != null && input.lies_in_place(src, arena, parent, inner) {
+        return false
+    }
+    let x: String = source_of(src, arena, inner)
+    let at: u32 = arena.expr(node).start
+    if stays && (parent == null || !input.borrowed_arg(src, arena, parent)) {
+        diags->add(
+            src,
+            at,
+            "indirect-copy",
+            "`${x}` is an `indirect` field of a C type, which stays at one address, as C may keep it, and isn't read whole: a copy elsewhere is a value C doesn't know",
+            "pass it where it lies, `mut ${x}` or `${x}` to a function, or `ptr::of(mut ${x})` where C keeps the address; or read the fields wanted, as `${x}.${input.first_plain_field(read.type)}`",
+        )
+        return true
+    }
+    if !c_struct {
+        return false
+    }
+    var holder: ?checked::Type = null
+    var through: checked::ExprId = object
+    for holder == null {
+        let row: ?u32 = out.expr(through).type.base().named_index()
+        if row != null && input.types.handle(row) {
+            holder = out.expr(through).type
+            break
+        }
+        let step: checked::ExprKind = out.expr(through).kind
+        match step {
+            checked::ExprKind.Field => through = step.object
+            checked::ExprKind.ListIndex => through = step.object
+            checked::ExprKind.Payload => through = step.operand
+            _ => return false
+        }
+    }
+    let held: String = input.type_text(holder)
+    diags->add(
+        src,
+        at,
+        "handle-pointer",
+        "`${x}` is a C struct that holds a raw pointer, in `${held}`, a handle: a copy would be a second way into the C object, which `mut` and `lock` on the handle can't see",
+        "use it in place: pass it to a C function, or read the fields wanted, as `${x}.${input.first_plain_field(read.type)}`; or declare the helper on the handle, `fn (${root_name(src, arena, inner)}: mut ${held})->…()`",
+    )
+    return true
+}
+
+// Whether the argument the call `parent` checks is one it borrows, without `own`,
+// which for an `indirect` field passes its address.
+fn (input: BodyInput).borrowed_arg(src: diag::Source, arena: ast::Arena, parent: CheckFrame) bool {
+    match parent {
+        CheckFrame.Call => {
+            let call: PendingCall = parent.call
+            let k = usize(call.next)
+            let args: []ast::ExprRef = call_args(arena, call.node)
+            if k >= args.len() || own_mark(arena, args[k]) != null {
+                return false
+            }
+            let formal: Formal = input.formal(
+                src,
+                arena,
+                call.node,
+                call.target,
+                k + call.target.skipped(),
+            )
+            return !formal.owned
+        }
+        _ => return false
+    }
+}
+
+// The first field of C struct `t`, or of its items, that holds no raw
+// pointer, for a fix: one a body may bind, and no C function pointer.
+fn (input: BodyInput).first_plain_field(t: checked::Type) String {
+    var i: ?u32 = t.base().named_index()
+    for i != null && input.types.row(i).array != null && input.types.row(i).generic != i {
+        i = input.types.row(i).args[0].base().named_index()
+    }
+    if i == null {
+        return "field"
+    }
+    for f in input.types.row(i).fields {
+        var met = List<u32>.new()
+        if !input.types.holds_pointer(f.type, mut met) && input.types.c_function(f.type) == null {
+            return f.name.clone()
+        }
+    }
+    return "field"
+}
+
+// Whether `place` is written `mut place` as an argument of `call`, a
+// function of `std`.
+fn (input: BodyInput).std_place_arg(
+    src: diag::Source,
+    arena: ast::Arena,
+    call: PendingCall,
+    place: ast::ExprRef,
+) bool {
+    let in_std: bool
+    match call.target {
+        CallRef.Applied => in_std = true
+        CallRef.Through => in_std = false
+        _ => {
+            let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+            in_std = callee != null && callee.access.src.in_std()
+        }
+    }
+    if !in_std {
+        return false
+    }
+    for a in call_args(arena, call.node) {
+        let kind: ast::ExprKind = arena.expr(a.strip_parens(arena)).kind
+        match kind {
+            ast::ExprKind.BorrowMut => {
+                if kind.value.strip_parens(arena) == place {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// The handle whose pointer `v` reads: a field that holds one, read from
+// a handle, through any `ptr::add` of it or a narrowed payload, or such a
+// place borrowed with `mut`. A C struct that holds one is no handle's
+// pointer: C is given its address to keep.
+fn (w: mut BodyWorkspace)->handle_read(
+    out: checked::Bodies,
+    input: BodyInput,
+    v: checked::ExprId,
+) ?checked::Type!BodyError {
+    var at: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = out.expr(at).kind
+        match kind {
+            checked::ExprKind.PtrAdd => at = kind.ptr
+            checked::ExprKind.Payload => at = kind.operand
+            _ => break
+        }
+    }
+    let t: checked::Type = out.expr(at).type
+    var met = List<u32>.new()
+    if (
+        t == checked::ERR || !input.types.holds_pointer(t, mut met) || input.types.c_record_items(t)
+    ) {
+        return null
+    }
+    let place: checked::ExprKind = out.expr(at).kind
+    match place {
+        checked::ExprKind.Ref => {
+            let root: checked::Type = w.decls[usize(place.local)].type
+            return try w->handle_of_path(input, root, out.step_run(place.path))
+        }
+        _ => {}
+    }
+    for {
+        let kind: checked::ExprKind = out.expr(at).kind
+        match kind {
+            checked::ExprKind.Field => at = kind.object
+            checked::ExprKind.ListIndex => at = kind.object
+            checked::ExprKind.Payload => at = kind.operand
+            _ => return null
+        }
+        let object: checked::Type = out.expr(at).type
+        let row: ?u32 = object.base().named_index()
+        if row != null && input.types.handle(row) {
+            return object
+        }
+    }
+}
+
+// The innermost handle a place of a local of type `t` lies in, along its
+// path `steps`; null for none.
+fn (w: mut BodyWorkspace)->handle_of_path(
+    input: BodyInput,
+    t: checked::Type,
+    steps: []checked::PathStep,
+) ?checked::Type!BodyError {
+    var holder: ?checked::Type = null
+    var at: checked::Type = t
+    for step in steps {
+        let row: ?u32 = at.base().named_index()
+        match step {
+            checked::PathStep.Field => {
+                if row == null {
+                    return holder
+                }
+                if input.types.handle(row) {
+                    holder = at
+                }
+                at = input.types.row(row).fields[usize(step.field)].type
+            }
+            checked::PathStep.Payload => {
+                if at.is_union() {
+                    at = at.union_value()
+                } else {
+                    at = at.item()
+                }
+            }
+            checked::PathStep.Item => {
+                if row == null || input.types.row(row).array == null {
+                    return holder
+                }
+                at = input.types.row(row).args[0]
+            }
+            _ => {
+                w.refused = "a `mut` place through a variant or an error in a value that holds a raw pointer, whose part types the place path doesn't carry"
+                return BodyError.OutsideSlice
+            }
+        }
+    }
+    return holder
+}
+
+// A C struct, or an array of them.
+fn (s: TypeStore).c_record_items(t: checked::Type) bool {
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    if r.c_record != null {
+        return true
+    }
+    return r.array != null && r.generic != i && s.c_record_items(r.args[0])
+}
+
+// The name `e`, a place, is reached from, as `db` of `db.raw`; "h" where
+// it is no name.
+fn root_name(src: diag::Source, arena: ast::Arena, e: ast::ExprRef) String {
+    var root: ast::ExprRef = e.strip_parens(arena)
+    for {
+        let kind: ast::ExprKind = arena.expr(root).kind
+        match kind {
+            ast::ExprKind.Field => root = kind.object.strip_parens(arena)
+            ast::ExprKind.Index => root = kind.object.strip_parens(arena)
+            ast::ExprKind.PathCall => {
+                let args: []ast::ExprRef = arena.operands.get(kind.args)
+                if args.len() == 0 {
+                    return "h"
+                }
+                root = args[0].strip_parens(arena)
+            }
+            ast::ExprKind.Name => return src.spelling(kind.text).clone()
+            _ => return "h"
+        }
+    }
+}
+
+// `ptr::write` through `v`, the checked pointer of the call `node`: when it is a handle's
+// pointer, a change of the handle, which must be a place this function may
+// change, as for `mut` or `->`. It counts as a change for `unchanged-mut`.
+// False after the error, reported.
+fn (w: mut BodyWorkspace)->handle_changes(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    if try w->handle_read(out, input, v) == null {
+        return true
+    }
+    let a: ast::ExprRef = ptr_args(arena, node)[0]
+    var at: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = out.expr(at).kind
+        match kind {
+            checked::ExprKind.PtrAdd => at = kind.ptr
+            checked::ExprKind.Payload => at = kind.operand
+            checked::ExprKind.Field => at = kind.object
+            _ => break
+        }
+    }
+    let kind: checked::ExprKind = out.expr(at).kind
+    let decl: usize
+    match kind {
+        checked::ExprKind.Local => decl = usize(kind.local)
+        _ => {
+            w.refused = "a change through a handle's pointer in a view a call gives, whose place origin view results don't carry here"
+            return BodyError.OutsideSlice
+        }
+    }
+    let l: LocalDecl = w.decls[decl]
+    let x: String = source_of(src, arena, a.strip_parens(arena))
+    let cause: String = "`ptr::write` changes what `${x}` points to"
+    let name: String = local_name(src, l)
+    let start: u32 = arena.expr(a).start
+    if lock_read_only(src, start, l, "be changed: ${cause}", mut diags) {
+        return false
+    }
+    if l.item != null || l.alias != null || l.name == null {
+        w.refused = "a change through a handle's pointer in a loop item or a binding, whose borrowed origin the local's row doesn't carry"
+        return BodyError.OutsideSlice
+    }
+    if l.param != null && !l.mutable {
+        let ty: String = input.type_text(l.type)
+        let receiver: ?diag::Spelling = w.receiver_method
+        let fix: String
+        if decl == 0 && receiver != null {
+            let short: String = src.spelling(receiver)
+            fix = "declare `${short}` on a `mut` value, `fn (${name}: mut ${ty})->${short}(…)`, and call it with `->`"
+        } else {
+            fix = "take it as `mut`, `${name}: mut ${ty}`, so its callers pass it with `mut`"
+        }
+        diags->add(src, start, "c-changes", "${cause}, and `${name}` is read-only here", own fix)
+        return false
+    }
+    if l.param == null && !l.mutable {
+        diags->add(
+            src,
+            start,
+            "c-changes",
+            "${cause}, and `${name}` is declared with `let`, which is deeply immutable",
+            "declare it with `var` on line ${l.line}: `var ${name}`",
+        )
+        return false
+    }
+    // A change of what the handle reaches, not of its fields: it counts for
+    // `unchanged-mut` and meets the borrows of a task group, and keeps the
+    // narrowing of the pointer it goes through.
+    w.decls[decl].writes += 1
+    let access = TaskAccess{ decl: u32(decl), at: start, how: How.BorrowedMut, .. }
+    w->borrow_met(src, input, access, mut diags)
+    return true
+}
+
+// `v`, the value of `node`, or the error expression where it reads a
+// handle's pointer where it doesn't lie (see `handle_in_place`).
+fn (w: mut BodyWorkspace)->handle_value(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    v: ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    if v != null && try w->handle_in_place(out, src, arena, input, node, v, mut diags) {
+        return w->err(mut out)
+    }
+    return v
+}
