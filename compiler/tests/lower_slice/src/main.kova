@@ -1,4 +1,4 @@
-//! Lowers the checked bodies of recorded images and compares each verified
+//! Lowers checked bodies and generated entries and compares each verified
 //! graph with the existing compiler's pre-optimisation frame.
 
 import std
@@ -8,6 +8,7 @@ import std::stdout
 import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::seam
+import kova_selfhost::std_assets
 
 fn main(args: []String, io: std::Io) !std::IoError {
     taskgroup (io) {
@@ -370,6 +371,7 @@ fn one(
             add_function(m, f, slot, plan, mut by_key, mut targets, mut types)
         }
     }
+    let generated_names: Map<String, Generated> = generated_index(plan, m)
     let closures: ClosureReceipt = closure_index(plan, m)
     let book: Book = planned_book(plan)
     let dispatches: Map<String, u32> = planned_format_dispatches(m, prefix, plan)
@@ -398,6 +400,26 @@ fn one(
                 targets,
                 options,
                 owners[0..],
+                rows,
+                frame,
+                receipt,
+                mut required,
+                mut tally,
+                what,
+                io,
+            )
+            continue
+        }
+        if (
+            key == null
+            && frame.scope == core::WRITTEN_MAIN_SCOPE
+            && frame.name == core::WRITTEN_MAIN_NAME
+            && options.action != 2
+        ) {
+            try one_startup(
+                m,
+                plan,
+                options,
                 rows,
                 frame,
                 receipt,
@@ -496,12 +518,68 @@ fn one(
             }
             continue
         }
-        if key == null {
-            try tally->skip(
-                what,
-                "generated entries other than cleanup and display (no checked body)",
-                io,
+        if (
+            key == null
+            || frame.variant.starts_with("outline:")
+            || frame.variant.starts_with("task:")
+        ) {
+            let name: ?String
+            if key == null {
+                name = "${frame.scope}/${frame.name}"
+            } else {
+                name = frame.outline_name(key, by_key, closures, m, plan)
+            }
+            if name == null {
+                tally.unmatched += 1
+                try stdout::print("${what}: no planned outline parent\n", io)
+                continue
+            }
+            let job: ?Generated = generated_names.get(name)
+            if job == null {
+                if key == null {
+                    try tally->skip(what, "unplanned generated entry", io)
+                } else {
+                    tally.unmatched += 1
+                    try stdout::print("${what}: no planned outline\n", io)
+                }
+                continue
+            }
+            let lowered: core::Signature!core::LowerFault = job.lower_body(
+                mut lower,
+                m,
+                mut plan,
+                targets,
+                options,
+                owners,
             )
+            if lowered.error != null {
+                tally.failed += 1
+                try stdout::print("${what} FAILED: ${lowered.error}\n", io)
+                continue
+            }
+            let entry: ?u32
+            match job {
+                Generated.Dispatch => entry = job.entry
+                _ => entry = null
+            }
+            if (
+                receipt
+                && try compare_body(
+                    mut lower,
+                    mut physical,
+                    m,
+                    plan,
+                    entry,
+                    lowered,
+                    rows,
+                    frame.ordinal,
+                    mut tally,
+                    what,
+                    io,
+                )
+            ) {
+                matched(mut required, name)
+            }
             continue
         }
         if frame.variant == "test-entry" {
@@ -1024,4 +1102,283 @@ fn held_owners(
         }
     }
     return owners
+}
+
+// The same hash seed decision as the native image, including packed callees.
+fn needs_hash_seed(plan: core::Plan, m: checked::Module) bool {
+    let meta: ?checked::Image = m.image
+    if meta != null {
+        let h: ?checked::Hashing = meta.hashing
+        if h != null && (plan.entry_of(h.seed) != null || plan.entry_of(h.bytes) != null) {
+            return true
+        }
+    }
+    for job in plan.entry_rows() {
+        let f: checked::Function!core::PlanFault = plan.function_row(m, job.function)
+        if f.error != null {
+            panic("missing planned function")
+        }
+        let flags: ?std_assets::PackFlags = f.pack_flags
+        if flags != null && flags.seed {
+            return true
+        }
+    }
+    return false
+}
+
+fn one_startup(
+    m: checked::Module,
+    plan: core::Plan,
+    options: seam::OptionsRow,
+    rows: String,
+    frame: Frame,
+    receipt: bool,
+    required: mut Map<String, u32>,
+    tally: mut Tally,
+    what: String,
+    io: std::Io,
+) !std::IoError {
+    let spec: ?core::Startup!core::PlanFault = plan.startup_spec(m)
+    let root: ?u32 = plan.entry_rows()[0].shape
+    if spec.error != null || root == null {
+        tally.failed += 1
+        try stdout::print("${what} FAILED: missing startup plan\n", io)
+        return
+    }
+    if spec == null {
+        // The native adapter cannot yet project and clean up arbitrary error payloads.
+        try tally->skip(what, "zig:core/build.zig:startup: unsupported written startup layout", io)
+        return
+    }
+    var display: ?u32 = spec.display_index()
+    if display != null {
+        display = plan.display_base() + display
+    }
+    var graph = core::Graph.new()
+    var payloads = core::Payloads.new()
+    spec.lower(
+        plan.shapes.shape(root).result,
+        options.trace,
+        options.checked_heap,
+        options.system_link,
+        needs_hash_seed(plan, m),
+        display,
+        mut graph,
+        mut payloads,
+    )
+    var physical = core::Graph.new()
+    if graph.transport_homes(mut payloads, plan, null, mut physical) {
+        graph = own physical
+    }
+    var inputs = core::VerifyInputs.new()
+    let id: u32 = inputs->bind_written_startup()
+    let shape: core::Shape = inputs.shapes.shape(id)
+    let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+    var ix = core::Index.new()
+    let verified: !core::Fault = graph.verify_local(payloads, sig, [], mut ix)
+    if verified.error != null {
+        tally.failed += 1
+        try stdout::print("${what} FAILED: ${verified.error}\n", io)
+        return
+    }
+    if receipt {
+        let compared: core::FrameComparison = core::compare_lowered_graph(
+            rows,
+            0,
+            frame.ordinal,
+            graph,
+            sig,
+            payloads,
+            ix,
+            core::Prototypes.new(),
+            false,
+        )
+        if try tally->compared(compared, what, io) {
+            matched(mut required, "${frame.scope}/${frame.name}")
+        }
+    }
+}
+
+// Zig registers an outline under the enclosing body's key, not the
+// callback's generated symbol. Recover the symbol from that same owner,
+// occurrence and role; the receipt ordinal is only for comparison.
+fn (frame: Frame).outline_name(
+    key: String,
+    by_key: Map<String, u32>,
+    closures: ClosureReceipt,
+    m: checked::Module,
+    plan: core::Plan,
+) ?String {
+    let parent: String
+    if frame.closure {
+        let lexical: ?u32 = closures.lexical.get(key)
+        if lexical == null {
+            return null
+        }
+        parent = String.over(plan.closure_name(lexical)).clone()
+    } else {
+        let slot: ?u32 = by_key.get(key)
+        if slot == null {
+            return null
+        }
+        let f: checked::Function!core::PlanFault = plan.function_row(m, slot)
+        if f.error != null {
+            return null
+        }
+        parent = String.over(m.text(f.identity ?? f.name)).clone()
+    }
+    if frame.variant.starts_with("outline:") {
+        return "${core::PASS_SCOPE}/${frame.variant[8..]}_${parent}"
+    }
+    let tail: String = frame.variant[5..]
+    let split: ?usize = tail.index_of(":")
+    if split == null {
+        return null
+    }
+    return "${core::TASK_SCOPE}/${tail[0..<split]}.${tail[(split + 1)..]}.${parent}"
+}
+
+// These entries use fixed signatures even when their callees transport
+// homes. Only a dispatch has an ordinary entry of its own to transport.
+enum Generated {
+    Key {
+        index: usize,
+    },
+    Clone {
+        index: usize,
+    },
+    Method {
+        table: u32,
+        slot: u32,
+        shape: u32,
+    },
+    Dispatch {
+        entry: u32,
+    },
+    Pass {
+        index: u32,
+    },
+    Callback {
+        index: u32,
+        role: core::TaskCallback,
+    },
+}
+
+fn generated_index(plan: core::Plan, m: checked::Module) Map<String, Generated> {
+    var names = Map<String, Generated>.new()
+    for k in 0..<plan.key_count() {
+        names->put("${core::KEY_SCOPE}/${plan.key_name(k)}", Generated.Key{ index: k })
+    }
+    var bindings = core::Bindings.new()
+    var inputs = core::VerifyInputs.new()
+    inputs->bind_clones(plan, mut bindings)
+    for k in 0..<plan.clone_count() {
+        let name: core::BindingName = bindings.name(core::BindingSpace.Private, u32(k))
+        let scope = String.over(bindings.text_of(name.scope))
+        let spelling = String.over(bindings.text_of(name.spelling))
+        names->put("${scope}/${spelling}", Generated.Clone{ index: k })
+    }
+    for k in 0..<plan.witness_count() {
+        for slot in 0..<plan.witness_method_count(k) {
+            let shape: ?u32 = plan.witness_method_shape(k, slot)
+            if shape != null {
+                names->put(
+                    "${core::witness_method_scope()}/${plan.witness_method_name(k, slot)}",
+                    Generated.Method{ table: k, slot: slot, shape: shape },
+                )
+            }
+        }
+    }
+    for k, entry in plan.entry_rows() {
+        if entry.dispatch_slot != null {
+            let f: checked::Function!core::PlanFault = plan.function_row(m, entry.function)
+            if f.error != null {
+                panic("missing planned dispatch")
+            }
+            names->put(
+                "kova/${String.over(m.text(f.identity ?? f.name))}",
+                Generated.Dispatch{ entry: u32(k) },
+            )
+        }
+    }
+    for k in 0..<plan.pass_count() {
+        names->put("${core::PASS_SCOPE}/${plan.pass_name(m, k)}", Generated.Pass{ index: k })
+    }
+    for k in 0..<plan.task_count() {
+        for role in core::task_roles() {
+            names->put(
+                "${core::TASK_SCOPE}/${plan.task_name(m, k, role)}",
+                Generated.Callback{ index: k, role: role },
+            )
+        }
+    }
+    return names
+}
+
+fn (job: Generated).lower_body(
+    lower: mut core::BodyLowering,
+    m: checked::Module,
+    plan: mut core::Plan,
+    targets: core::CallTargets,
+    options: seam::OptionsRow,
+    owners: []core::EmptyOwnerLayout,
+) core::Signature!core::LowerFault {
+    let logical: u32
+    match job {
+        Generated.Key => {
+            return try lower->key_entry_body(m, plan, job.index, targets, options.sanitizer)
+        }
+        Generated.Clone => return try lower->lower_clone(m, plan, job.index)
+        Generated.Method => {
+            try lower->lower_witness_method(
+                m,
+                plan,
+                job.table,
+                job.slot,
+                body_settings(options, owners),
+            )
+            logical = job.shape
+        }
+        Generated.Dispatch => {
+            let entry: core::PlanEntry = plan.entry_rows()[usize(job.entry)]
+            try lower->lower_dispatch(entry, plan.shapes, options.sanitizer)
+            let id: ?u32 = entry.shape
+            if id == null {
+                return core::LowerFault.BadPlan
+            }
+            logical = id
+        }
+        Generated.Pass => {
+            let f: checked::Function!core::PlanFault = plan.function_row(
+                m,
+                plan.pass_function(job.index),
+            )
+            if f.error != null {
+                return core::LowerFault.BadPlan
+            }
+            var settings: core::BodyPlan = body_settings(options, owners)
+            if settings.trace {
+                settings.trace_name = core::written_trace_name(m, f)
+            }
+            settings.entry_loc = f.loc ?? checked::Loc{ file: f.file, line: 1, col: 1, .. }
+            settings.own_lines = !f.in_std || f.own_lines
+            return try lower->lower_pass(m, job.index, own settings, targets, mut plan)
+        }
+        Generated.Callback => {
+            let present: bool!core::PlanFault = plan.task_callback(m, job.index, job.role)
+            if present.error != null || !present {
+                return core::LowerFault.BadPlan
+            }
+            return try lower->lower_task(
+                m,
+                job.index,
+                job.role,
+                body_settings(options, owners),
+                targets,
+                mut plan,
+            )
+        }
+    }
+    let shape: core::Shape = plan.shapes.shape(logical)
+    return core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
 }
