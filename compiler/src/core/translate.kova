@@ -128,7 +128,6 @@ pub enum Form implements std::Equality {
     // A task record with a propagated error, an owner it drops, a home
     // argument, or a deferred write with saved operands or part flags.
     Task,
-    WideTagPlace,
 }
 
 pub fn (f: Form).text() String {
@@ -159,7 +158,6 @@ pub fn (f: Form).text() String {
         }
         Form.Callback => return "a function value as a formal"
         Form.Display => return "a display recipe not lowered here"
-        Form.WideTagPlace => return "zig:values.zig:wideTagPlace"
         Form.CopyViewInstall => return "an owning record installed into a detached read view"
         Form.Task => return "a task record form not lowered here"
     }
@@ -457,6 +455,10 @@ enum LowerFrame {
         right: checked::ExprId,
         loc: checked::Loc,
         left: ?ValueId,
+    },
+    TagCompare {
+        turn: KeyTurn,
+        tag: checked::OccId,
     },
     KeyCompare {
         turn: KeyTurn,
@@ -1361,6 +1363,34 @@ fn (w: mut BodyLowering)->resume(
             )
             w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
         }
+        LowerFrame.TagCompare => {
+            var turn: KeyTurn = frame.turn
+            var input: KeyInput = try key_input(m, body, turn.operand, v)
+            if turn.operand == frame.tag {
+                input.ty.mode = checked::Mode.ReadPlace
+            }
+            // A null literal cannot change the tested place. Keep operand
+            // evaluation in order and read both tags only after the right.
+            let right: KeyInput = try w->key_at_turn(m, plan, input, false)
+            let left: ?KeyInput = turn.left
+            if left == null {
+                turn.left = right
+                turn.operand = checked::OccId{ index: cursor.next }
+                w.frames->push(LowerFrame.TagCompare{ turn: turn, tag: frame.tag })
+                w.frames->push(
+                    LowerFrame.Expr{ expr: turn.right, place: turn.operand == frame.tag },
+                )
+                return null
+            }
+            let lhs: ValueId = try w->input_present(m, left)
+            let rhs: ValueId = try w->input_present(m, right)
+            let cmp: ?Comparison = comparison(turn.op)
+            if cmp == null {
+                return LowerFault.BadFacts
+            }
+            let result = Repr.Lane{ value: w.graph->compare(cmp, lhs, rhs) }
+            return try w->finish_expression(m, body, mut cursor, turn.at, plan, result)
+        }
         LowerFrame.KeyCompare => {
             return try w->key_compare(m, body, mut cursor, plan, targets, frame.turn, v)
         }
@@ -2176,15 +2206,6 @@ fn (w: mut BodyLowering)->expression(
                     return null
                 }
                 if order != null || (equal && scalar_lane(child.source) == null) {
-                    if equal && plan.narrow_result_place {
-                        let row: ?checked::Boundary = boundary_at(b.fact_rows(), body.facts, at, 0)
-                        if row != null && row.role == checked::BoundaryRole.NullTest {
-                            let input: checked::ValueRow = try value_of(b, body, row.input)
-                            if try w->wide_tagged(m, plan, input.source) {
-                                return Form.WideTagPlace.unsupported()
-                            }
-                        }
-                    }
                     let turn = KeyTurn{
                         at: at,
                         operand: checked::OccId{ index: cursor.next },
@@ -2193,6 +2214,23 @@ fn (w: mut BodyLowering)->expression(
                         right: node.kind.rhs,
                         loc: node.kind.loc,
                         ..
+                    }
+                    if equal && plan.narrow_result_place {
+                        let row: ?checked::Boundary = boundary_at(b.fact_rows(), body.facts, at, 0)
+                        if (
+                            row != null
+                            && row.role == checked::BoundaryRole.NullTest
+                            && try w->wide_tag_place(m, body, plan, row.input)
+                        ) {
+                            w.frames->push(LowerFrame.TagCompare{ turn: turn, tag: row.input })
+                            w.frames->push(
+                                LowerFrame.Expr{
+                                    expr: node.kind.lhs,
+                                    place: turn.operand == row.input,
+                                },
+                            )
+                            return null
+                        }
                     }
                     w.frames->push(LowerFrame.KeyCompare{ turn: turn })
                     w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
@@ -2238,6 +2276,17 @@ fn (w: mut BodyLowering)->expression(
         _ => return Form.Expression.unsupported()
     }
     return try w->finish_expression(m, body, mut cursor, at, plan, Repr.Lane{ value: value })
+}
+
+// zig: src/core/values.zig:wideTagPlace
+fn (w: mut BodyLowering)->wide_tag_place(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    id: checked::OccId,
+) bool!LowerFault {
+    let input: checked::ValueRow = try value_of(m.bodies, body, id)
+    return try w->wide_tagged(m, plan, input.source) && try w->place_read(m, body, plan, id)
 }
 
 fn (w: mut BodyLowering)->unary_turn(
