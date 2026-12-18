@@ -347,14 +347,33 @@ pub fn (c: mut Engine)->engine_bits_fix(
 
 // zig: operators.zig:searchSide
 pub fn (c: mut Engine)->engine_search_side(
-    _: ast::ExprRef,
-    _: ast::BinOp,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: bool,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    op: ast::BinOp,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+    left: bool,
+    want: ?checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:operators.zig:searchSide")
+    let side: ast::ExprRef
+    if left {
+        side = l
+    } else {
+        side = r
+    }
+    let saved: ?EngineSearchTestKey = c.ctx.search_test
+    let asked: ?EngineSearchTestKey = try c->engine_search_test(e, op, l, r)
+    c.ctx.search_test = asked
+    let result: checked::ExprId!BodyError
+    if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+        result = c->engine_expr_any(side, want)
+    } else {
+        result = c->engine_expr(side, want)
+    }
+    c.ctx.search_test = saved
+    if result.error != null {
+        return result.error
+    }
+    return result
 }
 
 // zig: operators.zig:pointLeft
@@ -514,13 +533,25 @@ pub fn (c: mut Engine)->engine_operator_call(
 }
 
 // zig: operators.zig:converts
-pub fn (c: mut Engine)->engine_converts(_: checked::Type, _: checked::Type) bool!BodyError {
-    return c->unported("zig:operators.zig:converts")
+pub fn (_: mut Engine)->engine_converts(from: checked::Type, to: checked::Type) bool!BodyError {
+    return (to.is_number() && from.is_number()) || (from == checked::BOOL && to.is_int())
 }
 
 // zig: operators.zig:converted
-pub fn (c: mut Engine)->engine_converted(_: checked::Type, _: ast::ExprRef) String!BodyError {
-    return c->unported("zig:operators.zig:converted")
+pub fn (c: mut Engine)->engine_converted(to: checked::Type, x: ast::ExprRef) String!BodyError {
+    let kind: ast::ExprKind = c.file.arena.expr(x).kind
+    match kind {
+        ast::ExprKind.Bool => {
+            if kind.value {
+                return "1"
+            }
+            return "0"
+        }
+        _ => {}
+    }
+    let name: String = c.engine_tn(to)
+    let text: String = try c->engine_text(x)
+    return "${name}(${text})"
 }
 
 // zig: operators.zig:convertVerb
@@ -1063,8 +1094,23 @@ pub fn (c: mut Engine)->engine_scalar_example(_: ast::ExprRef) checked::Type!Bod
 }
 
 // zig: operators.zig:boolNumber
-pub fn (c: mut Engine)->engine_bool_number(_: checked::Type, _: ast::ExprRef) String!BodyError {
-    return c->unported("zig:operators.zig:boolNumber")
+pub fn (c: mut Engine)->engine_bool_number(to: checked::Type, b: ast::ExprRef) String!BodyError {
+    if to.is_float() {
+        let kind: ast::ExprKind = c.file.arena.expr(b).kind
+        match kind {
+            ast::ExprKind.Bool => {
+                if kind.value {
+                    return "1.0"
+                }
+                return "0.0"
+            }
+            _ => {}
+        }
+        let name: String = c.engine_tn(to)
+        let text: String = try c->engine_text(b)
+        return "${name}(u8(${text}))"
+    }
+    return try c->engine_converted(to, b)
 }
 
 // zig: operators.zig:enumNumberFix
@@ -1494,12 +1540,34 @@ pub fn (c: mut Engine)->engine_not_of(_: ast::ExprRef) EngineCond!BodyError {
 
 // zig: operators.zig:logic
 pub fn (c: mut Engine)->engine_logic(
-    _: ast::BinOp,
-    _: u32,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
+    op: ast::BinOp,
+    op_start: u32,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
 ) EngineCond!BodyError {
-    return c->unported("zig:operators.zig:logic")
+    var run = List<ast::ExprRef>.new()
+    var leftmost: ast::ExprRef = l
+    for try c.engine_is_logic(leftmost.strip_parens(c.file.arena)) {
+        let inner: ast::ExprRef = leftmost.strip_parens(c.file.arena)
+        run->push(inner)
+        let b: ast::ExprKind = c.file.arena.expr(inner).kind
+        match b {
+            ast::ExprKind.Binary => leftmost = b.lhs
+            _ => panic("expected logical binary expression")
+        }
+    }
+    var left: EngineCond = try c->engine_test_in(leftmost)
+    for run.len() > 0 {
+        let b: ast::ExprKind = c.file.arena.expr(run[run.len() - 1]).kind
+        run->pop()
+        match b {
+            ast::ExprKind.Binary => {
+                left = try c->engine_logic_after(b.op, b.op_start, b.lhs, b.rhs, left)
+            }
+            _ => panic("expected logical binary expression")
+        }
+    }
+    return try c->engine_logic_after(op, op_start, l, r, left)
 }
 
 // zig: operators.zig:isLogic
@@ -2533,13 +2601,53 @@ pub fn (c: mut Engine)->engine_zero_divisor(
 }
 
 // zig: operators.zig:integerBound
-pub fn (c: mut Engine)->engine_integer_bound(_: checked::ExprId) ?EngineBoundKey!BodyError {
-    return c->unported("zig:operators.zig:integerBound")
+pub fn (c: Engine).engine_integer_bound(v: checked::ExprId) ?EngineBoundKey!BodyError {
+    let t: checked::Type = c.out.expr(v).type
+    let kind: checked::ExprKind = c.out.expr(v).kind
+    match kind {
+        checked::ExprKind.Int => {
+            if t.is_int() {
+                let n = Exact.of_bits(kind.value)
+                if n == Exact.of_bound(t.min()) {
+                    return EngineBoundKey.Lower
+                }
+                if n == Exact.of_bound(t.max()) {
+                    return EngineBoundKey.Upper
+                }
+            }
+        }
+        checked::ExprKind.TypeConstant => {
+            if (c.input.types.numeric_bounds(t) & INTEGER_BOUND) == 0 {
+                return null
+            }
+            match kind.which {
+                checked::TypeConst.Min => return EngineBoundKey.Lower
+                checked::TypeConst.Max => return EngineBoundKey.Upper
+                _ => return null
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 // zig: operators.zig:namesNan
-pub fn (c: mut Engine)->engine_names_nan(_: checked::ExprId) bool!BodyError {
-    return c->unported("zig:operators.zig:namesNan")
+pub fn (c: Engine).engine_names_nan(v: checked::ExprId) bool!BodyError {
+    var current: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = c.out.expr(current).kind
+        match kind {
+            checked::ExprKind.Float => return (kind.bits & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
+            checked::ExprKind.TypeConstant => return kind.which == checked::TypeConst.Nan
+            checked::ExprKind.Convert => {
+                if !c.out.expr(current).type.is_float() {
+                    return false
+                }
+                current = kind.operand
+            }
+            _ => return false
+        }
+    }
 }
 
 // zig: operators.zig:operandUse
@@ -2569,11 +2677,11 @@ pub fn (c: mut Engine)->engine_fixed_comparison(
     var reason: ?String = null
     for i, side in sides {
         let v: checked::Id<checked::Expr> = values[i]
-        if try c->engine_names_nan(v) {
+        if try c.engine_names_nan(v) {
             reason = "NaN is neither less than, equal to, nor greater than any value"
             break
         }
-        let bound: ?EngineBoundKey = try c->engine_integer_bound(v)
+        let bound: ?EngineBoundKey = try c.engine_integer_bound(v)
         if bound == null {
             continue
         }
@@ -2722,20 +2830,50 @@ pub fn (c: mut Engine)->engine_nanos_of(_: checked::ExprId) checked::ExprId!Body
 
 // zig: operators.zig:spanOf
 pub fn (c: mut Engine)->engine_span_of(
-    _: checked::ExprId,
-    _: checked::Loc,
+    nanos: checked::ExprId,
+    loc: checked::Loc,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:operators.zig:spanOf")
+    let fields: checked::ExprRun = c.out->add_items([nanos])
+    let t: checked::Type = try c->engine_span_type()
+    return c->engine_new(
+        t,
+        checked::ExprKind.StructLit{ fields: fields, loc: loc, view: false, borrowed: false },
+    )
 }
 
 // zig: operators.zig:spanType
 pub fn (c: mut Engine)->engine_span_type() checked::Type!BodyError {
-    return c->unported("zig:operators.zig:spanType")
+    let row: ?u32 = try c->engine_std_type("std::Duration")
+    if row == null {
+        return BodyError.PrefixDamage
+    }
+    return checked::Type.of_named(row)
 }
 
 // zig: operators.zig:spanLiteral
-pub fn (c: mut Engine)->engine_span_literal(_: ast::ExprRef) checked::ExprId!BodyError {
-    return c->unported("zig:operators.zig:spanLiteral")
+pub fn (c: mut Engine)->engine_span_literal(e: ast::ExprRef) checked::ExprId!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let lit: ast::ExprKind = node.kind
+    let v: Exact
+    match lit {
+        ast::ExprKind.Span => v = Exact.literal(lit.nanos, lit.negative)
+        _ => panic("expected a span literal")
+    }
+    if !v.fits(checked::TYPE_I64) {
+        c->engine_report(
+            node.start,
+            "literal-range",
+            "`${c.engine_source(e)}` is longer than any span of time: a `std::Duration` holds up to about 292 years",
+            "a span that long is a mistake upstream, as a count in the wrong unit: write a shorter one",
+        )
+        return c->engine_err_expr()
+    }
+    let nanos: checked::ExprId = c->engine_new(
+        checked::TYPE_I64,
+        checked::ExprKind.Int{ value: v.bits() },
+    )
+    let loc: checked::Loc = c.engine_loc(node.start)
+    return try c->engine_span_of(nanos, loc)
 }
 
 // zig: operators.zig:constSpanBinary
