@@ -4,6 +4,7 @@
 //! its immediate parent, so ending the launcher also ends its helpers, servers and tests.
 
 import c
+import std
 import kova_selfhost::host
 import kova_selfhost::image
 
@@ -148,4 +149,250 @@ fn forked_child(
     c::kova_hosted_execute_mode()
     c::kova_hosted_ready_test(Setup.Ready.byte())
     run_test(request.pool(), request.rows.launch, run.base + run.roots[usize(request.rows.root)])
+}
+
+pub struct Servers implements std::Cleanup {
+    process: Spawned,
+    sockets: List<Descriptor>,
+    down: std::Stop,
+    abandoned: std::Stop,
+}
+
+// zig: src/host/platform/test_fork.zig:Servers.start
+pub fn Servers.start(
+    os: Linux,
+    state: host::LaunchState,
+    code: image::Packet<image::Image>,
+    selection: []u32,
+    roots: own List<image::Ref>,
+    options: TestOptions,
+    backend: host::IoBackend,
+    workers: usize,
+) Servers!LaunchFailure {
+    let line: host::Lifeline!host::LifelineError = host::Lifeline.of_this_process()
+    if line.error != null {
+        return LaunchFailure.NativeSpawn
+    }
+    var mine = List<Descriptor>.new()
+    var theirs = List<Descriptor>.new()
+    var sockets = List<i32>.new()
+    for mine.len() < workers {
+        var pair: [2]i32 = [-1, -1]
+        if !os.socket_pair(mut pair) {
+            return LaunchFailure.NativeSpawn
+        }
+        mine->push(Descriptor{ fd: pair[0] })
+        theirs->push(Descriptor{ fd: pair[1] })
+        sockets->push(pair[1])
+    }
+    let root: image::Ref = roots[0]
+    let tests = image::Tests{
+        parent: u32(line.parent),
+        guard: line.guard,
+        backend: backend,
+        roots: own roots,
+        sockets: sockets.clone(),
+    }
+    let packet: image::Packet<image::Request> = try make_request(
+        code,
+        root,
+        selection,
+        options,
+        image::Entry.Tests{ tests: own tests },
+    )
+    let process: Spawned = try spawn_helper(os, state, packet, null, options.runtime_file, sockets)
+    return Servers{
+        process: own process,
+        sockets: own mine,
+        down: std::Stop.new(),
+        abandoned: std::Stop.new(),
+    }
+}
+
+// zig: src/host/platform/test_fork.zig:Servers.stop
+fn (s: mut Servers)->cleanup() {
+    s.sockets->clear()
+    if s.abandoned.requested() {
+        s.process.child.signal(host::signal_number(0))
+    }
+    let ended: host::Term!host::SystemError = s.process.child->wait()
+    if ended.error != null {
+        return
+    }
+}
+
+// Only the two paths travel with a fork request, not the selection's byte pool.
+fn fork_packet(
+    code: image::Packet<image::Image>,
+    root: u32,
+    t: image::Test,
+) image::Packet<image::ForkedTest>!image::WireError {
+    var packet = image::Packet<image::ForkedTest>.new(image::ForkedTest{ root: root, launch: t })
+    if t.note != null {
+        packet.rows.launch.note = try packet->append_bytes(code.bytes(t.note))
+    }
+    match t.capability {
+        image::TestIo.None => {}
+        image::TestIo.Real => {
+            let cwd: image::Span = try packet->append_bytes(code.bytes(t.capability.cwd))
+            packet.rows.launch.capability = image::TestIo.Real{ cwd: cwd }
+        }
+        image::TestIo.Simulated => {
+            let data: image::Span = try packet->append_bytes(code.bytes(t.capability.testdata))
+            packet.rows.launch.capability = image::TestIo.Simulated{ testdata: data }
+        }
+    }
+    return packet
+}
+
+// Both launch paths open the same close-on-exec pipes. A pipe failure has a
+// hosted diagnostic, distinct from an error reading a running test's output.
+// zig: src/host/platform/test_fork.zig:pipe
+fn test_pipes(timeout: ?u32) host::TestCapture!LaunchFailure {
+    let opened: host::TestCapture!host::RunError = host::TestCapture.open(timeout)
+    if opened.error != null {
+        match opened.error {
+            host::RunError.System => return LaunchFailure.NativeCapture
+            _ => return LaunchFailure.Run{ reason: opened.error }
+        }
+    }
+    return opened
+}
+
+// zig: src/host/platform/test_fork.zig:Servers.run
+pub fn (s: Servers).run(
+    os: Linux,
+    worker: usize,
+    root: u32,
+    code: image::Packet<image::Image>,
+    test_case: image::Test,
+    started: mut i32,
+    io: std::Io,
+) host::RunResult!LaunchFailure {
+    try interrupted()
+    if s.down.requested() {
+        return LaunchFailure.NotForked
+    }
+    if s.abandoned.requested() {
+        return LaunchFailure.Canceled
+    }
+    let packet: image::Packet<image::ForkedTest>!image::WireError = fork_packet(
+        code,
+        root,
+        test_case,
+    )
+    if packet.error != null {
+        return LaunchFailure.NotForked
+    }
+    let bytes: List<u8>!image::WireError = image::encode_forked_test(packet)
+    if bytes.error != null || bytes.len() + 4 > fork_capacity() {
+        return LaunchFailure.NotForked
+    }
+    var message = List<u8>.from(u32.to_little_endian(u32(bytes.len())))
+    message->append(own bytes)
+    let socket: i32 = s.sockets[worker].fd
+    var pipes: host::TestCapture = try test_pipes(null)
+    let sent: bool = send_request(os, socket, message, pipes.writers())
+    pipes->close_writers()
+    if !sent {
+        return s.lost()
+    }
+    let result: host::RunResult!LaunchFailure = s.answers(socket, mut pipes, mut started, io)
+    if result.error != null {
+        s.abandoned.request()
+        return result.error
+    }
+    return result
+}
+
+#c(never_blocks)
+fn fork_capacity() usize {
+    return c::kova_hosted_forked_capacity()
+}
+
+fn (s: Servers).answers(
+    socket: i32,
+    pipes: mut host::TestCapture,
+    started: mut i32,
+    io: std::Io,
+) host::RunResult!LaunchFailure {
+    var begun: [4]u8 = [0, 0, 0, 0]
+    try s.read_answer(socket, mut begun, io)
+    // The server alone waits for or signals this pid: it may already have been reused.
+    started.* = i32.wrap(u32.from_little_endian(begun))
+    var result: host::RunResult!host::RunError = pipes->forked(io)
+    if result.error != null {
+        if io.cancelled() || io.timed_out() {
+            return LaunchFailure.Canceled
+        }
+        return LaunchFailure.Run{ reason: result.error }
+    }
+    var ended: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
+    try s.read_answer(socket, mut ended, io)
+    try interrupted()
+    let term: host::Term = host::Term.of(i32.wrap(u32.from_little_endian(ended[0..<4])))
+    match term {
+        host::Term.Exited => try check_setup(ended[4])
+        _ => {}
+    }
+    result.term = term
+    return result
+}
+
+// zig: src/host/platform/test_fork.zig:Servers.lost
+fn (s: Servers).lost() LaunchFailure {
+    let check: !LaunchFailure = interrupted()
+    if check.error != null {
+        return check.error
+    }
+    if s.process.report.byte() == Setup.Ready.byte() {
+        return LaunchFailure.Setup{ reason: HelperError.NativeHelperSetup }
+    }
+    s.down.request()
+    return LaunchFailure.NotForked
+}
+
+// zig: src/host/platform/test_fork.zig:sendRequest
+fn send_request(os: Linux, socket: i32, bytes: []u8, streams: [2]i32) bool {
+    var rights: ?[2]i32 = streams
+    var sent: usize = 0
+    for sent < bytes.len() {
+        let n: i64 = os.send_rights(socket, bytes[sent..], rights)
+        if n == -4 {  // EINTR on Linux
+            continue
+        }
+        if n <= 0 {
+            return false
+        }
+        rights = null
+        sent += usize(n)
+    }
+    return true
+}
+
+// zig: src/host/platform/test_fork.zig:readAnswer
+fn (s: Servers).read_answer(socket: i32, into: mut []u8, io: std::Io) !LaunchFailure {
+    var got: usize = 0
+    for got < into.len() {
+        if io.cancelled() || io.timed_out() {
+            return LaunchFailure.Canceled
+        }
+        let ready: i64 = host::poll_streams([socket])
+        if ready < 0 {
+            return s.lost()
+        }
+        if ready == 0 {
+            continue
+        }
+        let n: i64 = read_socket(socket, mut into[got..])
+        if n <= 0 {
+            return s.lost()
+        }
+        got += usize(n)
+    }
+}
+
+#c(blocks)
+fn read_socket(socket: i32, into: mut []u8) i64 {
+    return c::kova_host_read(socket, mut into, into.len())
 }

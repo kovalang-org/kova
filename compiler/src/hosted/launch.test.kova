@@ -1,0 +1,83 @@
+import std
+import std::testing
+import kova_selfhost::image
+
+fn add_test_fragment(
+    p: mut image::Packet<image::Image>,
+    name: String,
+    scope: String,
+    imports: []String,
+) !image::WireError {
+    let n: image::Name = try p->name("unit", name)
+    let def = image::Definition{ name: n, range: image::Range{ section: 0, size: 1, .. } }
+    var symbols = List<image::Symbol>.new()
+    symbols->push(image::Symbol{ linkage: image::Linkage.Global{ definition: def }, .. })
+    var fixes = List<image::Fixup>.new()
+    for i, imp in imports {
+        let k: image::Name = try p->name(scope, imp)
+        symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: k }, .. })
+        fixes->push(image::Fixup{ section: 1, offset: 0, symbol: u32(i + 1), kind: 0, .. })
+    }
+    let code: image::Span = try p->append_bytes([u8(0xc3)])
+    let sections: [_]image::Section = [
+        image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+        image::Section{ permissions: image::Permissions.Writable, zero_fill: 8, .. },
+    ]
+    try p.rows->append_fragment(sections, symbols, fixes, [], false)
+}
+
+fn test_reach() !image::WireError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    try add_test_fragment(mut p, "t0", "unit", ["b"])
+    try add_test_fragment(mut p, "t1", "unit", ["e", "e"])
+    try add_test_fragment(mut p, "b", "unit", ["d"])
+    if TestGraph.of(p) != null || unsent(p) == null {
+        panic("missing")
+    }
+    try add_test_fragment(mut p, "d", "runtime", ["kova_f"])
+    try add_test_fragment(mut p, "e", "std-c:math", ["sin"])
+    let g: ?TestGraph = TestGraph.of(p)
+    if (
+        g == null
+        || !g.std_c[4]
+        || g.callees_of(1).len() != 1
+        || String.over(p.bytes(g.runtime_of(3)[0])) != "kova_f"
+        || unsent(p) != null
+    ) {
+        panic("graph")
+    }
+    var ship = Shipper.new(g)
+    let a: []u32 = ship->image_of(g, image::Ref{ fragment: 0, symbol: 0 })
+    if a.len() != 3 || a[0] != 0 || a[1] != 2 || a[2] != 3 {
+        panic("first")
+    }
+    let b: []u32 = ship->image_of(g, image::Ref{ fragment: 1, symbol: 0 })
+    if b.len() != 2 || b[0] != 1 || b[1] != 4 {
+        panic("second")
+    }
+    try add_test_fragment(mut p, "e", "unit", [])
+    if TestGraph.of(p) != null {
+        panic("duplicate")
+    }
+}
+
+test "reach follows each fixup once and starts each image with its own root" {
+    testing::expect(test_reach().error == null)
+}
+
+test "a deadline serializes tests and allocator reservations rule out fork regardless of value" (
+    io: std::Io,
+) {
+    let cpu = io.cpu()
+    testing::expect(worker_count(0, 1, cpu) == 0)
+    testing::expect(worker_count(5, 1, cpu) == 1)
+    testing::expect(worker_count(1, null, cpu) == 1)
+    let p = image::Packet<image::Image>.new(image::Image.new())
+    let graph: ?TestGraph = TestGraph.of(p)
+    testing::expect(!forks_tests(true, true, null, graph, ["mimalloc_reserve_OS_memory=0"]))
+    testing::expect(!forks_tests(true, true, null, graph, ["MIMALLOC_RESERVE_HUGE_OS_PAGES="]))
+    testing::expect(!forks_tests(true, true, 1, graph, []))
+    testing::expect(!forks_tests(true, false, null, graph, []))
+    testing::expect(!forks_tests(false, true, null, graph, []))
+    testing::expect(!forks_tests(true, true, null, null, []))
+}

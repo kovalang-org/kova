@@ -1,0 +1,891 @@
+//! Hosted images are sent by fragment. Reach follows every relocation, including data,
+//! using the same scope and spelling pairs as the loader.
+
+import c
+import std
+import std::ascii
+import std::time
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::target
+
+pub struct TestGraph {
+    starts: List<usize> = List<usize>.new(),
+    callees: List<u32> = List<u32>.new(),
+    runtime_starts: List<usize> = List<usize>.new(),
+    runtime: List<image::Span> = List<image::Span>.new(),
+    pub std_c: List<bool>,
+}
+
+struct Definitions {
+    names: link::Names,
+    fragments: List<u32> = List<u32>.new(),
+    duplicate: bool = false,
+}
+
+fn Definitions.of(packet: image::Packet<image::Image>) Definitions {
+    var defs = Definitions{ names: link::Names.new(), .. }
+    for i, f in packet.rows.fragments() {
+        for sym in packet.rows.symbols(f) {
+            let name: image::Name
+            match sym.linkage {
+                image::Linkage.Global => name = sym.linkage.definition.name
+                image::Linkage.Exported => name = sym.linkage.definition.name
+                _ => continue
+            }
+            let id: u32 = defs.names->intern(packet.bytes(name.scope), packet.bytes(name.spelling))
+            if usize(id) == defs.fragments.len() {
+                defs.fragments->push(u32(i))
+            } else {
+                defs.duplicate = true
+            }
+        }
+    }
+    return defs
+}
+
+// zig: src/driver/test_reach.zig:Graph.init
+pub fn TestGraph.of(packet: image::Packet<image::Image>) ?TestGraph {
+    let n: usize = packet.rows.fragments().len()
+    if n >= usize(u32.MAX) {
+        return null
+    }
+    let defs = Definitions.of(packet)
+    if defs.duplicate {
+        return null
+    }
+    var g = TestGraph{ std_c: List<bool>.filled(n, false), .. }
+    var listed_by = List<u32>.filled(n, u32.MAX)
+    for i, f in packet.rows.fragments() {
+        g.starts->push(g.callees.len())
+        g.runtime_starts->push(g.runtime.len())
+        let symbols: []image::Symbol = packet.rows.symbols(f)
+        for fixup in packet.rows.fixups(f) {
+            let binding: image::Linkage = symbols[usize(fixup.symbol)].linkage
+            let name: image::Name
+            match binding {
+                image::Linkage.Imported => name = binding.name
+                _ => continue
+            }
+            let scope: String = String.over(packet.bytes(name.scope))
+            let id: ?u32 = defs.names.find(scope, packet.bytes(name.spelling))
+            if id != null {
+                let callee: u32 = defs.fragments[usize(id)]
+                if usize(callee) == i || listed_by[usize(callee)] == u32(i) {
+                    continue
+                }
+                listed_by[usize(callee)] = u32(i)
+                g.callees->push(callee)
+            } else if scope == "runtime" {
+                g.runtime->push(name.spelling)
+            } else if scope.starts_with(image::STD_C_PREFIX) {
+                g.std_c[i] = true
+            } else {
+                return null
+            }
+        }
+    }
+    g.starts->push(g.callees.len())
+    g.runtime_starts->push(g.runtime.len())
+    return g
+}
+
+// zig: src/driver/test_reach.zig:Graph.calleesOf
+pub fn (g: TestGraph).callees_of(i: usize) []u32 in g {
+    return g.callees[g.starts[i]..<g.starts[i + 1]]
+}
+
+// zig: src/driver/test_reach.zig:Graph.runtimeOf
+pub fn (g: TestGraph).runtime_of(i: usize) []image::Span in g {
+    return g.runtime[g.runtime_starts[i]..<g.runtime_starts[i + 1]]
+}
+
+// zig: src/driver/test_reach.zig:external
+fn external(scope: String) bool {
+    return scope == "runtime" || scope.starts_with(image::STD_C_PREFIX)
+}
+
+// zig: src/driver/test_reach.zig:unsent
+pub fn unsent(part: image::Packet<image::Image>) ?image::Name {
+    let defs = Definitions.of(part)
+    for f in part.rows.fragments() {
+        let symbols: []image::Symbol = part.rows.symbols(f)
+        for fixup in part.rows.fixups(f) {
+            let binding: image::Linkage = symbols[usize(fixup.symbol)].linkage
+            match binding {
+                image::Linkage.Imported => {
+                    let name: image::Name = binding.name
+                    let scope: []u8 = part.bytes(name.scope)
+                    if (
+                        !external(String.over(scope))
+                        && defs.names.find(scope, part.bytes(name.spelling)) == null
+                    ) {
+                        return name
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return null
+}
+
+pub struct Shipper {
+    reached: List<bool>,
+    order: List<u32>,
+}
+
+// zig: src/driver/test_reach.zig:Shipper.init
+pub fn Shipper.new(g: TestGraph) Shipper {
+    return Shipper{ reached: List<bool>.filled(g.std_c.len(), false), order: List<u32>.new() }
+}
+
+// Breadth-first fixup order, independent of where other roots put shared code in the
+// selection. The first fragment is the entry; its symbol number stays the same.
+// zig: src/driver/test_reach.zig:Shipper.imageOf
+pub fn (s: mut Shipper)->image_of(g: TestGraph, entry: image::Ref) []u32 in s {
+    s.order->clear()
+    s.order->push(entry.fragment)
+    s.reached[usize(entry.fragment)] = true
+    var next: usize = 0
+    for next < s.order.len() {
+        for callee in g.callees_of(usize(s.order[next])) {
+            if !s.reached[usize(callee)] {
+                s.reached[usize(callee)] = true
+                s.order->push(callee)
+            }
+        }
+        next += 1
+    }
+    for fragment in s.order {
+        s.reached[usize(fragment)] = false
+    }
+    return s.order
+}
+
+// Materialize the rows only when sending a part, not when computing its pass key.
+fn select_image(im: image::Image, selection: []u32) image::Image!image::WireError {
+    var part = image::Image.new()
+    for i in selection {
+        let f: image::Fragment = im.fragments()[usize(i)]
+        try part->append_fragment(
+            im.sections(f),
+            im.symbols(f),
+            im.fixups(f),
+            im.inlined_digests(f),
+            f.from_pack,
+        )
+    }
+    return part
+}
+
+// Linux primitives beyond ordinary file and child operations. Descriptors are close-on-exec
+// and above stderr. send_rights returns a byte count or negative errno, suppressing SIGPIPE.
+pub interface Linux extends std::AnyThread {
+    fn (os: Self).memfd(report: bool) i32
+    fn (os: Self).seal(fd: i32, report: bool) bool
+    fn (os: Self).socket_pair(pair: mut [2]i32) bool
+    fn (os: Self).send_rights(socket: i32, bytes: []u8, streams: ?[2]i32) i64
+}
+
+pub enum LaunchFailure implements std::Error, std::Equality {
+    NativeSpawn,
+    NativeCapture,
+    NativeImageSeal,
+    NativeImageTooLarge,
+    Setup {
+        reason: HelperError,
+    },
+    Run {
+        reason: host::RunError,
+    },
+    NotForked,
+    Canceled,
+}
+
+fn native(machine: link::Machine) bool {
+    return (
+        host::runs_on_linux()
+        && machine.target.os == target::Os.Linux
+        && machine.target.arch == host_arch()
+        && machine.libc == target::Libc.Gnu
+    )
+}
+
+// zig: src/host/hosted.zig:publish
+pub fn publish(
+    machine: link::Machine,
+    packet: image::Packet<image::Request>,
+    roots: []image::Ref,
+    pages: mut Pages,
+    resolver: mut link::Resolver,
+    receipt: bool,
+) link::Loaded!link::LoadError {
+    if !native(machine) {
+        return link::LoadError.Unsupported
+    }
+    return try link::load_image(
+        packet.pool(),
+        packet.rows.image,
+        packet.rows.root,
+        machine.target.arch,
+        roots,
+        mut pages,
+        mut resolver,
+        receipt,
+    )
+}
+
+struct Descriptor implements std::Cleanup {
+    fd: i32,
+}
+
+#c(never_blocks)
+fn (d: mut Descriptor)->cleanup() {
+    c::kova_host_close(d.fd)
+}
+
+// zig: src/host/platform/linux.zig:Capture.memfd
+#c(blocks)
+fn sealed(os: Linux, bytes: []u8, report: bool) Descriptor!LaunchFailure {
+    let fd: i32 = os.memfd(report)
+    if fd < 0 {
+        return LaunchFailure.NativeCapture
+    }
+    let d = Descriptor{ fd: fd }
+    if c::kova_host_write_at(fd, bytes, bytes.len(), 0) != 0 || !os.seal(fd, report) {
+        return LaunchFailure.NativeImageSeal
+    }
+    return d
+}
+
+struct Spawned {
+    child: host::Child,
+    report: Descriptor,
+    tracking: host::Tracked,
+}
+
+fn interrupted() !LaunchFailure {
+    if host::check_interrupted().error != null {
+        return LaunchFailure.Run{ reason: host::RunError.Interrupted }
+    }
+}
+
+// zig: src/host/platform/linux.zig:spawnHelper
+fn spawn_helper(
+    os: Linux,
+    state: host::LaunchState,
+    packet: image::Packet<image::Request>,
+    streams: ?[2]i32,
+    runtime_file: ?i32,
+    keep: []i32,
+) Spawned!LaunchFailure {
+    let bytes: List<u8>!image::WireError = image::encode_request(packet)
+    if bytes.error != null {
+        if bytes.error == image::WireError.TooLarge {
+            return LaunchFailure.NativeImageTooLarge
+        }
+        return LaunchFailure.Setup{ reason: HelperError.NativeWire }
+    }
+    let file: Descriptor = try sealed(os, bytes, false)
+    let report: Descriptor = try sealed(os, [u8(0)], true)
+    var how = host::Spawn{ .. }
+    how.keep->push(file.fd)
+    how.keep->push(report.fd)
+    var words = List<String>.new()
+    words->push(HELPER_ARGV0)
+    words->push(HELPER_FLAG)
+    words->push(state.spec())
+    words->push("${file.fd}")
+    words->push("${report.fd}")
+    if runtime_file != null {
+        how.keep->push(runtime_file)
+        words->push("${runtime_file}")
+    }
+    how.keep->append(keep)
+    if streams != null {
+        how.stdin = host::Stream.Null
+        how.stdout = host::Stream.Fd{ fd: streams[0] }
+        how.stderr = host::Stream.Fd{ fd: streams[1] }
+    } else if keep.len() != 0 {
+        how.stdin = host::Stream.Null
+        how.stdout = host::Stream.Null
+        how.stderr = host::Stream.Null
+    }
+    // Recorder controls belong to the helper. Only the progress descriptor is private.
+    var env: List<String> = host::environment()
+    env->keep_where(fn(entry: String) bool {
+        return !entry.starts_with("ZIG_PROGRESS=")
+    })
+    how.env = own env
+    try interrupted()
+    let child: host::Child!host::SystemError = host::spawn_self(words, how)
+    if child.error != null {
+        return LaunchFailure.NativeSpawn
+    }
+    let tracking = host::Tracked.of(child.id(), false)
+    return Spawned{ child: own child, report: own report, tracking: own tracking }
+}
+
+#c(blocks)
+fn (report: Descriptor).byte() u8 {
+    var byte: [1]u8 = [0]
+    if c::kova_host_read_at(report.fd, mut byte, 1, 0) != 1 {
+        return 0
+    }
+    return byte[0]
+}
+
+// zig: src/host/platform/linux.zig:checkSetup
+fn check_setup(byte: u8) !LaunchFailure {
+    let setup: !HelperError = setup_result(byte)
+    if setup.error != null {
+        return LaunchFailure.Setup{ reason: setup.error }
+    }
+}
+
+// zig: src/host/platform/linux.zig:launchExec
+fn launch_exec(
+    os: Linux,
+    state: host::LaunchState,
+    packet: image::Packet<image::Request>,
+    capture: bool,
+    timeout: ?u32,
+    runtime_file: ?i32,
+    started: mut i32,
+) host::RunResult!LaunchFailure {
+    try interrupted()
+    var pipes: ?host::TestCapture = null
+    let streams: ?[2]i32
+    if capture {
+        let opened: host::TestCapture = try test_pipes(timeout)
+        streams = opened.writers()
+        pipes = own opened
+    } else {
+        streams = null
+    }
+    var process: Spawned = try spawn_helper(os, state, packet, streams, runtime_file, [])
+    started.* = process.child.id()
+    var result = host::RunResult.empty()
+    if pipes != null {
+        pipes->close_writers()
+        let drained: host::RunResult!host::RunError = pipes->drain(started, timeout)
+        if drained.error != null {
+            if drained.error == host::RunError.Timeout {
+                let reaped: host::Term!host::SystemError = process.child->wait()
+                if reaped.error != null {
+                    return LaunchFailure.Run{
+                        reason: host::RunError.System{ errno: reaped.error.errno },
+                    }
+                }
+            }
+            return LaunchFailure.Run{ reason: drained.error }
+        }
+        result = own drained
+    }
+    let term: host::Term!host::SystemError = process.child->wait()
+    if term.error != null {
+        return LaunchFailure.Run{ reason: host::RunError.System{ errno: term.error.errno } }
+    }
+    match term {
+        host::Term.Exited => try check_setup(process.report.byte())
+        _ => {}
+    }
+    result.term = term
+    return result
+}
+
+// zig: src/host/hosted.zig:launchProgram
+pub fn launch_program(
+    os: Linux,
+    state: host::LaunchState,
+    machine: link::Machine,
+    packet: image::Packet<image::Request>,
+) host::Term!LaunchFailure {
+    if !native(machine) {
+        return LaunchFailure.Setup{ reason: HelperError.Unsupported }
+    }
+    return try linux_program(os, state, packet)
+}
+
+// zig: src/host/platform/linux.zig:launchProgram
+fn linux_program(
+    os: Linux,
+    state: host::LaunchState,
+    packet: image::Packet<image::Request>,
+) host::Term!LaunchFailure {
+    var started: i32 = 0
+    let result: host::RunResult = try launch_exec(os, state, packet, false, null, null, mut started)
+    return result.term
+}
+
+pub struct TestOptions {
+    pub machine: link::Machine,
+    pub mode: image::RuntimeMode,
+    pub checked_heap: bool = false,
+    pub timeout: ?u32 = null,
+    pub runtime_file: ?i32 = null,
+}
+
+// zig: src/host/hosted.zig:launchTest
+pub fn launch_test(
+    os: Linux,
+    state: host::LaunchState,
+    options: TestOptions,
+    code: image::Packet<image::Image>,
+    root: image::Ref,
+    selection: ?[]u32,
+    test_case: image::Test,
+    started: mut i32,
+) host::RunResult!LaunchFailure {
+    if !native(options.machine) {
+        return LaunchFailure.Setup{ reason: HelperError.Unsupported }
+    }
+    return try linux_test(os, state, options, code, root, selection, test_case, mut started)
+}
+
+fn make_request(
+    code: image::Packet<image::Image>,
+    root: image::Ref,
+    selection: ?[]u32,
+    options: TestOptions,
+    entry: own image::Entry,
+) image::Packet<image::Request>!LaunchFailure {
+    let input: image::Image
+    if selection != null {
+        let part: image::Image!image::WireError = select_image(code.rows, selection)
+        if part.error != null {
+            return LaunchFailure.NativeImageTooLarge
+        }
+        input = own part
+    } else {
+        input = code.rows.clone()
+    }
+    let rows = image::Request{
+        image: own input,
+        root: root,
+        mode: options.mode,
+        checked_heap: options.checked_heap,
+        entry: own entry,
+    }
+    let packet: image::Packet<image::Request>!image::WireError = image::Packet<image::Request>.over(
+        own rows,
+        List<u8>.from(code.pool()),
+    )
+    if packet.error != null {
+        return LaunchFailure.NativeImageTooLarge
+    }
+    return packet
+}
+
+// zig: src/host/platform/linux.zig:launchTest
+fn linux_test(
+    os: Linux,
+    state: host::LaunchState,
+    options: TestOptions,
+    code: image::Packet<image::Image>,
+    root: image::Ref,
+    selection: ?[]u32,
+    test_case: image::Test,
+    started: mut i32,
+) host::RunResult!LaunchFailure {
+    let line: host::Lifeline!host::LifelineError = host::Lifeline.of_this_process()
+    if line.error != null {
+        return LaunchFailure.NativeSpawn
+    }
+    let entry = image::Entry.TestCase{
+        parent: u32(line.parent),
+        guard: line.guard,
+        launch: test_case,
+    }
+    var entry_ref: image::Ref = root
+    if selection != null {
+        entry_ref.fragment = 0
+    }
+    let packet: image::Packet<image::Request> = try make_request(
+        code,
+        entry_ref,
+        selection,
+        options,
+        own entry,
+    )
+    let result: host::RunResult = try launch_exec(
+        os,
+        state,
+        packet,
+        true,
+        options.timeout,
+        options.runtime_file,
+        mut started,
+    )
+    try interrupted()
+    return result
+}
+
+// zig: src/driver/run_tests.zig:forksTests
+pub fn forks_tests(
+    in_memory: bool,
+    plain: bool,
+    timeout: ?u32,
+    graph: ?TestGraph,
+    env: []String,
+) bool {
+    if !host::runs_on_linux() || !in_memory || !plain || timeout != null || graph == null {
+        return false
+    }
+    for item in env {
+        let field: ?std::Cut = item.cut("=")
+        let name: String
+        if field != null {
+            name = field.before
+        } else {
+            name = item
+        }
+        if (
+            ascii::equal_ignore_case(name, "MIMALLOC_RESERVE_HUGE_OS_PAGES")
+            || ascii::equal_ignore_case(name, "MIMALLOC_RESERVE_OS_MEMORY")
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: src/driver/run_tests.zig:workerCount
+pub fn worker_count(tests: usize, timeout: ?u32, cpu: std::Cpu) usize {
+    if tests == 0 {
+        return 0
+    }
+    if timeout != null {
+        return 1
+    }
+    let count: usize = cpu.parallelism()
+    if count < tests {
+        return count
+    }
+    return tests
+}
+
+// zig: src/driver/run_tests.zig:entryOf
+pub fn entry_of(entries: ?List<image::Ref>, i: usize) image::Ref {
+    if entries != null {
+        return entries[i]
+    }
+    return image::Ref{ fragment: u32(i), symbol: 0 }
+}
+
+pub struct TestPool {
+    servers: Servers,
+    root_of: List<u32>,
+}
+
+// zig: src/driver/run_tests.zig:startServers
+pub fn start_servers(
+    os: Linux,
+    state: host::LaunchState,
+    code: image::Packet<image::Image>,
+    entries: ?List<image::Ref>,
+    graph: TestGraph,
+    order: []usize,
+    options: TestOptions,
+    backend: host::IoBackend,
+    workers: usize,
+) TestPool!LaunchFailure {
+    let n: usize = code.rows.fragments().len()
+    var sent = List<bool>.filled(n, false)
+    var next = List<u32>.new()
+    for i in order {
+        let f: u32 = entry_of(entries, i).fragment
+        if !sent[usize(f)] {
+            sent[usize(f)] = true
+            next->push(f)
+        }
+    }
+    for next.len() != 0 {
+        let f: ?u32 = next->pop()
+        if f != null {
+            for callee in graph.callees_of(usize(f)) {
+                if !sent[usize(callee)] {
+                    sent[usize(callee)] = true
+                    next->push(callee)
+                }
+            }
+        }
+    }
+    var renumbered = List<u32>.filled(n, 0)
+    var fragments = List<u32>.new()
+    for i, yes in sent {
+        if yes {
+            renumbered[i] = u32(fragments.len())
+            fragments->push(u32(i))
+        }
+    }
+    let count: usize
+    if entries != null {
+        count = entries.len()
+    } else {
+        count = n
+    }
+    var root_of = List<u32>.filled(count, 0)
+    var roots = List<image::Ref>.new()
+    for k, job in order {
+        let entry: image::Ref = entry_of(entries, job)
+        roots->push(image::Ref{ fragment: renumbered[usize(entry.fragment)], symbol: entry.symbol })
+        root_of[job] = u32(k)
+    }
+    let servers: Servers = try Servers.start(
+        os,
+        state,
+        code,
+        fragments,
+        own roots,
+        options,
+        backend,
+        workers,
+    )
+    return TestPool{ servers: own servers, root_of: own root_of }
+}
+
+pub struct WrittenTests {
+    pub executable: String,
+    pub runner: List<String> = List<String>.new(),
+    pub fragments: usize,
+}
+
+// zig: src/driver/run_tests.zig:runWrittenTest
+pub fn (written: WrittenTests).run_written_test(
+    state: ?host::LaunchState,
+    code: image::Packet<image::Image>,
+    index: String,
+    t: image::Test,
+    timeout: ?u32,
+) host::RunResult!LaunchFailure {
+    var argv = List<String>.new()
+    argv->push(written.executable.clone())
+    argv->push(index.clone())
+    argv->push("${t.seed}")
+    if t.note != null {
+        argv->push(String.over(code.bytes(t.note)).clone())
+    }
+    var options = host::RunOptions{ program: true, test_timeout: timeout, .. }
+    match t.capability {
+        image::TestIo.None => {}
+        image::TestIo.Real => options.cwd = String.over(code.bytes(t.capability.cwd)).clone()
+        image::TestIo.Simulated => {
+            if t.note == null {
+                argv->push("")
+            }
+            argv->push(String.over(code.bytes(t.capability.testdata)).clone())
+        }
+    }
+    let words: List<String>
+    if written.runner.len() != 0 {
+        words = host::runner_args(written.runner, written.executable, argv, host::self_path())
+    } else if state != null {
+        let line: host::Lifeline!host::LifelineError = host::Lifeline.of_this_process()
+        if line.error != null {
+            return LaunchFailure.NativeSpawn
+        }
+        if line.guard != -1 {
+            options.inherit = line.guard
+        }
+        words = host::file_args(host::self_path(), state, written.executable, argv, line.word())
+    } else {
+        words = own argv
+    }
+    let result: host::RunResult!host::RunError = host::run(words, options)
+    if result.error != null {
+        return LaunchFailure.Run{ reason: result.error }
+    }
+    return result
+}
+
+pub struct TestJob {
+    // Its spans, including the panic note, refer to the run's image packet.
+    pub launch: image::Test,
+    pub keyed: bool = false,
+}
+
+pub struct TestRun {
+    pub state: host::LaunchState,
+    pub options: TestOptions,
+    pub code: image::Packet<image::Image>,
+    pub entries: ?List<image::Ref> = null,
+    pub jobs: List<TestJob>,
+    pub written: ?WrittenTests = null,
+    pub graph: ?TestGraph = null,
+    pub pool: ?TestPool = null,
+}
+
+pub enum TestOutcome {
+    TimedOut,
+    Ran {
+        result: host::RunResult,
+        fragments: usize,
+        crash: String,
+    },
+    Unsent {
+        name: image::Name,
+    },
+}
+
+// A report consumes these in arrival order but prints outcomes in selection order.
+pub enum TestEvent {
+    Started {
+        worker: usize,
+        index: usize,
+        at: std::Instant,
+    },
+    Done {
+        index: usize,
+        outcome: TestOutcome,
+    },
+    Failed {
+        index: usize,
+        reason: LaunchFailure,
+    },
+    Idle {
+        worker: usize,
+    },
+}
+
+// All workers take from one queue, filled with the uncached indices in launch order.
+// Closing its sender ends the run. The report cancels io when it stops reading.
+// zig: src/driver/run_tests.zig:Runner.work
+pub fn (run: TestRun).work(
+    os: Linux,
+    worker: usize,
+    order: std::Receiver<usize>,
+    events: std::Sender<TestEvent>,
+    io: std::Io,
+) {
+    var shipper: ?Shipper = null
+    if run.graph != null {
+        shipper = Shipper.new(run.graph)
+    }
+    for !io.cancelled() && !io.timed_out() {
+        let index: ?usize = order.receive(io)
+        if index == null {
+            break
+        }
+        let start = TestEvent.Started{ worker: worker, index: index, at: time::monotonic(io) }
+        if events.send(own start, io).error != null {
+            return
+        }
+        let outcome: TestOutcome!LaunchFailure = run.one(os, worker, index, mut shipper, io)
+        let done: TestEvent
+        if outcome.error != null {
+            done = TestEvent.Failed{ index: index, reason: outcome.error }
+        } else {
+            done = TestEvent.Done{ index: index, outcome: own outcome }
+        }
+        if events.send(own done, io).error != null {
+            return
+        }
+    }
+    if events.send(TestEvent.Idle{ worker: worker }, io).error != null {
+        return
+    }
+}
+
+// zig: src/driver/run_tests.zig:Runner.one
+fn (run: TestRun).one(
+    os: Linux,
+    worker: usize,
+    i: usize,
+    shipper: mut ?Shipper,
+    io: std::Io,
+) TestOutcome!LaunchFailure {
+    let job: TestJob = run.jobs[i]
+    let timeout = LaunchFailure.Run{ reason: host::RunError.Timeout }
+    if run.written != null {
+        let written: host::RunResult!LaunchFailure = run.written.run_written_test(
+            run.state,
+            run.code,
+            "${i}",
+            job.launch,
+            run.options.timeout,
+        )
+        if written.error != null {
+            if written.error == timeout {
+                return TestOutcome.TimedOut
+            }
+            return written.error
+        }
+        return finished(own written, run.written.fragments)
+    }
+    let entry: image::Ref = entry_of(run.entries, i)
+    let n: usize = run.code.rows.fragments().len()
+    var pid: i32 = 0
+    if run.pool != null {
+        let forked: host::RunResult!LaunchFailure = run.pool.servers.run(
+            os,
+            worker,
+            run.pool.root_of[i],
+            run.code,
+            job.launch,
+            mut pid,
+            io,
+        )
+        if forked.error == null {
+            return finished(own forked, n)
+        }
+        if forked.error != LaunchFailure.NotForked {
+            return forked.error
+        }
+    }
+    let selection: ?[]u32
+    if shipper != null && run.graph != null {
+        selection = shipper->image_of(run.graph, entry)
+    } else {
+        selection = null
+    }
+    var options: TestOptions = run.options
+    if !job.keyed {
+        options.runtime_file = null
+    }
+    let result: host::RunResult!LaunchFailure = launch_test(
+        os,
+        run.state,
+        options,
+        run.code,
+        entry,
+        selection,
+        job.launch,
+        mut pid,
+    )
+    if result.error != null {
+        if result.error == timeout {
+            return TestOutcome.TimedOut
+        }
+        if (
+            selection != null
+            && result.error == LaunchFailure.Setup{ reason: HelperError.Unsupported }
+        ) {
+            let part: image::Image!image::WireError = select_image(run.code.rows, selection)
+            if part.error != null {
+                return LaunchFailure.NativeImageTooLarge
+            }
+            let packet: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
+                own part,
+                List<u8>.from(run.code.pool()),
+            )
+            if packet.error != null {
+                return LaunchFailure.NativeImageTooLarge
+            }
+            let name: ?image::Name = unsent(packet)
+            if name != null {
+                return TestOutcome.Unsent{ name: name }
+            }
+        }
+        return result.error
+    }
+    return finished(own result, n)
+}
+
+// Linux has no crash notes: even a signalled process contributes an empty string.
+// zig: src/driver/run_tests.zig:Runner.finished
+fn finished(result: own host::RunResult, fragments: usize) TestOutcome {
+    return TestOutcome.Ran{ result: own result, fragments: fragments, crash: "" }
+}
