@@ -526,12 +526,101 @@ pub fn (c: mut Engine)->engine_start_call(
 
 // zig: calls.zig:takeReceiver
 pub fn (c: mut Engine)->engine_take_receiver(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: String,
-    _: checked::ExprId,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    name: String,
+    receiver: checked::ExprId,
 ) !BodyError {
-    return c->unported("zig:calls.zig:takeReceiver")
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->missing_callee(sig)
+    }
+    let self: ParamType = callee.types.params[0]
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let object: ast::ExprRef = call.object
+            // An owned receiver moves before any arguments are evaluated.
+            if self.owned {
+                let t: checked::Type = self.type
+                let bare: bool = callee.types.params.len() == 1
+                let mark: ?ObjectRef = try c->engine_used_up_of(t)
+                var ended: ?EngineEnder = null
+                if mark != null {
+                    let prefix: ?Prefix = c.input.types.prefix
+                    if prefix == null {
+                        return BodyError.PrefixDamage
+                    }
+                    let read: UsedUp!RowError = prefix.used_up_mark(mark)
+                    if read.error != null {
+                        return BodyError.PrefixDamage
+                    }
+                    let u: UsedUp = own read
+                    let projected: ?Callee = c.signature_callee(sig)
+                    if projected == null {
+                        return c->missing_callee(sig)
+                    }
+                    for end in u.ends {
+                        if end == projected.short {
+                            ended = EngineEnder{ name: c.out->intern(end), bare: bare }
+                            break
+                        }
+                    }
+                }
+                // `own draft.finish(io)`: the word belongs before the value.
+                let g: ?ast::ExprRef = c.ctx.own_call
+                let own_call: bool
+                if g != null && parser::strip_parens(g, c.file.arena) == e {
+                    own_call = true
+                    try c->engine_own_call(g, object, name)
+                } else {
+                    own_call = false
+                }
+                let into: checked::Text = c.out->intern("into `${name}`")
+                try c->move_out(
+                    object,
+                    receiver,
+                    EngineSink{
+                        into: into,
+                        span: checked::Span{ start: node.start, end: node.end },
+                        ended: ended,
+                        marked: own_call || call.arrow,
+                        receiver: true,
+                        ..
+                    },
+                )
+                return
+            }
+            let g: ?ast::ExprRef = own_mark(c.file.arena, object)
+            if g != null {
+                let give: ast::Expr = c.file.arena.expr(g)
+                let kind: ast::ExprKind = give.kind
+                match kind {
+                    ast::ExprKind.Give => {
+                        let x: String = c.engine_source(kind.value)
+                        try c->engine_judge(g)
+                        let value: ast::Expr = c.file.arena.expr(object)
+                        let message = "`${name}` borrows the value it is called on, so `${x}` is not given away: `own` stands only where a value is taken"
+                        try c->engine_report_edit(
+                            give.start,
+                            "own-param",
+                            own message,
+                            EngineEdit{
+                                start: value.start,
+                                end: value.end,
+                                text: own x,
+                                lead: "remove `own` and the parentheses: ",
+                                ..
+                            },
+                        )
+                    }
+                    _ => panic("expected own mark")
+                }
+            }
+        }
+        _ => panic("expected method call")
+    }
 }
 
 // zig: calls.zig:iteratorInLoop
@@ -627,15 +716,15 @@ fn (c: mut Engine)->engine_signature_file(origin: SourceRef) String!BodyError {
 
 // zig: calls.zig:checkArgsOf
 pub fn (c: mut Engine)->engine_check_args_of(
-    _: EngineSignature,
-    _: EngineCallee,
-    _: ast::ExprRef,
-    _: ?checked::ExprId,
-    _: ?EngineBorrow,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Run<?checked::Type>,
+    sig: EngineSignature,
+    callee: EngineCallee,
+    e: ast::ExprRef,
+    receiver: ?checked::ExprId,
+    receiver_borrowed: ?EngineBorrow,
+    args: ast::Run<ast::ExprRef>,
+    bound: checked::Run<?checked::Type>,
 ) ?checked::Call!BodyError {
-    return c->unported("zig:calls.zig:checkArgsOf")
+    return try c->engine_start_args(sig, callee, e, receiver, receiver_borrowed, args, bound, false)
 }
 
 // zig: calls.zig:startArgs
@@ -4912,13 +5001,65 @@ pub fn (c: mut Engine)->engine_swap_args(
 
 // zig: calls.zig:swappedPrint
 pub fn (c: mut Engine)->engine_swapped_print(
-    _: EngineSignature,
-    _: ast::ExprRef,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::ExprRun,
-    _: usize,
+    sig: EngineSignature,
+    e: ast::ExprRef,
+    args: ast::Run<ast::ExprRef>,
+    out: checked::ExprRun,
+    mark: usize,
 ) !BodyError {
-    return c->unported("zig:calls.zig:swappedPrint")
+    let signature: ?Callee = c.signature_callee(sig)
+    if signature == null {
+        return c->missing_callee(sig)
+    }
+    if !signature.access.src.in_std() {
+        return
+    }
+    let name: String = try c->signature_std_name(signature.slot)
+    if name != "stdout::print" && name != "stderr::print" {
+        return
+    }
+    if c.diags.items.len() - mark != 2 || args.len() != 2 {
+        return
+    }
+    for j in 0..<2 {
+        let d: diag::Diagnostic = c.diags.items[mark + j]
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        let pos: diag::LineCol = c.src.line_col(c.file.arena.expr(a).start)
+        if d.name != "type-mismatch" || d.line != pos.line || d.col != pos.col {
+            return
+        }
+    }
+    let projected: ?Callee = c.signature_callee(sig)
+    if projected == null {
+        return c->missing_callee(sig)
+    }
+    let capability: checked::Type = projected.types.params[1].type
+    let ret: checked::Type = projected.types.ret ?? checked::VOID
+    let first: checked::ExprId = c.rows.outputs.rows[usize(out.start)]
+    let second: checked::ExprId = c.rows.outputs.rows[usize(out.start) + 1]
+    let actual: checked::Type = c.out.expr(first).type
+    if (
+        c.out.expr(second).type != checked::STRING
+        || (actual != capability && !try c->engine_borrowed_as_type(actual, capability))
+    ) {
+        return
+    }
+    if c.diags.captured_lines != null {
+        let at: usize = c.diags.items[mark].source_index
+        c.diags.captured_lines->keep_first(at)
+    }
+    c.diags.items->keep_first(mark)
+    let a: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let b: ast::ExprRef = c.file.arena.operands.get(args)[1]
+    let edit: EngineEdit = try c->engine_swap_args(e, a, b)
+    let fix: EngineFix = try c->engine_call_fix(edit, ret)
+    let called: String = try c->engine_named(sig)
+    c->engine_report_fix(
+        c.file.arena.expr(e).start,
+        "type-mismatch",
+        "the arguments of `${called}` are swapped: pass the text first, then `io`",
+        own fix,
+    )
 }
 
 // zig: calls.zig:memFix
