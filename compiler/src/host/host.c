@@ -1540,7 +1540,7 @@ int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t
 }
 
 // The runtime owns the active fiber guard and the fault handler. Its private
-// table in runtime/object.c is present only in a system-linked executable.
+// table in runtime/object.c belongs to this executable or library.
 struct stack_hooks {
     int (*fiber_low)(uintptr_t);
     bool (*register_worker)(uintptr_t top, size_t reach);

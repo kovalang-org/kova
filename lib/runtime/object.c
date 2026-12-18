@@ -36,10 +36,8 @@ KOVA_MOVE_FN void *memcpy(void *to, const void *from, size_t n) {
 }
 #endif
 
-#ifndef KOVA_LIBRARY
-// Private to the system-linked compiler. As with the trace table, use the linker's
-// section bounds: a package's C cannot name a runtime symbol. A system link for
-// another Linux uses the bundled heap too.
+// Private to the system-linked compiler, including its C library. Libraries
+// run on pthreads, but still need the sanitizer depth check and worker setup.
 // Return -1 to check the pthread bounds, otherwise whether to change stacks.
 static int kova_fiber_low(uintptr_t at) {
     (void)at;
@@ -66,12 +64,20 @@ static bool kova_register_worker_stack(uintptr_t top, size_t reach) {
     return true;
 }
 
-__attribute__((used, section(KOVA_SYS_STACK_SECTION)))
-static const struct {
+struct kova_stack_hooks {
     int (*fiber_low)(uintptr_t);
     bool (*register_worker)(uintptr_t, size_t);
-} kova_compiler_stack = {kova_fiber_low, kova_register_worker_stack};
+};
+
+// ELF libraries bind the section start locally at the partial link, before
+// another library or the host program can supply a different runtime's table.
+#ifdef KOVA_SYS_STACK_LABEL
+const struct kova_stack_hooks kova_compiler_stack KOVA_SYS_STACK_LABEL
+#else
+__attribute__((used, section(KOVA_SYS_STACK_SECTION)))
+static const struct kova_stack_hooks kova_compiler_stack
 #endif
+    = {kova_fiber_low, kova_register_worker_stack};
 
 // Install the program's signal dispositions before checking can fail. No Kova
 // allocations occur before the checking heap takes over (including argv). A runtime

@@ -236,6 +236,17 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     if (library) {
         var roots: std.ArrayList([]const u8) = .empty;
         try native_cc.appendExportRoots(a, &roots, prepared, &ns, true, false);
+        // ELF's first partial link discards unused runtime sections before
+        // package C joins it. Root the compiler's private table only for a
+        // reference from that C; elfObject then makes the definition local.
+        package_c: for (defining) |obj| {
+            for (obj.symbols) |sym| {
+                if (sym.kind == .undefined and std.mem.eql(u8, sym.name, "__start_kova_stack")) {
+                    try roots.append(a, "-Wl,--undefined=__start_kova_stack");
+                    break :package_c;
+                }
+            }
+        }
         built.built.library_roots = roots.items;
         built.built.library_private_heap = shipped_gnu;
         return built;

@@ -67,7 +67,11 @@ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, co
 #define KOVA_SYS_ALT_STACK ((size_t)1 << 16)
 #define KOVA_SYS_SIGNALS_IGNORED SIGCHLD, SIGCONT, SIGURG, SIGWINCH
 #define KOVA_SYS_START() ((void)0)
+#ifdef KOVA_LIBRARY
+#define KOVA_SYS_STACK_LABEL __asm("__start_kova_stack")
+#else
 #define KOVA_SYS_STACK_SECTION "kova_stack"
+#endif
 // ELF's linker bounds of the section `kova_pc`.
 #define KOVA_SYS_PC_START __start_kova_pc
 #define KOVA_SYS_PC_STOP __stop_kova_pc
