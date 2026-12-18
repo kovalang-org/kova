@@ -1,3 +1,4 @@
+import std
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::parser
@@ -888,17 +889,89 @@ pub fn (c: mut Engine)->engine_each(
         }
     }
     let original: ast::ExprRef = x.items.strip_parens(c.file.arena)
-    x.items = (try c->engine_reverse_habit(original, x.go_range == null)) ?? x.items
+    let replacement: ?ast::ExprRef = try c->engine_reverse_habit(original, x.go_range == null)
+    x.items = replacement ?? x.items
     let header: ast::ExprRef = x.items.strip_parens(c.file.arena)
-    match c.file.arena.expr(header).kind {
-        ast::ExprKind.ArrayLit => {}
-        _ => return c->unported("zig:loops.zig:each")
+    let outer: ?EngineLoopForm = c.ctx.form
+    let kind: ast::ExprKind = c.file.arena.expr(header).kind
+    var form_call: bool = false
+    var stands: bool = false
+    var direct: bool = false
+    var integer: bool = false
+    let call: bool
+    match kind {
+        ast::ExprKind.MethodCall => {
+            form_call = true
+            stands = x.mut_ != null && kind.name.text(c.src) != "chunks"
+            call = true
+        }
+        ast::ExprKind.Call => call = true
+        ast::ExprKind.PathCall => call = true
+        ast::ExprKind.ArrayLit => {
+            direct = x.mut_ == null
+            call = false
+        }
+        ast::ExprKind.Int => {
+            integer = true
+            call = false
+        }
+        _ => call = false
     }
-    if x.mut_ != null {
-        return c->unported("zig:loops.zig:each")
+    if call {
+        c.ctx.form = EngineLoopForm{
+            call: header,
+            item: c.out->intern(x.item.text(c.src)),
+            writable: x.mut_ != null,
+            at: f.start,
+            ..
+        }
+    } else {
+        c.ctx.form = null
+    }
+    if stands {
+        let ok: bool!BodyError = c->engine_stand_borrowed(header)
+        if ok.error != null {
+            c.ctx.form = outer
+            return ok.error
+        }
+        if !ok {
+            c.ctx.form = outer
+            return null
+        }
     }
     let frozen: usize = c.rows.frozen.len()
-    let result: ?checked::Stmt!BodyError = c->each_literal(f, x, header, br)
+    var untyped: ?EngineLiteralOut = EngineLiteralOut{ .. }
+    let first: checked::ExprId!BodyError
+    if direct {
+        first = c->engine_loop_array_literal(
+            header,
+            EngineLiteralLoopKey{ at: f.start, array: header },
+            mut untyped,
+        )
+    } else if x.mut_ != null && !form_call {
+        first = c->engine_place_expr(x.items)
+    } else if x.go_range != null && integer {
+        first = c->engine_expr(x.items, checked::USIZE)
+    } else {
+        first = c->engine_expr(x.items, null)
+    }
+    let form: ?EngineLoopForm = c.ctx.form
+    c.ctx.form = outer
+    if first.error != null {
+        c.rows.frozen->keep_first(frozen)
+        return first.error
+    }
+    let result: ?checked::Stmt!BodyError = c->each_scoped(
+        f,
+        written,
+        x,
+        br,
+        header,
+        replacement != null,
+        first,
+        form,
+        untyped,
+    )
     c.rows.frozen->keep_first(frozen)
     if result.error != null {
         return result.error
@@ -906,47 +979,365 @@ pub fn (c: mut Engine)->engine_each(
     return result
 }
 
-fn (c: mut Engine)->each_literal(
+fn (c: mut Engine)->each_scoped(
     f: ast::For,
-    x: ast::Each,
-    header: ast::ExprRef,
+    written: ast::Each,
+    current: ast::Each,
     br: checked::Id<EngineBranches>,
+    header: ast::ExprRef,
+    habit_reversed: bool,
+    first: checked::ExprId,
+    form: ?EngineLoopForm,
+    untyped: ?EngineLiteralOut,
 ) ?checked::Stmt!BodyError {
-    let outer: ?EngineLoopForm = c.ctx.form
-    c.ctx.form = null
-    var untyped: ?EngineLiteralOut = EngineLiteralOut{ .. }
-    let first: checked::ExprId!BodyError = c->engine_loop_array_literal(
-        header,
-        EngineLiteralLoopKey{ at: f.start, array: header },
-        mut untyped,
-    )
-    c.ctx.form = outer
-    if first.error != null {
-        return first.error
-    }
-    try c->engine_path_of(header)
-    let list: checked::ExprId = try c->engine_array_slice(first)
-    if c.out.expr(list).type != checked::ERR {
-        return c->unported("zig:loops.zig:each")
-    }
-    let path: EnginePath = try c->engine_path_of(x.items)
-    try c->engine_items_within(x.items, path)
-    let names: [2]?ast::Name = [x.position, x.item]
-    for n in names {
-        if n == null || n.text(c.src) == "_" {
-            continue
+    var x: ast::Each = current
+    let kind: checked::ExprKind = c.out.expr(first).kind
+    match kind {
+        checked::ExprKind.Call => {
+            if kind.call.through == null {
+                let sig: EngineSignature = try c->engine_signature_at(kind.call.func)
+                let callee: ?Callee = c.signature_callee(sig)
+                if callee == null {
+                    return c->missing_callee(sig)
+                }
+                if callee.iterator_ {
+                    let twin: bool = callee.twin
+                    if x.go_range != null {
+                        let over: String = c.engine_source(header)
+                        try c->engine_go_range(f, x, over, null, false)
+                    }
+                    if twin {
+                        return try c->engine_iterate(f, x, first, br)
+                    }
+                    return try c->engine_iterate(f, written, first, br)
+                }
+            }
         }
-        let i: u32 = try c->engine_declare(n, checked::ERR, true, EngineDeclareKind.Local)
-        if untyped != null && n.start == x.item.start {
-            let d: ?usize = untyped.diag
-            if d != null {
-                try c->engine_literal_uses_bind(i, EngineLiteral{ diag: d, literal: header, .. })
+        _ => {}
+    }
+    let chunk: ?checked::ExprId
+    if form != null {
+        chunk = form.n
+    } else {
+        chunk = null
+    }
+    let reversed: bool = form != null && form.reversed
+    let list_e: ast::ExprRef
+    let loc_at: u32
+    if chunk != null || reversed {
+        let method_node: ast::ExprKind = c.file.arena.expr(header).kind
+        match method_node {
+            ast::ExprKind.MethodCall => {
+                list_e = method_node.object
+                if chunk != null {
+                    loc_at = method_node.name.start
+                } else {
+                    loc_at = c.file.arena.expr(method_node.object).start
+                }
+            }
+            _ => panic("loop form without a method")
+        }
+    } else {
+        list_e = x.items
+        loc_at = c.file.arena.expr(x.items).start
+    }
+    var place_e: ast::ExprRef = list_e.strip_parens(c.file.arena)
+    let literal: bool
+    match c.file.arena.expr(place_e).kind {
+        ast::ExprKind.ArrayLit => literal = x.mut_ == null
+        _ => literal = false
+    }
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(place_e).kind
+        match k {
+            ast::ExprKind.Slice => place_e = k.object.strip_parens(c.file.arena)
+            _ => break
+        }
+    }
+    let lp: EnginePath = try c->engine_path_of(place_e)
+    let list: checked::ExprId = try c->engine_array_slice(first)
+    let text: String = c.engine_source(header)
+    let ty: checked::Type = c.out.expr(list).type
+    var found: ?RunItems = null
+    if ty != checked::ERR {
+        let named: ?u32 = ty.named_index()
+        if named != null {
+            let row: TypeRow = c.input.types.row(named)
+            let fields: ?checked::ListFields = c.input.types.list_fields(row, false)
+            if fields != null {
+                let elem: ?checked::Type = c.input.types.pointee(
+                    row.fields[usize(fields.items)].type,
+                )
+                if elem != null {
+                    found = RunItems{ item: elem, items: fields.items, count: fields.count }
+                }
+            }
+        }
+    }
+    let invalid: bool = ty != checked::ERR && found == null
+    let map_loop: bool = invalid && (try c->engine_map_of(ty)) != null
+    let go: bool = x.go_range != null
+    if go && x.position == null && (found != null || map_loop || ty == checked::STRING) {
+        x.position = x.item
+        x.item.spelling = c.src->save_spelling(x.item.start, "_")
+    }
+    if invalid && !map_loop {
+        let before: usize = c.diags.items.len()
+        try c->engine_not_iterable(f, x, ty)
+        if go {
+            try c->engine_go_reported(before, f, x)
+        }
+    }
+    let map_backing: checked::Run<EnginePath>
+    if map_loop && x.mut_ == null {
+        map_backing = try c->engine_within_of(x.items)
+    } else {
+        map_backing = checked::Run<EnginePath>{ .. }
+    }
+    var borrowed: bool = false
+    let at: ?u32 = x.mut_
+    let item_text: String = x.item.text(c.src).clone()
+    let list_start: u32 = c.file.arena.expr(list_e).start
+    if at != null && found != null {
+        let off: ?EngineOffAlign = try c->engine_off_align_of(first)
+        if off != null {
+            var start: usize = 0
+            for i, byte in text.bytes() {
+                if byte == '.' {
+                    start = i + 1
+                }
+            }
+            let v: String = try c->engine_fresh_named(text[start..])
+            let where: String = try c->engine_lies(off)
+            c->engine_report(
+                at,
+                "off-alignment",
+                "`${text}` is an array C put off its alignment: ${where}, and its items are aligned to ${off.need}, so a loop can't change them where they lie",
+                "copy it into a `var`, change that, and assign it back: `var ${v} = ${text}`, `for ${item_text} in mut ${v} { … }`, then `${text} = ${v}`",
+            )
+        } else {
+            let how = EngineHow{
+                arrow: false,
+                each: c.out->intern(item_text),
+                callee: c.out->intern("for ${item_text} in mut ${text}"),
+                param: c.out->intern("the list"),
+                short: checked::EMPTY_TEXT,
+                want: checked::ERR,
+                ..
+            }
+            if try c->engine_borrowable(place_e, how, first) {
+                let i: ?u32 = lp.local
+                if i == null {
+                    panic("borrowable list without a local")
+                }
+                var local: EngineLocal = c.rows.locals.rows[usize(i)]
+                local.writes += 1
+                c.rows.locals->put(i, local)
+                try c->engine_changed_place(lp, list_start, "changed by the loop's `mut`")
+                borrowed = true
+            }
+        }
+    }
+    if go && found != null {
+        let over: String
+        if habit_reversed {
+            over = "${c.engine_source(list_e)}.reversed()"
+        } else {
+            over = text.clone()
+        }
+        let source: ?String
+        if reversed {
+            source = c.engine_source(list_e)
+        } else {
+            source = null
+        }
+        try c->engine_go_range(f, x, over, source, true)
+    }
+    let position: ?ast::Name = x.position
+    if chunk != null && !go && position != null {
+        let prefix: String
+        if x.mut_ != null {
+            prefix = "mut "
+        } else {
+            prefix = ""
+        }
+        c->engine_report(
+            position.start,
+            "loop-position",
+            "a loop over `${text}` gives its runs alone, each a slice, with no index",
+            "write `for ${item_text} in ${prefix}${text} {`; to count the runs, add to a counter in the body",
+        )
+    }
+    if reversed && !go && position != null {
+        let run_text: String = c.engine_source(list_e)
+        let fix = "for the index, write `for ${position.text(c.src)} in (0..<${run_text}.len()).reversed() {`; for a pass count, increment a counter in the body"
+        c->engine_report(
+            position.start,
+            "loop-position",
+            "a reversed loop gives items alone, not an index or a pass count",
+            own fix,
+        )
+    }
+    let misnamed: bool = (
+        (reversed && position != null)
+        || (
+            found != null
+            && chunk == null
+            && !reversed
+            && !go
+            && try c->engine_loop_names(f, x, text, EngineLoopNamesKey.ListValue)
+        )
+    )
+    let item_type: checked::Type
+    if found == null {
+        item_type = checked::ERR
+    } else if chunk != null {
+        item_type = try c->engine_slice(found.item)
+    } else {
+        item_type = found.item
+    }
+    let p: EnginePath = try c->engine_path_of(list_e)
+    let lies: checked::Run<EnginePath> = try c->engine_items_within(list_e, p)
+    let other: ?String
+    if position != null && chunk == null {
+        other = position.text(c.src).clone()
+    } else {
+        other = null
+    }
+    let item: ?u32
+    if misnamed || found == null {
+        let names: [2]?ast::Name = [position, x.item]
+        for n in names {
+            if n == null || n.text(c.src) == "_" {
+                continue
+            }
+            let i: u32 = try c->engine_declare(n, checked::ERR, true, EngineDeclareKind.Local)
+            if untyped != null && n.start == x.item.start {
+                let d: ?usize = untyped.diag
+                if d != null {
+                    try c->engine_literal_uses_bind(
+                        i,
+                        EngineLiteral{ diag: d, literal: header, .. },
+                    )
+                }
+            }
+        }
+        item = null
+    } else {
+        item = try c->engine_loop_name(x.item, item_type, text, EngineItemRole.Item, other, lies)
+    }
+    let writable: bool = x.mut_ != null
+    if item != null {
+        var local: EngineLocal = c.rows.locals.rows[usize(item)]
+        local.literal_item = literal
+        if chunk != null || writable {
+            local.each = EngineEachItem{
+                writable: writable,
+                run: chunk != null,
+                list: lp,
+                loop: c.rows.loops.rows.len(),
+                at: list_start,
+                ..
+            }
+            if writable {
+                local.mutable = true
+                local.within = checked::Run<EnginePath>{ .. }
+                var item_path: EnginePath = lp
+                var fields = List<checked::Text>.from(c.out.text_run(lp.fields))
+                fields->push(c.out->intern("[]"))
+                item_path.fields = c.out->add_text_run(fields)
+                local.holds = try c->engine_with_place(lies, item_path)
+                if chunk == null {
+                    local.origin = EnginePlaceOrigin{ path: item_path, exact: true }
+                } else {
+                    local.origin = EnginePlaceOrigin{ path: lp, exact: false }
+                }
+                local.owner_fix = checked::EMPTY_TEXT
+            }
+        }
+        c.rows.locals->put(item, local)
+    }
+    let pos: ?u32
+    if position != null && chunk == null && !misnamed && found != null {
+        pos = try c->engine_loop_name(
+            position,
+            checked::USIZE,
+            text,
+            EngineItemRole.Index,
+            item_text,
+            lies,
+        )
+    } else {
+        pos = null
+    }
+    let parent: ?u32 = p.local
+    if parent != null && found != null {
+        c.rows.frozen->push(
+            EngineFrozen{
+                path: p,
+                list: c.out->intern(text),
+                at: f.start,
+                over: EngineOver.ListValue,
+                read_only_list: !writable,
+                ..
+            },
+        )
+    }
+    let held: checked::Run<EnginePath>
+    if parent == null {
+        held = lies
+    } else if c.rows.locals.rows[usize(parent)].once {
+        held = try c->engine_views_here(parent)
+    } else {
+        held = c.rows.locals.rows[usize(parent)].holds
+    }
+    if !literal && found != null {
+        for j in held.start..<held.end() {
+            let w: EnginePath = c.rows.paths[usize(j)]
+            if w.kind == EngineWithinKind.Place {
+                c.rows.frozen->push(
+                    EngineFrozen{
+                        path: w,
+                        list: c.out->intern(text),
+                        at: f.start,
+                        over: EngineOver.ListValue,
+                        held: true,
+                        read_only_list: !writable,
+                        ..
+                    },
+                )
             }
         }
     }
     try c->engine_exit_loop(br, EngineExitWay.Zero)
-    try c->engine_repeat(f, br, null)
-    return null
+    let changes: usize = c.rows.change_log.len()
+    let repeated: EngineRepeated = try c->engine_repeat(f, br, null)
+    if map_loop {
+        let before: usize = c.diags.items.len()
+        let changed: bool = !writable && try c->engine_map_changed(changes, p, map_backing)
+        try c->engine_map_loop(f, x, ty, changed)
+        if go {
+            try c->engine_go_reported(before, f, x)
+        }
+    }
+    if found == null || (writable && !borrowed) {
+        return null
+    }
+    let checked_list: checked::ExprId = try c->engine_made_at(lp.local, list)
+    return checked::Stmt.Each{
+        each: checked::Each{
+            item: item,
+            list: checked_list,
+            items: found.items,
+            count: found.count,
+            body: repeated.body,
+            chunk: chunk,
+            reversed: reversed,
+            loc: c.engine_loc(loc_at),
+            index: pos,
+            ..
+        },
+    }
 }
 
 // zig: loops.zig:iterate
@@ -986,14 +1377,44 @@ pub fn (c: mut Engine)->engine_items_within(
 
 // zig: loops.zig:loopName
 pub fn (c: mut Engine)->engine_loop_name(
-    _: ast::Name,
-    _: checked::Type,
-    _: String,
-    _: EngineItemRole,
-    _: ?String,
-    _: checked::Run<EnginePath>,
+    name: ast::Name,
+    t: checked::Type,
+    text: String,
+    role: EngineItemRole,
+    other: ?String,
+    lies: checked::Run<EnginePath>,
 ) ?u32!BodyError {
-    return c->unported("zig:loops.zig:loopName")
+    if name.text(c.src) == "_" {
+        return null
+    }
+    let i: u32 = try c->engine_declare(name, t, false, EngineDeclareKind.Local)
+    var local: EngineLocal = c.rows.locals.rows[usize(i)]
+    local.in_header = true
+    local.item = c.out->intern(text)
+    local.role = role
+    if other != null {
+        local.other = c.out->intern(other)
+    } else {
+        local.other = null
+    }
+    let view: bool = c.engine_view_type(t)
+    if view {
+        local.within = lies
+        local.holds = lies
+    }
+    c.rows.locals->put(i, local)
+    if view {
+        let spelling: String = name.text(c.src).clone()
+        let copy: ?String = try c->engine_copy_of(spelling, t)
+        var bound: EngineLocal = c.rows.locals.rows[usize(i)]
+        if copy != null {
+            bound.owner_fix = c.out->intern("let ${spelling}_owned = ${copy}")
+        } else {
+            bound.owner_fix = checked::EMPTY_TEXT
+        }
+        c.rows.locals->put(i, bound)
+    }
+    return i
 }
 
 // zig: loops.zig:literalItemChangeFix
@@ -1003,12 +1424,88 @@ pub fn (c: mut Engine)->engine_literal_item_change_fix(_: EngineLocal, _: bool) 
 
 // zig: loops.zig:loopNames
 pub fn (c: mut Engine)->engine_loop_names(
-    _: ast::For,
-    _: ast::Each,
-    _: String,
-    _: EngineLoopNamesKey,
+    f: ast::For,
+    x: ast::Each,
+    text: String,
+    form: EngineLoopNamesKey,
 ) bool!BodyError {
-    return c->unported("zig:loops.zig:loopNames")
+    let at: u32 = f.start
+    let name: String = x.item.text(c.src).clone()
+    let prefix: String
+    if x.mut_ != null {
+        prefix = "mut "
+    } else {
+        prefix = ""
+    }
+    let first: ?ast::Name = x.position
+    if first == null || (form == EngineLoopNamesKey.Counted && name == "_") {
+        return false
+    }
+    let first_text: String = first.text(c.src).clone()
+    let writable: ?u32 = x.mut_
+    if writable != null && writable < first.start && parser::index_second(first_text, name) {
+        return true
+    }
+    let end: u32 = c.file.arena.expr(x.items).end
+    if parser::is_position_name(name) {
+        let message = "`${name}` names the item here, and reads as the index: in a loop the index comes first, and its item second"
+        if first_text == "_" {
+            let fix: String
+            let note: String
+            if form == EngineLoopNamesKey.ListValue {
+                fix = "for ${name} in 0..<${text}.len()"
+                note = ", for the indices alone"
+            } else {
+                fix = "for ${name}, _ in ${text}"
+                note = ", for the count alone"
+            }
+            try c->engine_report_edit(
+                x.item.start,
+                "loop-order",
+                own message,
+                EngineEdit{ start: at, end: end, text: own fix, note: own note, .. },
+            )
+        } else if parser::is_position_name(first_text) {
+            let fresh: String = try c->engine_fresh_named("x")
+            c->engine_report(
+                x.item.start,
+                "loop-order",
+                own message,
+                "give the item a name that doesn't read as an index, as in `for ${first_text}, ${fresh} in ${text}`: `${first_text}` reads as one too",
+            )
+        } else {
+            try c->engine_report_edit(
+                x.item.start,
+                "loop-order",
+                own message,
+                EngineEdit{
+                    start: at,
+                    end: end,
+                    text: "for ${name}, ${first_text} in ${prefix}${text}",
+                    ..
+                },
+            )
+        }
+        return true
+    }
+    if first_text == "_" {
+        c->engine_report(
+            first.start,
+            "loop-position",
+            "`_` binds no index, so the first name adds nothing",
+            "write `for ${name} in ${prefix}${text}`",
+        )
+        return false
+    }
+    if name == "_" {
+        try c->engine_report_edit(
+            first.start,
+            "index-loop",
+            "`for ${first_text}, _ in ${text}` reads no item, only the index, which a range counts",
+            EngineEdit{ start: at, end: end, text: "for ${first_text} in 0..<${text}.len()", .. },
+        )
+    }
+    return false
 }
 
 // zig: loops.zig:mapChanged
@@ -1194,8 +1691,9 @@ struct EngineEntryUsesKey {
 }
 
 // LoopNames
-struct EngineLoopNamesKey {
-    index: u32,
+enum EngineLoopNamesKey implements std::Equality {
+    ListValue,
+    Counted,
 }
 
 // Repeated

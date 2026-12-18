@@ -1,12 +1,292 @@
+import kova_selfhost::parser
+import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
 
 // zig: short_decl.zig:stmt
 pub fn (c: mut Engine)->engine_short_decl_stmt(
-    _: ast::Local,
-    _: ast::Ref<ast::Go>,
+    l: ast::Local,
+    ref: ast::Ref<ast::Go>,
 ) ?checked::Stmt!BodyError {
-    return c->unported("zig:short_decl.zig:stmt")
+    let go: ast::Go = c.file.arena.go.get(ref)
+    if go.more.len() > 0 && go.check == null {
+        return try c->engine_pair(l, ref)
+    }
+    let value: ?ast::ExprRef = l.value
+    if value == null {
+        panic("short declaration without a value")
+    }
+    var read: ast::Local = l
+    read.go = null
+    let tried: ?ast::GoCheck = go.check
+    var moved: ?ast::GoHeader = go.header
+    var shown: String = c.engine_source(value)
+    var end: u32 = go.at + 2
+    if tried != null {
+        let expr: ast::Expr = c.file.arena.expr(value)
+        read.value = c.file.arena->add_expr(
+            ast::Expr{ start: expr.start, end: expr.end, kind: ast::ExprKind.Try{ value: value } },
+        )
+        shown = "try ${shown}"
+        moved = null
+        end = tried.end
+    }
+    let rest: String
+    if tried != null || moved != null {
+        rest = " = ${shown}"
+    } else {
+        rest = " ="
+    }
+    let note: String
+    if tried == null {
+        note = " in place of `${l.name.text(c.src)} :=`"
+    } else {
+        note = ""
+    }
+    let before: ?EngineBeforeIfResultKey
+    if moved != null {
+        before = c.engine_before_if(moved)
+    } else {
+        before = null
+    }
+    let outer: ?ast::ExprRef = c.ctx.statement.go_try
+    let unfit: ?checked::Type = c.ctx.statement.unfit
+    c.ctx.statement.go_try = null
+    c.ctx.statement.unfit = null
+    if tried != null {
+        c.ctx.statement.go_try = read.value
+    }
+    let result: ?checked::Stmt!BodyError = c->short_decl_scoped(
+        l,
+        ref,
+        read,
+        moved,
+        own before,
+        shown,
+        end,
+        rest,
+        note,
+    )
+    c.ctx.statement.go_try = outer
+    c.ctx.statement.unfit = unfit
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->short_decl_scoped(
+    l: ast::Local,
+    ref: ast::Ref<ast::Go>,
+    read: ast::Local,
+    moved: ?ast::GoHeader,
+    before: own ?EngineBeforeIfResultKey,
+    shown: String,
+    end: u32,
+    rest: String,
+    note: String,
+) ?checked::Stmt!BodyError {
+    let value: ?ast::ExprRef = l.value
+    let rhs: ?ast::ExprRef = read.value
+    if value == null || rhs == null {
+        panic("short declaration without a value")
+    }
+    let name: String = l.name.text(c.src).clone()
+    let go: ast::Go = c.file.arena.go.get(ref)
+    let at: u32 = go.at
+    let tried: ?ast::GoCheck = go.check
+    let err: ?String
+    if tried != null {
+        err = go.more[0].text(c.src).clone()
+    } else {
+        err = null
+    }
+    if name == "_" {
+        let s: ?checked::Stmt = try c->short_decl_read(ast::Stmt.Expr{ value: rhs })
+        let t: ?checked::Type = try c->engine_unfit()
+        if t != null {
+            return try c->engine_words(l, ref, t, false, s)
+        }
+        let message: String
+        var last: u32 = c.file.arena.expr(value).end
+        if err != null {
+            message = try c->engine_pair_message(err)
+            last = end
+        } else {
+            message = "there is no `:=`, and `_` keeps nothing: a call whose value isn't kept is a line of its own"
+        }
+        try c->engine_report_edit(
+            at,
+            "short-decl",
+            own message,
+            EngineEdit{ start: l.start, end: last, text: shown.clone(), fragment: true, .. },
+        )
+        return s
+    }
+    let i: ?u32 = c.engine_find_local(name)
+    if i != null {
+        let target: ast::ExprRef = c.file.arena->add_expr(
+            ast::Expr{
+                start: l.name.start,
+                end: l.name.start + u32(name.len()),
+                kind: ast::ExprKind.Name{ text: l.name.spelling },
+            },
+        )
+        let body: String
+        if c.input.fact_key.test_ && !c.ctx.anon {
+            body = "a test"
+        } else {
+            body = "a function"
+        }
+        let earlier: ?EngineShortDecl = c.rows.locals.rows[usize(i)].short_decl
+        if moved != null && (earlier == null || !earlier.header) {
+            let want: ?checked::Type
+            if parser::needs_context(value, c.file.arena) {
+                want = checked::ERR
+            } else {
+                want = null
+            }
+            try c->engine_expr_any(value, want)
+            let fresh: String = try c->engine_fresh_named(name)
+            if before == null {
+                panic("missing short declaration header")
+            }
+            let words: ?String = before.words
+            let where: String
+            if words != null {
+                where = words.clone()
+            } else {
+                var start: usize = 0
+                for start < before.note.len() && before.note[start] == ' ' {
+                    start += 1
+                }
+                where = before.note[start..].clone()
+            }
+            let article: String
+            let word: String
+            let replacement: String
+            if moved.match_ {
+                article = "a"
+                word = "`switch`"
+                replacement = "`match`"
+            } else {
+                article = "an"
+                word = "`if`"
+                replacement = "`if`"
+            }
+            let line: u32 = c.rows.locals.rows[usize(i)].line
+            c->engine_report(
+                at,
+                "short-decl",
+                "there is no `:=`, and `${name}` is declared already, on line ${line}: Go's `${name}` in the header of ${article} ${word} is a second one, for the ${word} only, and a name means one thing throughout ${body}",
+                "declare it under another name, as `let ${fresh} = ${shown}`, ${where}; and write `${fresh}` for `${name}` in the ${replacement}",
+            )
+            return null
+        }
+        let s: ?checked::Stmt = try c->short_decl_read(
+            ast::Stmt.Assign{
+                value: ast::Assign{ target: target, op: null, op_start: at, value: rhs, .. },
+            },
+        )
+        let t: ?checked::Type = try c->engine_unfit()
+        if t != null {
+            return try c->engine_words(l, ref, t, true, s)
+        }
+        let line: u32 = c.rows.locals.rows[usize(i)].line
+        let message = "there is no `:=`, and `${name}` is declared already, on line ${line}: a name means one thing throughout ${body}, so this changes it"
+        let second = "; for a second value beside it, declare it under another name"
+        var edit = EngineEdit{
+            start: l.start,
+            end: end,
+            text: "${name}${rest}",
+            lead: "to change it, write ",
+            note: "${note}${second}",
+            fragment: true,
+            ..
+        }
+        if before != null {
+            let words: ?String = before.words
+            if words != null {
+                c->engine_report(
+                    at,
+                    "short-decl",
+                    own message,
+                    "to change it, write `${edit.text}` ${words}${second}",
+                )
+                return s
+            }
+            edit.start = before.start
+            edit.end = before.end
+            edit.also = own before.also
+            edit.note = "${before.note}${second}"
+        }
+        try c->engine_report_edit(at, "short-decl", own message, own edit)
+        return s
+    }
+    let s: ?checked::Stmt = try c->short_decl_read(ast::Stmt.Local{ value: read })
+    let t: ?checked::Type = try c->engine_unfit()
+    if t != null {
+        return try c->engine_words(l, ref, t, false, s)
+    }
+    let slot: ?u32 = c.engine_find_local(name)
+    if slot != null && c.rows.locals.rows[usize(slot)].start == l.name.start {
+        let spelling: ?EngineSpelling
+        if tried == null {
+            spelling = try c->engine_written_type(read)
+        } else {
+            spelling = null
+        }
+        var pending = EngineShortDecl{
+            at: at,
+            end: end,
+            rest: checked::EMPTY_TEXT,
+            header: moved != null,
+            ..
+        }
+        if spelling != null {
+            pending.rest = c.out->intern(": ${spelling.text}${rest}")
+            var imports = List<checked::Text>.new()
+            for module in spelling.imports {
+                imports->push(c.out->intern(module))
+            }
+            pending.imports = c.out->add_text_run(imports)
+        } else {
+            pending.rest = c.out->intern(rest)
+        }
+        if before != null {
+            pending.start = before.start
+            pending.end = before.end
+            pending.note = c.out->intern(before.note)
+            pending.also = checked::Run<diag::Piece>{
+                start: u32(c.rows.pieces.len()),
+                count: u32(before.also.len()),
+            }
+            c.rows.pieces->append(own before.also)
+            let words: ?String = before.words
+            if words != null {
+                pending.words = c.out->intern(words)
+            }
+        } else {
+            pending.note = c.out->intern(note)
+        }
+        if moved != null {
+            pending.match_ = moved.match_
+        }
+        if err != null {
+            pending.err = c.out->intern(err)
+        }
+        var local: EngineLocal = c.rows.locals.rows[usize(slot)]
+        local.short_decl = pending
+        c.rows.locals->put(slot, local)
+    }
+    return s
+}
+
+fn (c: mut Engine)->short_decl_read(s: own ast::Stmt) ?checked::Stmt!BodyError {
+    var stmts = List<ast::Stmt>.new()
+    stmts->push(own s)
+    let run: ast::Stmts = c.file.arena->add_stmts(own stmts)
+    return try c->engine_stmt(ast::Ref<ast::Stmt>{ index: run.start })
 }
 
 // zig: short_decl.zig:report
@@ -15,8 +295,55 @@ pub fn (c: mut Engine)->engine_short_decl_report(_: EngineLocal) !BodyError {
 }
 
 // zig: short_decl.zig:beforeIf
-pub fn (c: mut Engine)->engine_before_if(_: ast::GoHeader) EngineBeforeIfResultKey!BodyError {
-    return c->unported("zig:short_decl.zig:beforeIf")
+pub fn (c: Engine).engine_before_if(h: ast::GoHeader) EngineBeforeIfResultKey {
+    let line: u32 = c.src.line_span(h.at)[0]
+    let indent: String = c.src.text[usize(line)..<usize(h.at)]
+    var aligned: bool = h.first
+    for byte in indent.bytes() {
+        if byte != ' ' && byte != '\t' {
+            aligned = false
+            break
+        }
+    }
+    var also = List<diag::Piece>.new()
+    if !aligned {
+        let words: String
+        if h.match_ {
+            words = "on a line of its own before the `switch`, and write `match` and the value alone"
+        } else if h.first {
+            words = "on a line of its own before the `if`, and remove it and the `;` from the condition"
+        } else {
+            words = "inside the `else`, on a line of its own: write `} else {`, the declaration and the `if` without it, and close the `else` after the `if`'s `}`"
+        }
+        return EngineBeforeIfResultKey{
+            start: h.at,
+            end: h.at,
+            note: "",
+            also: own also,
+            words: own words,
+        }
+    }
+    let word: String
+    let keyword: String
+    let note: String
+    if h.match_ {
+        word = "switch"
+        keyword = "match"
+        note = " on a line of its own before the `match`, which takes the value alone"
+    } else {
+        word = "if"
+        keyword = "if"
+        note = " on a line of its own before the `if`, and remove it and the `;` from the condition"
+    }
+    let end: u32 = h.at + u32(word.len())
+    also->push(diag::Piece{ start: end, end: h.after, text: "\n${indent}${keyword} ", .. })
+    return EngineBeforeIfResultKey{
+        start: h.at,
+        end: end,
+        note: own note,
+        also: own also,
+        words: null,
+    }
 }
 
 // zig: short_decl.zig:pairMessage
@@ -72,5 +399,9 @@ pub fn (c: mut Engine)->engine_snake(_: String) String!BodyError {
 
 // struct { start: u32, end: u32, note: []const u8, also: []const diag.Piece, words: ?[]const u8 }
 struct EngineBeforeIfResultKey {
-    index: u32,
+    start: u32,
+    end: u32,
+    note: String,
+    also: List<diag::Piece>,
+    words: ?String,
 }
