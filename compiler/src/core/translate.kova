@@ -91,7 +91,6 @@ pub enum Form implements std::Equality {
     Layout,
     // A result the caller passes a home for.
     ResultHome,
-    TryReturnTail,
     // A small home that Plan passes in lanes.
     Transport,
     Statement,
@@ -134,7 +133,6 @@ pub fn (f: Form).text() String {
     match f {
         Form.Aggregate => return "a record shape not lowered here"
         Form.Layout => return "a value of a type with no layout here"
-        Form.TryReturnTail => return "zig:translate.zig:tryReturnTail"
         Form.ResultHome => return "a result returned through the caller's home"
         Form.Transport => return "a home passed in lanes"
         Form.Statement => return "zig:translate.zig:statement"
@@ -182,6 +180,8 @@ struct Lowered {
 
 // A binding's home and what it holds.
 struct Cell {
+    // The success payload of a call already made into the result home.
+    placed: bool = false,
     home: ?ValueId = null,
     // Null until the binding's declaration chooses its home.
     address: ?ValueId = null,
@@ -256,6 +256,9 @@ struct LoopTarget {
 }
 
 enum Output {
+    TryBinding {
+        binding: u32,
+    },
     Return,
     Install {
         binding: u32,
@@ -302,6 +305,7 @@ enum LowerFrame {
     },
     PointerRetype {
         occurrence: checked::OccId,
+        dest: checked::ValueType,
     },
     TextOutput {
         turn: TextTurn,
@@ -599,7 +603,8 @@ enum LowerFrame {
     },
     RunView {
         occurrence: checked::OccId,
-        run: RunLayout,
+        child: checked::OccId,
+        own_items: ?RunLayout,
     },
     Erase {
         turn: EraseTurn,
@@ -1009,6 +1014,7 @@ fn (w: mut BodyLowering)->turn(
                 // Unreachable: no code, and its occurrences are passed over.
                 return null
             }
+            w.drop_site = statement_drop_site(b, stmt)
             if (
                 plan.builds_tagged_home()
                 && try w.try_return_tail(
@@ -1021,9 +1027,26 @@ fn (w: mut BodyLowering)->turn(
                     targets,
                 )
             ) {
-                return Form.TryReturnTail.unsupported()
+                // zig: translate.zig:tryBinding
+                match stmt {
+                    checked::Stmt.Local => {
+                        let init: ?checked::ExprId = stmt.value
+                        if init == null {
+                            return LowerFault.BadFacts
+                        }
+                        w.frames->push(
+                            LowerFrame.Deliver{
+                                site: at,
+                                output: Output.TryBinding{ binding: stmt.local },
+                                at: null,
+                            },
+                        )
+                        w.frames->push(LowerFrame.Expr{ expr: init, place: false })
+                        return null
+                    }
+                    _ => return LowerFault.BadFacts
+                }
             }
-            w.drop_site = statement_drop_site(b, stmt)
             try w->statement(m, body, mut cursor, at, stmt, plan, targets)
         }
         LowerFrame.Block => {
@@ -1180,15 +1203,9 @@ fn (w: mut BodyLowering)->resume(
             w->end_panic(b, frame.loc, PanicReason.Dynamic{ address: address })
         }
         LowerFrame.PointerRetype => {
-            let pointer: ValueId = try w->lane_of(Lane.Ptr, v)
-            return try w->finish_expression(
-                m,
-                body,
-                mut cursor,
-                frame.occurrence,
-                plan,
-                Repr.Lane{ value: pointer },
-            )
+            let pointer: ValueId = try w->c_pointer_lane(v)
+            let result: Repr = try w->from_c_pointer(m, frame.dest, pointer)
+            return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, result)
         }
         LowerFrame.Result => return try w->finish_result(m, body, mut cursor, plan, frame.turn, v)
         LowerFrame.GroupCap => {
@@ -1550,7 +1567,16 @@ fn (w: mut BodyLowering)->resume(
         }
         LowerFrame.RunSlice => return try w->slice_turn(m, body, mut cursor, plan, frame.turn, v)
         LowerFrame.RunView => {
-            return try w->run_view(m, body, mut cursor, plan, frame.occurrence, frame.run, v)
+            return try w->run_view(
+                m,
+                body,
+                mut cursor,
+                plan,
+                frame.occurrence,
+                frame.child,
+                frame.own_items,
+                v,
+            )
         }
         LowerFrame.ArrayFill => {
             return try w->array_fill(m, body, mut cursor, plan, frame.occurrence, v, frame.loc)
@@ -2025,16 +2051,8 @@ fn (w: mut BodyLowering)->expression(
                 checked::ExprKind.AsSlice => operand = kind.operand
                 _ => return LowerFault.BadFacts
             }
-            let input: checked::ValueRow = try value_of(
-                b,
-                body,
-                checked::OccId{ index: cursor.next },
-            )
-            let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
-            if run == null {
-                return Form.Array.unsupported()
-            }
-            w.frames->push(LowerFrame.RunView{ occurrence: at, run: run })
+            let child = checked::OccId{ index: cursor.next }
+            w.frames->push(LowerFrame.RunView{ occurrence: at, child: child, own_items: null })
             w.frames->push(LowerFrame.Expr{ expr: operand, place: false })
             return null
         }
@@ -2048,19 +2066,20 @@ fn (w: mut BodyLowering)->expression(
             if fact.mode != checked::Mode.ItemRun || run == null {
                 return Form.CallOperand.unsupported()
             }
-            w.frames->push(LowerFrame.RunView{ occurrence: at, run: run })
+            w.frames->push(
+                LowerFrame.RunView{
+                    occurrence: at,
+                    child: checked::OccId{ index: cursor.next },
+                    own_items: run,
+                },
+            )
             w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
             return null
         }
         checked::ExprKind.ArraySlice => {
             let child = checked::OccId{ index: cursor.next }
-            let input: checked::ValueRow = try value_of(b, body, child)
-            let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
-            if run == null || run.inline_count == null {
-                return Form.Array.unsupported()
-            }
             let in_place: bool = try w->run_place(m, body, child)
-            w.frames->push(LowerFrame.RunView{ occurrence: at, run: run })
+            w.frames->push(LowerFrame.RunView{ occurrence: at, child: child, own_items: null })
             w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: in_place })
             return null
         }
@@ -2143,9 +2162,11 @@ fn (w: mut BodyLowering)->expression(
         }
         _ => {}
     }
-    let lane: ?Lane = scalar_lane(fact.source)
-    if lane == null || (fact.mode != checked::Mode.Value && fact.mode != checked::Mode.Copy) {
-        return Form.Layout.unsupported()
+    // zig: translate.zig:exprWithOutput
+    let lane: Lane
+    match layout {
+        Layout.Lane => lane = layout.lane
+        null, _ => return Form.Layout.unsupported()
     }
     let value: ValueId
     match node.kind {

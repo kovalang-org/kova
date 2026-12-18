@@ -1,0 +1,105 @@
+//! Reject NaN before a heap acquires one item or a run of items.
+
+import kova_selfhost::checked
+
+pub struct HeapCheck {
+    // A single float travels in its lane; a slice needs its descriptor layout.
+    run: ?RunLayout,
+}
+
+// zig: plan.zig:discover
+fn (p: mut Plan)->heap_entry(m: checked::Module, e: u32, f: checked::Function) !PlanFault {
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if at != null && f.params == 1 && f.ret == null {
+        let rows: checked::FactRows = m.bodies.fact_rows()
+        let facts: checked::Facts = rows.facts(at)
+        let template: checked::Template = rows.template(facts.template)
+        let id = checked::BindingId{ index: template.signature.formals.start }
+        let ty: checked::ValueType = binding_type(rows, facts, id)
+        let single: bool = m.text(f.name) == "check_nan_item".bytes()
+        let recipe: ?HeapCheck = try p.heap_recipe(m, single, ty)
+        p.entries[usize(e)].heap = recipe
+        if recipe != null && try p->declared_entry(m, e, facts, template, checked::VOID, false) {
+            return
+        }
+    }
+    p->gap_entry(p.entries[usize(e)].function, GapReason.HeapCheckSignature)
+}
+
+// zig: heap_check.zig:Recipe.from
+fn (p: Plan).heap_recipe(
+    m: checked::Module,
+    single: bool,
+    ty: checked::ValueType,
+) ?HeapCheck!PlanFault {
+    if single {
+        let lane: ?Lane = try p.entry_lane(m, ty)
+        if lane != null && lane.is_float() {
+            return HeapCheck{ run: null }
+        }
+    } else {
+        let run: ?RunLayout = try p.run_layout(m, ty)
+        if run != null && run.stride != null && run.item.source.is_float() {
+            match try p.value_shape(m, ty) {
+                ValueShape.Slice => return HeapCheck{ run: run }
+                _ => {}
+            }
+        }
+    }
+    return null
+}
+
+// zig: heap_check.zig:Recipe.body
+pub fn (w: mut BodyLowering)->lower_heap(
+    recipe: HeapCheck,
+    inputs: []Lane,
+    sanitizer: u8,
+) !LowerFault {
+    w->clear_job()
+    w.graph->start(inputs)
+    w.graph.sanitizer = sanitizer_from_tag(sanitizer)
+    let input: ValueId = entry_input(0)
+    let run: ?RunLayout = recipe.run
+    if run == null {
+        w->check_nan(input)
+    } else {
+        let lane: ?Lane = scalar_lane(run.item.source)
+        let stride: ?u32 = run.stride
+        if stride == null || lane == null {
+            return LowerFault.BadPlan
+        }
+        let items: ValueId = w->run_items(run, input)
+        let count: ValueId = w->run_count(run, input)
+        let one: ValueId = w.graph->constant(WORD, 1)
+        let head: BlockId = w.graph->block([WORD])
+        let work: BlockId = w.graph->block([])
+        let done: BlockId = w.graph->block([])
+        w->jump_with(head, w.graph->constant(WORD, 0))
+        w.graph->begin(head)
+        let i = ValueId{ index: w.graph.basic(head).params.start }
+        let more: ValueId = w.graph->compare(Comparison.Lt, i, count)
+        w.graph->end(Term.Branch{ cond: more, yes: work, no: done })
+        w.graph->begin(work)
+        let at: ValueId = w->offset_item(items, i, stride)
+        w->check_nan(w->read(lane, at))
+        w->jump_with(head, w->arithmetic(WORD, Arithmetic.Add, [i, one]))
+        w.graph->begin(done)
+    }
+    try w->finish_recipe(Signature{ inputs: u32(inputs.len()), result: null }, null)
+}
+
+// zig: heap_check.zig:check
+fn (w: mut BodyLowering)->check_nan(value: ValueId) {
+    let valid: ValueId = w.graph->compare(Comparison.Eq, value, value)
+    let pass: BlockId = w.graph->block([])
+    let fail: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: valid, yes: pass, no: fail })
+    w.graph->begin(fail)
+    let file: Run<u8> = w.payloads->add_data([])
+    let at: SiteId = w.payloads->add_site(
+        Site{ file: file, line: 0, col: 0, inherited: true, untraced: false, relayed: false },
+    )
+    let reason = PanicReason.Message{ text: w.payloads->add_data("a heap cannot hold NaN") }
+    w.graph->end(Term.Panic{ payload: w.payloads->add_panic(PanicRow{ site: at, reason: reason }) })
+    w.graph->begin(pass)
+}

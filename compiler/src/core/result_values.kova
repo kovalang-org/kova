@@ -91,6 +91,7 @@ struct ResultTurn {
     loc: ?checked::Loc = null,
     output: ?ValueId = null,
     payload: ?ValueId = null,
+    placed: ?ValueId = null,
     child: ?checked::OccId = null,
 }
 
@@ -259,6 +260,25 @@ fn (w: mut BodyLowering)->result_turn(
             Layout.Object => {
                 turn.payload = w->result_arm_address(target, failed)
                 turn.child = id
+                if !failed {
+                    let arm: checked::ExprKind = b.expr(operand).kind
+                    let local: ?u32
+                    match arm {
+                        checked::ExprKind.Local => local = try binding_of(m, body, input)
+                        checked::ExprKind.Moved => local = arm.local
+                        _ => local = null
+                    }
+                    if local != null {
+                        let cell: Cell = w.cells[usize(local)]
+                        if (
+                            cell.placed
+                            && cell.stored.source == input.source
+                            && cell.stored.mode == input.mode
+                        ) {
+                            turn.placed = cell.address
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -385,6 +405,11 @@ fn (w: mut BodyLowering)->finish_result(
     if turn.output != null && value.address() == turn.output {
         return try w->finish_expression(m, body, mut cursor, turn.occurrence, plan, value)
     }
+    let target: ?ValueId = turn.output
+    if target != null && turn.placed != null && value.address() == turn.placed {
+        let whole: Repr = result_object(target)
+        return try w->finish_expression(m, body, mut cursor, turn.occurrence, plan, whole)
+    }
     let trace: ?ValueId
     if plan.trace && turn.failed {
         trace = try w->failure_trace(m.bodies, plan, turn)
@@ -509,6 +534,7 @@ fn (w: mut BodyLowering)->pack_result_word(
 }
 
 struct TryTurn {
+    binding: ?u32 = null,
     occurrence: checked::OccId,
     operand: checked::OccId,
     input: checked::ValueType,
@@ -553,6 +579,7 @@ fn (w: mut BodyLowering)->try_start(
     }
     var output: ?ValueId = null
     var cleanup: ?checked::Loc = null
+    var binding: ?u32 = null
     if w.frames.len() != 0 {
         let next_frame: LowerFrame = w.frames.top()
         match next_frame {
@@ -561,6 +588,13 @@ fn (w: mut BodyLowering)->try_start(
                 // the statement's drop site. Nested expressions may not
                 // substitute their own site for the enclosing statement's.
                 cleanup = next_frame.at ?? loc
+                match next_frame.output {
+                    Output.TryBinding => {
+                        binding = next_frame.output.binding
+                        output = w.result_output()
+                    }
+                    _ => {}
+                }
             }
             LowerFrame.Result => {
                 if (
@@ -580,6 +614,7 @@ fn (w: mut BodyLowering)->try_start(
     w.frames->push(
         LowerFrame.Try{
             turn: TryTurn{
+                binding: binding,
                 occurrence: at,
                 operand: child_id,
                 input: input,
@@ -659,7 +694,9 @@ fn (w: mut BodyLowering)->try_finish(
     turn: TryTurn,
     value: Repr,
 ) Repr!LowerFault {
-    if turn.output != null && value.address() == turn.output {
+    let forwarded: bool = turn.output != null && value.address() == turn.output
+    let binding: ?u32 = turn.binding
+    if forwarded && binding == null {
         try w->actions(m, body, turn.occurrence, checked::PointRole.FailedTry, plan, turn.cleanup)
         return try w->finish_expression(m, body, mut cursor, turn.occurrence, plan, value)
     }
@@ -675,6 +712,20 @@ fn (w: mut BodyLowering)->try_finish(
     let good: BlockId = w.graph->block([])
     w.graph->end(Term.Branch{ cond: failed, yes: bad, no: good })
     w.graph->begin(bad)
+    // zig: translate.zig:tryResult
+    if forwarded && binding != null {
+        // The callee has installed the exact error. Only the success edge
+        // lends the payload to the binding for its final field updates.
+        try w->actions(m, body, turn.occurrence, checked::PointRole.FailedTry, plan, turn.cleanup)
+        w->finish_return(null)
+        w.graph->begin(good)
+        let payload: ValueId = w->result_arm_address(home, false)
+        w.chosen->push(binding)
+        w.cells[usize(binding)].address = payload
+        w.cells[usize(binding)].placed = true
+        let result: Repr = result_object(payload)
+        return try w->finish_expression(m, body, mut cursor, turn.occurrence, plan, result)
+    }
     let error: Repr = try w->read_result_arm(m, plan, result_leaf(turn.input, true), home, true)
     let trace: ?ValueId
     if plan.trace {
