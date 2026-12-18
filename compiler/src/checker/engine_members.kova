@@ -275,14 +275,129 @@ pub fn (c: mut Engine)->engine_members_value_call(
 
 // zig: members.zig:attached
 pub fn (c: mut Engine)->engine_attached(
-    _: ast::ExprRef,
-    _: u32,
-    _: ast::ExprRef,
-    _: ast::Name,
-    _: ast::Run<ast::ExprRef>,
-    _: bool,
+    e: ast::ExprRef,
+    s: u32,
+    object: ast::ExprRef,
+    word: ast::Name,
+    args: ast::Run<ast::ExprRef>,
+    on_type: bool,
 ) ?u32!BodyError {
-    return c->unported("zig:members.zig:attached")
+    let name: String = word.text(c.src).clone()
+    let habit = EngineHabitMethod{
+        e: e,
+        s: s,
+        object: object,
+        name: word,
+        args: args,
+        on_type: on_type,
+    }
+    let i: ?u32 = try c->engine_find_attached(s, name)
+    if i != null {
+        let sig: EngineSignature = try c->engine_signature_at(i)
+        if on_type {
+            let cap: ?EngineCapability = try c->engine_internal_capability_method(sig)
+            if cap != null {
+                for j in 0..<args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+                    try c->engine_arg_alone(a)
+                }
+                let written = "${c.engine_source(object)}.${name}"
+                try c->engine_report_internal_capability_method(word.start, written, name, cap)
+                return null
+            }
+        }
+        if !try c->engine_reaches(sig) && try c->engine_method(habit) {
+            return null
+        }
+        return i
+    }
+    if try c->engine_required_of_type(s, object, word, on_type) {
+        return null
+    }
+    if c.input.types.row(s).param {
+        if c.input.types.row(s).constraints.len() > 0 {
+            let names: checked::Run<EngineNameOnlyKey> = try c->engine_constraint_names(
+                checked::Type.of_named(s),
+            )
+            let list: String = try c->engine_constraint_list(names)
+            let ty: String = try c.engine_type_named_text(s)
+            let message = "`${c.engine_source(object)}` is ${diag::an(ty)}, and the functions of `${ty}` are those its constraints grant, ${list}: none is `${name}`"
+            let fix: String = try c->engine_attached_list(s, name, on_type)
+            c->engine_report(word.start, "unknown-function", own message, own fix)
+            return null
+        }
+        let ty: String = try c.engine_type_named_text(s)
+        let what: String
+        let prefix: String
+        if on_type {
+            what = "`${ty}`"
+            prefix = "fn Self."
+        } else {
+            what = "`${c.engine_source(object)}` is ${diag::an(ty)}, and `${ty}`"
+            prefix = "fn (x: Self)."
+        }
+        c->engine_report(
+            word.start,
+            "type-parameter",
+            "${what} is a type parameter, which has no functions: a body can move or drop a value of it, and needs `std::Clone` to copy it",
+            "constrain `${ty}` by an interface that has `${name}`, as in `${ty}: Shape` with `interface Shape { ${prefix}${name}(…) … }`; or call `${name}` where the type is known, in the caller, and pass the result in",
+        )
+        return null
+    }
+    if try c->engine_method(habit) {
+        return null
+    }
+    let field: ?usize = c.input.types.row(s).engine_member_index(name)
+    if field != null && (!try c->engine_hidden(s) || c.input.types.row(s).fields[field].public) {
+        let ty: String = try c.engine_type_named_text(s)
+        let fix: String
+        if on_type {
+            fix = "a type has no field values: read it from ${diag::an(ty)}, as in `p.${name}`"
+        } else {
+            fix = "read it without parentheses: `${c.engine_source(object)}.${name}`"
+        }
+        c->engine_report(
+            word.start,
+            "not-a-function",
+            "`${name}` is a field of `${ty}`, not a function",
+            own fix,
+        )
+        return null
+    }
+    if !on_type && try c->engine_twins_habit(e, s, name) {
+        return null
+    }
+    let ty: String = try c.engine_type_named_text(s)
+    if name == "hash" && !on_type && !c.input.types.row(s).src.in_std() {
+        let fix: String = try c->engine_member_hash_fix(checked::Type.of_named(s))
+        c->engine_report(
+            word.start,
+            "unknown-function",
+            "`${ty}` has no function `hash`: it doesn't implement `std::Hash`",
+            own fix,
+        )
+        return null
+    }
+    let fix: String = try c->engine_attached_list(s, name, on_type)
+    c->engine_report(word.start, "unknown-function", "`${ty}` has no function `${name}`", own fix)
+    return null
+}
+
+fn (info: TypeRow).engine_member_index(name: String) ?usize {
+    for i, field in info.fields {
+        if field.name == name {
+            return i
+        }
+    }
+    return null
+}
+
+fn (c: mut Engine)->engine_constraint_list(_: checked::Run<EngineNameOnlyKey>) String!BodyError {
+    return c->unported("zig:written_types.zig:writeNames")
+}
+
+fn (c: mut Engine)->engine_member_hash_fix(_: checked::Type) String!BodyError {
+    return c->unported("zig:interfaces.zig:hashFix")
 }
 
 // zig: members.zig:requiredOfType
@@ -461,10 +576,432 @@ pub fn (c: mut Engine)->engine_field_read(e: ast::ExprRef) checked::ExprId!BodyE
 
 // zig: members.zig:fieldReadIn
 pub fn (c: mut Engine)->engine_field_read_in(
-    _: ast::ExprRef,
-    _: mut bool,
+    e: ast::ExprRef,
+    through_pointer: mut bool,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:fieldReadIn")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let f: ast::ExprKind = node.kind
+    let base: ast::ExprRef
+    let word: ast::Name
+    let plain: bool
+    match f {
+        ast::ExprKind.Field => {
+            base = f.object
+            word = f.name
+            plain = !f.colons && f.arrow == null
+        }
+        _ => panic("expected field read")
+    }
+    let object: ast::ExprRef = base.strip_parens(c.file.arena)
+    let primitive: ?checked::Type = try c->engine_primitive_named(object)
+    let constant: ?checked::ExprId = try c->engine_type_constant_of(e, primitive)
+    if constant != null {
+        return constant
+    }
+    let name: String = word.text(c.src).clone()
+    let kind: ast::ExprKind = c.file.arena.expr(object).kind
+    let ident: ?String
+    match kind {
+        ast::ExprKind.Name => ident = c.src.spelling(kind.text).clone()
+        _ => ident = null
+    }
+    if (
+        ident != null
+        && c.engine_find_local(ident) == null
+        && (try c.engine_find_const(ident)) == null
+        && !try c->engine_written_types_names_type(ident)
+    ) {
+        if try c->engine_habits_utf8_constant(e, ident, name) {
+            return c->engine_err_expr()
+        }
+        if try c->engine_castagnoli_habit(e, ident, name) {
+            return c->engine_err_expr()
+        }
+        let exact: bool = ident == "math" && name == "PI"
+        if !exact && try c->engine_constant_habit(node.start, node.end, node.start, ident, name) {
+            return c->engine_err_expr()
+        }
+    }
+    let builtin_string: bool = (
+        ident == "String" && !try c->engine_written_types_names_type("String")
+    )
+    let builtin: ?checked::Type
+    if builtin_string {
+        builtin = checked::STRING
+    } else {
+        builtin = primitive
+    }
+    if plain && builtin != null {
+        let i: ?u32 = try c->engine_std_on_builtin(builtin, name)
+        if i != null {
+            let sig: EngineSignature = try c->engine_signature_at(i)
+            return try c->engine_func_value(e, sig, builtin)
+        }
+    }
+    if (
+        builtin != null
+        && (
+            (
+                builtin_string
+                && (
+                    name == "from"
+                    || name == "over"
+                    || name == "len"
+                    || name == "bytes"
+                    || name == "clone"
+                )
+            )
+            || (builtin.is_lanes() && (try c->engine_find_builtin(builtin, name)) != null)
+        )
+    ) {
+        let written: String = c.engine_source(e)
+        c->engine_report(
+            word.start,
+            "not-built",
+            "`${written}` as a value is not built yet: the compiler provides it for calls only",
+            "declare a function that calls it, and pass that one",
+        )
+        return c->engine_err_expr()
+    }
+    if primitive != null && primitive.is_number() {
+        let t: checked::Type = primitive
+        let parse: bool = name == "parse"
+        let radix: bool = (
+            t.is_int() && !t.is_signed() && (name == "parse_hex" || name == "parse_octal")
+        )
+        let wrap: bool = name == "wrap"
+        let conversion: bool = name == "checked" && (t.is_int() || t == checked::TYPE_F32)
+        if parse || radix || conversion || (wrap && t.is_int()) {
+            let written: String = c.engine_source(e)
+            let arg: String
+            let what: String
+            if parse || radix {
+                arg = "text"
+                what = "the text a `String`"
+            } else {
+                arg = "n"
+                if wrap {
+                    what = "the integer to convert"
+                } else {
+                    what = "the number to convert"
+                }
+            }
+            c->engine_report(
+                node.start,
+                "not-a-value",
+                "`${written}` is a function of the type, which is called",
+                "call it, as in `${written}(${arg})`, with ${what}",
+            )
+            return c->engine_err_expr()
+        }
+        let to: bool = name == "to_bits"
+        if t.is_float() && (to || name == "from_bits") {
+            let written: String = c.engine_source(e)
+            let x: String
+            let ty: String
+            let verb: String
+            if to {
+                x = "x"
+                ty = c.engine_tn(t)
+                verb = "gives"
+            } else {
+                x = "n"
+                let pair: ?checked::Type = t.bits_pair()
+                if pair == null {
+                    panic("expected float bits type")
+                }
+                ty = c.engine_tn(pair)
+                verb = "takes"
+            }
+            c->engine_report(
+                node.start,
+                "not-a-value",
+                "`${written}` is a function of the type, which is called",
+                "call it, as in `${written}(${x})`, with `${x}` the `${ty}` whose bits it ${verb}",
+            )
+            return c->engine_err_expr()
+        }
+        if name == "bits" {
+            let pair: ?checked::Type = t.bits_pair()
+            if pair != null {
+                let float: String
+                let call: String
+                let arg: String
+                if t.is_float() {
+                    float = c.engine_tn(t)
+                    call = "${float}.from_bits(n)"
+                    arg = "n"
+                } else {
+                    float = c.engine_tn(pair)
+                    call = "${float}.to_bits(x)"
+                    arg = "x"
+                }
+                let written: String = c.engine_source(object)
+                let fix = "call `${call}`, with `${arg}` ${diag::an(c.engine_tn(pair))}"
+                c->engine_report(
+                    word.start,
+                    "unknown-function",
+                    "`${written}` has no `bits`: a float's bits are read and made on its type, as `${float}.to_bits(x)` and `${float}.from_bits(n)`",
+                    own fix,
+                )
+                return c->engine_err_expr()
+            }
+        }
+        if t.is_int() && name == "BITS" {
+            let width = "${t.bits()}"
+            let message = "`${c.engine_source(object)}` has no constant `BITS`: its width is the number `${width}`"
+            try c->engine_report_edit(
+                word.start,
+                "type-constant",
+                own message,
+                EngineEdit.of(node, own width),
+            )
+            return c->engine_err_expr()
+        }
+    }
+    let ty: ?checked::Type = try c->engine_type_named(object)
+    if ty != null {
+        if ty == checked::ERR {
+            return c->engine_err_expr()
+        }
+        if ty == checked::STRING && plain {
+            let i: ?u32 = try c->engine_std_on_builtin(ty, name)
+            if i != null {
+                let sig: EngineSignature = try c->engine_signature_at(i)
+                return try c->engine_func_value(e, sig, ty)
+            }
+        }
+        let at: u32 = c.file.arena.expr(object).start
+        let s: ?u32 = ty.named_index()
+        if s == null {
+            let message = "`${c.engine_tn(ty)}` is a type, and it has no `${name}` member"
+            c->engine_report(
+                at,
+                "not-a-value",
+                own message,
+                "use a value of the type, or write the name of a member it has",
+            )
+            return c->engine_err_expr()
+        }
+        let v: ?u32 = c.input.types.row(s).record_variant(name)
+        if v != null {
+            let variants: ?List<Variant> = c.input.types.row(s).variants
+            if variants == null {
+                panic("expected enum variant")
+            }
+            if variants[usize(v)].fields.len() == 0 {
+                return c->engine_new(
+                    checked::Type.of_named(s),
+                    checked::ExprKind.Variant{
+                        index: v,
+                        fields: checked::ExprRun{ .. },
+                        loc: null,
+                        borrowed: false,
+                    },
+                )
+            }
+            let r = EngineRecordKey{ index: s, variant: v }
+            let named: String = try c->engine_record_named(r)
+            let literal: String = try c->engine_literal_of(r)
+            c->engine_report(
+                at,
+                "variant-fields",
+                "`${named}` has fields, so a value of it is a literal that gives each one",
+                "write `${literal}`",
+            )
+            return c->engine_err_expr()
+        }
+        let i: ?u32 = try c->engine_find_attached(s, name)
+        if i != null {
+            let sig: EngineSignature = try c->engine_signature_at(i)
+            return try c->engine_func_value(e, sig, ty)
+        } else if try c->engine_required_of_type(s, object, word, true) {
+            return c->engine_err_expr()
+        } else if try c->engine_geometry_field(s, e, true) {
+            return c->engine_err_expr()
+        } else if c.input.types.row(s).variants != null {
+            try c->engine_variant_of(s, word, EngineVariantUse.Bare)
+        } else {
+            let named: String = try c.engine_type_named_text(s)
+            c->engine_report(
+                at,
+                "not-a-value",
+                "`${named}` is a type, and a type has no field values",
+                "read `${name}` from a value of the type, as in `p.${name}`",
+            )
+        }
+        return c->engine_err_expr()
+    }
+    if try c->engine_stream_field_habit(e) {
+        return c->engine_err_expr()
+    }
+    if try c->engine_environ_field_habit(e) {
+        return c->engine_err_expr()
+    }
+    if try c->engine_module_dot_name(e) {
+        return c->engine_err_expr()
+    }
+    // Only the outermost read tells the local which part is being used.
+    let outermost: bool = c.ctx.reading == null
+    if outermost {
+        var names = List<checked::Text>.new()
+        var root: ast::ExprRef = e
+        for {
+            let k: ast::ExprKind = c.file.arena.expr(root).kind
+            match k {
+                ast::ExprKind.Field => {
+                    names->push(c.out->intern(k.name.text(c.src)))
+                    root = k.object.strip_parens(c.file.arena)
+                }
+                _ => break
+            }
+        }
+        names->reverse()
+        match c.file.arena.expr(root).kind {
+            ast::ExprKind.Name => c.ctx.reading = c.out->add_text_run(names)
+            _ => {}
+        }
+    }
+    let result: checked::ExprId!BodyError = c->engine_field_read_scoped(
+        e,
+        base,
+        word,
+        plain,
+        mut through_pointer,
+    )
+    if outermost {
+        c.ctx.reading = null
+    }
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_field_read_scoped(
+    e: ast::ExprRef,
+    base: ast::ExprRef,
+    word: ast::Name,
+    plain: bool,
+    through_pointer: mut bool,
+) checked::ExprId!BodyError {
+    let name: String = word.text(c.src).clone()
+    let is_error: bool = name == "error"
+    let value: checked::ExprId = try c->engine_expr_any(base, null)
+    let t: checked::Type = c.out.expr(value).type
+    if t == checked::ERR {
+        return c->engine_err_expr()
+    }
+    match try c->engine_field_word(e, t) {
+        EngineFieldWord.None => {}
+        EngineFieldWord.Object => return value
+        EngineFieldWord.Err => return c->engine_err_expr()
+    }
+    let kind: checked::ExprKind = c.out.expr(value).kind
+    var call: ?checked::Call = null
+    var payload = false
+    match kind {
+        checked::ExprKind.Call => call = kind.call
+        checked::ExprKind.Payload => payload = true
+        _ => {}
+    }
+    let passed: bool = call != null && c.ctx.error_tested == e && t.is_union()
+    if passed {
+        c.ctx.passed = base
+        c.ctx.passed_value = value
+    }
+    let probed: bool = c.ctx.probe == e && t.is_union() && try c->engine_held_only(t.union_value())
+    if (
+        call != null
+        && !passed
+        && (
+            try c->engine_read_used_up(base, t, name)
+            || (!probed && try c->engine_drops_marked(base, call, name))
+        )
+    ) {
+        return c->engine_err_expr()
+    }
+    if t.is_union() {
+        if is_error {
+            let err: checked::ExprId = c->engine_new(
+                t.union_error().optional(),
+                checked::ExprKind.ErrorOf{ operand: value },
+            )
+            return try c->engine_narrow(e, err)
+        }
+        try c->engine_result_use(base, t)
+        return c->engine_err_expr()
+    }
+    let named: ?u32 = t.named_index()
+    if named != null {
+        let before: usize = c.diags.items.len()
+        let borrowed: bool = try c.engine_in_borrowed_place(e)
+        let member: ?EngineCvariantMemberKey = try c->engine_variant_member(
+            named,
+            base,
+            word,
+            borrowed,
+        )
+        if member != null {
+            let arm: u32 = c.out.arm(member.arm).index
+            let variants: ?List<Variant> = c.input.types.row(named).variants
+            if variants == null {
+                panic("expected variant member")
+            }
+            let field_type: checked::Type = variants[usize(arm)].fields[usize(member.index)].type
+            let field: checked::ExprId = c->engine_new(
+                field_type,
+                checked::ExprKind.Field{ object: value, index: member.index, arm: member.arm },
+            )
+            return try c->engine_narrow(e, field)
+        }
+        if c.diags.items.len() != before {
+            return c->engine_err_expr()
+        }
+    }
+    if is_error {
+        try c->engine_no_error(base, t, word)
+        return c->engine_err_expr()
+    }
+    if plain && payload && name == "value" && c.input.types.pointee(t) == null {
+        // A C macro or a real member takes precedence over the unwrap repair.
+        let has_member: bool = (
+            named != null
+            && (
+                c.input.types.row(named).c_record != null
+                || c.input.types.row(named).engine_member_index(name) != null
+                || (try c->engine_find_attached(named, name)) != null
+            )
+        )
+        if !has_member {
+            let text: String = c.engine_source(base)
+            let message = "`${text}` is already narrowed to `${c.engine_tn(t)}` here: no `.value` is needed to unwrap it"
+            let edit: EngineEdit = EngineEdit.of(c.file.arena.expr(e), own text)
+            try c->engine_report_edit(word.start, "already-narrowed", own message, own edit)
+            return c->engine_err_expr()
+        }
+    }
+    if try c->engine_pointer_field(e, t, false) {
+        through_pointer.* = true
+        return c->engine_err_expr()
+    }
+    let s: ?u32 = try c->engine_struct_of(base, t, word)
+    if s == null {
+        return c->engine_err_expr()
+    }
+    let k: ?u32 = try c->engine_field_of(s, e, false)
+    if k == null {
+        return c->engine_err_expr()
+    }
+    let field_type: checked::Type = c.input.types.row(s).fields[usize(k)].type
+    if field_type == checked::ERR {
+        return c->engine_err_expr()
+    }
+    let field: checked::ExprId = c->engine_new(
+        field_type,
+        checked::ExprKind.Field{ object: value, index: k, arm: null },
+    )
+    return try c->engine_narrow(e, field)
 }
 
 // zig: members.zig:missingMethodParens
@@ -674,11 +1211,17 @@ pub fn (c: mut Engine)->engine_struct_lit(e: ast::ExprRef) checked::ExprId!BodyE
 }
 
 // zig: members.zig:fieldsBorrowable
-pub fn (c: mut Engine)->engine_fields_borrowable(
-    _: checked::Type,
-    _: EngineRecordKey,
-) bool!BodyError {
-    return c->unported("zig:members.zig:fieldsBorrowable")
+pub fn (c: Engine).engine_fields_borrowable(r: EngineRecordKey) bool {
+    let info: TypeRow = c.input.types.row(r.index)
+    if info.drops {
+        return false
+    }
+    for field in info.literal_members(r.variant) {
+        if field.is_indirect {
+            return false
+        }
+    }
+    return true
 }
 
 // zig: members.zig:structLitOf
@@ -726,7 +1269,7 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
                 let made: String = try c->engine_made_by_fix(s)
                 fix = "use a public constant of that type, or build the value in a function: ${made}"
             } else {
-                let module: String = try c->engine_literal_module(src)
+                let module: String = try c.engine_literal_module(src)
                 fix = "declare the constant in `${module}`, where the literal can see the fields, and give the constant `pub` to use it here"
             }
         } else {
@@ -738,7 +1281,7 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
             message = "`${name}` is the handle of a value in a `std::HandleMap`, which only the handle map makes, so it has no literal here"
         } else if dep {
             let name: String = try c.engine_type_named_text(s)
-            let module: String = try c->engine_literal_module(src)
+            let module: String = try c.engine_literal_module(src)
             message = "`${name}` has a field with no `pub`, which only its own module, `${module}`, sees, so a literal of it compiles only there: it is made by a function of its own"
         } else if src.in_std() {
             let name: String = try c.engine_type_named_text(s)
@@ -753,7 +1296,7 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
             let name: String = try c.engine_type_named_text(s)
             let hidden: usize = try c->engine_first_hidden(ty)
             let field: String = c.input.types.row(s).fields[hidden].name.clone()
-            let module: String = try c->engine_literal_module(src)
+            let module: String = try c.engine_literal_module(src)
             message = "`${name}` has a field with no `pub`, `${field}`, which only its own module, `${module}`, sees, so a literal of it compiles only there"
         }
         c->engine_report(at, "private-field", own message, own fix)
@@ -789,7 +1332,7 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
         if x != null {
             let r = EngineRecordKey{ index: s, variant: x }
             let use: EnginePartsKey
-            if try c->engine_fields_borrowable(ty, r) {
+            if c.engine_fields_borrowable(r) {
                 use = parts
             } else {
                 use = EnginePartsKey.Owned
@@ -870,7 +1413,7 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
     let errors: usize = c.diags.items.len()
     let r = EngineRecordKey{ index: s, .. }
     let use: EnginePartsKey
-    if try c->engine_fields_borrowable(ty, r) {
+    if c.engine_fields_borrowable(r) {
         use = parts
     } else {
         use = EnginePartsKey.Owned
@@ -915,9 +1458,12 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
     )
 }
 
-// The source lies in c.input.units. moduleName needs a read-only projection.
-fn (c: mut Engine)->engine_literal_module(_: SourceRef) String!BodyError {
-    return c->unported("zig:written_types.zig:moduleName")
+fn (c: Engine).engine_literal_module(src: SourceRef) String!BodyError {
+    let source: ?diag::Source = record_source(c.input.units, src)
+    if source == null {
+        return BodyError.PrefixDamage
+    }
+    return engine_module_name(source)
 }
 
 fn (c: mut Engine)->engine_check_literal_children(lit: ast::StructLit) !BodyError {
