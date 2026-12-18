@@ -186,8 +186,88 @@ pub fn (c: mut Engine)->engine_pass_or_test(_: EngineEdit, _: checked::Type) Eng
 }
 
 // zig: statements.zig:discard
-pub fn (c: mut Engine)->engine_discard(_: ast::Local) !BodyError {
-    return c->unported("zig:statements.zig:discard")
+pub fn (c: mut Engine)->engine_discard(l: ast::Local) !BodyError {
+    let keyword: String = keyword_of(l.mutable)
+    let lv: ?ast::ExprRef = l.value
+    if lv == null {
+        let fix: EngineFix = try c->engine_remove_line(l, "remove the line")
+        c->engine_report_fix(
+            l.name.start,
+            "discard",
+            "`let _` binds nothing, so this line declares nothing",
+            own fix,
+        )
+        return
+    }
+    let k: usize = c.diags.items.len()
+    c->engine_report(
+        l.name.start,
+        "discard",
+        "`${keyword} _` binds nothing, so this line keeps no value",
+        "",
+    )
+    let tn: ?ast::Name = l.type_name
+    if tn != null {
+        try c->engine_resolve_type(tn)
+    }
+    let want: ?checked::Type
+    if parser::needs_context(lv, c.file.arena) {
+        want = checked::ERR
+    } else {
+        want = null
+    }
+    let v: checked::ExprId = try c->engine_expr_any(lv, want)
+    // A failing `try` has its own diagnostic. Fix the discard as if it could pass the error up.
+    var tried: ?checked::ExprId = null
+    if c.out.expr(v).type == checked::ERR {
+        let kind: checked::ExprKind = c.out.expr(v).kind
+        match kind {
+            checked::ExprKind.Try => tried = kind.operand
+            _ => {}
+        }
+    }
+    let t: checked::Type = c.out.expr(tried ?? v).type
+    if t != checked::ERR && t.is_union() && try c->engine_held_only(t.union_value()) {
+        let source: ast::ExprRef
+        if tried == null {
+            source = lv
+        } else {
+            let kind: ast::ExprKind = c.file.arena.expr(lv.strip_parens(c.file.arena)).kind
+            match kind {
+                ast::ExprKind.Try => source = kind.value
+                _ => panic("checked try without a written try")
+            }
+        }
+        let end: u32 = c.file.arena.expr(lv).end
+        let text: String = c.engine_source(source)
+        let fix: EngineFix = try c->engine_hold_fix(l.start, end, text, t)
+        var d: diag::Diagnostic = c.replacement_diagnostic(false, k)
+        d.message = "`${keyword} _` drops ${diag::an(c.engine_tn(t.union_value()))} at once: its `cleanup` runs here"
+        d.fix = own fix.text
+        d.edit = own fix.edit
+        c->patch_diagnostic(false, k, own d)
+        return
+    }
+    let keep: ?EngineFix = try c->engine_keep_call(l, v)
+    let ty: checked::Type = c.out.expr(v).type
+    if try c->engine_marked_call(v) == null || try c->engine_held_only(ty) {
+        let cleanup: ?EngineDiscardedCleanupResult = try c->engine_discarded_cleanup(l, v, keep)
+        if cleanup != null {
+            var d: diag::Diagnostic = c.replacement_diagnostic(false, k)
+            d.message = own cleanup.message
+            d.fix = own cleanup.fix.text
+            d.edit = own cleanup.fix.edit
+            c->patch_diagnostic(false, k, own d)
+            return
+        }
+    }
+    let fix: EngineFix = (
+        own keep ?? try c->engine_remove_line(l, "remove the line: the value is not kept")
+    )
+    var d: diag::Diagnostic = c.replacement_diagnostic(false, k)
+    d.fix = own fix.text
+    d.edit = own fix.edit
+    c->patch_diagnostic(false, k, own d)
 }
 
 // zig: statements.zig:unusedFix
@@ -2524,10 +2604,34 @@ pub fn (c: mut Engine)->engine_tried_apart(
 
 // zig: statements.zig:tryValue
 pub fn (c: mut Engine)->engine_try_value(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:statements.zig:tryValue")
+    let context: ?EngineTryAt = c.ctx.statement.try_at
+    var at: EngineTryAt = EngineTryAt{ e: e, place: EngineTryPlace.Nested, .. }
+    if context != null && context.e.index == e.index {
+        at = context
+    }
+    c.ctx.statement.try_at = at
+    let result: checked::ExprId!BodyError = c->engine_expr_any(operand, null)
+    c.ctx.statement.try_at = context
+    if result.error != null {
+        return result.error
+    }
+    let v: checked::ExprId = result
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return c->engine_err_expr()
+    }
+    let go_try: ?ast::ExprRef = c.ctx.statement.go_try
+    if go_try != null && go_try.index == e.index && !try c->engine_short_decl_fits(v) {
+        c.ctx.statement.unfit = t
+        return c->engine_err_expr()
+    }
+    match c.file.arena.expr(e).kind {
+        ast::ExprKind.Question => return try c->engine_question_value(e, v, at)
+        _ => return try c->engine_try_of(e, operand, v, at)
+    }
 }
 
 // zig: statements.zig:questionValue
