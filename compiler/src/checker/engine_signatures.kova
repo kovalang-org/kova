@@ -17,10 +17,82 @@ pub fn (c: Engine).signature_callee(sig: EngineSignature) ?Callee in c {
         EngineSignature.Candidate => return c.input.methods.candidates.get(sig.slot)
         EngineSignature.Named => return c.input.callees.get(String.over(c.out.text(sig.name)))
         EngineSignature.Attached => return c.input.attached[usize(sig.slot)]
-        EngineSignature.Installed => return c.input.installed_callees.get(sig.slot)
+        EngineSignature.Installed => {
+            if c.input.installed_callees.contains(sig.slot) {
+                return c.input.installed_callees.get(sig.slot)
+            }
+            return c.input.qualified.get(u64(sig.slot))
+        }
         EngineSignature.Qualified => return c.input.qualified.get(sig.key)
         _ => return null
     }
+}
+
+// moduleFn also serves existence probes. Only a reader of the declaration
+// needs to decode it; subsequent borrows use signature_callee directly.
+pub fn (c: mut Engine)->project_signature(sig: EngineSignature) !BodyError {
+    let slot: u32
+    match sig {
+        EngineSignature.Installed => slot = sig.slot
+        _ => return
+    }
+    if c.signature_callee(sig) != null {
+        return
+    }
+    let read: InstalledSignature!RowError = c.input.types->installed_signature(slot, null, null)
+    if read.error != null {
+        return BodyError.PrefixDamage
+    }
+    let signature: InstalledSignature = own read
+    let callee: Callee
+    match signature {
+        InstalledSignature.Ready => callee = own signature.callee
+        InstalledSignature.Unsupported => callee = try c->unbound_attachment(slot)
+    }
+    c.input->cache_qualified(u64(slot), own callee)
+}
+
+// sigAt can receive an attached slot before the receiver is bound. The
+// installed call reader requires an owner match, so read the declaration
+// itself, without substituting a receiver or inventing a binding key.
+fn (c: mut Engine)->unbound_attachment(slot: u32) Callee!BodyError {
+    let read: SignatureRow!RowError = c.input.sig_at(slot)
+    if read.error != null {
+        return BodyError.PrefixDamage
+    }
+    let decl: SignatureRow = own read
+    var callee: Callee = own decl.callee
+    let owner: ?u32 = callee.owner
+    // Do not drop call contracts that the installed reader refuses.
+    if (
+        owner == null
+        || decl.is_main
+        || decl.misdeclared
+        || decl.shape_error
+        || decl.view_error
+        || callee.place == checked::ResultPlace.Maybe
+        || (decl.c_call_mark != null && decl.c_call_mark != ast::CcallMark.NeverBlocks)
+    ) {
+        return c->unported("zig:tables.zig:Table.sigAt")
+    }
+    if c.input.types->demand(owner) == null {
+        return BodyError.PrefixDamage
+    }
+    for param in callee.types.params {
+        c.input.types->demand_type(param.type)
+    }
+    let ret: ?checked::Type = callee.types.ret
+    if ret != null {
+        c.input.types->demand_type(ret)
+    }
+    if c.input.types.prefix_status().error != null {
+        return BodyError.PrefixDamage
+    }
+    // Installed callees carry only the function's own parameters.
+    if decl.owner_type_params != 0 {
+        callee.type_params = List<checked::Type>.from(callee.type_params[decl.owner_type_params..])
+    }
+    return callee
 }
 
 // A function value has no declaration row: callThrough synthesizes its
@@ -64,6 +136,7 @@ pub fn (c: mut Engine)->signature_result(sig: EngineSignature) EngineResultType!
         }
         _ => {}
     }
+    try c->project_signature(sig)
     let callee: ?Callee = c.signature_callee(sig)
     if callee == null {
         return c->missing_callee(sig)
@@ -143,6 +216,11 @@ fn engine_fn_word(iterator_: bool) String {
 
 // zig: tables.zig:Table.sigAt
 pub fn (c: mut Engine)->engine_signature_at(func: u32) EngineSignature!BodyError {
+    if func < c.input.written.start {
+        let sig = EngineSignature.Installed{ slot: func }
+        try c->project_signature(sig)
+        return sig
+    }
     for entry in c.input.callees.entries() {
         if entry.value.slot == func {
             return EngineSignature.Named{ name: c.out->intern(entry.key) }
@@ -152,9 +230,6 @@ pub fn (c: mut Engine)->engine_signature_at(func: u32) EngineSignature!BodyError
         if callee.slot == func {
             return EngineSignature.Attached{ slot: u32(i) }
         }
-    }
-    if c.input.installed_callees.contains(func) {
-        return EngineSignature.Installed{ slot: func }
     }
     if c.input.qualified.contains(u64(func)) {
         return EngineSignature.Qualified{ key: u64(func) }
@@ -194,8 +269,16 @@ pub fn (c: mut Engine)->engine_find_builtin(_: checked::Type, _: String) ?u32!Bo
 }
 
 // zig: tables.zig:Table.stdType
-pub fn (c: mut Engine)->engine_std_type(_: String) ?u32!BodyError {
-    return c->unported("zig:tables.zig:Table.stdType")
+pub fn (c: mut Engine)->engine_std_type(name: String) ?u32!BodyError {
+    let read: ?u32!RowError = c.input.types.std_decl(name)
+    if read.error != null {
+        return BodyError.PrefixDamage
+    }
+    let slot: ?u32 = read
+    if slot != null && c.input.types->demand(slot) == null {
+        return BodyError.PrefixDamage
+    }
+    return slot
 }
 
 // zig: tables.zig:Table.findAttached
@@ -255,6 +338,7 @@ pub fn (c: mut Engine)->record_call_contract(
     if call.args.count == 0 {
         return
     }
+    try c->project_signature(sig)
     let callee: ?Callee = c.signature_callee(sig)
     if callee == null {
         return c->missing_callee(sig)

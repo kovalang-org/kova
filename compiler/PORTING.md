@@ -317,7 +317,7 @@ Counts here are **families**, not completed functions. A carried declaration giv
 | --- | --- |
 | Signatures | `package_rows.kova`: `BodyInput.sigs`, `written`, `nominal`, `sig_at` over admitted declarations, interface slots and frozen bytes. `prefix_end` comes from `Indexes.written.end` or `Indexes.nominal.end`. Use `written.start` (all installed slots) for signature and method lookup, including generated slots. |
 | Methods | `method_slots.kova`: `methods` holds ordered context candidates, `first_paired` and first non-cleanup value slots. `engine_find_attached` matches the receiver declaration and short name, skipping twins and type requirements. It returns the first function slot, not an `attached` list position. Prefix damage aborts the attempt; lookup publishes no diagnostics or trial rows. Pair generation and generic receiver binding are separate operations. |
-| Package trees | `BodyInput.units` holds a recursive check's source and tree snapshot; `package_file` looks up a local file. `Chain.importsStd` keeps edits per chain. No installed source trees. |
+| Package trees | `BodyInput.units` holds a recursive check's source and tree snapshot; `package_file` looks up a local file. Pass a borrowed declaring source to `engine_module_name(src)` for diagnostics; an empty module prints as `this module`. `Chain.importsStd` keeps edits per chain. No installed source trees. |
 | Constants | `PackageConsts.values` owns copied folded parts. `engine_constants.kova` reads local and installed roots and logs uses. Early resolution still refuses at `Resolver.constType`; local C provenance is not produced. |
 | Field defaults | `engine_field_defaults.kova` reads source leaves and installed folds into a writable slot. `rows.defaults` rewinds values and uses. Generic specialization, publication and `resolveUses` remain unported. |
 | C entries | `check_exports.kova`: `entries.storage` backs recipes and `entries.io` retains package identity. I/O signature validation still refuses. `contextTaker` has a writable optional result; `pointerCall` returns the type and foreign argument run. Both operations remain unported. |
@@ -328,7 +328,7 @@ Counts here are **families**, not completed functions. A carried declaration giv
 
 **Refusal screen.** Of 2,569 named refusals before the first body translations, 2,505 need no further shared declaration identified by the scan, 38 use new projections and 26 remain open. With those translations: 2,192 / 38 / 26. Count direct readers and changed signatures once, not every caller that can reach one. This is a source comparison, not execution evidence; file-private packets stay local.
 
-- **Carried:** the tables above, `TypeStore.std_decl`, and parser ranges, powers and counters on `file` rather than `input.scope`.
+- **Carried:** the tables above, `TypeStore.std_decl`, and parser ranges, powers and counters on `file` rather than `input.scope`. `engine_std_type` demands a found declaration before returning its row index; absence returns null, while an unreadable index or row aborts with `PrefixDamage`.
 - **Projected:** declaration bounds, `EngineSnapshot` growth marks, `checked::HeaderUse`, match coverage pieces and additions, typed entries and edits (file index into `input.units` and `file_scopes`), numeric constraints and constant grants, field words, file/network/TLS habits, clocks, line indentation and handler answers.
 - **Open:** early constant resolution and constant/default type-use publication; generic default specialization and use replay; installed builtin lines and type/constant alias spelling overlays; C function-type and entry indices; deferred own, pointer and interface checks, clone paths and endless-type reports; typed repair and closure edit publication. These need producers, shared identity or rollback, not just return records. Refuse at the corresponding operation until available.
 
@@ -345,7 +345,7 @@ The outer body job owns publication. Move the live stores back before propagatin
 Instead of `.clone()`:
 
 1. Share immutable `EngineFlow` IDs (zero is empty) and `EngineState` runs of IDs. Append a changed flow and journal the local slot via `c.rows.locals->put(key, value)`. For any `EngineColumn`, append via `rows->push`, replace only via `->put`.
-2. Save an `EngineSignature` variant and key, not the signature. Project again after a mutating call. Only private inference needs a writable copy of type words.
+2. Save an `EngineSignature` variant and key, not the signature. `engine_module_fn` returns a key even for existence probes. Before reading its declaration, `try c->project_signature(sig)`, then borrow `c.signature_callee(sig)`. `engine_signature_at` already projects installed slots. Unbound installed callees use `input.qualified` with a zero upper word; `cache_qualified` journals each miss so rollback removes it before aborting the nested type job. Attached declarations keep their receiver unbound and expose only the function's own type parameters. Borrow again after a mutating call; project again after rollback. Only private inference needs a writable copy of type words.
 3. Pass a prepared-call ID and writable slot indices, not a copy of the pending packet. Reproject the arguments after recursion. Never store a view into a growing column.
 
 ## Deferred scalar bodies
