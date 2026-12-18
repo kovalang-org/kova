@@ -248,11 +248,51 @@ pub fn (c: mut Engine)->engine_slice_read(e: ast::ExprRef) checked::ExprId!BodyE
 
 // zig: members.zig:sliceOf
 pub fn (c: mut Engine)->engine_slice_of(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: usize,
+    e: ast::ExprRef,
+    whole: checked::ExprId,
+    mark: usize,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:sliceOf")
+    let x: ast::ExprKind = c.file.arena.expr(e).kind
+    match x {
+        ast::ExprKind.Slice => {
+            if try c->engine_read_piece_fix(e) {
+                return c->engine_err_expr()
+            }
+            // An array is sliced as the slice of all its items.
+            let object: checked::ExprId = try c->engine_array_slice(whole)
+            let t: checked::Type = c.out.expr(object).type
+            let bounds: ?[2]?checked::ExprId = try c->engine_slice_bounds(e, t, mark, false)
+            if bounds == null {
+                return c->engine_err_expr()
+            }
+            // Go's `b[:]` is read as the `b` its fix writes.
+            if x.colon != null && x.start == null && x.end == null {
+                return whole
+            }
+            let paths: checked::Run<EnginePath> = try c->engine_within_of_value(x.object, whole)
+            c.rows.within->push(EngineEntry<checked::Run<EnginePath>>{ key: e.index, value: paths })
+            let slice = checked::Slicing{
+                object: object,
+                start: bounds[0],
+                end: bounds[1],
+                inclusive: x.inclusive,
+                loc: c.engine_loc(x.open),
+            }
+            if t != checked::STRING {
+                let run: ?RunItems = c.input.types.run_items(t)
+                if run == null {
+                    if c.input.types.damaged() != null {
+                        return BodyError.PrefixDamage
+                    }
+                    panic("slice bounds accepted an object that is not a list, slice or String")
+                }
+                let result: checked::Type = try c->engine_slice(run.item)
+                return c->engine_new(result, checked::ExprKind.ListSlice{ slice: slice })
+            }
+            return c->engine_new(checked::STRING, checked::ExprKind.StrSlice{ slice: slice })
+        }
+        _ => panic("sliceOf expects a slice expression")
+    }
 }
 
 // zig: members.zig:colonSliceText
@@ -649,8 +689,42 @@ pub fn (c: mut Engine)->engine_index_step(
 }
 
 // zig: members.zig:indexValue
-pub fn (c: mut Engine)->engine_index_value(_: ast::ExprRef, _: String) ?checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:indexValue")
+pub fn (c: mut Engine)->engine_index_value(
+    index_: ast::ExprRef,
+    text: String,
+) ?checked::ExprId!BodyError {
+    let subscript: checked::ExprId = try c->engine_expr(index_, checked::USIZE)
+    let t: checked::Type = c.out.expr(subscript).type
+    if t == checked::ERR {
+        return null
+    }
+    if t == checked::USIZE {
+        return subscript
+    }
+    if t.is_optional() && t.item() == checked::USIZE {
+        try c->engine_optional_use(
+            index_,
+            t,
+            "it can't be an index",
+            ["write `${text}[", "]`"],
+            false,
+        )
+        return null
+    }
+    let fix: String
+    if try c->engine_is_int(t) {
+        fix = "convert it: `${text}[usize(${try c->engine_text(index_)})]`"
+    } else {
+        fix = "index with a `usize`, as in `${text}[0]`"
+    }
+    let x: String = try c->engine_text(index_)
+    c->engine_report(
+        c.file.arena.expr(index_).start,
+        "type-mismatch",
+        "an index is a `usize`, and `${x}` is ${diag::an(c.engine_tn(t))}",
+        own fix,
+    )
+    return null
 }
 
 // zig: members.zig:copyCall
@@ -1176,7 +1250,7 @@ pub fn (c: mut Engine)->engine_struct_of(
         if is_interface {
             // An interface with no functions of its own has only `format`.
             let fix: String
-            if try c->engine_interface_method_count(s) == 0 {
+            if try c->engine_count_interface_methods(s) == 0 {
                 let named: String = try c.engine_type_named_text(s)
                 fix = "read `${word}` where the value's type is known, in the caller, and pass it in: `${named}` has only `format`, which every interface has"
             } else {
@@ -1506,10 +1580,44 @@ pub fn (c: mut Engine)->engine_float_constant_text(_: checked::Type, _: String) 
 
 // zig: members.zig:floatMin
 pub fn (c: mut Engine)->engine_float_min(
-    _: ast::ExprRef,
-    _: checked::Type,
+    e: ast::ExprRef,
+    t: checked::Type,
 ) ?checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:floatMin")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let f: ast::ExprKind = node.kind
+    match f {
+        ast::ExprKind.Field => {
+            match c.file.arena.expr(f.object).kind {
+                ast::ExprKind.Name => {}
+                _ => return null
+            }
+            if (
+                !t.is_float()
+                || try c->engine_float_constant_name(f.name.text(c.src).clone()) != "MIN"
+            ) {
+                return null
+            }
+            let at: u32 = f.arrow ?? node.start
+            let text: String = c.engine_source(e)
+            if t == checked::TYPE_F64 {
+                c->engine_report(
+                    at,
+                    "type-constant",
+                    "`${text}` is not built: C, Python and Zig mean the smallest positive `f64`, `2.2250738585072014e-308`, and Rust the most negative, `-1.7976931348623157e308`",
+                    "write the value meant; for a running maximum's start, `-f64.INF`",
+                )
+            } else {
+                c->engine_report(
+                    at,
+                    "type-constant",
+                    "`${text}` is not built: C, Python and Zig mean the smallest positive `f32`, `1.1754943508222875e-38`, and Rust the most negative, `-3.4028234663852886e38`",
+                    "write the value meant; for a running maximum's start, `-f32.INF`",
+                )
+            }
+            return c->engine_err_expr()
+        }
+        _ => return null
+    }
 }
 
 // zig: members.zig:typeConstantText
@@ -1991,10 +2099,10 @@ pub fn (c: mut Engine)->engine_loop_array_literal(
 
 // zig: members.zig:borrowedLiteral
 pub fn (c: mut Engine)->engine_borrowed_literal(
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    want: ?checked::Type,
 ) ?checked::ExprId!BodyError {
-    return c->unported("zig:members.zig:borrowedLiteral")
+    return try c->engine_literal_with_parts(e, want, EnginePartsKey.Call)
 }
 
 // zig: members.zig:literalWithParts

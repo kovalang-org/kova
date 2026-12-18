@@ -94,11 +94,7 @@ fn (c: mut Engine)->engine_as_slice(v: checked::ExprId, expected: checked::Type)
     }
     let t: checked::Type = c.out.expr(v).type
     if t == checked::STRING {
-        let bytes: checked::Type = c.input.types->slice(checked::TYPE_U8)
-        if want == bytes {
-            return c->engine_new(bytes, checked::ExprKind.StrBytes{ operand: v })
-        }
-        return v
+        return c->engine_calls_string_bytes(v, want)
     }
     if t == checked::ERR || !c.input.types.is_slice(want) || c.input.types.is_slice(t) {
         return v
@@ -2568,7 +2564,7 @@ pub fn (c: mut Engine)->engine_own_items(
     }
     let operand: ast::ExprRef = past_own(c.file.arena, arg)
     let read: checked::ExprId = try c->engine_expr(operand, hint)
-    let v: checked::ExprId = try c->engine_calls_string_bytes(read, want)
+    let v: checked::ExprId = c->engine_calls_string_bytes(read, want)
     let t: checked::Type = c.out.expr(v).type
     if t == checked::ERR {
         return v
@@ -2996,11 +2992,18 @@ pub fn (c: mut Engine)->engine_borrowed_slice(
 }
 
 // zig: calls.zig:stringBytes
-pub fn (c: mut Engine)->engine_calls_string_bytes(
-    _: checked::ExprId,
-    _: ?checked::Type,
-) checked::ExprId!BodyError {
-    return c->unported("zig:calls.zig:stringBytes")
+fn (c: mut Engine)->engine_calls_string_bytes(
+    v: checked::ExprId,
+    want: ?checked::Type,
+) checked::ExprId {
+    if c.out.expr(v).type != checked::STRING {
+        return v
+    }
+    let bytes: checked::Type = c.input.types->slice(checked::TYPE_U8)
+    if want != bytes {
+        return v
+    }
+    return c->engine_new(bytes, checked::ExprKind.StrBytes{ operand: v })
 }
 
 // zig: calls.zig:bytesBorrowed
@@ -3651,8 +3654,15 @@ pub fn (c: mut Engine)->engine_receiver_first(_: ast::ExprRef, _: u32) bool!Body
 }
 
 // zig: calls.zig:stdOnBuiltin
-pub fn (c: mut Engine)->engine_std_on_builtin(_: checked::Type, _: String) ?u32!BodyError {
-    return c->unported("zig:calls.zig:stdOnBuiltin")
+pub fn (c: mut Engine)->engine_std_on_builtin(t: checked::Type, name: String) ?u32!BodyError {
+    // The compiler supplies lane methods; #compiler String headers are not in the table.
+    if (
+        t.is_lanes()
+        || ((t.is_number() || t == checked::BOOL) && try c->engine_number_type_op(name) != null)
+    ) {
+        return null
+    }
+    return try c->engine_find_builtin(t, name)
 }
 
 // zig: calls.zig:callOnValue
@@ -4802,8 +4812,89 @@ pub fn (c: mut Engine)->engine_module_dot(_: ast::ExprRef) bool!BodyError {
 }
 
 // zig: calls.zig:moduleDotName
-pub fn (c: mut Engine)->engine_module_dot_name(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:calls.zig:moduleDotName")
+pub fn (c: mut Engine)->engine_module_dot_name(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let field: ast::ExprKind = node.kind
+    match field {
+        ast::ExprKind.Field => {
+            let object: ast::Expr = c.file.arena.expr(field.object.strip_parens(c.file.arena))
+            let object_kind: ast::ExprKind = object.kind
+            let q: String
+            match object_kind {
+                ast::ExprKind.Name => q = c.src.spelling(object_kind.text).clone()
+                _ => return false
+            }
+            if (
+                c.engine_find_local(q) != null
+                || try c.engine_find_const(q) != null
+                || try c->engine_find_fn(q) != null
+            ) {
+                return false
+            }
+            if try c->engine_self_field_habit(e) {
+                return true
+            }
+            let m: ?u32 = c.input.scope.lookup(c.input.modules, q)
+            let name: String = field.name.text(c.src).clone()
+            if m == null {
+                if q == "filepath" && name == "SkipDir" {
+                    try c->engine_skip_dir_name(node.start, c.engine_source(e))
+                    return true
+                }
+                return try c->engine_stream_field(e)
+            }
+            if m == ROOT_MODULE {
+                return false
+            }
+            let path: String = c.input.modules.path(m).clone()
+            let what: ?String
+            if try c->engine_written_types_names_type("${path}::${name}") {
+                what = "type"
+            } else if try c->engine_module_const(m, name) != null {
+                what = "constant"
+            } else if try c->engine_module_fn(m, name) != null {
+                what = "function"
+            } else {
+                what = null
+            }
+            if what == null && path == "std::fs" && name == "SkipDir" {
+                try c->engine_skip_dir_name(node.start, c.engine_source(e))
+                return true
+            }
+            if what == null && !c.input.scope.imported(m) {
+                return try c->engine_stream_field(e)
+            }
+            let found: bool = what != null
+            let description: String = own what ?? "type, constant or function"
+            let message = "`${q}` is a module, `${path}`, and no value: a module's ${description} is named with `::`, not `.`"
+            if found {
+                let edit = EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${c.input.modules.last(m)}::${name}",
+                    import_: path.clone(),
+                    ..
+                }
+                try c->engine_report_edit(object.start, "module-dot", own message, own edit)
+                return true
+            }
+            var near = Nearest{ name: name.clone(), .. }
+            try c->engine_module_dot_near_types(mut near, m)
+            try c->engine_near_functions(mut near, m)
+            c->engine_report(
+                object.start,
+                "module-dot",
+                "${message}; and `${path}` has no `${name}`",
+                near.fix(),
+            )
+            return true
+        }
+        _ => panic("moduleDotName expects a field expression")
+    }
+}
+
+fn (c: mut Engine)->engine_module_dot_near_types(_: mut Nearest, _: u32) !BodyError {
+    return c->unported("zig:habits/types.zig:nearModuleTypes")
 }
 
 // zig: calls.zig:missingFix
@@ -5416,7 +5507,8 @@ pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
                 )
             }
             if habit {
-                let shape: HabitShape = try c->engine_shape_path(e, found)
+                var shape: HabitShape = HabitShape.path(c.src, call, e)
+                shape.module_id = found
                 if try c->engine_habits_call(shape, want) {
                     return null
                 }
@@ -5470,7 +5562,8 @@ pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
                 return null
             }
             if module == "std" {
-                let shape: HabitShape = try c->engine_shape_path(e, ROOT_MODULE)
+                var shape: HabitShape = HabitShape.path(c.src, call, e)
+                shape.module_id = ROOT_MODULE
                 if try c->engine_habits_call(shape, null) {
                     return null
                 }
@@ -6089,11 +6182,34 @@ pub fn (c: mut Engine)->engine_set_prepared_args(
 
 // zig: calls.zig:literalArgs
 pub fn (c: mut Engine)->engine_literal_args(
-    _: checked::Type,
-    _: EngineSignature,
-    _: ast::Run<ast::ExprRef>,
+    r: checked::Type,
+    sig: EngineSignature,
+    args: ast::Run<ast::ExprRef>,
 ) bool!BodyError {
-    return c->unported("zig:calls.zig:literalArgs")
+    try c->project_signature(sig)
+    let signature: ?Callee = c.signature_callee(sig)
+    if signature == null {
+        return c->missing_callee(sig)
+    }
+    // The resolved call has already matched arity; a receiver precedes the written args.
+    let first: usize = signature.types.params.len() - args.len()
+    var any = false
+    for j in 0..<args.len() {
+        let callee: ?Callee = c.signature_callee(sig)
+        if callee == null {
+            return c->missing_callee(sig)
+        }
+        let formal: checked::Type = callee.types.params[first + j].type
+        if !c.input.types.mentions_parameter(formal, r) {
+            continue
+        }
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        if !try c->engine_literal_like(arg) {
+            return false
+        }
+        any = true
+    }
+    return any
 }
 
 // zig: calls.zig:literalLike
