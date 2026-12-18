@@ -166,6 +166,7 @@ fn (w: mut BodyLowering)->array_literal(
         return LowerFault.BadPlan
     }
     let home: ValueId
+    let reusable: bool
     if addressed {
         let stored: checked::ValueType = value_mode(ty)
         let shape: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
@@ -173,8 +174,10 @@ fn (w: mut BodyLowering)->array_literal(
             return LowerFault.BadPlan
         }
         home = w->reserve(stored, shape)
+        reusable = false
     } else {
         home = w->reserve(ty, layout)
+        reusable = try w->adoptable(m, plan, ty, layout, home, false)
     }
     return try w->array_next(
         m,
@@ -190,7 +193,7 @@ fn (w: mut BodyLowering)->array_literal(
             element: element,
             stored: item,
             place: addressed,
-            reusable: plain_object(m, plan, ty, layout),
+            reusable: reusable,
         },
         null,
     )
@@ -295,6 +298,7 @@ fn (w: mut BodyLowering)->array_fill(
     }
     let input: KeyInput = try key_input(m, body, checked::OccId{ index: at.index + 1 }, seed)
     let home: ValueId = w->reserve(ty, layout)
+    let reusable: bool = try w->adoptable(m, plan, ty, layout, home, false)
     let site: ?ValueId
     if count != 0 && needs_drop(m, plan, run.item) {
         site = w->pointer_site(m.bodies, plan, loc)
@@ -332,7 +336,14 @@ fn (w: mut BodyLowering)->array_fill(
         w.graph->end(Term.Jump{ to: head, args: w.payloads->add_values([next]) })
         w.graph->begin(done)
     }
-    return try w->finish_expression(m, body, mut cursor, at, plan, array_repr(home, false, true))
+    return try w->finish_expression(
+        m,
+        body,
+        mut cursor,
+        at,
+        plan,
+        array_repr(home, false, reusable),
+    )
 }
 
 // zig: translate.zig:fillItem
@@ -572,12 +583,30 @@ fn (w: mut BodyLowering)->each_body(
     } else {
         amount = w.graph->integer(1)
     }
+    let item: ?u32 = each.item
     let pointer: ?ValueId
-    if each.item != null {
+    let in_place: bool
+    if item != null {
+        if item >= body.bindings {
+            return LowerFault.BadFacts
+        }
         pointer = w->offset_item(items, index, stride)
+        let cell: Cell = w.cells[usize(item)]
+        let decl: ?checked::TypeDecl = declaration(m, cell.stored.source)
+        in_place = (
+            decl != null
+            && decl.array != null
+            && !cell.layout.is_address()
+            && try w->same_repr(m, plan, cell.stored, run.item)
+        )
+        if in_place {
+            w.cells[usize(item)].address = pointer
+        }
     } else {
         pointer = null
+        in_place = false
     }
+    w->begin_storage(m, body, scope, checked::PointRole.Install)
     let named: ?u32 = each.index
     if named != null {
         if named >= body.bindings {
@@ -589,48 +618,33 @@ fn (w: mut BodyLowering)->each_body(
         }
         w->write(cell, index)
     }
-    let item: ?u32 = each.item
-    if item != null && pointer != null {
-        if item >= body.bindings {
+    if !in_place && item != null && pointer != null {
+        let cell: Cell = w.cells[usize(item)]
+        let address: ?ValueId = cell.address
+        if address == null {
             return LowerFault.BadFacts
         }
-        let cell: Cell = w.cells[usize(item)]
-        let decl: ?checked::TypeDecl = declaration(m, cell.stored.source)
-        let physical: ?Layout = w->value_layout(m, plan, run.item.source, run.item.mode)
-        if (
-            decl != null
-            && decl.array != null
+        if width != null {
+            let view: Repr = try w->descriptor_view(m, plan, cell.stored, run, pointer, amount)
+            try w->install(m, cell.stored, cell.layout, address, view)
+        } else if (
+            w.graph.snapshot_copies
+            && plain_object(m, plan, cell.stored, cell.layout)
             && cell.stored.source == run.item.source
-            && cell.layout == physical
+            && try w->same_repr(m, plan, cell.stored, run.item)
+            && plain_snapshot(m, cell.stored.source, cell.layout.extent())
         ) {
-            w.cells[usize(item)].address = pointer
+            w.graph->effect(
+                Op.MemCopy{
+                    dest: address,
+                    source: pointer,
+                    bytes: cell.layout.extent().size,
+                    snapshot: true,
+                },
+            )
         } else {
-            let address: ?ValueId = cell.address
-            if address == null {
-                return LowerFault.BadFacts
-            }
-            if width != null {
-                let view: Repr = try w->descriptor_view(m, plan, cell.stored, run, pointer, amount)
-                try w->install(m, cell.stored, cell.layout, address, view)
-            } else if (
-                w.graph.snapshot_copies
-                && plain_object(m, plan, cell.stored, cell.layout)
-                && cell.stored.source == run.item.source
-                && cell.layout == physical
-                && plain_snapshot(m, cell.stored.source, cell.layout.extent())
-            ) {
-                w.graph->effect(
-                    Op.MemCopy{
-                        dest: address,
-                        source: pointer,
-                        bytes: cell.layout.extent().size,
-                        snapshot: true,
-                    },
-                )
-            } else {
-                let read: Repr = try w->read_item(m, plan, cell.stored, run.item, pointer, false)
-                try w->install(m, cell.stored, cell.layout, address, read)
-            }
+            let read: Repr = try w->read_item(m, plan, cell.stored, run.item, pointer, false)
+            try w->install(m, cell.stored, cell.layout, address, read)
         }
     }
     let outer: ?LoopTarget = w.loop

@@ -102,6 +102,7 @@ fn (w: mut BodyLowering)->witness_place(
     return read
 }
 
+// zig: translate.zig:exprWithOutput
 // The table reads the receiver's stored bytes: a value that is neither at
 // its place nor in its checked temporary home is copied into a home first.
 fn (w: mut BodyLowering)->erase_finish(
@@ -144,6 +145,7 @@ fn (w: mut BodyLowering)->erase_finish(
         data = w.graph->storage(extent.size, extent.alignment)
         try w->install(m, stored, held, data, v)
     }
+    w.graph->expose(data)
     let table: ValueId = w.graph->emit(Lane.Ptr, Op.WitnessAddr{ ordinal: turn.witness })
     let pair: ValueId = w->pack(data, table)
     return try w->finish_expression(
@@ -291,6 +293,7 @@ pub fn (w: mut BodyLowering)->lower_dispatch(
 // A table slot's adapter: the erased lane addresses the implementing
 // value's stored bytes. Only the receiver is re-marshalled; the other
 // lanes already have the declared slot ABI.
+// zig: witness.zig:method
 pub fn (w: mut BodyLowering)->lower_witness_method(
     m: checked::Module,
     image: Plan,
@@ -314,38 +317,12 @@ pub fn (w: mut BodyLowering)->lower_witness_method(
         return LowerFault.BadPlan
     }
     let receiver: checked::ValueType = method.receiver
-    let layout: ?Layout = w.types->layout(m, receiver.source, receiver.mode)
+    let layout: ?Layout = w->value_layout(m, plan, receiver.source, receiver.mode)
     if layout == null {
         return Form.Layout.unsupported()
     }
-    match layout {
-        // A view or place of the stored value is the data address itself.
-        Layout.Address => {
-            if layout.stored != receiver.source {
-                return Form.CallOperand.unsupported()
-            }
-        }
-        // A lane or a copied view reads a snapshot of the stored value.
-        Layout.Lane, Layout.Object => {
-            let held: ?Layout = w.types->layout(m, receiver.source, checked::Mode.Value)
-            if held == null || held != layout {
-                return Form.CallOperand.unsupported()
-            }
-            let read: Repr = try w->snapshot(m, plan, receiver, layout, args[at], false)
-            match read {
-                Repr.Lane => args[at] = read.value
-                // Only a plain snapshot is itself the argument's copy.
-                Repr.Object => {
-                    if !read.snapshot {
-                        return Form.CallOperand.unsupported()
-                    }
-                    args[at] = read.address
-                }
-                _ => return LowerFault.BadPlan
-            }
-        }
-        _ => return Form.CallOperand.unsupported()
-    }
+    let concrete: Repr = try w->read_stored(m, plan, receiver, value_mode(receiver), args[at])
+    args[at] = try w->call_operand(m, plan, receiver, receiver, layout, concrete)
     try w->forward(shape, inputs.len(), args[0..], method.target, null, null)
 }
 
