@@ -976,31 +976,30 @@ pub fn (c: mut Engine)->engine_unequal_but(
     return null
 }
 
+// zig: types.zig:Target.eql
+fn (a: Target).engine_target_eql(b: Target) bool {
+    return a == b
+}
+
 // zig: types.zig:unmetCondition
 pub fn (c: mut Engine)->engine_unmet_condition(
     i: u32,
     on: Target,
     met: []checked::Type,
 ) ?EngineUnmet!BodyError {
-    if c.input.types->demand(i) == null {
-        return BodyError.PrefixDamage
-    }
-    let d: u32 = c.input.types.row(i).decl(i)
-    if c.input.types->demand(d) == null {
-        return BodyError.PrefixDamage
-    }
+    let d: u32 = c.input.types.row(i).engine_types_decl(i)
     let hash = Target.Std{ tag: HASH_TAG }
-    let field: bool = on == hash && !c.input.types.row(d).own_hash
+    let field: bool = on.engine_target_eql(hash) && !c.input.types.row(d).own_hash
     let count: usize = c.input.types.row(d).conditions.len()
     for j in 0..<count {
         let cond: Condition = c.input.types.row(d).conditions[j]
         let args: []checked::Type = c.input.types.row(i).args
-        if cond.on != on || usize(cond.parameter) >= args.len() {
+        if !cond.on.engine_target_eql(on) || usize(cond.parameter) >= args.len() {
             continue
         }
         let arg: checked::Type = args[usize(cond.parameter)]
         let blocker: ?checked::Type
-        if field && cond.bound == hash {
+        if field && cond.bound.engine_target_eql(hash) {
             blocker = try c->engine_unhashed_field(arg, met)
         } else {
             blocker = try c->engine_types_lacking(arg, cond.bound, met, [])
@@ -1014,12 +1013,44 @@ pub fn (c: mut Engine)->engine_unmet_condition(
 
 // zig: types.zig:lacking
 fn (c: mut Engine)->engine_types_lacking(
-    _: checked::Type,
-    _: Target,
-    _: []checked::Type,
-    _: []u32,  // Active clone path, inherited by conditional interface trials.
+    t: checked::Type,
+    bound: Target,
+    met: []checked::Type,
+    _: []u32,
 ) ?checked::Type!BodyError {
-    return c->unported("zig:types.zig:lacking")
+    match bound {
+        Target.Iface => return c->unported("zig:types.zig:satisfiesBut")
+        Target.Std => {
+            match bound.tag {
+                EQ_TAG => return try c->engine_unequal_but(t, met)
+                HASH_TAG => return try c->engine_unhashed_but(t, met)
+                ORD_TAG => {
+                    if try c->engine_ordered_but(t, met) {
+                        return null
+                    }
+                    return t
+                }
+                CLONE_TAG => {
+                    let b: ?EngineCloneBlocker = try c->engine_types_clone_blocker(t, met)
+                    if b == null {
+                        return null
+                    }
+                    return b.type
+                }
+                FORMAT_TAG, THREAD_TAG => return null
+                _ => panic("unknown standard interface tag")
+            }
+        }
+    }
+}
+
+// zig: types.zig:uncloned
+pub fn (c: mut Engine)->engine_types_uncloned(t: checked::Type) ?checked::Type!BodyError {
+    let b: ?EngineCloneBlocker = try c->engine_types_clone_blocker(t, [])
+    if b == null {
+        return null
+    }
+    return b.type
 }
 
 // zig: types.zig:threadBound
@@ -1029,18 +1060,96 @@ fn (c: mut Engine)->engine_types_thread_bound(_: checked::Type) ?ThreadBound!Bod
 
 // zig: types.zig:unhashedField
 fn (c: mut Engine)->engine_unhashed_field(
-    _: checked::Type,
-    _: []checked::Type,
+    t: checked::Type,
+    met: []checked::Type,
 ) ?checked::Type!BodyError {
-    return c->unported("zig:types.zig:unhashedField")
+    if t == checked::ERR {
+        return null
+    }
+    if t.is_optional() {
+        return try c->engine_unhashed_field(t.item(), met)
+    }
+    return try c->engine_unhashed_but(t, met)
 }
 
+// zig: types.zig:hashed
+pub fn (c: mut Engine)->engine_hashed(t: checked::Type) bool!BodyError {
+    return (try c->engine_unhashed(t)) == null
+}
+
+// zig: types.zig:unhashed
+pub fn (c: mut Engine)->engine_unhashed(t: checked::Type) ?checked::Type!BodyError {
+    return try c->engine_unhashed_but(t, [])
+}
+
+struct EngineHashWalk {
+    met: List<checked::Type>,
+    answer: ?checked::Type = null,
+    failure: ?BodyError = null,
+}
+
+export fn engine_hash_continue(c: mut Engine, t: checked::Type, walk: mut EngineHashWalk) {
+    let answer: ?checked::Type!BodyError = c->engine_unhashed_but_inner(t, walk.met)
+    if answer.error != null {
+        walk.failure = answer.error
+    } else {
+        walk.answer = answer
+    }
+}
+
+#c(blocks)
 // zig: types.zig:unhashedBut
 fn (c: mut Engine)->engine_unhashed_but(
-    _: checked::Type,
-    _: []checked::Type,
+    t: checked::Type,
+    met: []checked::Type,
 ) ?checked::Type!BodyError {
-    return c->unported("zig:types.zig:unhashedBut")
+    if host::stack_low() {
+        var walk = EngineHashWalk{ met: List<checked::Type>.from(met), .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_hash_continue, mut c, t, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer
+    }
+    return try c->engine_unhashed_but_inner(t, met)
+}
+
+fn (c: mut Engine)->engine_unhashed_but_inner(
+    t: checked::Type,
+    met: []checked::Type,
+) ?checked::Type!BodyError {
+    if t == checked::ERR || t.is_int() || t == checked::BOOL || t == checked::STRING {
+        return null
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return t
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.param {
+        if (info.std_ifaces & HASH_BOUND) != 0 || met.contains(t) {
+            return null
+        }
+        return t
+    }
+    if info.iface != null {
+        return t
+    }
+    if info.array != null && info.generic != i {
+        return try c->engine_unhashed_but(info.args[0], met)
+    }
+    let d: TypeRow = c.input.types.row(info.engine_types_decl(i))
+    if (d.std_ifaces & HASH_BOUND) == 0 {
+        return t
+    }
+    let u: ?EngineUnmet = try c->engine_unmet_condition(i, Target.Std{ tag: HASH_TAG }, met)
+    if u != null {
+        return u.blocker
+    }
+    return null
 }
 
 struct EngineUnmet {
