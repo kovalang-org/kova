@@ -588,10 +588,27 @@ pub fn (c: mut Engine)->engine_views_here(i: u32) checked::Run<EnginePath>!BodyE
 
 // zig: views.zig:withinOfValue
 pub fn (c: mut Engine)->engine_within_of_value(
-    _: ast::ExprRef,
-    _: checked::ExprId,
+    e: ast::ExprRef,
+    v: checked::ExprId,
 ) checked::Run<EnginePath>!BodyError {
-    return c->unported("zig:views.zig:withinOfValue")
+    let base: checked::Run<EnginePath> = try c->engine_within_of(e)
+    if (try c->engine_copy_origin(base)) != null {
+        return base
+    }
+    // Projecting from a view of a copy still borrows the same copy.
+    let root: ast::ExprRef = try c.engine_root_of(e)
+    let inner: ast::ExprRef = e.strip_parens(c.file.arena)
+    if root != inner {
+        let ws: ?checked::Run<EnginePath> = try c->engine_lies_in(root)
+        if ws != null && (try c->engine_copy_origin(ws)) != null {
+            return ws
+        }
+    }
+    if (try c->engine_off_align_of(v)) != null {
+        let text: checked::Text = c.out->intern(c.engine_source(inner))
+        return c->single_within(EnginePath{ kind: EngineWithinKind.Copy, text: text, .. })
+    }
+    return base
 }
 
 // zig: views.zig:withinOf
@@ -769,7 +786,7 @@ pub fn (c: mut Engine)->engine_end_views_with(
         let fr: EngineFrozen = c.rows.frozen[i]
         let overlaps: bool
         if fr.over == EngineOver.Literal || fr.capture != null {
-            overlaps = try c->engine_places_meet(fr.path, p)
+            overlaps = try c.engine_places_meet(fr.path, p)
         } else if fr.read_only_list {
             let held = checked::Run<EnginePath>{ start: u32(c.rows.paths.len()), count: 1 }
             c.rows.paths->push(fr.path)
@@ -1397,7 +1414,7 @@ pub fn (c: mut Engine)->engine_given_twice(
                     var path_b: ?EnginePath = null
                     for bi in paths_b.start..<paths_b.end() {
                         let p: EnginePath = c.rows.paths[usize(bi)]
-                        if try c->engine_places_meet(path_a, p) {
+                        if try c.engine_places_meet(path_a, p) {
                             path_b = p
                             break
                         }
@@ -1414,7 +1431,7 @@ pub fn (c: mut Engine)->engine_given_twice(
                             let turn: checked::Run<EnginePath> = try c->engine_turn_paths(b)
                             for j in turn.start..<turn.end() {
                                 let p: EnginePath = c.rows.paths[usize(j)]
-                                if try c->engine_places_meet(path_a, p) {
+                                if try c.engine_places_meet(path_a, p) {
                                     b.copied_at_turn = true
                                     c.rows.given->put(kb, b)
                                 }
@@ -1449,8 +1466,31 @@ pub fn (c: mut Engine)->engine_given_twice(
 }
 
 // zig: views.zig:placesMeet
-pub fn (c: mut Engine)->engine_places_meet(_: EnginePath, _: EnginePath) bool!BodyError {
-    return c->unported("zig:views.zig:placesMeet")
+pub fn (c: Engine).engine_places_meet(a: EnginePath, b: EnginePath) bool!BodyError {
+    if try c.engine_path_holds(a, b) || try c.engine_path_holds(b, a) {
+        return true
+    }
+    let pairs: [2][2]EnginePath = [[a, b], [b, a]]
+    for pair in pairs {
+        let i: ?u32 = pair[0].local
+        if i == null {
+            continue
+        }
+        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+        if !c.engine_place_in(l) {
+            continue
+        }
+        for j in l.holds.start..<l.holds.end() {
+            let w: EnginePath = c.rows.paths[usize(j)]
+            if (
+                w.kind == EngineWithinKind.Place
+                && (try c.engine_path_holds(w, pair[1]) || try c.engine_path_holds(pair[1], w))
+            ) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 // zig: views.zig:appendOverlap
@@ -1477,14 +1517,14 @@ pub fn (c: mut Engine)->engine_append_overlap(p: EnginePath, at: u32) bool!BodyE
         } else {
             via = try c->engine_views_here(root)
         }
-        let named: bool = try c->engine_places_meet(a.out, p)
+        let named: bool = try c.engine_places_meet(a.out, p)
         var overlaps_dest: bool = named
         if !named {
             for j in via.start..<via.end() {
                 let w: EnginePath = c.rows.paths[usize(j)]
                 if (
                     w.kind == EngineWithinKind.Place
-                    && try c->engine_places_meet(a.out, w)
+                    && try c.engine_places_meet(a.out, w)
                     && !(try c->engine_separate_fields(a.out, w))
                 ) {
                     overlaps_dest = true
@@ -1975,7 +2015,7 @@ pub fn (c: mut Engine)->engine_later_use_of(
         if !try c->engine_later_use_of_later_within(x.at, held_from, e) {
             continue
         }
-        if !try c->engine_places_meet(p, x.path) {
+        if !try c.engine_places_meet(p, x.path) {
             continue
         }
         if try c->engine_separate_fields(p, x.written) {
@@ -2384,13 +2424,61 @@ pub fn (c: mut Engine)->engine_log_borrow(_: EnginePath, _: u32, _: EngineHow) !
 }
 
 // zig: views.zig:placeExpr
-pub fn (c: mut Engine)->engine_place_expr(_: ast::ExprRef) checked::ExprId!BodyError {
-    return c->unported("zig:views.zig:placeExpr")
+pub fn (c: mut Engine)->engine_place_expr(place: ast::ExprRef) checked::ExprId!BodyError {
+    let inner: ast::ExprRef = place.strip_parens(c.file.arena)
+    if !(try c->engine_stand_borrowed(inner)) {
+        return c->engine_err_expr()
+    }
+    let outer: ?ast::ExprRef = c.ctx.borrowed_place
+    c.ctx.borrowed_place = place
+    let result: checked::ExprId!BodyError = c->engine_place_expr_scoped(place)
+    c.ctx.borrowed_place = outer
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_place_expr_scoped(place: ast::ExprRef) checked::ExprId!BodyError {
+    let v: checked::ExprId = try c->engine_expr(place, null)
+    if c.out.expr(v).type != checked::ERR {
+        try c->engine_found_at_borrow(place)
+    }
+    return v
 }
 
 // zig: views.zig:foundAtBorrow
-pub fn (c: mut Engine)->engine_found_at_borrow(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:views.zig:foundAtBorrow")
+pub fn (c: mut Engine)->engine_found_at_borrow(place: ast::ExprRef) !BodyError {
+    let inner: ast::ExprRef = place.strip_parens(c.file.arena)
+    var whole: ast::ExprRef = inner
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(whole).kind
+        match k {
+            ast::ExprKind.Slice => whole = k.object.strip_parens(c.file.arena)
+            _ => break
+        }
+    }
+    var later: bool = whole != inner
+    var root: ast::ExprRef = whole
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        match k {
+            ast::ExprKind.Field => root = k.object.strip_parens(c.file.arena)
+            ast::ExprKind.Index => {
+                later = true
+                root = k.object.strip_parens(c.file.arena)
+            }
+            _ => break
+        }
+    }
+    if !later {
+        return
+    }
+    let p: EnginePath = try c->engine_path_of(whole)
+    let i: ?u32 = p.local
+    if i != null {
+        try c->engine_use_part(i, c.file.arena.expr(root).start, p.fields, false)
+    }
 }
 
 // zig: views.zig:throughItem

@@ -200,13 +200,116 @@ pub fn (c: mut Engine)->engine_order_free(_: ast::ExprRef) bool!BodyError {
 }
 
 // zig: places.zig:standBorrowed
-pub fn (c: mut Engine)->engine_stand_borrowed(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:places.zig:standBorrowed")
+pub fn (c: mut Engine)->engine_stand_borrowed(place: ast::ExprRef) bool!BodyError {
+    let base: ast::ExprRef = c.engine_borrowed_base(place)
+    let root: ast::ExprRef = base.strip_parens(c.file.arena)
+    let node: ast::Expr = c.file.arena.expr(root)
+    let tried: bool
+    match node.kind {
+        ast::ExprKind.Try => tried = true
+        _ => tried = false
+    }
+    if !c.engine_is_call(root) && !tried {
+        return true
+    }
+    // A loop may already have checked this place in the current walk.
+    for entry in c.rows.stood.reversed() {
+        if entry.key == root.index {
+            if usize(entry.value) < c.rows.locals.rows.len() {
+                let l: EngineLocal = c.rows.locals.rows[usize(entry.value)]
+                let b: ?EngineBinding = l.binding
+                if b != null && b.stands && l.start == node.start {
+                    return true
+                }
+            }
+            break
+        }
+    }
+    for entry in c.rows.checked_values.reversed() {
+        if entry.key == root.index {
+            match c.out.expr(entry.value).kind {
+                checked::ExprKind.Local => break
+                _ => return true
+            }
+        }
+    }
+    let outer: ?EngineTryAt = c.ctx.statement.try_at
+    if tried {
+        c.ctx.statement.try_at = EngineTryAt{
+            e: root,
+            place: EngineTryPlace.Nested,
+            writes: true,
+            ..
+        }
+    }
+    let result: checked::ExprId!BodyError = c->engine_expr_any(root, null)
+    c.ctx.statement.try_at = outer
+    if result.error != null {
+        return result.error
+    }
+    let v: checked::ExprId = result
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return false
+    }
+    if !(try c->engine_is_place_call(root)) {
+        if t.is_union() {
+            try c->engine_result_use(root, t)
+            return false
+        }
+        c.rows.checked_values->push(EngineEntry<checked::ExprId>{ key: root.index, value: v })
+        return true
+    }
+    if tried && base != place {
+        let y: String = try c->engine_fresh_name()
+        let part: ast::Expr = c.file.arena.expr(place)
+        let tail: String = c.src.text[usize(c.file.arena.expr(base).end)..<usize(part.end)]
+        c->engine_report(
+            part.start,
+            "borrow-value",
+            "`${c.engine_source(base)}` is a value, not a writable place: `mut try` borrows the whole result of the call",
+            "name the writable place on the line before, `let ${y} = mut ${c.engine_source(root)}`, then use `${y}${tail}` in place of `${c.engine_source(place)}`",
+        )
+        return false
+    }
+    if t.is_union() {
+        let y: String = try c->engine_fresh_name()
+        let x: String = c.engine_source(root)
+        var led: ?ast::ExprRef = null
+        if outer != null {
+            let k: ast::ExprKind = c.file.arena.expr(outer.e).kind
+            match k {
+                ast::ExprKind.Try => led = k.value.strip_parens(c.file.arena)
+                _ => {}
+            }
+        }
+        let fix = EngineFix{
+            text: "name the place on the line before, `let ${y} = mut try ${x}`, and write `${c.engine_source(place).replace_all(x, y)}` here",
+            ..
+        }
+        try c->engine_untried(root, v, led, fix)
+        return false
+    }
+    let h: u32 = try c->engine_hidden_local(root, v)
+    c.rows.stood->push(EngineEntry<u32>{ key: root.index, value: h })
+    c.rows.binds.rows->push(EngineEntry<?checked::ExprId>{ key: h, value: v })
+    let local: checked::ExprId = c->engine_new(t, checked::ExprKind.Local{ local: h })
+    c.rows.checked_values->push(EngineEntry<checked::ExprId>{ key: root.index, value: local })
+    return true
 }
 
 // zig: places.zig:borrowedBase
-pub fn (c: mut Engine)->engine_borrowed_base(_: ast::ExprRef) ast::ExprRef!BodyError {
-    return c->unported("zig:places.zig:borrowedBase")
+pub fn (c: Engine).engine_borrowed_base(place: ast::ExprRef) ast::ExprRef {
+    var base: ast::ExprRef = place
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(base.strip_parens(c.file.arena)).kind
+        match k {
+            ast::ExprKind.Field => base = k.object
+            ast::ExprKind.Index => base = k.object
+            ast::ExprKind.Slice => base = k.object
+            _ => return base
+        }
+    }
 }
 
 // zig: places.zig:abandonBorrowed
