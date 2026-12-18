@@ -4,6 +4,7 @@
 import std
 import std::hex
 import std::mem
+import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::image
@@ -106,6 +107,7 @@ struct ImageBuild {
     pool: mir::Constants,
     pack_link: std_assets::PackLink,
     release: bool,
+    direct_code: bool = false,
     system_link: bool = false,
     optimise: ?core::Config = null,
     demand: ReleaseDemand,
@@ -162,7 +164,7 @@ pub fn (w: mut NativePipeline)->written_startup(
     if settings.plan.release || settings.plan.system_link || settings.plan.sanitizer != 0 {
         return NativeFault.Refused{ row: STARTUP, reason: "not a cold written development adapter" }
     }
-    try w->plan_image(m, settings.plan)
+    try w->plan_image(m, settings.plan, [])
     for gap in w.plan.gap_rows() {
         if (
             gap.reason == core::GapReason.StartupParameter
@@ -199,7 +201,7 @@ pub fn (w: mut NativePipeline)->written_cleanup(
     if settings.plan.release || settings.plan.system_link || settings.plan.sanitizer != 0 {
         return NativeFault.Refused{ row: STARTUP, reason: "not a cold written development cleanup" }
     }
-    try w->plan_image(m, settings.plan)
+    try w->plan_image(m, settings.plan, [])
     w.transported->clear()
     w.native->begin_image(false, settings.verify_trace_lines)
     w.native->bind_cleanups(w.plan)
@@ -228,7 +230,7 @@ pub fn (w: mut NativePipeline)->written(
             reason: "pack needs a development image without checking heap or lane transport",
         }
     }
-    try w->plan_image(m, settings.plan)
+    try w->plan_image(m, settings.plan, [])
     let gaps: []core::PlanGap = w.plan.gap_rows()
     if gaps.len() != 0 {
         return NativeFault.Gap{ gap: gaps[0] }
@@ -255,10 +257,9 @@ pub fn (w: mut NativePipeline)->written(
     w.native->bind_recipe_walks(w.plan, displays[0..])
     w.native->bind_closures(w.plan)
     w.native->bind_tasks(m, w.plan)
-    w.plan.bind_c_imports(m, mut w.native.bindings, mut w.native.inputs)
+    w->bind_c_entries(m)
     w.native.inputs->bind_runtime_abis()
-    var result: ImageBuild = new_image(settings.plan)
-    result.optimise = settings.optimise
+    var result: ImageBuild = settings.image_build()
     try w.native->emit_startup(w.plan, m, settings, false, mut result)
     result.collecting_operators = true
     for row in 0..<count {
@@ -269,8 +270,11 @@ pub fn (w: mut NativePipeline)->written(
         }
     }
     result->finish_operators(m, w.plan)
+    for i in 0..<w.plan.export_rows().len() {
+        try w->compile_c_entry(m, pack, w.native.inputs.callbacks + u32(i), mut result)
+    }
     for i in 0..<w.plan.callback_rows().len() {
-        try w->compile_callback(m, i, mut result)
+        try w->compile_c_entry(m, pack, u32(i), mut result)
     }
     for i in 0..<w.plan.closure_count() {
         if (
@@ -571,6 +575,14 @@ fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Funct
     return result
 }
 
+fn (settings: NativeSettings).image_build() ImageBuild {
+    var out: ImageBuild = new_image(settings.plan)
+    let config: ?core::Config = settings.optimise
+    out.optimise = config
+    out.direct_code = out.release && config != null && config.passes.has(core::Pass.Specialise)
+    return out
+}
+
 fn new_image(plan: core::PlanSettings) ImageBuild {
     let machine: link::Machine
     if plan.system_link {
@@ -593,12 +605,13 @@ fn new_image(plan: core::PlanSettings) ImageBuild {
 fn (w: mut NativePipeline)->plan_image(
     m: checked::Module,
     settings: core::PlanSettings,
+    tables: []c_table::Table,
 ) !NativeFault {
     let planned: !core::PlanFault
     if is_test_image(m) {
-        planned = w.plan->test_bodies(m, settings)
+        planned = w.plan->test_bodies_with_c(m, settings, tables)
     } else {
-        planned = w.plan->program(m, settings)
+        planned = w.plan->program_with_c(m, settings, tables)
     }
     if planned.error != null {
         return NativeFault.Plan{ fault: planned.error }
@@ -935,10 +948,11 @@ fn (b: mut NativeBackend)->emit_verified_core(
         let parts: core::VerifiedParts = g.native_verified_parts(payloads, b.inputs, id, b.index)
         b.events->push(NativeEvent.Verified{ key: own body, parts: own parts })
     }
+    // zig: core/build.zig:Native.fragment (selector options)
     // Cold path: selection consumes the very graph just verified above.
     let options: mir::Options = mir::Options.of(
         out.release,
-        false,
+        out.direct_code,
         out.release && !out.system_link,
         true,
     )
@@ -990,7 +1004,7 @@ fn (b: mut NativeBackend)->emit_verified_core(
         mode,
         scope,
         name,
-        false,
+        space == core::BindingSpace.Callbacks && row >= b.inputs.callbacks,
         b.bindings,
         mut out.pool,
         mut out.out,
@@ -1012,22 +1026,53 @@ fn has_call_parts(g: core::Graph) bool {
     return false
 }
 
-// zig: build.zig:bodies (C callbacks)
-fn (w: mut NativePipeline)->compile_callback(
+// Callback addresses use plan ordinals. Keep those bindings first and put
+// the public names after them, outside the range a callback can address.
+fn (w: mut NativePipeline)->bind_c_entries(m: checked::Module) {
+    w.plan.bind_c_imports(m, mut w.native.bindings, mut w.native.inputs)
+    for entry in w.plan.export_rows() {
+        let f: checked::Function = planned_function(w.plan, m, entry.function)
+        w.native.bindings->add(core::BindingSpace.Callbacks, "C", m.text(f.name))
+    }
+}
+
+// zig: core/build.zig:bodies (exports and callbacks)
+fn (w: mut NativePipeline)->compile_c_entry(
     m: checked::Module,
-    i: usize,
+    pack: ?std_assets::Pack,
+    row: u32,
     result: mut ImageBuild,
 ) !NativeFault {
-    let callback: core::ForeignCallbackPlan = w.plan.callback_rows()[i]
-    let target: ?u32 = callback.forward
-    if target == null {
-        return NativeFault.Refused{ row: u32(i), reason: "zig:build.zig:adapter" }
+    if (
+        pack != null
+        && w.native->request_pack(pack, core::BindingSpace.Callbacks, row, mut result.pack_link)
+    ) {
+        return
     }
-    let lowered: !core::LowerFault = w.lower->forwarder(w.plan, target, callback.shape)
+    let shape: u32
+    let lowered: !core::LowerFault
+    if row >= w.native.inputs.callbacks {
+        let entry: core::InboundEntry = w.plan.export_rows()[usize(row - w.native.inputs.callbacks)]
+        shape = entry.shape
+        lowered = w.lower->adapter(m, w.plan, entry)
+    } else {
+        let callback: core::ForeignCallbackPlan = w.plan.callback_rows()[usize(row)]
+        shape = callback.shape
+        let target: ?u32 = callback.forward
+        if target != null {
+            lowered = w.lower->forwarder(w.plan, target, shape)
+        } else {
+            let entry: ?core::InboundEntry = callback.entry
+            if entry == null {
+                return NativeFault.Lower{ row: row, fault: core::LowerFault.BadPlan }
+            }
+            lowered = w.lower->adapter(m, w.plan, entry)
+        }
+    }
     if lowered.error != null {
-        return NativeFault.Lower{ row: u32(i), fault: lowered.error }
+        return NativeFault.Lower{ row: row, fault: lowered.error }
     }
-    let id: u32 = w.native.inputs.shapes->copy_shape(w.plan.shapes, callback.shape)
+    let id: u32 = w.native.inputs.shapes->copy_shape(w.plan.shapes, shape)
     let graph: core::Graph = w.lower.verified_graph()
     try w.native->compile_body(
         graph,
@@ -1036,7 +1081,7 @@ fn (w: mut NativePipeline)->compile_callback(
         core::SlotArrayLayouts.for_graph(m, w.plan, graph),
         id,
         core::BindingSpace.Callbacks,
-        u32(i),
+        row,
         null,
         mut result,
     )

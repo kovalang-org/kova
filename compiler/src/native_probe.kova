@@ -68,14 +68,7 @@ pub fn (w: mut NativePipeline)->probe_with_c(
     if cleanup != null && plan.release {
         return native_unported("zig:core/build.zig:fragments: release with a cleanup seed")
     }
-    if tables.len() == 0 {
-        try w->plan_image(m, plan)
-    } else {
-        let planned: !core::PlanFault = w.plan->program_with_c(m, plan, tables)
-        if planned.error != null {
-            return NativeFault.Plan{ fault: planned.error }
-        }
-    }
+    try w->plan_image(m, plan, tables)
     var gaps = Map<u32, core::PlanGap>.new()
     for gap in w.plan.gap_rows() {
         let slot: ?u32 = gap.function
@@ -97,10 +90,9 @@ pub fn (w: mut NativePipeline)->probe_with_c(
     w.native->bind_recipe_walks(w.plan, displays[0..])
     w.native->bind_closures(w.plan)
     w.native->bind_tasks(m, w.plan)
-    w.plan.bind_c_imports(m, mut w.native.bindings, mut w.native.inputs)
+    w->bind_c_entries(m)
     w.native.inputs->bind_runtime_abis()
-    var out: ImageBuild = new_image(plan)
-    out.optimise = settings.optimise
+    var out: ImageBuild = settings.image_build()
     out->begin_release(w.plan, m, w.native.bindings, settings.out_of_line)
     var holes = List<NativeHole>.new()
     if !w.native.inputs.entries.contains(0) {
@@ -129,16 +121,11 @@ pub fn (w: mut NativePipeline)->probe_with_c(
     out.collecting_operators = true
     try w->probe_entries(m, settings, pack, targets, gaps, mut holes, mut out)
     out->finish_operators(m, w.plan)
+    for i in 0..<w.plan.export_rows().len() {
+        w->probe_c_entry(m, pack, w.native.inputs.callbacks + u32(i), mut holes, mut out)
+    }
     for i in 0..<w.plan.callback_rows().len() {
-        let compiled: !NativeFault = w->compile_callback(m, i, mut out)
-        if compiled.error != null {
-            let name: core::BindingName = w.native.bindings.name(
-                core::BindingSpace.Callbacks,
-                u32(i),
-            )
-            let key = "${core::CALLBACK_SCOPE}\t${String.over(w.native.bindings.text_of(name.spelling))}"
-            note_hole(mut holes, out, own key, compiled.error.clone())
-        }
+        w->probe_c_entry(m, pack, u32(i), mut holes, mut out)
     }
     let closures: List<core::ColdClosureSlot> = w.plan.cold_closure_slots()
     for slot in closures {
@@ -237,6 +224,22 @@ pub fn (w: mut NativePipeline)->probe_with_c(
         link_gap: own link_gap,
         checked_heap: settings.checked_heap,
         release: settings.plan.release,
+    }
+}
+
+fn (w: mut NativePipeline)->probe_c_entry(
+    m: checked::Module,
+    pack: ?std_assets::Pack,
+    row: u32,
+    holes: mut List<NativeHole>,
+    out: mut ImageBuild,
+) {
+    let compiled: !NativeFault = w->compile_c_entry(m, pack, row, mut out)
+    if compiled.error != null {
+        let name: core::BindingName = w.native.bindings.name(core::BindingSpace.Callbacks, row)
+        let scope = String.over(w.native.bindings.text_of(name.scope))
+        let spelling = String.over(w.native.bindings.text_of(name.spelling))
+        note_hole(mut holes, out, "${scope}\t${spelling}", compiled.error.clone())
     }
 }
 
