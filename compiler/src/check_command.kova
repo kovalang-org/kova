@@ -16,6 +16,7 @@ import kova_selfhost::host
 import kova_selfhost::lexer
 import kova_selfhost::package
 import kova_selfhost::parser
+import kova_selfhost::seam
 import kova_selfhost::std_assets
 import kova_selfhost::store
 import kova_selfhost::target
@@ -62,7 +63,7 @@ fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::
         } else if arg == "--fixes" {
             target.fixes = true
         } else if arg == "--no-cache" {
-            continue
+            target.fresh = true
         } else if arg.starts_with("-") {
             return refuse("check option `${arg}`", "command line", mut inv, io)
         } else if given != null {
@@ -93,6 +94,7 @@ fn (target: CheckTarget).run(input: String, inv: mut checker::CheckInventory, io
 
 struct CheckTarget {
     probe: bool = false,
+    fresh: bool = false,
     release: bool = false,
     fixes: bool = false,
 }
@@ -117,6 +119,7 @@ fn (t: CheckTarget).resolve_and_check(
 ) u8!std::IoError {
     let resolved: ?ResolvedTarget = try resolve_target(input, "check", io)
     if resolved == null {
+        seam::empty_checked_bodies(io)
         return 1
     }
     var pins = package::Pins.new()
@@ -201,9 +204,27 @@ fn (t: CheckTarget).check(
             }
             local.files = own files
         }
+        // zig: driver/diagnose.zig:formatProbe
+        if seam::checking_bodies(io) {
+            if local.files.len() == 0 {
+                seam::empty_checked_bodies(io)
+            } else {
+                let probe = CheckInput{
+                    dir: dir.clone(),
+                    local: local.clone(),
+                    release: false,
+                    report_format: false,
+                    inputs: SourceInputs.new(),
+                    ..
+                }
+                var normal = checker::CheckInventory{ .. }
+                probe.run(mut normal, io)
+            }
+        }
         return format_probe(dir, local, selection, mut inv, io)
     }
     if local.files.len() == 0 || (read != null && read.sources.len() == 0) {
+        seam::empty_checked_bodies(io)
         try announce_package(resolved.root, io)
         try stdout::print(no_files(dir, mut selection), io)
         return 1
@@ -226,6 +247,7 @@ fn (t: CheckTarget).check(
             release: t.release,
             report_format: t.release,
             inputs: SourceInputs.new(),
+            summaries: !t.release && !t.fresh,
             ..
         },
         ..
@@ -252,6 +274,7 @@ fn (t: CheckTarget).check(
                 // Partial checks do not publish diagnostics or edit sources.
                 return UNPORTED
             }
+            trial.input.prior_lanes = checked_.lanes
             var snapshot: FixSnapshot = own checked_.snapshot
             let settled: Settled = trial->settle(
                 mut snapshot,
@@ -298,7 +321,10 @@ fn (trial: mut CheckTrial)->recheck(
     var normal = checker::CheckInventory{ .. }
     let tried: CheckAttempt = trial.input.run(mut normal, io)
     match tried {
-        CheckAttempt.Checked => return tried.snapshot
+        CheckAttempt.Checked => {
+            trial.input.prior_lanes = tried.lanes
+            return tried.snapshot
+        }
         CheckAttempt.Refused => {
             trial.gap = tried.gap.clone()
             return null
@@ -322,6 +348,9 @@ struct CheckInput {
     inputs: SourceInputs,
     program: bool = false,
     tests: bool = false,
+    diagnostic_test: bool = false,
+    prior_lanes: ?usize = 0,
+    summaries: bool = false,
     test_filter: ?CheckedTestSelection = null,
     internals: List<String> = List<String>.new(),
     collect_types: bool = false,
@@ -330,6 +359,7 @@ struct CheckInput {
 
 enum CheckAttempt {
     Checked {
+        lanes: ?usize,
         snapshot: FixSnapshot,
         rewrites: List<SourceRewrite>,
         module: ?checked::Module,
@@ -396,6 +426,7 @@ fn (input: CheckInput).errors_before_image(io: std::Io) ?CheckAttempt {
     var plain: CheckInput = input.clone()
     plain.program = false
     plain.tests = false
+    plain.diagnostic_test = true
     var normal = checker::CheckInventory{ .. }
     let tried: CheckAttempt = plain.run(mut normal, io)
     match tried {
@@ -584,6 +615,19 @@ fn (input: CheckInput).attempt(
         // Instances link from the written pack as they are made (std_instances).
         image.pack = input.executable_std_pack(units, stdlib, io)
     }
+    var receipt: seam::CheckedDump = seam::begin_checked_bodies(
+        stdlib,
+        units,
+        request.packages,
+        reports.items,
+        input.prior_lanes,
+        input.test_filter != null,
+        input.program || (input.diagnostic_test && input.inputs.replaced.len() == 0),
+        input.tests || input.diagnostic_test,
+        input.release,
+        input.collect_types,
+        io,
+    )
     let gap: ?checker::CheckGap = try checker::check_package(
         mut units,
         request,
@@ -594,6 +638,9 @@ fn (input: CheckInput).attempt(
         mut inv,
         mut image,
         mut templates,
+        mut receipt,
+        seam::CheckedDump.declarations,
+        seam::CheckedDump.publish_body,
         io,
     )
     if gap != null && !(input.collect_types && usage_warning(gap.reason)) {
@@ -605,6 +652,7 @@ fn (input: CheckInput).attempt(
         }
         return CheckAttempt.Refused{ gap: gap.clone() }
     }
+    let lanes: ?usize = receipt->write_checked_bodies(reports.items, input.summaries, io)
     for i in 0..<units.len() {
         sources[i] = mem::replace(mut units[i].src, diag::Source.empty())
     }
@@ -630,6 +678,7 @@ fn (input: CheckInput).attempt(
         module = null
     }
     return CheckAttempt.Checked{
+        lanes: lanes,
         snapshot: FixSnapshot{ diags: own reports.items, sources: own sources, .. },
         rewrites: own rewrites,
         module: own module,

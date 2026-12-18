@@ -1,0 +1,1120 @@
+//! The receipt hashes the checked schema, not the image's object numbers.
+
+import std::hex
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::store
+import kova_selfhost::std_assets
+import std
+
+struct ReceiptEncode {
+    types: store::Blake3,
+    edges: store::Blake3,
+    resolution: store::Blake3,
+    seen: Map<u32, usize> = Map<u32, usize>.new(),
+    hashes: List<String> = List<String>.new(),
+    refs: List<usize> = List<usize>.new(),
+    parent: usize = 0,
+    complete: bool = true,
+    indexed_store: bool = false,
+    direct: List<u32> = List<u32>.new(),
+    instance: bool = false,
+    held_instance: bool = false,
+}
+
+// zig: checker/body_receipt.zig:integer
+fn receipt_flag(h: mut store::Blake3, yes: bool) {
+    let v: [1]u8 = [u8(yes)]
+    h->update(v)
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn optional_word(h: mut store::Blake3, v: ?u32) {
+    receipt_flag(mut h, v != null)
+    if v != null {
+        receipt_integer(mut h, v)
+    }
+}
+
+// zig: checker/body_identity.zig:part
+fn receipt_part(value: String) String {
+    return "${value.len()}:${value}"
+}
+
+// zig: checker/body_identity.zig:receiptNamespace
+fn (l: ReceiptLane).type_namespace(types: checker::TypeStore, src: checker::SourceRef) ?String {
+    match src {
+        checker::SourceRef.File => {
+            if usize(src.index) >= l.namespaces.len() {
+                return null
+            }
+            return l.namespaces[usize(src.index)].clone()
+        }
+        checker::SourceRef.Std => {
+            let prefix: ?checker::Prefix = types.installed()
+            if prefix == null {
+                return null
+            }
+            let file: checker::StdFile = prefix.std_files().at(usize(src.index))
+            return "S${receipt_part(file.module)}L"
+        }
+        checker::SourceRef.Object => return null
+    }
+}
+
+// zig: checker/body_identity.zig:writeType
+fn (l: ReceiptLane).receipt_type(types: checker::TypeStore, t: checked::Type) ?String {
+    if t == checked::ERR {
+        return "X"
+    }
+    if t.is_optional() {
+        let child: ?String = l.receipt_type(types, t.item())
+        if child == null {
+            return null
+        }
+        return "?${child}"
+    }
+    if t.is_union() {
+        let value: ?String = l.receipt_type(types, t.union_value())
+        let err: ?String = l.receipt_type(types, t.union_error())
+        if value == null || err == null {
+            return null
+        }
+        return "!${value}${err}"
+    }
+    if t == checked::STRING {
+        return "B6:string"
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        let name: ?String = checker::builtin_name(t)
+        if name == null {
+            return null
+        }
+        return "B${receipt_part(name)}"
+    }
+    if i >= types.len() || !types.holds(i) {
+        return null
+    }
+    let row: checker::TypeRow = types.row(i)
+    if row.param {
+        let ns: ?String = l.type_namespace(types, row.src)
+        if ns == null {
+            return null
+        }
+        match row.src {
+            checker::SourceRef.File => {
+                let file: String = l.paths[usize(row.src.index)]
+                return "T${ns}${receipt_part(file)}${row.name_start}:${receipt_part(row.name)}"
+            }
+            _ => return null
+        }
+    }
+    let size: ?u64 = row.array
+    if row.pointer || size != null {
+        if row.args.len() == 0 {
+            return null
+        }
+        let child: ?String = l.receipt_type(types, row.args[0])
+        if child == null {
+            return null
+        }
+        if size != null {
+            return "A${size}:${child}"
+        }
+        return "*${child}"
+    }
+    var text = ""
+    let func: ?checker::FuncShape = row.func
+    if func != null {
+        text->append("F${func.modes.len()}:")
+        if func.ret {
+            text->append("R")
+        } else {
+            text->append("V")
+        }
+        for mode in func.modes {
+            match mode {
+                checker::ParamMode.Borrow => text->append("6:borrow")
+                checker::ParamMode.Mut => text->append("3:mut")
+                checker::ParamMode.Own => text->append("3:own")
+            }
+        }
+    } else {
+        if row.c_record != null {
+            return null
+        }
+        let origin: checker::TypeRow = types.row(row.decl(i))
+        let ns: ?String = l.type_namespace(types, origin.src)
+        if ns == null {
+            return null
+        }
+        text->append("N${ns}${receipt_part(origin.declared_name ?? origin.name)}")
+    }
+    text->append("${row.args.len()}:")
+    for arg in row.args {
+        let child: ?String = l.receipt_type(types, arg)
+        if child == null {
+            return null
+        }
+        text->append(child)
+    }
+    return text
+}
+
+// zig: checker/body_receipt.zig:Encode.typeRef
+fn (e: mut ReceiptEncode)->type_ref(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    h: mut store::Blake3,
+    t: checked::Type,
+    resolve: bool,
+) {
+    let text: ?String = l.receipt_type(types, t)
+    if text == null {
+        e.complete = false
+        return
+    }
+    receipt_bytes(mut h, "type")
+    receipt_bytes(mut e.types, text)
+    if resolve {
+        // zig: checker/generics.zig:Mono.ty
+        if !e.held_instance && needs_instance(types, t) {
+            e.held_instance = true
+        }
+        receipt_substitute(mut e.resolution, text)
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (l: ReceiptLane).loc(h: mut store::Blake3, b: checked::Bodies, at: checked::Loc) {
+    l.file_ref(mut h, String.over(b.text(at.file)))
+    receipt_integer(mut h, at.line)
+    receipt_integer(mut h, at.col)
+    receipt_flag(mut h, at.in_std)
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (l: ReceiptLane).maybe_loc(h: mut store::Blake3, b: checked::Bodies, at: ?checked::Loc) {
+    receipt_flag(mut h, at != null)
+    if at != null {
+        l.loc(mut h, b, at)
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->local(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    h: mut store::Blake3,
+    b: checked::Bodies,
+    v: checked::Local,
+) {
+    receipt_bytes(mut h, b.text(v.name))
+    e->type_ref(l, types, mut h, v.type, true)
+    receipt_flag(mut h, v.mutable)
+    receipt_flag(mut h, v.once)
+    receipt_flag(mut h, v.by_ref)
+    receipt_flag(mut h, v.read_only)
+    receipt_flag(mut h, v.own_)
+    receipt_count(mut h, usize(v.parts.count))
+    for path in b.path_run(v.parts) {
+        receipt_count(mut h, usize(path.count))
+        for p in b.part_run(path) {
+            optional_word(mut h, p.variant)
+            receipt_integer(mut h, p.field)
+        }
+    }
+    receipt_flag(mut h, v.callback)
+    receipt_flag(mut h, v.group)
+    let lock_: ?checked::LockKind = v.lock_
+    receipt_flag(mut h, lock_ != null)
+    if lock_ != null {
+        match lock_ {
+            checked::LockKind.Mutex => receipt_bytes(mut h, "mutex")
+            checked::LockKind.Read => receipt_bytes(mut h, "read")
+            checked::LockKind.Write => receipt_bytes(mut h, "write")
+        }
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.link
+fn (e: mut ReceiptEncode)->link(id: checked::ExprId) ?usize {
+    let prior: ?usize = e.seen.get(id.index)
+    let ordinal: usize = prior ?? e.hashes.len()
+    receipt_count(mut e.edges, e.parent)
+    receipt_count(mut e.edges, ordinal)
+    e.refs->push(ordinal)
+    if prior != null {
+        return null
+    }
+    e.seen->put(id.index, ordinal)
+    e.hashes->push("")
+    return ordinal
+}
+
+// zig: checker/body_receipt.zig:Encode.finishGraph
+fn (e: mut ReceiptEncode)->finish_graph(nodes: mut store::Blake3) {
+    var order: List<String> = e.hashes.clone()
+    order->sort()
+    var ranks = Map<String, usize>.new()
+    receipt_count(mut nodes, order.len())
+    for hash in order {
+        if !ranks.contains(hash) {
+            let rank: usize = ranks.len()
+            ranks->put(hash.clone(), rank)
+        }
+        let raw: List<u8>!std::DecodeError = hex::decode(hash)
+        if raw.error != null {
+            panic("invalid node digest")
+        }
+        nodes->update(raw)
+    }
+    for id in e.refs {
+        receipt_count(mut e.edges, ranks.get(e.hashes[id]) ?? 0)
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->maybe_expr(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    id: ?checked::ExprId,
+) {
+    receipt_flag(mut h, id != null)
+    if id != null {
+        e->expression(l, types, b, mut h, id)
+    }
+}
+
+const OP_NAMES: [22]String = [
+    "mul",
+    "div",
+    "rem",
+    "add",
+    "sub",
+    "add_wrap",
+    "sub_wrap",
+    "mul_wrap",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "shl",
+    "shr",
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "and",
+    "or",
+    "default",
+]
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (l: ReceiptLane).intent_fields(b: checked::Bodies, h: mut store::Blake3, x: checked::Expr) {
+    receipt_flag(mut h, x.constant_array)
+    let item: ?checked::RunItem = x.run_item
+    receipt_flag(mut h, item != null)
+    if item != null {
+        receipt_integer(mut h, item.run)
+        receipt_integer(mut h, item.index)
+    }
+    let v: checked::Intent = x.intent
+    let items: [4]String = ["snapshot", "array", "list", "forward"]
+    let outputs: [4]String = ["by_value", "borrow", "borrow_success", "forward"]
+    receipt_bytes(mut h, items[usize(checked::tag_of(checked::ITEMS_INTENTS, v.items))])
+    receipt_bytes(mut h, outputs[usize(checked::tag_of(checked::OUTPUT_INTENTS, v.output))])
+    receipt_flag(mut h, v.static_string)
+    receipt_flag(mut h, v.write_back)
+    receipt_flag(mut h, v.take)
+    receipt_flag(mut h, v.run_base)
+    receipt_flag(mut h, v.copied_at_turn)
+    receipt_flag(mut h, false)
+    let at: ?checked::LocId = x.origin
+    receipt_flag(mut h, at != null)
+    if at != null {
+        l.loc(mut h, b, b.loc(at))
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.expression
+fn (e: mut ReceiptEncode)->expression(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    id: checked::ExprId,
+) {
+    receipt_bytes(mut h, "expr")
+    let ordinal: ?usize = e->link(id)
+    if ordinal == null {
+        return
+    }
+    e->binary(l, types, b, id, ordinal)
+}
+
+struct NodeFrame {
+    id: checked::ExprId,
+    ordinal: usize,
+    turn: u8 = 0,
+}
+
+// A chain of operators can be as deep as the file. Enter the type on the
+// first turn and visit left before right, retaining encounter ordinals.
+// zig: checker/body_receipt.zig:Encode.binary
+fn (e: mut ReceiptEncode)->binary(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    root: checked::ExprId,
+    first: usize,
+) {
+    let parent: usize = e.parent
+    var stack = List<NodeFrame>.new()
+    stack->push(NodeFrame{ id: root, ordinal: first, .. })
+    for let frame = stack->pop() {
+        let ordinal: usize = frame.ordinal
+        e.parent = ordinal + 1
+        let x: checked::Expr = b.expr(frame.id)
+        let k: checked::ExprKind = x.kind
+        var node = store::Blake3.new()
+        if frame.turn == 0 {
+            e->type_ref(l, types, mut node, x.type, true)
+        } else {
+            receipt_bytes(mut node, "type")
+        }
+        match k {
+            checked::ExprKind.Binary => {
+                if frame.turn < 2 {
+                    let child: checked::ExprId
+                    if frame.turn == 0 {
+                        child = k.lhs
+                    } else {
+                        child = k.rhs
+                    }
+                    stack->push(NodeFrame{ id: frame.id, ordinal: ordinal, turn: frame.turn + 1 })
+                    let next: ?usize = e->link(child)
+                    if next != null {
+                        stack->push(NodeFrame{ id: child, ordinal: next, .. })
+                    }
+                    continue
+                }
+                receipt_bytes(mut node, "binary")
+                receipt_bytes(mut node, OP_NAMES[usize(checked::tag_of(checked::BIN_OPS, k.op))])
+                receipt_bytes(mut node, "expr")
+                receipt_bytes(mut node, "expr")
+                l.loc(mut node, b, k.loc)
+            }
+            checked::ExprKind.ListIndex => {
+                receipt_bytes(mut node, "list_index")
+                e->expression(l, types, b, mut node, k.object)
+                e->index_value(l, types, b, mut node, k.at)
+            }
+            checked::ExprKind.Ref => {
+                receipt_bytes(mut node, "ref")
+                receipt_integer(mut node, k.local)
+                e->path_steps(l, types, b, mut node, k.path, false)
+                receipt_flag(mut node, k.copied)
+            }
+            checked::ExprKind.TypeConstant => {
+                receipt_bytes(mut node, "type_const")
+                let names: [5]String = ["min", "max", "inf", "nan", "epsilon"]
+                receipt_bytes(
+                    mut node,
+                    names[usize(checked::tag_of(checked::TYPE_CONSTS, k.which))],
+                )
+            }
+            checked::ExprKind.ListStr => {
+                receipt_bytes(mut node, "list_str")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.StrLen => {
+                receipt_bytes(mut node, "str_len")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.Parse => {
+                receipt_bytes(mut node, "parse")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.CheckedConvert => {
+                receipt_bytes(mut node, "checked_convert")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.WrapConvert => {
+                receipt_bytes(mut node, "wrap_convert")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.BitsConvert => {
+                receipt_bytes(mut node, "bits_convert")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.Not => {
+                receipt_bytes(mut node, "not")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.BitNot => {
+                receipt_bytes(mut node, "bit_not")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.Wrap => {
+                receipt_bytes(mut node, "wrap")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.Payload => {
+                receipt_bytes(mut node, "payload")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.ErrorOf => {
+                receipt_bytes(mut node, "error_of")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.Fail => {
+                receipt_bytes(mut node, "fail")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.Neg => {
+                receipt_bytes(mut node, "neg")
+                e->expression(l, types, b, mut node, k.operand)
+                l.loc(mut node, b, k.loc)
+            }
+            checked::ExprKind.Convert => {
+                receipt_bytes(mut node, "convert")
+                e->expression(l, types, b, mut node, k.operand)
+                l.loc(mut node, b, k.loc)
+            }
+            checked::ExprKind.Clone => {
+                receipt_bytes(mut node, "clone")
+                e->expression(l, types, b, mut node, k.operand)
+                l.loc(mut node, b, k.loc)
+            }
+            checked::ExprKind.Ok => {
+                receipt_bytes(mut node, "ok")
+                e->maybe_expr(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.ZeroRecord => receipt_bytes(mut node, "c_zero")
+            checked::ExprKind.Prototype => {
+                receipt_bytes(mut node, "c_function")
+                receipt_bytes(mut node, b.text(k.name))
+            }
+            checked::ExprKind.Field => {
+                receipt_bytes(mut node, "field")
+                e->expression(l, types, b, mut node, k.object)
+                receipt_integer(mut node, k.index)
+                let which: ?checked::ArmId = k.arm
+                receipt_flag(mut node, which != null)
+                if which != null {
+                    receipt_integer(mut node, b.arm(which).index)
+                }
+            }
+            checked::ExprKind.StructLit => {
+                receipt_bytes(mut node, "struct_lit")
+                e->items(l, types, b, mut node, k.fields)
+                l.loc(mut node, b, k.loc)
+                receipt_flag(mut node, k.view)
+                receipt_flag(mut node, k.borrowed)
+            }
+            checked::ExprKind.Variant => {
+                receipt_bytes(mut node, "variant")
+                receipt_integer(mut node, k.index)
+                e->items(l, types, b, mut node, k.fields)
+                l.maybe_loc(mut node, b, k.loc)
+                receipt_flag(mut node, k.borrowed)
+            }
+            checked::ExprKind.Default => {
+                receipt_bytes(mut node, "default")
+                e->expression(l, types, b, mut node, k.optional)
+                e->expression(l, types, b, mut node, k.alt)
+            }
+            checked::ExprKind.If => {
+                receipt_bytes(mut node, "if")
+                e->items(l, types, b, mut node, k.conds)
+                e->blocks(l, types, b, mut node, k.blocks)
+            }
+            checked::ExprKind.Try => {
+                receipt_bytes(mut node, "try")
+                e->expression(l, types, b, mut node, k.operand)
+                let result: ?checked::Type = k.ret
+                receipt_flag(mut node, result != null)
+                if result != null {
+                    e->type_ref(l, types, mut node, result, true)
+                }
+                l.loc(mut node, b, k.loc)
+            }
+            checked::ExprKind.ArrayLit => {
+                receipt_bytes(mut node, "array_lit")
+                e->items(l, types, b, mut node, k.items)
+            }
+            checked::ExprKind.BorrowedItems => {
+                receipt_bytes(mut node, "borrowed_items")
+                e->items(l, types, b, mut node, k.items)
+            }
+            checked::ExprKind.ForeignCall => {
+                receipt_bytes(mut node, "c_call")
+                receipt_bytes(mut node, b.text(k.name))
+                receipt_count(mut node, usize(k.args.count))
+                for arg in b.foreign_arg_run(k.args) {
+                    match arg {
+                        checked::ForeignArg.Null => receipt_bytes(mut node, "null")
+                        checked::ForeignArg.Value => {
+                            receipt_bytes(mut node, "value")
+                            e->expression(l, types, b, mut node, arg.value)
+                        }
+                        checked::ForeignArg.Pointer => {
+                            receipt_bytes(mut node, "pointer")
+                            e->expression(l, types, b, mut node, arg.value)
+                        }
+                        checked::ForeignArg.Read => {
+                            receipt_bytes(mut node, "read")
+                            e->expression(l, types, b, mut node, arg.value)
+                        }
+                        checked::ForeignArg.Borrowed => {
+                            receipt_bytes(mut node, "borrowed")
+                            e->expression(l, types, b, mut node, arg.value)
+                        }
+                        checked::ForeignArg.Context => {
+                            receipt_bytes(mut node, "context")
+                            e->expression(l, types, b, mut node, arg.value)
+                        }
+                        checked::ForeignArg.Items => {
+                            receipt_bytes(mut node, "items")
+                            e->expression(l, types, b, mut node, arg.value)
+                        }
+                        checked::ForeignArg.String => {
+                            receipt_bytes(mut node, "string")
+                            e->expression(l, types, b, mut node, arg.value)
+                        }
+                        checked::ForeignArg.Counted => {
+                            receipt_bytes(mut node, "counted")
+                            e->expression(l, types, b, mut node, arg.value)
+                            receipt_flag(mut node, arg.by_ref)
+                        }
+                    }
+                }
+            }
+            checked::ExprKind.Call => {
+                receipt_bytes(mut node, "call")
+                e->call(l, types, b, mut node, k.call)
+            }
+            checked::ExprKind.Int => {
+                receipt_bytes(mut node, "int")
+                node->update(u64.to_little_endian(k.value.low))
+                node->update(u64.to_little_endian(k.value.high))
+            }
+            checked::ExprKind.Float => {
+                receipt_bytes(mut node, "float")
+                node->update(u64.to_little_endian(k.bits))
+            }
+            checked::ExprKind.String => {
+                receipt_bytes(mut node, "string")
+                receipt_bytes(mut node, b.text(k.text))
+            }
+            checked::ExprKind.Bool => {
+                receipt_bytes(mut node, "bool")
+                receipt_flag(mut node, k.value)
+            }
+            checked::ExprKind.Local => {
+                receipt_bytes(mut node, "local")
+                receipt_integer(mut node, k.local)
+            }
+            checked::ExprKind.Moved => {
+                receipt_bytes(mut node, "moved")
+                receipt_integer(mut node, k.local)
+            }
+            checked::ExprKind.Null => receipt_bytes(mut node, "null")
+            _ => e.complete = false
+        }
+        l.intent_fields(b, mut node, x)
+        e.hashes[ordinal] = receipt_digest(node)
+    }
+    e.parent = parent
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->statements(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    run: checked::Run<checked::Stmt>,
+) {
+    receipt_count(mut h, usize(run.count))
+    for s in b.stmt_run(run) {
+        match s {
+            checked::Stmt.Assign => {
+                receipt_bytes(mut h, "assign")
+                let a: checked::Assign = s.assign
+                receipt_integer(mut h, a.local)
+                let op: ?ast::BinOp = a.op
+                let rhs_first: bool = op == null || a.bind != null
+                e->path_steps(l, types, b, mut h, a.path, rhs_first)
+                e->type_ref(l, types, mut h, a.type, !rhs_first)
+                receipt_flag(mut h, op != null)
+                if op != null {
+                    receipt_bytes(mut h, OP_NAMES[usize(checked::tag_of(checked::BIN_OPS, op))])
+                }
+                e->expression(l, types, b, mut h, a.value)
+                l.loc(mut h, b, a.loc)
+                if a.func != null || a.type_args.count != 0 {
+                    e.complete = false
+                }
+                receipt_count(mut h, usize(a.type_args.count))
+                e->maybe_expr(l, types, b, mut h, a.bind)
+                if rhs_first {
+                    let text: ?String = l.receipt_type(types, a.type)
+                    if text != null {
+                        receipt_substitute(mut e.resolution, text)
+                    }
+                }
+            }
+            checked::Stmt.Loop => {
+                receipt_bytes(mut h, "loop")
+                e->maybe_expr(l, types, b, mut h, s.cond)
+                e->statements(l, types, b, mut h, s.body)
+                l.maybe_loc(mut h, b, s.body_end)
+            }
+            checked::Stmt.Range => {
+                receipt_bytes(mut h, "range")
+                let r: checked::RangeLoop = s.range
+                optional_word(mut h, r.counter)
+                e->type_ref(l, types, mut h, r.type, true)
+                e->expression(l, types, b, mut h, r.start)
+                e->expression(l, types, b, mut h, r.end)
+                receipt_flag(mut h, r.inclusive)
+                receipt_flag(mut h, r.reversed)
+                e->statements(l, types, b, mut h, r.body)
+                l.maybe_loc(mut h, b, r.body_end)
+                optional_word(mut h, r.prefix_run)
+            }
+            checked::Stmt.Each => {
+                receipt_bytes(mut h, "each")
+                let r: checked::Each = s.each
+                optional_word(mut h, r.item)
+                e->expression(l, types, b, mut h, r.list)
+                receipt_integer(mut h, r.items)
+                receipt_integer(mut h, r.count)
+                e->statements(l, types, b, mut h, r.body)
+                l.maybe_loc(mut h, b, r.body_end)
+                e->maybe_expr(l, types, b, mut h, r.chunk)
+                receipt_flag(mut h, r.reversed)
+                l.maybe_loc(mut h, b, r.loc)
+                optional_word(mut h, r.index)
+            }
+            checked::Stmt.Break => {
+                receipt_bytes(mut h, "break")
+                l.loc(mut h, b, s.loc)
+            }
+            checked::Stmt.Continue => {
+                receipt_bytes(mut h, "continue")
+                l.loc(mut h, b, s.loc)
+            }
+            checked::Stmt.If => {
+                receipt_bytes(mut h, "if")
+                e->items(l, types, b, mut h, s.conds)
+                e->blocks(l, types, b, mut h, s.blocks)
+            }
+            checked::Stmt.Match => {
+                receipt_bytes(mut h, "match")
+                let m: checked::Match = s.match_
+                e->expression(l, types, b, mut h, m.subject)
+                receipt_count(mut h, usize(m.values.count))
+                for v in b.values_run(m.values) {
+                    h->update(u64.to_little_endian(v.min.low))
+                    h->update(u64.to_little_endian(v.min.high))
+                    h->update(u64.to_little_endian(v.max.low))
+                    h->update(u64.to_little_endian(v.max.high))
+                }
+                receipt_count(mut h, usize(m.arms.count))
+                for arm_index in b.word_run(m.arms) {
+                    receipt_integer(mut h, arm_index)
+                }
+                e->blocks(l, types, b, mut h, m.blocks)
+                let nil: ?checked::BlockId = m.null_block
+                receipt_flag(mut h, nil != null)
+                if nil != null {
+                    e->block(l, types, b, mut h, b.block(nil))
+                }
+                receipt_count(mut h, usize(m.strings.count))
+                for text in b.text_run(m.strings) {
+                    receipt_bytes(mut h, b.text(text))
+                }
+            }
+            checked::Stmt.Call => {
+                receipt_bytes(mut h, "call")
+                e->call(l, types, b, mut h, s.call)
+            }
+            checked::Stmt.Ret => {
+                receipt_bytes(mut h, "ret")
+                e->maybe_expr(l, types, b, mut h, s.value)
+                l.loc(mut h, b, s.loc)
+            }
+            checked::Stmt.Local => {
+                receipt_bytes(mut h, "local")
+                receipt_integer(mut h, s.local)
+                e->maybe_expr(l, types, b, mut h, s.value)
+            }
+            checked::Stmt.Eval => {
+                receipt_bytes(mut h, "eval")
+                e->expression(l, types, b, mut h, s.value)
+            }
+            checked::Stmt.Panic => {
+                receipt_bytes(mut h, "panic")
+                receipt_bytes(mut h, b.text(s.reason))
+                e->maybe_expr(l, types, b, mut h, s.message)
+                l.loc(mut h, b, s.loc)
+            }
+            checked::Stmt.DebugPrint => {
+                receipt_bytes(mut h, "debug_print")
+                e->expression(l, types, b, mut h, s.line)
+            }
+            checked::Stmt.Block => {
+                receipt_bytes(mut h, "block")
+                e->statements(l, types, b, mut h, s.stmts)
+                l.maybe_loc(mut h, b, s.end)
+            }
+            _ => e.complete = false
+        }
+    }
+}
+
+struct BodyPayload {
+    indexed_store: bool,
+    direct: List<u32>,
+    instance: bool,
+    held_instance: bool,
+    fields: String,
+    resolution: String,
+}
+
+// zig: checker/body_receipt.zig:payload
+fn (l: ReceiptLane).payload(
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    body: checked::Body,
+    emit: bool,
+) ?BodyPayload {
+    var e = ReceiptEncode{
+        types: store::Blake3.new(),
+        edges: store::Blake3.new(),
+        resolution: store::Blake3.new(),
+        ..
+    }
+    var nodes = store::Blake3.new()
+    receipt_count(mut nodes, usize(body.locals.count))
+    for v in b.local_run(body.locals) {
+        e->local(l, types, mut nodes, b, v)
+    }
+    receipt_count(mut nodes, usize(body.formats.count))
+    for t in b.type_run(body.formats) {
+        e->type_ref(l, types, mut nodes, t, true)
+    }
+    l.maybe_loc(mut nodes, b, body.end)
+    receipt_flag(mut nodes, body.calls_c)
+    let foreign: ?checked::ForeignCall = body.foreign_call
+    receipt_flag(mut nodes, foreign != null)
+    if foreign != null {
+        receipt_integer(mut nodes, foreign.at)
+        let name: ?checked::Text = foreign.name
+        receipt_flag(mut nodes, name != null)
+        if name != null {
+            receipt_bytes(mut nodes, b.text(name))
+        }
+    }
+    receipt_count(mut nodes, usize(body.anons.count))
+    if body.anons.count != 0 {
+        return null
+    }
+    e->statements(l, types, b, mut nodes, body.stmts)
+    if !e.complete {
+        return null
+    }
+    receipt_bytes(mut e.resolution, "body")
+    let occ: String
+    let facts: String
+    let id: ?checked::FactsId = body.facts
+    if emit && id != null {
+        let f: checked::FactRows = b.fact_rows()
+        let packet: checked::Facts = f.facts(id)
+        let t: checked::Template = f.template(packet.template)
+        var occurrences = store::Blake3.new()
+        var values = store::Blake3.new()
+        receipt_occurrences(mut occurrences, f, t, packet)
+        e->fact_values(l, types, mut values, f, t, packet)
+        if !e.complete {
+            return null
+        }
+        occ = receipt_digest(occurrences)
+        facts = receipt_digest(values)
+    } else {
+        occ = "-"
+        facts = "-"
+    }
+    e->finish_graph(mut nodes)
+    return BodyPayload{
+        indexed_store: e.indexed_store,
+        direct: own e.direct,
+        instance: e.instance,
+        held_instance: e.held_instance,
+        fields: "${receipt_digest(e.types)}\t${receipt_digest(nodes)}\t${occ}\t${receipt_digest(e.edges)}\t${facts}",
+        resolution: receipt_digest(e.resolution),
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.target
+fn ReceiptTarget.installed(prefix: checker::Prefix, slot: u32) ReceiptTarget!WireError {
+    let bytes: []u8!checker::RowError = prefix.row(
+        std_assets::PrefixSection.Signatures,
+        usize(slot),
+        checker::row_kind(SIGNATURE_KIND),
+    )
+    if bytes.error != null {
+        return WireError.BadFixture
+    }
+    let row: []u8 = bytes
+    var fields: List<FieldShape> = signature_fields()
+    // The installed image numbers std sources directly, without a fixture tag.
+    let source: usize = index(fields, "src")
+    fields[source].shape = "4"
+    let offsets: List<[2]usize> = try spans(fields, row)
+    let file = usize(try field_int(row, offsets[source], 4))
+    let kind = usize(try field_int(row, offsets[index(fields, "kind")], 1))
+    let kinds: [4]String = ["declared", "dispatch", "constraint", "required"]
+    if file >= prefix.std_files().len() || kind >= kinds.len() {
+        return WireError.BadFixture
+    }
+    let path: String = prefix.std_files().at(file).name
+    var short = Cursor{ at: offsets[index(fields, "short")][0] }
+    var receiver = Cursor{ at: offsets[index(fields, "owner_type")][0] }
+    let ty: ?checked::Type
+    if try receiver->flag(row) {
+        ty = checked::Type.of_word(try receiver->wide(row))
+    } else {
+        ty = null
+    }
+    return ReceiptTarget{
+        file: LogicalFile{ package: "std", path: path.trim_prefix("std/").clone() },
+        start: u32(try field_int(row, offsets[index(fields, "name_start")], 4)),
+        name: String.over(try short->text(row)).clone(),
+        twin: try field_int(row, offsets[index(fields, "twin")], 1) != 0,
+        attached: ty != null,
+        kind: kinds[kind].clone(),
+        std_testing: prefix.std_files().at(file).module == "std::testing",
+        receiver: ty,
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.target
+fn (l: ReceiptLane).target(types: checker::TypeStore, slot: u32) ?ReceiptTarget {
+    let local: ?ReceiptTarget = l.targets.get(slot)
+    if local != null {
+        return local.clone()
+    }
+    let prefix: ?checker::Prefix = types.installed()
+    if prefix == null {
+        return null
+    }
+    let installed: ReceiptTarget!WireError = ReceiptTarget.installed(prefix, slot)
+    if installed.error != null {
+        return null
+    }
+    return installed
+}
+
+// zig: checker/body_receipt.zig:Encode.target
+fn (target: ReceiptTarget).encode(
+    h: mut store::Blake3,
+    receiver: ?String,
+    types: mut store::Blake3,
+    resolving: bool,
+) {
+    receipt_bytes(mut h, target.file.package)
+    receipt_bytes(mut h, target.file.path)
+    receipt_integer(mut h, target.start)
+    receipt_bytes(mut h, target.kind)
+    receipt_bytes(mut h, target.name)
+    receipt_flag(mut h, target.twin)
+    receipt_flag(mut h, receiver != null)
+    if receiver != null {
+        receipt_bytes(mut h, "type")
+        if resolving {
+            receipt_bytes(mut h, receiver)
+        } else {
+            receipt_bytes(mut types, receiver)
+        }
+    }
+    receipt_flag(mut h, false)
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->call(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    c: checked::Call,
+) {
+    if c.through == null {
+        let target: ?ReceiptTarget = l.target(types, c.func)
+        if target == null || c.type_args.count != 0 {
+            e.complete = false
+            return
+        }
+        e.direct->push(c.func)
+        // zig: checker/expect.zig:check
+        // A comparison with like operands calls a generic reporting helper,
+        // even when the enclosing function is only checked for errors.
+        if target.std_testing && target.name == "expect" && c.args.count == 1 {
+            let cond: checked::ExprKind = b.expr(b.item_run(c.args)[0]).kind
+            match cond {
+                checked::ExprKind.Binary => {
+                    if cond.op.is_comparison() && b.expr(cond.lhs).type == b.expr(cond.rhs).type {
+                        e.instance = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        let receiver: ?String
+        let ty: ?checked::Type = target.receiver
+        if ty != null {
+            receiver = l.receipt_type(types, ty)
+        } else {
+            receiver = null
+        }
+        if target.attached && receiver == null {
+            e.complete = false
+            return
+        }
+        target.encode(mut h, receiver, mut e.types, false)
+        receipt_bytes(mut e.resolution, "direct")
+        target.encode(mut e.resolution, receiver, mut e.types, true)
+    } else {
+        receipt_bytes(mut e.resolution, "indirect")
+    }
+    e->items(l, types, b, mut h, c.args)
+    receipt_count(mut h, usize(c.type_args.count))
+    for t in b.type_run(c.type_args) {
+        e->type_ref(l, types, mut h, t, false)
+    }
+    let at: ?checked::LocId = c.loc
+    receipt_flag(mut h, at != null)
+    if at != null {
+        l.loc(mut h, b, b.loc(at))
+    }
+    e->maybe_expr(l, types, b, mut h, c.through)
+    let result: ?checked::Type = c.facts_result
+    receipt_flag(mut h, result != null)
+    if result != null {
+        e->type_ref(l, types, mut h, result, true)
+    }
+    receipt_flag(mut h, c.reversed)
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->items(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    run: checked::ExprRun,
+) {
+    receipt_count(mut h, usize(run.count))
+    for id in b.item_run(run) {
+        e->expression(l, types, b, mut h, id)
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->blocks(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    run: checked::Run<checked::Block>,
+) {
+    receipt_count(mut h, usize(run.count))
+    for block in b.block_run(run) {
+        e->block(l, types, b, mut h, block)
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->block(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    block: checked::Block,
+) {
+    e->statements(l, types, b, mut h, block.stmts)
+    e->maybe_expr(l, types, b, mut h, block.value)
+    l.maybe_loc(mut h, b, block.end)
+}
+
+// zig: checker/body_receipt.zig:Resolution.note
+fn receipt_substitute(h: mut store::Blake3, text: String) {
+    receipt_bytes(mut h, "substitute")
+    receipt_bytes(mut h, "type")
+    receipt_bytes(mut h, text)
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->path_steps(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    path: checked::Run<checked::PathStep>,
+    rhs_first: bool,
+) {
+    receipt_count(mut h, usize(path.count))
+    for part in b.step_run(path) {
+        match part {
+            checked::PathStep.Field => {
+                receipt_bytes(mut h, "field")
+                receipt_integer(mut h, part.field)
+            }
+            checked::PathStep.VariantField => {
+                receipt_bytes(mut h, "variant_field")
+                receipt_integer(mut h, b.arm(part.arm).index)
+                receipt_integer(mut h, part.index)
+            }
+            checked::PathStep.Payload => receipt_bytes(mut h, "payload")
+            checked::PathStep.ErrorOf => receipt_bytes(mut h, "error_of")
+            checked::PathStep.Item => {
+                // The payload visits the path first. Resolution of a plain
+                // store visits the RHS before any index expressions.
+                if rhs_first {
+                    e.indexed_store = true
+                }
+                receipt_bytes(mut h, "index")
+                e->index_value(l, types, b, mut h, part.at)
+            }
+        }
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->index_value(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    h: mut store::Blake3,
+    at: checked::Index,
+) {
+    e->expression(l, types, b, mut h, at.index)
+    let of: checked::IndexOf = at.of
+    match of {
+        checked::IndexOf.Array => receipt_bytes(mut h, "array")
+        checked::IndexOf.List => {
+            receipt_bytes(mut h, "list")
+            receipt_integer(mut h, of.items)
+            receipt_integer(mut h, of.count)
+        }
+    }
+    l.loc(mut h, b, at.loc)
+}

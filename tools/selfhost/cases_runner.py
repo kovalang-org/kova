@@ -109,9 +109,8 @@ def unported(fields):
     return ''
 
 
-def checked_rows(path):
+def checked_rows(data):
     # Cache admission and its random containment sample aren't checked output.
-    data = path.read_bytes()
     if not data.startswith(b'checked-bodies\t3\n'):
         raise ValueError('missing checked-bodies version 3 header')
     if not data.endswith(b'\n'):
@@ -143,12 +142,15 @@ def evidence(reference, candidate):
         except (ValueError, OSError) as error:
             return 'differs', 'bytes', str(error)
     try:
-        rows = checked_rows(left / 'bodies.tsv')
+        rows = checked_rows((left / 'bodies.tsv').read_bytes())
         if not (right / 'bodies.tsv').is_file():
             if gap:
                 return 'unported', 'bytes', 'candidate lacks fragment and checked-body dumps'
             return 'unported', 'rows', 'candidate lacks checked-body dump'
-        if delta := difference(rows, checked_rows(right / 'bodies.tsv')):
+        data = (right / 'bodies.tsv').read_bytes()
+        if re.fullmatch(rb'receipt unported: zig:[\w./-]+\.zig:[\w.]+\n', data):
+            return 'unported', 'bytes' if gap else 'rows', data.decode().rstrip()
+        if delta := difference(rows, checked_rows(data)):
             return 'differs', 'rows', delta
     except (ValueError, OSError) as error:
         return 'differs', 'rows', str(error)

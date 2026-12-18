@@ -1,0 +1,930 @@
+//! Checked command output, separate from the checked-image wire format.
+
+import std
+import std::env
+import std::fs
+import std::hex
+import std::path
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::package
+import kova_selfhost::std_assets
+import kova_selfhost::store
+
+const CHECKED_BODIES: String = "KOVA_INTERNAL_CHECKED_BODIES"
+
+// zig: main.zig:runCli
+pub fn result_hashes_only(io: std::Io) bool {
+    return (
+        env::get("KOVA_INTERNAL_RESULT_HASHES_ONLY", io) == "1"
+        && env::get("KOVA_INTERNAL_RESULT_HASHES", io) != null
+    )
+}
+
+// A failed observation never replaces the command's own result.
+// zig: main.zig:runCli
+pub fn empty_checked_bodies(io: std::Io) {
+    let dest: ?String = env::get(CHECKED_BODIES, io)
+    if dest != null && path::is_absolute(dest) {
+        if write_dump(dest, "checked-bodies\t3\n", fs::IfExists.Truncate, io).error != null {}
+    }
+}
+
+// zig: checker/body_receipt.zig:Dump.write
+fn write_dump(dest: String, rows: String, mode: fs::IfExists, io: std::Io) !std::IoError {
+    var output = try fs::FileWriter.open(dest, mode, io)
+    try output->write(rows, io)
+}
+
+// zig: main.zig:runCli
+pub fn receipt_control(name: String) bool {
+    return (
+        name == CHECKED_BODIES
+        || name == "KOVA_INTERNAL_RESULT_HASHES"
+        || name == "KOVA_INTERNAL_RESULT_HASHES_ALL"
+        || name == "KOVA_INTERNAL_RESULT_HASHES_ONLY"
+        || name == "KOVA_INTERNAL_STD_PACK_DIFF"
+    )
+}
+
+struct LogicalFile {
+    package: String,
+    path: String,
+}
+
+// zig: checker/body_receipt.zig:File.of
+fn LogicalFile.of(src: diag::Source) LogicalFile {
+    if src.in_std {
+        let name: String = src.name
+        if name.starts_with("std/") {
+            return LogicalFile{ package: "std", path: name[4..].clone() }
+        }
+        return LogicalFile{ package: "std", path: name.clone() }
+    }
+    return LogicalFile{ package: "root", path: src.package_path.clone() ?? src.name.clone() }
+}
+
+// zig: checker/body_receipt.zig:File.logical
+fn LogicalFile.logical(src: diag::Source, packages: package::Packages) LogicalFile {
+    var file = LogicalFile.of(src)
+    let pkg: ?package::Package = packages.get(src.package)
+    if !src.in_std && pkg != null && pkg.dep {
+        file.package = "dep:${pkg.name}@${pkg.version}"
+    }
+    return file
+}
+
+// zig: checker/body_receipt.zig:bounded
+fn bounded(src: diag::Source, start: u32, end: u32) checked::Span {
+    var close = u32(src.text.len())
+    if end < close {
+        close = end + 1
+    }
+    if start > close {
+        return checked::Span{ start: close, end: close }
+    }
+    return checked::Span{ start: start, end: close }
+}
+
+struct ReceiptOrigin {
+    file: LogicalFile,
+    span: checked::Span,
+    role: String,
+    template: bool = false,
+}
+
+// zig: checker/body_receipt.zig:Origin.function
+fn ReceiptOrigin.function(src: diag::Source, f: ast::Fn, file: LogicalFile) ReceiptOrigin {
+    var role = "function"
+    let local: ?ast::Hoisted = f.local
+    if f.synthetic_twin {
+        role = "writable"
+    } else if local != null {
+        role = "hoisted"
+    } else if f.iterator_ {
+        role = "iterator"
+    }
+    if local != null {
+        let around: ?u32 = local.around
+        if around == null {
+            role->append("/test")
+        } else {
+            role->append("/${around}")
+        }
+    }
+    return ReceiptOrigin{
+        file: file.clone(),
+        span: bounded(src, f.start, f.end),
+        role: own role,
+        template: f.type_params.len() != 0,
+    }
+}
+
+// zig: checker/body_receipt.zig:Origin.key
+fn (o: ReceiptOrigin).key() String {
+    let s: checked::Span = o.span
+    let pkg: String = o.file.package
+    let name: String = o.file.path
+    if !o.template {
+        match o.role {
+            "function" => return ordinary_body_key(pkg, name, s, checked::BodyRole.Function)
+            "writable" => return ordinary_body_key(pkg, name, s, checked::BodyRole.Writable)
+            "iterator" => return ordinary_body_key(pkg, name, s, checked::BodyRole.Iterator)
+            _ => {}
+        }
+    }
+    let tag: String
+    if o.template {
+        tag = "template"
+    } else {
+        tag = "ordinary"
+    }
+    return "${hex::encode(pkg)}\t${hex::encode(name)}\t${s.start}\t${s.end}\t${o.role}\t${tag}"
+}
+
+// zig: checker/body_receipt.zig:digest
+fn receipt_digest(h: store::Blake3) String {
+    let full: [32]u8 = h.digest()
+    return hex::encode(full[0..<16])
+}
+
+// zig: checker/body_receipt.zig:integer
+fn receipt_integer(h: mut store::Blake3, n: u32) {
+    h->update(u32.to_little_endian(n))
+}
+
+// zig: checker/body_receipt.zig:count
+fn receipt_count(h: mut store::Blake3, n: usize) {
+    h->update(u64.to_little_endian(u64(n)))
+}
+
+// zig: checker/body_receipt.zig:bytes
+fn receipt_bytes(h: mut store::Blake3, text: []u8) {
+    receipt_count(mut h, text.len())
+    h->update(text)
+}
+
+struct ReceiptRow {
+    status: String = "deferred",
+    data: ?String = null,
+    edits: ?String = null,
+    emitted: ?String = null,
+}
+
+struct ReceiptTarget {
+    file: LogicalFile,
+    start: u32,
+    name: String,
+    twin: bool,
+    attached: bool,
+    kind: String = "declared",
+    std_testing: bool = false,
+    receiver: ?checked::Type = null,
+}
+
+struct ReceiptLane {
+    erred: Set<usize> = Set<usize>.new(),
+    namespaces: List<String> = List<String>.new(),
+    paths: List<String> = List<String>.new(),
+    targets: Map<u32, ReceiptTarget> = Map<u32, ReceiptTarget>.new(),
+    functions: List<usize> = List<usize>.new(),
+    tests: List<usize> = List<usize>.new(),
+    files: Map<String, LogicalFile> = Map<String, LogicalFile>.new(),
+    snapshot: store::Blake3,
+    keys: List<String> = List<String>.new(),
+    rows: Map<String, ReceiptRow> = Map<String, ReceiptRow>.new(),
+    events: List<String> = List<String>.new(),
+    duplicates: usize = 0,
+}
+
+// zig: checker/body_receipt.zig:Lane.expect
+fn (l: mut ReceiptLane)->expect(o: ReceiptOrigin, bodyless: bool, incomplete: bool) {
+    let key: String = o.key()
+    if l.rows.contains(key) {
+        l.duplicates += 1
+        return
+    }
+    var row = ReceiptRow{ .. }
+    if bodyless {
+        row.status = "bodyless"
+    } else if incomplete {
+        row.status = "incomplete"
+    }
+    l.keys->push(key.clone())
+    l.rows->put(own key, own row)
+}
+
+// zig: checker/body_identity.zig:namespace
+fn receipt_namespace(src: diag::Source, packages: package::Packages) String {
+    let module: String = receipt_part(src.module)
+    if src.in_std {
+        return "S${module}L"
+    }
+    let pkg: ?package::Package = packages.get(src.package)
+    if pkg == null {
+        return "A${module}L"
+    }
+    let name: String = receipt_part(pkg.name)
+    if pkg.dep {
+        return "P${name}${module}D${receipt_part(pkg.version)}"
+    }
+    return "P${name}${module}L"
+}
+
+// zig: checker/tables.zig:ErrorLines.has
+fn error_lines(diags: []diag::Diagnostic, src: diag::Source, start: u32, end: u32) bool {
+    for d in diags {
+        if (
+            !d.warning
+            && d.name != "format"
+            && d.file == src.name
+            && d.line >= src.line_col(start).line
+            && d.line <= src.line_col(end).line
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: checker/body_receipt.zig:Lane.seed
+fn (l: mut ReceiptLane)->seed(
+    units: []checker::Unit,
+    packages: package::Packages,
+    first: u32,
+    before: []diag::Diagnostic,
+) {
+    for unit in units {
+        let src: diag::Source = unit.src
+        let file: LogicalFile = LogicalFile.logical(src, packages)
+        l.namespaces->push(receipt_namespace(src, packages))
+        l.paths->push(file.path.clone())
+        receipt_bytes(mut l.snapshot, file.package)
+        receipt_bytes(mut l.snapshot, file.path)
+        receipt_bytes(mut l.snapshot, src.text)
+        for d in unit.file.decls {
+            match d {
+                ast::Decl.Func => {
+                    let f: ast::Fn = d.value
+                    let slot: u32 = first + u32(l.functions.len())
+                    l.targets->put(
+                        slot,
+                        ReceiptTarget{
+                            file: file.clone(),
+                            start: f.name.start,
+                            name: f.name.text(src).clone(),
+                            twin: f.synthetic_twin,
+                            attached: f.owner != null,
+                            ..
+                        },
+                    )
+                    l.functions->push(l.keys.len())
+                    if error_lines(before, src, d.value.start, d.value.end) {
+                        l.erred->add(l.keys.len())
+                    }
+                    l->expect(
+                        ReceiptOrigin.function(src, d.value, file),
+                        d.value.bodyless,
+                        d.value.body_incomplete,
+                    )
+                }
+                ast::Decl.Test => {
+                    l.tests->push(l.keys.len())
+                    if error_lines(before, src, d.value.start, d.value.end) {
+                        l.erred->add(l.keys.len())
+                    }
+                    l->expect(
+                        ReceiptOrigin{
+                            file: file.clone(),
+                            span: bounded(src, d.value.start, d.value.end),
+                            role: "test_body",
+                            ..
+                        },
+                        false,
+                        d.value.body_incomplete,
+                    )
+                }
+                _ => {}
+            }
+        }
+        l.files->put(src.name.clone(), own file)
+    }
+}
+
+// zig: checker/body_receipt.zig:fileRef
+fn (l: ReceiptLane).file_ref(h: mut store::Blake3, name: String) {
+    let file: ?LogicalFile = l.files.get(name)
+    if file != null {
+        receipt_bytes(mut h, file.package)
+        receipt_bytes(mut h, file.path)
+    } else {
+        receipt_bytes(mut h, "external")
+        if path::is_absolute(name) {
+            receipt_bytes(mut h, path::basename(name))
+        } else {
+            receipt_bytes(mut h, name)
+        }
+    }
+}
+
+// zig: checker/body_receipt.zig:editDigest
+fn (l: ReceiptLane).edit_digest(edits: []diag::Diagnostic, warnings: []diag::Diagnostic) String {
+    var h = store::Blake3.new()
+    l.hash_edits(mut h, edits)
+    l.hash_edits(mut h, warnings)
+    return receipt_digest(h)
+}
+
+fn (l: ReceiptLane).hash_edits(h: mut store::Blake3, edits: []diag::Diagnostic) {
+    for d in edits {
+        if d.edit.len() == 0 {
+            continue
+        }
+        receipt_bytes(mut h, d.name)
+        receipt_count(mut h, d.edit.len())
+        for piece in d.edit {
+            l.file_ref(mut h, piece.file ?? d.file)
+            receipt_integer(mut h, piece.start)
+            receipt_integer(mut h, piece.end)
+            receipt_bytes(mut h, piece.text)
+        }
+    }
+}
+
+// zig: checker/body_receipt.zig:Lane.observe
+fn (l: mut ReceiptLane)->observe(key: String, kind: String, outcome: String, hash: ?String) {
+    l.events->push("${key}\t${kind}\t${outcome}\t${hash.clone() ?? "-"}")
+}
+
+// zig: checker/body_receipt.zig:Dump.write
+fn (l: ReceiptLane).write(rows: mut String, i: usize, mode: String) {
+    var keys: List<String> = l.keys.clone()
+    keys->sort()
+    var trees: usize = 0
+    for key in keys {
+        let row: ?ReceiptRow = l.rows.get(key)
+        if row != null && row.data != null {
+            trees += 1
+        }
+    }
+    let n: usize = l.keys.len()
+    rows->append(
+        "lane\t${i}\t${mode}\t${receipt_digest(l.snapshot)}\t${n}\t${trees}\t${n - trees}\t${l.duplicates}\t0\t0\t${l.events.len()}\t0\n",
+    )
+    for key in keys {
+        let row: ?ReceiptRow = l.rows.get(key)
+        if row != null {
+            let data: String
+            if i == 0 && row.emitted != null {
+                data = row.emitted
+            } else {
+                data = row.data ?? "-\t-\t-\t-\t-"
+            }
+            rows->append(
+                "body\t${i}\t${key}\t${row.status}\t${data}\t${row.edits.clone() ?? "-"}\n",
+            )
+        }
+    }
+    for seq, event in l.events {
+        rows->append("event\t${i}\t${seq}\t${event}\n")
+    }
+}
+
+// zig: checker/body_receipt.zig:Lane.recordTree
+fn (l: mut ReceiptLane)->record_tree(
+    key: String,
+    data: BodyPayload,
+    edits: []diag::Diagnostic,
+    warnings: []diag::Diagnostic,
+    emitted: own ?String,
+) {
+    let hash: String = l.edit_digest(edits, warnings)
+    l.rows->put(
+        key.clone(),
+        ReceiptRow{
+            status: "checked",
+            data: data.fields.clone(),
+            edits: own hash,
+            emitted: own emitted,
+        },
+    )
+    l->observe(key, "types_published", "published", null)
+}
+
+pub struct CheckedDump {
+    gap: ?String = null,
+    held_instances: Set<usize> = Set<usize>.new(),
+    rejected: Set<u32> = Set<u32>.new(),
+    first_slot: u32 = 0,
+    prior: usize = 0,
+    dest: ?String = null,
+    before: usize = 0,
+    declarations_erred: bool = false,
+    lane: ReceiptLane,
+    mode: String = "",
+    retry: String = "",
+    rows: String = "",
+    emit: bool = false,
+    testing: bool = false,
+    every: bool = false,
+    roots: List<u32> = List<u32>.new(),
+    calls: Map<u32, List<u32>> = Map<u32, List<u32>>.new(),
+    resolutions: Map<usize, String> = Map<usize, String>.new(),
+}
+
+// zig: checker/body_receipt.zig:Dump.begin
+pub fn begin_checked_bodies(
+    stdlib: checker::Prefix,
+    units: []checker::Unit,
+    packages: package::Packages,
+    before: []diag::Diagnostic,
+    prior: ?usize,
+    filtered: bool,
+    emit: bool,
+    tests: bool,
+    every: bool,
+    types_only: bool,
+    io: std::Io,
+) CheckedDump {
+    var d = CheckedDump{ lane: ReceiptLane{ snapshot: store::Blake3.new(), .. }, .. }
+    if prior == null || types_only || !checking_bodies(io) {
+        return d
+    }
+    let n: usize!checker::RowError = stdlib.count(std_assets::PrefixSection.Signatures)
+    if n.error != null {
+        return d
+    }
+    d.first_slot = u32(n)
+    d.dest = env::get(CHECKED_BODIES, io)
+    // Projecting declarations keeps files that Zig omits from the snapshot.
+    if filtered {
+        d->unported("zig:driver/package_io.zig:readSelectedUnits")
+        return d
+    }
+    d.before = before.len()
+    d.prior = prior
+    d.emit = emit
+    d.testing = tests
+    d.every = every
+    let roots: String
+    if tests {
+        roots = "root"
+    } else {
+        roots = "all"
+    }
+    d.mode = "linux-x86_64\tfast\t${emit}\t${roots}\t${every}"
+    d.retry = "linux-x86_64\terrors\tfalse\t${roots}\t${every}"
+    d.lane->seed(units, packages, d.first_slot, before)
+    return d
+}
+
+// zig: checker.zig:checkImpl
+pub fn (d: mut CheckedDump)->declarations(diags: []diag::Diagnostic) {
+    if d.dest == null || d.gap != null {
+        return
+    }
+    // Earlier errors suppress specialization payloads for every body, but
+    // only new errors cause the fast lane to retry.
+    d.declarations_erred = checker::has_error(diags)
+    if checker::has_error(diags[d.before..]) {
+        d.lane.write(mut d.rows, d.prior, d.mode)
+    }
+}
+
+// Recovery may discard expressions before they reach the checked tree. Only
+// inspect the source of erroneous bodies, while its declaration is live.
+struct ReceiptRecovery implements ast::Visitor {
+    bad: bool = false,
+    calls: List<u32> = List<u32>.new(),
+}
+
+fn (r: mut ReceiptRecovery)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Bad => r.bad = true
+        ast::ExprKind.PathCall => {
+            if !kind.value {
+                r.calls->push(kind.module.start)
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut ReceiptRecovery)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut ReceiptRecovery)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut ReceiptRecovery)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+// zig: checker/declarations.zig:checkAndPublishBody
+pub fn (d: mut CheckedDump)->publish_body(
+    input: checker::BodyInput,
+    b: checked::Bodies,
+    outcome: checker::BodyOutcome,
+    edits: []diag::Diagnostic,
+    warnings: []diag::Diagnostic,
+    calls: []u32,
+    typed: bool,
+    unit: checker::Unit,
+    decl: usize,
+    exported: bool,
+) {
+    if d.dest == null || d.gap != null {
+        return
+    }
+    if d.resolutions.len() == 0 {
+        // zig: checker/declarations.zig:signature
+        // An operator's short name is its signature label, not its token.
+        for op in input.operators {
+            let slot: u32 = op.callee.slot
+            var target: ?ReceiptTarget = d.lane.targets->remove(slot)
+            if target != null {
+                target.name = op.name.clone()
+                d.lane.targets->put(slot, own target)
+            }
+        }
+        for callee in input.attached {
+            let owner: ?u32 = callee.owner
+            var target: ?ReceiptTarget = d.lane.targets->remove(callee.slot)
+            if target != null {
+                if owner != null {
+                    target.receiver = checked::Type.of_named(owner)
+                }
+                d.lane.targets->put(callee.slot, own target)
+            }
+        }
+    }
+    let slot: u32 = input.fact_key.ordinal
+    let i: usize
+    if input.fact_key.test_ {
+        i = d.lane.tests[usize(slot)]
+    } else {
+        i = d.lane.functions[usize(slot - d.first_slot)]
+        if (
+            exported
+            || (input.is_main && !input.scope.is_test_file && (!d.testing || unit.src.root))
+        ) {
+            d.roots->push(slot)
+        }
+        // A rejected qualified call is absent from workspace.called. Keep
+        // private constants out of this test and defer it until reach is known.
+        for diagnostic in edits {
+            if diagnostic.name == "private" {
+                var recovery = ReceiptRecovery{ .. }
+                ast::walk(unit.file.decls[decl], unit.file.arena, mut recovery)
+                for start in recovery.calls {
+                    let at: diag::LineCol = unit.src.line_col(start)
+                    if at.line == diagnostic.line && at.col == diagnostic.col {
+                        d.rejected->add(slot)
+                    }
+                }
+            }
+        }
+    }
+    // zig: driver/diagnose.zig:diagnoseWith
+    // A parse error disables inferred annotations. Otherwise the insertions
+    // lack the names, imports and byte rewrites needed for TypedEdits.
+    if typed && !d.lane.erred.contains(i) {
+        d->unported("zig:checker/body_receipt.zig:editDigest")
+        return
+    }
+    // Start-up formats an error returned by main. The resulting formatter
+    // and its library calls are not ordinary edges in the checked body.
+    if input.is_main && input.result != null && input.result.is_union() {
+        d->unported("zig:checker/generics.zig:Mono.addFormats")
+        return
+    }
+    if input.result != null && needs_instance(input.types, input.result) {
+        d.held_instances->add(i)
+    }
+    // An attachment can inherit parameters not written on the function.
+    let declaration: ast::Decl = unit.file.decls[decl]
+    match declaration {
+        ast::Decl.Func => {
+            let owner: ?ast::Name = declaration.value.owner
+            if owner != null && owner.text(unit.src).contains("<") {
+                d->unported("zig:checker/body_receipt.zig:Origin.function")
+                return
+            }
+        }
+        _ => {}
+    }
+    var edges = List<u32>.from(calls)
+    let key: String = d.lane.keys[i].clone()
+    match outcome {
+        checker::BodyOutcome.Published => {
+            let body: checked::Body = b.body(outcome.body)
+            let data: ?BodyPayload = d.lane.payload(input.types, b, body, false)
+            if data == null {
+                d->unported("zig:checker/body_receipt.zig:payload")
+                return
+            }
+            if data.indexed_store {
+                d->unported("zig:checked.zig:walk.Walk.assignment")
+                return
+            }
+            // Implicit calls such as overloaded operators need not appear
+            // in the workspace's list of explicit calls.
+            edges->append(data.direct[0..])
+            if data.held_instance {
+                d.held_instances->add(i)
+            }
+            if data.instance {
+                d->unported("zig:checker/generics.zig:instantiateMode")
+                return
+            }
+            let emitted: ?String
+            // zig: checker/declarations.zig:checkBody
+            // An error expression can be discarded before the tree is published.
+            if d.emit && d.rows == "" && d.prior == 0 && body.facts != null {
+                if d.lane.erred.contains(i) {
+                    var recovery = ReceiptRecovery{ .. }
+                    ast::walk(unit.file.decls[decl], unit.file.arena, mut recovery)
+                    if recovery.bad {
+                        d->unported("zig:checker/declarations.zig:checkBody")
+                        return
+                    }
+                }
+                let full: ?BodyPayload = d.lane.payload(input.types, b, body, true)
+                if full == null {
+                    d->unported("zig:checker/body_receipt.zig:payload")
+                    return
+                }
+                emitted = own full.fields
+            } else {
+                emitted = null
+            }
+            // Zig records warning edits before suppressing warnings in a
+            // body with errors. Published warnings are already in edits.
+            d.lane->record_tree(key, data, edits, warnings, own emitted)
+            // zig: checker/generics.zig:Mono.visitDeclared
+            // A template is checked, but only its concrete instances are visited.
+            if input.type_parameters.len() == 0 {
+                d.resolutions->put(i, own data.resolution)
+            }
+        }
+        checker::BodyOutcome.Unparsed => {
+            var empty = store::Blake3.new()
+            // zig: checker.zig:paramLocals
+            if !input.fact_key.test_ {
+                for param in input.params {
+                    if needs_instance(input.types, param) {
+                        d.held_instances->add(i)
+                    }
+                    let text: ?String = d.lane.receipt_type(input.types, param)
+                    if text == null {
+                        d->unported("zig:checker/body_identity.zig:writeType")
+                        return
+                    }
+                    receipt_substitute(mut empty, text)
+                }
+            }
+            receipt_bytes(mut empty, "body")
+            if input.type_parameters.len() == 0 {
+                d.resolutions->put(i, receipt_digest(empty))
+            }
+            var row = ReceiptRow{ status: "incomplete", .. }
+            for diag in edits {
+                if diag.edit.len() != 0 {
+                    row.edits = d.lane.edit_digest(edits, [])
+                    break
+                }
+            }
+            d.lane.rows->put(key.clone(), own row)
+        }
+    }
+    if input.fact_key.test_ {
+        d.roots->append(edges[0..])
+    } else {
+        d.calls->put(slot, own edges)
+    }
+    if d.rows == "" && checker::has_error(edits) {
+        d.lane.write(mut d.rows, d.prior, d.mode)
+    }
+}
+
+// zig: checker/body_receipt.zig:Resolution.finish
+fn (d: mut CheckedDump)->finish(i: usize, specialized: bool, reached: bool) {
+    let hash: ?String = d.resolutions.get(i).clone()
+    if hash == null {
+        return
+    }
+    if (reached || d.every) && d.held_instances.contains(i) {
+        d->unported("zig:checker/generics.zig:instantiateMode")
+        return
+    }
+    let key: String = d.lane.keys[i].clone()
+    d.lane->observe(key, "resolve", "walked", hash)
+    if specialized {
+        var row: ?ReceiptRow = d.lane.rows->remove(key)
+        if row != null {
+            // zig: checker/generics.zig:Mono.visitBody
+            if row.data != null && !d.declarations_erred && !d.lane.erred.contains(i) {
+                row.status = "specialized"
+            }
+            d.lane.rows->put(key.clone(), own row)
+        }
+        d.lane->observe(key, "publish", "published", null)
+    }
+}
+
+// zig: checker/generics.zig:Mono.holdAll
+// A return type is held even when parsing left the body empty. Follow its
+// fields to the concrete operations instantiated for equality, order and hash.
+fn needs_instance(types: checker::TypeStore, result: checked::Type) bool {
+    if !result.base().is_union() && result.base().named_index() == null {
+        return false
+    }
+    var open = List<checked::Type>.new()
+    var seen = Set<u32>.new()
+    open->push(result)
+    for let t = open->pop() {
+        let base: checked::Type = t.base()
+        if base.is_union() {
+            open->push(base.union_value())
+            open->push(base.union_error())
+            continue
+        }
+        let i: ?u32 = base.named_index()
+        if i == null || seen.contains(i) {
+            continue
+        }
+        seen->add(i)
+        let row: checker::TypeRow = types.row(i)
+        if row.open || row.param || row.pointer {
+            continue
+        }
+        // StdIface.eq, .ord and .hash are the first three bits.
+        let decl: checker::TypeRow = types.row(row.decl(i))
+        if decl.drops {
+            match decl.src {
+                checker::SourceRef.Std => return true
+                _ => {}
+            }
+        }
+        if row.is_instance(i) && (decl.std_ifaces & 7) != 0 {
+            return true
+        }
+        open->append(row.args[0..])
+        for field in row.fields {
+            open->push(field.type)
+        }
+        if row.variants != null {
+            for variant in row.variants {
+                for field in variant.fields {
+                    open->push(field.type)
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn (d: mut CheckedDump)->unported(reason: own String) {
+    d.gap = own reason
+}
+
+// zig: checker.zig:checkImpl.walk
+fn (d: mut CheckedDump)->reached() Set<u32> {
+    var reached = Set<u32>.new()
+    var open: List<u32> = d.roots.clone()
+    for open.len() != 0 {
+        let slot: u32 = open->pop() ?? 0
+        if reached.contains(slot) {
+            continue
+        }
+        // The fast walk loads library bodies; the errors retry only follows
+        // package edges. Concrete instances are demanded in either mode.
+        if slot < d.first_slot && d.rows == "" {
+            d->unported("zig:checker.zig:Unchecked.check")
+            return reached
+        }
+        if d.rejected.contains(slot) {
+            d->unported("zig:checker.zig:checkImpl.walk")
+            return reached
+        }
+        reached->add(slot)
+        let calls: ?List<u32> = d.calls.get(slot)
+        if calls != null {
+            open->append(calls[0..])
+        }
+    }
+    return reached
+}
+
+// zig: checker/generics.zig:instantiateMode
+fn (d: mut CheckedDump)->instantiate(specialized: bool) {
+    let reached: Set<u32> = d->reached()
+    if d.gap != null {
+        return
+    }
+    for j in 0..<d.lane.functions.len() {
+        if reached.contains(d.first_slot + u32(j)) {
+            let i: usize = d.lane.functions[j]
+            d->finish(i, specialized, true)
+        }
+    }
+    for j in 0..<d.lane.tests.len() {
+        let i: usize = d.lane.tests[j]
+        d->finish(i, specialized, true)
+    }
+    for j in 0..<d.lane.functions.len() {
+        if !reached.contains(d.first_slot + u32(j)) {
+            let i: usize = d.lane.functions[j]
+            d->finish(i, specialized, false)
+        }
+    }
+}
+
+// Recovery can agree on the diagnostic without preserving the same checker
+// inputs. A retry cannot reconstruct these from the published trees.
+fn recovery_gap(diags: []diag::Diagnostic) ?String {
+    for diagnostic in diags {
+        match diagnostic.name {
+            // Rejected implementations can leave admissions without a body key.
+            "missing-function", "missing-operator", "mismatched-function" => {
+                return "zig:checker/body_receipt.zig:Lane.origin"
+            }
+            // Recovery signatures can differ in result type or entry roots.
+            "unknown-type", "error-order", "main-place" => {
+                return "zig:checker/declarations.zig:collect"
+            }
+            // An exit recovered as a value changes the substitution stream.
+            "exit-value" => return "zig:checker/generics.zig:Mono.resolveBody"
+            // Rejected calls and projections may lose operands, call edges
+            // and the concrete types held by those operands.
+            "missing-import", "unknown-name", "view-temp", "result-value", "narrowing-ended" => {
+                return "zig:checker/declarations.zig:checkBody"
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// zig: driver/diagnose.zig:diagnoseWith
+pub fn (d: mut CheckedDump)->write_checked_bodies(
+    diags: []diag::Diagnostic,
+    summaries: bool,
+    io: std::Io,
+) ?usize {
+    let dest: ?String = d.dest.clone()
+    if dest == null {
+        return null
+    }
+    let errors: bool = d.rows != "" || checker::has_error(diags[d.before..])
+    if d.gap == null {
+        d.gap = recovery_gap(diags)
+    }
+    // Development checks may replay summaries instead of walking the bodies.
+    if d.gap == null && summaries && !errors && d.lane.keys.len() != 0 {
+        d->unported("zig:checker/check_cache.zig:Cache.lookup")
+    }
+    let specialized: bool = d.emit && !errors
+    if d.gap == null {
+        d->instantiate(specialized)
+    }
+    let gap: ?String = d.gap.clone()
+    if gap != null {
+        // Replace all earlier lanes and disable further writes on fix retries.
+        if (
+            write_dump(dest, "receipt unported: ${gap}\n", fs::IfExists.Truncate, io).error != null
+        ) {}
+        return null
+    }
+    if d.rows == "" {
+        d.lane.write(mut d.rows, d.prior, d.mode)
+    }
+    if errors {
+        d.lane.write(mut d.rows, d.prior + 1, d.retry)
+    }
+    if d.prior == 0 {
+        if (
+            write_dump(dest, "checked-bodies\t3\n${d.rows}", fs::IfExists.Truncate, io).error
+            != null
+        ) {
+            return null
+        }
+    } else {
+        if write_dump(dest, d.rows, fs::IfExists.Append, io).error != null {
+            return null
+        }
+    }
+    return d.prior + 1 + usize(errors)
+}
+
+// zig: main.zig:runCli
+pub fn checking_bodies(io: std::Io) bool {
+    let dest: ?String = env::get(CHECKED_BODIES, io)
+    return dest != null && path::is_absolute(dest)
+}
