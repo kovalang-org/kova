@@ -32,7 +32,6 @@ import ast
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import fcntl
-import filecmp
 import hashlib
 import io
 import json
@@ -354,6 +353,7 @@ LANE_PATHS = {
     'c-table-parity': rf'(?:{BUILD_CODE}|tools/selfhost/c_table_parity\.py$|src/c_table_fixture\.zig$)',
     'python-tests': r'(?:tools/.*\.py$|bench/test_.*\.py$|tests/probes/test_.*\.py$)',
     'kova-check': RUNNER_CODE,
+    'compiler-package': r'tools/(?:gate/batch|test|selfhost/oracle)\.py$',
     'check-cache': RUNNER_CODE,
     'fragment-cache': RUNNER_CODE,
     'std-pack-build': BUILD_CODE,
@@ -881,13 +881,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             prefix, compiler = ROOT / 'zig-out', 'build'
         binary = str(prefix / 'bin/kova')
         package, output = COMPILER_SCRATCH / 'compiler', COMPILER_SCRATCH / 'compiler-out'
-        compiler_env = cread.compiler_env(ROOT, host_target(), prefix, os.environ)
-        # KOVA_TOOL_LINKER_DIR (an `ld`, e.g. a link to ld.lld) links what these steps only execute: the development
-        # compiler and its test programs. Receipt drivers use it for their own builds only (receipts.py).
-        tool_linker = os.environ.get('KOVA_TOOL_LINKER_DIR')
-        tool_env = dict(compiler_env)
-        if tool_linker and os.access(os.path.join(tool_linker, 'ld'), os.X_OK):
-            tool_env['PATH'] = f'{tool_linker}{os.pathsep}{os.environ.get("PATH", "")}'
+        compiler_env, tool_env = package_environment(ROOT, prefix)
         # A development build may rewrite its inputs, so it and the tests check a copy, in the same place each run:
         # the compiler's caches reuse what they compiled of unchanged modules and the passes of unchanged tests. A
         # rewrite of the copy fails the step: compiler/ stays a fixed point of its own development build.
@@ -1057,6 +1051,17 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     return routes, steps, notes
 
 
+def package_environment(root, prefix):
+    compiler_env = cread.compiler_env(root, host_target(), prefix, os.environ)
+    # KOVA_TOOL_LINKER_DIR (an `ld`, e.g. a link to ld.lld) links what these steps only execute: the development
+    # compiler and its test programs. Receipt drivers use it for their own builds only (receipts.py).
+    tool_linker = os.environ.get('KOVA_TOOL_LINKER_DIR')
+    tool_env = dict(compiler_env)
+    if tool_linker and os.access(os.path.join(tool_linker, 'ld'), os.X_OK):
+        tool_env['PATH'] = f'{tool_linker}{os.pathsep}{os.environ.get("PATH", "")}'
+    return compiler_env, tool_env
+
+
 def mirror(source, target):
     """Make `target` a copy of `source`, keeping the kova-out folder `target` has and the files' times."""
     if target.exists():
@@ -1068,11 +1073,13 @@ def mirror(source, target):
 
 def rewritten(source, target):
     """A failure naming the sources a development build rewrote in `target`, a mirror of `source`: committed code
-    the formatter would change, which every development build of the checkout rewrites in place. The mirror keeps
-    the files' times, so a file the build left alone compares by its stat alone."""
-    names = sorted(str(p.relative_to(target)) for p in target.rglob('*.kova')
-                   if 'kova-out' not in p.relative_to(target).parts
-                   and not filecmp.cmp(p, source / p.relative_to(target)))
+    the formatter would change, which every development build of the checkout rewrites in place."""
+    def files(root):
+        return {p.relative_to(root) for p in root.rglob('*') if 'kova-out' not in p.relative_to(root).parts and p.is_file()}
+
+    before, after = files(source), files(target)
+    changed = {p for p in before & after if (source / p).read_bytes() != (target / p).read_bytes()}
+    names = sorted(map(str, changed | (before ^ after)))
     if names:
         return [f'a development build rewrites {len(names)} committed file{"s" * (len(names) != 1)} '
                 f'(commit what `kova check {source.name}` writes): {", ".join(names)}']
@@ -1657,6 +1664,8 @@ def run_lock(root, holder, *, wait):
 
 def integrated(args):
     tier, only = args.command, args.only
+    if only == 'compiler-package' and args.candidate:
+        raise ValueError('compiler-package requires the development bootstrap')
     candidate_lane = tier == 'main' and args.candidate and only in batch.CANDIDATE_LANES
     if args.reference_prefix and not (candidate_lane and only in batch.INSTALLED_LANES):
         raise ValueError('--reference-prefix needs main --candidate KOVA --only ' + '|'.join(sorted(batch.INSTALLED_LANES)))
@@ -1706,7 +1715,7 @@ def integrated(args):
     report = directory / 'REPORT.md'
     saved = directory / 'result'
 
-    development = X86_LINUX and tier == 'main' and not args.candidate and (not only or only in batch.CANDIDATE_LANES)
+    development = X86_LINUX and tier == 'main' and not args.candidate and (not only or only in batch.DEVELOPMENT_LANES)
 
     def prepare():
         if (directory / 'plan.json').is_file():

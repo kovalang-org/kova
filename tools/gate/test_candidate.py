@@ -151,6 +151,83 @@ class Candidate(unittest.TestCase):
                 self.assertIn('zig-release kova-threads', saved['compilers']['native-probes'][1])
 
 
+class CompilerPackage(unittest.TestCase):
+    def exercise(self, fault):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        lane = 'compiler-package'
+        g = batch.Gate(root, dict(base='base', compiler='development', only=lane), 'commit')
+        g.root = root
+        (root / 'vendor').symlink_to(batch.ROOT / 'vendor')
+        (root / 'compiler/cmd/kova_format').mkdir(parents=True)
+        source = root / 'compiler/main.kova'
+        source.write_text('original')
+        reference = root / 'reference/bin/kova'
+        executable(reference, 'reference', 1)
+        g.env.update(KOVA_SELFHOST_RUNTIME_BIN=str(reference.parent), FAULT=fault)
+        candidate = batch.compiler(g, g.prefix)
+        candidate.parent.mkdir(parents=True)
+        candidate.write_text('''#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo compiler; exit; fi
+[ "$1" = build ] && [ "$2" = --no-cache ]
+out=${3#--out-dir=}
+case "$out" in
+    */build)
+        if [ "$FAULT" = rewrite ]; then echo changed > "$4/main.kova"; fi
+        if [ "$FAULT" = missing ]; then exit 0; fi
+        cp "$0" "$out/kova" ;;
+    */rebuild)
+        case "$0" in */build/kova) ;; *) exit 2 ;; esac
+        if [ "$FAULT" = touch ]; then
+            src="$4/../../main.kova"
+            cp -p "$src" "$out/stamp"
+            printf modified > "$src"
+            touch -r "$out/stamp" "$src"
+        fi
+        if [ "$FAULT" = mismatch ]; then echo different > "$out/kova_format"; fi ;;
+esac
+echo formatter >> "$out/kova_format"
+chmod +x "$out/kova_format"
+if [ "$FAULT" = empty ]; then : > "$out/kova_format"; fi
+''')
+        candidate.chmod(0o755)
+        oracle = root / 'tools/selfhost/oracle.py'
+        oracle.parent.mkdir(parents=True)
+        oracle.write_text('import os\nif os.environ["FAULT"] != "silent":\n'
+                          '    print("front-end: 13 compared, 0 different, 0 unmatched, 2 skipped")\n'
+                          'if os.environ["FAULT"] == "conflict": print("front-end: 1 different")\n')
+        with patch.object(batch.target_cases(), 'DELEGATED', []), redirect_stdout(io.StringIO()):
+            ok = batch.compiler_package(g, candidate)
+        self.assertEqual(source.read_text(), 'original')
+        self.assertEqual(ok, not fault)
+        g.verify_compilers()
+        return g
+
+    def test_bad_build_or_missing_smoke_receipt_fails_the_lane(self):
+        for fault, message in [('missing', 'invalid product'), ('empty', 'invalid product'),
+                               ('rewrite', 'rewrites'), ('mismatch', 'formatter builds differ'),
+                               ('touch', 'rewrites'), ('silent', 'got 0'), ('conflict', 'got 2')]:
+            with self.subTest(fault=fault):
+                state, errors = self.exercise(fault).verdicts['compiler-package']
+                self.assertEqual(state, 'FAIL')
+                self.assertIn(message, ' '.join(errors))
+
+    def test_passing_artifact_identifies_the_builders_and_keeps_both_formatters(self):
+        from workflow import keep
+        g = self.exercise('')
+        lane = 'compiler-package'
+        self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'zig-reference'])
+        g.report()
+        artifact = g.directory / 'report'
+        self.assertEqual(keep(g.directory, artifact), [])
+        products = artifact / g.artifacts.relative_to(g.directory) / lane
+        sums = (products / 'SHA256SUMS').read_text().splitlines()
+        self.assertEqual([line.split()[1] for line in sums], ['build/kova', 'build/kova_format', 'rebuild/kova_format'])
+        for line in sums:
+            digest, name = line.split()
+            self.assertEqual(digest, hashlib.sha256((products / name).read_bytes()).hexdigest())
+
+
 class FastCandidate(FastCheckout):
     def test_refusing_development_compiler_stops_api_without_fallback(self):
         self.write('lib/std/API.txt', 'expected\n')

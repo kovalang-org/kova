@@ -15,7 +15,7 @@ PROBE_TOOLS = 'chmod cmp ln stat strace touch /bin/false'.split()
 TLS_TOOLS = 'comm curl go gzip mkfifo od openssl paste seq sha256sum tar tr'.split()
 
 
-BUILD_CHECKS = {'python-tests', 'check-docs', 'debug-units', 'release-units', 'test-slow', 'release-build', 'zig-fmt'}
+BUILD_CHECKS = {'compiler-package', 'python-tests', 'check-docs', 'debug-units', 'release-units', 'test-slow', 'release-build', 'zig-fmt'}
 # The target lanes run on their targets' machines, through tools/remote_run.py or in place on the target's own
 # machine, and check the tools they need there (a probe skipped for a missing tool fails the lane): a run of one alone
 # needs here only what starts its command.

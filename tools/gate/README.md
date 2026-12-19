@@ -50,6 +50,10 @@ cmp "$out/kova" "$seed/bin/kova"
 
 `launcher` is the saved `seed.py`. Use Python 3.12 or newer. Each invocation checks the pin, files, host and tools, then runs only the seed compiler with a fresh home, cache and temporary linker path. It requires the matching system SDK and `/usr/bin/{cc,as,ld.lld}`. The compiler's package manifest drives the development build. The seed's standard library and runtime are inputs to that compiler, **not** an install for a new compiler built from changed sources. This does not change which compiler `fast` or `main` uses.
 
+### Compiler package on x86-64 Linux
+
+`python3 tools/test.py main --only compiler-package` runs the development bootstrap and checks the package without a second reference install. The development compiler builds a copy of `compiler/`. Its new `kova` must reproduce `kova_format` byte for byte from the same sources. Both builds bypass the body cache and must leave the sources unchanged. The formatter also runs against the reference on the front-end smoke sample. The hosted report keeps `compiler-package/` with both builds, `SHA256SUMS` and the command logs on success as well as failure. This lane runs on ordinary `main`, not `full` or an external `--candidate`.
+
 ### Working-tree checks
 
 A one-line checker edit on a busy x86-64 Linux host took **646 s wall, 574 CPU-s, 1,814 MiB peak RSS** just to reach a package test failure (5.2 s queued, shared reference install hit, system linker for the package). This is a lower bound on that run, not a passing budget: `compiler-tests` stopped the command comparison and receipt checks. A warm repeat reached the same failure after 996 s wall and 682 CPU-s (84 s queued); this selection does not reuse a saved pass. A one-line edit to `tools/test.py` took **40.1 s wall, 51.4 CPU-s, 79 MiB**; repeating it took **0.9 s wall, 0.8 CPU-s, 38 MiB** with the saved pass. Both first runs used `--no-cache`, not an empty shared build store. These are individual readings under load, not limits. A commit adding or widening a check should state its measured cost and what it catches that the scheduled runs would catch too late.

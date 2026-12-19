@@ -2282,7 +2282,7 @@ class EntryPoint(unittest.TestCase):
             self.assertEqual(exc.exception.code, 2)
 
     def test_all_batch_lanes_have_a_tooling_route(self):
-        self.assertEqual(set(t.batch.available_lanes('full')), t.LANE_PATHS.keys())
+        self.assertEqual(set(t.batch.ORDER), t.LANE_PATHS.keys())
 
     def test_help_lists_each_tiers_scope(self):
         for tier, option in [('fast', '--filter CASE[,CASE...]'), ('main', '--at SHA'), ('full', '--at SHA')]:
@@ -2389,6 +2389,22 @@ class IntegratedRun(unittest.TestCase):
             self.assertEqual(t.main(['full']), 0)
             self.assertNotIn('compiler', engine.call_args.args[1])
             self.assertNotIn('reuse', engine.call_args.args[1])
+
+    def test_package_only_needs_the_development_bootstrap(self):
+        lane = 'compiler-package'
+        args = ['main', '--only', lane]
+        self.assertNotIn(lane, t.batch.available_lanes('full'))
+        self.outcomes = ['pass']
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(args), 0)
+            cfg = engine.call_args.args[1]
+            self.assertEqual(cfg['compiler'], 'development')
+            rows = plan(cfg, Support(True, True))
+            self.assertEqual({name for name, (run, _) in rows.items() if run}, {lane})
+            self.assertTrue(plan(dict(cfg, only=None), Support(True, True))[lane][0])
+            with self.assertRaisesRegex(ValueError, 'requires the development bootstrap'):
+                t.main([*args, '--candidate', sys.executable])
+            engine.assert_called_once()
 
     def test_external_compiler_never_uses_or_publishes_saved_passes(self):
         self.outcomes = ['pass', 'pass', 'FAIL']

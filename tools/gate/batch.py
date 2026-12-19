@@ -305,7 +305,7 @@ class Gate:
         verdicts.verify_compilers(self.identities)
         if self.config.get('compiler'):
             for lane, (state, _) in self.verdicts.items():
-                if state == 'pass' and group(lane) in CANDIDATE_LANES and not self.used_candidate(lane):
+                if state == 'pass' and group(lane) in DEVELOPMENT_LANES and not self.used_candidate(lane):
                     raise ValueError(f'{lane}: no candidate compiler recorded')
 
     def preflight(self):
@@ -682,7 +682,7 @@ PREFIX_PASSES = ('release', 'check', 'build', 'build-packed',
 # needs (`needs`) have passed; the last group waits for a free slot in this order, the longest first.
 STAGES = (
     ('Source checks, first', ('zig-fmt',)),
-    ('Stage 0, beside the builds (a red stops the run)', ('debug-units', 'python-tests', 'kova-check')),
+    ('Stage 0, beside the builds (a red stops the run)', ('debug-units', 'python-tests', 'kova-check', 'compiler-package')),
     ('Builds', ('release-build', 'threaded-fixture', 'std-pack-build', 'case-containment', 'case-classes')),
     ('Lanes, longest first', ('matrix', 'ownership-fuzz', 'value-fuzz', 'facts-matrix', 'release-compile',
                               'core', 'native-probes', 'facts-probes', 'release-units', 'facts', 'cases',
@@ -905,6 +905,8 @@ def plan(cfg, support):
                                 if any(rows[lane][0] for lane in THREADED) else (False, 'no threaded probes run'))
     if cfg.get('compiler'):
         rows['kova-check'] = (True, '`kova check` of every selected case on the candidate')
+    if cfg.get('compiler') == 'development':
+        rows['compiler-package'] = (True, 'development bootstrap: build compiler/, reproduce the formatter and check its output')
     if only := cfg.get('only'):
         needed = prerequisites(only, full=full)
         if only == target_cases().IN_PLACE_LANE:  # a target's machine: its lane, and what every machine runs
@@ -943,6 +945,8 @@ CANDIDATE_LANES = {
     'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
     'value-fuzz', 'matrix', *CASE_LANES, *STD_CASES,
 }
+
+DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 # The ordinary pass: together these lanes write ordinary-cases.jsonl, checked against the case inventory.
 ORDINARY = ('cases', 'cases-diagnostics')
@@ -1077,8 +1081,8 @@ def needs(lane, *, full, release, builds):
 
 
 def available_lanes(tier):
-    return tuple(lane for _, lanes in STAGES for lane in lanes
-                 if tier == 'full' or lane not in routing().FULL_ONLY)
+    excluded = {'compiler-package'} if tier == 'full' else routing().FULL_ONLY
+    return tuple(lane for lane in ORDER if lane not in excluded)
 
 
 def lane_rows(cfg, support):
@@ -1204,6 +1208,8 @@ def print_plan(cfg, support, changed, *, sha, verbose=False):
         if verbose:
             print(f'{title}:')
         for lane in sorted(lanes, key=rank) if 'lane_order' in cfg else lanes:
+            if lane == 'compiler-package' and lane not in rows:
+                continue
             run, why = rows[lane]
             if lane in reused:
                 cpu = reused[lane]
@@ -1288,6 +1294,7 @@ def batch(g):
         'std-pack-build': partial(zig, 'std-pack-build', 'install', 'cases-runner',
                                   into=packed, optimize='ReleaseFast', install=('kova', 'cases'), clean_prefix=True),
         'python-tests': partial(python_tests, g),
+        'compiler-package': partial(compiler_package, g, kova),
         'kova-check': partial(kova_check, g, prefix if cfg.get('reference_prefix') else debug, scope),
         'check-cache': partial(kova_check, g, prefix, scope, 'check-cache'),
         'fragment-cache': partial(kova_check, g, prefix, scope, 'fragment-cache'),
@@ -1566,6 +1573,61 @@ def std_case_pass(g, prefix, scope, lane, label):
     if failures:
         g.alarm(lane, label, failures)
     return failures
+
+
+def compiler_package(g, candidate):
+    """The staged compiler builds the package; its new compiler must reproduce the formatter."""
+    lane = 'compiler-package'
+    g.start(lane)
+    out = g.artifacts / lane
+    source, package = g.root / 'compiler', g.tmp / 'compiler'
+    reference = Path(g.env['KOVA_SELFHOST_RUNTIME_BIN']) / 'kova'
+    g.compiler_roles[reference] = 'zig-reference'
+    _, env = routing().package_environment(g.root, reference.parent.parent)
+    routing().mirror(source, package)
+    products = {}
+
+    def fail(label, errors):
+        g.alarm(lane, label, errors)
+        g.finish(lane, errors)
+        return False
+
+    rebuilt = out / 'build/kova'
+    g.compiler_roles[rebuilt] = 'package'
+    for label, builder, target, names in (
+            ('build', candidate, package, ('kova', 'kova_format')),
+            ('rebuild', rebuilt, package / 'cmd/kova_format', ('kova_format',))):
+        # Leave the package's C libraries in scratch; retain only the checked executables.
+        dest = g.tmp / lane / label
+        dest.mkdir(parents=True)
+        step = g.run(lane, label, [builder, 'build', '--no-cache', f'--out-dir={dest}', target], env=env, suite_cap=True)
+        errors = step.errors() + routing().rewritten(source, package)
+        (out / label).mkdir()
+        for name in names:
+            path = dest / name
+            if path.is_symlink() or not path.is_file() or not path.stat().st_size or not os.access(path, os.X_OK):
+                errors.append(f'missing or invalid product: {path}')
+            else:
+                saved = path.rename(out / label / name)
+                products[saved] = verdicts.compiler_digest(saved)
+        write(out / 'SHA256SUMS', ''.join(f'{digest}  {path.relative_to(out)}\n' for path, digest in products.items()))
+        if errors:
+            return fail(label, errors)
+
+    formatter = out / 'build/kova_format'
+    if products[formatter] != products[out / 'rebuild/kova_format']:
+        return fail('rebuild', ['formatter builds differ; see SHA256SUMS'])
+    step = g.run(lane, 'smoke', [sys.executable, '-B', g.root / 'tools/selfhost/oracle.py', reference, reference,
+                                 '--smoke', '--formatter', formatter, '--scratch', g.tmp], suite_cap=True)
+    errors = step.errors()
+    # The malformed sample has no untidy or second pass.
+    if error := verdicts.require(step.summary, 'front-end: 13 compared, 0 different, 0 unmatched, 2 skipped',
+                                 candidates='front-end:'):
+        errors.append(error)
+    if errors:
+        return fail('smoke', errors)
+    g.finish(lane)
+    return True
 
 
 def kova_check(g, prefix, scope, lane='kova-check'):
