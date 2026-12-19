@@ -714,14 +714,6 @@ pub fn (d: mut Declared)->expand_alias(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) ?checked::Type {
-    let row: TypeRow = store.row(i)
-    // The written reader calls here before replacing a bare named type
-    // with its alias target. Check the original declaration even on a hit.
-    let unit: ?u32 = row.src.declaration_unit()
-    if unit != null && !d.modules.sees_type(reader, row, unit) {
-        d.private_type_error(reader, start, i, unit, mut store, mut diags)
-        return checked::ERR
-    }
     let cached: ?checked::Type = d.alias(i)
     if cached != null {
         return cached
@@ -888,13 +880,16 @@ fn (e: mut Exposer)->signature(
 }
 
 // zig: written_types.zig:seesType
-fn (m: Modules).sees_type(src: diag::Source, row: TypeRow, unit: u32) bool {
+fn (m: Modules).sees_type(src: diag::Source, row: TypeRow, files: ?StdFiles) bool {
     if row.public || row.param {
         return true
     }
-    let home: ?u32 = m.origins[usize(unit)].module
+    let home: ?u32 = m.type_module(row.src, files)
     if home == null {
-        return src.module.len() == 0
+        match row.src {
+            SourceRef.File => return src.module.len() == 0
+            _ => return true
+        }
     }
     let in_std: bool = home < m.user
     return (
@@ -908,13 +903,13 @@ fn (d: Declared).private_type_error(
     src: diag::Source,
     start: u32,
     i: u32,
-    file: u32,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) {
-    let name: String = store.row(i).name.clone()
-    let origin: UnitOrigin = d.modules.origins[usize(file)]
-    let home: ?u32 = origin.module
+    let row: TypeRow = store.row(i)
+    let name: String = row.name.clone()
+    let origin_ref: SourceRef = row.src
+    let home: ?u32 = d.modules.type_module(origin_ref, store.installed_files())
     if home == null {
         panic("a directory has no foreign module")
     }
@@ -931,12 +926,14 @@ fn (d: Declared).private_type_error(
         store->demand_all()
         var list = ""
         for k in 0..<store.len() {
+            if !store.holds(k) {
+                continue
+            }
             let t: TypeRow = store.row(k)
             if !t.public || !t.is_decl(k) {
                 continue
             }
-            let unit: ?u32 = t.src.declaration_unit()
-            if unit == null || d.modules.origins[usize(unit)].module != home {
+            if d.modules.type_module(t.src, store.installed_files()) != home {
                 continue
             }
             if list.len() != 0 {
@@ -950,6 +947,11 @@ fn (d: Declared).private_type_error(
             fix = "use a type `${module}` marks `pub`: ${list}"
         }
     } else {
+        let file: ?u32 = origin_ref.declaration_unit()
+        if file == null {
+            panic("a package declaration has a source file")
+        }
+        let origin: UnitOrigin = d.modules.origins[usize(file)]
         let path: String = d.modules.file_names[origin.start..<origin.end]
         fix = "write `pub` before its declaration, at ${path}:${store.row(i).line}"
     }
