@@ -360,7 +360,7 @@ pub fn (c: mut Engine)->engine_const_of(e: ast::ExprRef) ?u32!BodyError {
                 if !k.value {
                     return null
                 }
-                let m: ?u32 = c.input.scope.lookup(c.input.modules, k.module.text(c.src))
+                let m: ?u32 = c.engine_file_scope_lookup(k.module.text(c.src))
                 if m == null {
                     return null
                 }
@@ -1454,8 +1454,8 @@ pub fn (c: mut Engine)->engine_expr(
     }
     if (
         want != null
-        && try c->engine_borrowed_as_type(t.union_error(), want)
-        && !(try c->engine_borrowed_as_type(t.union_value(), want))
+        && (try c->engine_borrow_kind(t.union_error(), want)) != null
+        && (try c->engine_borrow_kind(t.union_value(), want)) == null
     ) {
         let x: String = try c->engine_text(e)
         let path: EnginePath = try c->engine_path_of(e)
@@ -2502,8 +2502,8 @@ pub fn (c: mut Engine)->engine_expr_of_scoped(
             }
             if (
                 k.type_args != null
-                && c.input.scope.lookup(c.input.modules, k.module.text(c.src)) == null
-                && c.input.modules.find(k.module.text(c.src)) == null
+                && c.engine_file_scope_lookup(k.module.text(c.src)) == null
+                && c.input.modules.engine_modules_find(k.module.text(c.src)) == null
             ) {
                 if try c->engine_parse_habit(e, null, false) {
                     return c->engine_err_expr()
@@ -2982,11 +2982,17 @@ pub fn (c: mut Engine)->engine_call_value(
         let start: u32 = c.file.arena.expr(e).start
         let in_std: bool
         if call.through == null {
-            let signature: SignatureRow!RowError = c.input.sig_at(call.func)
-            if signature.error != null {
-                return BodyError.PrefixDamage
+            let callee: EngineSignature = try c->engine_signature_at(call.func)
+            match callee {
+                EngineSignature.Current => in_std = c.src.in_std
+                _ => {
+                    let target: ?Callee = c.signature_callee(callee)
+                    if target == null {
+                        return c->missing_callee(callee)
+                    }
+                    in_std = c.engine_source_in_std(target.access.src)
+                }
             }
-            in_std = signature.callee.access.src.in_std()
         } else {
             in_std = false
         }
@@ -3255,7 +3261,7 @@ pub fn (c: mut Engine)->engine_guard_fix(e: ast::ExprRef, after: [2]String) Stri
         given = y.clone()
     }
     let place: String
-    if stands || try c->engine_is_place_call(inner.strip_parens(c.file.arena)) {
+    if stands || try c->engine_is_place_call(parser::strip_parens(inner, c.file.arena)) {
         place = "mut "
     } else {
         place = ""
@@ -3423,7 +3429,11 @@ pub fn (c: mut Engine)->engine_result_guard(e: ast::ExprRef, t: checked::Type) S
             return "pass its error up where it is bound: ${binding}, after which `${x}` is the `${c.engine_tn(t.union_value())}`"
         }
     }
-    if i == null && c.engine_is_call(e.strip_parens(c.file.arena)) && try c->engine_try_applies(t) {
+    if (
+        i == null
+        && c.engine_is_call(parser::strip_parens(e, c.file.arena))
+        && try c->engine_try_applies(t)
+    ) {
         let y: String = try c->engine_fresh_name()
         if try c->engine_is_place_call(e) {
             let place: ?ast::ExprRef = try c->engine_place_around(e)
@@ -3459,18 +3469,18 @@ pub fn (c: mut Engine)->engine_place_around(e: ast::ExprRef) ?ast::ExprRef!BodyE
     if value == null {
         return null
     }
-    var place: ast::ExprRef = value.strip_parens(c.file.arena)
+    var place: ast::ExprRef = parser::strip_parens(value, c.file.arena)
     let inner: ast::ExprKind = c.file.arena.expr(place).kind
     match inner {
-        ast::ExprKind.Try => place = inner.value.strip_parens(c.file.arena)
+        ast::ExprKind.Try => place = parser::strip_parens(inner.value, c.file.arena)
         _ => {}
     }
     var at: ast::ExprRef = place
     for at != e {
         let k: ast::ExprKind = c.file.arena.expr(at).kind
         match k {
-            ast::ExprKind.Field => at = k.object.strip_parens(c.file.arena)
-            ast::ExprKind.Index => at = k.object.strip_parens(c.file.arena)
+            ast::ExprKind.Field => at = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Index => at = parser::strip_parens(k.object, c.file.arena)
             _ => return null
         }
     }
@@ -3511,7 +3521,7 @@ pub fn (c: mut Engine)->engine_arg_alone_value(a: ast::ExprRef) checked::ExprId!
             v = k.value
             c.ctx.borrowed_place = v
         }
-        _ => v = past_own(c.file.arena, a)
+        _ => v = c.engine_past_own(a)
     }
     let outer: bool = c.ctx.callback_ok
     c.ctx.callback_ok = true
@@ -3606,20 +3616,49 @@ pub fn (c: mut Engine)->engine_positional_literal(
 
 // zig: exprs.zig:orderedFix
 pub fn (c: mut Engine)->engine_ordered_fix(
-    _: ast::ExprRef,
-    _: String,
-    _: []ast::ExprRef,
-    _: []?usize,
-    _: String,
+    e: ast::ExprRef,
+    text: String,
+    values: []ast::ExprRef,
+    taken: []?usize,
+    why: String,
 ) EngineFix!BodyError {
-    return c->unported("zig:exprs.zig:orderedFix")
+    let order: EngineOrder = try c->engine_order_of(values, taken)
+    if try c->engine_order_kept(order) {
+        return try c->fix_of(EngineEdit.of(c.file.arena.expr(e), text.clone()))
+    }
+    let clash: ?EngineClash = try c->engine_order_clash(order)
+    if clash != null {
+        var first = List<ast::ExprRef>.new()
+        var labels = List<String>.new()
+        for v in values {
+            labels->push(c.engine_source(v).clone())
+        }
+        let bound: List<usize> = try c->engine_order_bound(order)
+        for i in bound {
+            first->push(values[i])
+        }
+        let names: String = try c->engine_list_of(first)
+        let words: String = try c->engine_order_clash_words(order, clash, labels)
+        return EngineFix{
+            text: "bind ${names} to locals first, in the order written, and write `${text}` with each local in its place: ${words}",
+            ..
+        }
+    }
+    var moved = List<ast::ExprRef>.new()
+    for i in taken {
+        if i != null && !order.free[i] {
+            moved->push(values[i])
+        }
+    }
+    let names: String = try c->engine_list_of(moved)
+    return EngineFix{
+        text: "write `${text}` if ${names} may be evaluated in that order: ${why}",
+        ..
+    }
 }
 
 // zig: exprs.zig:Order.of
-pub fn (c: mut Engine)->engine_order_of(
-    _: ast::Run<ast::ExprRef>,
-    _: []?usize,
-) EngineOrder!BodyError {
+pub fn (c: mut Engine)->engine_order_of(_: []ast::ExprRef, _: []?usize) EngineOrder!BodyError {
     return c->unported("zig:exprs.zig:Order.of")
 }
 
@@ -3660,7 +3699,7 @@ pub fn (c: mut Engine)->engine_order_named_beside_beside_expr(
 pub fn (c: mut Engine)->engine_order_clash_words(
     _: EngineOrder,
     _: EngineClash,
-    _: checked::Run<checked::Text>,
+    _: []String,
 ) String!BodyError {
     return c->unported("zig:exprs.zig:Order.clashWords")
 }
@@ -3699,7 +3738,7 @@ pub fn (c: mut Engine)->engine_positional_braces(_: ast::ExprRef, _: ?checked::T
 }
 
 // zig: exprs.zig:listOf
-pub fn (c: mut Engine)->engine_list_of(_: ast::Run<ast::ExprRef>) String!BodyError {
+pub fn (c: mut Engine)->engine_list_of(_: []ast::ExprRef) String!BodyError {
     return c->unported("zig:exprs.zig:listOf")
 }
 

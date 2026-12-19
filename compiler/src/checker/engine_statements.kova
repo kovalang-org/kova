@@ -85,14 +85,14 @@ pub fn (c: mut Engine)->engine_field_of_type(
 
 // zig: statements.zig:isErrorOf
 pub fn (c: Engine).engine_statements_is_error_of(e: ast::ExprRef, x: String) bool {
-    let inner: ast::ExprKind = c.file.arena.expr(e.strip_parens(c.file.arena)).kind
+    let inner: ast::ExprKind = c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind
     match inner {
         ast::ExprKind.Field => {
             if inner.name.text(c.src) != "error" {
                 return false
             }
             let object: ast::ExprKind = (
-                c.file.arena.expr(inner.object.strip_parens(c.file.arena)).kind
+                c.file.arena.expr(parser::strip_parens(inner.object, c.file.arena)).kind
             )
             match object {
                 ast::ExprKind.Name => return c.src.spelling(object.text) == x
@@ -431,7 +431,12 @@ pub fn (c: mut Engine)->engine_pass_or_test(_: EngineEdit, _: checked::Type) Eng
 
 // zig: statements.zig:discard
 pub fn (c: mut Engine)->engine_discard(l: ast::Local) !BodyError {
-    let keyword: String = keyword_of(l.mutable)
+    let keyword: String
+    if l.mutable {
+        keyword = "var"
+    } else {
+        keyword = "let"
+    }
     let lv: ?ast::ExprRef = l.value
     if lv == null {
         let fix: EngineFix = c.engine_remove_line(l, "remove the line")
@@ -476,7 +481,7 @@ pub fn (c: mut Engine)->engine_discard(l: ast::Local) !BodyError {
         if tried == null {
             source = lv
         } else {
-            let kind: ast::ExprKind = c.file.arena.expr(lv.strip_parens(c.file.arena)).kind
+            let kind: ast::ExprKind = c.file.arena.expr(parser::strip_parens(lv, c.file.arena)).kind
             match kind {
                 ast::ExprKind.Try => source = kind.value
                 _ => panic("checked try without a written try")
@@ -547,7 +552,7 @@ pub fn (c: mut Engine)->engine_unused_fix(l: EngineLocal) EngineFix!BodyError {
 
 // zig: statements.zig:valueCall
 pub fn (c: mut Engine)->engine_statements_value_call(e: ast::ExprRef) ?String!BodyError {
-    let inner: ast::ExprRef = e.strip_parens(c.file.arena)
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
     match c.file.arena.expr(inner).kind {
         ast::ExprKind.Try => return c.engine_source(inner)
         _ => {}
@@ -568,7 +573,7 @@ pub fn (c: mut Engine)->engine_keep_call(l: ast::Local, v: checked::ExprId) ?Eng
     if lv == null {
         panic("a bound declaration has a value")
     }
-    let inner: ast::ExprRef = lv.strip_parens(c.file.arena)
+    let inner: ast::ExprRef = parser::strip_parens(lv, c.file.arena)
     let x: String = c.engine_source(inner)
     let t: checked::Type = c.out.expr(v).type
     let kind: checked::ExprKind = c.out.expr(v).kind
@@ -844,7 +849,7 @@ pub fn (c: mut Engine)->engine_writable_local(l: ast::Local) checked::Stmt!BodyE
         }
         edit.lead = "name the place with `let`: write "
         edit.note = "; or, for a `var` of its own, give it a copy of the place"
-        let message = "`${name}` is declared `var`, the function's own, and `mut ${c.engine_source(place.strip_parens(c.file.arena))}` is a writable view of a place another name owns: a view is bound with `let`"
+        let message = "`${name}` is declared `var`, the function's own, and `mut ${c.engine_source(parser::strip_parens(place, c.file.arena))}` is a writable view of a place another name owns: a view is bound with `let`"
         try c->engine_report_edit(l.start, "view-var", own message, own edit)
     }
     return result
@@ -1011,32 +1016,35 @@ pub fn (c: mut Engine)->engine_coalesce(
     )
     sink.to = EngineDestination.Default
     sink.string_from = false
-    if try c.engine_is_null(left_operand) {
-        let context: ?checked::Type
-        if parser::needs_context(rhs, c.file.arena) {
-            context = checked::ERR
-        } else {
-            context = null
+    match c.file.arena.expr(parser::strip_parens(left_operand, c.file.arena)).kind {
+        ast::ExprKind.Null => {
+            let context: ?checked::Type
+            if parser::needs_context(rhs, c.file.arena) {
+                context = checked::ERR
+            } else {
+                context = null
+            }
+            try c->engine_expr(rhs, context)
+            let text: String = try c->engine_text(rhs)
+            let message = "the left side of `??` is `null`, so the value is always `${text}`"
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: own text,
+                note: " alone",
+                ..
+            }
+            let start: u32 = c.file.arena.expr(left_operand).start
+            try c->engine_report_edit(start, "null-default", own message, own edit)
+            return c->engine_err_expr()
         }
-        try c->engine_expr(rhs, context)
-        let text: String = try c->engine_text(rhs)
-        let message = "the left side of `??` is `null`, so the value is always `${text}`"
-        let edit = EngineEdit{
-            start: node.start,
-            end: node.end,
-            text: own text,
-            note: " alone",
-            ..
-        }
-        let start: u32 = c.file.arena.expr(left_operand).start
-        try c->engine_report_edit(start, "null-default", own message, own edit)
-        return c->engine_err_expr()
+        _ => {}
     }
     let outer: ?ast::ExprRef = c.ctx.statement.defaulted
     let outer_typed: bool = c.ctx.statement.typed
     c.ctx.statement.defaulted = e
     c.ctx.statement.typed = want != null && want != checked::ERR
-    let lhs: ast::ExprRef = past_own(c.file.arena, left_operand)
+    let lhs: ast::ExprRef = c.engine_past_own(left_operand)
     let operand: ?checked::ExprId!BodyError = c->engine_optional_operand(lhs, op_start, null)
     c.ctx.statement.defaulted = outer
     c.ctx.statement.typed = outer_typed
@@ -1071,7 +1079,7 @@ pub fn (c: mut Engine)->engine_coalesce(
                 for n < indent.len() && (indent[n] == ' ' || indent[n] == '\t') {
                     n += 1
                 }
-                if value.strip_parens(c.file.arena) == e && n == indent.len() {
+                if parser::strip_parens(value, c.file.arena) == e && n == indent.len() {
                     var edit = EngineEdit{
                         start: left.start,
                         end: left.end,
@@ -1276,7 +1284,7 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
     } else {
         through = star
     }
-    let written: ast::ExprRef = through ?? a.target.strip_parens(c.file.arena)
+    let written: ast::ExprRef = through ?? parser::strip_parens(a.target, c.file.arena)
     let op: ?ast::BinOp = a.op
     let symbol: String
     if op != null {
@@ -1288,7 +1296,7 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
         match c.file.arena.expr(through).kind {
             ast::ExprKind.Name => {}
             _ => {
-                if !c.engine_is_call(through.strip_parens(c.file.arena)) {
+                if !c.engine_is_call(parser::strip_parens(through, c.file.arena)) {
                     return try c->engine_whole_write_of(a, through, star != null)
                 }
             }
@@ -1326,7 +1334,7 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
                 )
                 return null
             }
-            target = wk.object.strip_parens(c.file.arena)
+            target = parser::strip_parens(wk.object, c.file.arena)
         }
         _ => {}
     }
@@ -1338,11 +1346,11 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
         match k {
             ast::ExprKind.Field => {
                 path->push(root)
-                root = k.object.strip_parens(c.file.arena)
+                root = parser::strip_parens(k.object, c.file.arena)
             }
             ast::ExprKind.Index => {
                 path->push(root)
-                root = k.object.strip_parens(c.file.arena)
+                root = parser::strip_parens(k.object, c.file.arena)
             }
             _ => break
         }
@@ -1539,7 +1547,7 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
             }
             let item: String = c.engine_tn(it)
             let other: String
-            match c.file.arena.expr(a.value.strip_parens(c.file.arena)).kind {
+            match c.file.arena.expr(parser::strip_parens(a.value, c.file.arena)).kind {
                 ast::ExprKind.ArrayLit => other = c.engine_source(a.value)
                 _ => other = "…"
             }
@@ -1553,7 +1561,9 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
         c->engine_report(start, "slice-assign", own message, own fix)
         return null
     }
-    if through != null && !view && l.type != checked::ERR && c.input.types.pointee(l.type) != null {
+    if (
+        through != null && !view && l.type != checked::ERR && c.engine_types_pointee(l.type) != null
+    ) {
         try c->engine_arg_alone(a.value)
         return try c->engine_pointer_write(a, written, l.type, star != null)
     }
@@ -1817,7 +1827,7 @@ fn (c: mut Engine)->engine_assign_value(
         value = try c->engine_move_result(a.value, place_type, sink)
     } else {
         let byte: bool
-        match c.file.arena.expr(a.value.strip_parens(c.file.arena)).kind {
+        match c.file.arena.expr(parser::strip_parens(a.value, c.file.arena)).kind {
             ast::ExprKind.Int => byte = add_byte_list
             _ => byte = false
         }
@@ -2448,12 +2458,12 @@ pub fn (c: mut Engine)->engine_assign_edit(_: ast::Assign, _: String) EngineEdit
 
 // zig: statements.zig:cStar
 pub fn (c: Engine).engine_c_star(target: ast::ExprRef) ?ast::ExprRef {
-    let t: ast::ExprRef = target.strip_parens(c.file.arena)
+    let t: ast::ExprRef = parser::strip_parens(target, c.file.arena)
     let k: ast::ExprKind = c.file.arena.expr(t).kind
     match k {
         ast::ExprKind.Unary => {
             if k.op == ast::UnaryOp.Deref {
-                return k.operand.strip_parens(c.file.arena)
+                return parser::strip_parens(k.operand, c.file.arena)
             }
         }
         _ => {}
@@ -2493,7 +2503,7 @@ pub fn (c: Engine).engine_outside_loop(i: u32) bool {
 
 // zig: statements.zig:selfGrown
 pub fn (c: mut Engine)->engine_self_grown(i: u32, a: ast::Assign) !BodyError {
-    let value: ast::ExprRef = a.value.strip_parens(c.file.arena)
+    let value: ast::ExprRef = parser::strip_parens(a.value, c.file.arena)
     let l: EngineLocal = c.rows.locals.rows[usize(i)]
     if (
         c.ctx.diagnostic_trial
@@ -3534,7 +3544,7 @@ pub fn (c: mut Engine)->engine_try_of(
 ) checked::ExprId!BodyError {
     let t: checked::Type = c.out.expr(v).type
     var call: ?checked::Call = null
-    if c.engine_is_call(operand.strip_parens(c.file.arena)) {
+    if c.engine_is_call(parser::strip_parens(operand, c.file.arena)) {
         let kind: checked::ExprKind = c.out.expr(v).kind
         match kind {
             checked::ExprKind.Call => call = kind.call
@@ -3888,7 +3898,7 @@ pub fn (c: mut Engine)->engine_guard_try(
     if v == null {
         return null
     }
-    let call: ast::ExprRef = v.strip_parens(c.file.arena)
+    let call: ast::ExprRef = parser::strip_parens(v, c.file.arena)
     if !c.engine_is_call(call) {
         return null
     }
@@ -3912,7 +3922,9 @@ pub fn (c: mut Engine)->engine_guard_try(
         }
         _ => return null
     }
-    let cond: ast::ExprKind = c.file.arena.expr(branch.cond.strip_parens(c.file.arena)).kind
+    let cond: ast::ExprKind = (
+        c.file.arena.expr(parser::strip_parens(branch.cond, c.file.arena)).kind
+    )
     match cond {
         ast::ExprKind.Binary => {
             if (
@@ -3938,7 +3950,7 @@ pub fn (c: mut Engine)->engine_guard_try(
     if value == null {
         return null
     }
-    let rv: ast::ExprRef = value.strip_parens(c.file.arena)
+    let rv: ast::ExprRef = parser::strip_parens(value, c.file.arena)
     if t.union_error() != ret.union_error() || !c.engine_statements_is_error_of(rv, x) {
         return null
     }
@@ -4345,7 +4357,12 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
         }
     }
     let errors_at: usize = c.diags.items.len()
-    let keyword: String = keyword_of(l.mutable)
+    let keyword: String
+    if l.mutable {
+        keyword = "var"
+    } else {
+        keyword = "let"
+    }
     let name: String = l.name.text(c.src).clone()
     var declared: ?checked::Type = null
     let tn: ?ast::Name = l.type_name
