@@ -56,3 +56,46 @@ test "an assignment on a skipped right side explains the first read only" {
         testing::expect(c.diags.items.len() == 0 && !c.rows.locals.rows[0].once_failed)
     }
 }
+
+test "a close blames the move once and a trial restores the reporting key" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "x\nx")
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: diag::Spelling.span(0, 1),
+            type: checked::STRING,
+            start: 0,
+            line: 1,
+            ..
+        },
+    )
+    let m = EngineMove{
+        at: 0,
+        end: 1,
+        into: c.out->intern("into `std::Sender<T>.close`"),
+        span: checked::Span{ start: 0, end: 1 },
+        ..
+    }
+    let before: EngineSnapshot = c->snapshot()
+    try c->engine_report_moved(0, 2, m, true)
+    try c->engine_report_moved(0, 2, m, false)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].cause == 0)
+    testing::expect(c.diags.items[0].message.contains("closed on line 1 in an earlier pass"))
+    try c->rollback(before)
+    testing::expect(c.rows.reported_moves.len() == 0 && c.diags.items.len() == 0)
+    try c->engine_report_moved(0, 2, m, false)
+    testing::expect(c.diags.items.len() == 1 && !c.diags.items[0].message.contains("earlier pass"))
+}
+
+test "move explanations look through nested array instances" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.Std{ index: 0 }
+    var t: checked::Type = c.input.types->append(TypeRow{ name: "Item", src: src, .. })
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{ name: "Array", src: src, args: List<checked::Type>.from([t]), array: 1, .. },
+        )
+    }
+    testing::expect(!try c->engine_explain_move(t))
+}

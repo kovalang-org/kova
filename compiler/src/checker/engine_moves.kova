@@ -1,3 +1,4 @@
+import kova_selfhost::host
 import std
 import std::math
 import kova_selfhost::ast
@@ -1899,18 +1900,144 @@ pub fn (c: mut Engine)->engine_copy_into(
 }
 
 // zig: moves.zig:explainMove
-pub fn (c: mut Engine)->engine_explain_move(_: checked::Type) bool!BodyError {
-    return c->unported("zig:moves.zig:explainMove")
+pub fn (c: mut Engine)->engine_explain_move(t: checked::Type) bool!BodyError {
+    if host::stack_low() {
+        return (try c->engine_fresh_stack(EngineTurn.ExplainMove{ type: t })).yes
+    }
+    return try c->engine_explain_move_inner(t)
+}
+
+fn (c: mut Engine)->engine_explain_move_inner(t: checked::Type) bool!BodyError {
+    let s: ?u32 = t.base().named_index()
+    if s == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_info_at(s)
+    if info.array != null && info.generic != s {
+        let child: checked::Type = info.args[0]
+        return try c->engine_explain_move(child)
+    }
+    return !(info.param || info.iface != null || c.engine_source_in_std(info.src))
 }
 
 // zig: moves.zig:reportMoved
-pub fn (c: mut Engine)->engine_report_moved(_: u32, _: u32, _: EngineMove, _: bool) !BodyError {
-    return c->unported("zig:moves.zig:reportMoved")
+pub fn (c: mut Engine)->engine_report_moved(
+    i: u32,
+    at: u32,
+    m: EngineMove,
+    earlier_pass: bool,
+) !BodyError {
+    let diag_start: usize = c.diags.items.len()
+    let result: !BodyError = c->engine_report_moved_scoped(i, at, m, earlier_pass)
+    try c->engine_caused_by(diag_start, m)
+    if result.error != null {
+        return result.error
+    }
+}
+
+fn (c: mut Engine)->engine_report_moved_scoped(
+    i: u32,
+    at: u32,
+    m: EngineMove,
+    earlier_pass: bool,
+) !BodyError {
+    let key: u64 = try c->engine_move_key(i, m.at)
+    if c.rows.reported_moves.contains(key) {
+        return
+    }
+    c.rows.reported_moves->push(key)
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    try c->engine_used_after_take(m, l.type)
+    let into = String.over(c.out.text(m.into)).clone()
+    let x: String = c.engine_local_name(l)
+    if engine_closed_into(into) {
+        return try c->engine_report_closed(at, x, m, earlier_pass)
+    }
+    if m.ended != null {
+        let u: ?ObjectRef = try c->engine_used_up_of(l.type)
+        if u != null {
+            return try c->engine_report_ended(at, l, m, u, m.ended, earlier_pass)
+        }
+    }
+    let plain: Plain = try c->engine_classify_plain(l.type)
+    if plain == Plain.Unknown {
+        return
+    }
+    let line: u32 = c.src.line_col(m.at).line
+    let where: String
+    if c.src.line_col(at).line == line {
+        where = "on this line"
+    } else {
+        where = "on line ${line}"
+    }
+    let said: String
+    if !earlier_pass {
+        said = "`${x}` was moved ${into} ${where}, so it can't be used here"
+    } else if at == m.at {
+        said = "`${x}` was moved ${into} here in an earlier pass of the loop, so it can't be moved again"
+    } else {
+        said = "`${x}` was moved ${into} ${where} in an earlier pass of the loop, so it can't be used here"
+    }
+    let message: String
+    if plain != Plain.Plain && try c->engine_explain_move(l.type) {
+        let type_text: String = c.engine_tn(l.type)
+        let article: diag::Article = diag::an(type_text)
+        let why: String = try c->engine_copy_plain_why(l.type, plain)
+        message = "${said}: ${article} isn't plain data, as ${why}"
+    } else {
+        message = own said
+    }
+    let u: ?checked::Type = try c->engine_uncloned(l.type)
+    if u != null {
+        let verb: String
+        if u == l.type.base() {
+            verb = "is"
+        } else {
+            verb = "holds"
+        }
+        let holds = "`${x}` ${verb} ${diag::an(c.engine_tn(u))}, which has no copy"
+        if earlier_pass {
+            var once = "${holds}, so it moves in one pass only: leave the loop after the move, by `break` or `return`, or move it after the loop"
+            if l.mutable {
+                once->append("; or give `${x}` a new value after the move, before the next pass")
+            }
+            c->engine_report(at, "moved", own message, own once)
+            return
+        }
+        let path: ?EngineFieldPath = try c->engine_field_path_at(at, l.type)
+        let fix: String
+        if path != null && try c->engine_uncloned(path.type) == null {
+            let last = String.over(c.out.text(path.last)).clone()
+            let y: String = try c->engine_fresh_named(last)
+            let text = String.over(c.out.text(path.text)).clone()
+            let copy: ?String = try c->engine_copy_of(text, path.type)
+            if copy == null {
+                panic("a clonable field has no copy")
+            }
+            fix = "copy what is read of it before line ${line}, where it moves, as ${holds}: `let ${y} = ${copy}` above that line, then read `${y}` here"
+        } else {
+            fix = "use it before line ${line}, where it moves: ${holds}"
+        }
+        c->engine_report(at, "moved", own message, own fix)
+        return
+    }
+    let name = "`${x}`"
+    var fix: String = try c->engine_keep_copy_fix(name, name, null, m, l.type)
+    if earlier_pass && l.mutable {
+        fix->append("; or give `${x}` a new value after the move, before the next pass")
+    }
+    c->engine_report(at, "moved", own message, own fix)
 }
 
 // zig: moves.zig:causedBy
-pub fn (c: mut Engine)->engine_caused_by(_: usize, _: EngineMove) !BodyError {
-    return c->unported("zig:moves.zig:causedBy")
+pub fn (c: mut Engine)->engine_caused_by(from: usize, m: EngineMove) !BodyError {
+    if from < c.diags.items.len() {
+        for i in from..<c.diags.items.len() {
+            if c.diags.items[i].cause == null {
+                c.diags.items[i].cause = m.at
+            }
+        }
+    }
 }
 
 // zig: moves.zig:fieldPathAt
