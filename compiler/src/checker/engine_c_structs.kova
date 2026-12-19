@@ -1,3 +1,6 @@
+import c
+import std::math
+import kova_selfhost::host
 import kova_selfhost::ast
 import kova_selfhost::c_table
 import kova_selfhost::checked
@@ -130,24 +133,113 @@ pub fn (c: mut Engine)->engine_restated(
 
 // zig: c_structs.zig:placed
 pub fn (c: mut Engine)->engine_placed(
-    _: bool,
-    _: String,
-    _: u64,
-    _: u64,
-    _: u64,
-    _: bool,
-) EngineCfieldKey!BodyError {
-    return c->unported("zig:c_structs.zig:placed")
+    in_union: bool,
+    name: String,
+    offset: u64,
+    size: u64,
+    alignment: u64,
+    anonymous: bool,
+) EngineCfieldKey {
+    let step: checked::Text
+    if in_union {
+        step = c.out->intern("|${name}")
+    } else {
+        step = c.out->intern(name)
+    }
+    return EngineCfieldKey{
+        place: c.out->add_text_run([step]),
+        offset: offset,
+        size: size,
+        alignment: alignment,
+        anonymous: anonymous,
+        ..
+    }
 }
 
 // zig: c_structs.zig:innermost
-pub fn (c: mut Engine)->engine_innermost(_: c_table::TypeId) c_table::TypeId!BodyError {
-    return c->unported("zig:c_structs.zig:innermost")
+pub fn engine_innermost(table: c_table::Table, ct: c_table::TypeId) c_table::TypeId {
+    var t: c_table::TypeId = ct
+    for {
+        let k: c_table::Ctype = table.type_at(t)
+        match k {
+            c_table::Ctype.Array => t = k.item
+            _ => return t
+        }
+    }
 }
 
 // zig: c_structs.zig:representableLayout
-pub fn (c: mut Engine)->engine_representable_layout(_: c_table::Record) bool!BodyError {
-    return c->unported("zig:c_structs.zig:representableLayout")
+pub fn engine_representable_layout(rec: c_table::Record) bool {
+    for pack in [false, true] {
+        var end: u64 = 0
+        var most: u64 = 1
+        var fits = true
+        for f in rec.fields {
+            let bits: ?u32 = f.bits
+            if bits != null {
+                let w: u64 = u64(bits)
+                let unit: u64 = math::max(f.alignment, u64(1)) * 8
+                let crosses: bool = w == 0 || (!pack && end / unit != (end + w - 1) / unit)
+                let at: u64
+                if rec.union_ {
+                    at = 0
+                } else if crosses {
+                    at = (end + unit - 1) & ~(unit - 1)
+                } else {
+                    at = end
+                }
+                // Unnamed bit-fields have no offset C can assert.
+                if f.name.len > 0 && at != f.offset_bits {
+                    fits = false
+                    break
+                }
+                end = math::max(end, at + w)
+                if !pack && w > 0 && f.name.len > 0 {
+                    most = math::max(most, f.alignment)
+                }
+                continue
+            }
+            let off: u64 = f.offset_bits / 8
+            let align: u64
+            if pack {
+                align = 1
+            } else {
+                align = math::max(f.alignment, u64(1))
+            }
+            let after: u64 = (end + 7) / 8
+            let at: u64
+            if rec.union_ {
+                at = 0
+            } else {
+                at = (after + align - 1) & ~(align - 1)
+            }
+            let g: u64
+            if off != at {
+                if off < at {
+                    fits = false
+                    break
+                }
+                g = off & (~off +% 1)
+                if ((after + g - 1) & ~(g - 1)) != off {
+                    fits = false
+                    break
+                }
+            } else {
+                g = align
+            }
+            most = math::max(most, g)
+            end = math::max(end, (off + f.size) * 8)
+        }
+        if !fits || rec.alignment < most {
+            continue
+        }
+        let size: u64 = ((end + 7) / 8 + rec.alignment - 1) & ~(rec.alignment - 1)
+        if size != rec.size {
+            continue
+        }
+        return true
+    }
+    return false
 }
 
 // zig: c_structs.zig:member
@@ -301,14 +393,38 @@ pub fn (c: mut Engine)->engine_held_member(_: u32, _: String) ?checked::Member!B
 }
 
 // zig: c_structs.zig:accessorFix
-pub fn (c: mut Engine)->engine_accessor_fix(
-    _: checked::ForeignRecordId,
-    _: ast::ExprRef,
-    _: String,
-    _: String,
-    _: bool,
-) String!BodyError {
-    return c->unported("zig:c_structs.zig:accessorFix")
+pub fn (c: Engine).engine_accessor_fix(
+    spelling: String,
+    object: ast::ExprRef,
+    name: String,
+    c_type: String,
+    write: bool,
+) String {
+    let x: String = c.engine_source(object)
+    let k: ?usize = spelling.index_of(" ")
+    let word: String
+    if k != null {
+        word = spelling[(k + 1)..]
+    } else {
+        word = spelling
+    }
+    let tag: String = word.replace_all(".", "_")
+    let holder: String
+    if spelling.contains(".") {
+        holder = "T"
+    } else {
+        holder = spelling
+    }
+    let type_hint: String
+    if c_type == "T" || holder == "T" {
+        type_hint = ", with a type the language has for `T`,"
+    } else {
+        type_hint = ""
+    }
+    if write {
+        return "add to `c.h` `static inline void ${tag}_set_${name}(${holder} *s, ${c_type} v) { s->${name} = v; }`${type_hint} and write `c::${tag}_set_${name}(mut ${x}, …)`"
+    }
+    return "add to `c.h` `static inline ${c_type} ${tag}_${name}(const ${holder} *s) { return s->${name}; }`${type_hint} and write `c::${tag}_${name}(${x})`"
 }
 
 // zig: c_structs.zig:macroField
@@ -322,23 +438,80 @@ pub fn (c: mut Engine)->engine_macro_field(
     return c->unported("zig:c_structs.zig:macroField")
 }
 
+struct EngineFieldExpansion {
+    hide: List<String> = List<String>.new(),
+    out: List<String> = List<String>.new(),
+}
+
+struct EngineFieldMacro {
+    slot: u32,
+}
+
+export fn engine_expand_continue(
+    c: mut Engine,
+    key: EngineFieldMacro,
+    expansion: mut EngineFieldExpansion,
+) {
+    c->engine_expand(key.slot, mut expansion)
+}
+
+#c(blocks)
 // zig: c_structs.zig:expand
-pub fn (c: mut Engine)->engine_expand(
-    _: c_table::Table,
-    _: String,
-    _: checked::Run<checked::Text>,
-    _: List<String>,
-    _: List<String>,
-) !BodyError {
-    return c->unported("zig:c_structs.zig:expand")
+fn (c: mut Engine)->engine_expand(slot: u32, expansion: mut EngineFieldExpansion) {
+    if host::stack_low() {
+        let key = EngineFieldMacro{ slot: slot }
+        let err: i32 = c::kova_host_fresh_stack(engine_expand_continue, mut c, key, mut expansion)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return
+    }
+    let header: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let entry: c_table::Named<c_table::Macro> = header.table.macros()[usize(slot)]
+    expansion.hide->push(header.text(entry.name))
+    let count: usize = entry.value.path.len()
+    for j in 0..<count {
+        let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+        let n: String = h.text(h.table.macros()[usize(slot)].value.path[j])
+        if !expansion.hide.contains(n) {
+            let k: ?u32 = h.macros.get(n)
+            if k != null {
+                let m: c_table::Macro = h.table.macros()[usize(k)].value
+                if !m.function_like && m.path.len() > 0 {
+                    c->engine_expand(k, mut expansion)
+                    continue
+                }
+            }
+        }
+        expansion.out->push(own n)
+    }
+    expansion.hide->pop()
 }
 
 // zig: c_structs.zig:literal
 pub fn (c: mut Engine)->engine_literal(
-    _: ast::ExprRef,
-    _: checked::Type,
+    e: ast::ExprRef,
+    t: checked::Type,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:c_structs.zig:literal")
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    let lit: ast::StructLit
+    match k {
+        ast::ExprKind.StructLit => lit = k.value
+        _ => panic("expected a C struct literal")
+    }
+    let name: String = c.engine_tn(t)
+    let v: String = try c->engine_fresh_named("v")
+    var lines = "`var ${v} = ${name}.zero()`"
+    for f in c.file.arena.field_inits.get(lit.fields) {
+        lines->append(", `${v}.${f.name.text(c.src)} = ${c.engine_source(f.value)}`")
+    }
+    c->engine_report(
+        lit.type_name.start,
+        "c-literal",
+        "`${name}` is a C struct, which has no literal: C structs gain fields between platforms and versions, and a literal that names every field would break on each",
+        "make it zero and assign the fields that aren't: ${lines}",
+    )
+    return c->engine_err_expr()
 }
 
 // zig: c_structs.zig:oneSpace
