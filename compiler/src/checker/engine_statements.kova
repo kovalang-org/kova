@@ -1421,7 +1421,7 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
                     }
                     loop = "for i, y in ${c.engine_source(a.value)} { ${object}[${offset}i] ${symbol} y }"
                 } else {
-                    let range: String = try c->engine_run_range(written)
+                    let range: String = c.engine_run_range(written)
                     loop = "for i in ${range} { ${object}[i] ${symbol} ${c.engine_source(a.value)} }"
                 }
                 let message = "`${symbol}` changes one value, and `${c.engine_source(written)}` is a run of items, which `=` alone copies over"
@@ -2832,8 +2832,29 @@ pub fn (c: mut Engine)->engine_self_grown(i: u32, a: ast::Assign) !BodyError {
 }
 
 // zig: statements.zig:runRange
-pub fn (c: mut Engine)->engine_run_range(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:statements.zig:runRange")
+fn (c: Engine).engine_run_range(r: ast::ExprRef) String {
+    let x: ast::ExprKind = c.file.arena.expr(r).kind
+    match x {
+        ast::ExprKind.Slice => {
+            let end: String
+            if x.end != null {
+                end = c.engine_bound_spelling(x.end)
+            } else {
+                end = "${c.engine_source(x.object)}.len()"
+            }
+            let start: String
+            if x.start != null {
+                start = c.engine_bound_spelling(x.start)
+            } else {
+                start = "0"
+            }
+            if x.inclusive {
+                return "${start}..=${end}"
+            }
+            return "${start}..<${end}"
+        }
+        _ => panic("expected a range assignment")
+    }
 }
 
 // zig: statements.zig:runItem
@@ -2899,32 +2920,283 @@ pub fn (c: mut Engine)->engine_run_source(
 }
 
 // zig: statements.zig:runLength
-pub fn (c: mut Engine)->engine_statements_run_length(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: [2]?checked::ExprId,
-) ?u64!BodyError {
-    return c->unported("zig:statements.zig:runLength")
+fn (c: Engine).engine_statements_run_length(
+    r: ast::ExprRef,
+    t: checked::Type,
+    bounds: [2]?checked::ExprId,
+) ?u64 {
+    // Bounds are usize. An inclusive end can be one past the largest usize.
+    var start = Exact{ .. }
+    let first: ?checked::ExprId = bounds[0]
+    if first != null {
+        let k: checked::ExprKind = c.out.expr(first).kind
+        match k {
+            checked::ExprKind.Int => start.lo = k.value.low
+            _ => return null
+        }
+    }
+    let last: ?checked::ExprId = bounds[1]
+    var end = Exact{ .. }
+    if last != null {
+        let k: checked::ExprKind = c.out.expr(last).kind
+        match k {
+            checked::ExprKind.Int => end.lo = k.value.low
+            _ => return null
+        }
+        let x: ast::ExprKind = c.file.arena.expr(r).kind
+        match x {
+            ast::ExprKind.Slice => {
+                if x.inclusive {
+                    end = end + Exact{ lo: 1, .. }
+                }
+            }
+            _ => panic("expected a range assignment")
+        }
+    } else {
+        let array: ?EngineTypesArrayOf = c.engine_array_of(t)
+        if array == null {
+            return null
+        }
+        end.lo = array.len
+    }
+    if end < start {
+        return null
+    }
+    return (end - start).lo
 }
 
 // zig: statements.zig:oneItem
-pub fn (c: mut Engine)->engine_one_item(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:statements.zig:oneItem")
+fn (c: Engine).engine_one_item(r: ast::ExprRef) bool {
+    let x: ast::ExprKind = c.file.arena.expr(r).kind
+    match x {
+        ast::ExprKind.Slice => {
+            if x.start == null || x.end == null {
+                return false
+            }
+            let end: ast::ExprRef = parser::strip_parens(x.end, c.file.arena)
+            if x.inclusive {
+                return c.engine_source(x.start) == c.engine_source(end)
+            }
+            let b: ast::ExprKind = c.file.arena.expr(end).kind
+            match b {
+                ast::ExprKind.Binary => {
+                    if b.op != ast::BinOp.Add {
+                        return false
+                    }
+                    let one: ast::ExprRef = parser::strip_parens(b.rhs, c.file.arena)
+                    if c.engine_source(x.start) != c.engine_source(b.lhs) {
+                        return false
+                    }
+                    let k: ast::ExprKind = c.file.arena.expr(one).kind
+                    match k {
+                        ast::ExprKind.Int => return k.magnitude == 1 && !k.negative
+                        _ => return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        _ => panic("expected a range assignment")
+    }
 }
 
 // zig: statements.zig:runCopy
 pub fn (c: mut Engine)->engine_run_copy(
-    _: ast::Assign,
-    _: ast::ExprRef,
-    _: u32,
-    _: checked::Run<checked::PathStep>,
-    _: checked::Type,
-    _: [2]?checked::ExprId,
-    _: checked::ExprId,
-    _: usize,
-    _: usize,
+    a: ast::Assign,
+    r: ast::ExprRef,
+    i: u32,
+    steps: checked::Run<checked::PathStep>,
+    t: checked::Type,
+    bounds: [2]?checked::ExprId,
+    value: checked::ExprId,
+    mark: usize,
+    placed: usize,
 ) ?checked::Stmt!BodyError {
-    return c->unported("zig:statements.zig:runCopy")
+    let node: ast::Expr = c.file.arena.expr(r)
+    let x: ast::ExprKind = node.kind
+    let first: ?ast::ExprRef
+    let object_ref: ast::ExprRef
+    let inclusive: bool
+    let open: u32
+    match x {
+        ast::ExprKind.Slice => {
+            first = x.start
+            object_ref = x.object
+            inclusive = x.inclusive
+            open = x.open
+        }
+        _ => panic("expected a range assignment")
+    }
+    let item: checked::Type = c.engine_statements_run_item(t)
+    let want: checked::Type = try c->engine_slice(item)
+    let run: String = c.engine_source(r)
+    let object: String = c.engine_source(object_ref)
+    let src: String = c.engine_source(a.value)
+    let got: checked::Type = c.out.expr(value).type
+    if got != want {
+        let message = "`${run}` is a run of `${c.engine_tn(item)}`s, and `${src}` is ${diag::an(c.engine_tn(got))}"
+        let fix = "copy a list, an array or a slice of `${c.engine_tn(item)}`s"
+        c->engine_report(c.file.arena.expr(a.value).start, "type-mismatch", own message, own fix)
+        return null
+    }
+    if !c.engine_is_plain(item) {
+        let s: ?u32 = item.named_index()
+        let why: String
+        if s != null && c.input.types.row(s).param {
+            why = "`${c.engine_tn(item)}`, a type parameter, which may own what it holds"
+        } else {
+            why = "`${c.engine_tn(item)}`s, which own what they hold"
+        }
+        let offset: String
+        if first != null {
+            offset = "${c.engine_source(first)} + "
+        } else {
+            offset = ""
+        }
+        let message = "`${run}` is a run of ${why}, and a copy over a run of values that own is not built yet"
+        let fix = "copy each in a loop, with `.clone()`: `for i, y in ${src} { ${object}[${offset}i] = y.clone() }`"
+        c->engine_report(node.start, "not-built", own message, own fix)
+        return null
+    }
+    let length: ?u64 = c.engine_statements_run_length(r, t, bounds)
+    let lit: ast::ExprKind = c.file.arena.expr(parser::strip_parens(a.value, c.file.arena)).kind
+    match lit {
+        ast::ExprKind.ArrayLit => {
+            if lit.items.len() == 1 && (length == 1 || c.engine_one_item(r)) {
+                let at: String
+                if first != null {
+                    at = c.engine_source(first)
+                } else {
+                    at = "0"
+                }
+                let one: String = c.engine_source(c.file.arena.operands.get(lit.items)[0])
+                let edit = EngineEdit{
+                    start: c.file.arena.expr(a.target).start,
+                    end: c.file.arena.expr(a.value).end,
+                    text: "${object}[${at}] = ${one}",
+                    ..
+                }
+                try c->engine_report_edit(
+                    node.start,
+                    "run-item",
+                    "`${run}` is a run of one item, which is assigned by its index",
+                    own edit,
+                )
+                return null
+            }
+        }
+        _ => {}
+    }
+    let source: checked::ExprKind = c.out.expr(value).kind
+    let src_length: ?u64
+    match source {
+        checked::ExprKind.ArraySlice => {
+            let array: ?EngineTypesArrayOf = c.engine_array_of(c.out.expr(source.operand).type)
+            if array == null {
+                panic("expected a sliced array")
+            }
+            src_length = array.len
+        }
+        _ => src_length = null
+    }
+    if length != null && src_length != null && length != src_length {
+        let n: u64 = src_length
+        let suffix: String
+        if length == 1 {
+            suffix = ""
+        } else {
+            suffix = "s"
+        }
+        let message = "`${run}` is a run of ${length} item${suffix}, and `${src}` holds ${n}: a copy needs a run of as many items as it copies"
+        var start = Exact{ .. }
+        let bound: ?checked::ExprId = bounds[0]
+        if bound != null {
+            let k: checked::ExprKind = c.out.expr(bound).kind
+            match k {
+                checked::ExprKind.Int => start.lo = k.value.low
+                _ => panic("expected a constant lower bound")
+            }
+        }
+        let end: Exact = start + Exact{ lo: n, .. }
+        let dest: ?EngineTypesArrayOf = c.engine_array_of(t)
+        if dest != null && end > Exact{ lo: dest.len, .. } {
+            let fix = "`${object}` holds ${dest.len} items, so copy ${length} of those `${src}` holds, or give `${object}` a longer type"
+            c->engine_report(node.start, "run-length", own message, own fix)
+            return null
+        }
+        let fixed: String
+        if bound != null {
+            if first == null {
+                panic("expected a written lower bound")
+            }
+            fixed = "${object}[${c.engine_bound_spelling(first)}..<${end.text()}]"
+        } else {
+            fixed = "${object}[..<${n}]"
+        }
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own fixed,
+            lead: "copy over a run of its length: ",
+            ..
+        }
+        try c->engine_report_edit(node.start, "run-length", own message, own edit)
+        return null
+    }
+    // The source is read before the destination place is found.
+    if !c.ctx.dead {
+        let read: EngineGiven = try c.engine_given_read(a.value, got)
+        let paths: checked::Run<EnginePath> = try c->engine_held_paths(read)
+        for k in paths.start..<paths.end() {
+            let held: EnginePath = c.rows.paths[usize(k)]
+            if held.local == null {
+                continue
+            }
+            for j in mark..<placed {
+                let ln: EngineBorrowedPlace = c.rows.borrowed_log[j]
+                if (
+                    !try c.engine_path_holds(ln.path, held)
+                    && !try c.engine_path_holds(held, ln.path)
+                ) {
+                    continue
+                }
+                let callee = String.over(c.out.text(ln.callee))
+                let written = String.over(c.out.text(ln.written.text))
+                let message = "`${src}` is read for the copy before `${run}` is found, and `${callee}` changes `${written}` there: the value of `=` is worked out first"
+                let fix = "make the change on a line before: bind what `${callee}` gives with `let`, and use that"
+                c->engine_report(ln.at, "same-value", own message, own fix)
+                return null
+            }
+        }
+    }
+    let len: String
+    if src_length != null {
+        len = "${src_length}"
+    } else {
+        len = "${src}.len()"
+    }
+    let fix: String
+    if first != null {
+        let at: String = c.engine_bound_spelling(first)
+        let bound: String = parser::binary_range_bound("${at} + ${len}")
+        fix = "${object}[${at}..<${bound}]"
+    } else {
+        fix = "${object}[..<${len}]"
+    }
+    return checked::Stmt.CopyRun{
+        copy: checked::CopyRun{
+            local: i,
+            path: steps,
+            type: t,
+            start: bounds[0],
+            end: bounds[1],
+            inclusive: inclusive,
+            src: value,
+            fix: c.out->intern(fix),
+            loc: c.engine_loc(open),
+            at: c.engine_loc(a.op_start),
+        },
+    }
 }
 
 // zig: statements.zig:assignOnce
