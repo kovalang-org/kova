@@ -264,3 +264,65 @@ test "sender reach and drain exits survive deeply nested fields and loops" {
         testing::expect(reached != sent)
     }
 }
+
+test "spawn destination snapshots indices in order without rewriting a shared path" {
+    var c: Engine = trial_engine()
+    let subscript: checked::ExprId = c->engine_err_expr()
+    let loc = checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. }
+    let step = checked::PathStep.Item{
+        at: checked::Index{ index: subscript, of: checked::IndexOf.Array, loc: loc },
+    }
+    let path: checked::Run<checked::PathStep> = c.out->add_steps([
+        step,
+        checked::PathStep.Payload,
+        step,
+    ])
+    var slots = List<checked::ExprId>.from([subscript])
+    let saved: checked::Run<checked::PathStep> = try c->engine_slotted(path, mut slots)
+    testing::expect(slots.len() == 3 && slots[1] == subscript && slots[2] == subscript)
+    for j in 0..<3 {
+        let original: checked::PathStep = c.out.step_run(path)[j]
+        let copy: checked::PathStep = c.out.step_run(saved)[j]
+        match original {
+            checked::PathStep.Item => testing::expect(original.at.index == subscript)
+            _ => testing::expect(j == 1)
+        }
+        match copy {
+            checked::PathStep.Item => {
+                let kind: checked::ExprKind = c.out.expr(copy.at.index).kind
+                match kind {
+                    checked::ExprKind.TaskSlot => testing::expect(kind.slot == 1 + u32(j) / 2)
+                    _ => panic("missing task slot")
+                }
+            }
+            checked::PathStep.Payload => testing::expect(j == 1)
+            _ => panic("unexpected step")
+        }
+    }
+}
+
+test "task borrow diagnostics distinguish a narrowed world and suppress repeated changes" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "world\nio\n")
+    let path = EnginePath{ text: c.out->intern("world"), .. }
+    let loan = EngineTaskBorrow{
+        path: path,
+        at: 0,
+        task: checked::EMPTY_TEXT,
+        arg: c.out->intern("io"),
+        writable: false,
+        header: true,
+        narrowed: true,
+        ..
+    }
+    try c->engine_report_borrow("the block", loan, path, 6, "moved", null, null)
+    try c->engine_report_borrow("the block", loan, path, 6, "changed", null, null)
+    testing::expect(c.diags.items.len() == 1)
+    testing::expect(
+        c.diags.items[0].message.ends_with("`io` is narrowed from `world`, whose world it runs on"),
+    )
+    testing::expect(
+        c.diags.items[0].fix
+        == "move it after the `}` of the block, where its tasks have ended, and below the last read of `io`",
+    )
+}

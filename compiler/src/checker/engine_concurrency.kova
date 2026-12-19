@@ -206,18 +206,53 @@ fn push_index_args(args: []ast::ExprRef, inside: bool, pending: mut List<EngineI
 }
 
 // zig: concurrency.zig:lockedBorrow
-pub fn (c: mut Engine)->engine_locked_borrow(_: u32, _: u32, _: String, _: u32) bool!BodyError {
-    return c->unported("zig:concurrency.zig:lockedBorrow")
+pub fn (c: mut Engine)->engine_locked_borrow(at: u32, i: u32, arg: String, gi: u32) bool!BodyError {
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    if l.locked_data == null {
+        return false
+    }
+    let g: ?EngineGroup = c.rows.locals.rows[usize(gi)].group
+    if g == null {
+        panic("missing task group")
+    }
+    let name: String = c.engine_local_name(l)
+    let lies: String
+    if arg == name {
+        lies = "`${arg}` is"
+    } else {
+        lies = "`${arg}` lies in `${name}`,"
+    }
+    let mode: String
+    if l.locked_data.mut_ != null {
+        mode = "mut "
+    } else {
+        mode = ""
+    }
+    let cap: String = String.over(c.out.text(g.cap))
+    c->engine_report(
+        at,
+        "spawn-borrow",
+        "${lies} the data of a `lock`, which unlocks before the `}` of ${c.engine_block_name(gi)}, and the task borrows it until that `}`",
+        "open the block inside the `lock`'s block, so that its tasks end first: `lock ${mode}${name} { taskgroup (${cap}) { … } }`",
+    )
+    return true
 }
 
 // zig: concurrency.zig:lockFix
-pub fn (c: mut Engine)->engine_lock_fix(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:concurrency.zig:lockFix")
+pub fn (c: Engine).engine_lock_fix(m: ast::ExprRef) String!BodyError {
+    let x: String = c.engine_source(parser::strip_parens(m, c.file.arena))
+    return "write `lock ${x} { … }` to read, or `lock mut ${x} { … }` to change: inside the block `${x}` is the data"
 }
 
 // zig: concurrency.zig:lockRead
-pub fn (c: mut Engine)->engine_lock_read(_: u32, _: EngineLocal, _: String) !BodyError {
-    return c->unported("zig:concurrency.zig:lockRead")
+pub fn (c: mut Engine)->engine_lock_read(at: u32, l: EngineLocal, what: String) !BodyError {
+    let name: String = c.engine_local_name(l)
+    c->engine_report(
+        at,
+        "lock-read",
+        "`${name}` is the data of the `lock` on line ${l.line}, which only reads it, so it can't ${what}",
+        "write `lock mut ${name} {` on line ${l.line}, which may change it",
+    )
 }
 
 // zig: concurrency.zig:lockStmt
@@ -1497,36 +1532,265 @@ fn (c: mut Engine)->engine_spawn_stmt_scoped(
 
 // zig: concurrency.zig:slotted
 pub fn (c: mut Engine)->engine_slotted(
-    _: checked::Run<checked::PathStep>,
-    _: mut List<checked::ExprId>,
+    path: checked::Run<checked::PathStep>,
+    slots: mut List<checked::ExprId>,
 ) checked::Run<checked::PathStep>!BodyError {
-    return c->unported("zig:concurrency.zig:slotted")
+    var out = List<checked::PathStep>.new()
+    for j in 0..<usize(path.count) {
+        let step: checked::PathStep = c.out.step_run(path)[j]
+        match step {
+            checked::PathStep.Item => {
+                var ix: checked::Index = step.at
+                slots->push(ix.index)
+                let t: checked::Type = c.out.expr(ix.index).type
+                ix.index = c->engine_new(
+                    t,
+                    checked::ExprKind.TaskSlot{ slot: u32(slots.len() - 1) },
+                )
+                out->push(checked::PathStep.Item{ at: ix })
+            }
+            _ => out->push(step)
+        }
+    }
+    return c.out->add_steps(out)
 }
 
 // zig: concurrency.zig:misplacedSpawn
-pub fn (c: mut Engine)->engine_misplaced_spawn(_: ast::ExprRef) checked::ExprId!BodyError {
-    return c->unported("zig:concurrency.zig:misplacedSpawn")
+pub fn (c: mut Engine)->engine_misplaced_spawn(e: ast::ExprRef) checked::ExprId!BodyError {
+    let id: ?ast::ExprRef = try c.engine_spawn_of(e)
+    if id == null {
+        panic("expected a spawn expression")
+    }
+    let sp: ast::Expr = c.file.arena.expr(id)
+    let call: ast::ExprRef
+    match sp.kind {
+        ast::ExprKind.Spawn => call = sp.kind.value
+        _ => panic("expected a spawn expression")
+    }
+    try c->engine_task_args_alone(call)
+    if c.ctx.spawn_at != null {
+        c->engine_report(
+            sp.start,
+            "spawn-place",
+            "a line starts one task: this is its second `spawn`",
+            "write each `spawn` on a line of its own, its result to a place of its own",
+        )
+        return c->engine_err_expr()
+    }
+    c->engine_report(
+        sp.start,
+        "spawn-place",
+        "a `spawn` stands alone on its line, after `p =` or `p op=` for a place declared above the block, or as the only argument of a `->` method that gives nothing, as `results->push(spawn f(x))`: its result is written there at the `}`",
+        "write the result to a place declared above the block, `p = ${c.engine_source(e)}`, and use `p` after the `}`",
+    )
+    return c->engine_err_expr()
 }
 
 // zig: concurrency.zig:anyThread
 pub fn (c: mut Engine)->engine_any_thread(
-    _: checked::Call,
-    _: ast::Run<ast::ExprRef>,
-    _: ast::ExprRef,
-    _: String,
-    _: ?checked::Type,
+    call: checked::Call,
+    written: ast::Run<ast::ExprRef>,
+    x_call: ast::ExprRef,
+    callee: String,
+    ret: ?checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:concurrency.zig:anyThread")
+    var ok = true
+    let start: u32 = c.file.arena.expr(x_call).start
+    for j in 0..<usize(call.args.count) {
+        let a: checked::Expr = c.out.expr(c.out.item_run(call.args)[j])
+        if a.type == checked::ERR {
+            continue
+        }
+        let t: checked::Type
+        match a.kind {
+            checked::ExprKind.Null => continue
+            checked::ExprKind.Dyn => t = c.out.expr(a.kind.operand).type
+            _ => t = a.type
+        }
+        let b: ?ThreadBound = try c->thread_bound(t)
+        if b == null {
+            continue
+        }
+        match b {
+            ThreadBound.Pointer => {
+                if c.src.in_std {
+                    continue
+                }
+            }
+            _ => {}
+        }
+        let at: u32
+        let inner: ast::ExprRef
+        if j < usize(written.count) {
+            let v: ast::ExprRef = c.file.arena.operands.get(written)[j]
+            at = c.file.arena.expr(v).start
+            let k: ast::ExprKind = c.file.arena.expr(v).kind
+            let operand: ast::ExprRef
+            match k {
+                ast::ExprKind.BorrowMut => operand = k.value
+                ast::ExprKind.Give => operand = k.value
+                _ => operand = v
+            }
+            inner = parser::strip_parens(operand, c.file.arena)
+        } else {
+            at = start
+            inner = x_call
+        }
+        let x: String = c.engine_source(inner)
+        let message: String
+        match b {
+            ThreadBound.Param => {
+                let verb: String
+                if t.base() == b.type {
+                    verb = "is"
+                } else {
+                    verb = "holds"
+                }
+                let ty: String = c.engine_tn(b.type)
+                let why: String = try c->engine_interfaces_thread_why(t, b)
+                message = "`${x}` ${verb} ${diag::an(ty)} and goes to another task here, which runs on another thread: ${why}"
+            }
+            ThreadBound.Pointer => {
+                let verb: String
+                if t.base() == b.type {
+                    verb = "is"
+                } else {
+                    verb = "holds"
+                }
+                message = "`${x}` ${verb} a raw pointer, ${diag::an(c.engine_tn(b.type))}, and goes to another task here, which runs on another thread: what it points to may be tied to the thread that made it"
+            }
+            _ => {
+                let why: String = try c->engine_interfaces_thread_why(t, b)
+                message = "`${x}` goes to another task here, which runs on another thread, and ${why}: a C library may tie an object to the thread that made it"
+            }
+        }
+        let fix: String = try c->engine_spawn_thread_fix(b)
+        c->engine_report(at, "thread-bound", own message, own fix)
+        ok = false
+    }
+    if ret == null {
+        return ok
+    }
+    for j in 0..<2 {
+        let t: checked::Type
+        let what: String
+        if j == 0 {
+            what = "result"
+            if ret.is_union() {
+                t = ret.union_value()
+            } else {
+                t = ret
+            }
+        } else {
+            what = "error"
+            if ret.is_union() {
+                t = ret.union_error()
+            } else {
+                t = checked::VOID
+            }
+        }
+        if t == checked::VOID || t == checked::ERR {
+            continue
+        }
+        let b: ?ThreadBound = try c->thread_bound(t)
+        if b == null {
+            continue
+        }
+        let ty: String = c.engine_tn(t)
+        let why: String = try c->engine_interfaces_thread_why(t, b)
+        let fix: String = try c->engine_spawn_thread_fix(b)
+        c->engine_report(
+            start,
+            "thread-bound",
+            "`${callee}`'s ${what}, ${diag::an(ty)}, comes back from another task here, which ran on another thread, and ${why}",
+            own fix,
+        )
+        ok = false
+    }
+    return ok
 }
 
 // zig: concurrency.zig:spawnThreadFix
-pub fn (c: mut Engine)->engine_spawn_thread_fix(_: ThreadBound) String!BodyError {
-    return c->unported("zig:concurrency.zig:spawnThreadFix")
+pub fn (c: mut Engine)->engine_spawn_thread_fix(b: ThreadBound) String!BodyError {
+    match b {
+        ThreadBound.Param => {
+            let key: ?EngineSignature = c.engine_scope(null).signature
+            if key != null {
+                let name: String = c.engine_tn(b.type)
+                match key {
+                    EngineSignature.Current => {
+                        let row: SignatureRow = try c->signature_declaration(key)
+                        if row.callee.owner == null && row.callee.type_params.contains(b.type) {
+                            return "write `fn ${row.callee.short}<${name}: std::AnyThread>(…)`, so its callers give a type that may go to another thread"
+                        }
+                    }
+                    _ => {
+                        let sig: ?Callee = c.signature_callee(key)
+                        if sig == null {
+                            return c->missing_callee(key)
+                        }
+                        if sig.owner == null && sig.type_params.contains(b.type) {
+                            return "write `fn ${sig.short}<${name}: std::AnyThread>(…)`, so its callers give a type that may go to another thread"
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return c.input.types.transport_fix(b, c.src, c.input.units, c.input.packages)
 }
 
 // zig: concurrency.zig:spawnLocal
-pub fn (c: mut Engine)->engine_spawn_local(_: ast::Local, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:concurrency.zig:spawnLocal")
+pub fn (c: mut Engine)->engine_spawn_local(l: ast::Local, e: ast::ExprRef) !BodyError {
+    let id: ?ast::ExprRef = try c.engine_spawn_of(e)
+    if id == null {
+        panic("expected a spawn expression")
+    }
+    let sp: ast::Expr = c.file.arena.expr(id)
+    let call: ast::ExprRef
+    match sp.kind {
+        ast::ExprKind.Spawn => call = sp.kind.value
+        _ => panic("expected a spawn expression")
+    }
+    let v: checked::ExprId = try c->engine_expr_any(call, null)
+    var t: checked::Type = c.out.expr(v).type
+    match c.file.arena.expr(e).kind {
+        ast::ExprKind.Try => {
+            if t.is_union() {
+                t = t.union_value()
+            }
+        }
+        _ => {}
+    }
+    let ty: String
+    if t == checked::ERR || t == checked::VOID {
+        ty = "T"
+    } else {
+        ty = c.engine_tn(t)
+    }
+    if c.engine_inner_block_index() == null {
+        c->engine_report(
+            sp.start,
+            "spawn-outside",
+            "`spawn` runs its call on a task of the `taskgroup` block around it, and this line is in none",
+            "open a block around it, `taskgroup (io) {`, whose `}` waits for its tasks; a function that needs tasks opens a block of its own",
+        )
+        return
+    }
+    let word: String
+    if l.mutable {
+        word = "var"
+    } else {
+        word = "let"
+    }
+    let name: String = l.name.text(c.src)
+    c->engine_report(
+        sp.start,
+        "spawn-place",
+        "`${name}` would be declared in the block and end at its `}`, where the task's result is written",
+        "declare it above the block with its type, `${word} ${name}: ${ty}`, and write `${name} = ${c.engine_source(e)}` here",
+    )
 }
 
 // A refused call must unwind the same scopes as a diagnosed call.
@@ -2253,52 +2517,475 @@ fn (c: mut Engine)->engine_spawn_call_scoped(
 
 // zig: concurrency.zig:borrowItem
 pub fn (c: mut Engine)->engine_borrow_item(
-    _: EngineSpawnLineKey,
-    _: EnginePath,
-    _: String,
-    _: u32,
-    _: mut List<EngineTaskBorrow>,
+    x: EngineSpawnLineKey,
+    path: EnginePath,
+    ptext: String,
+    at: u32,
+    borrows: mut List<EngineTaskBorrow>,
 ) bool!BodyError {
-    return c->unported("zig:concurrency.zig:borrowItem")
+    if path.local == null {
+        panic("missing item local")
+    }
+    let l: EngineLocal = c.rows.locals.rows[usize(path.local)]
+    let it: ?EngineEachItem = l.each
+    if it == null {
+        panic("missing loop item")
+    }
+    if !it.distinct {
+        c->engine_report(
+            at,
+            "spawn-borrow",
+            "`${ptext}` is a writable iterator item, and the iterator may yield it again while the task still borrows it",
+            "open the `taskgroup` inside the iterator loop, so its `}` waits for each pass's tasks",
+        )
+        return false
+    }
+    let name: String = String.over(c.out.text(x.block))
+    let what: String
+    if it.run {
+        what = "run"
+    } else {
+        what = "item"
+    }
+    if l.item == null {
+        panic("missing loop source")
+    }
+    let header = "for ${c.engine_local_name(l)} in mut ${String.over(c.out.text(l.item))}"
+    let loop_at: u32 = c.rows.loops.rows[it.loop].at
+    let for_line: u32 = c.engine_line_of(loop_at)
+    let g: ?EngineGroup = c.rows.locals.rows[usize(x.gi)].group
+    if g == null {
+        panic("missing task group")
+    }
+    if it.loop != g.loops {
+        let outer: u32 = c.engine_line_of(c.rows.loops.rows[g.loops].at)
+        c->engine_report(
+            at,
+            "spawn-borrow",
+            "`${ptext}` is borrowed with `mut` from `${header}` on line ${for_line}, inside the loop on line ${outer} in ${name}: in the next pass of that loop one more task borrows each ${what} again, while the task of the pass before still changes it",
+            "open the `taskgroup` inside the loop on line ${outer}, around `${header}`, so its `}` waits for the tasks of each pass",
+        )
+        return false
+    }
+    if c.rows.loops.rows.len() > it.loop + 1 {
+        let inner: u32 = c.engine_line_of(c.rows.loops.rows[it.loop + 1].at)
+        c->engine_report(
+            at,
+            "spawn-borrow",
+            "this `spawn` is in the loop on line ${inner}, inside `${header}` on line ${for_line}, so in each of its passes one more task would borrow `${ptext}` with `mut`, and a place is changed by one task at a time",
+            "move the `spawn` out of the loop on line ${inner}, into the body of `${header}`, so each ${what} is borrowed by one task",
+        )
+        return false
+    }
+    let li: ?u32 = it.list.local
+    if li == null {
+        return false
+    }
+    if li > x.gi {
+        let list: String = c.engine_local_name(c.rows.locals.rows[usize(li)])
+        c->engine_report(
+            at,
+            "spawn-borrow",
+            "`${ptext}` lies in `${list}`, which is declared inside ${name}, and the task changes it until the `}`: what a task borrows with `mut` lies in something declared outside the block, which the block reads once the task has ended",
+            "declare `${list}` above the block, and read it after its `}`",
+        )
+        return false
+    }
+    let task: checked::Text = c.out->intern(c.engine_source(x.call))
+    let arg: checked::Text = c.out->intern(ptext)
+    borrows->push(
+        EngineTaskBorrow{
+            path: path,
+            at: x.start,
+            task: task,
+            arg: arg,
+            writable: true,
+            item_loop: it.loop,
+            ..
+        },
+    )
+    borrows->push(
+        EngineTaskBorrow{
+            path: it.list,
+            at: x.start,
+            task: task,
+            arg: arg,
+            writable: true,
+            through: loop_at,
+            ..
+        },
+    )
+    return true
 }
 
 // zig: concurrency.zig:narrowedFrom
-pub fn (c: mut Engine)->engine_narrowed_from(_: EngineTaskBorrow) String!BodyError {
-    return c->unported("zig:concurrency.zig:narrowedFrom")
+pub fn (c: Engine).engine_narrowed_from(ln: EngineTaskBorrow) String!BodyError {
+    if !ln.narrowed {
+        return ""
+    }
+    return ", and `${String.over(c.out.text(ln.arg))}` is narrowed from `${String.over(c.out.text(ln.path.text))}`, whose world it runs on"
 }
 
 // zig: concurrency.zig:narrowedFix
-pub fn (c: mut Engine)->engine_narrowed_fix(_: EngineTaskBorrow, _: ?String) String!BodyError {
-    return c->unported("zig:concurrency.zig:narrowedFix")
+pub fn (c: Engine).engine_narrowed_fix(ln: EngineTaskBorrow, how: ?String) String!BodyError {
+    let action: String
+    if how != null && how.starts_with("moved") {
+        action = "move it"
+    } else {
+        action = "make the change"
+    }
+    return "${action} after the `}` of the block, where its tasks have ended, and below the last read of `${String.over(c.out.text(ln.arg))}`"
 }
 
 // zig: concurrency.zig:receiverFix
 pub fn (c: mut Engine)->engine_receiver_fix(
-    _: EngineReceiverKey,
-    _: String,
-    _: ?String,
-    _: ?String,
-    _: String,
+    r: EngineReceiverKey,
+    arg: String,
+    moved: ?String,
+    owner: ?String,
+    block: String,
 ) String!BodyError {
-    return c->unported("zig:concurrency.zig:receiverFix")
+    let key: EngineSignature = try c->engine_signature_at(r.func)
+    let row: SignatureRow = try c->signature_declaration(key)
+    let sig: Callee = row.callee
+    let above: String
+    if owner != null {
+        above = "declare `${owner}` above ${block}, and the task borrows it"
+    } else {
+        above = "make it above ${block}, in a local the task borrows"
+    }
+    if moved == null {
+        return above
+    }
+    let src: SourceRef = sig.access.src
+    let short: String = sig.short.clone()
+    let param: String = sig.types.params[0].name.clone()
+    let t: checked::Type = sig.types.params[0].type
+    let more: bool = sig.types.params.len() > 1
+    if !try c->engine_holds_cleanup(r.type) {
+        return above
+    }
+    let take: String
+    if try c->engine_same_module(src) {
+        let rest: String
+        if more {
+            rest = "…"
+        } else {
+            rest = ""
+        }
+        take = "spawn a method that takes its receiver with `own`, as `fn (${param}: own ${c.engine_tn(t)}).${short}(${rest})` does"
+    } else {
+        take = "spawn a function of your own that takes it with `own` and calls `${short}` on it"
+    }
+    if moved == arg {
+        return "${above}; or ${take}, and `${arg}` moves into the task"
+    }
+    return "${above}; or ${take}, and a copy, `${moved}`, moves into the task"
 }
 
 // zig: concurrency.zig:shortTaskBorrow
 pub fn (c: mut Engine)->engine_short_task_borrow(
-    _: EngineTaskArgKey,
-    _: String,
-    _: EnginePath,
+    task_arg: EngineTaskArgKey,
+    block: String,
+    backing: EnginePath,
 ) !BodyError {
-    return c->unported("zig:concurrency.zig:shortTaskBorrow")
+    let v: ast::Expr = c.file.arena.expr(task_arg.expr)
+    let t: checked::Type = task_arg.type
+    let receiver: ?EngineReceiverKey = task_arg.receiver
+    let inner: ast::ExprRef = parser::strip_parens(task_arg.expr, c.file.arena)
+    let arg: String = c.engine_source(inner)
+    let owner: ?String
+    if backing.kind == EngineWithinKind.Place {
+        if backing.local == null {
+            panic("missing place local")
+        }
+        owner = c.engine_local_name(c.rows.locals.rows[usize(backing.local)])
+    } else {
+        owner = null
+    }
+    let view: bool
+    if (try c->engine_view_in(inner, t)) != null || try c.engine_through_item(inner) {
+        view = true
+    } else if backing.kind == EngineWithinKind.Place {
+        let path: EnginePath = try c->engine_path_of(inner)
+        view = !c.engine_path_eql(path, backing)
+    } else {
+        view = false
+    }
+    let of: String = String.over(c.out.text(backing.text)).clone()
+    let message: String
+    match backing.kind {
+        EngineWithinKind.Place => {
+            if owner == null {
+                panic("missing place owner")
+            }
+            let lies: String
+            if owner == arg {
+                lies = "`${arg}` is"
+            } else {
+                lies = "`${arg}` lies in `${owner}`, which is"
+            }
+            message = "${lies} declared inside ${block}, and the task borrows it until the `}`: what a task borrows lies in something declared outside the block, which outlives the task"
+        }
+        EngineWithinKind.Temp => {
+            let what: String
+            if view {
+                what = "a view of a temporary"
+            } else {
+                what = "a value that nothing names,"
+            }
+            message = "`${arg}` is ${what} dropped at the end of this line, and the task would borrow it until the `}` of ${block}"
+        }
+        EngineWithinKind.Copy => {
+            if view {
+                message = "`${arg}` borrows a copy of the unaligned field `${of}`, dropped at the end of this line, and the task would borrow it until the `}` of ${block}"
+            } else {
+                message = "`${arg}` is read as a copy, as C put it off its alignment, which nothing names, dropped at the end of this line, and the task would borrow it until the `}` of ${block}"
+            }
+        }
+        EngineWithinKind.Static => panic("static task borrow")
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    if view {
+        let operand: String
+        match kind {
+            ast::ExprKind.Try => operand = "(${arg})"
+            _ => operand = arg.clone()
+        }
+        let fits: bool = !c.engine_types_is_slice(t) || c.engine_types_is_slice(task_arg.param)
+        let copy: ?String
+        if try c->engine_moves(t) && fits {
+            copy = try c->engine_copy_of(operand, t)
+        } else {
+            copy = null
+        }
+        if receiver == null && copy != null {
+            return try c->engine_report_edit(
+                v.start,
+                "spawn-borrow",
+                own message,
+                EngineEdit{
+                    start: v.start,
+                    end: v.end,
+                    text: "own ${copy}",
+                    lead: "give the task a copy of its own, which it drops when it ends: ",
+                    ..
+                },
+            )
+        }
+        if owner != null && copy != null && receiver != null {
+            let fix: String = try c->engine_receiver_fix(receiver, arg, copy, owner, block)
+            c->engine_report(v.start, "spawn-borrow", own message, own fix)
+            return
+        }
+        let bind: String
+        match backing.kind {
+            EngineWithinKind.Place => {
+                if owner == null {
+                    panic("missing place owner")
+                }
+                bind = "declare `${owner}`"
+            }
+            EngineWithinKind.Copy => bind = "bind a copy of `${of}` to a local"
+            EngineWithinKind.Temp => {
+                if of == arg {
+                    bind = "bind the backing owner to a local"
+                } else {
+                    bind = "bind `${of}` to a local"
+                }
+            }
+            EngineWithinKind.Static => panic("static task borrow")
+        }
+        c->engine_report(
+            v.start,
+            "spawn-borrow",
+            own message,
+            "${bind} before ${block} and borrow from that local, if moving the binding preserves evaluation order and which values are made; otherwise bind it on the `spawn` path and open the group after the binding in that scope, if the tasks can join there",
+        )
+        return
+    }
+    if receiver != null {
+        let fix: String = try c->engine_receiver_fix(receiver, arg, arg, owner, block)
+        c->engine_report(v.start, "spawn-borrow", own message, own fix)
+        return
+    }
+    if backing.kind == EngineWithinKind.Temp {
+        match kind {
+            ast::ExprKind.Field => {
+                if kind.name.text(c.src) == "error" {
+                    let got: String = try c->engine_fresh_named("got")
+                    let text: String = try c->engine_let_text(
+                        parser::strip_parens(kind.object, c.file.arena),
+                    )
+                    c->engine_report(
+                        v.start,
+                        "spawn-borrow",
+                        own message,
+                        "bind the result first, `let ${got} = ${text}`, and give the task its error: `own ${got}.error`",
+                    )
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    c->engine_report(
+        v.start,
+        "spawn-borrow",
+        own message,
+        "give the task a value of its own, which it drops when it ends: `own ${arg}`",
+    )
 }
 
 // zig: concurrency.zig:borrowedByTask
 pub fn (c: mut Engine)->engine_borrowed_by_task(
-    _: EngineTaskArgKey,
-    _: EngineSpawnLineKey,
-    _: mut List<EngineTaskBorrow>,
+    task_arg: EngineTaskArgKey,
+    x: EngineSpawnLineKey,
+    borrows: mut List<EngineTaskBorrow>,
 ) bool!BodyError {
-    return c->unported("zig:concurrency.zig:borrowedByTask")
+    let v: ast::ExprRef = task_arg.expr
+    let name: String = String.over(c.out.text(x.block)).clone()
+    let inner: ast::ExprRef = parser::strip_parens(v, c.file.arena)
+    let arg: String = c.engine_source(inner)
+    let at: u32 = c.file.arena.expr(v).start
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let i: ?u32 = c.engine_find_local(c.src.spelling(kind.text))
+            if i != null {
+                let item: EngineLocal = c.rows.locals.rows[usize(i)]
+                if item.literal_item {
+                    let copy: ?String
+                    if c.engine_slice_item(item.type) == null {
+                        copy = try c->engine_copy_of(arg, item.type)
+                    } else {
+                        copy = null
+                    }
+                    let fix: String
+                    if copy == null {
+                        fix = "keep the read in the loop body, or have the task take a value it can own instead"
+                    } else if task_arg.receiver == null {
+                        fix = "give the task a copy of its own: `own ${copy}`"
+                    } else {
+                        fix = "spawn a function that takes a copy of the item, with `own ${copy}` as its argument"
+                    }
+                    c->engine_report(
+                        at,
+                        "spawn-borrow",
+                        "`${arg}` is an item borrowed from the loop's array literal; the task would keep borrowing it until the `}` of ${name}",
+                        own fix,
+                    )
+                    return false
+                }
+            }
+        }
+        _ => {}
+    }
+    let ws: checked::Run<EnginePath> = try c->engine_within_of(v)
+    for j in ws.start..<ws.end() {
+        let w: EnginePath = c.rows.paths[usize(j)]
+        match w.kind {
+            EngineWithinKind.Place => {
+                let i: ?u32 = w.local
+                if i == null {
+                    panic("missing place local")
+                }
+                if i <= x.gi {
+                    let site: ?u32
+                    var repeated = false
+                    if task_arg.receiver == null {
+                        site = c.file.arena.expr(inner).start
+                        for loop in c.rows.loops.rows {
+                            if usize(i) < loop.locals {
+                                repeated = true
+                                break
+                            }
+                        }
+                    } else {
+                        site = null
+                    }
+                    borrows->push(
+                        EngineTaskBorrow{
+                            path: w,
+                            at: x.start,
+                            task: c.out->intern(c.engine_source(x.call)),
+                            arg: c.out->intern(arg),
+                            writable: false,
+                            arg_site: site,
+                            repeated: repeated,
+                            ..
+                        },
+                    )
+                    continue
+                }
+                let l: EngineLocal = c.rows.locals.rows[usize(i)]
+                let it: ?EngineEachItem = l.each
+                if (
+                    it != null
+                    && it.writable
+                    && it.distinct
+                    && it.list.local != null
+                    && it.list.local <= x.gi
+                ) {
+                    let task: checked::Text = c.out->intern(c.engine_source(x.call))
+                    let text: checked::Text = c.out->intern(arg)
+                    borrows->push(
+                        EngineTaskBorrow{
+                            path: w,
+                            at: x.start,
+                            task: task,
+                            arg: text,
+                            writable: false,
+                            item_loop: it.loop,
+                            ..
+                        },
+                    )
+                    for k in l.holds.start..<l.holds.end() {
+                        let h: EnginePath = c.rows.paths[usize(k)]
+                        if h.kind == EngineWithinKind.Place {
+                            borrows->push(
+                                EngineTaskBorrow{
+                                    path: h,
+                                    at: x.start,
+                                    task: task,
+                                    arg: text,
+                                    writable: false,
+                                    through: c.rows.loops.rows[it.loop].at,
+                                    ..
+                                },
+                            )
+                        }
+                    }
+                    continue
+                }
+                if try c->engine_locked_borrow(at, i, arg, x.gi) {
+                    return false
+                }
+                try c->engine_short_task_borrow(task_arg, name, w)
+                return false
+            }
+            EngineWithinKind.Static => {}
+            _ => {
+                try c->engine_short_task_borrow(task_arg, name, w)
+                return false
+            }
+        }
+    }
+    let narrowed: checked::Run<EnginePath> = try c.engine_narrowed_of(v)
+    for j in narrowed.start..<narrowed.end() {
+        borrows->push(
+            EngineTaskBorrow{
+                path: c.rows.paths[usize(j)],
+                at: x.start,
+                task: c.out->intern(c.engine_source(x.call)),
+                arg: c.out->intern(arg),
+                writable: false,
+                narrowed: true,
+                ..
+            },
+        )
+    }
+    return true
 }
 
 // zig: concurrency.zig:loopBorrows
@@ -3857,15 +4544,118 @@ fn (c: Engine).engine_sender_use_expr(
 
 // zig: concurrency.zig:reportBorrow
 pub fn (c: mut Engine)->engine_report_borrow(
-    _: String,
-    _: EngineTaskBorrow,
-    _: EnginePath,
-    _: u32,
-    _: ?String,
-    _: ?u32,
-    _: ?u32,
+    name: String,
+    ln: EngineTaskBorrow,
+    p: EnginePath,
+    at: u32,
+    how: ?String,
+    loop_at: ?u32,
+    through: ?u32,
 ) !BodyError {
-    return c->unported("zig:concurrency.zig:reportBorrow")
+    let key: u64 = try c->engine_move_key(0xfffffffe, at)
+    if c.rows.reported_moves.contains(key) {
+        return
+    }
+    c.rows.reported_moves->push(key)
+    let line: u32 = c.engine_line_of(ln.at)
+    let when: String
+    if loop_at != null {
+        when = "in the next pass of the loop on line ${c.engine_line_of(loop_at)}, "
+    } else {
+        when = ""
+    }
+    let arg: String = String.over(c.out.text(ln.arg)).clone()
+    let text: String = String.over(c.out.text(p.text)).clone()
+    let path: String = String.over(c.out.text(ln.path.text)).clone()
+    let task: String = String.over(c.out.text(ln.task)).clone()
+    let action: String = how.clone() ?? "read"
+    let what: String
+    if arg == text {
+        what = "it"
+    } else if ln.write || ln.header || arg == path || ln.narrowed {
+        what = "`${arg}`"
+    } else {
+        what = "`${arg}`, which lies in `${path}`,"
+    }
+    if ln.write {
+        let message = "`${text}` can't be ${action} here: ${when}the `spawn` on line ${line} writes ${what} at the `}` of ${name}, the result of `${task}`, and nothing looks at it before then"
+        let fix: String
+        if how == null {
+            fix = "read it after the `}`, or before the `spawn` on line ${line}"
+        } else {
+            fix = "make the change after the `}`, or before the `spawn` on line ${line}; a second result goes to a place of its own"
+        }
+        c->engine_report(at, "borrowed-by-task", own message, own fix)
+        return
+    }
+    if ln.header {
+        let message = "`${text}` can't be ${action} here: ${name} runs its tasks on ${what}, `taskgroup (${arg}) {`, until its `}`${try c.engine_narrowed_from(ln)}"
+        let fix: String
+        if ln.narrowed {
+            fix = try c.engine_narrowed_fix(ln, how)
+        } else if how != null && how.starts_with("moved") {
+            fix = "move it after the `}` of the block, where its tasks have ended"
+        } else {
+            fix = "make the change after the `}` of the block, where its tasks have ended, or before the block on line ${line}"
+        }
+        c->engine_report(at, "borrowed-by-task", own message, own fix)
+        return
+    }
+    let does: String
+    if ln.writable {
+        does = "may change"
+    } else {
+        does = "reads"
+    }
+    let tail: String
+    if ln.writable {
+        tail = " with `mut`,"
+    } else if what.ends_with(",") {
+        tail = ""
+    } else {
+        tail = ","
+    }
+    let message = "`${text}` can't be ${action} here: ${when}the task `${task}`, spawned on line ${line}, borrows ${what}${tail} and ${does} it until the `}` of ${name}${try c.engine_narrowed_from(ln)}"
+    let before: String
+    let l: ?u32
+    if loop_at != null {
+        l = loop_at
+    } else {
+        l = ln.through
+    }
+    if l != null {
+        before = "before the loop on line ${c.engine_line_of(l)}"
+    } else {
+        before = "before the `spawn` on line ${line}"
+    }
+    let fix: String
+    if ln.narrowed {
+        fix = try c.engine_narrowed_fix(ln, how)
+    } else if through != null {
+        fix = "make the change after the `}` of the block, where its tasks have ended; or spawn `${task}` after the loop on line ${c.engine_line_of(through)}, once every item is changed"
+    } else if ln.slice && ln.writable && how != null && how == "borrowed with `mut`" {
+        fix = "split `${path}` into runs with `for part in mut ${path}.chunks(n) {`, and spawn with `mut part`: the compiler tells the runs of `chunks` apart, but not two parts split at an index"
+    } else if how != null && how.starts_with("moved") {
+        let copy: ?String = try c->engine_copy_of(arg, c.engine_views_path_type(ln.path))
+        if copy != null {
+            fix = "move it after the `}` of the block, where its tasks have ended; or give the task a copy of its own: `own ${copy}`"
+        } else {
+            fix = "move it after the `}` of the block, where its tasks have ended"
+        }
+    } else if c.ctx.spawn_at != null {
+        let verb: String
+        if how == null {
+            verb = "read"
+        } else {
+            verb = "change"
+        }
+        fix = "${verb} it in a task of a `taskgroup` block after the `}` of this one, where its tasks have ended"
+    } else if how == null {
+        fix = "read it after the `}` of the block, where its tasks have ended, or ${before}"
+    } else {
+        fix = "make the change after the `}` of the block, where its tasks have ended, or ${before}"
+    }
+    c->engine_report(at, "borrowed-by-task", own message, own fix)
 }
 
 // zig: concurrency.zig:withoutGive
@@ -3954,8 +4744,23 @@ pub fn (c: mut Engine)->engine_given_plain(_: ast::ExprRef, _: checked::Type) !B
 }
 
 // zig: concurrency.zig:taskArgsAlone
-pub fn (c: mut Engine)->engine_task_args_alone(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:concurrency.zig:taskArgsAlone")
+pub fn (c: mut Engine)->engine_task_args_alone(e: ast::ExprRef) !BodyError {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(x).kind
+    let args: ast::Run<ast::ExprRef>
+    match kind {
+        ast::ExprKind.Call => args = kind.args
+        ast::ExprKind.PathCall => args = kind.args
+        ast::ExprKind.MethodCall => {
+            try c->engine_arg_alone(kind.object)
+            args = kind.args
+        }
+        ast::ExprKind.Anon => return
+        _ => return try c->engine_arg_alone(e)
+    }
+    for j in 0..<usize(args.count) {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[j])
+    }
 }
 
 // enum { end, collection, value }
