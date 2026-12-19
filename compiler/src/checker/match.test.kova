@@ -118,3 +118,122 @@ test "a local after a recovered guard keeps its checked ID" (io: std::Io) {
         _ => panic("expected the return")
     }
 }
+
+fn checked_example(
+    source: mut diag::Source,
+    file: mut ast::File,
+    diagnostics: mut diag::DiagnosticList,
+    input: mut BodyInput,
+    out: mut checked::Bodies,
+    io: std::Io,
+) checked::BodyId!BodyError {
+    input.name = "example"
+    let decl: ast::Decl = file.decls[0]
+    match decl {
+        ast::Decl.Func => {
+            input.span = checked::Span{ start: decl.value.start, end: decl.value.end + 1 }
+        }
+        _ => panic("expected a function")
+    }
+    var workspace = BodyWorkspace.new()
+    let outcome: BodyOutcome = try workspace->check_deferred(
+        mut out,
+        mut source,
+        mut file,
+        0,
+        mut input,
+        mut diagnostics,
+        io,
+    )
+    testing::expect(diagnostics.items.len() == 0)
+    match outcome {
+        BodyOutcome.Published => return outcome.body
+        _ => panic("expected a checked body")
+    }
+}
+
+test "enum aliases name the same variants in patterns and values" (io: std::Io) {
+    var out = checked::Bodies.new()
+    let tag = checked::Type.of_named(0)
+    var source = diag::Source.init(
+        "example.kova",
+        "fn example(t: Tag) Tag {\n    match t {\n        Alias.A => return Alias.B\n        Tag.B => return Tag.A\n    }\n}\nenum Tag { A, B }\ntype Alias = Tag\n",
+    )
+    var diagnostics = diag::DiagnosticList{ .. }
+    var file: ast::File = try parser::parse(mut source, mut diagnostics, io)
+    let units: [_]Unit = [Unit{ src: source.clone(), file: file.clone(), .. }]
+    var declared: Declared = try collect_scopes(units, Request{ .. }, null, mut diagnostics)
+    var types = TypeStore.new(null)
+    var inventory = CheckInventory{ .. }
+    let gap: ?CheckGap = try check_declaration_types(
+        units,
+        mut declared,
+        mut types,
+        mut diagnostics,
+        mut inventory,
+    )
+    testing::expect(gap == null)
+    var input = BodyInput.new(own types)
+    input.type_names = own declared.types
+    input.modules = own declared.modules
+    input.scope = declared.files[0].clone()
+    input.alias_targets = own declared.aliases
+    input.params->push(tag)
+    input.result = tag
+    let id: checked::BodyId = try checked_example(
+        mut source,
+        mut file,
+        mut diagnostics,
+        mut input,
+        mut out,
+        io,
+    )
+    testing::expect(out.stmt_run(out.body(id).stmts).len() != 0)
+}
+
+test "a pull guard uses both ends of the binding name" (io: std::Io) {
+    var out = checked::Bodies.new()
+    var source = diag::Source.init(
+        "example.kova",
+        "fn example(n: ?u8) u8 {\n    for let item = n {\n        return item\n    }\n    return 0\n}\n",
+    )
+    var diagnostics = diag::DiagnosticList{ .. }
+    var file: ast::File = try parser::parse(mut source, mut diagnostics, io)
+    var input = BodyInput.new(TypeStore.new(null))
+    input.params->push(checked::TYPE_U8.optional())
+    input.result = checked::TYPE_U8
+    let id: checked::BodyId = try checked_example(
+        mut source,
+        mut file,
+        mut diagnostics,
+        mut input,
+        mut out,
+        io,
+    )
+    let loop: checked::Stmt = out.stmt_run(out.body(id).stmts)[0]
+    let guard: checked::Stmt
+    match loop {
+        checked::Stmt.Loop => guard = out.stmt_run(loop.body)[1]
+        _ => panic("expected a loop")
+    }
+    let eq: checked::ExprKind
+    let end: ?checked::Loc
+    match guard {
+        checked::Stmt.If => {
+            eq = out.expr(out.item_run(guard.conds)[0]).kind
+            end = out.block_run(guard.blocks)[0].end
+        }
+        _ => panic("expected a guard")
+    }
+    match eq {
+        checked::ExprKind.Binary => {
+            let origin: ?checked::LocId = out.expr(eq.lhs).origin
+            testing::expect(
+                origin != null && out.loc(origin).line == 2 && out.loc(origin).col == 13,
+            )
+            testing::expect(eq.loc.line == 2 && eq.loc.col == 17)
+            testing::expect(end == eq.loc)
+        }
+        _ => panic("expected a null test")
+    }
+}
