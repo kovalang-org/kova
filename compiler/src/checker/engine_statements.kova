@@ -240,8 +240,58 @@ pub fn (c: Engine).engine_marked_call(v: checked::ExprId) ?checked::Call!BodyErr
 }
 
 // zig: statements.zig:keepFix
-pub fn (c: mut Engine)->engine_keep_fix(_: String, _: checked::Type, _: bool) String!BodyError {
-    return c->unported("zig:statements.zig:keepFix")
+pub fn (c: mut Engine)->engine_keep_fix(
+    x: String,
+    ret: checked::Type,
+    tried: bool,
+) String!BodyError {
+    var v: checked::Type = ret
+    if ret.is_union() {
+        v = ret.union_value()
+    }
+    let returned: String
+    if ret.is_union() && !tried {
+        returned = "return try ${x}"
+    } else {
+        returned = "return ${x}"
+    }
+    if !c.ctx.anon {
+        match c.file.decls[c.decl] {
+            ast::Decl.Func => {}
+            _ => return "return it or pass it on"
+        }
+    }
+    let sig: EngineResultType = try c->signature_result(EngineSignature.Current)
+    let r: ?checked::Type = sig.ret
+    if r != null {
+        var value: checked::Type = r
+        if r.is_union() {
+            value = r.union_value()
+        }
+        if value == v && (!ret.is_union() || try c->engine_try_applies(ret)) {
+            return "return it: `${returned}`"
+        }
+    }
+    if c.ctx.anon || try c.engine_fixed_by() != null {
+        return "return it or pass it on"
+    }
+    let err: ?checked::Type
+    if r != null && r.is_union() {
+        err = r.union_error()
+    } else {
+        err = null
+    }
+    if ret.is_union() && err != null && err != ret.union_error() {
+        return "return it or pass it on"
+    }
+    let gives: String
+    if ret.is_union() || err != null {
+        gives = result_spelling(v, c.engine_tn(v), c.engine_tn(err ?? ret.union_error()))
+    } else {
+        gives = c.engine_tn(v)
+    }
+    let name: String = try c->engine_named(EngineSignature.Current)
+    return "give it back to the caller: declare `${name}` to return `${gives}`, and `${returned}`"
 }
 
 // zig: statements.zig:unusedValue
@@ -280,12 +330,28 @@ pub fn (c: mut Engine)->engine_drops_result(e: ast::ExprRef, call: checked::Call
 
 // zig: statements.zig:dropFix
 pub fn (c: mut Engine)->engine_drop_fix(
-    _: String,
-    _: checked::Type,
-    _: u32,
-    _: u32,
+    x: String,
+    ret: checked::Type,
+    start: u32,
+    end: u32,
 ) EngineFix!BodyError {
-    return c->unported("zig:statements.zig:dropFix")
+    let end_fix: ?String = try c->engine_end_fix(x, ret)
+    if end_fix != null {
+        return EngineFix{ text: own end_fix, .. }
+    }
+    let edit = EngineEdit{
+        start: start,
+        end: end,
+        text: x.clone(),
+        lead: "pass its error up: ",
+        ..
+    }
+    let fix: EngineFix = try c->engine_pass_or_test(edit, ret)
+    if !try c->engine_may_try(ret) {
+        return fix
+    }
+    let tested: String = try c->engine_test_it(x)
+    return EngineFix{ text: "${fix.text}; or ${tested}", edit: own fix.edit, .. }
 }
 
 // zig: statements.zig:testIt
@@ -319,18 +385,43 @@ pub fn (c: mut Engine)->engine_lead_fix(
 }
 
 // zig: statements.zig:endFix
-pub fn (c: mut Engine)->engine_end_fix(_: String, _: checked::Type) ?String!BodyError {
-    return c->unported("zig:statements.zig:endFix")
+pub fn (c: mut Engine)->engine_end_fix(x: String, ret: checked::Type) ?String!BodyError {
+    if !ret.is_union() {
+        return null
+    }
+    if try c->engine_may_try(ret) {
+        let header: EngineHeaderEditResult = try c->engine_header_edit(null, true)
+        return try c->engine_bind_and_end("try ${x}", ret, header.text)
+    }
+    return try c->engine_bind_test_and_end(x, ret)
 }
 
 // zig: statements.zig:mayTry
-pub fn (c: mut Engine)->engine_may_try(_: checked::Type) bool!BodyError {
-    return c->unported("zig:statements.zig:mayTry")
+pub fn (c: mut Engine)->engine_may_try(ret: checked::Type) bool!BodyError {
+    if !ret.is_union() {
+        return false
+    }
+    if try c->engine_try_applies(ret) {
+        return true
+    }
+    let error_index: ?u32 = ret.union_error().named_index()
+    if error_index == null {
+        return false
+    }
+    return error_index == try c->engine_std_type("std::IoError") && try c->engine_may_try_io()
 }
 
 // zig: statements.zig:mayTryIo
 pub fn (c: mut Engine)->engine_may_try_io() bool!BodyError {
-    return c->unported("zig:statements.zig:mayTryIo")
+    if try c->engine_passes_io_error() {
+        return true
+    }
+    if c.ctx.anon || try c.engine_fixed_by() != null {
+        return false
+    }
+    let result: EngineResultType = try c->signature_result(EngineSignature.Current)
+    let r: checked::Type = result.ret ?? checked::VOID
+    return !r.base().is_union()
 }
 
 // zig: statements.zig:passOrTest
@@ -3672,11 +3763,24 @@ pub fn (c: Engine).engine_written_out(
 
 // zig: statements.zig:wrapFix
 pub fn (c: mut Engine)->engine_wrap_fix(
-    _: checked::Type,
-    _: checked::Type,
-    _: String,
+    t: checked::Type,
+    ret: checked::Type,
+    y: String,
 ) EngineWrapFix!BodyError {
-    return c->unported("zig:statements.zig:wrapFix")
+    if try c->engine_answers_client(ret) {
+        let a: EngineHandlerAnswer = try c->engine_handler_answer()
+        return EngineWrapFix{ lead: own a.lead, leave: own a.leave }
+    }
+    let from: checked::Type = t.union_error()
+    let to: checked::Type = ret.union_error()
+    let value = "${y}.error"
+    let first: String = try c->engine_own_type_first(from, to)
+    let how: String = try c->engine_wrap_how(from, to)
+    let example: String = try c->engine_wrap_example(from, to, value)
+    return EngineWrapFix{
+        lead: "${first}test the error and ${how}, as in:",
+        leave: "return ${example}",
+    }
 }
 
 // zig: statements.zig:wrapHow
@@ -3869,8 +3973,28 @@ pub fn (c: mut Engine)->engine_guard_try(
 }
 
 // zig: statements.zig:reportGuardTry
-pub fn (c: mut Engine)->engine_report_guard_try(_: EngineGuardTry) !BodyError {
-    return c->unported("zig:statements.zig:reportGuardTry")
+pub fn (c: mut Engine)->engine_report_guard_try(g: EngineGuardTry) !BodyError {
+    let t: checked::Type = c.rows.locals.rows[usize(g.local)].type
+    let held: bool = t.is_union() && try c->engine_holds_held_only(t.union_value())
+    let local: EngineLocal = c.rows.locals.rows[usize(g.local)]
+    let call: String = String.over(c.out.text(g.call))
+    let binding: String = String.over(c.out.text(g.binding))
+    let fix: String
+    if held {
+        let also: String
+        if local.hold_ != null || local.moves > 0 {
+            also = " and the `hold` of `${c.engine_local_name(local)}`"
+        } else {
+            also = ""
+        }
+        fix = "write `hold try ${call} { … }` in place of line ${local.line}, this `if`${also}, around the lines that need it"
+    } else if binding.len() == 0 || local.reads == g.reads {
+        fix = "write `try ${call}` on a line of its own in place of line ${local.line}, and remove this `if`"
+    } else {
+        fix = "write `${binding}` on line ${local.line}, and remove this `if`"
+    }
+    let message: String = String.over(c.out.text(g.message)).clone()
+    c->engine_report(g.at, "use-try", own message, own fix)
 }
 
 // zig: statements.zig:otherError
@@ -3883,8 +4007,24 @@ pub fn (c: mut Engine)->engine_other_error(
 }
 
 // zig: statements.zig:isVectorSum
-pub fn (c: mut Engine)->engine_is_vector_sum(_: ast::ExprRef, _: checked::ExprId) bool!BodyError {
-    return c->unported("zig:statements.zig:isVectorSum")
+pub fn (c: Engine).engine_is_vector_sum(e: ast::ExprRef, value: checked::ExprId) bool {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if k.name.text(c.src) != "sum" {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let v: checked::ExprKind = c.out.expr(value).kind
+    match v {
+        checked::ExprKind.Call => {
+            let args: []checked::Id<checked::Expr> = c.out.item_run(v.call.args)
+            return args.len() == 1 && c.out.expr(args[0]).type.is_vector()
+        }
+        _ => return false
+    }
 }
 
 fn (c: mut Engine)->engine_stmt_inner(ref: ast::Ref<ast::Stmt>) ?checked::Stmt!BodyError {
@@ -4310,7 +4450,7 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
             && try c->engine_void_initializer(lv, t, d, l)
         ) {
             value = c->engine_err_expr()
-        } else if d.is_int() && t.is_int() && t != d && try c->engine_is_vector_sum(inner, value) {
+        } else if d.is_int() && t.is_int() && t != d && c.engine_is_vector_sum(inner, value) {
             let conversion_text: String = try c->engine_converted(d, lv)
             var edit = EngineEdit.of(c.file.arena.expr(lv), own conversion_text)
             edit.lead = "convert the sum, which fails its check where the total doesn't fit: write "
