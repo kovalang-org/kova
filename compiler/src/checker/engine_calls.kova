@@ -217,7 +217,7 @@ pub fn (c: mut Engine)->engine_check_call(e: ast::ExprRef) ?checked::Call!BodyEr
                     if sig == null {
                         panic("the other module has the named function")
                     }
-                    let result: EngineResultType = try c->signature_result(sig)
+                    let result: SignatureRow = try c->engine_signature_row(sig)
                     let message = "there is no function `${name}` in this module, and `${c.input.modules.path(m)}` has one"
                     let edit = EngineEdit{
                         start: node.start,
@@ -226,7 +226,10 @@ pub fn (c: mut Engine)->engine_check_call(e: ast::ExprRef) ?checked::Call!BodyEr
                         import_: c.input.modules.path(m).clone(),
                         ..
                     }
-                    let fix: EngineFix = try c->engine_call_fix(edit, result.ret ?? checked::VOID)
+                    let fix: EngineFix = try c->engine_call_fix(
+                        edit,
+                        result.callee.types.ret ?? checked::VOID,
+                    )
                     c->engine_report_fix(
                         call.callee.start,
                         "unknown-function",
@@ -349,8 +352,8 @@ pub fn (c: mut Engine)->engine_call_through(e: ast::ExprRef) ?checked::Call!Body
 
 // zig: calls.zig:unbound
 pub fn (c: mut Engine)->engine_unbound(i: EngineSignature) checked::Run<?checked::Type>!BodyError {
-    let params: List<checked::Type> = try c->engine_call_parameters(i)
-    return c->engine_empty_bounds(params.len())
+    let row: SignatureRow = try c->engine_signature_row(i)
+    return c->engine_empty_bounds(row.callee.type_params.len())
 }
 
 fn (c: mut Engine)->engine_empty_bounds(count: usize) checked::Run<?checked::Type> {
@@ -367,17 +370,15 @@ pub fn (c: mut Engine)->engine_bound_by(
     on: checked::Type,
     on_value: bool,
 ) checked::Run<?checked::Type>!BodyError {
-    let decl: EngineCallDeclaration = try c->engine_call_declaration(i)
-    let bound: checked::Run<?checked::Type> = c->engine_empty_bounds(decl.params.len())
+    let key: EngineSignature = c.signature_scan_key(i)
+    let bound: checked::Run<?checked::Type> = try c->engine_unbound(key)
+    let decl: SignatureRow = try c->engine_signature_row(key)
     if bound.count == 0 {
         return bound
     }
     let written: ?checked::Type
     if on_value {
-        written = decl.first_type
-        if written == null {
-            return BodyError.WrongDeclaration
-        }
+        written = decl.callee.types.params[0].type
     } else {
         written = decl.owner_type
         if written == null {
@@ -391,7 +392,7 @@ pub fn (c: mut Engine)->engine_bound_by(
     var inferred = List<?checked::Type>.from(
         c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
     )
-    try c->engine_unify(decl.params, mut inferred, written, on)
+    try c->engine_unify(decl.callee.type_params, mut inferred, written, on)
     for k, t in inferred {
         if t != null {
             c.rows.bounds->put(bound.start + u32(k), t)
@@ -604,14 +605,10 @@ pub fn (c: mut Engine)->engine_start_call(
     bound: checked::Run<?checked::Type>,
     scan: bool,
 ) ?checked::Call!BodyError {
-    let sig: ?Callee = c.signature_callee(i)
-    if sig == null {
-        return c->missing_callee(i)
-    }
-    let slot: u32 = sig.slot
-    let origin: SourceRef = sig.access.src
+    let slot: u32 = try c->signature_slot(i)
     c.rows.calls->push(slot)
     if !try c->engine_visible(i) {
+        let origin: SourceRef = (try c->engine_signature_row(i)).callee.access.src
         let name: String = try c->engine_named(i)
         let file: String = try c->engine_source_file(origin)
         let msg = "`${name}` is declared in the test file ${file}, and an ordinary file can't use what a test file declares"
@@ -641,7 +638,12 @@ pub fn (c: mut Engine)->engine_start_call(
     if receiver == null {
         c.ctx.probe = try c->engine_probe(i, args)
     }
-    let iter: bool!BodyError = c->engine_iterator_in_loop(e, name_start, i, args)
+    let read: EngineSignature!BodyError = c->engine_signature_at(slot)
+    if read.error != null {
+        c.ctx.probe = probing
+        return read.error
+    }
+    let iter: bool!BodyError = c->engine_iterator_in_loop(e, name_start, read, args)
     if iter.error != null {
         c.ctx.probe = probing
         return iter.error
@@ -3501,7 +3503,11 @@ fn (c: mut Engine)->engine_keeps_view_inner(e: ast::ExprRef, call: ast::ExprRef)
             }
             let sig: ?EngineSignature = try c->engine_find_fn(name)
             if sig != null {
-                return try c->engine_keeps_arg_view(sig, k.args, call)
+                return try c->engine_keeps_arg_view(
+                    try c->engine_signature_at(try c->signature_slot(sig)),
+                    k.args,
+                    call,
+                )
             }
         }
         ast::ExprKind.PathCall => {
@@ -3509,7 +3515,11 @@ fn (c: mut Engine)->engine_keeps_view_inner(e: ast::ExprRef, call: ast::ExprRef)
             if m != null {
                 let sig: ?EngineSignature = try c->engine_module_fn(m, k.name.text(c.src).clone())
                 if sig != null {
-                    return try c->engine_keeps_arg_view(sig, k.args, call)
+                    return try c->engine_keeps_arg_view(
+                        try c->engine_signature_at(try c->signature_slot(sig)),
+                        k.args,
+                        call,
+                    )
                 }
             }
         }
@@ -4259,15 +4269,8 @@ pub fn (c: mut Engine)->engine_method_call(e: ast::ExprRef) ?EngineMethod!BodyEr
         if value == null {
             r = null
         } else if !append {
-            let sig: ?Callee = c.signature_callee(t.func)
-            if sig == null {
-                return c->missing_callee(t.func)
-            }
-            let slot: u32 = sig.slot
-            if (
-                sig.access.src.in_std()
-                && (try c->signature_std_name(slot)) == "std::Receiver<T>.receive"
-            ) {
+            let sig: SignatureRow = try c->engine_signature_row(t.func)
+            if sig.callee.access.src.in_std() && sig.name == "std::Receiver<T>.receive" {
                 try c->engine_held_sender(e)
             }
             if arrow && word != null && try c->engine_is_list_function(t.func, "clear") {
@@ -4538,7 +4541,7 @@ pub fn (c: mut Engine)->engine_receiver_first(e: ast::ExprRef, m: u32) bool!Body
             if sig == null {
                 return false
             }
-            let row: SignatureRow = try c->signature_declaration(sig)
+            let row: SignatureRow = try c->engine_signature_row(sig)
             if row.callee.types.params.len() != call.args.len() + 1 {
                 return false
             }
@@ -5438,57 +5441,6 @@ pub fn (c: mut Engine)->engine_freed_by(
     return EngineFreedBy{ when: own when, fix: own fix, .. }
 }
 
-// The installed call projection omits the receiver's type parameters.
-// Inference needs the declaration's full parameter order, not a copy of
-// the signature. Both sources keep the declaration’s attachment errors.
-struct EngineCallDeclaration {
-    cleanup: bool,
-    misdeclared: bool,
-    shape_error: bool,
-    owner_params: usize,
-    params: List<checked::Type>,
-    owner_type: ?checked::Type = null,
-    first_type: ?checked::Type = null,
-}
-
-// zig: tables.zig:Signature.anyShape
-fn (decl: EngineCallDeclaration).engine_any_shape() bool {
-    return decl.misdeclared || decl.shape_error
-}
-
-fn (c: mut Engine)->engine_call_declaration(i: u32) EngineCallDeclaration!BodyError {
-    if i >= c.input.written.start {
-        let j: usize = usize(i - c.input.written.start)
-        if j >= c.input.sigs.len() {
-            return c->unported("zig:tables.zig:Table.sigAt")
-        }
-        let local: SignatureRow = c.input.sigs[j]
-        return EngineCallDeclaration{
-            cleanup: local.fixed_by == "std::Cleanup",
-            misdeclared: local.misdeclared,
-            shape_error: local.shape_error,
-            owner_params: local.owner_type_params,
-            params: local.callee.type_params.clone(),
-            owner_type: local.owner_type,
-            first_type: local.callee.engine_call_first_type(),
-        }
-    }
-    let row: SignatureRow!RowError = c.input.sig_at(i)
-    if row.error != null {
-        return BodyError.PrefixDamage
-    }
-    let first_type: ?checked::Type = row.callee.engine_call_first_type()
-    return EngineCallDeclaration{
-        cleanup: row.fixed_by == "std::Cleanup",
-        misdeclared: row.misdeclared,
-        shape_error: row.shape_error,
-        owner_params: row.owner_type_params,
-        params: own row.callee.type_params,
-        owner_type: row.owner_type,
-        first_type: first_type,
-    }
-}
-
 // The argument bindings use the same declaration order as boundBy. Only
 // the kept installed attachment projection drops the owner's parameters.
 fn (c: mut Engine)->engine_call_parameters(sig: EngineSignature) List<checked::Type>!BodyError {
@@ -5498,17 +5450,10 @@ fn (c: mut Engine)->engine_call_parameters(sig: EngineSignature) List<checked::T
     }
     let slot: u32 = callee.slot
     if slot < c.input.written.start && callee.owner != null {
-        let declaration: EngineCallDeclaration = try c->engine_call_declaration(slot)
-        return declaration.params
+        let declaration: SignatureRow = try c->signature_declaration(sig)
+        return declaration.callee.type_params
     }
     return callee.type_params.clone()
-}
-
-fn (callee: Callee).engine_call_first_type() ?checked::Type {
-    if callee.types.params.len() == 0 {
-        return null
-    }
-    return callee.types.params[0].type
 }
 
 // zig: calls.zig:valueCall
@@ -5535,15 +5480,21 @@ pub fn (c: mut Engine)->engine_value_call(
         _ => return BodyError.WrongDeclaration
     }
     let i: u32 = try c->engine_chosen(e, written)
-    let taken: bool = try c.engine_twins_taken(e)
-    let sig: EngineSignature = try c->engine_signature_at(i)
+    let arrow: bool = (
+        (
+            try c.engine_twins_taken(e)
+            && (try c->engine_signature_row(c.signature_scan_key(i))).arrow()
+        )
+        || mark
+    )
+    let decl: SignatureRow = try c->engine_signature_row(c.signature_scan_key(i))
+    let sig: EngineSignature = try c->signature_key(i)
     let s: ?Callee = c.signature_callee(sig)
     if s == null {
         return c->missing_callee(sig)
     }
     let on_value: bool = s.on_value
     let writable: bool = on_value && s.types.params[0].writable
-    let arrow: bool = (taken && writable) || mark
     let owned: bool = on_value && s.types.params[0].owned
     let has_args: bool = s.types.params.len() > 1
     let iterator_: bool = s.iterator_
@@ -5565,8 +5516,7 @@ pub fn (c: mut Engine)->engine_value_call(
     if !try c->engine_iterator_in_loop(e, at, sig, args) {
         return EngineResolvedMethod{ .. }
     }
-    let decl: EngineCallDeclaration = try c->engine_call_declaration(i)
-    if decl.cleanup {
+    if decl.fixed_by == "std::Cleanup" {
         for j in 0..<args.len() {
             let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
             try c->engine_arg_alone(a)
@@ -5599,7 +5549,7 @@ pub fn (c: mut Engine)->engine_value_call(
         )
         return EngineResolvedMethod{ .. }
     }
-    if arrow != writable && !decl.engine_any_shape() {
+    if arrow != writable && !decl.any_shape() {
         let x: String = c.engine_source(object)
         if writable || owned || !try c->engine_unmarked(e, sig) {
             if !writable && owned {
@@ -5668,7 +5618,7 @@ pub fn (c: mut Engine)->engine_value_call(
     let param = "`${current.types.params[0].name}`"
     let short: String = current.short.clone()
     let formal: checked::Type = current.types.params[0].type
-    let params: checked::Run<checked::Type> = c.out->add_types(decl.params)
+    let params: checked::Run<checked::Type> = c.out->add_types(decl.callee.type_params)
     let want: checked::Type = (try c->engine_applied(params, bound, formal)) ?? checked::ERR
     let name: String = try c->engine_named(sig)
     let how = EngineHow{
@@ -5954,14 +5904,9 @@ pub fn (c: mut Engine)->engine_other_module(name: String, what: EngineLookup) ?u
                 if i == null {
                     continue
                 }
-                try c->project_signature(i)
-                let sig: ?Callee = c.signature_callee(i)
-                if sig == null {
-                    return c->missing_callee(i)
-                }
                 if (
-                    sig.owner != null
-                    || sig.kind != SignatureKind.Declared
+                    (try c->engine_signature_row(i)).callee.owner != null
+                    || (try c->engine_signature_row(i)).callee.kind != SignatureKind.Declared
                     || !try c->engine_reaches(i)
                 ) {
                     continue
@@ -6075,7 +6020,7 @@ pub fn (c: mut Engine)->engine_module_fn(m: u32, name: String) ?EngineSignature!
     if c.input.qualified.contains(u64(slot)) {
         return EngineSignature.Qualified{ key: u64(slot) }
     }
-    return try c->engine_signature_at(slot)
+    return try c->signature_key(slot)
 }
 
 // zig: calls.zig:moduleConst
@@ -6181,12 +6126,9 @@ pub fn (c: mut Engine)->engine_module_dot(e: ast::ExprRef) bool!BodyError {
                 return true
             }
             if sig != null {
-                try c->project_signature(sig)
-                let callee: ?Callee = c.signature_callee(sig)
-                if callee == null {
-                    return c->missing_callee(sig)
-                }
-                let t: checked::Type = callee.types.ret ?? checked::VOID
+                let t: checked::Type = (
+                    (try c->engine_signature_row(sig)).callee.types.ret ?? checked::VOID
+                )
                 let suffix: String = c.src.text[usize(call.name.start)..<usize(node.end)]
                 let edit = EngineEdit{
                     start: node.start,
@@ -7615,9 +7557,14 @@ pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
                 try c->engine_calls_args_alone(call.args)
                 let written: String
                 if call.value {
-                    written = try c->engine_named(sig)
+                    written = try c->engine_named(
+                        try c->engine_signature_at(try c->signature_slot(sig)),
+                    )
                 } else {
-                    written = try c->engine_fixed_call(e, sig)
+                    written = try c->engine_fixed_call(
+                        e,
+                        try c->engine_signature_at(try c->signature_slot(sig)),
+                    )
                 }
                 let edit = EngineEdit{
                     start: node.start,
@@ -7626,7 +7573,9 @@ pub fn (c: mut Engine)->engine_path_module(e: ast::ExprRef) ?u32!BodyError {
                     import_: c.input.modules.path(m).clone(),
                     ..
                 }
-                let named: String = try c->engine_named(sig)
+                let named: String = try c->engine_named(
+                    try c->engine_signature_at(try c->signature_slot(sig)),
+                )
                 let message = "a function of a module is called by the module's last name, as in `${named}`, and not by its whole path"
                 try c->engine_report_edit(at, "module-path", own message, own edit)
                 return null
@@ -8328,20 +8277,17 @@ pub fn (c: mut Engine)->engine_literal_head(x: ast::ExprRef) ?EngineLiteralCalle
     if f == null {
         return null
     }
-    return try c->engine_literal_signature(f.sig, f.args, false)
+    return try c->engine_literal_signature(f.sig, try c->engine_signature_row(f.sig), f.args, false)
 }
 
 // zig: calls.zig:literalSignature
 pub fn (c: mut Engine)->engine_literal_signature(
     sig: EngineSignature,
+    row: SignatureRow,
     args: ast::Run<ast::ExprRef>,
     attached: bool,
 ) ?EngineLiteralCallee!BodyError {
-    try c->project_signature(sig)
-    let callee: ?Callee = c.signature_callee(sig)
-    if callee == null {
-        return c->missing_callee(sig)
-    }
+    let callee: Callee = row.callee
     let r: ?checked::Type = callee.types.ret
     if r == null {
         return null
@@ -8355,19 +8301,10 @@ pub fn (c: mut Engine)->engine_literal_signature(
     if callee.types.params.len() != first + args.len() {
         return null
     }
-    // Installed signatures already exclude the type's parameters.
-    var skip: usize = 0
-    match sig {
-        EngineSignature.Attached => {
-            let owner: ?u32 = callee.owner
-            if owner != null {
-                skip = c.input.types.row(owner).args.len()
-            }
-        }
-        _ => {}
-    }
+    let skip: usize = row.owner_type_params
     for i in skip..<callee.type_params.len() {
         if callee.type_params[i] == r {
+            try c->project_signature(sig)
             return EngineLiteralCallee{ sig: sig, args: args, result: r }
         }
     }
@@ -8619,6 +8556,7 @@ pub fn (c: mut Engine)->engine_may_scan_call(e: ast::ExprRef) bool!BodyError {
                     let sig = EngineSignature.Candidate{ slot: slot }
                     let f: ?EngineLiteralCallee = try c->engine_literal_signature(
                         sig,
+                        try c->engine_signature_row(sig),
                         call.args,
                         true,
                     )
@@ -8905,6 +8843,7 @@ pub fn (c: mut Engine)->engine_scan_literal_scoped(e: ast::ExprRef) bool!BodyErr
     }
     let head: ?EngineLiteralCallee = try c->engine_literal_signature(
         target.func,
+        try c->engine_signature_row(target.func),
         args,
         target.receiver != null,
     )
