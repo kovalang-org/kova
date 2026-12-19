@@ -5,12 +5,11 @@ import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::diag
 
+// The header's table supplies the signature before a pointee record exists.
 // zig: c_callbacks.zig:fnType
 pub fn (c: mut Engine)->engine_fn_type(
-    _: TypeStore,
-    _: checked::HeaderUse,
-    _: EngineFnTypeKey,
-    _: diag::Source,
+    _: EngineHeaderFnType,
+    _: SourceRef,
 ) checked::Type!BodyError {
     return c->unported("zig:c_callbacks.zig:fnType")
 }
@@ -56,15 +55,20 @@ pub fn (c: mut Engine)->engine_typedef_fn(_: c_table::Typedef) ?EngineFnTypeKey!
 
 // zig: c_callbacks.zig:cFunction
 pub fn (c: Engine).engine_c_function(t: checked::Type) ?EngineFnTypeKey!BodyError {
-    if c.input.types.c_function(t) == null {
-        return null
+    var p: checked::Type = t
+    if t.is_optional() && t.depth() == 1 {
+        p = t.item()
     }
-    let to: ?checked::Type = c.input.types.pointee(t.base())
-    if to == null {
-        return null
-    }
-    let i: ?u32 = to.named_index()
+    let i: ?u32 = p.named_index()
     if i == null {
+        return null
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if !info.pointer || info.generic == i {
+        return null
+    }
+    let to: checked::Type = info.args[0]
+    if c.input.types.callback_function(to) == null {
         return null
     }
     return EngineFnTypeKey{ record: to }
@@ -109,7 +113,7 @@ pub fn (c: mut Engine)->engine_value(
             let local: ?u32 = c.engine_find_local(c.src.spelling(k.text))
             if local != null {
                 let t: checked::Type = c.rows.locals.rows[usize(local)].type
-                if c.input.function_type(t) == null {
+                if c.engine_types_func_of(t) == null {
                     return null
                 }
                 let taken: String = try c->engine_taken(want, ft)
@@ -248,7 +252,11 @@ pub fn (c: mut Engine)->engine_c_callbacks_named(
                 if header != null {
                     fix = "keep the type, in the mode C passes it: `${header}`"
                 } else {
-                    let expected: String = try c->engine_export_header(ft, short.clone(), null)
+                    let expected: String = try c->engine_export_header(
+                        EngineCallbackSignature.Interned{ key: ft },
+                        short.clone(),
+                        null,
+                    )
                     fix = "declare it as C calls it: `${expected}`"
                 }
             }
@@ -375,9 +383,20 @@ pub fn (c: mut Engine)->engine_declare_fix(
     return c->unported("zig:c_callbacks.zig:declareFix")
 }
 
+// ioExport diagnoses a native declaration before it has a type row. A
+// callback mismatch instead starts at an already interned pointee.
+enum EngineCallbackSignature {
+    Native {
+        key: EngineHeaderFnType,
+    },
+    Interned {
+        key: EngineFnTypeKey,
+    },
+}
+
 // zig: c_callbacks.zig:exportHeader
 pub fn (c: mut Engine)->engine_export_header(
-    _: EngineFnTypeKey,
+    _: EngineCallbackSignature,
     _: String,
     _: ?ast::Run<ast::Param>,
 ) String!BodyError {

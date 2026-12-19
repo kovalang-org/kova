@@ -109,6 +109,11 @@ pub fn (c: mut Engine)->project_signature(sig: EngineSignature) !BodyError {
     c.input->cache_qualified(u64(slot), own callee)
 }
 
+// zig: tables.zig:Signature.drops
+fn (sig: SignatureRow).engine_drops() bool {
+    return sig.fixed_by == "std::Cleanup"
+}
+
 // zig: tables.zig:Signature.arrow
 fn (sig: SignatureRow).arrow() bool {
     return sig.callee.on_value && sig.callee.types.params[0].writable
@@ -171,59 +176,62 @@ pub fn (c: mut Engine)->signature_result(sig: EngineSignature) EngineResultType!
 
 // zig: tables.zig:Table.head
 pub fn (c: mut Engine)->engine_head(sig: EngineSignature) String!BodyError {
+    // A function value's synthetic signature has no declaration or receiver.
     match sig {
-        EngineSignature.Current => {
-            let d: ast::Decl = c.file.decls[c.decl]
-            match d {
-                ast::Decl.Func => {
-                    let f: ast::Fn = d.value
-                    let word: String = engine_fn_word(f.iterator_)
-                    let short: String = f.name.text(c.src)
-                    let owner: ?ast::Name = f.owner
-                    if f.on_value {
-                        let param: ast::Param = f.params[0]
-                        let mode: ?ast::Mode = param.mode
-                        let writable: bool = mode != null && mode.kind == ast::ModeKind.Mut
-                        let prefix: String
-                        if writable {
-                            prefix = "mut "
-                        } else if mode != null {
-                            prefix = "own "
-                        } else {
-                            prefix = ""
-                        }
-                        let joint: String
-                        if writable {
-                            joint = "->"
-                        } else {
-                            joint = "."
-                        }
-                        let ty: String
-                        if owner != null {
-                            ty = owner.text(c.src).clone()
-                        } else {
-                            ty = c.type_name_in(c.input.params[0])
-                        }
-                        return "${word} (${param.name.text(c.src)}: ${prefix}${ty})${joint}${short}"
-                    }
-                    if owner != null {
-                        return "${word} ${owner.text(c.src)}.${short}"
-                    }
-                    return "${word} ${short}"
-                }
-                _ => {}
-            }
-        }
-        EngineSignature.Named => {
-            let callee: ?Callee = c.signature_callee(sig)
-            if callee != null && callee.owner == null {
-                let word: String = engine_fn_word(callee.iterator_)
-                return "${word} ${String.over(c.out.text(sig.name))}"
-            }
+        EngineSignature.ProjectedFunction => {
+            return "fn ${c.rows.function_signatures[usize(sig.projection)].short}"
         }
         _ => {}
     }
-    return c->unported("zig:tables.zig:Table.head")
+    let row: SignatureRow = try c->signature_declaration(sig)
+    let word: String = engine_fn_word(row.callee.iterator_)
+    let short: String = row.callee.short
+    let owner: ?String = row.owner_text
+    if row.callee.on_value {
+        let p: ParamType = row.callee.types.params[0]
+        let mode: String
+        let joint: String
+        if p.writable {
+            mode = "mut "
+            joint = "->"
+        } else if p.owned {
+            mode = "own "
+            joint = "."
+        } else {
+            mode = ""
+            joint = "."
+        }
+        let ty: String
+        if owner != null {
+            ty = owner
+        } else {
+            // An attach error has no written owner. Spell the receiver in
+            // the declaring module, not in the module reporting the error.
+            let origin: SourceRef = row.callee.access.src
+            match origin {
+                SourceRef.File => {
+                    let src: diag::Source = c.input.units[usize(origin.index)].src
+                    ty = c.input.table_type_name(p.type, src, c.input.units)
+                }
+                SourceRef.Std => {
+                    let module: ?String = c.engine_source_module(origin)
+                    if module == null {
+                        return BodyError.PrefixDamage
+                    }
+                    var src = diag::Source.empty()
+                    src.in_std = true
+                    src.module = module.clone()
+                    ty = c.input.table_type_name(p.type, src, c.input.units)
+                }
+                SourceRef.Object => return BodyError.PrefixDamage
+            }
+        }
+        return "${word} (${p.name}: ${mode}${ty})${joint}${short}"
+    }
+    if owner != null {
+        return "${word} ${owner}.${short}"
+    }
+    return "${word} ${short}"
 }
 
 fn engine_fn_word(iterator_: bool) String {
@@ -233,8 +241,90 @@ fn engine_fn_word(iterator_: bool) String {
     return "fn"
 }
 
+// The cold checker has no containment scope. An audited scan depends on
+// absent candidates too, even if the scope already covers every row.
+// zig: checked.zig:Reads.Kind
+enum EngineReadKind {
+    Info,
+    Sig,
+    Constant,
+    Function,
+    Decl,
+}
+
+// zig: checked.zig:Reads.note
+fn (c: mut Engine)->engine_reads_note(kind: EngineReadKind, i: ?usize) !BodyError {
+    let current: ?u32 = c.read_scope
+    if current != null {
+        try c->engine_reads_record(current, kind, i ?? usize.MAX)
+    }
+}
+
+fn (c: mut Engine)->engine_reads_record(_: u32, _: EngineReadKind, _: usize) !BodyError {
+    return c->unported("zig:checked.zig:Reads.record")
+}
+
+// Rows stay valid while the diagnostic search re-enters the checker.
+struct EngineSigRun {
+    start: u32,
+    rows: List<SignatureRow> = List<SignatureRow>.new(),
+}
+
+// Installed signatures are decoded into the scan's own run, not cached
+// through a shared pointer. An incomplete run never escapes the scan.
+// zig: checked.zig:Frozen.get
+fn (p: Prefix).engine_frozen_signature(slot: u32) SignatureRow!BodyError {
+    let row: SignatureRow!RowError = p.signature_row(slot)
+    if row.error != null {
+        return BodyError.PrefixDamage
+    }
+    return row
+}
+
+// zig: checked.zig:Frozen.all
+fn (input: BodyInput).engine_all_signatures(prefix: ?Prefix) EngineSigRun!BodyError {
+    if prefix != null {
+        var run = EngineSigRun{ start: 0, .. }
+        for i in 0..<input.written.start {
+            run.rows->push(try prefix.engine_frozen_signature(i))
+        }
+        return run
+    }
+    return EngineSigRun{ start: input.written.start, rows: input.sigs.clone() }
+}
+
+// zig: tables.zig:Runs.count
+fn (r: DeclarationRuns).count() u32 {
+    return r.end - r.start + r.prefix_end
+}
+
+// zig: tables.zig:Table.sigCount
+fn (c: Engine).engine_sig_count() u32 {
+    return u32(c.input.sigs.len()) + c.input.written.start
+}
+
+// zig: tables.zig:Table.sigScanEnd
+pub fn (c: mut Engine)->engine_sig_scan_end() u32!BodyError {
+    try c->engine_reads_note(EngineReadKind.Sig, null)
+    return c.engine_sig_count()
+}
+
+// zig: tables.zig:Table.sigRuns
+pub fn (c: mut Engine)->engine_sig_runs() [2]EngineSigRun!BodyError {
+    try c->engine_reads_note(EngineReadKind.Sig, null)
+    let installed: EngineSigRun
+    let prefix: ?Prefix = c.input.types.installed()
+    if prefix != null {
+        installed = try c.input.engine_all_signatures(prefix)
+    } else {
+        installed = EngineSigRun{ start: 0, .. }
+    }
+    return [own installed, try c.input.engine_all_signatures(null)]
+}
+
 // zig: tables.zig:Table.sigAt
 pub fn (c: mut Engine)->engine_signature_at(func: u32) EngineSignature!BodyError {
+    try c->engine_reads_note(EngineReadKind.Sig, usize(func))
     if func < c.input.written.start {
         let sig = EngineSignature.Installed{ slot: func }
         try c->project_signature(sig)

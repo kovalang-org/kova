@@ -98,6 +98,38 @@ fn dispatch_row(slot: u32, owner: u32, short: String, kind: SignatureKind, line:
     }
 }
 
+test "signature scans include generated slots after written declarations" {
+    var c: Engine = trial_engine()
+    let empty: [2]EngineSigRun = try c->engine_sig_runs()
+    testing::expect(empty[0].rows.len() == 0 && empty[1].rows.len() == 0)
+    c.input.written = DeclarationRuns{ end: 1, .. }
+    c.input.sigs->push(dispatch_row(0, 0, "get", SignatureKind.Declared, 1))
+    c.input.sigs->push(dispatch_row(1, 0, "get", SignatureKind.Dispatch, 1))
+    let runs: [2]EngineSigRun = try c->engine_sig_runs()
+    testing::expect(runs[0].rows.len() == 0 && runs[1].start == 0)
+    testing::expect(runs[1].rows.len() == 2 && runs[1].rows[1].callee.slot == 1)
+    testing::expect(try c->engine_sig_scan_end() == 2)
+    c.input.written = DeclarationRuns{ prefix_end: 1, start: 3, end: 4 }
+    testing::expect(c.input.written.count() == 2)
+    testing::expect(c.input.written.id_at(0) == 3 && c.input.written.id_at(1) == 0)
+    testing::expect(try c->engine_sig_scan_end() == 5)
+}
+
+test "even an empty signature scan needs a containment read in an active scope" {
+    var c: Engine = trial_engine()
+    c.read_scope = 0
+    let limit: u32!BodyError = c->engine_sig_scan_end()
+    testing::expect(limit.error != null)
+    testing::expect(c.refused == "zig:checked.zig:Reads.record")
+    c.refused = ""
+    let runs: [2]EngineSigRun!BodyError = c->engine_sig_runs()
+    testing::expect(runs.error != null)
+    testing::expect(c.refused == "zig:checked.zig:Reads.record")
+    c.refused = ""
+    let sig: EngineSignature!BodyError = c->engine_signature_at(0)
+    testing::expect(sig.error != null && c.refused == "zig:checked.zig:Reads.record")
+}
+
 test "interface reachability uses all ancestors, not only the direct parents" {
     var c: Engine = trial_engine()
     let i: u32 = c.input.types.len()
@@ -245,4 +277,42 @@ test "attachment distinguishes declared, misplaced and builtin receivers" {
     testing::expect(row.attached_to() == 9 && row.builtin() == null)
     row.callee.types.params[0].type = checked::ERR
     testing::expect(row.attached_to() == null)
+}
+
+test "a declaration head spells an inferred receiver in its own module" {
+    var c: Engine = trial_engine()
+    var src = diag::Source.init("items.kova", "")
+    src.module = "shop::items"
+    src.root = false
+    let file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+    c.input.units->push(Unit{ src: own src, file: own file, .. })
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "items::Item", src: SourceRef.File{ index: 0 }, .. },
+    )
+    var row: SignatureRow = dispatch_row(0, 0, "take", SignatureKind.Declared, 1)
+    row.callee.on_value = true
+    row.callee.types.params->push(
+        ParamType{ name: "item", type: t, writable: false, owned: true, start: 0 },
+    )
+    c.input.sigs->push(own row)
+    let sig = EngineSignature.Current
+    testing::expect(try c->engine_head(sig) == "fn (item: own Item).take")
+    c.input.sigs[0].owner_text = "Item<T>"
+    c.input.sigs[0].callee.types.params[0].writable = true
+    c.input.sigs[0].callee.types.params[0].owned = false
+    c.input.sigs[0].callee.iterator_ = true
+    testing::expect(try c->engine_head(sig) == "iterator (item: mut Item<T>)->take")
+    c.input.sigs[0].callee.on_value = false
+    testing::expect(try c->engine_head(sig) == "iterator Item<T>.take")
+    c.input.sigs[0].owner_text = null
+    testing::expect(try c->engine_head(sig) == "iterator take")
+}
+
+test "only the cleanup interface makes a method a drop" {
+    var row: SignatureRow = dispatch_row(0, 0, "cleanup", SignatureKind.Declared, 1)
+    testing::expect(!row.engine_drops())
+    row.fixed_by = "pkg::Cleanup"
+    testing::expect(!row.engine_drops())
+    row.fixed_by = "std::Cleanup"
+    testing::expect(row.engine_drops())
 }

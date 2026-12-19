@@ -107,6 +107,9 @@ test "plain classification caches only settled rows and propagates cycles" {
     testing::expect(
         try c->engine_classify_plain(checked::BOOL.error_union(walking)) == Plain.Unknown,
     )
+    testing::expect(!try c->engine_is_plain_in(walking))
+    testing::expect(!try c->engine_is_plain_in(checked::STRING.optional()))
+    testing::expect(try c->engine_is_plain_in(checked::BOOL))
     testing::expect(try c->engine_classify_plain(unsettled) == Plain.Plain)
     testing::expect(try c->engine_classify_plain(settled) == Plain.Plain)
     let u: u32 = unsettled.named_index() ?? 0
@@ -207,6 +210,33 @@ test "a written C field takes precedence over a nested C argument" {
     testing::expect(try c->engine_c_owner(j) == EngineForeignOwner.Field{ site: site })
 }
 
+test "place and call-free checks look through give as well as parentheses" {
+    var c: Engine = trial_engine()
+    let name = ast::ExprKind.Name{ text: diag::Spelling.span(0, 1) }
+    let x: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 1, kind: name })
+    let place: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Give{ value: x } },
+    )
+    testing::expect(try c.engine_is_place(place))
+    let literal: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Bool{ value: true } },
+    )
+    let given: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Give{ value: literal } },
+    )
+    let wrapped: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Paren{ value: given } },
+    )
+    testing::expect(try c.engine_call_free(wrapped))
+    testing::expect(!try c.engine_is_place(wrapped))
+}
+
+test "parameter diagnostics describe the unwritten read-only mode" {
+    testing::expect(ParamMode.Borrow.engine_mode_said() == "read-only, with no word")
+    testing::expect(ParamMode.Mut.engine_mode_said() == "with `mut`")
+    testing::expect(ParamMode.Own.engine_mode_said() == "with `own`")
+}
+
 test "pointer containment passes one visited set down a fresh stack" {
     var c: Engine = trial_engine()
     let src = SourceRef.File{ index: 0 }
@@ -227,6 +257,12 @@ test "pointer containment passes one visited set down a fresh stack" {
             ..
         },
     )
+    for t in [proc, proc.optional()] {
+        let ft: ?EngineFnTypeKey = try c.engine_c_function(t)
+        testing::expect(ft != null && ft.record == callback)
+    }
+    testing::expect(try c.engine_c_function(proc.optional().optional()) == null)
+    testing::expect(try c.engine_c_function(callback) == null)
     testing::expect(!try c->engine_holds_pointer(proc.optional()))
     let ptr: checked::Type = c.input.types->append(
         TypeRow{
@@ -237,6 +273,7 @@ test "pointer containment passes one visited set down a fresh stack" {
             ..
         },
     )
+    testing::expect(try c.engine_c_function(ptr) == null)
     let callback_field = Field{ name: "callback", start: 0, type: proc, .. }
     let raw = Field{ name: "data", start: 1, type: ptr.optional(), .. }
     let v = Variant{
@@ -300,4 +337,11 @@ test "checked expression parts delegate calls to the initializer hook" {
     } else {
         testing::expect(reason == "zig:branch_let.zig:Init.call")
     }
+}
+
+test "value fixes keep the declared name or use the first ASCII letter of the type" {
+    testing::expect(engine_helpers_value_name("items", "") == "items")
+    testing::expect(engine_helpers_value_name("_", "Buffer") == "b")
+    testing::expect(engine_helpers_value_name("_", "pkg::Buffer") == "p")
+    testing::expect(engine_helpers_value_name("_", "[]u8") == "x")
 }
