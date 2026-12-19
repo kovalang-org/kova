@@ -102,6 +102,8 @@ struct EngineFactBinding {
 
 // Occurrence and place IDs are relative to this body's mark. A failed walk
 // discards just these rows; already sealed children precede the mark.
+// Each builder owns its scratch lists and sets. Popping it releases them;
+// no allocator selection or shared row pool survives between walks.
 struct EngineFactBuilder {
     mark: checked::FactMark,
     signature: checked::Signature,
@@ -225,12 +227,60 @@ pub fn (c: mut Engine)->engine_seal(
     }
 }
 
+// zig: checked.zig:value_types.ValueTypeId.readOriginMode
+fn engine_read_origin_mode(source: checked::Type) checked::Mode {
+    if source.is_optional() {
+        return checked::Mode.ReadPlaceLeaf
+    }
+    return checked::Mode.ReadPlace
+}
+
 // zig: facts.zig:dispatchSignature
 pub fn (c: mut Engine)->engine_dispatch_signature(
-    _: TypeStore,
-    _: EngineSignature,
+    sig: EngineSignature,
+    m: mut checked::Module,
 ) checked::DispatchSignature!BodyError {
-    return c->unported("zig:facts.zig:dispatchSignature")
+    try c->project_signature(sig)
+    let count: usize = c.table_callee(sig).types.params.len()
+    let result: EngineResultType = try c->signature_result(sig)
+    var formals = List<checked::ValueType>.new()
+    for i in 0..<count {
+        let p: ParamType = c.table_callee(sig).types.params[i]
+        let t: checked::Type = p.type
+        let owned: bool = p.owned
+        let writable: bool = p.writable
+        let declared: ParamMode
+        if owned {
+            declared = ParamMode.Own
+        } else if writable {
+            declared = ParamMode.Mut
+        } else {
+            declared = ParamMode.Borrow
+        }
+        let mode: checked::Mode
+        if try c->engine_borrowed_callback(declared, t) {
+            mode = checked::Mode.Callback
+        } else if owned && try c->engine_types_is_slice(t) {
+            mode = checked::Mode.ItemRun
+        } else if writable {
+            if try c->engine_types_is_slice(t) {
+                mode = checked::Mode.WriteView
+            } else {
+                mode = checked::Mode.WritePlace
+            }
+        } else if result.view == u32(i) {
+            mode = engine_read_origin_mode(t)
+        } else if !owned && c.engine_view_type_in(t) {
+            mode = checked::Mode.ReadView
+        } else {
+            mode = checked::Mode.Value
+        }
+        formals->push(checked::ValueType{ source: t, mode: mode })
+    }
+    return checked::DispatchSignature{
+        formals: m->add_value_types(formals[0..]),
+        result: result.engine_result_type(),
+    }
 }
 
 // zig: facts.zig:resultType
@@ -332,26 +382,6 @@ fn (c: mut Engine)->engine_binding_drops(t: checked::Type, mode: checked::Mode) 
         }
         _ => return false
     }
-}
-
-// zig: facts.zig:Rows.deinit
-pub fn (c: mut Engine)->engine_rows_deinit(_: EngineRowsKey) !BodyError {
-    return c->unported("zig:facts.zig:Rows.deinit")
-}
-
-// zig: facts.zig:Rows.clear
-pub fn (c: mut Engine)->engine_rows_clear(_: EngineRowsKey) !BodyError {
-    return c->unported("zig:facts.zig:Rows.clear")
-}
-
-// zig: facts.zig:Builder.rowAlloc
-pub fn (c: mut Engine)->engine_builder_row_alloc(_: EngineFactBuilderKey) !BodyError {
-    return c->unported("zig:facts.zig:Builder.rowAlloc")
-}
-
-// zig: facts.zig:Builder.deinit
-pub fn (c: mut Engine)->engine_builder_deinit() !BodyError {
-    return c->unported("zig:facts.zig:Builder.deinit")
 }
 
 // zig: facts.zig:Builder.finishBody
@@ -2422,9 +2452,4 @@ enum EnginePending implements std::Equality {
     Operand,
     Borrowed,
     Immediate,
-}
-
-// Rows
-struct EngineRowsKey {
-    index: u32,
 }
