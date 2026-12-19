@@ -163,7 +163,9 @@ class CompilerPackage(unittest.TestCase):
         source.write_text('original')
         reference = root / 'reference/bin/kova'
         executable(reference, 'reference', 1)
-        g.env.update(KOVA_SELFHOST_RUNTIME_BIN=str(reference.parent), FAULT=fault)
+        executable(reference.with_name('cases'), 'runner', 1)
+        g.env.update(KOVA_SELFHOST_RUNTIME_BIN=str(reference.parent), KOVA_SELFHOST_RUNTIME_ID='runtime',
+                     KOVA_SELFHOST_STD_SOURCE='source', KOVA_SELFHOST_STD_PREFIX='prefix', FAULT=fault)
         candidate = batch.compiler(g, g.prefix)
         candidate.parent.mkdir(parents=True)
         candidate.write_text('''#!/bin/sh
@@ -193,6 +195,33 @@ if [ "$FAULT" = empty ]; then : > "$out/kova_format"; fi
         candidate.chmod(0o755)
         oracle = root / 'tools/selfhost/oracle.py'
         oracle.parent.mkdir(parents=True)
+        case = root / 'tests/cases/subject/example'
+        case.mkdir(parents=True)
+        (case / 'expected.txt').touch()
+        oracle.with_name('cases-ratchet.tsv').write_text(''.join(
+            f'subject/example\tcheck\tprobe\t{i + 1}\n' for i in range(776 if fault == 'floor' else 777)))
+        oracle.with_name('cases_runner.py').write_text("""
+import os, sys
+from pathlib import Path
+assert sys.argv[1].endswith('/reference/bin/kova')
+assert sys.argv[2].endswith('/compiler-package/build/kova')
+assert sys.argv[3:8] == ['--runner', str(Path(sys.argv[1]).with_name('cases')),
+                        '--candidate-commands=check', '--ratchet', '--no-crash']
+assert os.getenv('KOVA_SELFHOST_STD_SOURCE') == 'source' and os.getenv('KOVA_SELFHOST_STD_PREFIX') == 'prefix'
+assert 'KOVA_SELFHOST_RUNTIME_BIN' not in os.environ and 'KOVA_SELFHOST_RUNTIME_ID' not in os.environ
+fault = os.environ['FAULT']
+keys = 776 if fault in ('floor', 'short') else 777
+print(f'command ratchet: {keys} keys, 0 failures')
+if fault == 'skip':
+    print('skip example: missing prerequisite')
+    print('check inventory: 1 cases, 1 skipped, 2 actions')
+elif fault != 'inventory':
+    print('check inventory: 1 cases, 0 skipped, 2 actions')
+print('check no-crash: 2 actions, 0 failures')
+if fault == 'crash':
+    print('FAIL example: check crashed')
+    sys.exit(1)
+""")
         oracle.write_text('import os\nif os.environ["FAULT"] != "silent":\n'
                           '    print("front-end: 13 compared, 0 different, 0 unmatched, 2 skipped")\n'
                           'if os.environ["FAULT"] == "conflict": print("front-end: 1 different")\n')
@@ -206,7 +235,9 @@ if [ "$FAULT" = empty ]; then : > "$out/kova_format"; fi
     def test_bad_build_or_missing_smoke_receipt_fails_the_lane(self):
         for fault, message in [('missing', 'invalid product'), ('empty', 'invalid product'),
                                ('rewrite', 'rewrites'), ('mismatch', 'formatter builds differ'),
-                               ('touch', 'rewrites'), ('silent', 'got 0'), ('conflict', 'got 2')]:
+                               ('touch', 'rewrites'), ('silent', 'got 0'), ('conflict', 'got 2'),
+                               ('floor', 'at least 777'), ('short', 'command ratchet:'),
+                               ('inventory', 'check inventory:'), ('skip', 'check inventory:'), ('crash', 'exit 1')]:
             with self.subTest(fault=fault):
                 state, errors = self.exercise(fault).verdicts['compiler-package']
                 self.assertEqual(state, 'FAIL')
@@ -216,11 +247,15 @@ if [ "$FAULT" = empty ]; then : > "$out/kova_format"; fi
         from workflow import keep
         g = self.exercise('')
         lane = 'compiler-package'
-        self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'zig-reference'])
+        self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'zig-reference', 'cases'])
         g.report()
         artifact = g.directory / 'report'
         self.assertEqual(keep(g.directory, artifact), [])
         products = artifact / g.artifacts.relative_to(g.directory) / lane
+        report = (artifact / 'REPORT.md').read_text()
+        self.assertIn('command ratchet: 777 keys, 0 failures', report)
+        self.assertIn('check inventory: 1 cases, 0 skipped, 2 actions', report)
+        self.assertIn('runner: cases sha256=', report)
         sums = (products / 'SHA256SUMS').read_text().splitlines()
         self.assertEqual([line.split()[1] for line in sums], ['build/kova', 'build/kova_format', 'rebuild/kova_format'])
         for line in sums:

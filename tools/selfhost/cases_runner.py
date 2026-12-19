@@ -344,10 +344,13 @@ def check_receipts(paths, receipt, inventory=None):
     statuses, skips, _ = json.loads((receipt / 'summary.json').read_text())
     if statuses.keys() != {p.name for p in paths}:
         raise ValueError('check report does not cover its selected cases')
-    count, failures = 0, []
+    count, failures, skipped = 0, [], 0
     for path in paths:
         name = path.name
         if statuses[name] == 'not-run' and skips.get(name) and not (receipt / name).exists():
+            skipped += 1
+            if inventory:
+                print(f'skip {name}: {skips[name]}')
             continue
         if statuses[name] != 'pass':
             failures.append(f'{name}: check worker did not finish: {statuses[name]}')
@@ -356,6 +359,8 @@ def check_receipts(paths, receipt, inventory=None):
             count += 1
             if problem := action.skip or check_health(action.fields, inventory):
                 failures.append(f'{name}: {label} #{occurrence}: {problem}')
+    if inventory:
+        print(f'check inventory: {len(paths)} cases, {skipped} skipped, {count} actions')
     return count, failures
 
 
@@ -553,9 +558,11 @@ def main():
     counts = ', '.join(f'{totals[v]} {v}' for v in VERDICTS)
     print(f'command comparison: {len(paths)} cases, {counts}; {elapsed:.1f} s')
     if args.ratchet:
-        failures.extend(ratchet_failures(ratchet, rows))
+        problems = list(ratchet_failures(ratchet, rows))
+        print(f'command ratchet: {len(ratchet)} keys, {len(problems)} failures')
+        failures.extend(problems)
         for failure in failures:
-            print(failure, file=sys.stderr)
+            print(f'FAIL {failure}', file=sys.stderr)
         return int(bool(failures))
     return int(bool(totals['differs']) or not (totals['equal'] or totals['unported']))
 

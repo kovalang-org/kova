@@ -291,7 +291,7 @@ class Gate:
     def record_compiler(self, lane, path):
         with self.lock:
             if path not in self.identities:
-                if path == self.prefix / 'bin/cases':
+                if path.name == 'cases':
                     digest = verdicts.compiler_digest(path)
                     self.identities[path] = digest, f'runner: cases sha256={digest}'
                 else:
@@ -917,7 +917,7 @@ def plan(cfg, support):
     if cfg.get('compiler'):
         rows['kova-check'] = (True, '`kova check` of every selected case on the candidate')
     if cfg.get('compiler') == 'development':
-        rows['compiler-package'] = (True, 'development bootstrap: build compiler/, reproduce the formatter and check its output')
+        rows['compiler-package'] = (True, 'development bootstrap: build compiler/, check the formatter, command ratchet and check inventories')
     if only := cfg.get('only'):
         needed = prerequisites(only, full=full)
         if only == target_cases().IN_PLACE_LANE:  # a target's machine: its lane, and what every machine runs
@@ -1637,8 +1637,36 @@ def compiler_package(g, candidate):
         errors.append(error)
     if errors:
         return fail('smoke', errors)
+    errors = package_commands(g, lane, reference, rebuilt)
+    if errors:
+        return fail('commands', errors)
     g.finish(lane)
     return True
+
+
+def package_commands(g, lane, reference, rebuilt):
+    # Use bootstrap's ReleaseFast pair, not the snapshot lanes' ReleaseSafe install.
+    # As in fast, pass std source and prefix but no runtime overrides to the candidate.
+    runner = reference.with_name('cases')
+    g.record_compiler(lane, runner)
+    step = g.run(lane, 'commands', [
+        'env', '-u', 'KOVA_SELFHOST_RUNTIME_BIN', '-u', 'KOVA_SELFHOST_RUNTIME_ID',
+        sys.executable, '-B', g.root / 'tools/selfhost/cases_runner.py', reference, rebuilt, '--runner', runner,
+        '--candidate-commands=check', '--ratchet', '--no-crash', '--scratch', g.tmp,
+    ], kind='cases', suite_cap=True, cpus=3)
+    keys = routing().command_ratchet(g.root)
+    cases = case_paths(g.root)
+    skips = verdicts.target_skips(step.summary)
+    errors = step.errors()
+    if len(keys) < 777 or any(key[1] != 'check' for key in keys):
+        errors.append('expected at least 777 check keys')
+    for prefix, pattern in (
+            ('command ratchet:', f'{len(keys)} keys, 0 failures'),
+            ('check inventory:', rf'{len(cases)} cases, {len(skips)} skipped, [1-9]\d* actions'),
+            ('check no-crash:', r'[1-9]\d* actions, 0 failures')):
+        if error := verdicts.require(step.summary, f'{prefix} {pattern}', candidates=prefix):
+            errors.append(error)
+    return errors
 
 
 def kova_check(g, prefix, scope, lane='kova-check'):
