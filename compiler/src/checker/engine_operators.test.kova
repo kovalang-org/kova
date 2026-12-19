@@ -339,3 +339,40 @@ test "compound shifts check known amounts after the expression fold cache closes
     testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "shift-amount")
     testing::expect(c.diags.items[0].message.starts_with("`>>=` shifts a `u8` by 8"))
 }
+
+test "a number builtin borrows its temporary text until the expression ends" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "N.parse(s)")
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "N", src: SourceRef.File{ index: 0 }, .. },
+    )
+    var row: SignatureRow = dispatch_row(0, 0, "parse", SignatureKind.Declared, 1)
+    row.callee.types.params->push(
+        ParamType{ name: "s", type: checked::STRING, writable: false, owned: false, start: 8 },
+    )
+    row.callee.types.ret = checked::TYPE_U64.optional()
+    c.input.sigs->push(own row)
+    c.input.fact_key.ordinal = 1
+    let object: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: diag::Spelling.span(0, 1) } },
+    )
+    let invoke = ast::ExprKind.MethodCall{
+        object: object,
+        name: ast::Name.span(2, 7),
+        args: ast::Run<ast::ExprRef>{ .. },
+        arrow: false,
+        type_args: null,
+    }
+    let e: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 10, kind: invoke })
+    let s: checked::ExprId = c->engine_new(checked::STRING, checked::ExprKind.Local{ local: 0 })
+    let text: checked::ExprId = c->engine_new(
+        checked::STRING,
+        checked::ExprKind.Clone{ operand: s, loc: c.engine_loc(8) },
+    )
+    let before: EngineSnapshot = c->snapshot()
+    let call: ?checked::Call = try c->engine_number_builtin_call(e, t, text)
+    testing::expect(call != null && c.rows.contracts[0].key == call.args.start)
+    testing::expect(c.seal.argument_modes[0] == checked::Mode.ReadView)
+    try c->rollback(before)
+    testing::expect(c.rows.contracts.len() == 0 && c.seal.argument_modes.len() == 0)
+}
