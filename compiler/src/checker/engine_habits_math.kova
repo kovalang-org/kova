@@ -57,8 +57,41 @@ pub fn (c: mut Engine)->engine_geometry(i: u32) ?EngineGeometryResultKey!BodyErr
 }
 
 // zig: habits/math.zig:geometryDot
-pub fn (c: mut Engine)->engine_geometry_dot(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/math.zig:geometryDot")
+pub fn (c: mut Engine)->engine_geometry_dot(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if args.len() != 2 {
+        return false
+    }
+    let a: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let b: ast::ExprRef = c.file.arena.operands.get(args)[1]
+    let t: checked::Type = try c->engine_arg_alone_type(a)
+    let other: checked::Type = try c->engine_arg_alone_type(b)
+    let why = "a geometry vector's dot product is a method on the first vector"
+    let i: ?u32 = t.named_index()
+    var same: bool = i != null && t == other && (try c->engine_geometry(i)) != null
+    for x in [a, b] {
+        match c.file.arena.expr(x).kind {
+            ast::ExprKind.BorrowMut, ast::ExprKind.Give => same = false
+            _ => {}
+        }
+    }
+    if !same {
+        c->engine_report(
+            s.name_at,
+            "unknown-function",
+            own why,
+            "write `a.dot(b)` with two geometry vectors of the same type",
+        )
+        return true
+    }
+    let receiver: String
+    match c.file.arena.expr(a).kind {
+        ast::ExprKind.If, ast::ExprKind.Match => receiver = "(${c.engine_source(a)})"
+        _ => receiver = try c->engine_receiver_text(a)
+    }
+    let edit: EngineEdit = c.engine_shape_edit(s, "${receiver}.dot(${c.engine_source(b)})")
+    try c->engine_report_edit(s.name_at, "unknown-function", own why, own edit)
+    return true
 }
 
 // zig: habits/math.zig:geometryMethod
@@ -156,8 +189,25 @@ pub fn (c: mut Engine)->engine_geometry_field(
 }
 
 // zig: habits/math.zig:vectorZero
-pub fn (c: mut Engine)->engine_vector_zero(_: u32, _: String, _: bool, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:habits/math.zig:vectorZero")
+pub fn (c: mut Engine)->engine_vector_zero(
+    at: u32,
+    name: String,
+    floating: bool,
+    e: ast::ExprRef,
+) !BodyError {
+    let zero: String
+    if floating {
+        zero = "0.0"
+    } else {
+        zero = "0"
+    }
+    let edit = EngineEdit.of(c.file.arena.expr(e), "${name}.filled(${zero})")
+    try c->engine_report_edit(
+        at,
+        "vector-zero",
+        "a zero vector is a vector with every component filled with zero",
+        own edit,
+    )
 }
 
 // zig: habits/math.zig:vectorMagnitude
@@ -589,7 +639,7 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
         }
         let message = "`${y}` is a raw pointer, so this is C's `${x} * *${y}`, and what a raw pointer points to is read with `ptr::read(p)`"
         let fix: EngineFix = try c->fix_of(own edit)
-        return try c->engine_write(found, message, fix)
+        return try c->engine_write(found, message, own fix)
     }
     if base_any != null && !base_any.is_number() {
         return
@@ -662,7 +712,7 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
             ..
         }
         let fix: EngineFix = try c->engine_twice_fix(twice, own edit)
-        return try c->engine_write(found, why, fix)
+        return try c->engine_write(found, why, own fix)
     }
     if t == null {
         return
@@ -701,7 +751,7 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
             return try c->engine_write(
                 found,
                 "a power below 0 is a fraction, which no integer holds",
-                fix,
+                own fix,
             )
         }
         if shift {
@@ -713,7 +763,7 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
             }
             let edit = EngineEdit{ start: node.start, end: node.end, text: "${tn}(1) << ${k}", .. }
             let fix: EngineFix = try c->fix_of(own edit)
-            return try c->engine_write(found, "a power of 2 is a shift", fix)
+            return try c->engine_write(found, "a power of 2 is a shift", own fix)
         }
         let count: String
         if n != null {
@@ -729,7 +779,7 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
         return try c->engine_write(
             found,
             "an integer power is the number multiplied in a loop",
-            fix,
+            own fix,
         )
     }
     let exponent: String
@@ -753,7 +803,7 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
         ..
     }
     let fix: EngineFix = try c->fix_of(own edit)
-    return try c->engine_write(found, "a power is `math::pow(base, exponent)`", fix)
+    return try c->engine_write(found, "a power is `math::pow(base, exponent)`", own fix)
 }
 
 // zig: habits/math.zig:powerLoop
@@ -772,8 +822,18 @@ pub fn (c: mut Engine)->engine_power_loop(ty: String, count: String, x: String) 
 }
 
 // zig: habits/math.zig:write
-pub fn (c: mut Engine)->engine_write(_: ast::Ref<ast::Power>, _: String, _: EngineFix) !BodyError {
-    return c->unported("zig:habits/math.zig:write")
+fn (c: mut Engine)->engine_write(
+    r: ast::Ref<ast::Power>,
+    why: String,
+    fix: own EngineFix,
+) !BodyError {
+    let written = ast::Written{
+        message: "${ast::POWER_MESSAGE}: ${why}",
+        fix: own fix.text,
+        edit: own fix.edit,
+    }
+    c->patch_power(usize(r.index), own written)
+    try c->engine_note_diagnostic()
 }
 
 // zig: habits/math.zig:aloneType
@@ -2561,25 +2621,69 @@ pub fn (c: mut Engine)->engine_math_args(a: EngineHabitArgs) bool!BodyError {
 
 // zig: habits/math.zig:mismatch
 pub fn (c: mut Engine)->engine_habits_math_mismatch(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::ExprRun,
-    _: usize,
-    _: checked::Type,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    args: ast::Run<ast::ExprRef>,
+    done: checked::ExprRun,
+    k: usize,
+    t: checked::Type,
 ) !BodyError {
-    return c->unported("zig:habits/math.zig:mismatch")
+    try c->project_signature(sig)
+    let signature: ?Callee = c.signature_callee(sig)
+    if signature == null {
+        return c->missing_callee(sig)
+    }
+    let short: String = signature.short.clone()
+    if t.is_vector() {
+        for n in (k + 1)..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[n]
+            try c->engine_arg_alone(a)
+        }
+        return try c->engine_vector_arg(e, short, args, k, t)
+    }
+    let param: String = signature.types.params[k].name.clone()
+    var xs = List<EngineArgKey>.new()
+    for n in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[n]
+        if n < k {
+            let actual: ?checked::Type
+            if parser::needs_context(a, c.file.arena) {
+                actual = null
+            } else {
+                let id: checked::ExprId = c.rows.outputs.rows[usize(done.start) + n]
+                actual = c.out.expr(id).type
+            }
+            xs->push(EngineArgKey{ e: a, t: actual, .. })
+        } else if n == k {
+            xs->push(EngineArgKey{ e: a, t: t, .. })
+        } else {
+            xs->push(try c->engine_arg_of(a))
+        }
+    }
+    let f: EngineFixedKey = try c->engine_habits_math_call_fix(e, short, xs)
+    let lead = "`math::${short}` takes an `f64` for `${param}`, but this is ${diag::an(c.engine_tn(t))}"
+    let arg: ast::ExprRef = c.file.arena.operands.get(args)[k]
+    let at: u32 = c.file.arena.expr(arg).start
+    c->engine_report_fix(at, "type-mismatch", engine_because(lead, f.why), own f.fix)
 }
 
 // zig: habits/math.zig:vectorArg
 pub fn (c: mut Engine)->engine_vector_arg(
-    _: ast::ExprRef,
-    _: String,
-    _: ast::Run<ast::ExprRef>,
-    _: usize,
-    _: checked::Type,
+    e: ast::ExprRef,
+    name: String,
+    args: ast::Run<ast::ExprRef>,
+    k: usize,
+    t: checked::Type,
 ) !BodyError {
-    return c->unported("zig:habits/math.zig:vectorArg")
+    var texts = List<String>.new()
+    for x in c.file.arena.operands.get(args) {
+        texts->push(c.engine_source(x))
+    }
+    let f: EngineFixedKey = try c->engine_lane_fix(e, name, t, texts)
+    let arg: ast::ExprRef = c.file.arena.operands.get(args)[k]
+    let at: u32 = c.file.arena.expr(arg).start
+    let message = "`math::${name}` works on one number, and `${c.engine_source(arg)}` is ${diag::an(c.engine_tn(t))}; ${f.why}"
+    c->engine_report_fix(at, "type-mismatch", own message, own f.fix)
 }
 
 // zig: habits/math.zig:unmet
@@ -2815,8 +2919,62 @@ pub fn (c: mut Engine)->engine_constant_habit(
 }
 
 // zig: habits/math.zig:parseConstant
-pub fn (c: mut Engine)->engine_parse_constant(_: ast::ExprRef, _: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/math.zig:parseConstant")
+pub fn (c: mut Engine)->engine_parse_constant(e: ast::ExprRef, text: ast::ExprRef) bool!BodyError {
+    let literal: ast::ExprRef = parser::strip_parens(text, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(literal).kind
+    let value: String
+    match kind {
+        ast::ExprKind.String => value = c.src.spelling(kind.bytes).clone()
+        _ => return false
+    }
+    let k: ?EngineConstantKey = try c->engine_named_constant(value)
+    if k == null {
+        return false
+    }
+    var replaced: ?ast::ExprRef = null
+    let d: ?ast::ExprRef = c.ctx.statement.defaulted
+    if d != null {
+        let b: ast::ExprKind = c.file.arena.expr(d).kind
+        match b {
+            ast::ExprKind.Binary => {
+                if parser::strip_parens(b.lhs, c.file.arena) == e {
+                    replaced = d
+                }
+            }
+            _ => panic("expected default expression")
+        }
+    }
+    if replaced == null {
+        let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+        if current == null || c.ctx.statement.value != e {
+            return false
+        }
+        let s: ast::Stmt = c.file.arena.all_statements()[usize(current.index)]
+        let wanted: bool
+        match s {
+            ast::Stmt.Local => {
+                let type_name: ?ast::Name = s.value.type_name
+                wanted = type_name != null && type_name.text(c.src) == "f64"
+            }
+            ast::Stmt.Ret => {
+                wanted = (
+                    c.engine_scope(null).signature != null && c.input.result == checked::TYPE_F64
+                )
+            }
+            _ => return false
+        }
+        if !wanted {
+            return false
+        }
+        replaced = e
+    }
+    let way: String = try c->engine_constant_way(k)
+    let message = "`${c.engine_source(e)}` is always null: `f64.parse` reads digits only, and ${way}"
+    let result: String = try c->engine_constant_text(k, false)
+    let edit = EngineEdit.of(c.file.arena.expr(replaced), own result)
+    let at: u32 = c.file.arena.expr(e).start
+    try c->engine_report_edit(at, "parse-constant", own message, own edit)
+    return true
 }
 
 struct EngineMathNamed {
