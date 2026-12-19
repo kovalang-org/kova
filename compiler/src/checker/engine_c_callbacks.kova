@@ -48,11 +48,6 @@ fn (h: ForeignHeader).engine_typedef_signature(td: c_table::Typedef) ?u32 {
     }
 }
 
-// A caller asking for an interned record cannot use a header-local index.
-pub fn (c: mut Engine)->engine_typedef_fn(_: c_table::Typedef) ?EngineFnTypeKey!BodyError {
-    return c->unported("zig:c_callbacks.zig:typedefFn")
-}
-
 // zig: c_callbacks.zig:cFunction
 pub fn (c: Engine).engine_c_function(t: checked::Type) ?EngineFnTypeKey!BodyError {
     var p: checked::Type = t
@@ -290,8 +285,15 @@ pub fn (c: mut Engine)->engine_c_callbacks_named(
 }
 
 // zig: c_callbacks.zig:taken
-pub fn (c: mut Engine)->engine_taken(_: checked::Type, _: EngineFnTypeKey) String!BodyError {
-    return c->unported("zig:c_callbacks.zig:taken")
+pub fn (c: mut Engine)->engine_taken(want: checked::Type, ft: EngineFnTypeKey) String!BodyError {
+    if (try c->engine_ours_of(ft)) != null {
+        return c.engine_tn(want)
+    }
+    let layout: ?ForeignLayout = c.input.types.record_layout(ft.record)
+    if layout == null {
+        panic("missing callback record")
+    }
+    return layout.spelling.clone()
 }
 
 // zig: c_callbacks.zig:exportedOf
@@ -410,17 +412,63 @@ pub fn (c: mut Engine)->engine_here_text(_: c_table::TypeId) String!BodyError {
 
 // zig: c_callbacks.zig:contextTaker
 pub fn (c: mut Engine)->engine_context_taker(
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Type,
-    _: bool,
-    _: mut ?u32,
+    args: ast::Run<ast::ExprRef>,
+    t: checked::Type,
+    writable: bool,
+    found: mut ?u32,
 ) ?u32!BodyError {
-    return c->unported("zig:c_callbacks.zig:contextTaker")
+    for k in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        let x: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+        let i: ?u32 = try c->engine_named_fn(x)
+        if i == null {
+            continue
+        }
+        let sig: EngineSignature = try c->engine_signature_at(i)
+        let decl: SignatureRow = try c->signature_declaration(sig)
+        if !decl.exported {
+            continue
+        }
+        if found == null {
+            found.* = i
+        }
+        for p in decl.callee.types.params {
+            if p.type.base() == t && p.writable == writable && !p.owned {
+                return i
+            }
+        }
+    }
+    return null
 }
 
 // zig: c_callbacks.zig:namedFn
-pub fn (c: mut Engine)->engine_named_fn(_: ast::ExprRef) ?u32!BodyError {
-    return c->unported("zig:c_callbacks.zig:namedFn")
+pub fn (c: mut Engine)->engine_named_fn(x: ast::ExprRef) ?u32!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    let sig: ?EngineSignature
+    match k {
+        ast::ExprKind.Name => {
+            let name: String = c.src.spelling(k.text).clone()
+            if c.engine_find_local(name) != null {
+                return null
+            }
+            sig = try c->engine_find_fn(name)
+        }
+        ast::ExprKind.PathCall => {
+            if !k.value {
+                return null
+            }
+            let m: ?u32 = c.engine_file_scope_lookup(k.module.text(c.src))
+            if m == null {
+                return null
+            }
+            sig = try c->engine_module_fn(m, k.name.text(c.src).clone())
+        }
+        _ => return null
+    }
+    if sig == null {
+        return null
+    }
+    return try c->signature_slot(sig)
 }
 
 // zig: c_callbacks.zig:typedefFor
@@ -429,28 +477,65 @@ pub fn (c: mut Engine)->engine_typedef_for(_: EngineSignature) ?String!BodyError
 }
 
 // zig: c_callbacks.zig:argsAlone
-pub fn (c: mut Engine)->engine_args_alone(_: ast::Run<ast::ExprRef>) !BodyError {
-    return c->unported("zig:c_callbacks.zig:argsAlone")
+pub fn (c: mut Engine)->engine_args_alone(args: ast::Run<ast::ExprRef>) !BodyError {
+    for k in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        match c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind {
+            ast::ExprKind.Null => {}
+            _ => try c->engine_arg_alone(arg)
+        }
+    }
 }
 
 // zig: c_callbacks.zig:called
 pub fn (c: mut Engine)->engine_called(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: checked::Type,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    at: u32,
+    name: String,
+    t: checked::Type,
+    args: ast::Run<ast::ExprRef>,
 ) ?checked::Call!BodyError {
-    return c->unported("zig:c_callbacks.zig:called")
+    try c->engine_args_alone(args)
+    try c->engine_pointer_call(e, at, name, t, args)
+    return null
 }
 
 // zig: c_callbacks.zig:pointerCall
 pub fn (c: mut Engine)->engine_pointer_call(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: checked::Type,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    at: u32,
+    f: String,
+    t: checked::Type,
+    args: ast::Run<ast::ExprRef>,
 ) !BodyError {
-    return c->unported("zig:c_callbacks.zig:pointerCall")
+    var text = "ptr::call(${f}"
+    for arg in c.file.arena.operands.get(args) {
+        text->append(", ${c.engine_source(arg)}")
+    }
+    text->append(")")
+    let message = "`${f}` is a C function pointer, `${c.engine_tn(t)}`, which jumps to an address C chose, and nothing checks where it lands: the call is written with `ptr::call`, so its line is marked as every unchecked line is"
+    let note: String = c.engine_c_call_note()
+    if t.is_optional() {
+        c->engine_report(
+            at,
+            "pointer-call",
+            own message,
+            "test it against `null` first, and call it with `ptr::call` inside: `if ${f} != null { ${text} }`${note}",
+        )
+        return
+    }
+    if c.ctx.anon || c.ctx.iter_sig != null {
+        c->engine_report(at, "pointer-call", own message, "write `${text}`${note}")
+        return
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own text,
+        import_: "std::ptr",
+        note: own note,
+        ..
+    }
+    try c->engine_report_edit(at, "pointer-call", own message, own edit)
 }

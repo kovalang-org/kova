@@ -1,4 +1,5 @@
 import std
+import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::parser
@@ -16,33 +17,69 @@ enum EngineUtf8Op implements std::Equality {
 }
 
 // zig: habits/utf8.zig:binding
-pub fn (c: mut Engine)->engine_habits_utf8_binding() FixModule!BodyError {
-    return c->unported("zig:habits/utf8.zig:binding")
+pub fn (c: Engine).engine_habits_utf8_binding() FixModule!BodyError {
+    let m: ?u32 = c.input.modules.engine_modules_find("std::utf8")
+    if m == null {
+        panic("expected the utf8 module")
+    }
+    return try c.engine_fix_module(m)
 }
 
 // zig: habits/utf8.zig:edit
 pub fn (c: mut Engine)->engine_habits_utf8_edit(
-    _: FixModule,
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: String,
-    _: String,
+    b: FixModule,
+    e: ast::ExprRef,
+    at: u32,
+    code: String,
+    msg: String,
+    text: String,
 ) !BodyError {
-    return c->unported("zig:habits/utf8.zig:edit")
+    let node: ast::Expr = c.file.arena.expr(e)
+    try c->engine_edit_span(b, node.start, node.end, at, code, msg, text)
 }
 
 // zig: habits/utf8.zig:editSpan
 pub fn (c: mut Engine)->engine_edit_span(
-    _: FixModule,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: String,
-    _: String,
-    _: String,
+    b: FixModule,
+    start: u32,
+    end: u32,
+    at: u32,
+    code: String,
+    msg: String,
+    text: String,
 ) !BodyError {
-    return c->unported("zig:habits/utf8.zig:editSpan")
+    let piece = diag::Piece{ start: start, end: end, text: text.clone(), .. }
+    let line: ?String = b.engine_import_line()
+    if line != null {
+        let swap: ?EngineHabitImportSwap = c.engine_replace_unused_import(piece, line)
+        if swap != null {
+            let fix = EngineFix{
+                text: "write `${text}` and replace `${swap.old_line}` with `${line}`",
+                edit: own swap.edit,
+                ..
+            }
+            c->engine_report_fix(at, code.clone(), msg.clone(), own fix)
+            return
+        }
+    } else {
+        var pieces = List<diag::Piece>.new()
+        pieces->push(own piece)
+        if c.engine_left_unused(mut pieces) != "" {
+            // The removal may start one newline before the import.
+            let span: [2]u32 = c.src.line_span(pieces[1].start + 1)
+            let original: String = c.src.text[usize(span[0])..<usize(span[1])]
+            let gone: String = original.trim_suffix("\n")
+            let fix = EngineFix{
+                text: "write `${text}` and remove `${gone}`",
+                edit: own pieces,
+                ..
+            }
+            c->engine_report_fix(at, code.clone(), msg.clone(), own fix)
+            return
+        }
+    }
+    let edit = EngineEdit{ start: start, end: end, text: text.clone(), import_: "std::utf8", .. }
+    try c->engine_report_edit(at, code.clone(), msg.clone(), own edit)
 }
 
 // zig: habits/utf8.zig:operation
@@ -101,18 +138,22 @@ pub fn (c: Engine).engine_habits_utf8_byte_run(t: checked::Type) bool {
 }
 
 // zig: habits/utf8.zig:isByteList
-pub fn (c: mut Engine)->engine_is_byte_list(_: checked::Type) bool!BodyError {
-    return c->unported("zig:habits/utf8.zig:isByteList")
+pub fn (c: Engine).engine_is_byte_list(t: checked::Type) bool {
+    let list: ?EngineTypesListOf = c.engine_types_list_of(t)
+    return list != null && list.item == checked::TYPE_U8
 }
 
 // zig: habits/utf8.zig:plain
-pub fn (c: mut Engine)->engine_habits_utf8_plain(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/utf8.zig:plain")
+pub fn (c: Engine).engine_habits_utf8_plain(e: ast::ExprRef) bool {
+    match c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind {
+        ast::ExprKind.BorrowMut, ast::ExprKind.Give => return false
+        _ => return true
+    }
 }
 
 // zig: habits/utf8.zig:isReplacement
-pub fn (c: mut Engine)->engine_is_replacement(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/utf8.zig:isReplacement")
+pub fn (c: Engine).engine_is_replacement(e: ast::ExprRef) bool {
+    return c.engine_string_is(e, "�")
 }
 
 // zig: habits/utf8.zig:call
@@ -136,11 +177,11 @@ pub fn (c: mut Engine)->engine_habits_utf8_call(
     let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
     let missing: String = try c->engine_shape_missing(s)
     let msg = "${missing}: UTF-8 is read and written through `std::utf8`"
-    let b: FixModule = try c->engine_habits_utf8_binding()
+    let b: FixModule = try c.engine_habits_utf8_binding()
     let n: usize = usize(a.types.count)
     let has_bytes: bool = (
         n >= 1
-        && try c->engine_habits_utf8_plain(c.file.arena.operands.get(args)[0])
+        && c.engine_habits_utf8_plain(c.file.arena.operands.get(args)[0])
         && c.engine_habits_utf8_byte_run(c.out.type_run(a.types)[0])
     )
     let bytes: String
@@ -176,8 +217,7 @@ pub fn (c: mut Engine)->engine_habits_utf8_call(
             let right: bool
             if s.name == "ToValidUTF8" {
                 right = (
-                    args.len() == 2
-                    && try c->engine_is_replacement(c.file.arena.operands.get(args)[1])
+                    args.len() == 2 && c.engine_is_replacement(c.file.arena.operands.get(args)[1])
                 )
             } else {
                 right = args.len() == 1
@@ -195,7 +235,7 @@ pub fn (c: mut Engine)->engine_habits_utf8_call(
             var i = "i"
             if (
                 args.len() == 2
-                && try c->engine_habits_utf8_plain(c.file.arena.operands.get(args)[1])
+                && c.engine_habits_utf8_plain(c.file.arena.operands.get(args)[1])
                 && c.out.type_run(a.types)[1].is_int()
             ) {
                 i = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
@@ -244,14 +284,10 @@ pub fn (c: mut Engine)->engine_habits_utf8_call(
                 out = "out"
             }
             let cp: String
-            if (
-                args.len() == 1
-                && try c->engine_habits_utf8_plain(c.file.arena.operands.get(args)[0])
-            ) {
+            if args.len() == 1 && c.engine_habits_utf8_plain(c.file.arena.operands.get(args)[0]) {
                 cp = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
             } else if (
-                args.len() == 2
-                && try c->engine_habits_utf8_plain(c.file.arena.operands.get(args)[1])
+                args.len() == 2 && c.engine_habits_utf8_plain(c.file.arena.operands.get(args)[1])
             ) {
                 cp = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
             } else {
@@ -272,7 +308,7 @@ pub fn (c: mut Engine)->engine_habits_utf8_call(
             if (
                 borrowed
                 && c.out.type_run(a.types)[0] == checked::STRING
-                && try c->engine_habits_utf8_plain(c.file.arena.operands.get(args)[1])
+                && c.engine_habits_utf8_plain(c.file.arena.operands.get(args)[1])
                 && c.out.type_run(a.types)[1] == checked::TYPE_U32
             ) {
                 try c->engine_habits_utf8_edit(b, s.node, at, "utf8-habit", msg, text)
@@ -288,39 +324,82 @@ pub fn (c: mut Engine)->engine_habits_utf8_call(
 
 // zig: habits/utf8.zig:unary
 pub fn (c: mut Engine)->engine_habits_utf8_unary(
-    _: FixModule,
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: EngineUtf8Op,
-    _: String,
-    _: bool,
+    b: FixModule,
+    e: ast::ExprRef,
+    at: u32,
+    msg: String,
+    op: EngineUtf8Op,
+    bytes: String,
+    exact: bool,
 ) !BodyError {
-    return c->unported("zig:habits/utf8.zig:unary")
+    let word: String
+    match op {
+        EngineUtf8Op.IsValid => word = "is_valid"
+        EngineUtf8Op.Count => word = "count"
+        EngineUtf8Op.ReplaceInvalid => word = "replace_invalid"
+        _ => panic("expected a unary UTF-8 operation")
+    }
+    let text = "${b.name}::${word}(${bytes})"
+    if exact {
+        return try c->engine_habits_utf8_edit(b, e, at, "utf8-habit", msg, text)
+    }
+    c->engine_report(at, "utf8-habit", msg.clone(), "write `${text}`${b.engine_hint()}")
 }
 
 // zig: habits/utf8.zig:step
 pub fn (c: mut Engine)->engine_step(
-    _: FixModule,
-    _: u32,
-    _: String,
-    _: EngineUtf8Op,
-    _: String,
-    _: String,
+    b: FixModule,
+    at: u32,
+    msg: String,
+    op: EngineUtf8Op,
+    bytes: String,
+    i: String,
 ) !BodyError {
-    return c->unported("zig:habits/utf8.zig:step")
+    let word: String
+    if op == EngineUtf8Op.GetBefore || op == EngineUtf8Op.Last {
+        word = "get_before"
+    } else {
+        word = "get"
+    }
+    let d: String = try c->engine_fresh_named("decoded")
+    let offset: String
+    match op {
+        EngineUtf8Op.First => offset = "0"
+        EngineUtf8Op.Last => offset = "${bytes}.len()"
+        _ => offset = i.clone()
+    }
+    let fix = "write `let ${d} = ${b.name}::${word}(${bytes}, ${offset})`${b.engine_hint()}; test for null before reading `${d}.code_point` and `${d}.encoded_length`"
+    c->engine_report(at, "utf8-habit", msg.clone(), own fix)
 }
 
 // zig: habits/utf8.zig:fromUtf8
 pub fn (c: mut Engine)->engine_from_utf8(
-    _: FixModule,
-    _: u32,
-    _: String,
-    _: String,
-    _: bool,
-    _: checked::Type,
+    b: FixModule,
+    at: u32,
+    msg: String,
+    bytes: String,
+    panics: bool,
+    ty: checked::Type,
 ) !BodyError {
-    return c->unported("zig:habits/utf8.zig:fromUtf8")
+    let make: String
+    if ty == checked::STRING {
+        make = "use the string directly"
+    } else {
+        let borrow: String = try c->engine_string_over_alternatives(bytes)
+        if c.engine_is_byte_list(ty) {
+            make = "write `String.from(own ${bytes})` if you own the list and can give it up; otherwise ${borrow}"
+        } else {
+            make = own borrow
+        }
+    }
+    let failure: String
+    if panics {
+        failure = "panic there, as in `panic(\"invalid UTF-8\")`"
+    } else {
+        failure = "supply the failing branch (for example, return your own error)"
+    }
+    let fix = "test `if !${b.name}::is_valid(${bytes}) {`${b.engine_hint()} and ${failure}; then ${make}"
+    c->engine_report(at, "utf8-habit", msg.clone(), own fix)
 }
 
 // zig: habits/utf8.zig:chain
@@ -363,7 +442,7 @@ pub fn (c: mut Engine)->engine_chain(e: ast::ExprRef, want: ?checked::Type) bool
                         _ => return false
                     }
                     try c->engine_arg_alone_type(chars.object)
-                    let b: FixModule = try c->engine_habits_utf8_binding()
+                    let b: FixModule = try c.engine_habits_utf8_binding()
                     let x: String = c.engine_source(chars.object)
                     try c->engine_habits_utf8_unary(
                         b,
@@ -411,15 +490,15 @@ pub fn (c: mut Engine)->engine_chain(e: ast::ExprRef, want: ?checked::Type) bool
         let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
         try c->engine_arg_alone(a)
     }
-    let b: FixModule = try c->engine_habits_utf8_binding()
+    let b: FixModule = try c.engine_habits_utf8_binding()
     let bytes: String
-    if try c->engine_habits_utf8_plain(arg) && c.engine_habits_utf8_byte_run(t) {
+    if c.engine_habits_utf8_plain(arg) && c.engine_habits_utf8_byte_run(t) {
         bytes = c.engine_source(arg)
     } else {
         bytes = "bytes"
     }
     let msg = "a UTF-8 check in Kova gives a `bool`, not a string or an error"
-    if testing && try c->engine_habits_utf8_plain(arg) && c.engine_habits_utf8_byte_run(t) {
+    if testing && c.engine_habits_utf8_plain(arg) && c.engine_habits_utf8_byte_run(t) {
         let neg: String
         if name == "is_err" {
             neg = "!"
@@ -438,7 +517,7 @@ pub fn (c: mut Engine)->engine_chain(e: ast::ExprRef, want: ?checked::Type) bool
         try c->engine_habits_utf8_unary(b, e, node.start, msg, EngineUtf8Op.IsValid, bytes, false)
     } else {
         let ty: checked::Type
-        if try c->engine_habits_utf8_plain(arg) {
+        if c.engine_habits_utf8_plain(arg) {
             ty = t
         } else {
             ty = checked::ERR
@@ -495,9 +574,9 @@ pub fn (c: mut Engine)->engine_text_codec(e: ast::ExprRef, want: ?checked::Type)
     let x: String = try c->engine_default_side(arg)
     let msg = "there is no `${made}`: a `String` holds UTF-8, and `std::utf8` reads and checks it"
     if decode {
-        let b: FixModule = try c->engine_habits_utf8_binding()
+        let b: FixModule = try c.engine_habits_utf8_binding()
         let exact: bool = (
-            try c->engine_habits_utf8_plain(arg)
+            c.engine_habits_utf8_plain(arg)
             && t != checked::STRING
             && c.engine_habits_utf8_byte_run(t)
         )
@@ -510,7 +589,7 @@ pub fn (c: mut Engine)->engine_text_codec(e: ast::ExprRef, want: ?checked::Type)
             x,
             exact,
         )
-    } else if t == checked::STRING && try c->engine_habits_utf8_plain(arg) {
+    } else if t == checked::STRING && c.engine_habits_utf8_plain(arg) {
         let whole: bool = want != null && want == c.input.types->slice(checked::TYPE_U8)
         let text: String
         if whole {
@@ -526,8 +605,47 @@ pub fn (c: mut Engine)->engine_text_codec(e: ast::ExprRef, want: ?checked::Type)
 }
 
 // zig: habits/utf8.zig:fromShape
-pub fn (c: mut Engine)->engine_from_shape(_: ast::ExprRef) ?HabitShape!BodyError {
-    return c->unported("zig:habits/utf8.zig:fromShape")
+pub fn (c: mut Engine)->engine_from_shape(e: ast::ExprRef) ?HabitShape!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let s: HabitShape
+    let n: usize
+    match call {
+        ast::ExprKind.PathCall => {
+            s = c.engine_shape_path(e, c.engine_file_scope_lookup(call.module.text(c.src)))
+            n = call.args.len()
+        }
+        ast::ExprKind.MethodCall => {
+            let dot: ?HabitShape = try c->engine_shape_dot(e)
+            if dot == null {
+                return null
+            }
+            s = own dot
+            n = call.args.len()
+        }
+        ast::ExprKind.Call => {
+            s = c.engine_shape_bare(e)
+            n = call.args.len()
+        }
+        _ => return null
+    }
+    if (
+        s.module_id != null
+        || n != 1
+        || s.name != "from_utf8"
+        || !parser::is_one_of(s.qualifier, ["", "str", "std::str", "String"])
+    ) {
+        return null
+    }
+    if (
+        s.form == HabitForm.Bare
+        && ((try c->engine_find_fn(s.name)) != null || c.engine_find_local(s.name) != null)
+    ) {
+        return null
+    }
+    if s.qualifier != "" && try c->engine_written_types_names_type(s.qualifier) {
+        return null
+    }
+    return s
 }
 
 // zig: habits/utf8.zig:method
@@ -562,10 +680,10 @@ pub fn (c: mut Engine)->engine_habits_utf8_method(
             let count: usize = call.args.len()
             let at: u32 = call.name.start
             if n == "is_utf8" && count == 0 {
-                let b: FixModule = try c->engine_habits_utf8_binding()
+                let b: FixModule = try c.engine_habits_utf8_binding()
                 try c->engine_habits_utf8_unary(b, e, at, msg, EngineUtf8Op.IsValid, x, true)
             } else if n == "char_count" && count == 0 {
-                let b: FixModule = try c->engine_habits_utf8_binding()
+                let b: FixModule = try c.engine_habits_utf8_binding()
                 try c->engine_habits_utf8_unary(b, e, at, msg, EngineUtf8Op.Count, x, true)
             } else if n == "codePointAt" && count == 1 {
                 let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
@@ -575,18 +693,15 @@ pub fn (c: mut Engine)->engine_habits_utf8_method(
                 } else {
                     i = "i"
                 }
-                let b: FixModule = try c->engine_habits_utf8_binding()
+                let b: FixModule = try c.engine_habits_utf8_binding()
                 try c->engine_step(b, at, msg, EngineUtf8Op.Get, x, i)
             } else if n == "decode" && count == 2 {
                 let first: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
                 let second: ast::ExprRef = c.file.arena.operands.get(call.args)[1]
-                if (
-                    !try c->engine_string_is(first, "utf-8")
-                    || !try c->engine_string_is(second, "replace")
-                ) {
+                if !c.engine_string_is(first, "utf-8") || !c.engine_string_is(second, "replace") {
                     return false
                 }
-                let b: FixModule = try c->engine_habits_utf8_binding()
+                let b: FixModule = try c.engine_habits_utf8_binding()
                 try c->engine_habits_utf8_unary(b, e, at, msg, EngineUtf8Op.ReplaceInvalid, x, true)
             } else if (
                 t == checked::STRING
@@ -594,7 +709,7 @@ pub fn (c: mut Engine)->engine_habits_utf8_method(
             ) {
                 if count == 1 {
                     let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
-                    if !try c->engine_string_is(arg, "utf-8") {
+                    if !c.engine_string_is(arg, "utf-8") {
                         return false
                     }
                 }
@@ -607,7 +722,7 @@ pub fn (c: mut Engine)->engine_habits_utf8_method(
                 )
             } else if count == 0 && (n == "chars" || n == "code_points" || n == "char_indices") {
                 let indices: bool = n == "char_indices"
-                let b: FixModule = try c->engine_habits_utf8_binding()
+                let b: FixModule = try c.engine_habits_utf8_binding()
                 if indices {
                     let i: checked::Text = c.out->intern("i")
                     let avoid: checked::Run<checked::Text> = c.out->add_text_run([i])
@@ -639,41 +754,91 @@ pub fn (c: mut Engine)->engine_habits_utf8_method(
 }
 
 // zig: habits/utf8.zig:stringIs
-pub fn (c: mut Engine)->engine_string_is(_: ast::ExprRef, _: String) bool!BodyError {
-    return c->unported("zig:habits/utf8.zig:stringIs")
+pub fn (c: Engine).engine_string_is(e: ast::ExprRef, text: String) bool {
+    let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind
+    match k {
+        ast::ExprKind.String => return c.src.spelling(k.bytes) == text
+        _ => return false
+    }
 }
 
 // zig: habits/utf8.zig:countFix
-pub fn (c: mut Engine)->engine_count_fix(_: String) String!BodyError {
-    return c->unported("zig:habits/utf8.zig:countFix")
+pub fn (c: Engine).engine_count_fix(text: String) String!BodyError {
+    let b: FixModule = try c.engine_habits_utf8_binding()
+    return "write `${text}.len()` for bytes or `${b.name}::count(${text})` for code points${b.engine_hint()}"
 }
 
 // zig: habits/utf8.zig:stringLoopFix
-pub fn (c: mut Engine)->engine_string_loop_fix(_: String) String!BodyError {
-    return c->unported("zig:habits/utf8.zig:stringLoopFix")
+pub fn (c: Engine).engine_string_loop_fix(text: String) String!BodyError {
+    let b: FixModule = try c.engine_habits_utf8_binding()
+    return "loop over its bytes, `for b in ${text}.bytes() {`, or its pieces, as `for line in ${text}.lines() {`, `.split(sep)` or `.words()`; for code points write `for cp in ${b.name}::code_points(${text}) {`${b.engine_hint()}"
 }
 
 // zig: habits/utf8.zig:goRangeFix
 pub fn (c: mut Engine)->engine_go_range_fix(
-    _: u32,
-    _: String,
-    _: u32,
-    _: u32,
-    _: String,
-    _: ?String,
-    _: ?String,
+    at: u32,
+    msg: String,
+    start: u32,
+    end: u32,
+    text: String,
+    position: ?String,
+    item: ?String,
 ) !BodyError {
-    return c->unported("zig:habits/utf8.zig:goRangeFix")
+    let b: FixModule = try c.engine_habits_utf8_binding()
+    let name: String = item.clone() ?? "_"
+    if position == null {
+        return try c->engine_edit_span(
+            b,
+            start,
+            end,
+            at,
+            "not-iterable",
+            msg,
+            "for ${name} in ${b.name}::code_points(${text})",
+        )
+    }
+    let i: checked::Text = c.out->intern(position)
+    let r: checked::Text = c.out->intern(name)
+    let avoid: checked::Run<checked::Text> = c.out->add_text_run([i, r])
+    let next: String = try c->engine_fresh_avoiding("next", avoid)
+    let n: checked::Text = c.out->intern(next)
+    let also: checked::Run<checked::Text> = c.out->add_text_run([i, r, n])
+    let u: String = try c->engine_fresh_avoiding("u", also)
+    let read: String
+    if item != null {
+        read = ", and `${u}.code_point` for `${item}`"
+    } else {
+        read = ""
+    }
+    let fix = "for the byte offset each code point starts at, `${position}`, write `var ${next}: usize = 0` and `for let ${u} = ${b.name}::get(${text}, ${next}) {`, whose body starts `let ${position} = ${next}` and `${next} += ${u}.encoded_length`${read}${b.engine_hint()}"
+    c->engine_report(at, "not-iterable", msg.clone(), own fix)
 }
 
 // zig: habits/utf8.zig:iteratorValue
 pub fn (c: mut Engine)->engine_habits_utf8_iterator_value(
-    _: u32,
-    _: EngineSignature,
-    _: String,
-    _: ast::Run<ast::ExprRef>,
+    at: u32,
+    sig: EngineSignature,
+    text: String,
+    args: ast::Run<ast::ExprRef>,
 ) !BodyError {
-    return c->unported("zig:habits/utf8.zig:iteratorValue")
+    let item: String = try c->engine_fresh_named("cp")
+    let b: FixModule = try c.engine_habits_utf8_binding()
+    let bytes: String
+    let loop_call: String
+    if args.len() == 1 {
+        bytes = c.engine_source(c.file.arena.operands.get(args)[0])
+        loop_call = text.clone()
+    } else {
+        bytes = "bytes"
+        loop_call = "${b.name}::code_points(bytes)"
+    }
+    let name: String = try c->engine_named(sig)
+    c->engine_report(
+        at,
+        "form-value",
+        "`${name}` is an iterator, not a value to keep or pass",
+        "write `for ${item} in ${loop_call} {`; to count code points, write `${b.name}::count(${bytes})`",
+    )
 }
 
 // zig: habits/utf8.zig:indexTest
@@ -687,7 +852,7 @@ pub fn (c: mut Engine)->engine_habits_utf8_index_test(
     let call: ast::ExprKind = c.file.arena.expr(t.call).kind
     match call {
         ast::ExprKind.PathCall => {
-            let b: FixModule = try c->engine_habits_utf8_binding()
+            let b: FixModule = try c.engine_habits_utf8_binding()
             let neg: String
             if t.holds {
                 neg = "!"
@@ -769,7 +934,7 @@ pub fn (c: mut Engine)->engine_habits_utf8_constant(
     ) {
         return false
     }
-    let b: FixModule = try c->engine_habits_utf8_binding()
+    let b: FixModule = try c.engine_habits_utf8_binding()
     let at: u32 = c.file.arena.expr(e).start
     try c->engine_habits_utf8_edit(
         b,

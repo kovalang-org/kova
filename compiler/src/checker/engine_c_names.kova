@@ -207,9 +207,13 @@ pub fn (c: mut Engine)->engine_c_names_value(
         }
         let typedef: c_table::Typedef = typedef_header.table.typedefs()[usize(td)].value
         let c_type: String = typedef_header.text(typedef.c_type)
-        let ft: ?EngineFnTypeKey = try c->engine_typedef_fn(typedef)
+        let ft: ?u32 = typedef_header.engine_typedef_signature(typedef)
         if ft != null {
-            let inner: checked::Type = try c->engine_c_typedef_fn_type(h, ft)
+            let src: SourceRef = c.input.source_ref
+            let inner: checked::Type = try c->engine_fn_type(
+                EngineHeaderFnType.of(typedef_header, ft),
+                src,
+            )
             let p: checked::Type = (try c->engine_c_pointer(inner)).optional()
             try c->engine_c_use_name(h, name, true)
             var wrong_count: bool = args.len() != 1
@@ -298,16 +302,6 @@ fn ForeignHeader.bound(h: ?ForeignHeader) ForeignHeader in h {
     return h
 }
 
-// The callback type is interned in this body's type job, under the header's identity.
-fn (c: mut Engine)->engine_c_typedef_fn_type(_: u32, _: EngineFnTypeKey) checked::Type!BodyError {
-    return c->unported("zig:c_callbacks.zig:fnType")
-}
-
-// Native signatures and header numbers are not checked module references.
-fn (c: mut Engine)->engine_c_native_type(_: u32, _: u32) checked::Type!BodyError {
-    return c->unported("zig:c_callbacks.zig:fnType")
-}
-
 fn (c: mut Engine)->engine_c_imported_entry(
     _: u32,
     _: String,
@@ -342,7 +336,11 @@ pub fn (c: mut Engine)->engine_function_value(
         return c->engine_err_expr()
     }
     let signature: u32 = ForeignHeader.bound(c.input.c).table.functions()[usize(f)].value.signature
-    let record: checked::Type = try c->engine_c_native_type(h, signature)
+    let src: SourceRef = c.input.source_ref
+    let record: checked::Type = try c->engine_fn_type(
+        EngineHeaderFnType{ header: h, signature: signature },
+        src,
+    )
     let native = EngineFnTypeKey{ record: record }
     let bare: checked::Type = try c->engine_c_pointer(record)
     let ty: checked::Type
@@ -351,7 +349,7 @@ pub fn (c: mut Engine)->engine_function_value(
     } else {
         ty = bare.optional()
     }
-    let symbol: String = try c->engine_extern_name(h, name)
+    let symbol: String = ForeignHeader.bound(c.input.c).engine_extern_name(name)
     if want != null {
         let ft: ?EngineFnTypeKey = try c.engine_c_function(want)
         if ft != null {
@@ -505,11 +503,6 @@ pub fn (c: mut Engine)->engine_c_names_stmt(e: ast::ExprRef) ?checked::Stmt!Body
     return null
 }
 
-// A native declaration's signature precedes the interned callback type.
-fn (c: mut Engine)->engine_native_export_header(_: u32, _: String) String!BodyError {
-    return c->unported("zig:c_callbacks.zig:exportHeader")
-}
-
 fn (c: mut Engine)->engine_c_use_name(_: u32, _: String, _: bool) !BodyError {
     return c->unported("zig:types.zig:useCName")
 }
@@ -531,7 +524,13 @@ pub fn (c: mut Engine)->engine_io_export(at: ast::Name, name: String, f: ?u32) b
             let signature: u32 = (
                 ForeignHeader.bound(c.input.c).table.functions()[usize(f)].value.signature
             )
-            let header: String = try c->engine_native_export_header(signature, without_io)
+            let header: String = try c->engine_export_header(
+                EngineCallbackSignature.Native{
+                    key: EngineHeaderFnType.of(ForeignHeader.bound(c.input.c), signature),
+                },
+                without_io,
+                null,
+            )
             c->engine_report(
                 at.start,
                 "c-callback",
@@ -633,7 +632,7 @@ pub fn (c: mut Engine)->engine_call_of(
     }
     try c->engine_c_use_name(h, name, true)
     c->engine_foreign_call(node.start, name)
-    let symbol: String = try c->engine_extern_name(h, name)
+    let symbol: String = ForeignHeader.bound(c.input.c).engine_extern_name(name)
     let text: checked::Text = c.out->intern(symbol)
     return c->engine_new(ret, checked::ExprKind.ForeignCall{ name: text, args: values })
 }
@@ -671,8 +670,8 @@ fn (c: Engine).engine_declared(name: String, f: u32) String {
 }
 
 // zig: c_names.zig:externName
-pub fn (c: mut Engine)->engine_extern_name(_: u32, _: String) String!BodyError {
-    return c->unported("zig:c_names.zig:externName")
+fn (h: ForeignHeader).engine_extern_name(name: String) String {
+    return c_table::SymbolRole.Call.internal_symbol([h.prefix.clone(), name.clone()])
 }
 
 // zig: c_names.zig:callable
@@ -743,7 +742,13 @@ pub fn (c: mut Engine)->engine_callable(
                 let to: ?checked::Type
                 match inner {
                     c_table::Ctype.Void => to = null
-                    c_table::Ctype.Function => to = try c->engine_c_native_type(h, inner.signature)
+                    c_table::Ctype.Function => {
+                        let src: SourceRef = c.input.source_ref
+                        to = try c->engine_fn_type(
+                            EngineHeaderFnType{ header: h, signature: inner.signature },
+                            src,
+                        )
+                    }
                     c_table::Ctype.Pointer => {
                         to = try c->engine_pointer_here(h, inner.to)
                         if to == null {
@@ -1582,7 +1587,13 @@ pub fn (c: mut Engine)->engine_pointer_here(h: u32, id: c_table::TypeId) ?checke
     let to: ?checked::Type
     match ct {
         c_table::Ctype.Void => to = checked::VOID
-        c_table::Ctype.Function => to = try c->engine_c_native_type(h, ct.signature)
+        c_table::Ctype.Function => {
+            let src: SourceRef = c.input.source_ref
+            to = try c->engine_fn_type(
+                EngineHeaderFnType{ header: h, signature: ct.signature },
+                src,
+            )
+        }
         c_table::Ctype.Record => {
             let spelling: String = header.text(ct.name)
             to = try c->engine_record_type(h, spelling)
@@ -1598,14 +1609,93 @@ pub fn (c: mut Engine)->engine_pointer_here(h: u32, id: c_table::TypeId) ?checke
 
 // zig: c_names.zig:inExport
 pub fn (c: mut Engine)->engine_in_export(
-    _: u32,
-    _: String,
-    _: checked::Type,
-    _: String,
-    _: String,
-    _: bool,
+    at: u32,
+    name: String,
+    t: checked::Type,
+    what: String,
+    header: String,
+    field: bool,
 ) !BodyError {
-    return c->unported("zig:c_names.zig:inExport")
+    let message = "${what}, a name of this package's `c.h`, which ${header} can't include: the header is one file for every target"
+    if t.named_index() != null {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "c-in-export",
+            own message,
+            "declare an `export struct` of the fields C's callers need, and copy them from the `${name}`",
+        )
+        return
+    }
+    if !t.is_number() {
+        let ft: ?EngineFnTypeKey = try c.engine_c_function(t)
+        if ft != null {
+            if field {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "c-in-export",
+                    own message,
+                    "an `export struct` holds no function pointer yet: keep the struct C reads to numbers, and take the callback as a parameter of an `export fn`, of an `export fn` type",
+                )
+                return
+            }
+            let model: target::CdataModel = c.input.types.build_for.c_data_model()
+            let written: ?String = try c->engine_written_for(ft, model)
+            let layout: ?ForeignLayout = c.input.types.record_layout(ft.record)
+            if layout == null {
+                panic("missing callback record")
+            }
+            let spelling: String = layout.spelling.clone()
+            if written == null {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "c-in-export",
+                    own message,
+                    "an `export fn` type has no form yet for `${name}`, `${spelling}`: keep the pointer inside the package, set by an `export fn` C passes it to in a form it has",
+                )
+                return
+            }
+            let edit = diag::Piece{
+                start: at,
+                end: at + u32(name.len()),
+                text: written.clone(),
+                ..
+            }
+            c.diags->add_edit(
+                c.src,
+                at,
+                "c-in-export",
+                own message,
+                "`${name}` is `${spelling}`: write the `export fn` type of that signature, `${written}`, which the header writes out",
+                List<diag::Piece>.from([own edit]),
+            )
+            return
+        }
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "c-in-export",
+            own message,
+            "keep the C pointer inside the package: hold it in a struct of the package's, which the header shows as a handle",
+        )
+        return
+    }
+    let word: String = SPELLINGS[usize(t.word())]
+    let edit = diag::Piece{ start: at, end: at + u32(name.len()), text: word.clone(), .. }
+    c.diags->add_edit(
+        c.src,
+        at,
+        "c-in-export",
+        own message,
+        "`${name}` is `${word}` on this target: write `${word}`",
+        List<diag::Piece>.from([own edit]),
+    )
 }
 
 // zig: c_names.zig:externType

@@ -67,14 +67,42 @@ fn (s: HabitShape).engine_habit_operands(arena: ast::Arena) ast::Run<ast::ExprRe
     }
 }
 
-// Remove once engine_pointers.kova no longer calls this adapter.
-pub fn (c: mut Engine)->engine_shape_path(e: ast::ExprRef, module_id: ?u32) HabitShape!BodyError {
-    let written: ast::ExprKind = c.file.arena.expr(e).kind
-    var shape: HabitShape = HabitShape.path(c.src, written, e)
-    shape.module_id = module_id
-    // Keep the caller's mutable signature without changing checker state.
-    c.ctx.type_hint = c.ctx.type_hint
-    return shape
+// zig: habits.zig:Shape.bare
+fn (c: Engine).engine_shape_bare(e: ast::ExprRef) HabitShape {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.Call => {
+            return HabitShape{
+                form: HabitForm.Bare,
+                name: call.callee.text(c.src).clone(),
+                node: e,
+                at: call.callee.start,
+                name_at: call.callee.start,
+                ..
+            }
+        }
+        _ => panic("expected a bare call")
+    }
+}
+
+// zig: habits.zig:Shape.path
+fn (c: Engine).engine_shape_path(e: ast::ExprRef, module_id: ?u32) HabitShape {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.PathCall => {
+            return HabitShape{
+                form: HabitForm.Path,
+                qualifier: call.module.text(c.src).clone(),
+                name: call.name.text(c.src).clone(),
+                node: e,
+                at: call.module.start,
+                name_at: call.name.start,
+                module_id: module_id,
+                ..
+            }
+        }
+        _ => panic("expected a path call")
+    }
 }
 
 // zig: habits.zig:Shape.what
@@ -305,9 +333,18 @@ fn (c: mut Engine)->engine_call_handler(handler: String, s: HabitShape) bool!Bod
         "strings.ascii_call" => {
             return try c->engine_ascii_call(s, s.engine_habit_operands(c.file.arena))
         }
-        "formats.format_call" => return try c->engine_habits_formats_format_call(s)
-        "formats.zig_format" => return try c->engine_zig_format(s)
-        "formats.text_call" => return try c->engine_text_call(s)
+        "formats.format_call" => {
+            return try c->engine_habits_formats_format_call(
+                s,
+                s.engine_habit_operands(c.file.arena),
+            )
+        }
+        "formats.zig_format" => {
+            return try c->engine_zig_format(s, s.engine_habit_operands(c.file.arena))
+        }
+        "formats.text_call" => {
+            return try c->engine_text_call(s, s.engine_habit_operands(c.file.arena))
+        }
         "paths.path_call" => return try c->engine_path_call(s)
         "paths.path_type" => return try c->engine_habits_paths_path_type(s)
         "paths.walk_call" => {
@@ -785,18 +822,58 @@ pub fn (c: mut Engine)->engine_habits_args(a: EngineHabitArgs) bool!BodyError {
 }
 
 // zig: habits.zig:iteratorRow
-pub fn (c: mut Engine)->engine_iterator_row(_: EngineSignature) ?EngineIteratorRowKey!BodyError {
-    return c->unported("zig:habits.zig:iteratorRow")
+fn (c: mut Engine)->engine_iterator_row(sig: EngineSignature) ?EngineIteratorRowKey!BodyError {
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        if !c.src.in_std {
+            return null
+        }
+        let decl: ast::Decl = c.file.decls[c.decl]
+        match decl {
+            ast::Decl.Func => {
+                if (
+                    decl.value.owner == null
+                    && c.src.module == "std::utf8"
+                    && decl.value.name.text(c.src) == "code_points"
+                ) {
+                    return EngineIteratorRowKey.CodePoints
+                }
+            }
+            _ => return BodyError.WrongDeclaration
+        }
+        return null
+    }
+    let src: SourceRef = callee.access.src
+    if !c.engine_source_in_std(src) || callee.owner != null {
+        return null
+    }
+    let module: ?String = c.engine_source_module(src)
+    if module == null {
+        return c->unported("zig:habits.zig:iteratorRow")
+    }
+    if module == "std::utf8" && callee.short == "code_points" {
+        return EngineIteratorRowKey.CodePoints
+    }
+    return null
 }
 
 // zig: habits.zig:iteratorValue
 pub fn (c: mut Engine)->engine_iterator_value(
-    _: u32,
-    _: EngineSignature,
-    _: String,
-    _: ast::Run<ast::ExprRef>,
+    at: u32,
+    sig: EngineSignature,
+    text: String,
+    args: ast::Run<ast::ExprRef>,
 ) bool!BodyError {
-    return c->unported("zig:habits.zig:iteratorValue")
+    let row: ?EngineIteratorRowKey = try c->engine_iterator_row(sig)
+    if row == null {
+        return false
+    }
+    match row {
+        EngineIteratorRowKey.CodePoints => {
+            try c->engine_habits_utf8_iterator_value(at, sig, text, args)
+        }
+    }
+    return true
 }
 
 // zig: habits.zig:isOneOfLoose
@@ -810,6 +887,6 @@ pub fn engine_is_one_of_loose(name: String, words: []String) bool {
 }
 
 // IteratorRow
-struct EngineIteratorRowKey {
-    index: u32,
+enum EngineIteratorRowKey {
+    CodePoints,
 }

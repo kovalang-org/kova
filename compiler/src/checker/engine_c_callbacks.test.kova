@@ -66,3 +66,34 @@ test "dependency export recipes are visible to the callback reader" (io: std::Io
     testing::expect(recipe != null && !recipe.header && recipe.params.count == 1)
     testing::expect(c.engine_exported_of(0) == null)
 }
+
+test "calling an optional C pointer diagnoses the call, not its untyped null" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "fn g() { f((null)) }\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let stmt: ast::Stmt = c.file.arena.all_statements()[0]
+    match stmt {
+        ast::Stmt.Expr => {
+            let call: ast::ExprKind = c.file.arena.expr(stmt.value).kind
+            match call {
+                ast::ExprKind.Call => {
+                    c.input.types->append(
+                        TypeRow{ name: "Host", src: SourceRef.File{ index: 0 }, .. },
+                    )
+                    let t: checked::Type = c.input.types->pointer(checked::VOID).optional()
+                    let e: ast::ExprRef = stmt.value
+                    let at: u32 = call.callee.start
+                    let args: ast::Run<ast::ExprRef> = call.args
+                    let result: ?checked::Call = try c->engine_called(e, at, "f", t, args)
+                    testing::expect(result == null)
+                }
+                _ => panic("expected call")
+            }
+        }
+        _ => panic("expected expression")
+    }
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "pointer-call")
+    testing::expect(c.diags.items[0].edit.len() == 0)
+    let fix: ?String = c.diags.items[0].fix
+    testing::expect(fix != null && fix.contains("`if f != null { ptr::call(f, (null)) }`"))
+}
