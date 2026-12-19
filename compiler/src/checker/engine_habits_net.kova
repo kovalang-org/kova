@@ -4,6 +4,10 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::parser
 
+const HTTP_ENCODE_PAIRS_FIX: String = "for a query, build `http::Params` and write `request->set_query(params)`; for a form body write `http::ClientRequest.form(method, url, params)`; for one path segment write `http::percent_encode(text)`"
+const HTTP_ADD_COOKIE_FIX: String = "write `answer.headers->add_cookie(http::Cookie{ name: \"id\", value: value, .. })` before returning the answer"
+const HTTP_REDIRECT_FIX: String = "write `client.send_following_redirects(request, io.within(5s))` to follow up to 10 redirects; to approve each hop yourself, use `send` and read `response.headers.first(\"location\")`"
+
 // zig: habits/net.zig:netCall
 pub fn (c: mut Engine)->engine_net_call(
     s: HabitShape,
@@ -67,8 +71,11 @@ pub fn (c: mut Engine)->engine_is_failure_habit(name: String) bool!BodyError {
 }
 
 // zig: habits/net.zig:isPeerHabit
-pub fn (c: mut Engine)->engine_is_peer_habit(_: String) bool!BodyError {
-    return c->unported("zig:habits/net.zig:isPeerHabit")
+pub fn engine_is_peer_habit(name: String) bool {
+    return parser::is_one_of(
+        name,
+        ["serve", "mock", "stub", "route", "respond", "listen", "fake_server", "add_server"],
+    )
 }
 
 // zig: habits/net.zig:NetHabit.of
@@ -150,8 +157,13 @@ pub fn (c: mut Engine)->engine_net_habit(at: u32, what: String, kind: ?EngineNet
 }
 
 // zig: habits/net.zig:httpMethodOf
-pub fn (c: mut Engine)->engine_http_method_of(_: String) ?String!BodyError {
-    return c->unported("zig:habits/net.zig:httpMethodOf")
+fn engine_http_method_of(name: String) ?String {
+    for word in ["Get", "Head", "Post", "Put", "Delete", "Patch", "Options"] {
+        if ascii::equal_ignore_case(name, word) {
+            return word.clone()
+        }
+    }
+    return null
 }
 
 // zig: habits/net.zig:httpShapeFix
@@ -206,11 +218,46 @@ pub fn (c: mut Engine)->engine_open_stream() ?String!BodyError {
 
 // zig: habits/net.zig:requestFor
 pub fn (c: mut Engine)->engine_request_for(
-    _: String,
-    _: checked::Run<checked::Text>,
-    _: checked::Run<checked::Type>,
+    name: String,
+    args: checked::Run<checked::Text>,
+    types: checked::Run<checked::Type>,
 ) String!BodyError {
-    return c->unported("zig:habits/net.zig:requestFor")
+    if (
+        types.count > 0 && try c.engine_is_std_type(c.out.type_run(types)[0], "http::ClientRequest")
+    ) {
+        return String.over(c.out.text(c.out.text_run(args)[0])).clone()
+    }
+    let found: ?String = engine_http_method_of(name)
+    let verb: String
+    if found == null {
+        verb = "Get"
+    } else {
+        verb = found
+    }
+    let url: String
+    if args.count > 0 {
+        url = String.over(c.out.text(c.out.text_run(args)[0])).clone()
+    } else {
+        url = "url"
+    }
+    let owned: String
+    if url.ends_with(")") || url.starts_with("\"") {
+        owned = url
+    } else {
+        let copy: ?String = try c->engine_copy_of(url, checked::STRING)
+        if copy == null {
+            panic("a string can be copied")
+        }
+        owned = copy.clone()
+    }
+    if args.count > 2 && engine_http_method_of(name) != null && verb != "Get" {
+        let body: String = String.over(c.out.text(c.out.text_run(args)[1]))
+        if types.count > 1 && c.out.type_run(types)[1] == checked::STRING {
+            return "http::ClientRequest.bytes(http::Method.${verb}, ${owned}, \"application/json\", ${body})"
+        }
+        return "http::ClientRequest.json(http::Method.${verb}, ${owned}, ${body})"
+    }
+    return "http::ClientRequest.new(http::Method.${verb}, ${owned})"
 }
 
 // zig: habits/net.zig:httpFieldHabit
@@ -220,7 +267,7 @@ pub fn (c: mut Engine)->engine_http_field_habit(
     name: ast::Name,
 ) bool!BodyError {
     let info: TypeRow = c.input.types.row(s)
-    if !info.src.in_std() {
+    if !c.engine_source_in_std(info.src) {
         return false
     }
     let word: String = name.text(c.src).clone()
@@ -305,7 +352,7 @@ pub fn (c: mut Engine)->engine_http_field_habit(
             name.start,
             "unknown-field",
             "`${named}` has no `${word}`: `send` follows no redirect: a 3xx is a response, so no redirect is followed where a reader of the call can't see it",
-            "write `client.send_following_redirects(request, io.within(5s))` to follow up to 10 redirects; to approve each hop yourself, use `send` and read `response.headers.first(\"location\")`",
+            HTTP_REDIRECT_FIX,
         )
         return true
     }
@@ -407,13 +454,573 @@ pub fn (c: mut Engine)->engine_cookie_field(ty: checked::Type, name: ast::Name) 
 }
 
 // zig: habits/net.zig:httpMethodHabit
-pub fn (c: mut Engine)->engine_http_method_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/net.zig:httpMethodHabit")
+pub fn (c: mut Engine)->engine_http_method_habit(m: EngineHabitMethod) bool!BodyError {
+    let at: u32 = m.name.start
+    let name: String = m.name.text(c.src).clone()
+    let args: ast::Run<ast::ExprRef> = m.args
+    let on_type: bool = m.on_type
+    let info: TypeRow = c.input.types.row(m.s)
+    if !c.engine_source_in_std(info.src) {
+        return false
+    }
+    let typ: String = info.name.clone()
+    let x: String = c.engine_source(m.object)
+    let e: ast::Expr = c.file.arena.expr(m.e)
+    let headers: bool = typ == "http::Headers"
+    let answer: bool = typ == "http::Response"
+    if !on_type && (headers || answer) && parser::eql_loose(name, "setcookie") {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let message = "`add_cookie` appends one Set-Cookie line to the answer's headers"
+        if (
+            a.types.count == 1
+            && try c.engine_is_std_type(c.out.type_run(a.types)[0], "http::Cookie")
+        ) {
+            let field: String
+            if headers {
+                field = ""
+            } else {
+                field = ".headers"
+            }
+            let first: String = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+            try c->engine_report_edit(
+                at,
+                "unknown-function",
+                own message,
+                c.engine_method_edit(m, "${x}${field}->add_cookie(${first})"),
+            )
+        } else {
+            c->engine_report(at, "unknown-function", own message, HTTP_ADD_COOKIE_FIX)
+        }
+        return true
+    }
+    if !on_type && typ == "http::Request" && parser::is_one_of(name, ["Cookie", "get_cookie"]) {
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+        let message = "read the first cookie with the given name with `cookie`"
+        if args.len() == 1 {
+            let first: String = c.engine_source(c.file.arena.operands.get(args)[0])
+            try c->engine_report_edit(
+                at,
+                "unknown-function",
+                own message,
+                c.engine_method_edit(m, "${x}.cookie(${first})"),
+            )
+        } else {
+            c->engine_report(at, "unknown-function", own message, "write `req.cookie(name)`")
+        }
+        return true
+    }
+    if !on_type && typ.starts_with("http::Routes<") {
+        if parser::is_one_of(name, ["after_each", "middleware", "use", "guard", "before_each"]) {
+            for i in 0..<args.len() {
+                try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+            }
+            let named: String = c.engine_named_type_info(c.input.types.row(m.s))
+            let message = "`${named}` has no `${name}`: recording an exchange is a server's job, and a route's handler checks who may do its work"
+            let fix: String
+            if name == "after_each" {
+                fix = "pass a declared function `fn record(e: http::Exchange, app: App, io: std::Io)` to `http::serve`, before `io`; it sees responses with no matching route too"
+            } else {
+                fix = "write the check at the start of the handler, and have the protected operation take the `User` the check gives it; pass an exchange recorder to `http::serve` if the job is reporting"
+            }
+            c->engine_report(at, "unknown-function", own message, own fix)
+            return true
+        }
+        let parsed: ?String = engine_http_method_of(name)
+        if (
+            parsed == null
+            && !parser::is_one_of(
+                name,
+                [
+                    "handle",
+                    "handle_func",
+                    "HandleFunc",
+                    "Handle",
+                    "route",
+                    "any",
+                    "all",
+                    "on",
+                    "map",
+                ],
+            )
+        ) {
+            return false
+        }
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        // The pattern and the handler as written, where the call has both.
+        let rest: String
+        if a.texts.count == 2 {
+            let first: String = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+            let second: String = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
+            rest = "${first}, ${second}"
+        } else {
+            rest = "pattern, handler"
+        }
+        let named: String = c.engine_named_type_info(c.input.types.row(m.s))
+        let message = "`${named}` has no function `${name}`: a route is added with `add`, the method an `http::Method`, the one `req.method` holds, so a wrong one doesn't compile"
+        let verb: String
+        if parsed == null {
+            verb = "Get"
+        } else {
+            verb = parsed
+        }
+        let code = "${x}->add(http::Method.${verb}, ${rest})"
+        let note: String
+        if parsed == null {
+            note = ", once for each method the route answers"
+        } else {
+            note = ""
+        }
+        let fix: EngineFix
+        if a.texts.count == 2 {
+            fix = try c->fix_of(
+                EngineEdit{
+                    start: e.start,
+                    end: e.end,
+                    text: own code,
+                    import_: "std::http",
+                    note: own note,
+                    ..
+                },
+            )
+        } else {
+            fix = EngineFix{ text: "write `${code}`${note}", .. }
+        }
+        c->engine_report_fix(at, "unknown-function", own message, own fix)
+        return true
+    }
+    if (
+        !on_type
+        && typ == "http::Client"
+        && parser::is_one_of(name, ["follow_redirects", "allow_redirects", "CheckRedirect"])
+    ) {
+        try c->engine_calls_args_alone(args)
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`http::Client` has no function `${name}`: following redirects is a choice at the send, not a client setting",
+            HTTP_REDIRECT_FIX,
+        )
+        return true
+    }
+    // Another client's call per method, `client.get(url)`, or `fetch`: one `send`.
+    if (
+        !on_type
+        && typ == "http::Client"
+        && (
+            engine_http_method_of(name) != null
+            || parser::is_one_of(name, ["fetch", "request", "do", "Do", "execute", "call"])
+        )
+    ) {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let request: String = try c->engine_request_for(name, a.texts, a.types)
+        try c->engine_report_edit(
+            at,
+            "unknown-function",
+            "`http::Client` has no function `${name}`: every request is an `http::ClientRequest`, its method an `http::Method`, sent by `send`, which returns at the response's head",
+            EngineEdit{
+                start: e.start,
+                end: e.end,
+                text: "${x}.send(${request}, io.within(5s))",
+                import_: "std::http",
+                io: true,
+                ..
+            },
+        )
+        return true
+    }
+    if !on_type && typ == "http::ClientRequest" && name == "query" {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let params: String
+        if (
+            a.texts.count == 1
+            && try c.engine_is_std_type(c.out.type_run(a.types)[0], "http::Params")
+        ) {
+            params = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+        } else {
+            params = "params"
+        }
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`http::ClientRequest` has no function `query`: `set_query` replaces the query without changing a fragment",
+            "on a `var` request, write `${x}->set_query(${params})` with the pairs in `http::Params`",
+        )
+        return true
+    }
+    if !on_type && typ == "http::Params" && parser::is_one_of(name, ["encode", "urlencode"]) {
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`http::Params` has no function `${name}`: the query or form is encoded by the request",
+            HTTP_ENCODE_PAIRS_FIX,
+        )
+        return true
+    }
+    let body: bool = typ == "http::Body"
+    let response: bool = typ == "http::ClientResponse"
+    if (
+        !on_type
+        && (body || response)
+        && (name == "read_first" || (response && name == "read_up_to"))
+    ) {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let n: String
+        if a.texts.count > 0 {
+            n = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+        } else {
+            n = "n"
+        }
+        let capability: String
+        if a.texts.count > 1 {
+            capability = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
+        } else {
+            capability = "io_request"
+        }
+        let field: String
+        if response {
+            field = ".body"
+        } else {
+            field = ""
+        }
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`${typ}` has no function `${name}`: `http::Body.read_up_to` reads at most the requested number of bytes and leaves the rest unread",
+            "write `try ${x}${field}->read_up_to(${n}, ${capability})` (a response body needs an `io` with a time limit)",
+        )
+        return true
+    }
+    if on_type && typ == "http::ClientRequest" && parser::is_one_of(name, ["empty", "get", "of"]) {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let rest: String
+        if a.texts.count == 2 {
+            let first: String = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+            let second: String = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
+            rest = "${first}, ${second}"
+        } else {
+            rest = "method, url"
+        }
+        let message = "`http::ClientRequest` has no function `${name}`: a request with no body is made by `new`, and one with a body by `text`, `json`, `bytes` or `form`"
+        let code = "http::ClientRequest.new(${rest})"
+        var edit: EngineEdit = c.engine_method_edit(m, code)
+        edit.import_ = "std::http"
+        let fix: EngineFix
+        if a.texts.count == 2 {
+            fix = try c->fix_of(own edit)
+        } else {
+            fix = EngineFix{ text: "write `${code}`", .. }
+        }
+        c->engine_report_fix(at, "unknown-function", own message, own fix)
+        return true
+    }
+    // The server's request on the client's side, as Go's `http.NewRequest`.
+    if (
+        on_type
+        && typ == "http::Request"
+        && parser::is_one_of(name, ["new", "get", "post", "empty", "text", "json"])
+    ) {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let rest: String
+        if a.texts.count == 2 {
+            let first: String = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+            let second: String = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
+            rest = "${first}, ${second}"
+        } else {
+            rest = "http::Method.Get, url"
+        }
+        let message = "`http::Request` has no function `${name}`: it is the request a server's handler is given, and only `std` makes one; a request a program sends is an `http::ClientRequest`"
+        let note = ", or `text`, `json`, `bytes` or `form` for one with a body"
+        let code = "http::ClientRequest.new(${rest})"
+        let fix: EngineFix
+        if a.texts.count == 2 {
+            fix = try c->fix_of(
+                EngineEdit{
+                    start: e.start,
+                    end: e.end,
+                    text: own code,
+                    import_: "std::http",
+                    note: own note,
+                    ..
+                },
+            )
+        } else {
+            fix = EngineFix{ text: "write `${code}`${note}", .. }
+        }
+        c->engine_report_fix(at, "unknown-function", own message, own fix)
+        return true
+    }
+    if !on_type && headers {
+        if parser::is_one_of(name, ["get", "Get"]) {
+            for i in 0..<args.len() {
+                try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+            }
+            let message = "`http::Headers` has no function `${name}`: a name may have several lines; `first` reads the first, and `values` visits them all"
+            if args.len() == 1 {
+                let first: String = c.engine_source(c.file.arena.operands.get(args)[0])
+                try c->engine_report_edit(
+                    at,
+                    "unknown-function",
+                    own message,
+                    c.engine_method_edit(m, "${x}.first(${first})"),
+                )
+            } else {
+                c->engine_report(at, "unknown-function", own message, "write `headers.first(name)`")
+            }
+            return true
+        }
+        if name == "Set" {
+            for i in 0..<args.len() {
+                try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+            }
+            let message = "`http::Headers` has no function `Set`: `put` replaces every line of the name"
+            if args.len() == 2 {
+                let first: String = c.engine_source(c.file.arena.operands.get(args)[0])
+                let second: String = c.engine_source(c.file.arena.operands.get(args)[1])
+                try c->engine_report_edit(
+                    at,
+                    "unknown-function",
+                    own message,
+                    c.engine_method_edit(m, "${x}->put(${first}, ${second})"),
+                )
+            } else {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    own message,
+                    "write `headers->put(name, value)`",
+                )
+            }
+            return true
+        }
+    }
+    if (
+        !on_type
+        && parser::is_one_of(
+            typ,
+            ["http::Request", "http::Response", "http::ClientRequest", "http::ClientResponse"],
+        )
+        && parser::is_one_of(name, ["Header", "headers"])
+        && args.len() == 0
+    ) {
+        c->engine_report_fix(
+            at,
+            "unknown-function",
+            "`${typ}` has no function `${name}`: its headers are a field, not a call",
+            try c->fix_of(
+                EngineEdit{
+                    start: e.start,
+                    end: e.end,
+                    text: "${x}.headers",
+                    note: "; to set a header on an answer, write `answer.headers->put(name, value)` before returning it",
+                    ..
+                },
+            ),
+        )
+        return true
+    }
+    if !on_type && typ == "http::Response" && name == "with_header" {
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+        let key: String
+        if args.len() == 2 {
+            key = c.engine_source(c.file.arena.operands.get(args)[0])
+        } else {
+            key = "name"
+        }
+        let val: String
+        if args.len() == 2 {
+            val = c.engine_source(c.file.arena.operands.get(args)[1])
+        } else {
+            val = "value"
+        }
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`http::Response` has no function `with_header`: the answer carries its headers in its `headers` field",
+            "bind the answer to a `var`, write `answer.headers->put(${key}, ${val})`, then return `answer`",
+        )
+        return true
+    }
+    if (
+        !on_type
+        && typ == "http::Request"
+        && parser::is_one_of(name, ["header", "get_header", "headers"])
+    ) {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let key: String
+        if a.texts.count == 1 {
+            key = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+        } else {
+            key = "name"
+        }
+        let message = "`http::Request` has no function `${name}`: its headers are a field, `${x}.headers`, an `http::Headers`, as a response's are"
+        let note = ", which gives a view of the value, or null"
+        let code = "${x}.headers.first(${key})"
+        let fix: EngineFix
+        if a.texts.count == 1 {
+            fix = try c->fix_of(
+                EngineEdit{ start: e.start, end: e.end, text: own code, note: own note, .. },
+            )
+        } else {
+            fix = EngineFix{ text: "write `${code}`${note}", .. }
+        }
+        c->engine_report_fix(at, "unknown-function", own message, own fix)
+        return true
+    }
+    if !on_type && typ == "http::ClientStream" && name == "refused" {
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`http::ClientStream` has no function `refused`: `write` reports the peer's refusal itself",
+            "bind `let sent = try ${x}->write(bytes, io)`, stop producing the body when `sent == http::Upload.Refused`, and use `finish` to get the response",
+        )
+        return true
+    }
+    // A response's body read as text by the response, as `requests`' `.text` or
+    // `fetch`'s `.json()`; a status raised as an error.
+    if !on_type && typ == "http::ClientResponse" {
+        if parser::is_one_of(
+            name,
+            ["text", "json", "bytes", "body", "content", "read", "read_all", "string"],
+        ) {
+            for i in 0..<args.len() {
+                try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+            }
+            let message = "`http::ClientResponse` has no function `${name}`: its body is still on the wire, the field `${x}.body`, an `http::Body`, read with a limit and through an `io`"
+            if name == "json" {
+                // `response.json<Item>()` keeps its type; else `T`, the type to read.
+                let after: String = c.src.text[(usize(at) + name.len())..<usize(e.end)]
+                let types: String
+                if after.starts_with("<") {
+                    let open: ?usize = after.index_of("(")
+                    if open == null {
+                        types = after
+                    } else {
+                        types = after[..<open]
+                    }
+                } else {
+                    types = "<T>"
+                }
+                let item: String = types[1..<(types.len() - 1)]
+                let why = "write `try ${x}->read_json${types}(1024 * 1024, io_request)`, which reads the body whole as one `${item}`: `std::IoError.TooLarge` past the limit, `BadResponse` for a document `${item}` can't read"
+                c->engine_report(at, "unknown-function", own message, own why)
+                return true
+            }
+            c->engine_report(
+                at,
+                "unknown-function",
+                own message,
+                "write `try ${x}.body->read_all(1024 * 1024, io_request)`, which gives the body as a `String`, or `std::IoError.TooLarge` past the limit",
+            )
+            return true
+        }
+        if parser::is_one_of(
+            name,
+            [
+                "raise_for_status",
+                "error_for_status",
+                "ensure_success",
+                "ok",
+                "is_success",
+                "success",
+            ],
+        ) {
+            for i in 0..<args.len() {
+                try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+            }
+            c->engine_report(
+                at,
+                "unknown-function",
+                "`http::ClientResponse` has no function `${name}`: a status is data, never an error, and whether it is a failure is the program's to say, on a line a reviewer reads",
+                "test the status: `if ${x}.status != 200 { return … }`, with an error of the program's own",
+            )
+            return true
+        }
+    }
+    if on_type && typ == "http::Response" && name == "status" {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let status: String
+        if a.texts.count == 1 {
+            status = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+        } else {
+            status = "status"
+        }
+        let message = "`http::Response` has no function `status`: the status is a field of an answer, `answer.status`, and an answer is made with its status and its body"
+        let note = " for an answer with no body, or `http::Response.text(${status}, text)`, `json(${status}, text)` or `bytes(${status}, type, bytes)`"
+        let code = "http::Response.empty(${status})"
+        let fix: EngineFix
+        if a.texts.count == 1 {
+            fix = try c->fix_of(
+                EngineEdit{
+                    start: e.start,
+                    end: e.end,
+                    text: own code,
+                    import_: "std::http",
+                    note: own note,
+                    ..
+                },
+            )
+        } else {
+            fix = EngineFix{ text: "write `${code}`${note}", .. }
+        }
+        c->engine_report_fix(at, "unknown-function", own message, own fix)
+        return true
+    }
+    return false
 }
 
 // zig: habits/net.zig:serveRecordHabit
-pub fn (c: mut Engine)->engine_serve_record_habit(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/net.zig:serveRecordHabit")
+pub fn (c: mut Engine)->engine_serve_record_habit(call: EngineHabitArgs) bool!BodyError {
+    if call.args.len() != 6 {
+        return false
+    }
+    let k: ast::ExprKind = c.file.arena.expr(call.e).kind
+    let module: String
+    match k {
+        ast::ExprKind.PathCall => module = k.module.text(c.src).clone()
+        _ => return false
+    }
+    for i in 0..<call.args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(call.args)[i])
+    }
+    let at: u32 = c.file.arena.expr(c.file.arena.operands.get(call.args)[5]).start
+    let newline: ?usize = c.src.text[..<usize(at)].last_index_of("\n")
+    let start: usize
+    if newline == null {
+        start = 0
+    } else {
+        start = newline + 1
+    }
+    let before: String = c.src.text[start..<usize(at)]
+    var sep = "\n${before}"
+    for b in before.bytes() {
+        if b != ' ' && b != '\t' {
+            sep = " "
+            break
+        }
+    }
+    try c->engine_report_edit(
+        at,
+        "http-record",
+        "`http::serve` takes a record function before `io`, called after each attempted exchange; where faults go is the program's choice",
+        EngineEdit{
+            start: at,
+            end: at,
+            text: "${module}::report_faults_to_stderr,${sep}",
+            note: " to keep reporting server faults to standard error, or pass your own record function",
+            ..
+        },
+    )
+    return true
 }
 
 // zig: habits/net.zig:httptestRequestHabit
@@ -642,23 +1249,186 @@ pub fn (c: mut Engine)->engine_http_header_chain(e: ast::ExprRef) bool!BodyError
 }
 
 // zig: habits/net.zig:redirectCountHabit
-pub fn (c: mut Engine)->engine_redirect_count_habit(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/net.zig:redirectCountHabit")
+pub fn (c: mut Engine)->engine_redirect_count_habit(call: EngineHabitArgs) bool!BodyError {
+    if c.src.in_std || call.args.len() != 3 {
+        return false
+    }
+    let e: ast::Expr = c.file.arena.expr(call.e)
+    match e.kind {
+        ast::ExprKind.MethodCall => {}
+        _ => return false
+    }
+    try c->engine_calls_args_alone(call.args)
+    c->engine_report(
+        e.start,
+        "argument-count",
+        "`send_following_redirects` takes the request and the `io`, with no hop count at the call: it follows at most 10 redirects",
+        HTTP_REDIRECT_FIX,
+    )
+    return true
 }
 
 // zig: habits/net.zig:routeAddHabit
-pub fn (c: mut Engine)->engine_route_add_habit(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/net.zig:routeAddHabit")
+pub fn (c: mut Engine)->engine_route_add_habit(call: EngineHabitArgs) bool!BodyError {
+    let e: ast::Expr = c.file.arena.expr(call.e)
+    let args: ast::Run<ast::ExprRef> = call.args
+    if c.src.in_std {
+        return false
+    }
+    let k: ast::ExprKind = e.kind
+    let object: ast::ExprRef
+    match k {
+        ast::ExprKind.MethodCall => object = k.object
+        _ => return false
+    }
+    let at: usize
+    if args.len() == 3 {
+        at = 1
+    } else if args.len() == 2 {
+        at = 0
+    } else {
+        return false
+    }
+    let arg: ast::Expr = c.file.arena.expr(c.file.arena.operands.get(args)[at])
+    let pattern: ast::ExprKind = arg.kind
+    let written: String
+    match pattern {
+        ast::ExprKind.String => written = c.src.spelling(pattern.bytes).clone()
+        _ => return false
+    }
+    let x: String = c.engine_source(object)
+    let handler: String = c.engine_source(c.file.arena.operands.get(args)[args.len() - 1])
+    let space: ?usize = written.index_of(" ")
+    let parsed: ?String
+    if space != null {
+        parsed = engine_http_method_of(written[..<space])
+    } else {
+        parsed = null
+    }
+    if parsed != null || args.len() == 2 {
+        let verb: String
+        let path: String
+        if parsed != null && space != null {
+            var start: usize = space + 1
+            for start < written.len() && written[start] == ' ' {
+                start += 1
+            }
+            path = written[start..]
+            verb = parsed
+        } else {
+            path = written
+            verb = "Get"
+        }
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+        try c->engine_report_edit(
+            arg.start,
+            "route-pattern",
+            "`\"${written}\"` names the method inside the pattern, where a misspelled one, as `\"GTE /items\"`, would compile: the method is the first argument, an `http::Method`, so a wrong one doesn't",
+            EngineEdit{
+                start: e.start,
+                end: e.end,
+                text: "${x}->add(http::Method.${verb}, \"${path}\", ${handler})",
+                import_: "std::http",
+                ..
+            },
+        )
+        return true
+    }
+    if !written.starts_with("/") {
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+        try c->engine_report_edit(
+            arg.start,
+            "route-pattern",
+            "`\"${written}\"` is no pattern: a pattern is a path, which starts with `/`",
+            EngineEdit.of(arg, "\"/${written}\""),
+        )
+        return true
+    }
+    return false
 }
 
 // zig: habits/net.zig:peerHabit
-pub fn (c: mut Engine)->engine_peer_habit(_: u32, _: String) !BodyError {
-    return c->unported("zig:habits/net.zig:peerHabit")
+pub fn (c: mut Engine)->engine_peer_habit(at: u32, message: String) !BodyError {
+    let m: ?u32 = c.input.modules.engine_modules_find("std::net")
+    if m == null {
+        panic("expected the net module")
+    }
+    let hint: String = c.engine_import_it(m)
+    c->engine_report(
+        at,
+        "unknown-function",
+        "${message}: nothing makes a call fail or answer on a simulated world; a server the code under test talks to, and its failures, come from the test's own peer, as Go's `httptest.Server` is a real server the test starts",
+        "run the peer as a task beside the code under test: it listens at the address the code opens, `var peer = try net::Listener.open(\"example.com:80\", io)`, accepts with `peer->accept(io)`, and answers, closes the connection, or stalls with `time::sleep(d, io)`, as the test needs${hint}",
+    )
 }
 
 // zig: habits/net.zig:netMethodHabit
-pub fn (c: mut Engine)->engine_net_method_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/net.zig:netMethodHabit")
+pub fn (c: mut Engine)->engine_net_method_habit(m: EngineHabitMethod) bool!BodyError {
+    if m.on_type {
+        return false
+    }
+    let at: u32 = m.name.start
+    let name: String = m.name.text(c.src).clone()
+    let info: TypeRow = c.input.types.row(m.s)
+    if !c.engine_source_in_std(info.src) || !info.name.starts_with("net::") {
+        return false
+    }
+    let x: String = c.engine_source(m.object)
+    var kind: ?EngineFileHabit = engine_file_habit_of(name)
+    if kind == null {
+        if name == "shutdown" {
+            kind = EngineFileHabit.Close
+        } else if name == "read_line" {
+            kind = EngineFileHabit.Read
+        } else {
+            return false
+        }
+    }
+    let halves: String
+    if x.ends_with(".writer") || x.ends_with(".reader") {
+        halves = x[..<(x.len() - 7)]
+    } else {
+        halves = "halves"
+    }
+    if info.name == "net::WriteHalf" && kind == EngineFileHabit.Read {
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`net::WriteHalf` has no function `${name}`: it is the half of a connection that writes, and the half that reads is a `net::ReadHalf`, the split's `reader`",
+            "read through the other half: `var input = ${halves}.reader`, then `input->read(mut buf, io)`, or a `std::BufferedReader<net::ReadHalf>` over it for lines",
+        )
+    } else if info.name == "net::ReadHalf" && kind == EngineFileHabit.Write {
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`net::ReadHalf` has no function `${name}`: it is the half of a connection that reads, and the half that writes is a `net::WriteHalf`, the split's `writer`",
+            "write through the other half: `var output = ${halves}.writer`, then `output->write(bytes, io)`",
+        )
+    } else if kind == EngineFileHabit.Close {
+        let what: String
+        let tail: String
+        if info.name == "net::Listener" {
+            what = "a listener"
+            tail = ""
+        } else {
+            what = "a connection"
+            tail = "; dropping the half that writes ends what the connection sends, and the peer reads null"
+        }
+        let typ: String = c.engine_named_type_info(info)
+        c->engine_report(
+            at,
+            "close",
+            "there is no `${typ}.${name}`: ${what} closes when its owner goes out of scope, as memory is freed, and closing can't fail",
+            "remove the call, and let `${x}` go out of scope${tail}",
+        )
+    } else {
+        return false
+    }
+    return true
 }
 
 struct EngineHandlerAnswer {
