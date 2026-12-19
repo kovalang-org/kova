@@ -1,4 +1,6 @@
 import std
+import kova_selfhost::target
+import kova_selfhost::diag
 import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -420,19 +422,185 @@ pub fn (c: mut Engine)->engine_deadline(
     return true
 }
 
+const ENGINE_SIGNAL_WHY: String = "a signal requests a `std::Stop` that lists it, and only the waits joined to that stop end; no handler runs, and nothing listens for signals"
+const ENGINE_PAST_LAST: String = "the OS numbers its signals 1 to "
+
+// zig: habits/time.zig:Signal
+struct EngineSignal {
+    variant: String,
+    c: String,
+    linux: u8,
+    macos: u8,
+    refused: ?String,
+}
+
+// In std::Signal declaration order: checked variants index this table directly.
+// zig: habits/time.zig:signals
+fn engine_signals() [18]EngineSignal {
+    return [
+        EngineSignal{ variant: "Interrupt", c: "SIGINT", linux: 2, macos: 2, refused: null },
+        EngineSignal{ variant: "Terminate", c: "SIGTERM", linux: 15, macos: 15, refused: null },
+        EngineSignal{ variant: "Hangup", c: "SIGHUP", linux: 1, macos: 1, refused: null },
+        EngineSignal{ variant: "Quit", c: "SIGQUIT", linux: 3, macos: 3, refused: null },
+        EngineSignal{
+            variant: "Kill",
+            c: "SIGKILL",
+            linux: 9,
+            macos: 9,
+            refused: "no process can hold it, and the OS ends the process at it without asking",
+        },
+        EngineSignal{ variant: "Abort", c: "SIGABRT", linux: 6, macos: 6, refused: null },
+        EngineSignal{ variant: "Alarm", c: "SIGALRM", linux: 14, macos: 14, refused: null },
+        EngineSignal{
+            variant: "BrokenPipe",
+            c: "SIGPIPE",
+            linux: 13,
+            macos: 13,
+            refused: "start-up owns it, so a write that nothing reads fails as the write's own error",
+        },
+        EngineSignal{ variant: "User1", c: "SIGUSR1", linux: 10, macos: 30, refused: null },
+        EngineSignal{ variant: "User2", c: "SIGUSR2", linux: 12, macos: 31, refused: null },
+        EngineSignal{
+            variant: "Pause",
+            c: "SIGSTOP",
+            linux: 19,
+            macos: 17,
+            refused: "no process can hold it, and the OS pauses the process at it without asking",
+        },
+        EngineSignal{ variant: "Suspend", c: "SIGTSTP", linux: 20, macos: 18, refused: null },
+        EngineSignal{
+            variant: "Continue",
+            c: "SIGCONT",
+            linux: 18,
+            macos: 19,
+            refused: "it only makes a paused process go on, which the OS does before the program sees it, and asks nothing to end",
+        },
+        EngineSignal{ variant: "WindowChange", c: "SIGWINCH", linux: 28, macos: 28, refused: null },
+        EngineSignal{
+            variant: "SegmentationFault",
+            c: "SIGSEGV",
+            linux: 11,
+            macos: 11,
+            refused: "it is a fault, which the failing line raises and can't go on past, so start-up owns it and the process ends there",
+        },
+        EngineSignal{
+            variant: "BusError",
+            c: "SIGBUS",
+            linux: 7,
+            macos: 10,
+            refused: "it is a fault, which the failing line raises and can't go on past, so start-up owns it and the process ends there",
+        },
+        EngineSignal{
+            variant: "Arithmetic",
+            c: "SIGFPE",
+            linux: 8,
+            macos: 8,
+            refused: "it is a fault, which the failing line raises and can't go on past, so start-up owns it and the process ends there",
+        },
+        EngineSignal{
+            variant: "IllegalInstruction",
+            c: "SIGILL",
+            linux: 4,
+            macos: 4,
+            refused: "it is a fault, which the failing line raises and can't go on past, so start-up owns it and the process ends there",
+        },
+    ]
+}
+
 // zig: habits/time.zig:signalModule
-pub fn (c: mut Engine)->engine_signal_module(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/time.zig:signalModule")
+pub fn (c: mut Engine)->engine_signal_module(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    try c->engine_signal_args_alone(args)
+    if s.form == HabitForm.Path && s.module != null {
+        let missing: String = try c->engine_shape_missing(s)
+        let fix: String = c.engine_stop_on_fix(null, args)
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            "${missing}: ${ENGINE_SIGNAL_WHY}",
+            own fix,
+        )
+    } else if s.form == HabitForm.Path {
+        let fix: String = c.engine_stop_on_fix(null, args)
+        c->engine_report(
+            s.at,
+            "unknown-module",
+            "there is no module `${s.qualifier}`: ${ENGINE_SIGNAL_WHY}",
+            own fix,
+        )
+    } else {
+        let what: String = try c->engine_shape_what(s)
+        let fix: String = c.engine_stop_on_fix(null, args)
+        c->engine_report(
+            s.at,
+            "unknown-function",
+            "there is no `${what}`: ${ENGINE_SIGNAL_WHY}",
+            own fix,
+        )
+    }
+    return true
 }
 
 // zig: habits/time.zig:signalFn
-pub fn (c: mut Engine)->engine_signal_fn(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/time.zig:signalFn")
+pub fn (c: mut Engine)->engine_signal_fn(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if !c.engine_is_signal_fn(s.name, args) {
+        return false
+    }
+    if (
+        s.form == HabitForm.Bare
+        && args.len() > 0
+        && c.engine_source(c.file.arena.operands.get(args)[0]).starts_with("std::Signal.")
+    ) {
+        return false
+    }
+    try c->engine_signal_args_alone(args)
+    let missing: String = try c->engine_shape_missing(s)
+    let fix: String = c.engine_stop_on_fix(null, args)
+    c->engine_report(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        "${missing}: ${ENGINE_SIGNAL_WHY}",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/time.zig:signalSend
-pub fn (c: mut Engine)->engine_signal_send(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/time.zig:signalSend")
+pub fn (c: mut Engine)->engine_signal_send(s: HabitShape) bool!BodyError {
+    let kind: ?String = engine_signal_of(s.name)
+    if kind == null {
+        panic("expected a signal send")
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let missing: String = try c->engine_shape_missing(s)
+    let why = "${missing}: a test sends a simulated world a signal with `sim.signal(kind)`, the kind a `std::Signal`"
+    if a.texts.count == 1 && c.engine_types_is_testing_world(c.out.type_run(a.types)[0]) {
+        let node: ast::Expr = c.file.arena.expr(s.node)
+        let sim: String = String.over(c.out.text(c.out.text_run(a.texts)[0]))
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "${sim}.signal(std::Signal.${kind})",
+            import_: "std",
+            ..
+        }
+        try c->engine_report_edit(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            own why,
+            own edit,
+        )
+    } else {
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            own why,
+            "call `sim.signal(std::Signal.${kind})` on the test's world, declared as `sim: testing::World`",
+        )
+    }
+    return true
 }
 
 // zig: habits/time.zig:deadlineIo
@@ -487,8 +655,9 @@ pub fn (c: mut Engine)->engine_deadline_io(s: HabitShape) bool!BodyError {
 }
 
 // zig: habits/time.zig:signalType
-pub fn (c: mut Engine)->engine_signal_type(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/time.zig:signalType")
+pub fn (c: mut Engine)->engine_signal_type(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    return try c->engine_signal_type_habit(s.node, s.name_at, s.qualifier, s.name, args, s.want)
 }
 
 // zig: habits/time.zig:deadlineOn
@@ -528,32 +697,89 @@ pub fn (c: mut Engine)->engine_deadline_on(m: EngineHabitMethod) bool!BodyError 
 }
 
 // zig: habits/time.zig:signalValue
-pub fn (c: mut Engine)->engine_signal_value(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/time.zig:signalValue")
+pub fn (c: mut Engine)->engine_signal_value(m: EngineHabitMethod) bool!BodyError {
+    let info: TypeRow = c.input.types.row(m.s)
+    if (
+        m.on_type || !c.engine_source_in_std(info.src) || c.src.in_std || info.name != "std::Signal"
+    ) {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    if m.args.len() == 0 && name.contains("number") {
+        c->engine_report(
+            m.name.start,
+            "unknown-function",
+            "`std::Signal` has no function `${name}`",
+            "use `s.number()` for the OS signal number as a `u8`; widen it explicitly if needed, as in `u32(s.number())`",
+        )
+        return true
+    }
+    let fix: String = c.engine_stop_on_fix(null, ast::Run<ast::ExprRef>{ .. })
+    c->engine_report(
+        m.name.start,
+        "unknown-function",
+        "`std::Signal` has no function `${name}`: it only names a signal, which a `std::Stop.on` lists; ${ENGINE_SIGNAL_WHY}",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/time.zig:Signal.numbered
-pub fn (c: mut Engine)->engine_signal_numbered(
-    _: EngineSignalKey,
-    _: EngineOsKey,
-    _: EngineSignalNumberedArg2Key,
-) bool!BodyError {
-    return c->unported("zig:habits/time.zig:Signal.numbered")
+fn (s: EngineSignal).engine_signal_numbered(os: target::Os, n: checked::Int128) bool {
+    match os {
+        target::Os.Linux => return checked::Int128.of_u64(u64(s.linux)) == n
+        target::Os.Macos => return checked::Int128.of_u64(u64(s.macos)) == n
+        target::Os.Windows => return false
+    }
 }
 
 // zig: habits/time.zig:lastSignal
-pub fn (c: mut Engine)->engine_last_signal(_: EngineOsKey) ?u8!BodyError {
-    return c->unported("zig:habits/time.zig:lastSignal")
+fn engine_last_signal(os: target::Os) ?u8 {
+    match os {
+        target::Os.Linux => return 64
+        target::Os.Macos => return 31
+        target::Os.Windows => return null
+    }
 }
 
 // zig: habits/time.zig:signalNamed
-pub fn (c: mut Engine)->engine_signal_named(_: String) ?String!BodyError {
-    return c->unported("zig:habits/time.zig:signalNamed")
+pub fn engine_signal_named(text: String) ?String {
+    let part: String = last_name(text)
+    var start: usize = 0
+    var end: usize = part.len()
+    for start < end && part[start] == '"' {
+        start += 1
+    }
+    for end > start && part[end - 1] == '"' {
+        end -= 1
+    }
+    let x: String = part[start..<end]
+    let dot: ?usize = x.last_index_of(".")
+    let last: String
+    if dot != null {
+        last = x[(dot + 1)..]
+    } else {
+        last = x
+    }
+    for s in engine_signals() {
+        if last == s.c || last == s.variant {
+            return s.variant.clone()
+        }
+    }
+    if last == "SIGIOT" {
+        return "Abort"
+    }
+    return null
 }
 
 // zig: habits/time.zig:holdable
-pub fn (c: mut Engine)->engine_holdable(_: String) bool!BodyError {
-    return c->unported("zig:habits/time.zig:holdable")
+fn engine_holdable(variant: String) bool {
+    for s in engine_signals() {
+        if s.variant == variant {
+            return s.refused == null
+        }
+    }
+    return false
 }
 
 // zig: habits/time.zig:refusedSignals
@@ -618,7 +844,7 @@ pub fn (c: mut Engine)->engine_refused_signals(
         } else {
             x = first
         }
-        if (try c->engine_refusal_of(t, x)) == null {
+        if (c.engine_refusal_of(t, x)) == null {
             if kept.len() > 0 {
                 kept->append(", ")
             }
@@ -633,7 +859,7 @@ pub fn (c: mut Engine)->engine_refused_signals(
         } else {
             x = first
         }
-        let r: ?EngineRefusalKey = try c->engine_refusal_of(t, x)
+        let r: ?EngineRefusalKey = c.engine_refusal_of(t, x)
         if r == null {
             continue
         }
@@ -674,13 +900,80 @@ pub fn (c: mut Engine)->engine_refused_signals(
 }
 
 // zig: habits/time.zig:refusalOf
-pub fn (c: mut Engine)->engine_refusal_of(_: u32, _: checked::ExprId) ?EngineRefusalKey!BodyError {
-    return c->unported("zig:habits/time.zig:refusalOf")
+pub fn (c: Engine).engine_refusal_of(t: u32, x: checked::ExprId) ?EngineRefusalKey {
+    let value: checked::Expr = c.out.expr(x)
+    if value.type.named_index() != t {
+        return null
+    }
+    let kind: checked::ExprKind = value.kind
+    match kind {
+        checked::ExprKind.Variant => {
+            let signals: [18]EngineSignal = engine_signals()
+            if usize(kind.index) < signals.len() {
+                let s: EngineSignal = signals[usize(kind.index)]
+                if s.refused != null {
+                    return EngineRefusalKey{ c: s.c.clone(), why: s.refused.clone() }
+                }
+                return null
+            }
+            if kind.fields.count != 1 {
+                return null
+            }
+            let field: checked::ExprKind = c.out.expr(c.out.item_run(kind.fields)[0]).kind
+            let n: checked::Int128
+            match field {
+                checked::ExprKind.Int => n = field.value
+                _ => return null
+            }
+            if n.high == 0 && n.low == 0 {
+                return EngineRefusalKey{
+                    c: "signal 0",
+                    why: "0 is no signal, which `kill(pid, 0)` sends to ask only whether a process is there",
+                }
+            }
+            let os: target::Os = c.input.types.build_for.os
+            let last: ?u8 = engine_last_signal(os)
+            if last == null {
+                return null
+            }
+            // The checked integer is signed two's complement. Only a positive
+            // value can exceed the last signal, so its words are its magnitude.
+            if (n.high >> 63) == 0 && (n.high != 0 || n.low > u64(last)) {
+                let number = Exact{ hi: n.high, lo: n.low, .. }
+                return EngineRefusalKey{
+                    c: "signal ${number.text()}",
+                    why: "${ENGINE_PAST_LAST}${last}",
+                }
+            }
+            for s in signals {
+                if s.engine_signal_numbered(os, n) {
+                    if s.refused != null {
+                        return EngineRefusalKey{ c: s.c.clone(), why: s.refused.clone() }
+                    }
+                    return null
+                }
+            }
+            return null
+        }
+        _ => return null
+    }
 }
 
 // zig: habits/time.zig:signalOf
-pub fn (c: mut Engine)->engine_signal_of(_: String) ?String!BodyError {
-    return c->unported("zig:habits/time.zig:signalOf")
+fn engine_signal_of(name: String) ?String {
+    if parser::is_one_of(name, ["interrupt", "send_interrupt", "sigint", "ctrl_c"]) {
+        return "Interrupt"
+    }
+    if parser::is_one_of(name, ["terminate", "send_terminate", "sigterm", "kill"]) {
+        return "Terminate"
+    }
+    if parser::is_one_of(name, ["hangup", "send_hangup", "sighup"]) {
+        return "Hangup"
+    }
+    if parser::is_one_of(name, ["send_signal", "raise", "raise_signal", "deliver_signal"]) {
+        return "Terminate"
+    }
+    return null
 }
 
 const ENGINE_SPAN_UNITS: [44][2]String = [
@@ -1353,68 +1646,274 @@ pub fn (c: mut Engine)->engine_calendar_habit(m: EngineHabitMethod) bool!BodyErr
 }
 
 // zig: habits/time.zig:isSignalFn
-pub fn (c: mut Engine)->engine_is_signal_fn(_: String, _: ast::Run<ast::ExprRef>) bool!BodyError {
-    return c->unported("zig:habits/time.zig:isSignalFn")
+fn (c: Engine).engine_is_signal_fn(name: String, args: ast::Run<ast::ExprRef>) bool {
+    if parser::is_one_of(name, ["signal", "sigaction", "on_signal", "on_signals"]) {
+        return true
+    }
+    if !parser::is_one_of(name, ["signals", "notify", "listen"]) {
+        return false
+    }
+    for i in 0..<args.len() {
+        if engine_signal_named(c.engine_source(c.file.arena.operands.get(args)[i])) != null {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: habits/time.zig:stopOnFix
-pub fn (c: mut Engine)->engine_stop_on_fix(_: ?String, _: ast::Run<ast::ExprRef>) String!BodyError {
-    return c->unported("zig:habits/time.zig:stopOnFix")
+fn (c: Engine).engine_stop_on_fix(listed: ?String, args: ast::Run<ast::ExprRef>) String {
+    var capability = "io"
+    for i in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        let l: ?u32 = c.engine_find_local(c.engine_source(a))
+        if l != null && c.engine_types_capability(c.rows.locals.rows[usize(l)].type) != null {
+            capability = c.engine_source(a)
+            break
+        }
+    }
+    var named = ""
+    var seen = [18]bool.filled(false)
+    for i in 0..<args.len() {
+        let v: ?String = engine_signal_named(c.engine_source(c.file.arena.operands.get(args)[i]))
+        if v == null || !engine_holdable(v) {
+            continue
+        }
+        for k, signal in engine_signals() {
+            if signal.variant == v {
+                if !seen[k] {
+                    seen[k] = true
+                    if named.len() > 0 {
+                        named->append(", ")
+                    }
+                    named->append("std::Signal.${v}")
+                }
+                break
+            }
+        }
+    }
+    let list: String
+    if listed != null {
+        list = listed
+    } else if named.len() > 0 {
+        list = named
+    } else {
+        list = "std::Signal.Interrupt, std::Signal.Terminate"
+    }
+    let first: String = list[..<(list.index_of(",") ?? list.len())]
+    return "write `let shutdown = std::Stop.on([${list}], ${capability})`, listing the signals it stops at, and pass `${capability}.until(shutdown)` to each wait it ends; a test sends one with `sim.signal(${first})`"
 }
 
 // zig: habits/time.zig:signalArgsAlone
-pub fn (c: mut Engine)->engine_signal_args_alone(_: ast::Run<ast::ExprRef>) !BodyError {
-    return c->unported("zig:habits/time.zig:signalArgsAlone")
+pub fn (c: mut Engine)->engine_signal_args_alone(args: ast::Run<ast::ExprRef>) !BodyError {
+    for i in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        let source: String = c.engine_source(a)
+        let x: String = last_name(source)
+        let dot: ?usize = x.last_index_of(".")
+        let last: String
+        if dot != null {
+            last = x[(dot + 1)..]
+        } else {
+            last = x
+        }
+        if !last.starts_with("SIG") && !x.starts_with("os.") {
+            try c->engine_arg_alone(a)
+        }
+    }
 }
 
 // zig: habits/time.zig:signalFromNumber
 pub fn (c: mut Engine)->engine_signal_from_number(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Type,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    at: u32,
+    name: String,
+    args: ast::Run<ast::ExprRef>,
+    signal: checked::Type,
+    want: ?checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:habits/time.zig:signalFromNumber")
+    let known: bool = want != null && want != checked::ERR
+    if (
+        !engine_is_from_number(name)
+        && !(args.len() == 1 && known && engine_habits_time_holds(want, signal))
+    ) {
+        return false
+    }
+    try c->engine_signal_of_number(
+        e,
+        at,
+        "unknown-function",
+        "`std::Signal` has no public function `${name}`: a program names a signal by its variant",
+        args,
+        signal,
+        want,
+    )
+    return true
 }
 
 // zig: habits/time.zig:signalOfNumber
 pub fn (c: mut Engine)->engine_signal_of_number(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: String,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Type,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    at: u32,
+    kind: String,
+    message: String,
+    args: ast::Run<ast::ExprRef>,
+    signal: checked::Type,
+    want: ?checked::Type,
 ) !BodyError {
-    return c->unported("zig:habits/time.zig:signalOfNumber")
+    var literal: ?u64 = null
+    if args.len() == 1 {
+        let arg: ast::ExprRef = parser::strip_parens(
+            c.file.arena.operands.get(args)[0],
+            c.file.arena,
+        )
+        let n: ast::ExprKind = c.file.arena.expr(arg).kind
+        match n {
+            ast::ExprKind.Int => {
+                if !n.negative && n.magnitude > 0 && n.magnitude < 256 {
+                    literal = n.magnitude
+                }
+            }
+            _ => {}
+        }
+    }
+    if literal != null {
+        let os: target::Os = c.input.types.build_for.os
+        let last: ?u8 = engine_last_signal(os)
+        if last != null && literal > u64(last) {
+            c->engine_report(
+                at,
+                kind.clone(),
+                message.clone(),
+                "${ENGINE_PAST_LAST}${last}, so no signal has the number ${literal}; write the variant, as `std::Signal.Terminate`",
+            )
+            return
+        }
+        var variant = "std::Signal.Other{ number: ${literal} }"
+        for s in engine_signals() {
+            if s.engine_signal_numbered(os, checked::Int128.of_u64(literal)) {
+                variant = "std::Signal.${s.variant}"
+                break
+            }
+        }
+        if engine_habits_time_holds(want, signal) {
+            let node: ast::Expr = c.file.arena.expr(e)
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: own variant,
+                import_: "std",
+                note: ", the signal of that number",
+                ..
+            }
+            try c->engine_report_edit(at, kind.clone(), message.clone(), own edit)
+        } else {
+            if want == null {
+                panic("expected a known result type")
+            }
+            let here: String = c.engine_tn(want)
+            c->engine_report(
+                at,
+                kind.clone(),
+                message.clone(),
+                "the signal of that number is `${variant}`, a `std::Signal`, and this place takes ${diag::an(here)}",
+            )
+        }
+        return
+    }
+    c->engine_report(
+        at,
+        kind.clone(),
+        message.clone(),
+        "write the variant, as `std::Signal.Terminate`, or `std::Signal.Other{ number: n }` for a signal with no named variant",
+    )
 }
 
 // zig: habits/time.zig:isFromNumber
-pub fn (c: mut Engine)->engine_is_from_number(_: String) bool!BodyError {
-    return c->unported("zig:habits/time.zig:isFromNumber")
+fn engine_is_from_number(name: String) bool {
+    let lower: String = ascii::lower(name)
+    for prefix in ["from", "try_from", "tryfrom"] {
+        if lower.starts_with(prefix) {
+            return true
+        }
+    }
+    return engine_is_one_of_loose(name, ["of", "new", "valueof"]) || lower.contains("number")
 }
 
 // zig: habits/time.zig:holds
-pub fn (c: mut Engine)->engine_habits_time_holds(
-    _: ?checked::Type,
-    _: checked::Type,
-) bool!BodyError {
-    return c->unported("zig:habits/time.zig:holds")
+fn engine_habits_time_holds(want: ?checked::Type, t: checked::Type) bool {
+    if want == null || want == checked::ERR {
+        return true
+    }
+    let value: checked::Type
+    if want.is_union() {
+        value = want.union_value()
+    } else {
+        value = want
+    }
+    return value == t || value == t.optional()
 }
 
 // zig: habits/time.zig:signalTypeHabit
 pub fn (c: mut Engine)->engine_signal_type_habit(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: String,
-    _: ast::Run<ast::ExprRef>,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    at: u32,
+    written: String,
+    name: String,
+    args: ast::Run<ast::ExprRef>,
+    want: ?checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:habits/time.zig:signalTypeHabit")
+    if c.src.in_std || !parser::is_one_of(written, ["std::Stop", "std::Signal"]) {
+        return false
+    }
+    let s: ?u32 = try c->engine_std_type(written)
+    if s == null {
+        return false
+    }
+    let found: ?u32 = try c->engine_find_attached(s, name)
+    if found != null && try c->engine_reaches(c.signature_scan_key(found)) {
+        return false
+    }
+    if written == "std::Signal" {
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+        if try c->engine_signal_from_number(e, at, name, args, checked::Type.of_named(s), want) {
+            return true
+        }
+        let fix: String = c.engine_stop_on_fix(null, args)
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`std::Signal` has no function `${name}`: it only names a signal, which a `std::Stop.on` lists; ${ENGINE_SIGNAL_WHY}",
+            own fix,
+        )
+        return true
+    }
+    if !name.contains("ignal") && !name.starts_with("on_") {
+        return false
+    }
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let interrupt: bool = name.contains("interrupt") || name.contains("sigint")
+    let terminate: bool = name.contains("terminate") || name.contains("sigterm")
+    let listed: ?String
+    if interrupt && !terminate {
+        listed = "std::Signal.Interrupt"
+    } else if terminate && !interrupt {
+        listed = "std::Signal.Terminate"
+    } else {
+        listed = null
+    }
+    let fix: String = c.engine_stop_on_fix(listed, args)
+    c->engine_report(
+        at,
+        "unknown-function",
+        "`std::Stop` has no function `${name}`: a stop the OS requests is `std::Stop.on(signals, io)`, which lists the signals it stops at",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/time.zig:stopOnHabit
@@ -1440,7 +1939,7 @@ pub fn (c: mut Engine)->engine_stop_on_habit(call: EngineHabitArgs) bool!BodyErr
         try c->engine_arg_alone(a)
     }
     if len < 2 {
-        let fix: String = try c->engine_stop_on_fix(null, args)
+        let fix: String = c.engine_stop_on_fix(null, args)
         c->engine_report(
             e.start,
             "argument-count",
@@ -1451,7 +1950,7 @@ pub fn (c: mut Engine)->engine_stop_on_habit(call: EngineHabitArgs) bool!BodyErr
         let signal: ast::ExprRef = c.file.arena.operands.get(args)[0]
         let at: u32 = c.file.arena.expr(signal).start
         let message = "`std::Stop.on` takes the signals it stops at as a list, a `[]std::Signal`, and `${first}` is one `std::Signal`"
-        let fix: String = try c->engine_stop_on_fix(first, args)
+        let fix: String = c.engine_stop_on_fix(first, args)
         c->engine_report(at, "type-mismatch", own message, own fix)
     } else {
         let signals: ?String
@@ -1461,7 +1960,7 @@ pub fn (c: mut Engine)->engine_stop_on_habit(call: EngineHabitArgs) bool!BodyErr
             signals = null
         }
         let message = "`std::Stop.on` takes the signals it stops at and `io`, and is given ${len} values: no handler runs on a signal, which requests the stop"
-        let fix: String = try c->engine_stop_on_fix(signals, args)
+        let fix: String = c.engine_stop_on_fix(signals, args)
         c->engine_report(e.start, "argument-count", own message, own fix)
     }
     return true
@@ -1744,25 +2243,10 @@ enum EngineClock implements std::Equality {
     Monotonic,
 }
 
-// Os
-struct EngineOsKey {
-    index: u32,
-}
-
 // zig: habits/time.zig:Refusal
 struct EngineRefusalKey {
     c: String,
     why: String,
-}
-
-// Signal
-struct EngineSignalKey {
-    index: u32,
-}
-
-// anytype
-struct EngineSignalNumberedArg2Key {
-    index: u32,
 }
 
 // zig: habits/time.zig:UnixUnit
