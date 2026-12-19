@@ -5,8 +5,17 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 
 // zig: habits/parse_radix.zig:literal
-pub fn (c: mut Engine)->engine_habits_parse_radix_literal(_: ast::ExprRef) ?u64!BodyError {
-    return c->unported("zig:habits/parse_radix.zig:literal")
+fn (c: Engine).engine_habits_parse_radix_literal(e: ast::ExprRef) ?u64 {
+    let x: ast::ExprKind = c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind
+    match x {
+        ast::ExprKind.Int => {
+            if !x.negative && x.c == null {
+                return x.magnitude
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 // zig: habits/parse_radix.zig:unsigned
@@ -33,13 +42,209 @@ fn engine_unsigned(t: checked::Type) checked::Type {
 }
 
 // zig: habits/parse_radix.zig:radixCall
-pub fn (c: mut Engine)->engine_radix_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/parse_radix.zig:radixCall")
+pub fn (c: mut Engine)->engine_radix_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let written: String = s.name
+    let n: usize = args.len()
+    var t: checked::Type = checked::TYPE_U64
+    var first: usize = 0
+    var base_at: usize = 1
+    var endptr = false
+    var known_width = true
+    if written == "from_str_radix" {
+        if s.module_id != null || n != 2 {
+            return false
+        }
+        let ty: ?checked::Type = checked::Type.from_name(s.qualifier)
+        if ty == null || !ty.is_int() {
+            return false
+        }
+        t = ty
+    } else if s.qualifier == "std.fmt" {
+        if n != 3 {
+            return false
+        }
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let ty: ast::ExprKind = c.file.arena.expr(parser::strip_parens(a, c.file.arena)).kind
+        match ty {
+            ast::ExprKind.Name => {
+                let named: ?checked::Type = checked::Type.from_name(c.src.spelling(ty.text))
+                if named == null || !named.is_int() {
+                    return false
+                }
+                t = named
+            }
+            _ => return false
+        }
+        first = 1
+        base_at = 2
+    } else if parser::is_one_of(written, ["ParseUint", "ParseInt"]) {
+        if n != 3 {
+            return false
+        }
+        let signed: bool = written == "ParseInt"
+        let width: u64 = (
+            c.engine_habits_parse_radix_literal(c.file.arena.operands.get(args)[2]) ?? 255
+        )
+        if signed {
+            match width {
+                0 => t = checked::ISIZE
+                8 => t = checked::TYPE_I8
+                16 => t = checked::TYPE_I16
+                32 => t = checked::TYPE_I32
+                64 => t = checked::TYPE_I64
+                _ => {
+                    known_width = false
+                    t = checked::TYPE_I64
+                }
+            }
+        } else {
+            match width {
+                0 => t = checked::USIZE
+                8 => t = checked::TYPE_U8
+                16 => t = checked::TYPE_U16
+                32 => t = checked::TYPE_U32
+                64 => t = checked::TYPE_U64
+                _ => known_width = false
+            }
+        }
+    } else if written == "strtoul" {
+        if n != 3 {
+            return false
+        }
+        base_at = 2
+        let p: ast::ExprRef = c.file.arena.operands.get(args)[1]
+        if (c.engine_habits_parse_radix_literal(p) ?? 1) != 0 {
+            match c.file.arena.expr(parser::strip_parens(p, c.file.arena)).kind {
+                ast::ExprKind.Null => {}
+                _ => endptr = true
+            }
+        }
+    } else if n != 2 {
+        return false
+    }
+    var text_ok = false
+    for i in first..<n {
+        let x: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        let ty: checked::Type = try c->engine_arg_alone_type(x)
+        if i == first && ty == checked::STRING {
+            match c.file.arena.expr(parser::strip_parens(x, c.file.arena)).kind {
+                ast::ExprKind.BorrowMut, ast::ExprKind.Give => {}
+                _ => text_ok = true
+            }
+        }
+    }
+    let x: ast::ExprRef = c.file.arena.operands.get(args)[first]
+    let arg: String = try c->engine_text(x)
+    let base: u64 = (
+        c.engine_habits_parse_radix_literal(c.file.arena.operands.get(args)[base_at]) ?? 255
+    )
+    var tried = false
+    let attempt: ?EngineTryAt = c.ctx.statement.try_at
+    if attempt != null {
+        let k: ast::ExprKind = c.file.arena.expr(attempt.e).kind
+        match k {
+            ast::ExprKind.Try => tried = parser::strip_parens(k.value, c.file.arena) == s.node
+            _ => {}
+        }
+    }
+    let note: String
+    if tried {
+        note = "; remove `try` because the parser gives null, not an error"
+    } else {
+        note = ""
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    let message = "${missing}: an integer parser names its base, not a base argument${note}"
+    let at: u32 = s.engine_shape_missing_at()
+    if !known_width {
+        c->engine_report(
+            at,
+            "radix-habit",
+            own message,
+            "choose an integer type for the input's width and use `T.parse(text)` for decimal, `T.parse_hex(text)` for hex or `T.parse_octal(text)` for octal; check any narrower range after the parse",
+        )
+        return true
+    }
+    match base {
+        2 => try c->engine_binary_fix(at, message, arg, t)
+        0 => {
+            let word: String = SPELLINGS[usize(engine_unsigned(t).word())]
+            let side: String = try c->engine_default_side(x)
+            c->engine_report(
+                at,
+                "radix-habit",
+                own message,
+                "if the input is hex, write `${word}.parse_hex(${side}.trim_prefix(\"0x\"))`; for mixed bases, test the prefix and choose the parser",
+            )
+        }
+        8, 10, 16 => {
+            let name: String
+            if base == 16 {
+                name = "parse_hex"
+            } else if base == 8 {
+                name = "parse_octal"
+            } else {
+                name = "parse"
+            }
+            let result: checked::Type
+            if base != 10 {
+                result = engine_unsigned(t)
+            } else {
+                result = t
+            }
+            let word: String = SPELLINGS[usize(result.word())]
+            let call = "${word}.${name}(${arg})"
+            if endptr {
+                c->engine_report(
+                    at,
+                    "radix-habit",
+                    own message,
+                    "scan for the end of the digits first, then pass only those digits to `${word}.${name}(text)` and test for null",
+                )
+            } else if result != t {
+                try c->engine_signed_fix(at, "radix-habit", message, call, t)
+            } else if !tried && text_ok && engine_fits_optional(s.want, result) {
+                var edit: EngineEdit = c.engine_shape_edit(s, own call)
+                edit.note = "; test the result for null before using it as an integer"
+                try c->engine_report_edit(at, "radix-habit", own message, own edit)
+            } else {
+                c->engine_report(
+                    at,
+                    "radix-habit",
+                    own message,
+                    "write `${call}` with the digits as a `String`, then test the result for null",
+                )
+            }
+        }
+        _ => {
+            let word: String = SPELLINGS[usize(engine_unsigned(t).word())]
+            c->engine_report(
+                at,
+                "radix-habit",
+                own message,
+                "choose the parser for the input: `${word}.parse(text)` for decimal, `${word}.parse_hex(text)` for hex or `${word}.parse_octal(text)` for octal; for another base, check the digits in a loop and use checked arithmetic",
+            )
+        }
+    }
+    return true
 }
 
 // zig: habits/parse_radix.zig:fitsOptional
-pub fn (c: mut Engine)->engine_fits_optional(_: ?checked::Type, _: checked::Type) bool!BodyError {
-    return c->unported("zig:habits/parse_radix.zig:fitsOptional")
+fn engine_fits_optional(want: ?checked::Type, item: checked::Type) bool {
+    if want == null {
+        return false
+    }
+    var value: checked::Type = want
+    if value.is_union() {
+        value = value.union_value()
+    }
+    return value == item.optional()
 }
 
 // zig: habits/parse_radix.zig:signedFix
@@ -58,21 +263,65 @@ pub fn (c: mut Engine)->engine_signed_fix(
 
 // zig: habits/parse_radix.zig:unsupportedTypeCall
 pub fn (c: mut Engine)->engine_unsupported_type_call(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: bool,
+    e: ast::ExprRef,
+    t: checked::Type,
+    binary: bool,
 ) !BodyError {
-    return c->unported("zig:habits/parse_radix.zig:unsupportedTypeCall")
+    let m: ast::ExprKind = c.file.arena.expr(e).kind
+    match m {
+        ast::ExprKind.MethodCall => {
+            let name: String = m.name.text(c.src).clone()
+            for i in 0..<m.args.len() {
+                let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[i]
+                try c->engine_arg_alone(arg)
+            }
+            let text: String
+            if m.args.len() == 1 {
+                let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[0]
+                text = try c->engine_text(arg)
+            } else {
+                text = "text"
+            }
+            let word: String = SPELLINGS[usize(t.word())]
+            if binary {
+                try c->engine_binary_fix(
+                    m.name.start,
+                    "`${word}` has no `parse_binary`: binary digits are read in a loop",
+                    text,
+                    t,
+                )
+            } else {
+                let msg = "`${word}` has no `${name}`: only unsigned integer types parse digits in this base"
+                let call = "${SPELLINGS[usize(engine_unsigned(t).word())]}.${name}(${text})"
+                if t.is_signed() {
+                    try c->engine_signed_fix(m.name.start, "unknown-function", msg, call, t)
+                } else {
+                    c->engine_report(
+                        m.name.start,
+                        "unknown-function",
+                        own msg,
+                        "write `${call}` and test the result for null before using it",
+                    )
+                }
+            }
+        }
+        _ => panic("expected method call")
+    }
 }
 
 // zig: habits/parse_radix.zig:binaryFix
 pub fn (c: mut Engine)->engine_binary_fix(
-    _: u32,
-    _: String,
-    _: String,
-    _: checked::Type,
+    at: u32,
+    message: String,
+    text: String,
+    t: checked::Type,
 ) !BodyError {
-    return c->unported("zig:habits/parse_radix.zig:binaryFix")
+    let u: checked::Type = engine_unsigned(t)
+    let n: String = try c->engine_fresh_named("n")
+    let b: String = try c->engine_fresh_named("b")
+    let word: String = SPELLINGS[usize(u.word())]
+    let fix = "give null if `${text}` is empty or longer than ${u.bits()} digits; start with `var ${n}: ${word} = 0`, then for each byte `${b}` give null unless it is `'0'` or `'1'`, and do `${n} = ${n} * 2 + ${word}(${b} - '0')`"
+    c->engine_report(at, "radix-habit", message.clone(), own fix)
 }
 
 // zig: habits/parse_radix.zig:prefix
