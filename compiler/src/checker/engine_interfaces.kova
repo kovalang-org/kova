@@ -98,7 +98,8 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
         if lack == null {
             panic("clone fix without a blocker")
         }
-        let bound_name: String = try c->engine_target_name(lack.bound)
+        let reader: SourceRef = c.input.source_ref
+        let bound_name: String = try c->engine_target_name(lack.bound, reader)
         return "write `${name}: ${bound_name}` where `${name}` is declared"
     }
     match tag {
@@ -125,13 +126,13 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
 }
 
 // zig: interfaces.zig:targetName
-fn (c: mut Engine)->engine_target_name(target: Target) String!BodyError {
+fn (c: mut Engine)->engine_target_name(target: Target, reader: SourceRef) String!BodyError {
     match target {
         Target.Std => return engine_std_iface_name(target.tag)
         Target.Iface => {
             try c->engine_info_at(target.index)
             let info: TypeRow = try c->engine_info_at(target.index)
-            return c.spelled_in(info, c.input.source_ref)
+            return c.spelled_in(info, reader)
         }
     }
 }
@@ -312,8 +313,8 @@ pub fn (c: mut Engine)->engine_condition_why(u: EngineUnmet) String!BodyError {
     } else {
         holds = ""
     }
+    let said: String = try c->engine_said_text(u.decl, on)
     let d: TypeRow = c.input.types.row(u.decl)
-    let said: String = d.said_text(c.input.types, on)
     return "`${c.spelled_in(d, c.input.source_ref)}` ${has} if `${said}`, and its `${p}` is ${subject}, which ${lacks}${holds}"
 }
 
@@ -428,7 +429,7 @@ pub fn (c: mut Engine)->engine_interfaces_hash_fix(t: checked::Type) String!Body
         let decl: TypeRow = try c->engine_info_at(d)
         let name: String = c.spelled_in(decl, c.input.source_ref)
         let line: String = c.input.types.implements_line(d, "std::Hash")
-        return "give `${name}` a hash: `${line}`, and, since it writes its own `==`, `${decl.std_fn_header(c.input.types, HASH_TAG)} { … }`, ${decl.hash_how()}"
+        return "give `${name}` a hash: `${line}`, and, since it writes its own `==`, `${decl.std_fn_header(c.input.types, HASH_TAG)} { … }`, ${try c->engine_hash_how(d)}"
     }
     let add: String
     let what: String
@@ -477,7 +478,7 @@ fn (c: mut Engine)->engine_line_said(line: EngineBuiltinLine, on: Target) String
             }
             Target.Std => {}
         }
-        text->append(" ${try c->engine_target_name(bound)}")
+        text->append(" ${try c->engine_target_name(bound, line.src)}")
     }
     return text
 }
@@ -518,7 +519,8 @@ fn (c: mut Engine)->engine_unmet_fix_in(
             return "`?${inner}` is an optional of an optional, which has no form on the wire: a null is one null there, so the inner optional's null would read back as the outer's; ${states}"
         }
         let target: Target = u.cond.bound
-        let bound: String = try c->engine_target_name(target)
+        let reader: SourceRef = c.input.source_ref
+        let bound: String = try c->engine_target_name(target, reader)
         let arg: String = c.engine_type_name_in(u.arg, c.input.source_ref)
         let fix: String
         match target {
@@ -527,7 +529,7 @@ fn (c: mut Engine)->engine_unmet_fix_in(
             Target.Iface => fix = try c->engine_unmet_fix_in(u.arg, target.index, indexes)
             Target.Std => fix = try c->engine_std_unmet_fix_only(u.arg, target.tag) ?? ""
         }
-        let on: String = try c->engine_target_name(u.cond.on)
+        let on: String = try c->engine_target_name(u.cond.on, reader)
         let who: String
         let said: String
         if u.line != null {
@@ -537,7 +539,7 @@ fn (c: mut Engine)->engine_unmet_fix_in(
         } else {
             let d: TypeRow = try c->engine_info_at(u.decl)
             who = c.spelled_in(d, c.input.source_ref)
-            said = d.said_text(c.input.types, u.cond.on)
+            said = try c->engine_said_text(u.decl, u.cond.on)
         }
         return "`${who}` implements `${on}` if `${said}`, and `${arg}` doesn't implement `${bound}`: ${fix}"
     }
@@ -675,4 +677,54 @@ fn (c: mut Engine)->engine_unmet_fix_in(
         return "give an error type, an enum or a struct that declares `implements std::Error`"
     }
     return "give a struct or an enum that implements `${name}`"
+}
+
+// zig: interfaces.zig:hashHow
+fn (c: mut Engine)->engine_hash_how(d: u32) String!BodyError {
+    let is_enum: bool = (try c->engine_info_at(d)).engine_types_is_enum()
+    let what: String = "equal for the values its `==` finds equal, so from the fields it compares and no others"
+    if !is_enum {
+        let row: TypeRow = try c->engine_info_at(d)
+        if row.fields.len() == 1 {
+            return "${what}, as `a.${row.fields[0].name}.hash()`"
+        }
+        if row.fields.len() > 1 {
+            return "${what}, as `a.${row.fields[0].name}.hash() / 2 + a.${row.fields[1].name}.hash() / 2` where it compares those two: halved, since a sum of two hashes may overflow, which panics"
+        }
+    }
+    if (try c->engine_info_at(d)).engine_types_is_enum() {
+        return "${what}, as a `match` that returns another number's `.hash()` in each arm"
+    }
+    return what
+}
+
+// zig: interfaces.zig:saidText
+fn (c: mut Engine)->engine_said_text(s: u32, on: Target) String!BodyError {
+    let row: TypeRow = try c->engine_info_at(s)
+    let reader: SourceRef = row.src
+    let count: usize = row.conditions.len()
+    var text = ""
+    var last: ?u32 = null
+    for j in 0..<count {
+        let cond: Condition = c.input.types.row(s).conditions[j]
+        if cond.on != on {
+            continue
+        }
+        if last != cond.parameter {
+            if last != null {
+                text->append(" && ")
+            }
+            let arg: checked::Type = c.input.types.row(s).args[usize(cond.parameter)]
+            let i: ?u32 = arg.named_index()
+            if i == null {
+                panic("expected named parameter")
+            }
+            text->append("${(try c->engine_info_at(i)).name}:")
+        } else {
+            text->append(" &")
+        }
+        text->append(" ${try c->engine_target_name(cond.bound, reader)}")
+        last = cond.parameter
+    }
+    return text
 }
