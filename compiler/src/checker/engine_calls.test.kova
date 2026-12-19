@@ -175,3 +175,51 @@ test "a parameter behind a pointer stays behind it through deeply nested argumen
     testing::expect(c.engine_mentions_behind(ptr, param))
     testing::expect(!c.engine_mentions_behind(ptr, ptr))
 }
+
+test "module suggestions omit attached and test functions and preserve declaration order" {
+    var c: Engine = trial_engine()
+    c.src.module = "shop"
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.modules = Modules.of([], c.input.units)
+    for i, name in ["open", "other", "close", "clear"] {
+        var row: SignatureRow = dispatch_row(u32(i), 0, name, SignatureKind.Declared, 1)
+        if i != 1 {
+            row.callee.owner = null
+        }
+        row.callee.access.in_test_file = i == 3
+        if i == 0 {
+            row.callee.types.params->push(
+                ParamType{ name: "v", type: checked::BOOL, writable: true, owned: false, start: 0 },
+            )
+            row.callee.types.ret = checked::BOOL
+        }
+        c.input.sigs->push(own row)
+    }
+    c.input.written.end = 4
+    testing::expect(try c->engine_module_functions(2) == "`open(v: mut bool) bool` and `close()`")
+    var near = Nearest{ name: "closs", .. }
+    try c->engine_near_functions(mut near, 2)
+    testing::expect(near.fix() != null && near.fix() == try c->engine_similar_function("closs"))
+    testing::expect(c.input.qualified_added.len() == 0)
+}
+
+test "a named call counts as one use even deep inside an argument" {
+    var c: Engine = trial_engine()
+    let call = ast::ExprKind.Call{
+        callee: ast::Name{ start: 0, spelling: diag::Spelling.span(0, 1) },
+        args: ast::Run<ast::ExprRef>{ .. },
+        type_args: null,
+    }
+    let x: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 1, kind: call })
+    var nested: ast::ExprRef = x
+    for _ in 0..<1500 {
+        nested = c.file.arena->add_expr(
+            ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Paren{ value: nested } },
+        )
+    }
+    let one = ast::Stmt.Expr{ value: nested }
+    let body: ast::Stmts = c.file.arena->add_stmts(List<ast::Stmt>.from([one.clone()]))
+    testing::expect(c->engine_sole_use(body, "x") == x)
+    let twice: ast::Stmts = c.file.arena->add_stmts(List<ast::Stmt>.from([one.clone(), own one]))
+    testing::expect(c->engine_sole_use(twice, "x") == null)
+}

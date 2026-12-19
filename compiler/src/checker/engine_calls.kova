@@ -3099,7 +3099,7 @@ pub fn (c: mut Engine)->engine_let_borrow(i: u32, l: ast::Local, errors_at: usiz
         return
     }
     let after: ast::Stmts = c.ctx.statement.after
-    let use: ?ast::ExprRef = try c->engine_sole_use(after, l.name.text(c.src).clone())
+    let use: ?ast::ExprRef = c->engine_sole_use(after, l.name.text(c.src).clone())
     if use == null {
         return
     }
@@ -3189,18 +3189,46 @@ fn (c: Engine).engine_stable_local(l: EngineLocal, at: u32) bool {
 }
 
 // zig: calls.zig:soleUse
-pub fn (c: mut Engine)->engine_sole_use(_: ast::Stmts, _: String) ?ast::ExprRef!BodyError {
-    return c->unported("zig:calls.zig:soleUse")
+fn (c: mut Engine)->engine_sole_use(stmts: ast::Stmts, name: String) ?ast::ExprRef {
+    let uses: EngineNameUses = c->engine_name_uses_in(stmts, name)
+    if uses.count == 1 {
+        return uses.first
+    }
+    return null
 }
 
 // zig: calls.zig:NameUses.in
-pub fn (c: mut Engine)->engine_name_uses_in(_: ast::Stmts, _: String) EngineNameUses!BodyError {
-    return c->unported("zig:calls.zig:NameUses.in")
+fn (c: mut Engine)->engine_name_uses_in(stmts: ast::Stmts, name: String) EngineNameUses {
+    var uses = EngineNameUses{ name: c.out->intern(name), .. }
+    var walk = EngineExpressions{ direct: true, .. }
+    ast::walk(stmts, c.file.arena, mut walk)
+    walk.refs->reverse()
+    for {
+        let x: ?ast::ExprRef = walk.refs->pop()
+        if x == null {
+            return uses
+        }
+        let base: usize = walk.refs.len()
+        c.engine_name_uses_expr(mut uses, x, mut walk)
+        walk.refs[base..]->reverse()
+    }
 }
 
 // zig: calls.zig:NameUses.expr
-pub fn (c: mut Engine)->engine_name_uses_expr(_: mut EngineNameUses, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:calls.zig:NameUses.expr")
+fn (c: Engine).engine_name_uses_expr(
+    u: mut EngineNameUses,
+    x: ast::ExprRef,
+    walk: mut EngineExpressions,
+) {
+    let name: String = String.over(c.out.text(u.name))
+    if c.engine_names_use(x, name) {
+        let first: ?ast::ExprRef = u.first
+        if first == null || c.file.arena.expr(x).start < c.file.arena.expr(first).start {
+            u.first = x
+        }
+        u.count += 1
+    }
+    c.file.arena.expr(x).children(c.file.arena, mut walk)
 }
 
 // zig: calls.zig:namesUse
@@ -5496,8 +5524,24 @@ fn (c: Engine).engine_lookup_can_import(m: u32) bool {
 }
 
 // zig: calls.zig:similarFunction
-pub fn (c: mut Engine)->engine_similar_function(_: String) ?String!BodyError {
-    return c->unported("zig:calls.zig:similarFunction")
+pub fn (c: mut Engine)->engine_similar_function(name: String) ?String!BodyError {
+    var near = Nearest{ name: name.clone(), .. }
+    let runs: [2]EngineSigRun = try c->engine_sig_runs()
+    for run in runs {
+        for j, row in run.rows {
+            let s: Callee = row.callee
+            let src: SourceRef = s.access.src
+            if (
+                s.owner == null
+                && c.engine_source_in_std(src) == c.src.in_std
+                && c.engine_source_module(src) == c.src.module
+                && try c->engine_visible(c.signature_scan_key(run.start + u32(j)))
+            ) {
+                near->add(s.short, s.short)
+            }
+        }
+    }
+    return near.fix()
 }
 
 // zig: calls.zig:checkPathCall
@@ -6178,13 +6222,83 @@ fn (c: mut Engine)->engine_clamp_bounds(
 }
 
 // zig: calls.zig:moduleFunctions
-pub fn (c: mut Engine)->engine_module_functions(_: u32) String!BodyError {
-    return c->unported("zig:calls.zig:moduleFunctions")
+pub fn (c: mut Engine)->engine_module_functions(m: u32) String!BodyError {
+    var found = List<String>.new()
+    let runs: [2]EngineSigRun = try c->engine_sig_runs()
+    for run in runs {
+        for j, row in run.rows {
+            let sig: Callee = row.callee
+            let src: SourceRef = sig.access.src
+            if (
+                sig.owner != null
+                || sig.kind != SignatureKind.Declared
+                || c.engine_source_module(src) != c.input.modules.path(m)
+                || c.engine_source_in_std(src) != (m < c.input.modules.user)
+            ) {
+                continue
+            }
+            let key: EngineSignature = c.signature_scan_key(run.start + u32(j))
+            if !try c->engine_reaches(key) {
+                continue
+            }
+            var one = "`${try c->engine_named(key)}("
+            for k, param in sig.types.params {
+                if k != 0 {
+                    one->append(", ")
+                }
+                one->append("${param.name}: ")
+                if param.writable {
+                    one->append("mut ")
+                } else if param.owned {
+                    one->append("own ")
+                }
+                one->append(c.engine_tn(param.type))
+            }
+            one->append(")")
+            let r: ?checked::Type = sig.types.ret
+            if r != null {
+                one->append(" ${c.engine_tn(r)}")
+            }
+            one->append("`")
+            found->push(own one)
+        }
+    }
+    var out = ""
+    for k, f in found {
+        if k != 0 {
+            if k + 1 == found.len() {
+                out->append(" and ")
+            } else {
+                out->append(", ")
+            }
+        }
+        out->append(f)
+    }
+    return out
 }
 
 // zig: calls.zig:nearFunctions
-pub fn (c: mut Engine)->engine_near_functions(_: mut Nearest, _: u32) !BodyError {
-    return c->unported("zig:calls.zig:nearFunctions")
+pub fn (c: mut Engine)->engine_near_functions(near: mut Nearest, m: u32) !BodyError {
+    let runs: [2]EngineSigRun = try c->engine_sig_runs()
+    for run in runs {
+        for j, row in run.rows {
+            let sig: Callee = row.callee
+            let src: SourceRef = sig.access.src
+            if (
+                sig.owner != null
+                || sig.kind != SignatureKind.Declared
+                || c.engine_source_module(src) != c.input.modules.path(m)
+                || c.engine_source_in_std(src) != (m < c.input.modules.user)
+            ) {
+                continue
+            }
+            let key: EngineSignature = c.signature_scan_key(run.start + u32(j))
+            if !try c->engine_reaches(key) {
+                continue
+            }
+            near->add(sig.short, try c->engine_named(key))
+        }
+    }
 }
 
 // zig: calls.zig:moduleUnknown
