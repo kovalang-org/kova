@@ -7,8 +7,15 @@ import kova_selfhost::parser
 import kova_selfhost::diag
 
 // zig: habits/io.zig:exitCall
-pub fn (c: mut Engine)->engine_exit_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:exitCall")
+pub fn (c: mut Engine)->engine_exit_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    let what: String = try c->engine_shape_what(s)
+    try c->engine_exit_habit(s.at, what, args)
+    return true
 }
 
 // zig: habits/io.zig:fileCall
@@ -144,8 +151,22 @@ pub fn (c: mut Engine)->engine_positional_call(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/io.zig:standardStreamCall
-pub fn (c: mut Engine)->engine_standard_stream_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:standardStreamCall")
+pub fn (c: mut Engine)->engine_standard_stream_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let missing: String = try c->engine_shape_missing(s)
+    let stream: ?EngineStandardStream = try c->engine_standard_stream_of(s.name)
+    if stream == null {
+        panic("expected a standard stream")
+    }
+    let fix: EngineFix = try c->engine_stream_fix(s.node, stream, a.texts)
+    c->engine_report_fix(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        "${missing}: a standard stream is made by a function on its type, as every value is, so the call names the type and the direction",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/io.zig:fsCall
@@ -195,48 +216,142 @@ fn (c: mut Engine)->engine_home_call(s: HabitShape, args: ast::Run<ast::ExprRef>
 }
 
 // zig: habits/io.zig:bufioCall
-pub fn (c: mut Engine)->engine_bufio_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:bufioCall")
+pub fn (c: mut Engine)->engine_bufio_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    let what: String = try c->engine_shape_what(s)
+    return try c->engine_stream_habit(s.at, what, s.qualifier, s.name, false)
 }
 
+const ENGINE_GENERATOR_FIX: String = "write `random::PredictableGenerator` (`import std::random`) and construct it with `random::PredictableGenerator.new(seed)`"
+const ENGINE_FLOAT_RANDOM_FIX: String = "for a predictable draw in [0, 1), use `rng->next_f64()` or `rng->next_f32()` on a `random::PredictableGenerator`"
+const ENGINE_COLLECTIONS_RANDOM_FIX: String = "on a `random::PredictableGenerator`, use `rng->shuffle(mut xs)` to reorder in place or `rng->choose(xs)` for an optional view. For sampling without replacement, shuffle and take a prefix"
+const ENGINE_RANDOM_MODULES: String = "use `random::fill`, `random::below`, `random::token` or `random::seed` through `io`, or `random::PredictableGenerator.new(seed)` for a local stream"
+
 // zig: habits/io.zig:secretUncheckedCall
-pub fn (c: mut Engine)->engine_secret_unchecked_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:secretUncheckedCall")
+pub fn (c: mut Engine)->engine_secret_unchecked_call(s: HabitShape) bool!BodyError {
+    try c->engine_secret_habit(s)
+    return true
 }
 
 // zig: habits/io.zig:secretCall
-pub fn (c: mut Engine)->engine_secret_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:secretCall")
+pub fn (c: mut Engine)->engine_secret_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    try c->engine_secret_habit(s)
+    return true
 }
 
 // zig: habits/io.zig:randomCall
-pub fn (c: mut Engine)->engine_random_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:randomCall")
+pub fn (c: mut Engine)->engine_random_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    let fix: String
+    if parser::is_one_of(s.name, ["thread_rng", "rng", "srand", "init", "New", "NewPCG"]) {
+        fix = "construct `random::PredictableGenerator.new(seed)` once; use `random::seed(io)` for a fresh seed"
+    } else if parser::is_one_of(s.name, ["Intn", "IntN", "N", "randrange", "randint"]) {
+        fix = "for a predictable integer in [0, n), use `rng->below(n)`; if prediction is unsafe, use `random::below(n, io)` with live `io`. For other intervals, draw a positive span that fits the type and add the lower bound; include the last value in the span for an inclusive range"
+    } else if (
+        parser::is_one_of(s.name, ["Float64", "Float32"])
+        || (engine_has_name(s.qualifier, "random") && engine_has_name(s.name, "random"))
+    ) {
+        fix = ENGINE_FLOAT_RANDOM_FIX
+    } else if parser::is_one_of(s.name, ["shuffle", "Shuffle", "choice", "Choice", "sample"]) {
+        fix = ENGINE_COLLECTIONS_RANDOM_FIX
+    } else {
+        fix = "for a predictable draw, make `random::PredictableGenerator.new(seed)` and use `rng->next_u64()` or `rng->below(n)`; if prediction is unsafe, use `random::below(n, io)` or `random::fill(mut buf, io)` with live `io`"
+    }
+    try c->engine_random_missing(s, fix)
+    return true
 }
 
 // zig: habits/io.zig:entropyFix
-pub fn (c: mut Engine)->engine_entropy_fix(_: FileScope, _: u32) String!BodyError {
-    return c->unported("zig:habits/io.zig:entropyFix")
+pub fn (c: Engine).engine_entropy_fix(m: u32) String!BodyError {
+    let bind: FixModule = try c.engine_fix_module(m)
+    let line: ?String = bind.engine_import_line()
+    let suffix: String
+    if line != null {
+        suffix = ". Add `${line}`"
+    } else {
+        suffix = ""
+    }
+    return "use `${bind.name}::seed(io)` for a generator seed, `${bind.name}::below(n, io)` for a bounded draw, or `${bind.name}::fill(mut buf, io)` for bytes${suffix}"
 }
 
 // zig: habits/io.zig:randomFloatCall
-pub fn (c: mut Engine)->engine_random_float_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:randomFloatCall")
+pub fn (c: mut Engine)->engine_random_float_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    try c->engine_random_missing(s, ENGINE_FLOAT_RANDOM_FIX)
+    return true
 }
 
 // zig: habits/io.zig:randomMissing
-pub fn (c: mut Engine)->engine_random_missing(_: HabitShape, _: String) !BodyError {
-    return c->unported("zig:habits/io.zig:randomMissing")
+pub fn (c: mut Engine)->engine_random_missing(s: HabitShape, fix: String) !BodyError {
+    let m: ?u32 = c.input.modules.engine_modules_find("std::random")
+    if m == null {
+        panic("missing std::random")
+    }
+    let add_import: bool = !c.engine_imported(m)
+    let message: String = try c->engine_shape_missing(s)
+    let advice: String
+    if add_import {
+        advice = "${fix}. Add `import std::random`"
+    } else {
+        advice = fix.clone()
+    }
+    c->engine_report(s.engine_shape_missing_at(), "unknown-function", own message, own advice)
 }
 
 // zig: habits/io.zig:entropyCall
-pub fn (c: mut Engine)->engine_entropy_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:entropyCall")
+pub fn (c: mut Engine)->engine_entropy_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    var m: ?u32 = s.module_id
+    if m == null {
+        m = c.input.modules.engine_modules_find("std::random")
+    }
+    if m == null {
+        panic("missing std::random")
+    }
+    let message: String = try c->engine_shape_missing(s)
+    let fix: String = try c.engine_entropy_fix(m)
+    c->engine_report(s.engine_shape_missing_at(), "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/io.zig:oldRandomConstructor
-pub fn (c: mut Engine)->engine_old_random_constructor(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:oldRandomConstructor")
+pub fn (c: mut Engine)->engine_old_random_constructor(s: HabitShape) bool!BodyError {
+    if s.form != HabitForm.Dot || s.module_id != null {
+        return false
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    c->engine_report(
+        s.at,
+        "unknown-type",
+        "there is no type `${s.qualifier}` here",
+        ENGINE_GENERATOR_FIX.clone(),
+    )
+    return true
 }
 
 // zig: habits/io.zig:positiveRandomBound
@@ -392,38 +507,238 @@ fn engine_stream_write_argument(x: String) ?bool {
 }
 
 // zig: habits/io.zig:consoleCall
-pub fn (c: mut Engine)->engine_console_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:consoleCall")
+pub fn (c: mut Engine)->engine_console_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    let err: bool = s.name == "eprint"
+    let new: String
+    if err {
+        new = "stderr::print"
+    } else {
+        new = "stdout::print"
+    }
+    var start: u32 = c.file.arena.expr(s.node).start
+    let end: u32 = c.file.arena.expr(s.node).end
+    var i = usize(start)
+    for i > 0 && c.src.text[i - 1] == ' ' {
+        i -= 1
+    }
+    let before: String = c.src.text[..<i]
+    if err && before.ends_with("try") && (i == 3 || !engine_helpers_is_name_byte(before[i - 4])) {
+        start = u32(i - 3)
+    }
+    let what: String = try c->engine_shape_what(s)
+    let message = "there is no `${what}`: printing is named after its stream, `stdout::print(text, io)` for standard output and `stderr::print(text, io)`, which can't fail, for standard error"
+    let rest: String = c.src.text[(usize(s.name_at) + s.name.len())..<usize(end)]
+    let module: String
+    if err {
+        module = "std::stderr"
+    } else {
+        module = "std::stdout"
+    }
+    let edit = EngineEdit{
+        start: start,
+        end: end,
+        text: "${new}${rest}",
+        import_: module.clone(),
+        ..
+    }
+    let ret: checked::Type = try c->engine_std_ret(module, "print")
+    let fix: EngineFix = try c->engine_call_fix(edit, ret)
+    c->engine_report_fix(s.at, "print", own message, own fix)
+    return true
 }
 
 // zig: habits/io.zig:printedCall
-pub fn (c: mut Engine)->engine_printed_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:printedCall")
+pub fn (c: mut Engine)->engine_printed_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let new: String
+    if s.name == "eprinted" || s.name == "stderr" {
+        new = "stderr"
+    } else {
+        new = "stdout"
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    let why = "${missing}: read simulated output from the world with `sim.stdout()` or `sim.stderr()`"
+    let types: []checked::Type = c.out.type_run(a.types)
+    if types.len() == 1 && c.engine_types_is_testing_world(types[0]) {
+        let world = String.over(c.out.text(c.out.text_run(a.texts)[0]))
+        let edit = EngineEdit.of(c.file.arena.expr(s.node), "${world}.${new}()")
+        try c->engine_report_edit(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            own why,
+            own edit,
+        )
+    } else {
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            own why,
+            "take `sim: testing::World` for a simulated test, and read `sim.${new}()`; the real OS has no captured output",
+        )
+    }
+    return true
 }
 
 // zig: habits/io.zig:fixtureCall
-pub fn (c: mut Engine)->engine_fixture_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:fixtureCall")
+pub fn (c: mut Engine)->engine_fixture_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let n: usize
+    if parser::is_one_of(s.name, ["set_env", "set_program"]) {
+        n = 2
+    } else {
+        n = 1
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    let why = "${missing}: `${s.name}` is a method on the simulated world"
+    if args.len() == n + 1 {
+        let last: ast::ExprRef = c.file.arena.operands.get(args)[n]
+        match c.file.arena.expr(parser::strip_parens(last, c.file.arena)).kind {
+            ast::ExprKind.Name => {
+                if c.engine_types_is_testing_world(c.out.type_run(a.types)[n]) {
+                    let texts: []checked::Text = c.out.text_run(a.texts)
+                    var joined = ""
+                    for i in 0..<n {
+                        if i != 0 {
+                            joined->append(", ")
+                        }
+                        joined->append(String.over(c.out.text(texts[i])))
+                    }
+                    let world = String.over(c.out.text(texts[n]))
+                    let edit = EngineEdit.of(
+                        c.file.arena.expr(s.node),
+                        "${world}.${s.name}(${joined})",
+                    )
+                    try c->engine_report_edit(
+                        s.engine_shape_missing_at(),
+                        "unknown-function",
+                        own why,
+                        own edit,
+                    )
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    c->engine_report(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        own why,
+        "call `sim.${s.name}(…)` on a `testing::World`, not on its `std::Io`",
+    )
+    return true
 }
 
 // zig: habits/io.zig:stdoutCall
-pub fn (c: mut Engine)->engine_stdout_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:stdoutCall")
+pub fn (c: mut Engine)->engine_stdout_call(s: HabitShape) bool!BodyError {
+    return try c->engine_stream_module_call(s, false)
 }
 
 // zig: habits/io.zig:stderrCall
-pub fn (c: mut Engine)->engine_stderr_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:stderrCall")
+pub fn (c: mut Engine)->engine_stderr_call(s: HabitShape) bool!BodyError {
+    return try c->engine_stream_module_call(s, true)
 }
 
 // zig: habits/io.zig:streamModuleCall
-pub fn (c: mut Engine)->engine_stream_module_call(_: HabitShape, _: bool) bool!BodyError {
-    return c->unported("zig:habits/io.zig:streamModuleCall")
+pub fn (c: mut Engine)->engine_stream_module_call(s: HabitShape, err: bool) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if s.name == "print" && !c.engine_has_tuple(args) {
+        return false
+    }
+    if s.name.contains("print") || parser::eql_loose(s.name, "puts") {
+        let newline: bool = s.name.contains("ln") || parser::eql_loose(s.name, "puts")
+        let what: String = try c->engine_shape_what(s)
+        try c->engine_print_habit(s.node, what, args, newline, err)
+        return true
+    }
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let module: String
+    if err {
+        module = "stderr"
+    } else {
+        module = "stdout"
+    }
+    let value: String
+    if s.form == HabitForm.Path {
+        value = "`std::${module}` has no function `${s.name}`: it holds `print(text, io)` alone"
+    } else {
+        value = "`${module}` is a module, `std::${module}`, and no value: it holds `print(text, io)` alone"
+    }
+    let made = "fs::FileWriter.${module}(io)"
+    let fs: ?u32 = c.input.modules.engine_modules_find("std::fs")
+    if fs == null {
+        panic("missing std::fs")
+    }
+    let import_fs: String = c.engine_import_it(fs)
+    if ascii::equal_ignore_case(s.name, "flush") {
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            "${value}, and each print is one write, with nothing held back",
+            "remove the call; to write in fewer, larger writes, give the stream to a buffered writer, `var out = std::BufferedWriter<fs::FileWriter>.new(${made})`, which has `out->flush(io)`${import_fs}",
+        )
+        return true
+    }
+    let text: String
+    let texts: []checked::Text = c.out.text_run(a.texts)
+    if texts.len() > 0 && c.out.type_run(a.types)[0] == checked::STRING {
+        text = String.over(c.out.text(texts[0])).clone()
+    } else {
+        text = "text"
+    }
+    let prefix: String
+    if err {
+        prefix = ""
+    } else {
+        prefix = "try "
+    }
+    c->engine_report(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        "${value}, and the stream as a value, to buffer, flush or pass on, is a file, `${made}`",
+        "write `${prefix}${module}::print(${text}, io)`; or make the stream a value, `var out = ${made}`, and write to it, `try out->write(bytes, io)`${import_fs}",
+    )
+    return true
 }
 
 // zig: habits/io.zig:stdinCall
-pub fn (c: mut Engine)->engine_stdin_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:stdinCall")
+pub fn (c: mut Engine)->engine_stdin_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(arg)
+    }
+    let lower: String = ascii::lower(s.name)
+    let fs: ?u32 = c.input.modules.engine_modules_find("std::fs")
+    if fs == null {
+        panic("missing std::fs")
+    }
+    let import_fs: String = c.engine_import_it(fs)
+    let lines = "a line at a time through a buffered reader: `var input = std::BufferedReader<fs::FileReader>.new(fs::FileReader.stdin(io))`, then `try input->read_line(4096, io)` for each, 4096 the longest line it may send"
+    let whole = "whole: `var from = fs::FileReader.stdin(io)`, then `let text = try from->read_all(1024 * 1024, io)`"
+    let fix: String
+    if lower.contains("line") || lower.contains("scan") {
+        fix = "read it ${lines}${import_fs}"
+    } else if lower.contains("all") || lower.contains("end") || lower.contains("string") {
+        fix = "read it ${whole}${import_fs}"
+    } else {
+        fix = "read it ${lines}; or ${whole}${import_fs}"
+    }
+    let what: String = try c->engine_shape_what(s)
+    c->engine_report(
+        s.at,
+        "unknown-module",
+        "there is no `${what}`: standard input is a file, `fs::FileReader.stdin(io)`, read as any file is",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/io.zig:streamName
@@ -459,8 +774,39 @@ pub fn (c: mut Engine)->engine_habits_io_stream_name(e: ast::ExprRef, name: Stri
 }
 
 // zig: habits/io.zig:streamField
-pub fn (c: mut Engine)->engine_stream_field(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/io.zig:streamField")
+pub fn (c: mut Engine)->engine_stream_field(e: ast::ExprRef) bool!BodyError {
+    let f: ast::ExprKind = c.file.arena.expr(e).kind
+    let lower: String
+    match f {
+        ast::ExprKind.Field => {
+            if f.arrow != null || f.colons {
+                return false
+            }
+            lower = ascii::lower(f.name.text(c.src))
+        }
+        _ => panic("expected a field")
+    }
+    let stream: ?EngineStandardStream = try c->engine_standard_stream_of(lower)
+    if stream == null {
+        return false
+    }
+    let x: String = c.engine_source(e)
+    let node: ast::Expr = c.file.arena.expr(e)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${stream.made}(io)",
+        import_: "std::fs",
+        io: true,
+        ..
+    }
+    try c->engine_report_edit(
+        node.start,
+        "unknown-name",
+        "there is no `${x}`: a standard stream as a value, to buffer, flush or pass on, is a file, `${stream.made}(io)`",
+        own edit,
+    )
+    return true
 }
 
 // zig: habits/io.zig:tuplePrint
@@ -490,8 +836,32 @@ pub fn (c: Engine).engine_has_tuple(args: ast::Run<ast::ExprRef>) bool {
 }
 
 // zig: habits/io.zig:standardStreamOn
-pub fn (c: mut Engine)->engine_standard_stream_on(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/io.zig:standardStreamOn")
+pub fn (c: mut Engine)->engine_standard_stream_on(m: EngineHabitMethod) bool!BodyError {
+    if !m.on_type {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    let stream: ?EngineStandardStream = try c->engine_standard_stream_of(name)
+    if stream == null {
+        return false
+    }
+    let info: TypeRow = c.input.types.row(m.s)
+    if (
+        !c.engine_source_in_std(info.src)
+        || !(info.name == "fs::FileReader" || info.name == "fs::FileWriter")
+    ) {
+        return false
+    }
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(m.args)
+    let shown: String = c.engine_named_type_info(c.input.types.row(m.s))
+    let fix: EngineFix = try c->engine_stream_fix(m.e, stream, a.texts)
+    c->engine_report_fix(
+        m.name.start,
+        "unknown-function",
+        "`${shown}` has no function `${name}`: ${stream.why}",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/io.zig:capability
@@ -787,13 +1157,59 @@ pub fn (_: mut Engine)->engine_standard_stream_of(name: String) ?EngineStandardS
 
 // zig: habits/io.zig:streamHabit
 pub fn (c: mut Engine)->engine_stream_habit(
-    _: u32,
-    _: String,
-    _: String,
-    _: String,
-    _: bool,
+    at: u32,
+    written: String,
+    module: String,
+    last: String,
+    as_type: bool,
 ) bool!BodyError {
-    return c->unported("zig:habits/io.zig:streamHabit")
+    let fs_type: bool = (module == "fs" || module == "std::fs") && last.starts_with("Buf")
+    if engine_path_last(module) != "bufio" && !fs_type {
+        return false
+    }
+    let lower: String = ascii::lower(last)
+    let reads: bool = lower.contains("read") || lower.contains("scan")
+    let writes: bool = lower.contains("writ")
+    let reader = "`std::BufferedReader<R>`, which owns the stream it reads, of any type `R` that implements `std::Reader`, and gives a line at a time"
+    let writer = "`std::BufferedWriter<W>`, which owns the stream it writes to, of any type `W` that implements `std::Writer`"
+    let read_fix: String
+    let write_fix: String
+    if as_type {
+        read_fix = "`std::BufferedReader<fs::FileReader>`, with the stream's type in place of `fs::FileReader`"
+        write_fix = "`std::BufferedWriter<fs::FileWriter>`, with the stream's type in place of `fs::FileWriter`"
+    } else {
+        read_fix = "`std::BufferedReader<fs::FileReader>.new(stream)`, with the stream's type in place of `fs::FileReader`, then `input->read_line(4096, io)`, with the longest line the stream may send in place of 4096"
+        write_fix = "`std::BufferedWriter<fs::FileWriter>.new(stream)`, with the stream's type in place of `fs::FileWriter`, and `try (own out).finish(io)` once the writes are done"
+    }
+    if reads && !writes {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "stream-habit",
+            "there is no `${written}`: a buffered reader is ${reader}",
+            "write ${read_fix}",
+        )
+    } else if writes && !reads {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "stream-habit",
+            "there is no `${written}`: a buffered writer is ${writer}",
+            "write ${write_fix}",
+        )
+    } else {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "stream-habit",
+            "there is no `${written}`: the buffered types are `std::BufferedReader<R>` and `std::BufferedWriter<W>`, generic over the stream each owns",
+            "write ${read_fix} to read lines, or ${write_fix} to write",
+        )
+    }
+    return true
 }
 
 // zig: habits/io.zig:isTestIoHabit
@@ -803,17 +1219,57 @@ pub fn engine_is_test_io_habit(path: String, last: String) bool {
 
 // zig: habits/io.zig:isRandomModule
 pub fn (_: mut Engine)->engine_is_random_module(path: String) bool!BodyError {
-    return has_name(path, "std::random")
+    return engine_has_name(path, "std::random")
 }
 
 // zig: habits/io.zig:randomName
-pub fn (c: mut Engine)->engine_random_name(_: u32, _: String, _: u32, _: String) !BodyError {
-    return c->unported("zig:habits/io.zig:randomName")
+pub fn (c: mut Engine)->engine_random_name(
+    offset: u32,
+    code: String,
+    m: u32,
+    last: String,
+) !BodyError {
+    let fix: String
+    if engine_has_name(last, "Generator") {
+        fix = ENGINE_GENERATOR_FIX.clone()
+    } else if engine_has_name(last, "entropy") {
+        fix = try c.engine_entropy_fix(m)
+    } else {
+        fix = ENGINE_RANDOM_MODULES.clone()
+    }
+    let message = "`${c.input.modules.path(m)}` has no `${last}`"
+    report(mut c.diags, c.src, offset, code, own message, own fix)
 }
 
 // zig: habits/io.zig:exitHabit
-pub fn (c: mut Engine)->engine_exit_habit(_: u32, _: String, _: ast::Run<ast::ExprRef>) !BodyError {
-    return c->unported("zig:habits/io.zig:exitHabit")
+pub fn (c: mut Engine)->engine_exit_habit(
+    at: u32,
+    what: String,
+    args: ast::Run<ast::ExprRef>,
+) !BodyError {
+    var status = "1"
+    if args.len() == 1 {
+        let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let e: ast::ExprRef = parser::strip_parens(first, c.file.arena)
+        match c.file.arena.expr(e).kind {
+            ast::ExprKind.Int => {
+                let n: ?checked::Int128 = c.engine_literal_value(first)
+                if n == null {
+                    panic("integer literal without a value")
+                }
+                if n.high == 0 && n.low <= 255 {
+                    status = c.engine_source(e)
+                }
+            }
+            _ => {}
+        }
+    }
+    c->engine_report(
+        at,
+        "exit",
+        "there is no `${what}`: a program ends when `main` returns, so each value is dropped on the way out",
+        "return the exit status from `main`, as `fn main() u8` and `return ${status}`; from deeper down, return an error: `main` returning it too ends the program with status 1, and `main` testing it can return another; to stop on a bug, write `panic(\"…\")`",
+    )
 }
 
 // zig: habits/io.zig:isStdType
@@ -822,28 +1278,210 @@ pub fn (c: Engine).engine_is_std_type(t: checked::Type, name: String) bool!BodyE
 }
 
 // zig: habits/io.zig:isGenerator
-pub fn (c: mut Engine)->engine_is_generator(_: checked::Type) bool!BodyError {
-    return c->unported("zig:habits/io.zig:isGenerator")
+pub fn (c: Engine).engine_is_generator(t: checked::Type) bool {
+    let s: ?u32 = t.named_index()
+    if s == null {
+        return false
+    }
+    let info: TypeRow = c.input.types.row(s)
+    return c.engine_source_in_std(info.src) && info.name == "random::PredictableGenerator"
 }
 
 // zig: habits/io.zig:secretHabit
-pub fn (c: mut Engine)->engine_secret_habit(_: HabitShape) !BodyError {
-    return c->unported("zig:habits/io.zig:secretHabit")
+pub fn (c: mut Engine)->engine_secret_habit(s: HabitShape) !BodyError {
+    let fix: String
+    if parser::is_one_of(s.name, ["randomUUID", "uuid"]) {
+        fix = "use a UUID library for a UUID; `random::token(io)` is opaque text, not a UUID"
+    } else if parser::is_one_of(
+        s.name,
+        ["randbelow", "randomInt", "arc4random_uniform", "Int", "choice"],
+    ) {
+        fix = "use `random::below(n, io)` with live `io` and the exclusive bound; for a choice, check for an empty collection and draw an index"
+    } else if parser::is_one_of(
+        s.name,
+        ["Text", "token", "token_hex", "token_bytes", "token_urlsafe"],
+    ) {
+        fix = "use `random::token(io)` when its 32 lowercase hex digits fit the job; for a prescribed size or format, use `random::fill(mut buf, io)` and the required encoder, or `crypto::Secret.random(n, io)` for wiped storage"
+    } else if engine_has_name(s.qualifier, "rand") && engine_has_name(s.name, "Read") {
+        fix = "if the bytes must be secure, use `random::fill(mut buf, io)` with live `io`; check which Go rand package and error handling the call uses before changing it"
+    } else {
+        fix = "use `random::fill(mut buf, io)` with live `io` for secure bytes; for a full raw word, fill eight bytes and decode with `u64.from_little_endian(buf)`"
+    }
+    try c->engine_random_missing(s, fix)
+}
+
+enum EngineGeneratorHabit implements std::Equality {
+    Split,
+    Float,
+    Bounded,
+    Collection,
 }
 
 // zig: habits/io.zig:generatorHabit
-pub fn (c: mut Engine)->engine_generator_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/io.zig:generatorHabit")
+pub fn (c: mut Engine)->engine_generator_habit(m: EngineHabitMethod) bool!BodyError {
+    if m.on_type || !c.engine_is_generator(checked::Type.of_named(m.s)) {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    let kind: EngineGeneratorHabit
+    if parser::is_one_of(name, ["fork", "split"]) {
+        kind = EngineGeneratorHabit.Split
+    } else if parser::is_one_of(
+        name,
+        [
+            "int_n",
+            "IntN",
+            "Intn",
+            "int_in",
+            "range",
+            "gen_range",
+            "random_range",
+            "randint",
+            "randrange",
+        ],
+    ) {
+        kind = EngineGeneratorHabit.Bounded
+    } else if parser::is_one_of(
+        name,
+        [
+            "next_float",
+            "gen_f64",
+            "gen_f32",
+            "float",
+            "random",
+            "f64",
+            "f32",
+            "uniform",
+            "float64",
+            "Float64",
+            "float32",
+            "Float32",
+        ],
+    ) {
+        kind = EngineGeneratorHabit.Float
+    } else if parser::is_one_of(name, ["choice", "sample", "Shuffle", "Choice"]) {
+        kind = EngineGeneratorHabit.Collection
+    } else {
+        return false
+    }
+    let x: String = c.engine_source(m.object)
+    for i in 0..<m.args.len() {
+        let arg: ast::Expr = c.file.arena.expr(c.file.arena.operands.get(m.args)[i])
+        match arg.kind {
+            ast::ExprKind.Bad => {}
+            _ => continue
+        }
+        if kind == EngineGeneratorHabit.Bounded {
+            for j in 0..<c.file.range_draws.len() {
+                let r: ast::RangeDraw = c.file.range_draws[j]
+                if r.at != arg.start {
+                    continue
+                }
+                let inclusive: bool = r.inclusive
+                let bounds: ast::Run<ast::ExprRef> = c.file.arena.operands->add([r.lo, r.hi])
+                let a: EngineArgsAlone = try c->engine_calls_args_alone(bounds)
+                let fix: String = try c.engine_range_advice(x, bounds, a.types, inclusive)
+                c->patch_range_draw_fix(j, own fix)
+            }
+        }
+        return true
+    }
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(m.args)
+    let message = "`random::PredictableGenerator` has no function `${name}`"
+    let at: u32 = m.name.start
+    match kind {
+        EngineGeneratorHabit.Split => {
+            let replacement = "random::PredictableGenerator.new(${x}->next_u64())"
+            if m.args.len() == 0 {
+                let e: ast::Expr = c.file.arena.expr(m.e)
+                let edit = EngineEdit{
+                    start: e.start,
+                    end: e.end,
+                    text: own replacement,
+                    import_: "std::random",
+                    note: "; give each task its own seed on the spawn line",
+                    ..
+                }
+                try c->engine_report_edit(at, "unknown-function", own message, own edit)
+            } else {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    own message,
+                    "seed a child with a word from the parent, as `${replacement}`; give each task its seed on the spawn line",
+                )
+            }
+        }
+        EngineGeneratorHabit.Float => {
+            let draw: String
+            if parser::is_one_of(name, ["f32", "gen_f32", "float32", "Float32"]) {
+                draw = "next_f32"
+            } else {
+                draw = "next_f64"
+            }
+            if m.args.len() == 0 {
+                let edit: EngineEdit = c.engine_method_edit(m, "${x}->${draw}()")
+                try c->engine_report_edit(at, "unknown-function", own message, own edit)
+            } else {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    own message,
+                    "`${x}->${draw}()` draws in [0, 1); account for rounding when scaling it, as the result can hit the upper endpoint",
+                )
+            }
+        }
+        EngineGeneratorHabit.Bounded => {
+            let fix: String = try c.engine_range_advice(
+                x,
+                m.args,
+                a.types,
+                engine_has_name(name, "randint"),
+            )
+            c->engine_report(at, "unknown-function", own message, own fix)
+        }
+        EngineGeneratorHabit.Collection => {
+            c->engine_report(
+                at,
+                "unknown-function",
+                own message,
+                ENGINE_COLLECTIONS_RANDOM_FIX.clone(),
+            )
+        }
+    }
+    return true
 }
 
 // zig: habits/io.zig:rangeAdvice
-pub fn (c: mut Engine)->engine_range_advice(
-    _: String,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Run<checked::Type>,
-    _: bool,
+pub fn (c: Engine).engine_range_advice(
+    x: String,
+    args: ast::Run<ast::ExprRef>,
+    types: checked::Run<checked::Type>,
+    inclusive: bool,
 ) String!BodyError {
-    return c->unported("zig:habits/io.zig:rangeAdvice")
+    if args.len() == 1 && !inclusive {
+        let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let kind: ast::ExprKind = c.file.arena.expr(parser::strip_parens(first, c.file.arena)).kind
+        let literal: bool
+        match kind {
+            ast::ExprKind.Int => literal = true
+            _ => literal = false
+        }
+        if c.out.type_run(types)[0].is_int() || literal {
+            let arg: String = c.engine_source(first)
+            if !literal {
+                return "for a positive bound, write `${x}->below(${arg})`"
+            }
+            return "for a positive bound, write `${x}->below(${arg})`, giving the literal the integer type of the draw, as in `u64(${arg})`"
+        }
+    }
+    let span: String
+    if inclusive {
+        span = "hi - lo + 1"
+    } else {
+        span = "hi - lo"
+    }
+    return "for [0, n), write `${x}->below(n)`; for this range, compute the positive span `${span}` in an integer type that can hold it, then add the draw to `lo`. Use a full `next_u64` word for the entire `u64` range"
 }
 
 // zig: habits/io.zig:printHabit
@@ -984,11 +1622,28 @@ pub fn (c: mut Engine)->engine_writer_open(_: String, _: ?String) String!BodyErr
 
 // zig: habits/io.zig:streamFix
 pub fn (c: mut Engine)->engine_stream_fix(
-    _: ast::ExprRef,
-    _: EngineStandardStream,
-    _: checked::Run<checked::Text>,
+    e: ast::ExprRef,
+    stream: EngineStandardStream,
+    texts: checked::Run<checked::Text>,
 ) EngineFix!BodyError {
-    return c->unported("zig:habits/io.zig:streamFix")
+    let values: []checked::Text = c.out.text_run(texts)
+    let given: bool = values.len() == 1
+    let arg: String
+    if given {
+        arg = String.over(c.out.text(values[0])).clone()
+    } else {
+        arg = "io"
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${stream.made}(${arg})",
+        import_: "std::fs",
+        io: !given,
+        ..
+    }
+    return try c->fix_of(own edit)
 }
 
 // zig: habits/io.zig:passesIoError
@@ -1392,8 +2047,107 @@ pub fn (c: mut Engine)->engine_longest_habit(call: EngineHabitArgs) bool!BodyErr
 }
 
 // zig: habits/io.zig:streamMethodHabit
-pub fn (c: mut Engine)->engine_stream_method_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/io.zig:streamMethodHabit")
+pub fn (c: mut Engine)->engine_stream_method_habit(m: EngineHabitMethod) bool!BodyError {
+    if m.on_type {
+        return false
+    }
+    let at: u32 = m.name.start
+    let object: ast::ExprRef = m.object
+    let name: String = m.name.text(c.src).clone()
+    let info: TypeRow = c.input.types.row(m.s)
+    if !c.engine_source_in_std(info.src) {
+        return false
+    }
+    let x: String = c.engine_source(object)
+    let of: String = c.input.types.row(info.generic ?? m.s).name
+    if (
+        of == "std::BufferedWriter"
+        && parser::is_one_of(name, ["stream", "inner", "into_inner", "get_ref", "get_mut"])
+    ) {
+        let shown: String = c.engine_named_type_info(info)
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`${shown}` has no function `${name}`: the stream can't be reached while the writer may hold bytes for it, so that a `sync` of it can't come before they are written",
+            "end the writer first, which writes what it holds and gives the stream back: `let stream = try ${x}.finish(io)`, then `try stream.sync(io)`",
+        )
+    } else if of == "std::BufferedWriter" && engine_file_habit_of(name) == EngineFileHabit.Close {
+        try c->engine_writer_ended(object)
+        c->engine_report(
+            at,
+            "close",
+            "there is no `std::BufferedWriter.${name}`: a buffered writer ends with `finish`, which writes what it holds and gives the stream back, and the stream closes when it goes out of scope",
+            "write `try (own ${x}).finish(io)` where the writes are done; or `(own ${x}).discard()`, to drop what it holds on purpose",
+        )
+    } else if of == "fs::Draft" && engine_file_habit_of(name) == EngineFileHabit.Close {
+        try c->engine_writer_ended(object)
+        c->engine_report(
+            at,
+            "close",
+            "there is no `fs::Draft.${name}`: a draft ends with `finish`, which puts what was written in place of the file, or `discard`, which drops it and leaves the file as it was",
+            "write `try (own ${x}).finish(io)` where the writes are done; or `(own ${x}).discard()`, to leave the file as it was",
+        )
+    } else if (
+        of == "fs::Draft"
+        && parser::is_one_of(
+            name,
+            ["commit", "persist", "save", "sync", "flush", "rename", "replace"],
+        )
+    ) {
+        try c->engine_writer_ended(object)
+        let why: String
+        if parser::is_one_of(name, ["sync", "flush"]) {
+            why = "`finish` syncs what was written as it puts it in place of the file, and nothing reaches the file before it"
+        } else {
+            why = "`finish` puts what was written in place of the file, at once"
+        }
+        let message = "`fs::Draft` has no function `${name}`: ${why}"
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(m.args)
+        let types: []checked::Type = c.out.type_run(a.types)
+        if types.len() == 1 && c.engine_types_capability(types[0]) == EngineCapability.Io {
+            let edit = EngineEdit{
+                start: c.file.arena.expr(object).start,
+                end: at + u32(name.len()),
+                text: "(own ${x}).finish",
+                ..
+            }
+            try c->engine_report_edit(at, "unknown-function", own message, own edit)
+        } else {
+            c->engine_report(
+                at,
+                "unknown-function",
+                own message,
+                "write `try (own ${x}).finish(io)`",
+            )
+        }
+    } else if of == "std::BufferedReader" && engine_file_habit_of(name) == EngineFileHabit.Close {
+        c->engine_report(
+            at,
+            "close",
+            "there is no `std::BufferedReader.${name}`: a buffered reader closes its stream when it goes out of scope, as memory is freed",
+            "remove the call, and let `${x}` go out of scope",
+        )
+    } else if (
+        of == "fs::FileReader"
+        && parser::is_one_of(name, ["sync", "Sync", "sync_all", "sync_data", "fsync"])
+    ) {
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`fs::FileReader` has no function `${name}`: a file opened to read has nothing written to sync, and a directory is no file to open, `fs::FileReader.open` of one fails with `IsDir`",
+            "to make the names made, renamed or removed in a directory reach the disk, write `try fs::sync_dir(path, io)` with the directory's path; a file's bytes are synced by the `fs::FileWriter` or `fs::RandomAccessFile` that wrote them, `try to.sync(io)`",
+        )
+    } else if of == "fs::FileWriter" && ascii::equal_ignore_case(name, "flush") {
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`fs::FileWriter` has no function `${name}`: it holds nothing back, as each `write` is one write to the OS",
+            "remove the call; to write in fewer, larger writes, give the file to a buffered writer, `var out = std::BufferedWriter<fs::FileWriter>.new(${x})`, which has `out->flush(io)`; to learn that the data reached the disk, call `try ${x}.sync(io)`",
+        )
+    } else {
+        return false
+    }
+    return true
 }
 
 // zig: habits/io.zig:ioFix
