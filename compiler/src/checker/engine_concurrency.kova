@@ -917,8 +917,40 @@ pub fn (c: Engine).engine_group_named(e: ast::ExprRef) ?u32!BodyError {
 }
 
 // zig: concurrency.zig:noWaitAll
-pub fn (c: mut Engine)->engine_no_wait_all(_: ast::ExprRef, _: ?u32) !BodyError {
-    return c->unported("zig:concurrency.zig:noWaitAll")
+pub fn (c: mut Engine)->engine_no_wait_all(e: ast::ExprRef, _: ?u32) !BodyError {
+    let expr: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = expr.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            for j in 0..<usize(call.args.count) {
+                try c->engine_arg_alone(c.file.arena.operands.get(call.args)[j])
+            }
+            let word: String = call.name.text(c.src)
+            let name: String = c.engine_source(parser::strip_parens(call.object, c.file.arena))
+            if engine_is_cancel_call(word) {
+                c->engine_report(
+                    call.name.start,
+                    "taskgroup-form",
+                    "there is no `${name}.${word}()`: a `taskgroup` block is no value, and leaving it before the `}` cancels the tasks still at work; the first task under `try` that fails cancels the rest",
+                    "to cancel a block's tasks, leave it: a `return`, a `try` or a `break` between the `spawn` and the `}` cancels the tasks still at work, and the `}` waits for them to end",
+                )
+                return
+            }
+            let message: String
+            if word == "wait_all" {
+                message = "there is no `${name}.wait_all`: the `}` of a `taskgroup` waits for its tasks, and writes each task's result to its place, declared above the block"
+            } else {
+                message = "`${name}` is no value with functions: a `taskgroup` block is no value, its `}` waits for its tasks, and each result goes to a place"
+            }
+            c->engine_report(
+                expr.start,
+                "taskgroup-form",
+                own message,
+                "remove it: declare the results above the block, as `var results = List<T>.new()`, write `results->push(spawn f(x))` in it, `try spawn` for an error of the function's own type, and use `results` after its `}`; a single result is `let r: T` above and `r = spawn f(x)`",
+            )
+        }
+        _ => panic("expected a method call")
+    }
 }
 
 // zig: concurrency.zig:blockCaptured
@@ -1005,18 +1037,73 @@ pub fn (c: Engine).engine_spawn_at(ref: ast::Ref<ast::Stmt>) ?EngineSpawnAt!Body
 }
 
 // zig: concurrency.zig:samePlaceLoop
-pub fn (c: mut Engine)->engine_same_place_loop(_: ast::ExprRef, _: usize) ?usize!BodyError {
-    return c->unported("zig:concurrency.zig:samePlaceLoop")
+pub fn (c: Engine).engine_same_place_loop(target: ast::ExprRef, first: usize) ?usize!BodyError {
+    var k: usize = c.rows.loops.rows.len()
+    for k > first {
+        k -= 1
+        if !try c.engine_indexed_by(target, k) {
+            return k
+        }
+    }
+    return null
 }
 
 // zig: concurrency.zig:indexedBy
-pub fn (c: mut Engine)->engine_indexed_by(_: ast::ExprRef, _: usize) bool!BodyError {
-    return c->unported("zig:concurrency.zig:indexedBy")
+pub fn (c: Engine).engine_indexed_by(place: ast::ExprRef, k: usize) bool!BodyError {
+    let counter: ?u32 = try c.engine_loop_counter(k)
+    if counter == null {
+        return false
+    }
+    var e: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    for {
+        let kind: ast::ExprKind = c.file.arena.expr(e).kind
+        match kind {
+            ast::ExprKind.Field => e = parser::strip_parens(kind.object, c.file.arena)
+            ast::ExprKind.Index => {
+                var sub: ast::ExprRef = parser::strip_parens(kind.index, c.file.arena)
+                let call: ast::ExprKind = c.file.arena.expr(sub).kind
+                match call {
+                    ast::ExprKind.Call => {
+                        if call.callee.text(c.src) == "usize" && call.args.count == 1 {
+                            sub = parser::strip_parens(
+                                c.file.arena.operands.get(call.args)[0],
+                                c.file.arena,
+                            )
+                        }
+                    }
+                    _ => {}
+                }
+                let ix: ast::ExprKind = c.file.arena.expr(sub).kind
+                match ix {
+                    ast::ExprKind.Name => {
+                        if c.engine_find_local(c.src.spelling(ix.text)) == counter {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+                e = parser::strip_parens(kind.object, c.file.arena)
+            }
+            _ => return false
+        }
+    }
 }
 
 // zig: concurrency.zig:loopCounter
-pub fn (c: mut Engine)->engine_loop_counter(_: usize) ?u32!BodyError {
-    return c->unported("zig:concurrency.zig:loopCounter")
+pub fn (c: Engine).engine_loop_counter(k: usize) ?u32!BodyError {
+    let loop: EngineLoop = c.rows.loops.rows[k]
+    var i: usize = loop.locals
+    for i > 0 {
+        i -= 1
+        let l: EngineLocal = c.rows.locals.rows[i]
+        if l.start < loop.at {
+            return null
+        }
+        if !l.hidden && (l.counter != null || (l.item != null && l.role == EngineItemRole.Index)) {
+            return u32(i)
+        }
+    }
+    return null
 }
 
 // Restore the enclosing spawn even if checking the call or its destination fails.
@@ -1157,7 +1244,7 @@ fn (c: mut Engine)->engine_spawn_stmt_scoped(
             return null
         }
         if plain && c.rows.loops.rows.len() > g.loops && p.local != null {
-            let k: ?usize = try c->engine_same_place_loop(t, g.loops)
+            let k: ?usize = try c.engine_same_place_loop(t, g.loops)
             if k != null {
                 try c->engine_task_args_alone(call_e)
                 let line: u32 = c.engine_line_of(c.rows.loops.rows[k].at)
@@ -1170,7 +1257,7 @@ fn (c: mut Engine)->engine_spawn_stmt_scoped(
                         let object: ast::ExprRef = top.object
                         var rest: bool = true
                         for o in g.loops..<c.rows.loops.rows.len() {
-                            if o != k && !try c->engine_indexed_by(object, o) {
+                            if o != k && !try c.engine_indexed_by(object, o) {
                                 rest = false
                                 break
                             }
@@ -1179,7 +1266,7 @@ fn (c: mut Engine)->engine_spawn_stmt_scoped(
                         if !rest {
                             fix = own push
                         } else {
-                            let li: ?u32 = try c->engine_loop_counter(k)
+                            let li: ?u32 = try c.engine_loop_counter(k)
                             if li != null {
                                 let l: EngineLocal = c.rows.locals.rows[usize(li)]
                                 let name: String
@@ -3124,13 +3211,223 @@ pub fn (c: Engine).engine_wait_capability() String {
 
 // zig: concurrency.zig:channelHabit
 pub fn (c: mut Engine)->engine_channel_habit(
-    _: u32,
-    _: u32,
-    _: ast::ExprRef,
-    _: String,
-    _: bool,
+    at: u32,
+    s: u32,
+    object: ast::ExprRef,
+    name: String,
+    on_type: bool,
 ) bool!BodyError {
-    return c->unported("zig:concurrency.zig:channelHabit")
+    let kind: ?EngineChannelKind = c.engine_channel_kind(s)
+    if kind == null {
+        return false
+    }
+    let x: String = c.engine_source(object)
+    let t: String = try c.engine_type_named_text(s)
+    let cap: String = c.engine_wait_capability()
+    let message = "`${t}` has no function `${name}`"
+    if on_type {
+        if (
+            kind != EngineChannelKind.Channel
+            || !parser::is_one_of(
+                name,
+                [
+                    "unbounded",
+                    "bounded",
+                    "with_capacity",
+                    "create",
+                    "make",
+                    "open",
+                    "pair",
+                    "init",
+                    "sync_channel",
+                    "channel",
+                ],
+            )
+        ) {
+            return false
+        }
+        let why: String
+        if name == "unbounded" {
+            why = ": there is no unbounded channel, whose queue would grow with nobody seeing it"
+        } else {
+            why = ""
+        }
+        c->engine_report(
+            at,
+            "unknown-function",
+            "${message}${why}",
+            "a channel is made with its capacity, the most values queued before a send waits: `${x}.new(16)`; `new(0)` makes each send wait for a receive",
+        )
+        return true
+    }
+    if parser::is_one_of(
+        name,
+        [
+            "try_send",
+            "send_now",
+            "offer",
+            "try_recv",
+            "try_receive",
+            "receive_now",
+            "recv_timeout",
+            "send_timeout",
+            "poll",
+            "try_next",
+            "try_take",
+        ],
+    ) {
+        let fix: String
+        match kind {
+            EngineChannelKind.Receiver => {
+                fix = "write `${x}.receive(${cap})`, which waits while nothing is queued and gives null once every sender is gone"
+            }
+            EngineChannelKind.Sender => {
+                fix = "write `${x}.send(x, ${cap})`, which waits while the channel is full and fails once every receiver is gone"
+            }
+            EngineChannelKind.Channel => {
+                fix = "receive with `${x}.receiver.receive(${cap})`, send with `${x}.sender.send(x, ${cap})`"
+            }
+        }
+        c->engine_report(
+            at,
+            "unknown-function",
+            "${message}: every send and receive waits, on the capability it is given, and there is no call that doesn't",
+            own fix,
+        )
+        return true
+    }
+    if parser::is_one_of(
+        name,
+        ["len", "length", "size", "count", "is_empty", "is_full", "capacity", "cap"],
+    ) {
+        let rx: String
+        if kind == EngineChannelKind.Receiver {
+            rx = x
+        } else {
+            rx = "rx"
+        }
+        c->engine_report(
+            at,
+            "unknown-function",
+            "${message}: a channel tells no count of what it holds, which is out of date as soon as it is read",
+            "receive until it gives null, `${rx}.receive(${cap})`, or send, which waits while the channel is full",
+        )
+        return true
+    }
+    match kind {
+        EngineChannelKind.Receiver => {
+            if parser::is_one_of(
+                name,
+                ["recv", "next", "take", "get", "pop", "read", "wait", "blocking_recv"],
+            ) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    own message,
+                    "write `${x}.receive(${cap})`, which gives null once every sender is gone and nothing is left",
+                )
+                return true
+            }
+            if parser::is_one_of(name, ["sender", "new_sender", "make_sender", "subscribe"]) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    "${message}: a sender comes only from a sender, so a channel stays closed once every sender is gone",
+                    "keep a sender of the channel, and clone it, `ch.sender.clone()`, while it is still there",
+                )
+                return true
+            }
+            if parser::is_one_of(name, ["send", "push", "put", "write"]) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    "${message}: a receiver only receives",
+                    "send on the channel's sender, `ch.sender.send(x, ${cap})`",
+                )
+                return true
+            }
+            if parser::is_one_of(name, ["iter", "into_iter", "range"]) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    own message,
+                    "receive until null, in a `for let`: `for let x = ${x}.receive(${cap}) {`",
+                )
+                return true
+            }
+        }
+        EngineChannelKind.Sender => {
+            if parser::is_one_of(
+                name,
+                ["push", "put", "write", "post", "emit", "blocking_send", "send_blocking"],
+            ) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    own message,
+                    "write `${x}.send(x, ${cap})`, which fails once every receiver is gone",
+                )
+                return true
+            }
+            if parser::is_one_of(name, ["receiver", "subscribe", "new_receiver"]) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    "${message}: a receiver comes only from a receiver",
+                    "keep a receiver of the channel, and clone it, `ch.receiver.clone()`",
+                )
+                return true
+            }
+            if parser::is_one_of(name, ["receive", "recv"]) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    "${message}: a sender only sends",
+                    "receive on the channel's receiver, `ch.receiver.receive(${cap})`",
+                )
+                return true
+            }
+        }
+        EngineChannelKind.Channel => {
+            if parser::is_one_of(name, ["send", "push", "put"]) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    "${message}: a channel is its two ends, and its sender sends",
+                    "write `${x}.sender.send(x, ${cap})`",
+                )
+                return true
+            }
+            if parser::is_one_of(name, ["receive", "recv", "next", "take"]) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    "${message}: a channel is its two ends, and its receiver receives",
+                    "write `${x}.receiver.receive(${cap})`",
+                )
+                return true
+            }
+            if parser::is_one_of(name, ["close", "drop"]) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    "${message}: a channel closes once every sender is gone",
+                    "close its sender, `(own ${x}.sender).close()`, and every clone of it",
+                )
+                return true
+            }
+            if parser::is_one_of(name, ["sender", "receiver", "split", "ends"]) {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    "${message}: its ends are its fields",
+                    "read `${x}.sender` and `${x}.receiver`",
+                )
+                return true
+            }
+        }
+    }
+    return false
 }
 
 // zig: concurrency.zig:channelArgCount
@@ -3203,8 +3500,35 @@ pub fn (c: mut Engine)->engine_channel_arg_count(
 }
 
 // zig: concurrency.zig:reportClosed
-pub fn (c: mut Engine)->engine_report_closed(_: u32, _: String, _: EngineMove, _: bool) !BodyError {
-    return c->unported("zig:concurrency.zig:reportClosed")
+pub fn (c: mut Engine)->engine_report_closed(
+    at: u32,
+    what: String,
+    m: EngineMove,
+    earlier_pass: bool,
+) !BodyError {
+    let line: u32 = c.src.line_col(m.at).line
+    let where: String
+    if c.src.line_col(at).line == line {
+        where = "on this line"
+    } else {
+        where = "on line ${line}"
+    }
+    let pass: String
+    if earlier_pass {
+        pass = " in an earlier pass of the loop"
+    } else {
+        pass = ""
+    }
+    let copy: ?String = try c->engine_copy_of(what, null)
+    if copy == null {
+        panic("channel end without a copy")
+    }
+    c->engine_report(
+        at,
+        "moved",
+        "`${what}` was closed ${where}${pass}, so it can't be used here: `close()` ends it, as a drop does",
+        "close it once, after its last use: `(own ${what}).close()` there; or keep another end of the channel, `${copy}`, made before the close",
+    )
 }
 
 // zig: concurrency.zig:EndField.withTail
@@ -4714,33 +5038,196 @@ pub fn (c: Engine).engine_is_given(arg: ast::ExprRef) bool!BodyError {
 }
 
 // zig: concurrency.zig:ownAt
-pub fn (c: mut Engine)->engine_own_at(_: ast::ExprRef) u32!BodyError {
-    return c->unported("zig:concurrency.zig:ownAt")
+pub fn (c: Engine).engine_own_at(arg: ast::ExprRef) u32!BodyError {
+    let g: ?EngineSpawnGive = c.ctx.spawn_give
+    if g == null {
+        panic("missing spawn arguments")
+    }
+    let i: ?usize = c.file.arena.operands.get(g.args).index_of(arg)
+    if i == null {
+        panic("missing own argument")
+    }
+    return c.out.word_run(g.words)[i]
 }
 
 // zig: concurrency.zig:withoutOwn
-pub fn (c: mut Engine)->engine_without_own(_: ast::ExprRef, _: String) EngineFix!BodyError {
-    return c->unported("zig:concurrency.zig:withoutOwn")
+pub fn (c: mut Engine)->engine_without_own(arg: ast::ExprRef, note: String) EngineFix!BodyError {
+    let g: ?EngineSpawnGive = c.ctx.spawn_give
+    if g == null {
+        panic("missing spawn arguments")
+    }
+    let call: ast::Expr = c.file.arena.expr(g.call)
+    let at: u32 = try c.engine_own_at(arg)
+    let before: String = c.src.text[usize(call.start)..<usize(at)]
+    let after: String = c.src.text[usize(c.file.arena.expr(arg).start)..<usize(call.end)]
+    return try c->fix_of(
+        EngineEdit{
+            start: call.start,
+            end: call.end,
+            text: "${before}${after}",
+            note: note.clone(),
+            ..
+        },
+    )
 }
 
 // zig: concurrency.zig:givenWrong
-pub fn (c: mut Engine)->engine_given_wrong(_: ast::ExprRef, _: EngineCallParam) bool!BodyError {
-    return c->unported("zig:concurrency.zig:givenWrong")
+pub fn (c: mut Engine)->engine_given_wrong(arg: ast::ExprRef, p: EngineCallParam) bool!BodyError {
+    let sig: ?Callee = c.signature_callee(p.declared.sig)
+    if sig == null {
+        return c->missing_callee(p.declared.sig)
+    }
+    let param: ParamType = sig.types.params[usize(p.declared.index)]
+    if param.owned {
+        return false
+    }
+    let x: String = c.engine_source(arg)
+    let at: u32 = try c.engine_own_at(arg)
+    let k: ?u32 = p.type.named_index()
+    if (
+        k != null && c.input.types.row(k).iface != null && c.engine_types_capability(p.type) == null
+    ) {
+        c->engine_report(
+            at,
+            "not-built",
+            "`own x` for a parameter that takes an interface, `${param.name}: ${c.engine_tn(p.type)}`, is not built yet",
+            "give the task a value of the type itself: declare a function that takes it with `own` and calls this one, and spawn a call of that",
+        )
+        return true
+    }
+    let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+    let writable: bool = param.writable
+    if !writable {
+        let what: ?String = try c->engine_static_what(inner, p.type)
+        if what != null {
+            let fix: EngineFix = try c->engine_without_own(arg, "")
+            c->engine_report_fix(
+                at,
+                "own-literal",
+                "`${x}` is ${what}, so a task borrows it with no word: `own x` gives a task a value that its function only borrows",
+                own fix,
+            )
+            return true
+        }
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let i: ?u32 = c.engine_find_local(c.src.spelling(kind.text))
+            if (
+                i != null
+                && c.rows.locals.rows[usize(i)].caller_param()
+                && c.engine_types_capability(p.type) == null
+            ) {
+                let l: EngineLocal = c.rows.locals.rows[usize(i)]
+                let g: ?EngineSpawnGive = c.ctx.spawn_give
+                if g == null {
+                    panic("missing spawn arguments")
+                }
+                let call: ast::Expr = c.file.arena.expr(g.call)
+                let before: String = c.src.text[usize(call.start)..<usize(at)]
+                let mode: String
+                if writable {
+                    mode = "mut "
+                } else {
+                    mode = ""
+                }
+                let after: String = (
+                    c.src.text[usize(c.file.arena.expr(arg).start)..<usize(call.end)]
+                )
+                let borrowed = "${before}${mode}${after}"
+                let name: String = c.engine_local_name(l)
+                let into: String = String.over(c.out.text(g.into))
+                c->engine_report(
+                    at,
+                    "move-parameter",
+                    "`${name}` is a parameter, which borrows ${diag::an(c.engine_tn(l.type))} the caller still owns, so it can't be moved ${into}; it lies outside the block, so the task can borrow it",
+                    "write `${borrowed}`: the task borrows `${name}` until the `}`",
+                )
+                return true
+            }
+        }
+        _ => {}
+    }
+    if c.engine_types_capability(p.type) != null {
+        var outside = false
+        match kind {
+            ast::ExprKind.Name => {
+                let i: ?u32 = c.engine_find_local(c.src.spelling(kind.text))
+                if i != null {
+                    let gi: ?u32 = c.engine_inner_block_index()
+                    if gi == null {
+                        panic("missing task group")
+                    }
+                    outside = i <= gi
+                }
+            }
+            _ => {}
+        }
+        let fix: EngineFix = try c->engine_without_own(
+            arg,
+            ", with `${x}` declared outside the block",
+        )
+        let advice: EngineFix
+        if outside {
+            advice = own fix
+        } else {
+            advice = EngineFix{ text: own fix.text, .. }
+        }
+        c->engine_report_fix(
+            at,
+            "own-capability",
+            "`${x}` is a capability, which a task borrows as it does any argument, and a capability is never given away: it outlives whatever holds it",
+            own advice,
+        )
+        return true
+    }
+    return false
 }
 
 // zig: concurrency.zig:staticWhat
-pub fn (c: mut Engine)->engine_static_what(_: ast::ExprRef, _: checked::Type) ?String!BodyError {
-    return c->unported("zig:concurrency.zig:staticWhat")
+pub fn (c: mut Engine)->engine_static_what(e: ast::ExprRef, t: checked::Type) ?String!BodyError {
+    let kind: ast::ExprKind = c.file.arena.expr(e).kind
+    match kind {
+        ast::ExprKind.String => return "a string literal, whose bytes outlive every task"
+        ast::ExprKind.Null => {
+            if t.is_optional() && !c.engine_is_plain(t) {
+                return "a literal, which outlives every task"
+            }
+        }
+        _ => {
+            let k: ?u32 = try c->engine_const_of(e)
+            if k != null {
+                let ct: checked::Type = (try c.input.constant_at(k)).type
+                if ct == checked::ERR || c.engine_is_plain(ct) {
+                    return null
+                }
+                match kind {
+                    ast::ExprKind.Index => {
+                        return "an item of a constant, whose value outlives every task"
+                    }
+                    _ => return "a constant, whose value outlives every task"
+                }
+            }
+        }
+    }
+    return null
 }
 
 // zig: concurrency.zig:givenNew
-pub fn (c: mut Engine)->engine_given_new(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:concurrency.zig:givenNew")
+pub fn (c: mut Engine)->engine_given_new(arg: ast::ExprRef) !BodyError {
+    let at: u32 = try c.engine_own_at(arg)
+    let message = "`${c.engine_source(arg)}` is a new value that no name holds, so nothing is given up: `own` stands before a name, a field or a binding whose value is taken"
+    let fix: EngineFix = try c->engine_without_own(arg, "")
+    c->engine_report_fix(at, "own-new", own message, own fix)
 }
 
 // zig: concurrency.zig:givenPlain
-pub fn (c: mut Engine)->engine_given_plain(_: ast::ExprRef, _: checked::Type) !BodyError {
-    return c->unported("zig:concurrency.zig:givenPlain")
+pub fn (c: mut Engine)->engine_given_plain(arg: ast::ExprRef, t: checked::Type) !BodyError {
+    let at: u32 = try c.engine_own_at(arg)
+    let message = "`${c.engine_source(arg)}` is plain data, ${diag::an(c.engine_tn(t))}, which a task is given a copy of with no word: `own x` gives a task a value that its function only borrows"
+    let fix: EngineFix = try c->engine_without_own(arg, "")
+    c->engine_report_fix(at, "own-plain", own message, own fix)
 }
 
 // zig: concurrency.zig:taskArgsAlone
