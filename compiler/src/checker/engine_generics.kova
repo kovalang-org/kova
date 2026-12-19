@@ -1,0 +1,234 @@
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+struct EngineGenericCallee {
+    name: String,
+    owner: ?String = null,
+    on_value: bool = false,
+    public: bool,
+    arity: usize,
+    file: usize,
+}
+
+struct EngineGenericsCall {
+    file: usize,
+    e: ast::ExprRef,
+    args: ast::Run<ast::ExprRef>,
+    decl: usize,
+    anon: bool,
+    try_at: u32,
+}
+
+struct EngineGenericValue {
+    file: usize,
+    e: ast::ExprRef,
+    prefix: String,
+}
+
+struct EngineCallsFound {
+    calls: List<EngineGenericsCall> = List<EngineGenericsCall>.new(),
+    values: List<EngineGenericValue> = List<EngineGenericValue>.new(),
+    partial: bool = false,
+}
+
+// zig: generics.zig:callsOf
+fn engine_calls_of(units: []Unit, f: EngineGenericCallee) EngineCallsFound {
+    var walk = EngineCallWalk{ .. }
+    let src: diag::Source = units[f.file].src
+    if f.public {
+        walk.found.partial = src.partial_package
+    } else {
+        walk.found.partial = src.partial_module
+    }
+    for i, unit in units {
+        if unit.src.in_std != src.in_std {
+            continue
+        }
+        if unit.src.module == src.module {
+            walk.prefix = ""
+        } else if f.public {
+            var prefix: ?String = null
+            for item in unit.file.imports {
+                let imp: ast::Import = item
+                if imp.path == src.module {
+                    prefix = imp.binds(unit.src).clone()
+                    break
+                }
+            }
+            if prefix == null {
+                continue
+            }
+            walk.prefix = own prefix
+        } else {
+            continue
+        }
+        walk.file = i
+        walk.spawned = null
+        for j, d in unit.file.decls {
+            let body: ast::Stmts
+            match d {
+                ast::Decl.Func => {
+                    if d.value.synthetic_twin {
+                        continue
+                    }
+                    body = d.value.body
+                }
+                ast::Decl.Test => body = d.value.body
+                _ => continue
+            }
+            walk.decl = j
+            var v = EngineExpressions{ direct: true, .. }
+            ast::walk(body, unit.file.arena, mut v)
+            for e in v.refs {
+                walk->engine_call_walk_expr(f, unit, e)
+            }
+        }
+    }
+    return walk.found
+}
+
+struct EngineCallStep {
+    e: ast::ExprRef,
+    anon: bool,
+}
+
+struct EngineCallWalk {
+    file: usize = 0,
+    prefix: String = "",
+    found: EngineCallsFound = EngineCallsFound{ .. },
+    decl: usize = 0,
+    anon: bool = false,
+    spawned: ?ast::ExprRef = null,
+    spawn_at: u32 = 0,
+}
+
+// zig: generics.zig:CallWalk.expr
+fn (walk: mut EngineCallWalk)->engine_call_walk_expr(
+    f: EngineGenericCallee,
+    unit: Unit,
+    root: ast::ExprRef,
+) {
+    let plain: bool = !f.on_value && f.owner == null
+    let arena: ast::Arena = unit.file.arena
+    // Each pending occurrence carries the anonymous scope restored by Zig's defer.
+    var pending = List<EngineCallStep>.from([EngineCallStep{ e: root, anon: false }])
+    var children = EngineExpressions{ direct: true, .. }
+    for let step = pending->pop() {
+        walk.anon = step.anon
+        let e: ast::ExprRef = step.e
+        let node: ast::Expr = arena.expr(e)
+        let k: ast::ExprKind = node.kind
+        match k {
+            ast::ExprKind.Name => {
+                if plain && walk.engine_call_walk_names(unit.src.spelling(k.text), f.name) {
+                    walk->engine_call_walk_value(e)
+                }
+            }
+            ast::ExprKind.Call => {
+                if plain && walk.engine_call_walk_names(k.callee.text(unit.src), f.name) {
+                    walk->engine_call_walk_add(f, e, node.start, k.args)
+                }
+            }
+            ast::ExprKind.PathCall => {
+                if (
+                    plain
+                    && walk.prefix.len() > 0
+                    && k.module.text(unit.src) == walk.prefix
+                    && k.name.text(unit.src) == f.name
+                ) {
+                    if k.value {
+                        walk->engine_call_walk_value(e)
+                    } else {
+                        walk->engine_call_walk_add(f, e, node.start, k.args)
+                    }
+                }
+            }
+            ast::ExprKind.MethodCall => {
+                if k.name.text(unit.src) == f.name {
+                    let object: ast::ExprKind = (
+                        arena.expr(parser::strip_parens(k.object, arena)).kind
+                    )
+                    var on_type = false
+                    if f.owner != null {
+                        match object {
+                            ast::ExprKind.Name => {
+                                on_type = walk.engine_call_walk_names(
+                                    engine_call_walk_unargued(unit.src.spelling(object.text)),
+                                    engine_call_walk_unargued(f.owner),
+                                )
+                            }
+                            _ => {}
+                        }
+                    }
+                    if on_type || f.on_value {
+                        walk->engine_call_walk_add(f, e, node.start, k.args)
+                    }
+                }
+            }
+            ast::ExprKind.Spawn => {
+                walk.spawned = k.value
+                walk.spawn_at = node.start
+            }
+            ast::ExprKind.Anon => walk.anon = true
+            _ => {}
+        }
+        children.refs->clear()
+        ast::walk(node, arena, mut children)
+        for child in children.refs.reversed() {
+            pending->push(EngineCallStep{ e: child, anon: walk.anon })
+        }
+    }
+    walk.anon = false
+}
+
+// zig: generics.zig:CallWalk.value
+fn (walk: mut EngineCallWalk)->engine_call_walk_value(e: ast::ExprRef) {
+    let v = EngineGenericValue{ file: walk.file, e: e, prefix: walk.prefix.clone() }
+    walk.found.values->push(own v)
+}
+
+// zig: generics.zig:CallWalk.add
+fn (walk: mut EngineCallWalk)->engine_call_walk_add(
+    f: EngineGenericCallee,
+    e: ast::ExprRef,
+    start: u32,
+    args: ast::Run<ast::ExprRef>,
+) {
+    if args.len() == f.arity {
+        let at: u32
+        if walk.spawned == e {
+            at = walk.spawn_at
+        } else {
+            at = start
+        }
+        let call = EngineGenericsCall{
+            file: walk.file,
+            e: e,
+            args: args,
+            decl: walk.decl,
+            anon: walk.anon,
+            try_at: at,
+        }
+        walk.found.calls->push(call)
+    }
+}
+
+// zig: generics.zig:CallWalk.names
+fn (walk: EngineCallWalk).engine_call_walk_names(written: String, bare: String) bool {
+    let n: usize = walk.prefix.len()
+    if n == 0 {
+        return written == bare
+    }
+    return (
+        written.len() == n + 2 + bare.len()
+        && written.starts_with(walk.prefix)
+        && written[n..<(n + 2)] == "::"
+        && written.ends_with(bare)
+    )
+}
+
+// zig: generics.zig:CallWalk.unargued
+fn engine_call_walk_unargued(t: String) String in t {
+    return t[..<(t.index_of("<") ?? t.len())]
+}
