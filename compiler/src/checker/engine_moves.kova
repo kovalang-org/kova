@@ -601,8 +601,12 @@ pub fn (c: mut Engine)->engine_restore(s: EngineState) !BodyError {
 }
 
 // zig: moves.zig:useCapture
-pub fn (c: mut Engine)->engine_use_capture(_: u32, _: u32, _: EngineCaptureRead) bool!BodyError {
-    return c->unported("zig:moves.zig:useCapture")
+pub fn (c: mut Engine)->engine_use_capture(
+    i: u32,
+    at: u32,
+    capture: EngineCaptureRead,
+) bool!BodyError {
+    return try c->engine_use_part_impl(i, at, checked::Run<checked::Text>{ .. }, false, capture)
 }
 
 // zig: moves.zig:usePart
@@ -688,8 +692,8 @@ pub fn (c: mut Engine)->engine_use_part_impl(
 }
 
 // zig: moves.zig:moveKey
-pub fn (c: mut Engine)->engine_move_key(_: u32, _: u32) u64!BodyError {
-    return c->unported("zig:moves.zig:moveKey")
+pub fn (_: mut Engine)->engine_move_key(i: u32, at: u32) u64!BodyError {
+    return (u64(i) << 32) | u64(at)
 }
 
 // zig: moves.zig:reportUnset
@@ -1365,7 +1369,7 @@ pub fn (c: mut Engine)->engine_move(
         if sink.view && (l.type == checked::STRING || c.engine_types_is_slice(l.type)) {
             let range = "${String.over(c.out.text(name))}[0..]"
             let span: [2]u32 = [sink.span.start, sink.span.end]
-            let slice: String = try c->engine_around(span, node.start, node.end, range)
+            let slice: String = try c.engine_around(span, node.start, node.end, range)
             if in_it {
                 fix = "for a view of it, a slice of all of it: `${slice}`; or ${copy}"
             } else {
@@ -1476,27 +1480,96 @@ pub fn (c: mut Engine)->engine_field_move(
 
 // zig: moves.zig:withCopy
 pub fn (c: mut Engine)->engine_with_copy(
-    _: u32,
-    _: u32,
-    _: [2]u32,
-    _: checked::Type,
+    start: u32,
+    end: u32,
+    span: [2]u32,
+    ty: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:moves.zig:withCopy")
+    let text: String = c.src.text[usize(start)..<usize(end)].clone()
+    let copied: ?String = try c->engine_copy_of(text, ty)
+    if copied == null {
+        return null
+    }
+    let word: String = copied[text.len()..]
+    let tried: bool = text.starts_with("try ")
+    let fails: bool = ty.is_union() && end > start && text[text.len() - 1] == ')'
+    if word.len() > 0 && (tried || fails) {
+        let y: String = try c->engine_fresh_name()
+        var rest: String = try c.engine_around(span, start, end, "${y}${word}")
+        if rest.contains("\n") {
+            rest = "${y}${word}"
+        }
+        let next: String
+        if !tried {
+            next = "then, once its error is tested,"
+        } else {
+            next = "then"
+        }
+        return "let ${y} = ${text}`, ${next} `${rest}"
+    }
+    let whole: String = try c.engine_around(span, start, end, copied)
+    if !whole.contains("\n") {
+        return whole
+    }
+    return "${text}${word}"
 }
 
 // zig: moves.zig:around
-pub fn (c: mut Engine)->engine_around(_: [2]u32, _: u32, _: u32, _: String) String!BodyError {
-    return c->unported("zig:moves.zig:around")
+pub fn (c: Engine).engine_around(
+    span: [2]u32,
+    start: u32,
+    end: u32,
+    middle: String,
+) String!BodyError {
+    let t: String = c.src.text
+    var a = usize(start)
+    var b = usize(end)
+    if (
+        a >= usize(span[0]) + 4
+        && t[(a - 4)..<a] == "own "
+        && (a == usize(span[0]) + 4 || !engine_helpers_is_name_byte(t[a - 5]))
+    ) {
+        a -= 4
+        let opened: bool = (
+            a > usize(span[0])
+            && t[a - 1] == '('
+            && (
+                a - 1 == usize(span[0])
+                || !(engine_helpers_is_name_byte(t[a - 2]) || t[a - 2] == '>')
+            )
+        )
+        if opened && b + 1 < usize(span[1]) && t[b] == ')' && t[b + 1] == '.' {
+            a -= 1
+            b += 1
+        }
+    }
+    return "${t[usize(span[0])..<a]}${middle}${t[b..<usize(span[1])]}"
 }
 
 // zig: moves.zig:copyFix
 pub fn (c: mut Engine)->engine_copy_fix(
-    _: u32,
-    _: u32,
-    _: EngineSink,
-    _: checked::Type,
+    start: u32,
+    end: u32,
+    sink: EngineSink,
+    ty: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:moves.zig:copyFix")
+    let into = String.over(c.out.text(sink.into)).clone()
+    if (try c->engine_ender_name(into, sink.ended, ty)) != null {
+        return null
+    }
+    if sink.string_from {
+        let bytes: String = c.src.text[usize(start)..<usize(end)].clone()
+        return try c->engine_string_over_alternatives(bytes)
+    }
+    let slice: ?String = try c->engine_slice_copy(start, end, sink, ty)
+    if slice != null {
+        return slice
+    }
+    let copy: ?String = try c->engine_with_copy(start, end, [sink.span.start, sink.span.end], ty)
+    if copy == null {
+        return null
+    }
+    return "move a copy: `${copy}`"
 }
 
 // zig: moves.zig:sliceCopy
@@ -1610,18 +1683,99 @@ pub fn (c: mut Engine)->engine_copy_or_borrow(
 
 // zig: moves.zig:keepCopyFix
 pub fn (c: mut Engine)->engine_keep_copy_fix(
-    _: String,
-    _: String,
-    _: ?String,
-    _: EngineMove,
-    _: checked::Type,
+    keep: String,
+    moved: String,
+    used: ?String,
+    m: EngineMove,
+    ty: checked::Type,
 ) String!BodyError {
-    return c->unported("zig:moves.zig:keepCopyFix")
+    try c->engine_used_after_take(m, ty)
+    let sink = EngineSink{
+        into: m.into,
+        span: m.span,
+        string_from: m.string_from,
+        ended: m.ended,
+        ..
+    }
+    let copy: ?String = try c->engine_copy_fix(m.at, m.end, sink, ty)
+    if copy != null {
+        return "to keep ${keep}, ${copy}"
+    }
+    let last: String
+    if used != null {
+        last = "the last use of ${used}"
+    } else {
+        last = "its last use"
+    }
+    let into = String.over(c.out.text(m.into)).clone()
+    let name: ?String = try c->engine_ender_name(into, m.ended, ty)
+    if name != null {
+        return "`${name}` ends ${moved}: call it after ${last}"
+    }
+    let why: ?String = try c->engine_no_copy(ty)
+    if why == null {
+        panic("missing reason a moved value cannot be copied")
+    }
+    if !m.could_borrow {
+        return "${why}: move ${moved} after ${last}"
+    }
+    return "${why}: pass ${moved} on line ${c.engine_line_of(m.at)} instead, or move it after ${last}"
 }
 
 // zig: moves.zig:usedAfterTake
-pub fn (c: mut Engine)->engine_used_after_take(_: EngineMove, _: checked::Type) !BodyError {
-    return c->unported("zig:moves.zig:usedAfterTake")
+pub fn (c: mut Engine)->engine_used_after_take(m: EngineMove, ty: checked::Type) !BodyError {
+    for k in 0..<c.diags.items.len() {
+        let row: diag::Diagnostic = c.diags.items[k]
+        if (
+            row.name != "own-missing"
+            || row.file != c.src.name
+            || row.edit.len() == 0
+            || row.edit[0].start != m.at
+            || row.edit[0].end != m.end
+        ) {
+            continue
+        }
+        let x: String = c.src.text[usize(m.at)..<usize(m.end)].clone()
+        let written: String = row.edit[0].text.clone()
+        let into = String.over(c.out.text(m.into)).clone()
+        let name: ?String = try c->engine_ender_name(into, m.ended, ty)
+        let fix: EngineFix
+        if name != null {
+            fix = EngineFix{
+                text: "`${x}` is used after this, and `${name}` ends it: end it after its last use, with `${written}` there",
+                ..
+            }
+        } else if m.string_from {
+            fix = EngineFix{ text: try c->engine_string_over_alternatives(x), .. }
+        } else {
+            let copy: ?String = try c->engine_copy_of(x, ty)
+            if copy != null {
+                fix = try c->fix_of(
+                    EngineEdit{
+                        start: m.at,
+                        end: m.end,
+                        text: own copy,
+                        note: ", a copy, as `${x}` is used after this; `own ${x}` would give it up",
+                        ..
+                    },
+                )
+            } else {
+                let why: ?String = try c->engine_no_copy(ty)
+                if why == null {
+                    return
+                }
+                fix = EngineFix{
+                    text: "${why}, and `${x}` is used after this: give it away at its last use or after it, with `${written}` there",
+                    ..
+                }
+            }
+        }
+        var d: diag::Diagnostic = c.replacement_diagnostic(false, k)
+        d.fix = own fix.text
+        d.edit = own fix.edit
+        c->patch_diagnostic(false, k, own d)
+        return
+    }
 }
 
 // zig: moves.zig:copyType

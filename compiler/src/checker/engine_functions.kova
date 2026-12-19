@@ -1083,43 +1083,298 @@ pub fn (c: mut Engine)->engine_anon_function(
 }
 
 // zig: functions.zig:simpleCaptureCall
-pub fn (c: mut Engine)->engine_simple_capture_call(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-) bool!BodyError {
-    return c->unported("zig:functions.zig:simpleCaptureCall")
+pub fn (c: Engine).engine_simple_capture_call(call: ast::ExprRef, arg: ast::ExprRef) bool {
+    let kind: ast::ExprKind = c.file.arena.expr(call).kind
+    match kind {
+        ast::ExprKind.Call => {
+            let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+            if current == null {
+                return false
+            }
+            let stmt: ast::Stmt = c.file.arena.all_statements()[usize(current.index)]
+            let value: ?ast::ExprRef
+            match stmt {
+                ast::Stmt.Expr => value = stmt.value
+                ast::Stmt.Ret => value = stmt.value.value
+                ast::Stmt.Local => value = stmt.value.value
+                _ => return false
+            }
+            if value == null || parser::strip_parens(value, c.file.arena) != call {
+                return false
+            }
+            for a in c.file.arena.operands.get(kind.args) {
+                let inner: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+                if inner == parser::strip_parens(arg, c.file.arena) {
+                    continue
+                }
+                match c.file.arena.expr(inner).kind {
+                    ast::ExprKind.Int,
+                    ast::ExprKind.Float,
+                    ast::ExprKind.Span,
+                    ast::ExprKind.Bool,
+                    ast::ExprKind.String,
+                    ast::ExprKind.Char => {}
+                    _ => return false
+                }
+            }
+            return true
+        }
+        _ => return false
+    }
 }
 
 // zig: functions.zig:anonHeld
-pub fn (c: mut Engine)->engine_anon_held(_: checked::Anon) List<EngineHeldCapture>!BodyError {
-    return c->unported("zig:functions.zig:anonHeld")
+pub fn (c: mut Engine)->engine_anon_held(anon: checked::Anon) List<EngineHeldCapture>!BodyError {
+    var out = List<EngineHeldCapture>.new()
+    for k in 0..<usize(anon.captures.count) {
+        let i: u32 = c.out.anon_capture_run(anon.captures)[k].local
+        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+        let name: String = c.engine_local_name(l)
+        let path = EnginePath{ local: i, text: c.out->intern(name), .. }
+        out->push(EngineHeldCapture{ capture: i, path: path })
+        let within: checked::Run<EnginePath> = try c->engine_views_here(i)
+        let holds: checked::Run<EnginePath>
+        if l.once && l.within.count != 0 {
+            holds = within
+        } else {
+            holds = l.holds
+        }
+        for ws in [within, holds] {
+            for j in ws.start..<ws.end() {
+                let w: EnginePath = c.rows.paths[usize(j)]
+                if w.kind == EngineWithinKind.Place && w.local != null {
+                    out->push(EngineHeldCapture{ capture: i, path: w })
+                }
+            }
+        }
+    }
+    return out
 }
 
 // zig: functions.zig:heldText
-pub fn (c: mut Engine)->engine_held_text(_: EngineHeldCapture) String!BodyError {
-    return c->unported("zig:functions.zig:heldText")
+fn (c: Engine).engine_held_text(h: EngineHeldCapture) String {
+    let name: String = c.engine_local_name(c.rows.locals.rows[usize(h.capture)])
+    if h.path.local == h.capture {
+        return "`${name}`"
+    }
+    return "`${name}`, a view of `${String.over(c.out.text(h.path.text))}`"
+}
+
+// zig: tables.zig:partsApart
+fn engine_parts_apart(a: String, b: String) bool {
+    let shorter: String
+    let longer: String
+    if a.len() <= b.len() {
+        shorter = a
+        longer = b
+    } else {
+        shorter = b
+        longer = a
+    }
+    if !longer.starts_with(shorter) {
+        return true
+    }
+    return (
+        longer.len() > shorter.len() && longer[shorter.len()] != '.' && longer[shorter.len()] != '['
+    )
 }
 
 // zig: functions.zig:capturedTwice
 pub fn (c: mut Engine)->engine_captured_twice(
-    _: EngineSignature,
-    _: checked::Run<EngineGiven>,
-    _: checked::Anon,
-    _: String,
-    _: u32,
+    sig: EngineSignature,
+    given: checked::Run<EngineGiven>,
+    anon: checked::Anon,
+    param: String,
+    at: u32,
 ) bool!BodyError {
-    return c->unported("zig:functions.zig:capturedTwice")
+    let held: List<EngineHeldCapture> = try c->engine_anon_held(anon)
+    for k in given.start..<given.end() {
+        let g: EngineGiven = c.rows.given.rows[usize(k)]
+        if g.held != EngineHold.Write && g.held != EngineHold.Own {
+            continue
+        }
+        let paths: checked::Run<EnginePath> = try c->engine_held_paths(g)
+        for j in paths.start..<paths.end() {
+            let p: EnginePath = c.rows.paths[usize(j)]
+            let i: ?u32 = p.local
+            if i == null {
+                continue
+            }
+            for h in held {
+                let place: ?String
+                if h.path.local == i {
+                    place = null
+                } else {
+                    place = try c.engine_place_held(
+                        p,
+                        EnginePath{ local: h.path.local, text: h.path.text, .. },
+                    )
+                    if place == null {
+                        continue
+                    }
+                }
+                let name: String = c.engine_held_text(h)
+                let for_g: String
+                if g.receiver {
+                    for_g = "as the value it is called on"
+                } else {
+                    let formal: ?EngineGivenParam = g.param
+                    if formal == null {
+                        panic("missing formal of a writable or owned argument")
+                    }
+                    try c->project_signature(formal.sig)
+                    let callee: ?Callee = c.signature_callee(formal.sig)
+                    if callee == null {
+                        return c->missing_callee(formal.sig)
+                    }
+                    for_g = "for `${callee.types.params[usize(formal.index)].name}`"
+                }
+                if g.held == EngineHold.Own && place != null {
+                    continue
+                }
+                let l: EngineLocal = c.rows.locals.rows[usize(i)]
+                let text = String.over(c.out.text(p.text)).clone()
+                if g.held == EngineHold.Own {
+                    if !try c->engine_moves(l.type) || g.at < at {
+                        continue
+                    }
+                    let called: String = try c->engine_named(sig)
+                    let source: String = c.engine_source(g.expr)
+                    let ty: ?checked::Type = c.engine_views_path_type(p)
+                    let copy: ?String = try c->engine_copy_of(source, ty)
+                    let fix: String
+                    if copy != null {
+                        fix = "pass a copy: `${copy}`"
+                    } else {
+                        if ty == null {
+                            panic("missing type of a moved capture")
+                        }
+                        let why: ?String = try c->engine_no_copy(ty)
+                        if why == null {
+                            panic("missing reason a capture cannot be copied")
+                        }
+                        fix = "give it away after the call: ${why}"
+                    }
+                    c->engine_report(
+                        g.at,
+                        "same-value",
+                        "`${called}` takes `${text}` with `own` ${for_g}, and the anonymous function for ${param} reads ${name}: the call would read a value it had given away",
+                        own fix,
+                    )
+                    return true
+                }
+                let borrows: String
+                if g.receiver {
+                    borrows = "`->`"
+                } else {
+                    borrows = "`mut` ${for_g}"
+                }
+                let capture: String = c.engine_local_name(c.rows.locals.rows[usize(h.capture)])
+                if place != null {
+                    let binding: ?EngineBinding = l.binding
+                    let before: String
+                    if binding != null {
+                        let binder: String = try c->engine_binding_binder_line(binding)
+                        before = "${binder} on line ${c.engine_line_of(binding.match_at)}"
+                    } else {
+                        before = "the loop"
+                    }
+                    let called: String = try c->engine_named(sig)
+                    c->engine_report(
+                        g.at,
+                        "same-value",
+                        "`${called}` borrows `${text}`, a place in `${place}`, with ${borrows}, and the anonymous function for ${param} reads ${name}: the call would change it while the function reads it",
+                        "bind what the anonymous function needs of `${capture}` with `let` before ${before}, and read that in it",
+                    )
+                    return true
+                }
+                let why: String
+                if engine_parts_apart(String.over(c.out.text(h.path.text)), text) {
+                    why = "an anonymous function holds the whole of what a name it reads lies in, `${c.engine_local_name(l)}`, for the call, and the call changes a part of it"
+                } else {
+                    why = "the call would change it while the function reads it"
+                }
+                let called: String = try c->engine_named(sig)
+                c->engine_report(
+                    g.at,
+                    "same-value",
+                    "`${called}` borrows `${text}` with ${borrows}, and the anonymous function for ${param} reads ${name}: ${why}",
+                    "bind what the anonymous function needs of `${capture}` with `let` before the call, and read that in it",
+                )
+                return true
+            }
+        }
+    }
+    return false
 }
 
 // zig: functions.zig:capturedLater
 pub fn (c: mut Engine)->engine_captured_later(
-    _: ast::ExprRef,
-    _: checked::Anon,
-    _: String,
-    _: u32,
-    _: usize,
+    e: ast::ExprRef,
+    anon: checked::Anon,
+    param: String,
+    end: u32,
+    mark: usize,
 ) bool!BodyError {
-    return c->unported("zig:functions.zig:capturedLater")
+    if c.ctx.dead {
+        return false
+    }
+    let call_end: u32 = c.file.arena.expr(e).end
+    let held: List<EngineHeldCapture> = try c->engine_anon_held(anon)
+    for h in held {
+        let i: ?u32 = h.path.local
+        if i == null {
+            panic("anonymous capture holds a nonlocal path")
+        }
+        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+        let name: String = c.engine_held_text(h)
+        let flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
+        let whole: ?EngineMove = flow.moved
+        var found: ?EngineMove = null
+        var moved = ""
+        var ty: checked::Type = checked::ERR
+        if whole != null && whole.at >= end && whole.at < call_end {
+            found = whole
+            moved = "`${c.engine_local_name(l)}`"
+            ty = l.type
+        } else {
+            for j in flow.parts.start..<flow.parts.end() {
+                let part: EnginePartMove = c.rows.part_moves[usize(j)]
+                if part.moved.at >= end && part.moved.at < call_end {
+                    found = part.moved
+                    moved = String.over(c.out.text(part.text)).clone()
+                    ty = part.type
+                    break
+                }
+            }
+        }
+        if found != null {
+            let key: u64 = try c->engine_move_key(i, found.at)
+            c.rows.reported_moves->push(key)
+            let message = "${moved} is moved ${String.over(c.out.text(found.into))} by a later argument, and the anonymous function for ${param}, which the call runs once every argument is evaluated, reads ${name}"
+            let fix: String = try c->engine_keep_copy_fix(moved, moved, null, found, ty)
+            c->engine_report(found.at, "moved", own message, own fix)
+            return true
+        }
+        for j in mark..<c.rows.borrowed_log.len() {
+            let x: EngineBorrowedPlace = c.rows.borrowed_log[j]
+            if x.at < end || x.at >= call_end || x.path.local != i {
+                continue
+            }
+            let how: String
+            if x.arrow {
+                how = "`->`"
+            } else {
+                how = "`mut`"
+            }
+            let callee = String.over(c.out.text(x.callee))
+            let message = "`${String.over(c.out.text(x.written.text))}` is borrowed with ${how} by `${callee}` in a later argument, and the anonymous function for ${param}, which the call runs once every argument is evaluated, reads ${name}: it holds it borrowed for the call"
+            let fix = "make the change on a line before the call: bind what `${callee}` gives with `let`, and pass that"
+            c->engine_report(x.at, "same-value", own message, own fix)
+            return true
+        }
+    }
+    return false
 }
 
 // zig: functions.zig:Held
