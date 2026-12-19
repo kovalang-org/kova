@@ -97,3 +97,76 @@ test "calling an optional C pointer diagnoses the call, not its untyped null" (i
     let fix: ?String = c.diags.items[0].fix
     testing::expect(fix != null && fix.contains("`if f != null { ptr::call(f, (null)) }`"))
 }
+
+fn counted_callback(signed: bool, rank: u8) Engine!c_table::ReadError {
+    // KCR1: typedef void (*f)(const char *s, size_t n).
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0])
+    wire->append([1, 0, 0, 0, 1, 0, 0, 0, 'f', 4, 6, 2, 0, 0, 0])
+    wire->append([4, 2, 8, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0])
+    wire->append([2, 64, 0])
+    if signed {
+        wire->push(1)
+    } else {
+        wire->push(0)
+    }
+    wire->append([rank, 0, 0, 0])
+    wire->append([2, 0, 0, 0, 12, 0, 0, 0])
+    wire->append("const char *")
+    wire->append([6, 0, 0, 0])
+    wire->append("size_t")
+    wire->append([4, 0, 0, 0])
+    wire->append("void")
+    wire->append([2, 0, 0, 0, 1, 0, 0, 0, 's', 1, 0, 0, 0, 'n', 0])
+    wire->append([68]u8.filled(0))
+    let size: usize = wire.len()
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+    var c: Engine = trial_engine()
+    c.input.c = ForeignHeader.of(0, "pkg", "c.h", "c.h", null, own table)
+    return c
+}
+
+test "a callback string consumes a pointer and an unsigned length regardless of rank" {
+    let ft = EngineHeaderFnType{ header: 0, signature: 0 }
+    var sig = EngineCallbackParams{ short: "send", params: List<ParamType>.new(), ret: null }
+    sig.params->push(
+        ParamType{ name: "s", type: checked::STRING, writable: false, owned: false, start: 0 },
+    )
+    var c: Engine = try counted_callback(false, 4)
+    testing::expect((try c->engine_mismatch(ft, sig)) == null)
+    sig.params[0].writable = true
+    let write: ?String = try c->engine_mismatch(ft, sig)
+    testing::expect(write != null && write.contains("changes the items"))
+    sig.params[0].writable = false
+    var bad: Engine = try counted_callback(true, 3)
+    let length: ?String = try bad->engine_mismatch(ft, sig)
+    testing::expect(length != null && length.contains("which is no `size_t`"))
+    sig.ret = checked::BOOL
+    let result: ?String = try c->engine_mismatch(ft, sig)
+    testing::expect(result != null && result.contains("C reads no result"))
+    sig.params[0].type = checked::ERR
+    testing::expect((try c->engine_mismatch(ft, sig)) == null)
+}
+
+test "C callback spelling preserves nested pointer stars and handle qualifiers" {
+    var c: Engine = trial_engine()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "pkg::Sink", src: SourceRef.File{ index: 0 }, .. },
+    )
+    testing::expect((try c.engine_c_text(t.optional(), false, true)) == "const Sink *")
+    let ptr: checked::Type = c.input.types->pointer(checked::TYPE_I16)
+    let outer: checked::Type = c.input.types->pointer(ptr)
+    testing::expect((try c.engine_c_text(outer.optional(), false, false)) == "int16_t **")
+    testing::expect((try c.engine_c_text(checked::USIZE, true, false)) == "size_t *")
+}
+
+test "a deeply nested callback pointer keeps all its stars across stack changes" {
+    var c: Engine = trial_engine()
+    c.input.types->append(TypeRow{ name: "Seed", src: SourceRef.File{ index: 0 }, .. })
+    var t: checked::Type = checked::TYPE_U8
+    for _ in 0..<1500 {
+        t = c.input.types->pointer(t)
+    }
+    let text: String = try c.engine_c_text(t, false, false)
+    testing::expect(text.len() == 1508 && text.starts_with("uint8_t *"))
+}

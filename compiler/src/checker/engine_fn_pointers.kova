@@ -87,8 +87,11 @@ pub fn (c: mut Engine)->engine_marker(_: u32) String!BodyError {
 }
 
 // zig: fn_pointers.zig:markedType
-pub fn (c: mut Engine)->engine_marked_type(_: String) ?u32!BodyError {
-    return c->unported("zig:fn_pointers.zig:markedType")
+fn engine_marked_type(spelling: String) ?u32 {
+    if spelling.len() < 2 || spelling[0] != 2 {
+        return null
+    }
+    return u32.parse(spelling[1..])
 }
 
 // zig: fn_pointers.zig:abiInt
@@ -144,7 +147,7 @@ pub fn (c: mut Engine)->engine_same_int(
 }
 
 // zig: fn_pointers.zig:ours
-pub fn (c: mut Engine)->engine_ours(_: checked::Type) ?checked::ExportFn!BodyError {
+pub fn (c: mut Engine)->engine_ours(_: checked::Type) ?checked::Type!BodyError {
     return c->unported("zig:fn_pointers.zig:ours")
 }
 
@@ -162,8 +165,13 @@ pub fn (c: mut Engine)->engine_distinct_exports(a: checked::Type, b: checked::Ty
 }
 
 // zig: fn_pointers.zig:oursOf
-pub fn (c: mut Engine)->engine_ours_of(_: EngineFnTypeKey) ?checked::ExportFn!BodyError {
-    return c->unported("zig:fn_pointers.zig:oursOf")
+fn (c: Engine).engine_ours_of(ft: EngineFnTypeKey) ?checked::Type {
+    // The key already identifies the row whose function is ft.
+    let r: ?ForeignLayout = c.input.types.record_layout(ft.record)
+    if r != null && r.callback != null {
+        return ft.record
+    }
+    return null
 }
 
 // zig: fn_pointers.zig:writtenFor
@@ -191,20 +199,76 @@ pub fn (c: mut Engine)->engine_number_text(
 }
 
 // zig: fn_pointers.zig:matchesNamed
-pub fn (c: mut Engine)->engine_matches_named(
-    _: EngineSignature,
-    _: checked::ExportFn,
+fn (c: mut Engine)->engine_matches_named(
+    sig: EngineSignature,
+    record: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:fn_pointers.zig:matchesNamed")
+    let decl: SignatureRow = try c->signature_declaration(sig)
+    let f: EngineTypesFuncOf = c.engine_export_shape(record)
+    let params: SignatureTypes = decl.callee.types
+    if params.ret != f.ret || params.params.len() != f.count {
+        return false
+    }
+    let row: TypeRow = c.input.types.row(f.index)
+    for i, p in params.params {
+        let mode: ParamMode
+        if p.writable {
+            mode = ParamMode.Mut
+        } else if p.owned {
+            mode = ParamMode.Own
+        } else {
+            mode = ParamMode.Borrow
+        }
+        if p.type != row.args[i] || mode != row.shape().modes[i] {
+            return false
+        }
+    }
+    return true
 }
 
 // zig: fn_pointers.zig:exportHeader
-pub fn (c: mut Engine)->engine_fn_pointers_export_header(
-    _: checked::ExportFn,
-    _: String,
-    _: ?ast::Run<ast::Param>,
-) String!BodyError {
-    return c->unported("zig:fn_pointers.zig:exportHeader")
+fn (c: Engine).engine_fn_pointers_export_header(
+    record: checked::Type,
+    name: String,
+    params: ?ast::Run<ast::Param>,
+) String {
+    let f: EngineTypesFuncOf = c.engine_export_shape(record)
+    let row: TypeRow = c.input.types.row(f.index)
+    var out = "export fn ${name}("
+    for k in 0..<f.count {
+        if k > 0 {
+            out->append(", ")
+        }
+        let pname: String
+        if params != null {
+            if k < params.len() {
+                pname = c.file.arena.anon_params.get(params)[k].name.text(c.src).clone()
+            } else {
+                pname = "_"
+            }
+        } else {
+            let letters = "abcdefghijklmnopqrstuvwxyz"
+            let j: usize
+            if k > 25 {
+                j = 25
+            } else {
+                j = k
+            }
+            pname = letters[j..<(j + 1)].clone()
+        }
+        let mode: String
+        match row.shape().modes[k] {
+            ParamMode.Borrow => mode = ""
+            ParamMode.Mut => mode = "mut "
+            ParamMode.Own => mode = "own "
+        }
+        out->append("${pname}: ${mode}${c.engine_tn(row.args[k])}")
+    }
+    out->append(")")
+    if f.ret != null {
+        out->append(" ${c.engine_tn(f.ret)}")
+    }
+    return out
 }
 
 // zig: fn_pointers.zig:entryOf
