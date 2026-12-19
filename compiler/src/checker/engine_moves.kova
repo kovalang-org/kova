@@ -144,21 +144,6 @@ enum EngineBorrowAs implements std::Equality {
     Upcast,
 }
 
-fn (c: mut Engine)->engine_borrowed_as(
-    v: checked::ExprId,
-    want: checked::Type,
-) ?checked::ExprKind!BodyError {
-    let t: checked::Type = c.out.expr(v).type
-    let how: ?EngineBorrowAs = try c->engine_borrow_kind(t, want)
-    if how == null {
-        return null
-    }
-    match how {
-        EngineBorrowAs.Upcast => return checked::ExprKind.Upcast{ operand: v, borrowed: false }
-        EngineBorrowAs.Dyn => return checked::ExprKind.Dyn{ operand: v, table: 0, borrowed: false }
-    }
-}
-
 // zig: moves.zig:borrowedAs
 fn (c: mut Engine)->engine_borrow_kind(
     t: checked::Type,
@@ -222,9 +207,19 @@ fn (c: mut Engine)->coerce(v: checked::ExprId, want: ?checked::Type) checked::Ex
         }
         _ => {}
     }
-    let how: ?checked::ExprKind = try c->engine_borrowed_as(v, w)
+    let how: ?EngineBorrowAs = try c->engine_borrow_kind(t, w)
     if how != null {
-        return c->engine_new(w, how)
+        match how {
+            EngineBorrowAs.Dyn => {
+                return c->engine_new(
+                    w,
+                    checked::ExprKind.Dyn{ operand: v, table: 0, borrowed: false },
+                )
+            }
+            EngineBorrowAs.Upcast => {
+                return c->engine_new(w, checked::ExprKind.Upcast{ operand: v, borrowed: false })
+            }
+        }
     }
     if w.is_union() {
         if t.is_union() {
@@ -267,22 +262,30 @@ fn (c: mut Engine)->coerce(v: checked::ExprId, want: ?checked::Type) checked::Ex
         return v
     }
     var target: checked::Type = w
-    if w.depth() == 1 {
+    if w.is_optional() && w.depth() == 1 {
         target = w.item()
     }
-    let wf: ?ForeignLayout = c.input.types.c_function(target)
+    let wf: ?EngineFnTypeKey = try c->engine_c_function(target)
     if wf != null {
-        let vf: ?ForeignLayout = c.input.types.c_function(t)
-        if vf != null && t.base() != target && (w.is_optional() || !t.is_optional()) {
-            if wf.header != vf.header || wf.signature != vf.signature {
-                return c->unported("zig:fn_pointers.zig:one")
+        let vf: ?EngineFnTypeKey = try c->engine_c_function(t)
+        if vf != null {
+            var from: checked::Type = t
+            if t.is_optional() {
+                from = t.item()
             }
-            return c->engine_new(w, checked::ExprKind.AsVoid{ operand: v })
+            if (
+                from != target
+                && (w.is_optional() || !t.is_optional())
+                && !try c->engine_distinct_exports(t, w)
+                && try c->engine_one(c.engine_abi_key(wf.record), c.engine_abi_key(vf.record))
+            ) {
+                return c->engine_new(w, checked::ExprKind.AsVoid{ operand: v })
+            }
         }
     }
     if try c->engine_types_pointee(target) == checked::VOID {
         var from: checked::Type = t
-        if t.depth() == 1 && w.is_optional() {
+        if t.is_optional() && t.depth() == 1 && w.is_optional() {
             from = t.item()
         }
         let to: ?checked::Type = try c->engine_types_pointee(from)
