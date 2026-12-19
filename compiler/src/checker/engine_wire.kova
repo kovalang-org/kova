@@ -1,0 +1,397 @@
+//! Source for a compiler-written serde method. The declaration supplies the
+//! spelling of marks; the resolved fields decide how to write each value.
+import c
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::host
+
+struct WireWriter {
+    info: TypeRow,
+    serde: String,
+    out: String = "",
+    v: String = "v",
+    s: String = "s",
+    named: List<String> = List<String>.new(),
+    slots: u32 = 0,
+    failure: ?BodyError = null,
+}
+
+// The engine owns a private copy of the type's file scope and source.
+// zig: wire.zig:fileOf
+pub fn (c: mut Engine)->engine_wire_file(wires: []Wire) bool!BodyError {
+    let sig: SignatureRow = try c->engine_signature_row(EngineSignature.Current)
+    let ref: ?ObjectRef = (try c->engine_table_type_at(sig.callee.owner ?? 0)).wire
+    if ref == null {
+        panic("missing wire declaration")
+    }
+    let wire: Wire = wires[usize(ref.id)]
+    if wire.erred {
+        return false
+    }
+    let m: ?u32 = c.input.modules.engine_modules_find("std::serde")
+    if m == null {
+        return BodyError.PrefixDamage
+    }
+    if c.input.scope.binds[usize(m)] == null {
+        var name = "serde"
+        var n: u32 = 0
+        for c.input.scope.binds.contains(name) {
+            n += 1
+            name = "serde_${n}"
+        }
+        c.input.scope.imports[usize(m)] = 0
+        c.input.scope.binds[usize(m)] = name.clone()
+        c.input.file_bindings->push(own name)
+    }
+    let text: String = try c->engine_wire_source(wire.decl)
+    let virtual = diag::Source.init("<written by kova: ${sig.name}>", own text)
+    c.src.name = own virtual.name
+    c.src.text = own virtual.text
+    c.src.line_starts = own virtual.line_starts
+    c.input.request_types = false
+    return true
+}
+
+// zig: wire.zig:source
+fn (c: mut Engine)->engine_wire_source(at: DeclAt) String!BodyError {
+    let sig: SignatureRow = try c->engine_signature_row(EngineSignature.Current)
+    let k: u32 = sig.callee.owner ?? 0
+    let info: TypeRow = (try c->engine_table_type_at(k)).clone()
+    let m: ?u32 = c.input.modules.engine_modules_find("std::serde")
+    if m == null {
+        return BodyError.PrefixDamage
+    }
+    let serde: ?String = c.input.scope.binds[usize(m)]
+    if serde == null || sig.owner_text == null {
+        panic("incomplete wire signature")
+    }
+    var w = WireWriter{ info: own info, serde: serde.clone(), .. }
+    w.v = try w->fresh(c, "v")
+    w.s = try w->fresh(c, "s")
+    let d: ast::Decl = c.input.units[at.unit].file.decls[at.index].clone()
+    if sig.callee.short == "serialize" {
+        var receiver: String = w.v.clone()
+        match d {
+            ast::Decl.Struct => {
+                if d.value.fields.len() == 0 {
+                    receiver = "_"
+                }
+            }
+            _ => {}
+        }
+        w->line(
+            0,
+            "fn (${receiver}: ${sig.owner_text}).serialize(${w.s}: mut ${serde}::Serializer) !${serde}::SerializeError {",
+        )
+        match d {
+            ast::Decl.Struct => {
+                let fields: List<Field> = w.info.fields.clone()
+                try w->struct_body(mut c, 1, d.value.fields, fields, null)
+            }
+            ast::Decl.Enum => try w->enum_body(mut c, d.value, k)
+            _ => panic("missing wire type")
+        }
+        w->line(0, "}")
+    } else {
+        let reader: String = try w->fresh(c, "d")
+        try w->fresh(c, "seen")
+        try w->fresh(c, "index")
+        w->line(
+            0,
+            "fn ${sig.owner_text}.deserialize(${reader}: mut ${serde}::Deserializer) ${sig.owner_text}!${serde}::DeserializeError {",
+        )
+        match d {
+            ast::Decl.Struct => return c->unported("zig:wire.zig:Reading.readStruct")
+            ast::Decl.Enum => return c->unported("zig:wire.zig:Reading.readEnum")
+            _ => panic("missing wire type")
+        }
+    }
+    return w.out
+}
+
+// zig: wire.zig:Writer.line
+fn (w: mut WireWriter)->line(depth: usize, text: String) {
+    for _ in 0..<depth {
+        w.out->append("    ")
+    }
+    w.out->append(text)
+    w.out->append("\n")
+}
+
+// zig: wire.zig:Writer.fresh
+fn (w: mut WireWriter)->fresh(c: Engine, base: String) String!BodyError {
+    let name: String = try c.engine_file_scope_fresh_name(checked::EMPTY_TEXT, w.named, base)
+    w.named->push(name.clone())
+    return name
+}
+
+// zig: wire.zig:Writer.slot
+fn (w: mut WireWriter)->slot(c: Engine) String!BodyError {
+    let name: String = try w->fresh(c, "slot_${w.slots}")
+    w.slots += 1
+    return name
+}
+
+// zig: wire.zig:Writer.structBody
+fn (w: mut WireWriter)->struct_body(
+    c: mut Engine,
+    depth: usize,
+    asts: []ast::Field,
+    fields: []Field,
+    tag: ?[2]String,
+) !BodyError {
+    var count = ""
+    var fixed = usize(tag != null)
+    for i, f in asts {
+        if f.key == null {
+            panic("missing wire key")
+        }
+        if f.key.omit_null {
+            count->append(" + usize(${w.path(c.src, f)} != null)")
+        } else if try w.presence(mut c, fields[i].type) != null {
+            count->append(" + usize(${w.path(c.src, f)}.is_present())")
+        } else {
+            fixed += 1
+        }
+    }
+    if fixed == 0 && count.len() > 0 {
+        w->line(depth, "try ${w.s}->begin_struct(${count[3..]})")
+    } else {
+        w->line(depth, "try ${w.s}->begin_struct(${fixed}${count})")
+    }
+    if tag != null {
+        w->line(depth, "try ${w.serde}::write_field(mut ${w.s}, ${tag[0]}, ${tag[1]})")
+    }
+    for i, f in asts {
+        if f.key == null {
+            panic("missing wire key")
+        }
+        let key: String = f.key.literal
+        let read: String = w.path(c.src, f)
+        let t: checked::Type = fields[i].type
+        if f.key.omit_null {
+            let k: ?u32 = t.item().named_index()
+            if k != null && (try c->engine_table_type_at(k)).param {
+                let present: String = try w->slot(c)
+                w->line(depth, "let ${present} = ${read} != null")
+                w->line(depth, "if ${present} {")
+                try w->field(mut c, depth + 1, key, read, t)
+            } else {
+                w->line(depth, "if ${read} != null {")
+                try w->field(mut c, depth + 1, key, read, t.item())
+            }
+            w->line(depth, "}")
+            continue
+        }
+        let item: ?checked::Type = try w.presence(mut c, t)
+        if item != null {
+            if try w.wire_implements(mut c, item, "serde::Serialize") {
+                w->line(depth, "try ${w.serde}::write_presence(mut ${w.s}, ${key}, ${read})")
+                continue
+            }
+            let held: String = try w->slot(c)
+            w->line(depth, "if ${read}.is_present() {")
+            w->line(depth + 1, "try ${w.s}->field(${key})")
+            w->line(depth + 1, "match ${read} {")
+            w->line(depth + 2, "${f.type_name.text(c.src)}.Value{ value: ${held} } => {")
+            try w->value(mut c, depth + 3, held, item)
+            w->line(depth + 2, "}")
+            w->line(depth + 2, "_ => try ${w.s}->write_null()")
+            w->line(depth + 1, "}")
+            w->line(depth, "}")
+        } else {
+            try w->field(mut c, depth, key, read, t)
+        }
+    }
+    w->line(depth, "try ${w.s}->end_struct()")
+}
+
+// zig: wire.zig:Writer.field
+fn (w: mut WireWriter)->field(
+    c: mut Engine,
+    depth: usize,
+    key: String,
+    expr: String,
+    t: checked::Type,
+) !BodyError {
+    if try w.wire_implements(mut c, t, "serde::Serialize") {
+        w->line(depth, "try ${w.serde}::write_field(mut ${w.s}, ${key}, ${expr})")
+        return
+    }
+    w->line(depth, "try ${w.s}->field(${key})")
+    try w->value(mut c, depth, expr, t)
+}
+
+// zig: wire.zig:Writer.implements
+fn (w: WireWriter).wire_implements(c: mut Engine, t: checked::Type, name: String) bool!BodyError {
+    try c->load_builtin_indexes()
+    if c.builtin_indexes == null {
+        panic("missing builtin indexes")
+    }
+    let i: ?u32 = c.builtin_indexes.std_decls.get(name)
+    if i == null {
+        return false
+    }
+    var met = List<checked::Type>.new()
+    for condition in w.info.conditions {
+        if condition.on == Target.Iface{ index: i } {
+            met->push(w.info.args[usize(condition.parameter)])
+        }
+    }
+    return try c->engine_satisfies_but(t, i, met)
+}
+
+// zig: wire.zig:Writer.path
+fn (w: WireWriter).path(src: diag::Source, f: ast::Field) String {
+    return "${w.v}.${f.name.text(src)}"
+}
+
+struct WireValue {
+    depth: usize,
+    expr: String,
+    type: checked::Type,
+}
+
+export fn engine_wire_continue(c: mut Engine, job: WireValue, w: mut WireWriter) {
+    let r: !BodyError = w->value(mut c, job.depth, job.expr, job.type)
+    w.failure = r.error
+}
+
+#c(blocks)
+// zig: wire.zig:Writer.value
+fn (w: mut WireWriter)->value(
+    c: mut Engine,
+    depth: usize,
+    expr: String,
+    t: checked::Type,
+) !BodyError {
+    if host::stack_low() {
+        let job = WireValue{ depth: depth, expr: expr.clone(), type: t }
+        let err: i32 = c::kova_host_fresh_stack(engine_wire_continue, mut c, job, mut w)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if w.failure != null {
+            return w.failure
+        }
+        return
+    }
+    if t.is_optional() {
+        w->line(depth, "if ${expr} == null {")
+        w->line(depth + 1, "try ${w.s}->write_null()")
+        w->line(depth, "} else {")
+        try w->value(mut c, depth + 1, expr, t.item())
+        w->line(depth, "}")
+        return
+    }
+    if t == checked::TYPE_U8 {
+        w->line(depth, "try ${w.s}->write_uint(u64(${expr}))")
+        return
+    }
+    let k: ?u32 = t.named_index()
+    if k == null {
+        panic("missing wire value type")
+    }
+    let info: TypeRow = (try c->engine_table_type_at(k)).clone()
+    let decl: TypeRow = try c->engine_table_type_at(info.engine_types_decl(k))
+    if !info.param && c.engine_source_in_std(decl.src) && decl.name == "List" {
+        if info.args[0] == checked::TYPE_U8 {
+            w->line(depth, "try ${w.s}->write_bytes(${expr})")
+            return
+        }
+        let item: String = try w->slot(c)
+        w->line(depth, "try ${w.s}->begin_list(${expr}.len())")
+        w->line(depth, "for ${item} in ${expr} {")
+        try w->value(mut c, depth + 1, item, info.args[0])
+        w->line(depth, "}")
+        w->line(depth, "try ${w.s}->end_list()")
+        return
+    }
+    if !info.param && c.engine_source_in_std(decl.src) && decl.name == "Map" {
+        let entry: String = try w->slot(c)
+        w->line(depth, "try ${w.s}->begin_map(${expr}.len())")
+        w->line(depth, "for ${entry} in ${expr}.entries() {")
+        w->line(depth + 1, "try ${w.s}->field(${entry}.key)")
+        try w->value(mut c, depth + 1, "${entry}.value", info.args[1])
+        w->line(depth, "}")
+        w->line(depth, "try ${w.s}->end_map()")
+        return
+    }
+    w->line(depth, "try ${expr}.serialize(mut ${w.s})")
+}
+
+// zig: wire.zig:Writer.presence
+fn (_: WireWriter).presence(c: mut Engine, t: checked::Type) ?checked::Type!BodyError {
+    let k: ?u32 = t.named_index()
+    if k == null {
+        return null
+    }
+    let info: TypeRow = try c->engine_table_type_at(k)
+    if info.param {
+        return null
+    }
+    let d: u32 = info.engine_types_decl(k)
+    let decl: TypeRow = try c->engine_table_type_at(d)
+    if !c.engine_source_in_std(decl.src) || decl.name != "serde::Presence" {
+        return null
+    }
+    return c.input.types.row(k).args[0]
+}
+
+// zig: wire.zig:ownedText
+fn (c: mut Engine)->wire_owned_text(k: u32, scope: []Scoped) String!BodyError {
+    var name: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: k })
+    if scope.len() == 0 {
+        return name
+    }
+    for i, x in scope {
+        if i == 0 {
+            name->append("<")
+        } else {
+            name->append(", ")
+        }
+        name->append(x.name)
+    }
+    name->append(">")
+    return name
+}
+
+// zig: wire.zig:Writer.enumBody
+fn (w: mut WireWriter)->enum_body(c: mut Engine, en: ast::Enum, k: u32) !BodyError {
+    var shown: String = try c->wire_owned_text(k, [])
+    for i, p in en.params {
+        if i == 0 {
+            shown->append("<")
+        } else {
+            shown->append(", ")
+        }
+        shown->append(p.name.text(c.src))
+    }
+    if en.params.len() > 0 {
+        shown->append(">")
+    }
+    w->line(1, "match ${w.v} {")
+    for i, variant in en.variants {
+        if variant.value == null || w.info.variants == null {
+            panic("missing wire variant")
+        }
+        let literal: String = variant.value.literal
+        let name: String = variant.name.text(c.src).clone()
+        if en.key == null {
+            w->line(2, "${shown}.${name} => try ${w.s}->write_text(${literal})")
+            continue
+        }
+        let fields: List<Field> = w.info.variants[i].fields.clone()
+        w->line(2, "${shown}.${name} => {")
+        try w->struct_body(
+            mut c,
+            3,
+            variant.fields,
+            fields,
+            [en.key.literal.clone(), literal.clone()],
+        )
+        w->line(2, "}")
+    }
+    w->line(1, "}")
+}

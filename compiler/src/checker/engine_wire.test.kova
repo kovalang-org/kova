@@ -1,0 +1,74 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "written serializer keeps literal keys, fresh names and the declaring module" (io: std::Io) {
+    for alias in [false, true] {
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init(
+            "doc.kova",
+            "struct Record { code: ?u8 #key(\"id\", omit_null), }\n",
+        )
+        c.src.module = "doc"
+        let file: ast::File = try parser::parse(mut c.src, mut c.diags, io)
+        c.input.units->push(Unit{ src: c.src.clone(), file: own file, .. })
+        c.input.modules = Modules.of(["std::serde"], c.input.units)
+        c.input.scope.binds = List<?String>.from(["v", "serde", null])
+        c.input.scope.imports = List<?u32>.from([0, 0, null])
+        let binding: String
+        if alias {
+            binding = "codec"
+            c.input.scope.binds[2] = binding.clone()
+            c.input.scope.imports[2] = 9
+        } else {
+            binding = "serde_1"
+        }
+        var info = TypeRow{
+            name: "doc::Record",
+            src: SourceRef.File{ index: 0 },
+            wire: ObjectRef{ id: 0 },
+            ..
+        }
+        info.fields->push(Field{ name: "code", start: 0, type: checked::TYPE_U8.optional(), .. })
+        c.input.types->append(own info)
+        let callee = Callee{
+            slot: 0,
+            types: SignatureTypes{ .. },
+            short: "serialize",
+            owner: 0,
+            on_value: true,
+            ..
+        }
+        c.input.sigs->push(
+            SignatureRow{
+                callee: own callee,
+                name: "doc::Record.serialize",
+                name_start: 7,
+                line: 1,
+                owner_text: "Record",
+                written: true,
+                ..
+            },
+        )
+        let wire = Wire{
+            serialize: true,
+            deserialize: false,
+            decl: DeclAt{ unit: 0, index: 0 },
+            ..
+        }
+        testing::expect(try c->engine_wire_file([wire]))
+        testing::expect(
+            c.src.name == "<written by kova: doc::Record.serialize>" && c.src.module == "doc",
+        )
+        testing::expect(c.input.scope.binds[2] == binding)
+        testing::expect(
+            c.src.text
+            == "fn (v2: Record).serialize(s: mut ${binding}::Serializer) !${binding}::SerializeError {\n    try s->begin_struct(usize(v2.code != null))\n    if v2.code != null {\n        try s->field(\"id\")\n        try s->write_uint(u64(v2.code))\n    }\n    try s->end_struct()\n}\n",
+        )
+        let generated: ast::File = try parser::parse(mut c.src, mut c.diags, io)
+        testing::expect(generated.decls.len() == 1 && c.diags.items.len() == 0)
+    }
+}
