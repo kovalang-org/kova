@@ -653,7 +653,7 @@ def borrowed_call_results(kova, out, env, report, test_agreement):
     # in std (a list's items, a map's, a handle map's slots, a mutex's value)
     # and the items std moves before it drops the rest (keep_where, sort).
     for case, roots in (('tests/cases/memory/read_view_disjoint_fields', 6),
-                        ('tests/cases/tooling/cleanup', 27),
+                        ('tests/cases/tooling/cleanup', 28),
                         ('tests/cases/native/native_held_list_item_read_view_result', 2),
                         ('tests/cases/native/native_nullable_view_callee', 6),
                         ('tests/cases/native/native_nullable_view_forward', 4),
