@@ -1,4 +1,4 @@
-//! The cold publication-to-plan boundary, including a keyed refusal closure.
+//! The cold publication-to-plan boundary.
 
 import std
 import std::env
@@ -118,10 +118,9 @@ pub fn specialization_receipt(
     dir: String,
     io: std::Io,
 ) u32!std::IoError {
-    let refusing: bool = fixture == "specialize-refusal"
+    let nested: bool = fixture == "specialize-nested"
     var discovered = List<String>.new()
     var diagnostic_only = Set<String>.new()
-    var refusals = Map<String, checker::InstanceGap>.new()
     for instance in walk.instance_rows() {
         let template: common::Checked = instance_template(fns, instance.signature)
         let args: String = checker::scalar_argument_key(walk.arguments(instance.type_args))
@@ -131,12 +130,8 @@ pub fn specialization_receipt(
                 panic("diagnostic-only resolution produced an executable instance")
             }
             diagnostic_only->add(key.clone())
-        } else if instance.body == null {
-            let why: ?checker::InstanceGap = instance.gap
-            if why == null {
-                panic("a reached instance without a body or a refusal")
-            }
-            refusals->put(key.clone(), why)
+        } else if instance.body == null || instance.gap != null {
+            panic("missing concrete publication ${key}: ${instance.gap}")
         }
         discovered->push(own key)
     }
@@ -144,26 +139,21 @@ pub fn specialization_receipt(
     for index in walk.published_instances() {
         published->push(discovered[index].clone())
     }
-    if refusing {
-        let first: common::Checked = named(fns, "select_value")
-        let second: common::Checked = named(fns, "forward")
-        let args: String = checker::scalar_argument_key([checked::BOOL])
-        if (
-            refusals.len() != 2
-            || discovered.len() != 2
-            || published.len() != 0
-            || refusals.get(concrete_key(src, first, args)) != checker::InstanceGap.BodyForm
-            || refusals.get(concrete_key(src, second, args)) != checker::InstanceGap.CallTarget
-        ) {
-            panic("expected one copier refusal and its caller's refusal by concrete key")
-        }
-    } else if (
-        discovered.len() != 6
-        || published.len() != 4
-        || diagnostic_only.len() != 2
-        || refusals.len() != 0
+    let concrete: usize
+    let dormant: usize
+    if nested {
+        concrete = 4
+        dormant = 2
+    } else {
+        concrete = 2
+        dormant = 0
+    }
+    if (
+        discovered.len() != concrete + dormant
+        || published.len() != concrete
+        || diagnostic_only.len() != dormant
     ) {
-        panic("expected four publications and two diagnostic-only instances")
+        panic("unexpected concrete or diagnostic-only instance count")
     }
     // Feed only the checked source bodies and published concrete function
     // slots to the written pipeline. Its Plan supplies the call bindings.
@@ -188,73 +178,36 @@ pub fn specialization_receipt(
         null,
     )
     let plan: core::Plan = native.image_plan()
-    let fragments: usize
-    if built.error == null {
-        fragments = built.rows.fragments().len()
-    } else {
-        fragments = 0
+    if built.error != null {
+        panic("${dir}: unexpected executable refusal: ${built.error}")
     }
-    let skipped_graphs: Map<String, String> = image_decisions(
-        built.error,
-        fragments,
-        plan,
-        native.event_rows(),
-        prefix + u32(root),
-        seam::ordinary_body_key("root", src.name, fns[root].span, fns[root].role),
-        refusals,
-    )
-    if refusing != (built.error != null) {
-        panic("${dir}: unexpected executable admission: ${built.error}")
+    if (
+        plan.gap_rows().len() != 0
+        || plan.entry_rows().len() != concrete + 1
+        || native.event_rows().len() != concrete + 2
+        || built.rows.fragments().len() != concrete + 2
+    ) {
+        panic("expected startup, main and every concrete body")
     }
-    var failures: u32 = try specialization_graphs(native.event_rows(), skipped_graphs, dir, io)
-    if built.error == null {
-        failures += try written_fragments(built, dir, io)
-    }
+    var failures: u32 = try specialization_graphs(native.event_rows(), dir, io)
+    failures += try written_fragments(built, dir, io)
 
     let events: String = try common::load("${dir}/bodies.tsv", io)
     let recorded_discoveries: List<String> = concrete_events(events, "discover", "discovered")
     failures += try same_tape(discovered, recorded_discoveries, "concrete discoveries", dir, io)
     let recorded_publications: List<String> = concrete_events(events, "publish", "published")
-    var comparable = List<String>.new()
-    var skipped = Set<String>.new()
-    for key in recorded_publications {
-        if diagnostic_only.contains(key) || skipped.contains(key) {
-            panic("unexpected publication of a diagnostic-only instance or a duplicate refusal")
-        }
-        let why: ?checker::InstanceGap = refusals.get(key)
-        if why == null {
-            comparable->push(key.clone())
-        } else {
-            skipped->add(key.clone())
-            try stdout::print("${dir}: publication ${key} refused here (${why.text()})\n", io)
-        }
-    }
-    if skipped.len() != refusals.len() {
-        panic("a local refusal key has no recorded publication")
-    }
-    if !refusing {
-        failures += try same_tape(published, comparable, "nested publication order", dir, io)
-    } else if comparable.len() != 0 {
-        panic("a recorded publication has no local key or refusal")
-    }
+    failures += try same_tape(published, recorded_publications, "publication order", dir, io)
 
     let recorded: seam::CheckedImage!seam::WireError = expected.read_checked()
     if recorded.error != null {
         panic("invalid image for the specialization slots")
     }
     check_slots(module, recorded.module, walk, fns, discovered, prefix)
-    if !refusing {
-        if (
-            plan.gap_rows().len() != 0
-            || plan.entry_rows().len() != 5
-            || plan.edge_rows().len() != 6
-        ) {
-            panic("expected five planned bodies and six calls without a gap")
-        }
-        let graph: String = try common::load("${dir}/graphs.tsv", io)
-        let tape: PlanTape = recorded_plan(graph)
-        failures += try same_tape(plan_keys(plan, module), tape.entries, "plan entry keys", dir, io)
-        failures += try same_tape(plan_edges(plan), tape.edges, "concrete plan edges", dir, io)
+    let graph: String = try common::load("${dir}/graphs.tsv", io)
+    let tape: PlanTape = recorded_plan(graph)
+    failures += try same_tape(plan_keys(plan, module), tape.entries, "plan entry keys", dir, io)
+    failures += try same_tape(plan_edges(plan), tape.edges, "concrete plan edges", dir, io)
+    if nested {
         try check_promotion(mut module, mut walk, mut types, sigs, fns, src, prefix, dir, io)
     }
     return failures

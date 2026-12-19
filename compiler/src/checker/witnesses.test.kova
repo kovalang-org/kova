@@ -78,3 +78,124 @@ test "specialization reaches C callbacks in a newly reached body" {
     walk->resolve_rest(mut m.bodies, mut types, signatures)
     testing::expect(walk.reached(1) && walk.reached(2) && !walk.reached(4))
 }
+
+test "a local method over a named argument shares its template facts and concrete recursive slot" {
+    var types = TypeStore.new(null)
+    let src = SourceRef.File{ index: 0 }
+    let param: checked::Type = types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, .. },
+    )
+    let item: checked::Type = types->append(TypeRow{ name: "Item", src: src, .. })
+    let box: checked::Type = types->append(
+        TypeRow{
+            name: "Box",
+            src: src,
+            generic: 2,
+            args: List<checked::Type>.from([param]),
+            open: true,
+            ..
+        },
+    )
+    var image = PackageImage.new(true, false)
+    image.sigs->push(
+        PublishedSignature{
+            name: "Box<T>.clear",
+            short: "clear",
+            owner: 2,
+            template_owner: box,
+            type_params: List<checked::Type>.from([param]),
+            ..
+        },
+    )
+    var out = checked::Bodies.new()
+    let locals: checked::Run<checked::Local> = out->add_locals([
+        checked::Local{ name: checked::EMPTY_TEXT, type: box, by_ref: true, .. },
+    ])
+    let type_args: checked::Run<checked::Type> = out->add_types([param])
+    let stmts: checked::Run<checked::Stmt> = out->add_stmts([
+        checked::Stmt.Call{
+            call: checked::Call{ func: 0, args: checked::ExprRun{ .. }, type_args: type_args, .. },
+        },
+    ])
+    var seal = SealWork.new()
+    let facts: checked::FactsId = seal->body(
+        mut out,
+        stmts,
+        locals,
+        1,
+        null,
+        null,
+        checked::ResultPlace.None,
+        false,
+        [checked::Mode.WritePlace],
+        types,
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    let body: checked::BodyId = out->add_body(
+        checked::Body{ facts: facts, locals: locals, stmts: stmts, .. },
+    )
+    var walk = WitnessReplay.new(0, 1)
+    walk.namespaces->push("P3:app3:app")
+    walk->add_body(0, out, body, true)
+    let args: checked::Range = walk->save_arguments([item])
+    testing::expect(walk->admit_call(image.sigs, 0, args, true) == 1)
+    walk->drain(mut out, mut types, image.sigs)
+    image->name_instances(mut types, walk)
+    testing::expect(image.instance_keys[0] == "1:NP3:app3:app4:Item0:")
+    testing::expect(image.instance_owners.get(0) == "Box<Item>")
+    testing::expect(walk.instances.len() == 1)
+    let copied: ?checked::BodyId = walk.instances[0].body
+    if copied == null {
+        panic("missing concrete body")
+    }
+    let made: checked::Body = out.body(copied)
+    let receiver: checked::Local = out.local_run(made.locals)[0]
+    testing::expect(receiver.by_ref && types.type_name(receiver.type) == "Box<Item>")
+    testing::expect(out.local_run(locals)[0].type == box)
+    let packet: ?checked::FactsId = made.facts
+    if packet == null {
+        panic("missing instance facts")
+    }
+    let rows: checked::FactRows = out.fact_rows()
+    let overlay: checked::Facts = rows.facts(packet)
+    testing::expect(overlay.key.instance == 1 && overlay.template == rows.facts(facts).template)
+    testing::expect(rows.type_edit_rows(overlay)[0].type == receiver.type)
+    let call: checked::Stmt = out.stmt_run(made.stmts)[0]
+    match call {
+        checked::Stmt.Call => testing::expect(call.call.func == 1 && call.call.type_args.count == 0)
+        _ => panic("expected recursive call")
+    }
+}
+
+test "an unpublished concrete target withdraws its callers but not independent instances" {
+    var walk = WitnessReplay.new(0, 1)
+    for i in 0..<4 {
+        var row = WitnessInstance{
+            signature: 0,
+            type_args: checked::Range{ .. },
+            reached: true,
+            ..
+        }
+        if i == 2 {
+            row.gap = InstanceGap.BodyForm
+        } else {
+            row.body = checked::BodyId{ index: u32(i) }
+            walk.published->push(usize(i))
+        }
+        if i < 2 {
+            row.calls = checked::Range{ start: u32(i), len: 1 }
+            let slot: u32 = walk.instance_slot(usize(i) + 1)
+            walk.resolved_calls->push(
+                ResolvedWitnessCall{ slot: slot, loc: null, operands: 0, constraint: false },
+            )
+        }
+        walk.instances->push(row)
+    }
+    walk->close_publications()
+    testing::expect(walk.published_instances() == [3])
+    for i in 0..<2 {
+        testing::expect(walk.instances[usize(i)].body == null)
+        testing::expect(walk.instances[usize(i)].gap == InstanceGap.CallTarget)
+    }
+    testing::expect(walk.instances[2].gap == InstanceGap.BodyForm)
+}

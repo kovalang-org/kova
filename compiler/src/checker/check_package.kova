@@ -80,6 +80,7 @@ pub fn check_package<Observer>(
     }
     var types = TypeStore.new(own prefix)
     types.collecting_declarations = true
+    types.rechecked = annotations.rechecked
     var cross_constants = List<CrossConstant>.new()
     let decl_gap: ?CheckGap = try declaration_gap(
         mut units,
@@ -256,6 +257,12 @@ pub fn check_package<Observer>(
     var reported_missing = Set<String>.new()
     var unit: ?usize = null
     var function_scope: ?usize = null
+    var mono = CheckMono{
+        walk: WitnessReplay.new(first_slot, input.sigs.len()),
+        every: release,
+        ..
+    }
+    var endless = EndlessGraph{ .. }
     var reach = ErrorReach{ .. }
     var marks = ForeignReachGraph{ .. }
     // Declaration errors can hide calls in any function or test.
@@ -300,9 +307,7 @@ pub fn check_package<Observer>(
         if callee != null {
             let d: ast::Decl = units[k].file.decls[job.decl]
             match d {
-                ast::Decl.Func => {
-                    input.name = signature_label(d.value, units[k].src, callee, input.types)
-                }
+                ast::Decl.Func => input.name = signature_label(d.value, units[k].src, callee)
                 _ => panic("a function job has a function declaration")
             }
             input.view = callee.view
@@ -414,6 +419,39 @@ pub fn check_package<Observer>(
             BodyOutcome.Published => {
                 errors_end = diags.items.len()
                 authority->observe(workspace, input, job)
+                if workspace.recursive {
+                    mono.walk.source_unit = k
+                    if job.test_ {
+                        mono.walk->add_test(image.module.bodies, outcome.body)
+                    } else {
+                        mono.walk->add_body(
+                            usize(job.slot - first_slot),
+                            image.module.bodies,
+                            outcome.body,
+                            false,
+                        )
+                    }
+                }
+                if (
+                    callee != null
+                    && callee.kind == SignatureKind.Declared
+                    && callee.type_params.len() != 0
+                ) {
+                    let function_decl: ast::Decl = units[k].file.decls[job.decl]
+                    match function_decl {
+                        ast::Decl.Func => {
+                            endless->record(
+                                job,
+                                callee,
+                                declared_name(units[k].src, input.name),
+                                function_decl.value.name.start,
+                                workspace,
+                                image.module.bodies,
+                            )
+                        }
+                        _ => panic("a function job has a function declaration")
+                    }
+                }
                 if c_marked {
                     let body: checked::Body = image.module.bodies.body(outcome.body)
                     let edges: ?ForeignEdges
@@ -458,7 +496,7 @@ pub fn check_package<Observer>(
                         outcome.body,
                         units[k].file.decls[job.decl],
                         callee,
-                        job.pair,
+                        job,
                     )
                 }
                 for d in diags.items[before..] {
@@ -523,7 +561,8 @@ pub fn check_package<Observer>(
             mut input,
         )
     }
-    reach.mark(mut diags.items)
+    let reached: Set<u32> = reach.mark(mut diags.items)
+    endless.endless_calls(mut input.types, units, reached, mut diags)
     var mark_gaps = List<CheckGap>.new()
     marks.validate(input, image.module.bodies, units, mut diags, mut mark_gaps, !inventory.enabled)
     for gap in mark_gaps {
@@ -547,6 +586,22 @@ pub fn check_package<Observer>(
     check_import_usage(units, declared.files, input.modules, mut diags)
     check_declaration_usage(units, declared.files, mut diags)
     once_each_import(mut diags.items)
+    if workspace.recursive && declared.arguments.len() != 0 {
+        let checker: mut Engine = mut declared.arguments[0]
+        mem::swap(mut checker.input, mut input)
+        mem::swap(mut checker.diags, mut diags)
+        checker.src = checker.input.units[0].src.clone()
+        checker.input.source_ref = SourceRef.File{ index: 0 }
+        let result: !BodyError = mono->specialize(mut checker, reached)
+        mem::swap(mut checker.diags, mut diags)
+        mem::swap(mut checker.input, mut input)
+        if result.error != null {
+            match result.error {
+                BodyError.PrefixDamage => return RowError.Malformed
+                _ => return CheckGap.of(units[0].src, 0, checker.refused.clone())
+            }
+        }
+    }
     let gap: ?CheckGap = package_usage_gap(
         units,
         functions.jobs,
@@ -568,18 +623,28 @@ pub fn check_package<Observer>(
     if slot_gap != null {
         return slot_gap
     }
+    // The last file may or may not bind the package's single header.
+    if input.c != null {
+        mem::swap(mut input.c, mut input.unbound_c)
+    }
     let image_gap: ?CheckGap = image->publish_types(
         mut input.types,
         units,
         input.packages,
         mut templates,
         input.operators[0..],
+        input.unbound_c,
     )
-    if image_gap == null && image.keep {
-        // The last file may or may not bind the package's single header.
-        if input.c != null {
-            mem::swap(mut input.c, mut input.unbound_c)
+    // Report in type order after instantiation, even with earlier header errors.
+    for i in input.types.oversized_c_records() {
+        let row: TypeRow = input.types.row(i)
+        let seen: Seen = row.seen ?? Seen{ src: row.src, at: 0, written: false }
+        let src: ?diag::Source = record_source(units, seen.src)
+        if src != null {
+            input.types.report_c_size(i, src, seen.at, mut diags)
         }
+    }
+    if image_gap == null && image.keep {
         let header_to_publish: ?ForeignHeader = own input.unbound_c
         if header_to_publish != null {
             let header_gap: ?CheckGap = image->publish_header(
@@ -619,11 +684,7 @@ fn (image: mut PackageImage)->publish_header(
             col: lc.col,
             text: image.module->intern(src.line_text(lc.line)),
         }
-        if (
-            h.number != 0
-            || types.c_count(h.number, HeaderList.MacroFields) != 0
-            || types.c_count(h.number, HeaderList.Callbacks) != 0
-        ) {
+        if h.number != 0 {
             return CheckGap.of(src, at, "zig:checker/c_names.zig:headers")
         }
         let made: List<checked::HeaderUse>!BodyError = header_rows(

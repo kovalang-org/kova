@@ -1,3 +1,4 @@
+import kova_selfhost::diag
 import c
 import std::math
 import kova_selfhost::host
@@ -324,7 +325,7 @@ fn (c: mut Engine)->engine_restated(
             }
             let inner: TypeRow = try c->engine_stored_type_at(nested)
             for x in inner.fields {
-                if x.c != null && (x.c.id & 1) != 0 {
+                if x.c != null && (x.c.id & (MACRO_FIELD | 1)) == 1 {
                     continue
                 }
                 fields->push(
@@ -734,7 +735,7 @@ pub fn (c: mut Engine)->engine_field(
     let field: ?u32 = c.engine_types_field(s, word)
     if field != null {
         let ref: ?ObjectRef = info.fields[usize(field)].c
-        if ref == null || (ref.id & 1) == 0 {
+        if ref == null || (ref.id & (MACRO_FIELD | 1)) != 1 {
             return field
         }
     }
@@ -780,7 +781,7 @@ pub fn (c: mut Engine)->engine_field(
     var shown: usize = 0
     for i in 0..<count {
         let ref: ?ObjectRef = c.input.types.row(s).fields[i].c
-        if ref == null || (ref.id & 1) == 0 {
+        if ref == null || (ref.id & (MACRO_FIELD | 1)) != 1 {
             let n: String = c.input.types.row(s).fields[i].name
             near->add(n, "${x}.${n}")
             shown += 1
@@ -789,7 +790,7 @@ pub fn (c: mut Engine)->engine_field(
     var k: usize = 0
     for i in 0..<count {
         let ref: ?ObjectRef = c.input.types.row(s).fields[i].c
-        if ref == null || (ref.id & 1) == 0 {
+        if ref == null || (ref.id & (MACRO_FIELD | 1)) != 1 {
             if k != 0 {
                 if k + 1 == shown {
                     list->append(" and ")
@@ -974,12 +975,125 @@ pub fn (c: Engine).engine_accessor_fix(
 
 // zig: c_structs.zig:macroField
 pub fn (c: mut Engine)->engine_macro_field(
-    _: u32,
-    _: ast::ExprRef,
-    _: ast::Name,
-    _: u32,
+    s: u32,
+    object: ast::ExprRef,
+    name: ast::Name,
+    slot: u32,
 ) ?u32!BodyError {
-    return c->unported("zig:c_structs.zig:macroField")
+    let header: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let number: u32 = header.number
+    let text: String = engine_one_space(
+        header.text(header.table.macros()[usize(slot)].value.at.text),
+    )
+    let word: String = name.text(c.src).clone()
+    let row: TypeRow = try c->engine_table_type_at(s)
+    for k, field in row.fields {
+        if field.c != null && (field.c.id & MACRO_FIELD) != 0 && field.name == word {
+            return u32(k)
+        }
+    }
+    var expansion = EngineFieldExpansion{ .. }
+    c->engine_expand(slot, mut expansion)
+    var cur: u32 = s
+    var place = List<String>.new()
+    var offset: u64 = 0
+    var size: u64 = 0
+    var alignment: u64 = 0
+    var last: checked::Type = checked::ERR
+    for j, n in expansion.out {
+        let info: TypeRow = try c->engine_table_type_at(cur)
+        if info.c_record == null {
+            let message = "`${word}` is a macro of `c.h`, `${text}`, and `${expansion.out[..<j].join(".")}` is ${diag::an(try c->engine_type_named_text(cur))}, which has no field `${n}`"
+            try c->engine_table_type_at(s)
+            let record: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
+            if record == null {
+                return c->unported("zig:c_structs.zig:recordType")
+            }
+            let fix: String = c.engine_accessor_fix(record.spelling, object, word, "T", false)
+            c->engine_report(name.start, "c-macro", own message, own fix)
+            return null
+        }
+        let k: ?u32 = c.engine_types_field(cur, n)
+        if k == null {
+            let named: String = try c->engine_type_named_text(cur)
+            let what: String
+            if try c->engine_held_member(cur, n) != null {
+                what = "a field no body reaches,"
+            } else {
+                what = "no field"
+            }
+            let message = "`${word}` is a macro of `c.h`, `${text}`, and `${named}` has ${what} `${n}`"
+            if j == 0 {
+                try c->engine_table_type_at(s)
+                if c.engine_types_field(s, word) != null {
+                    let x: String = c.engine_source(object)
+                    let fix = "C reads `${x}.${word}` as `${x}.${expansion.out[0..].join(".")}` too: in `c.h`, `#undef ${word}` after the `#include` that defines it, or rename the field"
+                    c->engine_report(name.start, "c-macro", own message, own fix)
+                    return null
+                }
+            }
+            try c->engine_table_type_at(s)
+            let record: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
+            if record == null {
+                return c->unported("zig:c_structs.zig:recordType")
+            }
+            let fix: String = c.engine_accessor_fix(record.spelling, object, word, "T", false)
+            c->engine_report(name.start, "c-macro", own message, own fix)
+            return null
+        }
+        last = info.fields[usize(k)].type
+        let cf: ?EngineCfieldKey = try c->record_field_place(cur, usize(k))
+        if cf == null {
+            return c->unported("zig:c_structs.zig:recordType")
+        }
+        place->append(own cf.place)
+        offset += cf.offset
+        size = cf.size
+        alignment = cf.alignment
+        if j + 1 < expansion.out.len() {
+            cur = last.named_index() ?? 0
+        }
+    }
+    let cf = EngineCfieldKey{
+        place: own place,
+        offset: offset,
+        size: size,
+        alignment: alignment,
+        macro: own text,
+        ..
+    }
+    var changed: TypeRow = try c->engine_types_edit(s)
+    let result: u32 = u32(changed.fields.len())
+    let entry: u32 = c.input.types.c_count(number, HeaderList.MacroFields)
+    changed.fields->push(
+        Field{
+            name: own word,
+            start: 0,
+            type: last,
+            public: true,
+            c: ObjectRef{ id: MACRO_FIELD | entry },
+            ..
+        },
+    )
+    c.input.types->replace_type_row(s, own changed)
+    let r: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
+    if r == null || r.record == null {
+        return c->unported("zig:c_structs.zig:recordType")
+    }
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let c_type: ?c_table::Span = h.table.records()[usize(r.record)].value.c_type
+    let holder: String
+    if c_type == null {
+        holder = r.spelling.clone()
+    } else {
+        holder = h.text(c_type)
+    }
+    c.input.types->engine_add_c(
+        number,
+        HeaderList.MacroFields,
+        HeaderItem{ id: slot, field: EngineMacroField{ holder: own holder, field: own cf }, .. },
+    )
+    return result
 }
 
 struct EngineFieldExpansion {

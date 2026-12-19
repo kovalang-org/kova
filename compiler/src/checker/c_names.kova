@@ -2197,7 +2197,9 @@ pub fn header_rows(
     for h in headers {
         let used: []UsedName = store.c_names(h.number)
         let bridge_count: u32 = store.c_count(h.number, HeaderList.PointerCalls)
-        if used.len() == 0 && bridge_count == 0 {
+        let macro_count: u32 = store.c_count(h.number, HeaderList.MacroFields)
+        let callback_count: u32 = store.c_count(h.number, HeaderList.Callbacks)
+        if used.len() == 0 && bridge_count == 0 && macro_count == 0 && callback_count == 0 {
             continue
         }
         let table = u32(rows.len())
@@ -2215,7 +2217,7 @@ pub fn header_rows(
             let fun: c_table::Function = h.table.functions()[usize(f)].value
             var params = List<checked::ExternType>.new()
             for p in h.table.parameters(fun.params) {
-                params->push(try h.extern_type(p))
+                params->push(try h.extern_type(p, store))
             }
             let x: String = h.call_symbol(u.name)
             var symbol: String = x.clone()
@@ -2236,7 +2238,7 @@ pub fn header_rows(
                     name: m->intern(x),
                     symbol: m->intern(symbol),
                     params: m->add_extern_types(params[0..]),
-                    ret: try h.extern_type(fun.result),
+                    ret: try h.extern_type(fun.result, store),
                     variadic: fun.variadic,
                     wraps: wraps,
                     declaration: checked::ForeignDeclaration{
@@ -2246,6 +2248,48 @@ pub fn header_rows(
                         prototype: checked::PrototypeRef.Table{ table: table, item: f },
                     },
                 },
+            )
+        }
+        var macros = List<checked::MacroField>.new()
+        for i in 0..<macro_count {
+            let item: HeaderItem = store.c_entry(h.number, HeaderList.MacroFields, i)
+            let data: ?EngineMacroField = item.field
+            if data == null {
+                return BodyError.OutsideSlice
+            }
+            let mac: c_table::Named<c_table::Macro> = h.table.macros()[usize(item.id)]
+            let at: c_table::Location = mac.value.at
+            let file: List<u8> = h.table.path_bytes(at.file)
+            macros->push(
+                checked::MacroField{
+                    holder: m->intern(data.holder),
+                    name: m->intern(h.table.bytes(mac.name)),
+                    offset: data.field.offset,
+                    size: data.field.size,
+                    at: checked::Where{
+                        file: m->intern(file[0..]),
+                        line: at.line,
+                        col: at.col,
+                        text: m->intern(h.table.bytes(at.text)),
+                    },
+                },
+            )
+        }
+        var callbacks = List<checked::Callback>.new()
+        var signatures = Map<u32, checked::FnTypeId>.new()
+        for i in 0..<callback_count {
+            let item: HeaderItem = store.c_entry(h.number, HeaderList.Callbacks, i)
+            let cb: ?EngineCallback = item.callback
+            if cb == null {
+                return BodyError.OutsideSlice
+            }
+            var ty: ?checked::FnTypeId = signatures.get(item.id)
+            if ty == null {
+                ty = h.bridge_signature(mut m, item.id)
+                signatures->put(item.id, ty)
+            }
+            callbacks->push(
+                checked::Callback{ func: cb.func, type: ty, symbol: m->intern(cb.symbol) },
             )
         }
         let bridges: List<checked::PointerCall> = try h.pointer_bridges(mut m, store, bridge_count)
@@ -2260,8 +2304,8 @@ pub fn header_rows(
                 table: table,
                 names: m.bodies->add_text_run(names[0..]),
                 externs: m->add_externs(externs[0..]),
-                macro_fields: m->add_macro_fields([]),
-                callbacks: m->add_callbacks([]),
+                macro_fields: m->add_macro_fields(macros[0..]),
+                callbacks: m->add_callbacks(callbacks[0..]),
                 pointer_calls: m->add_pointer_calls(bridges[0..]),
             },
         )
@@ -2270,11 +2314,25 @@ pub fn header_rows(
 }
 
 // C type `id`, of a function the program calls, as lowering sees it.
-fn (h: ForeignHeader).extern_type(id: c_table::TypeId) checked::ExternType!BodyError {
+fn (h: ForeignHeader).extern_type(
+    id: c_table::TypeId,
+    store: TypeStore,
+) checked::ExternType!BodyError {
     let ct: c_table::Ctype = h.table.type_at(id)
     match ct {
         c_table::Ctype.Pointer => return checked::ExternType.Pointer{ read_only: ct.const_ }
-        c_table::Ctype.Record => return BodyError.OutsideSlice
+        c_table::Ctype.Record => {
+            // Calls have already interned their records. Publication must use
+            // those same slots, even for equal spellings in different headers.
+            let slot: ?u32!RowError = store.c_record_index(h, h.text(ct.name))
+            if slot.error != null {
+                return BodyError.PrefixDamage
+            }
+            if slot == null {
+                return BodyError.OutsideSlice
+            }
+            return checked::ExternType.Value{ type: checked::Type.of_named(slot) }
+        }
         c_table::Ctype.Int => return checked::ExternType.Int{ int: foreign_int(ct.value) }
         _ => {
             let here: ?checked::Type = h.type_of(id)

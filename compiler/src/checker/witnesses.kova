@@ -107,6 +107,11 @@ struct VisitRow {
 }
 
 pub struct WitnessReplay {
+    // A diagnostic walk keeps source coordinates instead of recycled LocIds.
+    source_unit: ?usize = null,
+    sites: Map<u32, InstanceSite> = Map<u32, InstanceSite>.new(),
+    args_of: ?checked::LocId = null,
+    endless_fns: Set<u32> = Set<u32>.new(),
     prefix: u32,
     hashing: ?checked::Hashing = null,
     c_targets: Map<String, u32> = Map<String, u32>.new(),
@@ -118,9 +123,6 @@ pub struct WitnessReplay {
     // The interfaces whose tables this walk can build.
     flat_interfaces: Set<u32> = Set<u32>.new(),
     incomplete_tables: bool = false,
-    // A function reached only by implementing an interface needs a table
-    // or an instance its body names.
-    implementing_gap: bool = false,
     published: List<usize> = List<usize>.new(),
     instances: List<WitnessInstance> = List<WitnessInstance>.new(),
     type_words: List<checked::Type> = List<checked::Type>.new(),
@@ -233,54 +235,6 @@ pub fn (w: mut WitnessReplay)->note_package_interfaces(
 
 pub fn (w: WitnessReplay).tables_published() bool {
     return !w.incomplete_tables
-}
-
-// Zig's image reaches each function that implements an interface, with
-// what it calls, after the walk: no table or instance is made for them.
-pub fn (w: mut WitnessReplay)->keep_implementing(roots: []usize) {
-    var fresh = List<usize>.new()
-    for k in roots {
-        if !w.rows[k].reached {
-            fresh->push(k)
-        }
-    }
-    if fresh.len() == 0 {
-        return
-    }
-    let before: List<bool> = w.reached_rows()
-    w->close_calls(fresh[0..])
-    var gap: bool = false
-    for i, row in w.rows {
-        if !row.reached || before[i] {
-            continue
-        }
-        let run: checked::Range = row.demands
-        for k in run.start..<(run.start + run.len) {
-            let d: WitnessDemand = w.demands[usize(k)]
-            match d {
-                WitnessDemand.Borrow => gap = true
-                WitnessDemand.Call => {
-                    if d.call.type_args.len != 0 {
-                        gap = true
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    w.implementing_gap = gap
-}
-
-fn (w: WitnessReplay).reached_rows() List<bool> {
-    var out = List<bool>.new()
-    for row in w.rows {
-        out->push(row.reached)
-    }
-    return out
-}
-
-pub fn (w: WitnessReplay).implementing_unreached() bool {
-    return w.implementing_gap
 }
 
 pub fn (w: WitnessReplay).reached(signature: usize) bool {
@@ -762,6 +716,10 @@ fn (w: mut WitnessReplay)->admit_call(
         }
         return slot
     }
+    // An endless template stays symbolic: its instances would grow forever.
+    if w.endless_fns.contains(slot) {
+        return slot
+    }
     let signature: ?usize = w.local_slot(slot)
     if signature == null || usize(run.len) != sigs[signature].type_params.len() {
         return null
@@ -921,11 +879,8 @@ fn (w: mut WitnessReplay)->visit_instances(
             w.instances[next].gap = InstanceGap.CallTarget
         } else if missing_table {
             w.instances[next].gap = InstanceGap.WitnessTable
-        } else if !w.admits_arguments(types, f.signature, sig.type_params, args) {
-            w.instances[next].gap = InstanceGap.TypeArguments
         } else {
             var copy = InstanceCopy.new(sig.type_params, args, own targets, own tables)
-            copy.compound = f.signature >= w.declared
             let instance: checked::BodyId!InstanceGap = copy->publish(
                 mut types,
                 mut out,
@@ -1390,6 +1345,9 @@ enum WitnessFrame {
     Expression {
         id: checked::ExprId,
     },
+    RestoreArgs {
+        loc: ?checked::LocId,
+    },
     SelectTable {
         id: checked::ExprId,
         iface: u32,
@@ -1440,7 +1398,10 @@ fn (w: mut WitnessReplay)->collect_demands(
             }
             WitnessFrame.Statement => w->stmt_edges(bodies, frame.id, local)
             WitnessFrame.Expression => w->expr_edges(bodies, frame.id, local)
+            WitnessFrame.RestoreArgs => w.args_of = frame.loc
             WitnessFrame.SelectTable => {
+                let enclosing: ?checked::LocId = w.args_of
+                w->save_site(bodies, enclosing)
                 let site: ?checked::ExprId
                 if local {
                     site = frame.id
@@ -1517,6 +1478,13 @@ fn (w: mut WitnessReplay)->target_edge(
     operands: u32,
     site: ?DirectSite,
 ) {
+    let enclosing: ?checked::LocId
+    if loc != null {
+        enclosing = loc
+    } else {
+        enclosing = w.args_of
+    }
+    w->save_site(b, enclosing)
     let types: checked::Range = w->save_arguments(b.type_run(args))
     w.demands->push(
         WitnessDemand.Call{
@@ -1529,6 +1497,10 @@ fn (w: mut WitnessReplay)->target_edge(
 fn (w: mut WitnessReplay)->call_edges(b: checked::Bodies, call: checked::Call, site: ?DirectSite) {
     if call.through == null {
         w->target_edge(b, call.func, call.type_args, call.loc, call.args.count, site)
+    }
+    if w.source_unit != null {
+        w.frames->push(WitnessFrame.RestoreArgs{ loc: w.args_of })
+        w.args_of = call.loc
     }
     w->expr_edge(call.through)
     w->items_edges(b.item_run(call.args))

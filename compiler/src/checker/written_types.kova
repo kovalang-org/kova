@@ -279,6 +279,7 @@ fn top_bang(text: String, a: usize, b: usize) ?usize {
 }
 
 // A side of `!` without the parentheses around the whole of it.
+// zig: written_types.zig:unparen
 fn unparen(text: String, a: usize, b: usize) [2]usize {
     if b - a < 2 || text[a] != '(' || text[b - 1] != ')' {
         return [a, b]
@@ -476,14 +477,7 @@ fn (w: mut Written)->resolve_inner(
         let at: u32 = w.part_start(src, r + 2, b)
         t = Written.slice_of(item, at - math::min(at, 2), src, mut store, mut diags)
     } else if starts(w.text, r, b, "...") {
-        diags->add(
-            src,
-            w.part_start(src, r, b),
-            "variadic",
-            "there are no variadic parameters, as `${w.text[r..<b]}`: a function takes many values of one type as one slice, `[]${w.text[(r + 3)..<b]}`, which a call passes as one value",
-            "write `[]${w.text[(r + 3)..<b]}`",
-        )
-        return checked::ERR
+        t = w->variadic(r, b, src, scope, mut names, mut store, mut diags)
     } else if w.text[r] == '[' {
         t = w->array(r, b, src, scope, mut names, mut store, mut diags)
     } else if w.text[r] == '(' {
@@ -1375,6 +1369,71 @@ fn (w: mut Written)->func(
     return store->function(FuncShape{ modes: modes, ret: returns }, args)
 }
 
+// zig: written_types.zig:Written.variadic
+fn (w: mut Written)->variadic(
+    a: usize,
+    b: usize,
+    src: diag::Source,
+    scope: []Scoped,
+    names: mut NameScope,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    let at: u32 = w.part_start(src, a, b)
+    let before: usize = diags.items.len()
+    let inner: [2]usize = unparen(w.text, a + 3, b)
+    let t: checked::Type = w->resolve(
+        inner[0],
+        inner[1],
+        src,
+        scope,
+        mut names,
+        mut store,
+        mut diags,
+    )
+    let text: String = w.text[a..<b]
+    let item: String = text[3..]
+    var unknown: bool = diags.items.len() > before
+    for d in diags.items[before..] {
+        if d.name != "unknown-type" || (d.fix != null && d.fix.starts_with(NEAREST_LEAD)) {
+            unknown = false
+            break
+        }
+    }
+    if t == checked::ERR && unknown {
+        var word = true
+        for ch in item.bytes() {
+            if !ascii::is_letter(ch) && !ascii::is_digit(ch) && ch != '_' {
+                word = false
+                break
+            }
+        }
+        if word {
+            diags.items->keep_first(before)
+            report(
+                mut diags,
+                src,
+                at,
+                "pack",
+                "there are no packs, as `${text}`: a callback gets no arguments passed beside it, so a call always shows the call that runs",
+                ast::PACK_TAKE_FIX.clone(),
+            )
+            return checked::ERR
+        }
+    }
+    let message = "there are no variadic parameters, as `${text}`: a function takes many values of one type as one slice, `[]${item}`, which a call passes as one value"
+    let code = "[]${item}"
+    if src.text[usize(at)..].starts_with(text) {
+        report_span(mut diags, src, at, [at, at + u32(text.len())], "variadic", own message, code)
+    } else {
+        report(mut diags, src, at, "variadic", own message, "write `${code}`")
+    }
+    if t == checked::ERR {
+        return checked::ERR
+    }
+    return Written.slice_of(t, at, src, mut store, mut diags)
+}
+
 fn Written.slice_of(
     item: checked::Type,
     at: u32,
@@ -1404,8 +1463,22 @@ fn Written.slice_of(
         )
         return checked::ERR
     }
-    if store.is_slice(item) {
-        let of: String = store.type_name(store.row(item.named_index() ?? 0).args[0])
+    let iface: ?u32 = store.iface_in(item)
+    if iface != null {
+        let name: String = store.type_name(checked::Type.of_named(iface))
+        report(
+            mut diags,
+            src,
+            at,
+            "interface-place",
+            "a slice can't view items of `${shown}`: an interface value is a borrow of a value that implements `${name}`, which only a parameter holds",
+            "view items of the type that implements `${name}`, or of a type parameter, as `W` with `${any_of(name)}` after the function's name",
+        )
+        return checked::ERR
+    }
+    let viewed: ?checked::Type = store.slice_in(item)
+    if viewed != null {
+        let of: String = store.type_name(viewed)
         diags->add(
             src,
             at,
@@ -2649,5 +2722,26 @@ fn (m: Modules).test_only_type(
         "test-only",
         "`${shown}` is declared in the test file ${path}, and an ordinary file can't use what a test file declares",
         "move `${shown}` to an ordinary file of the module",
+    )
+}
+
+// zig: written_types.zig:reportSpan
+fn report_span(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    span: [2]u32,
+    code: String,
+    message: own String,
+    text: String,
+) {
+    let piece = diag::Piece{ start: span[0], end: span[1], text: text.clone(), .. }
+    diags->add_edit(
+        src,
+        at,
+        code.clone(),
+        own message,
+        "write `${text}`",
+        List<diag::Piece>.from([own piece]),
     )
 }

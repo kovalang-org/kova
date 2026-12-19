@@ -102,6 +102,7 @@ struct ProgramProduct {
     warnings: String,
     name: String,
     module: checked::Module,
+    tables: List<c_table::Table>,
     manifest: ?package::Manifest,
     pack: ?std_assets::Pack,
 }
@@ -460,18 +461,6 @@ fn (out: mut ProgramCheck)->check_program(
             if attempt.dependency_c {
                 return unported("zig:driver/native_build.zig:compileNativeCc", io)
             }
-            if attempt.headers_pending {
-                if (
-                    manifest != null
-                    && package_c
-                    && attempt.has_main
-                    && sanitizer == core::Sanitizer.None
-                ) {
-                    try announce_package(resolved.root, io)
-                    return try compile_before_headers(manifest, release, host::environment(), io)
-                }
-                return unported("zig:checker/c_names.zig:headers", io)
-            }
             let m: ?checked::Module = own attempt.module
             if m == null {
                 if attempt.has_main {
@@ -484,6 +473,7 @@ fn (out: mut ProgramCheck)->check_program(
                 warnings: own warnings,
                 name: own chosen.name,
                 module: own m,
+                tables: own attempt.tables,
                 manifest: own manifest,
                 pack: own attempt.pack,
             }
@@ -492,18 +482,19 @@ fn (out: mut ProgramCheck)->check_program(
     }
 }
 
-// Restrict declarations whose checked image needs more than ordinary bodies,
-// records and enums, constants, functions named by owner, operator or
-// iterator, and generic functions, whose image refuses an instance it can't
-// make. The planner refuses missing installed bodies.
-fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
+// An export without an executable entry still needs a library product.
+fn program_gap(units: []checker::Unit, tests: bool, has_main: bool) ?checker::CheckGap {
     for unit in units {
         for decl in unit.file.decls {
             match decl {
                 ast::Decl.Func => {
                     let f: ast::Fn = decl.value
-                    if f.exported != null {
-                        return checker::CheckGap.of(unit.src, f.start, "executable export function")
+                    if !tests && !has_main && f.exported != null {
+                        return checker::CheckGap.of(
+                            unit.src,
+                            f.start,
+                            "zig:driver/library.zig:buildLibrary",
+                        )
                     }
                 }
                 ast::Decl.Test => {
@@ -533,6 +524,16 @@ fn uses_program_c(m: checked::Module, manifest: ?package::Manifest) bool {
     }
     for h in m.header_rows() {
         if !h.in_std {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: driver/native_build.zig:hasProgramExports
+fn has_program_exports(m: checked::Module) bool {
+    for f in m.function_rows() {
+        if !f.in_std && f.reached && f.exported != null && f.exported.header {
             return true
         }
     }
@@ -694,7 +695,10 @@ fn (p: ProgramProduct).build_image(
     let here: link::Machine = COMMAND_HOST
     let t: target::Target = opts.build_target()
     let sanitized: bool = sanitizer != core::Sanitizer.None
-    let system: bool = uses_program_c(m, manifest) || sanitized
+    // zig: driver/programs.zig:Build.image
+    let system: bool = (
+        sanitized || uses_program_c(m, manifest) || (outputs != null && has_program_exports(m))
+    )
     let machine: ?link::Machine
     if system {
         machine = system_machine(t, here, sanitized, false)
@@ -705,7 +709,7 @@ fn (p: ProgramProduct).build_image(
         return print_refusal("zig:driver/route.zig:writeGap", name, io)
     }
     settings.plan.system_link = system
-    let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, p.pack, null)
+    let probe: NativeProbe!NativeFault = pipeline->probe_with_c(m, settings, p.pack, null, p.tables)
     let site: String = "${name}.kova"
     if probe.error != null {
         return print_refusal("zig:core/build.zig:fragments", "${site}: ${probe.error}", io)
@@ -723,6 +727,10 @@ fn (p: ProgramProduct).build_image(
     if system {
         let product: SanitizedProduct
         if sanitized {
+            // The sanitizer link does not build header side objects yet.
+            if p.tables.len() != 0 {
+                return unported("zig:driver/native_build.zig:compileWith", io)
+            }
             let request = SanitizedLink{
                 fragments: own probe.emitted,
                 sanitizer: sanitizer,
@@ -745,7 +753,16 @@ fn (p: ProgramProduct).build_image(
                 release: release,
                 checked_heap: opts.checked_heap,
             }
-            product = try build_package_c(manifest, machine, m, [], probe.emitted, runtime, bin, io)
+            product = try build_package_c(
+                manifest,
+                machine,
+                m,
+                p.tables,
+                probe.emitted,
+                runtime,
+                bin,
+                io,
+            )
         }
         match product {
             SanitizedProduct.Stopped => return product.status

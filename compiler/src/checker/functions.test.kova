@@ -4,6 +4,42 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
+import kova_selfhost::std_assets
+
+test "a rejected C import poisons signature types without losing either body" (io: std::Io) {
+    var src = diag::Source.init(
+        "header.kova",
+        "import c\nfn take(x: c::span) {}\nfn make() c::span { return c::span.zero() }\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    let request = Request{ .. }
+    var names: Declared = try collect_scopes(units, request, null, mut diags)
+    testing::expect(names.files[0].rejected_import("c") != null)
+    var types = TypeStore.new(null)
+    var inventory = CheckInventory{ .. }
+    var signatures = PackageSignatures{
+        function_names: Names.over(std_assets::PrefixSection.ByName),
+        ..
+    }
+    let gap: ?CheckGap = try collect_package_signatures(
+        units,
+        0,
+        request.packages,
+        mut names,
+        mut types,
+        mut diags,
+        mut inventory,
+        mut signatures,
+        io,
+    )
+    testing::expect(gap == null && diags.items.len() == 0 && signatures.functions.jobs.len() == 2)
+    let first: ?Callee = signatures.functions.jobs[0].callee
+    let second: ?Callee = signatures.functions.jobs[1].callee
+    testing::expect(first != null && first.types.params[0].type == checked::ERR)
+    testing::expect(second != null && second.types.ret == checked::ERR)
+}
 
 test "signature recovery keeps writable origins and test header fixes" (io: std::Io) {
     var src = diag::Source.init(
@@ -98,4 +134,38 @@ test "static interface results share Self and reject Self as an error or place" 
     testing::expect(diags.items.len() == 2)
     testing::expect(diags.items[0].name == "not-built" && diags.items[0].col == 25)
     testing::expect(diags.items[1].name == "place-in" && diags.items[1].edit.len() == 1)
+}
+
+test "operator short names keep both operands in declaration spelling" (io: std::Io) {
+    var src = diag::Source.init("ops.kova", "fn (a: Span) * (n: i32) Span { return a }\n")
+    src.module = "app::ops"
+    src.root = false
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    var names = Declared.of(Modules.of([], []))
+    names.homes->push(Home.of(src))
+    var types = TypeStore.new(null)
+    let duration: checked::Type = types->append(
+        TypeRow{ name: "ops::Span", src: SourceRef.File{ index: 0 }, .. },
+    )
+    let decl: ast::Decl = file.decls[0]
+    match decl {
+        ast::Decl.Func => {
+            var reader = Written{ .. }
+            let sig: ResolvedSignature = resolve_signature(
+                decl.value,
+                src,
+                0,
+                [Scoped{ name: "Span", type: duration }],
+                null,
+                mut names,
+                false,
+                mut reader,
+                mut types,
+                mut diags,
+            )
+            testing::expect(sig.short == "Span * i32")
+        }
+        _ => panic("expected operator")
+    }
 }

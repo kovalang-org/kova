@@ -535,7 +535,6 @@ enum CheckAttempt {
         rewrites: List<SourceRewrite>,
         module: ?checked::Module,
         has_main: bool,
-        headers_pending: bool,
         dependency_c: bool,
         tables: List<c_table::Table>,
         pack: ?std_assets::Pack,
@@ -616,6 +615,7 @@ fn (input: CheckInput).normal_attempt(
     return try input.attempt(own stdlib, null, mut normal, io)
 }
 
+// zig: driver/diagnose.zig:diagnoseWith
 fn (input: CheckInput).attempt(
     stdlib: own ?checker::Prefix,
     prepared: own ?Read,
@@ -698,9 +698,6 @@ fn (input: CheckInput).attempt(
     }
     var rewrites = List<SourceRewrite>.new()
     var formatter = parser::FormatWorkspace.new()
-    // What only emission lacks refuses after the check, and only a check
-    // without errors: an erroneous package's report needs no image.
-    var emission_gap: ?checker::CheckGap = null
     for u in mut units {
         // Dependency entry points require the declaration checker's library diagnostic.
         if u.src.in_dependency() {
@@ -832,9 +829,6 @@ fn (input: CheckInput).attempt(
             }
         }
     }
-    if input.program && emission_gap == null {
-        emission_gap = program_gap(units, input.tests)
-    }
     if read.packages.root == null {
         for u in units {
             for imp in u.file.imports {
@@ -895,13 +889,9 @@ fn (input: CheckInput).attempt(
     if request.c_tables.len() > 1 {
         return check_refusal(input.dir, "zig:driver/c_build.zig:readHeaders")
     }
-    var tables = List<c_table::Table>.new()
     let c_header: ?checker::ForeignHeader
     let h: ?Header = headers.headers->pop()
     if h != null && h.table != null {
-        if input.tests {
-            tables->push(h.table.clone())
-        }
         c_header = checker::ForeignHeader.of(
             0,
             own h.prefix,
@@ -913,7 +903,6 @@ fn (input: CheckInput).attempt(
     } else {
         c_header = null
     }
-    let headers_pending: bool = input.program && !input.tests && c_header != null
     var templates = PrefixTemplates{ .. }
     if (
         input.program
@@ -969,12 +958,12 @@ fn (input: CheckInput).attempt(
         }
         return CheckAttempt.Refused{ gap: gap.clone() }
     }
-    if (
-        tables.len() != image.module.header_rows().len()
-        && input.tests
-        && !checker::has_error(reports.items)
-    ) {
-        return check_refusal(input.dir, "zig:checker/c_names.zig:headers")
+    // Keep emission refusals separate from errors that need no image.
+    let emission_gap: ?checker::CheckGap
+    if input.program {
+        emission_gap = program_gap(units, input.tests, image.main != null)
+    } else {
+        emission_gap = null
     }
     // With only unreached errors a development image can run, but its
     // receipt also needs diagnoseWith's complete check for emission. The
@@ -1054,9 +1043,10 @@ fn (input: CheckInput).attempt(
     let has_main: bool = image.main != null
     var pack: ?std_assets::Pack = null
     let module: ?checked::Module
-    if (
-        input.program && !headers_pending && inv.records == "" && !checker::has_error(reports.items)
-    ) {
+    // HeaderUse.table indexes the tables published by the checker, not the
+    // input slots (which can include missing headers). Take them before finish.
+    let tables: List<c_table::Table> = mem::replace(mut image.c_tables, List<c_table::Table>.new())
+    if input.program && inv.records == "" && !checker::has_error(reports.items) {
         let library: ?checker::Prefix = mem::replace(mut image.library, null)
         if library != null {
             pack = mem::replace(mut image.pack, null)
@@ -1073,7 +1063,6 @@ fn (input: CheckInput).attempt(
         rewrites: own rewrites,
         module: own module,
         has_main: has_main,
-        headers_pending: headers_pending,
         dependency_c: dependency_c,
         tables: own tables,
         pack: own pack,

@@ -342,10 +342,14 @@ fn (w: mut SealWork)->task_publication(
     let row: checked::Stmt = out.stmt(stmt)
     match row {
         checked::Stmt.Spawn => {
+            let record: ?checked::TailId = s.tail
             s->keep_expression_tails(mut out, before)
             w.frames->push(
                 SealFrame.SpawnEnd{ stmt: stmt, call: call, before: before, parent: s.tail },
             )
+            if row.spawn_.slots.count != 0 {
+                w.frames->push(SealFrame.TaskSlots{ record: record, slots: row.spawn_.slots })
+            }
             s.tail = before
             if row.spawn_.write != null {
                 w.frames->push(SealFrame.Stmt{ stmt: row.spawn_.write })
@@ -449,19 +453,40 @@ fn (w: SealWork).end_spawn(
                 )
                 operand = out.fact_rows().after_occurrence(s.mark, operand)
             }
-            out->fact_rows()->push_capture_site(
-                checked::CaptureSite{
-                    site: site,
-                    entries: checked::Range{ start: s.capture_count, len: task.call.args.count },
-                },
-            )
-            s.capture_count += task.call.args.count
+            var count: u32 = task.call.args.count
+            if task.call.through != null {
+                let callee: checked::ExprId = task.call.through
+                let mode: checked::Mode = w.expression_mode(out, s, types, callee)
+                task_snapshot(mut out, operand, checked::CaptureRole.Callee, callee, mode)
+                count += 1
+            }
+            var slot: checked::OccId = out.fact_rows().after_occurrence(s.mark, call)
             let publication: ?checked::OccId
             if task.write == null {
                 publication = null
             } else {
-                publication = out.fact_rows().after_occurrence(s.mark, call)
+                publication = slot
+                slot = out.fact_rows().after_occurrence(s.mark, slot)
             }
+            for i in 0..<task.slots.count {
+                let expr: checked::ExprId = out.item_run(task.slots)[usize(i)]
+                task_snapshot(
+                    mut out,
+                    slot,
+                    checked::CaptureRole.SavedOperand{ index: i },
+                    expr,
+                    checked::Mode.Copy,
+                )
+                slot = out.fact_rows().after_occurrence(s.mark, slot)
+            }
+            count += task.slots.count
+            out->fact_rows()->push_capture_site(
+                checked::CaptureSite{
+                    site: site,
+                    entries: checked::Range{ start: s.capture_count, len: count },
+                },
+            )
+            s.capture_count += count
             let result: ?checked::Type = task.call.facts_result
             let home: ?checked::PlaceId
             if result != null && !types.is_plain(result) {
@@ -491,4 +516,24 @@ fn (w: SealWork).end_spawn(
         }
         _ => panic("task record outside a spawn statement")
     }
+}
+
+fn task_snapshot(
+    out: mut checked::Bodies,
+    site: checked::OccId,
+    role: checked::CaptureRole,
+    expr: checked::ExprId,
+    mode: checked::Mode,
+) {
+    let type: checked::Type = out.expr(expr).type
+    out->fact_rows()->push_capture(
+        checked::Capture{
+            source: checked::CaptureSource.Operand{ operand: site },
+            role: role,
+            type: checked::ValueType{ source: type, mode: mode },
+            action: checked::CaptureAction.Snapshot,
+            uses: checked::Uses{ read: true, .. },
+            ..
+        },
+    )
 }

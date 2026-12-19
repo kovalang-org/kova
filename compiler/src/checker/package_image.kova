@@ -32,11 +32,9 @@ pub struct PackageImage {
     walk: ?WitnessReplay = null,
     // C may call a package export without any call from the program.
     export_roots: List<usize> = List<usize>.new(),
-    // The functions that implement an interface, by position in `functions`.
-    implementing: List<usize> = List<usize>.new(),
     // The std templates the walk specializes, after `functions` (std_instances).
     std_templates: List<StdTemplate> = List<StdTemplate>.new(),
-    std_owners: Map<usize, String> = Map<usize, String>.new(),
+    instance_owners: Map<usize, String> = Map<usize, String>.new(),
     // Each instance's type arguments as its identity spells them.
     instance_keys: List<?String> = List<?String>.new(),
     // The written std pack of a development build, which instances link
@@ -63,7 +61,7 @@ pub fn (image: mut PackageImage)->publish(
     body: checked::BodyId,
     decl: ast::Decl,
     callee: ?Callee,
-    pair: ?u32,
+    job: PackageJob,
 ) {
     match decl {
         ast::Decl.Test => {
@@ -98,6 +96,7 @@ pub fn (image: mut PackageImage)->publish(
             name: name.clone(),
             short: callee.short.clone(),
             owner: callee.owner,
+            template_owner: job.owner_type,
             on_value: callee.on_value,
             kind: callee.kind,
             params: callee.types.params.clone(),
@@ -107,7 +106,7 @@ pub fn (image: mut PackageImage)->publish(
             place: result_place_tag(callee.place),
             type_params: callee.type_params.clone(),
             twin: callee.twin,
-            pair: pair,
+            pair: job.pair,
             ..
         }
         // A generic function's row is its template: only its instances
@@ -229,6 +228,7 @@ fn (image: mut PackageImage)->publish_types(
     packages: package::Packages,
     templates: mut StdTemplates,
     operators: []DeclaredOperator,
+    header: ?ForeignHeader,
 ) ?CheckGap {
     if !image.keep || (image.main == null && image.module.test_rows().len() == 0) {
         return null
@@ -251,18 +251,6 @@ fn (image: mut PackageImage)->publish_types(
         if instance.reached && gap != null && !image.lazy.contains(i) {
             return CheckGap.of(units[0].src, 0, "executable generic instance: ${gap.text()}")
         }
-        // A local template's instance stays in the scalar slice.
-        if instance.signature < image.functions.len() {
-            for arg in walk.arguments(instance.type_args) {
-                if builtin_name(arg) == null || !instance_scalar(arg) {
-                    return CheckGap.of(
-                        units[0].src,
-                        0,
-                        "executable generic instance of a named type",
-                    )
-                }
-            }
-        }
     }
     image->name_instances(mut types, walk)
     for i, instance in walk.instance_rows() {
@@ -273,13 +261,6 @@ fn (image: mut PackageImage)->publish_types(
                 "executable generic instance of a type argument without an identity",
             )
         }
-    }
-    if walk.implementing_unreached() {
-        return CheckGap.of(
-            units[0].src,
-            0,
-            "a function that implements an interface, reached by no other",
-        )
     }
     image.prefix_types = types.frozen_len()
     for slot in 0..<image.prefix_types {
@@ -296,6 +277,9 @@ fn (image: mut PackageImage)->publish_types(
         let row: TypeRow = types.row(slot).clone()
         let ty: checked::Type = checked::Type.of_named(slot)
         var layout: ?checked::TypeDecl = local_image_type(mut image.module, types, row, ty)
+        if row.c_record != null && header != null {
+            layout = types.c_layout_row(header, slot, mut image.module)
+        }
         if layout != null && !row.open {
             // Zig's `layoutProperties` names every closed row by its type.
             var named: checked::TypeDecl = layout
@@ -409,6 +393,7 @@ fn (image: mut PackageImage)->instantiate(
     operators: []DeclaredOperator,
 ) WitnessReplay {
     var reach = WitnessReplay.new(image.prefix, image.functions.len())
+    reach.endless_fns = types.endless_fns.clone()
     for unit in units {
         reach.namespaces->push(image_namespace(unit.src, packages))
     }
@@ -445,7 +430,6 @@ fn (image: mut PackageImage)->instantiate(
     image->type_functions(mut reach, mut types, mut templates, operators)
     reach->resolve_rest(mut image.module.bodies, mut types, image.sigs)
     image.pack = mem::replace(mut reach.std_pack, null)
-    reach->keep_implementing(image.implementing[0..])
     return reach
 }
 
@@ -501,7 +485,7 @@ pub fn (image: own PackageImage).finish() ?checked::Module {
             source = image.functions[instance.signature]
         }
         var row: checked::Function = source
-        let owner: ?String = image.std_owners.get(i)
+        let owner: ?String = image.instance_owners.get(i)
         if owner != null {
             row.owner = m->intern(owner)
         }

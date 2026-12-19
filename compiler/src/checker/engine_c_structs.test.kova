@@ -222,7 +222,14 @@ fn packed_node_engine() Engine!c_table::ReadError {
     wire->push(0)
     wire->append(u64.to_little_endian(8))
     wire->append(u64.to_little_endian(8))
-    wire->append([52]u8.filled(0))
+    wire->append([32]u8.filled(0))
+    // #define link next
+    wire->append([1, 0, 0, 0, 4, 0, 0, 0])
+    wire->append("link")
+    wire->append([7]u8.filled(0))
+    wire->append([1, 0, 0, 0, 4, 0, 0, 0])
+    wire->append("next")
+    wire->append([33]u8.filled(0))
     let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
     let size: usize = wire.len()
     let table: c_table::Table = try c_table::decode(".", target, own wire, size)
@@ -275,6 +282,27 @@ test "only members without a Kova field explain a held C member" {
     testing::expect(try c->engine_held_member(0, "missing") == null)
 }
 
+test "a field macro retains the packed place and rolls back with its header entry" {
+    var c: Engine = try packed_node_engine()
+    c.src = diag::Source.init("body.kova", "p.link")
+    let object: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Null },
+    )
+    try c->engine_record_type(1, "struct node")
+    let before: EngineSnapshot = c->snapshot()
+    for write in [false, true] {
+        testing::expect(
+            try c->engine_field(0, ObjectRef{ id: 0 }, object, ast::Name.span(2, 6), write) == 1,
+        )
+    }
+    let place: ?EngineCfieldKey = try c->record_field_place(0, 1)
+    testing::expect(place != null && place.offset == 1 && place.place[0] == "next")
+    testing::expect(c.input.types.c_count(1, HeaderList.MacroFields) == 1)
+    try c->rollback(before)
+    testing::expect(c.input.types.row(0).fields.len() == 1)
+    testing::expect(c.input.types.c_count(1, HeaderList.MacroFields) == 0)
+}
+
 test "an oversized C record reports its first body expression, not the enclosing spot" {
     // KCR1: struct big { _Bool bytes[1ULL << 55]; }.
     let bytes: u64 = 1 << 55
@@ -307,9 +335,48 @@ test "an oversized C record reports its first body expression, not the enclosing
     c.ctx.spot = 4
     testing::expect(try c->engine_record_type(1, "struct big") == t)
     testing::expect(c.input.types.spot != null && c.input.types.spot.at == 0)
+    c.input.request_types = true
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: null,
+            type: t,
+            start: 4,
+            line: 1,
+            writable_in: 0,
+            ..
+        },
+    )
+    let value: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 8, end: u32(c.src.text.len()), kind: ast::ExprKind.Null },
+    )
+    let local = ast::Local{
+        start: 0,
+        mutable: false,
+        name: ast::Name.span(4, 5),
+        type_name: null,
+        value: value,
+        ..
+    }
+    try c->engine_record(local)
     c.input.types.report_c_sizes(c.src, c.input.source_ref, mut c.diags)
     testing::expect(c.diags.items.len() == 1)
     let d: diag::Diagnostic = c.diags.items[0]
     testing::expect(d.name == "type-too-big" && d.col == 9)
     testing::expect(d.fix == "hold the pointer C hands over, `?Ptr<c::struct_big>`")
+}
+
+test "extern records by value reuse the checked call slot from the declaring header" {
+    var c: Engine = try node_engine()
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let id: c_table::TypeId = h.table.typedefs()[0].value.type_
+    let published: checked::ExternType = try h.extern_type(id, c.input.types)
+    let call: checked::ExternType = try c->engine_extern_type(id)
+    for abi in [published, call] {
+        match abi {
+            checked::ExternType.Value => testing::expect(abi.type == checked::Type.of_named(1))
+            _ => panic("expected a record value")
+        }
+    }
+    testing::expect(c.input.types.len() == 2)
 }

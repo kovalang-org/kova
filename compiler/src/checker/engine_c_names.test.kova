@@ -70,17 +70,63 @@ test "C declaration upgrades follow nested trials without renumbering header ent
 test "C header list entries retain their indices through a nested publish and rollback" {
     var c: Engine = trial_engine()
     let list = HeaderList.PointerCalls
-    testing::expect(c.input.types->engine_add_c(1, list, ObjectRef{ id: 5 }) == 0)
+    testing::expect(c.input.types->engine_add_c(1, list, HeaderItem{ id: 5, .. }) == 0)
     let outer: EngineSnapshot = c->snapshot()
-    testing::expect(c.input.types->engine_add_c(1, list, ObjectRef{ id: 3 }) == 1)
+    testing::expect(c.input.types->engine_add_c(1, list, HeaderItem{ id: 3, .. }) == 1)
     let inner: EngineSnapshot = c->snapshot()
-    testing::expect(c.input.types->engine_add_c(1, list, ObjectRef{ id: 7 }) == 2)
+    testing::expect(c.input.types->engine_add_c(1, list, HeaderItem{ id: 7, .. }) == 2)
     c->commit_trial(inner)
     testing::expect(c.input.types.engine_c_entry(1, list, 0).id == 5)
     testing::expect(c.input.types.engine_c_entry(1, list, 1).id == 3)
     testing::expect(c.input.types.engine_c_entry(1, list, 2).id == 7)
     try c->rollback(outer)
     testing::expect(c.input.types.engine_c_count(1, list) == 1)
-    testing::expect(c.input.types->engine_add_c(1, list, ObjectRef{ id: 4 }) == 1)
+    testing::expect(c.input.types->engine_add_c(1, list, HeaderItem{ id: 4, .. }) == 1)
     testing::expect(c.input.types.engine_c_entry(1, list, 1).id == 4)
+}
+
+test "named and indirect bridges share a C signature but not their symbols" {
+    var c: Engine = try counted_callback(false, 3)
+    let ft = EngineHeaderFnType{ header: 0, signature: 0 }
+    let symbol: String = try c->engine_pointer_bridge(ft, null)
+    let before: EngineSnapshot = c->snapshot()
+    let named: String = try c->engine_pointer_bridge(ft, "send")
+    testing::expect(named != symbol && try c->engine_pointer_bridge(ft, "send") == named)
+    var m = checked::Module.new()
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let rows: List<checked::PointerCall> = try h.pointer_bridges(mut m, c.input.types, 2)
+    testing::expect(rows[0].native == null && rows[1].native != null && rows[1].params.count == 2)
+    try c->rollback(before)
+    testing::expect(c.input.types.c_count(0, HeaderList.PointerCalls) == 1)
+}
+
+test "callback-only headers publish targets in first-use order and discard trial entries" {
+    var c: Engine = try counted_callback(false, 3)
+    let before: EngineSnapshot = c->snapshot()
+    for slot in [u32(8), u32(3)] {
+        let cb = EngineCallback{ func: slot, symbol: "send_${slot}" }
+        c.input.types->engine_add_c(
+            0,
+            HeaderList.Callbacks,
+            HeaderItem{ id: 0, callback: own cb, .. },
+        )
+    }
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    var m = checked::Module.new()
+    let where = checked::Where{
+        file: m->intern("test.kova"),
+        line: 1,
+        col: 1,
+        text: m->intern("import c"),
+    }
+    let rows: List<checked::HeaderUse> = try header_rows(mut m, [h], c.input.types, [where])
+    testing::expect(rows.len() == 1)
+    let callbacks: []checked::Callback = m.callback_run(rows[0].callbacks)
+    testing::expect(callbacks.len() == 2 && callbacks[0].func == 8 && callbacks[1].func == 3)
+    testing::expect(String.over(m.text(callbacks[0].symbol)) == "send_8")
+    testing::expect(
+        callbacks[0].type == callbacks[1].type && m.fn_type(callbacks[0].type).params.count == 2,
+    )
+    try c->rollback(before)
+    testing::expect(c.input.types.c_count(0, HeaderList.Callbacks) == 0)
 }

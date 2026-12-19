@@ -1,4 +1,5 @@
 import std
+import std::hex
 import std::testing
 import kova_selfhost::ast
 import kova_selfhost::c_table
@@ -50,6 +51,11 @@ test "callback names use the first public typedef of the same spelling in this h
     let row: TypeRow = c.input.types.row(0)
     testing::expect(row.public && row.name == "c::a" && row.src == src)
     testing::expect(row.identity_header != null && row.identity_header.package == "pkg")
+    // Distinct table slots and spellings, but the same void(void) ABI.
+    let alias = EngineHeaderFnType{ header: 7, signature: 3 }
+    testing::expect(try c->engine_fn_type(alias, src) == t)
+    testing::expect(try c->engine_fn_type(ft, src) == t)
+    testing::expect(c.input.types.len() == 1)
     try c->rollback(before)
     testing::expect(c.input.types.len() == 0 && c.input.types.record_layout(t) == null)
 }
@@ -262,4 +268,62 @@ test "an indirect prototype reads its parameter spans without a named function" 
         EngineCparam.Number => testing::expect(second.type == checked::TYPE_U64)
         _ => panic("expected a length")
     }
+}
+
+test "a named callback shares its C entry across nullable uses and rolls back with the trial" (
+    io: std::Io,
+) {
+    var c: Engine = try counted_callback(false, 4)
+    c.src = diag::Source.init("send.kova", "export fn send(s: String) {}\n")
+    c.src.module = "api"
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    var types = SignatureTypes{ .. }
+    types.params->push(
+        ParamType{ name: "s", type: checked::STRING, writable: false, owned: false, start: 0 },
+    )
+    let callee = Callee{ slot: 0, types: own types, short: "send", .. }
+    let job = PackageJob{
+        unit: 0,
+        decl: 0,
+        span: checked::Span{ start: 0, end: 0 },
+        export_entry: ExportEntry.Dependency,
+        slot: 0,
+        callee: callee.clone(),
+        ..
+    }
+    let units: [_]Unit = [Unit{ src: c.src.clone(), file: c.file.clone(), .. }]
+    c.input->index_exports([job], units)
+    c.input.units->push(units[0].clone())
+    c.input.sigs->push(
+        SignatureRow{
+            callee: own callee,
+            name: "send",
+            name_start: 10,
+            line: 1,
+            exported: true,
+            ..
+        },
+    )
+    let native = EngineHeaderFnType{ header: 0, signature: 0 }
+    let t: checked::Type = try c->engine_fn_type(native, SourceRef.File{ index: 0 })
+    let ptr: checked::Type = try c->engine_c_pointer(t)
+    let ft = EngineFnTypeKey{ record: t }
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 10, end: 14, kind: ast::ExprKind.Null },
+    )
+    let before: EngineSnapshot = c->snapshot()
+    let sig: EngineSignature = try c->engine_signature_at(0)
+    for want in [ptr.optional(), ptr] {
+        try c->engine_c_callbacks_named(e, sig, want, ft)
+    }
+    testing::expect(c.rows.calls.len() == 2 && c.input.types.c_count(0, HeaderList.Callbacks) == 1)
+    let cb: ?EngineCallback = c.input.types.engine_c_entry(0, HeaderList.Callbacks, 0).callback
+    let identity = "*Q3:pkg3:c.hCF2:7:pointerC3:int8:SC4:byte3:int64:UI9:long_long4:void"
+    testing::expect(
+        cb != null
+        && cb.func == 0
+        && cb.symbol == "kova_cb_side_3_pkg4_3api4_send${hex::encode(identity)}",
+    )
+    try c->rollback(before)
+    testing::expect(c.rows.calls.len() == 0 && c.input.types.c_count(0, HeaderList.Callbacks) == 0)
 }

@@ -20,23 +20,6 @@ fn (types: TypeStore).unconstrained_param(t: checked::Type) bool {
     )
 }
 
-// A parameter only numeric constraints hold, as `T: std::Integer`: only a
-// built-in number meets them, which each call was checked to pass. The
-// interfaces of `std` they imply are the number's own.
-fn (types: TypeStore).numeric_param(t: checked::Type) bool {
-    let row: ?TypeRow = types.at(t)
-    return (
-        t.depth() == 0
-        && row != null
-        && row.param
-        && row.constraints.len() == 0
-        && row.numeric != 0
-        && row.lanes == null
-        && !row.constraint_error
-        && !row.is_error
-    )
-}
-
 // The scalar slice admits a bare parameter or one optional layer over it.
 fn scalar_parameter(t: checked::Type, params: []checked::Type) ?usize {
     if t.depth() <= 1 {
@@ -121,23 +104,6 @@ fn (types: TypeStore).borrow_argument(
     return true
 }
 
-fn (types: TypeStore).instance_arguments(params: []checked::Type, args: []checked::Type) bool {
-    if params.len() != args.len() {
-        return false
-    }
-    for k, arg in args {
-        let p: checked::Type = params[k]
-        if types.unconstrained_param(p) || types.numeric_param(p) {
-            if !instance_scalar(arg) {
-                return false
-            }
-        } else if !types.borrow_parameter(p) || !types.borrow_argument(p, arg, false) {
-            return false
-        }
-    }
-    return true
-}
-
 // Canonical type words for a local scalar instance identity or body key.
 pub fn scalar_argument_key(args: []checked::Type) String {
     var key: String = "${args.len()}:"
@@ -154,9 +120,9 @@ pub fn scalar_argument_key(args: []checked::Type) String {
 pub enum InstanceGap implements std::Error, std::Equality {
     TemplateAbsent,
     TemplateUnsealed,
-    TypeArguments,
+
     BodyForm,
-    OwnedTransport,
+
     CallTarget,
     WitnessTable,
     PackRecord,
@@ -166,9 +132,7 @@ pub fn (gap: InstanceGap).text() String {
     match gap {
         InstanceGap.TemplateAbsent => return "the template was not checked here"
         InstanceGap.TemplateUnsealed => return "the template has no sealed facts"
-        InstanceGap.TypeArguments => return "type arguments outside sealed specialization"
         InstanceGap.BodyForm => return "checked tree outside the sealed copier"
-        InstanceGap.OwnedTransport => return "an owned formal in a concrete instance"
         InstanceGap.CallTarget => return "a call without a sealed concrete target"
         InstanceGap.WitnessTable => {
             return "an interface erasure without a complete concrete witness table"
@@ -186,9 +150,6 @@ struct InstanceCopy {
     exprs: Map<u32, checked::ExprId> = Map<u32, checked::ExprId>.new(),
     runs: Map<[2]u32, checked::ExprRun> = Map<[2]u32, checked::ExprRun>.new(),
     pending: work::Work<checked::ExprId>,
-    // Substitute compound types (std_instances); a local template keeps the
-    // scalar slice's bare and optional parameters.
-    compound: bool = false,
     // The copy hashes a value (`ExprKind.Hash`).
     hashes: bool = false,
     // The instance's slot, which keys its facts.
@@ -201,15 +162,10 @@ fn InstanceCopy.new(
     targets: own Map<u64, u32>,
     tables: own Map<u32, u32>,
 ) InstanceCopy {
-    var replacements = Map<u64, checked::Type>.new()
-    for i, param in params {
-        replacements->put(param.word(), args[i])
-        replacements->put(param.optional().word(), args[i].optional())
-    }
     return InstanceCopy{
         params: List<checked::Type>.from(params),
         args: List<checked::Type>.from(args),
-        replacements: own replacements,
+        replacements: Map<u64, checked::Type>.new(),
         targets: own targets,
         tables: own tables,
         pending: work::Work<checked::ExprId>.new(),
@@ -217,13 +173,11 @@ fn InstanceCopy.new(
     }
 }
 
-// A type of the template with each parameter replaced by its argument; in
-// a std instance, a compound type (`[]T`, `List<T>`) is the instance the
-// store makes.
+// Substitute through the complete type, including nested arguments and optional layers.
 fn (c: mut InstanceCopy)->concrete(types: mut TypeStore, t: checked::Type) checked::Type {
     let known: ?checked::Type = c.replacements.get(t.word())
-    if known != null || !c.compound {
-        return known ?? t
+    if known != null {
+        return known
     }
     let made: checked::Type = types->subst(t, c.params, c.args)
     c.replacements->put(t.word(), made)
@@ -271,7 +225,7 @@ fn (c: mut InstanceCopy)->copy_call(
     let target: ?u32 = c.targets.get(site.key())
     if through != null {
         // A call of a function value names no function to specialize.
-        if !c.compound || call.type_args.count != 0 {
+        if call.type_args.count != 0 {
             return null
         }
         call.through = c->copy_expr(mut types, mut out, through)
@@ -303,32 +257,6 @@ fn (c: mut InstanceCopy)->copy_call(
         c.runs->put(key, call.args)
     }
     return call
-}
-
-// Each kind the local scalar slice specializes; a std instance's copy
-// takes every kind (`patch_expr`).
-fn sealed_kind(k: checked::ExprKind) bool {
-    match k {
-        checked::ExprKind.TypeConstant,
-        checked::ExprKind.Int,
-        checked::ExprKind.Bool,
-        checked::ExprKind.Local,
-        checked::ExprKind.Null,
-        checked::ExprKind.Convert,
-        checked::ExprKind.CheckedConvert,
-        checked::ExprKind.WrapConvert,
-        checked::ExprKind.Binary,
-        checked::ExprKind.Neg,
-        checked::ExprKind.Not,
-        checked::ExprKind.BitNot,
-        checked::ExprKind.Wrap,
-        checked::ExprKind.Payload,
-        checked::ExprKind.AsVoid,
-        checked::ExprKind.Dyn,
-        checked::ExprKind.Field,
-        checked::ExprKind.Call => return true
-        _ => return false
-    }
 }
 
 fn (c: mut InstanceCopy)->operand(
@@ -503,17 +431,6 @@ fn (c: mut InstanceCopy)->stmt(
             }
             s.call = call
         }
-        _ => {
-            if !c.compound {
-                return null
-            }
-        }
-    }
-    if !c.compound {
-        return s
-    }
-    match s {
-        checked::Stmt.Ret, checked::Stmt.Local, checked::Stmt.Eval, checked::Stmt.Call => {}
         checked::Stmt.Break, checked::Stmt.Continue, checked::Stmt.AdoptRun => {}
         checked::Stmt.Yield => s.value = c->copy_expr(mut types, mut out, s.value)
         checked::Stmt.Panic => s.message = c->operand(mut types, mut out, s.message)
@@ -633,22 +550,7 @@ fn (c: mut InstanceCopy)->patch_expr(
         panic("an expression queued without a copy")
     }
     var e: checked::Expr = out.expr(id)
-    if !c.compound {
-        if !sealed_kind(e.kind) {
-            return false
-        }
-        if !scalar(e.type) && !scalar_optional(e.type) && e.type != checked::VOID {
-            match e.kind {
-                // A nominal local is admitted only at a read-view formal, below.
-                checked::ExprKind.Local, checked::ExprKind.Dyn => {}
-                _ => return false
-            }
-        }
-    }
     match e.kind {
-        // The arguments are integers or `bool` (see `instance_arguments`),
-        // so a literal needs no rounding. A constant of a numeric type
-        // parameter becomes the argument's, as Zig's `TypeConst.of` writes it.
         checked::ExprKind.TypeConstant => {
             if !e.type.is_int() {
                 return false
@@ -686,19 +588,12 @@ fn (c: mut InstanceCopy)->patch_expr(
         // The compiler writes a hash by the concrete type's own: the
         // walk reaches std's hashes for it, as Zig's `hashed` does.
         checked::ExprKind.Hash => {
-            if !c.compound {
-                return false
-            }
             e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
             c.hashes = true
         }
         // An anonymous function is its parent's anon of the same index,
         // copied with the parent's (`anons`).
-        checked::ExprKind.Anon => {
-            if !c.compound {
-                return false
-            }
-        }
+        checked::ExprKind.Anon => {}
         checked::ExprKind.Func => {
             if e.kind.type_args.count != 0 {
                 return false
@@ -811,7 +706,7 @@ fn (c: mut InstanceCopy)->patch_expr(
         // A field of a value the substitution leaves borrowed: a slice's
         // `count`, a record's scalar field.
         checked::ExprKind.Field => {
-            if e.kind.arm != null || !c.compound {
+            if e.kind.arm != null {
                 return false
             }
             e.kind.object = c->copy_expr(mut types, mut out, e.kind.object)
@@ -906,38 +801,11 @@ fn (c: mut InstanceCopy)->copy_tree(
     types: mut TypeStore,
     out: mut checked::Bodies,
     body: mut checked::Body,
-    t: checked::Template,
 ) bool {
     var locals = List<checked::Local>.new()
-    for i, original in out.local_run(body.locals) {
+    for original in out.local_run(body.locals) {
         var local: checked::Local = original
         local.type = c->concrete(mut types, local.type)
-        // A std instance's arguments are built-in values (`instance_arguments`):
-        // putting one in a parameter's place makes no owner, place convention
-        // or flow obligation the template's facts don't already hold.
-        if c.compound {
-            locals->push(local)
-            continue
-        }
-        if local.own_ || local.by_ref {
-            return false
-        }
-        if !scalar(local.type) && !scalar_optional(local.type) {
-            // A substitution may change a borrowed type but not create an
-            // owner, change a place convention, or add a flow obligation.
-            if (
-                i >= usize(t.signature.formals.len)
-                || local.type == original.type
-                || original.type.depth() != 0
-            ) {
-                return false
-            }
-            // Bindings are the first typed occurrences, in local order.
-            let binding: checked::ValueRow = out.fact_rows().value_rows(t)[i]
-            if binding.source != original.type || binding.mode != checked::Mode.ReadView {
-                return false
-            }
-        }
         locals->push(local)
     }
     let stmts: ?checked::Run<checked::Stmt> = c->stmts(mut types, mut out, body.stmts)
@@ -1083,37 +951,13 @@ fn (c: mut InstanceCopy)->publish(
     if facts == null {
         return InstanceGap.TemplateUnsealed
     }
-    for formal in sig.params {
-        if formal.owned && !c.compound {
-            return InstanceGap.OwnedTransport
-        }
-    }
-    // A std instance's view result and owned result keep the template's
-    // facts, as its formals do; the local scalar slice has neither.
-    let result: ?checked::Type = sig.ret
-    if (
-        sig.owner != null
-        || (sig.view != null && !c.compound)
-        || sig.place != 0
-        || (sig.iterator_ && !c.compound)
-        || (
-            result != null
-            && !c.compound
-            && !scalar(c->concrete(mut types, result))
-            && !scalar_optional(c->concrete(mut types, result))
-        )
-        || (body.formats.count != 0 && !c.compound)
-        || (body.anons.count != 0 && !c.compound)
-        || body.calls_c
-    ) {
+    if sig.place != 0 || body.calls_c {
         return InstanceGap.BodyForm
     }
-    let packet: checked::Facts = out.fact_rows().facts(facts)
-    let template: checked::Template = out.fact_rows().template(packet.template)
     c.slot = slot
     let mark: checked::BodyMark = out->mark()
     let formats: ?checked::Run<checked::Type> = c->formats(mut types, mut out, body.formats)
-    if formats == null || !c->copy_tree(mut types, mut out, mut body, template) {
+    if formats == null || !c->copy_tree(mut types, mut out, mut body) {
         out->rollback(mark)
         return InstanceGap.BodyForm
     }

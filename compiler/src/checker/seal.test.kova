@@ -305,3 +305,307 @@ test "taking a temporary's member keeps the rest alive for the expression" {
     }
     testing::expect(takes == 1)
 }
+
+fn seal_one_local(
+    rows: mut checked::Bodies,
+    types: TypeStore,
+    local: checked::Local,
+    mode: checked::Mode,
+    stmts: []checked::Stmt,
+) checked::Facts {
+    let locals: checked::Run<checked::Local> = rows->add_locals([local])
+    let run: checked::Run<checked::Stmt> = rows->add_stmts(stmts)
+    var seal = SealWork.new()
+    let id: checked::FactsId = seal->body(
+        mut rows,
+        run,
+        locals,
+        1,
+        checked::VOID,
+        null,
+        checked::ResultPlace.None,
+        false,
+        [mode],
+        types,
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    let facts: checked::FactRows = rows.fact_rows()
+    let packet: checked::Facts = facts.facts(id)
+    testing::expect(facts.check_template(facts.template(packet.template)).error == null)
+    return packet
+}
+
+test "taking an indirect local member visits its projection before releasing the part" {
+    var rows = checked::Bodies.new()
+    var types = TypeStore.new(null)
+    let record: checked::Type = types->append(
+        TypeRow{
+            name: "Box",
+            src: SourceRef.File{ index: 0 },
+            fields: List<Field>.from([
+                Field{ name: "s", start: 0, type: checked::STRING, is_indirect: true, .. },
+            ]),
+            ..
+        },
+    )
+    let part = checked::Part{ field: 0, .. }
+    let tracked: checked::Run<checked::Part> = rows->add_parts([part])
+    let path: checked::Run<checked::Part> = rows->add_parts([part])
+    let local = checked::Local{
+        name: rows->intern("box"),
+        type: record,
+        own_: true,
+        parts: rows->add_part_paths([tracked]),
+        ..
+    }
+    let base: checked::ExprId = rows->add_expr(
+        checked::Expr{ type: record, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let projection: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.Field{ object: base, index: 0, arm: null },
+            ..
+        },
+    )
+    let take: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.Taken{ local: 0, path: path, projection: projection },
+            ..
+        },
+    )
+    let packet: checked::Facts = seal_one_local(
+        mut rows,
+        types,
+        local,
+        checked::Mode.Value,
+        [checked::Stmt.Eval{ value: take }],
+    )
+    let facts: checked::FactRows = rows.fact_rows()
+    let template: checked::Template = facts.template(packet.template)
+    let occ: []checked::Occurrence = facts.occurrence_rows(template)
+    testing::expect(occ.len() == 6 && occ[3].end == 6)
+    testing::expect(occ[4].parent.index == 3 && occ[5].parent.index == 4)
+    var takes: u32 = 0
+    for point in facts.point_rows(template) {
+        if point.point.role == checked::PointRole.Take {
+            let actions: []checked::Action = facts.action_run(packet, point.actions)
+            testing::expect(point.point.site.index == 3 && actions.len() == 2)
+            testing::expect(actions[0].kind == checked::ActionKind.ReleaseStorage)
+            testing::expect(actions[1].kind == checked::ActionKind.ClearLive)
+            takes += 1
+        }
+    }
+    testing::expect(takes == 1)
+}
+
+test "a bound compound assignment visits the value then the binding call then the index" {
+    var rows = checked::Bodies.new()
+    var types = TypeStore.new(null)
+    types.std_origin = SourceRef.Std{ index: 0 }
+    let array: checked::Type = types->array(2, checked::TYPE_U64)
+    let local = checked::Local{
+        name: rows->intern("items"),
+        type: array,
+        mutable: true,
+        by_ref: true,
+        ..
+    }
+    let at = checked::Loc{ file: rows->intern("store.kova"), line: 1, col: 1, .. }
+    let value: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::TYPE_U64,
+            kind: checked::ExprKind.Int{ value: checked::Int128.of_u64(1) },
+            ..
+        },
+    )
+    let args: checked::ExprRun = rows->add_items([value])
+    let bind: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: array,
+            kind: checked::ExprKind.Call{ call: checked::Call{ func: 0, args: args, .. } },
+            ..
+        },
+    )
+    let path: checked::Run<checked::PathStep> = rows->add_steps([
+        checked::PathStep.Item{
+            at: checked::Index{ index: value, of: checked::IndexOf.Array, loc: at },
+        },
+    ])
+    var store = checked::Assign{
+        local: 0,
+        path: path,
+        type: checked::TYPE_U64,
+        op: ast::BinOp.AddWrap,
+        value: value,
+        loc: at,
+        bind: bind,
+        ..
+    }
+    let bound = checked::Stmt.Assign{ assign: store }
+    store.bind = null
+    let packet: checked::Facts = seal_one_local(
+        mut rows,
+        types,
+        local,
+        checked::Mode.WritePlace,
+        [bound, checked::Stmt.Assign{ assign: store }],
+    )
+    let facts: checked::FactRows = rows.fact_rows()
+    let occ: []checked::Occurrence = facts.occurrence_rows(facts.template(packet.template))
+    testing::expect(occ.len() == 13 && occ[2].end == 9)
+    testing::expect(occ[3].role == checked::Role.Expression && occ[3].parent.index == 2)
+    testing::expect(occ[4].role == checked::Role.Destination && occ[4].end == 9)
+    testing::expect(occ[5].parent.index == 4 && occ[5].end == 8)
+    testing::expect(occ[6].role == checked::Role.Call && occ[7].parent.index == 6)
+    testing::expect(occ[8].parent.index == 4)
+    testing::expect(facts.boundaries_at(packet, checked::OccId{ index: 2 })[0].input.index == 3)
+    // Without a binding call the same update reads the indexed place first.
+    testing::expect(occ[10].role == checked::Role.Destination && occ[10].end == 12)
+    testing::expect(facts.boundaries_at(packet, checked::OccId{ index: 9 })[0].input.index == 12)
+}
+
+test "match blocks visit their values and interpolation borrows its supplied output" {
+    var rows = checked::Bodies.new()
+    let local = checked::Local{
+        name: rows->intern("out"),
+        type: checked::STRING,
+        mutable: true,
+        by_ref: true,
+        ..
+    }
+    let dest: checked::ExprId = rows->add_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let text: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::VOID,
+            kind: checked::ExprKind.Interp{ out: dest, pieces: checked::Run<checked::Piece>{ .. } },
+            ..
+        },
+    )
+    let block = checked::Block{ stmts: checked::Run<checked::Stmt>{ .. }, value: text, .. }
+    let branch = checked::Match{
+        subject: dest,
+        values: rows->add_values([]),
+        arms: rows->add_words([]),
+        blocks: rows->add_blocks([block]),
+        null_block: rows->add_block(block),
+        strings: rows->add_text_run([]),
+    }
+    let packet: checked::Facts = seal_one_local(
+        mut rows,
+        TypeStore.new(null),
+        local,
+        checked::Mode.WritePlace,
+        [checked::Stmt.Match{ match_: branch }],
+    )
+    let facts: checked::FactRows = rows.fact_rows()
+    let template: checked::Template = facts.template(packet.template)
+    let occ: []checked::Occurrence = facts.occurrence_rows(template)
+    testing::expect(occ.len() == 10 && occ[4].end == 7 && occ[7].end == 10)
+    testing::expect(occ[6].parent.index == 5 && occ[9].parent.index == 8)
+    testing::expect(facts.boundaries_at(packet, checked::OccId{ index: 2 }).len() == 0)
+    for point in facts.point_rows(template) {
+        testing::expect(point.point.role != checked::PointRole.ExpressionFinish)
+    }
+}
+
+test "spawn saves each operand after the publication subtree" {
+    var rows = checked::Bodies.new()
+    let local = checked::Local{ name: rows->intern("group"), type: checked::VOID, group: true, .. }
+    let at = checked::Loc{ file: rows->intern("spawn.kova"), line: 1, col: 1, .. }
+    let leaf: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::TYPE_U64,
+            kind: checked::ExprKind.Int{ value: checked::Int128.of_u64(1) },
+            ..
+        },
+    )
+    let sum: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::TYPE_U64,
+            kind: checked::ExprKind.Binary{ op: ast::BinOp.AddWrap, lhs: leaf, rhs: leaf, loc: at },
+            ..
+        },
+    )
+    let task = checked::Spawn{
+        group: 0,
+        call: checked::Call{ func: 0, args: rows->add_items([]), .. },
+        given: rows->add_flags([]),
+        caps: rows->add_flags([]),
+        loc: at,
+        write: rows->add_stmt(checked::Stmt.Eval{ value: leaf }),
+        slots: rows->add_items([sum, leaf]),
+        ..
+    }
+    let packet: checked::Facts = seal_one_local(
+        mut rows,
+        TypeStore.new(null),
+        local,
+        checked::Mode.GroupHandle,
+        [checked::Stmt.Spawn{ spawn_: task }],
+    )
+    let facts: checked::FactRows = rows.fact_rows()
+    let template: checked::Template = facts.template(packet.template)
+    let occ: []checked::Occurrence = facts.occurrence_rows(template)
+    testing::expect(occ.len() == 10 && occ[4].end == 6 && occ[6].end == 9)
+    let captures: []checked::Capture = facts.capture_rows(template)
+    testing::expect(captures.len() == 2)
+    for i, capture in captures {
+        match capture.role {
+            checked::CaptureRole.SavedOperand => testing::expect(capture.role.index == u32(i))
+            _ => panic("expected a saved operand")
+        }
+        match capture.source {
+            checked::CaptureSource.Operand => {
+                testing::expect(capture.source.operand.index == 6 + 3 * u32(i))
+            }
+            _ => panic("expected a saved expression")
+        }
+    }
+}
+
+test "a slice borrows the owning array returned by a call" {
+    var rows = checked::Bodies.new()
+    var types = TypeStore.new(null)
+    types.ready = true
+    types->append(TypeRow{ name: SLICE_DECL, src: SourceRef.Std{ index: 0 }, generic: 0, .. })
+    let args: checked::ExprRun = rows->add_items([])
+    let array: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: types->array(1, checked::STRING),
+            kind: checked::ExprKind.Call{ call: checked::Call{ func: 0, args: args, .. } },
+            ..
+        },
+    )
+    let slice: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: types->slice(checked::STRING),
+            kind: checked::ExprKind.ArraySlice{ operand: array },
+            ..
+        },
+    )
+    let stmts: checked::Run<checked::Stmt> = rows->add_stmts([checked::Stmt.Eval{ value: slice }])
+    var seal = SealWork.new()
+    let id: checked::FactsId = seal->body(
+        mut rows,
+        stmts,
+        checked::Run<checked::Local>{ .. },
+        0,
+        null,
+        null,
+        checked::ResultPlace.None,
+        false,
+        [],
+        types,
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    let facts: checked::FactRows = rows.fact_rows()
+    let packet: checked::Facts = facts.facts(id)
+    let template: checked::Template = facts.template(packet.template)
+    testing::expect(facts.check_template(template).error == null)
+    testing::expect(facts.temporary_home(packet, checked::OccId{ index: 2 }) == null)
+    testing::expect(facts.temporary_home(packet, checked::OccId{ index: 3 }) != null)
+}

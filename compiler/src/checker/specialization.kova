@@ -1,0 +1,696 @@
+//! Diagnostic specialization of package templates. Save the edges before
+//! the body store is recycled;
+//! only emission needs a concrete body copy.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct InstanceSite {
+    unit: usize,
+    line: u32,
+    col: u32,
+}
+
+fn (w: mut WitnessReplay)->save_site(b: checked::Bodies, id: ?checked::LocId) {
+    let unit: ?usize = w.source_unit
+    if unit != null && id != null {
+        let at: checked::Loc = b.loc(id)
+        w.sites->put(u32(w.demands.len()), InstanceSite{ unit: unit, line: at.line, col: at.col })
+    }
+}
+
+struct InstanceRoot {
+    site: InstanceSite,
+    slot: u32,
+    args: checked::Range,
+    caller: ?u32,
+}
+
+struct InstancePath {
+    parent: ?u32,
+    via: ?BlameRoute,
+    root: ?InstanceRoot,
+}
+
+struct CheckMono {
+    walk: WitnessReplay,
+    paths: List<InstancePath> = List<InstancePath>.new(),
+    caller: ?u32 = null,
+    current: ?usize = null,
+    from: checked::Run<checked::Type> = checked::Run<checked::Type>{ .. },
+    to: checked::Run<checked::Type> = checked::Run<checked::Type>{ .. },
+    reached: bool = true,
+    every: bool,
+    checking: bool = false,
+    unseen: Set<u32> = Set<u32>.new(),
+    unformatted: List<checked::Type> = List<checked::Type>.new(),
+}
+
+// zig: types.zig:Types.endlessFn
+fn (types: TypeStore).endless_fn(sig: SignatureRow, reached: bool) bool {
+    for x in types.engine_endless() {
+        if x.src == sig.callee.access.src && x.at == sig.name_start {
+            return x.unreached == null || !reached
+        }
+    }
+    return false
+}
+
+// zig: generics.zig:Mono.growing
+fn (m: CheckMono).growing(c: mut Engine, at_instance: usize) bool!BodyError {
+    let x: WitnessInstance = m.walk.instances[at_instance]
+    var parent: ?u32 = m.paths[at_instance].parent
+    var first: ?usize = null
+    for parent != null {
+        let i = usize(parent)
+        if m.walk.instances[i].signature == x.signature {
+            first = i
+        }
+        parent = m.paths[i].parent
+    }
+    if first == null {
+        return false
+    }
+    let a: checked::Range = x.type_args
+    let b: checked::Range = m.walk.instances[first].type_args
+    return try c->engine_grew_too_far(
+        m.walk.type_words[usize(a.start)..<usize(a.start + a.len)],
+        m.walk.type_words[usize(b.start)..<usize(b.start + b.len)],
+    )
+}
+
+fn (m: mut CheckMono)->use_type(t: checked::Type) {
+    if t == checked::ERR {
+        return
+    }
+    if m.reached || m.checking {
+        m.walk->hold_type(t)
+    } else if m.every {
+        let b: checked::Type = t.base()
+        if b.is_union() {
+            m->use_type(b.union_value())
+            m->use_type(b.union_error())
+        } else {
+            let i: ?u32 = b.named_index()
+            if i != null {
+                m.unseen->add(i)
+            }
+        }
+    }
+}
+
+fn (m: mut CheckMono)->add_format(t: checked::Type) {
+    if m.reached || m.checking {
+        m.walk->add_format(t)
+    } else if m.every && !m.unformatted.contains(t) {
+        m.unformatted->push(t)
+    }
+}
+
+fn (m: mut CheckMono)->ty(c: mut Engine, t: checked::Type) checked::Type!BodyError {
+    let out: checked::Type = try c->engine_types_subst(t, m.from, m.to)
+    m->use_type(out)
+    return out
+}
+
+fn (m: mut CheckMono)->call_via(
+    c: mut Engine,
+    slot: u32,
+    given: []checked::Type,
+    site: ?InstanceSite,
+    via: ?BlameRoute,
+) !BodyError {
+    let local: ?usize = m.walk.local_slot(slot)
+    if local == null {
+        return
+    }
+    let sig: SignatureRow = try c->engine_signature_row(c.signature_scan_key(slot))
+    let f: Callee = sig.callee
+    if f.kind == SignatureKind.Constraint {
+        let owner: ?u32 = f.owner
+        if owner == null {
+            return BodyError.WrongDeclaration
+        }
+        let t: checked::Type = try m->ty(mut c, checked::Type.of_named(owner))
+        let on: ?u32 = t.named_index()
+        if on != null && !(try c->engine_table_type_at(on)).param {
+            try m->implementation(mut c, on, sig, site, BlameRoute.Constraint)
+        }
+        return
+    }
+    if given.len() == 0 {
+        if m.reached && f.type_params.len() == 0 {
+            m.walk->reach(local)
+        }
+        return
+    }
+    if c.input.types.endless_fns.contains(slot) || c.input.types.endless_fn(sig, m.reached) {
+        return
+    }
+    var args = List<checked::Type>.new()
+    for a in given {
+        args->push(try m->ty(mut c, a))
+    }
+    let current: ?usize = m.current
+    if current != null && f.place == checked::ResultPlace.Maybe && site != null {
+        try m.maybe_of_optional(mut c, sig, args, current, site)
+    }
+    let key: [2]u64 = instance_hash(slot, args)
+    let found: ?usize = m.walk.find_instance(key, args)
+    let run: checked::Range
+    if found != null {
+        run = m.walk.instances[found].type_args
+    } else {
+        run = m.walk->save_arguments(args)
+    }
+    let root: ?InstanceRoot
+    if current != null {
+        root = m.paths[current].root
+    } else if site != null {
+        root = InstanceRoot{ site: site, slot: slot, args: run, caller: m.caller }
+    } else {
+        root = null
+    }
+    if found != null {
+        if m.reached && !m.walk.instances[found].reached {
+            m.paths[found].root = root
+            m.walk.instances[found].reached = true
+            m.walk.pending->push(found)
+        }
+        return
+    }
+    let from: checked::Run<checked::Type> = c.out->add_types(f.type_params)
+    let to: checked::Run<checked::Type> = c.out->add_types(args)
+    let ret: ?checked::Type = f.types.ret
+    let result: ?checked::Type
+    if ret != null {
+        result = try c->engine_types_subst(ret, from, to)
+    } else {
+        result = null
+    }
+    var parent: ?u32 = null
+    if current != null {
+        parent = u32(current)
+    }
+    let owner_type: ?checked::Type = sig.owner_type
+    if owner_type != null {
+        let owner: checked::Type = try c->engine_types_subst(owner_type, from, to)
+        let k: ?u32 = owner.named_index()
+        if via != null && k != null {
+            parent = (try c->engine_table_type_at(k)).made_by
+        }
+    }
+    let i: usize = m.walk.instances.len()
+    let same: ?usize = m.walk.by_argument.get(key)
+    m.walk.by_argument->put(key, i)
+    m.walk.instances->push(
+        WitnessInstance{
+            signature: local,
+            type_args: run,
+            same_hash: same,
+            reached: m.reached,
+            result: result,
+            ..
+        },
+    )
+    m.paths->push(InstancePath{ parent: parent, via: via, root: root })
+    m.walk.pending->push(i)
+}
+
+fn (m: mut CheckMono)->implementation(
+    c: mut Engine,
+    i: u32,
+    want: SignatureRow,
+    site: ?InstanceSite,
+    via: BlameRoute,
+) !BodyError {
+    let written: ?u32 = try c->engine_find_attached(i, want.callee.short)
+    if written == null {
+        return
+    }
+    let slot: u32
+    if want.callee.kind != SignatureKind.Declared {
+        let row: SignatureRow = try c->engine_signature_row(c.signature_scan_key(written))
+        slot = row.engine_for_mark(written, want.arrow())
+    } else {
+        slot = written
+    }
+    try m->instantiate_implementation(mut c, i, slot, site, via)
+}
+
+fn (m: mut CheckMono)->instantiate_implementation(
+    c: mut Engine,
+    i: u32,
+    slot: u32,
+    site: ?InstanceSite,
+    via: BlameRoute,
+) !BodyError {
+    let k: ?usize = m.walk.local_slot(slot)
+    if k == null {
+        return
+    }
+    let count: usize = c.input.sigs[k].callee.type_params.len()
+    if count == 0 {
+        if m.reached {
+            m.walk->reach(k)
+        }
+        return
+    }
+    let args: List<checked::Type> = (try c->engine_table_type_at(i)).args.clone()
+    if count == args.len() {
+        try m->call_via(mut c, slot, args, site, via)
+    }
+}
+
+fn (m: mut CheckMono)->table_of(
+    c: mut Engine,
+    impl: checked::Type,
+    iface: u32,
+    site: ?InstanceSite,
+) !BodyError {
+    if impl == checked::ERR {
+        return
+    }
+    let bases: List<u32> = (try c->engine_table_type_at(iface)).implemented.clone()
+    for base in bases {
+        try m->table_of(mut c, impl, base, site)
+    }
+    m->add_format(impl)
+    let on: ?u32 = impl.named_index()
+    if on == null {
+        return
+    }
+    let slots: List<EngineDispatchSlot> = try c->engine_dispatch_slots(iface)
+    for x in slots {
+        if x.format {
+            continue
+        }
+        let want: SignatureRow = try c->engine_signature_row(c.signature_scan_key(x.sig))
+        try m->implementation(mut c, on, want, site, BlameRoute.Table)
+    }
+}
+
+fn (m: CheckMono).instance_name(
+    c: mut Engine,
+    slot: u32,
+    run: checked::Range,
+    reader: SourceRef,
+) String!BodyError {
+    let sig: SignatureRow = try c->engine_signature_row(c.signature_scan_key(slot))
+    let args: []checked::Type = m.walk.arguments(run)
+    let o: ?checked::Type = sig.owner_type
+    let name: String
+    if o != null {
+        let from: checked::Run<checked::Type> = c.out->add_types(sig.callee.type_params)
+        let to: checked::Run<checked::Type> = c.out->add_types(args)
+        let owner: checked::Type = try c->engine_types_subst(o, from, to)
+        name = "${try c->engine_type_name_in(owner, reader)}.${sig.callee.short}"
+    } else {
+        name = c.spelled_in(
+            TypeRow{
+                name: ast::without_type_constraints(sig.name),
+                src: sig.callee.access.src,
+                ..
+            },
+            reader,
+        )
+    }
+    let rest: []checked::Type = args[sig.owner_type_params..]
+    if rest.len() == 0 {
+        return name
+    }
+    return "${name}<${try c->engine_args_text_in(rest, reader)}>"
+}
+
+fn (m: CheckMono).maybe_of_optional(
+    c: mut Engine,
+    sig: SignatureRow,
+    args: []checked::Type,
+    at_instance: usize,
+    inner: InstanceSite,
+) !BodyError {
+    let result: ?checked::Type = sig.callee.types.ret
+    if result == null {
+        return BodyError.WrongDeclaration
+    }
+    let from: checked::Run<checked::Type> = c.out->add_types(sig.callee.type_params)
+    let to: checked::Run<checked::Type> = c.out->add_types(args)
+    let ret: checked::Type = try c->engine_types_subst(result, from, to)
+    if ret == checked::ERR || ret.depth() <= 1 {
+        return
+    }
+    let instance: WitnessInstance = m.walk.instances[at_instance]
+    let slot: u32 = m.walk.prefix + u32(instance.signature)
+    let root: ?InstanceRoot = m.paths[at_instance].root
+    let at: InstanceSite
+    if root != null {
+        at = root.site
+    } else {
+        at = inner
+    }
+    let reader = SourceRef.File{ index: u32(at.unit) }
+    let hands: String = try c->engine_type_name_in(result, reader)
+    let name: String = try m.instance_name(mut c, slot, instance.type_args, reader)
+    let how: String
+    if root != null {
+        let via: String
+        if (
+            root.slot != slot || m.walk.arguments(root.args) != m.walk.arguments(instance.type_args)
+        ) {
+            via = ", reached from `${try m.instance_name(mut c, root.slot, root.args, reader)}`"
+        } else {
+            via = ""
+        }
+        how = "`${name}`${via}, made by this call, calls it at ${c.input.units[inner.unit].src.name}:${inner.line}, where"
+    } else {
+        how = "in `${name}`"
+    }
+    let called: String = c.spelled_in(
+        TypeRow{ name: ast::without_type_constraints(sig.name), src: sig.callee.access.src, .. },
+        reader,
+    )
+    let message = "`${called}` hands out `?mut ${hands[1..]}`, and ${how} it is `?mut ${try c->engine_type_name_in(ret.item(), reader)}`: a place that may be absent and holds an optional is not built"
+    let src: diag::Source = c.input.units[at.unit].src
+    for k in 0..<c.diags.items.len() {
+        let d: diag::Diagnostic = c.diags.items[k]
+        if d.line == at.line && d.col == at.col && d.file == src.name && d.message == message {
+            if m.reached {
+                c.diags.items[k].unreached = null
+            }
+            return
+        }
+    }
+    c.diags->add(
+        src,
+        src.line_starts[usize(at.line - 1)] + at.col - 1,
+        "not-built",
+        own message,
+        "keep values that aren't optional in the container, so the type argument isn't optional; or hand out the optional's place by a function that returns `mut V in m`, which the caller tests and sets",
+    )
+    if !m.reached {
+        let caller: String
+        if root != null && root.caller != null {
+            let outer: SignatureRow = c.input.sigs[usize(root.caller - m.walk.prefix)]
+            caller = c.spelled_in(
+                TypeRow{
+                    name: ast::without_type_constraints(outer.name),
+                    src: outer.callee.access.src,
+                    ..
+                },
+                outer.callee.access.src,
+            )
+        } else {
+            caller = name.clone()
+        }
+        c.diags.items[c.diags.items.len() - 1].unreached = own caller
+    }
+}
+
+fn (m: mut CheckMono)->visit_edges(
+    c: mut Engine,
+    run: checked::Range,
+    ret: ?checked::Type,
+) !BodyError {
+    var formats = List<checked::Type>.new()
+    for k in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = m.walk.demands[usize(k)]
+        let site: ?InstanceSite = m.walk.sites.get(k)
+        match d {
+            WitnessDemand.Call => {
+                let slot: u32 = d.call.slot
+                let args = List<checked::Type>.from(m.walk.arguments(d.call.type_args))
+                try m->call_via(mut c, slot, args, site, null)
+            }
+            WitnessDemand.Held => {
+                let held: checked::Type = d.type
+                try m->ty(mut c, held)
+            }
+            WitnessDemand.Format => {
+                let t: checked::Type = d.type
+                formats->push(try m->ty(mut c, t))
+            }
+            WitnessDemand.Borrow => {
+                let iface: u32 = d.iface
+                let impl: checked::Type = d.impl
+                let concrete: checked::Type = try m->ty(mut c, impl)
+                try m->table_of(mut c, concrete, iface, site)
+            }
+        }
+    }
+    if ret != null {
+        m->use_type(ret)
+    }
+    for t in formats {
+        m->add_format(t)
+    }
+}
+
+fn (m: mut CheckMono)->drain(c: mut Engine) !BodyError {
+    let was: bool = m.reached
+    for let i = m.walk.pending->pop() {
+        let x: WitnessInstance = m.walk.instances[i]
+        let slot: u32 = m.walk.prefix + u32(x.signature)
+        let sig: SignatureRow = try c->engine_signature_row(c.signature_scan_key(slot))
+        m.from = c.out->add_types(sig.callee.type_params)
+        m.to = c.out->add_types(m.walk.arguments(x.type_args))
+        m.reached = x.reached
+        let origin: SourceRef = sig.callee.access.src
+        let name: String = c.spelled_in(
+            TypeRow{ name: ast::without_type_constraints(sig.name), src: origin, .. },
+            origin,
+        )
+        let blame = Blame{
+            src: origin,
+            at: sig.name_start,
+            name: own name,
+            kind: BlameKind.Function,
+            made_by: u32(i),
+            reached: x.reached,
+            via: m.paths[i].via ?? BlameRoute.Constraint,
+        }
+        c.input.types.blame = blame.clone()
+        if m.paths[i].via != null && try m.growing(mut c, i) {
+            try c->engine_report_growth(blame)
+            continue
+        }
+        m.current = i
+        let run: checked::Range = m.walk.rows[x.signature].demands
+        let ret: ?checked::Type = x.result
+        try m->visit_edges(mut c, run, ret)
+    }
+    m.from = checked::Run<checked::Type>{ .. }
+    m.to = checked::Run<checked::Type>{ .. }
+    c.input.types.blame = null
+    m.current = null
+    m.reached = was
+}
+
+fn (m: mut CheckMono)->visit_declared(c: mut Engine, i: usize) !BodyError {
+    if m.walk.rows[i].visited || c.input.sigs[i].callee.type_params.len() != 0 {
+        return
+    }
+    m.walk.rows[i].visited = true
+    m.reached = m.walk.rows[i].reached
+    m.caller = m.walk.prefix + u32(i)
+    let run: checked::Range = m.walk.rows[i].demands
+    let ret: ?checked::Type = c.input.sigs[i].callee.types.ret
+    try m->visit_edges(mut c, run, ret)
+    try m->drain(mut c)
+}
+
+fn (m: mut CheckMono)->format_type(c: mut Engine, t: checked::Type) !BodyError {
+    if t.is_optional() {
+        m->add_format(t.item())
+        return
+    }
+    if t.is_union() {
+        m->add_format(t.union_value())
+        m->add_format(t.union_error())
+        return
+    }
+    let k: ?u32 = t.named_index()
+    if k == null {
+        return
+    }
+    let info: TypeRow = (try c->engine_table_type_at(k)).clone()
+    if info.pointer || info.iface != null {
+        return
+    }
+    let d: TypeRow = (try c->engine_table_type_at(info.decl(k))).clone()
+    if d.formats_itself() {
+        let f: ?u32 = try c->engine_find_attached(k, "format")
+        if f != null {
+            try m->instantiate_implementation(mut c, k, f, null, BlameRoute.Format)
+            try m->drain(mut c)
+            if d.format_is_literal() {
+                return
+            }
+        }
+    }
+    let list: ?EngineTypesListOf = try c->engine_types_list_of(t)
+    if list != null {
+        m->add_format(list.item)
+        return
+    }
+    for j in 0..<info.lists() {
+        for f in info.list(j) {
+            m->add_format(f.type)
+        }
+    }
+}
+
+fn (m: mut CheckMono)->hold_all(c: mut Engine) !BodyError {
+    for let k = m.walk.pending_types->pop() {
+        let info: TypeRow = try c->engine_table_type_at(k)
+        if info.open || info.param || info.pointer {
+            continue
+        }
+        for arg in info.args {
+            m->use_type(arg)
+        }
+        for j in 0..<info.lists() {
+            for f in info.list(j) {
+                m->use_type(f.type)
+            }
+        }
+    }
+}
+
+fn (m: mut CheckMono)->held_methods(c: mut Engine, k: u32) !BodyError {
+    let info: TypeRow = try c->engine_table_type_at(k)
+    if info.open || info.param || info.iface != null {
+        return
+    }
+    let decl: u32 = info.decl(k)
+    let d: TypeRow = try c->engine_table_type_at(decl)
+    let tags: u8 = d.std_ifaces
+    let drops: bool = d.drops
+    let t: checked::Type = checked::Type.of_named(k)
+    for tag in [EQ_TAG, ORD_TAG, HASH_TAG] {
+        if (tags & std_bit(tag)) == 0 {
+            continue
+        }
+        if tag == EQ_TAG && try c->engine_unequal(t) != null {
+            continue
+        }
+        if tag == HASH_TAG && !try c->engine_hashed(t) {
+            continue
+        }
+        if tag == ORD_TAG && !try c->engine_ordered(t) {
+            continue
+        }
+        let slot: u32
+        let via: BlameRoute
+        if tag == HASH_TAG {
+            let f: ?u32 = try c->engine_find_attached(k, "hash")
+            if f == null {
+                continue
+            }
+            slot = f
+            via = BlameRoute.Hash
+        } else {
+            let op: ast::Operator
+            if tag == EQ_TAG {
+                op = ast::Operator.Eq
+                via = BlameRoute.Eq
+            } else {
+                op = ast::Operator.Lt
+                via = BlameRoute.Ord
+            }
+            let at: ?usize = c.input.types.find_operator(c.input.operators, op, t, t)
+            if at == null {
+                continue
+            }
+            slot = c.input.operators[at].callee.slot
+        }
+        try m->instantiate_implementation(mut c, k, slot, null, via)
+        try m->drain(mut c)
+    }
+    if drops {
+        for name in ["cleanup", "clone"] {
+            let via: BlameRoute
+            if name == "clone" {
+                if try c->engine_types_uncloned(t) != null {
+                    continue
+                }
+                via = BlameRoute.Clone
+            } else {
+                via = BlameRoute.Drop
+            }
+            let slot: ?u32 = try c->engine_find_attached(k, name)
+            if slot != null {
+                try m->instantiate_implementation(mut c, k, slot, null, via)
+                try m->drain(mut c)
+            }
+        }
+    }
+}
+
+fn (m: mut CheckMono)->specialize(c: mut Engine, reached: Set<u32>) !BodyError {
+    for i in 0..<m.walk.rows.len() {
+        m.walk.rows[i].reached = reached.contains(m.walk.prefix + u32(i))
+    }
+    for i in 0..<m.walk.rows.len() {
+        if m.walk.rows[i].reached {
+            try m->visit_declared(mut c, i)
+        }
+    }
+    m.reached = true
+    m.caller = null
+    for i in 0..<m.walk.tests.len() {
+        let run: checked::Range = m.walk.tests[i].demands
+        try m->visit_edges(mut c, run, null)
+        try m->drain(mut c)
+    }
+    var n: usize = 0
+    var done = Set<u32>.new()
+    var rest = false
+    for {
+        for let i = m.walk.later->pop() {
+            try m->visit_declared(mut c, i)
+        }
+        m.reached = !m.checking
+        for n < m.walk.formats.len() {
+            let t: checked::Type = m.walk.formats[n]
+            try m->format_type(mut c, t)
+            n += 1
+        }
+        for {
+            try m->hold_all(mut c)
+            var made = false
+            var k: u32 = 0
+            for k < c.input.types.len() {
+                if m.walk.held.contains(k) && !done.contains(k) {
+                    done->add(k)
+                    made = true
+                    try m->held_methods(mut c, k)
+                }
+                k += 1
+            }
+            if !made {
+                break
+            }
+        }
+        if m.walk.later.len() != 0 || n < m.walk.formats.len() {
+            continue
+        }
+        if !rest {
+            rest = true
+            for i in 0..<m.walk.rows.len() {
+                try m->visit_declared(mut c, i)
+            }
+            continue
+        }
+        if m.checking || !m.every {
+            break
+        }
+        m.checking = true
+        m.reached = false
+        for k in m.unseen.items() {
+            m.walk->hold_named(k)
+        }
+        for t in m.unformatted {
+            m.walk->add_format(t)
+        }
+    }
+}

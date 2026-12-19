@@ -1,5 +1,6 @@
 import std::testing
 import kova_selfhost::checked
+import kova_selfhost::ast
 
 test "a narrowed destination projects the declared variant, not its arm row" {
     var out = checked::Bodies.new()
@@ -79,23 +80,11 @@ test "sealing skips captures at entry and installs owned formals with their part
         checked::Body{ locals: locals, stmts: checked::Run<checked::Stmt>{ .. }, .. },
     )
     let mark: checked::FactMark = c.out.fact_rows().mark()
-    let result: !BodyError = c->engine_seal(body, 2, mark)
-    testing::expect(result.error != null && c.refused == "zig:checked.zig:facts.store")
-    // Inspect the prefix before the caller discards the failed packet.
-    let id: checked::FactsId = (
-        c.out
-        ->fact_rows()
-        ->seal(
-            mark,
-            3,
-            checked::Signature{
-                formals: checked::Range{ start: 1, len: 2 },
-                result: checked::ValueType{ source: checked::VOID, .. },
-                ..
-            },
-            c.input.fact_key,
-        )
-    )
+    try c->engine_seal(body, 2, mark)
+    let id: ?checked::FactsId = c.out.body(body).facts
+    if id == null {
+        panic("missing facts after sealing")
+    }
     let rows: checked::FactRows = c.out.fact_rows()
     let packet: checked::Facts = rows.facts(id)
     let t: checked::Template = rows.template(packet.template)
@@ -395,4 +384,224 @@ test "dispatch formals preserve optional origins before ABI lowering" {
     testing::expect(formals[1].mode == checked::Mode.WritePlace)
     testing::expect(formals[2].mode == checked::Mode.Value)
     testing::expect(d.result.source == t && d.result.mode == checked::Mode.ReadView)
+}
+
+test "task handoff removes a whole guarded cleanup but keeps unrelated parent exits" {
+    var c: Engine = trial_engine()
+    let mark: checked::FactMark = c.out.fact_rows().mark()
+    var b: EngineFactBuilder = test_fact_builder(mark)
+    let handed = checked::Target.Temporary{ site: checked::OccId{ index: 1 } }
+    let retained = checked::Target.Temporary{ site: checked::OccId{ index: 2 } }
+    b->engine_builder_keep_expression_owner(mut c.out, handed)
+    b->engine_builder_keep(
+        mut c.out,
+        checked::Action{ target: retained, kind: checked::ActionKind.Drop, .. },
+    )
+    b->engine_builder_keep_expression_owner(mut c.out, handed)
+    let head: ?checked::TailId = b.tail
+    c.fact_builders->push(own b)
+    let parent: ?checked::TailId = try c->engine_builder_without_pending(0, head, null, [handed])
+    if parent == null {
+        panic("lost parent exit")
+    }
+    let link: checked::Tail = c.out.fact_rows().open_tail(mark, parent)
+    testing::expect(link.parent == null && link.actions.start == 2 && link.actions.len == 1)
+    testing::expect((try c->engine_builder_without_pending(0, head, null, [])) == head)
+}
+
+test "fact expression descent closes deep subtrees across fresh stacks" {
+    var c: Engine = trial_engine()
+    let mark: checked::FactMark = c.out.fact_rows().mark()
+    var b: EngineFactBuilder = test_fact_builder(mark)
+    let root: checked::OccId = b->engine_builder_open(mut c.out, checked::Role.Root, null)
+    c.fact_builders->push(own b)
+    var value: checked::ExprId = c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: true })
+    for _ in 0..<1500 {
+        value = c->engine_new(checked::BOOL, checked::ExprKind.Not{ operand: value })
+    }
+    try c->engine_builder_expression(0, value)
+    testing::expect(c.fact_builders[0].current == root)
+    let first = checked::OccId{ index: 1 }
+    testing::expect(c.out.fact_rows().after_occurrence(mark, first).index == 1502)
+    testing::expect(
+        c.out.fact_rows().open_parent(mark, checked::OccId{ index: 1501 }).index == 1500,
+    )
+}
+
+test "a task retains a given owner and snapshots a saved operand after the call" {
+    var c: Engine = trial_engine()
+    let mark: checked::FactMark = c.out.fact_rows().mark()
+    var b: EngineFactBuilder = test_fact_builder(mark)
+    let root: checked::OccId = b->engine_builder_open(mut c.out, checked::Role.Root, null)
+    let signature: checked::Signature = b.signature
+    c.fact_builders->push(own b)
+    let arg: checked::ExprId = c->engine_new(
+        checked::STRING,
+        checked::ExprKind.String{ text: checked::EMPTY_TEXT },
+    )
+    let saved: checked::ExprId = c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: true })
+    let task = checked::Spawn{
+        group: 0,
+        call: checked::Call{ func: 0, args: c.out->add_items([arg]), .. },
+        given: c.out->add_flags([true]),
+        caps: checked::Run<bool>{ .. },
+        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+        slots: c.out->add_items([saved]),
+        ..
+    }
+    try c->engine_builder_spawn_record(0, root, task)
+    let captures: []checked::Capture = c.fact_builders[0].captures
+    testing::expect(captures.len() == 2 && captures[0].action == checked::CaptureAction.Take)
+    testing::expect(captures[0].delivery == checked::Delivery.RetainedByTask)
+    testing::expect(captures[1].action == checked::CaptureAction.Snapshot)
+    testing::expect(c.fact_builders[0].tail == null)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let t: checked::Template = rows.since(mark, 0, signature)
+    testing::expect(rows.task_record_rows(t)[0].call.index == 1)
+    testing::expect(rows.value_rows(t)[0].mode == checked::Mode.Value)
+    testing::expect(rows.storage_rows(t)[0].extent == checked::Extent.TaskGroup)
+    let points: []checked::Cleanup = rows.point_rows(t)
+    testing::expect(points.len() == 3 && points[0].point.role == checked::PointRole.TaskUnstarted)
+    testing::expect(
+        points[0].actions.len == 1 && points[1].actions.len == 0 && points[2].actions.len == 1,
+    )
+}
+
+test "assignment subscripts belong to the destination and follow a simple RHS but precede a compound RHS" {
+    var c: Engine = trial_engine()
+    try c->engine_append_local(
+        EngineLocal{
+            local: c.out.next_local(),
+            name: null,
+            type: checked::USIZE,
+            start: 0,
+            line: 1,
+            mutable: true,
+            ..
+        },
+    )
+    let loc = checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. }
+    let subscript: checked::ExprId = c->engine_new(
+        checked::USIZE,
+        checked::ExprKind.Int{ value: checked::Int128{ .. } },
+    )
+    let value: checked::ExprId = c->engine_new(
+        checked::USIZE,
+        checked::ExprKind.Int{ value: checked::Int128.of_u64(2) },
+    )
+    let path: checked::Run<checked::PathStep> = c.out->add_steps([
+        checked::PathStep.Item{
+            at: checked::Index{ index: subscript, of: checked::IndexOf.Array, loc: loc },
+        },
+    ])
+    var a = checked::Assign{
+        local: 0,
+        path: path,
+        type: checked::USIZE,
+        op: null,
+        value: value,
+        loc: loc,
+        ..
+    }
+    let simple = checked::Stmt.Assign{ assign: a }
+    a.op = ast::BinOp.Add
+    let stmts: checked::Run<checked::Stmt> = c.out->add_stmts([
+        simple,
+        checked::Stmt.Assign{ assign: a },
+    ])
+    let locals: checked::Run<checked::Local> = try c->engine_checked_locals()
+    let body: checked::BodyId = c.out->add_body(checked::Body{ locals: locals, stmts: stmts, .. })
+    let mark: checked::FactMark = c.out.fact_rows().mark()
+    try c->engine_seal(body, 0, mark)
+    let id: ?checked::FactsId = c.out.body(body).facts
+    if id == null {
+        panic("missing store packet")
+    }
+    let rows: checked::FactRows = c.out.fact_rows()
+    let t: checked::Template = rows.template(rows.facts(id).template)
+    try rows.check_template(t)
+    let edges: []checked::Boundary = rows.boundary_rows(t)
+    testing::expect(edges.len() == 2 && edges[0].input.index == 3 && edges[1].input.index == 9)
+    let occurrences: []checked::Occurrence = rows.occurrence_rows(t)
+    testing::expect(
+        occurrences.len() == 10
+        && occurrences[5].parent.index == 4
+        && occurrences[8].parent.index == 7,
+    )
+    for i, place in rows.place_rows(t) {
+        match place {
+            checked::Place.Projected => {
+                let dest = checked::OccId{ index: 4 + 3 * u32(i) }
+                testing::expect(place.projection.result == dest)
+                let step: checked::Step = place.projection.step
+                match step {
+                    checked::Step.Item => testing::expect(step.index.index == dest.index + 1)
+                    _ => panic("missing item projection")
+                }
+            }
+            _ => panic("unexpected assignment place")
+        }
+    }
+    testing::expect(t.places.count == 2)
+}
+
+test "replacement revives the exact variant field and only its tracked descendants" {
+    var c: Engine = trial_engine()
+    let arm: checked::ArmId = c.out->add_arm(checked::VariantArm{ index: 2 })
+    let field = checked::Part{ variant: 2, field: 1 }
+    let other = checked::Part{ variant: 0, field: 1 }
+    let sibling: checked::Run<checked::Part> = c.out->add_parts([other])
+    let exact: checked::Run<checked::Part> = c.out->add_parts([field])
+    let child: checked::Run<checked::Part> = c.out->add_parts([
+        field,
+        checked::Part{ field: 0, .. },
+    ])
+    let tracked: checked::Run<checked::Run<checked::Part>> = c.out->add_part_paths([
+        sibling,
+        exact,
+        child,
+    ])
+    try c->engine_append_local(
+        EngineLocal{
+            local: c.out.next_local(),
+            name: null,
+            type: checked::BOOL,
+            start: 0,
+            line: 1,
+            parts: tracked,
+            ..
+        },
+    )
+    let path: checked::Run<checked::PathStep> = c.out->add_steps([
+        checked::PathStep.Payload,
+        checked::PathStep.VariantField{ arm: arm, index: 1 },
+    ])
+    let a = checked::Assign{
+        local: 0,
+        path: path,
+        type: checked::BOOL,
+        op: null,
+        value: c->engine_new(checked::BOOL, checked::ExprKind.Bool{ value: true }),
+        loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+        ..
+    }
+    // Part offsets are relative to the current packet, not the whole row store.
+    c.out->fact_rows()->push_replacement_part(99)
+    let mark: checked::FactMark = c.out.fact_rows().mark()
+    c.fact_builders->push(test_fact_builder(mark))
+    try c->engine_builder_replace(0, checked::ROOT, a, checked::PlaceId{ index: 1 })
+    let rows: checked::FactRows = c.out.fact_rows()
+    let t: checked::Template = rows.since(mark, 1, c.fact_builders[0].signature)
+    let r: checked::PartialReplacement = rows.replacement_rows(t)[0]
+    testing::expect(r.exact == 1 && r.descendants.start == 0 && r.descendants.len == 1)
+    testing::expect(rows.replacement_part_rows(t)[0] == 2)
+    let actions: []checked::Action = rows.action_rows(t)
+    testing::expect(actions.len() == 2)
+    for i, action in actions {
+        testing::expect(action.kind == checked::ActionKind.SetLive)
+        match action.target {
+            checked::Target.Part => testing::expect(action.target.part.ordinal == u32(i) + 1)
+            _ => panic("expected a part install")
+        }
+    }
 }

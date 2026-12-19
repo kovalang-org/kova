@@ -98,17 +98,6 @@ struct Job {
     std_origin: ?SourceRef = null,
 }
 
-// Row `i` changed in `job`'s journal: its copy there.
-fn (job: mut Job)->journal_edit(i: u32, row: own TypeRow) {
-    let copy: ?u32 = job.edits.get(i)
-    if copy != null {
-        job.edited[usize(copy)].row = own row
-        return
-    }
-    job.edits->put(i, u32(job.edited.len()))
-    job.edited->push(Edited{ at: i, row: own row })
-}
-
 // The open job a `begin` returned: only it may be published or aborted,
 // and only while no job opened after it is.
 pub struct JobMark implements std::Equality {
@@ -141,7 +130,11 @@ pub struct TypeStore {
     // made, not at `fill_pending`.
     pub ready: bool = false,
     pub spot: ?Spot = null,
+    // The errors walk sees inferred annotations only when checking a fix.
+    rechecked: bool = false,
+    inferring: bool = false,
     pub blame: ?Blame = null,
+    endless_fns: Set<u32> = Set<u32>.new(),
     // The source of the first row this store appends and keeps (an
     // aborted job's rows don't count): the compiler's own declarations
     // name it.
@@ -534,17 +527,12 @@ pub fn (s: mut TypeStore)->edit(i: u32, row: own TypeRow) {
     if !s->demand_named(row) {
         return
     }
-    if s.jobs.len() == 0 {
-        s.rows[usize(i - frozen)] = own row
-        return
+    if s.inferring && !s.rechecked {
+        // Keep the errors walk's first use when the fast walk resolves a
+        // possible annotation at the binding rather than at its initializer.
+        row.seen = s.row(i).seen
     }
-    let k: usize = s.jobs.len() - 1
-    let start: u32 = s.jobs[k].start
-    if i >= start {
-        s.jobs[k].rows[usize(i - start)] = own row
-        return
-    }
-    s.jobs[k]->journal_edit(i, own row)
+    s->replace_type_row(i, own row)
 }
 
 // Rows the innermost job changed below its own, in the order it first changed them.
@@ -757,11 +745,11 @@ fn (s: TypeStore).c_counts_below(header: u32) [3]u32 {
 }
 
 // Entry `k` of `header`'s list `l`, in the order checking added them.
-pub fn (s: TypeStore).c_entry(header: u32, l: HeaderList, k: u32) ObjectRef {
+pub fn (s: TypeStore).c_entry(header: u32, l: HeaderList, k: u32) HeaderItem in s {
     var d: usize = s.jobs.len()
     for d > 0 {
         d -= 1
-        let hit: ?ObjectRef = s.jobs[d].c.entry(header, l, k)
+        let hit: ?HeaderItem = s.jobs[d].c.entry(header, l, k)
         if hit != null {
             return hit
         }
@@ -776,13 +764,13 @@ pub fn (s: mut TypeStore)->add_c(header: u32, l: HeaderList, item: ObjectRef) u3
         for s.headers.len() <= usize(header) {
             s.headers->push(HeaderUse{ .. })
         }
-        s.headers[usize(header)].lists[l.index()]->push(item)
+        s.headers[usize(header)].lists[l.index()]->push(HeaderItem{ id: item.id, .. })
         return n
     }
     let below: [3]u32 = s.c_counts_below(header)
     let k: usize = s.jobs.len() - 1
     let u: u32 = s.jobs[k].c->usage(header, below)
-    s.jobs[k].c.layer[usize(u)].added[l.index()]->push(item)
+    s.jobs[k].c.layer[usize(u)].added[l.index()]->push(HeaderItem{ id: item.id, .. })
     return n
 }
 

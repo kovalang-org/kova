@@ -1,4 +1,5 @@
 import c
+import std::hex
 import kova_selfhost::host
 import kova_selfhost::target
 import kova_selfhost::parser
@@ -21,9 +22,13 @@ pub fn (c: mut Engine)->engine_fn_type(
             continue
         }
         let header: u32 = r.header
+        let prior = EngineAbiKey.Native{ header: header, signature: r.signature }
         try c->engine_stored_type_at(i)
         if header == ft.header {
-            return c->unported("zig:fn_pointers.zig:one")
+            let wanted = EngineAbiKey.Native{ header: ft.header, signature: ft.signature }
+            if try c->engine_one(prior, wanted) {
+                return checked::Type.of_named(i)
+            }
         }
     }
     let h: ForeignHeader = ForeignHeader.bound(c.input.c)
@@ -208,7 +213,7 @@ pub fn (c: mut Engine)->engine_c_callbacks_named(
     let decl: SignatureRow = try c->engine_signature_row(sig)
     try c->project_signature(sig)
     let at: u32 = c.file.arena.expr(e).start
-    let short: String = decl.callee.short
+    let short: String = decl.callee.short.clone()
     let slot: u32 = decl.callee.slot
     if !try c->engine_visible(sig) {
         let name: String = try c->engine_named(sig)
@@ -332,15 +337,48 @@ pub fn (c: mut Engine)->engine_c_callbacks_named(
         let name: checked::Text = c.out->intern(symbol)
         return c->engine_new(want, checked::ExprKind.Prototype{ name: name })
     }
-    let header: ?ForeignHeader = c.input.c
-    if header == null {
-        return c->unported("zig:c_callbacks.zig:named")
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let key: EngineHeaderFnType = c.engine_native_callback(ft)
+    let spelling: String = h.text(h.table.signature(key.signature).spelling)
+    let count: u32 = c.input.types.engine_c_count(h.number, HeaderList.Callbacks)
+    for k in 0..<count {
+        let item: HeaderItem = c.input.types.engine_c_entry(h.number, HeaderList.Callbacks, k)
+        let cb: ?EngineCallback = item.callback
+        if cb == null {
+            return BodyError.PrefixDamage
+        }
+        if cb.func == slot && h.text(h.table.signature(item.id).spelling) == spelling {
+            let name: checked::Text = c.out->intern(cb.symbol)
+            return c->engine_new(want, checked::ExprKind.Prototype{ name: name })
+        }
     }
-    if c.input.types.c_count(header.number, HeaderList.Callbacks) != 0 {
-        // The header's ObjectRefs still need their callback payload reader.
-        return c->unported("zig:types.zig:Types.cEntry")
+    // Neither typedef order nor nullability changes the C entry point.
+    let path: ?String = c.engine_source_module(decl.callee.access.src)
+    if path == null {
+        return BodyError.PrefixDamage
     }
-    return c->unported("zig:tables.zig:cModule")
+    let module: String = engine_c_module(path)
+    var pointer: checked::Type = want
+    if want.is_optional() {
+        pointer = want.item()
+    }
+    let identity: ?String = try c->engine_concrete_type(pointer)
+    let ty: String = hex::encode(own identity ?? own spelling)
+    let header: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let symbol: String = c_table::SymbolRole.CallbackSide.internal_symbol([
+        header.prefix,
+        module,
+        short,
+        ty,
+    ])
+    let cb = EngineCallback{ func: slot, symbol: symbol.clone() }
+    c.input.types->engine_add_c(
+        header.number,
+        HeaderList.Callbacks,
+        HeaderItem{ id: key.signature, callback: own cb, .. },
+    )
+    let name: checked::Text = c.out->intern(symbol)
+    return c->engine_new(want, checked::ExprKind.Prototype{ name: name })
 }
 
 // zig: c_callbacks.zig:taken

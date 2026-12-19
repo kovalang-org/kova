@@ -1,8 +1,7 @@
 //! The interfaces of an executable image, as Zig's checker publishes them:
 //! each interface's row with its slots and the interfaces it extends
-//! (`layoutDecls`), a dispatch row for each slot after the written
-//! functions, the functions that implement an interface as reached, and
-//! the tables `instantiate` makes, each after those of its ancestors.
+//! (`layoutDecls`), a function row for each slot after the written
+//! functions, and the witness tables, each after those of its ancestors.
 
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -10,8 +9,8 @@ import kova_selfhost::package
 
 // After the written functions, the slots of the package's interfaces, in
 // slot order: a dispatch has formal locals and its boundary signature but no
-// statements. The functions that implement an interface are reached, as
-// Zig's image reaches them, with what they call.
+// statements. Implementations are roots for diagnostics only. The image
+// reaches them through concrete calls and witness tables.
 fn (image: mut PackageImage)->publish_interface_slots(
     input: BodyInput,
     units: []Unit,
@@ -19,12 +18,6 @@ fn (image: mut PackageImage)->publish_interface_slots(
 ) ?CheckGap!RowError {
     if !image.keep || (image.main == null && image.module.test_rows().len() == 0) {
         return null
-    }
-    for entry in interfaces.fixed_by.entries() {
-        let local: ?usize = local_function(image.prefix, image.functions.len(), entry.key)
-        if local != null {
-            image.implementing->push(local)
-        }
     }
     if interfaces.slots.len() == 0 {
         return null
@@ -44,13 +37,6 @@ fn (image: mut PackageImage)->publish_interface_slots(
         if s.wire_owner != null {
             return unported("zig:wire.zig:source", units[unit].src, s.name_start)
         }
-        if c.kind != SignatureKind.Dispatch {
-            return CheckGap.of(
-                units[unit].src,
-                s.name_start,
-                "an interface's function on the type itself in an executable",
-            )
-        }
         // The namespace and file of the declaration a slot's signature is
         // from: an inherited slot's interface, or `std` for `format`.
         let space: String
@@ -61,6 +47,14 @@ fn (image: mut PackageImage)->publish_interface_slots(
             space = image_namespace(src, input.packages)
             file = src.name.clone()
             at = src.line_col(s.name_start)
+        } else if c.kind == SignatureKind.Constraint {
+            let source: ?StdFile = input.types.slot_source(c.access.src)
+            if source == null {
+                return RowError.Malformed
+            }
+            file = source.name.clone()
+            space = ""
+            at = diag::LineCol{ line: 0, col: 0 }
         } else if format != null {
             space = "S${identity_part(format.module)}"
             file = format.name.clone()
@@ -72,9 +66,14 @@ fn (image: mut PackageImage)->publish_interface_slots(
                 "the `format` slot of an interface without `std::Format`",
             )
         }
-        let decl: TypeRow = input.types.row(c.owner ?? 0)
-        let nominal: String = "${image_namespace(record_source(units, decl.src) ?? units[0].src, input.packages)}${identity_part(decl.declared_name.clone() ?? decl.name.clone())}"
-        let identity: String = "V${space}M${nominal}${identity_part(c.short)}"
+        let identity: ?String
+        if c.kind == SignatureKind.Dispatch {
+            let decl: TypeRow = input.types.row(c.owner ?? 0)
+            let nominal: String = "${image_namespace(record_source(units, decl.src) ?? units[0].src, input.packages)}${identity_part(decl.declared_name.clone() ?? decl.name.clone())}"
+            identity = "V${space}M${nominal}${identity_part(c.short)}"
+        } else {
+            identity = null
+        }
         let sig: PublishedSignature = input.types.slot_signature(c)
         let loc = checked::Loc{
             file: image.module->intern(file),
@@ -91,9 +90,7 @@ fn (image: mut PackageImage)->publish_interface_slots(
             false,
         )
         if s.unit == null {
-            // The installed prefix keeps no `std` source, so the place of
-            // `std::Format`'s `format` is unknown here. Nothing lowers a
-            // dispatch's location.
+            // Installed signatures retain the file but not its source text.
             row.loc = null
         }
         image.functions->push(row)
@@ -141,7 +138,14 @@ fn (types: TypeStore).std_format_source() ?StdFile!RowError {
     if prefix == null || format == null {
         return null
     }
-    let src: SourceRef = (try prefix.type_row(format)).src
+    return types.slot_source((try prefix.type_row(format)).src)
+}
+
+fn (types: TypeStore).slot_source(src: SourceRef) ?StdFile {
+    let prefix: ?Prefix = types.installed()
+    if prefix == null {
+        return null
+    }
     match src {
         SourceRef.Std => {
             let files: StdFiles = prefix.std_files()

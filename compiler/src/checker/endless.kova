@@ -1,0 +1,345 @@
+//! A generic call can only grow without end if a type parameter reaches
+//! itself through at least one argument larger than the parameter.
+import std::math
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct EndlessUse {
+    slot: u32,
+    args: List<checked::Type>,
+}
+
+struct EndlessFunction {
+    slot: u32,
+    unit: usize,
+    start: u32,
+    name: String,
+    first: usize,
+    params: List<checked::Type>,
+    possible: List<EndlessUse>,
+    confirmed: List<EndlessUse>,
+}
+
+struct EndlessEdge {
+    from: usize,
+    to: usize,
+    caller: usize,
+    callee: usize,
+    arg: checked::Type,
+    grows: bool,
+}
+
+struct EndlessGraph {
+    functions: List<EndlessFunction> = List<EndlessFunction>.new(),
+    by_slot: Map<u32, usize> = Map<u32, usize>.new(),
+    nodes: usize = 0,
+}
+
+fn endless_uses(uses: []EngineGenericUse, bodies: checked::Bodies) List<EndlessUse> {
+    var result = List<EndlessUse>.new()
+    for use in uses {
+        if use.args.count != 0 {
+            result->push(
+                EndlessUse{
+                    slot: use.callee,
+                    args: List<checked::Type>.from(bodies.type_run(use.args)),
+                },
+            )
+        }
+    }
+    return result
+}
+
+fn (g: mut EndlessGraph)->record(
+    job: PackageJob,
+    sig: Callee,
+    name: String,
+    start: u32,
+    w: BodyWorkspace,
+    bodies: checked::Bodies,
+) {
+    g.by_slot->put(job.slot, g.functions.len())
+    g.functions->push(
+        EndlessFunction{
+            slot: job.slot,
+            unit: job.unit,
+            start: start,
+            name: name.clone(),
+            first: g.nodes,
+            params: sig.type_params.clone(),
+            possible: endless_uses(w.generic_uses, bodies),
+            confirmed: endless_uses(w.confirmed, bodies),
+        },
+    )
+    g.nodes += sig.type_params.len()
+}
+
+// zig: generics.zig:holdsParam
+fn (types: TypeStore).holds_param(t: checked::Type, p: checked::Type) bool {
+    var pending = List<checked::Type>.new()
+    pending->push(t)
+    for let item = pending->pop() {
+        if item == checked::ERR {
+            continue
+        }
+        let b: checked::Type = item.base()
+        if b.is_union() {
+            pending->push(b.union_error())
+            pending->push(b.union_value())
+            continue
+        }
+        if b == p {
+            return true
+        }
+        let i: ?u32 = b.named_index()
+        if i != null {
+            let info: TypeRow = types.row(i)
+            if info.open && !info.param && info.generic != i {
+                var j: usize = info.args.len()
+                for j != 0 {
+                    j -= 1
+                    pending->push(info.args[j])
+                }
+            }
+        }
+    }
+    return false
+}
+
+// zig: generics.zig:EndlessGraph.add
+fn (g: EndlessGraph).add(
+    types: TypeStore,
+    caller: usize,
+    use: EndlessUse,
+    edges: mut List<EndlessEdge>,
+) {
+    let target: ?usize = g.by_slot.get(use.slot)
+    if target == null || g.functions[target].params.len() != use.args.len() {
+        return
+    }
+    let f: EndlessFunction = g.functions[caller]
+    for j, arg in use.args {
+        for i, p in f.params {
+            if types.holds_param(arg, p) {
+                edges->push(
+                    EndlessEdge{
+                        from: f.first + i,
+                        to: g.functions[target].first + j,
+                        caller: caller,
+                        callee: target,
+                        arg: arg,
+                        grows: arg != p,
+                    },
+                )
+            }
+        }
+    }
+}
+
+struct EndlessComponents {
+    out: List<usize>,
+    comp: List<usize>,
+}
+
+struct EndlessFrame {
+    node: usize,
+    next: usize,
+}
+
+// zig: generics.zig:EndlessGraph.components
+fn components(nodes: usize, edges: mut List<EndlessEdge>) ?EndlessComponents {
+    var grows: bool = false
+    for e in edges {
+        if e.grows {
+            grows = true
+            break
+        }
+    }
+    if !grows {
+        return null
+    }
+    // Stable counting sort keeps checked-tree order for ties.
+    var out = List<usize>.filled(nodes + 1, 0)
+    for e in edges {
+        out[e.from + 1] += 1
+    }
+    for n in 0..<nodes {
+        out[n + 1] += out[n]
+    }
+    var cursor: List<usize> = out.clone()
+    var sorted = List<EndlessEdge>.filled(edges.len(), edges[0])
+    for e in edges {
+        sorted[cursor[e.from]] = e
+        cursor[e.from] += 1
+    }
+    edges.* = own sorted
+    let none: usize = nodes
+    var discovery = List<usize>.filled(nodes, none)
+    var low = List<usize>.filled(nodes, 0)
+    var comp = List<usize>.filled(nodes, none)
+    var open = List<usize>.new()
+    var walk = List<EndlessFrame>.new()
+    var count: usize = 0
+    for root in 0..<nodes {
+        if discovery[root] != none {
+            continue
+        }
+        discovery[root] = count
+        low[root] = count
+        count += 1
+        open->push(root)
+        walk->push(EndlessFrame{ node: root, next: out[root] })
+        for walk.len() != 0 {
+            let top: usize = walk.len() - 1
+            let n: usize = walk[top].node
+            if walk[top].next < out[n + 1] {
+                let to: usize = edges[walk[top].next].to
+                walk[top].next += 1
+                if discovery[to] == none {
+                    discovery[to] = count
+                    low[to] = count
+                    count += 1
+                    open->push(to)
+                    walk->push(EndlessFrame{ node: to, next: out[to] })
+                } else if comp[to] == none {
+                    low[n] = math::min(low[n], discovery[to])
+                }
+                continue
+            }
+            walk->keep_first(top)
+            if walk.len() != 0 {
+                let up: usize = walk[walk.len() - 1].node
+                low[up] = math::min(low[up], low[n])
+            }
+            if low[n] == discovery[n] {
+                for let x = open->pop() {
+                    comp[x] = n
+                    if x == n {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return EndlessComponents{ out: own out, comp: own comp }
+}
+
+// zig: generics.zig:endlessCalls.named.named
+fn (f: EndlessFunction).named(reader: diag::Source, units: []Unit) String {
+    let src: diag::Source = units[f.unit].src
+    return spelled_name(reader, src, f.name)
+}
+
+// zig: generics.zig:endlessCalls
+fn (g: EndlessGraph).endless_calls(
+    types: mut TypeStore,
+    units: []Unit,
+    reached: Set<u32>,
+    diags: mut diag::DiagnosticList,
+) {
+    var edges = List<EndlessEdge>.new()
+    for i, f in g.functions {
+        for use in f.possible {
+            g.add(types, i, use, mut edges)
+        }
+    }
+    let possible: ?EndlessComponents = components(g.nodes, mut edges)
+    if possible == null {
+        return
+    }
+    var suspect = Set<usize>.new()
+    for e in edges {
+        if e.grows && possible.comp[e.from] == possible.comp[e.to] {
+            suspect->add(possible.comp[e.from])
+        }
+    }
+    if suspect.len() == 0 {
+        return
+    }
+    edges->clear()
+    for i, f in g.functions {
+        for root in possible.comp[f.first..<(f.first + f.params.len())] {
+            if suspect.contains(root) {
+                for use in f.confirmed {
+                    g.add(types, i, use, mut edges)
+                }
+                break
+            }
+        }
+    }
+    let exact: ?EndlessComponents = components(g.nodes, mut edges)
+    if exact == null {
+        return
+    }
+    for edge_index, grow in edges {
+        if !grow.grows || exact.comp[grow.from] != exact.comp[grow.to] {
+            continue
+        }
+        let sig: EndlessFunction = g.functions[grow.caller]
+        let origin = SourceRef.File{ index: u32(sig.unit) }
+        if !types->engine_types_claim(origin, sig.start) {
+            continue
+        }
+        types.endless_fns->add(sig.slot)
+        var by = List<usize>.filled(g.nodes, edges.len())
+        var queue = List<usize>.new()
+        queue->push(grow.to)
+        by[grow.to] = edge_index
+        var head: usize = 0
+        for by[grow.from] == edges.len() {
+            let n: usize = queue[head]
+            head += 1
+            for k in exact.out[n]..<exact.out[n + 1] {
+                let e: EndlessEdge = edges[k]
+                if by[e.to] == edges.len() {
+                    by[e.to] = k
+                    queue->push(e.to)
+                }
+            }
+        }
+        var path = List<EndlessEdge>.new()
+        var node: usize = grow.from
+        for node != grow.to {
+            let e: EndlessEdge = edges[by[node]]
+            path->push(e)
+            node = e.from
+        }
+        let src: diag::Source = units[sig.unit].src
+        let callee: EndlessFunction = g.functions[grow.callee]
+        let name: String = sig.named(src, units)
+        let param: String = field_type_name(sig.params[grow.from - sig.first], src, units, types)
+        let given: String = field_type_name(grow.arg, src, units, types)
+        let target: String = field_type_name(
+            callee.params[grow.to - callee.first],
+            src,
+            units,
+            types,
+        )
+        let where: String
+        if grow.callee == grow.caller {
+            where = "itself"
+        } else {
+            where = "`${callee.named(src, units)}`"
+        }
+        var text: String = "`${name}` calls ${where} with `${given}` for `${target}`"
+        for let e = path->pop() {
+            if path.len() != 0 {
+                text->append(", ")
+            } else {
+                text->append(", and ")
+            }
+            text->append("`${g.functions[e.caller].named(src, units)}` calls ")
+            if e.callee == e.caller {
+                text->append("itself")
+            } else {
+                text->append("`${g.functions[e.callee].named(src, units)}`")
+            }
+        }
+        text->append(", so each instance of `${name}` calls a bigger one, without end")
+        let fix = "where `${name}` calls ${where}, pass `${param}` itself for `${target}`, not `${given}`; for a value that nests deeper each call, declare a type that holds itself through an `indirect` field"
+        diags->add(src, sig.start, "endless-instance", own text, own fix)
+        if !reached.contains(sig.slot) {
+            diags.items[diags.items.len() - 1].unreached = own name
+        }
+    }
+}
