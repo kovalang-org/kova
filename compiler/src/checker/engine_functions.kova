@@ -1,3 +1,4 @@
+import kova_selfhost::host
 import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -571,12 +572,80 @@ pub fn (c: mut Engine)->engine_callback_interface_fix(
 
 // zig: functions.zig:matchType
 pub fn (c: mut Engine)->engine_match_type(
-    _: checked::Run<checked::Type>,
-    _: checked::Run<?checked::Type>,
-    _: checked::Type,
-    _: checked::Type,
+    params: checked::Run<checked::Type>,
+    bound: checked::Run<?checked::Type>,
+    written: checked::Type,
+    wanted: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:functions.zig:matchType")
+    if host::stack_low() {
+        let turn = EngineTurn.MatchType{
+            params: params,
+            bound: bound,
+            written: written,
+            wanted: wanted,
+        }
+        let reply: EngineAnswer = try c->engine_fresh_stack(turn)
+        return reply.yes
+    }
+    if written == checked::ERR || wanted == checked::ERR {
+        return false
+    }
+    if written.is_optional() {
+        return (
+            wanted.is_optional()
+            && try c->engine_match_type(params, bound, written.item(), wanted.item())
+        )
+    }
+    if written.is_union() {
+        return (
+            wanted.is_union()
+            && try c->engine_match_type(params, bound, written.union_value(), wanted.union_value())
+            && try c->engine_match_type(params, bound, written.union_error(), wanted.union_error())
+        )
+    }
+    if wanted.is_union() {
+        return false
+    }
+    for k, param in c.out.type_run(params) {
+        if param == written {
+            let slot: u32 = bound.start + u32(k)
+            let prior: ?checked::Type = c.rows.bounds.rows[usize(slot)]
+            if prior != null {
+                return prior == wanted
+            }
+            c.rows.bounds->put(slot, wanted)
+            return true
+        }
+    }
+    if wanted.is_optional() {
+        return false
+    }
+    let p: ?u32 = written.named_index()
+    if p == null {
+        return written == wanted
+    }
+    let a: ?u32 = wanted.named_index()
+    if a == null {
+        return false
+    }
+    let generic: ?u32 = c.input.types.row(p).generic
+    if generic == null {
+        return written == wanted
+    }
+    if generic != c.input.types.row(a).generic {
+        return false
+    }
+    if c.input.types.row(p).pointer && c.input.types.row(a).args[0] == checked::VOID {
+        return false
+    }
+    for i in 0..<c.input.types.row(p).args.len() {
+        let x: checked::Type = c.input.types.row(p).args[i]
+        let y: checked::Type = c.input.types.row(a).args[i]
+        if !try c->engine_match_type(params, bound, x, y) {
+            return false
+        }
+    }
+    return true
 }
 
 // zig: functions.zig:callbackUse

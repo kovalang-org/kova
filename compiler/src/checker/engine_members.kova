@@ -208,7 +208,7 @@ pub fn (c: mut Engine)->engine_chunks_form(
     match call {
         ast::ExprKind.MethodCall => {
             let args: ast::Run<ast::ExprRef> = call.args
-            let x: String = c.engine_source(call.object.strip_parens(c.file.arena))
+            let x: String = c.engine_source(parser::strip_parens(call.object, c.file.arena))
             let n_text: String
             if args.len() == 1 {
                 n_text = c.engine_source(c.file.arena.operands.get(args)[0])
@@ -221,7 +221,7 @@ pub fn (c: mut Engine)->engine_chunks_form(
                 }
                 let bound: String
                 if args.len() == 1 {
-                    bound = try c->engine_bound_text(c.file.arena.operands.get(args)[0])
+                    bound = c.engine_bound_spelling(c.file.arena.operands.get(args)[0])
                 } else {
                     bound = n_text.clone()
                 }
@@ -477,10 +477,6 @@ pub fn (c: Engine).engine_colon_slice_spelling(e: ast::ExprRef, place: bool) Str
     }
 }
 
-pub fn (c: mut Engine)->engine_colon_slice_text(_: ast::ExprRef, _: bool) String!BodyError {
-    return c->unported("zig:members.zig:colonSliceText")
-}
-
 // zig: members.zig:readPieceFix
 pub fn (c: mut Engine)->engine_read_piece_fix(e: ast::ExprRef) bool!BodyError {
     let node: ast::Expr = c.file.arena.expr(e)
@@ -490,11 +486,11 @@ pub fn (c: mut Engine)->engine_read_piece_fix(e: ast::ExprRef) bool!BodyError {
             if x.inclusive || (x.start != null && c.engine_source(x.start) != "0") {
                 return false
             }
-            let object: ast::ExprRef = x.object.strip_parens(c.file.arena)
+            let object: ast::ExprRef = parser::strip_parens(x.object, c.file.arena)
             if x.end == null {
                 return false
             }
-            let end: ast::ExprRef = x.end.strip_parens(c.file.arena)
+            let end: ast::ExprRef = parser::strip_parens(x.end, c.file.arena)
             let object_kind: ast::ExprKind = c.file.arena.expr(object).kind
             let object_name: diag::Spelling
             match object_kind {
@@ -540,12 +536,15 @@ pub fn (c: mut Engine)->engine_read_piece_fix(e: ast::ExprRef) bool!BodyError {
             if local.bound_decl == null || local.bound_decl.value == null {
                 return false
             }
-            let written: ast::ExprRef = local.bound_decl.value.strip_parens(c.file.arena)
+            let written: ast::ExprRef = parser::strip_parens(local.bound_decl.value, c.file.arena)
             let written_kind: ast::ExprKind = c.file.arena.expr(written).kind
             let call: ast::ExprKind
             match written_kind {
                 ast::ExprKind.Try => {
-                    let operand: ast::ExprRef = written_kind.value.strip_parens(c.file.arena)
+                    let operand: ast::ExprRef = parser::strip_parens(
+                        written_kind.value,
+                        c.file.arena,
+                    )
                     call = c.file.arena.expr(operand).kind
                 }
                 _ => return false
@@ -557,14 +556,14 @@ pub fn (c: mut Engine)->engine_read_piece_fix(e: ast::ExprRef) bool!BodyError {
                         return false
                     }
                     let first: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
-                    arg = c.file.arena.expr(first.strip_parens(c.file.arena)).kind
+                    arg = c.file.arena.expr(parser::strip_parens(first, c.file.arena)).kind
                 }
                 _ => return false
             }
             let buf: ast::ExprKind
             match arg {
                 ast::ExprKind.BorrowMut => {
-                    buf = c.file.arena.expr(arg.value.strip_parens(c.file.arena)).kind
+                    buf = c.file.arena.expr(parser::strip_parens(arg.value, c.file.arena)).kind
                 }
                 _ => return false
             }
@@ -1270,7 +1269,7 @@ pub fn (c: mut Engine)->engine_copy_call(e: ast::ExprRef) checked::ExprId!BodyEr
     let at: u32 = name.start
     let word: String = name.text(c.src).clone()
     let copy: bool = word == "copy"
-    let object: ast::ExprRef = base.strip_parens(c.file.arena)
+    let object: ast::ExprRef = parser::strip_parens(base, c.file.arena)
     for j in 0..<args.len() {
         let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
         let want: ?checked::Type
@@ -1556,8 +1555,73 @@ pub fn (c: mut Engine)->engine_clone_blocker(t: checked::Type) ?EngineCloneBlock
 }
 
 // zig: members.zig:cloneBoundFix
-pub fn (c: mut Engine)->engine_clone_bound_fix(_: EngineCloneBlocker) ?EngineFix!BodyError {
-    return c->unported("zig:members.zig:cloneBoundFix")
+pub fn (c: mut Engine)->engine_clone_bound_fix(blocker: EngineCloneBlocker) ?EngineFix!BodyError {
+    let param: checked::Type = blocker.type
+    let i: ?u32 = param.named_index()
+    if i == null || !c.input.types.row(i).param || c.input.types.row(i).src != c.input.source_ref {
+        return null
+    }
+    let enclosing: List<EngineSignature> = c.engine_enclosing_signatures()
+    for key in enclosing {
+        let declares: bool
+        match key {
+            EngineSignature.ProjectedFunction => {
+                let callee: ?Callee = c.signature_callee(key)
+                if callee == null {
+                    return c->missing_callee(key)
+                }
+                declares = callee.type_params.contains(param)
+            }
+            _ => {
+                let sig: SignatureRow = try c->signature_declaration(key)
+                declares = sig.callee.type_params.contains(param)
+            }
+        }
+        if !declares {
+            continue
+        }
+        let from: usize = usize(c.input.types.row(i).name_start)
+        let name: String = c.input.types.row(i).name
+        let file: String = c.src.text
+        var end: usize = from + name.len()
+        if end > file.len() || file[from..<end] != name {
+            return null
+        }
+        var next: usize = end
+        for next < file.len() && (file[next] == ' ' || file[next] == '\t' || file[next] == '\n') {
+            next += 1
+        }
+        let sep: String
+        if next < file.len() && file[next] == ':' {
+            sep = " & "
+            for next < file.len() && file[next] != ',' && file[next] != '>' {
+                next += 1
+            }
+            if next == file.len() {
+                return null
+            }
+            for file[next - 1] == ' ' || file[next - 1] == '\t' || file[next - 1] == '\n' {
+                next -= 1
+            }
+            end = next
+        } else {
+            sep = ": "
+        }
+        var edit = EngineEdit{
+            start: u32(from),
+            end: u32(end),
+            text: "${file[from..<end]}${sep}${c.engine_clone_bound_name(blocker)}",
+            note: " on this function's header",
+            fragment: true,
+            ..
+        }
+        match blocker.bound {
+            Target.Std => edit.import_ = "std"
+            Target.Iface => {}
+        }
+        return try c->fix_of(own edit)
+    }
+    return null
 }
 
 // zig: members.zig:cloneBoundName
@@ -2182,8 +2246,32 @@ pub fn (c: mut Engine)->engine_seen_record(_: u32) EngineRecordKey!BodyError {
 }
 
 // zig: members.zig:fieldList
-pub fn (c: mut Engine)->engine_field_list(_: EngineRecordKey) String!BodyError {
-    return c->unported("zig:members.zig:fieldList")
+pub fn (c: mut Engine)->engine_field_list(r: EngineRecordKey) String!BodyError {
+    let row: TypeRow = c.input.types.row(r.index)
+    let fields: []Field
+    let variant: ?u32 = r.variant
+    if variant != null {
+        let variants: ?List<Variant> = row.variants
+        if variants == null {
+            panic("variant record of a non-enum")
+        }
+        fields = variants[usize(variant)].fields
+    } else {
+        fields = row.fields
+    }
+    if fields.len() == 0 {
+        return "`${try c->engine_record_named(r)}` has no fields"
+    }
+    var names = List<String>.new()
+    for field in fields {
+        names->push(field.name.clone())
+    }
+    let list: String = engine_write_names(names)
+    let named: String = try c->engine_record_named(r)
+    if names.len() == 1 {
+        return "the field of `${named}` is ${list}"
+    }
+    return "the fields of `${named}` are ${list}"
 }
 
 // zig: members.zig:writeFields
@@ -2290,7 +2378,7 @@ pub fn (c: mut Engine)->engine_type_constant_of(
     if lim != null {
         return c->engine_new(lim.type, checked::ExprKind.Int{ value: lim.value })
     }
-    let k: ast::ExprRef = e.strip_parens(c.file.arena)
+    let k: ast::ExprRef = parser::strip_parens(e, c.file.arena)
     let constant: ?checked::ExprId = try c->engine_numeric_constant(k)
     if constant != null {
         return constant
@@ -2534,7 +2622,7 @@ pub fn (c: mut Engine)->engine_field_read_in(
         }
         _ => panic("expected field read")
     }
-    let object: ast::ExprRef = base.strip_parens(c.file.arena)
+    let object: ast::ExprRef = parser::strip_parens(base, c.file.arena)
     let primitive: ?checked::Type = try c->engine_primitive_named(object)
     let constant: ?checked::ExprId = try c->engine_type_constant_of(e, primitive)
     if constant != null {
@@ -2793,7 +2881,7 @@ pub fn (c: mut Engine)->engine_field_read_in(
             match k {
                 ast::ExprKind.Field => {
                     names->push(c.out->intern(k.name.text(c.src)))
-                    root = k.object.strip_parens(c.file.arena)
+                    root = parser::strip_parens(k.object, c.file.arena)
                 }
                 _ => break
             }
@@ -2947,8 +3035,50 @@ fn (c: mut Engine)->engine_field_read_scoped(
 }
 
 // zig: members.zig:missingMethodParens
-pub fn (c: mut Engine)->engine_missing_method_parens(_: u32, _: String) bool!BodyError {
-    return c->unported("zig:members.zig:missingMethodParens")
+pub fn (c: mut Engine)->engine_missing_method_parens(s: u32, name: String) bool!BodyError {
+    let i: ?u32 = try c->engine_find_attached(s, name)
+    if i == null {
+        return false
+    }
+    let key: EngineSignature = try c->engine_signature_at(i)
+    let sig: SignatureRow = try c->signature_declaration(key)
+    let f: Callee = sig.callee
+    if (
+        !f.on_value
+        || f.types.params.len() != 1
+        || f.types.params[0].writable
+        || f.types.params[0].owned
+        || f.iterator_
+        || f.types.ret == null
+        || f.types.ret == checked::ERR
+        || try c->engine_method_drops(sig)
+        || f.type_params.len() != sig.owner_type_params
+        || (try c->engine_internal_capability_method(key)) != null
+        || !try c->engine_reaches(key)
+    ) {
+        return false
+    }
+    for param in f.type_params {
+        let slot: ?u32 = param.named_index()
+        if slot == null {
+            panic("expected a named type parameter")
+        }
+        let info: TypeRow = c.input.types.row(slot)
+        if (
+            info.constraints.len() != 0
+            || info.std_ifaces != 0
+            || info.numeric != 0
+            || info.lanes != null
+            || info.is_error
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (c: mut Engine)->engine_method_drops(_: SignatureRow) bool!BodyError {
+    return c->unported("zig:tables.zig:Signature.drops")
 }
 
 // zig: members.zig:arrayLit
@@ -4238,10 +4368,20 @@ fn (c: mut Engine)->engine_literal_type_at(
 
 // zig: members.zig:takenItems
 pub fn (c: mut Engine)->engine_taken_items(
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Run<checked::Type>,
+    items: ast::Run<ast::ExprRef>,
+    types: checked::Run<checked::Type>,
 ) String!BodyError {
-    return c->unported("zig:members.zig:takenItems")
+    var out = "["
+    for k in 0..<items.len() {
+        if k != 0 {
+            out->append(", ")
+        }
+        let item: ast::ExprRef = c.file.arena.operands.get(items)[k]
+        let t: checked::Type = c.out.type_run(types)[k]
+        out->append(try c->engine_given_text(item, t))
+    }
+    out->append("]")
+    return out
 }
 
 enum EngineIndexUse {
