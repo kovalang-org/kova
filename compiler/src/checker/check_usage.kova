@@ -302,23 +302,23 @@ fn (u: Unit).unused_std_fix(scope: FileScope, diags: mut diag::DiagnosticList) {
     }
 }
 
-// Cross-body edges establish that a private declaration is used. The full
-// usage pass must also account for recursion. A function value fixes the
-// referenced signature even when no call to it is present.
-fn mark_calls(
+// The recursive checker supplies result.calls directly. The older checker
+// also records edges in the checked body, including function values.
+fn (w: mut BodyWorkspace)->mark_calls(
     bodies: checked::Bodies,
-    job: PackageJob,
     first_expr: u32,
     first_stmt: u32,
-    used: mut Set<u32>,
     function_values: mut Set<u32>,
     input: mut BodyInput,
 ) {
     for i in first_expr..<bodies.expr_count() {
         let e: checked::ExprKind = bodies.expr(checked::ExprId{ index: i }).kind
         match e {
-            checked::ExprKind.Call => mark_call(e.call, job, bodies, mut used, mut input)
+            checked::ExprKind.Call => w->mark_call(e.call, bodies, mut input)
             checked::ExprKind.Func => {
+                if !w.recursive {
+                    w.called->push(e.func)
+                }
                 function_values->add(e.func)
                 input->note_callback_types(e.func, bodies.type_run(e.type_args), true)
             }
@@ -328,11 +328,14 @@ fn mark_calls(
     for i in first_stmt..<bodies.stmt_count() {
         let s: checked::Stmt = bodies.stmt(checked::StmtId{ index: i })
         match s {
-            checked::Stmt.Call => mark_call(s.call, job, bodies, mut used, mut input)
-            checked::Stmt.Spawn => mark_call(s.spawn_.call, job, bodies, mut used, mut input)
+            checked::Stmt.Call => w->mark_call(s.call, bodies, mut input)
+            checked::Stmt.Spawn => w->mark_call(s.spawn_.call, bodies, mut input)
             checked::Stmt.Assign => {
                 let func: ?u32 = s.assign.func
                 if func != null {
+                    if !w.recursive {
+                        w.called->push(func)
+                    }
                     input->note_callback_types(func, bodies.type_run(s.assign.type_args), false)
                 }
             }
@@ -341,65 +344,82 @@ fn mark_calls(
     }
 }
 
-fn mark_call(
+fn (w: mut BodyWorkspace)->mark_call(
     call: checked::Call,
-    job: PackageJob,
     bodies: checked::Bodies,
-    used: mut Set<u32>,
     input: mut BodyInput,
 ) {
     if call.through == null {
-        if job.test_ || job.slot != call.func {
-            used->add(call.func)
+        if !w.recursive {
+            w.called->push(call.func)
         }
         input->note_callback_types(call.func, bodies.type_run(call.type_args), false)
     }
 }
 
-fn package_usage_gap(
+// Only written functions have jobs. Interface and constraint slots are
+// implicitly called, and tests have no signature to warn about.
+fn warn_unused_functions(
     units: []Unit,
     jobs: []PackageJob,
-    used: Set<u32>,
-    usage: []CheckGap,
-    diags: diag::DiagnosticList,
-    inventory: mut CheckInventory,
-) ?CheckGap {
-    if !has_check_error(diags.items) {
-        for gap in usage {
-            if inventory->stop(gap, "") {
-                return gap.clone()
-            }
+    called: Set<u32>,
+    calls_itself: Set<u32>,
+    diags: mut diag::DiagnosticList,
+) {
+    // zig: checker.zig:checkImpl
+    for job in jobs {
+        let callee: ?Callee = job.callee
+        if callee == null || called.contains(job.slot) {
+            continue
         }
-        for job in jobs {
-            if (
-                job.test_
-                || job.is_main
-                || job.export_entry == ExportEntry.Package
-                || used.contains(job.slot)
-            ) {
-                continue
-            }
-            let u: Unit = units[job.unit]
-            let decl: ast::Decl = u.file.decls[job.decl]
-            match decl {
-                ast::Decl.Func => {
-                    if (
-                        !u.src.partial_module
-                        && (!decl.value.public || (job.callee != null && !job.callee.access.public))
-                    ) {
-                        let gap: CheckGap = CheckGap.of(
-                            u.src,
-                            decl.value.name.start,
-                            "unused function analysis",
-                        )
-                        if inventory->stop(gap, "") {
-                            return gap
-                        }
-                    }
+        let u: Unit = units[job.unit]
+        let decl: ast::Decl = u.file.decls[job.decl]
+        match decl {
+            ast::Decl.Func => {
+                let f: ast::Fn = decl.value
+                if f.public || u.src.in_std {
+                    continue
                 }
-                _ => {}
+                let pair: ?u32 = job.pair
+                if pair != null && !callee.twin && called.contains(pair) {
+                    continue
+                }
+                let name: String = signature_label(f, u.src, callee)
+                warn_unused_function(
+                    u.src,
+                    f.name.start,
+                    name,
+                    callee.iterator_,
+                    calls_itself.contains(job.slot),
+                    mut diags,
+                )
             }
+            _ => panic("a function job has a function declaration")
         }
     }
-    return null
+}
+
+fn warn_unused_function(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    iterator_: bool,
+    recursive: bool,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let verb: String
+    let fix: String
+    if iterator_ {
+        verb = "loops over"
+        fix = "remove it, or loop over it"
+    } else {
+        verb = "calls"
+        fix = "remove it, or call it"
+    }
+    var message: String = "nothing in the module ${verb} `${name}`"
+    if recursive {
+        message->append(" but `${name}` itself")
+    }
+    diagnostics->add(src, at, "unused-function", own message, own fix)
+    diagnostics.items[diagnostics.items.len() - 1].warning = true
 }

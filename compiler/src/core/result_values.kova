@@ -198,8 +198,20 @@ fn result_effects(actions: []checked::Action) bool {
     return false
 }
 
-fn result_object(address: ValueId) Repr {
-    return Repr.Object{ address: address, reusable: false, snapshot: false }
+// zig: values.zig:outputType
+fn (p: Plan).result_output_mode(
+    m: checked::Module,
+    input: checked::ValueType,
+    dest: checked::ValueType,
+) ?checked::Mode!LowerFault {
+    let backing: bool!PlanFault = p.output_needs_backing(m, input, dest)
+    if backing.error != null {
+        return LowerFault.BadPlan
+    }
+    if backing {
+        return dest.mode
+    }
+    return null
 }
 
 fn (w: mut BodyLowering)->result_turn(
@@ -211,7 +223,24 @@ fn (w: mut BodyLowering)->result_turn(
     fact: checked::ValueRow,
     kind: checked::ExprKind,
 ) ?Repr!LowerFault {
-    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    var ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    var requested = false
+    if w.frames.len() != 0 {
+        let next: LowerFrame = w.frames.top()
+        match next {
+            LowerFrame.Deliver => {
+                let output: Output = next.output
+                match output {
+                    Output.Return => {
+                        requested = true
+                        ty.mode = output.injection ?? ty.mode
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
     if !ty.source.is_union() || w->value_layout(m, plan, ty.source, ty.mode) == null {
         return LowerFault.BadFacts
     }
@@ -283,8 +312,13 @@ fn (w: mut BodyLowering)->result_turn(
             _ => {}
         }
     }
+    // An injected success can need the original place, not a snapshot of its bytes.
+    let given = checked::ValueType{ source: input.source, mode: input.mode }
+    let place: bool = (
+        requested && !failed && try w.types.plan.result_output_mode(m, given, leaf) != null
+    )
     w.frames->push(LowerFrame.Result{ turn: turn })
-    w.frames->push(LowerFrame.Expr{ expr: operand, place: false })
+    w.frames->push(LowerFrame.Expr{ expr: operand, place: place })
     return null
 }
 
@@ -407,7 +441,7 @@ fn (w: mut BodyLowering)->finish_result(
     }
     let target: ?ValueId = turn.output
     if target != null && turn.placed != null && value.address() == turn.placed {
-        let whole: Repr = result_object(target)
+        let whole: Repr = held_object(target, turn.type.mode)
         return try w->finish_expression(m, body, mut cursor, turn.occurrence, plan, whole)
     }
     let trace: ?ValueId
@@ -455,7 +489,7 @@ fn (w: mut BodyLowering)->build_result(
             Layout.Unit => {}
             _ => {
                 if turn.payload == null || turn.payload != value.address() {
-                    try w->install_with_padding(m, leaf, payload, out, value, Padding.Clear)
+                    try w->install_with_padding(m, plan, leaf, payload, out, value, Padding.Clear)
                 }
                 var width: u32 = extent.alignment
                 if width > 8 {
@@ -482,14 +516,14 @@ fn (w: mut BodyLowering)->build_result(
         }
     } else {
         w->zero_bytes(out, extent)
-        try w->install(m, leaf, payload, out, value)
+        try w->install(m, plan, leaf, payload, out, value)
         if turn.failed {
             let address: ValueId = w->item_address(out, tag)
             let flag: ValueId = trace ?? w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
             w->write(address, flag)
         }
     }
-    return result_object(out)
+    return held_object(out, ty.mode)
 }
 
 // The other arm can raise alignment. Assemble the shared word from the
@@ -571,7 +605,6 @@ fn (w: mut BodyLowering)->try_start(
     if (
         !input.source.is_union()
         || input.source.union_value() != success.source
-        || input.mode != success.mode
         || (result != null && input.source.union_error() != result.source.union_error())
         || w->value_layout(m, plan, input.source, input.mode) == null
     ) {
@@ -601,6 +634,7 @@ fn (w: mut BodyLowering)->try_start(
                     result != null
                     && input.source == result.source
                     && input.mode == result.mode
+                    && success.mode == result.mode
                     && !next_frame.turn.failed
                     && !has_result_work(m.bodies, body, at, checked::PointRole.FailedTry)
                     && !w.loop_text_open()
@@ -667,25 +701,6 @@ fn (w: mut BodyLowering)->result_arm_address(base: ValueId, failed: bool) ValueI
     return address
 }
 
-fn (w: mut BodyLowering)->read_result_arm(
-    m: checked::Module,
-    plan: BodyPlan,
-    ty: checked::ValueType,
-    base: ValueId,
-    failed: bool,
-) Repr!LowerFault {
-    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    if layout == null {
-        return LowerFault.BadFacts
-    }
-    let address: ValueId
-    match layout {
-        Layout.Object => address = w->result_arm_address(base, failed)
-        _ => address = base
-    }
-    return try w->snapshot(m, plan, ty, layout, address, false)
-}
-
 fn (w: mut BodyLowering)->try_finish(
     m: checked::Module,
     body: Lowered,
@@ -723,10 +738,12 @@ fn (w: mut BodyLowering)->try_finish(
         w.chosen->push(binding)
         w.cells[usize(binding)].address = payload
         w.cells[usize(binding)].placed = true
-        let result: Repr = result_object(payload)
+        let result: Repr = held_object(payload, turn.input.mode)
         return try w->finish_expression(m, body, mut cursor, turn.occurrence, plan, result)
     }
-    let error: Repr = try w->read_result_arm(m, plan, result_leaf(turn.input, true), home, true)
+    let err: checked::ValueType = result_leaf(turn.input, true)
+    let err_address: ValueId = try w->stored_arm_address(m, plan, err, home, true)
+    let error: Repr = try w->read_stored(m, plan, err, err, err_address)
     let trace: ?ValueId
     if plan.trace {
         let address: ValueId = w->item_address(home, offset)
@@ -757,11 +774,15 @@ fn (w: mut BodyLowering)->try_finish(
         if dest_layout == null {
             return LowerFault.BadFacts
         }
-        try w->install(m, dest, dest_layout, w.result_output(), result)
+        try w->install(m, plan, dest, dest_layout, w.result_output(), result)
     }
     w->finish_return(null)
     w.graph->begin(good)
-    let success: Repr = try w->read_result_arm(m, plan, result_leaf(turn.input, false), home, false)
+    // zig: translate.zig:tryResult
+    // The checked use can read a writable success place through a read-only receiver.
+    let fact: checked::ValueRow = try value_of(m.bodies, body, turn.occurrence)
+    let want = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let success: Repr = try w->project_payload(m, plan, want, turn.input, value, false)
     return try w->finish_expression(m, body, mut cursor, turn.occurrence, plan, success)
 }
 

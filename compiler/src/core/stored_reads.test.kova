@@ -1,0 +1,244 @@
+import std::testing
+import kova_selfhost::checked
+
+test "a tagged view loads the inner nullable pointer before projecting its leaf" {
+    var w = BodyLowering.new()
+    let m = checked::Module.new()
+    let plan: BodyPlan = recipe_plan()
+    let leaf = checked::ValueType{ source: checked::STRING, mode: checked::Mode.ReadPlaceLeaf }
+    let inner = checked::ValueType{ source: leaf.source.optional(), mode: leaf.mode }
+    let outer = checked::ValueType{ source: inner.source.optional(), mode: leaf.mode }
+    w.graph->start([])
+    let slot: ValueId = w.graph->storage(16, 8)
+    let home: Repr = held_object(slot, outer.mode)
+    let payload: Repr = try w->project_payload(m, plan, inner, outer, home, false)
+    let load: Inst = w.graph.inst_rows()[w.graph.live_insts - 1]
+    testing::expect(load.op == Op.Load{ pointer: slot })
+    testing::expect(load.result == payload.address())
+    let projected: Repr = try w->project_payload(m, plan, leaf, inner, payload, false)
+    testing::expect(projected.address() == payload.address())
+}
+
+// The result sits at an indirection, not at a local binding.
+fn projected_result(m: mut checked::Module, mode: checked::Mode) Lowered!checked::FactError {
+    let wide: checked::Type = add_callable_array(mut m, checked::STRING)
+    let err: checked::Type = add_callable_array(mut m, wide)
+    let result: checked::Type = checked::STRING.error_union(err)
+    return try projected_wrapper(mut m, result, checked::STRING, mode, checked::Mode.ReadView)
+}
+
+fn projected_wrapper(
+    m: mut checked::Module,
+    result: checked::Type,
+    item: checked::Type,
+    mode: checked::Mode,
+    item_mode: checked::Mode,
+) Lowered!checked::FactError {
+    let slot: checked::TemplateId = m.bodies->fact_rows()->reserve_template()
+    let from: checked::FactMark = m.bodies.fact_rows().mark()
+    let payload = checked::OccId{ index: 1 }
+    let base = checked::PlaceId{ index: 1 }
+    m.bodies->fact_rows()->push_occurrence(
+        checked::Occurrence{ parent: checked::ROOT, end: 3, role: checked::Role.Root, value: null },
+    )
+    for i, step in [checked::Step.Payload, checked::Step.Indirection] {
+        let at = checked::OccId{ index: u32(i) + 1 }
+        m.bodies->fact_rows()->push_occurrence(
+            checked::Occurrence{
+                parent: checked::OccId{ index: u32(i) },
+                end: 3,
+                role: checked::Role.Expression,
+                value: checked::ValueId{ index: u32(i) },
+            },
+        )
+        let source: checked::ProjectionBase
+        if at == payload {
+            source = checked::ProjectionBase.Place{ place: base }
+        } else {
+            source = checked::ProjectionBase.Operand{ operand: at }
+        }
+        m.bodies->fact_rows()->push_place(
+            checked::Place.Projected{
+                projection: checked::Projection{ base: source, step: step, result: at },
+            },
+        )
+    }
+    m.bodies->fact_rows()->push_value(
+        checked::ValueRow{ source: item, mode: item_mode, backing: checked::Backing.Place, .. },
+    )
+    m.bodies->fact_rows()->push_value(
+        checked::ValueRow{
+            source: result,
+            mode: mode,
+            place: base,
+            backing: checked::Backing.Place,
+        },
+    )
+    let sig = checked::Signature{
+        formals: checked::Range{ .. },
+        result: checked::ValueType{ source: result, .. },
+        ..
+    }
+    try m.bodies->fact_rows()->publish_template(slot, from, 0, sig)
+    let facts = checked::Facts{ template: slot, key: checked::FactKey{ ordinal: 0, .. }, .. }
+    return Lowered{
+        stmts: checked::Run<checked::Stmt>{ .. },
+        bindings: 0,
+        formals: sig.formals,
+        facts: facts,
+        facts_id: try m.bodies->fact_rows()->publish_facts(facts),
+        end: null,
+        occurrences: 3,
+        anons: checked::Run<checked::Anon>{ .. },
+    }
+}
+
+test "a wide narrowed result can be read through an indirection" {
+    var m: checked::Module = callable_image()
+    let body: Lowered = try projected_result(mut m, checked::Mode.Value)
+    var w = BodyLowering.new()
+    var plan: BodyPlan = recipe_plan()
+    plan.narrow_result_place = true
+    testing::expect(try w->narrowed_result_place(m, body, plan, checked::OccId{ index: 1 }))
+}
+
+test "a nullable view of a wide optional is not the inline wrapper's place" {
+    var m: checked::Module = callable_image()
+    let pair: checked::Type = add_callable_array(mut m, checked::STRING)
+    let wide: checked::Type = add_callable_array(mut m, pair)
+    let body: Lowered = try projected_wrapper(
+        mut m,
+        wide.optional(),
+        wide,
+        checked::Mode.ReadView,
+        checked::Mode.ReadView,
+    )
+    var w = BodyLowering.new()
+    var plan: BodyPlan = recipe_plan()
+    plan.narrow_result_place = true
+    testing::expect(try w->wide_tagged(m, plan, wide.optional()))
+    testing::expect(!try w->narrowed_result_place(m, body, plan, checked::OccId{ index: 1 }))
+}
+
+test "try can read a writable success through a read-only receiver" {
+    var m: checked::Module = callable_image()
+    let body: Lowered = try projected_result(mut m, checked::Mode.WritePlaceSuccess)
+    let child: checked::ValueRow = try value_of(m.bodies, body, checked::OccId{ index: 2 })
+    var plan: BodyPlan = recipe_plan()
+    plan.result_home = checked::ValueType{ source: child.source, .. }
+    var w = BodyLowering.new()
+    try w->try_start(
+        m,
+        body,
+        checked::ExprId{ index: 0 },
+        child.source,
+        checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+        checked::OccId{ index: 1 },
+        2,
+        plan,
+    )
+    testing::expect(w.frames.len() == 2)
+}
+
+test "installing a nested array view tests every tag before copying inline bytes" {
+    var w = BodyLowering.new()
+    var m: checked::Module = callable_image()
+    let fields: checked::Run<checked::Field> = m->add_fields([
+        checked::Field{ name: checked::EMPTY_TEXT, type: checked::TYPE_U8, .. },
+    ])
+    m->add_type(
+        checked::TypeDecl{
+            name: checked::EMPTY_TEXT,
+            fields: fields,
+            variants: null,
+            primitive: true,
+            array: 0,
+            ..
+        },
+    )
+    let plan: BodyPlan = recipe_plan()
+    let source: checked::Type = checked::Type.of_named(0).optional().optional().optional()
+    let view = checked::ValueType{ source: source, mode: checked::Mode.ReadView }
+    let dest: checked::ValueType = value_mode(view)
+    let held: ?Layout = w->value_layout(m, plan, source, view.mode)
+    let layout: ?Layout = w->value_layout(m, plan, source, dest.mode)
+    if held == null || layout == null {
+        panic("missing optional layout")
+    }
+    testing::expect(held.extent().size == 24 && layout.extent().size == 3)
+    w.graph->start([])
+    let slot: ValueId = w->reserve(view, held)
+    let input: Repr = held_object(slot, view.mode)
+    let home: ValueId = w->reserve(dest, layout)
+    try w->install(m, plan, dest, layout, home, input)
+    var tests: usize = 0
+    for block in w.graph.block_rows() {
+        let term: ?Term = block.term
+        if term != null {
+            match term {
+                Term.Branch => tests += 1
+                _ => {}
+            }
+        }
+    }
+    testing::expect(tests == 3)
+}
+
+test "taking an error from a result with a viewed success keeps the error owned" {
+    var m: checked::Module = callable_image()
+    let err: checked::Type = add_callable_array(mut m, checked::STRING)
+    let result: checked::Type = checked::STRING.error_union(err)
+    let body: Lowered = try projected_wrapper(
+        mut m,
+        result,
+        err.optional(),
+        checked::Mode.ReadView,
+        checked::Mode.Value,
+    )
+    var w = BodyLowering.new()
+    w.graph->start([])
+    let slot: ValueId = w.graph->storage(56, 8)
+    let error: Repr = try w->take_result_error(
+        m,
+        body,
+        recipe_plan(),
+        checked::OccId{ index: 1 },
+        checked::OccId{ index: 2 },
+        true,
+        held_object(slot, checked::Mode.ReadView),
+    )
+    testing::expect(error.address() != null && error.address() != slot)
+}
+
+test "interface erasure exposes the stored optional, not its nullable payload" {
+    var m: checked::Module = callable_image()
+    let item: checked::Type = add_callable_array(mut m, checked::STRING)
+    let body: Lowered = try projected_wrapper(
+        mut m,
+        item.optional(),
+        item,
+        checked::Mode.ReadView,
+        checked::Mode.ReadView,
+    )
+    var w = BodyLowering.new()
+    let plan: BodyPlan = recipe_plan()
+    let turn = EraseTurn{
+        at: checked::OccId{ index: 1 },
+        operand: checked::OccId{ index: 2 },
+        witness: 0,
+        place: false,
+    }
+    var cursor = Cursor{ next: 3 }
+    w.graph->start([])
+    w.graph.sanitizer = Sanitizer.Address
+    let extent: ?Extent = w.types->extent(m, item)
+    if extent == null {
+        panic("missing array extent")
+    }
+    let payload: ValueId = w.graph->storage(extent.size, extent.alignment)
+    let view = Repr.Place{ address: payload }
+    let pair: Repr = try w->erase_finish(m, body, mut cursor, plan, turn, view)
+    testing::expect(pair.address() != null)
+    testing::expect(!w.graph.slot_rows()[0].exposed)
+    testing::expect(w.graph.slot_rows()[1].exposed)
+}

@@ -24,6 +24,7 @@ fn (w: WitnessReplay).called_slots(run: checked::Range, out: mut List<u32>) {
 }
 
 fn (image: mut PackageImage)->load_std_declared(
+    types: TypeStore,
     reach: mut WitnessReplay,
     library: Prefix,
     templates: mut StdTemplates,
@@ -36,17 +37,23 @@ fn (image: mut PackageImage)->load_std_declared(
     for row in reach.tests {
         reach.called_slots(row.demands, mut from)
     }
-    var seen = Set<u32>.new()
+    // Loading an installed body can introduce more interface borrows. Read
+    // each new demand once, before draining the next wave of callees.
+    var scanned: usize = 0
     for {
+        if from.len() == 0 && scanned < reach.demands.len() {
+            reach.witness_slots(types, library, scanned, mut from)
+            scanned = reach.demands.len()
+        }
         let next: ?u32 = from->pop()
         if next == null {
             return
         }
         let slot: u32 = next
-        if seen.contains(slot) {
+        if reach.requested.contains(slot) {
             continue
         }
-        seen->add(slot)
+        reach.requested->add(slot)
         if slot >= reach.prefix {
             let k = usize(slot - reach.prefix)
             if k < reach.declared {
@@ -58,16 +65,80 @@ fn (image: mut PackageImage)->load_std_declared(
         if row == null {
             row = image->load_declared(mut reach, library, mut templates, slot)
         }
-        if row == null || (image.pack != null && image.sigs[row].type_params.len() != 0) {
+        if row == null || (reach.std_pack != null && image.sigs[row].type_params.len() != 0) {
             continue
         }
         reach.called_slots(reach.rows[row].demands, mut from)
     }
 }
 
+// A constraint, witness or type hook can reach an installed method that
+// no written call named. Load it and its templates at its turn on the
+// declaration stack, then resume the same walk through its callees.
+fn (image: mut PackageImage)->drain_std(
+    reach: mut WitnessReplay,
+    types: mut TypeStore,
+    templates: mut StdTemplates,
+) {
+    for let slot = reach->drain(mut image.module.bodies, mut types, image.sigs) {
+        let library: ?Prefix = types.installed()
+        if library == null {
+            continue
+        }
+        let first: usize = image.sigs.len()
+        let row: ?usize = image->load_declared(mut reach, library, mut templates, slot)
+        if row != null {
+            image.demand_template_types(mut types, first)
+            reach->reach(row)
+        }
+    }
+}
+
+// Borrowing a value reaches its table's methods without a direct call.
+// Load them before replay so generic calls inside them get concrete slots.
+fn (w: WitnessReplay).witness_slots(
+    types: TypeStore,
+    library: Prefix,
+    start: usize,
+    slots: mut List<u32>,
+) {
+    for demand in w.demands[start..] {
+        match demand {
+            WitnessDemand.Borrow => {
+                if demand.iface >= types.frozen_len() {
+                    continue
+                }
+                let owner: ?u32 = demand.impl.named_index()
+                if (
+                    owner != null
+                    && owner >= types.frozen_len()
+                    && types.row(owner).decl(owner) >= types.frozen_len()
+                ) {
+                    continue
+                }
+                let dispatch: List<u32>!RowError = library.dispatch_slots(demand.iface)
+                if dispatch.error != null {
+                    continue
+                }
+                for slot in dispatch {
+                    let want: PublishedSignature!RowError = library.table_signature(slot)
+                    if want.error != null || want.short == "format" {
+                        continue
+                    }
+                    let target: ?u32!RowError = library.witness_method(types, demand.impl, want)
+                    if target.error == null && target != null {
+                        slots->push(target)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // Load std function `slot` as a row of the walk: a template, without a
 // pack, or a body the build lowers. Null for one the pack links, the
-// compiler writes, or that calls C.
+// compiler writes, or one with no checked facts.
 fn (image: mut PackageImage)->load_declared(
     reach: mut WitnessReplay,
     library: Prefix,
@@ -83,9 +154,6 @@ fn (image: mut PackageImage)->load_declared(
         return null
     }
     if sig.type_params.len() != 0 {
-        if image.pack != null {
-            return null
-        }
         image->load_templates(mut reach, library, mut templates, List<u32>.from([slot]))
         return reach.std_rows.get(slot)
     }
@@ -98,7 +166,7 @@ fn (image: mut PackageImage)->load_declared(
         return null
     }
     let body: checked::Body = image.module.bodies.body(f.body)
-    if body.facts == null || body.calls_c || image.pack_links(f) {
+    if body.facts == null || image.pack_links(f, reach.std_pack) {
         return null
     }
     let signature: usize = image.sigs.len()
@@ -119,8 +187,7 @@ fn (image: mut PackageImage)->load_declared(
 
 // Whether the written pack links `f` (`link_packed`): a declared function
 // that isn't an operator, by its identity.
-fn (image: PackageImage).pack_links(f: checked::Function) bool {
-    let pack: ?std_assets::Pack = image.pack
+fn (image: PackageImage).pack_links(f: checked::Function, pack: ?std_assets::Pack) bool {
     let name: ?checked::Text = f.identity
     if pack == null || name == null || f.declared_operator {
         return false

@@ -36,7 +36,7 @@ fn (out: mut SlotArrayLayouts)->include_steps(m: checked::Module, p: Plan, g: Gr
         var at: ValueId = base
         chain->clear()
         var slot: ?SlotId = null
-        for chain.len() < 64 {
+        for chain.len() <= g.inst_rows().len() {
             let op: ?Op = g.defined_op(defs, at)
             match op {
                 Op.SlotAddr => {
@@ -130,10 +130,25 @@ fn (l: SlotArrayLayouts).step(parent: TypeKey, offset: u32, part: ?Projection) ?
     return null
 }
 
-// The type stored `offset` bytes into storage of `parent`: the recorded
-// member, or the one inline record field at that offset; null where that
-// names no unique inline member. Optional payloads, result arms and C
-// records are not walked here yet, so their receipts stay unverified.
+// zig: verify.zig:Verifier.inlinePayload
+// Whole places address the wrapper itself. Leaf places, like views, keep
+// their mode inside each optional.
+fn (parent: TypeKey).inline_payload() ?checked::ValueType {
+    if usize(parent.mode) >= checked::MODES.len() {
+        return null
+    }
+    let start = checked::ValueType{
+        source: checked::Type.of_word(parent.source),
+        mode: checked::MODES[usize(parent.mode)],
+    }
+    let mode: checked::Mode = start.canonical().mode
+    if place_mode(mode) || mode == checked::Mode.GroupHandle {
+        return start
+    }
+    return checked::ValueType{ source: start.source.base(), mode: mode }
+}
+
+// zig: verify.zig:Verifier.projectedType
 fn projected_type(
     m: checked::Module,
     p: Plan,
@@ -141,42 +156,41 @@ fn projected_type(
     offset: u32,
     part: ?Projection,
 ) ?TypeKey {
-    let ty: checked::Type = checked::Type.of_word(parent.source)
-    if ty.is_optional() || ty.is_union() {
+    let payload: ?checked::ValueType = parent.inline_payload()
+    if payload == null {
         return null
     }
-    let copy_view: bool
-    if (
-        parent.mode == mode_index(checked::Mode.Value)
-        || parent.mode == mode_index(checked::Mode.Copy)
-    ) {
-        copy_view = false
-    } else if parent.mode == mode_index(checked::Mode.ReadView) {
-        copy_view = true
-    } else {
+    let ty: checked::Type = payload.source
+    let shape: ValueShape!PlanFault = p.value_shape(m, payload)
+    if shape.error != null {
         return null
+    }
+    let stored_mode: u8
+    match shape {
+        ValueShape.Result => {
+            if offset != 0 {
+                return null
+            }
+            match part {
+                Projection.ResultArm => {
+                    let arm: checked::ValueType
+                    if part.ok {
+                        arm = shape.ok
+                    } else {
+                        arm = shape.err
+                    }
+                    return TypeKey{ source: arm.source.word(), mode: mode_index(arm.mode) }
+                }
+                null, _ => return null
+            }
+        }
+        ValueShape.CopyView => stored_mode = mode_index(checked::Mode.ReadView)
+        ValueShape.Object, ValueShape.ForeignObject => stored_mode = mode_index(checked::Mode.Value)
+        _ => return null
     }
     let decl: ?checked::TypeDecl = declaration(m, ty)
-    if (
-        decl == null
-        || ty == checked::STRING
-        || decl.slice != null
-        || decl.interface_ != null
-        || decl.func != null
-        || decl.pointee != null
-        || decl.c_signature != null
-        || decl.export_fn != null
-        || decl.c_record != null
-        || decl.array != null
-        || (copy_view && !decl.copies_view)
-    ) {
+    if decl == null || decl.array != null {
         return null
-    }
-    let mode: u8
-    if copy_view {
-        mode = mode_index(checked::Mode.ReadView)
-    } else {
-        mode = mode_index(checked::Mode.Value)
     }
     if part != null {
         match part {
@@ -190,12 +204,12 @@ fn projected_type(
                 if at.error != null || f.error != null || at != offset || f.indirect_ {
                     return null
                 }
-                return TypeKey{ source: f.type.word(), mode: mode }
+                return TypeKey{ source: f.type.word(), mode: stored_mode }
             }
             Projection.ResultArm => return null
         }
     }
-    if decl.variants != null {
+    if decl.variants != null || decl.c_record != null {
         return null
     }
     var found: ?TypeKey = null
@@ -214,7 +228,7 @@ fn projected_type(
         if found != null || f.indirect_ {
             return null
         }
-        found = TypeKey{ source: f.type.word(), mode: mode }
+        found = TypeKey{ source: f.type.word(), mode: stored_mode }
     }
     return found
 }

@@ -7,7 +7,6 @@ import std::path
 import std::stderr
 import std::stdout
 import std::time
-import kova_selfhost::ast
 import kova_selfhost::c_build
 import kova_selfhost::c_table
 import kova_selfhost::checked
@@ -37,7 +36,20 @@ struct TestOptions {
     sanitizer: core::Sanitizer = core::Sanitizer.None,
 }
 
+// zig: main.zig:runCli
 pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) u8 {
+    var hashes = seam::FragmentHashes.begin(io)
+    let status: u8 = test_with_hashes(exe, args, started, mut hashes, io)
+    return hashes->finish(status, io)
+}
+
+fn test_with_hashes(
+    exe: String,
+    args: []String,
+    started: Started,
+    hashes: mut seam::FragmentHashes,
+    io: std::Io,
+) u8 {
     let line: CommandLine = parse_command_line("test", args, io)
     let initial: BuildOptions
     match line {
@@ -70,7 +82,16 @@ pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) 
     }
     let input: String = own parsed.path ?? "."
     var pins = package::Pins.new()
-    let result: u8!std::IoError = test_selected(exe, input, opts, run, started, mut pins, io)
+    let result: u8!std::IoError = test_selected(
+        exe,
+        input,
+        opts,
+        run,
+        started,
+        mut hashes,
+        mut pins,
+        io,
+    )
     (own pins).finish(io)
     if result.error != null {
         return print_refusal("test file operation: ${result.error}", input, io)
@@ -82,19 +103,13 @@ fn admitted_test_import(name: String) bool {
     return name == "std::testing" || name.starts_with("std::testing::")
 }
 
-fn test_decl_gap(src: diag::Source, t: ast::Test) ?checker::CheckGap {
-    if t.marks.len() != 0 {
-        return checker::CheckGap.of(src, t.start, "test declaration mark")
-    }
-    return null
-}
-
 fn test_selected(
     exe: String,
     input: String,
     opts: TestOptions,
     run: TestRun,
     started: Started,
+    hashes: mut seam::FragmentHashes,
     pins: mut package::Pins,
     io: std::Io,
 ) u8!std::IoError {
@@ -108,7 +123,12 @@ fn test_selected(
     } else {
         stdlib = null
     }
-    let selected: TargetSelection = try select_command_target(input, "test", io)
+    let resolved: ?ResolvedTarget = try resolve_target(input, "test", io)
+    if resolved == null {
+        seam::empty_checked_bodies(io)
+        return 1
+    }
+    let selected: TargetSelection = try resolved.select_sources("test", io)
     let chosen: CommandTarget
     match selected {
         TargetSelection.MissingManifest => {
@@ -142,6 +162,7 @@ fn test_selected(
             try stdout::print(found.listing, io)
         }
         if found.error_text != null {
+            seam::empty_checked_bodies(io)
             stderr::print(found.error_text, io)
             return 1
         }
@@ -222,6 +243,7 @@ fn test_selected(
         dir: chosen.dir.clone(),
         local: own local,
         roots: own roots,
+        focused: resolved.programs.focused(),
         selection: selection_diagnostics(own selection),
         release: opts.release,
         report_format: opts.release,
@@ -270,13 +292,8 @@ fn test_selected(
             }
             stderr::print(overrides, io)
             let eligibility: Eligibility = select(m, Entry.Tests, opts.build_for, false)
-            if !eligibility.write_io_note(m, manifest, mut lead) {
+            if !eligibility.write_io_note(m, attempt.origins.packages, mut lead) {
                 return unported("zig:driver/c_build.zig:writeIoNote", io)
-            }
-            // No image to link, but the module still contributes notes and a summary.
-            if m.test_rows().len() == 0 {
-                let totals = TestTotals{ .. }
-                return try totals.finish(own lead, input, discovery, opts, io)
             }
             let absolute: ?String = try fs::realpath(chosen.dir, io)
             if absolute == null {
@@ -294,13 +311,14 @@ fn test_selected(
                 m,
                 attempt.pack,
                 attempt.tables,
-                attempt.dependency_c,
+                attempt.origins,
                 eligibility.runtime_backend(),
                 input,
                 replay,
                 discovery,
                 manifest,
                 started,
+                mut hashes,
                 opts,
                 io,
             )
@@ -308,17 +326,19 @@ fn test_selected(
     }
 }
 
+// zig: driver/route.zig:image
 fn execute_test_image(
     m: checked::Module,
     pack: ?std_assets::Pack,
     tables: []c_table::Table,
-    dependency_c: bool,
+    origins: c_build::LinkOrigins,
     backend: host::IoBackend,
     site: String,
     replay: TestReplay,
     discovery: ?TestDiscovery,
     manifest: ?package::Manifest,
     started: Started,
+    hashes: mut seam::FragmentHashes,
     opts: TestOptions,
     io: std::Io,
 ) u8!std::IoError {
@@ -334,16 +354,15 @@ fn execute_test_image(
     if settings->configure_image(io).error != null {
         return invalid_optimiser(io)
     }
-    let system: bool = (
-        replay.sanitizer != core::Sanitizer.None || dependency_c || uses_program_c(m, manifest)
-    )
+    let system: bool = replay.sanitizer != core::Sanitizer.None || uses_program_c(m, origins.c)
     settings.plan.system_link = system
-    let probe: NativeProbe!NativeFault = pipeline->probe_with_c(
+    var probe: NativeProbe!NativeFault = pipeline->probe_image(
         m,
         settings,
         replay.run.image_pack(pack),
         null,
         tables,
+        true,
     )
     if probe.error != null {
         return print_refusal("native test image: ${probe.error}", site, io)
@@ -353,10 +372,6 @@ fn execute_test_image(
     }
     let here: link::Machine = COMMAND_HOST
     let hosted_here: ?link::Machine = hosted_machine(opts.build_for, here)
-    let state: ?host::LaunchState = started.launch
-    if state == null {
-        return unported("zig:driver/run_tests.zig:runWithCore", io)
-    }
     let in_memory: bool = hosted_here != null && !system && !reads_own_file(pipeline.plan, m)
     let machine: ?link::Machine
     if in_memory {
@@ -374,19 +389,43 @@ fn execute_test_image(
     if machine == null {
         return unported("zig:driver/route.zig:writeGap", io)
     }
-    // The shared C driver still takes only the root manifest, and the
-    // sanitizer link does not build header side objects.
-    if system && (dependency_c || (replay.sanitizer != core::Sanitizer.None && tables.len() != 0)) {
-        return unported("zig:driver/native_build.zig:compileWith", io)
+    if in_memory {
+        let code: image::Packet<image::Image>!NativeFault = pipeline.native->hosted_tests(
+            m,
+            pipeline.plan,
+            settings,
+            probe.emitted,
+        )
+        if code.error != null {
+            return unported("zig:core/build.zig:fragments", io)
+        }
+        probe.emitted = own code
+    }
+    let form = seam::FragmentPlan{ system_link: system, tests: true, written_tests: !in_memory, .. }
+    let gap: ?String = hashes->note_fragments(form, probe.emitted)
+    if gap != null {
+        return unported(gap, io)
+    }
+    if seam::result_hashes_only(io) {
+        return 0
+    }
+    if m.test_rows().len() == 0 {
+        let totals = TestTotals{ .. }
+        return try totals.finish(replay.lead.clone(), site, discovery, opts, io)
+    }
+    let state: ?host::LaunchState = started.launch
+    if state == null {
+        return unported("zig:driver/run_tests.zig:runWithCore", io)
     }
     let temp: host::Temp = try host::Temp.make(started.program_env, "kova-test", io)
     // Close after the worker group has ended, including on a failed launch or report.
     var cache: ?TestCache = null
-    let result: u8!std::IoError = pipeline->run_with_core(
+    let result: u8!std::IoError = run_with_core(
         mut cache,
         m,
         settings,
         own probe,
+        origins,
         tables,
         site,
         replay,
@@ -472,11 +511,12 @@ fn (b: mut NativeBackend)->hosted_tests(
 }
 
 // zig: driver/run_tests.zig:runWithCore
-fn (pipeline: mut NativePipeline)->run_with_core(
+fn run_with_core(
     cache: mut ?TestCache,
     m: checked::Module,
     settings: NativeSettings,
     probe: own NativeProbe,
+    origins: c_build::LinkOrigins,
     tables: []c_table::Table,
     input: String,
     replay: TestReplay,
@@ -508,16 +548,7 @@ fn (pipeline: mut NativePipeline)->run_with_core(
         ..
     }
     if in_memory {
-        let code: image::Packet<image::Image>!NativeFault = pipeline.native->hosted_tests(
-            m,
-            pipeline.plan,
-            settings,
-            probe.emitted,
-        )
-        if code.error != null {
-            return unported("zig:core/build.zig:fragments", io)
-        }
-        run.code = own code
+        run.code = own probe.emitted
         run.graph = hosted::TestGraph.of(run.code)
     } else {
         let file = "${dir}/tests"
@@ -529,17 +560,14 @@ fn (pipeline: mut NativePipeline)->run_with_core(
                 tests: true,
                 site: input.clone(),
             }
-            let product: SanitizedProduct = try request.link_image(m, manifest, io)
+            let product: SanitizedProduct = try request.link_image(m, origins, tables, io)
             match product {
                 SanitizedProduct.Stopped => return product.status
                 SanitizedProduct.Made => try write_temporary(file, product.contents, io)
             }
         } else if settings.plan.system_link {
-            if manifest == null {
-                return unported("zig:driver/c_build.zig:packageObjects", io)
-            }
             let status: u8 = try compile_native_cc(
-                manifest,
+                origins,
                 machine,
                 m,
                 tables,
@@ -709,7 +737,11 @@ fn (pipeline: mut NativePipeline)->run_with_core(
             match event {
                 hosted::TestEvent.Done => outcome = event.outcome
                 hosted::TestEvent.Failed => {
-                    return unported("zig:driver/run_tests.zig:Runner.one", io)
+                    // A worker error ends the command, not just this test. Keep
+                    // the results already reported in selection order.
+                    report->append(test_launch_failure(event.reason))
+                    try stdout::print(report, io)
+                    return 1
                 }
                 _ => panic("missing test outcome")
             }
@@ -815,6 +847,46 @@ fn (pipeline: mut NativePipeline)->run_with_core(
         }
     }
     return try totals.finish(own report, input, discovery, opts, io)
+}
+
+// The error propagated by `try ended.outcome` has no file operation
+// attached. Unwrap the worker's error sets to recover the command error.
+// zig: io_failure.zig:write
+fn test_launch_failure(failure: hosted::LaunchFailure) String {
+    let name: String
+    match failure {
+        hosted::LaunchFailure.NativeSpawn => name = "NativeSpawn"
+        hosted::LaunchFailure.NativeCapture => name = "NativeCapture"
+        hosted::LaunchFailure.NativeImageSeal => name = "NativeImageSeal"
+        hosted::LaunchFailure.NativeImageTooLarge => name = "NativeImageTooLarge"
+        hosted::LaunchFailure.NotForked => name = "NotForked"
+        hosted::LaunchFailure.Canceled => name = "Canceled"
+        hosted::LaunchFailure.Setup => {
+            match failure.reason {
+                hosted::HelperError.NativeHelperSetup => name = "NativeHelperSetup"
+                hosted::HelperError.NativeWire => name = "NativeWire"
+                hosted::HelperError.NativeRuntimeMissing => name = "NativeRuntimeMissing"
+                hosted::HelperError.Unsupported => name = "Unsupported"
+                hosted::HelperError.OutOfMemory => {
+                    return "error: kova ran out of memory: free memory, as by running fewer builds at once, then run again\n"
+                }
+            }
+        }
+        hosted::LaunchFailure.Run => {
+            match failure.reason {
+                host::RunError.Interrupted => name = "Interrupted"
+                host::RunError.Timeout => name = "Timeout"
+                host::RunError.CaseSubreaper => name = "CaseSubreaper"
+                host::RunError.ObserverUnavailable => name = "ObserverUnavailable"
+                host::RunError.System => {
+                    let error = host::SystemError{ errno: failure.reason.errno }
+                    let file = host::FileFailure{ doing: null, cause: host::Cause.system(error) }
+                    return file.message(null)
+                }
+            }
+        }
+    }
+    return "error: ${name}\n"
 }
 
 fn (totals: TestTotals).finish(

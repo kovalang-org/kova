@@ -1,4 +1,4 @@
-//! Cold builds of x86-64 Linux programs.
+//! Cold builds of x86-64 Linux programs and C libraries.
 
 import std
 import std::env
@@ -14,13 +14,27 @@ import kova_selfhost::checker
 import kova_selfhost::core
 import kova_selfhost::diag
 import kova_selfhost::host
+import kova_selfhost::image
 import kova_selfhost::link
 import kova_selfhost::package
 import kova_selfhost::seam
 import kova_selfhost::std_assets
 import kova_selfhost::target
 
+// zig: main.zig:runCli
 pub fn build_command(command: String, args: []String, started: Started, io: std::Io) u8 {
+    var hashes = seam::FragmentHashes.begin(io)
+    let status: u8 = build_with_hashes(command, args, started, mut hashes, io)
+    return hashes->finish(status, io)
+}
+
+fn build_with_hashes(
+    command: String,
+    args: []String,
+    started: Started,
+    hashes: mut seam::FragmentHashes,
+    io: std::Io,
+) u8 {
     let line: CommandLine = parse_command_line(command, args, io)
     let initial: BuildOptions
     match line {
@@ -41,7 +55,15 @@ pub fn build_command(command: String, args: []String, started: Started, io: std:
     }
     let input: String = opts.path.clone() ?? "."
     var pins = package::Pins.new()
-    let result: u8!std::IoError = build_selected(command, input, opts, started, mut pins, io)
+    let result: u8!std::IoError = build_selected(
+        command,
+        input,
+        opts,
+        mut hashes,
+        started,
+        mut pins,
+        io,
+    )
     (own pins).finish(io)
     if result.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
@@ -65,6 +87,7 @@ fn build_selected(
     command: String,
     input: String,
     opts: BuildOptions,
+    hashes: mut seam::FragmentHashes,
     started: Started,
     pins: mut package::Pins,
     io: std::Io,
@@ -95,14 +118,16 @@ fn build_selected(
     if resolved == null {
         return 1
     }
-    return try run_programs(command, resolved, input, opts, started, mut pins, io)
+    return try run_programs(command, resolved, input, opts, mut hashes, started, mut pins, io)
 }
 
 struct ProgramProduct {
+    library: bool,
     warnings: String,
     name: String,
     module: checked::Module,
     tables: List<c_table::Table>,
+    origins: c_build::LinkOrigins,
     manifest: ?package::Manifest,
     pack: ?std_assets::Pack,
 }
@@ -111,6 +136,7 @@ struct ProgramCheck {
     product: ?ProgramProduct = null,
     empty: bool = false,
     reported_deps: bool = false,
+    lanes: ?usize = 0,
     name: String = "",
 }
 
@@ -129,6 +155,7 @@ fn run_programs(
     resolved: ResolvedTarget,
     input: String,
     opts: BuildOptions,
+    hashes: mut seam::FragmentHashes,
     started: Started,
     pins: mut package::Pins,
     io: std::Io,
@@ -218,10 +245,13 @@ fn run_programs(
         return 1
     }
     if !build && primary != null {
-        return try primary.build_image(null, 0, started, opts, io)
+        return try primary.build_image(null, 0, mut hashes, started, opts, io)
     }
     var names = List<String>.new()
-    if primary != null {
+    if primary != null && primary.library {
+        let suffix: String = host::shared_suffix(opts.build_target().os)
+        names->append(["lib${primary.name}.a", "lib${primary.name}.${suffix}", "${primary.name}.h"])
+    } else if primary != null {
         names->push(primary.name.clone())
     }
     for name in extra {
@@ -248,6 +278,7 @@ fn run_programs(
         resolved,
         extra,
         opts,
+        mut hashes,
         started,
         mut pins,
         stop,
@@ -266,6 +297,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
     resolved: ResolvedTarget,
     extra: []String,
     opts: BuildOptions,
+    hashes: mut seam::FragmentHashes,
     started: Started,
     pins: mut package::Pins,
     stop: std::Stop,
@@ -273,8 +305,8 @@ fn (outputs: mut BuildOutputs)->stage_programs(
 ) u8!std::IoError {
     let first: usize
     if root.product != null {
-        first = 1
-        let status: u8 = try root.product.build_image(outputs, 0, started, opts, io)
+        first = outputs.members.len() - extra.len()
+        let status: u8 = try root.product.build_image(outputs, 0, mut hashes, started, opts, io)
         if status != 0 {
             return status
         }
@@ -282,6 +314,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
         first = 0
     }
     var deps_shown: bool = root.reported_deps
+    var lanes: ?usize = root.lanes
     for i, name in extra {
         let target = ResolvedTarget{
             dir: resolved.dir.clone(),
@@ -290,7 +323,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             layout_scope: package::LayoutScope{ dir: "cmd/${name}", .. },
             ..
         }
-        var next = ProgramCheck{ reported_deps: deps_shown, .. }
+        var next = ProgramCheck{ reported_deps: deps_shown, lanes: lanes, .. }
         let checked_status: u8 = try next->check_program(
             "build",
             target,
@@ -304,10 +337,18 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             return checked_status
         }
         deps_shown = next.reported_deps
+        lanes = next.lanes
         if next.product == null {
             return unported("zig:driver/programs.zig:Build.check", io)
         }
-        let status: u8 = try next.product.build_image(outputs, first + i, started, opts, io)
+        let status: u8 = try next.product.build_image(
+            outputs,
+            first + i,
+            mut hashes,
+            started,
+            opts,
+            io,
+        )
         if status != 0 {
             return status
         }
@@ -406,11 +447,13 @@ fn (out: mut ProgramCheck)->check_program(
         dir: chosen.dir.clone(),
         local: own local,
         roots: own roots,
+        focused: resolved.programs.focused(),
         selection: selection_diagnostics(own selection),
         release: release,
         report_format: release,
         inputs: SourceInputs.new(),
         program: true,
+        prior_lanes: out.lanes,
         summaries: !release && (command == "run" || resolved.layout_scope != null),
         internals: opts.internals.clone(),
         sanitized: package_c || sanitizer != core::Sanitizer.None,
@@ -434,6 +477,7 @@ fn (out: mut ProgramCheck)->check_program(
             let overrides: String = package::override_notes(trial.local.found)
             let dependencies: bool = trial.local.found.len() != 0
             trial.prior_lanes = attempt.lanes
+            out.lanes = attempt.lanes
             let shown: TestCheck = (own trial).test_check(
                 own attempt.snapshot,
                 attempt.rewrites,
@@ -458,9 +502,6 @@ fn (out: mut ProgramCheck)->check_program(
                 }
                 _ => {}
             }
-            if attempt.dependency_c {
-                return unported("zig:driver/native_build.zig:compileNativeCc", io)
-            }
             let m: ?checked::Module = own attempt.module
             if m == null {
                 if attempt.has_main {
@@ -469,11 +510,20 @@ fn (out: mut ProgramCheck)->check_program(
                 stderr::print(warnings, io)
                 return 0
             }
+            let library: bool = (
+                !resolved.programs.focused() && !attempt.has_main && has_program_exports(m)
+            )
+            if !attempt.has_main && !(command == "build" && library) {
+                stderr::print(warnings, io)
+                return 0
+            }
             out.product = ProgramProduct{
+                library: library,
                 warnings: own warnings,
                 name: own chosen.name,
                 module: own m,
                 tables: own attempt.tables,
+                origins: own attempt.origins,
                 manifest: own manifest,
                 pack: own attempt.pack,
             }
@@ -482,29 +532,12 @@ fn (out: mut ProgramCheck)->check_program(
     }
 }
 
-// An export without an executable entry still needs a library product.
-fn program_gap(units: []checker::Unit, tests: bool, has_main: bool) ?checker::CheckGap {
+fn program_gap(units: []checker::Unit) ?checker::CheckGap {
     for unit in units {
         for decl in unit.file.decls {
             match decl {
-                ast::Decl.Func => {
-                    let f: ast::Fn = decl.value
-                    if !tests && !has_main && f.exported != null {
-                        return checker::CheckGap.of(
-                            unit.src,
-                            f.start,
-                            "zig:driver/library.zig:buildLibrary",
-                        )
-                    }
-                }
-                ast::Decl.Test => {
-                    if tests {
-                        let gap: ?checker::CheckGap = test_decl_gap(unit.src, decl.value)
-                        if gap != null {
-                            return gap.clone()
-                        }
-                    }
-                }
+                ast::Decl.Test,
+                ast::Decl.Func,
                 ast::Decl.Struct,
                 ast::Decl.Enum,
                 ast::Decl.Interface,
@@ -518,8 +551,8 @@ fn program_gap(units: []checker::Unit, tests: bool, has_main: bool) ?checker::Ch
 }
 
 // zig: driver/native_build.zig:usesProgramC
-fn uses_program_c(m: checked::Module, manifest: ?package::Manifest) bool {
-    if manifest != null && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0) {
+fn uses_program_c(m: checked::Module, c: package::Cbuild) bool {
+    if c.sources.len() != 0 || c.libs.len() != 0 {
         return true
     }
     for h in m.header_rows() {
@@ -637,7 +670,7 @@ fn (settings: mut NativeSettings)->configure_image(io: std::Io) !core::ParseErro
     }
     let config: core::Config = try optimiser(
         settings.plan.release,
-        false,
+        settings.plan.library,
         settings.checked_heap,
         settings.plan.sanitizer != 0,
         env::get("KOVA_INTERNAL_OPT", io),
@@ -662,6 +695,7 @@ fn (settings: NativeSettings).start_checked_heap() bool {
 fn (p: ProgramProduct).build_image(
     outputs: ?BuildOutputs,
     index: usize,
+    hashes: mut seam::FragmentHashes,
     started: Started,
     opts: BuildOptions,
     io: std::Io,
@@ -689,6 +723,8 @@ fn (p: ProgramProduct).build_image(
         return invalid_optimiser(io)
     }
     settings.checked_heap = opts.checked_heap
+    settings.plan.library = p.library
+    settings.plan.trace = traces(release, p.library)
     if settings->configure_image(io).error != null {
         return invalid_optimiser(io)
     }
@@ -697,19 +733,29 @@ fn (p: ProgramProduct).build_image(
     let sanitized: bool = sanitizer != core::Sanitizer.None
     // zig: driver/programs.zig:Build.image
     let system: bool = (
-        sanitized || uses_program_c(m, manifest) || (outputs != null && has_program_exports(m))
+        p.library
+        || sanitized
+        || uses_program_c(m, p.origins.c)
+        || (outputs != null && has_program_exports(m))
     )
     let machine: ?link::Machine
     if system {
-        machine = system_machine(t, here, sanitized, false)
+        machine = system_machine(t, here, sanitized, p.library)
     } else {
         machine = written_machine(t, host_writes(here, t))
+    }
+    if p.library && machine == null && t != here.target {
+        stderr::print(
+            "error[not-supported]: a C library for ${t} builds on a ${t} machine, with its C compiler and C library: build it there; kova here builds programs for ${t}\n",
+            io,
+        )
+        return 1
     }
     if machine == null {
         return print_refusal("zig:driver/route.zig:writeGap", name, io)
     }
     settings.plan.system_link = system
-    let probe: NativeProbe!NativeFault = pipeline->probe_with_c(m, settings, p.pack, null, p.tables)
+    var probe: NativeProbe!NativeFault = pipeline->probe_with_c(m, settings, p.pack, null, p.tables)
     let site: String = "${name}.kova"
     if probe.error != null {
         return print_refusal("zig:core/build.zig:fragments", "${site}: ${probe.error}", io)
@@ -721,22 +767,60 @@ fn (p: ProgramProduct).build_image(
             io,
         )
     }
+    // Hosted startup replaces C main. Observe that packet, not its written input.
+    let hosted: ?link::Machine
+    if command == "run" && !system && !reads_own_file(pipeline.plan, m) {
+        hosted = hosted_machine(t, here)
+    } else {
+        hosted = null
+    }
+    let result: ?core::Lane
+    if hosted != null {
+        let shape: ?u32 = pipeline.plan.entry_rows()[0].shape
+        if shape == null {
+            return unported("zig:core/build.zig:startup", io)
+        }
+        result = pipeline.plan.shapes.shape(shape).result
+        let adapter: image::Packet<image::Image>!NativeFault = pipeline.native->hosted_startup(
+            pipeline.plan,
+            m,
+            settings,
+            result,
+            probe.emitted,
+        )
+        if adapter.error != null {
+            return unported("zig:core/build.zig:startup", io)
+        }
+        probe.emitted = own adapter
+    } else {
+        result = null
+    }
+    let form = seam::FragmentPlan{
+        library: p.library,
+        system_link: system,
+        hosted_program: hosted != null,
+        ..
+    }
+    let gap: ?String = hashes->note_fragments(form, probe.emitted)
+    if gap != null {
+        return unported(gap, io)
+    }
     if seam::result_hashes_only(io) {
         return 0
+    }
+    if p.library && outputs != null {
+        stderr::print(p.warnings, io)
+        return try outputs.build_library(p, opts, machine.target, probe.emitted, io)
     }
     let eligibility: Eligibility = select(m, Entry.Program, machine.target, false)
     let backend: host::IoBackend = eligibility.runtime_backend()
     var warnings: String = p.warnings.clone()
-    if !eligibility.write_io_note(m, manifest, mut warnings) {
+    if !eligibility.write_io_note(m, p.origins.packages, mut warnings) {
         return unported("zig:driver/c_build.zig:writeIoNote", io)
     }
     if system {
         let product: SanitizedProduct
         if sanitized {
-            // The sanitizer link does not build header side objects yet.
-            if p.tables.len() != 0 {
-                return unported("zig:driver/native_build.zig:compileWith", io)
-            }
             let request = SanitizedLink{
                 fragments: own probe.emitted,
                 sanitizer: sanitizer,
@@ -744,14 +828,11 @@ fn (p: ProgramProduct).build_image(
                 site: site.clone(),
                 ..
             }
-            product = try request.link_image(m, manifest, io)
+            product = try request.link_image(m, p.origins, p.tables, io)
         } else {
             let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
             if bin == null {
                 return print_refusal("zig:driver/native_build.zig:gnuRuntime", site, io)
-            }
-            if manifest == null {
-                return print_refusal("zig:driver/c_build.zig:packageObjects", site, io)
             }
             let runtime = SystemRuntime{
                 entry: Entry.Program,
@@ -760,7 +841,7 @@ fn (p: ProgramProduct).build_image(
                 checked_heap: opts.checked_heap,
             }
             product = try build_package_c(
-                manifest,
+                p.origins,
                 machine,
                 m,
                 p.tables,
@@ -790,22 +871,18 @@ fn (p: ProgramProduct).build_image(
     if fault != null {
         return print_refusal("native link: ${fault}", site, io)
     }
-    if command == "run" && !reads_own_file(pipeline.plan, m) {
-        let hosted: ?link::Machine = hosted_machine(t, here)
-        if hosted != null {
-            stderr::print(warnings, io)
-            return pipeline->run_hosted(
-                m,
-                settings,
-                own probe.emitted,
-                hosted,
-                name,
-                opts,
-                backend,
-                started,
-                io,
-            )
-        }
+    if hosted != null {
+        stderr::print(warnings, io)
+        return pipeline.run_hosted(
+            result,
+            own probe.emitted,
+            hosted,
+            name,
+            opts,
+            backend,
+            started,
+            io,
+        )
     }
     return try link_written(
         warnings,

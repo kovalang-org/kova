@@ -110,9 +110,9 @@ pub struct BodyInput {
     pub alias_targets: Map<u32, checked::Type> = Map<u32, checked::Type>.new(),
     // The file's `c.h`, where it imports `c`.
     pub c: ?ForeignHeader = null,
-    // The same table in a file without `import c`. Signatures may still refer
-    // to its types, but the file cannot look up names in it.
-    unbound_c: ?ForeignHeader = null,
+    // Signatures can refer to any package's header. The current binding
+    // moves out of its numbered slot for the duration of the file.
+    headers: List<?ForeignHeader> = List<?ForeignHeader>.new(),
     pub source_ref: SourceRef = SourceRef.File{ index: 0 },
     // The package's `export fn`s that take `io`, by name: C's entry of one
     // is no `c::` name Kova code calls.
@@ -777,8 +777,10 @@ const CHECK_KEEP_BYTES: usize = 16384
 pub struct BodyWorkspace {
     generic_uses: List<EngineGenericUse> = List<EngineGenericUse>.new(),
     confirmed: List<EngineGenericUse> = List<EngineGenericUse>.new(),
+    default_header: ?usize = null,
     defaults: EngineDefaultState = EngineDefaultState{ .. },
     recursive: bool = false,
+    sealed: ?checked::BodyId = null,
     presence: PresenceFlow = PresenceFlow{ .. },
     variants: VariantNotes = VariantNotes{ .. },
     closures: ClosureBody = ClosureBody{ .. },
@@ -851,6 +853,7 @@ pub struct BodyWorkspace {
     view_calls: Map<u32, u32> = Map<u32, u32>.new(),
     // Each function a call names, erroneous calls included (`ErrorReach`).
     called: List<u32> = List<u32>.new(),
+    lacks: u64 = 0,
     function_values: List<u32> = List<u32>.new(),
     // How each binding holds its value, for the body's facts.
     modes: List<checked::Mode> = List<checked::Mode>.new(),
@@ -990,6 +993,7 @@ pub fn (w: BodyWorkspace).peak_resume_rows() [4]usize {
 }
 
 fn (w: mut BodyWorkspace)->reset() {
+    w.default_header = null
     w.defaults = EngineDefaultState{ .. }
     w.presence->clear()
     w.variants->clear()
@@ -1026,6 +1030,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.generic_uses->clear()
     w.confirmed->clear()
     w.called->clear()
+    w.lacks = 0
     w.function_values->clear()
     w.fold->reset()
     w.constants.read_fields->clear()
@@ -1059,6 +1064,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.receiver_method = null
     w.mem_imported = false
     w.fact_gap = null
+    w.sealed = null
     w.operator_aliases->clear()
     w.failed = null
     w.unreached = false
@@ -1113,12 +1119,12 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         }
         ast::Decl.Test => {
             let test_: ast::Test = written.value
-            if !input.fact_key.test_ || input.result != null {
+            if (
+                !input.fact_key.test_
+                || input.result != null
+                || test_.params.len() != input.params.len()
+            ) {
                 return BodyError.WrongDeclaration
-            }
-            if test_.params.len() != input.params.len() {
-                w.refused = "test parameters without a checked signature"
-                return BodyError.OutsideSlice
             }
             pending = test_.pending
             start = test_.start
@@ -1228,7 +1234,19 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     let root: checked::Block = walked
     let facts: ?checked::FactsId
     let gap: ?String = w.fact_gap
-    if erred || gap != null || w.closures.children.len() != 0 {
+    let sealed: ?checked::BodyId = w.sealed
+    let anons: checked::Run<checked::Anon>
+    if sealed != null {
+        anons = out.body(sealed).anons
+    } else {
+        anons = w.closures.publish(mut out)
+    }
+    let missing: bool = sealed == null && anons.count != 0
+    if erred || gap != null || missing {
+        facts = null
+    } else if sealed != null {
+        facts = out.body(sealed).facts
+    } else if w.recursive && input.export_facts {
         facts = null
     } else {
         if !w.recursive {
@@ -1271,26 +1289,28 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     }
     let formats: checked::Run<checked::Type> = out->add_types(w.formats)
     let gap_text: ?checked::Text
-    if !erred && (gap != null || w.closures.children.len() != 0) {
+    if !erred && (gap != null || missing) {
         gap_text = out->intern(gap ?? CLOSURE_FACT_GAP)
     } else {
         gap_text = null
     }
-    let body: checked::BodyId = out->publish(
-        checked::Body{
-            facts: facts,
-            fact_gap: gap_text,
-            locals: locals,
-            stmts: root.stmts,
-            end: root.end,
-            formats: formats,
-            anons: w.closures.publish(mut out),
-            calls_c: w.calls_c,
-            foreign_call: foreign_call,
-            erred: erred,
-        },
-    )
-    return BodyOutcome.Published{ body: body }
+    let row = checked::Body{
+        facts: facts,
+        fact_gap: gap_text,
+        locals: locals,
+        stmts: root.stmts,
+        end: root.end,
+        formats: formats,
+        anons: anons,
+        calls_c: w.calls_c,
+        foreign_call: foreign_call,
+        erred: erred,
+    }
+    if sealed != null {
+        out->publish_sealed(sealed, row)
+        return BodyOutcome.Published{ body: sealed }
+    }
+    return BodyOutcome.Published{ body: out->publish(row) }
 }
 
 // Whether `diagnostics` holds an error in `source` on a line of `span`.
@@ -1353,6 +1373,9 @@ fn (w: mut BodyWorkspace)->check_block(
 ) checked::Block!BodyError {
     try w->prepare_body(mut out, source, file.decls[decl_slot], input, mut diagnostics)
     w.body_stmts = block.stmts
+    if !input.fact_key.test_ {
+        w.default_header = decl_slot
+    }
     if w.recursive {
         return try w->recursive_block(
             mut out,
@@ -1402,11 +1425,11 @@ fn (w: mut BodyWorkspace)->prepare_body(
                 w.receiver_method = f.name.spelling
             }
             w.name_at = f.name.start
-            if w.iterator_body {
-                try w->iterator_declaration(input, f)
-            }
             if w.recursive {
                 return
+            }
+            if w.iterator_body {
+                try w->iterator_declaration(input, f)
             }
             if input.view != null && f.place == null {
                 let result: ?checked::Type = input.result

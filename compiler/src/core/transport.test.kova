@@ -1,0 +1,52 @@
+import std::testing
+import kova_selfhost::checked
+
+test "a C adapter passes the nullable pointer, not its logical home, to a transported entry" {
+    var m: checked::Module = callable_image()
+    m->add_type(
+        checked::TypeDecl{
+            name: checked::EMPTY_TEXT,
+            fields: checked::Run<checked::Field>{ .. },
+            variants: null,
+            pointee: checked::VOID,
+            primitive: true,
+            ..
+        },
+    )
+    let ty = checked::ValueType{
+        source: checked::Type.of_named(0).optional(),
+        mode: checked::Mode.ReadView,
+    }
+    var p = Plan.new()
+    p.settings.transport = true
+    p.shapes.lanes->push(Lane.Ptr)
+    let shape: u32 = p->finish_shape(0, null)
+    p.entries->push(PlanEntry{ function: 0, shape: shape, .. })
+    p.transport.homes->push(try p.transport_home(m, ty))
+    let params = Run<?TransportHome>{ start: 0, count: 1 }
+    let physical: u32 = p->transport_shape(shape, null, params)
+    p.transport.by_shape->put(
+        shape,
+        PlannedTransport{ result: null, params: params, physical: physical },
+    )
+
+    var w = BodyLowering.new()
+    w.graph->start([Lane.Ptr])
+    let ctx: Repr = try w->from_c_pointer(m, ty, entry_input(0))
+    let home: ValueId = try ctx.inbound_address()
+    let args: Run<ValueId> = w.payloads->add_values([home])
+    w.graph->effect(Op.Call{ call: w.payloads->add_call(CallRow{ args: args, .. }) })
+    w.graph->end(Term.Ret{ value: null })
+    var out = Graph.new()
+    testing::expect(w.graph.transport_homes(mut w.payloads, p, null, mut out))
+    let rows: []Inst = out.inst_rows()
+    let load: Inst = rows[rows.len() - 2]
+    testing::expect(load.op == Op.Load{ pointer: home })
+    let op: Op = rows[rows.len() - 1].op
+    match op {
+        Op.Call => {
+            testing::expect(w.payloads.values(w.payloads.call(op.call).args)[0] == load.result)
+        }
+        _ => panic("missing adapter call")
+    }
+}

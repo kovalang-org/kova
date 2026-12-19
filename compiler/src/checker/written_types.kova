@@ -148,6 +148,7 @@ pub struct Written {
     failure: ?BodyError = null,
     references: List<EngineAliasReference> = List<EngineAliasReference>.new(),
     names_c: bool = false,
+    pointee: bool = false,
     exposed: ?ForeignExposure = null,
     from: ?u32 = null,
     used: Set<u32> = Set<u32>.new(),
@@ -451,6 +452,8 @@ fn (w: mut Written)->resolve_inner(
         d += 1
     }
     let r: usize = a + d
+    let behind: bool = w.pointee
+    w.pointee = false
     let of_fn: bool = (
         starts(w.text, r, b, "fn(")
         || starts(w.text, r, b, "export fn(")
@@ -516,6 +519,7 @@ fn (w: mut Written)->resolve_inner(
             )
             return checked::ERR
         }
+        w.pointee = true
         let to: checked::Type = w->resolve(
             r + 4,
             b - 1,
@@ -566,8 +570,35 @@ fn (w: mut Written)->resolve_inner(
         if lt != null {
             t = w->generic(r, lt, b, src, scope, mut names, mut store, mut diags)
         } else {
+            if !src.in_std && w.text[r..<b] == "std::Scheduler" {
+                let at: u32 = w.part_start(src, r, b)
+                diags->add_edit(
+                    src,
+                    at,
+                    "old-scheduler",
+                    "`std::Scheduler` was replaced by concrete `std::Cpu`",
+                    "write `std::Cpu`; callers holding `io` derive `let cpu = io.cpu()` first",
+                    List<diag::Piece>.from([
+                        diag::Piece{ start: at, end: at + u32(b - r), text: "std::Cpu", .. },
+                    ]),
+                )
+                return checked::ERR
+            }
             t = w->named(r, b, [], false, src, scope, mut names, mut store, mut diags)
+            if t != checked::ERR && starts(w.text, r, b, "c::") {
+                t = w->c_named(a, r, b, t, behind && d == 0, src, mut store, mut diags)
+            }
         }
+    }
+    if !src.in_std && store.capability_of(t) == EngineCapability.Capability {
+        diags->add(
+            src,
+            w.part_start(src, r, b),
+            "sealed-capability",
+            "`std::Capability` is sealed: only `std` names it in a signature",
+            "take `cpu: std::Cpu` for compute or channel waits, or `io: std::Io` for I/O",
+        )
+        return checked::ERR
     }
     if t != checked::ERR && usize(t.depth()) + d > usize(checked::MAX_DEPTH) {
         diags->add(
@@ -583,6 +614,40 @@ fn (w: mut Written)->resolve_inner(
         t = t.optional()
     }
     return t
+}
+
+// Use the same C type checks and edits in declarations and body annotations.
+fn (w: mut Written)->c_named(
+    a: usize,
+    r: usize,
+    b: usize,
+    t: checked::Type,
+    pointed: bool,
+    src: diag::Source,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    let parsed = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+    var c: Engine = store->take_type_reader(src.clone(), own parsed, w.file, mut diags)
+    let key = EngineWkey{ start: w.start, len: w.text.len(), .. }
+    let result: checked::Type!BodyError = c->engine_written_c_named(
+        key,
+        a,
+        w.text[a..<b],
+        w.text[r..<b],
+        t,
+        pointed,
+    )
+    store.* = own c.input.types
+    diags.* = own c.diags
+    if result.error != null {
+        match result.error {
+            BodyError.PrefixDamage => store.bad_bucket = true
+            _ => return w->unported(src, w.inner_start(r), own c.refused)
+        }
+        return checked::ERR
+    }
+    return result
 }
 
 fn (w: Written).resolved_spelling(t: checked::Type, store: TypeStore) ?EngineAliasSpelling {
@@ -623,13 +688,12 @@ fn (w: mut Written)->named(
     return names->lookup_written(mut w, a, b, args, has_args, src, scope, mut store, mut diags)
 }
 
-// Unlike a body input, the declaration resolver holds the package header
-// across files. Only pass it to the C reader for a file that imports it.
 fn (names: Declared).bound_header(file: u32) ?ForeignHeader in names {
-    if names.files[usize(file)].c == null {
+    let number: ?u32 = names.files[usize(file)].c
+    if number == null || usize(number) >= names.headers.len() {
         return null
     }
-    return names.header
+    return names.headers[usize(number)]
 }
 
 // zig: declarations.zig:resolveOver.Names.lookup
@@ -687,7 +751,8 @@ pub fn (names: mut Declared)->lookup_written(
             return w->unported(src, start, "zig:c_names.zig:written")
         }
         let file: FileScope = names.files[usize(w.file)]
-        if file.c != null && (names.header == null || names.header.number != file.c) {
+        let header: ?ForeignHeader = names.bound_header(w.file)
+        if file.c != null && header == null {
             return w->unported(src, start, "zig:c_names.zig:written")
         }
         var work = BodyWorkspace.new()
@@ -695,7 +760,7 @@ pub fn (names: mut Declared)->lookup_written(
             src,
             file,
             SourceRef.File{ index: w.file },
-            names.bound_header(w.file),
+            header,
             ast::Name.span(start, start + u32(text.len())),
             w.exposed,
             mut store,
@@ -1121,6 +1186,25 @@ fn (w: mut Written)->generic(
                 "a type argument can't be `${arg}`: `${cap}` is a capability, which only a parameter or a local holds",
                 capability_pass_fix(cap),
             )
+            continue
+        }
+        let ii: ?u32 = store.iface_in(t)
+        if ii != null {
+            ok = false
+            let iface: String = store.row(ii).spelled_in(src, names.module_units())
+            let bound: String
+            if iface == "std::Format" {
+                bound = "of any type"
+            } else {
+                bound = "constrained by it"
+            }
+            diags->add(
+                src,
+                w.part_start(src, arg_start, end),
+                "interface-place",
+                "a type argument can't be ${diag::an(arg)}: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
+                "give the type that implements `${iface}`, or a type parameter ${bound}, as `W` in `${any_of(iface)}`",
+            )
         } else if base.is_union() {
             ok = false
             let e: String = store.type_name(base.union_error())
@@ -1211,16 +1295,24 @@ pub fn (n: mut Declared)->apply_args(
     return result
 }
 
-// A mode checks the parameter just resolved, before the next one. Once
-// the whole list has resolved, check the order and number of capabilities.
-fn (w: mut Written)->check_parameters(
+enum FunctionCheck {
+    Parameter {
+        mode: ParamMode,
+    },
+    Capabilities,
+    Result {
+        type: checked::Type,
+    },
+}
+
+fn (w: mut Written)->check_function_part(
     c: mut Engine,
     a: usize,
     b: usize,
     close: usize,
     written: [][2]usize,
     args: []checked::Type,
-    mode: ?ParamMode,
+    part: FunctionCheck,
     src: diag::Source,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
@@ -1232,11 +1324,23 @@ fn (w: mut Written)->check_parameters(
     let key = EngineWkey{ start: w.start, len: w.text.len(), .. }
     let text: String = w.text[a..<b]
     let result: bool!BodyError
-    if mode != null {
-        let last: usize = args.len() - 1
-        result = c->engine_written_func_inner(key, text, written[last], mode, args[last])
-    } else {
-        result = c->engine_written_func_scoped(key, text, close - a, written, args)
+    match part {
+        FunctionCheck.Parameter => {
+            let last: usize = args.len() - 1
+            result = c->engine_written_func_inner(key, text, written[last], part.mode, args[last])
+        }
+        FunctionCheck.Capabilities => {
+            result = c->engine_written_func_scoped(key, text, close - a, written, args)
+        }
+        FunctionCheck.Result => {
+            result = c->engine_written_func_inner(
+                key,
+                text,
+                [close + 2 - a, b - a],
+                null,
+                part.type,
+            )
+        }
     }
     mem::swap(mut c.diags, mut diags)
     mem::swap(mut c.input.types, mut store)
@@ -1328,14 +1432,14 @@ pub fn (names: mut Declared)->function_type(
         }
         if names.arguments.len() != 0 {
             if (
-                !w->check_parameters(
+                !w->check_function_part(
                     mut names.arguments[0],
                     a,
                     b,
                     close,
                     written,
                     args,
-                    mode,
+                    FunctionCheck.Parameter{ mode: mode },
                     src,
                     mut store,
                     mut diags,
@@ -1363,14 +1467,14 @@ pub fn (names: mut Declared)->function_type(
         }
     }
     if ok && names.arguments.len() != 0 {
-        ok = w->check_parameters(
+        ok = w->check_function_part(
             mut names.arguments[0],
             a,
             b,
             close,
             written,
             args,
-            null,
+            FunctionCheck.Capabilities,
             src,
             mut store,
             mut diags,
@@ -1409,24 +1513,43 @@ pub fn (names: mut Declared)->function_type(
                 mut store,
                 mut diags,
             )
-            let cap: ?String = store.written_capability(r, src)
-            let of: ?checked::Type = store.slice_in(r)
-            if r == checked::ERR {
-                ok = false
-            } else if cap != null {
-                ok = false
-                capability_place(src, at, store.type_name(r), cap, TypeAt.Ret, mut diags)
-            } else if of != null {
-                // No function could be given for it: one that returns a slice
-                // names the parameter it lies in, and a function type names none.
-                ok = false
-                diags->add(
-                    src,
-                    at,
-                    "slice-return",
-                    "a function type can't return a slice, `${w.text[ret_start..<b]}`: a function returns one only inside a parameter that `in` names, and a function type names no parameters",
-                    store.slice_return_owner(r, of),
-                )
+            if names.arguments.len() != 0 {
+                if (
+                    !w->check_function_part(
+                        mut names.arguments[0],
+                        a,
+                        b,
+                        close,
+                        written,
+                        args,
+                        FunctionCheck.Result{ type: r },
+                        src,
+                        mut store,
+                        mut diags,
+                    )
+                ) {
+                    ok = false
+                }
+            } else {
+                let cap: ?String = store.written_capability(r, src)
+                let of: ?checked::Type = store.slice_in(r)
+                if r == checked::ERR {
+                    ok = false
+                } else if cap != null {
+                    ok = false
+                    capability_place(src, at, store.type_name(r), cap, TypeAt.Ret, mut diags)
+                } else if of != null {
+                    // No function could be given for it: one that returns a slice
+                    // names the parameter it lies in, and a function type names none.
+                    ok = false
+                    diags->add(
+                        src,
+                        at,
+                        "slice-return",
+                        "a function type can't return a slice, `${w.text[ret_start..<b]}`: a function returns one only inside a parameter that `in` names, and a function type names no parameters",
+                        store.slice_return_owner(r, of),
+                    )
+                }
             }
             args->push(r)
         }
@@ -2067,7 +2190,8 @@ fn (w: mut Written)->result(
     }
     if !store.is_error(e) {
         let whole: String = w.text[a..<b]
-        let e_name: String = store.type_name(e)
+        let units: List<Unit> = names.module_units()
+        let e_name: String = field_type_name(e, src, units, store)
         let e_start: u32 = w.part_start(src, err[0], err[1])
         let e_index: ?u32 = e.named_index()
         if value[1] == value[0] && (e_index == null || store.row(e_index).iface == null) {
@@ -2076,7 +2200,7 @@ fn (w: mut Written)->result(
             let declare: String
             if e_index != null && !store.row(e_index).src.in_std() {
                 let h: TypeRow = store.row(e_index)
-                let own_name: String = h.declared_name ?? h.name
+                let own_name: String = h.own_name()
                 declare = "; or, if `${e_name}` is the error, declare it one: `${h.decl_keyword()} ${own_name} implements std::Error {`"
             } else {
                 declare = ""
@@ -2089,22 +2213,29 @@ fn (w: mut Written)->result(
                 "write `${e_name}!E`, with `E` the error type the function fails with${declare}",
             )
         } else if store.is_error(v) {
+            let fixed: String = result_spelling(e, e_name, field_type_name(v, src, units, store))
             diags->add(
                 src,
                 at,
                 "error-order",
                 "`${whole}` has the error type first: the value comes before `!`, and the error type after it",
-                "write `${store.type_name(e)}!${store.type_name(v)}`",
+                "write `${fixed}`",
             )
         } else if e_index != null {
             let i: u32 = e_index
             let h: TypeRow = store.row(i)
             if h.iface != null {
+                let message: String
+                if h.src.in_std() && h.name == "std::Error" {
+                    message = "`std::Error` is the interface every error type implements, not an error type: the right of `!` is one error type, and there is no catch-all error type"
+                } else {
+                    message = "`${e_name}` is an interface, not an error type, so it can't be on the right of `!`"
+                }
                 diags->add(
                     src,
                     e_start,
                     "error-type",
-                    "`${e_name}` is an interface, not an error type, so it can't be on the right of `!`",
+                    own message,
                     "put the error type the function fails with after `!`, an enum or a struct that declares `implements std::Error`, as in `enum ParseError implements std::Error { … }`; in a generic function, a type parameter it constrains, as `E` with `<E: std::Error>`",
                 )
             } else {
@@ -2113,9 +2244,22 @@ fn (w: mut Written)->result(
                     e_start,
                     "error-type",
                     "`${e_name}` is not an error type, so it can't be on the right of `!`",
-                    "declare it an error type, `${h.decl_keyword()} ${e_name} implements std::Error {`, or put an error type after `!`",
+                    "declare it an error type, `${h.decl_keyword()} ${h.own_name()} implements std::Error {`, or put an error type after `!`",
                 )
             }
+        } else if e.is_optional() && store.is_error(e.base()) {
+            let fixed: String = result_spelling(
+                v,
+                field_type_name(v, src, units, store),
+                field_type_name(e.base(), src, units, store),
+            )
+            diags->add(
+                src,
+                e_start,
+                "error-type",
+                "`${e_name}` is an optional, not an error type, so it can't be on the right of `!`: where there is an error, it is never null",
+                "write `${fixed}`",
+            )
         } else {
             diags->add(
                 src,
@@ -2132,7 +2276,7 @@ fn (w: mut Written)->result(
             src,
             at,
             "error-type",
-            "`${store.type_name(v)}` is an error type, so it can't be the value before `!`",
+            "`${field_type_name(v, src, names.module_units(), store)}` is an error type, so it can't be the value before `!`",
             "a function that fails with one error or another returns one error type that holds both: an enum with a variant for each",
         )
         return checked::ERR
@@ -2142,7 +2286,7 @@ fn (w: mut Written)->result(
             src,
             at,
             "nested-error",
-            "the value before `!` can't be ${diag::an(store.type_name(v))} itself",
+            "the value before `!` can't be ${diag::an(field_type_name(v, src, names.module_units(), store))} itself",
             "give one error type after `!`, with a variant for each kind of error",
         )
         return checked::ERR
@@ -2273,6 +2417,7 @@ fn (w: mut Written)->export_fn(
 // result. Keep the ABI decisions beside it in the C record journal, not in
 // the imported header's signature number space.
 struct Callback {
+    id: checked::ExportFnId,
     func: checked::Type,
     kinds: List<checked::ExportKind>,
     ret_kind: checked::ExportRet,
@@ -2365,6 +2510,7 @@ fn (s: mut TypeStore)->written_callback(
             record: null,
             pointer_shown: own shown,
             callback: Callback{
+                id: s->append_callback(i),
                 func: f,
                 kinds: own kinds,
                 ret_kind: ret,

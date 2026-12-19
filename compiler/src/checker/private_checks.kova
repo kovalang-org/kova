@@ -1,0 +1,132 @@
+//! A private check can vanish at specialization, including its local reads.
+//! Decide before resolving the call so an erased check never demands a body.
+
+import std
+import std::mem
+import kova_selfhost::checked
+
+enum PrivateCheck implements std::Equality {
+    Heap,
+    Reader,
+}
+
+// Project the installed signature onto the same recipe selector as planning.
+// zig: checked.zig:HeapCheck.of
+fn heap_check_of(in_std: bool, file: String, name: String) ?checked::HeapCheck {
+    return checked::HeapCheck.of(in_std, file, name)
+}
+
+// zig: generics.zig:privateCheck
+fn (c: mut Engine)->private_check(sig: SignatureRow) ?PrivateCheck!BodyError {
+    let src: SourceRef = sig.callee.access.src
+    let in_std: bool = c.engine_source_in_std(src)
+    let file: String = try c->engine_source_file(src)
+    if heap_check_of(in_std, file, sig.callee.short) != null {
+        return PrivateCheck.Heap
+    }
+    if in_std && file == "std/streams.kova" && sig.callee.short == "check_read_time" {
+        return PrivateCheck.Reader
+    }
+    return null
+}
+
+// zig: generics.zig:Mono.buffersHttpBody
+fn (c: mut Engine)->buffers_http_body(source: checked::Type) bool!BodyError {
+    var t: checked::Type = source
+    for {
+        let i: ?u32 = t.named_index()
+        if i == null {
+            return false
+        }
+        let decl: u32 = (try c->engine_info_at(i)).decl(i)
+        let d: TypeRow = try c->engine_info_at(decl)
+        if !c.engine_source_in_std(d.src) {
+            return false
+        }
+        if d.name == "http::Body" {
+            return true
+        }
+        if d.name != "std::BufferedReader" || (try c->engine_info_at(i)).args.len() != 1 {
+            return false
+        }
+        t = (try c->engine_info_at(i)).args[0]
+    }
+}
+
+// The image copy runs without a resolution observer. Its demand walk holds types.
+// zig: generics.zig:Mono.ty
+fn (c: mut Engine)->instance_type(
+    t: checked::Type,
+    params: []checked::Type,
+    args: []checked::Type,
+) checked::Type!BodyError {
+    let mark: checked::BodyMark = c.out->mark()
+    let from: checked::Run<checked::Type> = c.out->add_types(params)
+    let to: checked::Run<checked::Type> = c.out->add_types(args)
+    let result: checked::Type!BodyError = c->engine_types_subst(t, from, to)
+    c.out->rollback(mark)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+// zig: generics.zig:Mono.omitCall
+fn (c: mut Engine)->omit_call(
+    b: checked::Bodies,
+    params: []checked::Type,
+    args: []checked::Type,
+    call: checked::Call,
+) bool!BodyError {
+    if call.through != null || call.type_args.count != 1 {
+        return false
+    }
+    let sig: SignatureRow = try c->engine_signature_row(c.signature_scan_key(call.func))
+    let check: ?PrivateCheck = try c->private_check(sig)
+    if check == null || (check == PrivateCheck.Heap && call.args.count != 1) {
+        return false
+    }
+    for id in b.item_run(call.args) {
+        match b.expr(id).kind {
+            checked::ExprKind.Local => {}
+            _ => return false
+        }
+    }
+    let t: checked::Type = try c->instance_type(b.type_run(call.type_args)[0], params, args)
+    match check {
+        PrivateCheck.Heap => return !t.is_float()
+        PrivateCheck.Reader => return !try c->buffers_http_body(t)
+    }
+}
+
+// zig: instances.zig:Specialize.omitStmt
+fn (r: mut DefaultReplay)->omit_stmt(
+    b: checked::Bodies,
+    types: mut TypeStore,
+    params: []checked::Type,
+    args: []checked::Type,
+    site: DirectSite,
+) ?checked::StmtId!BodyError {
+    match site {
+        DirectSite.Statement => {
+            let stmt: checked::Stmt = b.stmt(site.id)
+            match stmt {
+                checked::Stmt.Call => {
+                    let c: mut Engine = mut r.checker[0]
+                    mem::swap(mut c.input.types, mut types)
+                    let skip: bool!BodyError = c->omit_call(b, params, args, stmt.call)
+                    mem::swap(mut c.input.types, mut types)
+                    if skip.error != null {
+                        return skip.error
+                    }
+                    if skip {
+                        return site.id
+                    }
+                }
+                _ => {}
+            }
+        }
+        DirectSite.Expression => {}
+    }
+    return null
+}

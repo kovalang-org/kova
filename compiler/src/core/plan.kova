@@ -39,6 +39,8 @@ pub struct PlanSettings {
     pub loop_text: bool = false,
     // The program links its C with the system linker: exports get C entries.
     pub system_link: bool = false,
+    // Public exports are the roots. No startup or test wrapper.
+    pub library: bool = false,
     // A warm build passes the bodies' replayed summaries, whose calls and
     // recipes stand for a scan of the body.
     pub summaries: bool = false,
@@ -52,6 +54,9 @@ pub struct PlanEntry {
     pub function: u32,
     // Its prototype in `Plan.shapes`; null where it has none.
     pub shape: ?u32 = null,
+    // Only entries shaped from a checked signature inherit its code parameters.
+    // A generated handoff runner names the same function but takes a record.
+    code_signature: ?checked::FactsId = null,
     pub heap: ?HeapCheck = null,
     // The result comes back through a home the caller passes.
     pub result_home: bool = false,
@@ -230,7 +235,7 @@ pub struct PlanGap {
 // What this port does not plan yet, so it can say which image it left
 // alone and why.
 pub enum PlanForm implements std::Equality {
-    // A library or a build with other roots.
+    // A build without admitted roots.
     ImageKind,
     TestCapability,
     Callee,
@@ -405,17 +410,7 @@ pub fn (p: mut Plan)->program_with_c(
     settings: PlanSettings,
     tables: []c_table::Table,
 ) !PlanFault {
-    p->reset(m, settings)
-    if settings.summaries {
-        return PlanFault.Unported{ form: PlanForm.Summaries, function: null }
-    }
-    let image: ?checked::Image = m.image
-    if image == null {
-        return PlanFault.BadImage{ function: null }
-    }
-    for thunk in m.thunk_run(image.thunks) {
-        p.closures.thunks->add(NamedTarget{ function: thunk.func, source: thunk.type.word() })
-    }
+    let image: checked::Image = try p->begin_scan(m, settings)
     let main: ?u32 = image.main
     if main == null {
         return PlanFault.Unported{ form: PlanForm.ImageKind, function: null }
@@ -442,6 +437,46 @@ pub fn (p: mut Plan)->program_with_c(
     try p->check_c_entries(m)
     p->plan_visits()
     try p->plan_c_handoff(m, p.handoff_eligible(m))
+}
+
+fn (p: mut Plan)->begin_scan(m: checked::Module, settings: PlanSettings) checked::Image!PlanFault {
+    p->reset(m, settings)
+    if settings.summaries {
+        return PlanFault.Unported{ form: PlanForm.Summaries, function: null }
+    }
+    let image: ?checked::Image = m.image
+    if image == null {
+        return PlanFault.BadImage{ function: null }
+    }
+    for thunk in m.thunk_run(image.thunks) {
+        p.closures.thunks->add(NamedTarget{ function: thunk.func, source: thunk.type.word() })
+    }
+    return image
+}
+
+// zig: core/plan.zig:scanLibrary
+pub fn (p: mut Plan)->scan_library(
+    m: checked::Module,
+    settings: PlanSettings,
+    tables: []c_table::Table,
+) !PlanFault {
+    let image: checked::Image = try p->begin_scan(m, settings)
+    for i, f in m.function_rows() {
+        let exported: ?checked::Export = f.exported
+        if !f.in_std && f.reached && exported != null && exported.header {
+            p.roots->push(image.prefix_functions + u32(i))
+        }
+    }
+    if !p.settings.system_link || p.roots.len() == 0 {
+        return PlanFault.Unported{ form: PlanForm.ImageKind, function: null }
+    }
+    for i in 0..<p.roots.len() {
+        p->add_export(p.roots[i])
+    }
+    try p->c_declarations(m, tables)
+    try p->discover(m)
+    try p->check_c_entries(m)
+    p->plan_visits()
 }
 
 // Startup shows and cleans up an error `main` returns beside nothing or a
@@ -777,6 +812,8 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
     let ret: checked::Type = f.ret ?? checked::VOID
     if !try p->declared_entry(m, e, facts, template, ret, p.settings.transport) {
         p->gap_entry(slot, GapReason.EntrySignature)
+    } else {
+        p.entries[usize(e)].code_signature = at
     }
     if f.reader_read != null && !try p.reader_shape(m, facts, template.signature, ret) {
         p->gap_entry(slot, GapReason.ReaderSignature)
@@ -837,11 +874,7 @@ fn (p: Plan).reader_shape(
 
 // A std heap NaN check, whose body is a recipe.
 fn heap_check(m: checked::Module, f: checked::Function) bool {
-    if !f.in_std || m.text(f.file) != "std/heap.kova".bytes() {
-        return false
-    }
-    let name: []u8 = m.text(f.name)
-    return name == "check_nan_item".bytes() || name == "check_nan_items".bytes()
+    return checked::HeapCheck.of(f.in_std, m.text(f.file), m.text(f.name)) != null
 }
 
 // A std body the compiler writes: one `panic` saying so.
@@ -1086,10 +1119,7 @@ enum Niche implements std::Equality {
 // wrapper (`?`, `!`, a place) recurses once; named homes use the image's
 // realised core extents.
 fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayout!PlanFault {
-    var mode: checked::Mode = ty.mode
-    if mode == checked::Mode.WritePlaceSuccess && !ty.source.is_union() {
-        mode = checked::Mode.WritePlace
-    }
+    let mode: checked::Mode = ty.canonical().mode
     let source: checked::Type = ty.source
     if mode == checked::Mode.ReadPlace || mode == checked::Mode.WritePlace {
         return try p.stored_address(m, source)
@@ -1259,10 +1289,7 @@ fn string_view(ty: checked::ValueType) bool {
 
 // How absence is stored in an optional of `payload`.
 fn (p: Plan).niche(m: checked::Module, payload: checked::ValueType) Niche!PlanFault {
-    var mode: checked::Mode = payload.mode
-    if mode == checked::Mode.WritePlaceSuccess && !payload.source.is_union() {
-        mode = checked::Mode.WritePlace
-    }
+    let mode: checked::Mode = payload.canonical().mode
     let source: checked::Type = payload.source
     match mode {
         checked::Mode.ReadPlace, checked::Mode.WritePlace, checked::Mode.GroupHandle => {

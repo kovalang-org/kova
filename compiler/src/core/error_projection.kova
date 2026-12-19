@@ -4,6 +4,8 @@
 
 import kova_selfhost::checked
 
+// A view mode on the result describes its success, not its owned error.
+// zig: translate.zig:Translate.errorOf
 fn (w: mut BodyLowering)->take_result_error(
     m: checked::Module,
     body: Lowered,
@@ -16,7 +18,7 @@ fn (w: mut BodyLowering)->take_result_error(
     let input: checked::ValueRow = try value_of(m.bodies, body, operand)
     let output: checked::ValueRow = try value_of(m.bodies, body, site)
     let base: ?ValueId = result.address()
-    if base == null || !input.source.is_union() || (take && input.mode != checked::Mode.Value) {
+    if base == null || !input.source.is_union() {
         return Form.ResultHome.unsupported()
     }
     let ty = checked::ValueType{ source: output.source, mode: output.mode }
@@ -30,17 +32,10 @@ fn (w: mut BodyLowering)->take_result_error(
         return Form.Layout.unsupported()
     }
     let home: ValueId = try w->error_home(m, body, plan, input, base, ty, layout)
-    let tag: ValueId
-    if take {
-        tag = w->item_address(base, carrier.extent().tag_offset())
-    } else {
-        // A read through a view finds the tag in the viewed result.
-        let carried = checked::ValueType{ source: input.source, mode: input.mode }
-        let at: ValueId!PlanFault = w.graph->sum_tag(w.types.plan, m, carried, base)
-        if at.error != null {
-            return LowerFault.BadPlan
-        }
-        tag = at
+    let carried = checked::ValueType{ source: input.source, mode: input.mode }
+    let tag: ValueId!PlanFault = w.graph->sum_tag(w.types.plan, m, carried, base)
+    if tag.error != null {
+        return LowerFault.BadPlan
     }
     let failed: ValueId = w->read(Lane.Bool, tag)
     let present: BlockId = w.graph->block([])
@@ -53,7 +48,7 @@ fn (w: mut BodyLowering)->take_result_error(
     let at: ValueId = try w->stored_arm_address(m, plan, error, base, true)
     let value: Repr = try w->read_stored(m, plan, payload, error, at)
     let some: Repr = try w->optional_some(m, plan, ty, value)
-    try w->install(m, ty, layout, home, some)
+    try w->install(m, plan, ty, layout, home, some)
     try w->actions(m, body, site, checked::PointRole.Present, plan, null)
     w->jump_if_open(done)
     w.graph->begin(discard)
@@ -72,7 +67,7 @@ fn (w: mut BodyLowering)->take_result_error(
     } else {
         try w->actions(m, body, site, checked::PointRole.Absent, plan, null)
     }
-    try w->install(m, ty, layout, home, Repr.Absent)
+    try w->install(m, plan, ty, layout, home, Repr.Absent)
     w->jump_if_open(done)
     w.graph->begin(done)
     return try w->snapshot(m, plan, ty, layout, home, false)
@@ -117,7 +112,7 @@ fn (w: mut BodyLowering)->error_view_start(
             return LowerFault.BadFacts
         }
         view.local = i
-        view.whole = w.holds_place(i)
+        view.whole = try w.holds_place(m, i)
     } else if rows.temporary_home(body.facts, view.operand) == null {
         return LowerFault.BadPlan
     }
@@ -171,71 +166,53 @@ fn (w: mut BodyLowering)->error_view(
     return Repr.Place{ address: ValueId{ index: w.graph.basic(done).params.start } }
 }
 
-// Whether the payload read at `site` of its wrapper `child` reads the wrapper
-// in its own storage (Zig's `narrowedResultPlace`): a narrowed payload of a
-// tagged wrapper wider than inline bytes whose base is read in place. Null
-// where that read's route is not ported here.
+// zig: values.zig:narrowedResultPlace
 fn (w: mut BodyLowering)->narrowed_result_place(
     m: checked::Module,
     body: Lowered,
     plan: BodyPlan,
     site: checked::OccId,
-    child: checked::ValueRow,
-) ?bool!LowerFault {
-    if !plan.narrow_result_place {
-        return false
-    }
-    let rows: checked::FactRows = m.bodies.fact_rows()
+) bool!LowerFault {
     let fact: checked::ValueRow = try value_of(m.bodies, body, site)
-    if fact.backing != checked::Backing.Place || child.backing != checked::Backing.Place {
+    if fact.backing != checked::Backing.Place {
         return false
     }
-    let place: checked::Place = rows.place(body.facts, fact.place)
+    let place: checked::Place = m.bodies.fact_rows().place(body.facts, fact.place)
     match place {
         checked::Place.Projected => {
             let p: checked::Projection = place.projection
-            let result: ?checked::OccId = p.result
-            if result == null || result != site {
+            if p.result != site {
                 return false
             }
-            let step: checked::Step = p.step
-            match step {
-                checked::Step.Payload => {}
-                _ => return false
-            }
-            let from: checked::ProjectionBase = p.base
-            match from {
-                checked::ProjectionBase.Place => {
-                    if from.place != child.place {
-                        return false
-                    }
-                }
+            match p.step {
+                checked::Step.Payload => return try w->narrowed_result_base(m, body, plan, site, p)
                 _ => return false
             }
         }
         _ => return false
     }
-    if !try w->wide_tagged(m, plan, child.source) {
-        return false
-    }
-    // The base is read in place (Zig's `placeRead` on the scalar route).
-    let id = checked::OccId{ index: site.index + 1 }
-    if rows.temporary_home(body.facts, id) != null {
-        return false
-    }
-    let layout: ?Layout = w->value_layout(m, plan, child.source, child.mode)
-    if layout == null {
-        return null
-    }
-    match layout {
-        Layout.Address => return true
-        _ => {}
-    }
-    let base: checked::Place = rows.place(body.facts, child.place)
-    match base {
-        checked::Place.Binding => return w.holds_place(base.binding.index)
-        checked::Place.Selection => return w.holds_place(base.binding.index)
-        _ => return null
+}
+
+// zig: values.zig:narrowedResultBase
+fn (w: mut BodyLowering)->narrowed_result_base(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    projection: checked::Projection,
+) bool!LowerFault {
+    let child = checked::OccId{ index: site.index + 1 }
+    let base: checked::ValueRow = try value_of(m.bodies, body, child)
+    match projection.base {
+        checked::ProjectionBase.Place => {
+            return (
+                base.backing == checked::Backing.Place
+                && projection.base.place == base.place
+                && try w->wide_tagged(m, plan, base.source)
+                && try w->place_read(m, body, plan, child)
+            )
+        }
+        _ => return false
     }
 }
 
@@ -265,45 +242,4 @@ fn (w: mut BodyLowering)->wide_tagged(
         Layout.Object => return layout.extent.size > INLINE_BYTES
         _ => return false
     }
-}
-
-// The success payload of a narrowed result: its ok arm, read in the
-// result's storage as the arm it holds (Zig `projectInto`). A place holds
-// the result's value; a read view of it holds a view arm, whose address the
-// payload follows.
-fn (w: mut BodyLowering)->result_payload(
-    m: checked::Module,
-    body: Lowered,
-    plan: BodyPlan,
-    site: checked::OccId,
-    place: bool,
-    value: Repr,
-) Repr!LowerFault {
-    let fact: checked::ValueRow = try value_of(m.bodies, body, site)
-    let child: checked::ValueRow = try value_of(
-        m.bodies,
-        body,
-        checked::OccId{ index: site.index + 1 },
-    )
-    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-    var arm = checked::ValueType{ source: fact.source, mode: child.mode }
-    match value {
-        Repr.Place => arm.mode = checked::Mode.Value
-        _ => {}
-    }
-    let base: ?ValueId = value.address()
-    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    let held: ?Layout = w->value_layout(m, plan, arm.source, arm.mode)
-    if base == null || layout == null || held == null {
-        return Form.Layout.unsupported()
-    }
-    var projected: ValueId = base
-    match held {
-        Layout.Object => projected = w->result_arm_address(base, false)
-        _ => {}
-    }
-    if held.is_address() {
-        return try w->read_stored(m, plan, ty, arm, projected)
-    }
-    return try w->project_optional(m, plan, ty, layout, projected, place)
 }

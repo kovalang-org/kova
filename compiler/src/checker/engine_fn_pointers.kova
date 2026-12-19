@@ -107,6 +107,7 @@ fn (c: mut Engine)->engine_fn_pointers_written(
         record: null,
         pointer_shown: own shown,
         callback: Callback{
+            id: c.input.types->append_callback(i),
             func: f,
             kinds: own kinds,
             ret_kind: ret,
@@ -890,7 +891,7 @@ pub fn (c: mut Engine)->engine_entry_of(i: u32, want: checked::Type) String!Body
     if want.is_optional() {
         t = want.item()
     }
-    for x in c.fn_entries {
+    for x in c.input.types.fn_entries {
         match x.target {
             EngineFnEntryTarget.Kova => {
                 if x.target.func == i && x.type == t {
@@ -914,7 +915,7 @@ pub fn (c: mut Engine)->engine_entry_of(i: u32, want: checked::Type) String!Body
     }
     let ty: String = try c->engine_adapter_type_name(type_slot)
     let symbol: String = c_table::SymbolRole.CallbackEntry.internal_symbol([module, short, ty])
-    c.fn_entries->push(
+    c.input.types.fn_entries->push(
         EngineFnEntry{
             target: EngineFnEntryTarget.Kova{ func: i },
             type: t,
@@ -936,7 +937,7 @@ pub fn (c: mut Engine)->engine_imported_entry(
     if want.is_optional() {
         t = want.item()
     }
-    for x in c.fn_entries {
+    for x in c.input.types.fn_entries {
         let imported: String
         match x.target {
             EngineFnEntryTarget.Imported => imported = x.target.name
@@ -960,7 +961,9 @@ pub fn (c: mut Engine)->engine_imported_entry(
         let bridge: String = try c->engine_pointer_bridge(ft, native)
         target = EngineFnEntryTarget.Imported{ name: name.clone(), bridge: own bridge }
     }
-    c.fn_entries->push(EngineFnEntry{ target: own target, type: t, symbol: symbol.clone() })
+    c.input.types.fn_entries->push(
+        EngineFnEntry{ target: own target, type: t, symbol: symbol.clone() },
+    )
     return symbol
 }
 
@@ -1161,8 +1164,46 @@ fn (c: mut Engine)->engine_adapter_suffix_inner(t: checked::Type) String!BodyErr
 }
 
 // zig: fn_pointers.zig:entries
-pub fn (c: mut Engine)->engine_entries(_: TypeStore) checked::Run<checked::FnEntry>!BodyError {
-    return c->unported("zig:fn_pointers.zig:entries")
+pub fn (c: mut Engine)->engine_entries(
+    m: mut checked::Module,
+) checked::Run<checked::FnEntry>!BodyError {
+    var rows = List<checked::FnEntry>.new()
+    for i in 0..<c.input.types.fn_entries.len() {
+        let t: checked::Type = c.input.types.fn_entries[i].type
+        let record: ?checked::Type = try c->engine_ours(t)
+        if record == null {
+            panic("adapter without an export signature")
+        }
+        let layout: ?ForeignLayout = c.input.types.record_layout(record)
+        if layout == null || layout.callback == null {
+            panic("missing export callback")
+        }
+        let x: EngineFnEntry = c.input.types.fn_entries[i]
+        let target: checked::FnEntryTarget
+        match x.target {
+            EngineFnEntryTarget.Kova => target = checked::FnEntryTarget.Kova{ func: x.target.func }
+            EngineFnEntryTarget.Imported => {
+                target = checked::FnEntryTarget.Imported{
+                    name: m->intern(x.target.name),
+                    bridge: m->intern(x.target.bridge),
+                }
+            }
+            EngineFnEntryTarget.ExternAlias => {
+                target = checked::FnEntryTarget.ExternAlias{
+                    name: m->intern(x.target.name),
+                    symbol: m->intern(x.target.symbol),
+                }
+            }
+        }
+        rows->push(
+            checked::FnEntry{
+                target: target,
+                symbol: m->intern(x.symbol),
+                type: layout.callback.id,
+            },
+        )
+    }
+    return m->add_fn_entries(rows)
 }
 
 // zig: fn_pointers.zig:call
@@ -1271,14 +1312,142 @@ pub fn (c: Engine).engine_fn_pointers_args_text(rest: ast::Run<ast::ExprRef>) St
 
 // zig: fn_pointers.zig:callOurs
 pub fn (c: mut Engine)->engine_call_ours(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: checked::Type,
-    _: String,
-    _: String,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    fv: checked::ExprId,
+    record: checked::Type,
+    x: String,
+    shown: String,
+    rest: ast::Run<ast::ExprRef>,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:fn_pointers.zig:callOurs")
+    let at: u32 = c.file.arena.expr(e).start
+    let ft: EngineTypesFuncOf = c.engine_export_shape(record)
+    let row: TypeRow = c.input.types.row(ft.index)
+    let shape: FuncShape = row.shape().clone()
+    for mode in shape.modes {
+        if mode == ParamMode.Own {
+            try c->engine_args_alone(rest)
+            c->engine_report(
+                at,
+                "not-built",
+                "`${x}` is `${shown}`, which takes a value with `own`, and calling one is not in the first version: C would free what it is given",
+                "pass it to the C function that calls it",
+            )
+            return c->engine_err_expr()
+        }
+    }
+    let layout: ?ForeignLayout = c.input.types.record_layout(record)
+    if layout == null || layout.callback == null {
+        panic("missing export callback")
+    }
+    if layout.callback.ret_kind != checked::ExportRet.Value {
+        try c->engine_args_alone(rest)
+        c->engine_report(
+            at,
+            "not-built",
+            "`${x}` is `${shown}`, which returns a handle, and calling one is not in the first version",
+            "pass it to the C function that calls it",
+        )
+        return c->engine_err_expr()
+    }
+    if rest.len() != ft.count {
+        try c->engine_args_alone(rest)
+        var example = ""
+        for mode in shape.modes {
+            if mode == ParamMode.Mut {
+                example->append(", mut …")
+            } else {
+                example->append(", …")
+            }
+        }
+        let suffix: String
+        if ft.count == 1 {
+            suffix = ""
+        } else {
+            suffix = "s"
+        }
+        c->engine_report(
+            at,
+            "argument-count",
+            "`${x}` is `${shown}`, which takes ${ft.count} value${suffix}, and is given ${rest.len()}",
+            "write `ptr::call(${x}${example})`",
+        )
+        return c->engine_err_expr()
+    }
+    let id: checked::ExportFnId = layout.callback.id
+    let kinds: List<checked::ExportKind> = layout.callback.kinds.clone()
+    let params: List<checked::Type> = row.args.clone()
+    let fty: checked::Type = try c->engine_types_function(own shape, params)
+    let projected: Callee = c.engine_function_signature(x, ft)
+    let sig = EngineSignature.ProjectedFunction{
+        projection: u32(c.rows.function_signatures.len()),
+        type: fty,
+    }
+    c.rows.function_signatures->push(own projected)
+    let before: usize = c.rows.in_place.len()
+    for i, kind in kinds {
+        if kind == checked::ExportKind.Raw {
+            let a: ast::ExprRef = c.file.arena.operands.get(rest)[i]
+            c.rows.in_place->push(parser::strip_parens(a, c.file.arena))
+        }
+    }
+    let original: checked::ExprKind = c.out.expr(fv).kind
+    let value: checked::ExprId = c->engine_new(fty, original)
+    let got: ?checked::Call!BodyError = c->engine_check_args_of(
+        sig,
+        EngineCallee.Value{ expr: value },
+        e,
+        null,
+        null,
+        rest,
+        checked::Run<?checked::Type>{ .. },
+    )
+    c.rows.in_place->keep_first(before)
+    if got.error != null {
+        return got.error
+    }
+    if got == null {
+        return c->engine_err_expr()
+    }
+    var out = List<checked::ForeignArg>.new()
+    for n, kind in kinds {
+        let v: checked::ExprId = c.out.item_run(got.args)[n]
+        match kind {
+            checked::ExportKind.Value, checked::ExportKind.Pointer => {
+                out->push(checked::ForeignArg.Value{ value: v })
+            }
+            checked::ExportKind.String, checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
+                out->push(
+                    checked::ForeignArg.Counted{
+                        value: v,
+                        by_ref: kind == checked::ExportKind.MutSlice,
+                    },
+                )
+            }
+            checked::ExportKind.Handle => {
+                if c.input.types.row(ft.index).shape().modes[n] == ParamMode.Borrow {
+                    out->push(checked::ForeignArg.Context{ value: v })
+                } else {
+                    out->push(checked::ForeignArg.Value{ value: v })
+                }
+            }
+            checked::ExportKind.Raw => {
+                let a: ast::ExprRef = c.file.arena.operands.get(rest)[n]
+                let ty: String = try c->engine_tn(params[n])
+                let source: String = c.engine_source(parser::strip_parens(a, c.file.arena))
+                let how = "`${x}` takes `${ty}` for its ${engine_ordinal(n)} value, a C pointer with no `const`: C may change what `${source}` points to"
+                if !try c->engine_changes(a, v, how) {
+                    return c->engine_err_expr()
+                }
+                out->push(checked::ForeignArg.Pointer{ value: v })
+            }
+        }
+    }
+    let args: checked::Run<checked::ForeignArg> = c.out->add_foreign_args(out)
+    let target = checked::PointerTarget.ExportFn{ type: id }
+    return c->engine_new(
+        ft.ret ?? checked::VOID,
+        checked::ExprKind.PointerCall{ through: fv, target: target, args: args },
+    )
 }
 
 // zig: fn_pointers.zig:callC

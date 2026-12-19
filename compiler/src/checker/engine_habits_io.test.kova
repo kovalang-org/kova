@@ -153,12 +153,7 @@ test "a missing test capability edits the header and every matching use once per
     testing::expect(c.diags.items[0].message.contains("an anonymous function reads no capability"))
 }
 
-test "capability and error repairs revisit callers without duplicating their edits" (io: std::Io) {
-    var c: Engine = trial_engine()
-    c.src = diag::Source.init(
-        "body.kova",
-        "fn leaf() {}\nfn middle() { leaf() }\nfn main() { middle() }\n",
-    )
+fn (c: mut Engine)->repair_signatures(io: std::Io) !parser::Error {
     c.file = try parser::parse(mut c.src, mut c.diags, io)
     c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
     for i, d in c.file.decls {
@@ -185,6 +180,70 @@ test "capability and error repairs revisit callers without duplicating their edi
             _ => panic("expected functions")
         }
     }
+}
+
+test "an unused capability remains available for a transitive caller repair" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn top(io: std::Io, cpu: std::Cpu) {}\nfn middle() {}\nfn leaf() {}\n",
+    )
+    try c->repair_signatures(io)
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Func => {
+            for p in d.value.params {
+                c.diags->add(
+                    c.src,
+                    p.name.start,
+                    "unused-parameter",
+                    p.name.text(c.src).clone(),
+                    null,
+                )
+            }
+        }
+        _ => panic("expected a function")
+    }
+    let bodies: [_]EngineWarned = [
+        EngineWarned{
+            unit: 0,
+            decl: 0,
+            slot: 0,
+            lacks: 0,
+            calls: List<u32>.from([1]),
+            first: 0,
+            end: 2,
+        },
+        EngineWarned{
+            unit: 0,
+            decl: 1,
+            slot: 1,
+            lacks: 0,
+            calls: List<u32>.from([2]),
+            first: 2,
+            end: 2,
+        },
+        EngineWarned{
+            unit: 0,
+            decl: 2,
+            slot: 2,
+            lacks: 1,
+            calls: List<u32>.new(),
+            first: 2,
+            end: 2,
+        },
+    ]
+    try c->engine_unused_for_lack(bodies)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].message == "cpu")
+}
+
+test "capability and error repairs revisit callers without duplicating their edits" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init(
+        "body.kova",
+        "fn leaf() {}\nfn middle() { leaf() }\nfn main() { middle() }\n",
+    )
+    try c->repair_signatures(io)
     c.ctx.header = 0
     let h: ?EngineHeader = c.engine_current_header()
     if h == null || h.decl == null {

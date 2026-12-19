@@ -1,10 +1,14 @@
 //! Assemble and stage the three products of a native C library build.
 
 import std
+import std::env
 import std::fs
+import std::path
+import std::stderr
 import kova_selfhost::c_build
 import kova_selfhost::c_table
 import kova_selfhost::checked
+import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::link
@@ -60,34 +64,195 @@ pub enum LibraryBuildError implements std::Error {
 
 // Root public exports and the private bridges using their actual ELF names,
 // in image order. Only public, checked exports stay global after the join.
+// zig: driver/native_build.zig:compileWith
 pub fn library_roots(p: image::Packet<image::Image>, names: link::ObjectNames) List<String> {
-    var roots = List<String>.new()
-    let rows: image::Image = p.rows
-    for frag in rows.fragments() {
-        for symbol in rows.symbols(frag) {
-            match symbol.linkage {
-                image::Linkage.Exported => {
-                    let name: image::Name = symbol.linkage.definition.name
-                    let scope = String.over(p.bytes(name.scope))
-                    if scope == "C" {
-                        roots->push(String.over(p.bytes(name.spelling)).clone())
-                    } else if scope == "C bridge" {
-                        roots->push(names.private(p.bytes(name.spelling)))
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    var roots: List<String> = c_build::export_labels(p, names, true)
     if names.stack_hooks {
         roots->push("__start_kova_stack")
     }
     return roots
 }
 
-// Cold Linux library composition from checked headers, package slots and
-// emitted (unaliased) fragments. The install supplies the thread runtime.
-// This entry has no std C, checked-heap, cross or sanitizer route.
+// zig: driver/library.zig:buildLibrary
+fn (outputs: BuildOutputs).build_library(
+    p: ProgramProduct,
+    opts: BuildOptions,
+    machine: target::Target,
+    fragments: image::Packet<image::Image>,
+    io: std::Io,
+) u8!std::IoError {
+    let entries: List<String> = host::environment()
+    let words: List<String>
+    if opts.sanitizer == core::Sanitizer.None {
+        let cc: ?PackageCompiler = try PackageCompiler.startable(entries, opts.release, io)
+        if cc == null {
+            return 1
+        }
+        words = own cc.flags.cc
+    } else {
+        words = try host::c_command(
+            entries,
+            opts.release,
+            opts.sanitizer == core::Sanitizer.Thread,
+            true,
+            io,
+        )
+        if host::find_program(entries, words[0], io) == null {
+            stderr::print(
+                "error: the native sanitizer runtime needs `${words[0]}` on the PATH: install clang, or leave out the sanitizer flag\n",
+                io,
+            )
+            return 1
+        }
+    }
+    let flags = c_build::Flags{
+        cc: own words,
+        release: opts.release,
+        sanitizer: opts.sanitizer,
+        library: true,
+        ..
+    }
+    let scratch = try host::Temp.make(entries, "kova-objects", io)
+    var batch = c_build::Objects.new(scratch.path.clone(), own entries)
+    let bin: String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io) ?? ""
+    let staged: LibraryAssembly!LibraryBuildError = outputs.stage_library_inputs(
+        p.name,
+        machine,
+        flags,
+        p.origins.clone(),
+        p.module,
+        p.tables,
+        fragments,
+        bin,
+        opts.checked_heap,
+        mut batch,
+        io,
+    )
+    (own scratch).finish(io)
+    if staged.error != null {
+        match staged.error {
+            LibraryBuildError.File => return staged.error.why
+            LibraryBuildError.Stage => stderr::print(staged.error.why.message("build"), io)
+            LibraryBuildError.Preflight => {
+                let failure: c_build::SystemLinkError = staged.error.why
+                match failure {
+                    c_build::SystemLinkError.File => return failure.why
+                    c_build::SystemLinkError.Diagnostic => stderr::print(failure.text, io)
+                    _ => {
+                        return print_refusal(
+                            "zig:driver/native_build.zig:compileWith",
+                            "${failure}",
+                            io,
+                        )
+                    }
+                }
+            }
+            LibraryBuildError.Archive => {
+                match staged.error.why {
+                    c_build::ArchiveError.MissingTool => {}
+                    _ => return unported("zig:driver/library.zig:archiveObject", io)
+                }
+                stderr::print(
+                    "error: building a static library needs `ar` or `llvm-ar`: ${ARCHIVE_INSTALL}\n",
+                    io,
+                )
+            }
+            LibraryBuildError.Object => {
+                let why: String
+                match staged.error.why {
+                    link::LinkError.InvalidObject => why = "InvalidObject"
+                    link::LinkError.UnsupportedObject => why = "UnsupportedSection"
+                    _ => return unported("zig:driver/elf_keep.zig:keepGlobals", io)
+                }
+                stderr::print(
+                    "error: `${flags.cc[0]} -r` wrote an object kova can't read (${why}); ${host::BUG_REPORT}\n",
+                    io,
+                )
+            }
+            _ => return unported("zig:driver/library.zig:elfObject", io)
+        }
+        return 1
+    }
+    match staged {
+        LibraryAssembly.Staged => return 0
+        LibraryAssembly.Rejected => {
+            let streams = "${String.over(staged.result.stdout)}${String.over(staged.result.stderr)}"
+            if staged.step == LibraryStep.Archive {
+                let command: ?List<String> = host::archive_command(machine.os, batch.env, io)
+                if command == null {
+                    return unported("zig:driver/library.zig:archiveObject", io)
+                }
+                stderr::print(
+                    "error: `${command[0]}` couldn't write the static library: check the tool's error below; if the tool is missing or doesn't support deterministic archives, ${ARCHIVE_INSTALL}\n${streams}",
+                    io,
+                )
+            } else if staged.step == LibraryStep.Shared {
+                return print_refusal("zig:driver/link_report.zig:linkFailed", streams, io)
+            } else {
+                stderr::print(
+                    "error: `${flags.cc[0]}` failed on the library's object; ${host::BUG_REPORT}\n${streams}",
+                    io,
+                )
+            }
+            return 1
+        }
+    }
+}
+
+const ARCHIVE_INSTALL: String = "put GNU `ar` or LLVM `ar` (`llvm-ar`) on the PATH"
+
+// zig: system_cc.zig:runtimeSource
+fn library_runtime_source(
+    root: String,
+    sanitizer: core::Sanitizer,
+    io: std::Io,
+) String!std::IoError {
+    var source = ""
+    try runtime_include(root, "object.c", mut source, io)
+    match sanitizer {
+        core::Sanitizer.None => {}
+        core::Sanitizer.Address => try runtime_include(root, "core/native_asan.h", mut source, io)
+        core::Sanitizer.Thread => try runtime_include(root, "core/native_tsan.h", mut source, io)
+    }
+    return source
+}
+
+// zig: driver/native_build.zig:ccSupportObject
+fn library_support(
+    batch: mut c_build::Objects,
+    flags: c_build::Flags,
+    runtime: RuntimeFlags,
+    source: String,
+    io: std::Io,
+) String!c_build::SystemLinkError {
+    let name = "native-runtime.c"
+    let wrote: !std::IoError = c_build::write_link_input("${batch.dir}/${name}", source, io)
+    if wrote.error != null {
+        return c_build::SystemLinkError.File{ why: wrote.error }
+    }
+    let made: c_build::CompileResult!c_build::CompileError = batch->one(
+        runtime.words(flags),
+        c_build::SourceJob{ dir: batch.dir.clone(), path: name, generated: true, .. },
+        io,
+    )
+    if made.error == c_build::CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
+        return c_build::SystemLinkError.Diagnostic{
+            text: "error: there is no C compiler `${flags.cc[0]}`, to build the native runtime support: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
+        }
+    }
+    if made.error != null {
+        return made.error.link_error()
+    }
+    match made {
+        c_build::CompileResult.Made => return made.object.path
+        c_build::CompileResult.Rejected => {
+            return c_build::SystemLinkError.Diagnostic{
+                text: "error[c-link]: cannot compile native runtime support with `${flags.cc[0]}`\n${made.text}",
+            }
+        }
+    }
+}
+
 pub fn (outputs: BuildOutputs).stage_c_library(
     name: String,
     machine: target::Target,
@@ -100,73 +265,112 @@ pub fn (outputs: BuildOutputs).stage_c_library(
     batch: mut c_build::Objects,
     io: std::Io,
 ) LibraryAssembly!LibraryBuildError {
+    return try outputs.stage_library_inputs(
+        name,
+        machine,
+        flags,
+        own selected,
+        module,
+        tables,
+        fragments,
+        bin,
+        false,
+        mut batch,
+        io,
+    )
+}
+
+// zig: driver/native_build.zig:compileWith
+fn (outputs: BuildOutputs).stage_library_inputs(
+    name: String,
+    machine: target::Target,
+    flags: c_build::Flags,
+    selected: own c_build::LinkOrigins,
+    module: checked::Module,
+    tables: []c_table::Table,
+    fragments: image::Packet<image::Image>,
+    bin: String,
+    checked_heap: bool,
+    batch: mut c_build::Objects,
+    io: std::Io,
+) LibraryAssembly!LibraryBuildError {
     try outputs.check_library(name, module)
     let route: !c_build::SystemLinkError = c_build::check_native_c_route(machine, flags, true)
     if route.error != null || selected.side_headers.len() != 0 {
         return LibraryBuildError.Unsupported
     }
-    // Std C has a separate closure and installed header selection; don't
-    // treat a std header as a package's generated side input.
-    if c_build::std_c_imports(fragments).len() != 0 {
-        return LibraryBuildError.Unsupported
-    }
     for h in module.header_rows() {
-        if h.in_std || usize(h.table) >= tables.len() {
+        if usize(h.table) >= tables.len() {
             return LibraryBuildError.Unsupported
         }
     }
     var origins: c_build::LinkOrigins = own selected
-    let sources: c_build::BatchResult!c_build::CompileError = compile_c_sources(
-        origins.c,
-        origins.packages,
-        flags,
-        mut batch,
-        io,
-    )
-    if sources.error != null {
-        return LibraryBuildError.Preflight{ why: sources.error.link_error() }
-    }
     var paths = List<String>.new()
-    match sources {
-        c_build::BatchResult.Made => {
-            for obj in sources.objects {
-                paths->push(obj.path.clone())
-            }
-        }
-        c_build::BatchResult.Rejected => {
-            return LibraryBuildError.Preflight{
-                why: c_build::SystemLinkError.Diagnostic{ text: own sources.text },
-            }
-        }
-    }
-    let namespaces: link::ObjectNames!c_build::SystemLinkError = batch->compile_sides(
-        flags,
+    let namespaces: link::ObjectNames!c_build::SystemLinkError = package_objects(
+        mut origins,
         module,
         tables,
+        flags,
+        mut batch,
         mut paths,
-        mut origins,
         io,
     )
     if namespaces.error != null {
         return LibraryBuildError.Preflight{ why: own namespaces.error }
     }
     var names: link::ObjectNames = own namespaces
-    let mode: host::Runtime
-    if flags.release {
-        mode = host::Runtime.Release
-    } else {
-        mode = host::Runtime.Dev
-    }
-    let installed: String = host::gnu_runtime(
-        machine.arch,
-        mode,
-        host::IoBackend.Threads,
-        host::Variant.Library,
+    let std_root: String = env::get("KOVA_SELFHOST_STD_SOURCE", io) ?? ""
+    let shipped: bool = (
+        flags.sanitizer == core::Sanitizer.None
+        && !checked_heap
+        && env::get("KOVA_INTERNAL_RUNTIME_SOURCE", io) == null
     )
+    let runtime: String!c_build::SystemLinkError
+    if shipped {
+        let mode = SystemRuntime{
+            entry: Entry.Library,
+            backend: host::IoBackend.Threads,
+            release: flags.release,
+            checked_heap: false,
+        }
+        runtime = gnu_runtime(bin, machine, mode, io)
+    } else {
+        let root = "${path::dirname(std_root)}/runtime"
+        let source: String!std::IoError = library_runtime_source(root, flags.sanitizer, io)
+        if source.error != null {
+            return LibraryBuildError.File{ why: source.error }
+        }
+        let mode = RuntimeFlags{ checked_heap: checked_heap, traced: false, io_auto: false, .. }
+        runtime = library_support(mut batch, flags, mode, source, io)
+    }
+    if runtime.error != null {
+        return LibraryBuildError.Preflight{ why: own runtime.error }
+    }
+    let called: List<String> = c_build::std_c_imports(fragments)
+    let built: c_build::StdBuild!c_build::CompileError = batch->std_c(std_root, called, flags, io)
+    if built.error != null {
+        return LibraryBuildError.Preflight{ why: built.error.link_error() }
+    }
+    let support: List<c_build::StdObject>
+    match built {
+        c_build::StdBuild.Made => support = own built.objects
+        c_build::StdBuild.Rejected => {
+            let report: String
+            if built.at.starts_with("std/") {
+                let compiler: String = flags.cc.join(" ")
+                report = "error: the C compiler `${compiler}` fails on `std`'s C, `${built.at}`: either it doesn't find a header of the C library, or ${host::BUG_REPORT}\n${built.text}"
+            } else {
+                report = "error: `${flags.cc[0]}` failed on `std`'s C; ${host::BUG_REPORT}\n${built.text}"
+            }
+            return LibraryBuildError.Preflight{
+                why: c_build::SystemLinkError.Diagnostic{ text: own report },
+            }
+        }
+    }
     let build = c_build::LinkObjects{
-        runtime: "${bin}/${installed}",
+        runtime: own runtime,
         package_objects: own paths,
-        std_objects: List<c_build::StdObject>.new(),
+        std_objects: own support,
     }
     let object: List<u8>!c_build::SystemLinkError = build.library_object(
         origins,
@@ -200,7 +404,7 @@ pub fn (outputs: BuildOutputs).stage_c_library(
         std_objects: own build.std_objects,
         package_objects: own build.package_objects,
         libraries: own libraries,
-        private_heap: true,
+        private_heap: shipped,
     }
     return try outputs.stage_native_library(
         name,
@@ -218,7 +422,7 @@ pub fn (outputs: BuildOutputs).stage_c_library(
 fn (outputs: BuildOutputs).check_library(name: String, module: checked::Module) !LibraryBuildError {
     if (
         module.image == null
-        || outputs.members.len() != 3
+        || outputs.members.len() < 3
         || outputs.members[0].name != "lib${name}.a"
         || outputs.members[1].name != "lib${name}.so"
         || outputs.members[2].name != "${name}.h"
@@ -231,6 +435,7 @@ fn (outputs: BuildOutputs).check_library(name: String, module: checked::Module) 
 // the output slots must be archive, shared library, header. Publish only on
 // `Staged`, and always finish the output set and discard scratch.
 // A nonzero tool exit retains its streams for the caller's link diagnostics.
+// zig: driver/library.zig:buildLibrary
 pub fn (outputs: BuildOutputs).stage_native_library(
     name: String,
     machine: target::Target,
@@ -249,53 +454,24 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         return LibraryBuildError.Unsupported
     }
 
-    // The first join prunes known support sections to what the exports reach.
-    let reached = "${scratch}/${name}-reached.o"
-    var reach: List<String> = flags.cc.clone()
-    target::append_c_flags(mut reach, target::C_JOIN)
-    reach->push("-Wl,--gc-sections")
-    for root in roots {
-        reach->push("-Wl,--undefined=${root}")
-    }
-    reach->append(["-o", reached.clone(), inputs.kova_object.clone(), inputs.runtime.clone()])
-    for standard in inputs.std_objects {
-        reach->push(standard.path.clone())
-    }
-    let pruned: host::RunResult = try run_library_tool(reach, env, io)
-    if pruned.term != host::Term.Exited{ code: 0 } {
-        return LibraryAssembly.Rejected{ step: LibraryStep.Reach, result: own pruned }
-    }
-
-    // Linker sets and constructors in user C are not roots of `ld -r`. Keep
-    // them whole here and let the final link decide what reaches the product.
-    let object: String
-    if inputs.package_objects.len() == 0 {
-        object = own reached
-    } else {
-        object = "${scratch}/${name}-all.o"
-        var join: List<String> = flags.cc.clone()
-        target::append_c_flags(mut join, target::C_JOIN)
-        join->append(["-o", object.clone(), own reached])
-        target::append_c_flags(mut join, inputs.package_objects)
-        let combined: host::RunResult = try run_library_tool(join, env, io)
-        if combined.term != host::Term.Exited{ code: 0 } {
-            return LibraryAssembly.Rejected{ step: LibraryStep.Join, result: own combined }
-        }
-    }
-    try localize_library(object, module, io)
-
-    let archive_path = "${scratch}/${outputs.members[0].name}"
-    let archived: host::RunResult!c_build::ArchiveError = c_build::write_archive(
-        archive_path,
-        [object],
+    var object = ""
+    let rejected: ?LibraryAssembly = try inputs.elf_object(
+        name,
+        flags,
+        roots,
+        module,
+        scratch,
         env,
+        mut object,
         io,
     )
-    if archived.error != null {
-        return LibraryBuildError.Archive{ why: archived.error }
+    if rejected != null {
+        return rejected
     }
-    if archived.term != host::Term.Exited{ code: 0 } {
-        return LibraryAssembly.Rejected{ step: LibraryStep.Archive, result: own archived }
+    let archive_path = "${scratch}/${outputs.members[0].name}"
+    let failed: ?LibraryAssembly = try archive_object(archive_path, object, env, io)
+    if failed != null {
+        return failed
     }
     let made = "${scratch}/${shared}"
     var argv: List<String> = flags.cc.clone()
@@ -310,7 +486,12 @@ pub fn (outputs: BuildOutputs).stage_native_library(
     if inputs.private_heap {
         argv->push("-Wl,-z,nodelete")
     }
-    argv->append(["-Wl,-z,defs", "-o", made.clone(), own object])
+    match flags.sanitizer {
+        core::Sanitizer.None => argv->push("-Wl,-z,defs")
+        core::Sanitizer.Address => target::append_c_flags(mut argv, target::C_ADDRESS)
+        core::Sanitizer.Thread => target::append_c_flags(mut argv, target::C_THREAD)
+    }
+    argv->append(["-o", made.clone(), own object])
     for lib in inputs.libraries {
         argv->push("-l${lib}")
     }
@@ -333,6 +514,76 @@ pub fn (outputs: BuildOutputs).stage_native_library(
     return LibraryAssembly.Staged
 }
 
+// zig: driver/library.zig:elfObject
+fn (inputs: LibraryInputs).elf_object(
+    name: String,
+    flags: c_build::Flags,
+    roots: []String,
+    module: checked::Module,
+    scratch: String,
+    env: List<String>,
+    object: mut String,
+    io: std::Io,
+) ?LibraryAssembly!LibraryBuildError {
+    // The first join prunes known support sections to what the exports reach.
+    let reached = "${scratch}/${name}-reached.o"
+    var reach: List<String> = flags.cc.clone()
+    target::append_c_flags(mut reach, target::C_JOIN)
+    reach->push("-Wl,--gc-sections")
+    for root in roots {
+        reach->push("-Wl,--undefined=${root}")
+    }
+    reach->append(["-o", reached.clone(), inputs.kova_object.clone(), inputs.runtime.clone()])
+    for standard in inputs.std_objects {
+        reach->push(standard.path.clone())
+    }
+    let pruned: host::RunResult = try run_library_tool(reach, env, io)
+    if pruned.term != host::Term.Exited{ code: 0 } {
+        return LibraryAssembly.Rejected{ step: LibraryStep.Reach, result: own pruned }
+    }
+
+    // Linker sets and constructors in user C are not roots of `ld -r`. Keep
+    // them whole here and let the final link decide what reaches the product.
+    if inputs.package_objects.len() == 0 {
+        object.* = own reached
+    } else {
+        object.* = "${scratch}/${name}-all.o"
+        var join: List<String> = flags.cc.clone()
+        target::append_c_flags(mut join, target::C_JOIN)
+        join->append(["-o", object.clone(), own reached])
+        target::append_c_flags(mut join, inputs.package_objects)
+        let combined: host::RunResult = try run_library_tool(join, env, io)
+        if combined.term != host::Term.Exited{ code: 0 } {
+            return LibraryAssembly.Rejected{ step: LibraryStep.Join, result: own combined }
+        }
+    }
+    try localize_library(object, module, io)
+    return null
+}
+
+// zig: driver/library.zig:archiveObject
+fn archive_object(
+    archive_path: String,
+    object: String,
+    env: List<String>,
+    io: std::Io,
+) ?LibraryAssembly!LibraryBuildError {
+    let archived: host::RunResult!c_build::ArchiveError = c_build::write_archive(
+        archive_path,
+        [object],
+        env,
+        io,
+    )
+    if archived.error != null {
+        return LibraryBuildError.Archive{ why: archived.error }
+    }
+    if archived.term != host::Term.Exited{ code: 0 } {
+        return LibraryAssembly.Rejected{ step: LibraryStep.Archive, result: own archived }
+    }
+    return null
+}
+
+// zig: driver/c_build.zig:tool
 fn run_library_tool(
     argv: []String,
     env: List<String>,

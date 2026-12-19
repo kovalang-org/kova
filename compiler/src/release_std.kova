@@ -62,12 +62,26 @@ fn (d: mut StdDemands)->layout(m: checked::Module, row: checked::TypeDecl) {
     d->function(row.drop)
 }
 
+// A dispatch stub has no body to walk. Its adapter still needs the layout
+// of every formal and of the result, even if the target is already linked.
+// zig: plan.zig:dispatchShape
+fn (d: mut StdDemands)->dispatch(m: checked::Module, f: checked::Function) {
+    let sig: ?checked::DispatchSignature = f.dispatch_signature
+    if sig != null {
+        d->type(sig.result.source)
+        for formal in m.value_type_run(sig.formals) {
+            d->type(formal.source)
+        }
+    }
+}
+
 fn publish_std_bodies(
     image: mut checker::PackageImage,
     library: checker::Prefix,
     objects: seam::Fixture,
     functions: Set<u32>,
     pack: ?std_assets::Pack,
+    templates: mut PrefixTemplates,
 ) !checker::RowError {
     var d = StdDemands{ .. }
     for row in image.module.prefix_type_rows() {
@@ -123,6 +137,7 @@ fn publish_std_bodies(
             // A dispatch row, which a witness table's adapters read, has
             // no body.
             if stub.function.dispatch {
+                d->dispatch(image.module, stub.function)
                 image.module->add_prefix_function(
                     checked::PrefixFunction{ slot: slot, function: stub.function },
                 )
@@ -131,22 +146,18 @@ fn publish_std_bodies(
             if stub.function.generic {
                 continue
             }
-            let linked: PackLink = try link_packed(
+            let linked: ?checked::Function = try link_packed(
                 mut image.module,
                 library,
                 pack,
                 stub.function,
                 slot,
             )
-            match linked {
-                PackLink.Linked => {
-                    image.module->add_prefix_function(
-                        checked::PrefixFunction{ slot: slot, function: linked.function },
-                    )
-                    continue
-                }
-                PackLink.Refused => continue
-                PackLink.Missing => {}
+            if linked != null {
+                image.module->add_prefix_function(
+                    checked::PrefixFunction{ slot: slot, function: linked },
+                )
+                continue
             }
         }
         let declared: ?checked::Function = image.std_declared(slot)
@@ -167,6 +178,7 @@ fn publish_std_bodies(
             template,
         )
         if row != null && row.function.dispatch {
+            d->dispatch(image.module, row.function)
             image.module->add_prefix_function(
                 checked::PrefixFunction{ slot: slot, function: row.function },
             )
@@ -175,6 +187,7 @@ fn publish_std_bodies(
         if row == null || row.function.generic {
             continue
         }
+        templates->note_header(slot, row)
         publish_body(mut image, mut d, slot, row.function)
     }
 }
@@ -189,7 +202,7 @@ fn publish_body(
 ) {
     var f: checked::Function = function
     let body: checked::Body = image.module.bodies.body(f.body)
-    if body.calls_c || (body.facts == null && f.runtime == null) {
+    if body.facts == null && f.runtime == null {
         return
     }
     f.reached = true

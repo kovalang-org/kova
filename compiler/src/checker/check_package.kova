@@ -45,7 +45,7 @@ pub fn CheckGap.of(src: diag::Source, offset: u32, reason: own String) CheckGap 
 pub fn check_package<Observer>(
     units: mut List<Unit>,
     request: Request,
-    header: own ?ForeignHeader,
+    headers: own List<?ForeignHeader>,
     release: bool,
     prefix: own Prefix,
     diags: mut diag::DiagnosticList,
@@ -86,7 +86,6 @@ pub fn check_package<Observer>(
     var cross_constants = List<CrossConstant>.new()
     let decl_gap: ?CheckGap = try declaration_gap(
         mut units,
-        types.installed(),
         mut diags,
         mut cross_constants,
         mut inventory,
@@ -94,9 +93,8 @@ pub fn check_package<Observer>(
     if decl_gap != null {
         return decl_gap
     }
-    var unbound: ?ForeignHeader = own header
-    bind_check_c(mut units, declared.files, unbound, mut types)
-    mem::swap(mut declared.header, mut unbound)
+    bind_check_c(mut units, declared.files, headers, mut types)
+    declared.headers = own headers
     let types_gap: ?CheckGap = try check_declaration_types(
         units,
         mut declared,
@@ -171,8 +169,32 @@ pub fn check_package<Observer>(
         type_names: own declared.types,
         operators: own signatures.operators,
         alias_targets: own declared.aliases,
-        unbound_c: own declared.header,
+        headers: own declared.headers,
         ..
+    }
+    var workspace = BodyWorkspace.new()
+    workspace.recursive = env::get("KOVA_SELFHOST_CHECKER", io) == "recursive"
+    for k in 0..<units.len() {
+        // A trial needs conversion range checks even on the default path.
+        if units[k].src.cast_at != null {
+            workspace.recursive = true
+        }
+        if units[k].file.cast_targets.len() == 0 {
+            continue
+        }
+        var out = checked::Bodies.new()
+        var engine: Engine = workspace.borrow_engine(mut out, mut input, mut diags)
+        mem::swap(mut engine.src, mut units[k].src)
+        mem::swap(mut engine.file, mut units[k].file)
+        mem::swap(mut engine.input.scope, mut declared.files[k])
+        let result: !BodyError = engine->engine_check_cast_targets(first_diag)
+        mem::swap(mut engine.input.scope, mut declared.files[k])
+        mem::swap(mut engine.file, mut units[k].file)
+        mem::swap(mut engine.src, mut units[k].src)
+        engine->restore_body(mut out, mut input, mut diags)
+        if result.error != null {
+            return RowError.Malformed
+        }
     }
     try input->index_signatures(first_slot, functions.jobs, units, interfaces)
     try input->index_methods()
@@ -184,8 +206,6 @@ pub fn check_package<Observer>(
         input.source_modules->push(u.src.module.clone())
         input.source_files->push(u.src.name.clone())
     }
-    var workspace = BodyWorkspace.new()
-    workspace.recursive = env::get("KOVA_SELFHOST_CHECKER", io) == "recursive"
     let defaults: bool = input.has_source_defaults()
     // Constants and generated wire bodies use the recursive engine even when source bodies don't.
     if (
@@ -230,13 +250,23 @@ pub fn check_package<Observer>(
         }
     }
     // zig: checker.zig:checkImpl
+    let exports_gap: ?CheckGap = image->export_constants(units, input, request.library, mut diags)
+    if exports_gap != null {
+        return exports_gap
+    }
     // Only the errors pass continues into bodies after declaration errors.
     declarations(mut observer, units, functions.jobs, input, diags.items)
     // The fast walk ends at its first error. Only a fix trial asks the
     // errors walk for further local types (diagnoseWith's reparsed units).
     var fast: bool = !has_error(diags.items[first_diag..])
     let partial_scope: bool = inventory.incomplete
-    var used: Set<u32> = interface_uses(interfaces.fixed_by)
+    var called: Set<u32> = interface_uses(interfaces.fixed_by)
+    var calls_itself = Set<u32>.new()
+    for job in functions.jobs {
+        if job.is_main || job.export_entry == ExportEntry.Package {
+            called->add(job.slot)
+        }
+    }
     var authority = PackageAuthority{ .. }
     var reported_missing = Set<String>.new()
     var unit: ?usize = null
@@ -248,6 +278,7 @@ pub fn check_package<Observer>(
     }
     var endless = EndlessGraph{ .. }
     var reach = ErrorReach{ .. }
+    var warned = List<EngineWarned>.new()
     var marks = ForeignReachGraph{ .. }
     // Declaration errors can hide calls in any function or test.
     let declarations_erred: bool = has_error(diags.items)
@@ -302,13 +333,12 @@ pub fn check_package<Observer>(
             }
             input.result = callee.types.ret
         } else {
-            let param: ?checked::Type = job.test_param
-            if param != null {
-                input.params->push(param)
-            }
             let d: ast::Decl = units[k].file.decls[job.decl]
             match d {
-                ast::Decl.Test => input.name = d.value.name.clone()
+                ast::Decl.Test => {
+                    input.name = d.value.name.clone()
+                    input->test_parameters(d.value, job.test_param)
+                }
                 _ => panic("a test job has a test declaration")
             }
         }
@@ -406,6 +436,11 @@ pub fn check_package<Observer>(
                 errors_end = diags.items.len()
                 authority->observe(workspace, input, job)
                 if workspace.recursive {
+                    // Collect C reach on the same checked edges, including nested bodies.
+                    if workspace.sealed != null {
+                        mono.walk.c_edges = mem::replace(mut workspace.seal.c_edges, null)
+                    }
+                    mono.walk->note_c_addresses(input.types)
                     mono.walk.source_unit = k
                     if job.test_ {
                         mono.walk->add_test(image.module.bodies, outcome.body)
@@ -416,6 +451,9 @@ pub fn check_package<Observer>(
                             outcome.body,
                             false,
                         )
+                    }
+                    if workspace.sealed != null {
+                        workspace.seal.c_edges = mem::replace(mut mono.walk.c_edges, null)
                     }
                 }
                 if (
@@ -532,15 +570,62 @@ pub fn check_package<Observer>(
         for slot in workspace.function_values {
             authority.function_values->add(slot)
         }
-        mark_calls(
+        workspace->mark_calls(
             image.module.bodies,
-            job,
             first_expr,
             first_stmt,
-            mut used,
             mut authority.function_values,
             mut input,
         )
+        for slot in workspace.called {
+            if !job.test_ && slot == job.slot {
+                calls_itself->add(slot)
+            } else {
+                called->add(slot)
+            }
+        }
+        if !job.test_ && workspace.defaults.uses.len() != 0 {
+            let signature = usize(job.slot - first_slot)
+            mono.walk.defaults.templates->put(
+                signature,
+                TemplateDefaults{
+                    slot: job.slot,
+                    state: mem::replace(mut workspace.defaults, EngineDefaultState{ .. }),
+                    ..
+                },
+            )
+            if !image.keep {
+                mono.retained->put(
+                    signature,
+                    mem::replace(mut image.module.bodies, checked::Bodies.new()),
+                )
+            }
+        }
+        if workspace.recursive {
+            let slot: ?u32
+            if job.test_ {
+                slot = null
+            } else {
+                slot = job.slot
+            }
+            let start: usize
+            if workspace.warned {
+                start = before
+            } else {
+                start = errors_end
+            }
+            warned->push(
+                EngineWarned{
+                    unit: k,
+                    decl: job.decl,
+                    slot: slot,
+                    lacks: workspace.lacks,
+                    calls: mem::replace(mut workspace.called, List<u32>.new()),
+                    first: start,
+                    end: errors_end,
+                },
+            )
+        }
     }
     let reached: Set<u32> = reach.mark(mut diags.items, mut image, interfaces)
     endless.endless_calls(mut input.types, units, reached, mut diags)
@@ -562,10 +647,33 @@ pub fn check_package<Observer>(
         inventory->unreached("package", "package usage and inferred-type rewrites")
         return null
     }
+    // Body warning ranges still refer to the unfiltered diagnostic list.
+    if workspace.recursive && declared.arguments.len() != 0 {
+        let checker: mut Engine = mut declared.arguments[0]
+        mem::swap(mut checker.input, mut input)
+        mem::swap(mut checker.diags, mut diags)
+        let filtered: !BodyError = checker->engine_unused_for_lack(warned)
+        mem::swap(mut checker.diags, mut diags)
+        mem::swap(mut checker.input, mut input)
+        if filtered.error != null {
+            match filtered.error {
+                BodyError.PrefixDamage => return RowError.Malformed
+                _ => return CheckGap.of(units[0].src, 0, checker.refused.clone())
+            }
+        }
+    }
     input.fix_callback_type_parameters(units, mut diags)
     authority.warn(units, mut diags)
     refine_parse_errors(units, first_diag, mut diags.items)
     check_import_usage(units, declared.files, input.modules, mut diags)
+    if !has_check_error(diags.items) {
+        for gap in signatures.usage {
+            if inventory->stop(gap, "") {
+                return gap.clone()
+            }
+        }
+        warn_unused_functions(units, functions.jobs, called, calls_itself, mut diags)
+    }
     check_declaration_usage(units, declared.files, mut diags)
     once_each_import(mut diags.items)
     if workspace.recursive && declared.arguments.len() != 0 {
@@ -574,7 +682,19 @@ pub fn check_package<Observer>(
         mem::swap(mut checker.diags, mut diags)
         checker.src = checker.input.units[0].src.clone()
         checker.input.source_ref = SourceRef.File{ index: 0 }
-        let result: !BodyError = mono->specialize(mut checker, reached)
+        mem::swap(mut checker.out, mut image.module.bodies)
+        var result: !BodyError = mono->specialize(mut checker, reached)
+        mem::swap(mut checker.out, mut image.module.bodies)
+        if result.error == null && image.keep {
+            let entries: checked::Run<checked::FnEntry>!BodyError = checker->engine_entries(
+                mut image.module,
+            )
+            if entries.error != null {
+                result = entries.error
+            } else {
+                image.fn_entries = entries
+            }
+        }
         mem::swap(mut checker.diags, mut diags)
         mem::swap(mut checker.input, mut input)
         if result.error != null {
@@ -583,17 +703,6 @@ pub fn check_package<Observer>(
                 _ => return CheckGap.of(units[0].src, 0, checker.refused.clone())
             }
         }
-    }
-    let gap: ?CheckGap = package_usage_gap(
-        units,
-        functions.jobs,
-        used,
-        signatures.usage,
-        diags,
-        mut inventory,
-    )
-    if gap != null {
-        return gap
     }
     if image.keep {
         let export_gap: ?CheckGap = image->publish_exports(input.entries, functions.jobs, units)
@@ -612,18 +721,36 @@ pub fn check_package<Observer>(
     if slot_gap != null {
         return slot_gap
     }
-    // The last file may or may not bind the package's single header.
-    if input.c != null {
-        mem::swap(mut input.c, mut input.unbound_c)
+    input->bind_header(null)
+    if image.keep {
+        var env = BodyInput.new(TypeStore.new(null))
+        env.written = input.written
+        env.units = own input.units
+        env.file_scopes = own input.file_scopes
+        var scratch = checked::Bodies.new()
+        mono.walk.defaults.checker->push(workspace.borrow_engine(mut scratch, mut env, mut diags))
     }
     let image_gap: ?CheckGap = image->publish_types(
+        mut mono.walk.defaults,
         mut input.types,
+        input.sigs,
         units,
         input.packages,
         mut templates,
         input.operators[0..],
-        input.unbound_c,
+        input.headers,
     )
+    if image.keep {
+        let resolver: mut Engine = mut mono.walk.defaults.checker[0]
+        mem::swap(mut diags, mut resolver.diags)
+        let failure: ?BodyError = mono.walk.defaults.failure
+        if failure != null {
+            match failure {
+                BodyError.PrefixDamage => return RowError.Malformed
+                _ => return CheckGap.of(units[0].src, 0, resolver.refused.clone())
+            }
+        }
+    }
     // Report in type order after instantiation, even with earlier header errors.
     for i in input.types.oversized_c_records() {
         let row: TypeRow = input.types.row(i)
@@ -634,17 +761,14 @@ pub fn check_package<Observer>(
         }
     }
     if image_gap == null && image.keep {
-        let header_to_publish: ?ForeignHeader = own input.unbound_c
-        if header_to_publish != null {
-            let header_gap: ?CheckGap = image->publish_header(
-                own header_to_publish,
-                input.types,
-                units,
-                declared.files,
-            )
-            if header_gap != null {
-                return header_gap
-            }
+        let header_gap: ?CheckGap = image->publish_headers(
+            mut input.headers,
+            input.types,
+            units,
+            declared.files,
+        )
+        if header_gap != null {
+            return header_gap
         }
     }
     if !release {
@@ -654,15 +778,21 @@ pub fn check_package<Observer>(
 }
 
 // The first successful import supplies the source line for link diagnostics.
-fn (image: mut PackageImage)->publish_header(
-    h: own ForeignHeader,
+fn (image: mut PackageImage)->publish_headers(
+    headers: mut List<?ForeignHeader>,
     types: TypeStore,
     units: []Unit,
     scopes: []FileScope,
 ) ?CheckGap {
     for i, scope in scopes {
         let at: ?u32 = scope.c_import
-        if scope.c != h.number || at == null {
+        let number: ?u32 = scope.c
+        if number == null || at == null {
+            continue
+        }
+        // Taking the table marks this header seen for later files.
+        let h: ?ForeignHeader = mem::replace(mut headers[usize(number)], null)
+        if h == null {
             continue
         }
         let src: diag::Source = units[i].src
@@ -673,27 +803,28 @@ fn (image: mut PackageImage)->publish_header(
             col: lc.col,
             text: image.module->intern(src.line_text(lc.line)),
         }
-        if h.number != 0 {
+        let published: !BodyError = image->append_header(own h, types, asked)
+        if published.error != null {
             return CheckGap.of(src, at, "zig:checker/c_names.zig:headers")
         }
-        let made: List<checked::HeaderUse>!BodyError = header_rows(
-            mut image.module,
-            [h],
-            types,
-            [asked],
-        )
-        if made.error != null {
-            return CheckGap.of(src, at, "zig:checker/c_names.zig:headers")
-        }
-        for row in made {
-            image.module->add_header(row)
-        }
-        if made.len() != 0 {
-            image.c_tables->push(own h.table)
-        }
-        break
     }
     return null
+}
+
+// Each package or installed module supplies one local header. Its public
+// table number is the position among all headers actually published.
+pub fn (image: mut PackageImage)->append_header(
+    h: own ForeignHeader,
+    types: TypeStore,
+    asked: checked::Where,
+) !BodyError {
+    let made: List<checked::HeaderUse> = try header_rows(mut image.module, [h], types, [asked])
+    for row in made {
+        image.module->add_header(row)
+    }
+    if made.len() != 0 {
+        image.c_tables->push(own h.table)
+    }
 }
 
 // Declarations and bodies report independently. Keep the first site in the
@@ -841,6 +972,20 @@ fn refine_written(
             items[i].message = w.message.clone()
             items[i].fix = w.fix.clone()
             items[i].edit = w.edit.clone()
+        }
+    }
+}
+
+// The test runner can supply only the first parameter. After testParam
+// diagnoses a longer list, checkBody still binds every written name.
+fn (input: mut BodyInput)->test_parameters(t: ast::Test, first: ?checked::Type) {
+    if first != null {
+        for k in 0..<t.params.len() {
+            if k == 0 {
+                input.params->push(first)
+            } else {
+                input.params->push(checked::ERR)
+            }
         }
     }
 }

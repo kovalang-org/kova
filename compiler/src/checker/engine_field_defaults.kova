@@ -328,9 +328,13 @@ pub fn (c: mut Engine)->engine_specialized(
     owner: checked::Type,
     key: EngineDefaultKey,
 ) checked::ExprId!BodyError {
-    let declared: ?checked::ExprId = c.rows.defaults.cached(checked::Type.of_named(key.decl), key)
+    let declaration: checked::Type = checked::Type.of_named(key.decl)
+    var declared: ?checked::ExprId = c.rows.defaults.cached(declaration, key)
     if declared == null {
-        panic("specializing an unchecked field default")
+        match c.input.types.row(key.decl).src {
+            SourceRef.Std => declared = try c->engine_installed_default(declaration, key)
+            _ => panic("specializing an unchecked field default")
+        }
     }
     if c.out.expr(declared).type == checked::ERR || !c.default_specialize(key) {
         return declared
@@ -429,12 +433,11 @@ fn (c: mut Engine)->engine_use(
     let decl: u32 = (try c->engine_table_type_at(i)).decl(i)
     let key = EngineDefaultKey{ decl: decl, field: pos, expr: ref }
     let src: SourceRef = c.input.types.row(decl).src
-    if src.in_std() {
-        slot.* = try c->engine_installed_default(owner, key, field)
-        return
-    }
     let decl_owner: checked::Type = checked::Type.of_named(decl)
     var value: ?checked::ExprId = c.rows.defaults.cached(decl_owner, key)
+    if value == null && src.in_std() {
+        value = try c->engine_installed_default(decl_owner, key)
+    }
     if value == null {
         for j in 0..<c.rows.defaults.checking.len() {
             if c.rows.defaults.checking[j] == key {
@@ -488,31 +491,54 @@ fn (c: mut Engine)->engine_use(
     }
 }
 
+struct EngineImageDefault {
+    value: u32,
+    specialize: bool,
+}
+
+fn engine_image_default(objects: []u8, offset: u32) EngineImageDefault!RowError {
+    let row: []u8 = try object_at(objects, [], offset, row_kind(DEFAULT_OBJECT))
+    var r = In{ form: RefForm.Image, .. }
+    try r->word(row)  // Original expression.
+    try r->word(row)  // Declaration file.
+    for _ in 0..<try r->count(row) {
+        try r->bytes(row)
+        try r->type(row)
+    }
+    let value: ?u32 = try r->maybe_word(row)
+    if value == null || value >= offset || try r->flag(row) {
+        return RowError.Malformed
+    }
+    let specialize: bool = try r->flag(row)
+    if r.at != row.len() {
+        return RowError.Malformed
+    }
+    return EngineImageDefault{ value: value, specialize: specialize }
+}
+
 fn (c: mut Engine)->engine_installed_default(
     owner: checked::Type,
     key: EngineDefaultKey,
-    field: Field,
 ) checked::ExprId!BodyError {
-    let prior: ?checked::ExprId = c.rows.defaults.cached(owner, key)
-    if prior != null {
-        return prior
-    }
     let prefix: ?Prefix = c.input.types.installed()
     if prefix == null {
         return BodyError.PrefixDamage
     }
-    let folded: ?checked::ExprId!RowError = prefix.folded_field_default(
-        mut c.out,
-        c.input.types,
-        field,
-    )
-    if folded.error != null {
+    let objects: []u8 = prefix.section(std_assets::PrefixSection.Objects)
+    let d: EngineImageDefault!RowError = engine_image_default(objects, key.expr.id)
+    if d.error != null {
         return BodyError.PrefixDamage
     }
-    if folded == null {
+    let value: ?checked::ExprId!RowError = engine_folded_image(mut c.out, objects, d.value)
+    if value.error != null {
+        return BodyError.PrefixDamage
+    }
+    if value == null {
+        // Specialization still needs the installed default value here.
+        // An unsupported image node has not reached constant folding.
         return c->unported("zig:field_defaults.zig:specialized")
     }
-    let value: checked::ExprId = folded
+    c->set_default_specialize(key, d.specialize)
     c.rows.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: value })
     return value
 }
@@ -558,7 +584,33 @@ pub fn (c: mut Engine)->engine_resolve_uses(
                 let value: checked::ExprId = try c->engine_specialized(owner, u.site.key)
                 out.values->put(u.site.value.index, value)
             }
-            EngineDefaultSite.Installed => return c->unported("zig:field_defaults.zig:specialized")
+            EngineDefaultSite.Installed => {
+                let key: EngineDefaultKey = try c->engine_installed_default_key(owner, u.site.key)
+                let value: checked::ExprId = try c->engine_specialized(owner, key)
+                out.values->put(u.site.value.id, value)
+            }
         }
     }
+}
+
+// The image stores a pointer to the shared declaration default, not the
+// position of its field. Recover the same key as a direct literal use.
+fn (c: mut Engine)->engine_installed_default_key(
+    owner: checked::Type,
+    ref: ObjectRef,
+) EngineDefaultKey!BodyError {
+    let i: ?u32 = owner.named_index()
+    if i == null || c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let decl: u32 = c.input.types.row(i).decl(i)
+    if c.input.types->demand(decl) == null {
+        return BodyError.PrefixDamage
+    }
+    for pos, field in c.input.types.row(decl).fields {
+        if field.default == ref {
+            return EngineDefaultKey{ decl: decl, field: pos, expr: ref }
+        }
+    }
+    return BodyError.PrefixDamage
 }

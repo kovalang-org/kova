@@ -60,6 +60,31 @@ struct MatchState {
     arms_from: ?BlockId = null,
 }
 
+// zig: translate.zig:Translate.checkOutputOperand
+fn check_output_operand(
+    m: checked::Module,
+    body: Lowered,
+    cursor: Cursor,
+    site: checked::OccId,
+) checked::Boundary!LowerFault {
+    let row: checked::Boundary = try binding_boundary(m, body, site)
+    if row.input.index != cursor.next {
+        return LowerFault.BadFacts
+    }
+    return row
+}
+
+fn (w: BodyLowering).output_backing(
+    m: checked::Module,
+    body: Lowered,
+    next: u32,
+    dest: checked::ValueType,
+) bool!LowerFault {
+    let input: checked::ValueRow = try value_of(m.bodies, body, checked::OccId{ index: next })
+    let given = checked::ValueType{ source: input.source, mode: input.mode }
+    return try w.types.plan.result_output_mode(m, given, dest) != null
+}
+
 // A statement whose occurrence `at` was just taken, other than a call, an
 // evaluation or a panic: it pushes its turns, or finishes at once.
 fn (w: mut BodyLowering)->control(
@@ -83,22 +108,37 @@ fn (w: mut BodyLowering)->control(
                 w->finish_return(null)
                 return
             }
-            let row: checked::Boundary = try binding_boundary(m, body, at)
-            if row.input.index != cursor.next || row.role != checked::BoundaryRole.Returned {
+            let row: checked::Boundary = try check_output_operand(m, body, cursor, at)
+            if row.role != checked::BoundaryRole.Returned {
                 return LowerFault.BadFacts
             }
-            w.frames->push(LowerFrame.Deliver{ site: at, output: Output.Return, at: stmt.loc })
+            // An injected result can need a different success layout even on
+            // the error edge. Construct it in that layout, not as an owned
+            // result converted after the tag has been written.
+            var injection: ?checked::Mode = null
+            let home: ?checked::ValueType = plan.result_home
+            if home != null {
+                match m.bodies.expr(returned).kind {
+                    checked::ExprKind.Ok, checked::ExprKind.Fail => {
+                        let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
+                        let given = checked::ValueType{ source: input.source, mode: input.mode }
+                        injection = try w.types.plan.result_output_mode(m, given, home)
+                    }
+                    _ => {}
+                }
+            }
+            w.frames->push(
+                LowerFrame.Deliver{
+                    site: at,
+                    output: Output.Return{ injection: injection },
+                    at: stmt.loc,
+                },
+            )
             // zig: translate.zig:returnStmt
             let place: bool
             if plan.result == Lane.Ptr {
                 let dest: checked::ValueType = try w.return_type(m, body.facts_id, plan)
-                let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
-                let given = checked::ValueType{ source: input.source, mode: input.mode }
-                let backing: bool!PlanFault = w.types.plan.output_needs_backing(m, given, dest)
-                if backing.error != null {
-                    return LowerFault.BadPlan
-                }
-                place = backing
+                place = try w.output_backing(m, body, cursor.next, dest)
             } else {
                 place = false
             }
@@ -940,20 +980,7 @@ fn (w: mut BodyLowering)->deliver_return(
         }
         let dest = ValueId{ index: 0 }
         if v.address() != dest {
-            // zig: values.zig:installWithPadding
-            // A wrapper of places can be smaller than the returned value.
-            // Convert its leaves before copying the destination's extent.
-            var value: Repr = v
-            let given = checked::ValueType{ source: from.source, mode: from.mode }
-            match v {
-                Repr.Object => {
-                    if try w.converts_wrapper(m, home, given) {
-                        value = try w->read_stored(m, plan, home, given, v.address)
-                    }
-                }
-                _ => {}
-            }
-            try w->install(m, home, layout, dest, value)
+            try w->install(m, plan, home, layout, dest, v)
         }
     } else if result != null {
         lane = try w->returned_lane(m, body, plan, result, v)
@@ -1358,7 +1385,7 @@ fn (w: mut BodyLowering)->store_value(
         w->write(place.cell, bits)
     } else {
         let address: ValueId = w->follow_field(place.cell, place.boxed)
-        try w->install(m, ty, layout, address, v)
+        try w->install(m, plan, ty, layout, address, v)
     }
     try w->actions(m, body, site, checked::PointRole.Install, plan, null)
 }
@@ -1381,7 +1408,7 @@ fn (w: mut BodyLowering)->returned_place(
     let extent: Extent = layout.extent()
     let address: ValueId = w.graph->storage(extent.size, extent.alignment)
     w.cells[usize(root)] = Cell{ address: address, stored: ty, layout: layout, .. }
-    try w->install(m, ty, layout, address, value)
+    try w->install(m, plan, ty, layout, address, value)
 }
 
 fn (w: mut BodyLowering)->prior_value(
@@ -1483,7 +1510,12 @@ fn (w: mut BodyLowering)->compound_call(
         let address: ValueId = w->reserve(result, layout)
         let reusable: bool = try w->adoptable(m, plan, result, layout, address, false)
         args->push(address)
-        home = Repr.Object{ address: address, reusable: reusable, snapshot: false }
+        home = Repr.Object{
+            address: address,
+            mode: result.mode,
+            reusable: reusable,
+            snapshot: false,
+        }
     } else {
         home = null
     }

@@ -1,0 +1,73 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "unused functions keep declaration order, recursion, iterator fixes and paired uses" (
+    io: std::Io,
+) {
+    var src = diag::Source.init(
+        "helpers.kova",
+        "fn again() { again() }\niterator items() u32 { yield 1 }\nfn used() {}\npub fn api() {}\nfn read() {}\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    var jobs = List<PackageJob>.new()
+    for i in 0..<units[0].file.decls.len() {
+        let slot: u32 = 7 + u32(i)
+        jobs->push(
+            PackageJob{
+                unit: 0,
+                decl: i,
+                span: checked::Span{ start: 0, end: 0 },
+                slot: slot,
+                callee: Callee{ slot: slot, types: SignatureTypes{ .. }, iterator_: i == 1, .. },
+                ..
+            },
+        )
+    }
+    jobs[4].pair = 12
+    var called = Set<u32>.new()
+    called->add(9)
+    called->add(12)
+    var recursive = Set<u32>.new()
+    recursive->add(7)
+    recursive->add(9)
+    warn_unused_functions(units, jobs, called, recursive, mut diags)
+    testing::expect(diags.items.len() == 2)
+    let first: diag::Diagnostic = diags.items[0]
+    testing::expect(
+        first.warning && first.name == "unused-function" && first.line == 1 && first.col == 4,
+    )
+    testing::expect(first.message == "nothing in the module calls `again` but `again` itself")
+    testing::expect(first.fix == "remove it, or call it" && first.edit.len() == 0)
+    let second: diag::Diagnostic = diags.items[1]
+    testing::expect(second.warning && second.line == 2 && second.col == 10)
+    testing::expect(second.message == "nothing in the module loops over `items`")
+    testing::expect(second.fix == "remove it, or loop over it" && second.edit.len() == 0)
+}
+
+test "a function value counts as a use without duplicating recursive call facts" {
+    var bodies = checked::Bodies.new()
+    bodies->add_expr(
+        checked::Expr{
+            type: checked::ERR,
+            kind: checked::ExprKind.Func{ func: 3, type_args: checked::Run<checked::Type>{ .. } },
+            ..
+        },
+    )
+    var input = BodyInput.new(TypeStore.new(null))
+    for recursive in [false, true] {
+        var w = BodyWorkspace.new()
+        w.recursive = recursive
+        if recursive {
+            w.called->push(3)
+        }
+        var values = Set<u32>.new()
+        w->mark_calls(bodies, 0, 0, mut values, mut input)
+        testing::expect(values.contains(3) && w.called.len() == 1 && w.called[0] == 3)
+    }
+}

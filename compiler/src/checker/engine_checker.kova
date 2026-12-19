@@ -16,8 +16,6 @@ struct Engine {
     // Present only while collecting declarations, before functions and fields are complete.
     deferred_args: ?EngineDeferredArgs = null,
     confirmed: List<EngineGenericUse> = List<EngineGenericUse>.new(),
-    // Adapter recipes belong to the body type job, shared across closure frames.
-    fn_entries: List<EngineFnEntry> = List<EngineFnEntry>.new(),
     // The checked walk carries a stable index across stack changes. Each
     // seal removes its scratch builder before returning, including refusal.
     fact_builders: List<EngineFactBuilder> = List<EngineFactBuilder>.new(),
@@ -29,7 +27,6 @@ struct Engine {
     const_diagnostics: List<diag::DiagnosticList> = List<diag::DiagnosticList>.new(),
     const_parts: EngineConstParts = EngineConstParts{ outer_at: 0, .. },
     path_loops: List<EnginePathLoop> = List<EnginePathLoop>.new(),
-    cast_probe: ?checked::CastProbe = null,
     src: diag::Source,
     file: ast::File,
     decl: usize,
@@ -100,6 +97,7 @@ fn (w: mut BodyWorkspace)->recursive_block(
         w.iterator_body,
         mut least,
         mut w.modes,
+        mut w.sealed,
     )
     if result.error == null {
         w.locals_base = c.out.next_local().index - u32(c.rows.locals.rows.len())
@@ -134,6 +132,7 @@ fn (w: mut BodyWorkspace)->recursive_block(
     w.defaults = own c.rows.defaults
     w.generic_uses = own c.rows.generic_uses
     w.called->append(own c.rows.calls)
+    w.lacks = c.ctx.lacks
     w.function_values->append(own c.rows.function_values)
     w.formats->append(own c.rows.formats)
     w.typed->append(own c.rows.inferred)
@@ -147,6 +146,7 @@ fn (c: mut Engine)->engine_top_level(
     iterator_: bool,
     least: mut ?ast::Name,
     modes: mut List<checked::Mode>,
+    sealed: mut ?checked::BodyId,
 ) checked::Run<checked::Stmt>!BodyError {
     if iterator_ {
         c.ctx.iter_sig = EngineSignature.Current
@@ -233,15 +233,46 @@ fn (c: mut Engine)->engine_top_level(
     if !c.input.fact_key.test_ && (try c.engine_fixed_by(null)) == null && !c.src.in_std {
         least.* = try c->engine_least_authority(stmts)
     }
-    modes->clear()
-    for i in 0..<c.rows.locals.rows.len() {
-        let local: EngineLocal = c.rows.locals.rows[i]
-        modes->push(try c->engine_local_mode(local, u32(i)))
-        if c.engine_selects_place(local) {
-            c.seal.selections->add(u32(i))
+    let run: checked::Run<checked::Stmt> = c.out->add_stmts(rows)
+    if c.ctx.export_facts && !c.engine_erred_since(errors) && !c.ctx.met_err {
+        sealed.* = try c->seal_root(locals, run)
+    } else if !c.ctx.export_facts {
+        // The check-only adapter still collects reach from the kept walk.
+        modes->clear()
+        for i in 0..<c.rows.locals.rows.len() {
+            let local: EngineLocal = c.rows.locals.rows[i]
+            modes->push(try c->engine_local_mode(local, u32(i)))
+            if c.engine_selects_place(local) {
+                c.seal.selections->add(u32(i))
+            }
         }
     }
-    return c.out->add_stmts(rows)
+    return run
+}
+
+// Seal before releasing the local modes, call contracts and capture intents.
+// The enclosing body job rolls back the whole unpublished suffix on failure.
+fn (c: mut Engine)->seal_root(
+    locals: checked::Run<checked::Local>,
+    stmts: checked::Run<checked::Stmt>,
+) checked::BodyId!BodyError {
+    let anons: checked::Run<checked::Anon> = c.out->reserve_anons(u32(c.rows.anons.len()))
+    for i, child in c.rows.anons {
+        c.out->set_anon(anons.start + u32(i), child)
+    }
+    let body: checked::BodyId = c.out->add_body(
+        checked::Body{ locals: locals, stmts: stmts, anons: anons, .. },
+    )
+    if c.input.facts_census != null {
+        let key: checked::FactKey = c.input.fact_key
+        try c->engine_census_expect(key)
+    }
+    let mark: checked::FactMark = c.out.fact_rows().mark()
+    try c->engine_seal(body, u32(c.input.params.len()), mark)
+    if c.input.facts_census != null {
+        try c->engine_census_body(body, false)
+    }
+    return body
 }
 
 // zig: checker.zig:appendLocal
@@ -2170,7 +2201,7 @@ pub fn (c: mut Engine)->engine_declare(
             )
         }
     } else if ty != checked::ERR || ast::capability_word(text) == null {
-        c->engine_check_name(name, kind)
+        engine_check_name(mut c.diags, c.src, name, kind)
     }
     if checked::Type.from_name(text) == null {
         let earlier: ?u32 = c.engine_find_local(text)
@@ -2443,4 +2474,125 @@ pub fn (c: mut Engine)->engine_record_named(r: EngineRecordKey) String!BodyError
         return BodyError.PrefixDamage
     }
     return "${of}.${variants[usize(v)].name.text}"
+}
+
+struct EngineWarned {
+    unit: usize,
+    decl: usize,
+    slot: ?u32,
+    lacks: u64,
+    calls: List<u32>,
+    first: usize,
+    end: usize,
+}
+
+// A caller's unused parameter may be the argument a missing capability fix adds.
+// zig: checker.zig:unusedForLack
+fn (c: mut Engine)->engine_unused_for_lack(bodies: []EngineWarned) !BodyError {
+    var any = false
+    for b in bodies {
+        if b.slot != null && b.lacks != 0 {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return
+    }
+    let first: u32 = c.input.written.start
+    var lacks = List<u64>.new()
+    var callers = List<?usize>.new()
+    for _ in c.input.sigs {
+        lacks->push(0)
+        callers->push(null)
+    }
+    for i, b in bodies {
+        if b.slot != null {
+            let local = usize(b.slot - first)
+            lacks[local] = b.lacks
+            callers[local] = i
+        }
+    }
+    var changed = true
+    for changed {
+        changed = false
+        let count: usize = (try c->engine_local_sigs()).len()
+        for i in 0..<count {
+            let caller: ?usize = callers[i]
+            if caller == null {
+                continue
+            }
+            for j in bodies[caller].calls {
+                var more: u64 = 0
+                if j >= first {
+                    more = lacks[usize(j - first)] & ~lacks[i]
+                }
+                for k in 0..<c.input.sigs[i].callee.types.params.len() {
+                    let t: checked::Type = c.input.sigs[i].callee.types.params[k].type
+                    let cap: ?EngineCapability = try c->engine_types_capability(t)
+                    if cap != null {
+                        match cap {
+                            EngineCapability.Io => more &= ~u64(1)
+                            EngineCapability.Cpu => more &= ~u64(2)
+                            EngineCapability.Capability => more &= ~u64(4)
+                        }
+                    }
+                }
+                if more != 0 {
+                    lacks[i] |= more
+                    changed = true
+                }
+            }
+        }
+    }
+    var dropped = Set<usize>.new()
+    for b in bodies {
+        var needed: u64 = 0
+        for j in b.calls {
+            if j >= first {
+                needed |= lacks[usize(j - first)]
+            }
+        }
+        let unit: Unit = c.input.units[b.unit]
+        let d: ast::Decl = unit.file.decls[b.decl]
+        let params: []ast::Param
+        match d {
+            ast::Decl.Func => params = d.value.params[0..]
+            ast::Decl.Test => params = d.value.params[0..]
+            _ => panic("expected a function or test")
+        }
+        for p in params {
+            let bit: u64
+            match p.name.text(unit.src) {
+                "io" => bit = 1
+                "cpu" => bit = 2
+                "capability" => bit = 4
+                _ => continue
+            }
+            if (needed & bit) == 0 {
+                continue
+            }
+            let at: diag::LineCol = unit.src.line_col(p.name.start)
+            for i in b.first..<b.end {
+                let warning: diag::Diagnostic = c.diags.items[i]
+                if (
+                    warning.line == at.line
+                    && warning.col == at.col
+                    && warning.name == "unused-parameter"
+                ) {
+                    dropped->add(i)
+                }
+            }
+        }
+    }
+    var kept: usize = 0
+    for i in 0..<c.diags.items.len() {
+        if !dropped.contains(i) {
+            if kept != i {
+                c.diags.items->swap(kept, i)
+            }
+            kept += 1
+        }
+    }
+    c.diags.items->keep_first(kept)
 }

@@ -217,9 +217,39 @@ pub fn (f: Fixture).read_checked() CheckedImage!WireError {
     return CheckedImage{ module: own r.m, passed: own passed }
 }
 
-// A function of the installed std prefix as a check that demanded it loads
-// it, before the check specializes it.
+// A name in the ordered C table of a template's module (std_prefix.Name).
+pub struct PrefixName {
+    pub kind: u8,
+    pub position: u32,
+    pub declares: bool,
+}
+
+pub struct PrefixHeader {
+    // Ordinal among files with a C import, not among all std files.
+    pub file: u32,
+    pub names: List<PrefixName>,
+}
+
+// The decoder already assigned these identities. Keep them until the
+// template loader has translated its open field-default references.
+pub struct PrefixExpressions {
+    ordinals: Map<u32, u32> = Map<u32, u32>.new(),
+    ids: List<u32> = List<u32>.new(),
+    kinds: List<?ObjectKind> = List<?ObjectKind>.new(),
+}
+
+pub fn (p: PrefixExpressions).expression(offset: u32) ?checked::ExprId {
+    let ordinal: ?u32 = p.ordinals.get(offset)
+    if ordinal == null || p.kinds[usize(ordinal)] != ObjectKind.Expr {
+        return null
+    }
+    return checked::ExprId{ index: p.ids[usize(ordinal)] }
+}
+
+// A demanded installed function before specialization.
 pub struct PrefixRead {
+    pub expressions: PrefixExpressions = PrefixExpressions{ .. },
+    pub header: ?PrefixHeader = null,
     pub function: checked::Function,
     // The function slots its body calls, which the check reaches next.
     pub calls: List<u32> = List<u32>.new(),
@@ -236,7 +266,7 @@ pub struct PrefixRead {
 // `template` (a `?Template`) when it has one. `objects` are the prefix's
 // objects (`Fixture.of_objects`); `c_tables` gives, for each file of `std`,
 // the C table of `m` its prototypes are bound in. Of the template's other
-// fields, its calls and the count of its generic uses are read.
+// fields, keep its calls, generic use count and C header effects.
 pub fn read_prefix_function(
     m: mut checked::Module,
     objects: Fixture,
@@ -281,6 +311,30 @@ fn (r: mut Reader)->prefix_layout(objects: Fixture, bytes: []u8) checked::TypeDe
     return row
 }
 
+fn (c: mut Cursor)->prefix_header(b: []u8) ?PrefixHeader!WireError {
+    let file: ?u32 = try c->maybe_u32(b)
+    let count: u32 = try c->count(b, 6)
+    if file == null {
+        if count != 0 {
+            return WireError.BadFixture
+        }
+        return null
+    }
+    if count == 0 {
+        return WireError.BadFixture
+    }
+    var names = List<PrefixName>.new()
+    for _ in 0..<count {
+        let kind = u8(try c->int(b, 1))
+        if kind > 2 {
+            return WireError.BadFixture
+        }
+        let position: u32 = try c->word(b)
+        names->push(PrefixName{ kind: kind, position: position, declares: try c->flag(b) })
+    }
+    return PrefixHeader{ file: file, names: own names }
+}
+
 fn (r: mut Reader)->prefix_function(f: Fixture, stub: []u8, template: []u8) PrefixRead!WireError {
     let first: u32 = r.m.bodies.expr_count()
     let first_stmt: u32 = r.m.bodies.stmt_count()
@@ -293,8 +347,30 @@ fn (r: mut Reader)->prefix_function(f: Fixture, stub: []u8, template: []u8) Pref
         for _ in 0..<try t->count(template, 4) {
             row.calls->push(try t->word(template))
         }
-        row.generic_uses = try t->count(template, 1)
+        row.generic_uses = try t->count(template, 9)
+        for _ in 0..<row.generic_uses {
+            try t->word(template)
+            for _ in 0..<try t->count(template, 8) {
+                try t->ty(template)
+            }
+            try t->flag(template)
+        }
+        try t->maybe_text(template)
+        for _ in 0..<try t->count(template, 1) {
+            match try t->int(template, 1) {
+                0 => try t->word(template)
+                1, 2 => {
+                    try t->text(template)
+                    try t->text(template)
+                }
+                _ => return WireError.BadFixture
+            }
+            try t->ty(template)
+            try t->text(template)
+        }
+        row.header = try t->prefix_header(template)
     }
+    try t.done(template)
     try r->drain(f)
     for id in r.facts {
         let checked_: !checked::FactError = (
@@ -326,6 +402,14 @@ fn (r: mut Reader)->prefix_function(f: Fixture, stub: []u8, template: []u8) Pref
                 }
             }
             _ => {}
+        }
+    }
+    let form: ?ImageForm = mem::replace(mut r.form, null)
+    if form != null {
+        row.expressions = PrefixExpressions{
+            ordinals: own form.ordinals,
+            ids: mem::replace(mut r.ids, List<u32>.new()),
+            kinds: mem::replace(mut r.kinds, List<?ObjectKind>.new()),
         }
     }
     return row

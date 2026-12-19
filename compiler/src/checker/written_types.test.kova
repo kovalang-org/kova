@@ -5,6 +5,42 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
 
+test "only a direct pointee can name an opaque C record in a field" {
+    var store: TypeStore = boxed()
+    let i: u32 = store.len()
+    let opaque: checked::Type = store->append(
+        TypeRow{ name: "c::opaque", src: FILE, c_record: ObjectRef{ id: i }, .. },
+    )
+    store->finish_record(
+        i,
+        ForeignLayout{ header: 0, spelling: "struct opaque", record: null, unbuilt: "opaque", .. },
+        List<Field>.new(),
+    )
+    let handle: checked::Type = store->pointer(opaque).optional()
+    let scope: [_]Scoped = [
+        Scoped{ name: "c::opaque", type: opaque },
+        Scoped{ name: "c::handle", type: handle },
+    ]
+    var names = Declared.of(Modules.of([], []))
+    var diags = diag::DiagnosticList{ .. }
+    for k, text in ["?Ptr<c::opaque>", "c::opaque", "?c::handle", "Ptr<?c::opaque>"] {
+        let src = diag::Source.init("field.kova", "f: ${text}")
+        let w = WrittenType{ text: text.clone(), start: 3, at: TypeAt.Field, file: 0 }
+        let t: checked::Type = w.resolve(src, scope, mut names, mut store, mut diags)
+        if k == 0 {
+            testing::expect(t == handle)
+        } else {
+            testing::expect(t == checked::ERR)
+        }
+    }
+    testing::expect(diags.items.len() == 3)
+    testing::expect(diags.items[0].name == "not-built" && diags.items[0].col == 4)
+    testing::expect(diags.items[1].name == "optional-pointer")
+    let edit: diag::Piece = diags.items[1].edit[0]
+    testing::expect(edit.start == 3 && edit.end == 13 && edit.text == "c::handle")
+    testing::expect(diags.items[2].name == "not-built" && diags.items[2].col == 9)
+}
+
 test "a result written directly in a field is not storage" {
     let src = diag::Source.init("field.kova", "result: u32!Fault")
     var names = Declared.of(Modules.of([], []))
@@ -175,4 +211,58 @@ test "declaration misses use module habits and repair unqualified public names" 
         diags.items[1].fix
         == "write `random::PredictableGenerator` (`import std::random`) and construct it with `random::PredictableGenerator.new(seed)`",
     )
+}
+
+test "only the standard error interface explains the lack of a catch-all" {
+    let src = diag::Source.init("ret.kova", "!Failure")
+    for standard in [false, true] {
+        var names = Declared.of(Modules.of([], []))
+        var store = TypeStore.new(null)
+        var row = TypeRow{
+            name: "Failure",
+            src: SourceRef.File{ index: 0 },
+            iface: ObjectRef{ id: 0 },
+            ..
+        }
+        if standard {
+            row.name = "std::Error"
+            row.src = SourceRef.Std{ index: 0 }
+        }
+        let failure: checked::Type = store->append(own row)
+        var diags = diag::DiagnosticList{ .. }
+        var reader = Written{ .. }
+        let t: checked::Type = reader->resolve_over(
+            WrittenType{ text: "!Failure", start: 0, at: TypeAt.Ret, file: 0 },
+            null,
+            src,
+            [Scoped{ name: "Failure", type: failure }],
+            mut names,
+            mut store,
+            mut diags,
+        )
+        testing::expect(t == checked::ERR && diags.items.len() == 1)
+        testing::expect(diags.items[0].message.contains("no catch-all error type") == standard)
+    }
+}
+
+test "an optional error repair keeps the value type" {
+    let src = diag::Source.init("ret.kova", "u8!?Fault")
+    var names = Declared.of(Modules.of([], []))
+    var store = TypeStore.new(null)
+    let fault: checked::Type = store->append(
+        TypeRow{ name: "Fault", src: SourceRef.File{ index: 0 }, is_error: true, .. },
+    )
+    var diags = diag::DiagnosticList{ .. }
+    var reader = Written{ .. }
+    let t: checked::Type = reader->resolve_over(
+        WrittenType{ text: "u8!?Fault", start: 0, at: TypeAt.Ret, file: 0 },
+        null,
+        src,
+        [Scoped{ name: "Fault", type: fault }],
+        mut names,
+        mut store,
+        mut diags,
+    )
+    testing::expect(t == checked::ERR && diags.items.len() == 1)
+    testing::expect(diags.items[0].fix == "write `u8!Fault`")
 }

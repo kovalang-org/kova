@@ -492,7 +492,7 @@ pub struct CheckedDump {
     retry: String = "",
     rows: String = "",
     emit: bool = false,
-    testing: bool = false,
+    main_roots: checker::MainRoots = checker::MainRoots.All,
     every: bool = false,
     roots: List<u32> = List<u32>.new(),
     calls: Map<u32, List<u32>> = Map<u32, List<u32>>.new(),
@@ -502,14 +502,23 @@ pub struct CheckedDump {
     origins: Map<u32, ReceiptOrigin> = Map<u32, ReceiptOrigin>.new(),
 }
 
+// zig: checker.zig:checkImpl
+fn (d: CheckedDump).reaches_main(src: diag::Source) bool {
+    match d.main_roots {
+        checker::MainRoots.All => return true
+        checker::MainRoots.Root => return src.root
+        checker::MainRoots.Commands => return src.is_program()
+        checker::MainRoots.None => return false
+    }
+}
+
 // zig: checker/body_receipt.zig:Dump.begin
 pub fn begin_checked_bodies(
     stdlib: checker::Prefix,
     before: []diag::Diagnostic,
     prior: ?usize,
-    filtered: bool,
+    mains: checker::MainRoots,
     emit: bool,
-    tests: bool,
     every: bool,
     types_only: bool,
     io: std::Io,
@@ -524,21 +533,19 @@ pub fn begin_checked_bodies(
     }
     d.first_slot = u32(n)
     d.dest = env::get(CHECKED_BODIES, io)
-    // Projecting declarations keeps files that Zig omits from the snapshot.
-    if filtered {
-        d->unported("zig:driver/package_io.zig:readSelectedUnits")
-        return d
-    }
+    // readSelectedUnits has already selected the import closure and omitted
+    // empty projected files. Seed from precisely those units, in catalog order.
     d.before = before.len()
     d.prior = prior
     d.emit = emit
-    d.testing = tests
+    d.main_roots = mains
     d.every = every
     let roots: String
-    if tests {
-        roots = "root"
-    } else {
-        roots = "all"
+    match mains {
+        checker::MainRoots.All => roots = "all"
+        checker::MainRoots.Root => roots = "root"
+        checker::MainRoots.Commands => roots = "commands"
+        checker::MainRoots.None => roots = "none"
     }
     d.mode = "linux-x86_64\tfast\t${emit}\t${roots}\t${every}"
     d.retry = "linux-x86_64\terrors\tfalse\t${roots}\t${every}"
@@ -638,10 +645,7 @@ pub fn (d: mut CheckedDump)->publish_body(
         i = d.lane.tests[usize(slot)]
     } else {
         i = d.lane.functions[usize(slot - d.first_slot)]
-        if (
-            exported
-            || (input.is_main && !input.scope.is_test_file && (!d.testing || unit.src.root))
-        ) {
+        if exported || (input.is_main && !input.scope.is_test_file && d.reaches_main(unit.src)) {
             d.roots->push(slot)
         }
         // A rejected qualified call is absent from workspace.called. Keep
@@ -950,6 +954,11 @@ fn recovery_gap(diags: []diag::Diagnostic) ?String {
     return null
 }
 
+// zig: body_store.zig:enabledByEnv
+fn cache_enabled(io: std::Io) bool {
+    return (env::get("KOVA_CACHE", io) ?? "") != "0"
+}
+
 // zig: driver/diagnose.zig:diagnoseWith
 pub fn (d: mut CheckedDump)->write_checked_bodies(
     diags: []diag::Diagnostic,
@@ -965,7 +974,7 @@ pub fn (d: mut CheckedDump)->write_checked_bodies(
         d.gap = recovery_gap(diags)
     }
     // Development checks may replay summaries instead of walking the bodies.
-    if d.gap == null && summaries && !errors && d.lane.keys.len() != 0 {
+    if d.gap == null && summaries && !errors && d.lane.keys.len() != 0 && cache_enabled(io) {
         d->unported("zig:checker/check_cache.zig:Cache.lookup")
     }
     let specialized: bool = d.emit && !errors

@@ -159,3 +159,60 @@ test "function fields check owned items now and forward plain records after thei
     testing::expect(diags.items[1].name == "own-plain" && diags.items[1].file == "callbacks.kova")
     testing::expect(diags.items[1].message.contains("Point") && diags.items[1].edit.len() == 1)
 }
+
+test "callback results reject borrowed interfaces even under an optional" (io: std::Io) {
+    var src = diag::Source.init(
+        "callbacks.kova",
+        "interface Shape { fn (s: Self).area() u32 }\nstruct Hooks { first: fn() Shape, second: fn() ?Shape }\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    var declared: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    var types = TypeStore.new(null)
+    var inventory = CheckInventory{ .. }
+    let gap: ?CheckGap = try check_declaration_types(
+        units,
+        mut declared,
+        mut types,
+        mut diags,
+        mut inventory,
+    )
+    testing::expect(gap == null && diags.items.len() == 2)
+    for d in diags.items {
+        testing::expect(
+            d.name == "interface-place" && d.message.contains("a function can't return"),
+        )
+    }
+    testing::expect(diags.items[1].message.contains("?Shape"))
+}
+
+test "synthetic function types use std when the package declares no types" (io: std::Io) {
+    var c: Engine = trial_engine()
+    var src = diag::Source.init("main.kova", "fn main() {}\n")
+    let file: ast::File = try parser::parse(mut src, mut c.diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    var declared: Declared = try collect_scopes(units, Request{ .. }, null, mut c.diags)
+    c.input.types.std_origin = SourceRef.Std{ index: 0 }
+    try declared->collect_types(units, mut c.input.types, mut c.diags)
+    let shape = FuncShape{ modes: List<ParamMode>.new(), ret: false }
+    let t: checked::Type = try c->engine_types_function(own shape, [])
+    testing::expect(c.input.types.row(t.named_index() ?? u32.MAX).src == c.input.types.std_origin)
+}
+
+test "a private constant-shaped struct can be renamed at known type references" (io: std::Io) {
+    var src = diag::Source.init(
+        "point.kova",
+        "struct POINT_ID {}\nstruct Record { id: POINT_ID }\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    var names: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    var store = TypeStore.new(null)
+    store.collecting_declarations = true
+    try names->collect_types(units, mut store, mut diags)
+    testing::expect(diags.items.len() == 1 && diags.items[0].name == "naming")
+    testing::expect(diags.items[0].edit.len() == 2 && diags.items[0].edit[1].text == "PointId")
+    testing::expect(diags.items[0].verify_edit == diag::VerifyEdit.Compile)
+}

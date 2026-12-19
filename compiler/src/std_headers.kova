@@ -1,0 +1,176 @@
+//! The header effects of a checked std template refer to the ordered table
+//! of its module. Read the same source header once per reached module.
+
+import std
+import std::env
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::package
+import kova_selfhost::seam
+
+fn (t: mut PrefixTemplates)->note_header(slot: u32, row: seam::PrefixRead) {
+    let header: ?seam::PrefixHeader = row.header
+    if header != null {
+        t.headers->put(slot, header.clone())
+    }
+}
+
+// Several files can import the same header. The first supplies the import
+// site and header order, but every importing file occupies a prefix ordinal.
+struct StdImport {
+    file: usize,
+    at: u32,
+    uses: List<seam::PrefixName> = List<seam::PrefixName>.new(),
+}
+
+fn (t: PrefixTemplates).publish_headers(
+    image: mut checker::PackageImage,
+    library: checker::Prefix,
+    io: std::Io,
+) !checker::RowError {
+    if t.headers.len() == 0 {
+        return
+    }
+    let slots: Set<u32> = image.lowered_std_slots()
+    let files: checker::StdFiles = library.std_files()
+    var imports = List<StdImport>.new()
+    var modules = List<String>.new()
+    var ordinals = List<usize>.new()
+    for i, file in files.all() {
+        let bound: checker::BoundFile = try library.scope(i)
+        let at: ?u32 = bound.scope.c_import
+        if at == null {
+            continue
+        }
+        var k: ?usize = modules.index_of(file.module)
+        if k == null {
+            k = modules.len()
+            modules->push(file.module.clone())
+            imports->push(StdImport{ file: i, at: at, .. })
+        }
+        ordinals->push(k)
+    }
+    for slot in slots.items() {
+        let header: ?seam::PrefixHeader = t.headers.get(slot)
+        if header == null {
+            continue
+        }
+        if usize(header.file) >= ordinals.len() {
+            return checker::RowError.Malformed
+        }
+        imports[ordinals[usize(header.file)]].uses->append(header.names.clone())
+    }
+    let root: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
+    if root == null {
+        return checker::RowError.Malformed
+    }
+    for item in imports {
+        if item.uses.len() != 0 {
+            try item.publish(mut image, root, files, io)
+        }
+    }
+}
+
+fn (item: StdImport).publish(
+    image: mut checker::PackageImage,
+    root: String,
+    files: checker::StdFiles,
+    io: std::Io,
+) !checker::RowError {
+    let first: checker::StdFile = files.at(item.file)
+    let module: String = first.module
+    let rel: String = module.trim_prefix("std::").replace_all("::", "/")
+    let path: String = "${root}/${rel}/c.h"
+    let text: String!std::IoError = package::read_file(path, io)
+    if text.error != null {
+        return checker::RowError.Malformed
+    }
+    var names = List<String>.new()
+    var asked: ?checked::Where = null
+    for i, file in files.all() {
+        if file.module != module {
+            continue
+        }
+        let source: String!std::IoError = package::read_file(
+            "${root}/${file.name.trim_prefix("std/")}",
+            io,
+        )
+        if source.error != null {
+            return checker::RowError.Malformed
+        }
+        var spans = List<[2]u32>.new()
+        lexer::c_names(source, mut spans)
+        for span in spans {
+            names->push(source[usize(span[0])..<usize(span[1])].clone())
+        }
+        if i == item.file {
+            let src = diag::Source.init(file.name.clone(), own source)
+            let lc: diag::LineCol = src.line_col(item.at)
+            asked = checked::Where{
+                file: image.module->intern(file.name),
+                line: lc.line,
+                col: lc.col,
+                text: image.module->intern(src.line_text(lc.line)),
+            }
+        }
+    }
+    let request = c_table::Request{
+        target: c_build::host_target(),
+        path: path.clone(),
+        text: List<u8>.from(text),
+        names: own names,
+        ..
+    }
+    let table: c_table::Table!c_table::ReadError = request.read()
+    if table.error != null || table.errors().len() != 0 {
+        return checker::RowError.Malformed
+    }
+    if asked == null {
+        return checker::RowError.Malformed
+    }
+    let h: checker::ForeignHeader = checker::ForeignHeader.of(
+        0,
+        "std",
+        own path,
+        "std/${rel}/c.h",
+        null,
+        own table,
+    )
+    try publish_std_header(mut image, own h, item.uses, asked)
+}
+
+fn publish_std_header(
+    image: mut checker::PackageImage,
+    h: own checker::ForeignHeader,
+    uses: []seam::PrefixName,
+    asked: checked::Where,
+) !checker::RowError {
+    var store = checker::TypeStore.new(null)
+    for ref in uses {
+        let name: String = try prefix_name(h.table, ref)
+        store->use_c_name(h.number, name, ref.declares)
+    }
+    let published: !checker::BodyError = image->append_header(own h, store, asked)
+    if published.error != null {
+        return checker::RowError.Malformed
+    }
+}
+
+// zig: checker/std_prefix.zig:Name.key
+fn prefix_name(table: c_table::Table, ref: seam::PrefixName) String!checker::RowError {
+    let i = usize(ref.position)
+    if ref.kind == 0 && i < table.functions().len() {
+        return String.over(table.bytes(table.functions()[i].name)).clone()
+    }
+    if ref.kind == 1 && i < table.constants().len() {
+        return String.over(table.bytes(table.constants()[i].name)).clone()
+    }
+    if ref.kind == 2 && i < table.typedefs().len() {
+        return String.over(table.bytes(table.typedefs()[i].name)).clone()
+    }
+    return checker::RowError.Malformed
+}

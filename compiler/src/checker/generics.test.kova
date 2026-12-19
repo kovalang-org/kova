@@ -1,0 +1,181 @@
+import std
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "specialization rounds numeric literals at the concrete width" {
+    var types = TypeStore.new(null)
+    let param: checked::Type = types->append(
+        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+    )
+    var out = checked::Bodies.new()
+    // One above the midpoint between two f32 values, indistinguishable
+    // from that midpoint in f64.
+    let n = Exact.of_u64(0x4000004000000001)
+    let kinds: [_]checked::ExprKind = [
+        checked::ExprKind.Int{ value: n.bits() },
+        checked::ExprKind.ParamFloat{
+            f64_bits: f64.to_bits(0.500000001),
+            f32_bits: f64.to_bits(0.5),
+        },
+        checked::ExprKind.TypeConstant{ which: checked::TypeConst.Epsilon },
+    ]
+    for t in [checked::TYPE_F32, checked::TYPE_F64] {
+        var copy = InstanceCopy.new([param], [t], Map<u64, u32>.new(), Map<u32, u32>.new())
+        let expected: [3]u64
+        if t == checked::TYPE_F32 {
+            expected = [0x43D0000020000000, f64.to_bits(0.5), F32_EPSILON_BITS]
+        } else {
+            expected = [0x43D0000010000000, f64.to_bits(0.500000001), F64_EPSILON_BITS]
+        }
+        for i, kind in kinds {
+            let old: checked::ExprId = out->add_expr(checked::Expr{ type: param, kind: kind, .. })
+            let id: checked::ExprId = copy->copy_expr(mut types, mut out, old)
+            testing::expect(copy->patch_expr(mut types, mut out, old))
+            let made: checked::Expr = out.expr(id)
+            testing::expect(made.type == t && out.expr(old).type == param)
+            match made.kind {
+                checked::ExprKind.Float => testing::expect(made.kind.bits == expected[i])
+                _ => panic("expected a concrete float")
+            }
+        }
+    }
+}
+
+test "recursive iterator twins reach the body walk" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("iter.kova", "#also_mut\niterator (r: Rack).items() u32 in r {}\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    c.input.paired_view = true
+    c.input.twin = true
+    c.input.result = checked::TYPE_U32
+    var w = BodyWorkspace.new()
+    w.recursive = true
+    try w->prepare_body(mut c.out, c.src, c.file.decls[0], c.input, mut c.diags)
+    testing::expect(w.iterator_body && w.refused == "" && c.diags.items.len() == 0)
+}
+
+test "specialization copies a task group's spawn, write and shared operands" {
+    var types = TypeStore.new(null)
+    let param: checked::Type = types->append(
+        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+    )
+    var out = checked::Bodies.new()
+    let loc = checked::Loc{ file: out->intern("spawn.kova"), line: 1, col: 1, .. }
+    let arg: checked::ExprId = out->add_expr(
+        checked::Expr{ type: param, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let write: checked::StmtId = out->add_stmt(checked::Stmt.Eval{ value: arg })
+    let args: checked::ExprRun = out->add_items([arg])
+    let params: checked::Run<checked::Type> = out->add_types([param])
+    let task = checked::Spawn{
+        group: 1,
+        call: checked::Call{ func: 2, args: args, type_args: params, .. },
+        given: out->add_flags([false]),
+        caps: out->add_flags([false]),
+        loc: loc,
+        write: write,
+        slots: args,
+        ..
+    }
+    let run: checked::Run<checked::Stmt> = out->add_stmts([checked::Stmt.Spawn{ spawn_: task }])
+    let group = checked::Group{
+        local: 1,
+        cpu: false,
+        cap: arg,
+        limit: null,
+        loc: loc,
+        body: run,
+        errors: params,
+        ..
+    }
+    var body = checked::Body{
+        locals: checked::Run<checked::Local>{ .. },
+        stmts: out->add_stmts([checked::Stmt.Group{ group: group }]),
+        ..
+    }
+    var targets = Map<u64, u32>.new()
+    let site = DirectSite.Statement{ id: checked::StmtId{ index: run.start } }
+    targets->put(site.key(), 7)
+    var copy = InstanceCopy.new([param], [checked::TYPE_U32], own targets, Map<u32, u32>.new())
+    testing::expect(copy->copy_tree(mut types, mut out, mut body))
+    let made: checked::Stmt = out.stmt_run(body.stmts)[0]
+    match made {
+        checked::Stmt.Group => {
+            testing::expect(out.type_run(made.group.errors)[0] == checked::TYPE_U32)
+            let child: checked::Stmt = out.stmt_run(made.group.body)[0]
+            match child {
+                checked::Stmt.Spawn => {
+                    let spawn_: checked::Spawn = child.spawn_
+                    testing::expect(spawn_.call.func == 7 && spawn_.call.type_args.count == 0)
+                    testing::expect(spawn_.slots.start == spawn_.call.args.start)
+                    let id: ?checked::StmtId = spawn_.write
+                    if id == null || id == write {
+                        panic("spawn write was not copied")
+                    }
+                    let stmt: checked::Stmt = out.stmt(id)
+                    match stmt {
+                        checked::Stmt.Eval => {
+                            testing::expect(stmt.value == made.group.cap && stmt.value != arg)
+                        }
+                        _ => panic("wrong write")
+                    }
+                }
+                _ => panic("missing spawn")
+            }
+        }
+        _ => panic("missing group")
+    }
+}
+
+test "instance constants sign extend the signed minimum and preserve the unsigned maximum" {
+    let low: checked::ExprKind = instance_constant(checked::TypeConst.Min, checked::TYPE_I64)
+    let high: checked::ExprKind = instance_constant(checked::TypeConst.Max, checked::TYPE_U64)
+    match low {
+        checked::ExprKind.Int => {
+            testing::expect(low.value == Exact.of_bound(checked::TYPE_I64.min()).bits())
+        }
+        _ => panic("expected integer minimum")
+    }
+    match high {
+        checked::ExprKind.Int => testing::expect(high.value == checked::Int128.of_u64(u64.MAX))
+        _ => panic("expected integer maximum")
+    }
+}
+
+test "specialization preserves foreign call provenance on a sealed body" {
+    var out = checked::Bodies.new()
+    var types = TypeStore.new(null)
+    var seal = SealWork.new()
+    let stmts: checked::Run<checked::Stmt> = out->add_stmts([])
+    let locals: checked::Run<checked::Local> = out->add_locals([])
+    let facts: checked::FactsId = seal->body(
+        mut out,
+        stmts,
+        locals,
+        0,
+        null,
+        null,
+        checked::ResultPlace.None,
+        false,
+        [],
+        types,
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    let template: checked::BodyId = out->add_body(
+        checked::Body{
+            facts: facts,
+            locals: locals,
+            stmts: stmts,
+            calls_c: true,
+            foreign_call: checked::ForeignCall{ at: 19, name: null },
+            ..
+        },
+    )
+    var copy = InstanceCopy.new([], [], Map<u64, u32>.new(), Map<u32, u32>.new())
+    let made: checked::BodyId = try copy->publish(mut types, mut out, template, 1)
+    let body: checked::Body = out.body(made)
+    let call: ?checked::ForeignCall = body.foreign_call
+    testing::expect(body.calls_c && call != null && call.at == 19)
+}

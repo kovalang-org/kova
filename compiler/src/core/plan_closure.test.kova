@@ -36,20 +36,25 @@ fn add_callable_array(m: mut checked::Module, item: checked::Type) checked::Type
     return ty
 }
 
-test "borrowed callable formals copy arrays of Kova functions but not C function pointers" {
-    var m: checked::Module = callable_image()
-    let no_fields = checked::Run<checked::Field>{ .. }
-    let kova_fn: checked::Type = checked::Type.of_named(0)
+fn add_kova_fn(m: mut checked::Module) checked::Type {
+    let kova_fn: checked::Type = checked::Type.of_named(u32(m.type_rows().len()))
     m->add_type(
         checked::TypeDecl{
             name: checked::EMPTY_TEXT,
-            fields: no_fields,
+            fields: checked::Run<checked::Field>{ .. },
             variants: null,
             func: checked::Func{ params: checked::Run<checked::FuncParam>{ .. }, ret: null },
             primitive: true,
             ..
         },
     )
+    return kova_fn
+}
+
+test "borrowed callable formals copy arrays of Kova functions but not C function pointers" {
+    var m: checked::Module = callable_image()
+    let no_fields = checked::Run<checked::Field>{ .. }
+    let kova_fn: checked::Type = add_kova_fn(mut m)
     let c_fn: checked::Type = checked::Type.of_named(1)
     m->add_type(
         checked::TypeDecl{
@@ -120,4 +125,88 @@ test "closure prototypes lead with context after any result home" {
     let home_shape: Shape = p.shapes.shape(home.scoped)
     testing::expect(p.shapes.param_lanes(home_shape) == [Lane.Ptr, Lane.Ptr, WORD])
     testing::expect(home_shape.result == null)
+}
+
+test "an injected error uses the backing layout of a borrowed success" {
+    var m: checked::Module = callable_image()
+    let record: checked::Type = add_callable_array(mut m, checked::TYPE_U64)
+    let error: checked::Type = add_callable_array(mut m, checked::TYPE_U64)
+    let sum: checked::Type = record.error_union(error)
+    let value = checked::ValueType{ source: sum, .. }
+    let view = checked::ValueType{ source: sum, mode: checked::Mode.ReadView }
+    let p = Plan.new()
+    testing::expect(try p.result_output_mode(m, value, view) == checked::Mode.ReadView)
+    testing::expect(try p.result_output_mode(m, view, view) == null)
+    testing::expect(try p.result_output_mode(m, value, value) == null)
+}
+
+test "blocking handoff keeps code lanes on the wrapper and body, not the runner" {
+    var m: checked::Module = callable_image()
+    let slot: checked::TemplateId = m.bodies->fact_rows()->reserve_template()
+    let from: checked::FactMark = m.bodies.fact_rows().mark()
+    m.bodies->fact_rows()->push_occurrence(
+        checked::Occurrence{ parent: checked::ROOT, end: 3, role: checked::Role.Root, value: null },
+    )
+    for i, source in [checked::TYPE_U64, add_kova_fn(mut m)] {
+        m.bodies->fact_rows()->push_occurrence(
+            checked::Occurrence{
+                parent: checked::ROOT,
+                end: u32(i) + 2,
+                role: checked::Role.Binding,
+                value: checked::ValueId{ index: u32(i) },
+            },
+        )
+        m.bodies->fact_rows()->push_value(checked::ValueRow{ source: source, .. })
+    }
+    let sig = checked::Signature{
+        formals: checked::Range{ start: 0, len: 2 },
+        result: checked::ValueType{ source: checked::VOID, .. },
+        ..
+    }
+    try m.bodies->fact_rows()->publish_template(slot, from, 2, sig)
+    let facts: checked::FactsId = try (
+        m.bodies
+        ->fact_rows()
+        ->publish_facts(
+            checked::Facts{ template: slot, key: checked::FactKey{ ordinal: 0, .. }, .. },
+        )
+    )
+    let body: checked::BodyId = m.bodies->add_body(
+        checked::Body{
+            facts: facts,
+            locals: checked::Run<checked::Local>{ .. },
+            stmts: checked::Run<checked::Stmt>{ .. },
+            ..
+        },
+    )
+    let name: checked::Text = m->intern("hop")
+    m->add_function(
+        checked::Function{
+            name: name,
+            file: name,
+            params: 2,
+            ret: null,
+            c_call_mark: checked::CallMark.Blocks,
+            body: body,
+            ..
+        },
+    )
+    var p = Plan.new()
+    p.entries->push(PlanEntry{ function: 0, .. })
+    try p->plan_entry(m, 0)
+    try p->plan_c_handoff(m, true)
+    testing::expect(p.entries.len() == 3)
+    for i, entry in p.entries {
+        let lanes: List<ValueId> = p.code_lanes(m, entry)
+        let shape: ?u32 = entry.shape
+        if shape == null {
+            panic("missing handoff shape")
+        }
+        let count: u32 = p.shapes.shape(shape).params.count
+        if i == 2 {
+            testing::expect(count == 1 && lanes.len() == 0)
+        } else {
+            testing::expect(count == 2 && lanes.len() == 1 && lanes[0].index == 1)
+        }
+    }
 }

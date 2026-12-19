@@ -8,6 +8,45 @@
 
 import kova_selfhost::checked
 
+// The wrapper determines what is stored. Only a nullable wrapper already
+// carries its payload's backing pointer. A tagged wrapper can contain that
+// same pointer inline, in which case even a view must load it.
+fn (w: mut BodyLowering)->project_payload(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    wrapper: checked::ValueType,
+    value: Repr,
+    place: bool,
+) Repr!LowerFault {
+    var arm = checked::ValueType{ source: ty.source, mode: wrapper.mode }
+    match value {
+        Repr.Place => {
+            if w->nullable_value(m, plan, wrapper) {
+                return value
+            }
+            arm.mode = checked::Mode.Value
+        }
+        _ => {}
+    }
+    let base: ?ValueId = value.address()
+    let held: ?Layout = w->value_layout(m, plan, arm.source, arm.mode)
+    if base == null || held == null {
+        return Form.Layout.unsupported()
+    }
+    var projected: ValueId = base
+    if wrapper.source.is_union() {
+        match held {
+            Layout.Object => projected = w->result_arm_address(base, false)
+            _ => {}
+        }
+    }
+    if place && !held.is_address() {
+        return Repr.Place{ address: projected }
+    }
+    return try w->read_stored(m, plan, ty, arm, projected)
+}
+
 // zig: values.zig:readStoredInto
 fn (w: mut BodyLowering)->read_stored_into(
     m: checked::Module,
@@ -36,7 +75,7 @@ fn (w: mut BodyLowering)->read_stored_into(
                 && ty.mode == stored.mode
             ) {
                 try w->copy_object_with_padding(m, output, source, ty, extent, Padding.Clear)
-                return Repr.Object{ address: output, reusable: false, snapshot: false }
+                return held_object(output, ty.mode)
             }
             if (
                 extent.size > INLINE_BYTES
@@ -50,7 +89,7 @@ fn (w: mut BodyLowering)->read_stored_into(
                     }
                 }
                 w->copy_bytes(output, source, extent)
-                return Repr.Object{ address: output, reusable: false, snapshot: false }
+                return held_object(output, ty.mode)
             }
         }
     }
@@ -139,7 +178,7 @@ fn (w: mut BodyLowering)->read_stored(
             return LowerFault.BadPlan
         }
         let read: Repr = try w->read_stored(m, plan, payload, inner, source)
-        try w->install(m, payload, layout, home, read)
+        try w->install(m, plan, payload, layout, home, read)
         // A niche payload is its own presence; only a tagged optional has a tag.
         let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
         if niche.error != null {
@@ -187,7 +226,7 @@ fn (w: mut BodyLowering)->read_stored(
         return LowerFault.BadFacts
     }
     w.graph->begin(done)
-    return Repr.Object{ address: home, reusable: false, snapshot: false }
+    return held_object(home, ty.mode)
 }
 
 // One arm of a result read from `source` into the arm's place in `home`.
@@ -204,7 +243,7 @@ fn (w: mut BodyLowering)->install_stored(
         return LowerFault.BadPlan
     }
     let read: Repr = try w->read_stored(m, plan, ty, stored, source)
-    try w->install(m, ty, layout, home, read)
+    try w->install(m, plan, ty, layout, home, read)
 }
 
 // Presence of the optional stored at `source`: a nullable view holds its
@@ -225,7 +264,7 @@ fn (w: mut BodyLowering)->stored_present(
             Repr.Place{ address: pointer },
         )
     }
-    let object = Repr.Object{ address: source, reusable: false, snapshot: false }
+    let object: Repr = held_object(source, stored.mode)
     return try w->optional_present(m, stored.source, stored.mode, object)
 }
 

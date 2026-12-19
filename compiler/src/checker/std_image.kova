@@ -7,16 +7,23 @@ import kova_selfhost::std_assets
 fn (w: WitnessReplay).installed_demands() Set<u32> {
     var result = Set<u32>.new()
     for row in w.rows {
-        if row.reached {
+        // close_calls also marks templates. Only ordinary bodies are visited here.
+        if row.reached && row.visited {
             w.collect_installed(row.demands, mut result)
         }
     }
     for row in w.tests {
         w.collect_installed(row.demands, mut result)
     }
-    // An instance calls what its template does.
+    // A constraint call reaches the argument's method, not the symbolic
+    // slot in the template. A packed boundary has no outgoing calls.
     for i in w.published {
-        w.collect_installed(w.rows[w.instances[i].signature].demands, mut result)
+        for call in w.resolved_call_rows(w.instances[i]) {
+            let slot: ?u32 = call.slot
+            if slot != null && slot < w.prefix {
+                result->add(slot)
+            }
+        }
     }
     w.std_table_functions(mut result)
     w.hash_demands(mut result)
@@ -35,45 +42,6 @@ fn (w: WitnessReplay).collect_installed(run: checked::Range, slots: mut Set<u32>
             _ => {}
         }
     }
-}
-
-pub struct ImageFormat {
-    pub slot: u32,
-    pub literal: bool,
-}
-
-// Formats are selected after the declaration image is frozen. Use the
-// declaration's Format implementation; only std's opaque non-errors also
-// use their text formatter for literal display.
-pub fn (library: Prefix).image_format(slot: u32) ?ImageFormat!RowError {
-    let row: TypeRow = try library.type_row(slot)
-    if row.open || row.pointer || row.iface != null {
-        return null
-    }
-    let decl: TypeRow
-    if row.is_instance(slot) {
-        decl = try library.type_row(row.decl(slot))
-    } else {
-        decl = row.clone()
-    }
-    if (decl.std_ifaces & (1 << 3)) == 0 {
-        return null
-    }
-    let target: ?u32 = try library.attached_slot(row.decl(slot), "format")
-    if target == null {
-        return null
-    }
-    var literal: bool = !decl.is_error
-    if literal && decl.variants == null && decl.fields.len() != 0 {
-        literal = false
-        for field in decl.fields {
-            if !field.public {
-                literal = true
-                break
-            }
-        }
-    }
-    return ImageFormat{ slot: target, literal: literal }
 }
 
 fn (p: Prefix).hashing_slots() ?checked::Hashing!RowError {
@@ -103,9 +71,11 @@ pub fn (image: PackageImage).std_body_demands(body: checked::BodyId) StdBodyDema
     reach.collect_installed(run, mut functions)
     for demand in reach.demands {
         match demand {
+            WitnessDemand.Hash => reach.std_hashes = true
             WitnessDemand.Held => types->push(demand.type)
             _ => {}
         }
     }
+    reach.hash_demands(mut functions)
     return StdBodyDemands{ types: own types, functions: own functions }
 }

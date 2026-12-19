@@ -214,3 +214,76 @@ test "implements and constraints resolve interface aliases before fields" (io: s
     testing::expect(item.implements_at[0].text == "Printable")
     testing::expect(param.constraints.len() == 1 && param.constraints[0] == 4)
 }
+
+test "a mismatched writable twin is named by its arrow" (io: std::Io) {
+    var src = diag::Source.init("box.kova", "fn (b: mut Box)->get() mut u32 in b { return b.n }\n")
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: src.clone(), file: own file, .. }]
+    let decl: ast::Decl = units[0].file.decls[0]
+    let header: ast::FnHeader
+    match decl {
+        ast::Decl.Func => header = ast::FnHeader.of(decl.value, src)
+        _ => panic("expected a method")
+    }
+    let row = TypeRow{ name: "Box", src: SourceRef.File{ index: 0 }, .. }
+    var types = TypeStore.new(null)
+    let t: checked::Type = types->append(row.clone())
+    var c = Callee{
+        slot: 1,
+        types: SignatureTypes{ ret: checked::TYPE_U32, .. },
+        short: "get",
+        on_value: true,
+        view: 0,
+        place: checked::ResultPlace.Whole,
+        twin: true,
+        ..
+    }
+    c.types.params->push(ParamType{ name: "b", type: t, writable: true, owned: false, start: 4 })
+    var want: PublishedSignature = c.conformance_shape()
+    want.place = 0
+    var needs = List<LineNeed>.new()
+    var fixed = Map<u32, String>.new()
+    check_interface_member(
+        units,
+        src,
+        0,
+        row,
+        Path{ start: 0, text: "View", segments: 1 },
+        src,
+        header,
+        want,
+        PackageJob{
+            unit: 0,
+            decl: 0,
+            span: checked::Span{ start: 0, end: 50 },
+            slot: 1,
+            callee: c,
+            ..
+        },
+        "View",
+        mut needs,
+        mut types,
+        mut fixed,
+        mut diags,
+    )
+    testing::expect(diags.items.len() == 1)
+    testing::expect(diags.items[0].message.contains("`Box->get` is declared"))
+}
+
+test "extends reports constraints and capabilities through the common name resolver" (io: std::Io) {
+    var src = diag::Source.init(
+        "bad.kova",
+        "import std\ninterface Amount extends std::Integer, std::Io {}\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    var d: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    var types = TypeStore.new(null)
+    types.collecting_declarations = true
+    try d->collect_types(units, mut types, mut diags)
+    testing::expect(d.collection_gap == null && diags.items.len() == 2)
+    testing::expect(diags.items[0].name == "numeric-implements")
+    testing::expect(diags.items[1].name == "capability-implements")
+}

@@ -13,49 +13,15 @@ import kova_selfhost::target
 // Unit indexes and the retained declarations' arena references do not change.
 fn declaration_gap(
     units: mut List<Unit>,
-    prefix: ?Prefix,
     diags: mut diag::DiagnosticList,
     cross_constants: mut List<CrossConstant>,
     inventory: mut CheckInventory,
 ) ?CheckGap!RowError {
-    var types = Names.over(std_assets::PrefixSection.TypeByName)
-    var omitted = List<Set<u32>>.new()
-    if inventory.enabled {
-        for _ in units {
-            omitted->push(Set<u32>.new())
-        }
-    }
-    let heads: List<TypeHead> = type_heads(units)
-    for h in heads {
-        let src: diag::Source = units[h.unit].src
-        let name: String = h.declared_name
-        if !plain_type_name(name) {
-            let gap: CheckGap = CheckGap.of(src, h.name_start, "type name validation")
-            if inventory->stop(gap, "declaration contents") {
-                return gap
-            }
-            omitted[h.unit]->add(h.decl_start)
-            continue
-        }
-        let previous: ?u32 = try types->claim(prefix, key_of(src.prefix(), h.declared_name), 0)
-        if previous != null {
-            let gap: CheckGap = CheckGap.of(src, h.name_start, "duplicate type declarations")
-            if inventory->stop(gap, "declaration contents") {
-                return gap
-            }
-            omitted[h.unit]->add(h.decl_start)
-            continue
-        }
-    }
     var constants = Map<String, ExportSite>.new()
     for k in 0..<units.len() {
         let u: Unit = units[k]
         var kept = List<usize>.new()
         for i, d in u.file.decls {
-            let start: ?u32 = declaration_start(d)
-            if inventory.enabled && start != null && omitted[k].contains(start) {
-                continue
-            }
             let gap: ?CheckGap = try declaration_form_gap(
                 d,
                 u,
@@ -84,16 +50,6 @@ fn declaration_gap(
         }
     }
     return null
-}
-
-fn declaration_start(d: ast::Decl) ?u32 {
-    match d {
-        ast::Decl.Struct => return d.value.exported ?? d.value.start
-        ast::Decl.Enum => return d.value.start
-        ast::Decl.Interface => return d.value.start
-        ast::Decl.Alias => return d.value.start
-        _ => return null
-    }
 }
 
 // A private declaration can only be named from its own module. Collect uses
@@ -251,44 +207,28 @@ fn declaration_form_gap(
             }
         }
         ast::Decl.Enum => {
-            let e: ast::Enum = d.value
-            if e.variants.len() == 0 {
-                return CheckGap.of(u.src, e.start, "empty enum validation")
-            }
-            var variants = Set<String>.new()
-            for v in e.variants {
-                let name: String = v.name.text(u.src)
-                if v.tuple || !ast::is_type_name(name) || variants.contains(name) {
-                    return CheckGap.of(
-                        u.src,
-                        v.name.start,
-                        "enum tuple, variant name or duplicate variant diagnostics",
-                    )
-                }
+            for v in d.value.variants {
                 for f in v.fields {
                     if f.default != null {
                         return unported("zig:field_defaults.zig:use", u.src, f.name.start)
                     }
                 }
-                variants->add(name.clone())
             }
         }
         ast::Decl.Const => {
             let c: ast::Const = d.value
             let name: String = c.name.text(u.src)
             let key: String = key_of(u.src.prefix(), name)
-            if c.exported != null {
-                return CheckGap.of(u.src, c.start, "zig:exports.zig:constants")
-            }
             if !c.name_reported {
                 report_constant_name(u.src, c.name, mut diags)
             }
             let first: ?ExportSite = constants.get(key)
             if first != null {
                 let earlier: String = units[first.file].src.name
-                let fix: String = (
-                    target::duplicate_fix(earlier, u.src.name)
-                    ?? "rename one of them, or remove one"
+                let fix: String = duplicate_fix(
+                    earlier,
+                    u.src.name,
+                    "rename one of them, or remove one",
                 )
                 diags->add(
                     u.src,
@@ -1559,6 +1499,9 @@ fn (dest: mut Constants)->declaration_row(
         row.state = folded_row.state
         row.used = folded_row.read_by_constant
         row.empty_at = folded_row.empty_at
+        if local < values.declarations.len() {
+            row.c_from = values.declarations[local].origin.clone()
+        }
     }
     return row
 }
@@ -1915,4 +1858,12 @@ fn share_body_constants(
         }
         constants->put(read.read_in, own dest)
     }
+}
+
+// zig: declarations.zig:duplicateFix
+fn duplicate_fix(a: String, b: String, fallback: String) String {
+    if a == b {
+        return fallback.clone()
+    }
+    return target::duplicate_fix(a, b) ?? fallback.clone()
 }

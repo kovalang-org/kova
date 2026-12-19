@@ -16,6 +16,7 @@ import kova_selfhost::std_assets
 // the prefix's checked wire form itself (the reader is the seam's), so the
 // command supplies it. Null when the function has no template body.
 pub interface StdTemplates {
+    fn (t: Self).expression(offset: u32) ?checked::ExprId
     fn (t: mut Self)->load(m: mut checked::Module, library: Prefix, slot: u32) ?checked::Function
 }
 
@@ -49,26 +50,31 @@ pub fn (p: Prefix).template_signature(slot: u32) ?PublishedSignature!RowError {
 // The signature of std function `slot`, generic or not, as the walk reads
 // it. Null for an entry point or a misdeclared one.
 fn (p: Prefix).std_signature(slot: u32) ?PublishedSignature!RowError {
-    let row: []u8 = try p.signature_bytes(slot)
+    return try installed_signature(try p.signature_bytes(slot), false)
+}
+
+fn installed_signature(row: []u8, table: bool) ?PublishedSignature!RowError {
     var c = In{ form: RefForm.Image, .. }
     let name: String = try c->text(row)
     let public: bool = try c->flag(row)
     try c->flag(row)  // exported
     let short: String = try c->text(row)
-    if try c->flag(row) {
-        return null  // an entry point
+    if try c->flag(row) && !table {
+        return null
     }
     if try c->flag(row) {
         try c->byte(row)  // operator
     }
     let owner: ?u32 = try c->maybe_word(row)
-    try c->maybe_text(row)
+    try c->maybe_text(row)  // owner text
     let on_value: bool = try c->flag(row)
-    if try c->flag(row) || try c->flag(row) {
+    let misdeclared: bool = try c->flag(row)
+    let shape_error: bool = try c->flag(row)
+    if !table && (misdeclared || shape_error) {
         return null
     }
     try c->source(row)
-    try c->word(row)  // name start
+    let name_start: u32 = try c->word(row)
     try c->word(row)  // line
     try c->flag(row)  // in a test file
     var params = List<ParamType>.new()
@@ -102,18 +108,33 @@ fn (p: Prefix).std_signature(slot: u32) ?PublishedSignature!RowError {
     for _ in 0..<try c->count(row) {
         generic_params->push(try c->type(row))
     }
-    // Keep the installed receiver out of local constraint lookup.
-    let template_owner: ?checked::Type
-    if owner != null {
-        template_owner = checked::Type.of_named(owner)
-    } else {
-        template_owner = null
+    let owner_type_params: u64 = try c->wide(row)
+    for _ in 0..<try c->count(row) {
+        try c->wide(row)  // diagnostic
+        try c->wide(row)  // parameter
+        try c->wide(row)  // argument
+        try c->flag(row)  // has a callback
+        if try c->flag(row) {
+            try c->type(row)  // concrete
+        }
     }
-    return PublishedSignature{
+    for _ in 0..<try c->count(row) {
+        try c->bytes(row)  // scoped name
+        try c->type(row)
+    }
+    let receiver: ?checked::Type
+    if try c->flag(row) {
+        receiver = try c->type(row)
+    } else {
+        receiver = null
+    }
+    // Local constraint lookup must not see installed owners. Specialization
+    // still needs the full receiver, not its nominal declaration index.
+    var sig = PublishedSignature{
         name: own name,
         short: own short,
         public: public,
-        template_owner: template_owner,
+        template_owner: receiver,
         on_value: on_value,
         params: own params,
         ret: ret,
@@ -124,6 +145,26 @@ fn (p: Prefix).std_signature(slot: u32) ?PublishedSignature!RowError {
         in_file: false,
         ..
     }
+    if !table {
+        return sig
+    }
+    let kind: ?SignatureKind = SignatureKind.of_tag(try c->byte(row))
+    try c->maybe_text(row)  // fixed by
+    let twin: bool = try c->flag(row)
+    let written: bool = try c->flag(row)
+    let pair: ?u32 = try c->maybe_word(row)
+    if kind == null || c.at != row.len() {
+        return RowError.Malformed
+    }
+    sig.owner = owner
+    sig.kind = kind
+    sig.misdeclared = misdeclared
+    sig.owner_type_params = owner_type_params
+    sig.twin = twin
+    sig.pair = pair
+    sig.written = written
+    sig.name_start = name_start
+    return sig
 }
 
 // A built-in type argument an instance is keyed and copied by: an integer,
@@ -176,7 +217,7 @@ fn (image: mut PackageImage)->load_templates(
     calls: own List<u32>,
 ) {
     var at: usize = 0
-    for at < calls.len() {
+    for at < calls.len() && reach.defaults.failure == null {
         let slot: u32 = calls[at]
         at += 1
         if reach.tried.contains(slot) {
@@ -204,6 +245,11 @@ fn (image: mut PackageImage)->load_templates(
             continue
         }
         let signature: usize = image.sigs.len()
+        let saved: !BodyError = reach.defaults->installed(signature, slot, library, templates)
+        if saved.error != null {
+            reach.defaults.failure = saved.error
+            return
+        }
         reach.std_links->push(image.std_link(slot, f, sig))
         image.sigs->push(own sig)
         image.std_templates->push(StdTemplate{ slot: slot, function: f })
@@ -295,23 +341,6 @@ fn (image: PackageImage).std_link(
     return StdLink{ slot: slot, parent: own parent, params: own params, function: f }
 }
 
-// A call of a function a constraint of `std` grants (`T: std::Clone`'s
-// `clone`) or an interface requires of the type: Zig's `callVia` calls the
-// type argument's own, which this port doesn't resolve yet, so the call
-// has no concrete target.
-fn (w: WitnessReplay).std_constraint_call(types: TypeStore, slot: u32) bool {
-    let library: ?Prefix = types.installed()
-    if slot >= w.prefix || library == null {
-        return false
-    }
-    let sig: PublishedSignature!RowError = library.table_signature(slot)
-    if sig.error != null {
-        return true
-    }
-    let read: PublishedSignature = sig
-    return read.kind == SignatureKind.Constraint || read.kind == SignatureKind.Required
-}
-
 // A reached instance that hashes reaches std's hashes, as Zig's `hashed`
 // makes `instantiate` reach them: of integers, of strings and their mix.
 fn (w: WitnessReplay).hash_demands(slots: mut Set<u32>) {
@@ -323,9 +352,39 @@ fn (w: WitnessReplay).hash_demands(slots: mut Set<u32>) {
     }
 }
 
+// Before looking up any instances in the pack, spell the imported leaves
+// against their own table. Replay need not own the header or copy its table.
+fn (w: mut WitnessReplay)->note_foreign_types(types: TypeStore, h: ForeignHeader) {
+    for entry in types.records.entries() {
+        let r: ForeignLayout = entry.value
+        if r.callback != null || r.header != h.number {
+            continue
+        }
+        let header: ?IdentityHeader = types.row(entry.key).identity_header
+        if header == null || header.table.id != h.number {
+            continue
+        }
+        let ft: ?u32 = r.signature
+        var name = "C"
+        if ft != null {
+            name = "Q"
+        }
+        name->append(identity_part(header.package))
+        name->append(identity_part(header.name))
+        if ft != null {
+            if !h.engine_write_foreign_function(mut name, ft) {
+                h.engine_opaque_callback(mut name, ft)
+            }
+        } else {
+            h.engine_foreign_record_name(mut name, r.spelling)
+        }
+        w.foreign_names->put(entry.key, own name)
+    }
+}
+
 // `args` as an instance identity spells them (Zig's `body_identity`
 // `arguments`, not a receipt's). Null when one has no spelling there: an
-// open type, a parameter, a C type, or `err`.
+// open type, a parameter, an unbound C type, or `err`.
 fn (w: WitnessReplay).instance_argument_key(types: mut TypeStore, args: []checked::Type) ?String {
     var key: String = "${args.len()}:"
     for t in args {
@@ -363,8 +422,22 @@ fn (w: WitnessReplay).spell_type(types: mut TypeStore, t: checked::Type, out: mu
         return false
     }
     let row: TypeRow = types.row(i)
-    if row.open || row.param || row.c_record != null {
+    if row.open || row.param {
         return false
+    }
+    if row.c_record != null {
+        let r: ?ForeignLayout = types.record_layout(t)
+        if r != null && r.callback != null {
+            let func: checked::Type = r.callback.func
+            out->append("E")
+            return w.spell_type(mut types, func, mut out)
+        }
+        let name: ?String = w.foreign_names.get(i)
+        if name == null {
+            return false
+        }
+        out->append(name)
+        return true
     }
     let args: List<checked::Type> = row.args.clone()
     let shape: ?FuncShape = row.func
@@ -493,13 +566,7 @@ fn (w: mut WitnessReplay)->link_std_instance(
             view = read
         }
     }
-    if (
-        record.flags.c != 0
-        || record.flags.threaded
-        || record.flags.simulated
-        || modes.len() != link.params.len() + 1
-        || (view != null && usize(view) >= link.params.len())
-    ) {
+    if modes.len() != link.params.len() + 1 || (view != null && usize(view) >= link.params.len()) {
         w.instances[at].gap = InstanceGap.PackRecord
         return true
     }

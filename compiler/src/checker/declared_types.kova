@@ -8,9 +8,7 @@
 //! has its own.
 //!
 //! Other steps of the pass write other columns of these rows, and are not
-//! here: the rules on the declarations' names (their spelling, a duplicate, a
-//! built-in's name, a type parameter's shadowing) and on variants'
-//! names; implementations and constraints apart from `std::Error`;
+//! here: the rules on type parameters' shadowing; implementations and constraints apart from `std::Error`;
 //! conditions; interfaces' functions; marks; and a constant's value and the
 //! rules on its type.
 
@@ -105,25 +103,71 @@ fn (d: mut Declared)->collect_declarations(
     for j, h in heads {
         let i: u32 = first + u32(j)
         let src: diag::Source = units[h.unit].src
-        try d.types->claim(store.installed(), key_of(src.prefix(), h.declared_name), i)
         let decl: ast::Decl = units[h.unit].file.decls[at[j].index]
+        let name: ast::Name
+        var rename: ?List<diag::Piece> = null
+        var what = "type"
+        match decl {
+            ast::Decl.Struct => {
+                name = decl.value.name
+                if ast::is_constant_name(h.declared_name) {
+                    if h.public || h.exported {
+                        rename = List<diag::Piece>.new()
+                    } else {
+                        rename = struct_rename(units, h.unit, name)
+                    }
+                }
+            }
+            ast::Decl.Enum => name = decl.value.name
+            ast::Decl.Interface => {
+                name = decl.value.name
+                what = "interface"
+            }
+            ast::Decl.Alias => name = decl.value.name
+            _ => panic("expected a type declaration")
+        }
+        engine_report_type_name(mut diags, src, name, what, own rename)
+        if (
+            !src.in_std
+            && (engine_is_builtin_name(h.declared_name) || engine_is_pointer_name(h.declared_name))
+        ) {
+            engine_builtin_name(mut diags, src, d.packages, name, what)
+        }
+        let previous: ?u32 = try d.types->claim(
+            store.installed(),
+            key_of(src.prefix(), h.declared_name),
+            i,
+        )
+        if previous != null {
+            if store->demand(previous) == null {
+                return RowError.Malformed
+            }
+            let prior: TypeRow = store.row(previous)
+            let file: String
+            match prior.src {
+                SourceRef.File => file = units[usize(prior.src.index)].src.name.clone()
+                SourceRef.Std => {
+                    let files: ?StdFiles = store.installed_files()
+                    if files == null || usize(prior.src.index) >= files.len() {
+                        return RowError.Malformed
+                    }
+                    file = files.at(usize(prior.src.index)).name.clone()
+                }
+                SourceRef.Object => return RowError.Malformed
+            }
+            diags->add(
+                src,
+                name.start,
+                "duplicate-type",
+                "a type named `${h.declared_name}` already exists, at ${file}:${prior.line}",
+                duplicate_fix(file, src.name, "rename one of them, or remove one"),
+            )
+        }
         var variants: ?List<Variant> = null
         var iface: ?ObjectRef = null
         var alias: ?ObjectRef = null
         match decl {
-            ast::Decl.Enum => {
-                var vs = List<Variant>.new()
-                for v in decl.value.variants {
-                    vs->push(
-                        Variant{
-                            name: Name{ text: v.name.text(src).clone(), start: v.name.start },
-                            tuple: v.tuple,
-                            ..
-                        },
-                    )
-                }
-                variants = own vs
-            }
+            ast::Decl.Enum => variants = check_variants(mut diags, src, decl.value)
             ast::Decl.Interface => iface = ObjectRef{ id: u32(at[j].index) }
             ast::Decl.Alias => {
                 alias = ObjectRef{ id: u32(at[j].index) }
@@ -167,7 +211,20 @@ fn (d: mut Declared)->collect_declarations(
         )
     }
 
-    d.collection_gap = try resolve_extends(units, first, at, d, mut store, mut diags, mut inventory)
+    // Synthetic types use the first package declaration, or std's source
+    // when the package declares no types of its own.
+    if store.origin == null {
+        store.origin = store.std_origin
+    }
+    d.collection_gap = try resolve_extends(
+        units,
+        first,
+        at,
+        mut d,
+        mut store,
+        mut diags,
+        mut inventory,
+    )
     if d.collection_gap != null {
         return
     }
@@ -352,6 +409,42 @@ fn (d: mut Declared)->collect_declarations(
         result.diagnose(units, store, mut diags)
     }
     try store.prefix_status()
+}
+
+// zig: declarations.zig:checkVariants
+fn check_variants(diags: mut diag::DiagnosticList, src: diag::Source, e: ast::Enum) List<Variant> {
+    if e.variants.len() == 0 {
+        report(
+            mut diags,
+            src,
+            e.name.start,
+            "empty-enum",
+            "`${e.name.text(src)}` has no variants, and an enum has one at least",
+            "list its variants between the braces, one to a line, each followed by `,`",
+        )
+    }
+    var out = List<Variant>.new()
+    for k, v in e.variants {
+        engine_check_type_name(mut diags, src, v.name, "variant")
+        let text: String = v.name.text(src)
+        for prev in e.variants[..<k] {
+            if prev.name.text(src) == text {
+                report(
+                    mut diags,
+                    src,
+                    v.name.start,
+                    "duplicate-variant",
+                    "`${e.name.text(src)}` already has a variant `${text}`, on line ${src.line_col(prev.name.start).line}",
+                    "rename one of them, or remove one",
+                )
+                break
+            }
+        }
+        out->push(
+            Variant{ name: Name{ text: text.clone(), start: v.name.start }, tuple: v.tuple, .. },
+        )
+    }
+    return out
 }
 
 // zig: declarations.zig:checkFieldName
@@ -856,6 +949,11 @@ fn (e: mut Exposer)->written(
             k += 1
         }
         let path: String = text[a..<k]
+        // Written.resolve consumes pointer syntax before looking up names.
+        // Only the pointee can expose a declaration, never the constructor.
+        if engine_is_pointer_name(path) {
+            continue
+        }
         let i: ?u32 = try names.lookup(types.installed(), file, path)
         if i != null && i >= types.frozen_len() {
             e->exposes(src, path, at.start + u32(a), i, units, types, mut diags)

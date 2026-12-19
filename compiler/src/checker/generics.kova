@@ -142,6 +142,8 @@ pub fn (gap: InstanceGap).text() String {
 }
 
 struct InstanceCopy {
+    omitted: Set<u32> = Set<u32>.new(),
+    defaults: EngineDefaultBindings = EngineDefaultBindings{ .. },
     params: List<checked::Type>,
     args: List<checked::Type>,
     replacements: Map<u64, checked::Type>,
@@ -150,8 +152,6 @@ struct InstanceCopy {
     exprs: Map<u32, checked::ExprId> = Map<u32, checked::ExprId>.new(),
     runs: Map<[2]u32, checked::ExprRun> = Map<[2]u32, checked::ExprRun>.new(),
     pending: work::Work<checked::ExprId>,
-    // The copy hashes a value (`ExprKind.Hash`).
-    hashes: bool = false,
     // The instance's slot, which keys its facts.
     slot: u32 = 0,
 }
@@ -184,13 +184,19 @@ fn (c: mut InstanceCopy)->concrete(types: mut TypeStore, t: checked::Type) check
     return made
 }
 
+// zig: instances.zig:Specialize.sourceExpr
+fn (c: EngineDefaultBindings).source_expr(id: checked::ExprId) checked::ExprId {
+    return c.values.get(id.index) ?? id
+}
+
 // Allocate one counterpart per source node before visiting its edges.
 // With body-local fact occurrences, the old node numbers need no overlay.
 fn (c: mut InstanceCopy)->copy_expr(
     types: mut TypeStore,
     out: mut checked::Bodies,
-    old: checked::ExprId,
+    original: checked::ExprId,
 ) checked::ExprId {
+    let old: checked::ExprId = c.defaults.source_expr(original)
     let known: ?checked::ExprId = c.exprs.get(old.index)
     if known != null {
         return known
@@ -400,6 +406,9 @@ fn (c: mut InstanceCopy)->stmts(
 ) ?checked::Run<checked::Stmt> {
     var stmts = List<checked::Stmt>.new()
     for i in run.start..<run.end() {
+        if c.omitted.contains(i) {
+            continue
+        }
         let s: ?checked::Stmt = c->stmt(mut types, mut out, checked::StmtId{ index: i })
         if s == null {
             return null
@@ -550,11 +559,113 @@ fn (c: mut InstanceCopy)->stmt(
             }
             s.iterate.body = body
         }
-        checked::Stmt.Group, checked::Stmt.Spawn => return null
+        checked::Stmt.Group => {
+            s.group.cap = c->copy_expr(mut types, mut out, s.group.cap)
+            s.group.limit = c->operand(mut types, mut out, s.group.limit)
+            let body: ?checked::Run<checked::Stmt> = c->stmts(mut types, mut out, s.group.body)
+            if body == null {
+                return null
+            }
+            s.group.body = body
+            s.group.fail = c->operand(mut types, mut out, s.group.fail)
+            s.group.errors = c->type_run(mut types, mut out, s.group.errors)
+        }
+        checked::Stmt.Spawn => {
+            let call: ?checked::Call = c->copy_call(
+                mut types,
+                mut out,
+                s.spawn_.call,
+                DirectSite.Statement{ id: id },
+            )
+            if call == null {
+                return null
+            }
+            s.spawn_.call = call
+            let write: ?checked::StmtId = s.spawn_.write
+            if write != null {
+                let copied: ?checked::Stmt = c->stmt(mut types, mut out, write)
+                if copied == null {
+                    return null
+                }
+                s.spawn_.write = out->add_stmt(copied)
+            }
+            s.spawn_.slots = c->items(mut types, mut out, s.spawn_.slots)
+        }
     }
     return s
 }
 
+// zig: checked.zig:TypeConst.of
+fn instance_constant(k: checked::TypeConst, t: checked::Type) checked::ExprKind {
+    if t.is_int() {
+        let bound: checked::IntBound
+        if k == checked::TypeConst.Min {
+            bound = t.min()
+        } else {
+            bound = t.max()
+        }
+        // The checked literal stores the signed bound in two's complement.
+        if bound.negative {
+            return checked::ExprKind.Int{
+                value: checked::Int128{ low: 0 -% bound.magnitude, high: u64.MAX },
+            }
+        }
+        return checked::ExprKind.Int{ value: checked::Int128.of_u64(bound.magnitude) }
+    }
+    let bits: u64
+    match k {
+        checked::TypeConst.Inf => bits = INF_BITS
+        checked::TypeConst.Nan => bits = NAN_BITS
+        checked::TypeConst.Max => {
+            if t == checked::TYPE_F32 {
+                bits = F32_MAX_BITS
+            } else {
+                bits = F64_MAX_BITS
+            }
+        }
+        checked::TypeConst.Epsilon => {
+            if t == checked::TYPE_F32 {
+                bits = F32_EPSILON_BITS
+            } else {
+                bits = F64_EPSILON_BITS
+            }
+        }
+        checked::TypeConst.Min => panic("a float has no MIN constant")
+    }
+    return checked::ExprKind.Float{ bits: bits }
+}
+
+// Round once at the argument width. For integers wider than a machine
+// word, parse the exact signed digits directly at that width.
+fn (n: Exact).instance_float(t: checked::Type) f64 {
+    if n.hi != 0 {
+        if t == checked::TYPE_F32 {
+            let parsed: ?f32 = f32.parse(n.text())
+            if parsed != null {
+                return f64(parsed)
+            }
+        } else {
+            let parsed: ?f64 = f64.parse(n.text())
+            if parsed != null {
+                return parsed
+            }
+        }
+        panic("a signed 128-bit integer fits either float format")
+    }
+    let value: f64
+    if t == checked::TYPE_F32 {
+        value = f64(f32(n.lo))
+    } else {
+        value = f64(n.lo)
+    }
+    if n.negative {
+        return -value
+    }
+    return value
+}
+
+// The queued expression walk combines walk.Walk.expr, the literal arms
+// of instances.zig Specialize.kind, and descent into the remaining parts.
 fn (c: mut InstanceCopy)->patch_expr(
     types: mut TypeStore,
     out: mut checked::Bodies,
@@ -566,28 +677,24 @@ fn (c: mut InstanceCopy)->patch_expr(
     }
     var e: checked::Expr = out.expr(id)
     match e.kind {
-        checked::ExprKind.TypeConstant => {
-            if !e.type.is_int() {
-                return false
-            }
-            match e.kind.which {
-                checked::TypeConst.Min => {
-                    e.kind = checked::ExprKind.Int{ value: Exact.of_bound(e.type.min()).bits() }
-                }
-                checked::TypeConst.Max => {
-                    e.kind = checked::ExprKind.Int{ value: Exact.of_bound(e.type.max()).bits() }
-                }
-                _ => return false
-            }
-        }
-        // A literal of a numeric parameter rounds to a float argument; the
-        // copier keeps integers only.
         checked::ExprKind.Int => {
             if e.type.is_float() {
-                return false
+                let value: f64 = Exact.of_bits(e.kind.value).instance_float(e.type)
+                e.kind = checked::ExprKind.Float{ bits: f64.to_bits(value) }
             }
         }
-        checked::ExprKind.ParamFloat => return false
+        checked::ExprKind.ParamFloat => {
+            if e.type == checked::TYPE_F32 {
+                e.kind = checked::ExprKind.Float{ bits: e.kind.f32_bits }
+            } else if e.type.is_float() {
+                e.kind = checked::ExprKind.Float{ bits: e.kind.f64_bits }
+            }
+        }
+        checked::ExprKind.TypeConstant => {
+            if e.type.is_number() {
+                e.kind = instance_constant(e.kind.which, e.type)
+            }
+        }
         checked::ExprKind.String,
         checked::ExprKind.Float,
         checked::ExprKind.Bool,
@@ -600,17 +707,16 @@ fn (c: mut InstanceCopy)->patch_expr(
         checked::ExprKind.TaskSlot,
         checked::ExprKind.GroupError,
         checked::ExprKind.PtrNull => {}
-        // The compiler writes a hash by the concrete type's own: the
-        // walk reaches std's hashes for it, as Zig's `hashed` does.
-        checked::ExprKind.Hash => {
-            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
-            c.hashes = true
-        }
+        checked::ExprKind.Hash => e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
         // An anonymous function is its parent's anon of the same index,
         // copied with the parent's (`anons`).
         checked::ExprKind.Anon => {}
         checked::ExprKind.Func => {
-            if e.kind.type_args.count != 0 {
+            let site = DirectSite.Expression{ id: old }
+            let target: ?u32 = c.targets.get(site.key())
+            if target != null {
+                e.kind = concrete_function_value(target)
+            } else if e.kind.type_args.count != 0 {
                 return false
             }
         }
@@ -758,7 +864,7 @@ fn (c: mut InstanceCopy)->patch_expr(
         }
         checked::ExprKind.Dyn => {
             let table: ?u32 = c.tables.get(old.index)
-            if table == null || e.kind.borrowed {
+            if table == null {
                 return false
             }
             e.kind.table = table
@@ -867,8 +973,8 @@ fn (c: mut InstanceCopy)->anons(
             return null
         }
         let nested: ?checked::Run<checked::Anon> = c->anons(mut types, mut out, body.anons)
-        let formats: ?checked::Run<checked::Type> = c->formats(mut types, mut out, body.formats)
-        if nested == null || formats == null || body.calls_c {
+        let formats: checked::Run<checked::Type> = c->type_run(mut types, mut out, body.formats)
+        if nested == null {
             return null
         }
         body.formats = formats
@@ -881,7 +987,7 @@ fn (c: mut InstanceCopy)->anons(
         body.locals = out->add_locals(locals)
         body.stmts = stmts
         body.anons = nested
-        body.facts = c->overlay(mut types, mut out, facts)
+        body.facts = c->overlay(mut types, mut out, facts, anon.body)
         anon.body = out->add_body(body)
         anon.captures = out->add_anon_captures(captures)
         let ret: ?checked::Type = anon.ret
@@ -893,15 +999,12 @@ fn (c: mut InstanceCopy)->anons(
     return copied
 }
 
-// The types a copied body formats, each made concrete (Zig's
-// `bodyFormats`). Formatting a built-in value reaches no function; a type
-// the substitution makes would need its own `format` and what it holds
-// made (Zig's type-functions pass), which isn't ported: null.
-fn (c: mut InstanceCopy)->formats(
+// As in walk.Walk.slice, share unchanged formats and group error types.
+fn (c: mut InstanceCopy)->type_run(
     types: mut TypeStore,
     out: mut checked::Bodies,
     run: checked::Run<checked::Type>,
-) ?checked::Run<checked::Type> {
+) checked::Run<checked::Type> {
     if run.count == 0 {
         return run
     }
@@ -910,9 +1013,6 @@ fn (c: mut InstanceCopy)->formats(
     for t in out.type_run(run) {
         let concrete: checked::Type = c->concrete(mut types, t)
         if concrete != t {
-            if concrete.is_union() || builtin_name(concrete.base()) == null {
-                return null
-            }
             changed = true
         }
         made->push(concrete)
@@ -929,12 +1029,20 @@ fn (c: mut InstanceCopy)->overlay(
     types: mut TypeStore,
     out: mut checked::Bodies,
     facts: checked::FactsId,
+    original: checked::BodyId,
 ) checked::FactsId {
     var packet: checked::Facts = out.fact_rows().facts(facts)
     let template: checked::Template = out.fact_rows().template(packet.template)
+    var folded = DefaultFacts{ .. }
+    if c.defaults.values.len() != 0 || c.omitted.len() != 0 {
+        folded->replay(out, out.body(original), template, c.defaults, c.omitted)
+        packet.holes = out->fact_rows()->push_holes(folded.holes)
+    }
     var overlay = List<checked::TypeEdit>.new()
     for i, value in out.fact_rows().value_rows(template) {
-        let concrete: checked::Type = c->concrete(mut types, value.source)
+        let concrete: checked::Type = (
+            folded.types.get(u32(i)) ?? c->concrete(mut types, value.source)
+        )
         if concrete != value.source {
             overlay->push(checked::TypeEdit{ value: u32(i), type: concrete })
         }
@@ -959,17 +1067,14 @@ fn (c: mut InstanceCopy)->publish(
     if facts == null {
         return InstanceGap.TemplateUnsealed
     }
-    if body.calls_c {
-        return InstanceGap.BodyForm
-    }
     c.slot = slot
     let mark: checked::BodyMark = out->mark()
-    let formats: ?checked::Run<checked::Type> = c->formats(mut types, mut out, body.formats)
-    if formats == null || !c->copy_tree(mut types, mut out, mut body) {
+    let formats: checked::Run<checked::Type> = c->type_run(mut types, mut out, body.formats)
+    if !c->copy_tree(mut types, mut out, mut body) {
         out->rollback(mark)
         return InstanceGap.BodyForm
     }
     body.formats = formats
-    body.facts = c->overlay(mut types, mut out, facts)
+    body.facts = c->overlay(mut types, mut out, facts, id)
     return out->publish(body)
 }

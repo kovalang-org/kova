@@ -123,3 +123,38 @@ test "missing C import edits only the file whose scope supplied the insertion po
     testing::expect(diags.items[1].edit.len() == 0)
     testing::expect(diags.items[1].fix == "add `import c` at the top of the file")
 }
+
+test "package headers bind separately and publish once in first import order" {
+    var input = BodyInput.new(TypeStore.new(null))
+    var units = List<Unit>.new()
+    var scopes = List<FileScope>.new()
+    // Missing table zero and unused table one must not shift either binding.
+    input.headers->push(null)
+    for i in 1..<4 {
+        var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0])
+        wire->append([40]u8.filled(0))
+        let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+        let table: c_table::Table = try c_table::decode(".", target, own wire, 46)
+        input.headers->push(
+            ForeignHeader.of(u32(i), "p${i}", "p${i}/c.h", "c.h", u32(i), own table),
+        )
+    }
+    for k, number in [u32(1), u32(3), u32(2), u32(3)] {
+        let file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+        units->push(Unit{ src: diag::Source.init("${k}.kova", "import c"), file: own file, .. })
+        scopes->push(FileScope{ is_test_file: false, c: number, c_import: 0, .. })
+        scopes[k].file_context(units[k], u32(k), mut input)
+        testing::expect(ForeignHeader.bound(input.c).prefix == "p${number}")
+    }
+    input->bind_header(null)
+    testing::expect(input.c == null)
+    input.types->use_c_name(2, "same", false)
+    input.types->use_c_name(3, "same", false)
+    var image = PackageImage.new(true, false)
+    let gap: ?CheckGap = image->publish_headers(mut input.headers, input.types, units, scopes)
+    testing::expect(gap == null && image.c_tables.len() == 2)
+    let rows: []checked::HeaderUse = image.module.header_rows()
+    testing::expect(rows.len() == 2 && rows[0].dep == 3 && rows[1].dep == 2)
+    testing::expect(rows[0].table == 0 && rows[1].table == 1)
+    testing::expect(String.over(image.module.text(rows[0].asked.file)) == "1.kova")
+}

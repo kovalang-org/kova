@@ -1,0 +1,255 @@
+//! Open values keep their expression identities until the template is
+//! specialized. Only check-only jobs recycle the body store between jobs.
+import std::mem
+import kova_selfhost::checked
+
+struct TemplateDefaults {
+    slot: u32,
+    state: EngineDefaultState = EngineDefaultState{ .. },
+    // Only installed templates need to translate open object offsets.
+    sites: Map<u32, checked::ExprId> = Map<u32, checked::ExprId>.new(),
+}
+
+struct DefaultReplay {
+    templates: Map<usize, TemplateDefaults> = Map<usize, TemplateDefaults>.new(),
+    // Lend the image walk the declaration files and diagnostic sink until
+    // it has drained every instance, including ones reached by type hooks.
+    checker: List<Engine> = List<Engine>.new(),
+    failure: ?BodyError = null,
+}
+
+fn (d: mut TemplateDefaults)->resolve(
+    c: mut Engine,
+    params: []checked::Type,
+    args: []checked::Type,
+) EngineDefaultBindings!BodyError {
+    let from: checked::Run<checked::Type> = c.out->add_types(params)
+    let to: checked::Run<checked::Type> = c.out->add_types(args)
+    mem::swap(mut c.rows.defaults, mut d.state)
+    let result: EngineDefaultBindings!BodyError = c->resolve_template(d.slot, from, to)
+    mem::swap(mut c.rows.defaults, mut d.state)
+    if result.error != null {
+        return result.error
+    }
+    if d.sites.len() == 0 {
+        return result
+    }
+    // Never put an offset and a body ID in the same lookup table.
+    var local = EngineDefaultBindings{ .. }
+    for e in d.sites.entries() {
+        let value: ?checked::ExprId = result.values.get(e.key)
+        if value != null {
+            local.values->put(e.value.index, value)
+        }
+    }
+    return local
+}
+
+fn (c: mut Engine)->resolve_template(
+    slot: u32,
+    from: checked::Run<checked::Type>,
+    to: checked::Run<checked::Type>,
+) EngineDefaultBindings!BodyError {
+    let uses: List<EngineDefaultUse> = try c->engine_field_defaults_uses_of(slot)
+    var bindings = EngineDefaultBindings{ .. }
+    try c->engine_resolve_uses(uses, from, to, mut bindings)
+    return bindings
+}
+
+// Validation walks demand edges, not the tree. Fold before visiting those
+// edges for the same type demands and diagnostics as a materialized walk.
+fn (m: mut CheckMono)->validate_defaults(
+    c: mut Engine,
+    x: WitnessInstance,
+    params: []checked::Type,
+) !BodyError {
+    var d: ?TemplateDefaults = m.walk.defaults.templates->remove(x.signature)
+    if d == null {
+        return
+    }
+    var retained: ?checked::Bodies = m.retained->remove(x.signature)
+    if retained != null {
+        mem::swap(mut c.out, mut retained)
+    }
+    let result: EngineDefaultBindings!BodyError = d->resolve(
+        mut c,
+        params,
+        m.walk.arguments(x.type_args),
+    )
+    if retained != null {
+        mem::swap(mut c.out, mut retained)
+        m.retained->put(x.signature, own retained)
+    }
+    m.walk.defaults.templates->put(x.signature, own d)
+    if result.error != null {
+        return result.error
+    }
+}
+
+fn (r: mut DefaultReplay)->installed(
+    signature: usize,
+    slot: u32,
+    library: Prefix,
+    loader: StdTemplates,
+) !BodyError {
+    let c: mut Engine = mut r.checker[0]
+    if c.builtin_indexes == null {
+        let indexes: EngineTypeIndexes!RowError = library.engine_type_indexes()
+        if indexes.error != null {
+            return BodyError.PrefixDamage
+        }
+        c.builtin_indexes = own indexes
+    }
+    let uses: List<EngineDefaultUse> = try c->engine_field_defaults_uses_of(slot)
+    if uses.len() == 0 {
+        return
+    }
+    var d = TemplateDefaults{ slot: slot, .. }
+    for u in uses {
+        match u.site {
+            EngineDefaultSite.Installed => {
+                let id: ?checked::ExprId = loader.expression(u.site.value.id)
+                if id == null {
+                    return BodyError.PrefixDamage
+                }
+                d.sites->put(u.site.value.id, id)
+            }
+            _ => return BodyError.PrefixDamage
+        }
+    }
+    r.templates->put(signature, own d)
+}
+
+fn (r: mut DefaultReplay)->bindings(
+    signature: usize,
+    out: mut checked::Bodies,
+    types: mut TypeStore,
+    params: []checked::Type,
+    args: []checked::Type,
+) EngineDefaultBindings!BodyError {
+    var d: ?TemplateDefaults = r.templates->remove(signature)
+    if d == null {
+        return EngineDefaultBindings{ .. }
+    }
+    let c: mut Engine = mut r.checker[0]
+    mem::swap(mut c.out, mut out)
+    mem::swap(mut c.input.types, mut types)
+    let result: EngineDefaultBindings!BodyError = d->resolve(mut c, params, args)
+    mem::swap(mut c.input.types, mut types)
+    mem::swap(mut c.out, mut out)
+    r.templates->put(signature, own d)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+// A folded default retains its owning occurrence. Its new children consume
+// the old sites in order; children that disappeared leave holes. A cursor
+// is local to one lexical frame even when two edges share an expression.
+struct DefaultFacts {
+    next: u32 = 0,
+    depth: usize = 0,
+    holes: List<checked::Range> = List<checked::Range>.new(),
+    types: Map<u32, checked::Type> = Map<u32, checked::Type>.new(),
+}
+
+// zig: checked.zig:facts.Replay.take
+fn (r: mut DefaultFacts)->take(rows: []checked::Occurrence, role: checked::Role) u32 {
+    let at: u32 = r.next
+    if rows[usize(at)].role != role {
+        panic("wrong occurrence role during specialization")
+    }
+    r.next += 1
+    return at
+}
+
+// zig: checked.zig:facts.Replay.omit
+fn (r: mut DefaultFacts)->omit(
+    rows: []checked::Occurrence,
+    values: []checked::ValueRow,
+    role: checked::Role,
+) {
+    let start: u32 = r->take(rows, role)
+    let end: u32 = rows[usize(start)].end
+    r.holes->push(checked::Range{ start: start, len: end - start })
+    // Omitted values don't receive substitution edits.
+    for row in rows[usize(start)..<usize(end)] {
+        let id: ?checked::ValueId = row.value
+        if id != null {
+            r.types->put(id.index, values[usize(id.index)].source)
+        }
+    }
+    r.next = end
+}
+
+// zig: checked.zig:facts.Replay.finishFold
+fn (r: mut DefaultFacts)->finish_fold(
+    rows: []checked::Occurrence,
+    values: []checked::ValueRow,
+    end: u32,
+) {
+    for r.next < end {
+        r->omit(rows, values, checked::Role.Expression)
+    }
+}
+
+// Schedule the fact edits of walk.Walk.replayExpr on the owning-edge
+// stack. InstanceCopy handles copying; FinishFold runs after the children.
+fn (r: mut DefaultFacts)->enter_expression(
+    walk: mut WitnessReplay,
+    out: checked::Bodies,
+    rows: []checked::Occurrence,
+    defaults: EngineDefaultBindings,
+    original: checked::ExprId,
+) {
+    for rows[usize(r.next)].role != checked::Role.Expression {
+        r.next += 1
+    }
+    let at: u32 = r->take(rows, checked::Role.Expression)
+    let site: checked::Occurrence = rows[usize(at)]
+    let source: checked::ExprId = defaults.source_expr(original)
+    if r.depth != 0 || source != original {
+        r.depth += 1
+        let id: ?checked::ValueId = site.value
+        if id != null {
+            r.types->put(id.index, out.expr(source).type)
+        }
+        walk.frames->push(WitnessFrame.FinishFold{ end: site.end })
+    }
+    walk->expr_edges(out, source, false)
+}
+
+fn (r: mut DefaultFacts)->replay(
+    out: checked::Bodies,
+    body: checked::Body,
+    template: checked::Template,
+    defaults: EngineDefaultBindings,
+    omitted: Set<u32>,
+) {
+    let rows: []checked::Occurrence = out.fact_rows().occurrence_rows(template)
+    var walk = WitnessReplay.new(0, 0)
+    walk->lexical_edges(out, body, false)
+    for walk.frames.len() != 0 {
+        let frame: WitnessFrame = walk.frames->pop(0)
+        match frame {
+            WitnessFrame.Statement => {
+                for rows[usize(r.next)].role != checked::Role.Statement {
+                    r.next += 1
+                }
+                if omitted.contains(frame.id.index) {
+                    r->omit(rows, out.fact_rows().value_rows(template), checked::Role.Statement)
+                } else {
+                    r->take(rows, checked::Role.Statement)
+                    walk->visit_frame(out, frame, false)
+                }
+            }
+            WitnessFrame.Expression => r->enter_expression(mut walk, out, rows, defaults, frame.id)
+            WitnessFrame.FinishFold => {
+                r->finish_fold(rows, out.fact_rows().value_rows(template), frame.end)
+                r.depth -= 1
+            }
+            _ => walk->visit_frame(out, frame, false)
+        }
+    }
+}

@@ -21,6 +21,8 @@ pub struct PackageImage {
     prefix: u32 = 0,
     prefix_types: u32 = 0,
     pub main: ?u32 = null,
+    fn_entries: checked::Run<checked::FnEntry> = checked::Run<checked::FnEntry>{ .. },
+    constants: checked::Run<checked::ExportConst> = checked::Run<checked::ExportConst>{ .. },
     hashing: ?checked::Hashing = null,
     // The first published row this image cannot yet name.
     gap: ?CheckGap = null,
@@ -122,6 +124,11 @@ pub fn (image: mut PackageImage)->publish(
         ast::Decl.Func => {
             let f: ast::Fn = decl.value
             let mark: ?ast::CcallMark = ast::CcallMark.of(f.marks, src)
+            let loc: checked::Loc = source_loc(src, file, f.name.start)
+            row.loc = loc
+            if callee != null && callee.reader_read {
+                row.reader_read = checked::ReaderRead{ name: spelling, loc: loc }
+            }
             row.c_call_mark = checked_mark(mark)
             if mark == ast::CcallMark.ThreadBound {
                 row.c_mark_site = image->mark_site(
@@ -146,6 +153,17 @@ pub fn (image: mut PackageImage)->publish(
         _ => {}
     }
     image.functions->push(row)
+}
+
+// zig: checker.zig:sourceLoc
+fn source_loc(src: diag::Source, file: checked::Text, offset: u32) checked::Loc {
+    let lc: diag::LineCol = src.line_col(offset)
+    return checked::Loc{
+        file: file,
+        line: lc.line,
+        col: lc.col,
+        in_std: src.in_std && !src.own_lines,
+    }
 }
 
 fn checked_mark(mark: ?ast::CcallMark) ?checked::CallMark {
@@ -223,14 +241,23 @@ fn (image: mut PackageImage)->mark_source(src: diag::Source, file_slot: u32) che
 // The package suffix is dense, while inherited layouts retain their
 // checker slots and only the rows the checker demanded are published.
 fn (image: mut PackageImage)->publish_types(
+    defaults: mut DefaultReplay,
     types: mut TypeStore,
+    signatures: []SignatureRow,
     units: []Unit,
     packages: package::Packages,
     templates: mut StdTemplates,
     operators: []DeclaredOperator,
-    header: ?ForeignHeader,
+    headers: []?ForeignHeader,
 ) ?CheckGap {
-    if !image.keep || (image.main == null && image.module.test_rows().len() == 0) {
+    if (
+        !image.keep
+        || (
+            image.main == null
+            && image.module.test_rows().len() == 0
+            && image.export_roots.len() == 0
+        )
+    ) {
         return null
     }
     if image.gap != null {
@@ -238,12 +265,18 @@ fn (image: mut PackageImage)->publish_types(
     }
     // Instances may make types, so they are made before the layouts.
     let walk: WitnessReplay = image->instantiate(
+        mut defaults,
         mut types,
+        signatures,
         mut templates,
         units,
         packages,
         operators,
+        headers,
     )
+    if defaults.failure != null {
+        return null
+    }
     for i, instance in walk.instance_rows() {
         let gap: ?InstanceGap = instance.gap
         // A function only a type's values need (type_functions) that
@@ -277,8 +310,14 @@ fn (image: mut PackageImage)->publish_types(
         let row: TypeRow = types.row(slot).clone()
         let ty: checked::Type = checked::Type.of_named(slot)
         var layout: ?checked::TypeDecl = local_image_type(mut image.module, types, row, ty)
-        if row.c_record != null && header != null {
-            layout = types.c_layout_row(header, slot, mut image.module)
+        if row.c_record != null {
+            let data: ?ForeignLayout = types.record_layout(ty)
+            if data != null && data.callback != null {
+                layout = data.callback.image_row(mut image.module, types, row.name, headers)
+            } else if data != null {
+                let h: ForeignHeader = ForeignHeader.bound(headers[usize(data.header)])
+                layout = types.c_layout_row(h, slot, mut image.module)
+            }
         }
         if layout != null && !row.open {
             // Zig's `layoutProperties` names every closed row by its type.
@@ -288,15 +327,6 @@ fn (image: mut PackageImage)->publish_types(
                 named.identity = image.module->intern(spelled)
             }
             layout = named
-        }
-        if layout == null && image.derives_hash(types, slot) {
-            // Zig's row says whether the image hashes (`m.hashes`), a fact
-            // this port doesn't publish yet.
-            return CheckGap.of(
-                units[0].src,
-                0,
-                "executable type layout `${row.name}`: a derived `hash` without the image's hashing fact",
-            )
         }
         if layout == null {
             layout = local_record_type(mut image.module, units, packages, types, slot)
@@ -324,15 +354,18 @@ fn (image: mut PackageImage)->publish_types(
             return CheckGap.of(units[0].src, 0, "executable type layout `${row.name}`")
         }
         var decl: checked::TypeDecl = layout
+        let derived: Has = walk.derived_hash(types, slot)
+        if derived == Has.Unknown {
+            return CheckGap.of(
+                units[0].src,
+                0,
+                "executable type layout `${row.name}`: whether it derives `hash`",
+            )
+        }
+        decl.derived_hash = derived == Has.Yes
         let fns: ?TypeFunctions = image.type_fns.get(slot)
         if fns != null {
-            decl.eq = fns.eq
-            decl.lt = fns.lt
-            decl.hash = fns.hash
-            decl.drop = fns.drop
-            decl.clone = fns.clone
-            decl.format = fns.format
-            decl.format_literal = fns.format_literal
+            fns.apply_to(mut decl)
         } else if walk.held.contains(slot) && types.has_functions(slot) {
             // A held type whose functions weren't made has none to name.
             return CheckGap.of(
@@ -386,19 +419,28 @@ fn local_image_type(
 // they call are made too, as the existing compiler's `instantiate` makes
 // them, and each call names its instance.
 fn (image: mut PackageImage)->instantiate(
+    defaults: mut DefaultReplay,
     types: mut TypeStore,
+    signatures: []SignatureRow,
     templates: mut StdTemplates,
     units: []Unit,
     packages: package::Packages,
     operators: []DeclaredOperator,
+    headers: []?ForeignHeader,
 ) WitnessReplay {
     var reach = WitnessReplay.new(image.prefix, image.functions.len())
-    reach.endless_fns = types.endless_fns.clone()
+    mem::swap(mut reach.defaults, mut defaults)
+    for header in headers {
+        if header != null {
+            reach->note_foreign_types(types, header)
+        }
+    }
+    reach->note_endless(types, signatures)
     for unit in units {
         reach.namespaces->push(image_namespace(unit.src, packages))
     }
     reach.hashing = image.hashing
-    reach->note_c_addresses(image.module)
+    reach->note_c_addresses(types)
     for i, f in image.functions {
         reach->add_body(i, image.module.bodies, f.body, true)
     }
@@ -414,34 +456,48 @@ fn (image: mut PackageImage)->instantiate(
     for root in image.export_roots {
         roots->push(root)
     }
+    reach.std_pack = mem::replace(mut image.pack, null)
     let first_template: usize = image.sigs.len()
     let library: ?Prefix = types.installed()
     if library != null {
         image->load_std_templates(mut reach, library, mut templates)
-        image->load_std_declared(mut reach, library, mut templates, roots[0..])
+        image->load_std_declared(types, mut reach, library, mut templates, roots[0..])
     }
     image.demand_template_types(mut types, first_template)
     reach->note_package_interfaces(types, image.sigs)
     // As Zig's `instantiate`, every image is walked, whether or not it
     // calls a generic function or gives an interface value: the types its
     // bodies hold get their functions either way.
-    reach.std_pack = mem::replace(mut image.pack, null)
     reach->resolve_reached(mut image.module.bodies, mut types, image.sigs, roots)
+    image->drain_std(mut reach, mut types, mut templates)
     image->type_functions(mut reach, mut types, mut templates, operators)
     reach->resolve_rest(mut image.module.bodies, mut types, image.sigs)
+    mem::swap(mut reach.defaults, mut defaults)
     image.pack = mem::replace(mut reach.std_pack, null)
     return reach
 }
 
-// Whether `slot`, a declaration of the package, implements `std::Hash`
-// with the compiler's `hash` of its fields.
-fn (image: PackageImage).derives_hash(types: TypeStore, slot: u32) bool {
+// The derived hash bit of layoutProperties. A generic declaration supplies
+// the implementation; the concrete arguments must satisfy its conditions.
+fn (w: WitnessReplay).derived_hash(types: TypeStore, slot: u32) Has {
     let row: TypeRow = types.row(slot)
-    if row.is_instance(slot) || row.src.in_std() || (row.std_ifaces & HASH_BOUND) == 0 {
-        return false
+    if !w.std_hashes || row.open || row.param || row.iface != null {
+        return Has.No
     }
-    let t: checked::Type = checked::Type.of_named(slot)
-    return method(image.sigs[0..], slot, "hash") == null && types.hashed_of(t) != Has.No
+    if row.array == null {
+        let origin: TypeRow = types.row(row.decl(slot))
+        if (origin.std_ifaces & HASH_BOUND) == 0 || origin.own_hash {
+            return Has.No
+        }
+    }
+    return types.hashed_of(checked::Type.of_named(slot))
+}
+
+// Frozen layouts were built with the library's own reach. Clear their
+// derived hashes on use when this program reaches no hashing operation.
+pub fn (image: PackageImage).clear_derived_hash(slot: u32) bool {
+    let walk: ?WitnessReplay = image.walk
+    return walk != null && !walk.std_hashes && walk.held.contains(slot)
 }
 
 // The functions made for type `slot`, which a compiled body holds.
@@ -457,6 +513,27 @@ pub fn (image: PackageImage).installed_demands() Set<u32> {
     return walk.installed_demands()
 }
 
+// Template reads during discovery are speculative. A pack hit contributes
+// imports through its fragments, not through the template's header.
+pub fn (image: PackageImage).lowered_std_slots() Set<u32> {
+    var slots = Set<u32>.new()
+    for row in image.module.prefix_function_rows() {
+        if row.function.reached && row.function.pack_flags == null {
+            slots->add(row.slot)
+        }
+    }
+    let walk: ?WitnessReplay = image.walk
+    if walk != null {
+        let first: usize = image.functions.len()
+        for f in walk.instance_rows() {
+            if f.signature >= first && f.reached && f.body != null && f.pack_flags == null {
+                slots->add(image.std_templates[f.signature - first].slot)
+            }
+        }
+    }
+    return slots
+}
+
 pub fn (image: own PackageImage).finish() ?checked::Module {
     let main: ?u32
     if image.tests {
@@ -465,7 +542,7 @@ pub fn (image: own PackageImage).finish() ?checked::Module {
         main = image.main
     }
     let walk: ?WitnessReplay = image.walk
-    if (main == null && !image.tests) || walk == null {
+    if (main == null && !image.tests && image.export_roots.len() == 0) || walk == null {
         return null
     }
     var m: checked::Module = own image.module
@@ -519,9 +596,9 @@ pub fn (image: own PackageImage).finish() ?checked::Module {
         main: main,
         tables: tables,
         thunks: function_value_thunks(mut m, image.prefix, image.prefix_types),
-        fn_entries: checked::Run<checked::FnEntry>{ .. },
+        fn_entries: image.fn_entries,
         hashing: image.hashing,
-        constants: checked::Run<checked::ExportConst>{ .. },
+        constants: image.constants,
     }
     name_structural_rows(mut m)
     return m

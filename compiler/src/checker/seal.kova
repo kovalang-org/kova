@@ -250,10 +250,19 @@ enum SealFrame {
         next: u32,
         group: ?checked::BindingId,
     },
+    IndirectCallee {
+        through: checked::ExprId,
+        before: ?checked::TailId,
+    },
+    RestoreOperands {
+        after: ?checked::TailId,
+    },
     CallEnd {
         site: checked::OccId,
         before: ?checked::TailId,
         transfers: usize,
+        buffers: usize,
+        task: bool,
     },
     ArgumentEnd {
         site: checked::OccId,
@@ -384,6 +393,7 @@ struct Seal {
     // Only expression owners survive the enclosing call's operand commit.
     expression_tails: Set<u32> = Set<u32>.new(),
     call_transfers: List<checked::Action> = List<checked::Action>.new(),
+    call_buffers: List<checked::Action> = List<checked::Action>.new(),
     current: checked::OccId = checked::ROOT,
     // The path where the innermost loop started, which a `break` or a
     // `continue` unwinds to.
@@ -685,13 +695,30 @@ fn (s: mut Seal)->invoke(
     site: checked::OccId,
     before: ?checked::TailId,
     transfers: usize,
+    buffers: usize,
+    task: bool,
 ) {
-    if s.call_transfers.len() == transfers {
-        return
+    if !task {
+        s->keep_expression_tails(mut out, before)
     }
-    s->keep_expression_tails(mut out, before)
-    s.point(mut out, site, checked::PointRole.CallInvoke, 0, s.call_transfers[transfers..], s.tail)
-    s.call_transfers->keep_first(transfers)
+    if s.call_transfers.len() != transfers {
+        s.point(
+            mut out,
+            site,
+            checked::PointRole.CallInvoke,
+            0,
+            s.call_transfers[transfers..],
+            s.tail,
+        )
+        s.call_transfers->keep_first(transfers)
+    }
+    // The callee takes the items, not their backing. Both result tags
+    // release all buffers at one return point, last acquired first.
+    if s.call_buffers.len() != buffers {
+        s.call_buffers[buffers..]->reverse()
+        s.point(mut out, site, checked::PointRole.CallReturn, 0, s.call_buffers[buffers..], s.tail)
+        s.call_buffers->keep_first(buffers)
+    }
 }
 
 // Commit the pending destination while keeping borrowed temporaries alive
@@ -1399,8 +1426,22 @@ fn (w: mut SealWork)->body(
                     w.frames->push(SealFrame.Expr{ expr: arg })
                 }
             }
+            SealFrame.IndirectCallee => {
+                // Numbered last, but evaluated before any pending argument exists.
+                w.frames->push(SealFrame.RestoreOperands{ after: s.tail })
+                s.tail = frame.before
+                w.frames->push(SealFrame.Expr{ expr: frame.through })
+            }
+            SealFrame.RestoreOperands => s.tail = frame.after
             SealFrame.CallEnd => {
-                s->invoke(mut out, frame.site, frame.before, frame.transfers)
+                s->invoke(
+                    mut out,
+                    frame.site,
+                    frame.before,
+                    frame.transfers,
+                    frame.buffers,
+                    frame.task,
+                )
                 s->close(mut out, frame.site)
             }
             SealFrame.ArgumentEnd => {
@@ -2882,7 +2923,6 @@ fn (w: mut SealWork)->argument(
 // A plain borrowed run needs snapshot backing through the call.
 fn (s: mut Seal)->snapshot_item_argument(
     out: mut checked::Bodies,
-    call: checked::OccId,
     input: checked::OccId,
     extent: checked::Extent,
 ) checked::ItemAdaptation {
@@ -2899,10 +2939,9 @@ fn (s: mut Seal)->snapshot_item_argument(
         kind: checked::ActionKind.ReleaseStorage,
         ..
     }
-    let before: ?checked::TailId = s.tail
+    // A later operand can still exit before this call is invoked.
     s->keep(mut out, release)
-    s.tail = before
-    s.point(mut out, call, checked::PointRole.CallReturn, 0, [release], s.tail)
+    s.call_buffers->push(release)
     return checked::ItemAdaptation.Snapshot{ place: place }
 }
 
@@ -2929,10 +2968,18 @@ fn (w: mut SealWork)->call(
         value = null
     }
     let id: checked::OccId = s->open(mut out, checked::Role.Call, value)
-    w.frames->push(SealFrame.CallEnd{ site: id, before: s.tail, transfers: s.call_transfers.len() })
+    w.frames->push(
+        SealFrame.CallEnd{
+            site: id,
+            before: s.tail,
+            transfers: s.call_transfers.len(),
+            buffers: s.call_buffers.len(),
+            task: group != null,
+        },
+    )
     let through: ?checked::ExprId = call.through
     if through != null {
-        w.frames->push(SealFrame.Expr{ expr: through })
+        w.frames->push(SealFrame.IndirectCallee{ through: through, before: s.tail })
     }
     w.frames->push(SealFrame.CallArgs{ site: id, args: call.args, next: 0, group: group })
 }
@@ -3491,7 +3538,12 @@ fn (w: mut SealWork)->expression(
         }
         checked::ExprKind.Dyn => {
             seal_conversion(mut out, id, first, checked::Adjustment.EraseInterface)
-            w->operand(id, node.kind.operand)
+            if node.kind.borrowed {
+                w->operand(id, node.kind.operand)
+            } else {
+                w.frames->push(SealFrame.ExprEnd{ id: id })
+                w->borrow_run(out, types, node.kind.operand, first)
+            }
         }
         checked::ExprKind.Upcast => {
             seal_conversion(mut out, id, first, checked::Adjustment.EraseInterface)

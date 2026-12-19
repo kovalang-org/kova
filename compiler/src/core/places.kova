@@ -753,7 +753,12 @@ fn (w: mut BodyLowering)->snapshot(
             } else {
                 try w->copy_object_with_padding(m, home, source, ty, extent, Padding.Preserve)
             }
-            return Repr.Object{ address: home, reusable: reusable, snapshot: reusable }
+            return Repr.Object{
+                address: home,
+                mode: ty.mode,
+                reusable: reusable,
+                snapshot: reusable,
+            }
         }
     }
 }
@@ -834,7 +839,7 @@ fn (w: mut BodyLowering)->read_binding(
         match next {
             LowerFrame.Result => {
                 if next.turn.placed == source {
-                    return Repr.Object{ address: source, reusable: false, snapshot: false }
+                    return held_object(source, cell.stored.mode)
                 }
             }
             _ => {}
@@ -946,8 +951,8 @@ fn (w: mut BodyLowering)->place_read(
         }
         let place: checked::Place = rows.place(body.facts, input.place)
         match place {
-            checked::Place.Binding => return w.holds_place(place.binding.index)
-            checked::Place.Selection => return w.holds_place(place.binding.index)
+            checked::Place.Binding => return try w.holds_place(m, place.binding.index)
+            checked::Place.Selection => return try w.holds_place(m, place.binding.index)
             checked::Place.Projected => {
                 let p: checked::Projection = place.projection
                 let result: ?checked::OccId = p.result
@@ -1001,13 +1006,12 @@ fn (w: mut BodyLowering)->place_read(
 }
 
 // A binding's storage holds the place's own bytes.
-fn (w: BodyLowering).holds_place(i: u32) bool {
-    let cell: Cell = w.cells[usize(i)]
-    match cell.layout {
-        Layout.Object => return true
-        Layout.Address => return cell.layout.stored == cell.stored.source
-        _ => return false
+fn (w: BodyLowering).holds_place(m: checked::Module, i: u32) bool!LowerFault {
+    let whole: bool!PlanFault = w.types.plan.holds_place(m, w.cells[usize(i)].stored)
+    if whole.error != null {
+        return LowerFault.BadPlan
     }
+    return whole
 }
 
 // A slice's two words are laid out independently of its pointee.
@@ -1158,7 +1162,7 @@ fn (w: mut BodyLowering)->field_read(
     if place && w.frames.len() != 0 {
         let parent: LowerFrame = w.frames.top()
         match parent {
-            LowerFrame.OptionalPayload => projected = parent.origin == null
+            LowerFrame.Payload => projected = !parent.origin
             _ => {}
         }
     }
@@ -1326,6 +1330,7 @@ fn (w: mut BodyLowering)->record_field(
             w->write(cell, box)
             try w->install(
                 m,
+                plan,
                 checked::ValueType{ source: member.type, .. },
                 field_layout,
                 box,
@@ -1367,6 +1372,7 @@ fn (w: mut BodyLowering)->record_field(
         let cell: ValueId = w->item_address(home, member.offset)
         try w->install_with_padding(
             m,
+            plan,
             checked::ValueType{ source: member.type, .. },
             field_layout,
             cell,
@@ -1404,7 +1410,7 @@ fn (w: mut BodyLowering)->record_field(
             Repr.Place{ address: home },
         )
     }
-    let v = Repr.Object{ address: home, reusable: reusable, snapshot: false }
+    let v = Repr.Object{ address: home, mode: ty.mode, reusable: reusable, snapshot: false }
     return try w->finish_expression(m, body, mut cursor, occurrence, plan, v)
 }
 
@@ -1577,17 +1583,19 @@ fn (w: mut BodyLowering)->copy_at_turn(
 // Install `v` in `home`, which holds a `ty` laid out as `layout`.
 fn (w: mut BodyLowering)->install(
     m: checked::Module,
+    plan: BodyPlan,
     ty: checked::ValueType,
     layout: Layout,
     home: ValueId,
     v: Repr,
 ) !LowerFault {
-    try w->install_with_padding(m, ty, layout, home, v, Padding.Preserve)
+    try w->install_with_padding(m, plan, ty, layout, home, v, Padding.Preserve)
 }
 
 // zig: values.zig:installWithPadding
 fn (w: mut BodyLowering)->install_with_padding(
     m: checked::Module,
+    plan: BodyPlan,
     ty: checked::ValueType,
     layout: Layout,
     home: ValueId,
@@ -1616,6 +1624,14 @@ fn (w: mut BodyLowering)->install_with_padding(
             match v {
                 Repr.Absent => w->write(home, w.graph->null_address())
                 Repr.Place => w->write(home, v.address)
+                Repr.Object => {
+                    if !nullable_layout(ty, layout) {
+                        return LowerFault.BadFacts
+                    }
+                    let from = checked::ValueType{ source: ty.source, mode: v.mode }
+                    let pointer: ValueId = try w->transfer(m, plan, ty, from, layout, v)
+                    w->write(home, pointer)
+                }
                 _ => return LowerFault.BadFacts
             }
         }
@@ -1630,7 +1646,28 @@ fn (w: mut BodyLowering)->install_with_padding(
                 }
                 Repr.Place => {
                     if ty.source.is_optional() {
-                        try w->optional_of_nullable(m, ty, home, layout.extent(), v.address)
+                        try w->optional_of_nullable(m, plan, ty, home, layout.extent(), v.address)
+                        return
+                    }
+                }
+                Repr.Object => {
+                    // Equal extents need not mean equal leaves. Keep each tag
+                    // and read the payload in the destination mode first.
+                    let from = checked::ValueType{ source: ty.source, mode: v.mode }
+                    if try w.converts_wrapper(m, ty, from) {
+                        let converted: Repr = try w->read_stored(m, plan, ty, from, v.address)
+                        let source: ?ValueId = converted.address()
+                        if source == null {
+                            return LowerFault.BadFacts
+                        }
+                        try w->copy_object_with_padding(
+                            m,
+                            home,
+                            source,
+                            ty,
+                            layout.extent(),
+                            padding,
+                        )
                         return
                     }
                 }
@@ -1684,8 +1721,9 @@ fn (w: mut BodyLowering)->declare(
             match input {
                 Repr.Object => {
                     if input.reusable && from.source == cell.stored.source {
-                        let held: ?Layout = w->value_layout(m, plan, from.source, from.mode)
-                        if held == cell.layout {
+                        // zig: values.zig:bindingHome
+                        let given = checked::ValueType{ source: from.source, mode: input.mode }
+                        if try w->same_repr(m, plan, cell.stored, given) {
                             w.cells[usize(i)].address = input.address
                             return
                         }
@@ -1741,14 +1779,14 @@ fn (w: mut BodyLowering)->define(
             return Form.Layout.unsupported()
         }
         let home: ValueId = try w.home_cell(i)
-        try w->install(m, ty, layout, home, v)
+        try w->install(m, plan, ty, layout, home, v)
         if cell.home != null {
             let selected: Repr = try w->read_stored(m, plan, cell.stored, ty, home)
-            try w->install(m, cell.stored, cell.layout, address, selected)
+            try w->install(m, plan, cell.stored, cell.layout, address, selected)
         }
         return
     }
-    try w->install(m, cell.stored, cell.layout, address, v)
+    try w->install(m, plan, cell.stored, cell.layout, address, v)
 }
 
 // The boundary that gives a statement's value to a binding.

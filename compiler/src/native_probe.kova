@@ -44,6 +44,18 @@ pub fn (w: mut NativePipeline)->probe_with_c(
     cleanup: ?String,
     tables: []c_table::Table,
 ) NativeProbe!NativeFault {
+    return try w->probe_image(m, settings, pack, cleanup, tables, is_test_image(m))
+}
+
+// zig: core/build.zig:fragments
+fn (w: mut NativePipeline)->probe_image(
+    m: checked::Module,
+    settings: NativeSettings,
+    pack: ?std_assets::Pack,
+    cleanup: ?String,
+    tables: []c_table::Table,
+    tests: bool,
+) NativeProbe!NativeFault {
     let plan: core::PlanSettings = settings.plan
     if plan.sanitizer != 0 && !plan.system_link {
         return native_unported("zig:core/build.zig:fragments: sanitizer without a system link")
@@ -68,7 +80,21 @@ pub fn (w: mut NativePipeline)->probe_with_c(
     if cleanup != null && plan.release {
         return native_unported("zig:core/build.zig:fragments: release with a cleanup seed")
     }
-    try w->plan_image(m, plan, tables)
+    // A package library may still carry test declarations. The requested
+    // product, not the absence of main, selects its roots.
+    if plan.library {
+        let scanned: !core::PlanFault = w.plan->scan_library(m, plan, tables)
+        if scanned.error != null {
+            return NativeFault.Plan{ fault: scanned.error }
+        }
+    } else if tests {
+        let scanned: !core::PlanFault = w.plan->test_bodies_with_c(m, plan, tables)
+        if scanned.error != null {
+            return NativeFault.Plan{ fault: scanned.error }
+        }
+    } else {
+        try w->plan_image(m, plan, tables)
+    }
     var gaps = Map<u32, core::PlanGap>.new()
     for gap in w.plan.gap_rows() {
         let slot: ?u32 = gap.function
@@ -95,27 +121,33 @@ pub fn (w: mut NativePipeline)->probe_with_c(
     var out: ImageBuild = settings.image_build()
     out->begin_release(w.plan, m, w.native.bindings, settings.out_of_line)
     var holes = List<NativeHole>.new()
-    if !w.native.inputs.entries.contains(0) {
-        holes->push(
-            NativeHole{
-                before: 0,
-                key: "${core::WRITTEN_MAIN_SCOPE}\t${core::WRITTEN_MAIN_NAME}",
-                fault: NativeFault.Refused{
-                    row: STARTUP,
-                    reason: "root has no prototype or identity",
-                },
-            },
-        )
+    if plan.library {
+        w.native->bind_witnesses(w.plan)
+    } else if tests {
+        try w.native->emit_test_startup(m, w.plan, settings, mut out)
     } else {
-        let startup: !NativeFault = w.native->emit_startup(w.plan, m, settings, false, mut out)
-        if startup.error != null {
+        if !w.native.inputs.entries.contains(0) {
             holes->push(
                 NativeHole{
                     before: 0,
                     key: "${core::WRITTEN_MAIN_SCOPE}\t${core::WRITTEN_MAIN_NAME}",
-                    fault: startup.error.clone(),
+                    fault: NativeFault.Refused{
+                        row: STARTUP,
+                        reason: "root has no prototype or identity",
+                    },
                 },
             )
+        } else {
+            let startup: !NativeFault = w.native->emit_startup(w.plan, m, settings, false, mut out)
+            if startup.error != null {
+                holes->push(
+                    NativeHole{
+                        before: 0,
+                        key: "${core::WRITTEN_MAIN_SCOPE}\t${core::WRITTEN_MAIN_NAME}",
+                        fault: startup.error.clone(),
+                    },
+                )
+            }
         }
     }
     out.collecting_operators = true

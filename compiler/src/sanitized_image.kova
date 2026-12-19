@@ -8,6 +8,7 @@ import std::path
 import std::stderr
 import std::stdout
 import kova_selfhost::c_build
+import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::host
@@ -105,7 +106,8 @@ fn (request: SanitizedLink).diagnostic(text: String, io: std::Io) SanitizedProdu
 
 fn (request: SanitizedLink).link_image(
     m: checked::Module,
-    manifest: ?package::Manifest,
+    selected: c_build::LinkOrigins,
+    tables: []c_table::Table,
     io: std::Io,
 ) SanitizedProduct!std::IoError {
     let std_root: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
@@ -121,7 +123,8 @@ fn (request: SanitizedLink).link_image(
     let temp: host::Temp = try host::Temp.make(entries, "kova-objects", io)
     let product: SanitizedProduct!std::IoError = request.compile(
         m,
-        manifest,
+        selected,
+        tables,
         root,
         std_root,
         temp.path,
@@ -171,9 +174,11 @@ fn (runtime: RuntimeFlags).words(flags: c_build::Flags) List<String> {
     return words
 }
 
+// zig: driver/native_build.zig:compileWith
 fn (request: SanitizedLink).compile(
     m: checked::Module,
-    manifest: ?package::Manifest,
+    selected: c_build::LinkOrigins,
+    tables: []c_table::Table,
     root: String,
     std_root: String,
     dir: String,
@@ -201,28 +206,28 @@ fn (request: SanitizedLink).compile(
     }
     var objects: c_build::Objects = c_build::Objects.new(dir.clone(), entries.clone())
     var packages = List<String>.new()
-    var libs = List<String>.new()
-    if manifest != null {
-        let result: c_build::BatchResult!c_build::CompileError = compile_package_sources(
-            manifest,
-            flags,
-            mut objects,
-            io,
-        )
-        if result.error != null {
-            return request.refuse("sanitized package C inputs: ${result.error}", io)
-        }
-        match result {
-            c_build::BatchResult.Rejected => return try request.diagnostic(result.text, io)
-            c_build::BatchResult.Made => {
-                for obj in result.objects {
-                    packages->push(obj.path.clone())
-                }
+    var origins: c_build::LinkOrigins = selected.clone()
+    var names: link::ObjectNames!c_build::SystemLinkError = package_objects(
+        mut origins,
+        m,
+        tables,
+        flags,
+        mut objects,
+        mut packages,
+        io,
+    )
+    if names.error != null {
+        match names.error {
+            c_build::SystemLinkError.Diagnostic => {
+                return try request.diagnostic(names.error.text, io)
             }
+            c_build::SystemLinkError.File => return names.error.why
+            _ => return request.refuse("zig:driver/native_build.zig:compileWith", io)
         }
-        for lib in manifest.c.libs {
-            libs->push(lib.value.clone())
-        }
+    }
+    var libs = List<String>.new()
+    for lib in origins.c.libs {
+        libs->push(lib.name.clone())
     }
     var source = ""
     try runtime_include(root, "object.c", mut source, io)
@@ -285,27 +290,17 @@ fn (request: SanitizedLink).compile(
         },
         libraries: own libs,
     }
-    let linked: host::RunResult!c_build::SystemLinkError
-    if manifest != null {
-        linked = program.link_plain_package(
-            manifest,
-            target::LINUX_X86_64,
-            flags,
-            request.fragments,
-            link::ObjectNames.new(),
-            entries.clone(),
-            io,
-        )
-    } else {
-        linked = program.system_link(
-            target::LINUX_X86_64,
-            flags,
-            request.fragments,
-            link::ObjectNames.new(),
-            entries.clone(),
-            io,
-        )
-    }
+    let linked: host::RunResult!c_build::SystemLinkError = program.link_package(
+        origins,
+        m,
+        tables,
+        target::LINUX_X86_64,
+        flags,
+        request.fragments,
+        mut names,
+        entries.clone(),
+        io,
+    )
     if linked.error != null {
         match linked.error {
             c_build::SystemLinkError.Diagnostic => {

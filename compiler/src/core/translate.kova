@@ -259,7 +259,9 @@ enum Output {
     TryBinding {
         binding: u32,
     },
-    Return,
+    Return {
+        injection: ?checked::Mode,
+    },
     Install {
         binding: u32,
     },
@@ -424,13 +426,10 @@ enum LowerFrame {
     OptionalConvert {
         occurrence: checked::OccId,
     },
-    OptionalPayload {
+    Payload {
         occurrence: checked::OccId,
-        origin: ?checked::ValueType,
-        place: bool,
-    },
-    ResultPayload {
-        occurrence: checked::OccId,
+        wrapper: checked::ValueType,
+        origin: bool,
         place: bool,
     },
     OptionalTest {
@@ -1308,28 +1307,27 @@ fn (w: mut BodyLowering)->resume(
             let opt: Repr = try w->optional_convert(m, plan, ty, try v.lane())
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, opt)
         }
-        LowerFrame.ResultPayload => {
-            let value: Repr = try w->result_payload(m, body, plan, frame.occurrence, frame.place, v)
-            return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, value)
-        }
-        LowerFrame.OptionalPayload => {
+        LowerFrame.Payload => {
             let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
-            let base: ?ValueId = v.address()
-            let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
-            if base == null || layout == null {
-                return Form.Layout.unsupported()
-            }
-            let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-            let origin: ?checked::ValueType = frame.origin
-            if origin != null {
+            var ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+            var wrapper: checked::ValueType = frame.wrapper
+            let source: Repr
+            if frame.origin {
+                let base: ?ValueId = v.address()
+                if base == null {
+                    return Form.Layout.unsupported()
+                }
                 let want = checked::ValueType{
-                    source: origin.source,
+                    source: wrapper.source,
                     mode: checked::Mode.ReadPlaceLeaf,
                 }
-                let read: Repr = try w->read_stored(m, plan, want, origin, base)
-                return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, read)
+                source = try w->read_stored(m, plan, want, wrapper, base)
+                wrapper = want
+                ty.mode = checked::Mode.ReadPlaceLeaf
+            } else {
+                source = v
             }
-            let value: Repr = try w->project_optional(m, plan, ty, layout, base, frame.place)
+            let value: Repr = try w->project_payload(m, plan, ty, wrapper, source, frame.place)
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, value)
         }
         LowerFrame.OptionalTest => {
@@ -1810,12 +1808,22 @@ fn (w: mut BodyLowering)->expression(
             if layout == null {
                 return Form.Layout.unsupported()
             }
+            // zig: translate.zig:Translate.exprWithOutput
+            // A nullable injection already has the requested mode, but its
+            // operand may still be a detached read. Request the payload's
+            // backing before evaluating it, not after making a copy.
+            var backing: bool = place
             if place {
                 w.frames->push(LowerFrame.Forward{ site: at })
             } else {
+                let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+                if nullable_layout(ty, layout) {
+                    let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
+                    backing = try w.output_backing(m, body, cursor.next, payload)
+                }
                 w.frames->push(LowerFrame.OptionalSome{ occurrence: at })
             }
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: place })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: backing })
             return null
         }
         checked::ExprKind.Select => {
@@ -1888,10 +1896,9 @@ fn (w: mut BodyLowering)->expression(
                 return Form.Expression.unsupported()
             }
             // A narrowed wide wrapper is read where it lies, not snapshotted.
-            let narrowed: ?bool = try w->narrowed_result_place(m, body, plan, at, child)
-            if narrowed == null {
-                return Form.Expression.unsupported()
-            }
+            let narrowed: bool = (
+                plan.narrow_result_place && try w->narrowed_result_place(m, body, plan, at)
+            )
             // A payload already read as its address requests no place of
             // its base (Zig `outputType`). Otherwise read the optional in
             // read-origin mode before projecting its payload.
@@ -1900,19 +1907,14 @@ fn (w: mut BodyLowering)->expression(
                 && layout != Layout.Address{ stored: fact.source }
                 && child.backing == checked::Backing.Place
             )
-            if result {
-                w.frames->push(LowerFrame.ResultPayload{ occurrence: at, place: place })
-            } else {
-                let origin: ?checked::ValueType
-                if requested && !narrowed {
-                    origin = checked::ValueType{ source: child.source, mode: child.mode }
-                } else {
-                    origin = null
-                }
-                w.frames->push(
-                    LowerFrame.OptionalPayload{ occurrence: at, origin: origin, place: place },
-                )
-            }
+            w.frames->push(
+                LowerFrame.Payload{
+                    occurrence: at,
+                    wrapper: checked::ValueType{ source: child.source, mode: child.mode },
+                    origin: !result && requested && !narrowed,
+                    place: place,
+                },
+            )
             w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: narrowed || requested })
             return null
         }
@@ -2482,8 +2484,15 @@ fn (w: mut BodyLowering)->statement(
             try w->iterate(m, body, mut cursor, at, stmt.iterate, plan, targets)
         }
         checked::Stmt.Yield => {
+            let producer: ?Producer = w.producer
+            if producer == null {
+                return LowerFault.BadFacts
+            }
+            // zig: translate.zig:Translate.outputOperand
+            let row: checked::Boundary = try check_output_operand(m, body, cursor, at)
+            let place: bool = try w.output_backing(m, body, row.input.index, producer.item)
             w.frames->push(LowerFrame.Yield{ site: at, loc: stmt.loc })
-            w.frames->push(LowerFrame.Expr{ expr: stmt.value, place: false })
+            w.frames->push(LowerFrame.Expr{ expr: stmt.value, place: place })
         }
         checked::Stmt.Spawn => {
             try w->spawn_start(m, body, mut cursor, at, stmt.spawn_, plan, targets)
@@ -2622,7 +2631,7 @@ fn (w: mut BodyLowering)->vector_select(
         let selected: ValueId = w->choose_lane(lane, cond, x, y)
         w->write(w->item_address(home, offset), selected)
     }
-    return Repr.Object{ address: home, reusable: false, snapshot: false }
+    return held_object(home, checked::Mode.Value)
 }
 
 // zig: src/core/intrinsic.zig:choose

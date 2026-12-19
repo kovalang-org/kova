@@ -1,59 +1,37 @@
 import std::testing
 import kova_selfhost::checked
 
-test "specialization reaches C callbacks in a newly reached body" {
+test "a newly reached C callback demands its installed callee before header publication" {
     var m = checked::Module.new()
     let side: checked::Text = m->intern("side_callback")
     let entry: checked::Text = m->intern("export_entry")
     let alias: checked::Text = m->intern("imported_entry")
     let dead: checked::Text = m->intern("dead_callback")
-    let file: checked::Text = m->intern("c.h")
-    let callbacks: checked::Run<checked::Callback> = m->add_callbacks([
-        checked::Callback{ func: 1, type: checked::FnTypeId{ index: 0 }, symbol: side },
-        checked::Callback{ func: 4, type: checked::FnTypeId{ index: 0 }, symbol: dead },
-    ])
-    m->add_header(
-        checked::HeaderUse{
-            path: file,
-            shown: file,
-            dep: null,
-            asked: checked::Where{ file: file, line: 1, col: 1, text: checked::EMPTY_TEXT },
-            table: 0,
-            names: checked::Run<checked::Text>{ .. },
-            externs: checked::Run<checked::Extern>{ .. },
-            macro_fields: checked::Run<checked::MacroField>{ .. },
-            callbacks: callbacks,
-            pointer_calls: checked::Run<checked::PointerCall>{ .. },
-            ..
+    var types = TypeStore.new(null)
+    let job: JobMark = types->begin()
+    let slots: [_]u32 = [2, 5]
+    for i, symbol in [side, dead] {
+        let cb = EngineCallback{ func: slots[i], symbol: String.over(m.text(symbol)).clone() }
+        types->engine_add_c(2, HeaderList.Callbacks, HeaderItem{ id: 0, callback: own cb, .. })
+    }
+    types.fn_entries->push(
+        EngineFnEntry{
+            target: EngineFnEntryTarget.Kova{ func: 3 },
+            type: checked::USIZE,
+            symbol: "export_entry",
         },
     )
-    let entries: checked::Run<checked::FnEntry> = m->add_fn_entries([
-        checked::FnEntry{
-            target: checked::FnEntryTarget.Kova{ func: 2 },
-            symbol: entry,
-            type: checked::ExportFnId{ index: 0 },
+    types.fn_entries->push(
+        EngineFnEntry{
+            target: EngineFnEntryTarget.ExternAlias{ name: "alias", symbol: "imported_entry" },
+            type: checked::USIZE,
+            symbol: "imported_entry",
         },
-        checked::FnEntry{
-            target: checked::FnEntryTarget.ExternAlias{ name: alias, symbol: alias },
-            symbol: alias,
-            type: checked::ExportFnId{ index: 0 },
-        },
-    ])
-    m.image = checked::Image{
-        std_link: checked::Run<checked::Text>{ .. },
-        snapshot: [16]u8.filled(0),
-        prefix_functions: 0,
-        prefix_types: 0,
-        main: null,
-        tables: checked::Run<checked::Table>{ .. },
-        thunks: checked::Run<checked::Thunk>{ .. },
-        fn_entries: entries,
-        hashing: null,
-        constants: checked::Run<checked::ExportConst>{ .. },
-    }
+    )
+    types->publish(job)
     let signatures = [5]PublishedSignature.filled(PublishedSignature{ name: "f", short: "f", .. })
-    var walk = WitnessReplay.new(0, signatures.len())
-    walk->note_c_addresses(m)
+    var walk = WitnessReplay.new(1, signatures.len())
+    walk->note_c_addresses(types)
     for i, symbol in [side, entry, alias, dead] {
         let address: checked::ExprId = m.bodies->add_expr(
             checked::Expr{
@@ -62,9 +40,21 @@ test "specialization reaches C callbacks in a newly reached body" {
                 ..
             },
         )
-        let stmts: checked::Run<checked::Stmt> = m.bodies->add_stmts([
-            checked::Stmt.Eval{ value: address },
-        ])
+        var statements = List<checked::Stmt>.new()
+        statements->push(checked::Stmt.Eval{ value: address })
+        if i == 1 {
+            statements->push(
+                checked::Stmt.Call{
+                    call: checked::Call{
+                        func: 0,
+                        args: checked::ExprRun{ .. },
+                        type_args: checked::Run<checked::Type>{ .. },
+                        ..
+                    },
+                },
+            )
+        }
+        let stmts: checked::Run<checked::Stmt> = m.bodies->add_stmts(statements)
         let body: checked::BodyId = m.bodies->add_body(
             checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: stmts, .. },
         )
@@ -73,8 +63,8 @@ test "specialization reaches C callbacks in a newly reached body" {
     // Queue the method after closing ordinary calls, as witness admission does.
     walk->close_calls([])
     walk->reach(0)
-    var types = TypeStore.new(null)
-    walk->drain(mut m.bodies, mut types, signatures)
+    testing::expect(walk->drain(mut m.bodies, mut types, signatures) == 0)
+    testing::expect(walk->drain(mut m.bodies, mut types, signatures) == null)
     walk->resolve_rest(mut m.bodies, mut types, signatures)
     testing::expect(walk.reached(1) && walk.reached(2) && !walk.reached(4))
 }
@@ -289,4 +279,249 @@ test "a specialized iterator loop retargets its call and copies the pass body" {
         _ => panic("missing iterator")
     }
     testing::expect(out.expr(item).type == param)
+}
+
+test "instance keys use the declaring C header and canonical record spelling" {
+    let c: Engine = try packed_node_engine()
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    var types = TypeStore.new(null)
+    var work = BodyWorkspace.new()
+    let t: checked::Type = try work->c_record_with_header(
+        mut types,
+        h,
+        SourceRef.File{ index: 0 },
+        "struct node",
+        0,
+    )
+    var walk = WitnessReplay.new(0, 0)
+    walk->note_foreign_types(types, h)
+    let argument_key: ?String = walk.instance_argument_key(mut types, [t])
+    testing::expect(argument_key == "1:C6:sample3:c.h11:struct node")
+}
+
+test "a specialized interface argument keeps its borrow and selects the concrete table" {
+    var types = TypeStore.new(null)
+    let src = SourceRef.File{ index: 0 }
+    let param: checked::Type = types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, .. },
+    )
+    let reader: checked::Type = types->append(TypeRow{ name: "Reader", src: src, .. })
+    let iface: checked::Type = types->append(TypeRow{ name: "Deserializer", src: src, .. })
+    var out = checked::Bodies.new()
+    let operand: checked::ExprId = out->add_expr(
+        checked::Expr{ type: param, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let arg: checked::ExprId = out->add_expr(
+        checked::Expr{
+            type: iface,
+            kind: checked::ExprKind.Dyn{ operand: operand, table: 0, borrowed: true },
+            ..
+        },
+    )
+    var tables = Map<u32, u32>.new()
+    tables->put(arg.index, 7)
+    var copy = InstanceCopy.new([param], [reader], Map<u64, u32>.new(), own tables)
+    let made: checked::ExprId = copy->copy_expr(mut types, mut out, arg)
+    testing::expect(copy->patch_expr(mut types, mut out, arg))
+    let kind: checked::ExprKind = out.expr(made).kind
+    match kind {
+        checked::ExprKind.Dyn => {
+            testing::expect(kind.borrowed && kind.table == 7)
+            testing::expect(out.expr(kind.operand).type == reader)
+        }
+        _ => panic("missing interface argument")
+    }
+    testing::expect(out.expr(operand).type == param)
+}
+
+test "installed demands follow a published constraint call rather than its template" {
+    var walk = WitnessReplay.new(4, 1)
+    walk.demands->push(
+        WitnessDemand.Call{
+            call: WitnessCall{ slot: 1, type_args: checked::Range{ .. }, loc: null, operands: 1 },
+            value_type: null,
+            site: null,
+        },
+    )
+    walk.rows[0].demands = checked::Range{ start: 0, len: 1 }
+    walk->close_calls([0])
+    walk.resolved_calls->push(
+        ResolvedWitnessCall{ slot: 2, loc: null, operands: 1, constraint: true },
+    )
+    walk.instances->push(
+        WitnessInstance{
+            signature: 0,
+            type_args: checked::Range{ .. },
+            reached: true,
+            calls: checked::Range{ start: 0, len: 1 },
+            ..
+        },
+    )
+    walk.published->push(0)
+    let demanded: Set<u32> = walk.installed_demands()
+    testing::expect(demanded.contains(2) && !demanded.contains(1))
+}
+
+test "a late installed method reaches its callees on the declaration stack" {
+    var walk = WitnessReplay.new(4, 0)
+    var types = TypeStore.new(null)
+    var image = PackageImage.new(true, false)
+    let args = checked::Range{ .. }
+    walk->admit_call([], 1, args, false)
+    testing::expect(walk.drained())
+    walk->admit_call([], 1, args, true)
+    walk->admit_call([], 2, args, true)
+    walk->admit_call([], 1, args, true)
+    testing::expect(walk->drain(mut image.module.bodies, mut types, []) == 2)
+
+    // Supply the requested body. Its self-call is already reached; the
+    // newly discovered helper must be visited before the older request.
+    var calls = List<checked::Stmt>.new()
+    for slot in [_]u32([2, 3]) {
+        calls->push(
+            checked::Stmt.Call{
+                call: checked::Call{
+                    func: slot,
+                    args: checked::ExprRun{ .. },
+                    type_args: checked::Run<checked::Type>{ .. },
+                    ..
+                },
+            },
+        )
+    }
+    let stmts: checked::Run<checked::Stmt> = image.module.bodies->add_stmts(calls)
+    let body: checked::BodyId = image.module.bodies->add_body(
+        checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: stmts, .. },
+    )
+    let f = checked::Function{
+        name: checked::EMPTY_TEXT,
+        file: checked::EMPTY_TEXT,
+        params: 0,
+        ret: null,
+        body: body,
+        ..
+    }
+    let sig = PublishedSignature{ name: "read", short: "read", .. }
+    walk.std_links->push(image.std_link(2, f, sig))
+    walk.std_rows->put(2, 0)
+    walk.rows->push(VisitRow{ .. })
+    walk->add_body(0, image.module.bodies, body, true)
+    walk->reach(0)
+    testing::expect(walk->drain(mut image.module.bodies, mut types, [sig]) == 3)
+    testing::expect(walk->drain(mut image.module.bodies, mut types, [sig]) == 1)
+    testing::expect(walk.drained())
+}
+
+test "a generic function value retains its site for concrete publication" {
+    var out = checked::Bodies.new()
+    let args: checked::Run<checked::Type> = out->add_types([checked::TYPE_U32])
+    let id: checked::ExprId = out->add_expr(
+        checked::Expr{
+            type: checked::Type.of_named(0),
+            kind: checked::ExprKind.Func{ func: 2, type_args: args },
+            ..
+        },
+    )
+    var walk = WitnessReplay.new(0, 3)
+    walk->expr_edges(out, id, true)
+    for d in walk.demands {
+        match d {
+            WitnessDemand.Call => {
+                let site: ?DirectSite = d.site
+                if site == null {
+                    panic("lost function value site")
+                }
+                resolve_direct_site(mut out, site, 3)
+            }
+            _ => {}
+        }
+    }
+    let value: checked::ExprKind = out.expr(id).kind
+    match value {
+        checked::ExprKind.Func => testing::expect(value.func == 3 && value.type_args.count == 0)
+        _ => panic("lost function value")
+    }
+}
+
+test "a private heap check disappears with its statement facts only for non-float locals" {
+    var types = TypeStore.new(null)
+    let t: checked::Type = types->append(
+        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+    )
+    var out = checked::Bodies.new()
+    let locals: checked::Run<checked::Local> = out->add_locals([
+        checked::Local{ name: checked::EMPTY_TEXT, type: t, .. },
+    ])
+    let arg: checked::ExprId = out->add_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    var call = checked::Call{
+        func: 0,
+        args: out->add_items([arg]),
+        type_args: out->add_types([t]),
+        ..
+    }
+    let stmts: checked::Run<checked::Stmt> = out->add_stmts([
+        checked::Stmt.Call{ call: call },
+        checked::Stmt.Eval{ value: arg },
+    ])
+    var seal = SealWork.new()
+    let facts: checked::FactsId = seal->body(
+        mut out,
+        stmts,
+        locals,
+        1,
+        null,
+        null,
+        checked::ResultPlace.None,
+        false,
+        [checked::Mode.Value],
+        types,
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    let body: checked::BodyId = out->add_body(
+        checked::Body{ facts: facts, locals: locals, stmts: stmts, .. },
+    )
+    let sig = PublishedSignature{
+        name: "push",
+        short: "push",
+        type_params: List<checked::Type>.from([t]),
+        ..
+    }
+    var walk = WitnessReplay.new(1, 1)
+    var c: Engine = trial_engine()
+    c.src.in_std = true
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.source_files->push("std/heap.kova")
+    c.input.sigs->push(dispatch_row(0, 0, "check_nan_item", SignatureKind.Declared, 0))
+    walk.defaults.checker->push(own c)
+    walk->add_body(0, out, body, true)
+    let args: checked::Range = walk->save_arguments([checked::STRING])
+    testing::expect(walk->admit_call([sig], 1, args, true) == 2)
+    walk->drain(mut out, mut types, [sig])
+    let copied: ?checked::BodyId = walk.instances[0].body
+    if copied == null {
+        panic("missing instance")
+    }
+    let made: checked::Body = out.body(copied)
+    testing::expect(made.stmts.count == 1 && walk.instances[0].calls.len == 0)
+    let packet: ?checked::FactsId = made.facts
+    if packet == null {
+        panic("missing overlay")
+    }
+    let rows: checked::FactRows = out.fact_rows()
+    let overlay: checked::Facts = rows.facts(packet)
+    let holes: []checked::Range = rows.hole_rows(overlay)
+    testing::expect(holes.len() == 1 && holes[0].len == 3)
+    let after = checked::OccId{ index: holes[0].start + holes[0].len + 1 }
+    let value: ?checked::ValueRow = rows.value(overlay, after)
+    testing::expect(value != null && value.source == checked::STRING)
+    let resolver: mut Engine = mut walk.defaults.checker[0]
+    resolver.input.types = own types
+    testing::expect(!try resolver->omit_call(out, [t], [checked::TYPE_F32], call))
+    let other: checked::ExprId = out->add_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Bool{ value: true }, .. },
+    )
+    call.args = out->add_items([other])
+    testing::expect(!try resolver->omit_call(out, [t], [checked::BOOL], call))
 }

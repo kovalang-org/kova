@@ -32,6 +32,7 @@ fn (t: mut Types)->optional_home(
 // zig: values.zig:optionalOfNullable
 fn (w: mut BodyLowering)->optional_of_nullable(
     m: checked::Module,
+    plan: BodyPlan,
     ty: checked::ValueType,
     home: ValueId,
     extent: Extent,
@@ -68,7 +69,7 @@ fn (w: mut BodyLowering)->optional_of_nullable(
     let done: BlockId = w.graph->block([])
     w.graph->end(Term.Branch{ cond: some, yes: yes, no: no ?? done })
     w.graph->begin(yes)
-    try w->install(m, payload, layout, home, Repr.Place{ address: pointer })
+    try w->install(m, plan, payload, layout, home, Repr.Place{ address: pointer })
     if niche == Niche.None {
         let tag: ValueId = w.graph->constant(Lane.Bool, 1)
         if split {
@@ -120,15 +121,15 @@ fn (w: mut BodyLowering)->optional_some_at(
     match value {
         Repr.Object => {
             if value.address != home {
-                try w->install(m, payload, layout, home, value)
+                try w->install(m, plan, payload, layout, home, value)
             }
         }
-        _ => try w->install(m, payload, layout, home, value)
+        _ => try w->install(m, plan, payload, layout, home, value)
     }
     if niche == Niche.None {
         w->set_optional_tag(home, layout.extent().size)
     }
-    return Repr.Object{ address: home, reusable: false, snapshot: false }
+    return held_object(home, ty.mode)
 }
 
 // A checked conversion leaves the zeroed optional absent on failure. The
@@ -179,32 +180,13 @@ fn (w: mut BodyLowering)->optional_convert(
     w->set_optional_tag(home, u32(to.bytes()))
     w->jump_if_open(join)
     w.graph->begin(join)
-    return Repr.Object{ address: home, reusable: false, snapshot: false }
+    return held_object(home, ty.mode)
 }
 
 fn (w: mut BodyLowering)->set_optional_tag(home: ValueId, offset: u32) {
     let tag: ValueId = w->item_address(home, offset)
     let set: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
     w->write(tag, set)
-}
-
-// A narrowed optional's payload starts at the same address as its carrier.
-fn (w: mut BodyLowering)->project_optional(
-    m: checked::Module,
-    plan: BodyPlan,
-    ty: checked::ValueType,
-    layout: Layout,
-    address: ValueId,
-    place: bool,
-) Repr!LowerFault {
-    match layout {
-        Layout.Address => return Repr.Place{ address: address }
-        _ => {}
-    }
-    if place {
-        return Repr.Place{ address: address }
-    }
-    return try w->snapshot(m, plan, ty, layout, address, false)
 }
 
 fn (v: Repr).is_absent() bool {
@@ -423,7 +405,7 @@ fn (w: mut BodyLowering)->optional_default(
             projected = try w->read_stored(m, plan, payload, payload, base)
         }
         if home != null {
-            try w->install(m, ty, layout, home, projected)
+            try w->install(m, plan, ty, layout, home, projected)
         } else if lane != null {
             scalar = try w->lane_of(lane, projected)
         }
@@ -469,7 +451,7 @@ fn (w: mut BodyLowering)->optional_join(
                     return LowerFault.BadPlan
                 }
                 if layout != Layout.Unit {
-                    try w->install(m, ty, layout, home, alt)
+                    try w->install(m, plan, ty, layout, home, alt)
                 }
                 w->jump_if_open(frame.done)
                 w.graph->begin(frame.done)

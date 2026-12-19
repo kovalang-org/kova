@@ -1,0 +1,87 @@
+import std
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::host
+import kova_selfhost::hosted
+import kova_selfhost::package
+import kova_selfhost::image
+
+test "test admission leaves C scheduling marks to the checked image" (io: std::Io) {
+    let sample: ApiFile = try api_sample(
+        "calls.test.kova",
+        "",
+        "import c\n\n#c(never_blocks)\ntest \"calls C\" { c::step() }\n",
+        false,
+        io,
+    )
+    let unit = checker::Unit{ src: own sample.src, file: own sample.tree, .. }
+    testing::expect(program_gap([unit]) == null)
+}
+
+test "test worker failures report the underlying launch error" {
+    let missing = hosted::LaunchFailure.Setup{ reason: hosted::HelperError.NativeRuntimeMissing }
+    testing::expect(test_launch_failure(missing) == "error: NativeRuntimeMissing\n")
+    let stopped = hosted::LaunchFailure.Run{ reason: host::RunError.Interrupted }
+    testing::expect(test_launch_failure(stopped) == "error: Interrupted\n")
+    let memory = hosted::LaunchFailure.Setup{ reason: hosted::HelperError.OutOfMemory }
+    testing::expect(test_launch_failure(memory).starts_with("error: kova ran out of memory:"))
+    let system = host::RunError.System{ errno: host::errno_code(0) }
+    let failed = hosted::LaunchFailure.Run{ reason: system }
+    testing::expect(test_launch_failure(failed).contains("(FileNotFound)"))
+}
+
+test "a command selection excludes package main across test diagnostic retries" {
+    var input = CheckInput{
+        dir: ".",
+        local: package::Local{ .. },
+        release: false,
+        report_format: false,
+        inputs: SourceInputs.new(),
+        ..
+    }
+    testing::expect(input.main_roots() == checker::MainRoots.All)
+    input.focused = true
+    testing::expect(input.main_roots() == checker::MainRoots.Commands)
+    input.tests = true
+    testing::expect(input.main_roots() == checker::MainRoots.None)
+    input.tests = false
+    input.diagnostic_test = true
+    testing::expect(input.main_roots() == checker::MainRoots.None)
+    input.focused = false
+    testing::expect(input.main_roots() == checker::MainRoots.Root)
+}
+
+test "zero tests emit a system table and startup but no hosted fragments" (io: std::Io) {
+    var m = checked::Module.new()
+    m.image = checked::Image{
+        std_link: checked::Run<checked::Text>{ .. },
+        snapshot: [16]u8.filled(0),
+        prefix_functions: 0,
+        prefix_types: 0,
+        main: null,
+        tables: checked::Run<checked::Table>{ .. },
+        thunks: checked::Run<checked::Thunk>{ .. },
+        fn_entries: checked::Run<checked::FnEntry>{ .. },
+        hashing: null,
+        constants: checked::Run<checked::ExportConst>{ .. },
+    }
+    for system in [true, false] {
+        var pipeline = NativePipeline.new()
+        var settings: NativeSettings = try cold_native_settings(false, true, io)
+        settings.plan.system_link = system
+        let probe: NativeProbe = try pipeline->probe_image(m, settings, null, null, [], true)
+        testing::expect(probe.holes.len() == 0)
+        if system {
+            testing::expect(probe.emitted.rows.fragments().len() == 2)
+        } else {
+            let packet: image::Packet<image::Image> = try pipeline.native->hosted_tests(
+                m,
+                pipeline.plan,
+                settings,
+                probe.emitted,
+            )
+            testing::expect(packet.rows.fragments().len() == 0)
+        }
+    }
+}

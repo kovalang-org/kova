@@ -254,6 +254,7 @@ fn (t: CheckTarget).discover(
                 let probe = CheckInput{
                     dir: dir.clone(),
                     local: local.clone(),
+                    focused: resolved.programs.focused(),
                     release: false,
                     report_format: false,
                     inputs: SourceInputs.new(),
@@ -276,6 +277,7 @@ fn (t: CheckTarget).discover(
             dir: dir.clone(),
             local: own local,
             roots: own roots,
+            focused: resolved.programs.focused(),
             selection: selection_diagnostics(own selection),
             release: t.release,
             report_format: t.release,
@@ -479,6 +481,7 @@ struct CheckTrial implements EditRechecker {
     gap: ?checker::CheckGap = null,
 }
 
+// zig: driver/fixes.zig:checkFixes
 fn (trial: mut CheckTrial)->recheck(
     inputs: SourceInputs,
     io: std::Io,
@@ -510,6 +513,7 @@ struct CheckInput {
     dir: String,
     local: package::Local,
     roots: ?SelectedRoots = null,
+    focused: bool = false,
     selection: List<diag::Diagnostic> = List<diag::Diagnostic>.new(),
     release: bool,
     report_format: bool,
@@ -535,7 +539,7 @@ enum CheckAttempt {
         rewrites: List<SourceRewrite>,
         module: ?checked::Module,
         has_main: bool,
-        dependency_c: bool,
+        origins: c_build::LinkOrigins,
         tables: List<c_table::Table>,
         pack: ?std_assets::Pack,
     },
@@ -585,6 +589,20 @@ fn (input: CheckInput).selected_tests() ?CheckedTestSelection in input {
         return input.roots.tests
     }
     return null
+}
+
+// zig: driver/diagnose.zig:diagnoseWith
+fn (input: CheckInput).main_roots() checker::MainRoots {
+    if input.tests || input.diagnostic_test {
+        if input.focused {
+            return checker::MainRoots.None
+        }
+        return checker::MainRoots.Root
+    }
+    if input.focused {
+        return checker::MainRoots.Commands
+    }
+    return checker::MainRoots.All
 }
 
 // A test whose program check stopped at what only its image lacks shows the
@@ -671,6 +689,11 @@ fn (input: CheckInput).attempt(
     var sources: List<diag::Source> = own read.sources
     for i in 0..<sources.len() {
         sources[i].source_index = i
+        // zig: driver/package_io.zig:readUnit
+        let overlay: ?ReplacedSource = input.inputs.replacement(sources[i].name)
+        if overlay != null {
+            sources[i].cast_at = overlay.cast_at
+        }
     }
     var reports = diag::DiagnosticList{ .. }
     var declared = parser::Habits.new()
@@ -844,15 +867,34 @@ fn (input: CheckInput).attempt(
     if input.tests {
         try bind_test_library(stdlib, units, mut image.module)
     }
-    var dependency_c = false
-    for dep in read.packages.dependencies {
-        if dep.c.sources.len() != 0 || dep.c.libs.len() != 0 {
-            dependency_c = true
-            break
+    // Selection may discover dependencies in a different order from the
+    // final unit list. cBuild takes the first occurrence in that list.
+    var reached = List<package::Package>.new()
+    var rows = List<u32>.new()
+    for u in units {
+        let row: ?u32 = u.src.package
+        if row != null && !rows.contains(row) {
+            let pkg: ?package::Package = read.packages.get(row)
+            if pkg != null {
+                rows->push(row)
+                reached->push(pkg.clone())
+            }
+        }
+    }
+    var c: package::Cbuild = package::c_build(reached, input.dir, io)
+    // Zig retains pointers into package_rows. Translate the slice offsets
+    // back to those rows, which also identify the headers and their files.
+    for source in mut c.sources {
+        source.owner = usize(rows[source.owner])
+    }
+    for lib in mut c.libs {
+        for asked in mut lib.asked {
+            asked.owner = usize(rows[asked.owner])
         }
     }
     var request = checker::Request{
         purpose: checker::Purpose.Errors,
+        main_roots: input.main_roots(),
         export_facts: input.program || (input.diagnostic_test && input.inputs.replaced.len() == 0),
         std_modules: stdlib.std_files().modules().clone(),
         packages: own read.packages,
@@ -881,33 +923,31 @@ fn (input: CheckInput).attempt(
         reports.items->push(own item)
     }
     // Header numbers are assigned in import order, including missing files.
-    // The checker still accepts a single binding; never relabel a later
-    // package's declarations as the first one's.
-    for h in headers.headers {
+    var c_headers = List<?checker::ForeignHeader>.new()
+    for i in 0..<headers.headers.len() {
+        let h: Header = mem::replace(mut headers.headers[i], Header{ prefix: "", .. })
         request.c_tables->push(h.table != null)
-    }
-    if request.c_tables.len() > 1 {
-        return check_refusal(input.dir, "zig:driver/c_build.zig:readHeaders")
-    }
-    let c_header: ?checker::ForeignHeader
-    let h: ?Header = headers.headers->pop()
-    if h != null && h.table != null {
-        c_header = checker::ForeignHeader.of(
-            0,
-            own h.prefix,
-            own h.path,
-            own h.shown,
-            h.dep,
-            own h.table,
-        )
-    } else {
-        c_header = null
+        if h.table == null {
+            c_headers->push(null)
+        } else {
+            c_headers->push(
+                checker::ForeignHeader.of(
+                    u32(i),
+                    own h.prefix,
+                    own h.path,
+                    own h.shown,
+                    h.dep,
+                    own h.table,
+                ),
+            )
+        }
     }
     var templates = PrefixTemplates{ .. }
     if (
         input.program
-        && !dependency_c
-        && c_header == null
+        && c.sources.len() == 0
+        && c.libs.len() == 0
+        && !request.c_tables.contains(true)
         && !input.checked_heap
         && env::get("KOVA_INTERNAL_OPT", io) == null
     ) {
@@ -918,9 +958,8 @@ fn (input: CheckInput).attempt(
         stdlib,
         reports.items,
         input.prior_lanes,
-        input.selected_tests() != null,
+        request.main_roots,
         request.export_facts,
-        input.tests || input.diagnostic_test,
         input.release,
         input.collect_types,
         io,
@@ -936,7 +975,7 @@ fn (input: CheckInput).attempt(
     let gap: ?checker::CheckGap = try checker::check_package(
         mut units,
         request,
-        own c_header,
+        own c_headers,
         input.release,
         own stdlib,
         mut reports,
@@ -961,35 +1000,26 @@ fn (input: CheckInput).attempt(
     // Keep emission refusals separate from errors that need no image.
     let emission_gap: ?checker::CheckGap
     if input.program {
-        emission_gap = program_gap(units, input.tests, image.main != null)
+        emission_gap = program_gap(units)
     } else {
         emission_gap = null
     }
-    // With only unreached errors a development image can run, but its
-    // receipt also needs diagnoseWith's complete check for emission. The
-    // fast and error lanes alone do not describe that check.
-    if (
+    // diagnoseWith decides whether to emit again from checker errors,
+    // before the development report demotes unreachable ones. Preserve
+    // both ordinary lanes even when the complete std walk is unavailable.
+    let emit_again: bool = (
         input.program
         && !input.release
-        && seam::checking_bodies(io)
-        && checker::unreached_or_error(reports.items)
+        && checker::unreached_or_error(reports.items[before..])
         && !checker::has_error(reports.items)
-    ) {
-        return check_refusal(input.dir, "zig:driver/diagnose.zig:diagnoseWith")
-    }
-    // A focused build uses commands, not all, as its main roots. Development
-    // summaries are already withheld; never publish a mislabeled fresh lane.
-    if (
-        input.program
-        && !input.tests
-        && input.roots != null
-        && seam::checking_bodies(io)
-        && (!input.summaries || checker::has_error(reports.items))
-    ) {
-        return check_refusal(input.dir, "zig:checker/body_receipt.zig:Dump.begin")
-    }
+    )
     let lanes: ?usize = receipt->write_checked_bodies(reports.items, input.summaries, io)
+    if emit_again && seam::checking_bodies(io) {
+        return check_refusal(input.dir, "zig:driver/std_units.zig:StdUnits.checkingInput")
+    }
+    var cast_checked = false
     for i in 0..<units.len() {
+        cast_checked = cast_checked || units[i].src.cast_checked
         sources[i] = mem::replace(mut units[i].src, diag::Source.empty())
     }
     if input.collect_types {
@@ -1021,15 +1051,25 @@ fn (input: CheckInput).attempt(
             }
         }
     }
-    if selection != null {
-        var i: usize = 0
-        for i < reports.items.len() {
-            let d: diag::Diagnostic = reports.items[i]
-            if d.warning && unused_across_tests(d.name) {
-                reports.items->remove_at(i)
-            } else {
-                i += 1
+    // zig: driver/diagnose.zig:diagnoseWith
+    // A partial test selection cannot prove disuse. A dependency's warnings
+    // (including errors demoted in development) are its author's.
+    var i: usize = 0
+    for i < reports.items.len() {
+        let d: diag::Diagnostic = reports.items[i]
+        var hide: bool = selection != null && d.warning && unused_across_tests(d.name)
+        if !hide && (d.warning || (!input.release && d.unreached != null)) {
+            for src in sources {
+                if src.name == d.file {
+                    hide = src.in_dependency()
+                    break
+                }
             }
+        }
+        if hide {
+            reports.items->remove_at(i)
+        } else {
+            i += 1
         }
     }
     diag::sort(mut reports.items)
@@ -1045,25 +1085,32 @@ fn (input: CheckInput).attempt(
     let module: ?checked::Module
     // HeaderUse.table indexes the tables published by the checker, not the
     // input slots (which can include missing headers). Take them before finish.
-    let tables: List<c_table::Table> = mem::replace(mut image.c_tables, List<c_table::Table>.new())
+    let tables: List<c_table::Table>
     if input.program && inv.records == "" && !checker::has_error(reports.items) {
         let library: ?checker::Prefix = mem::replace(mut image.library, null)
         if library != null {
             pack = mem::replace(mut image.pack, null)
-            try publish_executable_library(mut image, library, pack)
+            try publish_executable_library(mut image, library, pack, mut templates)
+            try templates.publish_headers(mut image, library, io)
         }
+        tables = mem::replace(mut image.c_tables, List<c_table::Table>.new())
         module = (own image).finish()
     } else {
+        tables = own image.c_tables
         module = null
     }
     return CheckAttempt.Checked{
         lanes: lanes,
-        snapshot: FixSnapshot{ diags: own reports.items, sources: own sources, .. },
+        snapshot: FixSnapshot{
+            diags: own reports.items,
+            sources: own sources,
+            cast_checked: cast_checked,
+        },
         unparsed: own unparsed,
         rewrites: own rewrites,
         module: own module,
         has_main: has_main,
-        dependency_c: dependency_c,
+        origins: c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },
         tables: own tables,
         pack: own pack,
     }
@@ -1084,7 +1131,6 @@ fn unused_across_tests(code: String) bool {
 fn usage_warning(reason: String) bool {
     return (
         reason == "unused C import analysis"
-        || reason == "unused function analysis"
         || reason == "unused type analysis"
         || reason == "unused constant analysis"
     )
