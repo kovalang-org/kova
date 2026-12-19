@@ -2594,14 +2594,217 @@ pub fn (c: mut Engine)->engine_names_generic_value(arg: ast::ExprRef) bool!BodyE
 }
 
 // zig: calls.zig:argumentsBeside
-pub fn (c: mut Engine)->engine_arguments_beside(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: bool,
-    _: checked::Run<u32>,
-    _: ast::Run<ast::ExprRef>,
+fn (c: mut Engine)->engine_arguments_beside(
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    on_value: bool,
+    params: checked::Run<u32>,
+    args: ast::Run<ast::ExprRef>,
 ) bool!BodyError {
-    return c->unported("zig:calls.zig:argumentsBeside")
+    let count = usize(params.count)
+    if args.len() <= count || count == 0 {
+        return false
+    }
+    let target: ?Callee = c.signature_callee(sig)
+    if target == null {
+        return c->missing_callee(sig)
+    }
+    let want: ?EngineTypesFuncOf = c.engine_types_func_of(
+        target.types.params[usize(params.start) + count - 1].type,
+    )
+    if want == null {
+        return false
+    }
+    let cb: ast::ExprRef = c.file.arena.operands.get(args)[count - 1]
+    let inner: ast::ExprRef = parser::strip_parens(cb, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    match kind {
+        ast::ExprKind.Name, ast::ExprKind.Field => {}
+        ast::ExprKind.PathCall => {
+            if !kind.value {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let errors: usize = c.diags.items.len()
+    let outer: bool = c.ctx.callback_ok
+    c.ctx.callback_ok = true
+    let value: checked::ExprId!BodyError = c->engine_expr(cb, null)
+    c.ctx.callback_ok = outer
+    if value.error != null {
+        return value.error
+    }
+    let v: checked::ExprId = value
+    if c.diags.items.len() > errors {
+        for j in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+            if a != cb {
+                try c->engine_arg_alone(a)
+            }
+        }
+        return true
+    }
+    let f: ?EngineTypesFuncOf = c.engine_types_func_of(c.out.expr(v).type)
+    if f == null || f.count != want.count + (args.len() - count) {
+        return false
+    }
+    for j in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        if a != cb {
+            try c->engine_arg_alone(a)
+        }
+    }
+    let takes: String
+    if count == 1 {
+        takes = "1 value"
+    } else {
+        takes = "${count} values"
+    }
+    let besides: String
+    if on_value {
+        let receiver: ?Callee = c.signature_callee(sig)
+        if receiver == null {
+            return c->missing_callee(sig)
+        }
+        besides = " besides the `${c.engine_tn(receiver.types.params[0].type)}` it is called on"
+    } else {
+        besides = ""
+    }
+    let name: String = try c->engine_named(sig)
+    let message = "`${name}` takes ${takes}${besides}, and is given ${args.len()}: `${c.engine_source(cb)}` is followed by its arguments, and there are no packs: a callback gets no arguments passed beside it, so a call always shows the call that runs"
+    let named: ?EngineSignature
+    let k: checked::ExprKind = c.out.expr(v).kind
+    match k {
+        checked::ExprKind.Func => named = try c->engine_signature_at(k.func)
+        _ => named = null
+    }
+    let given: ?FuncShape = c.input.types.row(f.index).func
+    let expected: ?FuncShape = c.input.types.row(want.index).func
+    if given == null || expected == null {
+        panic("expected callback shapes")
+    }
+    let extra: []ast::ExprRef = c.file.arena.operands.get(args)[count..]
+    var fits = true
+    for j, mode in expected.modes {
+        if given.modes[j] != mode {
+            fits = false
+            break
+        }
+    }
+    if fits {
+        for j, x in extra {
+            if given.modes[want.count + j] != ParamMode.Borrow {
+                fits = false
+                break
+            }
+            match c.file.arena.expr(x).kind {
+                ast::ExprKind.BorrowMut => {
+                    fits = false
+                    break
+                }
+                _ => {}
+            }
+        }
+    }
+    let at: u32 = c.file.arena.expr(cb).start
+    if !fits {
+        var fix: String = ast::PACK_FIX
+        for x in extra {
+            match c.file.arena.expr(x).kind {
+                ast::ExprKind.BorrowMut => {
+                    fix = "write a `for` loop in place, where `${c.engine_source(x)}` may be passed to a call as anywhere else: an anonymous function changes nothing around it"
+                    break
+                }
+                _ => {}
+            }
+        }
+        c->engine_report(at, "pack", own message, own fix)
+        return true
+    }
+    var names = List<checked::Text>.new()
+    for j in 0..<want.count {
+        var base = "x"
+        if named != null {
+            let s: ?Callee = c.signature_callee(named)
+            if s == null {
+                return c->missing_callee(named)
+            }
+            if s.types.params[j].name != "_" {
+                base = s.types.params[j].name.clone()
+            }
+        }
+        let avoid: checked::Run<checked::Text> = c.out->add_text_run(names)
+        let local: String = try c->engine_fresh_avoiding(base, avoid)
+        names->push(c.out->intern(local))
+    }
+    var call = ""
+    var first: usize = 0
+    if named != null && names.len() != 0 {
+        let row: SignatureRow = try c->signature_declaration(named)
+        if row.callee.on_value {
+            call->append(String.over(c.out.text(names[0])))
+            if row.arrow() {
+                call->append("->")
+            } else {
+                call->append(".")
+            }
+            call->append("${row.callee.short}(")
+            first = 1
+        }
+    }
+    if first == 0 {
+        call->append("${c.engine_source(cb)}(")
+    }
+    let shape: ?FuncShape = c.input.types.row(want.index).func
+    if shape == null {
+        panic("expected callback type")
+    }
+    for j in first..<names.len() {
+        if j > first {
+            call->append(", ")
+        }
+        if shape.modes[j] == ParamMode.Mut {
+            call->append("mut ")
+        }
+        call->append(String.over(c.out.text(names[j])))
+    }
+    for j, x in c.file.arena.operands.get(args)[count..] {
+        if j + names.len() > first {
+            call->append(", ")
+        }
+        call->append(c.engine_source(x))
+    }
+    call->append(")")
+    var params_text = ""
+    for j, n in names {
+        if j != 0 {
+            params_text->append(", ")
+        }
+        let pt: checked::Type = c.input.types.row(want.index).args[j]
+        params_text->append(
+            "${String.over(c.out.text(n))}: ${shape.modes[j].engine_mode_word()}${c.engine_tn(pt)}",
+        )
+    }
+    let result: String
+    let ret: String
+    let r: ?checked::Type = want.ret
+    if r != null {
+        result = " ${c.engine_tn(r)}"
+        if r.is_union() {
+            ret = "return try "
+        } else {
+            ret = "return "
+        }
+    } else {
+        result = ""
+        ret = ""
+    }
+    let anon = "fn(${params_text})${result} { ${ret}${call} }"
+    let prefix: String = c.src.text[usize(c.file.arena.expr(e).start)..<usize(at)]
+    let fix = "pass an anonymous function that calls it with them: `${prefix}${anon})`; or write a `for` loop in place"
+    c->engine_report(at, "pack", own message, own fix)
+    return true
 }
 
 // zig: calls.zig:ownItems
