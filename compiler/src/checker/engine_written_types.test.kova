@@ -198,7 +198,7 @@ test "module type distinguishes constraints from builtins and speculative misses
 test "written type offsets keep nested commas and skip identifier fragments" {
     var c: Engine = trial_engine()
     c.src = diag::Source.init("body.kova", "Box<Ty, _T, T>")
-    let w = EngineWkey{ start: 0, len: c.src.text.len() }
+    let w = EngineWkey{ start: 0, len: c.src.text.len(), .. }
     testing::expect(c.engine_written_part_start(w, "T") == 12)
     testing::expect(c.engine_written_part_start(w, "X") == 0)
     testing::expect(w.engine_written_inner_start(12, "T") == 12)
@@ -211,12 +211,84 @@ test "written type offsets keep nested commas and skip identifier fragments" {
 test "a void result on a function type removes its leading space and rolls back" {
     var c: Engine = trial_engine()
     c.src = diag::Source.init("body.kova", "fn() void")
-    let w = EngineWkey{ start: 0, len: c.src.text.len() }
+    var w = EngineWkey{ start: 0, len: c.src.text.len(), .. }
     let before: EngineSnapshot = c->snapshot()
-    testing::expect(try c->engine_written_func(w, c.src.text.clone()) == checked::ERR)
+    testing::expect(try c->engine_written_func(mut w, 0, c.src.text.clone()) == checked::ERR)
     testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "void-return")
     let piece: diag::Piece = c.diags.items[0].edit[0]
     testing::expect(piece.start == 4 && piece.end == 9 && piece.text == "")
     try c->rollback(before)
     testing::expect(c.diags.items.len() == 0)
+}
+
+test "a written result records the inner error site only for the lifetime of its trial" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "(?u8)!(E)")
+    let e: checked::Type = c.input.types->append(
+        TypeRow{ name: "E", src: c.input.source_ref, is_error: true, param: true, .. },
+    )
+    let i: ?u32 = e.named_index()
+    if i == null {
+        panic("expected a named type")
+    }
+    c.ctx.field_scope = c.out->add_types([e])
+    let before: EngineSnapshot = c->snapshot()
+    var w = EngineWkey{ start: 0, len: c.src.text.len(), .. }
+    let t: checked::Type = try c->engine_written_resolve(mut w, 0, c.src.text.clone())
+    testing::expect(t == checked::TYPE_U8.optional().error_union(e))
+    let seen: ?Seen = c.input.types.row(i).seen
+    testing::expect(seen != null && seen.written && seen.at == 7)
+    try c->rollback(before)
+    testing::expect(c.input.types.row(i).seen == null)
+}
+
+test "a deeply parenthesised type continues the same spelling walk" {
+    var c: Engine = trial_engine()
+    var text = ""
+    for _ in 0..<1500 {
+        text->append("(")
+    }
+    text->append("?bool")
+    for _ in 0..<1500 {
+        text->append(")")
+    }
+    c.src = diag::Source.init("body.kova", text.clone())
+    var w = EngineWkey{ start: 0, len: text.len(), .. }
+    testing::expect(try c->engine_written_resolve(mut w, 0, text) == checked::BOOL.optional())
+    testing::expect(c.diags.items.len() == 0)
+}
+
+test "written pointers and misplaced error bangs preserve diagnostics and exact edits" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "Ptr<void>!u8")
+    var w = EngineWkey{ start: 0, len: c.src.text.len(), .. }
+    testing::expect(try c->engine_written_resolve(mut w, 0, c.src.text.clone()) == checked::ERR)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "void-type")
+    let piece: diag::Piece = c.diags.items[0].edit[0]
+    testing::expect(piece.start == 0 && piece.end == 9 && piece.text == "AnyPtr")
+    var other = EngineWkey{ start: 9, len: 3, .. }
+    testing::expect(try c->engine_written_resolve(mut other, 0, "!u8") == checked::ERR)
+    testing::expect(c.diags.items.len() == 2 && c.diags.items[1].name == "error-order")
+    testing::expect(engine_brackets_of_fn("[]?[2]fn(u8) !E"))
+    testing::expect(engine_top_bang("Box<fn() !E>!E") == 12)
+    testing::expect(engine_unparen("(T)!(E)") == "(T)!(E)")
+}
+
+test "generic arguments are checked before rejecting arguments on a parameter" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "A<u8: Bound, Self>")
+    let a: checked::Type = c.input.types->append(
+        TypeRow{ name: "A", src: c.input.source_ref, param: true, .. },
+    )
+    c.ctx.field_scope = c.out->add_types([a])
+    var w = EngineWkey{ start: 0, len: c.src.text.len(), .. }
+    testing::expect(try c->engine_written_resolve(mut w, 0, c.src.text.clone()) == checked::ERR)
+    testing::expect(c.diags.items.len() == 3)
+    testing::expect(c.diags.items[0].name == "constraint-place")
+    testing::expect(c.diags.items[1].name == "self-type")
+    testing::expect(c.diags.items[2].name == "type-arguments")
+    testing::expect(
+        try c->engine_bare_builtins("std::Map<std::String, x::std::Set>")
+        == "Map<String, x::std::Set>",
+    )
 }

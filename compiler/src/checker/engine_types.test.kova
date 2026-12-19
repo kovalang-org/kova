@@ -236,3 +236,92 @@ test "pointer argument fixes keep optionality on the field and name the pointed-
     let bare: EnginePointerArgText = c.engine_pointer_arg_text(i, param, any, null)
     testing::expect(bare.fix.contains("`AnyPtr`"))
 }
+
+test "interface conditions keep the assumed parameters across fresh stacks" {
+    var c: Engine = trial_engine()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let iface: checked::Type = c.input.types->append(
+        TypeRow{ name: "Readable", src: src, iface: ObjectRef{ id: 0 }, .. },
+    )
+    let i: ?u32 = iface.named_index()
+    if i == null {
+        panic("an interface has a type row")
+    }
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "A", src: src, param: true, .. },
+    )
+    let on = Target.Iface{ index: i }
+    var t: checked::Type = param
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{
+                name: "Wrapper",
+                src: src,
+                args: List<checked::Type>.from([t]),
+                implemented: List<u32>.from([i]),
+                conditions: List<Condition>.from([
+                    Condition{ on: on, parameter: 0, bound: on, at: 0, part: ObjectRef{ id: 0 } },
+                ]),
+                ..
+            },
+        )
+    }
+    testing::expect(!try c->engine_satisfies(t, i))
+    testing::expect(try c->engine_satisfies_but(t, i, [param]))
+    testing::expect(c.refused == "")
+}
+
+test "a builtin implementation reaches inherited interfaces only when its condition holds" {
+    var c: Engine = trial_engine()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let parent: u32 = c.input.types.len()
+    c.input.types->append(TypeRow{ name: "Parent", src: src, iface: ObjectRef{ id: 0 }, .. })
+    let child: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{
+            name: "Child",
+            src: src,
+            iface: ObjectRef{ id: 1 },
+            implemented: List<u32>.from([parent]),
+            ..
+        },
+    )
+    let on = Target.Iface{ index: child }
+    var indexes = EngineTypeIndexes{ .. }
+    indexes.lines->push(
+        EngineBuiltinLine{
+            of: checked::TYPE_U8,
+            src: src,
+            at: 0,
+            name: "u8",
+            implemented: List<u32>.from([child]),
+            implements_at: List<Path>.new(),
+            std_ifaces: 0,
+            ..
+        },
+    )
+    indexes.lines->push(
+        EngineBuiltinLine{
+            of: checked::ERR,
+            param: checked::TYPE_U8,
+            src: src,
+            at: 0,
+            name: "?A",
+            implemented: List<u32>.from([child]),
+            implements_at: List<Path>.new(),
+            std_ifaces: 0,
+            conditions: List<Condition>.from([
+                Condition{ on: on, parameter: 0, bound: on, at: 0, part: ObjectRef{ id: 0 } },
+            ]),
+            ..
+        },
+    )
+    c.builtin_indexes = own indexes
+    let before: EngineSnapshot = c->snapshot()
+    testing::expect(try c->engine_satisfies(checked::TYPE_U8.optional(), parent))
+    try c->rollback(before)
+    testing::expect(!try c->engine_satisfies(checked::BOOL.optional(), parent))
+    testing::expect(try c->engine_satisfies(checked::TYPE_U8, parent))
+}

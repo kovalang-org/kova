@@ -1,3 +1,6 @@
+import std::math
+import c
+import kova_selfhost::host
 import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -25,13 +28,44 @@ pub fn (_: mut Engine)->engine_is_builtin_name(name: String) bool!BodyError {
 }
 
 // zig: written_types.zig:isPointerName
-pub fn (c: mut Engine)->engine_is_pointer_name(_: String) bool!BodyError {
-    return c->unported("zig:written_types.zig:isPointerName")
+pub fn engine_is_pointer_name(name: String) bool {
+    return name == "Ptr" || name == "AnyPtr"
 }
 
 // zig: written_types.zig:bareBuiltins
-pub fn (c: mut Engine)->engine_bare_builtins(_: String) String!BodyError {
-    return c->unported("zig:written_types.zig:bareBuiltins")
+fn (c: mut Engine)->engine_bare_builtins(text: String) String!BodyError {
+    if !text.contains("std::") {
+        return text.clone()
+    }
+    var out = ""
+    var i: usize = 0
+    var from: usize = 0
+    for i < text.len() {
+        let at_name: bool = (
+            i == 0
+            || !(
+                ascii::is_letter(text[i - 1])
+                || ascii::is_digit(text[i - 1])
+                || text[i - 1] == '_'
+                || text[i - 1] == ':'
+            )
+        )
+        if at_name && text[i..].starts_with("std::") {
+            var end: usize = i + 5
+            for end < text.len() && (ascii::is_letter(text[end]) || ascii::is_digit(text[end])) {
+                end += 1
+            }
+            if try c->engine_is_builtin_name(text[(i + 5)..<end]) {
+                out->append(text[from..<i])
+                from = i + 5
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    out->append(text[from..])
+    return out
 }
 
 // zig: written_types.zig:moduleType
@@ -605,15 +639,36 @@ pub fn (c: mut Engine)->engine_builtin_path(at: u32, bare: String) {
     )
 }
 
+struct EngineTypeArgs {
+    types: List<checked::Type>,
+    texts: List<String>,
+}
+
 // zig: written_types.zig:scoped
-pub fn (c: mut Engine)->engine_scoped(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: []Scoped,
-    _: ast::Name,
-    _: ?ast::TypeArgs,
-) ?checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:scoped")
+fn (c: mut Engine)->engine_scoped(
+    scope: []Scoped,
+    start: u32,
+    name: String,
+    args: ?EngineTypeArgs,
+) ?checked::Type {
+    for p in scope {
+        if p.name != name {
+            continue
+        }
+        if args != null {
+            let end: u32 = engine_written_end(c.src, start, name)
+            c->engine_report_span(
+                start,
+                [start, end],
+                "type-arguments",
+                "`${name}` is a type parameter, so it takes no type arguments",
+                name,
+            )
+            return checked::ERR
+        }
+        return p.type
+    }
+    return null
 }
 
 // zig: written_types.zig:withArgs
@@ -670,17 +725,62 @@ fn (c: Engine).engine_slice_return_owner(ret: checked::Type, item: checked::Type
     return "if the items can be cloned, return `List<${name}>` in place of the slice: clone the slice itself and keep any absence or error unchanged"
 }
 
+// zig: types.zig:Capability.source
+fn (k: EngineCapability).engine_capability_source() String {
+    match k {
+        EngineCapability.Io => {
+            return "start-up gives `main` one, and the test runner a test that takes one"
+        }
+        EngineCapability.Cpu => return "a program derives one with `let cpu = io.cpu()`"
+        EngineCapability.Capability => {
+            return "a program uses `io: std::Io` or derives `let cpu = io.cpu()`"
+        }
+    }
+}
+
 // zig: written_types.zig:capabilityPlace
-pub fn (c: mut Engine)->engine_capability_place(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: TypeStore,
-    _: u32,
-    _: checked::Type,
-    _: EngineCapability,
-    _: TypeAt,
-) !BodyError {
-    return c->unported("zig:written_types.zig:capabilityPlace")
+fn (c: mut Engine)->engine_capability_place(
+    start: u32,
+    t: checked::Type,
+    cap: EngineCapability,
+    at: TypeAt,
+) {
+    let name: String = c.type_name_in(t)
+    let fix: String = cap.engine_pass_fix()
+    let source: String = cap.engine_capability_source()
+    let ty: String = cap.engine_capability_type_name()
+    match at {
+        TypeAt.Field => {
+            report(
+                mut c.diags,
+                c.src,
+                start,
+                "capability-place",
+                "a field can't hold `${name}`: `${ty}` is a capability, which only a parameter or a local holds, so a call shows what it can reach",
+                own fix,
+            )
+        }
+        TypeAt.Ret => {
+            report(
+                mut c.diags,
+                c.src,
+                start,
+                "capability-place",
+                "a function can't return `${name}`: `${ty}` is a capability, which only a parameter or a local holds, and ${source}",
+                own fix,
+            )
+        }
+        TypeAt.Param, TypeAt.Local => {
+            report(
+                mut c.diags,
+                c.src,
+                start,
+                "capability-place",
+                "`${name}` holds `${ty}`, a capability, which only a parameter or a local holds, whole",
+                "take `${cap.engine_param()}` itself",
+            )
+        }
+    }
 }
 
 // zig: written_types.zig:Written
@@ -691,36 +791,384 @@ pub fn (c: mut Engine)->engine_written_types_written(
 }
 
 // zig: written_types.zig:Written.named
-pub fn (c: mut Engine)->engine_written_named(
-    _: EngineWkey,
-    _: ast::Name,
-    _: ?ast::TypeArgs,
+fn (c: mut Engine)->engine_written_named(
+    w: mut EngineWkey,
+    start: u32,
+    name: String,
+    args: ?EngineTypeArgs,
 ) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:Written.named")
+    w.names_c = w.names_c || name.starts_with("c::")
+    var found: ?EngineNamedDecl = null
+    let t: checked::Type = try c->engine_resolve_local_type_names_named(
+        w.diagnostics,
+        start,
+        name,
+        args,
+        mut found,
+    )
+    if found != null {
+        if found.alias {
+            w.alias = found.index
+        }
+        if name.len() != w.len {
+            w.references->push(
+                EngineAliasReference{ text: name.clone(), index: found.index, constant: false },
+            )
+        }
+    }
+    return t
 }
 
+struct EngineWrittenPart {
+    text: String,
+    offset: usize,
+}
+
+export fn engine_written_resolve_continue(
+    c: mut Engine,
+    part: EngineWrittenPart,
+    w: mut EngineWkey,
+) {
+    let answer: checked::Type!BodyError = c->engine_written_resolve(mut w, part.offset, part.text)
+    w.failure = answer.error
+    if answer.error == null {
+        w.answer = answer
+    }
+}
+
+#c(blocks)
 // zig: written_types.zig:Written.resolve
-pub fn (c: mut Engine)->engine_written_resolve(_: EngineWkey, _: String) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:Written.resolve")
+fn (c: mut Engine)->engine_written_resolve(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+) checked::Type!BodyError {
+    if host::stack_low() {
+        let part = EngineWrittenPart{ text: text.clone(), offset: offset }
+        let err: i32 = c::kova_host_fresh_stack(engine_written_resolve_continue, mut c, part, mut w)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if w.failure != null {
+            return w.failure
+        }
+        return w.answer
+    }
+    var d: usize = 0
+    for d < text.len() && text[d] == '?' {
+        d += 1
+    }
+    let rest: String = text[d..]
+    let pos: usize = offset + d
+    let behind: bool = w.pointee
+    w.pointee = false
+    var t: checked::Type = checked::ERR
+    // A bang after a function belongs to its return type, even under brackets.
+    let of_fn: bool = (
+        rest.starts_with("fn(")
+        || rest.starts_with("export fn(")
+        || (rest.starts_with("[") && engine_brackets_of_fn(rest))
+    )
+    if !of_fn {
+        let k: ?usize = engine_top_bang(text)
+        if k != null {
+            let v: String = engine_unparen(text[..<k])
+            let e: String = engine_unparen(text[(k + 1)..])
+            return try c->engine_written_result(mut w, offset, text, k, v, e)
+        }
+    }
+    if rest.starts_with("fn(") {
+        t = try c->engine_written_func(mut w, pos, rest)
+    } else if rest.starts_with("export fn(") {
+        t = try c->engine_written_export_fn(mut w, pos, rest)
+    } else if rest.starts_with("[]") {
+        t = try c->engine_written_slice(mut w, pos + 2, rest[2..])
+    } else if rest.starts_with("...") {
+        t = try c->engine_written_variadic(mut w, pos, rest)
+    } else if rest[0] == '[' {
+        t = try c->engine_written_array(w, rest)
+    } else if rest[0] == '(' {
+        t = try c->engine_written_resolve(mut w, pos + 1, rest[1..<(rest.len() - 1)])
+        if d > 0 && t != checked::ERR && t.is_union() {
+            return c->engine_written_optional_result(w, offset, text, text[..<d], t)
+        }
+    } else if rest == "Ptr<void>" {
+        let at: u32 = c.engine_written_part_start(w, rest)
+        let message = "there is no `void`: a pointer to what the program can't name, C's `void*`, is `AnyPtr`"
+        if c.src.text[usize(at)..].starts_with(rest) {
+            let piece = diag::Piece{ start: at, end: at + u32(rest.len()), text: "AnyPtr", .. }
+            c.diags->add_edit(
+                c.src,
+                at,
+                "void-type",
+                own message,
+                "write `AnyPtr`",
+                List<diag::Piece>.from([own piece]),
+            )
+        } else {
+            report(mut c.diags, c.src, at, "void-type", own message, "write `AnyPtr`")
+        }
+        return checked::ERR
+    } else if rest.starts_with("Ptr<") && rest.ends_with(">") {
+        let inner: String = rest[4..<(rest.len() - 1)]
+        if engine_arg_count(inner) != 1 {
+            let at: u32 = c.engine_written_part_start(w, rest)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "type-arguments",
+                "`Ptr` takes one type argument, the type it points to, and `${rest}` gives another count",
+                "write `Ptr<T>` with the one type the pointer points to, as `Ptr<u8>`; a pointer to what the program can't name, C's `void*`, is `AnyPtr`",
+            )
+            return checked::ERR
+        }
+        w.pointee = true
+        let to: checked::Type = try c->engine_written_resolve(mut w, pos + 4, inner)
+        if to == checked::ERR || c->engine_written_value_meant(w, pos, text[..<d], rest, to) {
+            t = checked::ERR
+        } else {
+            t = try c->engine_c_pointer(to)
+        }
+    } else if rest == "AnyPtr" {
+        t = try c->engine_c_pointer(checked::VOID)
+    } else if rest == "Ptr" || rest.starts_with("AnyPtr<") {
+        let message: String
+        if rest.len() != 3 {
+            message = "`AnyPtr` points to what the program can't name, so it takes no type argument, and `${rest}` gives one"
+        } else {
+            message = "`Ptr` takes one type argument, the type it points to"
+        }
+        let at: u32 = c.engine_written_part_start(w, rest)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "type-arguments",
+            own message,
+            "write `Ptr<T>` with the type the pointer points to, as `Ptr<u8>`, or `AnyPtr` for C's `void*`",
+        )
+        return checked::ERR
+    } else if rest == "void" {
+        let at: u32 = c.engine_written_part_start(w, rest)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "void-type",
+            "there is no `void`: a function that returns nothing has no return type, one that may fail writes the error type alone, as `!ParseError`, and C's `void*` is `AnyPtr`",
+            "write the type of a value, or leave the type out where none is needed",
+        )
+        return checked::ERR
+    } else {
+        let lt: ?usize = rest.index_of("<")
+        if lt != null {
+            t = try c->engine_written_generic(
+                mut w,
+                pos + lt + 1,
+                rest[..<lt],
+                rest[(lt + 1)..<(rest.len() - 1)],
+            )
+        } else {
+            let at: u32 = c.engine_written_part_start(w, rest)
+            if !c.src.in_std && rest == "std::Scheduler" {
+                let piece = diag::Piece{
+                    start: at,
+                    end: at + u32(rest.len()),
+                    text: "std::Cpu",
+                    ..
+                }
+                c.diags->add_edit(
+                    c.src,
+                    at,
+                    "old-scheduler",
+                    "`std::Scheduler` was replaced by concrete `std::Cpu`",
+                    "write `std::Cpu`; callers holding `io` derive `let cpu = io.cpu()` first",
+                    List<diag::Piece>.from([own piece]),
+                )
+                return checked::ERR
+            }
+            t = try c->engine_written_named(mut w, at, rest, null)
+            if t != checked::ERR && rest.starts_with("c::") {
+                t = try c->engine_written_c_named(w, offset, text, rest, t, behind && d == 0)
+            }
+        }
+    }
+    if !c.src.in_std && c.engine_types_capability(t) == EngineCapability.Capability {
+        let at: u32 = c.engine_written_part_start(w, rest)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "sealed-capability",
+            "`std::Capability` is sealed: only `std` names it in a signature",
+            "take `cpu: std::Cpu` for compute or channel waits, or `io: std::Io` for I/O",
+        )
+        return checked::ERR
+    }
+    let depth: usize = usize(t.depth()) + d
+    if t != checked::ERR && depth > usize(checked::MAX_DEPTH) {
+        let at: u32 = c.engine_written_part_start(w, text)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "optional-depth",
+            "this type has ${depth} `?`, and a type has at most ${checked::MAX_DEPTH}",
+            "write at most ${checked::MAX_DEPTH}; to tell apart more kinds of nothing than a few `?` do, hold an enum with a variant for each",
+        )
+        return checked::ERR
+    }
+    if t != checked::ERR && !t.is_union() {
+        let i: ?u32 = t.named_index()
+        if i != null && i >= c.input.types.frozen_len() {
+            let seen: ?Seen = c.input.types.row(i).seen
+            if seen == null || !seen.written {
+                let at: u32 = (
+                    w.engine_written_inner_start(pos, rest) ?? c.engine_written_part_start(w, rest)
+                )
+                var row: TypeRow = c.input.types.row(i).clone()
+                row.seen = Seen{ src: c.input.source_ref, at: at, written: true }
+                c.input.types->edit(i, own row)
+            }
+        }
+    }
+    for _ in 0..<d {
+        t = t.optional()
+    }
+    return t
 }
 
 // zig: written_types.zig:Written.slice
-pub fn (c: mut Engine)->engine_written_slice(_: EngineWkey, _: String) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:Written.slice")
+fn (c: mut Engine)->engine_written_slice(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+) checked::Type!BodyError {
+    let inner: String = engine_unparen(text)
+    let t: checked::Type = try c->engine_written_resolve(
+        mut w,
+        offset + (text.len() - inner.len()) / 2,
+        inner,
+    )
+    if t == checked::ERR {
+        return checked::ERR
+    }
+    let start: u32 = c.engine_written_part_start(w, text)
+    return try c->engine_written_slice_of(t, start - math::min(start, 2))
 }
 
 // zig: written_types.zig:Written.variadic
-pub fn (c: mut Engine)->engine_written_variadic(_: EngineWkey, _: String) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:Written.variadic")
+fn (c: mut Engine)->engine_written_variadic(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+) checked::Type!BodyError {
+    let item: String = text[3..]
+    let at: u32 = c.engine_written_part_start(w, text)
+    let before: usize = c.diags.items.len()
+    let inner: String = engine_unparen(item)
+    let t: checked::Type = try c->engine_written_resolve(
+        mut w,
+        offset + 3 + (item.len() - inner.len()) / 2,
+        inner,
+    )
+    var unknown: bool = c.diags.items.len() > before
+    for d in c.diags.items[before..] {
+        if d.name != "unknown-type" || (d.fix != null && d.fix.starts_with(NEAREST_LEAD)) {
+            unknown = false
+            break
+        }
+    }
+    if t == checked::ERR && unknown {
+        var word = true
+        for ch in item.bytes() {
+            if !ascii::is_letter(ch) && !ascii::is_digit(ch) && ch != '_' {
+                word = false
+                break
+            }
+        }
+        if word {
+            c.diags.items->keep_first(before)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "pack",
+                "there are no packs, as `${text}`: a callback gets no arguments passed beside it, so a call always shows the call that runs",
+                ast::PACK_TAKE_FIX.clone(),
+            )
+            return checked::ERR
+        }
+    }
+    let message = "there are no variadic parameters, as `${text}`: a function takes many values of one type as one slice, `[]${item}`, which a call passes as one value"
+    let code = "[]${item}"
+    if c.src.text[usize(at)..].starts_with(text) {
+        c->engine_report_span(at, [at, at + u32(text.len())], "variadic", own message, code)
+    } else {
+        report(mut c.diags, c.src, at, "variadic", own message, "write `${code}`")
+    }
+    if t == checked::ERR {
+        return checked::ERR
+    }
+    return try c->engine_written_slice_of(t, at)
 }
 
 // zig: written_types.zig:Written.sliceOf
-pub fn (c: mut Engine)->engine_written_slice_of(
-    _: EngineWkey,
-    _: checked::Type,
-    _: u32,
-) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:Written.sliceOf")
+fn (c: mut Engine)->engine_written_slice_of(t: checked::Type, at: u32) checked::Type!BodyError {
+    let shown: String = c.type_name_in(t)
+    if t.base().is_union() {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "result-place",
+            "a slice can't view items of `${shown}`: a value or an error is only the return type of a function or the type of a local",
+            "test each result as it comes, and keep the values, or the errors, in a `List`",
+        )
+        return checked::ERR
+    }
+    if !c.src.in_std {
+        let cap: ?EngineCapability = c.engine_types_capability_in(t)
+        if cap != null {
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "capability-place",
+                "a slice can't view items of `${shown}`: `${cap.engine_capability_type_name()}` is a capability, which only a parameter or a local holds, whole",
+                "take `${cap.engine_param()}` itself",
+            )
+            return checked::ERR
+        }
+    }
+    let i: ?u32 = c.engine_iface_in(t)
+    if i != null {
+        let iface: String = c.spelled_in(c.input.types.row(i))
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "interface-place",
+            "a slice can't view items of `${shown}`: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
+            "view items of the type that implements `${iface}`, or of a type parameter, as `W` with `${any_of(iface)}` after the function's name",
+        )
+        return checked::ERR
+    }
+    let of: ?checked::Type = c.engine_slice_in(t)
+    if of != null {
+        let item: String = c.type_name_in(of)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "view-place",
+            "a slice can't view items of `${shown}`: a slice is a view, which no list holds, so there are no items of it to view",
+            "view the lists that hold the items, `[]List<${item}>`: a list of lists is borrowed as one, and each of its lists as a `[]${item}`",
+        )
+        return checked::ERR
+    }
+    return try c->engine_slice(t)
 }
 
 // zig: written_types.zig:Written.array
@@ -745,16 +1193,148 @@ pub fn (c: mut Engine)->engine_written_length(_: EngineWkey, _: String, _: u32) 
 }
 
 // zig: written_types.zig:Written.generic
-pub fn (c: mut Engine)->engine_written_generic(
-    _: EngineWkey,
-    _: String,
-    _: String,
+fn (c: mut Engine)->engine_written_generic(
+    w: mut EngineWkey,
+    offset: usize,
+    name: String,
+    inner: String,
 ) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:Written.generic")
+    var args = EngineTypeArgs{ types: List<checked::Type>.new(), texts: List<String>.new() }
+    var ok = true
+    var depth: usize = 0
+    var from: usize = 0
+    for k, ch in inner.bytes() {
+        match ch {
+            '<', '(' => depth += 1
+            '>', ')' => depth -= 1
+            _ => {}
+        }
+        let last: bool = k + 1 == inner.len()
+        if !last && (ch != ',' || depth != 0) {
+            continue
+        }
+        let end: usize
+        if last {
+            end = k + 1
+        } else {
+            end = k
+        }
+        let arg: String = inner[from..<end]
+        let pos: usize = offset + from
+        from = k + 2
+        let colon: ?usize = arg.index_of(": ")
+        if colon != null {
+            ok = false
+            let at: u32 = c.engine_written_part_start(w, arg)
+            let param: String = arg[..<colon]
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "constraint-place",
+                "a constraint, as `${arg}` here, is written where the type parameter is declared, or after the type of the value a function attached to a generic type is declared on, which adds one",
+                "write `${param}` here, and the constraint after `${param}` where it is declared, as in `<${arg}>`",
+            )
+        }
+        let t: checked::Type = try c->engine_written_resolve(
+            mut w,
+            pos,
+            arg[..<(colon ?? arg.len())],
+        )
+        args.texts->push(arg.clone())
+        args.types->push(t)
+        if t == checked::ERR {
+            ok = false
+            continue
+        }
+        if !t.base().is_union() && c.engine_slice_in(t) != null {
+            ok = false
+            let item: ?checked::Type = c.engine_slice_item(t.base())
+            if item == null {
+                panic("missing slice item")
+            }
+            let shown: String = c.type_name_in(item)
+            let at: u32 = c.engine_written_part_start(w, arg)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "view-place",
+                "a type argument can't be a slice, `${arg}`: a slice is a view of items another value holds, and a value of `${name}` may hold what it is given",
+                "give the items' owner, `List<${shown}>`, and `.clone()` of each slice",
+            )
+            continue
+        }
+        if !c.src.in_std {
+            let cap: ?EngineCapability = c.engine_types_capability_in(t)
+            if cap != null {
+                ok = false
+                let at: u32 = c.engine_written_part_start(w, arg)
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "capability-place",
+                    "a type argument can't be `${arg}`: `${cap.engine_capability_type_name()}` is a capability, which only a parameter or a local holds",
+                    cap.engine_pass_fix(),
+                )
+                continue
+            }
+        }
+        let i: ?u32 = c.engine_iface_in(t)
+        if i != null {
+            ok = false
+            let iface: String = c.spelled_in(c.input.types.row(i))
+            let what: String
+            if iface == engine_std_iface_name(FORMAT_TAG) {
+                what = "of any type"
+            } else {
+                what = "constrained by it"
+            }
+            let at: u32 = c.engine_written_part_start(w, arg)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "interface-place",
+                "a type argument can't be ${diag::an(arg)}: an interface value is a borrow of a value that implements `${iface}`, which only a parameter holds",
+                "give the type that implements `${iface}`, or a type parameter ${what}, as `W` in `${any_of(iface)}`",
+            )
+        } else if t.base().is_union() {
+            ok = false
+            let b: checked::Type = t.base()
+            let err: String = c.type_name_in(b.union_error())
+            let fix: String
+            if b.union_value() == checked::VOID {
+                fix = "give the error, `?${err}`"
+            } else {
+                fix = "give the value's type, `${c.type_name_in(b.union_value())}`, or the error's, `?${err}`"
+            }
+            let at: u32 = c.engine_written_part_start(w, arg)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "result-place",
+                "a type argument can't be ${diag::an(arg)}: a value or an error is only the return type of a function or the type of a local",
+                own fix,
+            )
+        }
+    }
+    let at: u32 = c.engine_written_part_start(w, name)
+    let t: checked::Type = try c->engine_written_named(mut w, at, name, args)
+    if ok {
+        return t
+    }
+    return checked::ERR
 }
 
 // zig: written_types.zig:Written.func
-pub fn (c: mut Engine)->engine_written_func(w: EngineWkey, text: String) checked::Type!BodyError {
+pub fn (c: mut Engine)->engine_written_func(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+) checked::Type!BodyError {
     var depth: usize = 0
     var close: usize = 2
     for close < text.len() {
@@ -808,7 +1388,7 @@ pub fn (c: mut Engine)->engine_written_func(w: EngineWkey, text: String) checked
             arg_start += 4
         }
         let arg: String = text[arg_start..<end]
-        let t: checked::Type = try c->engine_written_resolve(w, arg)
+        let t: checked::Type = try c->engine_written_resolve(mut w, offset + arg_start, arg)
         modes->push(mode)
         args->push(t)
         if t == checked::ERR {
@@ -838,11 +1418,11 @@ pub fn (c: mut Engine)->engine_written_func(w: EngineWkey, text: String) checked
             mode != ParamMode.Borrow && !c.src.in_std && c.engine_types_capability(t) != null
         ) {
             ok = false
-            let offset: u32 = c.engine_written_part_start(w, full)
+            let site: u32 = c.engine_written_part_start(w, full)
             report(
                 mut c.diags,
                 c.src,
-                offset,
+                site,
                 "capability-mode",
                 engine_capability_mode("", mode == ParamMode.Mut),
                 "write `${text[..<start]}${text[(start+4)..]}`",
@@ -1046,11 +1626,18 @@ pub fn (c: mut Engine)->engine_written_func(w: EngineWkey, text: String) checked
                 List<diag::Piece>.from([own piece]),
             )
         } else {
-            r = try c->engine_written_resolve(w, ret_text)
+            r = try c->engine_written_resolve(mut w, offset + close + 2, ret_text)
+            let cap: ?EngineCapability
+            if r != checked::ERR && !c.src.in_std {
+                cap = c.engine_types_capability_in(r)
+            } else {
+                cap = null
+            }
             if r == checked::ERR {
                 ok = false
-            } else if !c.src.in_std && c.engine_types_capability_in(r) != null {
-                return c->unported("zig:written_types.zig:capabilityPlace")
+            } else if cap != null {
+                ok = false
+                c->engine_capability_place(at, r, cap, TypeAt.Ret)
             } else {
                 let i: ?u32 = c.engine_iface_in(r)
                 if i != null {
@@ -1092,10 +1679,11 @@ pub fn (c: mut Engine)->engine_written_func(w: EngineWkey, text: String) checked
 
 // zig: written_types.zig:Written.exportFn
 pub fn (c: mut Engine)->engine_written_export_fn(
-    w: EngineWkey,
+    w: mut EngineWkey,
+    offset: usize,
     text: String,
 ) checked::Type!BodyError {
-    let f: checked::Type = try c->engine_written_func(w, text[7..])
+    let f: checked::Type = try c->engine_written_func(mut w, offset + 7, text[7..])
     if f == checked::ERR {
         return checked::ERR
     }
@@ -1105,7 +1693,7 @@ pub fn (c: mut Engine)->engine_written_export_fn(
 // zig: written_types.zig:Written.optionalResult
 pub fn (c: mut Engine)->engine_written_optional_result(
     w: EngineWkey,
-    offset: ?usize,
+    offset: usize,
     text: String,
     q: String,
     t: checked::Type,
@@ -1132,39 +1720,227 @@ pub fn (c: mut Engine)->engine_written_optional_result(
 }
 
 // zig: written_types.zig:Written.result
-pub fn (c: mut Engine)->engine_written_result(
-    _: EngineWkey,
-    _: String,
-    _: String,
-    _: String,
+fn (c: mut Engine)->engine_written_result(
+    w: mut EngineWkey,
+    offset: usize,
+    text: String,
+    bang: usize,
+    value_text: String,
+    err_text: String,
 ) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:Written.result")
+    let v: checked::Type
+    if value_text.len() != 0 {
+        let pos: usize = offset + (bang - value_text.len()) / 2
+        v = try c->engine_written_resolve(mut w, pos, value_text)
+    } else {
+        v = checked::VOID
+    }
+    let pos: usize = offset + bang + 1 + (text.len() - bang - 1 - err_text.len()) / 2
+    let e: checked::Type = try c->engine_written_resolve(mut w, pos, err_text)
+    if v == checked::ERR || e == checked::ERR {
+        return checked::ERR
+    }
+    let at: u32 = w.start
+    let v_name: String = c.type_name_in(v)
+    let e_name: String = c.type_name_in(e)
+    if !c.engine_written_is_error(e) {
+        let iface: ?u32 = c.engine_types_iface(e)
+        let i: ?u32 = e.named_index()
+        if value_text.len() == 0 && iface == null {
+            let declare: String
+            if i != null && !c.engine_source_in_std(c.input.types.row(i).src) {
+                let kind: String
+                if c.input.types.row(i).engine_types_is_enum() {
+                    kind = "enum"
+                } else {
+                    kind = "struct"
+                }
+                let name: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: i })
+                declare = "; or, if `${e_name}` is the error, declare it one: `${kind} ${name} implements std::Error {`"
+            } else {
+                declare = ""
+            }
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "error-order",
+                "`${text}` has no error type: the value comes before `!` and the error type after it, and no error type is inferred",
+                "write `${e_name}!E`, with `E` the error type the function fails with${declare}",
+            )
+        } else if c.engine_written_is_error(v) {
+            let fixed: String = result_spelling(e, e_name, v_name)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "error-order",
+                "`${text}` has the error type first: the value comes before `!`, and the error type after it",
+                "write `${fixed}`",
+            )
+        } else {
+            let site: u32 = c.engine_written_part_start(w, err_text)
+            if iface != null {
+                let info: TypeRow = c.input.types.row(iface)
+                let message: String
+                if c.engine_source_in_std(info.src) && info.name == "std::Error" {
+                    message = "`std::Error` is the interface every error type implements, not an error type: the right of `!` is one error type, and there is no catch-all error type"
+                } else {
+                    message = "`${e_name}` is an interface, not an error type, so it can't be on the right of `!`"
+                }
+                report(
+                    mut c.diags,
+                    c.src,
+                    site,
+                    "error-type",
+                    own message,
+                    "put the error type the function fails with after `!`, an enum or a struct that declares `implements std::Error`, as in `enum ParseError implements std::Error { … }`; in a generic function, a type parameter it constrains, as `E` with `<E: std::Error>`",
+                )
+            } else if i != null {
+                let shown: String = c.engine_named_in(c.input.types.row(i))
+                let kind: String
+                if c.input.types.row(i).engine_types_is_enum() {
+                    kind = "enum"
+                } else {
+                    kind = "struct"
+                }
+                let name: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: i })
+                report(
+                    mut c.diags,
+                    c.src,
+                    site,
+                    "error-type",
+                    "`${shown}` is not an error type, so it can't be on the right of `!`",
+                    "declare it an error type, `${kind} ${name} implements std::Error {`, or put an error type after `!`",
+                )
+            } else if e.is_optional() && c.engine_written_is_error(e.base()) {
+                let fixed: String = result_spelling(v, v_name, c.type_name_in(e.base()))
+                report(
+                    mut c.diags,
+                    c.src,
+                    site,
+                    "error-type",
+                    "`${e_name}` is an optional, not an error type, so it can't be on the right of `!`: where there is an error, it is never null",
+                    "write `${fixed}`",
+                )
+            } else {
+                report(
+                    mut c.diags,
+                    c.src,
+                    site,
+                    "error-type",
+                    "`${e_name}` is not an error type, so it can't be on the right of `!`",
+                    "an error type is an enum or a struct that declares `implements std::Error`, as in `enum ParseError implements std::Error { … }`",
+                )
+            }
+        }
+        return checked::ERR
+    }
+    if c.engine_written_is_error(v) {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "error-type",
+            "`${v_name}` is an error type, so it can't be the value before `!`",
+            "a function that fails with one error or another returns one error type that holds both: an enum with a variant for each",
+        )
+        return checked::ERR
+    }
+    if v.base().is_union() {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "nested-error",
+            "the value before `!` can't be ${diag::an(v_name)} itself",
+            "give one error type after `!`, with a variant for each kind of error",
+        )
+        return checked::ERR
+    }
+    return v.error_union(e)
 }
 
 // zig: written_types.zig:Written.cNamed
-pub fn (c: mut Engine)->engine_written_c_named(
-    _: EngineWkey,
-    _: String,
-    _: String,
-    _: checked::Type,
-    _: bool,
+fn (c: mut Engine)->engine_written_c_named(
+    w: EngineWkey,
+    offset: usize,
+    text: String,
+    rest: String,
+    t: checked::Type,
+    pointed: bool,
 ) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:Written.cNamed")
+    let pos: usize = offset + text.len() - rest.len()
+    let at: u32 = w.engine_written_inner_start(pos, rest) ?? c.engine_written_part_start(w, rest)
+    if !pointed {
+        let why: ?EngineUnbuilt = try c->engine_unbuilt(t)
+        if why != null {
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "not-built",
+                "${why.why} not built yet",
+                "hold the pointer C hands over: `?Ptr<${rest}>`, null where C gives none",
+            )
+            return checked::ERR
+        }
+    }
+    if text.len() > rest.len() && t.is_optional() && c.engine_types_pointee(t.item()) != null {
+        let start: u32 = w.engine_written_inner_start(offset, text) ?? at
+        c->engine_report_span(
+            start,
+            [start, start + u32(text.len())],
+            "optional-pointer",
+            "`${rest}` is C's pointer under its name, and may be null as C's pointer may, so it takes no `?`",
+            rest,
+        )
+        return checked::ERR
+    }
+    return t
 }
 
 // zig: written_types.zig:Written.isError
-pub fn (c: mut Engine)->engine_written_is_error(_: EngineWkey, _: checked::Type) bool!BodyError {
-    return c->unported("zig:written_types.zig:Written.isError")
+fn (c: Engine).engine_written_is_error(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    return i != null && c.input.types.row(i).is_error
 }
 
 // zig: written_types.zig:Written.valueMeant
-pub fn (c: mut Engine)->engine_written_value_meant(
-    _: EngineWkey,
-    _: String,
-    _: String,
-    _: checked::Type,
-) bool!BodyError {
-    return c->unported("zig:written_types.zig:Written.valueMeant")
+fn (c: mut Engine)->engine_written_value_meant(
+    w: EngineWkey,
+    pos: usize,
+    q: String,
+    written: String,
+    to: checked::Type,
+) bool {
+    if c.src.in_std || c.engine_c_reads(to) {
+        return false
+    }
+    let shown: String = c.type_name_in(to)
+    let at: u32 = (
+        w.engine_written_inner_start(pos, written) ?? c.engine_written_part_start(w, written)
+    )
+    if w.at == TypeAt.Field {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "pointer-type",
+            "a field doesn't hold a raw pointer to ${diag::an(shown)}: a raw pointer, `Ptr<T>`, is for C, which can't read ${diag::an(shown)}, and a field that holds its value elsewhere is marked `indirect`",
+            "write `indirect ${q}${shown}` for the field's type",
+        )
+    } else {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "pointer-type",
+            "a raw pointer, `${q}${written}`, is for C, which can't read ${diag::an(shown)}: a value is passed and returned as itself",
+            "write `${q}${shown}`",
+        )
+    }
+    return true
 }
 
 // zig: written_types.zig:Written.innerStart
@@ -1225,29 +2001,93 @@ fn engine_arg_count(inner: String) usize {
 }
 
 // zig: written_types.zig:bracketsOfFn
-pub fn (c: mut Engine)->engine_brackets_of_fn(_: String) bool!BodyError {
-    return c->unported("zig:written_types.zig:bracketsOfFn")
+fn engine_brackets_of_fn(text: String) bool {
+    var i: usize = 0
+    for i < text.len() {
+        if text[i] == '?' {
+            i += 1
+        } else if text[i] == '[' {
+            let end: ?usize = text[i..].index_of("]")
+            if end == null {
+                return false
+            }
+            i += end + 1
+        } else {
+            break
+        }
+    }
+    return text[i..].starts_with("fn(")
 }
 
 // zig: written_types.zig:topBang
-pub fn (c: mut Engine)->engine_top_bang(_: String) ?usize!BodyError {
-    return c->unported("zig:written_types.zig:topBang")
+fn engine_top_bang(text: String) ?usize {
+    var depth: usize = 0
+    for k, ch in text.bytes() {
+        match ch {
+            '(', '<' => depth += 1
+            ')', '>' => depth -= 1
+            '!' => {
+                if depth == 0 {
+                    return k
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
 }
 
 // zig: written_types.zig:unparen
-pub fn (c: mut Engine)->engine_unparen(_: String) String!BodyError {
-    return c->unported("zig:written_types.zig:unparen")
+fn engine_unparen(text: String) String in text {
+    if text.len() < 2 || !text.starts_with("(") || !text.ends_with(")") {
+        return text
+    }
+    var depth: usize = 0
+    for k, ch in text.bytes() {
+        match ch {
+            '(' => depth += 1
+            ')' => {
+                depth -= 1
+                if depth == 0 && k + 1 < text.len() {
+                    return text
+                }
+            }
+            _ => {}
+        }
+    }
+    return text[1..<(text.len() - 1)]
 }
 
 // zig: written_types.zig:selfType
-pub fn (c: mut Engine)->engine_self_type(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: ast::Name,
-    _: ?String,
-    _: bool,
-) !BodyError {
-    return c->unported("zig:written_types.zig:selfType")
+fn (c: mut Engine)->engine_self_type(at: u32, iface: ?String, on_self: bool) {
+    if iface != null && on_self {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "not-built",
+            "`Self` in a function an interface requires of the type itself, `fn Self.f(…)`, is written only as its result, `Self` or `Self!E`: anywhere else it is not built yet",
+            "name a concrete type here; a function that takes a value of the type that implements `${iface}` is declared on that value, as `fn (x: Self).f(…)`",
+        )
+    } else if iface != null {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "not-built",
+            "`Self` beside the value a function of an interface is declared on, as a parameter's type or the result's, is not built yet",
+            "name a concrete type; a function that takes two values of one type that implements `${iface}` is a plain function with a type parameter, as `fn same<T: ${iface}>(a: T, b: T) bool`",
+        )
+    } else {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "self-type",
+            "`Self` names the type that implements an interface, and only inside the interface, as in `fn (x: Self).f(…)` or `fn Self.f(…) Self` there: outside one it names no type",
+            "name the type itself, as `Point` in `fn (p: Point).len() u32` or `fn Point.new() Point`",
+        )
+    }
 }
 
 // zig: written_types.zig:selfOwner
@@ -1492,13 +2332,61 @@ pub fn (c: mut Engine)->engine_resolve_type_over(
 }
 
 // zig: written_types.zig:resolveLocalType.Names.named
-pub fn (c: mut Engine)->engine_resolve_local_type_names_named(
-    _: EngineNameDiagnostics,
-    _: ast::Name,
-    _: ?ast::TypeArgs,
-    _: mut ?EngineNamedDecl,
+fn (c: mut Engine)->engine_resolve_local_type_names_named(
+    diagnostics: EngineNameDiagnostics,
+    start: u32,
+    name: String,
+    args: ?EngineTypeArgs,
+    decl: mut ?EngineNamedDecl,
 ) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:resolveLocalType.Names.named")
+    let scope: List<Scoped> = try c->engine_type_scope()
+    let scoped: ?checked::Type = c->engine_scoped(scope, start, name, args)
+    if scoped != null {
+        return scoped
+    }
+    let primitive: ?checked::Type = checked::Type.from_name(name)
+    if primitive != null {
+        return primitive
+    }
+    if name == "Self" {
+        c->engine_self_type(start, null, false)
+        return checked::ERR
+    }
+    if name.starts_with("c::") {
+        return try c->engine_written(name, start, null)
+    }
+    let k: ?usize = name.index_of("::")
+    if k != null {
+        let m: ?u32 = c.engine_file_scope_lookup(name[..<k])
+        if m != null && (try c->engine_std_builtin(name)) == null {
+            c.rows.names->push(m)
+        }
+    }
+    let module: ?checked::Type = try c->engine_module_type(start, name, diagnostics)
+    if module != null {
+        return module
+    }
+    let i: ?u32 = try c->engine_table_find_type(name)
+    if i != null {
+        if (try c->engine_use_type(i, start, diagnostics)) == checked::ERR {
+            return checked::ERR
+        }
+        let alias: bool = args == null && c.input.types.row(i).alias != null
+        decl.* = EngineNamedDecl{ index: i, alias: alias }
+        if alias {
+            // Body jobs read the declaration checker's resolved targets.
+            let target: ?checked::Type = c.input.alias_targets.get(i)
+            if target == null {
+                return BodyError.PrefixDamage
+            }
+            return target
+        }
+        return c->unported("zig:written_types.zig:withArgs")
+    }
+    if diagnostics != EngineNameDiagnostics.Speculative {
+        return c->unported("zig:written_types.zig:unknownType")
+    }
+    return checked::ERR
 }
 
 // zig: written_types.zig:resolveLocalType.Names.length
@@ -2015,12 +2903,29 @@ pub fn (c: mut Engine)->engine_type_named(e: ast::ExprRef) ?checked::Type!BodyEr
 }
 
 // zig: written_types.zig:useType
-pub fn (c: mut Engine)->engine_use_type(
+fn (c: mut Engine)->engine_use_type(
+    i: u32,
     _: u32,
-    _: ast::Name,
-    _: EngineNameDiagnostics,
+    diagnostics: EngineNameDiagnostics,
 ) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:useType")
+    c.rows.types->push(i)
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    if c.input.types.row(i).in_test_file && !c.input.scope.is_test_file {
+        if diagnostics != EngineNameDiagnostics.Speculative {
+            return c->unported("zig:written_types.zig:testOnlyType")
+        }
+        return checked::ERR
+    }
+    let t: checked::Type = checked::Type.of_named(i)
+    if !try c->engine_sees_type(c.src.clone(), t) {
+        if diagnostics != EngineNameDiagnostics.Speculative {
+            return c->unported("zig:written_types.zig:privateType")
+        }
+        return checked::ERR
+    }
+    return t
 }
 
 // zig: written_types.zig:lengthFix
@@ -2064,4 +2969,12 @@ struct EngineOwnNameArg0Key {
 struct EngineWkey {
     start: u32,
     len: usize,
+    at: TypeAt = TypeAt.Local,
+    diagnostics: EngineNameDiagnostics = EngineNameDiagnostics.All,
+    names_c: bool = false,
+    pointee: bool = false,
+    alias: ?u32 = null,
+    references: List<EngineAliasReference> = List<EngineAliasReference>.new(),
+    failure: ?BodyError = null,
+    answer: checked::Type = checked::ERR,
 }

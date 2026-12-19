@@ -317,6 +317,139 @@ fn (c: Engine).type_name_in_inner(t: checked::Type) String {
     return out
 }
 
+// The kept checker returns Has.Unknown for implementation lines it cannot
+// inspect. A recursive body reads the installed lines and their conditions.
+// zig: types.zig:Types.satisfies
+fn (c: mut Engine)->engine_satisfies(t: checked::Type, to: u32) bool!BodyError {
+    return try c->engine_satisfies_but(t, to, [])
+}
+
+struct EngineInterfaceProof {
+    to: u32,
+    met: List<checked::Type>,
+    answer: bool = false,
+    failure: ?BodyError = null,
+}
+
+export fn engine_satisfies_continue(
+    c: mut Engine,
+    t: checked::Type,
+    proof: mut EngineInterfaceProof,
+) {
+    let answer: bool!BodyError = c->engine_satisfies_but_inner(t, proof.to, proof.met)
+    if answer.error != null {
+        proof.failure = answer.error
+    } else {
+        proof.answer = answer
+    }
+}
+
+#c(blocks)
+// zig: types.zig:Types.satisfiesBut
+fn (c: mut Engine)->engine_satisfies_but(
+    t: checked::Type,
+    to: u32,
+    met: []checked::Type,
+) bool!BodyError {
+    if host::stack_low() {
+        var proof = EngineInterfaceProof{ to: to, met: List<checked::Type>.from(met), .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_satisfies_continue, mut c, t, mut proof)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if proof.failure != null {
+            return proof.failure
+        }
+        return proof.answer
+    }
+    return try c->engine_satisfies_but_inner(t, to, met)
+}
+
+fn (c: mut Engine)->engine_satisfies_but_inner(
+    t: checked::Type,
+    to: u32,
+    met: []checked::Type,
+) bool!BodyError {
+    if c.input.types->demand(to) == null {
+        return BodyError.PrefixDamage
+    }
+    let target: TypeRow = c.input.types.row(to)
+    let standard: bool = c.engine_source_in_std(target.src)
+    if standard && target.name == "std::Format" {
+        return t != checked::ERR && !t.is_union() && c.engine_iface_in(t) == null
+    }
+    if standard && target.name == "std::AnyThread" {
+        return (
+            t != checked::ERR
+            && !t.is_union()
+            && c.engine_iface_in(t) == null
+            && (try c->thread_bound(t)) == null
+        )
+    }
+    let errors: bool = standard && target.name == "std::Error"
+    try c->load_builtin_indexes()
+    if c.builtin_indexes == null {
+        panic("missing builtin indexes")
+    }
+    let l: ?EngineLineOf = c.builtin_indexes.line_of(t)
+    if l != null {
+        let line: EngineBuiltinLine = c.builtin_indexes.lines[usize(l.line)]
+        let implemented: List<u32> = line.implemented.clone()
+        let conditions: List<Condition> = line.conditions.clone()
+        for k in implemented {
+            if (
+                try c->engine_iface_reaches(k, to)
+                && (try c->engine_unmet_line(conditions, l, Target.Iface{ index: k }, met)) == null
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.iface != null {
+        return false
+    }
+    if errors {
+        return info.is_error
+    }
+    if info.param {
+        if met.contains(t) {
+            return true
+        }
+        let n: usize = info.constraints.len()
+        for j in 0..<n {
+            let k: u32 = c.input.types.row(i).constraints[j]
+            if try c->engine_iface_reaches(k, to) {
+                return true
+            }
+        }
+        return false
+    }
+    let d: u32 = info.engine_types_decl(i)
+    if c.input.types->demand(d) == null {
+        return BodyError.PrefixDamage
+    }
+    let n: usize = c.input.types.row(d).implemented.len()
+    for j in 0..<n {
+        let k: u32 = c.input.types.row(d).implemented[j]
+        if (
+            try c->engine_iface_reaches(k, to)
+            && (try c->engine_unmet_condition(i, Target.Iface{ index: k }, met)) == null
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
 // zig: types.zig:satisfies
 fn (types: TypeStore).satisfies(t: checked::Type, to: u32) Has {
     return types.satisfies_but(t, to, [])
@@ -1618,7 +1751,7 @@ fn (a: Target).engine_target_eql(b: Target) bool {
 
 // zig: types.zig:unmetLine
 pub fn (c: mut Engine)->engine_unmet_line(
-    indexes: EngineTypeIndexes,
+    conditions: []Condition,
     l: EngineLineOf,
     on: Target,
     met: []checked::Type,
@@ -1627,7 +1760,6 @@ pub fn (c: mut Engine)->engine_unmet_line(
     if a == null {
         return null
     }
-    let conditions: []Condition = indexes.lines[usize(l.line)].conditions
     if a.is_optional() {
         match on {
             Target.Iface => {
@@ -1705,7 +1837,12 @@ fn (c: mut Engine)->engine_types_lacking(
     _: []u32,
 ) ?checked::Type!BodyError {
     match bound {
-        Target.Iface => return c->unported("zig:types.zig:satisfiesBut")
+        Target.Iface => {
+            if try c->engine_satisfies_but(t, bound.index, met) {
+                return null
+            }
+            return t
+        }
         Target.Std => {
             match bound.tag {
                 EQ_TAG => return try c->engine_unequal_but(t, met)
@@ -1936,7 +2073,12 @@ fn (c: mut Engine)->engine_unmet_for(
             if !try c->engine_iface_reaches(k, to) {
                 continue
             }
-            let u: ?EngineUnmet = try c->engine_unmet_line(indexes, l, Target.Iface{ index: k }, [])
+            let u: ?EngineUnmet = try c->engine_unmet_line(
+                indexes.lines[usize(l.line)].conditions,
+                l,
+                Target.Iface{ index: k },
+                [],
+            )
             if u == null {
                 return null
             }
