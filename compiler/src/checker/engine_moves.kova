@@ -120,26 +120,27 @@ pub fn (c: mut Engine)->misfit(
 }
 
 // zig: moves.zig:standsFor
-fn (types: TypeStore).engine_stands_for(from: checked::Type, to: checked::Type) bool {
-    if !types.is_func(from) || !types.is_func(to) {
+fn (c: mut Engine)->engine_stands_for(from: checked::Type, to: checked::Type) bool!BodyError {
+    let f: ?EngineTypesFuncOf = try c->engine_types_func_of(from)
+    if f == null {
         return false
     }
-    let a: TypeRow = types.row(from.named_index() ?? 0)
-    let b: TypeRow = types.row(to.named_index() ?? 0)
-    let f: ?FuncShape = a.func
-    let t: ?FuncShape = b.func
-    if f == null || t == null || f.ret != t.ret || !same_types(a.args, b.args) {
+    let t: ?EngineTypesFuncOf = try c->engine_types_func_of(to)
+    if t == null || f.count != t.count || f.ret != t.ret {
         return false
     }
-    for k, m in f.modes {
-        if m != t.modes[k] && t.modes[k] != ParamMode.Own {
+    let a: TypeRow = c.input.types.row(f.index)
+    let b: TypeRow = c.input.types.row(t.index)
+    for k, m in a.shape().modes {
+        let n: ParamMode = b.shape().modes[k]
+        if a.args[k] != b.args[k] || !(m == n || (m != ParamMode.Own && n == ParamMode.Own)) {
             return false
         }
     }
     return true
 }
 
-enum EngineBorrowAs {
+enum EngineBorrowAs implements std::Equality {
     Dyn,
     Upcast,
 }
@@ -159,41 +160,46 @@ fn (c: mut Engine)->engine_borrowed_as(
     }
 }
 
-pub fn (c: mut Engine)->engine_borrowed_as_type(
-    t: checked::Type,
-    want: checked::Type,
-) bool!BodyError {
-    return (try c->engine_borrow_kind(t, want)) != null
-}
-
 // zig: moves.zig:borrowedAs
 fn (c: mut Engine)->engine_borrow_kind(
     t: checked::Type,
     want: checked::Type,
 ) ?EngineBorrowAs!BodyError {
-    let to: ?u32 = want.named_index()
-    if t == want || to == null || c.input.types.row(to).iface == null {
+    if t == want {
         return null
     }
-    let from: ?u32 = t.named_index()
-    if from != null && c.input.types.row(from).iface != null {
-        if c.input.types.reaches(from, to) {
+    let to: ?u32 = try c->engine_types_iface(want)
+    if to == null {
+        return null
+    }
+    let from: ?u32 = try c->engine_types_iface(t)
+    if from != null {
+        if try c->engine_iface_reaches(from, to) {
             return EngineBorrowAs.Upcast
         }
-        let name: String = c.input.types.row(to).name
+        let w: ?u32 = try c->engine_types_iface(want)
+        if w == null {
+            panic("the target interface must still exist")
+        }
+        let info: TypeRow = c.input.types.row(w)
         if (
-            name != "std::Format"
-            && !(
-                name == "std::AnyThread"
-                && ((try c->engine_table_type_at(from)).std_ifaces & ANY_THREAD) != 0
+            c.engine_source_in_std(info.src)
+            && (
+                info.name == "std::Format"
+                || (
+                    info.name == "std::AnyThread"
+                    && ((try c->engine_table_type_at(from)).std_ifaces & ANY_THREAD) != 0
+                )
             )
         ) {
-            return null
+            return EngineBorrowAs.Dyn
         }
-    } else if !try c->engine_satisfies(t, to) {
         return null
     }
-    return EngineBorrowAs.Dyn
+    if try c->engine_satisfies(t, to) {
+        return EngineBorrowAs.Dyn
+    }
+    return null
 }
 
 // zig: moves.zig:coerce
@@ -210,7 +216,7 @@ fn (c: mut Engine)->coerce(v: checked::ExprId, want: ?checked::Type) checked::Ex
             if w.is_optional() {
                 target = w.item()
             }
-            if target != t && c.input.types.engine_stands_for(t, target) {
+            if target != t && try c->engine_stands_for(t, target) {
                 let name: checked::ExprId = c->engine_new(target, kind)
                 return try c->coerce(name, w)
             }
