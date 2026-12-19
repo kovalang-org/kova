@@ -6,6 +6,7 @@ import std::env
 import std::fs
 import std::path
 import std::stderr
+import std::stdout
 import kova_selfhost::c_build
 import kova_selfhost::c_table
 import kova_selfhost::checked
@@ -26,6 +27,7 @@ struct PackageCompiler {
 fn PackageCompiler.startable(
     entries: []String,
     release: bool,
+    entry: Entry,
     io: std::Io,
 ) ?PackageCompiler!std::IoError {
     let given: String = env::get("CC", io) ?? ""
@@ -42,7 +44,7 @@ fn PackageCompiler.startable(
     }
     let problem: ?String = unavailable_compiler(driver, entries, io)
     if problem != null {
-        report_c_compiler(driver, from_env, problem, io)
+        try entry.report_link(cant_start(driver, from_env, problem), io)
         return null
     }
     return PackageCompiler{
@@ -52,14 +54,21 @@ fn PackageCompiler.startable(
     }
 }
 
-fn (cc: PackageCompiler).cannot_execute(io: std::Io) u8 {
-    report_c_compiler(
+fn (cc: PackageCompiler).cannot_execute() String {
+    return cant_start(
         cc.driver,
         cc.from_env,
         "the system can't run it: it is neither a program for this machine nor a script",
-        io,
     )
-    return 1
+}
+
+// Test diagnostics belong to the test report, not to stderr.
+fn (entry: Entry).report_link(text: String, io: std::Io) !std::IoError {
+    if entry == Entry.Tests {
+        try stdout::print(text, io)
+    } else {
+        stderr::print(text, io)
+    }
 }
 
 // The backend is selected for this entry: a test itself can require threads
@@ -83,30 +92,7 @@ fn build_package_c(
     io: std::Io,
 ) SanitizedProduct!std::IoError {
     let entries: List<String> = host::environment()
-    let cc: ?PackageCompiler
-    if machine.target == COMMAND_HOST.target {
-        cc = try PackageCompiler.startable(entries, runtime.release, io)
-    } else {
-        let other: ?PackageCompiler!c_build::SystemLinkError = cross_compiler(
-            entries,
-            machine.target,
-            selected,
-            runtime,
-            bin,
-            io,
-        )
-        if other.error != null {
-            match other.error {
-                c_build::SystemLinkError.Diagnostic => {
-                    stderr::print(other.error.text, io)
-                    return SanitizedProduct.Stopped{ status: 1 }
-                }
-                c_build::SystemLinkError.File => return other.error.why
-                _ => return std::IoError.Other
-            }
-        }
-        cc = own other
-    }
+    let cc: ?PackageCompiler = try runtime.compiler(entries, machine.target, selected, bin, io)
     if cc == null {
         return SanitizedProduct.Stopped{ status: 1 }
     }
@@ -137,7 +123,8 @@ fn build_package_c(
             c_build::SystemLinkError.File => return failure.why
             c_build::SystemLinkError.Tool => {
                 if failure.why == host::RunError.System{ errno: 8 } {
-                    return SanitizedProduct.Stopped{ status: cc.cannot_execute(io) }
+                    stderr::print(cc.cannot_execute(), io)
+                    return SanitizedProduct.Stopped{ status: 1 }
                 }
             }
             _ => {}
@@ -312,12 +299,7 @@ fn gnu_runtime(
         variant = host::Variant.Program
     }
     let path = "${bin}/${host::gnu_runtime(t.arch, mode, runtime.backend, variant)}"
-    let info: ?fs::Stat!std::IoError = fs::stat(path, io)
-    if info.error != null || info == null {
-        return c_build::SystemLinkError.Diagnostic{
-            text: "error: the installed runtime for ${t.name()} is missing (`${path}`): reinstall kova\n",
-        }
-    }
+    try c_build::require_runtime(t, path, io)
     return path
 }
 
@@ -352,18 +334,42 @@ fn unavailable_compiler(driver: String, entries: []String, io: std::Io) ?String 
 }
 
 // zig: driver/c_build.zig:cantStart
-fn report_c_compiler(driver: String, from_env: bool, reason: String, io: std::Io) {
+fn cant_start(driver: String, from_env: bool, reason: String) String {
     if from_env {
-        stderr::print(
-            "error: `$CC` names a C compiler kova can't start, `${driver}`: ${reason}: set `$CC` to a C compiler, as `CC=clang`, or unset it\n",
-            io,
-        )
-    } else {
-        stderr::print(
-            "error: kova can't start the C compiler `${driver}`: ${reason}: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
-            io,
-        )
+        return "error: `$CC` names a C compiler kova can't start, `${driver}`: ${reason}: set `$CC` to a C compiler, as `CC=clang`, or unset it\n"
     }
+    return "error: kova can't start the C compiler `${driver}`: ${reason}: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n"
+}
+
+fn (runtime: SystemRuntime).compiler(
+    entries: []String,
+    t: target::Target,
+    selected: c_build::LinkOrigins,
+    bin: String,
+    io: std::Io,
+) ?PackageCompiler!std::IoError {
+    if t == COMMAND_HOST.target {
+        return try PackageCompiler.startable(entries, runtime.release, runtime.entry, io)
+    }
+    let cc: PackageCompiler!c_build::SystemLinkError = cross_compiler(
+        entries,
+        t,
+        selected,
+        runtime,
+        bin,
+        io,
+    )
+    if cc.error != null {
+        match cc.error {
+            c_build::SystemLinkError.Diagnostic => {
+                try runtime.entry.report_link(cc.error.text, io)
+                return null
+            }
+            c_build::SystemLinkError.File => return cc.error.why
+            _ => return std::IoError.Other
+        }
+    }
+    return cc
 }
 
 // zig: driver/native_build.zig:Darwin.of
@@ -375,7 +381,7 @@ fn cross_compiler(
     runtime: SystemRuntime,
     bin: String,
     io: std::Io,
-) ?PackageCompiler!c_build::SystemLinkError {
+) PackageCompiler!c_build::SystemLinkError {
     if t.os == target::Os.Macos {
         return c_build::SystemLinkError.Diagnostic{
             text: "error[not-supported]: a program with C for ${t} links with Apple's linker, on a Mac: build it there; kova here builds programs of pure Kova for ${t}\n",
