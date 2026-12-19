@@ -31,6 +31,25 @@ python3 -B tools/gate/verify_switch.py "$(git rev-parse HEAD)" --bootstrap-only 
 
 Keep the directory intact. `dev/bin/kova` runs with `reference/bin/kova-runtime` and the matching checkout's `lib/std`; the environment file sets their paths and the runtime identity. Use a new directory after changing sources. Run tests in a fresh shell. `zig build` still builds the reference, not the development compiler. Keep the Zig compiler to bug fixes. To recover, use `reference/bin/kova` directly or rebuild it with `zig build install cases-runner -Doptimize=ReleaseFast` in a clean checkout. Repair `compiler/` and bootstrap again. A reference-only pass does not verify the repair.
 
+### Relocatable development seed (Linux x86-64)
+
+To preserve a verified install independently of its checkout, run this once from a repository containing its source commit. `proof` is the trusted `verify_switch.py` output directory containing `compiler.txt`, `self/`, `dev/` and `reference/`. Capture on the build host; this records its glibc (minimum 2.38), C compiler, assembler and LLD versions. It checks the last two compiler builds against the receipt, not the original verification verdict.
+
+```sh
+python3 -I -S tools/bootstrap/seed.py capture "$proof" "$new_directory"
+```
+
+Save the printed manifest SHA-256 separately as `pin`. Keep the standalone [seed.py](../bootstrap/seed.py) with the recovery instructions. The seed contains the development executable, native runtime and standard library, matching sources and docs from Git, C reader and kstash. It contains neither the reference executable nor a cross toolchain. Rename the directory as a unit on the same filesystem. Don't recursively chmod or copy it: a newer archive change time invalidates the static link index. Capture again into a fresh directory if needed.
+
+From a clean source directory containing the matching `compiler/`, with an empty output directory and no checkout or original install required:
+
+```sh
+python3 -I -S "$launcher" run "$seed" "$pin" build --out-dir="$out" compiler/cmd/kova
+cmp "$out/kova" "$seed/bin/kova"
+```
+
+`launcher` is the saved `seed.py`. Use Python 3.12 or newer. Each invocation checks the pin, files, host and tools, then runs only the seed compiler with a fresh home, cache and temporary linker path. It requires the matching system SDK and `/usr/bin/{cc,as,ld.lld}`. The compiler's package manifest drives the development build. The seed's standard library and runtime are inputs to that compiler, **not** an install for a new compiler built from changed sources. This does not change which compiler `fast` or `main` uses.
+
 ### Working-tree checks
 
 The estimates below exclude the development compiler bootstrap. `fast` checks the change itself, as fast as it can: does it build, is it formatted and lint-clean, do its own units and its own cases pass. Everyone who changes the code runs it on every change, beside everyone else's runs, so each second it takes is paid many times over. Budget, beside other work: a typical compiler change about 25 to 40 s wall and 60 to 100 CPU-s (a change under `src/` about 25 s and 60 CPU-s, mostly the build; a `std` change about 40 s and 100 CPU-s, with its routed cases); a runtime change about 60 s and 210 CPU-s (its conformance suite on this machine, and the C ABI cases); a change to the user docs, built into the compiler, about 35 s and 90 CPU-s; a tools change about 5 to 8 s and 15 to 20 CPU-s, most of the wall its slowest test module; other Markdown under a second. What samples cases the change didn't touch, sweeps a corpus, re-checks a lane for a change that could reach every case or hunts for bugs the change didn't aim at runs in the scheduled runs instead (`main` every 30 minutes and `full` nightly, [on a GitHub-hosted runner](#on-a-github-hosted-runner)), so a miss costs about an hour. A commit that adds a step to `fast` or widens one states the step's measured cost and what it catches that the scheduled runs would catch too late.

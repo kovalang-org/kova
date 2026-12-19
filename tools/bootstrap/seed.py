@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Capture a verified Linux development install; run it without the original build tree."""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+ASSETS = Path('bin/kova-runtime')
+MUSL = ASSETS / 'x86_64-linux-musl'
+STASH = Path('vendor/kstash/linux-x86_64')
+SYSTEM = {'PATH': '/usr/bin', 'LC_ALL': 'C'}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def host():
+    system = platform.system(), platform.machine()
+    require(system == ('Linux', 'x86_64'), f'unsupported seed host: {system}')
+    libc = os.confstr('CS_GNU_LIBC_VERSION')
+    require(libc and libc.startswith('glibc ') and tuple(map(int, libc.split()[1].split('.'))) >= (2, 38),
+            f'seed requires glibc >= 2.38, found {libc}')
+    return {'os': system[0], 'arch': system[1], 'libc': libc}
+
+
+def tools():
+    return {name: subprocess.check_output([name, '--version'], env=SYSTEM, text=True).splitlines()[0]
+            for name in ('cc', 'as', 'ld.lld')}
+
+
+def inventory(root):
+    files = {}
+    for path in sorted(root.rglob('*')):
+        name = str(path.relative_to(root))
+        require(not path.is_symlink(), f'unexpected seed symlink: {name}')
+        if not path.is_dir() and name != 'manifest.json':
+            require(path.is_file(), f'not a regular file: {name}')
+            files[name] = [digest(path), path.stat().st_mode & 0o777]
+    return files
+
+
+def runtime_id(root):
+    # The static linker falls back to reading archives when even one input is newer.
+    directory = root / MUSL
+    inputs = [p for p in directory.iterdir() if p.suffix in ('.a', '.o')]
+    for index in directory.glob('*.idx'):
+        stamp = index.stat()
+        for path in inputs:
+            data = path.stat()
+            require(data.st_mtime_ns <= stamp.st_mtime_ns and data.st_ctime_ns <= stamp.st_ctime_ns,
+                    f'stale {index.name}: {path.name} newer; capture again')
+    with (directory / 'runtime-dev.idx').open('rb') as f:
+        header = f.read(40)
+    require(len(header) == 40 and header.startswith(b'KOVARIX\x03'), 'invalid runtime-dev.idx')
+    return header[8:].hex()
+
+
+def runtime_files():
+    yield from ('commit', 'std-prefix.image', 'std-written.pack', 'std-hosted.pack')
+    for module in ('checksum', 'crypto', 'math', 'password_kdf'):
+        yield f'std/{module}.so'
+    musl = MUSL.name
+    for name in ('COPYRIGHT', 'Zig-LICENSE', 'mimalloc-LICENSE', 'crt1.o', 'libc.a', 'libcompiler_rt.a',
+                 'libkova-heap.a', 'libkova-std.a', 'libzigc.a'):
+        yield f'{musl}/{name}'
+    for mode in ('dev', 'release'):
+        for threads in ('', '-threads'):
+            variant = mode + threads
+            yield f'{musl}/libkova-runtime-{variant}.a'
+            yield f'{musl}/runtime-{variant}.idx'
+            for checks in ('', '-checked'):
+                yield f'libkova-runtime-{variant}{checks}.so'
+                yield f'x86_64-linux-gnu/kova-runtime-{variant}{checks}.o'
+        yield f'x86_64-linux-gnu/kova-runtime-{mode}-threads-library.o'
+
+
+def capture(proof, root):
+    # Trust the supplied verification run, not any paths recorded in it (including
+    # dev/bin/kova-runtime, an absolute link which can outlive its destination).
+    receipt = (proof / 'compiler.txt').read_text().strip()
+    match = re.fullmatch(r'compiler: .+ sha256=([0-9a-f]{64}) source=([0-9a-f]{40})', receipt)
+    require(match, 'invalid compiler.txt')
+    expected, source = match.groups()
+    reference = proof / 'reference'
+    require((reference / ASSETS / 'commit').read_text().strip() == source, 'runtime commit mismatch')
+    require(digest(proof / 'self/bin/kova') == expected, 'self build mismatch')
+    tree = subprocess.check_output(['git', 'rev-parse', source + '^{tree}'], text=True).strip()
+    manifest = dict(source=source, tree=tree, host=host(), tools=tools(),
+                    origin='verify_switch.py dev/bin/kova; ReleaseFast reference; native development build',
+                    receipt=digest(proof / 'compiler.txt'))
+    archive = subprocess.check_output(['git', 'archive', source, 'lib/std', 'lib/runtime', 'docs', STASH])
+    root.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(root, filter='data')
+    (root / 'kit').mkdir()
+    (root / STASH).rename(root / 'kit/kstash')
+    (root / STASH.parent).rmdir()
+    (root / 'vendor').rmdir()
+
+    def copy(path, name):
+        dest = root / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, dest)
+        dest.chmod(0o555 if name == 'bin/kova' else 0o444)
+
+    copy(proof / 'dev/bin/kova', 'bin/kova')
+    require(digest(root / 'bin/kova') == expected, 'development compiler digest mismatch')
+    for name in ('include/kova_cread.h', 'lib/libkova_cread.a'):
+        copy(reference / name, 'kit/' + name)
+    for name in sorted(runtime_files(), key=lambda name: name.endswith('.idx')):
+        copy(reference / ASSETS / name, ASSETS / name)
+    for path in root.rglob('*'):
+        if path.is_file() and not path.is_relative_to(root / 'bin'):
+            path.chmod(0o444)
+    manifest.update(runtime_id=runtime_id(root), files=inventory(root))
+    path = root / 'manifest.json'
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+    path.chmod(0o444)
+    for directory in [root, *root.rglob('*')]:
+        if directory.is_dir():
+            directory.chmod(0o555)
+    return digest(path)
+
+
+def environment(root, pin, work):
+    root = root.resolve(strict=True)
+    require(':' not in str(root), 'seed path cannot contain a search path separator')
+    path = root / 'manifest.json'
+    require(not path.is_symlink() and digest(path) == pin, 'seed manifest digest mismatch')
+    manifest = json.loads(path.read_text())
+    require(host() == manifest['host'], f"wrong seed host: expected {manifest['host']}")
+    require(tools() == manifest['tools'], f"wrong system tools: expected {manifest['tools']}")
+    files = inventory(root)
+    expected = manifest['files']
+    for name in files.keys() | expected.keys():
+        require(files.get(name) == expected.get(name), f'missing, unexpected or changed seed file: {name}')
+    require(runtime_id(root) == manifest['runtime_id'], 'runtime identity mismatch')
+    # GCC looks for ld on PATH. Never depend on a pre-existing user linker shim.
+    (work / 'ld').symlink_to('/usr/bin/ld.lld')
+    kit = root / 'kit'
+    return dict(SYSTEM, PATH=f'{work}:/usr/bin', HOME=str(work), TMPDIR=str(work), CC='cc',
+                CPATH=f'{kit}/include:{kit}/kstash', LIBRARY_PATH=f'{kit}/lib:{kit}/kstash',
+                KOVA=str(root / 'bin/kova'), KOVA_SELFHOST_RUNTIME_BIN=str(root / 'bin'),
+                KOVA_SELFHOST_RUNTIME_ID=manifest['runtime_id'],
+                KOVA_SELFHOST_STD_PREFIX=str(root / ASSETS / 'std-prefix.image'),
+                KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    export = commands.add_parser('capture')
+    export.add_argument('proof', type=Path)
+    export.add_argument('seed', type=Path)
+    run = commands.add_parser('run')
+    run.add_argument('seed', type=Path)
+    run.add_argument('sha256')
+    run.add_argument('args', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.command == 'capture':
+        print(capture(args.proof, args.seed))
+        return 0
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        env = environment(args.seed, args.sha256, Path(tmp))
+        return subprocess.call([env['KOVA'], *args.args], env=env)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f'seed: {error}')

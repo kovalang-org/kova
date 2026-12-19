@@ -1,0 +1,110 @@
+"""Exercise capture and relocation with tiny stand-ins, without a native toolchain."""
+import io
+import json
+import os
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from bootstrap import seed
+
+
+class Seed(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.work = base / 'work'
+        self.work.mkdir()
+        proof = base / 'proof'
+        source = 'a' * 40
+
+        def write(name, contents=b'fixture'):
+            path = proof / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(contents)
+            return path
+
+        compiler = write('dev/bin/kova')
+        compiler.with_name('kova-runtime').symlink_to(base / 'gone')
+        write('self/bin/kova')
+        write('compiler.txt', f'compiler: gone sha256={seed.digest(compiler)} source={source}'.encode())
+        write('reference/include/kova_cread.h')
+        write('reference/lib/libkova_cread.a')
+        for name in seed.runtime_files():
+            write('reference' / seed.ASSETS / name)
+        write('reference' / seed.ASSETS / 'commit', source.encode())
+        write('reference' / seed.MUSL / 'runtime-dev.idx', b'KOVARIX\x03' + bytes(32))
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w') as tar:
+            for name in ['docs/cli.md', 'lib/std/kova.toml', 'lib/runtime/a',
+                         str(seed.STASH / 'kstash.h'), str(seed.STASH / 'libkstash.a')]:
+                tar.addfile(tarfile.TarInfo(name))
+        self.enterContext(patch.object(seed, 'host', return_value={'arch': 'x86_64'}))
+        self.enterContext(patch.object(seed, 'tools', return_value={}))
+        original = base / 'original'
+        with patch.object(seed.subprocess, 'check_output', side_effect=['b' * 40, data.getvalue()]):
+            self.pin = seed.capture(proof, original)
+        self.root = original.rename(base / 'moved seed')
+        for directory in [self.root, *self.root.rglob('*')]:
+            if directory.is_dir():
+                directory.chmod(0o755)
+
+    def launch(self):
+        return seed.environment(self.root, self.pin, self.work)
+
+    def test_move(self):
+        with patch.dict(os.environ, KOVA='other', KOVA_SELFHOST_CHECKER='other', PATH='other', CC='other',
+                        KOVA_SELFHOST_RUNTIME_ID='other', C_INCLUDE_PATH='other'):
+            env = self.launch()
+        self.assertNotIn('other', env.values())
+        self.assertEqual(env['KOVA'], str(self.root / 'bin/kova'))
+        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '00' * 32)
+        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_BIN'], str(self.root / 'bin'))
+        self.assertEqual(env['KOVA_SELFHOST_STD_PREFIX'], str(self.root / seed.ASSETS / 'std-prefix.image'))
+        self.assertEqual(env['KOVA_SELFHOST_STD_SOURCE'], str(self.root / 'lib/std'))
+        self.assertEqual(env['CPATH'], f'{self.root}/kit/include:{self.root}/kit/kstash')
+        self.assertEqual(env['LIBRARY_PATH'], f'{self.root}/kit/lib:{self.root}/kit/kstash')
+        self.assertEqual(env['PATH'], f'{self.work}:/usr/bin')
+        self.assertEqual((self.work / 'ld').readlink(), Path('/usr/bin/ld.lld'))
+
+    def test_missing(self):
+        (self.root / 'kit/lib/libkova_cread.a').unlink()
+        with self.assertRaisesRegex(ValueError, 'libkova_cread.a'):
+            self.launch()
+
+    def test_external_link_even_with_identical_bytes(self):
+        path = self.root / 'kit/kstash/kstash.h'
+        outside = path.rename(self.work / 'kstash.h')
+        path.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, 'symlink.*kstash.h'):
+            self.launch()
+
+    def test_corrupt(self):
+        path = self.root / seed.ASSETS / 'std-written.pack'
+        path.unlink()
+        path.write_bytes(b'changed')
+        path.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, 'std-written.pack'):
+            self.launch()
+
+    def test_wrong_host(self):
+        with patch.object(seed, 'host', return_value={'arch': 'aarch64'}), self.assertRaisesRegex(ValueError, 'host'):
+            self.launch()
+
+    def test_identity(self):
+        path = self.root / 'manifest.json'
+        manifest = json.loads(path.read_text())
+        manifest['runtime_id'] = 'ff' * 32
+        path.unlink()
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'manifest digest'):
+            self.launch()
+        self.pin = seed.digest(path)
+        with self.assertRaisesRegex(ValueError, 'runtime identity'):
+            self.launch()
+
+    def test_stale(self):
+        os.utime(self.root / seed.MUSL / 'libc.a', (2000000000, 2000000000))
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            self.launch()
