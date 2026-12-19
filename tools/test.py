@@ -993,10 +993,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         def current_api():
             return check_api(Path(dev), verify_switch.runtime(ROOT, scratch / 'bootstrap/reference'))
         add('api', extra['api'], run=current_api if dev else check_api)
+    llvm_oracle = ['--llvm-oracle', 'zig-out/bin/kova'] if dev else []
     if core_sections:
         add('core', 'sections: ' + ', '.join(core_sections),
             [*heavy, sys.executable, '-B', 'tools/core_check.py', native, str(scratch / 'core'),
-             *(['--llvm-oracle', 'zig-out/bin/kova'] if dev else []),
+             *llvm_oracle,
              '--sections', ','.join(core_sections), '--jobs', '3'])
     if wants_docs and dev and only in (None, 'docs'):
         add('docs', extra.get('docs', '--only=docs'),
@@ -1006,8 +1007,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         add('docs', extra.get('docs', '--only=docs'),
             [*heavy, 'zig', 'build', 'check-docs', VERIFY, '--summary', 'line'])
     if wants_cli:
+        recorder = ['--recorder', 'zig-out/bin/kova'] if dev else []
         add('cli-smoke', extra.get('cli-smoke', '--only=cli-smoke'),
-            [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', native, str(scratch / 'cli-smoke')])
+            [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', native, str(scratch / 'cli-smoke'),
+             *llvm_oracle, *recorder])
     if 'difftest' in extra or only == 'difftest':
         add('difftest', extra.get('difftest', '--only=difftest'),
             [*heavy, 'zig', 'build', 'difftest', VERIFY, *([f'-Ddifftest-kova={dev}'] if dev else []),
@@ -1470,7 +1473,9 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         print(pass_line)
         for note in notes:
             print(f'note: {note}')
-    return None if failed else '\n'.join([pass_line, *(f'note: {note}' for note in notes), *reasons])
+    # Successful runs discard their logs. Keep the compiler roles in the saved receipt.
+    roles = [row.summary for row in finished if row.name == 'cli-smoke']
+    return None if failed else '\n'.join([pass_line, *(f'note: {note}' for note in notes), *reasons, *roles])
 
 
 def dry_run(title, changed, routes, steps, notes, verbose=False):

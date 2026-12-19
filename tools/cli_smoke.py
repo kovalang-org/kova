@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One live item per CLI-output consumer, using the same entry points as the lanes."""
 
+import argparse
 import os
 from pathlib import Path
 import re
@@ -93,7 +94,7 @@ def acceptance(kova, work):
         scratch = work / 'acceptance'
         scratch.mkdir()
         suite = native_accept.Acceptance(scratch, kova, tracer, native_accept.executable('readelf'), ())
-        suite.action(source, 'test', tests=tests)
+        suite.action(source, 'test', tests=tests, std_source=os.environ.get('KOVA_SELFHOST_STD_SOURCE'))
         assert suite.verdicts == ['pass'], suite.verdicts
     else:
         tested = core_check.run_kova([kova, 'test', source], cwd=work, capture_output=True, timeout=30)
@@ -531,14 +532,20 @@ fn main() {
                     assert graphs == cold_graphs, 'warm fragment hits must not force source lowering'
 
 
-def main(kova, work):
+def main(kova, work, llvm_oracle, recorder):
+    # Only these internal receipts still need the reference compiler.
+    recordings = ((checked_bodies, work), (dump_cache_controls, work), (dump_test_cache, work),
+                  (recorder_environment, work / 'recorder-env'), (core_graph_receipts, work / 'core-graphs'))
+    names = ', '.join(check.__name__ for check, _ in recordings)
+    roles = f'CLI smoke: candidate={kova} LLVM oracle={llvm_oracle} recorder={recorder} ({names})'
+    print(roles, flush=True)
     no_core_dumps()
     work.mkdir()
     os.environ['TMPDIR'] = str(work)
     env = dict(os.environ, XDG_CACHE_HOME=str(work / 'cache'), KOVA_TEST_FRESH='1')
     subprocess.run([sys.executable, '-B', ROOT / 'tools/difftest.py', kova,
                     '--seeds=0..0', '--output', work / 'difftest'], check=True, env=env, timeout=60)
-    tested = core(kova, work)
+    tested = core(core_check.Compilers(kova, llvm_oracle), work)
     assert build_output_flags(kova) == ('--out-dir=.',), 'build output flag missing from CLI help'
     benchmark('lox', kova, work / 'bench')
     subprocess.run(['bash', ROOT / 'tests/probes/checked-heap/probe.sh', kova, '', '', '--smoke'],
@@ -549,13 +556,17 @@ def main(kova, work):
     assert check_docs.runs_here(kova), f'this machine\'s target missing from `kova build --help`: {built_targets(kova)}'
     soundness(kova, work, env, tested)
     acceptance(kova, work)
-    checked_bodies(kova, work, env)
-    dump_cache_controls(kova, work, env)
-    dump_test_cache(kova, work, env)
-    recorder_environment(kova, work / 'recorder-env', env)
-    core_graph_receipts(kova, work / 'core-graphs', env)
-    print('CLI smoke: recorder isolation, core graphs, checked bodies, result dumps, difftest, core, bench, checked heap, docs, soundness and acceptance passed', flush=True)
+    for check, directory in recordings:
+        check(recorder, directory, env)
+    print(f'{roles} passed', flush=True)
 
 
 if __name__ == '__main__':
-    main(*(Path(arg).resolve() for arg in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('kova', type=Path)
+    parser.add_argument('work', type=Path)
+    parser.add_argument('--llvm-oracle', type=Path, help='reference compiler for --internal-llvm-tests')
+    parser.add_argument('--recorder', type=Path, help='reference compiler for internal receipts')
+    args = parser.parse_args()
+    main(args.kova.resolve(), args.work.resolve(), (args.llvm_oracle or args.kova).resolve(),
+         (args.recorder or args.kova).resolve())

@@ -171,13 +171,15 @@ class Acceptance:
         self.verdicts = []
 
     def action(self, module, action, *, output='', status=0, args=(), tests=None,
-               selected=None, written=False, interrupt=False, allow_shell=False, self_execs=0):
+               selected=None, written=False, interrupt=False, allow_shell=False, self_execs=0, std_source=None):
         target = source_target(module)
         name = program_name(target)
         label = f'{action}:{selected}' if selected else action
         cwd = self.root / module.name / label
         cwd.mkdir(parents=True)
         env = {'PATH': str(self.path), 'LC_ALL': 'C', 'KOVA_TEST_FRESH': '1'}
+        if std_source:
+            env['KOVA_SELFHOST_STD_SOURCE'] = std_source
         for var in ('HOME', 'XDG_CACHE_HOME', 'TMPDIR'):
             directory = cwd / var
             directory.mkdir()  # every compiler action starts cold
