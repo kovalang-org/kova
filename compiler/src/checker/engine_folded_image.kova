@@ -39,10 +39,23 @@ fn engine_folded_image(
             }
             1 => kind = checked::ExprKind.String{ text: out->intern(try r->text(row)) }
             22 => kind = checked::ExprKind.Float{ bits: try r->wide(row) }
+            23 => {
+                kind = checked::ExprKind.ParamFloat{
+                    f64_bits: try r->wide(row),
+                    f32_bits: try r->wide(row),
+                }
+            }
+            24 => {
+                let which = usize(try r->byte(row))
+                if which >= checked::TYPE_CONSTS.len() {
+                    return RowError.Malformed
+                }
+                kind = checked::ExprKind.TypeConstant{ which: checked::TYPE_CONSTS[which] }
+            }
             25 => kind = checked::ExprKind.Bool{ value: try r->flag(row) }
             46 => kind = checked::ExprKind.Null
             62 => kind = checked::ExprKind.PtrNull
-            12, 42, 44, 47 => {
+            12, 20, 30, 31, 32, 33, 35, 41, 42, 44, 47 => {
                 let arm: u32
                 if tag == 44 {
                     arm = try r->word(row)
@@ -50,10 +63,19 @@ fn engine_folded_image(
                     arm = 0
                 }
                 let n: usize
-                if tag == 47 {
-                    n = 1
+                let op: usize
+                if tag == 33 {
+                    op = usize(try r->byte(row))
+                    if op >= checked::BIN_OPS.len() {
+                        return RowError.Malformed
+                    }
                 } else {
-                    n = try r->count(row)
+                    op = 0
+                }
+                match tag {
+                    12, 42, 44 => n = try r->count(row)
+                    33 => n = 2
+                    _ => n = 1
                 }
                 if !frame.children && n != 0 {
                     stack->push(EngineFoldedFrame{ offset: offset, children: true })
@@ -74,30 +96,62 @@ fn engine_folded_image(
                     }
                     items->push(id)
                 }
-                if tag == 47 {
-                    kind = checked::ExprKind.Wrap{ operand: items[0] }
-                } else if tag == 12 {
-                    kind = checked::ExprKind.ArrayLit{ items: out->add_items(items) }
-                } else if tag == 42 {
-                    kind = checked::ExprKind.StructLit{
-                        fields: out->add_items(items),
-                        loc: try r->folded_loc(row, mut out),
-                        view: try r->flag(row),
-                        borrowed: try r->flag(row),
+                match tag {
+                    12 => kind = checked::ExprKind.ArrayLit{ items: out->add_items(items) }
+                    20 => kind = checked::ExprKind.WrapConvert{ operand: items[0] }
+                    30 => {
+                        kind = checked::ExprKind.Neg{
+                            operand: items[0],
+                            loc: try r->folded_loc(row, mut out),
+                        }
                     }
-                } else {
-                    let loc: ?checked::Loc
-                    if try r->flag(row) {
-                        loc = try r->folded_loc(row, mut out)
-                    } else {
-                        loc = null
+                    31 => kind = checked::ExprKind.Not{ operand: items[0] }
+                    32 => kind = checked::ExprKind.BitNot{ operand: items[0] }
+                    33 => {
+                        kind = checked::ExprKind.Binary{
+                            op: checked::BIN_OPS[op],
+                            lhs: items[0],
+                            rhs: items[1],
+                            loc: try r->folded_loc(row, mut out),
+                        }
                     }
-                    kind = checked::ExprKind.Variant{
-                        index: arm,
-                        fields: out->add_items(items),
-                        loc: loc,
-                        borrowed: try r->flag(row),
+                    35 => {
+                        kind = checked::ExprKind.Convert{
+                            operand: items[0],
+                            loc: try r->folded_loc(row, mut out),
+                        }
                     }
+                    41 => {
+                        let idx: u32 = try r->word(row)
+                        if try r->flag(row) {
+                            return null
+                        }
+                        kind = checked::ExprKind.Field{ object: items[0], index: idx, arm: null }
+                    }
+                    42 => {
+                        kind = checked::ExprKind.StructLit{
+                            fields: out->add_items(items),
+                            loc: try r->folded_loc(row, mut out),
+                            view: try r->flag(row),
+                            borrowed: try r->flag(row),
+                        }
+                    }
+                    44 => {
+                        let loc: ?checked::Loc
+                        if try r->flag(row) {
+                            loc = try r->folded_loc(row, mut out)
+                        } else {
+                            loc = null
+                        }
+                        kind = checked::ExprKind.Variant{
+                            index: arm,
+                            fields: out->add_items(items),
+                            loc: loc,
+                            borrowed: try r->flag(row),
+                        }
+                    }
+                    47 => kind = checked::ExprKind.Wrap{ operand: items[0] }
+                    _ => return RowError.Malformed
                 }
             }
             _ => return null

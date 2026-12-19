@@ -1,18 +1,18 @@
 import kova_selfhost::ast
+import kova_selfhost::std_assets
 import kova_selfhost::host
 import std::mem
 import kova_selfhost::checked
 import kova_selfhost::diag
 
 // zig: field_defaults.zig:inDeclaration
-fn (c: mut Engine)->engine_in_declaration(key: EngineDefaultKey, file: u32) Engine {
+fn (c: mut Engine)->engine_in_declaration(key: EngineDefaultKey, unit: own Unit) Engine {
     let decl: TypeRow = c.input.types.row(key.decl)
-    let unit: Unit = c.input.units[usize(file)]
     let scope: checked::Run<checked::Type> = c.out->add_types(decl.args)
     let name: checked::Text = c.out->intern(unit.src.name)
     var child = Engine{
-        src: unit.src.clone(),
-        file: unit.file.clone(),
+        src: own unit.src,
+        file: own unit.file,
         decl: 0,
         file_name: name,
         input: mem::replace(mut c.input, BodyInput.new(TypeStore.new(null))),
@@ -46,13 +46,77 @@ struct EngineDefaultScope {
     src: SourceRef,
 }
 
-fn (c: mut Engine)->engine_enter_default_scope(file: u32) EngineDefaultScope {
-    let scope: FileScope = c.input.file_scopes[usize(file)].clone()
-    return EngineDefaultScope{
+struct EngineDefaultSource {
+    unit: Unit,
+    outer: EngineDefaultScope,
+    start: ?u32 = null,
+}
+
+fn (c: mut Engine)->engine_enter_default_scope(
+    key: EngineDefaultKey,
+) EngineDefaultSource!BodyError {
+    let src: SourceRef = c.input.types.row(key.decl).src
+    let scope: FileScope
+    let unit: Unit
+    var start: ?u32 = null
+    match src {
+        SourceRef.File => {
+            scope = c.input.file_scopes[usize(src.index)].clone()
+            unit = c.input.units[usize(src.index)].clone()
+        }
+        SourceRef.Std => {
+            let prefix: ?Prefix = c.input.types.installed()
+            if prefix == null || usize(src.index) >= prefix.std_files().len() {
+                return BodyError.PrefixDamage
+            }
+            let bound: BoundFile!RowError = prefix.scope(usize(src.index))
+            if bound.error != null {
+                return BodyError.PrefixDamage
+            }
+            scope = own bound.scope
+            let home: StdFile = prefix.std_files().at(usize(src.index))
+            var source = diag::Source.init(home.name.clone(), "")
+            source.module = home.module.clone()
+            source.in_std = true
+            source.root = false
+            source.line_starts = own bound.line_starts
+            // The checked tree is in the prefix. Only the start of the
+            // original expression is needed if folding reports an error.
+            let objects: []u8 = prefix.section(std_assets::PrefixSection.Objects)
+            let at: u32!RowError = engine_default_start(objects, key.expr.id)
+            if at.error != null {
+                return BodyError.PrefixDamage
+            }
+            start = at
+            unit = Unit{
+                src: own source,
+                file: ast::File{
+                    imports: List<ast::Import>.new(),
+                    decls: List<ast::Decl>.new(),
+                    ..
+                },
+                ..
+            }
+        }
+        SourceRef.Object => return c->unported("zig:field_defaults.zig:inDeclaration")
+    }
+    let outer = EngineDefaultScope{
         file: mem::replace(mut c.input.scope, own scope),
         params: mem::replace(mut c.input.type_parameters, Map<String, checked::Type>.new()),
-        src: mem::replace(mut c.input.source_ref, SourceRef.File{ index: file }),
+        src: mem::replace(mut c.input.source_ref, src),
     }
+    return EngineDefaultSource{ unit: own unit, outer: own outer, start: start }
+}
+
+fn engine_default_start(objects: []u8, offset: u32) u32!RowError {
+    let row: []u8 = try object_at(objects, [], offset, row_kind(DEFAULT_OBJECT))
+    var d = In{ form: RefForm.Image, .. }
+    let expr: u32 = try d->word(row)
+    if expr >= offset {
+        return RowError.Malformed
+    }
+    var e = In{ form: RefForm.Image, .. }
+    return try e->word(try object_at(objects, [], expr, row_kind("ast.Expr")))
 }
 
 fn (c: mut Engine)->engine_leave_declaration(child: own Engine, scope: own EngineDefaultScope) {
@@ -105,8 +169,9 @@ pub fn (c: mut Engine)->engine_check_declaration(
         c.rows.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: value })
         return value
     }
-    var child: Engine = c->engine_in_declaration(key, file)
-    let scope: EngineDefaultScope = child->engine_enter_default_scope(file)
+    let source: EngineDefaultSource = try c->engine_enter_default_scope(key)
+    var child: Engine = c->engine_in_declaration(key, own source.unit)
+    child.ctx.default_start = source.start
     let spot: ?Spot = child.input.types.spot
     child.input.types.spot = Spot{ src: child.input.types.row(key.decl).src, at: field.start }
     child.rows.defaults.checking->push(key)
@@ -121,7 +186,7 @@ pub fn (c: mut Engine)->engine_check_declaration(
             c.rows.consts->push(k)
         }
     }
-    c->engine_leave_declaration(own child, own scope)
+    c->engine_leave_declaration(own child, own source.outer)
     if result.error != null {
         return result.error
     }
@@ -283,13 +348,10 @@ pub fn (c: mut Engine)->engine_specialized(
         panic("specializing a default without a generic owner")
     }
     try c->engine_table_type_at(generic)
-    let file: ?u32 = c.engine_default_file(key)
-    if file == null {
-        return c->unported("zig:field_defaults.zig:inDeclaration")
-    }
     let to: checked::Run<checked::Type> = c.out->add_types(c.input.types.row(i).args)
-    var child: Engine = c->engine_in_declaration(key, file)
-    let scope: EngineDefaultScope = child->engine_enter_default_scope(file)
+    let source: EngineDefaultSource = try c->engine_enter_default_scope(key)
+    var child: Engine = c->engine_in_declaration(key, own source.unit)
+    child.ctx.default_start = source.start
     // The declaration already checked these types. Only materialize the value.
     let types = EngineFoldTypes{ from: child.ctx.field_scope, to: to, .. }
     var needed: ?checked::Type = null
@@ -299,7 +361,7 @@ pub fn (c: mut Engine)->engine_specialized(
         types,
         mut needed,
     )
-    c->engine_leave_declaration(own child, own scope)
+    c->engine_leave_declaration(own child, own source.outer)
     if value.error != null {
         return value.error
     }
