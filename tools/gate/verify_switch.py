@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PY = [sys.executable, '-B']
 sys.path.insert(0, str(ROOT / 'tools'))
 import cread  # noqa: E402
+import seed_build  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
 
 
@@ -37,6 +38,15 @@ def run(root, *args, **kwargs):
     subprocess.run(args, cwd=root, check=True, **kwargs)
 
 
+def zig_environment(env):
+    # Do not pass native link settings to Zig or include them in its shared install key.
+    return {k: v for k, v in env.items() if k not in ('KOVA_TOOL_LINKER_DIR', 'KOVA_HOSTED_REFERENCE_BOOTSTRAP')}
+
+
+def assets(binary):
+    return seed_build.sources(binary.with_name('kova-runtime').resolve(strict=True))
+
+
 def runtime(root, prefix):
     bin_dir = prefix / 'bin'
     assets = bin_dir / 'kova-runtime'
@@ -52,8 +62,9 @@ class BootstrapFailure(ValueError):
     """A compiler build or product check failed, not the setup of its tools."""
 
 
-def bootstrap(root, out, source, *, compare=False, queue_log=None):
+def bootstrap(root, out, source, *, mode, compare=False, queue_log=None):
     """Keep all inputs fixed across the system-linked development builds."""
+    require(mode in ('fast', 'main', 'reference'), f'unknown bootstrap mode: {mode}')
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
     out.mkdir()
     prefix = out / 'reference'
@@ -66,15 +77,6 @@ def bootstrap(root, out, source, *, compare=False, queue_log=None):
         return [root / 'tools/heavy.sh', kind, '--'] if SHARED_HOST else []
 
     environment = os.environ | ({'KOVA_SELFHOST_QUEUE_LOG': str(queue_log)} if queue_log else {})
-    run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'), 'zig', 'build', 'install',
-        'cases-runner', '-Doptimize=ReleaseFast', '--summary', 'line', env=environment)
-    zig = prefix / 'bin/kova'
-    print('reference', digest(zig), flush=True)
-    inputs = runtime(root, prefix)
-    env = dict(environment, **inputs, **deps)
-    linker = Path.home() / '.cache/kova-candidate-bin'
-    if (linker / 'ld').is_file():
-        env['PATH'] = f'{linker}:{env["PATH"]}'
     shutil.copytree(root / 'compiler', out / 'input', ignore=shutil.ignore_patterns('kova-out'))
     shutil.copytree(out / 'input', out / 'compiler')
 
@@ -94,12 +96,20 @@ def bootstrap(root, out, source, *, compare=False, queue_log=None):
                     raise
             raise BootstrapFailure(f'{name}: {exc}') from exc
 
-    def build(driver, name, command='kova', **options):
+    def build(driver, name, env, command='kova', **options):
         dest = out / name / 'bin'
         dest.mkdir(parents=True)
+        if mode == 'main' and name in ('self', 'rebuild'):
+            work = dest.parent / 'work'
+            work.mkdir()
+            env = dict(env, HOME=str(work), TMPDIR=str(work))
         with (out / (name + '.log')).open('w') as log:
-            check(name, *queue('candidate'), driver, 'build', f'--out-dir={dest}', f'compiler/cmd/{command}',
-                  env=env | options, stdout=log, stderr=subprocess.STDOUT)
+            # Queue as the caller, then enter the isolated build environment.
+            isolate = []
+            if mode != 'reference':
+                isolate = ['/usr/bin/env', '-i', *(f'{k}={v}' for k, v in env.items())]
+            check(name, *queue('candidate'), *isolate, driver, 'build', f'--out-dir={dest}', f'compiler/cmd/{command}',
+                  env=environment if isolate else env | options, stdout=log, stderr=subprocess.STDOUT)
         check(name, 'diff', '-qr', 'input', 'compiler')
         binary = dest / command
         if not binary.is_file() or not binary.stat().st_size:
@@ -107,21 +117,45 @@ def bootstrap(root, out, source, *, compare=False, queue_log=None):
         print(name, digest(binary), flush=True)
         return binary
 
-    seed = build(zig, 'seed')
-    if compare:
-        fmt = build(seed, 'formatter', 'kova_format')
-        ref = build(zig, 'reference-formatter', 'kova_format', KOVA_INTERNAL_NO_STD_PACK='1')
-        run(out, 'cmp', fmt, ref)
-    first = build(seed, 'self')
-    if compare:
-        ref = build(zig, 'reference-compiler', KOVA_INTERNAL_NO_STD_PACK='1')
-        run(out, 'cmp', first, ref)
-    binary = build(first, 'dev')
-    check('self vs dev', 'cmp', first, binary)
+    if mode != 'reference':
+        binary, builder = seed_build.candidate(root, out, build, deps)
+        print(builder, flush=True)
+
+    # The current tree still supplies the runtime, std, runner and reference fixtures.
+    run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'), 'zig', 'build', 'install',
+        'cases-runner', '-Doptimize=ReleaseFast', '--summary', 'line', env=zig_environment(environment))
+    zig = prefix / 'bin/kova'
+    print('reference', digest(zig), flush=True)
+    inputs = runtime(root, prefix)
+    if mode == 'main':
+        env = dict(inputs, **deps, PATH=f'{out}/work:/usr/bin', LC_ALL='C')
+    if mode == 'reference':
+        env = environment | inputs | deps
+        linker = Path.home() / '.cache/kova-candidate-bin'
+        if (linker / 'ld').is_file():
+            env['PATH'] = f'{linker}:{env["PATH"]}'
+        binary = build(zig, 'seed', env)
+        builder = f'builder: reference sha256={digest(zig)}'
+    generations = f'A={digest(binary)}'
+    if mode != 'fast':
+        if compare:
+            fmt = build(binary, 'formatter', env, 'kova_format')
+            ref = build(zig, 'reference-formatter', env, 'kova_format', KOVA_INTERNAL_NO_STD_PACK='1')
+            run(out, 'cmp', fmt, ref)
+        first = build(binary, 'self', env)
+        if compare:
+            ref = build(zig, 'reference-compiler', env, KOVA_INTERNAL_NO_STD_PACK='1')
+            run(out, 'cmp', first, ref)
+        last = build(first, 'dev' if mode == 'reference' else 'rebuild', env)
+        check('compiler fixpoint', 'cmp', first, last)
+        generations += f' B={digest(first)} C={digest(last)}'
+        if mode == 'reference':
+            binary = last
     binary.with_name('kova-runtime').symlink_to(zig.with_name('kova-runtime'))
     identity = f'compiler: {binary} sha256={digest(binary)} source={source}'
     print(identity, flush=True)
     (out / 'compiler.txt').write_text(identity + '\n')
+    (out / 'builder.txt').write_text(f'{builder} {generations}\n')
     require(inputs == runtime(root, prefix), 'runtime changed during bootstrap')
     return binary, inputs
 
@@ -234,10 +268,12 @@ def defaults(sha, fast):
     common = subprocess.check_output(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
                                      cwd=ROOT, text=True).strip()
     lines = fast.read_text().splitlines()
-    require(lines and lines[-1].startswith('note: compiler: ') and any(
+    compilers = [line for line in lines if line.startswith('note: compiler: ')]
+    require(len(compilers) == 1 and any(
         line.startswith('PASS ') and ' · cases ' in line and ' · saved' not in line for line in lines),
         'need a fresh fast cases pass with provenance')
-    match = re.search(r' sha256=([0-9a-f]{64}) source=' + sha + '$', lines[-1])
+    match = re.search(r' sha256=([0-9a-f]{64}) source=' + sha +
+                      r'(?: runtime=[0-9a-f]{64} assets=[0-9a-f]{64})?$', compilers[0])
     require(match, 'wrong fast compiler source')
     check_report(Path(common) / 'kova-test/main' / sha, sha, match[1], 'development')
     print('Default fast and main:', sha, match[1])
@@ -280,7 +316,7 @@ def main():
     if a.bootstrap_only:
         require(a.out and not a.out.resolve().is_relative_to(ROOT), 'need new --out outside checkout')
         out = a.out.resolve()
-        binary, env = bootstrap(ROOT, out, sha)
+        binary, env = bootstrap(ROOT, out, sha, mode='reference')
         clean()
         env['KOVA'] = str(binary)
         (out / 'env.sh').write_text(''.join(f'export {k}={shlex.quote(v)}\n' for k, v in env.items()))
@@ -300,7 +336,7 @@ def main():
     require(a.out and not a.out.resolve().is_relative_to(ROOT), 'need new --out outside checkout')
     require(not any(k.startswith(('KOVA_SELFHOST_', 'KOVA_INTERNAL_')) for k in os.environ), 'remove compiler overrides')
     out = a.out.resolve()
-    binary, env = bootstrap(ROOT, out, sha, compare=True)
+    binary, env = bootstrap(ROOT, out, sha, mode='reference', compare=True)
     clean()
     whole(sha, binary, env, out)
     clean()

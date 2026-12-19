@@ -405,6 +405,7 @@ from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, 
 from verdicts import SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, target_skips  # noqa: E402
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
+import seed_build  # noqa: E402
 import batch  # noqa: E402
 import shared_build  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
@@ -887,13 +888,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         # rewrite of the copy fails the step: compiler/ stays a fixed point of its own development build.
         # Share bootstrap's candidate budget. The ratchet takes its own cases token.
         candidate = queued('candidate')
-        add('compiler-build', 'development build of compiler/',
-            [*candidate, dev or binary, 'build', f'--out-dir={output}', str(package)],
+        add('compiler-build', 'development build of the formatter' if dev else 'development build of compiler/',
+            [*candidate, dev or binary, 'build', f'--out-dir={output}', str(package / 'cmd/kova_format' if dev else package)],
             prepare=partial(mirror, ROOT / 'compiler', package), env=tool_env, after=(compiler,),
             validate=lambda _: rewritten(ROOT / 'compiler', package))
         if auto_candidate:
             add('command-ratchet', f'{command_count} equal checks and check crash coverage',
-                [*ratchet_argv, binary, str(output / 'kova'), '--runner', str(prefix / 'bin/cases'),
+                [*ratchet_argv, binary, dev or str(output / 'kova'), '--runner', str(prefix / 'bin/cases'),
                  '--candidate-commands=check', '--ratchet', '--no-crash', '--scratch', str(scratch)],
                 after=('compiler-build',), env={
                     'KOVA_SELFHOST_STD_SOURCE': str(ROOT / 'lib/std'),
@@ -1288,6 +1289,7 @@ class Row:
     count: str | None
     cpu: float = 0.0
     rc: int | None = None
+    runner: tuple[Path, str] | None = None
 
 
 def run_step(step, commands, scratch, title, verbose, index_env):
@@ -1305,9 +1307,13 @@ def run_step(step, commands, scratch, title, verbose, index_env):
                    summary if summary.startswith('not run') else None)
     if verbose:
         print(f'{title}: {step.name}: {show(step.argv)}', flush=True)
+    runner = next(((ROOT / arg, verify_switch.digest(ROOT / arg)) for arg in step.argv
+                   if str(arg).endswith('/bin/cases')), None)
+    env = index_env if step.name == 'private-refs' else os.environ | (step.env or {})
+    if step.argv[:3] == [sys.executable, '-B', SHARED_BUILD]:
+        env = verify_switch.zig_environment(env)
     with log.open('w') as out:
-        ran = commands.call(step.argv, cwd=step.cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                            env=index_env if step.name == 'private-refs' else {**os.environ, **step.env} if step.env else None)
+        ran = commands.call(step.argv, cwd=step.cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env)
     if ran is None:
         return None
     rc, cpu = ran
@@ -1322,7 +1328,7 @@ def run_step(step, commands, scratch, title, verbose, index_env):
         ok, summary = False, errors[0]
         with log.open('a') as out:
             out.write('\n'.join(errors) + '\n')
-    return Row(step.name, ok, time.monotonic() - begun, summary, tally(picked), cpu, rc)
+    return Row(step.name, ok, time.monotonic() - begun, summary, tally(picked), cpu, rc, runner)
 
 
 def usage():
@@ -1379,13 +1385,14 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
         head = commit('HEAD')
         identity = head if git('rev-parse', head + '^{tree}').strip() == source else f'tree:{source} (HEAD={head})'
         before = time.monotonic()
-        binary, env = verify_switch.bootstrap(ROOT, out, identity, queue_log=queue_log)
+        binary, env = verify_switch.bootstrap(ROOT, out, identity, mode='fast', queue_log=queue_log)
         bootstrap_seconds = time.monotonic() - before
         expected = verify_switch.digest(binary)
+        assets = verify_switch.assets(binary)
 
         def check_runtime():
             if (not binary.with_name('kova-runtime').samefile(out / 'reference/bin/kova-runtime')
-                    or env != verify_switch.runtime(ROOT, out / 'reference')):
+                    or assets != verify_switch.assets(binary) or env != verify_switch.runtime(ROOT, out / 'reference')):
                 raise ValueError('bootstrap runtime mismatch')
 
         check_runtime()
@@ -1393,9 +1400,10 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
             raise ValueError('source changed during compiler bootstrap')
         batch.link_reference_tools(binary, ROOT / 'zig-out')
         for step in steps:
-            if step.name in NATIVE_STEPS:
+            if step.name in NATIVE_STEPS or step.name == 'command-ratchet':
                 step.env = (step.env or {}) | env
-        notes.append((out / 'compiler.txt').read_text().strip() + f' runtime={env["KOVA_SELFHOST_RUNTIME_ID"]}')
+        notes.append((out / 'builder.txt').read_text().strip())
+        notes.append((out / 'compiler.txt').read_text().strip() + f' runtime={env["KOVA_SELFHOST_RUNTIME_ID"]} assets={assets}')
     if SHARED_HOST:
         for step in steps:
             step.env = (step.env or {}) | {'KOVA_SELFHOST_QUEUE_LOG': str(queue_log)}
@@ -1430,6 +1438,10 @@ def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, v
     if not failed and not update and worktree_tree(scratch)[0] != source:
         raise ValueError('source changed during fast')
     if bootstrap:
+        for runner, digest in sorted({row.runner for row in finished if row.runner}):
+            if verify_switch.digest(runner) != digest:
+                raise ValueError(f'case runner changed during fast: {runner}')
+            notes.append(f'runner: {runner} sha256={digest}')
         if verify_switch.digest(binary) != expected:
             raise ValueError('development compiler changed during fast')
         check_runtime()
@@ -1492,7 +1504,7 @@ def dry_run(title, changed, routes, steps, notes, verbose=False):
         for step in steps:
             print(f'  step {step.name}: {short(step)} ({step.why})')
     if needs_bootstrap(steps):
-        print('  prerequisite bootstrap: reference → seed → self → dev (self and dev must match)')
+        print('  prerequisite bootstrap: verified Kova seed → development compiler')
     if not steps:
         print('  nothing to check')
     for note in notes:
@@ -1551,8 +1563,9 @@ def fast(args):
         if plan['only'] == 'command-ratchet' or (plan['only'] is None and X86_LINUX and any(
                 path.startswith('compiler/') or path == 'tools/selfhost/cases-ratchet.tsv' for path in changed.paths)):
             plan['command_count'] = len(command_ratchet(ROOT))
-        # A ratchet run always exercises the candidate, including manually supplied installs.
-        cacheable = not (args.update or plan.get('command_count'))
+        routes, steps, notes = fast_plan(changed, scratch=Path('<scratch>') if args.dry_run else scratch, **plan)
+        # A cached verdict cannot attest to the actual builder, runtime or external ratchet candidate.
+        cacheable = not (args.update or plan.get('command_count') or needs_bootstrap(steps))
         if not args.dry_run and cacheable:
             key = hashlib.sha256(json.dumps([tree, base, plan['filters'], plan['only'], *drivers]).encode()).hexdigest()
             receipt = receipt_root() / 'fast' / key
@@ -1565,8 +1578,8 @@ def fast(args):
                         print(note)
                 return 0
         if args.dry_run:
-            return dry_run('fast', changed, *fast_plan(changed, **plan), verbose=args.verbose)
-        result = run_steps('fast', changed, *fast_plan(changed, scratch=scratch, **plan), scratch,
+            return dry_run('fast', changed, routes, steps, notes, verbose=args.verbose)
+        result = run_steps('fast', changed, routes, steps, notes, scratch,
                            verbose=args.verbose, index_env=env, source=tree, start=start, update=args.update)
         if result is None:
             keep_logs = True
@@ -1718,10 +1731,12 @@ def integrated(args):
 
     development = X86_LINUX and tier == 'main' and not args.candidate and (not only or only in batch.DEVELOPMENT_LANES)
 
+    builder = seed_build.main_builder() if development else None
+
     def prepare():
         if (directory / 'plan.json').is_file():
             config = batch.read_plan(directory, sha)
-            if development != (config.get('compiler') == 'development'):
+            if development != (config.get('compiler') == 'development') or config.get('builder') != builder:
                 raise ValueError(f'{directory}: incompatible compiler in interrupted plan')
             changed = changes(config['base'], worktree=False, end=sha)
         else:
@@ -1731,6 +1746,7 @@ def integrated(args):
             config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
             if development:
                 config['compiler'] = 'development'
+                config['builder'] = builder
             if args.candidate:
                 config['compiler'] = str(candidate)
                 if args.reference_prefix:
@@ -1755,7 +1771,10 @@ def integrated(args):
             return 75
         # A run that waited may find this commit already judged.
         if saved.is_file():
-            if batch.compatible_verdicts(directory) is not None:
+            if (batch.compatible_verdicts(directory) is not None
+                    and batch.read_plan(directory, sha).get('builder') == builder):
+                if development and builder != 'hosted-reference':
+                    seed_build.seed.verify(seed_build.location(), builder['manifest'])
                 verdict = saved.read_text().strip()
                 print(f'{verdict.upper()} · saved; report: {report}')
                 return int(verdict != 'pass')

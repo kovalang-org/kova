@@ -44,7 +44,7 @@ def driver_digest():
     """The sources of this driver, which plans the lanes, writes their commands and judges their output."""
     digest = hashlib.sha256()
     sources = (SOURCE_ROOT / 'tools/gate').glob('*.py')
-    for path in [SOURCE_ROOT / 'tools/test.py', SOURCE_ROOT / 'tools/kova_output.py',
+    for path in [SOURCE_ROOT / 'tools/test.py', SOURCE_ROOT / 'tools/bootstrap/seed.py', SOURCE_ROOT / 'tools/kova_output.py',
                  *sorted(p for p in sources if not p.name.startswith('test_'))]:
         digest.update(f'{path.relative_to(SOURCE_ROOT)}\0'.encode() + path.read_bytes() + b'\0')
     return digest.hexdigest()
@@ -255,6 +255,7 @@ class Gate:
         self.verdicts = {}
         self.receipts = {}
         self.compilers = {}
+        self.bootstrap = None
         self.identities = {}
         self.compiler_roles = {self.tmp / name / 'bin/kova': 'zig-' + name for name in ('debug', 'release', 'std-pack')}
         self.compiler_roles[self.prefix / 'bin/kova-threads'] = 'zig-release'
@@ -290,9 +291,13 @@ class Gate:
     def record_compiler(self, lane, path):
         with self.lock:
             if path not in self.identities:
-                self.identities[path] = verdicts.compiler(path, self.compiler_roles[path])
+                if path == self.prefix / 'bin/cases':
+                    digest = verdicts.compiler_digest(path)
+                    self.identities[path] = digest, f'runner: cases sha256={digest}'
+                else:
+                    self.identities[path] = verdicts.compiler(path, self.compiler_roles[path])
             _, line = self.identities[path]
-            if self.config.get('compiler') == 'development' and self.compiler_roles[path] == 'candidate':
+            if self.config.get('compiler') == 'development' and self.compiler_roles.get(path) == 'candidate':
                 line += f' source={self.sha}'
             lines = self.compilers.setdefault(lane, [])
             if line not in lines:
@@ -303,6 +308,8 @@ class Gate:
 
     def verify_compilers(self):
         verdicts.verify_compilers(self.identities)
+        if self.bootstrap and verify_switch.assets(compiler(self, self.prefix)) != self.bootstrap['assets']:
+            raise ValueError('development runtime changed during main')
         if self.config.get('compiler'):
             for lane, (state, _) in self.verdicts.items():
                 if state == 'pass' and group(lane) in DEVELOPMENT_LANES and not self.used_candidate(lane):
@@ -392,6 +399,8 @@ class Gate:
                     self.record_compiler(lane, arg)
                     if lane in THREADED and (lane != 'facts-probes' or label == 'native'):
                         self.record_compiler(lane, self.prefix / 'bin/kova-threads')
+            if self.prefix / 'bin/cases' in argv:
+                self.record_compiler(lane, self.prefix / 'bin/cases')
             if self.verbose:
                 print(f'{lane}/{label}: {kind} (log: {log})', flush=True)
             start = time.monotonic() - self.started
@@ -563,6 +572,8 @@ class Gate:
             verdict += ' (reused from main)' if lane in self.reused else ''
             lines.append(f'| {lane} | {verdict} | {at(lane, 0)} | {at(lane, 1)} | {cost(steps, "wall")} | '
                          f'{cost(steps, "cpu")} | {rss(steps)} |')
+        if self.bootstrap:
+            lines += ['', self.bootstrap['builder'], f"Runtime: {self.bootstrap['runtime']} assets={self.bootstrap['assets']}"]
         if critical:
             lines += ['', 'Critical path (each lane after the lane it needed that ended last): ' + ' → '.join(
                 f'{lane} {spans[lane][0]:.0f}–{spans[lane][1]:.0f} s' for lane in critical) + '.']
@@ -622,7 +633,7 @@ class Gate:
         write(self.directory / 'REPORT.md', '\n'.join(lines))
         # What `reuse` reads: each lane's verdict and CPU-s (None if no command ran), and who judged them.
         write(self.directory / 'verdicts.json', json.dumps({
-            'driver': DRIVER, 'receipts': str(artifacts),
+            'driver': DRIVER, 'receipts': str(artifacts), 'bootstrap': self.bootstrap,
             'compilers': {lane: self.compilers.get(lane, []) for lane in sorted(self.verdicts)},
             'lanes': {lane: [verdict, sum(s.cpu or 0 for s in steps) if (steps := self.receipts.get(lane)) else None]
                       for lane, (verdict, _) in sorted(self.verdicts.items())},
@@ -1930,7 +1941,10 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
         if config.get('compiler') == 'development':
             bootstrap = g.tmp / 'bootstrap'
             try:
-                binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha)
+                mode = 'reference' if config['builder'] == 'hosted-reference' else 'main'
+                binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode)
+                g.bootstrap = dict(builder=(bootstrap / 'builder.txt').read_text().strip(),
+                                   runtime=env['KOVA_SELFHOST_RUNTIME_ID'], assets=verify_switch.assets(binary))
             except verify_switch.BootstrapFailure as exc:
                 g.check_interrupt()
                 g.finish('bootstrap', [str(exc)])

@@ -149,7 +149,7 @@ def capture(proof, root):
     return digest(path)
 
 
-def environment(root, pin, work):
+def verify(root, pin):
     root = root.resolve(strict=True)
     require(':' not in str(root), 'seed path cannot contain a search path separator')
     path = root / 'manifest.json'
@@ -162,8 +162,14 @@ def environment(root, pin, work):
     for name in files.keys() | expected.keys():
         require(files.get(name) == expected.get(name), f'missing, unexpected or changed seed file: {name}')
     require(runtime_id(root) == manifest['runtime_id'], 'runtime identity mismatch')
+    return manifest
+
+
+def environment(root, pin, work, *, linker='/usr/bin/ld.lld'):
+    root = root.resolve(strict=True)
+    manifest = verify(root, pin)
     # GCC looks for ld on PATH. Never depend on a pre-existing user linker shim.
-    (work / 'ld').symlink_to('/usr/bin/ld.lld')
+    (work / 'ld').symlink_to(linker)
     kit = root / 'kit'
     # CC splits on spaces. Use the temporary directory even if the seed path contains spaces.
     (work / 'kit').symlink_to(kit)

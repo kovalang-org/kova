@@ -1,0 +1,146 @@
+"""Exercise the seed route and its publication protocol without real compilers."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import verify_switch
+import seed_build
+from bootstrap import seed
+
+
+class NativeBuild(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (self.root / 'compiler').mkdir()
+        (self.root / 'vendor').symlink_to(verify_switch.ROOT / 'vendor')
+        self.input = self.root / 'compiler/new.kova'
+        self.input.write_text('original')
+        self.builder = self.root / 'builder'
+        (self.builder / seed.MUSL).mkdir(parents=True)
+        (self.builder / 'bin/kova').write_text('builder')
+        self.index = self.builder / seed.MUSL / 'runtime-dev.idx'
+        self.index.write_bytes(b'KOVARIX\x03' + bytes(32))
+        manifest = self.builder / 'manifest.json'
+        manifest.write_text(json.dumps(dict(files=seed.inventory(self.builder), runtime_id='00' * 32,
+                                            tools={}, host={})))
+        self.store = self.root / 'store'
+        self.enterContext(patch.multiple(seed_build, PIN=seed.digest(manifest), STORE=self.store))
+        self.enterContext(patch.object(seed_build, 'location', return_value=self.builder))
+        self.enterContext(patch.object(seed_build.baseline, 'tool_files', return_value='sdk'))
+        self.enterContext(patch.object(seed, 'tools', return_value={}))
+        self.enterContext(patch.object(seed, 'host', return_value={}))
+        self.enterContext(patch.object(verify_switch, 'SHARED_HOST', False))
+        self.enterContext(patch.object(verify_switch, 'run', self.run_command))
+        (self.root / 'ld').symlink_to('/bin/sh')
+        self.enterContext(patch.dict(os.environ, KOVA_SELFHOST_CHECKER='', KOVA_TOOL_LINKER_DIR=str(self.root)))
+        self.drivers = []
+        self.deterministic = True
+
+    def run_command(self, cwd, *args, **options):
+        if cwd == self.root:  # current runtime, not the seed runtime
+            self.assertNotIn('KOVA_TOOL_LINKER_DIR', options['env'])
+            prefix = args[args.index('--into') + 1]
+            (prefix / seed.MUSL).mkdir(parents=True)
+            (prefix / seed.MUSL / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + b'x' * 32)
+            (prefix / 'bin/kova').write_text('reference')
+        elif args[0] in ('cmp', 'diff'):
+            subprocess.run(args, cwd=cwd, check=True)
+        else:
+            driver = args[args.index('build') - 1]
+            self.drivers.append(driver.read_text())
+            self.assertIn(f'CC=cc -L{self.root}/vendor/cread/linux-x86_64 -L{self.root / seed.STASH}', args)
+            self.assertFalse(any(str(a).startswith('LIBRARY_PATH=') for a in args))
+            binary = Path(args[-2].removeprefix('--out-dir=')) / 'kova'
+            binary.write_text({'builder': 'A', 'A': 'B', 'B': 'B' if self.deterministic else 'C'}[driver.read_text()])
+
+    def request(self, name, mode='fast'):
+        return verify_switch.bootstrap(self.root, self.root / name, 'source', mode=mode)
+
+    def test_one_build_then_main_compares_only_the_two_self_builds(self):
+        binary, env = self.request('local')
+        self.assertEqual(self.drivers, ['builder'])
+        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '78' * 32)
+        self.assertEqual(binary.read_text(), 'A')
+        binary, _ = self.request('whole', 'main')
+        self.assertEqual(self.drivers, ['builder', 'A', 'B'])
+        self.assertEqual(binary.read_text(), 'A')
+        self.assertIn(' C=', (self.root / 'whole/builder.txt').read_text())
+        self.deterministic = False
+        with self.assertRaisesRegex(verify_switch.BootstrapFailure, 'fixpoint'):
+            self.request('different', 'main')
+
+    def test_linker_choice_invalidates_the_native_build(self):
+        self.request('initial')
+        other = self.root / 'other'
+        other.mkdir()
+        (other / 'ld').symlink_to('/bin/sh')
+        os.environ['KOVA_TOOL_LINKER_DIR'] = str(other)
+        self.request('new-linker')
+        self.assertEqual(self.drivers, ['builder', 'builder'])
+
+    def test_bad_seed_even_on_hit(self):
+        self.request('good')
+        self.index.write_bytes(b'KOVARIX\x03' + b'x' * 32)
+        with self.assertRaisesRegex(ValueError, 'changed seed file'):
+            self.request('bad')
+        self.assertEqual(self.drivers, ['builder'])
+
+    def test_no_publication_after_input_change_or_interruption(self):
+        run = self.run_command
+
+        def edit(*args, **options):
+            run(*args, **options)
+            self.input.write_text('changed')
+
+        with patch.object(verify_switch, 'run', edit), self.assertRaisesRegex(ValueError, 'inputs changed'):
+            self.request('stale')
+        self.input.write_text('original')
+        with patch.object(seed_build.baseline, 'publish', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.request('interrupted')
+        self.request('retry')
+        self.assertEqual(self.drivers, ['builder'] * 3)
+        self.input.write_text('changed')
+        self.request('new')
+        self.assertEqual(self.drivers, ['builder'] * 4)
+
+    def test_two_requesters_build_once_and_receive_private_copies(self):
+        ready = threading.Barrier(2, timeout=10)
+
+        def request(name):
+            ready.wait()
+            return self.request(name)[0]
+
+        with ThreadPoolExecutor(2) as pool:
+            a, b = pool.map(request, ['left', 'right'])
+        self.assertEqual(self.drivers, ['builder'])
+        self.assertFalse(a.samefile(b))
+        self.assertEqual(a.read_bytes(), b.read_bytes())
+
+
+class Selection(unittest.TestCase):
+    def test_default_receipt_identifies_compiler_not_runner(self):
+        sha, binary, assets = 'a' * 40, 'b' * 64, 'c' * 64
+        with tempfile.TemporaryDirectory() as tmp, patch.object(verify_switch, 'check_report') as report:
+            log = Path(tmp) / 'fast'
+            log.write_text(f'PASS 1s · cases 1s\nnote: compiler: kova sha256={binary} source={sha} '
+                           f'runtime={assets} assets={assets}\nnote: runner: cases sha256={assets}\n')
+            verify_switch.defaults(sha, log)
+            self.assertEqual(report.call_args.args[1:], (sha, binary, 'development'))
+            with self.assertRaisesRegex(ValueError, 'wrong fast compiler source'):
+                verify_switch.defaults('d' * 40, log)
+
+    def test_local_missing_seed_never_selects_reference(self):
+        self.enterContext(patch.object(seed_build, 'toolchain', return_value={}))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, GITHUB_ACTIONS='',
+                                                               KOVA_HOSTED_REFERENCE_BOOTSTRAP='1'):
+            self.assertEqual(seed_build.main_builder()['manifest'], seed_build.PIN)
+            with self.assertRaisesRegex(ValueError, 'seed.py capture'):
+                seed_build.location()
+            os.environ['GITHUB_ACTIONS'] = 'true'
+            self.assertEqual(seed_build.main_builder(), 'hosted-reference')

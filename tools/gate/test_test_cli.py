@@ -974,7 +974,7 @@ class Fast(unittest.TestCase):
             "  step linux-arm64: env KOVA_INTERNAL_RUNNER=qemu-aarch64-static zig-out/bin/cases "
             "'<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
             "'--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.zig): hello)",
-            '  prerequisite bootstrap: reference → seed → self → dev (self and dev must match)',
+            '  prerequisite bootstrap: verified Kova seed → development compiler',
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them "
             'here',
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; "
@@ -1423,6 +1423,7 @@ class FastCheckout(unittest.TestCase):
         self.git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'sources')
         self.commands = {}
         self.release = self.root / 'zig-out/release-fast'
+        self.write(self.release / 'bin/cases')
         self.package = self.root / 'zig-out/fast-compiler'
         self.enterContext(patch.multiple(t, ROOT=self.root, git=self.git, RELEASE_PREFIX=self.release,
                                          COMPILER_SCRATCH=self.package, X86_LINUX=True, HOST_PASSES={},
@@ -1444,6 +1445,7 @@ class FastCheckout(unittest.TestCase):
                               f'#!/bin/sh\necho "$0 $1" >> "{root}/zig-out/ran"\n')
         self.dev.chmod(0o755)
         self.write(out / 'compiler.txt', source)
+        self.write(out / 'builder.txt', 'builder: seed')
         self.index = self.write(out / 'reference/bin/kova-runtime/x86_64-linux-musl/runtime-dev.idx', 'a' * 40)
         self.dev.with_name('kova-runtime').symlink_to(out / 'reference/bin/kova-runtime')
         self.runtime = t.verify_switch.runtime(root, out / 'reference')
@@ -1452,6 +1454,8 @@ class FastCheckout(unittest.TestCase):
     def command(self, argv, *, stdout, env, **options):
         name = Path(stdout.name).stem
         self.commands[name] = list(map(str, argv))
+        if name in ('build', 'release-build'):
+            self.assertNotIn('KOVA_TOOL_LINKER_DIR', env)
         if name in t.NATIVE_STEPS:
             self.assertLessEqual(self.runtime.items(), env.items())
         if name == 'units':
@@ -1488,17 +1492,19 @@ class FastSelection(FastCheckout):
         calls = trace.read_text().splitlines()
         if 'compiler-build' in planned:
             self.assertIn(f'{self.dev} build', calls)
+            self.assertEqual(self.commands['compiler-build'][-1], str(self.package / 'compiler/cmd/kova_format'))
         if 'compiler-tests' in planned:
             self.assertIn(f'{self.dev} test', calls)
         if 'cases' in planned:
             self.assertIn(f'{self.dev} tests/cases', calls)
+            self.assertIn('runner: ', receipt)
         if 'api' in planned:
             self.assertIn(f'{self.dev} doc', calls)
         if not development:
             self.assertFalse(calls)
         if 'command-ratchet' in planned:
             ratchet = self.commands['command-ratchet']
-            self.assertEqual(ratchet[3:7], [str(self.release / 'bin/kova'), str(self.package / 'compiler-out/kova'),
+            self.assertEqual(ratchet[3:7], [str(self.release / 'bin/kova'), str(self.dev),
                                            '--runner', str(self.release / 'bin/cases')])
             self.assertIn('--no-crash', ratchet)
             self.assertIn(str(self.release / 'bin/kova'), self.commands['compiler-receipts'])
@@ -1525,6 +1531,7 @@ class FastSelection(FastCheckout):
                     self.git('restore', path)
 
     def test_compiler_and_mixed_edits(self):
+        self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
         package = {'compiler-build', 'compiler-tests', 'release-build', 'compiler-receipts', 'command-ratchet'}
         for path, extra, dev in (
             ('checker/engine_moves.kova', [], []), ('parser/new.kova', ['selfhost'], []),
@@ -1860,7 +1867,7 @@ class GateSummary(unittest.TestCase):
                 raise subprocess.CalledProcessError(code, args)
 
         diff = Diff(('compiler/cmd/kova/main.kova',))
-        config = configure('main', None, diff, Path('/missing.jsonl')) | {'compiler': 'development'}
+        config = configure('main', None, diff, Path('/missing.jsonl')) | {'compiler': 'development', 'builder': 'hosted-reference'}
         for broken, code, red in [('self', 73, True), ('dev', -signal.SIGSEGV, True), ('missing', 0, True),
                                   ('empty', 0, True), ('seed', 128 + signal.SIGABRT, True),
                                   ('diff', 1, True), ('cmp', 1, True), ('self', 127, False),
@@ -2341,6 +2348,7 @@ class IntegratedRun(unittest.TestCase):
         self.enterContext(patch.dict('os.environ', KOVA_REMOTE_HOST='mac'))
         self.root = Path(self.enterContext(TemporaryDirectory(dir='/var/tmp')))
         self.enterContext(patch.object(t, 'receipt_root', return_value=self.root))
+        self.enterContext(patch.object(t.seed_build, 'main_builder', return_value='hosted-reference'))
         commits = {'refs/heads/main': 'tip', 'old': 'sha', 'feature': 'sha'}
 
         def commit(name):
