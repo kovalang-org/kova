@@ -3,6 +3,7 @@ import kova_selfhost::target
 import kova_selfhost::host
 import kova_selfhost::parser
 import std::mem
+import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -1277,9 +1278,466 @@ pub fn (c: Engine).engine_find_local(name: String) ?u32 {
     return null
 }
 
+// zig: tables.zig:Modules.erredKey
+fn (modules: Modules).engine_erred_key(prefix: String, name: String) bool {
+    if modules.erred.len() == 0 {
+        return false
+    }
+    if prefix.len() == 0 {
+        return modules.erred.contains(name)
+    }
+    if prefix.len() + 2 + name.len() > 256 {
+        return false
+    }
+    return modules.erred.contains("${prefix}::${name}")
+}
+
+// zig: tables.zig:Modules.erredIn
+fn (modules: Modules).engine_erred_in(m: u32, name: String) bool {
+    return modules.engine_erred_key(modules.prefixes[usize(m)], name)
+}
+
+// zig: tables.zig:FileScope.erred
+fn (c: Engine).engine_file_erred(text: String) bool {
+    if c.input.modules.erred.len() == 0 {
+        return false
+    }
+    let name: String = text[..<(text.index_of("<") ?? text.len())]
+    let sep: ?usize = name.last_index_of("::")
+    if sep == null {
+        return c.input.modules.engine_erred_key(c.src.prefix(), name)
+    }
+    let m: ?u32 = c.engine_file_scope_lookup(name[..<sep])
+    return m != null && c.input.modules.engine_erred_in(m, name[(sep + 2)..])
+}
+
+// zig: tables.zig:FileScope.stdBuiltin
+fn (c: mut Engine)->engine_std_builtin(text: String) ?String!BodyError {
+    let k: ?usize = text.index_of("::")
+    if k == null {
+        return null
+    }
+    var end: usize = k + 2
+    for (
+        end < text.len()
+        && (ascii::is_letter(text[end]) || ascii::is_digit(text[end]) || text[end] == '_')
+    ) {
+        end += 1
+    }
+    let bare: String = text[(k + 2)..<end]
+    if !try c->engine_is_builtin_name(bare) || c.engine_file_scope_lookup(text[..<k]) != 0 {
+        return null
+    }
+    return bare.clone()
+}
+
+// zig: tables.zig:Modules.near
+fn (c: Engine).engine_near_module(name: String) ?String {
+    var found: Nearest = Nearest{ name: last_name(name).clone(), .. }
+    if found.name.len() == 0 {
+        return null
+    }
+    for i, path in c.input.modules.paths {
+        let n: String = last_name(path)
+        if (
+            n.len() > 0
+            && ascii::equal_ignore_case(n[..<1], found.name[..<1])
+            && c.input.modules.importable(u32(i), c.input.packages)
+        ) {
+            found->add(n, path)
+        }
+    }
+    return found.fix()
+}
+
 // zig: checker.zig:unknownName
-pub fn (c: mut Engine)->engine_unknown_name(_: u32, _: String, _: String) !BodyError {
-    return c->unported("zig:checker.zig:unknownName")
+pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: String) !BodyError {
+    if name == "_" {
+        c->engine_report(
+            offset,
+            "unknown-name",
+            "`_` binds nothing, so it can't be read or assigned",
+            "to use the value, give it a name in place of `_`, as in `n: u32`",
+        )
+        return
+    }
+    if c.engine_file_erred(name) {
+        let k: ?usize = name.last_index_of("::")
+        if k == null {
+            return
+        }
+        let module: String = name[..<k]
+        let m: ?u32 = c.engine_file_scope_lookup(module)
+        if m != null && !c.engine_imported(m) {
+            c.input.scope.missing_import(
+                c.src,
+                offset,
+                "`${module}` is not imported in this file",
+                m,
+                c.input.modules,
+                c.input.packages,
+                mut c.diags,
+            )
+        }
+        return
+    }
+    let end: u32 = offset + u32(name.len())
+    var locked: ?EngineLock = null
+    for held in c.rows.locks {
+        if held.field == null || String.over(c.out.text(held.field)) != name {
+            continue
+        }
+        if locked != null {
+            locked = null
+            break
+        }
+        locked = held
+    }
+    if locked != null {
+        let data = String.over(c.out.text(locked.data)).clone()
+        let message = "inside `lock`, the data is named by its full place, `${data}`; the lock does not bind `${name}`"
+        let place: ?ast::ExprRef = c.ctx.borrowed_place
+        let writes: bool = (
+            keyword == "var"
+            || (place != null && c.file.arena.expr(c.engine_place_root(place)).start == offset)
+        )
+        if !locked.mutable && writes {
+            c->engine_report(
+                offset,
+                "unknown-name",
+                own message,
+                "to change the data, write `lock mut ${data}` and use `${data}` in its block",
+            )
+            return
+        }
+        try c->engine_report_edit(
+            offset,
+            "unknown-name",
+            own message,
+            EngineEdit{ start: offset, end: end, text: own data, .. },
+        )
+        return
+    }
+    var i: usize = c.rows.locals.rows.len()
+    for i > 0 {
+        i -= 1
+        let l: EngineLocal = c.rows.locals.rows[i]
+        if c.engine_local_name(l) != name {
+            continue
+        }
+        if l.group != null {
+            let line: u32 = l.group.end_line ?? l.line
+            c->engine_report(
+                offset,
+                "taskgroup-form",
+                "`${name}` cannot name the `taskgroup` block ending on line ${line}: a `taskgroup` block has no name and produces no value",
+                "remove it: the block's `}` waits for its tasks, and writes each result to a place declared above the block",
+            )
+            return
+        }
+        if l.in_header {
+            let ty: String
+            if l.type == checked::ERR {
+                ty = "u32"
+            } else {
+                ty = c.engine_tn(l.type)
+            }
+            c->engine_report(
+                offset,
+                "unknown-name",
+                "`${name}` is the counter of the loop on line ${l.line}, and is not visible after the loop",
+                "to use its last value, declare a `var` before the loop, as in `var last: ${ty} = …`, and assign it in the body",
+            )
+            return
+        }
+        if try c.engine_local_decl_pulled(l) {
+            let ty: String
+            if l.type == checked::ERR {
+                ty = "?u32"
+            } else {
+                ty = c.engine_tn(l.type)
+            }
+            c->engine_report(
+                offset,
+                "unknown-name",
+                "`${name}` is the value of the `for let` on line ${l.line}, and is not visible after the loop",
+                "to keep the last one, declare a `var` before the loop, as in `var last: ${ty} = null`, and assign it in the body",
+            )
+            return
+        }
+        let decl_text: String = engine_typed(name, l.type, c.engine_tn(l.type))
+        c->engine_report(
+            offset,
+            "unknown-name",
+            "`${name}` is declared inside a block, on line ${l.line}, and is not visible after the block ends",
+            "declare it before the block, as in `var ${decl_text} = …`, and assign it inside",
+        )
+        return
+    }
+    match name {
+        "io" => return try c->engine_missing_capability(offset, EngineCapability.Io)
+        "cpu" => return try c->engine_missing_capability(offset, EngineCapability.Cpu)
+        "capability" => return try c->engine_missing_capability(offset, EngineCapability.Capability)
+        _ => {}
+    }
+    let written: String = name[..<(name.index_of("<") ?? name.len())]
+    let bare: ?String = try c->engine_std_builtin(written)
+    if bare != null {
+        c->engine_builtin_path(offset, bare)
+        return
+    }
+    if name.starts_with("std::") && name.len() > 5 && name[5] >= 'A' && name[5] <= 'Z' {
+        let fix: ?String = try c->engine_std_type_fix(written)
+        c->engine_report(offset, "unknown-type", "there is no type `${written}`", own fix)
+        return
+    }
+    let k: ?usize = name.last_index_of("::")
+    if k != null {
+        let module: String = name[..<k]
+        let last: String = name[(k + 2)..]
+        let bad: ?RejectedImport = c.input.scope.rejected_import(module)
+        if bad != null && bad.handles_uses {
+            return
+        }
+        let lookup: ?u32 = c.engine_file_scope_lookup(module)
+        if lookup != null {
+            let to: ?String = engine_type_replacement(c.input.modules.path(lookup), last)
+            if to != null {
+                try c->engine_report_edit(
+                    offset,
+                    "unknown-type",
+                    "`std::flags` has no type `${last}`",
+                    EngineEdit{
+                        start: offset,
+                        end: end,
+                        text: "${module}::${to}",
+                        import_: "std::flags",
+                        ..
+                    },
+                )
+                return
+            }
+        }
+        let found: ?u32 = c.input.modules.engine_modules_find(module)
+        let fs: bool
+        if found != null {
+            fs = c.input.modules.path(found) == "std::fs"
+        } else {
+            fs = module == "fs" || module == "filepath"
+        }
+        if fs && last == "SkipDir" {
+            return try c->engine_skip_dir_name(offset, name)
+        }
+        if lookup == null && module == "pseudorandom" && last == "Generator" {
+            c->engine_report(
+                offset,
+                "unknown-type",
+                "there is no type `pseudorandom::Generator`",
+                "write `random::PredictableGenerator` (`import std::random`) and construct it with `random::PredictableGenerator.new(seed)`",
+            )
+            return
+        }
+        if found == null || fs {
+            let j: ?usize = written.last_index_of("::")
+            if (
+                j != null
+                && try c->engine_stream_habit(
+                    offset,
+                    written,
+                    written[..<j],
+                    written[(j + 2)..],
+                    false,
+                )
+            ) {
+                return
+            }
+        }
+        if try c->engine_constant_habit(offset, end, offset, module, last) {
+            return
+        }
+        if found == null {
+            let fix: ?String = c.engine_near_module(module)
+            c->engine_report(offset, "unknown-module", "there is no module `${module}`", own fix)
+            return
+        }
+        let path: String = c.input.modules.path(found).clone()
+        if try c->engine_is_random_module(path) && (try c->engine_module_fn(found, last)) == null {
+            return try c->engine_random_name(offset, "unknown-name", found, last)
+        }
+        if path == "std::fs" && engine_is_draft_habit(last) {
+            try c->engine_report_edit(
+                offset,
+                "unknown-name",
+                "`${module}` has no `${last}`: a file replaced whole, which a reader sees old or new and never a part of, after a crash too, is written through an `fs::Draft`",
+                EngineEdit{ start: offset, end: end, text: "${module}::Draft", .. },
+            )
+            return
+        }
+        if path == "std::fs" && last == "OpenOptions" {
+            let fix: String = try c.engine_open_options_fix()
+            c->engine_report(
+                offset,
+                "unknown-name",
+                "there is no options builder: the file's type says what it does, and `IfExists` or `IfMissing` says what happens at the open",
+                own fix,
+            )
+            return
+        }
+        if path == "std::crypto" {
+            let r: ?EngineTypeReplacement = engine_renamed_type(last)
+            if r != null {
+                try c->engine_report_edit(
+                    offset,
+                    "unknown-name",
+                    "there is no `${name}`: ${r.why}",
+                    EngineEdit{ start: offset, end: end, text: "${module}::${r.name}", .. },
+                )
+                return
+            }
+        }
+        if path == "std::x509" {
+            let r: ?EngineTypeReplacement = engine_moved_type(last)
+            if r != null {
+                try c->engine_report_edit(
+                    offset,
+                    "unknown-name",
+                    "there is no `${name}`: ${r.why}",
+                    EngineEdit{
+                        start: offset,
+                        end: end,
+                        text: "crypto::${r.name}",
+                        import_: "std::crypto",
+                        ..
+                    },
+                )
+                return
+            }
+        }
+        let fix: ?String
+        if found == 0 {
+            fix = try c->engine_std_function_fix(last, null)
+        } else if (
+            path == "std::time" && (last == "Duration" || last == "Instant" || last == "Timestamp")
+        ) {
+            fix = "spans and points of time are types of `std`: write `std::${last}`"
+        } else if path == "std::http" && last == "Error" {
+            fix = "every failure of `std::http` is a `std::IoError`, so a status is data, never an error: write `std::IoError`, as `std::IoError.TimedOut`"
+        } else if engine_is_test_io_habit(path, last) {
+            fix = "take `sim: testing::World` for a simulated test; pass `sim.io()` to functions that take `std::Io`"
+        } else if (try c->engine_module_fn(found, last)) != null {
+            fix = "`${name}` is a function: call it, as in `${name}(…)`"
+        } else {
+            var near = Nearest{ name: last.clone(), .. }
+            try c->engine_near_module_types(mut near, found)
+            try c->engine_near_functions(mut near, found)
+            fix = near.fix()
+        }
+        c->engine_report(offset, "unknown-name", "`${module}` has no `${last}`", own fix)
+        return
+    }
+    let constant: ?u32 = try c->engine_other_module(name, EngineLookup.Constant)
+    if constant != null {
+        let message = "there is no `${name}` here, and `${c.input.modules.path(constant)}` has a constant of that name"
+        let edit = EngineEdit{
+            start: offset,
+            end: end,
+            text: "${c.input.modules.last(constant)}::${name}",
+            import_: c.input.modules.path(constant).clone(),
+            ..
+        }
+        try c->engine_report_edit(offset, "unknown-name", own message, own edit)
+        return
+    }
+    let other: ?u32 = try c->engine_other_module_type(name)
+    if other != null {
+        let message = "there is no `${name}` here, and `${c.input.modules.path(other)}` has a type of that name"
+        let edit = EngineEdit{
+            start: offset,
+            end: end,
+            text: "${c.input.modules.last(other)}::${name}",
+            import_: c.input.modules.path(other).clone(),
+            ..
+        }
+        try c->engine_report_edit(offset, "unknown-name", own message, own edit)
+        return
+    }
+    if name == "SkipDir" {
+        return try c->engine_skip_dir_name(offset, name)
+    }
+    let float_name: ?String = engine_float_constant_of(name)
+    if float_name != null {
+        try c->engine_report_edit(
+            offset,
+            "unknown-name",
+            "there is no `${name}` here: a constant of a number type is read on the type",
+            EngineEdit{ start: offset, end: end, text: own float_name, .. },
+        )
+        return
+    }
+    if try c->engine_constant_habit(offset, end, offset, "", name) {
+        return
+    }
+    if ast::is_constant_name(name) {
+        c->engine_report(
+            offset,
+            "unknown-name",
+            "there is no `${name}` here",
+            "declare it at the top level of a file, as in `const ${name}: usize = 1000`",
+        )
+        return
+    }
+    let upper: bool = name[0] >= 'A' && name[0] <= 'Z'
+    if upper || written.len() < name.len() {
+        let imported: bool = c.engine_imported(0)
+        if try c->engine_type_habit(offset, written, imported) {
+            return
+        }
+    }
+    if upper {
+        let example: String = engine_struct_example(written, engine_type_arity(name))
+        c->engine_report(
+            offset,
+            "unknown-name",
+            "there is no `${name}` here",
+            "a capitalised name is a type, and the module has no struct `${written}`; declare one, as in `${example}`",
+        )
+        return
+    }
+    let spelled: String = ast::to_constant_name(name)
+    let slot: ?u32 = try c.engine_find_const(spelled)
+    if slot != null && try c.engine_const_visible(slot) {
+        try c->engine_report_edit(
+            offset,
+            "unknown-name",
+            "there is no `${name}` here: a constant's name is in capitals, `${spelled}`",
+            EngineEdit{ start: offset, end: end, text: own spelled, .. },
+        )
+        return
+    }
+    let e = usize(end)
+    let file: String = c.src.text
+    if (
+        e + 1 < file.len()
+        && file[usize(offset)..<e] == name
+        && ((file[e] == '.' && file[e + 1] != '.') || (file[e] == '-' && file[e + 1] == '>'))
+    ) {
+        if try c->engine_receiver(offset, name) {
+            return
+        }
+        c->engine_report(
+            offset,
+            "unknown-name",
+            "there is no `${name}` here",
+            "declare it on an earlier line, as in `${keyword} ${name} = …`",
+        )
+        return
+    }
+    c->engine_report(
+        offset,
+        "unknown-name",
+        "there is no `${name}` here",
+        "declare it on an earlier line, as in `${keyword} ${name}: u32 = 0`",
+    )
 }
 
 // zig: checker.zig:block

@@ -44,28 +44,33 @@ pub fn (c: mut Engine)->engine_module_type(
 }
 
 // zig: written_types.zig:reportName
-pub fn (c: mut Engine)->engine_report_name(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: ast::Name,
-    _: String,
-    _: String,
-    _: String,
-) !BodyError {
-    return c->unported("zig:written_types.zig:reportName")
+fn (c: mut Engine)->engine_report_name(
+    at: u32,
+    name: String,
+    code: String,
+    message: own String,
+    text: String,
+) {
+    c->engine_report_span(at, [at, at + u32(name.len())], code, own message, text)
 }
 
 // zig: written_types.zig:reportSpan
-pub fn (c: mut Engine)->engine_report_span(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: u32,
-    _: [2]u32,
-    _: String,
-    _: String,
-    _: String,
-) !BodyError {
-    return c->unported("zig:written_types.zig:reportSpan")
+fn (c: mut Engine)->engine_report_span(
+    at: u32,
+    span: [2]u32,
+    code: String,
+    message: own String,
+    text: String,
+) {
+    let piece = diag::Piece{ start: span[0], end: span[1], text: text.clone(), .. }
+    c.diags->add_edit(
+        c.src,
+        at,
+        code.clone(),
+        own message,
+        "write `${text}`",
+        List<diag::Piece>.from([own piece]),
+    )
 }
 
 // zig: written_types.zig:writtenEnd
@@ -74,13 +79,15 @@ pub fn (c: mut Engine)->engine_written_end(_: diag::Source, _: ast::Name) u32!Bo
 }
 
 // zig: written_types.zig:builtinPath
-pub fn (c: mut Engine)->engine_builtin_path(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: u32,
-    _: String,
-) !BodyError {
-    return c->unported("zig:written_types.zig:builtinPath")
+pub fn (c: mut Engine)->engine_builtin_path(at: u32, bare: String) {
+    report(
+        mut c.diags,
+        c.src,
+        at,
+        "builtin-path",
+        "`${bare}` is a built-in container, written bare in every file: there is no `std::${bare}`",
+        "write `${bare}`",
+    )
 }
 
 // zig: written_types.zig:scoped
@@ -379,8 +386,45 @@ pub fn (c: mut Engine)->engine_test_only_type(
 }
 
 // zig: written_types.zig:otherModuleType
-pub fn (c: mut Engine)->engine_other_module_type(_: FileScope, _: Names, _: String) ?u32!BodyError {
-    return c->unported("zig:written_types.zig:otherModuleType")
+pub fn (c: mut Engine)->engine_other_module_type(name: String) ?u32!BodyError {
+    var found: ?u32 = null
+    for k, prefix in c.input.modules.prefixes {
+        let m = u32(k)
+        if (
+            c.input.modules.std_only(m)
+            || c.input.modules.of_file(c.src) == m
+            || !c.engine_lookup_can_import(m)
+        ) {
+            continue
+        }
+        if prefix.len() != 0 && prefix.len() + 2 + name.len() > 256 {
+            continue
+        }
+        let key: String
+        if prefix.len() == 0 {
+            key = name.clone()
+        } else {
+            key = "${prefix}::${name}"
+        }
+        let i: ?u32 = try c.input.type_names.engine_slot(c.input.types.installed(), key)
+        if i == null {
+            continue
+        }
+        if c.input.types->demand(i) == null {
+            return BodyError.PrefixDamage
+        }
+        let info: TypeRow = c.input.types.row(i)
+        if !info.public || (info.in_test_file && !c.input.scope.is_test_file) {
+            continue
+        }
+        if c.engine_imported(m) {
+            return m
+        }
+        if found == null {
+            found = m
+        }
+    }
+    return found
 }
 
 // zig: written_types.zig:unknownType
@@ -396,34 +440,121 @@ pub fn (c: mut Engine)->engine_unknown_type(
 }
 
 // zig: written_types.zig:structExample
-pub fn (c: mut Engine)->engine_struct_example(_: String, _: usize) String!BodyError {
-    return c->unported("zig:written_types.zig:structExample")
+pub fn engine_struct_example(name: String, arity: usize) String {
+    if arity == 0 {
+        return "struct ${name} { … }"
+    }
+    if arity == 1 {
+        return "struct ${name}<T> { … }"
+    }
+    var params = ""
+    for k in 0..<arity {
+        if k == 26 {
+            break
+        }
+        if k > 0 {
+            params->append(", ")
+        }
+        params->push('A' + u8(k))
+    }
+    return "struct ${name}<${params}> { … }"
 }
 
 // zig: written_types.zig:typeArity
-pub fn (c: mut Engine)->engine_type_arity(_: String) usize!BodyError {
-    return c->unported("zig:written_types.zig:typeArity")
+pub fn engine_type_arity(text: String) usize {
+    let open: ?usize = text.index_of("<")
+    if open == null {
+        return 0
+    }
+    var depth: usize = 0
+    var commas: usize = 0
+    for ch in text[open..].bytes() {
+        match ch {
+            '<', '(', '[' => depth += 1
+            '>', ')', ']' => {
+                if depth != 0 {
+                    depth -= 1
+                }
+            }
+            ',' => {
+                if depth == 1 {
+                    commas += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    return commas + 1
 }
 
 // zig: written_types.zig:typeHabit
-pub fn (c: mut Engine)->engine_type_habit(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: ast::Name,
-    _: bool,
-) bool!BodyError {
-    return c->unported("zig:written_types.zig:typeHabit")
+fn (c: mut Engine)->engine_type_habit(at: u32, name: String, std_imported: bool) bool!BodyError {
+    if engine_is_three_bytes(name) {
+        let fix: String
+        if name == "i24" {
+            fix = "use `i32` to hold the number; for a big-endian field, check the signed 24-bit range and use the last three bytes of `i32.to_big_endian(n)`"
+        } else {
+            fix = "use `u32` to hold the number; for a big-endian field, check that it fits in 24 bits and use the last three bytes of `u32.to_big_endian(n)`"
+        }
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "unknown-type",
+            "there is no three-byte number type",
+            own fix,
+        )
+        return true
+    }
+    let kind: ?EngineTlsHabit = engine_tls_habit_of_bare(name)
+    if kind != null {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "unknown-type",
+            kind.engine_tls_habit_message(name),
+            kind.engine_tls_habit_fix(),
+        )
+        return true
+    }
+    let fix: ?TypeFix = try c->engine_find_type(TypeSite.Bare, name)
+    if fix == null {
+        return false
+    }
+    c->engine_report_type_habit(at, name, fix, std_imported)
+    return true
 }
 
 // zig: written_types.zig:reportTypeHabit
-pub fn (c: mut Engine)->engine_report_type_habit(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: ast::Name,
-    _: TypeFix,
-    _: bool,
-) !BodyError {
-    return c->unported("zig:written_types.zig:reportTypeHabit")
+fn (c: mut Engine)->engine_report_type_habit(
+    at: u32,
+    name: String,
+    fix: TypeFix,
+    std_imported: bool,
+) {
+    let message: String
+    let why: ?String = fix.why
+    if why == null {
+        message = "there is no type `${name}`"
+    } else if fix.in_module {
+        message = "there is no type `${name}` in this module: ${why}"
+    } else {
+        message = "there is no type `${name}`: ${why}"
+    }
+    let replace: ?String = fix.replace
+    if replace != null && (!fix.needs_std || std_imported) {
+        c->engine_report_name(at, name, "unknown-type", own message, replace)
+        return
+    }
+    report(
+        mut c.diags,
+        c.src,
+        at,
+        "unknown-type",
+        own message,
+        fix.engine_type_fix_words(std_imported),
+    )
 }
 
 // zig: written_types.zig:writeNames

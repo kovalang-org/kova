@@ -4,6 +4,7 @@ import std
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::host
+import kova_selfhost::diag
 
 enum EngineNameDiagnostics implements std::Equality {
     All,
@@ -1144,12 +1145,23 @@ pub fn (c: Engine).engine_types_iface(t: checked::Type) ?u32 {
 }
 
 // zig: types.zig:firstUnbound
-pub fn (c: mut Engine)->engine_first_unbound(
-    _: checked::Run<checked::Type>,
-    _: checked::Run<?checked::Type>,
-    _: checked::Type,
-) ?checked::Type!BodyError {
-    return c->unported("zig:types.zig:firstUnbound")
+fn (c: Engine).engine_first_unbound(
+    params: checked::Run<checked::Type>,
+    bound: checked::Run<?checked::Type>,
+    t: checked::Type,
+) ?checked::Type {
+    for k, p in c.out.type_run(params) {
+        let b: ?checked::Type = c.rows.bounds.rows[usize(bound.start) + k]
+        if b == null && c.engine_mentions(t, p) {
+            return p
+        }
+    }
+    return null
+}
+
+struct EnginePointerCall {
+    name: String,
+    gives: checked::Type,
 }
 
 struct EnginePointerArgText {
@@ -1158,11 +1170,53 @@ struct EnginePointerArgText {
 }
 
 // zig: types.zig:pointerArgText
-pub fn (c: mut Engine)->engine_pointer_arg_text(
-    _: EnginePointerInstance,
-    _: String,
-) EnginePointerArgText!BodyError {
-    return c->unported("zig:types.zig:pointerArgText")
+fn (c: Engine).engine_pointer_arg_text(
+    decl: u32,
+    param: checked::Type,
+    arg: checked::Type,
+    call: ?EnginePointerCall,
+) EnginePointerArgText {
+    let d: TypeRow = c.input.types.row(decl)
+    let d_name: String = c.spelled_in(d)
+    let a: String = c.type_name_in(arg)
+    let p: String = c.type_name_in(param)
+    let k: ?u32 = arg.base().named_index()
+    if k == null {
+        panic("a pointer argument has a named base")
+    }
+    let info: TypeRow = c.input.types.row(k)
+    let bare: bool = info.pointer && info.generic != k
+    let lead: String
+    if call != null {
+        let what: String
+        if bare {
+            what = "is a raw pointer, `${a}`"
+        } else {
+            what = "`${a}`, holds a raw pointer"
+        }
+        lead = "`${call.name}` gives ${diag::an(c.type_name_in(call.gives))}, whose `${p}` ${what}"
+    } else if bare {
+        lead = "`${a}` is a raw pointer, given for `${p}` of `${d_name}`, a generic type of this package"
+    } else {
+        lead = "`${a}` holds a raw pointer, and is given for `${p}` of `${d_name}`, a generic type of this package"
+    }
+    let message = "${lead}: `${d_name}`'s functions are checked once, for any `${p}`, so none of them knows the pointer is a handle's, used where it lies, and a view or a `.clone()` of a `${p}` copies it out"
+    let opt: String
+    if arg.is_optional() {
+        opt = "?"
+    } else {
+        opt = ""
+    }
+    let fix: String
+    if bare && info.args[0] == checked::VOID {
+        fix = "write the pointer in the type of `${d_name}`'s field, `${opt}AnyPtr`, where its functions see one; or declare a struct of your own with ${diag::an(a)} field"
+    } else if bare && d.args.len() == 1 {
+        let to: String = c.type_name_in(info.args[0])
+        fix = "write the pointer in the type of `${d_name}`'s field, `${opt}Ptr<${p}>`, where its functions see one, and give `${d_name}` what it points to, `${d_name}<${to}>`; or declare a struct of your own with ${diag::an(a)} field"
+    } else {
+        fix = "write the pointer in the type of `${d_name}`'s field, as `Ptr<${p}>`, where its functions see one; or declare a struct of your own with ${diag::an(a)} field"
+    }
+    return EnginePointerArgText{ message: own message, fix: own fix }
 }
 
 // zig: types.zig:walkIface

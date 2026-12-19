@@ -160,3 +160,56 @@ test "a task can keep a deep projection only as long as its base" {
     c.rows.locals.rows[1].writable_in = 0
     testing::expect(try c->engine_kept_for_task(x, 0))
 }
+
+test "unknown names prefer a unique locked field, then the last loop counter" {
+    var c: Engine = trial_engine()
+    let x: checked::Text = c.out->intern("x")
+    let place: checked::Text = c.out->intern("state.x")
+    c.rows.locks->push(
+        EngineLock{ path: EnginePath{ .. }, at: 0, data: place, mutable: false, field: x },
+    )
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: diag::Spelling.span(0, 1),
+            type: checked::ERR,
+            start: 0,
+            line: 7,
+            in_header: true,
+            ..
+        },
+    )
+    let before: EngineSnapshot = c->snapshot()
+    try c->engine_unknown_name(0, "x", "var")
+    testing::expect(
+        c.diags.items[0].fix
+        == "to change the data, write `lock mut state.x` and use `state.x` in its block",
+    )
+    try c->rollback(before)
+    let other: checked::Text = c.out->intern("other.x")
+    c.rows.locks->push(
+        EngineLock{ path: EnginePath{ .. }, at: 0, data: other, mutable: true, field: x },
+    )
+    try c->engine_unknown_name(0, "x", "let")
+    testing::expect(
+        c.diags.items.len() == 1
+        && c.diags.items[0].message
+            == "`x` is the counter of the loop on line 7, and is not visible after the loop",
+    )
+}
+
+test "a failed declaration suppresses its use and builtin paths name the bare type" {
+    var c: Engine = trial_engine()
+    c.input.modules.erred->add("x")
+    try c->engine_unknown_name(0, "x", "let")
+    testing::expect(c.diags.items.len() == 0)
+    c.input.modules.by_path->put("std", 0)
+    c.input.modules.prefixes->push("std")
+    try c->engine_unknown_name(0, "std::List<u8>", "let")
+    testing::expect(
+        c.diags.items[0].name == "builtin-path" && c.diags.items[0].fix == "write `List`",
+    )
+    testing::expect(engine_type_arity("Point") == 0)
+    let arity: usize = engine_type_arity("Pair<u32, Map<u8, fn(u8, u8) u8>>")
+    testing::expect(engine_struct_example("Pair", arity) == "struct Pair<A, B> { … }")
+}
