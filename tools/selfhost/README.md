@@ -1,5 +1,7 @@
 # Compiler comparison
 
+For the default native compiler, local install and reference recovery, see [Development compiler](../gate/README.md#development-compiler). Comparison commands below still take explicit reference and candidate paths.
+
 ## Compare against a saved main capture
 
 Build the candidate install in the same Zig mode as the baseline. By default the baseline uses ReleaseFast, and the comparison covers case actions and scoreboard outputs with and without installed std sidecars. The oracle queues the builds and sweeps itself on a shared host; do not wrap the command in `heavy.sh`.

@@ -5,6 +5,25 @@ import kova_selfhost::diag
 import kova_selfhost::parser
 import kova_selfhost::ast
 
+// These standalone call inputs use consecutive slots after main.
+fn (c: mut Engine)->call_table() {
+    c.input->replay_sources(
+        List<Unit>.from([Unit{ src: c.src.clone(), file: c.file.clone(), .. }]),
+        1,
+    )
+    let callees: Map<String, Callee> = c.input.callees.clone()
+    for i in 0..<callees.len() {
+        for e in callees.entries() {
+            if e.value.slot == u32(i + 1) {
+                c.input->replay_signature(
+                    e.value.clone(),
+                    ReplaySignature{ name: e.key.clone(), at: 0, .. },
+                )
+            }
+        }
+    }
+}
+
 fn call_param(t: checked::Type, writable: bool) ParamType {
     return ParamType{ name: "x", type: t, writable: writable, owned: false, start: 0 }
 }
@@ -17,6 +36,7 @@ fn (c: mut Engine)->last_statement(text: own String, io: std::Io) checked::Stmt!
         panic("failed to parse call")
     }
     c.file = own parsed
+    c->call_table()
     var w = BodyWorkspace.new()
     let result: BodyOutcome = try w->check_deferred(
         mut c.out,
@@ -165,5 +185,41 @@ test "iterator resolution does not depend on exported call facts" (io: std::Io) 
             }
             _ => panic("expected an iterator loop")
         }
+    }
+}
+
+// After the ordinary argument checks, String.append writes an interpolation
+// straight into the receiver instead of passing a temporary String.
+fn append_interpolation(
+    out: mut checked::Bodies,
+    callee: ?Callee,
+    args: checked::ExprRun,
+) ?checked::Stmt {
+    // zig: calls.zig:methodCall
+    if (
+        callee == null
+        || !callee.on_value
+        || !callee.access.src.in_std()
+        || callee.short != "append"
+    ) {
+        return null
+    }
+    let actuals: []checked::ExprId = out.item_run(args)
+    if actuals.len() != 2 || out.expr(actuals[0]).type != checked::STRING {
+        return null
+    }
+    let arg: checked::ExprKind = out.expr(actuals[1]).kind
+    match arg {
+        checked::ExprKind.Interp => {
+            let text: checked::ExprId = out->add_expr(
+                checked::Expr{
+                    type: checked::VOID,
+                    kind: checked::ExprKind.Interp{ out: actuals[0], pieces: arg.pieces },
+                    ..
+                },
+            )
+            return checked::Stmt.Eval{ value: text }
+        }
+        _ => return null
     }
 }

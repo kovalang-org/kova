@@ -175,7 +175,7 @@ fn register_operators(
                     checker::DeclaredOperator{
                         op: op,
                         name: sig.name.clone(),
-                        callee: recorded_callee(prefix_functions + u32(at), sig),
+                        callee: sig.callee(prefix_functions + u32(at)),
                         scope: own built,
                         return_alias: alias,
                         compound_return_alias: alias == null && compound_alias,
@@ -348,9 +348,9 @@ fn one(
                     reach_refused = c_checking::publication_gap(sig, fn_name)
                 }
                 if !plain && sig.owner != null {
-                    attached->push(recorded_callee(prefix_functions + u32(at), sig))
+                    attached->push(sig.callee(prefix_functions + u32(at)))
                 } else if plain && sig.operator == null {
-                    callees->put(fn_name.clone(), recorded_callee(prefix_functions + u32(at), sig))
+                    callees->put(fn_name.clone(), sig.callee(prefix_functions + u32(at)))
                 }
                 if sig.pair != null {
                     let twin: ?usize = signature_at(decls, file_index, d.value.name.start, true)
@@ -358,35 +358,12 @@ fn one(
                         panic("a pair with no writable signature")
                     }
                     jobs->push(BodyJob{ decl: i, signature: twin })
-                    attached->push(
-                        recorded_callee(prefix_functions + u32(twin), decls.signatures[twin]),
-                    )
+                    attached->push(decls.signatures[twin].callee(prefix_functions + u32(twin)))
                 }
             }
             ast::Decl.Test => jobs->push(BodyJob{ decl: i, signature: null })
             _ => {}
         }
-    }
-    // Interface slots and the symbolic signatures they grant type parameters
-    // are already collected in the declaration input.
-    let package_types: u32 = table.frozen_len()
-    for at, sig in decls.signatures {
-        let owner: ?u32 = sig.owner
-        if owner == null || owner < package_types {
-            continue
-        }
-        let kind: ?checker::SignatureKind = checker::SignatureKind.of_tag(sig.kind)
-        if kind == null || kind == checker::SignatureKind.Declared {
-            continue
-        }
-        var callee: checker::Callee = recorded_callee(prefix_functions + u32(at), sig)
-        if kind == checker::SignatureKind.Required && sig.in_file && sig.file == file_index {
-            let decl: ?ast::Fn = checker::declared_fn(file, sig.name_start)
-            if decl != null {
-                callee.required_header = ast::FnHeader.of(decl, src).render(src)
-            }
-        }
-        attached->push(own callee)
     }
     // Whether each record of the file gives each interface of the file it
     // implements its functions, after declaration collection and before
@@ -511,7 +488,39 @@ fn one(
     for row in decls.scopes {
         source_modules->push(row.module.clone())
     }
+    let package_types: u32 = table.frozen_len()
     var input = checker::BodyInput.new(own table)
+    units[usize(file_index)] = checker::Unit{ src: src.clone(), file: file.clone(), .. }
+    input->replay_sources(own units, prefix_functions)
+    for at, sig in decls.signatures {
+        var callee: checker::Callee = sig.callee(prefix_functions + u32(at))
+        let owner: ?u32 = sig.owner
+        if (
+            owner != null
+            && owner >= package_types
+            && callee.kind != checker::SignatureKind.Declared
+        ) {
+            if (
+                callee.kind == checker::SignatureKind.Required
+                && sig.in_file
+                && sig.file == file_index
+            ) {
+                let decl: ?ast::Fn = checker::declared_fn(file, sig.name_start)
+                if decl != null {
+                    callee.required_header = ast::FnHeader.of(decl, src).render(src)
+                }
+            }
+            attached->push(callee.clone())
+        }
+        var fixed: ?String = conformed.fixed_by[at].clone()
+        if sig.drops {
+            fixed = "std::Cleanup"
+        } else if sig.operator != null && sig.params.len() > 0 {
+            fixed = input.types.comparison_interface(sig.operator, sig.params[0].type)
+        }
+        input->replay_signature(own callee, sig.replay(own fixed))
+    }
+    input.source_ref = checker::SourceRef.File{ index: file_index }
     input.value_fns = own value_fns
     input.functions = own functions
     input.callees = own callees
@@ -556,7 +565,6 @@ fn one(
     var erred: bool = constants_erred
     var published: u32 = 0
     var skipped: u32 = 0
-    var deepest: usize = 0
     var twin_errors = List<diag::Diagnostic>.new()
     var test_bodies = List<checked::BodyId>.new()
     var test_ordinal: u32 = 0
@@ -767,10 +775,6 @@ fn one(
                 }
             }
         }
-        let peaks: [4]usize = workspace.peak_resume_rows()
-        if peaks[0] > deepest {
-            deepest = peaks[0]
-        }
         checked_fns->push(
             common::Checked{
                 name: own name,
@@ -788,7 +792,7 @@ fn one(
                 body_open: body_open,
                 operator: sig.operator,
                 fate: own fate,
-                peaks: peaks,
+                seal_peak: workspace.peak_seal_rows(),
                 ..
             },
         )
@@ -812,7 +816,7 @@ fn one(
         erred = true
     }
     try stdout::print(
-        "${dir} check ${check}: ${published} bodies published, ${skipped} skipped (${common::skip_reasons(checked_fns)}), deepest check stack ${deepest}\n",
+        "${dir} check ${check}: ${published} bodies published, ${skipped} skipped (${common::skip_reasons(checked_fns)})\n",
         io,
     )
     var unused_refused: ?String = reach_refused.clone()
@@ -1491,46 +1495,6 @@ fn witness_inputs(
 struct BodyJob {
     decl: usize,
     signature: ?usize,
-}
-
-fn recorded_callee(slot: u32, sig: seam::SignatureRow) checker::Callee {
-    var types = checker::SignatureTypes{ ret: sig.result, .. }
-    for param in sig.params {
-        types.params->push(
-            checker::ParamType{
-                name: param.name.clone(),
-                type: param.type,
-                writable: param.writable,
-                owned: param.owned,
-                start: param.start ?? 0,
-            },
-        )
-    }
-    let source: checker::SourceRef
-    if sig.in_file {
-        source = checker::SourceRef.File{ index: sig.file }
-    } else {
-        source = checker::SourceRef.Object{ index: sig.file }
-    }
-    return checker::Callee{
-        slot: slot,
-        types: own types,
-        type_params: sig.type_params.clone(),
-        short: sig.short.clone(),
-        owner: sig.owner,
-        on_value: sig.on_value,
-        iterator_: sig.iterator_,
-        view: sig.view,
-        place: checked::RESULT_PLACES[usize(sig.place)],
-        twin: sig.twin,
-        kind: checker::SignatureKind.of_tag(sig.kind) ?? checker::SignatureKind.Declared,
-        access: checker::MemberAccess{
-            src: source,
-            public: sig.public || sig.kind != 0,
-            in_test_file: sig.in_test_file,
-        },
-        ..
-    }
 }
 
 // The position of the recorded signature declared at `name_at`.

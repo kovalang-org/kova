@@ -533,9 +533,11 @@ def main():
         paths = [p for p in paths if p.relative_to(oracle.CASES).as_posix() in selected]
         if len(paths) != len(selected):
             parser.error('selection names a case that does not exist')
-    # Crash coverage includes every case, not just the ratcheted actions.
+    # The cap stops ad hoc sweeps from holding a shared worker for minutes. The ratchet is the
+    # fixed gate of `tools/test.py fast`: its selection is checked in, and its crash coverage is
+    # every case by design, so it is never capped.
     count = len(health_paths if health_paths is not None else paths)
-    if count > 300 and os.environ.get('KOVA_SELFHOST_SWEEP') != 'train':
+    if count > 300 and not args.ratchet and os.environ.get('KOVA_SELFHOST_SWEEP') != 'train':
         parser.error(f'{count} cases exceed the limit of 300; narrow the selection with --filter or --cases')
     if not (paths or health_paths) or any(len(group) != len({p.name for p in group}) for group in (paths, health_paths or [])):
         parser.error('select at least one case; case names must be unique')

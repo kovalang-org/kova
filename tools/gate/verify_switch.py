@@ -120,6 +120,39 @@ def actions(rows):
     return result
 
 
+def paired_actions(before):
+    recursive = before / 'recursive'
+    require(not (recursive / 'single-engine').exists(), 'need independent checker observations')
+    modes = [mode for mode in ('frame', 'default') if (recursive / f'paired-{mode}').is_file()]
+    require(len(modes) == 1, 'expected one paired checker receipt')
+    mode, = modes
+    stamp = (recursive / f'paired-{mode}').read_text().splitlines()
+    require(len(stamp) == 7 and all(re.fullmatch('[0-9a-f]{40}', s) for s in stamp[:3]),
+            'invalid paired checker receipt')
+    tip, tree, checked = stamp[:3]
+
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=ROOT, text=True).strip()
+
+    require(git('rev-parse', tip + '^{tree}') == tree, 'paired source tree mismatch')
+    source = git('show', tip + ':compiler/src/checker/check_package.kova')
+    selector = '!= "frame"' if mode == 'frame' else '== "recursive"'
+    require(f'env::get("KOVA_SELFHOST_CHECKER", io) {selector}' in source, 'not the dual checker source')
+    print('paired source:', tip, 'tree:', tree, 'checked as:', checked)
+    paths = git('ls-tree', '-r', '--name-only', tip, 'tests/cases').splitlines()
+    cases = {'/'.join(p.parts[2:4]) for p in map(Path, paths) if len(p.parts) == 5 and p.name == 'expected.txt'}
+    tables = ('commands.tsv', 'cases.tsv')
+    require(all(not (before / name).samefile(recursive / name) for name in tables), 'reused checker rows')
+    expected = [f'{label} {name} {digest(root / name)}'
+                for label, root in [(mode, before), ('recursive', recursive)] for name in tables]
+    require(expected == stamp[3:], 'paired row digests disagree')
+    old, new = actions(before), actions(recursive)
+    for rows in (old, new):
+        for unit in ('action', 'evidence'):
+            require({k[1] for k in rows if k[0] == unit} == cases, f'incomplete paired {unit} inventory')
+    return old, new
+
+
 def train(rows, before):
     current = actions(rows)
     with (rows / 'verdicts.tsv').open(newline='') as f:
@@ -129,7 +162,7 @@ def train(rows, before):
     require({k[1] for k in current if k[0] == 'action'} == inventory, 'incomplete case inventory')
     failures = [k for k, v in current.items() if k[0] == 'action' and v in ('differs', 'unported')]
     require(not failures, f'{len(failures)} ordinary failures: {failures[:5]}')
-    old, new = actions(before), actions(before / 'recursive')
+    old, new = paired_actions(before)
     gaps = [k for k, v in old.items() if v == 'equal' and new.get(k) != 'equal']
     require(not gaps and 'differs' not in new.values(), f'engine: lost keys {gaps[:5]} or recursive differs')
 
@@ -186,9 +219,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('sha')
     p.add_argument('--published', type=Path, help='published comparison store, keyed by 12 hex digits')
-    p.add_argument('--before', type=Path, help='complete pre-dispatch comparison directory with recursive/ sibling results')
+    p.add_argument('--before', type=Path, help='paired checker rows with a default or frame receipt')
     p.add_argument('--out', type=Path, help='new directory outside the checkout')
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--bootstrap-only', action='store_true', help='build a local development install, not evidence')
     mode.add_argument('--plan', action='store_true')
     mode.add_argument('--rows-only', action='store_true')
     mode.add_argument('--defaults', type=Path, metavar='FAST_LOG', help='check default fast and main receipts only')
@@ -206,7 +240,6 @@ def main():
     if a.defaults:
         defaults(sha, a.defaults)
         return
-    require(a.published and a.before, 'need --published and --before')
     require(platform.system() == 'Linux' and platform.machine() == 'x86_64', 'needs x86-64 Linux')
 
     def clean():
@@ -216,6 +249,16 @@ def main():
         require(not any(b'/kova-out/' not in p for p in ignored.splitlines()), 'ignored compiler inputs')
 
     clean()
+    if a.bootstrap_only:
+        require(a.out and not a.out.resolve().is_relative_to(ROOT), 'need new --out outside checkout')
+        out = a.out.resolve()
+        binary, env = bootstrap(ROOT, out, sha)
+        clean()
+        env['KOVA'] = str(binary)
+        (out / 'env.sh').write_text(''.join(f'export {k}={shlex.quote(v)}\n' for k, v in env.items()))
+        print('Development install only; no parity or suite verdict.')
+        return
+    require(a.published and a.before, 'need --published and --before')
     rows = a.published.resolve() / sha[:12] / 'rows'
     require(not rows.parent.is_symlink(), 'need published SHA directory, not a link')
     for path in (ROOT / 'compiler').rglob('*.kova'):

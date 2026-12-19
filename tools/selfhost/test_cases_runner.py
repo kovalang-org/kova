@@ -319,6 +319,28 @@ class CasesRunner(unittest.TestCase):
                 with patch('sys.stderr'), self.assertRaises(SystemExit):
                     main()
 
+    def test_case_cap_spares_the_fast_ratchet_and_its_full_crash_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(301):
+                (root / f'subject/case_{i:03}').mkdir(parents=True)
+            listing = root / 'cases.txt'
+            listing.write_text(''.join(f'subject/case_{i:03}\n' for i in range(301)))
+            common = ['cases_runner.py', str(listing), str(listing), '--delegated']
+            env = {k: v for k, v in os.environ.items() if k != 'KOVA_SELFHOST_SWEEP'}
+            with patch('cases_runner.oracle.CASES', root), patch.dict('os.environ', env, clear=True), patch(
+                    'cases_runner.command_ratchet', return_value={('subject/case_000', 'check', 'default')}), patch(
+                    'cases_runner.sweep', return_value=([], [], 0)) as observe:
+                # An ad hoc selection over the cap still needs the train.
+                with patch('sys.argv', [*common, '--cases', str(listing), '--output', str(root / 's.md')]), \
+                        patch('sys.stderr'), self.assertRaises(SystemExit):
+                    main()
+                observe.assert_not_called()
+                # The fast lane's ratchet keeps crash coverage over every case, outside the train too.
+                with patch('sys.argv', [*common, '--candidate-commands=check', '--ratchet', '--no-crash']):
+                    main()
+                self.assertEqual(len(observe.call_args.args[2]), 301)
+
     def test_reference_cache_reuses_the_trace_but_always_runs_the_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

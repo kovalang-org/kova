@@ -98,6 +98,22 @@ fn Constants.of(file: ast::File, src: diag::Source, _: mut BodyInput) Constants 
     return out
 }
 
+// A recorded declaration supplies type rows but not the spelling overlay
+// that inferred locals read at a parameter or return site.
+fn (input: mut BodyInput)->replay_alias(src: diag::Source, written: ast::Name, at: u32) {
+    let text: String = written.text(src)
+    let alias: ?u32!BodyError = input.written_alias(src, text)
+    if alias.error != null {
+        panic("invalid recorded type name")
+    }
+    if alias != null {
+        input.types->put_declaration_spelling(
+            EngineTypeSite{ src: input.source_ref, start: at },
+            EngineAliasSpelling{ text: text.clone(), declaration: alias, .. },
+        )
+    }
+}
+
 // Work out every constant of `file`, in declaration order, reporting each
 // error of their values. The constants stay with the workspace for the
 // file's bodies; `input` is what the file's bodies read, of which a
@@ -110,65 +126,29 @@ pub fn (w: mut BodyWorkspace)->check_constants(
     input: mut BodyInput,
     diags: mut diag::DiagnosticList,
 ) List<String> {
-    w.constants = Constants.of(file, src, mut input)
-    // A standalone body reads the frame checker's constants, including the
-    // source location of an empty container rather than a concrete call slot.
-    for row in mut w.constants.rows {
-        input->frame_constant_type(src, file.arena, mut row)
-    }
-    w.functions = input.functions.clone()
-    let mark: checked::BodyMark = out->mark()
-    w.file = out->intern(src.name)
-    w.in_constant = true
-    for k in 0..<w.constants.rows.len() {
-        if w.constants.rows[k].state != ConstState.Unchecked {
-            continue
-        }
-        w->reset()
-        w.constants.started->clear()
-        let first: usize = diags.items.len()
-        let checked: !BodyError = w->frame_constant(
-            mut out,
-            src,
-            file.arena,
-            mut input,
-            u32(k),
-            mut diags,
-        )
-        if checked.error != null {
-            // What the nest reported goes with it, and every constant it
-            // started is outside the slice.
-            w.frames->cut(0)
-            diags.items->keep_first(first)
-            for j in w.constants.started {
-                w.constants.rows[usize(j)].state = ConstState.Refused
-                w.constants.rows[usize(j)].why = w.refused.clone()
+    if input.alias_targets.len() != 0 {
+        for d in file.decls {
+            match d {
+                ast::Decl.Func => {
+                    for p in d.value.params {
+                        input->replay_alias(src, p.type_name, p.name.start)
+                    }
+                    if d.value.ret != null {
+                        input->replay_alias(src, d.value.ret, d.value.ret.start)
+                    }
+                }
+                _ => {}
             }
-            w.constants.stack->clear()
         }
     }
-    w.in_constant = false
-    w.functions = Map<String, u32>.new()
-    out->rollback(mark)
-    var refused = List<String>.new()
-    for row in w.constants.rows {
-        if row.state == ConstState.Refused {
-            refused->push("${src.spelling(row.name.spelling)}: ${row.why}")
-        }
+    var engine: Engine = w.borrow_engine(mut out, mut input, mut diags)
+    let indexed: !RowError = engine->index_methods()
+    engine->restore_body(mut out, mut input, mut diags)
+    if indexed.error != null {
+        panic("invalid recorded method table")
     }
-    return refused
-}
-
-fn (w: mut BodyWorkspace)->frame_constant(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    arena: ast::Arena,
-    input: mut BodyInput,
-    k: u32,
-    diags: mut diag::DiagnosticList,
-) !BodyError {
-    try w->begin_constant(src, arena, input, k, mut diags)
-    try w->constant_frames(mut out, src, arena, mut input, mut diags)
+    w.constants = Constants.of(file, src, mut input)
+    return w->check_prepared_constants(mut out, src, file, mut input, mut diags, true)
 }
 
 fn (w: mut BodyWorkspace)->check_prepared_constants(
@@ -177,6 +157,7 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
     file: ast::File,
     input: mut BodyInput,
     diags: mut diag::DiagnosticList,
+    standalone: bool,
 ) List<String> {
     let mark: checked::BodyMark = out->mark()
     let saved: PackageConsts = mem::replace(mut input.consts, PackageConsts{ .. })
@@ -212,8 +193,12 @@ fn (w: mut BodyWorkspace)->check_prepared_constants(
             refused->push(c.refused.clone())
         }
     }
-    w.constants = own c.input.consts.values
-    c.input.consts = own saved
+    // Standalone bodies read this file's table. A package instead collects
+    // all folded files before constructing its combined table.
+    if !standalone {
+        w.constants = own c.input.consts.values
+        c.input.consts = own saved
+    }
     input.* = own c.input
     out.* = own c.out
     out->rollback(mark)
@@ -396,218 +381,6 @@ fn (c: mut Engine)->prepare_const_read(e: ast::ExprRef, slot: u32) !BodyError {
     }
 }
 
-// Start constant `k`: the forms its value is written in, then its check
-// against its type, on new frames. A value written in another form has
-// its error and the constant is worked out at once, with an error.
-fn (w: mut BodyWorkspace)->begin_constant(
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    k: u32,
-    diags: mut diag::DiagnosticList,
-) !BodyError {
-    if w.constants.rows[usize(k)].state == ConstState.Refused {
-        return
-    }
-    let written: ast::ExprRef = w.constants.rows[usize(k)].written
-    let t: checked::Type = w.constants.rows[usize(k)].type
-    w.constants.rows[usize(k)].state = ConstState.Checking
-    w.constants.stack->push(k)
-    w.constants.started->push(k)
-    if input.types.scalar_list(t) {
-        try w->check_list_constant(src, arena, input.types, k, written, t, mut diags)
-        return
-    }
-    if !try w->const_form(src, arena, input, written, t, mut diags) {
-        w->end_with(k, checked::ERR, checked::Int128{ .. })
-        return
-    }
-    w.frames->push(CheckFrame.ConstEnd{ k: k, errors: diags.items.len() })
-    w->push_constant_expr(arena, input, written, t)
-}
-
-fn (w: mut BodyWorkspace)->push_constant_expr(
-    arena: ast::Arena,
-    input: BodyInput,
-    written: ast::ExprRef,
-    t: checked::Type,
-) {
-    let literal: ast::ExprRef = written.strip_parens(arena)
-    if input.types.array_item(t) != null && is_array_lit(arena, literal) {
-        w.frames->push(
-            CheckFrame.RunLiteral{
-                node: literal,
-                want: ArrayRunWant.Array{ type: t },
-                borrowed: false,
-            },
-        )
-        return
-    }
-    w.frames->push(CheckFrame.Expr{ node: written, hint: t, cond: false })
-}
-
-// Fold the standard empty constructor without inventing a concrete call
-// slot. Other constructor calls may need ordinary generic call checking.
-fn (w: mut BodyWorkspace)->check_list_constant(
-    src: diag::Source,
-    arena: ast::Arena,
-    types: TypeStore,
-    k: u32,
-    written: ast::ExprRef,
-    t: checked::Type,
-    diags: mut diag::DiagnosticList,
-) !BodyError {
-    let call: ast::Expr = arena.expr(written.strip_parens(arena))
-    let name: String = types.type_name(t)
-    w.refused = "a scalar `List` constant other than its empty standard constructor"
-    match call.kind {
-        ast::ExprKind.MethodCall => {
-            if call.kind.arrow || call.kind.type_args != null {
-                return BodyError.OutsideSlice
-            }
-            let receiver: ast::Expr = arena.expr(call.kind.object.strip_parens(arena))
-            match receiver.kind {
-                ast::ExprKind.Name => {
-                    if src.spelling(receiver.kind.text) != name {
-                        return BodyError.OutsideSlice
-                    }
-                }
-                _ => return BodyError.OutsideSlice
-            }
-            let member: String = call.kind.name.text(src)
-            let args: []ast::ExprRef = arena.operands.get(call.kind.args)
-            if member == "new" && args.len() == 0 {
-                w.constants.rows[usize(k)].empty_at = call.start
-                w->end_with(k, t, checked::Int128{ .. })
-                return
-            }
-            if member == "from" && args.len() == 1 {
-                let arg: ast::ExprKind = arena.expr(args[0].strip_parens(arena)).kind
-                match arg {
-                    ast::ExprKind.ArrayLit => {
-                        if arg.items.count == 0 {
-                            return BodyError.OutsideSlice
-                        }
-                    }
-                    _ => return BodyError.OutsideSlice
-                }
-                let row: Constant = w.constants.rows[usize(k)]
-                let local: String = ast::to_snake_case(row.name.text(src))
-                let annotation: ?ast::Name = row.annotation
-                let shown: String
-                if annotation == null {
-                    shown = name.clone()
-                } else {
-                    shown = annotation.text(src).clone()
-                }
-                diags->add(
-                    src,
-                    arena.expr(written).start,
-                    "constant-value",
-                    "a constant `List`, `Map` or `Set` is an empty one, `${shown}.new()`, which allocates nothing, and `${expr_text(src, arena, written)}` is not",
-                    "make it once, as `let ${local}: ${shown} = …` in `main` or in a constructor, and pass `${local}` to what needs it",
-                )
-                w->end_with(k, checked::ERR, checked::Int128{ .. })
-                return
-            }
-        }
-        _ => {}
-    }
-    return BodyError.OutsideSlice
-}
-
-// Constant `k` is worked out: `type` is `ERR` after an error.
-fn (w: mut BodyWorkspace)->end_with(k: u32, type: checked::Type, value: checked::Int128) {
-    w.constants.rows[usize(k)].type = type
-    w.constants.rows[usize(k)].value = value
-    w.constants.rows[usize(k)].state = ConstState.Checked
-    w.constants.stack->pop()
-}
-
-// Constant `k`'s value `v` is checked, and was checked from `errors`
-// diagnostics on: work it out, each step's error reported.
-fn (w: mut BodyWorkspace)->end_constant(
-    out: checked::Bodies,
-    src: diag::Source,
-    arena: ast::Arena,
-    k: u32,
-    errors: usize,
-    v: checked::ExprId,
-    diags: mut diag::DiagnosticList,
-) !BodyError {
-    let declared: checked::Type = w.constants.rows[usize(k)].type
-    let written: ast::ExprRef = w.constants.rows[usize(k)].written
-    let t: checked::Type = out.expr(v).type
-    if t == checked::ERR || diags.items.len() != errors {
-        w->end_with(k, checked::ERR, checked::Int128{ .. })
-        return
-    }
-    if t != declared {
-        w.refused = "a constant whose value is of another type"
-        return BodyError.OutsideSlice
-    }
-    let before: usize = diags.items.len()
-    let kind: checked::ExprKind = out.expr(v).kind
-    if declared == checked::STRING && w->finish_text_constant(out, k, kind) {
-        return
-    }
-    match kind {
-        checked::ExprKind.StructLit, checked::ExprKind.ArrayLit, checked::ExprKind.Variant => {
-            let root: ?u32 = try w->fold_part(out, src, v, mut diags)
-            if root != null {
-                w.constants.rows[usize(k)].folded = root
-                w->end_with(k, declared, checked::Int128{ .. })
-                return
-            }
-        }
-        _ => {
-            let value: ?checked::Int128 = w->fold_scalar(out, src, v, mut diags)
-            if value != null {
-                w->end_with(k, declared, value)
-                return
-            }
-        }
-    }
-    if diags.items.len() == before {
-        diags->add(
-            src,
-            arena.expr(written).start,
-            "constant-value",
-            "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${expr_text(src, arena, written)}` is not one",
-            "write the value itself; or compute it where it is needed, with a `let` in the function",
-        )
-    }
-    w->end_with(k, checked::ERR, checked::Int128{ .. })
-}
-
-fn (w: mut BodyWorkspace)->fold_scalar(
-    out: checked::Bodies,
-    src: diag::Source,
-    v: checked::ExprId,
-    diags: mut diag::DiagnosticList,
-) ?checked::Int128 {
-    let folded: ?Folded = w.fold->value(out, v, FoldMode.Declaration, src, mut diags)
-    if folded == null {
-        return null
-    }
-    match folded {
-        Folded.Int => return folded.value.bits()
-        Folded.Bool => return checked::Int128.of_u64(u64(folded.value))
-        _ => return null
-    }
-}
-
-// A constant's value read where it is being worked out: the cycle, from
-// `k`, of constants that read one another, reported at `at`.
-fn (w: BodyWorkspace).constant_cycle(
-    src: diag::Source,
-    k: u32,
-    at: u32,
-    diags: mut diag::DiagnosticList,
-) {
-    w.constants.constant_cycle(src, k, at, mut diags)
-}
-
 fn (values: Constants).cycle_name(src: diag::Source, slot: u32) String {
     let k = usize(slot)
     if k < values.declarations.len() {
@@ -648,209 +421,6 @@ fn (values: Constants).constant_cycle(
         at,
         "constant-cycle",
         "`${name}` is defined through itself: its value uses ${chain}`${name}`",
-        own fix,
-    )
-}
-
-// A part of a constant's value to check the form of, and the type its
-// place wants (`ERR` where nothing says).
-struct FormPart {
-    // Null is a join after checking all the fields of a literal.
-    e: ?ast::ExprRef,
-    want: checked::Type,
-    // After a refusal, retain only pending nodes outside this expression chain.
-    resume: usize,
-    errors: usize = 0,
-}
-
-// Reports the first part of `e`, the value of a constant of type `want`,
-// that is none of a constant's forms: a literal, a constant, an operator or
-// a number conversion. Returns whether there was none. Parts are checked
-// left first and stop on the first wrong one, independently for each field.
-fn (w: mut BodyWorkspace)->const_form(
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    e: ast::ExprRef,
-    want: checked::Type,
-    diags: mut diag::DiagnosticList,
-) bool!BodyError {
-    var errors: usize = 0
-    var pending = List<FormPart>.from([FormPart{ e: e, want: want, resume: 0, .. }])
-    for {
-        let next: ?FormPart = pending->pop()
-        if next == null {
-            return errors == 0
-        }
-        let part: FormPart = next
-        let node: ?ast::ExprRef = part.e
-        if node == null {
-            if errors != part.errors {
-                pending->keep_first(part.resume)
-            }
-            continue
-        }
-        let kind: ast::ExprKind = arena.expr(node).kind
-        match kind {
-            ast::ExprKind.Int,
-            ast::ExprKind.Float,
-            ast::ExprKind.Bool,
-            ast::ExprKind.String,
-            ast::ExprKind.Char => {}
-            ast::ExprKind.Paren => {
-                pending->push(FormPart{ e: kind.value, want: part.want, resume: part.resume, .. })
-            }
-            ast::ExprKind.Unary => {
-                var operand: checked::Type = part.want
-                if kind.op == ast::UnaryOp.Not {
-                    operand = checked::BOOL
-                }
-                pending->push(FormPart{ e: kind.operand, want: operand, resume: part.resume, .. })
-            }
-            ast::ExprKind.Binary => {
-                if kind.op == ast::BinOp.Default {
-                    w.refused = "`??` in a constant"
-                    return BodyError.OutsideSlice
-                }
-                // A comparison's operands are of a type the constant's doesn't tell.
-                var operand: checked::Type = part.want
-                if kind.op == ast::BinOp.And || kind.op == ast::BinOp.Or {
-                    operand = checked::BOOL
-                } else if kind.op.is_comparison() {
-                    operand = checked::ERR
-                }
-                pending->push(FormPart{ e: kind.rhs, want: operand, resume: part.resume, .. })
-                pending->push(FormPart{ e: kind.lhs, want: operand, resume: part.resume, .. })
-            }
-            ast::ExprKind.Name => {
-                let name: String = src.spelling(kind.text)
-                if w.constants.find(name) == null {
-                    if (
-                        part.want != checked::ERR
-                        && !scalar(part.want)
-                        && w.functions.get(name) == null
-                    ) {
-                        w.refused = "a missing constant name whose fix needs a record literal example"
-                        return BodyError.OutsideSlice
-                    }
-                    w.not_constant(src, arena, node, name, part.want, mut diags)
-                    errors += 1
-                    pending->keep_first(part.resume)
-                }
-            }
-            ast::ExprKind.Call => {
-                let target: ?checked::Type = checked::Type.from_name(kind.callee.text(src))
-                if target == null {
-                    w.refused = "a call in a constant"
-                    return BodyError.OutsideSlice
-                }
-                let args: []ast::ExprRef = arena.operands.get(kind.args)
-                var i: usize = args.len()
-                for i > 0 {
-                    i -= 1
-                    pending->push(
-                        FormPart{ e: args[i], want: checked::ERR, resume: part.resume, .. },
-                    )
-                }
-            }
-            ast::ExprKind.PathCall => {
-                if !kind.value || !input.installed_constant_named(src, kind.module, kind.name) {
-                    w.refused = "a constant's value of a form outside the slice"
-                    return BodyError.OutsideSlice
-                }
-            }
-            ast::ExprKind.Field => {
-                if (
-                    kind.colons
-                    || kind.arrow != null
-                    || input.named_enum(src, arena, kind.object) == null
-                ) {
-                    w.refused = "a field read in a constant other than an enum's variant"
-                    return BodyError.OutsideSlice
-                }
-            }
-            ast::ExprKind.ArrayLit => {
-                let items: []ast::ExprRef = arena.operands.get(kind.items)
-                let item: checked::Type = input.types.array_item(part.want) ?? checked::ERR
-                pending->push(
-                    FormPart{ e: null, want: checked::ERR, resume: part.resume, errors: errors },
-                )
-                var i: usize = items.len()
-                for i > 0 {
-                    i -= 1
-                    let resume: usize = pending.len()
-                    pending->push(FormPart{ e: items[i], want: item, resume: resume, .. })
-                }
-            }
-            ast::ExprKind.StructLit => {
-                let fields: []ast::FieldInit = arena.field_inits.get(kind.value.fields)
-                pending->push(
-                    FormPart{ e: null, want: checked::ERR, resume: part.resume, errors: errors },
-                )
-                var i: usize = fields.len()
-                for i > 0 {
-                    i -= 1
-                    let resume: usize = pending.len()
-                    pending->push(
-                        FormPart{ e: fields[i].value, want: checked::ERR, resume: resume, .. },
-                    )
-                }
-            }
-            _ => {
-                w.refused = "a constant's value of a form outside the slice"
-                return BodyError.OutsideSlice
-            }
-        }
-    }
-}
-
-// The error of `name`, read in a constant's value where `want` is wanted,
-// which names no constant.
-fn (w: BodyWorkspace).not_constant(
-    src: diag::Source,
-    arena: ast::Arena,
-    e: ast::ExprRef,
-    name: String,
-    want: checked::Type,
-    diags: mut diag::DiagnosticList,
-) {
-    let function: bool = w.functions.get(name) != null
-    var what: String = "names no constant"
-    var fix: String = "write the value itself; or compute it where it is needed, with a `let` in the function"
-    if function {
-        what = "names the function `${name}`, which is no constant"
-    } else {
-        // A constant's name is in capitals: `unknown_flag` is declared `UNKNOWN_FLAG`.
-        var spelled: String = name.clone()
-        if !ast::is_constant_name(name) {
-            spelled = ast::to_constant_name(name)
-        }
-        if !ast::is_constant_name(spelled) {
-            spelled = "VALUE"
-        }
-        let here: String
-        if spelled != name {
-            here = ", and write `${spelled}` here"
-        } else {
-            here = ""
-        }
-        if want == checked::ERR {
-            fix = "declare it as `const ${spelled}` with the type and value it needs${here}; or write the value itself"
-        } else {
-            let example: String
-            if want == checked::BOOL {
-                example = "false"
-            } else {
-                example = "0"
-            }
-            fix = "declare it, as in `const ${spelled}: ${number_name(want)} = ${example}`${here}; or write the value itself"
-        }
-    }
-    diags->add(
-        src,
-        arena.expr(e).start,
-        "constant-value",
-        "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${expr_text(src, arena, e)}` ${what}",
         own fix,
     )
 }
@@ -969,32 +539,9 @@ fn (c: mut Engine)->declaration_constant(
     return c->engine_err_expr()
 }
 
-// A checked initializer can still need an unported conversion during
-// folding. Accept only a complete value from the frame folder in that case.
 fn (c: mut Engine)->fold_initializer(v: checked::ExprId) ?checked::ExprId!BodyError {
     var needed: ?checked::Type = null
-    let before: usize = c.diags.items.len()
-    let result: ?checked::ExprId!BodyError = c->fold_constant(v, EngineFoldTypes{ .. }, mut needed)
-    if result.error == null {
-        return result
-    }
-    if c.refused == "" || c.diags.items.len() != before {
-        return result.error
-    }
-    var work = FoldWork.new()
-    let retry: ?Folded = work->value(c.out, v, FoldMode.Probe, c.src, mut c.diags)
-    if retry == null {
-        return result.error
-    }
-    let kind: checked::ExprKind
-    match retry {
-        Folded.Int => kind = checked::ExprKind.Int{ value: retry.value.bits() }
-        Folded.Bool => kind = checked::ExprKind.Bool{ value: retry.value }
-        _ => return result.error
-    }
-    c.refused = ""
-    let t: checked::Type = c.out.expr(v).type
-    return c->engine_new(t, kind)
+    return try c->fold_constant(v, EngineFoldTypes{ .. }, mut needed)
 }
 
 fn constant_function_fix(name: String, ty: String) String {
@@ -1021,113 +568,12 @@ fn (c: mut Engine)->constant_expr(e: ast::ExprRef, t: checked::Type) checked::Ex
     if c.engine_erred_since(before) {
         return c->engine_err_expr()
     }
-    let value: checked::ExprId = try c->initializer_expr(e, t)
+    let value: checked::ExprId = try c->engine_expr(e, t)
     if c.input.consts.values.stack.len() != 0 {
         let k: usize = usize(c.input.consts.values.stack[c.input.consts.values.stack.len() - 1])
         let origin: ?ConstantOrigin = try c.constant_origin(scan.direct)
         c.input.consts.rows[k].c_from = origin.clone()
         c.input.consts.values.declarations[k].origin = own origin
-    }
-    return value
-}
-
-// Retry an unported expression with the frame checker. Keep the recursive
-// checker's named refusal if neither checker can handle it.
-fn (c: mut Engine)->initializer_expr(e: ast::ExprRef, t: checked::Type) checked::ExprId!BodyError {
-    let before: usize = c.diags.items.len()
-    let result: checked::ExprId!BodyError = c->engine_expr(e, t)
-    if result.error == null {
-        return result
-    }
-    if c.refused == "" {
-        return result.error
-    }
-    c.diags.items->keep_first(before)
-    var w = BodyWorkspace.new()
-    w.file = c.file_name
-    w.in_constant = true
-    w.constants = mem::replace(mut c.input.consts.values, Constants{ .. })
-    let retry: checked::ExprId!BodyError = w->frame_constant_expr(
-        mut c.out,
-        c.src,
-        c.file.arena,
-        mut c.input,
-        e,
-        t,
-        mut c.diags,
-    )
-    c.input.consts.values = own w.constants
-    if retry.error != null {
-        return result.error
-    }
-    c.refused = ""
-    return retry
-}
-
-fn (w: mut BodyWorkspace)->frame_constant_expr(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    arena: ast::Arena,
-    input: mut BodyInput,
-    e: ast::ExprRef,
-    t: checked::Type,
-    diags: mut diag::DiagnosticList,
-) checked::ExprId!BodyError {
-    w->push_constant_expr(arena, input, e, t)
-    let value: ?checked::ExprId = try w->constant_frames(mut out, src, arena, mut input, mut diags)
-    if value == null {
-        return BodyError.OutsideSlice
-    }
-    return value
-}
-
-// A complete declaration consumes its value in ConstEnd. An initializer
-// evaluated on its own returns the expression to the declaration checker.
-fn (w: mut BodyWorkspace)->constant_frames(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    arena: ast::Arena,
-    input: mut BodyInput,
-    diags: mut diag::DiagnosticList,
-) ?checked::ExprId!BodyError {
-    var value: ?checked::ExprId = null
-    for w.frames.len() != 0 {
-        let frame: CheckFrame = w.frames->pop(0)
-        if value != null {
-            let v: checked::ExprId = value
-            value = null
-            // An array literal's items are turns of the body's array runs.
-            match frame {
-                CheckFrame.ArrayRun => {
-                    value = try w->array_item_ready(
-                        mut out,
-                        src,
-                        arena,
-                        mut input,
-                        frame.run,
-                        v,
-                        mut diags,
-                    )
-                }
-                _ => value = try w->give(mut out, src, arena, mut input, frame, v, mut diags)
-            }
-            continue
-        }
-        match frame {
-            CheckFrame.RunLiteral => {
-                value = try w->start_array_run(
-                    mut out,
-                    src,
-                    arena,
-                    mut input,
-                    frame.node,
-                    frame.want,
-                    frame.borrowed,
-                    mut diags,
-                )
-            }
-            _ => value = try w->start(mut out, src, arena, mut input, frame, mut diags)
-        }
     }
     return value
 }

@@ -31,6 +31,7 @@ from chunks import compiler, CASE_JOBS, case_paths, CLASSES, CaseLanes, Lane, ca
 from extras import BENCHMARKS, benchmark_tiers
 from preflight import EVERY_MACHINE, TIME, TIMEOUT, check_tool_capabilities, required_tools
 import verdicts
+import verify_switch
 from verdicts import SUMMARY
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -226,6 +227,13 @@ class Slots:
                 self.cond.notify_all()
 
 
+def link_reference_tools(target, prefix):
+    for name in ('cases', 'kova-threads', 'c-table-fixture'):
+        target.with_name(name).symlink_to(prefix / 'bin' / name)
+    for name in ('include', 'lib'):
+        (target.parent.parent / name).symlink_to(prefix / name)
+
+
 class Gate:
     def __init__(self, directory, config, sha, lock_fd=None, verbose=False):
         self.root = ROOT
@@ -276,10 +284,7 @@ class Gate:
         with target.open('rb') as binary:
             if binary.read(4) != b'\x7fELF':
                 raise ValueError(f'--candidate needs the compiler binary, not a script: {source}')
-        for name in ('cases', 'kova-threads', 'c-table-fixture'):
-            target.with_name(name).symlink_to(self.prefix / 'bin' / name)
-        for name in ('include', 'lib'):
-            (target.parent.parent / name).symlink_to(self.prefix / name)
+        link_reference_tools(target, self.prefix)
         runtime = source.with_name('kova-runtime')
         if runtime.exists():
             target.with_name('kova-runtime').symlink_to(runtime)
@@ -289,6 +294,8 @@ class Gate:
             if path not in self.identities:
                 self.identities[path] = verdicts.compiler(path, self.compiler_roles[path])
             _, line = self.identities[path]
+            if self.config.get('compiler') == 'development' and self.compiler_roles[path] == 'candidate':
+                line += f' source={self.sha}'
             lines = self.compilers.setdefault(lane, [])
             if line not in lines:
                 lines.append(line)
@@ -1101,7 +1108,10 @@ def reuse(cfg, support, main):
     if saved is None:
         return None
     try:
-        theirs = lane_rows(read_plan(main, main.name), support)
+        previous = read_plan(main, main.name)
+        if previous.get('compiler') != cfg.get('compiler'):
+            return None
+        theirs = lane_rows(previous, support)
         verdicts, receipts = saved['lanes'], saved['receipts']
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -1857,7 +1867,11 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
 
     handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        if config.get('compiler'):
+        if config.get('compiler') == 'development':
+            binary, env = verify_switch.bootstrap(ROOT, g.tmp / 'bootstrap', sha)
+            g.env.update(env)
+            g.stage_compiler(binary)
+        elif config.get('compiler'):
             g.stage_compiler(Path(config['compiler']))
         g.preflight()
         batch(g)

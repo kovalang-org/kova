@@ -409,3 +409,120 @@ test "a cleanup clone declared in another file adds its condition at the type" (
     testing::expect(d.name == "unnamed-interface" && d.file == "lease.kova" && d.col == 8)
     testing::expect(d.edit.len() == 1 && d.edit[0].text == ", std::Clone if T: std::Clone")
 }
+
+// Accept only constraints with positive evidence; failure still needs the
+// binding diagnostic at the call or written type that supplied the argument.
+fn (s: TypeStore).installed_owner_argument(param: checked::Type, arg: checked::Type) bool {
+    return s.bounds_met(param, arg) == Has.Yes
+}
+
+// Whether type argument `arg` meets all bounds of type parameter `param`:
+// Yes, No, or Unknown where a proof isn't available. An argument that is
+// an interface, a slice or a capability gets its own error.
+fn (s: TypeStore).bounds_met(param: checked::Type, arg: checked::Type) Has {
+    if (
+        arg == checked::ERR
+        || s.iface_in(arg) != null
+        || s.slice_in(arg) != null
+        || s.capability_in(arg) != null
+    ) {
+        return Has.Unknown
+    }
+    if s.unconstrained_param(param) {
+        return Has.Yes
+    }
+    let bound: ?TypeRow = s.at(param)
+    if bound == null || !bound.param || bound.constraint_error {
+        return Has.Unknown
+    }
+    if !s.lanes_met(bound, arg) {
+        return Has.No
+    }
+    if bound.numeric != 0 && !numeric_meets(bound.numeric, arg, s.numeric_bounds(arg)) {
+        return Has.No
+    }
+    for k in bound.constraints {
+        let met: Has = s.satisfies(arg, k)
+        if met != Has.Yes {
+            return met
+        }
+    }
+    var out: Has = Has.Yes
+    for tag in STD_ORDER {
+        if (bound.std_ifaces & std_bit(tag)) != 0 {
+            out = out.and(s.std_bound_met(arg, tag))
+        }
+    }
+    if bound.is_error && !s.is_error(arg) {
+        return Has.No
+    }
+    return out
+}
+
+// Whether `arg` has the interface of `std` of `tag` (Zig's `stdUnmetFix`
+// finds nothing): by what the type is, a type parameter by its
+// constraints, any other type by its line and its type arguments.
+fn (s: TypeStore).std_bound_met(arg: checked::Type, tag: u8) Has {
+    if tag == FORMAT_TAG {
+        return Has.Yes
+    }
+    if tag == THREAD_TAG {
+        return has_of(s.task_thread_bound(arg) == null)
+    }
+    return s.meets(arg, Target.Std{ tag: tag })
+}
+
+// Whether `arg` meets the vector constraint of `bound`, if it has one
+// (Zig's `Lanes.meets` and `Lanes.implied`): every vector, the float ones,
+// the float and signed ones, or the integer ones.
+fn (types: TypeStore).lanes_met(bound: TypeRow, arg: checked::Type) bool {
+    let l: ?u8 = bound.lanes
+    if l == null {
+        return true
+    }
+    let have: ?TypeRow = types.at(arg)
+    if have != null && have.param && have.lanes != null {
+        let h: u8 = have.lanes
+        return l == h || l == 0 || (l == 2 && h == 1)
+    }
+    if !arg.is_vector() {
+        return false
+    }
+    let lane: checked::Type = arg.lane()
+    if l == 1 {
+        return lane.is_float()
+    } else if l == 2 {
+        return lane.is_float() || lane.is_signed()
+    } else if l == 3 {
+        return lane.is_int()
+    }
+    return true
+}
+
+// The cold scalar slice does not resolve constraints or error parameters.
+fn (types: TypeStore).unconstrained_param(t: checked::Type) bool {
+    let row: ?TypeRow = types.at(t)
+    return (
+        t.depth() == 0
+        && row != null
+        && row.param
+        && row.constraints.len() == 0
+        && row.std_ifaces == 0
+        && row.numeric == 0
+        && row.lanes == null
+        && !row.constraint_error
+        && !row.is_error
+    )
+}
+
+fn (s: TypeStore).numeric_bounds(t: checked::Type) u8 {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return 0
+    }
+    let row: TypeRow = s.row(i)
+    if row.param {
+        return row.numeric
+    }
+    return 0
+}

@@ -2,32 +2,11 @@
 //! boundaries that the command cannot check yet, not errors in the program.
 
 import std
-import std::env
 import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::std_assets
-
-// A discard never introduces a name, even when a declaration used `_`.
-fn report_discard_name(
-    src: diag::Source,
-    name: String,
-    at: u32,
-    diags: mut diag::DiagnosticList,
-) bool {
-    if name != "_" {
-        return false
-    }
-    diags->add(
-        src,
-        at,
-        "unknown-name",
-        "`_` binds nothing, so it can't be read or assigned",
-        "to use the value, give it a name in place of `_`, as in `n: u32`",
-    )
-    return true
-}
 
 pub struct CheckGap {
     pub reason: String,
@@ -255,7 +234,6 @@ struct Collected {
     interfaces: CheckedInterfaces,
     input: BodyInput,
     workspace: BodyWorkspace,
-    constants: Map<usize, Constants>,
     hashing: ?checked::Hashing,
 }
 
@@ -268,13 +246,11 @@ fn pass_one(
     prefix: own ?Prefix,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
-    keep: bool,
     rechecked: bool,
     io: std::Io,
 ) Pass!RowError {
     let first_diag: usize = diags.items.len()
     let scopes: Declared = try collect_scopes(units, request, prefix, mut diags)
-    let shared_arena: bool = prefix != null && prefix.live.len() != 0
     expand_twins(mut units, mut diags)
     let first_slot: u32
     if prefix != null {
@@ -283,11 +259,6 @@ fn pass_one(
         first_slot = 0
     }
     var workspace = BodyWorkspace.new()
-    // A live prefix shares checked bodies with its consumer. Only the recursive
-    // reader understands those rows; the frame reader decodes installed bytes.
-    workspace.recursive = (
-        prefix == null || shared_arena || env::get("KOVA_SELFHOST_CHECKER", io) == "recursive"
-    )
     let collection: Collection = try collect_declarations(
         mut units,
         own scopes,
@@ -314,10 +285,6 @@ fn pass_one(
     var arguments: List<Engine> = own declared.arguments
     let cross_constants: List<CrossConstant> = own declared.cross_constants
     for k in 0..<units.len() {
-        // A trial needs conversion range checks even on the default path.
-        if units[k].src.cast_at != null {
-            workspace.recursive = true
-        }
         if units[k].file.cast_targets.len() == 0 {
             continue
         }
@@ -337,20 +304,15 @@ fn pass_one(
     diags.* = own engine.diags
     input->index_exports(functions.jobs, units)
     input->package_call_signatures(functions.jobs, units)
-    var has_constants = false
     for u in units {
-        has_constants = has_constants || declares_constants(u.file)
         input.source_modules->push(u.src.module.clone())
         input.source_files->push(u.src.name.clone())
     }
     let defaults: bool = input.has_source_defaults()
-    // Constants and generated wire bodies use the recursive engine even when source bodies don't.
-    if workspace.recursive || defaults || has_constants || (keep && interfaces.wires.len() != 0) {
-        if arguments.len() != 0 {
-            mem::swap(mut input.units, mut arguments[0].input.units)
-        }
-        input.file_scopes = files.clone()
+    if arguments.len() != 0 {
+        mem::swap(mut input.units, mut arguments[0].input.units)
     }
+    input.file_scopes = files.clone()
     var constants = Map<usize, Constants>.new()
     let constant_gap: ?CheckGap = try check_package_constants(
         units,
@@ -388,7 +350,6 @@ fn pass_one(
             interfaces: own interfaces,
             input: own input,
             workspace: own workspace,
-            constants: own constants,
             hashing: declared.hashing,
         },
     }
@@ -458,7 +419,6 @@ pub fn check_package<Observer: MarkVisitor>(
         own prefix,
         mut diags,
         mut inventory,
-        image.keep,
         annotations.rechecked,
         io,
     )
@@ -479,7 +439,6 @@ pub fn check_package<Observer: MarkVisitor>(
     let interfaces: CheckedInterfaces = own declared.interfaces
     var input: BodyInput = own declared.input
     var workspace: BodyWorkspace = own declared.workspace
-    var constants: Map<usize, Constants> = own declared.constants
     // zig: checker.zig:checkImpl
     let exports_gap: ?CheckGap = image->export_constants(units, input, request.library, mut diags)
     if exports_gap != null {
@@ -499,7 +458,6 @@ pub fn check_package<Observer: MarkVisitor>(
                 }
             }
         }
-        workspace.recursive = true
     }
     // Constants and defaults can leave a file bound. Package-wide readers
     // need every header in its numbered slot, including the last file’s.
@@ -586,7 +544,6 @@ pub fn check_package<Observer: MarkVisitor>(
                 )
                 function_scope = k
             }
-            workspace.constants = constants->remove(k) ?? Constants{ .. }
         }
         input.request_types = units[k].typed && (fast || annotations.rechecked)
         input.span = job.span
@@ -643,9 +600,6 @@ pub fn check_package<Observer: MarkVisitor>(
         }
         if input.audit != null {
             input.audit->watch_reads(job.test_subject(), job.slot, "check")
-            if input.audit.current != null && !workspace.recursive {
-                return unported("zig:checked.zig:Reads.note", units[k].src, job.span.start)
-            }
         }
         let r: BodyOutcome!BodyError
         if producing {
@@ -757,26 +711,24 @@ pub fn check_package<Observer: MarkVisitor>(
             BodyOutcome.Published => {
                 errors_end = diags.items.len()
                 authority->observe(workspace, input, job)
-                if workspace.recursive {
-                    // Collect C reach on the same checked edges, including nested bodies.
-                    if workspace.sealed != null {
-                        mono.walk.c_edges = mem::replace(mut workspace.seal.c_edges, null)
-                    }
-                    mono.walk->note_c_addresses(input.types)
-                    mono.walk.source_unit = k
-                    if job.test_ {
-                        mono.walk->add_test(image.module.bodies, outcome.body)
-                    } else {
-                        mono.walk->add_body(
-                            usize(job.slot - first_slot),
-                            image.module.bodies,
-                            outcome.body,
-                            false,
-                        )
-                    }
-                    if workspace.sealed != null {
-                        workspace.seal.c_edges = mem::replace(mut mono.walk.c_edges, null)
-                    }
+                // Collect C reach on the same checked edges, including nested bodies.
+                if workspace.sealed != null {
+                    mono.walk.c_edges = mem::replace(mut workspace.seal.c_edges, null)
+                }
+                mono.walk->note_c_addresses(input.types)
+                mono.walk.source_unit = k
+                if job.test_ {
+                    mono.walk->add_test(image.module.bodies, outcome.body)
+                } else {
+                    mono.walk->add_body(
+                        usize(job.slot - first_slot),
+                        image.module.bodies,
+                        outcome.body,
+                        false,
+                    )
+                }
+                if workspace.sealed != null {
+                    workspace.seal.c_edges = mem::replace(mut mono.walk.c_edges, null)
                 }
                 if (
                     callee != null
@@ -876,7 +828,7 @@ pub fn check_package<Observer: MarkVisitor>(
             BodyOutcome.Unparsed => {
                 // As in checkImpl, an incomplete test still occupies its ordinal.
                 // Specialization watches each test's key by its declaration index.
-                if workspace.recursive && job.test_ {
+                if job.test_ {
                     mono.walk.tests->push(VisitRow{ reached: true, .. })
                 }
                 // A syntax error may leave an eager body incomplete. A
@@ -910,7 +862,7 @@ pub fn check_package<Observer: MarkVisitor>(
         for slot in workspace.function_values {
             authority.function_values->add(slot)
         }
-        workspace->mark_calls(
+        mark_calls(
             image.module.bodies,
             first_expr,
             first_stmt,
@@ -941,31 +893,29 @@ pub fn check_package<Observer: MarkVisitor>(
                 )
             }
         }
-        if workspace.recursive {
-            let slot: ?u32
-            if job.test_ {
-                slot = null
-            } else {
-                slot = job.slot
-            }
-            let start: usize
-            if workspace.warned {
-                start = before
-            } else {
-                start = errors_end
-            }
-            warned->push(
-                EngineWarned{
-                    unit: k,
-                    decl: job.decl,
-                    slot: slot,
-                    lacks: workspace.lacks,
-                    calls: mem::replace(mut workspace.called, List<u32>.new()),
-                    first: start,
-                    end: errors_end,
-                },
-            )
+        let slot: ?u32
+        if job.test_ {
+            slot = null
+        } else {
+            slot = job.slot
         }
+        let start: usize
+        if workspace.warned {
+            start = before
+        } else {
+            start = errors_end
+        }
+        warned->push(
+            EngineWarned{
+                unit: k,
+                decl: job.decl,
+                slot: slot,
+                lacks: workspace.lacks,
+                calls: mem::replace(mut workspace.called, List<u32>.new()),
+                first: start,
+                end: errors_end,
+            },
+        )
     }
     if producing {
         let slots: ?CheckGap = try image->publish_interface_slots(
@@ -974,7 +924,6 @@ pub fn check_package<Observer: MarkVisitor>(
             interfaces,
             functions,
             mut mono,
-            true,
             mut diags,
             io,
         )
@@ -1046,7 +995,7 @@ pub fn check_package<Observer: MarkVisitor>(
         return null
     }
     // Body warning ranges still refer to the unfiltered diagnostic list.
-    if workspace.recursive && arguments.len() != 0 {
+    if arguments.len() != 0 {
         let checker: mut Engine = mut arguments[0]
         mem::swap(mut checker.input, mut input)
         mem::swap(mut checker.diags, mut diags)
@@ -1075,14 +1024,13 @@ pub fn check_package<Observer: MarkVisitor>(
         interfaces,
         functions,
         mut mono,
-        workspace.recursive,
         mut diags,
         io,
     )
     if slot_gap != null {
         return slot_gap
     }
-    if workspace.recursive && arguments.len() != 0 {
+    if arguments.len() != 0 {
         let checker: mut Engine = mut arguments[0]
         mem::swap(mut checker.input, mut input)
         mem::swap(mut checker.diags, mut diags)

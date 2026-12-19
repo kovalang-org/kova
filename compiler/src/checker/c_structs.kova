@@ -3,7 +3,6 @@
 //! record under construction. The work list preserves first-use order.
 
 import std::math
-import kova_selfhost::ast
 import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -69,6 +68,27 @@ pub fn (s: mut TypeStore)->replay_c_record(
     if layout != null && record == null {
         return false
     }
+    // The fixture's object number names the serialized record. Live
+    // references index the layout by the declaring type slot instead.
+    var live: TypeRow = s.row(row).clone()
+    live.c_record = ObjectRef{ id: row }
+    if record != null && layout != null {
+        let fields: []c_table::Field = h.table.records()[usize(record)].value.fields
+        for i in 0..<live.fields.len() {
+            var found: bool = false
+            for k, f in fields {
+                if f.name.len != 0 && h.text(f.name) == live.fields[i].name {
+                    live.fields[i].c = engine_placed(k, false)
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return false
+            }
+        }
+    }
+    s->edit(row, own live)
     s->intern(own key, row)
     s.records->put(
         row,
@@ -433,18 +453,6 @@ enum MemberLayer {
     },
 }
 
-fn (w: mut BodyWorkspace)->c_record_type(
-    input: mut BodyInput,
-    spelling: String,
-    at: u32,
-) checked::Type!BodyError {
-    let h: ?ForeignHeader = input.c
-    if h == null {
-        panic("a C record without its header")
-    }
-    return try w->c_record_with_header(mut input.types, h, input.source_ref, spelling, at)
-}
-
 fn (w: mut BodyWorkspace)->c_record_with_header(
     types: mut TypeStore,
     h: ForeignHeader,
@@ -595,113 +603,6 @@ fn (w: mut BodyWorkspace)->c_record_with_header(
     return checked::Type.of_named(root)
 }
 
-// C tag spellings count as type receivers even when the tag is misspelled.
-fn (input: BodyInput).c_type_receiver(
-    src: diag::Source,
-    arena: ast::Arena,
-    object: ast::ExprRef,
-) bool {
-    let h: ?ForeignHeader = input.c
-    if h == null || !is_c_path(src, arena, object) {
-        return false
-    }
-    let p: ForeignPath = c_path(src, arena, object)
-    return (
-        p.value
-        && (
-            h.typedefs.get(p.name) != null
-            || p.name.starts_with("struct_")
-            || p.name.starts_with("union_")
-            || p.name.starts_with("enum_")
-        )
-    )
-}
-
-// Resolve a C type for its type method, with the written-type error before
-// any argument errors. A bad method name is reported *after* its arguments.
-fn (w: mut BodyWorkspace)->c_method_type(
-    input: mut BodyInput,
-    src: diag::Source,
-    p: ForeignPath,
-    diags: mut diag::DiagnosticList,
-) checked::Type!BodyError {
-    let name = ast::Name.span(p.module_at, p.at + u32(p.name.len()))
-    return try w->c_written(
-        src,
-        input.scope,
-        input.source_ref,
-        input.c,
-        name,
-        null,
-        mut input.types,
-        mut diags,
-    )
-}
-
-fn (w: mut BodyWorkspace)->c_type_method(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    arena: ast::Arena,
-    input: mut BodyInput,
-    node: ast::ExprRef,
-    diags: mut diag::DiagnosticList,
-) ?checked::ExprId!BodyError {
-    let call: ast::ExprKind = arena.expr(node).kind
-    match call {
-        ast::ExprKind.MethodCall => {
-            let p: ForeignPath = c_path(src, arena, call.object)
-            let t: checked::Type = try w->c_method_type(mut input, src, p, mut diags)
-            if t == checked::ERR {
-                return w->alone(mut out, src, arena, node, null, true, mut diags)
-            }
-            let name: String = "c::${p.name}"
-            let called: String = call.name.text(src)
-            if called != "zero" || call.args.count != 0 || call.arrow {
-                let join: String
-                if call.arrow {
-                    join = "->"
-                } else {
-                    join = "."
-                }
-                var fix: String = "write `${name}.zero()`"
-                let row: ?u32 = t.named_index()
-                if row != null && input.types.row(row).fields.len() != 0 {
-                    let field: String = input.types.row(row).fields[0].name
-                    let v: String = w.fresh_name(src, input, "v")
-                    fix = "write `var ${v} = ${name}.zero()`, then assign the fields that aren't zero, as `${v}.${field} = …`"
-                }
-                let error: diag::Diagnostic = held_error(
-                    src,
-                    call.name.start,
-                    "unknown-function",
-                    "a type of `c.h` has one function, `zero()`, which gives a value of it with every byte zero, and `${name}${join}${called}(…)` is not it",
-                    own fix,
-                )
-                return w->alone(mut out, src, arena, node, own error, true, mut diags)
-            }
-            let record: ?ForeignLayout = input.types.record_layout(t)
-            if record != null && record.unbuilt != null {
-                unbuilt_record(src, p.at, record.unbuilt, name, mut diags)
-                return w->err(mut out)
-            }
-            let kind: checked::ExprKind
-            if t.is_optional() {
-                kind = checked::ExprKind.Null
-            } else if record != null {
-                kind = checked::ExprKind.ZeroRecord
-            } else if t == checked::BOOL {
-                kind = checked::ExprKind.Bool{ value: false }
-            } else if t.is_float() {
-                kind = checked::ExprKind.Float{ bits: 0 }
-            } else {
-                kind = checked::ExprKind.Int{ value: checked::Int128.of_u64(0) }
-            }
-            return out->add_expr(checked::Expr{ type: t, kind: kind, .. })
-        }
-        _ => panic("a C type method on something that is not a method call")
-    }
-}
-
 // Report oversized records after checking bodies, in first-use order.
 // A record reached inside another oversized value is covered by the holder.
 pub fn (s: TypeStore).report_c_sizes(
@@ -772,156 +673,6 @@ fn (s: TypeStore).report_c_size(
         "`${row.name}` takes ${c.layout.size} bytes, 2^50 bytes (1 PiB) or more, past any machine's memory, and no value may",
         "hold the pointer C hands over, `?Ptr<${row.name}>`",
     )
-}
-
-// The error of a C field that no checked node can name.
-fn (h: ForeignHeader).missing_c_field(
-    data: ForeignLayout,
-    row: TypeRow,
-    src: diag::Source,
-    object: String,
-    field: ast::Name,
-    write: bool,
-    diags: mut diag::DiagnosticList,
-) {
-    let name: String = field.text(src)
-    let k: ?u32 = data.record
-    if k == null {
-        panic("a missing field of an unbuilt C record")
-    }
-    let r: c_table::Record = h.table.records()[usize(k)].value
-    for f in r.fields {
-        if h.table.bytes(f.name) != name.bytes() {
-            continue
-        }
-        let form: MemberForm = h.member_form(f)
-        let reason: ?String = form.held_why(h)
-        if reason == null {
-            break
-        }
-        if !form.no_form() {
-            diags->add(
-                src,
-                field.start,
-                "not-built",
-                "`${object}.${name}` is ${reason} not built yet",
-                "until it is, read and assign it in C: a function of the package's C sources, declared in `c.h`, that takes the struct",
-            )
-            return
-        }
-        let ct: String = h.text(f.c_type)
-        let description: String
-        let access_type: String
-        match form {
-            MemberForm.Bits => {
-                let width: u32 = f.bits ?? 0
-                description = "a bit-field, `${ct} ${name} : ${width}`,"
-                access_type = ct.clone()
-            }
-            MemberForm.Volatile => {
-                description = "a `volatile` field, `volatile ${ct} ${name}`,"
-                access_type = ct.clone()
-            }
-            _ => {
-                description = "a `${ct}`,"
-                if ct.starts_with("long double") {
-                    access_type = "double"
-                } else {
-                    access_type = "T"
-                }
-            }
-        }
-        let holder: String = data.spelling
-        let space: ?usize = holder.index_of(" ")
-        let tag: String
-        if space == null {
-            tag = holder.clone()
-        } else {
-            tag = holder[(space + 1)..].clone()
-        }
-        let note: String
-        if access_type == "T" {
-            note = ", with a type the language has for `T`,"
-        } else {
-            note = ""
-        }
-        let fix: String
-        if write {
-            fix = "add to `c.h` `static inline void ${tag}_set_${name}(${holder} *s, ${access_type} v) { s->${name} = v; }`${note} and write `c::${tag}_set_${name}(mut ${object}, …)`"
-        } else {
-            fix = "add to `c.h` `static inline ${access_type} ${tag}_${name}(const ${holder} *s) { return s->${name}; }`${note} and write `c::${tag}_${name}(${object})`"
-        }
-        diags->add(
-            src,
-            field.start,
-            "c-field",
-            "`${object}.${name}` is ${description} which has no form here: the rest of `${row.name}` is reached, and this field is read and assigned in C",
-            own fix,
-        )
-        return
-    }
-    var near = Nearest.of(name)
-    var names = List<String>.new()
-    for f in row.fields {
-        near->add(f.name, "${object}.${f.name}")
-        names->push(f.name.clone())
-    }
-    let nearest: ?String = near.fix()
-    let fix: String
-    if nearest == null {
-        fix = "the fields of `${row.name}` are ${names_list(names)}"
-    } else {
-        fix = own nearest
-    }
-    diags->add(src, field.start, "unknown-field", "`${row.name}` has no field `${name}`", own fix)
-}
-
-// A C projection can be less aligned than the type of its last field.
-// Start with the holder's alignment and reduce it at each byte offset.
-fn (h: ForeignHeader).c_off_alignment(
-    types: TypeStore,
-    root: checked::Type,
-    path: []checked::PathStep,
-) bool {
-    var ty: checked::Type = root
-    var known: ?u64 = null
-    var need: u64 = 1
-    for step in path {
-        let layout: ?ForeignLayout = types.record_layout(ty)
-        let row: ?u32 = ty.named_index()
-        match step {
-            checked::PathStep.Field => {
-                if row == null || layout == null || layout.record == null || layout.layout == null {
-                    return true
-                }
-                let field: Field = types.row(row).fields[usize(step.field)]
-                if layout.header != h.number {
-                    return true
-                }
-                let record: c_table::Record = h.table.records()[usize(layout.record)].value
-                var found = false
-                for member in record.fields {
-                    if h.table.bytes(member.name) == field.name.bytes() {
-                        let offset: u64 = member.offset_bits / 8
-                        let align: u64 = known ?? layout.layout.align
-                        known = align
-                        if offset != 0 {
-                            known = math::min(align, offset & (0 -% offset))
-                        }
-                        need = member.alignment
-                        found = true
-                        break
-                    }
-                }
-                if !found {
-                    return true
-                }
-                ty = field.type
-            }
-            _ => return true
-        }
-    }
-    return (known ?? 0) < need
 }
 
 // Project a record to the checked layout columns. Reachability and C ABI

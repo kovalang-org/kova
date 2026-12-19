@@ -372,6 +372,7 @@ sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, target_skips  # noqa: E402
+import verify_switch  # noqa: E402
 import batch  # noqa: E402
 import shared_build  # noqa: E402
 from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGETS,  # noqa: E402
@@ -631,7 +632,7 @@ def routable_probe(name):
 
 
 def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False,
-              cold=False, receipt_drivers=(), command_count=0):
+              cold=False, receipt_drivers=(), command_count=0, development=False):
     """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs compiler/'s tests without the
     pass cache."""
     routes = matches(changed)
@@ -655,6 +656,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     probes = sorted(p for p in set(probes) if routable_probe(p))
     heavy = queued('test')
     steps = []
+    dev = str(scratch / 'bootstrap/dev/bin/kova') if development else None
+    native = dev or 'zig-out/bin/kova'
 
     def install(*targets):
         # Through the per-user store of installs: a checkout with the same Zig build inputs reuses one built before.
@@ -676,18 +679,19 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 or (only == 'compiler-receipts' and name in ('release-build', 'compiler-build'))
                 or (only == 'command-ratchet' and command_count and
                     (name == 'build' or (auto_candidate and name in ('release-build', 'compiler-build'))))
+                or (name == 'build' and only == 'probes' and dev and probes)
                 or (name == 'build' and only in ('check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
                                                   'selfhost', 'compiler-receipts', 'c-table-parity', 'seam-fixtures',
                                                   *SUPPLEMENTAL,
                                                   *TARGETS))):
             # A host pass runs the installed runner.
-            if name in AFTER_BUILD or name in HOST_PASSES:
+            if name in AFTER_BUILD or name in HOST_PASSES or (dev and name in ('cases', 'probes')):
                 after = ('build', *after)
             steps.append(Step(name, why, argv, run, cwd, passing, prepare, validate, after=after, env=env))
 
     def host_pass(name, why, case_pass, where, names, report, *flags, prepare=None):
         """The step `name`: `case_pass` of this machine's lane over `names` in `where`, judged by its ratchet."""
-        add(name, why, [*queued('cases'), 'zig-out/bin/cases', 'zig-out/bin/kova', str(where), *case_pass.flags, *flags,
+        add(name, why, [*queued('cases'), 'zig-out/bin/cases', native, str(where), *case_pass.flags, *flags,
                         f'--jobs={CASE_JOBS}', f'--report={report}'],
             passing=(0, 1, 125), prepare=prepare,  # a failed or declined case is its ratchet's to judge
             validate=partial(target_verdict, case_pass.ratchet, report, update and recordable(case_pass.ratchet, False),
@@ -792,9 +796,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         needs_build = 'std-check' in extra
     elif only == 'cli-smoke':
         needs_build = False
-    # compiler/ is compiled and tested by a ReleaseFast compiler of this tree's Zig sources where the change leaves
-    # them alone: the store's (shared_build.py), one build for every checkout of those sources. A change to them
-    # builds and tests it with the Debug compiler `build` installs, which verifies lowered code.
+    # The reference provides headers, fixtures and the recording compiler. Development commands
+    # use the self-built compiler where supported, never the recording compiler as a fallback.
     receipts = only == 'compiler-receipts' or (only is None and 'compiler-receipts' in extra)
     kova_steps = 'compiler-tests' in extra or 'selfhost' in extra or only == 'selfhost' or receipts or auto_candidate
     release = kova_steps and not any(shared_build.is_input(path) for path in changed.paths)
@@ -803,6 +806,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     c_table = 'c-table-parity' in extra or only == 'c-table-parity'
     seam = 'seam-fixtures' in extra or only == 'seam-fixtures'
     fixture = ['c-table-fixture'] if c_table else []
+    if dev and probes and only in (None, 'probes'):
+        fixture.append('kova-threads')
+        needs_build = True
     if core_sections and (only == 'core' or not needs_build) and only != 'cli-smoke':
         add('build', 'kova for the core route', install(*fixture))
     elif needs_build and only != 'core':
@@ -821,7 +827,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             after=('build',) if command_count else ())
     if c_table:
         add('c-table-parity', 'Zig and Kova C table readers on the native archive',
-            [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table')])
+            [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table'), *([dev] if dev else [])])
     if seam:
         add('seam-fixtures', extra.get('seam-fixtures', '--only=seam-fixtures'),
             [sys.executable, '-B', 'tools/selfhost/seam_corpus.py', 'zig-out/bin/kova', str(scratch / 'seam-fixtures'),
@@ -861,7 +867,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         # rewrite of the copy fails the step: compiler/ stays a fixed point of its own development build.
         # Seconds-long Kova steps take no token (heavy.sh's test class).
         add('compiler-build', 'development build of compiler/',
-            [*heavy, binary, 'build', f'--out-dir={output}', str(package)],
+            [*heavy, dev or binary, 'build', f'--out-dir={output}', str(package)],
             prepare=partial(mirror, ROOT / 'compiler', package), env=tool_env, after=(compiler,),
             validate=lambda _: rewritten(ROOT / 'compiler', package))
         if auto_candidate:
@@ -875,8 +881,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         if 'compiler-tests' in extra and only in (None, 'selfhost'):
             flags = ['--no-cache'] if cold else []
             modules = test_modules(ROOT, changed.paths) if only is None else None
-            argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), binary, str(package),
-                     *modules, *flags] if modules else [binary, 'test', *flags, str(package)])
+            argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), dev or binary, str(package),
+                     *modules, *flags] if modules else [dev or binary, 'test', *flags, str(package)])
             add('compiler-tests', extra['compiler-tests'], [*heavy, *argv], after=('compiler-build',), env=tool_env)
         if 'selfhost' in extra or only == 'selfhost':
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
@@ -899,11 +905,15 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if 'std-check' in extra:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
-            [*heavy, 'zig-out/bin/kova', 'check', '--release', '--std=lib/std', 'lib/std'])
+            [*heavy, native, 'check', '--release', '--std=lib/std', 'lib/std'])
     if cases and 'cases' in HOST_PASSES:
         host_pass('cases', 'cases: ' + ', '.join(sorted(set(cases))), HOST_PASSES['cases'], 'tests/cases',
                   sorted(select(case_paths(ROOT), cases)), scratch / 'cases.jsonl',
                   '--filter=' + ','.join(cases), *(['--update'] if update else []))
+    elif cases and dev:
+        add('cases', 'cases: ' + ', '.join(cases),
+            [*queued('cases'), 'zig-out/bin/cases', dev, 'tests/cases', '--filter=' + ','.join(cases),
+             *(['--update'] if update else []), f'--jobs={CASE_JOBS}'])
     elif cases:
         add('cases', 'cases: ' + ', '.join(sorted(set(cases))),
             [*heavy, 'zig', 'build', 'cases', VERIFY, '-Dfilter=' + ','.join(cases),
@@ -923,7 +933,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             if mode in HOST_PASSES:
                 host_pass(mode, why, HOST_PASSES[mode], scoped_dir, sorted(scoped_paths), report, prepare=stage)
                 continue
-            add(mode, why, [*queued('cases'), 'zig-out/bin/cases', 'zig-out/bin/kova', str(scoped_dir),
+            add(mode, why, [*queued('cases'), 'zig-out/bin/cases', native, str(scoped_dir),
                            f'--mode={mode}', f'--jobs={CASE_JOBS}', f'--report={report}'],
                 prepare=stage, validate=partial(supplemental_verdict, mode, report, scoped_paths))
     for target, names in targets.items():
@@ -944,32 +954,44 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 stage_cases(case_paths(ROOT), where, names)
 
         add(target, why, [*queued('cases'), 'env', f'{target_runner}={TARGETS[target]}', 'zig-out/bin/cases',
-                          'zig-out/bin/kova', str(where), '--mode=written-static', f'--target={target}',
+                          native, str(where), '--mode=written-static', f'--target={target}',
                           f'--jobs={CASE_JOBS}', f'--report={report}'],
             passing=(0, 1), prepare=stage,
             validate=partial(target_verdict, target, report, update, names, missing_cross_c_tools()))
     if 'api' in extra:
-        add('api', extra['api'], run=check_api)
+        def current_api():
+            return check_api(Path(dev), verify_switch.runtime(ROOT, scratch / 'bootstrap/reference'))
+        add('api', extra['api'], run=current_api if dev else check_api)
     if core_sections:
         add('core', 'sections: ' + ', '.join(core_sections),
-            [*heavy, sys.executable, '-B', 'tools/core_check.py', 'zig-out/bin/kova', str(scratch / 'core'),
+            [*heavy, sys.executable, '-B', 'tools/core_check.py', native, str(scratch / 'core'),
+             *(['--llvm-oracle', 'zig-out/bin/kova'] if dev else []),
              '--sections', ','.join(core_sections), '--jobs', '3'])
-    if wants_docs:
+    if wants_docs and dev and only in (None, 'docs'):
+        add('docs', extra.get('docs', '--only=docs'),
+            [*heavy, 'bash', '-ec', 'python3 -B tools/check_docs_integration.py "$1"; python3 -B tools/check_docs.py "$1"',
+             'docs', dev])
+    elif wants_docs:
         add('docs', extra.get('docs', '--only=docs'),
             [*heavy, 'zig', 'build', 'check-docs', VERIFY, '--summary', 'line'])
     if wants_cli:
         add('cli-smoke', extra.get('cli-smoke', '--only=cli-smoke'),
-            [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', 'zig-out/bin/kova', str(scratch / 'cli-smoke')])
+            [*heavy, sys.executable, '-B', 'tools/cli_smoke.py', native, str(scratch / 'cli-smoke')])
     if 'difftest' in extra or only == 'difftest':
         add('difftest', extra.get('difftest', '--only=difftest'),
-            [*heavy, 'zig', 'build', 'difftest', VERIFY, '-Dseeds=0..127', '--summary', 'line'])
+            [*heavy, 'zig', 'build', 'difftest', VERIFY, *([f'-Ddifftest-kova={dev}'] if dev else []),
+             '-Dseeds=0..127', '--summary', 'line'])
     if wants_fuzz:
         # Exit 2: only declines the decline set records.
         add('value-fuzz', extra.get('value-fuzz', '--only=value-fuzz'),
             [*heavy, sys.executable, '-B', str(ROOT / 'tools/soundness/value_fuzz.py'), 'run',
-             '--seeds', FAST_VALUE_SEEDS, '-j', str(FAST_VALUE_JOBS), '--kova', str(ROOT / 'zig-out/bin/kova'),
+             '--seeds', FAST_VALUE_SEEDS, '-j', str(FAST_VALUE_JOBS), '--kova', dev or str(ROOT / 'zig-out/bin/kova'),
              '--out', str(scratch / 'value-fuzz')], passing=(0, 2))
-    if probes and X86_LINUX:
+    if probes and dev:
+        add('probes', 'probes: ' + ', '.join(probes),
+            [*heavy, sys.executable, '-B', 'tests/probes/run.py', dev, shutil.which('zig') or 'zig',
+             '--filter=' + ','.join(probes), '--tier=full'])
+    elif probes and X86_LINUX:
         add('probes', 'probes: ' + ', '.join(probes),
             [*heavy, 'zig', 'build', 'native-probes', VERIFY, '-Dfilter=' + ','.join(probes), '--summary', 'line'])
     if wants_check:
@@ -989,7 +1011,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         scope = (': a sample of each subject, and the changed and routed cases' if sample_check
                  else ': ' + ', '.join(sorted(check_names)))
         add('check', (extra.get('check') or extra.get('check sample') or '--only=check') + scope,
-            [*queued('cases'), 'zig-out/bin/cases', 'zig-out/bin/kova', str(where), '--mode=check',
+            [*queued('cases'), 'zig-out/bin/cases', native, str(where), '--mode=check',
              f'--jobs={CASE_JOBS}', f'--report={scratch / "check.jsonl"}'], prepare=stage)
     if only in SUPPLEMENTAL and not scoped_paths:
         notes.append('no executable cases routed; rerun this command with --filter=CASE')
@@ -1107,9 +1129,10 @@ def target_verdict(target, report, record, names, missing, lines, qemu=True):
     return [line for line in lines if failed and line.startswith('FAIL')] or (['FAIL ' + lines[0]] if failed else [])
 
 
-def check_api():
-    kova = ROOT / 'zig-out/bin/kova'
+def check_api(kova=None, env=None):
+    kova = kova or ROOT / 'zig-out/bin/kova'
     ran = subprocess.run([kova, 'doc', '--list'], cwd=ROOT / 'lib/std', text=True,
+                         env=os.environ | env if env else None,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if ran.returncode == 0 and ran.stdout == (ROOT / 'lib/std/API.txt').read_text():
         return True, 'API.txt: current'
@@ -1265,7 +1288,7 @@ def run_step(step, commands, scratch, title, verbose, index_env):
     return Row(step.name, ok, time.monotonic() - begun, summary, tally(picked), cpu, rc)
 
 
-def run_steps(title, changed, routes, steps, notes, scratch, verbose=False, index_env=None):
+def run_steps(title, changed, routes, steps, notes, scratch, verbose=False, index_env=None, source=None):
     """Each step as soon as the steps it comes after have passed, the others alongside; the first red
     stops the rest, which count as not run."""
     if verbose:
@@ -1275,6 +1298,20 @@ def run_steps(title, changed, routes, steps, notes, scratch, verbose=False, inde
     else:
         print(headline(title, changed, routes, target(changed)), flush=True)
     started = time.monotonic()
+    bootstrap = source and any(step.name in NATIVE_STEPS for step in steps)
+    if bootstrap:
+        out = scratch / 'bootstrap'
+        head = commit('HEAD')
+        identity = head if git('rev-parse', head + '^{tree}').strip() == source else f'tree:{source} (HEAD={head})'
+        binary, env = verify_switch.bootstrap(ROOT, out, identity)
+        expected = verify_switch.digest(binary)
+        if worktree_tree(scratch)[0] != source:
+            raise ValueError('source changed during compiler bootstrap')
+        batch.link_reference_tools(binary, ROOT / 'zig-out')
+        for step in steps:
+            if step.name in NATIVE_STEPS:
+                step.env = (step.env or {}) | env
+        notes.append((out / 'compiler.txt').read_text().strip())
     planned = {step.name for step in steps}
     pending, running, rows, failed = list(steps), {}, {}, None
     commands = Commands()
@@ -1305,6 +1342,8 @@ def run_steps(title, changed, routes, steps, notes, scratch, verbose=False, inde
     finished = [rows[step.name] for step in steps if step.name in rows]
     unrun = [step.name for step in steps if step.name not in rows]
     cpu = sum(row.cpu for row in finished)
+    if bootstrap and verify_switch.digest(binary) != expected:
+        raise ValueError('development compiler changed during fast')
     if failed:
         log = scratch / f'{failed.name}.log'
         if failed.name == 'private-refs':
@@ -1388,10 +1427,14 @@ def fast_base(ref, tree):
     return git('merge-base', '--', ref, 'HEAD').strip()
 
 
+NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'cases', 'check', 'api', 'docs', 'cli-smoke', 'difftest',
+                'core', 'probes', 'std-check', 'value-fuzz', 'c-table-parity', *SUPPLEMENTAL, *TARGETS}
+
+
 def fast(args):
     drivers = args.receipts or ()
-    plan = dict(filters=args.filter or (), only='compiler-receipts' if drivers else args.only, snapshot_checks=True,
-                update=args.update, cold=args.no_cache, receipt_drivers=drivers)
+    plan = dict(development=X86_LINUX, filters=args.filter or (), only='compiler-receipts' if drivers else args.only,
+                snapshot_checks=True, update=args.update, cold=args.no_cache, receipt_drivers=drivers)
     scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
     keep_logs = False
     try:
@@ -1414,7 +1457,7 @@ def fast(args):
         if args.dry_run:
             return dry_run('fast', changed, *fast_plan(changed, **plan), verbose=args.verbose)
         result = run_steps('fast', changed, *fast_plan(changed, scratch=scratch, **plan), scratch,
-                           verbose=args.verbose, index_env=env)
+                           verbose=args.verbose, index_env=env, source=tree if X86_LINUX else None)
         if result is None:
             keep_logs = True
             return 1
@@ -1559,15 +1602,21 @@ def integrated(args):
     report = directory / 'REPORT.md'
     saved = directory / 'result'
 
+    development = X86_LINUX and tier == 'main' and not args.candidate and (not only or only in batch.CANDIDATE_LANES)
+
     def prepare():
         if (directory / 'plan.json').is_file():
             config = batch.read_plan(directory, sha)
+            if development != (config.get('compiler') == 'development'):
+                raise ValueError(f'{directory}: incompatible compiler in interrupted plan')
             changed = changes(config['base'], worktree=False, end=sha)
         else:
             base = green_base(ref, tip)
             previous = root / tier / base / 'ordinary-cases.jsonl'
             changed = changes(base, worktree=False, end=sha)
             config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
+            if development:
+                config['compiler'] = 'development'
             if args.candidate:
                 config['compiler'] = str(candidate)
                 if args.reference_prefix:

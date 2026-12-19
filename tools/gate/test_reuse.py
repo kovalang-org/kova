@@ -181,6 +181,9 @@ class DryRun(unittest.TestCase):
                   patch.object(t.batch.Support, 'at', return_value=SUPPORT)):
                 outputs = {}
                 for argv in (['full'], ['main'], ['full', '--only', 'core']):
+                    if argv == ['main']:
+                        # The reference plan above is not a resumable development run.
+                        (root / 'main' / SHA).rename(root / 'reference')
                     with redirect_stdout(io.StringIO()) as out:
                         self.assertEqual(t.main([*argv, '--dry-run']), 0)
                     outputs[' '.join(argv)] = out.getvalue().splitlines()

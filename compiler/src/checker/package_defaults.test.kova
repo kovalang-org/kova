@@ -1,4 +1,5 @@
 import std
+import std::mem
 import std::testing
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -75,34 +76,78 @@ test "interleaved generic defaults share one fold per owner and body" (io: std::
     testing::expect(diags.items.len() == 0)
 }
 
-test "a failed declaration default poisons the literal that uses it" (io: std::Io) {
-    var input: BodyInput = try default_input("struct Rec { enabled: bool = true }\n", io)
-    let site: u64 = input.types.row(0).fields[0].source_key(0)
-    input.field_defaults.erred->add(site)
-    let src = diag::Source.init("use.kova", "Rec{ .. }")
-    var arena = ast::Arena.new()
-    let lit = ast::StructLit{
-        type_name: ast::Name.span(0, 3),
-        fields: ast::Run<ast::FieldInit>{ .. },
-        rest: 5,
-        open: 3,
-        ..
+// The declaration pass owns a different expression arena. Populate the
+// shared checker's declaration cache once per body for its closed folds.
+fn (w: mut BodyWorkspace)->load_package_default(
+    out: mut checked::Bodies,
+    defaults: PackageDefaults,
+    info: TypeRow,
+    row: u32,
+    pos: usize,
+) {
+    let field: Field = info.fields[pos]
+    let file: ?u32 = info.src.declaration_unit()
+    let ref: ?ObjectRef = field.default
+    if file == null || ref == null {
+        return
     }
-    let node: ast::ExprRef = arena->add_expr(
-        ast::Expr{ start: 0, end: 9, kind: ast::ExprKind.StructLit{ value: lit } },
+    let decl: u32 = info.decl(row)
+    let owner = checked::Type.of_named(decl)
+    let default_key = EngineDefaultKey{ decl: decl, field: pos, expr: ref }
+    if w.defaults.cached(owner, default_key) != null {
+        return
+    }
+    let site: u64 = field.source_key(file)
+    let part: ?u32 = defaults.roots.get(site)
+    let id: checked::ExprId
+    if part != null {
+        let values: Constants = defaults.values
+        let run: checked::ExprRun = values.made_kids(mut out, part)
+        let expr: checked::Expr = values.made_part(mut out, part, run)
+        id = out->add_expr(expr)
+    } else if defaults.erred.contains(site) {
+        id = w->err(mut out)
+    } else {
+        return
+    }
+    w.defaults.values->push(EngineDefaultValue{ owner: owner, default: default_key, value: id })
+}
+
+fn (w: mut BodyWorkspace)->literal_default(
+    out: mut checked::Bodies,
+    input: mut BodyInput,
+    row: u32,
+    pos: usize,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let info: TypeRow = input.types.row(row)
+    let field: Field = info.fields[pos].clone()
+    w->load_package_default(mut out, input.field_defaults, info, row, pos)
+    var c: Engine = w.borrow_engine(mut out, mut input, mut diags)
+    mem::swap(mut c.rows.defaults, mut w.defaults)
+    c.ctx.header = w.default_header
+    var slot = checked::ExprId.of(0)
+    let result: !BodyError = c->engine_use(checked::Type.of_named(row), field, pos, at, mut slot)
+    mem::swap(mut c.rows.defaults, mut w.defaults)
+    c->restore_body(mut out, mut input, mut diags)
+    if result.error != null {
+        w.refused = own c.refused
+        return result.error
+    }
+    return slot
+}
+
+// The body's error expression, made once.
+fn (w: mut BodyWorkspace)->err(out: mut checked::Bodies) checked::ExprId {
+    let made: ?checked::ExprId = w.failed
+    if made != null {
+        return made
+    }
+    // As the existing compiler's: a `false` of the error type.
+    let id: checked::ExprId = out->add_expr(
+        checked::Expr{ type: checked::ERR, kind: checked::ExprKind.Bool{ value: false }, .. },
     )
-    var body = checked::Bodies.new()
-    var w = BodyWorkspace.new()
-    var diags = diag::DiagnosticList{ .. }
-    let record = PendingRecord{ row: 0, variant: null, node: node, base: 0, .. }
-    let result: ?checked::ExprId = try w->record_next(
-        mut body,
-        src,
-        arena,
-        mut input,
-        record,
-        mut diags,
-    )
-    testing::expect(result != null && body.expr(result).type == checked::ERR)
-    testing::expect(diags.items.len() == 0)
+    w.failed = id
+    return id
 }

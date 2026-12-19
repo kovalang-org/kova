@@ -341,6 +341,16 @@ fn one(
     // before its check. The type table holds the header's journal, as the
     // check's table does.
     var input = checker::BodyInput.new(image.type_store(own decls_bytes, header))
+    for i, name in decls.types {
+        let index: u32 = input.types.frozen_len() + u32(i)
+        let written: ?String = input.types.row(index).declared_name
+        if written != null {
+            let key: String = checker::key_of(unit.src.prefix(), written)
+            if input.type_names->claim(input.types.installed(), key, index).error != null {
+                panic("invalid type name ${name}")
+            }
+        }
+    }
     input.modules = own modules
     input.c = own header
     input.source_modules->push(unit.src.module.clone())
@@ -428,7 +438,7 @@ fn one(
             || opaque != before
             || aborted != null
         ) {
-            panic("C row replay or publication differs: the declaration reuses its slot, the erred body publishes, and the aborted body does not")
+            panic("C row replay or publication differs: the declaration reuses its slot, the erred body publishes, and the aborted trial does not")
         }
         if check != 0 {
             let inner: ?u32!checker::RowError = input.types.c_record_index(h, "struct inner")
@@ -865,23 +875,9 @@ fn check_file(
     }
     var functions = Map<String, u32>.new()
     var callees = Map<String, checker::Callee>.new()
-    var takes_io = List<String>.new()
     for d in file.decls {
         match d {
             ast::Decl.Func => {
-                // An `export fn` whose last parameter is `std::Io` gets the
-                // real one from C's call by name. Its signature's other
-                // rules are not checked here: these exports keep them.
-                let exported_at: ?usize = signature_at(decls, d.value.name.start)
-                if d.value.exported != null && exported_at != null {
-                    let params: []seam::ParamRow = decls.signatures[exported_at].params
-                    if (
-                        params.len() > 0
-                        && input.types.capability(params[params.len() - 1].type) == "std::Io"
-                    ) {
-                        takes_io->push(src.spelling(d.value.name.spelling).clone())
-                    }
-                }
                 if d.value.owner == null && !d.value.on_value && d.value.operator == null {
                     let fn_name: String = src.spelling(d.value.name.spelling)
                     functions->put(fn_name.clone(), src.line_col(d.value.name.start).line)
@@ -891,22 +887,7 @@ fn check_file(
                         if sig.short != fn_name || sig.params.len() != d.value.params.len() {
                             panic("${dir}: wrong signature for ${fn_name}")
                         }
-                        var types = checker::SignatureTypes{ ret: sig.result, .. }
-                        for k, param in sig.params {
-                            types.params->push(
-                                checker::ParamType{
-                                    name: param.name.clone(),
-                                    type: param.type,
-                                    writable: param.writable,
-                                    owned: param.owned,
-                                    start: d.value.params[k].name.start,
-                                },
-                            )
-                        }
-                        callees->put(
-                            fn_name.clone(),
-                            checker::Callee{ slot: u32(first_sig + at), types: own types, .. },
-                        )
+                        callees->put(fn_name.clone(), sig.callee(u32(first_sig + at)))
                     }
                 }
             }
@@ -914,8 +895,18 @@ fn check_file(
         }
     }
     input.functions = own functions
+    input->replay_sources(
+        List<checker::Unit>.from([checker::Unit{ src: src.clone(), file: file.clone(), .. }]),
+        u32(first_sig),
+    )
+    for i, sig in decls.signatures {
+        let callee: checker::Callee = sig.callee(u32(first_sig + i))
+        if sig.owner != null {
+            input.attached->push(callee.clone())
+        }
+        input->replay_signature(own callee, sig.replay(null))
+    }
     input.callees = own callees
-    input.io_exports = own takes_io
     let refused_constants: List<String> = workspace->check_constants(
         mut bodies,
         src,
@@ -928,8 +919,6 @@ fn check_file(
     }
     var erred: bool = diagnostics.items.len() != 0
     var fns = List<Checked>.new()
-    let skip_name: ?String = pinned_skip_name(package_name)
-    var skipped: bool = false
     for i in 0..<file.decls.len() {
         let d: ast::Decl = file.decls[i]
         let name_at: u32
@@ -964,8 +953,16 @@ fn check_file(
         input.result = sig.result
         input.is_main = sig.is_main
         input.view = sig.view
-        let first_type: u32 = input.types.published_len()
-        let first_diag: usize = diagnostics.items.len()
+        // The indexed read is supported. Check it in a trial so we can
+        // verify both record creation and rollback without a refusal.
+        let trial: ?checker::JobMark
+        let before: u32 = input.types.len()
+        let messages: usize = diagnostics.items.len()
+        if package_name == "record_errors" && name == "abort" {
+            trial = input.types->begin()
+        } else {
+            trial = null
+        }
         let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
             mut bodies,
             mut src,
@@ -975,41 +972,13 @@ fn check_file(
             mut diagnostics,
             io,
         )
-        if package_name == "record_errors" && name == "abort" {
-            match outcome.error {
-                checker::BodyError.OutsideSlice => {}
-                null => panic("the record rollback body was not refused")
-                _ => panic("the record rollback body returned an unexpected error")
-            }
-            if (
-                workspace.refused
-                    != "an indexed base other than a read-only slice parameter of owners"
-                || input.types.published_len() != first_type
-                || diagnostics.items.len() != first_diag
-            ) {
-                panic("record rollback did not abandon the body at the array read")
-            }
-            continue
-        }
-        var body: ?checked::BodyId = null
+        let body: ?checked::BodyId
         if outcome.error != null {
             match outcome.error {
                 checker::BodyError.OutsideSlice => {}
                 _ => panic("${dir} check ${check}: ${name} cannot be checked: ${outcome.error}")
             }
-            if skipped || name != skip_name {
-                panic("${dir} check ${check}: unexpected skip of ${name}: ${workspace.refused}")
-            }
-            let text: String = src.spelling(diag::Spelling.span(span.start, span.end))
-            let why: String = pinned_skip(package_name, name, workspace.refused, text)
-            skipped = true
-            let key: String = seam::ordinary_body_key(
-                "root",
-                src.name,
-                span,
-                checked::BodyRole.Function,
-            )
-            try stdout::print("${dir}: ${package_name}.${name} skipped: ${key} (${why})\n", io)
+            panic("${dir} check ${check}: unexpected skip of ${name}: ${workspace.refused}")
         } else {
             match outcome {
                 checker::BodyOutcome.Published => {
@@ -1023,6 +992,21 @@ fn check_file(
                 }
             }
         }
+        if trial != null {
+            let header: ?checker::ForeignHeader = input.c
+            if header == null || diagnostics.items.len() != messages {
+                panic("the record trial did not check cleanly")
+            }
+            let row: ?u32!checker::RowError = input.types.c_record_index(header, "struct aborted")
+            if row.error != null || row != before {
+                panic("the array read did not create the trial record")
+            }
+            input.types->abort(trial)
+            if input.types.len() != before {
+                panic("the record trial left type rows")
+            }
+            continue
+        }
         fns->push(
             Checked{
                 name: own name,
@@ -1035,21 +1019,7 @@ fn check_file(
             },
         )
     }
-    if skip_name != null && !skipped {
-        panic("${dir}: the pinned skip of ${skip_name} is missing")
-    }
     return fns
-}
-
-// No body is skipped now: `handle_ok.main` (a handle constructor with a
-// field initializer) is checked whole.
-fn pinned_skip_name(_: String) ?String {
-    return null
-}
-
-// Any skip of a root function is unexpected: none is pinned.
-fn pinned_skip(package_name: String, name: String, refused: String, _: String) String {
-    panic("unexpected skip in ${package_name}.${name}: ${refused}")
 }
 
 // Run the scalar-signature witness again without the installed prefix,

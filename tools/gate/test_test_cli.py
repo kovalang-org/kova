@@ -920,9 +920,9 @@ class Fast(unittest.TestCase):
             '  step host-lint: tools/host_lint.py (reads src/opt/a.zig)',
             '  step units: zig build test-units (compiler source (src/opt/a.zig))',
             '  step build: zig build install cases-runner (kova and the case runner for the checks below)',
-            '  step cases: zig build cases -Dfilter=hello -Djobs=3 (cases: hello)',
-            "  step linux-arm64: env KOVA_INTERNAL_RUNNER=qemu-aarch64-static zig-out/bin/cases zig-out/bin/kova "
-            "'<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
+            "  step cases: zig-out/bin/cases '<scratch>/bootstrap/dev/bin/kova' tests/cases --filter=hello --jobs=3 (cases: hello)",
+            "  step linux-arm64: env KOVA_INTERNAL_RUNNER=qemu-aarch64-static zig-out/bin/cases "
+            "'<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
             "'--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.zig): hello)",
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them "
             'here',
@@ -936,7 +936,7 @@ class Fast(unittest.TestCase):
         self.assertIn('fast (dry run): 1 changed path(s)', text)
         self.assertIn('  src/opt/a.zig\n', text)
         self.assertIn('route: lowering, optimiser or native (src/opt/a.zig)', text)
-        self.assertIn('step cases: $H test -- zig build cases -Dverify-lowered=true -Dfilter=hello', text)
+        self.assertIn("step cases: $H cases -- zig-out/bin/cases '<scratch>/bootstrap/dev/bin/kova' tests/cases --filter=hello", text)
         self.assertNotIn('step difftest:', text)
 
 
@@ -1269,7 +1269,7 @@ class FastScope(unittest.TestCase):
 
     def test_filter_takes_case_paths_and_refuses_a_part_that_selects_no_case(self):
         text = self.dry_run((), '--only=cases', '--filter=c-abi/cabi,tests/cases/modules/err_deps/')
-        self.assertIn('step cases: zig build cases -Dfilter==cabi,=err_deps ', text)
+        self.assertIn("step cases: zig-out/bin/cases '<scratch>/bootstrap/dev/bin/kova' tests/cases --filter==cabi,=err_deps ", text)
         # Every --only, an update too: a step over no case would pass having checked nothing.
         for flags, unmatched in [(['--filter=c-abi/cabix'], 'c-abi/cabix'),
                                  (['--only=cases', '--filter=hello,no_such_case'], 'no_such_case'),
@@ -1333,7 +1333,8 @@ class FastScope(unittest.TestCase):
                             '--filter=err_operators')
         self.assertIn('(3 files: docs, case, doc lookup and search)', text)
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'hello'}) | {'err_operators'}
-        self.assertIn('step cases: zig build cases -Dfilter=' + ','.join(sorted(expected)), text)
+        self.assertIn("step cases: zig-out/bin/cases '<scratch>/bootstrap/dev/bin/kova' tests/cases --filter="
+                      + ','.join(sorted(expected)), text)
         self.assertIn('step docs:', text)
         self.assertIn('tools/unwrap_md.py --check design/memory.md', text)
 
@@ -2130,6 +2131,15 @@ class IntegratedRun(unittest.TestCase):
         with (self.root / 'run.lock').open() as reader, self.assertRaises(BlockingIOError):
             fcntl.flock(reader, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return self.outcomes.pop(0)
+
+    def test_development_compiler_is_not_a_full_tier_reference(self):
+        self.outcomes = ['pass', 'pass']
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(['main']), 0)
+            self.assertEqual(engine.call_args.args[1]['compiler'], 'development')
+            self.assertEqual(t.main(['full']), 0)
+            self.assertNotIn('compiler', engine.call_args.args[1])
+            self.assertNotIn('reuse', engine.call_args.args[1])
 
     def test_external_compiler_never_uses_or_publishes_saved_passes(self):
         self.outcomes = ['pass', 'pass', 'FAIL']

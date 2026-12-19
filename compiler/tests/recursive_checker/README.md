@@ -8,7 +8,7 @@ cp tests/cases/control-flow/dev_return_alone/main.kova "$inputs/ret.kova"
 cp compiler/tests/recursive_checker/input/*.kova "$inputs/"
 ```
 
-Compare `check`, `build --out-dir=…` and `run` with the reference compiler, both with the ordinary checker and with `KOVA_SELFHOST_CHECKER=recursive`. Compare exit status and both streams, not just whether the command succeeds. For builds, compare the executable itself. Expected program exits in order:
+Compare `check`, `build --out-dir=…` and `run` with the reference compiler. Compare exit status and both streams, not just whether the command succeeds. For builds, compare the executable itself. Expected program exits in order:
 
 | File | Exit | What to inspect |
 | --- | ---: | --- |
