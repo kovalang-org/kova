@@ -1,0 +1,563 @@
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// zig: declarations.zig:Resolver.numericOn
+fn (row: mut TypeRow)->engine_numeric_on(n: EngineNumeric) {
+    for j, bit in ENGINE_NUMERICS {
+        if bit == n {
+            row.numeric |= u8(1) << u8(j)
+        }
+    }
+    row.std_ifaces |= EQUALITY_IFACE | ORDER_IFACE
+    if n == EngineNumeric.Integer {
+        row.std_ifaces |= HASH_BOUND
+    }
+}
+
+// zig: declarations.zig:Resolver.constrain
+fn (c: mut Engine)->engine_constrain(
+    d: Declared,
+    params: []ast::TypeParam,
+    scope: []Scoped,
+    exposure: mut Exposer,
+) !BodyError {
+    let what = "a type parameter's constraint"
+    for j, p in params {
+        if p.constraints.len() == 0 {
+            continue
+        }
+        let name: String = p.name.text(c.src).clone()
+        let i: ?u32 = scope[j].type.named_index()
+        if i == null {
+            panic("expected named type parameter")
+        }
+        var list = List<u32>.new()
+        for q in p.constraints {
+            let text: String = q.text
+            if !c.src.in_std {
+                let cap: ?EngineCapability = engine_capability_named(text)
+                if cap != null {
+                    report(
+                        mut c.diags,
+                        c.src,
+                        q.start,
+                        "capability-place",
+                        "a capability can't constrain `${name}`: `${text}` is a capability, which only a parameter or a local holds, so no type argument is one",
+                        "take `${cap.engine_param()}` itself, as the last parameter, in place of a value of `${name}`",
+                    )
+                    var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                    row.constraint_error = true
+                    c.input.types->edit(i, own row)
+                    continue
+                }
+            }
+            if try c.engine_names_copy(text) {
+                report(
+                    mut c.diags,
+                    c.src,
+                    q.start,
+                    "plain-constraint",
+                    "no constraint names plain data, so `${text}` is no interface: `${name}` always moves, whatever type it is given",
+                    "remove `${text}` from `${name}`'s constraints; if the body needs a second value, use `std::Clone` and write `x.clone()`, which copies plain data without allocating",
+                )
+                continue
+            }
+            if try c->engine_send_sync(q, what) || try c->engine_old_cleanup(q, what) {
+                var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                row.constraint_error = true
+                c.input.types->edit(i, own row)
+                continue
+            }
+            let lanes: ?u8 = engine_lanes_of(text)
+            if lanes != null {
+                var with_lanes: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                with_lanes.lanes = lanes
+                c.input.types->edit(i, own with_lanes)
+                if !c.src.in_std {
+                    report(
+                        mut c.diags,
+                        c.src,
+                        q.start,
+                        "std-constraint",
+                        "`${text}` is `std`'s own, for the functions of `std::simd`: a function of a program takes one vector type, as no function is generic over the lane count",
+                        "remove the type parameter `${name}`, and write one vector type, as `f32x8`, where it is named; `simd::`'s functions take any vector already",
+                    )
+                    var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                    row.constraint_error = true
+                    c.input.types->edit(i, own row)
+                }
+                continue
+            }
+            let numeric: ?EngineNumeric = engine_numeric_of(text)
+            if numeric != null {
+                if !c.input.scope.engine_imported(0) {
+                    c.input.scope.missing_import(
+                        c.src,
+                        q.start,
+                        "`std` is not imported in this file",
+                        0,
+                        c.input.modules,
+                        c.input.packages,
+                        mut c.diags,
+                    )
+                }
+                var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                row->engine_numeric_on(numeric)
+                c.input.types->edit(i, own row)
+                continue
+            }
+            let suggestion: ?EngineNumeric = try c->engine_numeric_habit(text)
+            if suggestion != null && (try c.engine_type_index(text)) == null {
+                let habit: String = suggestion.engine_numeric_name()
+                let message: String
+                if text.ends_with("Unsigned") {
+                    message = "there is no interface `${text}`: it would grant nothing `std::Integer` doesn't, and the numeric constraints are `std::Number`, `std::Integer`, `std::Float` and `std::Signed`"
+                } else {
+                    message = "there is no interface `${text}`: the numeric constraints are `std::Number`, `std::Integer`, `std::Float` and `std::Signed`"
+                }
+                if c.input.scope.engine_imported(0) {
+                    var edit = List<diag::Piece>.new()
+                    edit->push(
+                        diag::Piece{
+                            start: q.start,
+                            end: q.start + u32(text.len()),
+                            text: habit.clone(),
+                            ..
+                        },
+                    )
+                    c.diags->add_edit(
+                        c.src,
+                        q.start,
+                        "unknown-interface",
+                        own message,
+                        "write `${habit}`",
+                        own edit,
+                    )
+                } else {
+                    report(
+                        mut c.diags,
+                        c.src,
+                        q.start,
+                        "unknown-interface",
+                        own message,
+                        "write `${habit}`, with `import std` at the top of the file",
+                    )
+                }
+                var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                row->engine_numeric_on(suggestion)
+                c.input.types->edit(i, own row)
+                continue
+            }
+            if (
+                text.starts_with("std::")
+                && text != "std::Error"
+                && text != "std::Cleanup"
+                && engine_std_iface_of(text) == null
+                && engine_std_iface_habit(text) == null
+                && !try c->engine_std_stream(text)
+            ) {
+                let remove: String = "remove `${text}`, and write the operations it would grant for one type, in a function that isn't generic"
+                let near: ?String = try c->engine_near_std_ifaces(text)
+                let fix: String
+                if near != null {
+                    fix = "${near} otherwise ${remove}"
+                } else {
+                    fix = own remove
+                }
+                report(
+                    mut c.diags,
+                    c.src,
+                    q.start,
+                    "not-built",
+                    "`${text}` is not built yet, so it can't constrain `${name}`",
+                    own fix,
+                )
+                var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                row.constraint_error = true
+                c.input.types->edit(i, own row)
+                continue
+            }
+            if (
+                engine_std_iface_of(text) == FORMAT_TAG
+                || (
+                    engine_std_iface_habit(text) == FORMAT_TAG
+                    && (try c.engine_type_index(text)) == null
+                )
+            ) {
+                report(
+                    mut c.diags,
+                    c.src,
+                    q.start,
+                    "format-constraint",
+                    "every type implements `std::Format`, so `${name}` has it already: `\${x}` and `x.format(mut out)` work on a value of any type",
+                    "remove `${text}` from `${name}`'s constraints",
+                )
+                continue
+            }
+            let found: InterfaceName = try c->engine_interface_named(d, q, what, mut exposure)
+            let target: ?Target = found.target
+            if found.is_error {
+                var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                row.is_error = true
+                c.input.types->edit(i, own row)
+            } else if target == null {
+                var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                row.constraint_error = true
+                c.input.types->edit(i, own row)
+            } else {
+                match target {
+                    Target.Std => {
+                        var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                        row.std_ifaces |= u8(1) << target.tag
+                        c.input.types->edit(i, own row)
+                    }
+                    Target.Iface => {
+                        let k: u32 = target.index
+                        if (try c.engine_type_index(text)) == k {
+                            try c->engine_exposes(mut exposure, text, q.start, k)
+                        }
+                        if !list.contains(k) {
+                            list->push(k)
+                        }
+                        if ((try c->engine_stored_type_at(k)).std_ifaces & ANY_THREAD) != 0 {
+                            var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+                            row.std_ifaces |= ANY_THREAD
+                            c.input.types->edit(i, own row)
+                        }
+                    }
+                }
+            }
+        }
+        var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+        row.constraints = own list
+        c.input.types->edit(i, own row)
+        try c->engine_numeric_met(p, i)
+    }
+}
+
+// zig: interfaces.zig:interfaceNamed
+fn (c: mut Engine)->engine_interface_named(
+    d: Declared,
+    p: ast::Path,
+    what: String,
+    exposure: mut Exposer,
+) InterfaceName!BodyError {
+    let none = InterfaceName{ .. }
+    if try c->engine_send_sync(p, what) || try c->engine_old_cleanup(p, what) {
+        return none
+    }
+    if try c.engine_names_copy(p.text) {
+        report(
+            mut c.diags,
+            c.src,
+            p.start,
+            "plain-marker",
+            "no interface marks plain data, so `${p.text}` names none: whether a type is plain data follows from its fields",
+            "remove `${p.text}` after ${what}; where a second value of a type that owns something is needed, `.clone()` gives one",
+        )
+        return none
+    }
+    if engine_numeric_of(p.text) != null {
+        report(
+            mut c.diags,
+            c.src,
+            p.start,
+            "numeric-implements",
+            "only the built-in numbers meet `${p.text}`, which is a numeric constraint, not an interface: declared operators do not grant it",
+            "remove `${p.text}` after ${what}; a function that works on numbers takes a type parameter constrained by it, as `<T: ${p.text}>`",
+        )
+        return none
+    }
+    if engine_lanes_of(p.text) != null {
+        report(
+            mut c.diags,
+            c.src,
+            p.start,
+            "numeric-implements",
+            "only the vector types meet `${p.text}`, a constraint of `std::simd`'s functions, which is no interface: a type of a program has no lanes",
+            "remove `${p.text}` after ${what}",
+        )
+        return none
+    }
+    let known: ?u8 = engine_std_iface_of(p.text)
+    if p.text == "std::Error" || known != null {
+        if !c.input.scope.engine_imported(0) {
+            c.input.scope.missing_import(
+                c.src,
+                p.start,
+                "`std` is not imported in this file",
+                0,
+                c.input.modules,
+                c.input.packages,
+                mut c.diags,
+            )
+        }
+        if known != null {
+            return InterfaceName{ target: Target.Std{ tag: known }, .. }
+        }
+        return InterfaceName{ is_error: true, .. }
+    }
+    let bare: String = p.text.trim_prefix("std::")
+    if engine_is_builtin_name(bare) {
+        var local = false
+        if bare == p.text {
+            let slot: ?u32 = try c.engine_type_index(p.text)
+            if slot != null {
+                let home: SourceRef = (try c->engine_stored_type_at(slot)).src
+                local = !c.engine_source_in_std(home)
+            }
+        }
+        if !local {
+            report(
+                mut c.diags,
+                c.src,
+                p.start,
+                "not-an-interface",
+                "`${bare}` is a built-in container, a type, and ${what} names an interface",
+                NOT_INTERFACE_FIX,
+            )
+            return none
+        }
+    }
+    let habit: ?u8 = engine_std_iface_habit(p.text)
+    if habit != null && p.text.starts_with("std::") {
+        report(
+            mut c.diags,
+            c.src,
+            p.start,
+            "unknown-interface",
+            "there is no interface `${p.text}`",
+            "write `${engine_std_iface_name(habit)}`",
+        )
+        return none
+    }
+    let cap: ?EngineCapability = engine_capability_named(p.text)
+    if !c.src.in_std && cap != null {
+        report(
+            mut c.diags,
+            c.src,
+            p.start,
+            "capability-implements",
+            "only `std` declares what extends `${p.text}`, a capability, of which ${cap.engine_capability_source()}",
+            "remove `${p.text}` after ${what}",
+        )
+        return none
+    }
+    if p.text == "std::Cleanup" {
+        report(
+            mut c.diags,
+            c.src,
+            p.start,
+            "not-built",
+            "`std::Cleanup` in ${what} is not built yet: a type implements it, and nothing else names it",
+            "remove `std::Cleanup` there: a value of any type is freed as it goes out of scope already, and its `cleanup` runs then if it has one",
+        )
+        return none
+    }
+    if (
+        p.text.starts_with("std::")
+        && !(c.src.in_std && cap != null)
+        && !try c->engine_std_stream(p.text)
+    ) {
+        let near: ?String = try c->engine_near_std_ifaces(p.text)
+        report(mut c.diags, c.src, p.start, "not-built", "`${p.text}` is not built yet", own near)
+        return none
+    }
+    if p.segments > 1 {
+        let module: ?checked::Type = try c->engine_module_type(
+            p.start,
+            p.text,
+            EngineNameDiagnostics.All,
+        )
+        if module == checked::ERR {
+            return none
+        }
+    }
+    let i: ?u32 = try c.engine_type_index(p.text)
+    if i == null {
+        var near: Nearest = Nearest{ name: p.text.clone(), .. }
+        for j in 0..<c.input.nominal.count() {
+            let slot: u32 = c.input.nominal.engine_id_at(j)
+            let t: TypeRow = try c->engine_stored_type_at(slot)
+            if t.iface != null {
+                near->add(c.spelled_in(t, c.input.source_ref), c.spelled_in(t, c.input.source_ref))
+            }
+        }
+        let suffix: String
+        let comma: String
+        if !c.input.scope.engine_imported(0) {
+            suffix = ", with `import std` at the top of the file"
+            comma = ","
+        } else {
+            suffix = ""
+            comma = ""
+        }
+        let suggestion: ?String = near.fix()
+        let fix: String
+        if suggestion != null {
+            fix = suggestion.clone()
+        } else if habit == null {
+            fix = "declare it, as in `interface ${p.text} { fn (x: Self).name() u32 }`, with the functions a type gives to implement it"
+        } else if habit != FORMAT_TAG {
+            fix = "write `${engine_std_iface_name(habit)}`${suffix}"
+        } else {
+            fix = "remove `${p.text}`: every type has the compiler's `format`, which writes a value as a literal; to write its own, name `std::Format`${suffix}${comma} and declare `format`, as in `fn (x: Point).format(out: mut String)`"
+        }
+        report(
+            mut c.diags,
+            c.src,
+            p.start,
+            "unknown-interface",
+            "there is no interface `${p.text}`",
+            own fix,
+        )
+        return none
+    }
+    let info: TypeRow = try c->engine_stored_type_at(i)
+    let is_alias: bool = info.alias != null
+    let is_iface: bool = info.iface != null
+    let test_only: bool = info.in_test_file && !c.input.scope.is_test_file
+    let alias: bool = is_alias && try c->engine_aliases_interface(d, i)
+    if !alias && !is_iface {
+        let row: TypeRow = c.input.types.row(i)
+        let kind: String = row.declaration_kind()
+        let line: u32 = row.line
+        let source: SourceRef = row.src
+        let home: String
+        match source {
+            SourceRef.File => home = c.input.units[usize(source.index)].src.name.clone()
+            _ => home = try c->engine_source_file(source)
+        }
+        report(
+            mut c.diags,
+            c.src,
+            p.start,
+            "not-an-interface",
+            "`${p.text}` is ${kind}, at ${home}:${line}, and ${what} names an interface",
+            NOT_INTERFACE_FIX,
+        )
+        return none
+    }
+    if test_only {
+        try c->engine_test_only_type(p.start, i)
+    }
+    if !try c->engine_sees_type(c.src.clone(), checked::Type.of_named(i)) {
+        try c->engine_private_type(p.start, i)
+    }
+    if !alias {
+        return InterfaceName{ target: Target.Iface{ index: i }, .. }
+    }
+    try c->engine_exposes(mut exposure, p.text, p.start, i)
+    let t: checked::Type = try c->engine_resolve_alias(d, i, p.start)
+    let k: ?u32 = t.named_index()
+    if k == null {
+        return none
+    }
+    let target: TypeRow = try c->engine_stored_type_at(k)
+    let text: String = target.name
+    if !c.src.in_std {
+        let source: ?EngineCapability = engine_capability_named(text)
+        if source != null {
+            report(
+                mut c.diags,
+                c.src,
+                p.start,
+                "capability-implements",
+                "`${p.text}` names `${text}`: only `std` declares what extends it, a capability, of which ${source.engine_capability_source()}",
+                "remove `${p.text}` after ${what}",
+            )
+            return none
+        }
+    }
+    if text == "std::Error" {
+        return InterfaceName{ is_error: true, .. }
+    }
+    let tag: ?u8 = engine_std_iface_of(text)
+    if tag != null {
+        return InterfaceName{ target: Target.Std{ tag: tag }, .. }
+    }
+    return InterfaceName{ target: Target.Iface{ index: k }, .. }
+}
+
+// Body inputs hold alias targets after the declaration pass has resolved
+// them. The target map, unlike the alias declaration, isn't a type read.
+// zig: declarations.zig:Resolver.resolveAlias
+fn (c: mut Engine)->engine_resolve_alias(d: Declared, i: u32, at: u32) checked::Type!BodyError {
+    try c->engine_stored_type_at(i)
+    let target: ?checked::Type = d.aliases.get(i)
+    if target != null {
+        return target
+    }
+    if d.expanding.contains(i) {
+        let name: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: i })
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "type-alias-cycle",
+            "expanding the type alias `${name}` reaches it again",
+            "give one alias a target that does not refer back to it; for recursive data, declare a struct or enum with an `indirect` field",
+        )
+        return checked::ERR
+    }
+    return c->unported("zig:declarations.zig:Resolver.resolve")
+}
+
+// zig: declarations.zig:Resolver.fileOf
+fn (c: mut Engine)->engine_file_of(source: SourceRef) u32!BodyError {
+    match source {
+        SourceRef.File => return source.index
+        _ => return c->unported("zig:declarations.zig:Resolver.fileOf")
+    }
+}
+
+// zig: declarations.zig:Resolver.aliasesInterface
+fn (c: mut Engine)->engine_aliases_interface(d: Declared, i: u32) bool!BodyError {
+    var k: u32 = i
+    for _ in 0..<c.input.nominal.count() {
+        let info: TypeRow = try c->engine_stored_type_at(k)
+        let alias: ?ObjectRef = info.alias
+        if alias == null {
+            return info.iface != null
+        }
+        let source: SourceRef = info.src
+        let file: u32 = try c->engine_file_of(source)
+        let unit: Unit = c.input.units[usize(file)]
+        let decl: ast::Decl = unit.file.decls[usize(alias.id)]
+        let text: String
+        match decl {
+            ast::Decl.Alias => text = decl.value.target.text(unit.src).clone()
+            _ => panic("expected alias declaration")
+        }
+        for b in text.bytes() {
+            if (
+                !(
+                    (b >= 48 && b <= 57)
+                    || (b >= 65 && b <= 90)
+                    || (b >= 97 && b <= 122)
+                    || b == 95
+                    || b == 58
+                )
+            ) {
+                return false
+            }
+        }
+        let scope: FileScope = d.files[usize(file)].clone()
+        let src: diag::Source = unit.src.clone()
+        let outer: FileScope = mem::replace(mut c.input.scope, own scope)
+        let reader: diag::Source = mem::replace(mut c.src, own src)
+        let next: ?u32!BodyError = c.engine_type_index(text)
+        c.src = own reader
+        c.input.scope = own outer
+        if next.error != null {
+            return next.error
+        }
+        if next == null {
+            return false
+        }
+        k = next
+    }
+    return false
+}

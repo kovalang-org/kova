@@ -2,7 +2,6 @@ import std::mem
 import c
 import std::math
 import kova_selfhost::host
-import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::parser
@@ -100,26 +99,6 @@ pub fn (c: mut Engine)->engine_applied(
     return try c->engine_types_subst(t, params, to)
 }
 
-// Kept for moves, views and declared operators until they pass the checker.
-// zig: calls.zig:applied
-fn (types: mut TypeStore)->engine_applied(
-    params: []checked::Type,
-    bound: []?checked::Type,
-    t: checked::Type,
-) ?checked::Type {
-    if params.len() == 0 {
-        return t
-    }
-    var args = List<checked::Type>.new()
-    for k, p in params {
-        if bound[k] == null && types.mentions_parameter(t, p) {
-            return null
-        }
-        args->push(bound[k] ?? p)
-    }
-    return types->subst(t, params, args)
-}
-
 // zig: calls.zig:asSlice
 fn (c: mut Engine)->engine_as_slice(
     v: checked::ExprId,
@@ -131,14 +110,14 @@ fn (c: mut Engine)->engine_as_slice(
     }
     let t: checked::Type = c.out.expr(v).type
     if t == checked::STRING {
-        return c->engine_calls_string_bytes(v, want)
+        return try c->engine_calls_string_bytes(v, want)
     }
     if t == checked::ERR || !try c->engine_types_is_slice(want) || try c->engine_types_is_slice(t) {
         return v
     }
     let array: ?EngineTypesArrayOf = try c->engine_array_of(t)
     if array != null {
-        let slice: checked::Type = c.input.types->slice(array.item)
+        let slice: checked::Type = try c->engine_slice(array.item)
         if !try c->engine_types_is_open(want) && slice != want {
             return v
         }
@@ -148,7 +127,7 @@ fn (c: mut Engine)->engine_as_slice(
     if list == null {
         return v
     }
-    let slice: checked::Type = c.input.types->slice(list.item)
+    let slice: checked::Type = try c->engine_slice(list.item)
     if !try c->engine_types_is_open(want) && slice != want {
         return v
     }
@@ -1049,103 +1028,106 @@ fn (c: mut Engine)->engine_start_args_inner(
         if args.len() != 0 {
             let l: ?u32 = c.engine_find_local(c.engine_source(input[args.len() - 1]))
             if l != null {
-                last_given = c.input.types.capability(c.rows.locals.rows[usize(l)].type) != null
+                let ty: checked::Type = c.rows.locals.rows[usize(l)].type
+                last_given = try c->engine_types_capability(ty) != null
             }
-        }
-        let s: ?Callee = c.signature_callee(sig)
-        if s == null {
-            return c->missing_callee(sig)
-        }
-        if (
-            args.len() + 1 == count
-            && last_given
-            && count >= 2
-            && c.input.types.capability(s.types.params[arity - 1].type) != null
-        ) {
-            let head: String = try c->engine_type_args_head(e, sig, receiver != null)
-            let current: ?Callee = c.signature_callee(sig)
-            if current == null {
-                return c->missing_callee(sig)
-            }
-            let p: ParamType = current.types.params[arity - 2].clone()
-            let given: []ast::ExprRef = c.file.arena.operands.get(args)
-            var written = "${head}("
-            for j in 0..<(args.len() - 1) {
-                written->append("${c.engine_source(given[j])}, ")
-            }
-            let last: String = c.engine_source(given[args.len() - 1]).clone()
-            written->append("${p.name}, ${last})")
-            var values = ""
-            let k: ?u32 = p.type.named_index()
-            if k != null {
-                if (try c->engine_table_type_at(k)).variants != null {
-                    let vs: ?List<Variant> = (try c->engine_table_type_at(k)).variants.clone()
-                    if vs == null {
-                        panic("missing variants")
-                    }
-                    for n, v in vs {
-                        if v.fields.len() > 0 {
-                            values = ""
-                            break
-                        }
-                        if n > 0 {
-                            if n + 1 == vs.len() {
-                                values->append(" or ")
-                            } else {
-                                values->append(", ")
-                            }
-                        }
-                        values->append("`${try c->engine_tn(p.type)}.${v.name.text}`")
-                    }
-                }
-            }
-            let with: String
-            if values.len() > 0 {
-                with = ", with ${values} for `${p.name}`"
-            } else {
-                with = ", with ${diag::an(try c->engine_tn(p.type))} for `${p.name}`"
-            }
-            let message = "`${name}` takes `${p.name}: ${try c->engine_tn(p.type)}` before `${last}`, and is given none"
-            c->engine_report(node.start, "argument-count", own message, "write `${written}`${with}")
-            return null
         }
         if args.len() + 1 == count {
-            let cap: ?String = c.input.types.capability(s.types.params[arity - 1].type)
+            let formals: ?Callee = c.signature_callee(sig)
+            if formals == null {
+                return c->missing_callee(sig)
+            }
+            let last_formal: checked::Type = formals.types.params[arity - 1].type
+            if last_given && count >= 2 && try c->engine_types_capability(last_formal) != null {
+                let head: String = try c->engine_type_args_head(e, sig, receiver != null)
+                let current: ?Callee = c.signature_callee(sig)
+                if current == null {
+                    return c->missing_callee(sig)
+                }
+                let p: ParamType = current.types.params[arity - 2].clone()
+                let given: []ast::ExprRef = c.file.arena.operands.get(args)
+                var written = "${head}("
+                for j in 0..<(args.len() - 1) {
+                    written->append("${c.engine_source(given[j])}, ")
+                }
+                let last: String = c.engine_source(given[args.len() - 1]).clone()
+                written->append("${p.name}, ${last})")
+                var values = ""
+                let k: ?u32 = p.type.named_index()
+                if k != null {
+                    if (try c->engine_table_type_at(k)).variants != null {
+                        let vs: ?List<Variant> = (try c->engine_table_type_at(k)).variants.clone()
+                        if vs == null {
+                            panic("missing variants")
+                        }
+                        for n, v in vs {
+                            if v.fields.len() > 0 {
+                                values = ""
+                                break
+                            }
+                            if n > 0 {
+                                if n + 1 == vs.len() {
+                                    values->append(" or ")
+                                } else {
+                                    values->append(", ")
+                                }
+                            }
+                            values->append("`${try c->engine_tn(p.type)}.${v.name.text}`")
+                        }
+                    }
+                }
+                let with: String
+                if values.len() > 0 {
+                    with = ", with ${values} for `${p.name}`"
+                } else {
+                    with = ", with ${diag::an(try c->engine_tn(p.type))} for `${p.name}`"
+                }
+                let message = "`${name}` takes `${p.name}: ${try c->engine_tn(p.type)}` before `${last}`, and is given none"
+                c->engine_report(
+                    node.start,
+                    "argument-count",
+                    own message,
+                    "write `${written}`${with}",
+                )
+                return null
+            }
+            let cap: ?EngineCapability = try c->engine_types_capability(last_formal)
             if cap != null {
                 let last: u32
                 var comma = ""
                 if args.len() > 0 {
-                    last = c.file.arena.expr(input[args.len() - 1]).end
+                    last = c.file.arena.expr(c.file.arena.operands.get(args)[args.len() - 1]).end
                     comma = ", "
                 } else {
                     last = node.end - 1
                 }
-                let word: String
-                var does = "runs tasks"
-                if cap == "std::Io" {
-                    word = "io"
+                let word: String = cap.engine_word()
+                let does: String
+                if cap == EngineCapability.Io {
                     does = "does I/O"
-                } else if cap == "std::Cpu" {
-                    word = "cpu"
                 } else {
-                    word = "capability"
+                    does = "runs tasks"
                 }
                 let written = "${c.src.text[usize(node.start)..<usize(last)]}${comma}${word}${c.src.text[usize(last)..<usize(node.end)]}"
                 let edit = EngineEdit{
                     start: node.start,
                     end: node.end,
                     text: own written,
-                    io: cap == "std::Io",
-                    cpu: cap == "std::Cpu",
+                    io: cap == EngineCapability.Io,
+                    cpu: cap == EngineCapability.Cpu,
                     ..
                 }
-                let message = "`${name}` takes `${word}: ${cap}` as its last argument, and is given none: a call that ${does} shows `${word}` among its arguments"
+                let message = "`${name}` takes `${cap.engine_param()}` as its last argument, and is given none: a call that ${does} shows `${word}` among its arguments"
                 let fix: EngineFix = try c->engine_call_fix(edit, ret ?? checked::VOID)
                 c->engine_report_fix(node.start, "argument-count", own message, own fix)
                 return null
             }
         }
         var example = ""
+        let s: ?Callee = c.signature_callee(sig)
+        if s == null {
+            return c->missing_callee(sig)
+        }
         let example_params: List<ParamType> = s.types.params.clone()
         for j in skip..<arity {
             let p: ParamType = example_params[j]
@@ -1220,7 +1202,8 @@ fn (c: mut Engine)->engine_start_args_inner(
         if s == null {
             return c->missing_callee(sig)
         }
-        if c.input.types.capability(s.types.params[arity - 1].type) == "std::Capability" {
+        let final: checked::Type = s.types.params[arity - 1].type
+        if try c->engine_types_capability(final) == EngineCapability.Capability {
             let last: ast::ExprRef = c.file.arena.operands.get(args)[args.len() - 1]
             try c->engine_note_compute_use(last)
         }
@@ -1670,7 +1653,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     return c->missing_callee(sig)
                 }
                 let t: checked::Type = s.types.params[j + skip].type
-                if pending_result != null && c.input.types.mentions_parameter(t, pending_result) {
+                if pending_result != null && try c->engine_mentions(t, pending_result) {
                     continue
                 }
                 let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
@@ -1777,7 +1760,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     continue
                 }
                 if literals && pending_result != null {
-                    if c.input.types.mentions_parameter(generic_type, pending_result) {
+                    if try c->engine_mentions(generic_type, pending_result) {
                         continue
                     }
                     c.rows.deferred->put(k, false)
@@ -2051,7 +2034,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             }
             let moving: bool = owned || own_x
             let any: bool = p.type.is_union()
-            let takes_func: bool = c.input.types.is_func(generic_type)
+            let takes_func: bool = (try c->engine_types_func_of(generic_type)) != null
             if owned && takes_func && try c->engine_callback_kept(arg, name, param) {
                 ok = false
                 let err: checked::ExprId = c->engine_err_expr()
@@ -2260,8 +2243,8 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             }
             let fix: String
             if (
-                c.input.types.capability(t) == "std::Io"
-                && c.input.types.capability(p.type) == "std::Cpu"
+                try c->engine_types_capability(t) == EngineCapability.Io
+                && try c->engine_types_capability(p.type) == EngineCapability.Cpu
             ) {
                 let fresh: String = try c.engine_fresh_cpu()
                 let source: String = c.engine_source(arg)
@@ -2332,7 +2315,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     let from: ?checked::Type = try c->engine_run_items_of(t)
                     if callback != null {
                         fix = own callback
-                    } else if c.input.types.is_func(p.type) {
+                    } else if (try c->engine_types_func_of(p.type)) != null {
                         let example: String = try c->engine_literal_example(p.type)
                         fix = "pass a function of that type, as `${example}`; there is no conversion from `${try c->engine_tn(t)}`"
                     } else if item != null && from != null {
@@ -2354,7 +2337,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             var fixed = ""
             for k, tp in variables {
                 let b: ?checked::Type = c.rows.bounds.rows[usize(bound.start) + k]
-                if b != null && c.input.types.mentions_parameter(generic_type, tp) {
+                if b != null && try c->engine_mentions(generic_type, tp) {
                     let join: String
                     if fixed.len() == 0 {
                         join = " in this call, where"
@@ -3021,7 +3004,7 @@ pub fn (c: mut Engine)->engine_own_items(
     }
     let operand: ast::ExprRef = past_own(c.file.arena, arg)
     let read: checked::ExprId = try c->engine_expr(operand, hint)
-    let v: checked::ExprId = c->engine_calls_string_bytes(read, want)
+    let v: checked::ExprId = try c->engine_calls_string_bytes(read, want)
     let t: checked::Type = c.out.expr(v).type
     if t == checked::ERR {
         return v
@@ -3761,11 +3744,11 @@ pub fn (c: mut Engine)->engine_borrowed_slice(
 fn (c: mut Engine)->engine_calls_string_bytes(
     v: checked::ExprId,
     want: ?checked::Type,
-) checked::ExprId {
+) checked::ExprId!BodyError {
     if c.out.expr(v).type != checked::STRING {
         return v
     }
-    let bytes: checked::Type = c.input.types->slice(checked::TYPE_U8)
+    let bytes: checked::Type = try c->engine_slice(checked::TYPE_U8)
     if want != bytes {
         return v
     }
@@ -3788,7 +3771,7 @@ pub fn (c: mut Engine)->engine_bytes_borrowed(
     } else {
         w = want
     }
-    if w != c.input.types->slice(checked::TYPE_U8) {
+    if w != try c->engine_slice(checked::TYPE_U8) {
         return
     }
     let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
@@ -3912,16 +3895,16 @@ pub fn (c: mut Engine)->engine_constraints_met(
         }
         try c->engine_table_type_at(idx)
         if !c.src.in_std {
-            let cap: ?String = c.input.types.capability_in(a)
+            let cap: ?EngineCapability = try c->engine_types_capability_in(a)
             if cap != null {
                 let param: String = try c->engine_type_named_text(idx)
                 let what: String = use.engine_generic_use_text()
-                let message = "`${name}` takes a type parameter `${param}`, which this ${what} makes ${diag::an(try c->engine_tn(a))}: `${cap}` is a capability, which only a parameter or a local holds, and a type argument may be kept or returned"
+                let message = "`${name}` takes a type parameter `${param}`, which this ${what} makes ${diag::an(try c->engine_tn(a))}: `${cap.engine_capability_type_name()}` is a capability, which only a parameter or a local holds, and a type argument may be kept or returned"
                 c->engine_report(
                     at,
                     "capability-place",
                     own message,
-                    "have `${name}` take `${ascii::lower(cap[5..])}: ${cap}` as a parameter of its own, its last",
+                    "have `${name}` take `${cap.engine_param()}` as a parameter of its own, its last",
                 )
                 return false
             }
@@ -5154,15 +5137,15 @@ pub fn (c: mut Engine)->engine_method_on_value(
     if name == "hash" && try c->engine_compiler_hashes(t) {
         return EngineResolvedMethod{ builtin: try c->engine_hash_call(e, receiver), .. }
     }
-    let cap: ?String = c.input.types.capability(t)
-    if cap == "std::Io" {
+    let cap: ?EngineCapability = try c->engine_types_capability(t)
+    if cap == EngineCapability.Io {
         if name == "cpu" {
             return EngineResolvedMethod{
                 builtin: try c->engine_narrow_call(e, receiver, EngineNarrowing.Cpu),
                 ..
             }
         }
-    } else if cap == "std::Cpu" {
+    } else if cap == EngineCapability.Cpu {
         if name == "until" {
             return EngineResolvedMethod{
                 builtin: try c->engine_narrow_call(e, receiver, EngineNarrowing.CpuUntil),
@@ -5209,7 +5192,7 @@ pub fn (c: mut Engine)->engine_method_on_value(
             return EngineResolvedMethod{ .. }
         }
     }
-    if c.input.types.is_func(t) || named == null {
+    if (try c->engine_types_func_of(t)) != null || named == null {
         let ty: String = try c->engine_tn(t)
         if c.engine_is_rejected(ty, name) {
             return EngineResolvedMethod{ .. }
@@ -5276,7 +5259,7 @@ pub fn (c: mut Engine)->engine_method_on_value(
     }
     if (
         field_type != null
-        && c.input.types.is_func(field_type.base())
+        && (try c->engine_types_func_of(field_type.base())) != null
         && (try c->engine_find_attached(named, name)) == null
     ) {
         for j in 0..<args.len() {
@@ -5488,14 +5471,14 @@ pub fn (c: mut Engine)->engine_value_call(
     let view: ?u32 = s.view
     let ret: checked::Type = s.types.ret ?? checked::ERR
     let t: checked::Type = c.out.expr(receiver).type
-    if !arrow && on_value && args.len() == 1 && c.input.types.is_std_type(t, "std::Io") && narrow {
+    if !arrow && on_value && args.len() == 1 && try c->engine_types_is_io(t) && narrow {
         try c->engine_record_narrowing(e, object)
     }
     if (
         !arrow
         && view == 0
-        && c.input.types.is_std_type(t, "testing::World")
-        && c.input.types.is_std_type(ret, "std::Io")
+        && try c->engine_types_is_testing_world(t)
+        && try c->engine_types_is_io(ret)
     ) {
         c.rows.sim_root->push(e)
     }
@@ -6896,7 +6879,7 @@ pub fn (c: mut Engine)->engine_ptr_call(
             }
             if name == "nowhere" {
                 let w: checked::Type = want ?? checked::ERR
-                if c.input.types.pointee(w) == null {
+                if try c->engine_types_pointee(w) == null {
                     if w != checked::ERR {
                         c->engine_report(
                             node.start,
@@ -6919,7 +6902,7 @@ pub fn (c: mut Engine)->engine_ptr_call(
                 return c->engine_err_expr()
             }
             let pt: checked::Type = c.out.expr(p).type
-            let to: ?checked::Type = c.input.types.pointee(pt)
+            let to: ?checked::Type = try c->engine_types_pointee(pt)
             if to == null {
                 panic("pointerArg must return a pointer")
             }
@@ -7305,7 +7288,8 @@ pub fn (c: mut Engine)->engine_ptr_stmt(e: ast::ExprRef) ?checked::Stmt!BodyErro
             if !is_move {
                 return checked::Stmt.PtrFree{ ptr: p }
             }
-            let to: ?checked::Type = c.input.types.pointee(c.out.expr(p).type)
+            let pointer_type: checked::Type = c.out.expr(p).type
+            let to: ?checked::Type = try c->engine_types_pointee(pointer_type)
             if to == null {
                 panic("pointerArg must return a pointer")
             }
@@ -8483,7 +8467,8 @@ pub fn (c: mut Engine)->engine_may_need_context(f: EngineLiteralCallee) bool!Bod
         if callee == null {
             return c->missing_callee(f.sig)
         }
-        if !c.input.types.mentions_parameter(callee.types.params[first + i].type, f.result) {
+        let formal: checked::Type = callee.types.params[first + i].type
+        if !try c->engine_mentions(formal, f.result) {
             continue
         }
         let arg: ast::ExprRef = c.file.arena.operands.get(f.args)[i]
@@ -8640,7 +8625,7 @@ pub fn (c: mut Engine)->engine_literal_args(
             return c->missing_callee(sig)
         }
         let formal: checked::Type = callee.types.params[first + j].type
-        if !c.input.types.mentions_parameter(formal, r) {
+        if !try c->engine_mentions(formal, r) {
             continue
         }
         let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
