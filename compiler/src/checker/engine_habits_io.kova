@@ -1,3 +1,4 @@
+import std::mem
 import std
 import std::math
 import std::ascii
@@ -2998,23 +2999,331 @@ fn (c: Engine).engine_header_of_test(t: ast::Test) EngineHeader {
 }
 
 // zig: habits/io.zig:missingCapability
-pub fn (c: mut Engine)->engine_missing_capability(_: u32, _: EngineCapability) !BodyError {
-    return c->unported("zig:habits/io.zig:missingCapability")
+pub fn (c: mut Engine)->engine_missing_capability(at: u32, cap: EngineCapability) !BodyError {
+    let bit: u64
+    let name: String
+    match cap {
+        EngineCapability.Io => {
+            bit = 1
+            name = "io"
+        }
+        EngineCapability.Cpu => {
+            bit = 2
+            name = "cpu"
+        }
+        EngineCapability.Capability => {
+            bit = 4
+            name = "capability"
+        }
+    }
+    if (c.ctx.lacks & bit) != 0 {
+        return
+    }
+    c.ctx.lacks |= bit
+    let message = "there is no `${name}` here"
+    let h: ?EngineHeader = c.engine_current_header()
+    if h == null {
+        c->engine_report(
+            at,
+            "unknown-name",
+            "${message}: an anonymous function reads no capability",
+            "have the function it is passed to take `${name}: ${cap.engine_capability_type_name()}` and hand it to it as a parameter, as in `fn(…, ${cap.engine_capability_type_name()})`; or write the loop in place, in a function that takes `${name}`",
+        )
+        return
+    }
+    let scope: EngineScope = c.engine_scope(null)
+    let sig: ?EngineSignature = scope.signature
+    if sig == null {
+        if h.test_decl == null {
+            panic("missing test header")
+        }
+        return try c->engine_test_lacks(at, cap, h.test_decl, message)
+    }
+    let fn_name: String = try c->engine_named(sig)
+    for j in 0..<c.table_callee(sig).types.params.len() {
+        let p: ParamType = c.table_callee(sig).types.params[j]
+        if c.engine_types_capability(p.type) != cap {
+            continue
+        }
+        let why = "${message}: `${fn_name}` takes its `${cap.engine_capability_type_name()}` as `${p.name}`"
+        if ast::capability_word(p.name) == name {
+            let piece = diag::Piece{
+                start: at,
+                end: at + u32(name.len()),
+                text: p.name.clone(),
+                ..
+            }
+            c.diags->add_edit(
+                c.src,
+                at,
+                "unknown-name",
+                own why,
+                "write `${p.name}`",
+                List<diag::Piece>.from([own piece]),
+            )
+            return
+        }
+        c->engine_report(
+            at,
+            "unknown-name",
+            own why,
+            "rename the parameter `${p.name}` `${name}`, and each use of it",
+        )
+        return
+    }
+    if cap == EngineCapability.Cpu {
+        for j in 0..<c.table_callee(sig).types.params.len() {
+            let p: ParamType = c.table_callee(sig).types.params[j]
+            if c.engine_types_capability(p.type) == EngineCapability.Io {
+                c->engine_report(
+                    at,
+                    "unknown-name",
+                    "${message}: this function takes `io`, not a second capability",
+                    "derive `let cpu = ${p.name}.cpu()` before this use",
+                )
+                return
+            }
+        }
+        if scope.is_main {
+            c->engine_report(
+                at,
+                "unknown-name",
+                "${message}: start-up gives `main` an `io`, not a `cpu`",
+                "add `io: std::Io` as the last parameter of `main`, and derive `let cpu = io.cpu()` in the body",
+            )
+            return
+        }
+    } else {
+        for j in 0..<c.table_callee(sig).types.params.len() {
+            let p: ParamType = c.table_callee(sig).types.params[j]
+            if c.engine_types_capability(p.type) != EngineCapability.Cpu {
+                continue
+            }
+            c->engine_report(
+                at,
+                "unknown-name",
+                "${message}: a function that takes `cpu` has no I/O authority",
+                "replace `${p.name}: std::Cpu` with `io: std::Io`, derive `let ${p.name} = io.cpu()` where needed, and pass `io` at each call",
+            )
+            return
+        }
+    }
+    let why: String
+    if scope.is_main {
+        why = "${message}: start-up gives `main` ${diag::an(name)} only when it declares one"
+    } else {
+        why = "${message}: `${fn_name}` takes no `${name}`, which a function gets only as a parameter, from its caller"
+    }
+    let by: ?String = try c.engine_fixed_by(null)
+    if by != null {
+        let fix: String
+        if by != "C" && !try c->engine_theirs(by) {
+            fix = "`${by}` gives `${fn_name}` its signature: take `${name}: ${cap.engine_capability_type_name()}` as the last parameter of `${c.table_callee(sig).short}` in `${by}` and in each function that implements it, and pass it at each call"
+        } else if by == "C" {
+            fix = "`${fn_name}` can't take ${diag::an(name)}: C calls an `export fn` and passes none, so leave the work that needs it to its caller"
+        } else {
+            fix = "`${fn_name}` can't take ${diag::an(name)}: `${by}` gives it its signature, so do the work that needs it in a function that takes `${name}`"
+        }
+        c->engine_report(at, "unknown-name", own why, own fix)
+        return
+    }
+    let param = ast::Param{
+        name: ast::Name{ start: 0, spelling: c.src->synthesize_spelling(name) },
+        mode: null,
+        type_name: ast::Name{
+            start: 0,
+            spelling: c.src->synthesize_spelling(cap.engine_capability_type_name()),
+        },
+    }
+    if h.decl == null {
+        panic("missing function header")
+    }
+    var decl: ast::FnHeader = h.decl.clone()
+    decl.params->push(param)
+    var pieces = List<diag::Piece>.new()
+    if cap == EngineCapability.Io {
+        pieces->push(h.io.clone())
+    } else {
+        pieces->push(
+            diag::Piece{
+                start: h.io.start,
+                end: h.io.end,
+                text: h.io.text.replace_all("io: std::Io", "cpu: std::Cpu"),
+                ..
+            },
+        )
+    }
+    let imports: String
+    if !c.engine_imported(0) {
+        pieces->push(c.engine_import_piece("import std"))
+        imports = ", with `import std` at the top of the file"
+    } else {
+        imports = ""
+    }
+    let calls: EnginePassedKey = try c->engine_pass_at_calls(sig, decl, name, false)
+    for piece in calls.pieces {
+        pieces->push(piece.clone())
+    }
+    let header: String
+    if scope.public {
+        header = "pub ${decl.render(c.src)}"
+    } else {
+        header = decl.render(c.src)
+    }
+    let fix: String
+    if calls.lines.len() == 0 && !calls.unsure {
+        fix = "declare it on `${fn_name}`: `${header}`${imports}${calls.engine_passed_in_turn()}"
+    } else {
+        let end: String
+        if calls.unsure {
+            end = ""
+        } else {
+            end = ":"
+        }
+        fix = "declare it on `${fn_name}`, `${header}`${imports}, and pass it at each call${calls.engine_passed_in_turn()}${end}"
+    }
+    let detail: ?String
+    if calls.unsure || calls.lines.len() == 0 {
+        detail = null
+    } else {
+        detail = calls.lines.clone()
+    }
+    c.diags->add_detail(c.src, at, "unknown-name", own why, own fix, own detail)
+    if !calls.engine_passed_held() {
+        c.diags.items[c.diags.items.len() - 1].edit = own pieces
+    }
 }
 
 // zig: habits/io.zig:testLacks
 pub fn (c: mut Engine)->engine_test_lacks(
-    _: u32,
-    _: EngineCapability,
-    _: ast::Test,
-    _: String,
+    at: u32,
+    cap: EngineCapability,
+    t: ast::Test,
+    message: String,
 ) !BodyError {
-    return c->unported("zig:habits/io.zig:testLacks")
+    let has_io: bool = c.engine_find_local("io") != null
+    let i: ?u32 = c.engine_find_local("sim")
+    let has_sim: bool
+    if i != null {
+        let ty: checked::Type = c.rows.locals.rows[usize(i)].type
+        has_sim = try c->engine_types_is_testing_world(ty)
+    } else {
+        has_sim = false
+    }
+    let why = "${message}: the test runner gives the test its world or real `io` when declared in its header"
+    var pieces = List<diag::Piece>.new()
+    let head: diag::Piece = c.engine_header_of_test(t).io
+    if cap == EngineCapability.Io {
+        let std_module: FixModule = try c.engine_fix_module(0)
+        let derive = "let io: ${std_module.name}::Io = sim.io()"
+        let fix: String
+        if has_sim {
+            fix = "bind `${derive}` at the start of the test"
+        } else {
+            fix = "${test_header(t, false)}; for a simulated test, bind `${derive}` at the start of the body"
+        }
+        if (
+            t.body.count == 0
+            || (has_sim && t.params.len() == 0)
+            || (!has_sim && (t.params.len() != 0 || c.engine_find_local("sim") != null))
+        ) {
+            c->engine_report(at, "unknown-name", own why, own fix)
+            return
+        }
+        var imports = List<String>.new()
+        let line: ?String = std_module.engine_import_line()
+        if line != null {
+            imports->push(line.clone())
+        }
+        if !has_sim {
+            let m: ?u32 = c.input.modules.engine_modules_find("std::testing")
+            if m == null {
+                c->engine_report(at, "unknown-name", own why, own fix)
+                return
+            }
+            let testing: FixModule = try c.engine_fix_module(m)
+            pieces->push(
+                diag::Piece{
+                    start: head.start,
+                    end: head.end,
+                    text: " (sim: ${testing.name}::World)",
+                    ..
+                },
+            )
+            let extra: ?String = testing.engine_import_line()
+            if extra != null {
+                imports->push(extra.clone())
+            }
+        }
+        if imports.len() > 0 {
+            pieces->push(c.engine_import_piece(imports.join("\n")))
+        }
+        let first: u32 = try c.engine_stmt_start(ast::Ref<ast::Stmt>{ index: t.body.start })
+        pieces->push(diag::Piece{ start: first, end: first, text: "${derive}\n    ", .. })
+        c.diags->add_edit(c.src, at, "unknown-name", own why, own fix, own pieces)
+        return
+    }
+    let fix: String
+    if has_io {
+        fix = "derive `let cpu = io.cpu()` in the test and pass `cpu`"
+    } else if has_sim {
+        fix = "bind `let io: std::Io = sim.io()` and `let cpu = io.cpu()` in the test, then pass `cpu`"
+    } else {
+        fix = test_header(t, true)
+    }
+    if t.params.len() > 0 && !has_io {
+        c->engine_report(at, "unknown-name", own why, own fix)
+        return
+    }
+    if !has_io {
+        pieces->push(own head)
+    }
+    var uses = EngineRenames{
+        src: mem::replace(mut c.src, diag::Source.empty()),
+        from: "cpu",
+        to: "io",
+        ..
+    }
+    ast::walk(t.body, c.file.arena, mut uses)
+    c.src = mem::replace(mut uses.src, diag::Source.empty())
+    pieces->append(own uses.pieces)
+    c.diags->add_edit(c.src, at, "unknown-name", own why, own fix, own pieces)
+}
+
+struct EngineRenames implements ast::Visitor {
+    src: diag::Source,
+    from: String,
+    to: String,
+    pieces: List<diag::Piece> = List<diag::Piece>.new(),
 }
 
 // zig: habits/io.zig:Renames.expr
-pub fn (c: mut Engine)->engine_renames_expr(_: EngineRenamesKey, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:habits/io.zig:Renames.expr")
+fn (r: mut EngineRenames)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let node: ast::Expr = arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Name => {
+            if r.src.spelling(k.text) == r.from {
+                r.pieces->push(
+                    diag::Piece{ start: node.start, end: node.end, text: r.to.clone(), .. },
+                )
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineRenames)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineRenames)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineRenames)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: habits/io.zig:Passed.held
@@ -3457,11 +3766,6 @@ struct EnginePassedKey {
     unsure: bool,
     partial: bool,
     stuck: List<String>,
-}
-
-// Renames
-struct EngineRenamesKey {
-    index: u32,
 }
 
 // Turn
