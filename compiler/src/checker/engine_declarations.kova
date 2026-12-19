@@ -1,3 +1,5 @@
+import c
+import kova_selfhost::host
 import std
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -242,5 +244,129 @@ fn (c: mut Engine)->engine_not_const_type(
             own fix,
         )
     }
+    return true
+}
+
+// zig: declarations.zig:Clock.name
+fn (clock: EngineConstClock).clock_name() String {
+    match clock {
+        EngineConstClock.Instant => return "std::Instant"
+        EngineConstClock.Timestamp => return "std::Timestamp"
+    }
+}
+
+struct EngineClockWalk {
+    visited: Set<u32> = Set<u32>.new(),
+    path: List<u32> = List<u32>.new(),
+    answer: ?EngineConstClock = null,
+    failure: ?BodyError = null,
+}
+
+// zig: helpers.zig:Visited.deinit
+fn (_: own EngineClockWalk).finish_clock_walk() {}
+
+export fn engine_clock_continue(c: mut Engine, t: checked::Type, walk: mut EngineClockWalk) {
+    let result: ?EngineConstClock!BodyError = c->engine_clock_within_inner(t, mut walk)
+    if result.error != null {
+        walk.failure = result.error
+    } else {
+        walk.answer = result
+    }
+}
+
+#c(blocks)
+// zig: declarations.zig:clockWithin
+fn (c: mut Engine)->engine_clock_within(
+    t: checked::Type,
+    walk: mut EngineClockWalk,
+) ?EngineConstClock!BodyError {
+    if host::stack_low() {
+        let err: i32 = c::kova_host_fresh_stack(engine_clock_continue, mut c, t, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer
+    }
+    return try c->engine_clock_within_inner(t, mut walk)
+}
+
+fn (c: mut Engine)->engine_clock_within_inner(
+    t: checked::Type,
+    walk: mut EngineClockWalk,
+) ?EngineConstClock!BodyError {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: ?EngineConstClock = try c->engine_clock_within(b.union_value(), mut walk)
+        if value != null {
+            return value
+        }
+        return try c->engine_clock_within(b.union_error(), mut walk)
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    let info: TypeRow = try c->engine_stored_type_at(i)
+    let clock: ?EngineConstClock = c.engine_const_clock_of(info)
+    if clock != null || engine_type_visited(mut walk.visited, walk.path, i) {
+        return clock
+    }
+    let array: ?EngineTypesArrayOf = try c->engine_array_of(b)
+    if array != null {
+        walk.path->push(i)
+        let result: ?EngineConstClock!BodyError = c->engine_clock_within(array.item, mut walk)
+        walk.path->pop()
+        if result.error != null {
+            return result.error
+        }
+        return result
+    }
+    if (
+        !try c->engine_aggregate_const_type(b)
+        || c.engine_std_time(c.input.types.row(i), "std::Duration")
+    ) {
+        return null
+    }
+    for k in 0..<c.input.types.row(i).lists() {
+        for j in 0..<c.input.types.row(i).list(k).len() {
+            let child: checked::Type = c.input.types.row(i).list(k)[j].type
+            walk.path->push(i)
+            let result: ?EngineConstClock!BodyError = c->engine_clock_within(child, mut walk)
+            walk.path->pop()
+            if result.error != null {
+                return result.error
+            }
+            if result != null {
+                return result
+            }
+        }
+    }
+    return null
+}
+
+// zig: declarations.zig:clockInConst
+fn (c: mut Engine)->engine_clock_in_const(at: u32, d: ast::Const, t: checked::Type) bool!BodyError {
+    var walk = EngineClockWalk{ .. }
+    let clock: ?EngineConstClock!BodyError = c->engine_clock_within(t, mut walk)
+    (own walk).finish_clock_walk()
+    if clock.error != null {
+        return clock.error
+    }
+    if clock == null {
+        return false
+    }
+    let written: String = c.engine_type_name_in(t, c.input.source_ref)
+    let fix: String = c.engine_const_function_fix(d, written)
+    report(
+        mut c.diags,
+        c.src,
+        at,
+        "constant-type",
+        "a constant can't hold `${written}`: it contains `${clock.clock_name()}`, a clock value with no literal",
+        own fix,
+    )
     return true
 }
