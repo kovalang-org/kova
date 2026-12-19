@@ -3623,22 +3623,22 @@ pub fn (c: mut Engine)->engine_ordered_fix(
     why: String,
 ) EngineFix!BodyError {
     let order: EngineOrder = try c->engine_order_of(values, taken)
-    if try c->engine_order_kept(order) {
+    if order.engine_order_kept() {
         return try c->fix_of(EngineEdit.of(c.file.arena.expr(e), text.clone()))
     }
-    let clash: ?EngineClash = try c->engine_order_clash(order)
+    let clash: ?EngineClash = c.engine_order_clash(order)
     if clash != null {
         var first = List<ast::ExprRef>.new()
         var labels = List<String>.new()
         for v in values {
             labels->push(c.engine_source(v).clone())
         }
-        let bound: List<usize> = try c->engine_order_bound(order)
+        let bound: List<usize> = order.engine_order_bound()
         for i in bound {
             first->push(values[i])
         }
-        let names: String = try c->engine_list_of(first)
-        let words: String = try c->engine_order_clash_words(order, clash, labels)
+        let names: String = c.engine_list_of(first)
+        let words: String = c.engine_order_clash_words(order, clash, labels)
         return EngineFix{
             text: "bind ${names} to locals first, in the order written, and write `${text}` with each local in its place: ${words}",
             ..
@@ -3650,7 +3650,7 @@ pub fn (c: mut Engine)->engine_ordered_fix(
             moved->push(values[i])
         }
     }
-    let names: String = try c->engine_list_of(moved)
+    let names: String = c.engine_list_of(moved)
     return EngineFix{
         text: "write `${text}` if ${names} may be evaluated in that order: ${why}",
         ..
@@ -3658,23 +3658,112 @@ pub fn (c: mut Engine)->engine_ordered_fix(
 }
 
 // zig: exprs.zig:Order.of
-pub fn (c: mut Engine)->engine_order_of(_: []ast::ExprRef, _: []?usize) EngineOrder!BodyError {
-    return c->unported("zig:exprs.zig:Order.of")
+pub fn (c: mut Engine)->engine_order_of(
+    values: []ast::ExprRef,
+    taken: []?usize,
+) EngineOrder!BodyError {
+    var order = EngineOrder{ .. }
+    for value in values {
+        var walk = EngineUseWalk{ .. }
+        ast::walk(value, c.file.arena, mut walk)
+        var uses = EngineUses{ .. }
+        for n in walk.names {
+            uses.names->push(c.out->intern(c.src.spelling(n)))
+        }
+        for w in walk.writes {
+            let name: checked::Text = c.out->intern(c.src.spelling(w.name))
+            uses.writes->push(EngineWrite{ name: name, moves: w.moves })
+        }
+        order.uses->push(own uses)
+    }
+    var calls: bool = false
+    for v in values {
+        if !try c.engine_call_free(v) && !try c.engine_fixed_value(v) {
+            calls = true
+            break
+        }
+    }
+    for i, v in values {
+        var free: bool = try c.engine_fixed_value(v)
+        if (
+            !free
+            && try c.engine_call_free(v)
+            && (!calls || c.engine_reads_only(v))
+            && order.uses[i].writes.len() == 0
+        ) {
+            free = true
+            for j, other in order.uses {
+                if j != i && c.engine_uses_changes(other, order.uses[i].names) != null {
+                    free = false
+                    break
+                }
+            }
+        }
+        order.free->push(free)
+    }
+    for t in taken {
+        order.taken->push(t)
+    }
+    return order
 }
 
 // zig: exprs.zig:Order.kept
-pub fn (c: mut Engine)->engine_order_kept(_: EngineOrder) bool!BodyError {
-    return c->unported("zig:exprs.zig:Order.kept")
+fn (o: EngineOrder).engine_order_kept() bool {
+    var last: usize = 0
+    for i in o.taken {
+        if i != null && !o.free[i] {
+            if i < last {
+                return false
+            }
+            last = i
+        }
+    }
+    return true
 }
 
 // zig: exprs.zig:Order.clash
-pub fn (c: mut Engine)->engine_order_clash(_: EngineOrder) ?EngineClash!BodyError {
-    return c->unported("zig:exprs.zig:Order.clash")
+fn (c: Engine).engine_order_clash(o: EngineOrder) ?EngineClash {
+    for k, later in o.taken {
+        if later == null {
+            continue
+        }
+        for earlier in o.taken[(k + 1)..] {
+            if earlier == null || earlier > later || o.free[earlier] || o.free[later] {
+                continue
+            }
+            var w: ?EngineWrite = c.engine_uses_changes(o.uses[later], o.uses[earlier].names)
+            if w == null {
+                w = c.engine_uses_changes(o.uses[earlier], o.uses[later].names)
+            }
+            if w != null {
+                return EngineClash{ first: earlier, then: later, name: w.name }
+            }
+        }
+    }
+    return null
 }
 
 // zig: exprs.zig:Order.bound
-pub fn (c: mut Engine)->engine_order_bound(_: EngineOrder) List<usize>!BodyError {
-    return c->unported("zig:exprs.zig:Order.bound")
+fn (o: EngineOrder).engine_order_bound() List<usize> {
+    var cut: usize = 0
+    var most: ?usize = null
+    for i in o.taken {
+        if i != null && !o.free[i] {
+            if most != null && most > i && cut < i + 1 {
+                cut = i + 1
+            }
+            if most == null || most < i {
+                most = i
+            }
+        }
+    }
+    var out = List<usize>.new()
+    for i in 0..<cut {
+        if !o.free[i] {
+            out->push(i)
+        }
+    }
+    return out
 }
 
 // zig: exprs.zig:Order.namedBeside
@@ -3696,40 +3785,117 @@ pub fn (c: mut Engine)->engine_order_named_beside_beside_expr(
 }
 
 // zig: exprs.zig:Order.clashWords
-pub fn (c: mut Engine)->engine_order_clash_words(
-    _: EngineOrder,
-    _: EngineClash,
-    _: []String,
-) String!BodyError {
-    return c->unported("zig:exprs.zig:Order.clashWords")
+fn (c: Engine).engine_order_clash_words(o: EngineOrder, x: EngineClash, labels: []String) String {
+    let first: ?EngineWrite = c.engine_uses_changed(o.uses[x.first], x.name)
+    let second: ?EngineWrite = c.engine_uses_changed(o.uses[x.then], x.name)
+    let did: String
+    if first != null {
+        did = first.engine_uses_write_verb()
+    } else {
+        did = "reads"
+    }
+    let does: String
+    if second != null {
+        does = second.engine_uses_write_verb()
+    } else {
+        does = "reads"
+    }
+    let name: String = String.over(c.out.text(x.name))
+    return "as written, `${labels[x.first]}` ${did} `${name}` before `${labels[x.then]}` ${does} it"
 }
 
 // zig: exprs.zig:Uses.Write.verb
-pub fn (c: mut Engine)->engine_uses_write_verb(_: EngineWrite) String!BodyError {
-    return c->unported("zig:exprs.zig:Uses.Write.verb")
+fn (w: EngineWrite).engine_uses_write_verb() String {
+    if w.moves {
+        return "moves"
+    }
+    return "changes"
+}
+
+// Keep source spellings while visiting the arena; Order.of interns them after the walk.
+struct EngineUseWalk implements ast::Visitor {
+    names: List<diag::Spelling> = List<diag::Spelling>.new(),
+    writes: List<EngineWrittenPlace> = List<EngineWrittenPlace>.new(),
+}
+
+struct EngineWrittenPlace {
+    name: diag::Spelling,
+    moves: bool,
 }
 
 // zig: exprs.zig:Uses.expr
-pub fn (c: mut Engine)->engine_uses_expr(_: mut EngineUses, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:exprs.zig:Uses.expr")
+fn (u: mut EngineUseWalk)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let k: ast::ExprKind = arena.expr(e).kind
+    let place: ast::ExprRef
+    var moves: bool = false
+    match k {
+        ast::ExprKind.Name => {
+            u.names->push(k.text)
+            return ast::Walked.Descend
+        }
+        ast::ExprKind.Give => {
+            place = k.value
+            moves = true
+        }
+        ast::ExprKind.BorrowMut => place = k.value
+        ast::ExprKind.MethodCall => {
+            if !k.arrow {
+                return ast::Walked.Descend
+            }
+            place = k.object
+        }
+        _ => return ast::Walked.Descend
+    }
+    let name: ?diag::Spelling = engine_uses_local_of(place, arena)
+    if name != null {
+        u.writes->push(EngineWrittenPlace{ name: name, moves: moves })
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineUseWalk)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineUseWalk)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineUseWalk)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: exprs.zig:Uses.changes
-pub fn (c: mut Engine)->engine_uses_changes(
-    _: EngineUses,
-    _: checked::Run<checked::Text>,
-) ?EngineWrite!BodyError {
-    return c->unported("zig:exprs.zig:Uses.changes")
+fn (c: Engine).engine_uses_changes(u: EngineUses, names: []checked::Text) ?EngineWrite {
+    for w in u.writes {
+        for name in names {
+            if c.out.text(w.name) == c.out.text(name) {
+                return w
+            }
+        }
+    }
+    return null
 }
 
 // zig: exprs.zig:Uses.changed
-pub fn (c: mut Engine)->engine_uses_changed(_: EngineUses, _: String) ?EngineWrite!BodyError {
-    return c->unported("zig:exprs.zig:Uses.changed")
+fn (c: Engine).engine_uses_changed(u: EngineUses, name: checked::Text) ?EngineWrite {
+    return c.engine_uses_changes(u, [name])
 }
 
 // zig: exprs.zig:Uses.localOf
-pub fn (c: mut Engine)->engine_uses_local_of(_: ast::ExprRef) ?String!BodyError {
-    return c->unported("zig:exprs.zig:Uses.localOf")
+fn engine_uses_local_of(e: ast::ExprRef, arena: ast::Arena) ?diag::Spelling {
+    var x: ast::ExprRef = parser::strip_parens(e, arena)
+    for {
+        let k: ast::ExprKind = arena.expr(x).kind
+        match k {
+            ast::ExprKind.Name => return k.text
+            ast::ExprKind.Field => x = parser::strip_parens(k.object, arena)
+            ast::ExprKind.Index => x = parser::strip_parens(k.object, arena)
+            ast::ExprKind.Slice => x = parser::strip_parens(k.object, arena)
+            ast::ExprKind.Give => x = parser::strip_parens(k.value, arena)
+            _ => return null
+        }
+    }
 }
 
 // zig: exprs.zig:positionalBraces
@@ -3738,18 +3904,46 @@ pub fn (c: mut Engine)->engine_positional_braces(_: ast::ExprRef, _: ?checked::T
 }
 
 // zig: exprs.zig:listOf
-pub fn (c: mut Engine)->engine_list_of(_: []ast::ExprRef) String!BodyError {
-    return c->unported("zig:exprs.zig:listOf")
+fn (c: Engine).engine_list_of(xs: []ast::ExprRef) String {
+    var list: String = ""
+    for k, x in xs {
+        if k != 0 {
+            if k + 1 == xs.len() {
+                list->append(" and ")
+            } else {
+                list->append(", ")
+            }
+        }
+        list->append("`")
+        list->append(c.engine_source(x))
+        list->append("`")
+    }
+    return list
 }
 
 // zig: exprs.zig:readsOnly
-pub fn (c: mut Engine)->engine_reads_only(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:exprs.zig:readsOnly")
+fn (c: Engine).engine_reads_only(a: ast::ExprRef) bool {
+    var x: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(x).kind
+        match k {
+            ast::ExprKind.Name => return true
+            ast::ExprKind.Field => x = parser::strip_parens(k.object, c.file.arena)
+            _ => return false
+        }
+    }
 }
 
 // zig: exprs.zig:fixedValue
-pub fn (c: mut Engine)->engine_fixed_value(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:exprs.zig:fixedValue")
+pub fn (c: Engine).engine_fixed_value(a: ast::ExprRef) bool!BodyError {
+    let x: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+    if try c.engine_takes_type(x) {
+        return true
+    }
+    match c.file.arena.expr(x).kind {
+        ast::ExprKind.Bool, ast::ExprKind.String, ast::ExprKind.Char => return true
+        _ => return false
+    }
 }
 
 // zig: exprs.zig:onlyField
