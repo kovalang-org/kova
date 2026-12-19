@@ -1,0 +1,149 @@
+//! Per-image optimiser measurements, indexed in pipeline order.
+import std
+import std::stderr
+import kova_selfhost::core
+import kova_selfhost::opt
+
+struct OptReport {
+    rows: List<PassTotal> = List<PassTotal>.new(),
+    ns: u64 = 0,
+}
+
+struct PassTotal {
+    bodies: usize = 0,
+    edited: usize = 0,
+    ns: u64 = 0,
+    counts: PassCounts = PassCounts{ .. },
+}
+
+struct PassCounts {
+    simplify: opt::Counts = opt::Counts{ .. },
+    promote: opt::PromoteCounts = opt::PromoteCounts{ .. },
+    specialise: opt::SpecialiseCounts = opt::SpecialiseCounts{ .. },
+    paths: opt::SnapshotPathCounts = opt::SnapshotPathCounts{ .. },
+    inline: opt::InlineCounts = opt::InlineCounts{ .. },
+    memory: opt::MemoryCounts = opt::MemoryCounts{ .. },
+    combine: opt::CombineCounts = opt::CombineCounts{ .. },
+    hoist: opt::HoistCounts = opt::HoistCounts{ .. },
+    formed: u32 = 0,
+    forwarded: u32 = 0,
+}
+
+fn (r: mut OptReport)->record(i: usize, pass: core::Pass, edited: bool, ns: u64, c: PassCounts) {
+    if r.rows.len() == 0 {
+        r.rows = List<PassTotal>.filled(core::Pass.all().len(), PassTotal{ .. })
+    }
+    r.ns += ns
+    r.rows[i]->add(pass, edited, ns, c)
+}
+
+fn (t: mut PassTotal)->add(pass: core::Pass, edited: bool, ns: u64, c: PassCounts) {
+    t.bodies += 1
+    t.ns += ns
+    if edited {
+        t.edited += 1
+    }
+    match pass {
+        core::Pass.Simplify, core::Pass.SimplifyAfterPromote => t.counts.simplify->add(c.simplify)
+        core::Pass.Promote, core::Pass.PromoteAfterInline => {
+            t.counts.promote.cells += c.promote.cells
+            t.counts.promote.params += c.promote.params
+            t.counts.promote.mixed_slots += c.promote.mixed_slots
+            t.counts.promote.pressure_cells += c.promote.pressure_cells
+            t.counts.promote.bounded += c.promote.bounded
+            t.counts.promote.receipts += c.promote.receipts
+        }
+        core::Pass.Specialise => t.counts.specialise.redirected += c.specialise.redirected
+        core::Pass.PathLeaves => {
+            t.counts.paths.copies += c.paths.copies
+            t.counts.paths.moved += c.paths.moved
+            t.counts.paths.lanes += c.paths.lanes
+        }
+        core::Pass.Inline => {
+            t.counts.inline.calls += c.inline.calls
+            t.counts.inline.spliced += c.inline.spliced
+            t.counts.inline.placement += c.inline.placement
+            t.counts.inline.growth += c.inline.growth
+            t.counts.inline.blocks_added += c.inline.blocks_added
+            t.counts.inline.insts_added += c.inline.insts_added
+            t.counts.inline.slot_bytes += c.inline.slot_bytes
+        }
+        core::Pass.Memory => {
+            t.counts.memory.loads += c.memory.loads
+            t.counts.memory.parts += c.memory.parts
+            t.counts.memory.sources += c.memory.sources
+            t.counts.memory.copies += c.memory.copies
+            t.counts.memory.args += c.memory.args
+            t.counts.memory.sunk += c.memory.sunk
+            t.counts.memory.lanes += c.memory.lanes
+            t.counts.memory.built += c.memory.built
+            t.counts.memory.dead += c.memory.dead
+            t.counts.memory.slots += c.memory.slots
+            t.counts.memory.bounded += c.memory.bounded
+        }
+        core::Pass.CombineLoads => {
+            t.counts.combine.words += c.combine.words
+            t.counts.combine.compares += c.combine.compares
+        }
+        core::Pass.HoistInvariants => {
+            t.counts.hoist.loads += c.hoist.loads
+            t.counts.hoist.arithmetic += c.hoist.arithmetic
+            t.counts.hoist.reused += c.hoist.reused
+        }
+        core::Pass.Select, core::Pass.Switches => t.counts.formed += c.formed
+        core::Pass.ForwardSnapshots => t.counts.forwarded += c.forwarded
+        core::Pass.LookupTable => {}
+    }
+}
+
+fn (c: PassCounts).details(pass: core::Pass, edited: usize) String {
+    match pass {
+        core::Pass.Simplify, core::Pass.SimplifyAfterPromote => {
+            return ", folded ${c.simplify.folded}, merged ${c.simplify.merged}, reused ${c.simplify.reused}, dead ${c.simplify.dead}, resolved ${c.simplify.resolved}, threaded ${c.simplify.threaded}, forwarded ${c.simplify.forwarded}, joined ${c.simplify.joined}"
+        }
+        core::Pass.Promote, core::Pass.PromoteAfterInline => {
+            return ", cells ${c.promote.cells}, params ${c.promote.params}, mixed_slots ${c.promote.mixed_slots}, pressure_cells ${c.promote.pressure_cells}, bounded ${c.promote.bounded}, receipts ${c.promote.receipts}"
+        }
+        core::Pass.Specialise => return ", redirected ${c.specialise.redirected}"
+        core::Pass.PathLeaves => {
+            return ", copies ${c.paths.copies}, moved ${c.paths.moved}, lanes ${c.paths.lanes}"
+        }
+        core::Pass.Inline => {
+            return ", calls ${c.inline.calls}, spliced ${c.inline.spliced}, placement ${c.inline.placement}, growth ${c.inline.growth}, blocks_added ${c.inline.blocks_added}, insts_added ${c.inline.insts_added}, slot_bytes ${c.inline.slot_bytes}"
+        }
+        core::Pass.Memory => {
+            return ", loads ${c.memory.loads}, parts ${c.memory.parts}, sources ${c.memory.sources}, copies ${c.memory.copies}, args ${c.memory.args}, sunk ${c.memory.sunk}, lanes ${c.memory.lanes}, built ${c.memory.built}, dead ${c.memory.dead}, slots ${c.memory.slots}, bounded ${c.memory.bounded}"
+        }
+        core::Pass.CombineLoads => {
+            return ", words ${c.combine.words}, compares ${c.combine.compares}"
+        }
+        core::Pass.HoistInvariants => {
+            return ", loads ${c.hoist.loads}, arithmetic ${c.hoist.arithmetic}, reused ${c.hoist.reused}"
+        }
+        core::Pass.Select, core::Pass.Switches => return ", formed ${c.formed}"
+        core::Pass.ForwardSnapshots => return ", forwarded ${c.forwarded}"
+        core::Pass.LookupTable => return ", tables ${edited}"
+    }
+}
+
+fn (r: OptReport).write(config: ?core::Config, io: std::Io) {
+    if config == null || !config.report {
+        return
+    }
+    for i, pass in core::Pass.all() {
+        if !config.passes.has(pass) {
+            continue
+        }
+        let t: PassTotal
+        if r.rows.len() != 0 {
+            t = r.rows[i]
+        } else {
+            t = PassTotal{ .. }
+        }
+        let fraction = "${1000 + t.ns / 1000 % 1000}"
+        stderr::print(
+            "opt ${pass.name()}: ${t.bodies} bodies, ${t.edited} edited, ${t.ns / 1000000}.${fraction[1..]} ms${t.counts.details(pass, t.edited)}\n",
+            io,
+        )
+    }
+}

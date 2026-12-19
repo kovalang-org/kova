@@ -1069,10 +1069,14 @@ uint64_t kova_host_cpu_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
 }
 
-int64_t kova_host_now_ms(void) {
+uint64_t kova_host_now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+}
+
+int64_t kova_host_now_ms(void) {
+    return (int64_t)(kova_host_now_ns() / 1000000);
 }
 
 bool kova_host_usage(bool children, int64_t *times, size_t times_len) {

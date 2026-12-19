@@ -1,0 +1,117 @@
+//! Inspect the published fact packets without changing the image or the
+//! program's environment. Structural validation is not an independent
+//! inventory of ownership obligations.
+import std
+import std::fs
+import std::json
+import std::mem
+import std::process
+import std::random
+import std::serde
+import kova_selfhost::checked
+import kova_selfhost::host
+
+struct FactCounts implements serde::Serialize {
+    expected: usize = 0 #key("expected"),
+    exported: usize = 0 #key("exported"),
+    validated: usize = 0 #key("validated"),
+    rows: usize = 0 #key("rows"),
+    actions: usize = 0 #key("actions"),
+}
+
+struct FactGroups implements serde::Serialize {
+    checked: FactCounts = FactCounts{ .. } #key("checked"),
+    specialized: FactCounts = FactCounts{ .. } #key("specialized"),
+}
+
+struct FactProfile implements serde::Serialize {
+    check_cpu_ns: u64 #key("check_cpu_ns"),
+    ownership_inventory_verified: bool = false #key("ownership_inventory_verified"),
+}
+
+struct FactsCensus implements serde::Serialize {
+    input: String #key("input"),
+    counts: FactGroups = FactGroups{ .. } #key("counts"),
+    profile: FactProfile #key("profile"),
+}
+
+// Observe templates as the checker publishes them. A diagnostic check
+// can discard each body immediately; the finished image also contains
+// imported signatures and dispatch stubs, which weren't checked here.
+fn (counts: mut FactCounts)->inspect(
+    bodies: checked::Bodies,
+    body_id: checked::BodyId,
+    concrete: bool,
+) {
+    let body: checked::Body = bodies.body(body_id)
+    if body.erred {
+        return
+    }
+    counts.expected += 1
+    let id: ?checked::FactsId = body.facts
+    if id == null {
+        return
+    }
+    counts.exported += 1
+    let rows: checked::FactRows = bodies.fact_rows()
+    let packet: checked::Facts = rows.facts(id)
+    if rows.check_overlay(packet).error != null {
+        panic("invalid facts overlay")
+    }
+    let template: checked::Template = rows.template(packet.template)
+    if template.binding_count != body.locals.count {
+        panic("facts binding count differs from the checked body")
+    }
+    if !concrete {
+        if rows.check_template(template).error != null {
+            panic("invalid facts template")
+        }
+        counts.rows += usize(template.occurrences.count)
+        counts.actions += usize(template.actions.count)
+        for anon in bodies.anon_run(body.anons) {
+            counts->inspect(bodies, anon.body, false)
+        }
+    }
+    counts.validated += 1
+}
+
+pub fn (d: mut CheckedDump)->begin_census(input: String) {
+    d.census = FactsCensus{
+        input: input.clone(),
+        profile: FactProfile{ check_cpu_ns: host::process_cpu_ns(), .. },
+        ..
+    }
+}
+
+pub fn (d: mut CheckedDump)->write_census(
+    dir: String,
+    bodies: checked::Bodies,
+    io: std::Io,
+) !std::IoError {
+    var report: ?FactsCensus = mem::replace(mut d.census, null)
+    if report == null {
+        panic("facts census not started")
+    }
+    report.profile.check_cpu_ns = host::process_cpu_ns() - report.profile.check_cpu_ns
+    // Concrete copies (including nested frames) are published during the
+    // image walk. Each shares its original's rows and adds only an overlay.
+    for i in 0..<bodies.body_count() {
+        let body_id = checked::BodyId.of(i)
+        let id: ?checked::FactsId = bodies.body(body_id).facts
+        if id != null && bodies.fact_rows().facts(id).key.instance != checked::TEMPLATE_INSTANCE {
+            report.counts.specialized->inspect(bodies, body_id, true)
+        }
+    }
+    let absolute: ?String = try fs::realpath(report.input, io)
+    if absolute != null {
+        report.input = own absolute
+    }
+    let text: String!serde::SerializeError = json::serialize(report)
+    if text.error != null {
+        panic("cannot serialize facts census")
+    }
+    let nonce: String = random::token(io)
+    let path = "${dir}/${process::pid(io)}-${nonce[0..<16]}.json"
+    var file = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    try file->write(text, io)
+}

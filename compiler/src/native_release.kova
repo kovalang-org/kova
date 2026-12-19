@@ -7,10 +7,23 @@ import std::mem
 import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::image
+import kova_selfhost::host
 import kova_selfhost::opt
 
+// IO_SELECT has no effect on the ordinary compiler. WALK_GROWTH_OOM
+// belongs to the launched runtime, not to the compiler's report controls.
+fn native_control(name: String) bool {
+    return (
+        name == "KOVA_INTERNAL_OPT"
+        || name == "KOVA_INTERNAL_OPT_REPORT"
+        || name == "KOVA_INTERNAL_FACTS_CENSUS"
+        || name == "KOVA_INTERNAL_IO_SELECT"
+        || name == "KOVA_INTERNAL_WALK_GROWTH_OOM"
+    )
+}
+
 fn release_control(name: String) bool {
-    return name == "KOVA_INTERNAL_OPT" || name == "KOVA_INTERNAL_OUT_OF_LINE"
+    return name == "KOVA_INTERNAL_OUT_OF_LINE"
 }
 
 fn cold_native_settings(release: bool, checks: bool, io: std::Io) NativeSettings!core::ParseError {
@@ -89,6 +102,7 @@ struct ReleasePositions {
 
 struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayouts {
     config: core::Config = core::Config{ .. },
+    report: OptReport = OptReport{ .. },
     pending: Map<opt::Code, ReleaseJob> = Map<opt::Code, ReleaseJob>.new(),
     base: u32 = 0,
     outlines: u32 = 0,
@@ -337,7 +351,7 @@ fn (d: mut ReleaseDemand)->optimise(
         var spliced = false
         var forwarded = false
         var snapshots = false
-        for pass in core::Pass.all() {
+        for i, pass in core::Pass.all() {
             if pass == core::Pass.ForwardSnapshots {
                 snapshots = demanded && opt::has_snapshot(job.graph)
             }
@@ -350,13 +364,63 @@ fn (d: mut ReleaseDemand)->optimise(
             if pass == core::Pass.SimplifyAfterPromote && !promoted && !spliced && !forwarded {
                 continue
             }
-            if !indexed {
-                if (
-                    pass == core::Pass.Select
-                    && !opt::select_candidate(job.graph, job.payloads, config.select_reductions)
-                ) {
-                    continue
+            // Screen before indexing: a skipped pass did not examine a
+            // body, and must not make the next pass think it has an index.
+            match pass {
+                core::Pass.Specialise, core::Pass.Inline => {
+                    if !demanded {
+                        continue
+                    }
                 }
+                core::Pass.ForwardSnapshots, core::Pass.PathLeaves => {
+                    if !snapshots {
+                        continue
+                    }
+                }
+                core::Pass.Memory => {
+                    if !opt::memory_candidate(job.graph, config.memory_all) {
+                        continue
+                    }
+                }
+                core::Pass.Switches => {
+                    if !opt::switches_candidate(job.graph) {
+                        continue
+                    }
+                }
+                core::Pass.Select => {
+                    if (
+                        !indexed
+                        && !opt::select_candidate(job.graph, job.payloads, config.select_reductions)
+                    ) {
+                        continue
+                    }
+                }
+                core::Pass.CombineLoads => {
+                    if !opt::combine_candidate(job.graph, job.payloads) {
+                        continue
+                    }
+                }
+                core::Pass.HoistInvariants => {
+                    if !opt::hoist_candidate(job.graph) {
+                        continue
+                    }
+                }
+                core::Pass.LookupTable => {
+                    if !demanded || !opt::lookup_candidate(job.graph, shape.foreign) {
+                        continue
+                    }
+                }
+                _ => {}
+            }
+            var counts = PassCounts{ .. }
+            let started: u64
+            let nested: u64 = d.report.ns
+            if config.report {
+                started = host::monotonic_ns()
+            } else {
+                started = 0
+            }
+            if !indexed {
                 try job.index(sig.inputs, mut ix)
                 indexed = true
             }
@@ -375,7 +439,13 @@ fn (d: mut ReleaseDemand)->optimise(
                 mut ix,
                 mut store,
                 mut next,
+                mut counts,
             )
+            if config.report {
+                // Resolving a call can run the entire pipeline recursively.
+                let elapsed: u64 = host::monotonic_ns() - started - (d.report.ns - nested)
+                d.report->record(i, pass, edited, elapsed, counts)
+            }
             if pass == core::Pass.Promote {
                 promoted = edited
             } else if pass == core::Pass.Inline {
@@ -517,11 +587,11 @@ fn (d: mut ReleaseDemand)->pass(
     ix: mut core::Index,
     store: mut opt::Store,
     next: mut core::Graph,
+    totals: mut PassCounts,
 ) bool!NativeFault {
     match pass {
         core::Pass.Simplify, core::Pass.SimplifyAfterPromote => {
             var work = opt::Simplify.new()
-            var counts = opt::Counts{ .. }
             return work->run(
                 g,
                 mut p,
@@ -530,16 +600,24 @@ fn (d: mut ReleaseDemand)->pass(
                 config.simplify,
                 false,
                 mut next,
-                mut counts,
+                mut totals.simplify,
             )
         }
         core::Pass.Promote, core::Pass.PromoteAfterInline => {
             var work = opt::Promotion.new()
-            var counts = opt::PromoteCounts{ .. }
-            return work->run(g, mut p, mut ix, sig.inputs, demanded, d, mut next, mut counts)
+            return work->run(
+                g,
+                mut p,
+                mut ix,
+                sig.inputs,
+                demanded,
+                d,
+                mut next,
+                mut totals.promote,
+            )
         }
         core::Pass.Specialise => {
-            if !demanded || d.code.len() == 0 {
+            if d.code.len() == 0 {
                 return false
             }
             let caller = opt::Caller{
@@ -547,7 +625,6 @@ fn (d: mut ReleaseDemand)->pass(
                 formals: shape.params.count,
                 foreign: shape.foreign,
             }
-            var counts = opt::SpecialiseCounts{ .. }
             return opt::specialise(
                 g,
                 mut p,
@@ -557,28 +634,26 @@ fn (d: mut ReleaseDemand)->pass(
                 mut store,
                 mut d,
                 mut next,
-                mut counts,
+                mut totals.specialise,
             )
         }
         core::Pass.ForwardSnapshots => {
-            if !snapshots {
-                return false
-            }
             var access = SnapshotDemand{ demand: ReleaseDemand.new(), store: opt::Store.new(0) }
             mem::swap(mut access.demand, mut d)
             mem::swap(mut access.store, mut store)
-            let edited: bool = (
-                opt::forward_snapshots(g, mut p, mut ix, sig.inputs, mut access, mut next) != 0
+            totals.forwarded = opt::forward_snapshots(
+                g,
+                mut p,
+                mut ix,
+                sig.inputs,
+                mut access,
+                mut next,
             )
             mem::swap(mut access.store, mut store)
             mem::swap(mut access.demand, mut d)
-            return edited
+            return totals.forwarded != 0
         }
         core::Pass.PathLeaves => {
-            if !snapshots {
-                return false
-            }
-            var counts = opt::SnapshotPathCounts{ .. }
             return opt::path_leaves(
                 g,
                 mut p,
@@ -589,15 +664,11 @@ fn (d: mut ReleaseDemand)->pass(
                 result_home,
                 config.lane_loads,
                 mut next,
-                mut counts,
+                mut totals.paths,
             )
         }
         core::Pass.Inline => {
-            if !demanded {
-                return false
-            }
             var work = opt::Inline.new()
-            var counts = opt::InlineCounts{ .. }
             let caller = opt::Caller{
                 inputs: sig.inputs,
                 formals: shape.params.count,
@@ -617,7 +688,7 @@ fn (d: mut ReleaseDemand)->pass(
                 mut d,
                 rules,
                 mut next,
-                mut counts,
+                mut totals.inline,
             )
             for k in 0..<work.imported.rows.len() {
                 calls.prototypes->push(calls.shapes->copy_shape(work.imported, u32(k)))
@@ -625,8 +696,7 @@ fn (d: mut ReleaseDemand)->pass(
             return spliced
         }
         core::Pass.Memory => {
-            var counts = opt::MemoryCounts{ .. }
-            return opt::memory_pass(
+            return opt::run_memory_values(
                 g,
                 mut p,
                 mut ix,
@@ -637,20 +707,15 @@ fn (d: mut ReleaseDemand)->pass(
                 result_home,
                 config.memory_all,
                 mut next,
-                mut counts,
+                mut totals.memory,
             )
         }
         core::Pass.Switches => {
-            if !opt::switches_candidate(g) {
-                return false
-            }
             var work = opt::Switches.new()
-            var count: u32 = 0
-            return work->run(g, mut p, mut ix, sig.inputs, mut next, mut count)
+            return work->run(g, mut p, mut ix, sig.inputs, mut next, mut totals.formed)
         }
         core::Pass.Select => {
             var work = opt::Select.new()
-            var count: u32 = 0
             return work->run(
                 g,
                 mut p,
@@ -659,29 +724,18 @@ fn (d: mut ReleaseDemand)->pass(
                 config.select_reductions,
                 config.select_branch_bools,
                 mut next,
-                mut count,
+                mut totals.formed,
             )
         }
         core::Pass.CombineLoads => {
-            if !opt::combine_candidate(g, p) {
-                return false
-            }
             var work = opt::CombineLoads.new()
-            var counts = opt::CombineCounts{ .. }
-            return work->run(g, mut p, mut ix, sig.inputs, mut next, mut counts)
+            return work->run(g, mut p, mut ix, sig.inputs, mut next, mut totals.combine)
         }
         core::Pass.HoistInvariants => {
-            if !opt::hoist_candidate(g) {
-                return false
-            }
             var work = opt::Hoist.new()
-            var counts = opt::HoistCounts{ .. }
-            return work->run(g, mut p, mut ix, sig.inputs, mut next, mut counts)
+            return work->run(g, mut p, mut ix, sig.inputs, mut next, mut totals.hoist)
         }
         core::Pass.LookupTable => {
-            if !demanded || !opt::lookup_candidate(g, shape.foreign) {
-                return false
-            }
             var work = opt::LookupTable.new()
             return work->run(g, mut p, sig, results, result_home, mut next)
         }
@@ -825,7 +879,9 @@ fn (b: mut NativeBackend)->release_recipe(
     var d = ReleaseDemand.new()
     d.config = config
     var store = opt::Store.new(0)
+    mem::swap(mut d.report, mut out.demand.report)
     try d->optimise(mut work, mut store, false, false)
+    mem::swap(mut d.report, mut out.demand.report)
     let shape: core::Shape = b.inputs.shapes.shape(work.id)
     let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
     let verified: !core::Fault = work.graph.verify(
@@ -920,6 +976,7 @@ fn (b: mut NativeBackend)->finish_release(plan: core::Plan, out: mut ImageBuild)
         )
     }
     out.optimise = config
+    out.demand.report = own written.report
     out.demand.positions = written.positions
     out.demand.positions.cleanups = out.out.rows.fragments().len()
 }

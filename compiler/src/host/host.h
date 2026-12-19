@@ -112,7 +112,8 @@ int64_t kova_host_ready(const int32_t *fds, size_t fds_len, int32_t exit_watch, 
 int32_t kova_host_exit_watch(int32_t pid);
 // Linux: this process adopts its descendants' orphans; false where it can't.
 bool kova_host_subreaper(void);
-// Milliseconds on the monotonic clock.
+// Monotonic clock.
+uint64_t kova_host_now_ns(void);
 int64_t kova_host_now_ms(void);
 // User and system time (seconds, microseconds each) for self or waited-for children.
 bool kova_host_usage(bool children, int64_t *times, size_t times_len);

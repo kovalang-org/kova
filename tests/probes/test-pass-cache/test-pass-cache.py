@@ -1,5 +1,6 @@
 """A cached verdict belongs to the selected, built test and its inputs."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import resource
@@ -134,7 +135,17 @@ assert test_counts(out, 10, cached=8) and ': not cached\n' in out, out
 # A report of what the compiler checked changes nothing it sends a test, so the passes stay.
 (work / 'census').mkdir()
 verdicts(run(KOVA_INTERNAL_FACTS_CENSUS=str(work / 'census')), **warm)
-assert any((work / 'census').iterdir())
+reports = [json.loads(path.read_text()) for path in (work / 'census').glob('*.json')]
+assert any(row['counts']['checked']['rows'] > 0 for row in reports), reports
+for row in reports:
+    for counts in row['counts'].values():
+        assert counts['expected'] == counts['exported'] == counts['validated'], row
+    # Structural validation alone cannot certify ownership obligations.
+    profile = row['profile']
+    if profile.get('ownership_inventory_verified') is False:
+        assert not any(key.startswith('obligation_') for key in profile), row
+    else:
+        assert profile['obligation_bodies'] == row['counts']['checked']['validated'], row
 verdicts(run(KOVA_INTERNAL_WALK_GROWTH_OOM='off'), **cold)  # One the runtime reads.
 verdicts(run(LD_BIND_NOW='1'), **cold)
 verdicts(run('--seed=17'), **cold)
