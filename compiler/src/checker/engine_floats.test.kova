@@ -27,8 +27,8 @@ test "float comparisons follow long field paths to their roots" {
         }
         paths->push(e)
     }
-    testing::expect(try c->engine_same_place(paths[0], paths[0]))
-    testing::expect(!try c->engine_same_place(paths[0], paths[1]))
+    testing::expect(c.engine_same_place(paths[0], paths[0]))
+    testing::expect(!c.engine_same_place(paths[0], paths[1]))
 }
 
 test "deep float negations leave a nonconstant operand unknown" {
@@ -118,5 +118,63 @@ test "deep float runs leave a nonconstant operand unknown on either side" {
         var widths = EngineWidths{ bits: 3, .. }
         let value: ?EngineFloatValue = try c->engine_floats_value(e, v, mut widths)
         testing::expect(value == null && widths.params[0] == null && c.refused == "")
+    }
+}
+
+test "float conversions reject finite overflow but preserve named infinities" {
+    var c: Engine = trial_engine()
+    let large = EngineFloatValue.Float{ value: 1e300 }
+    testing::expect((try c->engine_convert(large, checked::TYPE_F32)) == null)
+    let inf = EngineFloatValue.Float{ value: f64.INF }
+    let result: ?EngineFloatValue = try c->engine_convert(inf, checked::TYPE_F32)
+    if result == null {
+        panic("missing converted infinity")
+    }
+    match result {
+        EngineFloatValue.Float => testing::expect(result.value == f64.INF)
+        _ => panic("expected a float")
+    }
+    let fraction = EngineFloatValue.Float{ value: 3.9 }
+    let truncated: ?EngineFloatValue = try c->engine_convert(fraction, checked::TYPE_U8)
+    if truncated == null {
+        panic("missing converted integer")
+    }
+    match truncated {
+        EngineFloatValue.Int => testing::expect(truncated.value == Exact.of_u64(3))
+        _ => panic("expected an integer")
+    }
+}
+
+test "a chain of negations can name infinity but not NaN" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "f64.INF")
+    let name = ast::ExprKind.Name{ text: diag::Spelling.span(0, 3) }
+    let object: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 3, kind: name })
+    let field = ast::ExprKind.Field{
+        object: object,
+        name: ast::Name.span(4, 7),
+        colons: false,
+        arrow: null,
+    }
+    var e: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 7, kind: field })
+    for _ in 0..<1500 {
+        let unary = ast::ExprKind.Unary{ op: ast::UnaryOp.Neg, op_start: 0, operand: e }
+        e = c.file.arena->add_expr(ast::Expr{ start: 0, end: 7, kind: unary })
+    }
+    testing::expect(try c->engine_floats_named(e, f64.INF))
+    testing::expect(!try c->engine_floats_named(e, f64.NAN))
+}
+
+test "integer conversion rounds just above a midpoint directly to f32" {
+    var c: Engine = trial_engine()
+    // 2^64 + 2^40 + 1 loses its last bit if converted through f64 first.
+    let n = EngineFloatValue.Int{ value: Exact{ hi: 1, lo: (1 << 40) + 1, .. } }
+    let rounded: ?EngineFloatValue = try c->engine_convert(n, checked::TYPE_F32)
+    if rounded == null {
+        panic("missing converted integer")
+    }
+    match rounded {
+        EngineFloatValue.Float => testing::expect(rounded.value == f64(f32.from_bits(0x5f800001)))
+        _ => panic("expected a float")
     }
 }

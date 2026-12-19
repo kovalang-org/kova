@@ -273,7 +273,7 @@ pub fn (c: mut Engine)->engine_check_report(
             if widths.params[0] == null {
                 try c->engine_f32_range(probe.at, failed.value)
             } else {
-                let desc: String = try c->engine_widths_description(widths)
+                let desc: String = c.engine_widths_description(widths)
                 let message = "${desc}, converting `${scientific(failed.value)}` to `${c.engine_tn(t)}` doesn't fit in `f32`"
                 c->engine_report(
                     probe.at,
@@ -287,19 +287,16 @@ pub fn (c: mut Engine)->engine_check_report(
             let f: f64 = failed.value
             if (
                 !widths.more
-                && try c->engine_check_agrees(narrow, f)
-                && try c->engine_check_agrees(wide, f)
+                && engine_check_agrees(narrow, f)
+                && engine_check_agrees(wide, f)
                 && (
                     widths.params[1] == null
-                    || (
-                        try c->engine_check_agrees(mixed_a, f)
-                        && try c->engine_check_agrees(mixed_b, f)
-                    )
+                    || (engine_check_agrees(mixed_a, f) && engine_check_agrees(mixed_b, f))
                 )
             ) {
                 try c->engine_not_finite(e, probe.at, f, t, bare)
             } else {
-                let desc: String = try c->engine_widths_description(widths)
+                let desc: String = c.engine_widths_description(widths)
                 let detail: String = c.engine_non_finite_message(f, t)
                 let name: String = c.engine_non_finite_name(f, t)
                 let fix = "correct the expression, or write `${name}` if that is the value you want in every instance"
@@ -322,8 +319,16 @@ pub fn (c: mut Engine)->engine_check_at_widths(
 }
 
 // zig: floats.zig:Check.agrees
-pub fn (c: mut Engine)->engine_check_agrees(_: ?EngineFailure, _: f64) bool!BodyError {
-    return c->unported("zig:floats.zig:Check.agrees")
+fn engine_check_agrees(found: ?EngineFailure, f: f64) bool {
+    if found == null {
+        return false
+    }
+    match found {
+        EngineFailure.NonFinite => {
+            return found.value == f || (math::is_nan(found.value) && math::is_nan(f))
+        }
+        _ => return false
+    }
 }
 
 // zig: floats.zig:Widths.width
@@ -354,24 +359,71 @@ pub fn (c: mut Engine)->engine_widths_resolve(
 }
 
 // zig: floats.zig:Widths.description
-pub fn (c: mut Engine)->engine_widths_description(_: EngineWidths) String!BodyError {
-    return c->unported("zig:floats.zig:Widths.description")
+fn (c: Engine).engine_widths_description(w: EngineWidths) String {
+    let width: String = c.engine_tn(w.engine_widths_width(0))
+    if w.more {
+        return "with `${width}` for all float type parameters"
+    }
+    let param: ?checked::Type = w.params[0]
+    if param == null {
+        panic("missing float type parameter")
+    }
+    let first: String = c.engine_tn(param)
+    let second: ?checked::Type = w.params[1]
+    if second != null {
+        return "with `${width}` for `${first}` and `${c.engine_tn(w.engine_widths_width(1))}` for `${c.engine_tn(second)}`"
+    }
+    return "with `${width}` for `${first}`"
 }
 
 // zig: floats.zig:named
-pub fn (c: mut Engine)->engine_floats_named(_: ast::ExprRef, _: f64) bool!BodyError {
-    return c->unported("zig:floats.zig:named")
+pub fn (c: mut Engine)->engine_floats_named(e: ast::ExprRef, x: f64) bool!BodyError {
+    if host::stack_low() {
+        let reply: EngineAnswer = try c->engine_fresh_stack(EngineTurn.FloatNamed{ e: e, x: x })
+        return reply.yes
+    }
+    let y: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(y).kind
+    match k {
+        ast::ExprKind.Name, ast::ExprKind.PathCall => return (try c->engine_const_of(y)) != null
+        ast::ExprKind.Field => {
+            let object: ast::ExprKind = c.file.arena.expr(k.object).kind
+            match object {
+                ast::ExprKind.Name => {
+                    let name: String = c.src.spelling(object.text)
+                    return (
+                        checked::Type.from_name(name) != null || c.engine_param_named(name) != null
+                    )
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Unary => {
+            if k.op != ast::UnaryOp.Neg || math::is_nan(x) {
+                return false
+            }
+            return try c->engine_floats_named(k.operand, x)
+        }
+        _ => return false
+    }
 }
 
 // zig: floats.zig:notFinite
-pub fn (c: mut Engine)->engine_not_finite(
-    _: ast::ExprRef,
-    _: u32,
-    _: f64,
-    _: checked::Type,
-    _: bool,
+fn (c: mut Engine)->engine_not_finite(
+    e: ast::ExprRef,
+    at: u32,
+    x: f64,
+    t: checked::Type,
+    bare: bool,
 ) !BodyError {
-    return c->unported("zig:floats.zig:notFinite")
+    let name: String = c.engine_non_finite_name(x, t)
+    var place: ast::ExprRef = e
+    if name.starts_with("-") && !bare {
+        place = parser::strip_parens(e, c.file.arena)
+    }
+    let edit: EngineEdit = EngineEdit.of(c.file.arena.expr(place), own name)
+    let message: String = c.engine_non_finite_message(x, t)
+    try c->engine_report_edit(at, "not-finite", own message, own edit)
 }
 
 struct EngineFloatRunStep {
@@ -758,10 +810,59 @@ fn (c: Engine).engine_operate(
 
 // zig: floats.zig:convert
 pub fn (c: mut Engine)->engine_convert(
-    _: EngineFloatValue,
-    _: checked::Type,
+    x: EngineFloatValue,
+    t: checked::Type,
 ) ?EngineFloatValue!BodyError {
-    return c->unported("zig:floats.zig:convert")
+    if t.is_float() {
+        match x {
+            EngineFloatValue.Int => {
+                // @floatFromInt rounds once, directly to the target width. Keep 64
+                // significant bits and fold discarded ones into the low sticky bit.
+                var hi: u64 = x.value.hi
+                var lo: u64 = x.value.lo
+                var scale: f64 = 1.0
+                for hi != 0 {
+                    lo = (hi << 63) | (lo >> 1) | (lo & 1)
+                    hi >>= 1
+                    scale *= 2.0
+                }
+                let magnitude: f64
+                if t == checked::TYPE_F32 {
+                    magnitude = f64(f32(lo)) * scale
+                } else {
+                    magnitude = f64(lo) * scale
+                }
+                if x.value.negative {
+                    return EngineFloatValue.Float{ value: -magnitude }
+                }
+                return EngineFloatValue.Float{ value: magnitude }
+            }
+            EngineFloatValue.Float => {
+                if t == checked::TYPE_F64 || !math::is_finite(x.value) {
+                    return x
+                }
+                let narrow: ?f32 = f32.checked(x.value)
+                if narrow == null {
+                    return null
+                }
+                return EngineFloatValue.Float{ value: f64(narrow) }
+            }
+        }
+    }
+    match x {
+        EngineFloatValue.Int => return x.value.engine_floats_fits(t)
+        EngineFloatValue.Float => {
+            let n: ?checked::Int128 = try c->engine_float_to_int(x.value, t)
+            if n == null {
+                return null
+            }
+            // Every target integer magnitude fits one word, including i64.MIN.
+            if n.high != 0 {
+                return EngineFloatValue.Int{ value: Exact{ negative: true, lo: ~n.low + 1, .. } }
+            }
+            return EngineFloatValue.Int{ value: Exact{ lo: n.low, .. } }
+        }
+    }
 }
 
 // zig: floats.zig:isNan
@@ -778,8 +879,12 @@ pub fn (c: mut Engine)->engine_is_nan(e: ast::ExprRef, v: checked::ExprId) bool!
 }
 
 // zig: floats.zig:testText
-pub fn (c: mut Engine)->engine_test_text(_: ast::ExprRef, _: bool) String!BodyError {
-    return c->unported("zig:floats.zig:testText")
+fn (c: mut Engine)->engine_test_text(e: ast::ExprRef, negate: bool) String!BodyError {
+    let text: String = try c->engine_text(e)
+    if negate {
+        return "!math::is_nan(${text})"
+    }
+    return "math::is_nan(${text})"
 }
 
 // zig: floats.zig:nanTest
@@ -829,7 +934,7 @@ pub fn (c: mut Engine)->engine_nan_test(
     if op != ast::BinOp.Eq && op != ast::BinOp.Ne && op != ast::BinOp.Le && op != ast::BinOp.Ge {
         return false
     }
-    if !try c->engine_same_place(l, r) {
+    if !c.engine_same_place(l, r) {
         return false
     }
     let message = "`${c.engine_source(e)}` compares a float with itself, which is ${truth} only for a NaN: the NaN test has one spelling"
@@ -845,7 +950,7 @@ pub fn (c: mut Engine)->engine_nan_test(
 }
 
 // zig: floats.zig:samePlace
-pub fn (c: mut Engine)->engine_same_place(a: ast::ExprRef, b: ast::ExprRef) bool!BodyError {
+pub fn (c: Engine).engine_same_place(a: ast::ExprRef, b: ast::ExprRef) bool {
     var left: ast::ExprRef = a
     var right: ast::ExprRef = b
     for {
@@ -886,7 +991,7 @@ pub fn (c: mut Engine)->engine_same_place(a: ast::ExprRef, b: ast::ExprRef) bool
             ast::ExprKind.Index => {
                 match y {
                     ast::ExprKind.Index => {
-                        if !try c->engine_same_index(x.index, y.index) {
+                        if !c.engine_same_index(x.index, y.index) {
                             return false
                         }
                         left = x.object
@@ -901,6 +1006,36 @@ pub fn (c: mut Engine)->engine_same_place(a: ast::ExprRef, b: ast::ExprRef) bool
 }
 
 // zig: floats.zig:sameIndex
-pub fn (c: mut Engine)->engine_same_index(_: ast::ExprRef, _: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:floats.zig:sameIndex")
+fn (c: Engine).engine_same_index(a: ast::ExprRef, b: ast::ExprRef) bool {
+    let x: ast::ExprKind = c.file.arena.expr(parser::strip_parens(a, c.file.arena)).kind
+    let y: ast::ExprKind = c.file.arena.expr(parser::strip_parens(b, c.file.arena)).kind
+    match x {
+        ast::ExprKind.Name => {
+            match y {
+                ast::ExprKind.Name => return c.src.spelling(x.text) == c.src.spelling(y.text)
+                _ => return false
+            }
+        }
+        ast::ExprKind.Int => {
+            match y {
+                ast::ExprKind.Int => {
+                    return x.magnitude == y.magnitude && x.negative == y.negative && x.c == y.c
+                }
+                _ => return false
+            }
+        }
+        ast::ExprKind.Char => {
+            match y {
+                ast::ExprKind.Char => return x.value == y.value
+                _ => return false
+            }
+        }
+        ast::ExprKind.String => {
+            match y {
+                ast::ExprKind.String => return c.src.spelling(x.bytes) == c.src.spelling(y.bytes)
+                _ => return false
+            }
+        }
+        _ => return false
+    }
 }

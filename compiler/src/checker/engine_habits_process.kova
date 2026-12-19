@@ -523,23 +523,144 @@ pub fn (c: mut Engine)->engine_habits_process_exit_habit(
 }
 
 // zig: habits/process.zig:opensNull
-pub fn (c: mut Engine)->engine_opens_null(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/process.zig:opensNull")
+fn (c: Engine).engine_opens_null(e: ast::ExprRef) bool {
+    var v: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let inner: ast::ExprKind = c.file.arena.expr(v).kind
+    match inner {
+        ast::ExprKind.Try => v = parser::strip_parens(inner.value, c.file.arena)
+        _ => {}
+    }
+    let call: ast::ExprKind = c.file.arena.expr(v).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if call.name.text(c.src) != "open" || call.args.len() == 0 {
+                return false
+            }
+            let first: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+            let path: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(first, c.file.arena)).kind
+            )
+            match path {
+                ast::ExprKind.String => return c.src.spelling(path.bytes) == "/dev/null"
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+struct EngineNullStream {
+    variant: String,
+    local: ?u32,
 }
 
 // zig: habits/process.zig:nullStream
-pub fn (c: mut Engine)->engine_null_stream(_: ast::ExprRef) ?EngineNullStreamResultKey!BodyError {
-    return c->unported("zig:habits/process.zig:nullStream")
+fn (c: Engine).engine_null_stream(x: ast::ExprRef) ?EngineNullStream {
+    let arg: ast::ExprKind = c.file.arena.expr(parser::strip_parens(x, c.file.arena)).kind
+    let lit: ast::StructLit
+    match arg {
+        ast::ExprKind.StructLit => lit = arg.value
+        _ => return null
+    }
+    let variant: ?ast::Name = lit.variant
+    if variant == null || variant.text(c.src) != "File" || lit.fields.len() != 1 {
+        return null
+    }
+    let name: String = lit.type_name.text(c.src)
+    let empty: String
+    if name.ends_with("Stdin") {
+        empty = "process::Stdin.Empty"
+    } else if name.ends_with("Stdout") {
+        empty = "process::Stdout.Discard"
+    } else if name.ends_with("Stderr") {
+        empty = "process::Stderr.Discard"
+    } else {
+        return null
+    }
+    let field: ast::ExprRef = c.file.arena.field_inits.get(lit.fields)[0].value
+    let file: ast::ExprRef = parser::strip_parens(field, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(file).kind
+    match k {
+        ast::ExprKind.Name => {
+            let i: ?u32 = c.engine_find_local(c.src.spelling(k.text))
+            if i == null {
+                return null
+            }
+            let bound: ?ast::Local = c.rows.locals.rows[usize(i)].bound_decl
+            if bound == null {
+                return null
+            }
+            let value: ?ast::ExprRef = bound.value
+            if value == null || !c.engine_opens_null(value) {
+                return null
+            }
+            return EngineNullStream{ variant: own empty, local: i }
+        }
+        _ => {}
+    }
+    if !c.engine_opens_null(file) {
+        return null
+    }
+    return EngineNullStream{ variant: own empty, local: null }
 }
 
 // zig: habits/process.zig:nullDevice
-pub fn (c: mut Engine)->engine_null_device(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/process.zig:nullDevice")
-}
-
-// struct { variant: []const u8, local: ?usize }
-struct EngineNullStreamResultKey {
-    index: u32,
+pub fn (c: mut Engine)->engine_null_device(a: EngineHabitArgs) bool!BodyError {
+    var any = false
+    for x in c.file.arena.operands.get(a.args) {
+        any = any || c.engine_null_stream(x) != null
+    }
+    if !any {
+        return false
+    }
+    for j in 0..<a.args.len() {
+        let x: ast::ExprRef = c.file.arena.operands.get(a.args)[j]
+        let found: ?EngineNullStream = c.engine_null_stream(x)
+        if found == null {
+            try c->engine_arg_alone(x)
+            continue
+        }
+        let arg: ast::Expr = c.file.arena.expr(parser::strip_parens(x, c.file.arena))
+        var edit = EngineEdit{ start: arg.start, end: arg.end, text: found.variant.clone(), .. }
+        let i: ?u32 = found.local
+        if i != null {
+            var local: EngineLocal = c.rows.locals.rows[usize(i)]
+            let bound: ?ast::Local = local.bound_decl
+            if bound == null {
+                panic("missing null device binding")
+            }
+            if local.reads == 0 {
+                let text: String = c.src.text
+                var start: u32 = bound.start
+                for start > 0 && (text[usize(start - 1)] == ' ' || text[usize(start - 1)] == '\t') {
+                    start -= 1
+                }
+                var end: u32 = local.decl_end
+                if usize(end) < text.len() && text[usize(end)] == '\n' {
+                    end += 1
+                }
+                edit.also->push(diag::Piece{ start: start, end: end, text: "", .. })
+                edit.note = ", and remove the `let` that opens the null device"
+            }
+            local.reads += 1
+            local.moves += 1
+            c.rows.locals->put(i, local)
+        }
+        let message: String
+        if found.variant == "process::Stdin.Empty" {
+            message = "a child's standard input that is the null device, with nothing to read, is `process::Stdin.Empty`, which opens no file here"
+        } else {
+            let which: String
+            if found.variant == "process::Stdout.Discard" {
+                which = "output"
+            } else {
+                which = "error"
+            }
+            message = "a child's standard ${which} that is the null device, dropping what it writes, is `${found.variant}`, which opens no file here"
+        }
+        try c->engine_report_edit(arg.start, "null-device", own message, own edit)
+    }
+    return true
 }
 
 // anytype
