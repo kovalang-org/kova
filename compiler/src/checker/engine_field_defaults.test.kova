@@ -133,3 +133,51 @@ test "field default specialization and its uses roll back together" (io: std::Io
     testing::expect(c.rows.defaults.specialize.rows.len() == 0)
     testing::expect(c.rows.defaults.values.len() == 0 && c.rows.defaults.uses.len() == 0)
 }
+
+test "default probes retain the first failing assignment and discard their scratch results" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("field.kova", "1 / 0")
+    c.file_name = c.out->intern(c.src.name)
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 5, kind: ast::ExprKind.Null },
+    )
+    let default_id = EngineDefaultKey{ decl: 0, field: 0, expr: ObjectRef{ id: e.index } }
+    let src = SourceRef.Std{ index: 0 }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, numeric: INTEGER_BOUND, .. },
+    )
+    let u: checked::Type = c.input.types->append(
+        TypeRow{ name: "U", src: src, param: true, open: true, numeric: INTEGER_BOUND, .. },
+    )
+    let one: checked::ExprId = c->engine_new(
+        u,
+        checked::ExprKind.Int{ value: Exact.literal(1, false).bits() },
+    )
+    let zero: checked::ExprId = c->engine_new(
+        u,
+        checked::ExprKind.Int{ value: Exact.literal(0, false).bits() },
+    )
+    let loc: checked::Loc = c.engine_loc(2)
+    let v: checked::ExprId = c->engine_new(
+        u,
+        checked::ExprKind.Binary{ op: ast::BinOp.Div, lhs: one, rhs: zero, loc: loc },
+    )
+    let mark: checked::BodyMark = c.out.extent()
+    let before: EngineSnapshot = c->snapshot()
+    testing::expect(!try c->engine_check_members(default_id, v, t, 0))
+    testing::expect(c.rows.fold_bindings.len() == 0 && c.out.extent() == mark)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "constant-range")
+    testing::expect(
+        c.diags.items[0].message.starts_with(
+            "default `1 / 0` fails when `T` is `u8` and `U` is `u8`: ",
+        ),
+    )
+    testing::expect(
+        c.diags.items[0].fix
+        == "use a default that is valid for every admitted type, or remove it and give the field in the literal",
+    )
+    try c->rollback(before)
+    testing::expect(c.diags.items.len() == 0 && c.ctx.err_expr == null)
+    testing::expect(try c->engine_check_members(default_id, one, u, 0))
+    testing::expect(c.out.extent() == mark && c.rows.fold_bindings.len() == 0)
+}

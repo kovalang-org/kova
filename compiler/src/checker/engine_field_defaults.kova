@@ -1,3 +1,5 @@
+import kova_selfhost::ast
+import kova_selfhost::host
 import std::mem
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -68,7 +70,17 @@ fn (c: mut Engine)->engine_leave_declaration(child: own Engine, scope: own Engin
 
 // zig: field_defaults.zig:checkDeclarations
 pub fn (c: mut Engine)->engine_check_declarations() !BodyError {
-    return c->unported("zig:field_defaults.zig:checkDeclarations")
+    for i in c.input.nominal.start..<c.input.nominal.end {
+        let n: usize = (try c->engine_table_type_at(i)).fields.len()
+        for pos in 0..<n {
+            let field: Field = c.input.types.row(i).fields[pos]
+            let ref: ?ObjectRef = field.default
+            if ref != null {
+                let key = EngineDefaultKey{ decl: i, field: pos, expr: ref }
+                try c->engine_check_declaration(field.clone(), key)
+            }
+        }
+    }
 }
 
 // zig: field_defaults.zig:checkDeclaration
@@ -119,30 +131,115 @@ fn (c: mut Engine)->engine_declared_default(
     var result: ConstantDefault = try c->engine_field_default(field, key)
     let needed: ?checked::Type = result.needed
     if needed != null && c.out.expr(result.value).type != checked::ERR {
-        let size: usize = usize(c.ctx.field_scope.count)
-        var from = List<checked::Type>.new()
-        var to = List<checked::Type>.new()
-        for _ in 0..<size {
-            from->push(checked::ERR)
-            to->push(checked::ERR)
-        }
-        if !(try c->engine_check_members(key, result.value, needed, mut from, mut to, 0)) {
+        if !try c->engine_check_members(key, result.value, needed, c.rows.fold_bindings.len()) {
             result.value = c->engine_err_expr()
         }
     }
     return result
 }
 
+// Each active binding is one pair in the declaration's from/to prefix.
+// Only a fold that actually needs a parameter extends the prefix.
 // zig: field_defaults.zig:checkMembers
-pub fn (c: mut Engine)->engine_check_members(
-    _: EngineDefaultKey,
-    _: checked::ExprId,
-    _: checked::Type,
-    _: mut []checked::Type,
-    _: mut []checked::Type,
-    _: usize,
+fn (c: mut Engine)->engine_check_members(
+    key: EngineDefaultKey,
+    v: checked::ExprId,
+    p: checked::Type,
+    base: usize,
 ) bool!BodyError {
-    return c->unported("zig:field_defaults.zig:checkMembers")
+    if host::stack_low() {
+        let turn = EngineTurn.CheckMembers{ key: key, v: v, p: p, base: base }
+        let answer: EngineAnswer = try c->engine_fresh_stack(turn)
+        return answer.yes
+    }
+    let i: ?u32 = p.named_index()
+    if i == null {
+        panic("a field default depends on an unnamed parameter")
+    }
+    let param: TypeRow = try c->engine_table_type_at(i)
+    if param.constraint_error {
+        return false
+    }
+    let e = ast::ExprRef{ index: key.expr.id }
+    let numeric: u8 = param.numeric
+    if numeric == 0 {
+        c->engine_report(
+            c.file.arena.expr(e).start,
+            "constant-value",
+            "a field's default cannot evaluate an operation that depends on `${param.name}`: its possible types cannot be enumerated",
+            "use a constant whose value does not depend on that parameter, or remove the default and give the field in the literal",
+        )
+        return false
+    }
+    let hash: bool = (param.std_ifaces & HASH_BOUND) != 0
+    for k in 0..<(checked::INTEGERS.len() + checked::FLOATS.len()) {
+        let member: checked::Type
+        if k < checked::INTEGERS.len() {
+            member = checked::INTEGERS[k]
+        } else {
+            member = checked::FLOATS[k - checked::INTEGERS.len()]
+        }
+        if !c.engine_admits(numeric, member) {
+            continue
+        }
+        if hash && try c->engine_unhashed(member) != null {
+            continue
+        }
+        var parent: usize = c.rows.fold_bindings.len()
+        if parent == base {
+            parent = 0
+        }
+        c.rows.fold_bindings->push(EngineFoldBinding{ parent: parent, param: p, member: member })
+        let binding: usize = c.rows.fold_bindings.len()
+        let types = EngineFoldTypes{ binding: binding, needed: 0, .. }
+        var needed: ?checked::Type = null
+        let before: usize = c.diags.items.len()
+        // Zig's probe has a scratch arena but shares the diagnostics. Keep
+        // only the result's error bit and the next parameter, not folded rows.
+        let mark: checked::BodyMark = c.out.extent()
+        let err: ?checked::ExprId = c.ctx.err_expr
+        let value: checked::ExprId!BodyError = c->engine_fold_default(key, v, types, mut needed)
+        let failed: bool = value.error == null && c.out.expr(value).type == checked::ERR
+        c.ctx.err_expr = err
+        c.out->rewind_to(mark)
+        if value.error != null {
+            c.rows.fold_bindings->pop()
+            return value.error
+        }
+        if failed {
+            var when = ""
+            for j in base..<binding {
+                if j != base {
+                    when->append(" and ")
+                }
+                let pair: EngineFoldBinding = c.rows.fold_bindings[j]
+                when->append("`${c.engine_tn(pair.param)}` is `${c.engine_tn(pair.member)}`")
+            }
+            c.rows.fold_bindings->pop()
+            for j in before..<c.diags.items.len() {
+                var d: diag::Diagnostic = c.replacement_diagnostic(false, j)
+                d.message = "default `${try c->engine_text(e)}` fails when ${when}: ${d.message}"
+                if d.name == "constant-range" || d.name == "not-finite" {
+                    d.fix = "use a default that is valid for every admitted type, or remove it and give the field in the literal"
+                }
+                c->patch_diagnostic(false, j, own d)
+            }
+            return false
+        }
+        if needed != null {
+            let ok: bool!BodyError = c->engine_check_members(key, v, needed, base)
+            c.rows.fold_bindings->pop()
+            if ok.error != null {
+                return ok.error
+            }
+            if !ok {
+                return false
+            }
+        } else {
+            c.rows.fold_bindings->pop()
+        }
+    }
+    return true
 }
 
 // zig: field_defaults.zig:specialized
@@ -332,10 +429,18 @@ pub fn (c: mut Engine)->engine_field_defaults_uses_of(_: u32) List<EngineDefault
 
 // zig: field_defaults.zig:resolveUses
 pub fn (c: mut Engine)->engine_resolve_uses(
-    _: []EngineDefaultUse,
-    _: []checked::Type,
-    _: []checked::Type,
-    _: mut EngineDefaultBindings,
+    uses: []EngineDefaultUse,
+    from: checked::Run<checked::Type>,
+    to: checked::Run<checked::Type>,
+    out: mut EngineDefaultBindings,
 ) !BodyError {
-    return c->unported("zig:field_defaults.zig:resolveUses")
+    out.values->clear()
+    for u in uses {
+        let owner: checked::Type = try c->engine_types_subst(u.owner, from, to)
+        if owner == checked::ERR || c.engine_types_is_open(owner) {
+            continue
+        }
+        let value: checked::ExprId = try c->engine_specialized(owner, u.default)
+        out.values->put(u.open_value.index, value)
+    }
 }
