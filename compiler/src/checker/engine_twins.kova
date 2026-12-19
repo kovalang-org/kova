@@ -1,3 +1,5 @@
+import kova_selfhost::host
+import kova_selfhost::parser
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -24,36 +26,167 @@ pub fn (c: mut Engine)->engine_twins_signature(_: mut PackageSignatures, _: ast:
 }
 
 // zig: twins.zig:returnedPath
-pub fn (c: mut Engine)->engine_returned_path(_: ast::Stmts) !BodyError {
-    return c->unported("zig:twins.zig:returnedPath")
+pub fn (c: mut Engine)->engine_returned_path(stmts: ast::Stmts) !BodyError {
+    if c.ctx.iter_sig != null {
+        try c->engine_path_walk_block(stmts)
+    } else {
+        try c->engine_path_walk(c.engine_path_hooks(stmts))
+    }
+}
+
+struct EnginePathLoop {
+    at: u32,
+    each: ast::Each,
 }
 
 // zig: twins.zig:PathWalk.path
-pub fn (c: mut Engine)->engine_path_walk_path(_: EnginePathWalkKey, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:twins.zig:PathWalk.path")
+fn (c: mut Engine)->engine_path_walk_path(e: ast::ExprRef, depth: usize) !BodyError {
+    if host::stack_low() {
+        try c->engine_fresh_stack(EngineTurn.TwinPath{ e: e, depth: depth })
+        return
+    }
+    var at: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(at).kind
+        let next: ast::ExprRef
+        match k {
+            ast::ExprKind.MethodCall => {
+                if try c.engine_paired(k.name.text(c.src)) && !c.rows.returned.contains(at) {
+                    c.rows.returned->push(at)
+                }
+                next = k.object
+            }
+            ast::ExprKind.Field => next = k.object
+            ast::ExprKind.Index => next = k.object
+            ast::ExprKind.Slice => {
+                if c.ctx.iter_sig == null {
+                    return
+                }
+                next = k.object
+            }
+            ast::ExprKind.Try => next = k.value
+            ast::ExprKind.Name => {
+                var outer: usize = depth
+                for outer > 0 {
+                    outer -= 1
+                    let loop: EnginePathLoop = c.path_loops[outer]
+                    if c.src.spelling(k.text) == loop.each.item.text(c.src) {
+                        if !c.rows.mutable_loops.contains(loop.at) {
+                            c.rows.mutable_loops->push(loop.at)
+                            try c->engine_path_walk_path(loop.each.items, outer)
+                        }
+                        return
+                    }
+                }
+                return
+            }
+            _ => return
+        }
+        at = parser::strip_parens(next, c.file.arena)
+    }
 }
 
 // zig: twins.zig:PathWalk.ret
-pub fn (c: mut Engine)->engine_path_walk_ret(
-    _: EnginePathWalkKey,
-    _: ast::Ref<ast::Stmt>,
-) !BodyError {
-    return c->unported("zig:twins.zig:PathWalk.ret")
+fn (c: mut Engine)->engine_path_walk_ret(value: ?ast::ExprRef) !BodyError {
+    if value != null {
+        if c.ctx.iter_sig == null {
+            try c->engine_path_walk_path(value, c.path_loops.len())
+        }
+        try c->engine_path_walk_expr(value)
+    }
 }
 
 // zig: twins.zig:PathWalk.expr
-pub fn (c: mut Engine)->engine_path_walk_expr(_: EnginePathWalkKey, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:twins.zig:PathWalk.expr")
+fn (c: mut Engine)->engine_path_walk_expr(e: ast::ExprRef) !BodyError {
+    if host::stack_low() {
+        try c->engine_fresh_stack(EngineTurn.TwinExpr{ e: e })
+        return
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    if c.ctx.iter_sig != null {
+        match k {
+            ast::ExprKind.Anon => return
+            ast::ExprKind.If => {
+                for i in 0..<k.value.branches.len() {
+                    let b: ast::Branch = c.file.arena.branches.get(k.value.branches)[i]
+                    try c->engine_path_walk_expr(b.cond)
+                    try c->engine_path_walk_block(b.block.stmts)
+                }
+                let last: ?ast::Block = k.value.else_block
+                if last != null {
+                    try c->engine_path_walk_block(last.stmts)
+                }
+                return
+            }
+            ast::ExprKind.Match => {
+                try c->engine_path_walk_expr(k.value.subject)
+                for i in 0..<k.value.arms.len() {
+                    let a: ast::Arm = c.file.arena.arms.get(k.value.arms)[i]
+                    let guard: ?ast::ExprRef = a.guard
+                    if guard != null {
+                        try c->engine_path_walk_expr(guard)
+                    }
+                    try c->engine_path_walk_block(a.body.stmts)
+                }
+                return
+            }
+            _ => {}
+        }
+    }
+    try c->engine_path_walk(c.engine_path_hooks(k))
 }
 
 // zig: twins.zig:PathWalk.block
-pub fn (c: mut Engine)->engine_path_walk_block(_: EnginePathWalkKey, _: ast::Stmts) !BodyError {
-    return c->unported("zig:twins.zig:PathWalk.block")
+fn (c: mut Engine)->engine_path_walk_block(stmts: ast::Stmts) !BodyError {
+    if host::stack_low() {
+        try c->engine_fresh_stack(EngineTurn.TwinBlock{ stmts: stmts })
+        return
+    }
+    for i in 0..<stmts.count {
+        let s: ast::Stmt = c.file.arena.all_statements()[usize(stmts.start + i)]
+        match s {
+            ast::Stmt.Yield => {
+                let value: ast::ExprRef = s.value.value
+                try c->engine_path_walk_path(value, c.path_loops.len())
+                try c->engine_path_walk_expr(value)
+            }
+            ast::Stmt.For => {
+                let f: ast::For = s.value
+                try c->engine_path_walk(c.engine_path_hooks(f.header))
+                match f.header {
+                    ast::ForHeader.Each => {
+                        let depth: usize = c.path_loops.len()
+                        c.path_loops->push(EnginePathLoop{ at: f.start, each: f.header.value })
+                        let result: !BodyError = c->engine_path_walk_block(f.body.stmts)
+                        c.path_loops->keep_first(depth)
+                        if result.error != null {
+                            return result.error
+                        }
+                    }
+                    _ => try c->engine_path_walk_block(f.body.stmts)
+                }
+            }
+            ast::Stmt.Taskgroup, ast::Stmt.Lock, ast::Stmt.Hold, ast::Stmt.Unsafe => {}
+            _ => try c->engine_path_walk(c.engine_path_hooks(s))
+        }
+    }
 }
 
 // zig: twins.zig:paired
-pub fn (c: mut Engine)->engine_paired(_: String) bool!BodyError {
-    return c->unported("zig:twins.zig:paired")
+fn (c: Engine).engine_paired(name: String) bool!BodyError {
+    let found: ?u32!RowError = c.input.methods.first_paired.get(c.input.types.installed(), name)
+    if found.error != null {
+        return BodyError.PrefixDamage
+    }
+    let i: ?u32 = found
+    if i == null {
+        return false
+    }
+    let sig: SignatureRow!RowError = c.input.sig_at(i)
+    if sig.error != null {
+        return BodyError.PrefixDamage
+    }
+    return sig.pair != null
 }
 
 // zig: twins.zig:taken
@@ -104,8 +237,16 @@ pub fn (c: mut Engine)->engine_chosen(e: ast::ExprRef, i: u32) u32!BodyError {
 }
 
 // zig: twins.zig:wrote
-pub fn (c: mut Engine)->engine_wrote(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:twins.zig:wrote")
+pub fn (c: mut Engine)->engine_wrote(root: ast::ExprRef) !BodyError {
+    var x: ast::ExprRef = parser::strip_parens(root, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Try => x = parser::strip_parens(k.value, c.file.arena)
+        _ => {}
+    }
+    if !c.rows.written.contains(x) {
+        c.rows.written->push(x)
+    }
 }
 
 // zig: twins.zig:onlyRead
@@ -146,34 +287,264 @@ pub fn (c: mut Engine)->engine_only_read(errors: usize) !BodyError {
 }
 
 // zig: twins.zig:unmarked
-pub fn (c: mut Engine)->engine_unmarked(_: ast::ExprRef, _: EngineSignature) bool!BodyError {
-    return c->unported("zig:twins.zig:unmarked")
+pub fn (c: mut Engine)->engine_unmarked(e: ast::ExprRef, sig: EngineSignature) bool!BodyError {
+    let row: SignatureRow = try c->signature_declaration(sig)
+    let s: Callee = row.callee
+    if (
+        !s.on_value
+        || s.view != 0
+        || row.arrow()
+        || s.types.params[0].owned
+        || row.pair != null
+        || s.place != checked::ResultPlace.None
+    ) {
+        return false
+    }
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let arrow: bool
+    let at: u32
+    match call {
+        ast::ExprKind.MethodCall => {
+            arrow = call.arrow
+            at = call.name.start
+        }
+        _ => panic("expected a method call")
+    }
+    let name: String = try c->engine_named(sig)
+    let message = "`${name}` returns a read-only view: it has no writable twin `->${s.short}`"
+    let fallback: EngineFix
+    if arrow {
+        let fixed: String = try c->engine_fixed_call(e, sig)
+        fallback = EngineFix{
+            text: "to read it, write `${fixed}`; to change it, use a separate operation that writes to the receiver",
+            ..
+        }
+    } else {
+        fallback = EngineFix{
+            text: "change the receiver directly or use one of its writable operations; this call only reads it",
+            ..
+        }
+    }
+    var fix: EngineFix = own fallback
+    let source: SourceRef = s.access.src
+    match source {
+        SourceRef.File => {
+            let u: Unit = c.input.units[usize(source.index)]
+            if !u.src.in_std && !engine_of_dep(u.src) && s.kind == SignatureKind.Declared {
+                var text = "put `#also_mut` above `.${s.short}` at ${u.src.name}:${row.line}"
+                if !arrow {
+                    text->append(" and call `->${s.short}` to change the place")
+                }
+                var suggest = true
+                for d in u.file.decls {
+                    match d {
+                        ast::Decl.Func => {
+                            let f: ast::Fn = d.value
+                            if f.name.start != row.name_start {
+                                continue
+                            }
+                            let h: ?ast::FnHeader = f.writable_header(u.src)
+                            if (
+                                h == null
+                                || f.also_mut(u.src) != null
+                                || (
+                                    h.place != null
+                                    && h.place.maybe
+                                    && (f.iterator_ || (h.ret != null && h.ret.starts_with("??")))
+                                )
+                            ) {
+                                suggest = false
+                                break
+                            }
+                            if source != c.input.source_ref {
+                                break
+                            }
+                            let line: u32 = (
+                                c.src.line_starts[usize(c.src.line_col(f.start).line - 1)]
+                            )
+                            var edit = List<diag::Piece>.new()
+                            edit->push(
+                                diag::Piece{ start: line, end: line, text: "#also_mut\n", .. },
+                            )
+                            if !arrow {
+                                let piece: ?diag::Piece = c.engine_dot_to_arrow(e)
+                                if piece == null {
+                                    break
+                                }
+                                edit->push(own piece)
+                            }
+                            fix.edit = own edit
+                            break
+                        }
+                        _ => {}
+                    }
+                }
+                if suggest {
+                    fix.text = own text
+                }
+            }
+        }
+        SourceRef.Std => {}
+        SourceRef.Object => return c->unported("zig:twins.zig:unmarked")
+    }
+    c->engine_report_fix(at, "also-mut", own message, own fix)
+    return true
 }
 
 // zig: twins.zig:dotToArrow
-pub fn (c: mut Engine)->engine_dot_to_arrow(_: EngineDotToArrowArg1Key) ?diag::Piece!BodyError {
-    return c->unported("zig:twins.zig:dotToArrow")
+fn (c: Engine).engine_dot_to_arrow(e: ast::ExprRef) ?diag::Piece {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let end: u32 = c.file.arena.expr(call.object).end
+            let between: String = c.src.text[usize(end)..<usize(call.name.start)]
+            let pos: ?usize = between.last_index_of(".")
+            if pos == null {
+                return null
+            }
+            let dot: u32 = end + u32(pos)
+            return diag::Piece{ start: dot, end: dot + 1, text: "->", .. }
+        }
+        _ => panic("expected a method call")
+    }
 }
 
 // zig: twins.zig:writeError
 pub fn (c: mut Engine)->engine_write_error(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: u32,
-    _: String,
-    _: String,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    at: u32,
+    code: String,
+    message: String,
 ) bool!BodyError {
-    return c->unported("zig:twins.zig:writeError")
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let call: ast::ExprKind = c.file.arena.expr(x).kind
+    let object: ast::ExprRef
+    let start: u32
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            start = call.name.start
+        }
+        _ => return false
+    }
+    let k: checked::ExprKind = c.out.expr(v).kind
+    let slot: u32
+    match k {
+        checked::ExprKind.Call => {
+            if k.call.through != null {
+                return false
+            }
+            slot = k.call.func
+        }
+        _ => return false
+    }
+    let sig: EngineSignature = try c->engine_signature_at(slot)
+    let row: SignatureRow = try c->signature_declaration(sig)
+    if row.pair == null {
+        return try c->engine_unmarked(x, sig)
+    }
+    if row.callee.twin {
+        return false
+    }
+    let piece: ?diag::Piece = c.engine_dot_to_arrow(x)
+    if piece == null {
+        return false
+    }
+    let rest: String = c.src.text[usize(start)..<usize(c.file.arena.expr(x).end)]
+    let fix = EngineFix{
+        text: "write `${c.engine_source(object)}->${rest}`, which hands out the same place to change",
+        edit: List<diag::Piece>.from([own piece]),
+        ..
+    }
+    c->engine_report_fix(at, code.clone(), message.clone(), own fix)
+    return true
 }
 
 // zig: twins.zig:placeError
-pub fn (c: mut Engine)->engine_place_error(_: ast::ExprRef, _: String) bool!BodyError {
-    return c->unported("zig:twins.zig:placeError")
+pub fn (c: mut Engine)->engine_place_error(place: ast::ExprRef, message: String) bool!BodyError {
+    var root: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        match k {
+            ast::ExprKind.Field => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Index => root = parser::strip_parens(k.object, c.file.arena)
+            _ => break
+        }
+    }
+    var i: usize = c.rows.checked_values.len()
+    for i > 0 {
+        i -= 1
+        let entry: EngineEntry<checked::ExprId> = c.rows.checked_values[i]
+        if entry.key == root.index {
+            let v: checked::ExprId = entry.value
+            return try c->engine_write_error(
+                root,
+                v,
+                c.file.arena.expr(place).start,
+                "borrow-value",
+                message,
+            )
+        }
+    }
+    return false
 }
 
 // zig: twins.zig:habit
-pub fn (c: mut Engine)->engine_twins_habit(_: ast::ExprRef, _: u32, _: String) bool!BodyError {
-    return c->unported("zig:twins.zig:habit")
+pub fn (c: mut Engine)->engine_twins_habit(e: ast::ExprRef, s: u32, name: String) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let to: String
+            let arrow: bool
+            if name == "at_mut" || name == "index_mut" {
+                to = "at"
+                arrow = true
+            } else if name == "get_mut" || name == "find" {
+                to = "get"
+                arrow = name == "get_mut" || call.arrow
+            } else {
+                return false
+            }
+            if (try c->engine_find_attached(s, to)) == null {
+                return false
+            }
+            for i in 0..<call.args.len() {
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                try c->engine_arg_alone(a)
+            }
+            let mark: String
+            if arrow {
+                mark = "->"
+            } else {
+                mark = "."
+            }
+            let why: String
+            if to == "at" {
+                why = "the item that must exist"
+            } else {
+                why = "the item that may be absent"
+            }
+            let end: u32 = call.name.start + u32(name.len())
+            let piece = diag::Piece{
+                start: c.file.arena.expr(call.object).end,
+                end: end,
+                text: "${mark}${to}",
+                ..
+            }
+            let ty: String = try c.engine_type_named_text(s)
+            let message = "`${ty}` has no function `${name}`: `.${to}` reads ${why}, and `->${to}` hands it out to change"
+            let fix = EngineFix{
+                text: "write `${c.engine_source(call.object)}${mark}${to}${c.src.text[usize(end)..<usize(node.end)]}`",
+                edit: List<diag::Piece>.from([own piece]),
+                ..
+            }
+            c->engine_report_fix(call.name.start, "unknown-function", own message, own fix)
+            return true
+        }
+        _ => return false
+    }
 }
 
 // zig: twins.zig:fixture
@@ -182,14 +553,4 @@ pub fn (c: mut Engine)->engine_fixture(
     _: diag::DiagnosticList,
 ) ?checked::Module!BodyError {
     return c->unported("zig:twins.zig:fixture")
-}
-
-// anytype
-struct EngineDotToArrowArg1Key {
-    index: u32,
-}
-
-// PathWalk
-struct EnginePathWalkKey {
-    index: u32,
 }

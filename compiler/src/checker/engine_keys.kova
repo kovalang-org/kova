@@ -394,3 +394,65 @@ fn (c: Engine).engine_export_shape(record: checked::Type) EngineTypesFuncOf {
 struct EngineFnTypeKey {
     record: checked::Type,
 }
+
+// The visitor suspends at each return or expression. Keep only arena keys while
+// the checker borrows the arena's enclosing engine to handle the visit.
+struct EnginePathWalk {
+    pending: ast::Walker,
+    status: ast::Walked,
+    hook: EnginePathHook,
+}
+
+struct EnginePathHook implements ast::Visitor {
+    value: ?ast::ExprRef = null,
+    returning: bool = false,
+}
+
+fn (w: mut EnginePathHook)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+    w.value = e
+    w.returning = false
+    return ast::Walked.Stop
+}
+
+fn (w: mut EnginePathHook)->ret(r: ast::Return, _: ast::Arena) ast::Walked {
+    w.value = r.value
+    w.returning = true
+    return ast::Walked.Stop
+}
+
+fn (_: mut EnginePathHook)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EnginePathHook)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+// storage: Project the first hook and pending child references from an arena node.
+fn (c: Engine).engine_path_hooks(node: ast::Walkable) EnginePathWalk {
+    var hook = EnginePathHook{ .. }
+    var pending = ast::Walker.new()
+    let status: ast::Walked = node.parts(mut pending, c.file.arena, mut hook)
+    return EnginePathWalk{ pending: own pending, status: status, hook: hook }
+}
+
+// storage: Drain the suspended walker, dispatching each stored hook before advancing.
+fn (c: mut Engine)->engine_path_walk(hooks: own EnginePathWalk) !BodyError {
+    var pending: ast::Walker = own hooks.pending
+    var current: EnginePathHook = hooks.hook
+    var status: ast::Walked = hooks.status
+    for {
+        if status == ast::Walked.Stop {
+            let value: ?ast::ExprRef = current.value
+            if current.returning {
+                try c->engine_path_walk_ret(value)
+            } else if value != null {
+                try c->engine_path_walk_expr(value)
+            }
+        }
+        status = pending->visit(c.file.arena, mut current)
+        if status != ast::Walked.Stop {
+            return
+        }
+    }
+}
