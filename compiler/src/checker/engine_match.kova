@@ -2862,18 +2862,168 @@ pub fn (c: mut Engine)->engine_value_pattern(
 
 // zig: match.zig:optionalHabit
 pub fn (c: mut Engine)->engine_optional_habit(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: EngineOptionalArmKey,
-    _: ast::ExprRef,
-    _: mut List<EngineMatchStringKey>,
+    e: ast::ExprRef,
+    t: checked::Type,
+    arm: EngineOptionalArmKey,
+    subject: ast::ExprRef,
+    strings: mut List<EngineMatchStringKey>,
 ) ?EnginePatternKey!BodyError {
-    return c->unported("zig:match.zig:optionalHabit")
+    let owner: ?u32 = t.named_index()
+    let node: ast::Expr = c.file.arena.expr(e)
+    match node.kind {
+        ast::ExprKind.Name => {
+            let n: String = c.src.spelling(node.kind.text).clone()
+            for word in ["None", "nil", "nullptr"] {
+                if n != word || try c.engine_find_const(n) != null {
+                    continue
+                }
+                if owner != null && c.input.types.row(owner).engine_variant(n) != null {
+                    return null
+                }
+                try c->engine_null_word(e, n, arm.type)
+                return EnginePatternKey.Null
+            }
+        }
+        ast::ExprKind.Call => {
+            if (
+                node.kind.callee.text(c.src) != "Some"
+                || node.kind.args.len() != 1
+                || try c->engine_find_fn("Some") != null
+            ) {
+                return null
+            }
+            if owner != null && c.input.types.row(owner).engine_variant("Some") != null {
+                return null
+            }
+            let message = "there is no `Some`: a pattern of a `match` on ${diag::an(c.engine_tn(arm.type))} matches the value it holds as it is"
+            let arg: ast::ExprRef = c.file.arena.operands.get(node.kind.args)[0]
+            let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+            let n: ?String = try c.engine_binding(inner)
+            if n == null {
+                let value: ast::Expr = c.file.arena.expr(inner)
+                var range: ?u32 = null
+                match value.kind {
+                    ast::ExprKind.Bad => {
+                        for i, r in c.file.range_draws {
+                            if r.at == value.start {
+                                range = u32(i)
+                                break
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let p: EnginePatternKey
+                if range != null {
+                    c->patch_range_draw_claim(range)
+                    let r: ast::RangeDraw = c.file.range_draws[usize(range)]
+                    let bounds = ast::PatternRange{
+                        start: r.lo,
+                        end: r.hi,
+                        inclusive: r.inclusive,
+                        bare: false,
+                    }
+                    let pattern = ast::Pattern{
+                        start: value.start,
+                        end: value.end,
+                        kind: ast::PatternKind.Range{ value: bounds },
+                    }
+                    p = try c->engine_range_in(pattern, bounds, t, subject)
+                } else {
+                    p = try c->engine_value_pattern(inner, t, subject, mut strings)
+                }
+                match p {
+                    EnginePatternKey.Bad => {}
+                    _ => {
+                        let edit = EngineEdit.of(node, c.engine_source(inner))
+                        try c->engine_report_edit(
+                            node.kind.callee.start,
+                            "some",
+                            own message,
+                            own edit,
+                        )
+                    }
+                }
+                return p
+            }
+            if n == "_" && arm.last && !arm.alone {
+                try c->engine_report_edit(
+                    node.kind.callee.start,
+                    "some",
+                    own message,
+                    EngineEdit.of(node, "_"),
+                )
+                return EnginePatternKey.Wildcard
+            }
+            let path: EnginePath = try c->engine_path_of(subject)
+            let local: bool = (try c.engine_path_narrowable(path)).local != null
+            let name: String
+            let first: String
+            if local {
+                name = c.engine_source(parser::strip_parens(subject, c.file.arena))
+                first = "write "
+            } else {
+                name = try c->engine_fresh_named("matched")
+                first = "name the subject first, `let ${name} = ${c.engine_source(subject)}`, then write "
+            }
+            let form: String
+            if arm.alone {
+                form = "`if ${name} == null { … } else { … }` in place of the `match`, with the other arm's body in the `if` and this arm's in the `else`"
+            } else {
+                let lead: String
+                if !local {
+                    lead = "`match ${name}` and "
+                } else {
+                    lead = ""
+                }
+                let tail: String
+                if !arm.last {
+                    tail = ", in the last arm"
+                } else {
+                    tail = ""
+                }
+                form = "${lead}`_`, which matches every value but `null`${tail}"
+            }
+            let outer: String
+            if c.engine_find_local(n) != null {
+                outer = "; the arm's `${n}` is the `${n}` declared before the match, not the value"
+            } else {
+                outer = ""
+            }
+            let read: String
+            if n != "_" {
+                let where: String
+                if arm.alone {
+                    where = "there"
+                } else {
+                    where = "in the arm"
+                }
+                read = ", and read `${name}` for `${n}` ${where}, where it is ${diag::an(c.engine_tn(t))}${outer}"
+            } else {
+                read = ""
+            }
+            c->engine_report(node.kind.callee.start, "some", own message, "${first}${form}${read}")
+            return EnginePatternKey.Wildcard
+        }
+        _ => {}
+    }
+    return null
 }
 
 // zig: match.zig:binding
-pub fn (c: mut Engine)->engine_binding(_: ast::ExprRef) ?String!BodyError {
-    return c->unported("zig:match.zig:binding")
+pub fn (c: Engine).engine_binding(e: ast::ExprRef) ?String!BodyError {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(x).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let name: String = c.src.spelling(kind.text)
+            if ast::is_type_shaped(name) || try c.engine_find_const(name) != null {
+                return null
+            }
+            return name.clone()
+        }
+        _ => return null
+    }
 }
 
 // zig: match.zig:okErr

@@ -3553,43 +3553,294 @@ pub fn (c: mut Engine)->engine_optional_call(
 }
 
 // zig: exprs.zig:valueExample
-pub fn (c: mut Engine)->engine_value_example(_: checked::Type) String!BodyError {
-    return c->unported("zig:exprs.zig:valueExample")
+pub fn (c: mut Engine)->engine_value_example(t: checked::Type) String!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.ValueExample{ type: t })
+        let text: ?checked::Text = answer.example
+        if text == null {
+            panic("missing value example")
+        }
+        return String.over(c.out.text(text)).clone()
+    }
+    if t.is_int() {
+        return "0"
+    }
+    if t.is_float() {
+        return "0.0"
+    }
+    if t == checked::BOOL {
+        return "false"
+    }
+    if t.is_optional() {
+        return "null"
+    }
+    if t == checked::STRING || t.is_lanes() || c.engine_types_func_of(t) != null {
+        return try c->engine_literal_example(t)
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return "…"
+    }
+    c.input.types->demand(i)
+    if c.input.types.row(i).param || c.input.types.row(i).iface != null {
+        return "…"
+    }
+    return try c->engine_literal_example(t)
 }
 
 // zig: exprs.zig:nullWord
-pub fn (c: mut Engine)->engine_null_word(_: ast::ExprRef, _: String, _: ?checked::Type) !BodyError {
-    return c->unported("zig:exprs.zig:nullWord")
+pub fn (c: mut Engine)->engine_null_word(
+    e: ast::ExprRef,
+    name: String,
+    want: ?checked::Type,
+) !BodyError {
+    let absent = "there is no `${name}`: the absent value of an optional is `null`"
+    let unset: bool = name == "undefined" && c.engine_starts_variable(e)
+    let w: checked::Type = want ?? checked::ERR
+    let node: ast::Expr = c.file.arena.expr(e)
+    if w == checked::ERR {
+        if unset {
+            c->engine_report(
+                node.start,
+                "null-word",
+                "there is no `undefined`: a value is never left unset",
+                "write a starting value, as `0` or `[64]u8.filled(0)`",
+            )
+        } else {
+            c->engine_report(node.start, "null-word", own absent, "write `null`")
+        }
+        return
+    }
+    if w.is_optional() {
+        try c->engine_report_edit(node.start, "null-word", own absent, EngineEdit.of(node, "null"))
+        return
+    }
+    let t: String = c.engine_tn(w)
+    let value: ?String = try c->engine_value_of(w)
+    let example: String
+    if value != null {
+        example = ", as in `${value}`"
+    } else {
+        example = ""
+    }
+    if unset {
+        let message = "there is no `undefined`: a value is never left unset, and ${diag::an(t)} can't be `null`"
+        let v: ?String = try c->engine_start_value(w)
+        if v != null {
+            try c->engine_report_edit(
+                node.start,
+                "null-word",
+                own message,
+                EngineEdit.of(node, own v),
+            )
+            return
+        }
+        c->engine_report(node.start, "null-word", own message, "give a starting value${example}")
+        return
+    }
+    c->engine_report(
+        node.start,
+        "null-word",
+        "${absent}, and ${diag::an(t)} isn't optional",
+        "give ${diag::an(t)}${example}; or, for no value, make the type `?${t}` and write `null`",
+    )
 }
 
 // zig: exprs.zig:startsVariable
-pub fn (c: mut Engine)->engine_starts_variable(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:exprs.zig:startsVariable")
+pub fn (c: Engine).engine_starts_variable(e: ast::ExprRef) bool {
+    let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+    if current == null {
+        return false
+    }
+    let s: ast::Stmt = c.file.arena.all_statements()[usize(current.index)]
+    match s {
+        ast::Stmt.Local => return s.value.value == e
+        ast::Stmt.Assign => return s.value.op == null && s.value.value == e
+        _ => return false
+    }
 }
 
 // zig: exprs.zig:valueOf
-pub fn (c: mut Engine)->engine_value_of(_: checked::Type) ?String!BodyError {
-    return c->unported("zig:exprs.zig:valueOf")
+pub fn (c: mut Engine)->engine_value_of(t: checked::Type) ?String!BodyError {
+    let i: ?u32 = t.named_index()
+    if (
+        i != null
+        && try c->engine_hidden(i)
+        && c.engine_array_of(t) == null
+        && !c.engine_types_is_slice(t)
+    ) {
+        return try c->engine_maker_of(t)
+    }
+    let v: String = try c->engine_value_example(t)
+    if v == "…" {
+        return null
+    }
+    return v
 }
 
 // zig: exprs.zig:startValue
-pub fn (c: mut Engine)->engine_start_value(_: checked::Type) ?String!BodyError {
-    return c->unported("zig:exprs.zig:startValue")
+pub fn (c: mut Engine)->engine_start_value(t: checked::Type) ?String!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.StartValue{ type: t })
+        let text: ?checked::Text = answer.example
+        if text == null {
+            return null
+        }
+        return String.over(c.out.text(text)).clone()
+    }
+    if t.is_optional() {
+        return "null"
+    }
+    if t.is_int() {
+        return "0"
+    }
+    if t.is_float() {
+        return "0.0"
+    }
+    if t == checked::BOOL {
+        return "false"
+    }
+    if t == checked::STRING {
+        return "\"\""
+    }
+    if t.is_vector() || t.is_mask() {
+        return try c->engine_literal_example(t)
+    }
+    if (
+        (c.engine_types_list_of(t) != null && c.engine_slice_item(t) == null)
+        || try c->engine_map_of(t) != null
+        || c.engine_set_item(t) != null
+    ) {
+        return "${c.engine_tn(t)}.new()"
+    }
+    let a: ?EngineTypesArrayOf = c.engine_array_of(t)
+    if a == null {
+        return null
+    }
+    let name: String = c.engine_tn(t)
+    let v: ?String = try c->engine_start_value(a.item)
+    if v == null {
+        return null
+    }
+    return "${name}.filled(${v})"
 }
 
 // zig: exprs.zig:literalExample
-pub fn (c: mut Engine)->engine_literal_example(_: checked::Type) String!BodyError {
-    return c->unported("zig:exprs.zig:literalExample")
+pub fn (c: mut Engine)->engine_literal_example(t: checked::Type) String!BodyError {
+    if t == checked::STRING {
+        return "\"text\""
+    }
+    if t.is_vector() {
+        let zero: String
+        if t.lane().is_float() {
+            zero = "0.0"
+        } else {
+            zero = "0"
+        }
+        return "${checked::BUILTIN_NAMES[usize(t.word())]}.filled(${zero})"
+    }
+    if t.is_mask() {
+        return "${checked::BUILTIN_NAMES[usize(t.word())]}.lanes_below(0)"
+    }
+    if c.engine_types_func_of(t) != null {
+        let end: u32 = try c->engine_sig_scan_end()
+        for i in 0..<end {
+            let key: EngineSignature = try c->engine_signature_at(i)
+            let sig: SignatureRow = try c->signature_declaration(key)
+            if (
+                sig.callee.type_params.len() > 0
+                || sig.callee.view != null
+                || sig.callee.kind != SignatureKind.Declared
+                || c.engine_source_in_std(sig.callee.access.src)
+                || !try c->engine_visible(key)
+            ) {
+                continue
+            }
+            if try c->engine_sig_type(key, checked::Run<checked::Type>{ .. }) == t {
+                return try c->engine_named(key)
+            }
+        }
+        return c.engine_fn_example(t)
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        panic("expected a named literal type")
+    }
+    c.input.types->demand(i)
+    if c.engine_types_is_slice(t) {
+        return "xs[a..<b]"
+    }
+    let a: ?EngineTypesArrayOf = c.engine_array_of(t)
+    if a != null {
+        let name: String = c.engine_tn(t)
+        let item: String = try c->engine_value_example(a.item)
+        return "${name}.filled(${item})"
+    }
+    if try c->engine_hidden(i) {
+        let m: ?String = try c->engine_maker_of(t)
+        if m != null {
+            return m
+        }
+    }
+    let vs: ?List<Variant> = c.input.types.row(i).variants
+    if vs != null {
+        if vs.len() == 0 {
+            return try c.engine_type_named_text(i)
+        }
+        if vs[0].fields.len() == 0 {
+            return try c->engine_record_named(engine_types_variant_record(i, 0))
+        }
+        return try c->engine_literal_of(engine_types_variant_record(i, 0))
+    }
+    return try c->engine_literal_of(engine_types_record(i))
 }
 
 // zig: exprs.zig:makerOf
-pub fn (c: mut Engine)->engine_maker_of(_: checked::Type) ?String!BodyError {
-    return c->unported("zig:exprs.zig:makerOf")
+pub fn (c: mut Engine)->engine_maker_of(t: checked::Type) ?String!BodyError {
+    let s: ?u32 = t.named_index()
+    if s == null {
+        panic("expected a named maker type")
+    }
+    if try c->engine_is_handle(s) {
+        return "m->add(x)"
+    }
+    if c.engine_types_is_io(t) {
+        return "io"
+    }
+    if try c.engine_is_std_type(t, "std::Duration") {
+        return "5s"
+    }
+    if try c.engine_is_std_type(t, "std::Instant") {
+        return "time::monotonic(io)"
+    }
+    if try c.engine_is_std_type(t, "std::Timestamp") {
+        return "time::now(io)"
+    }
+    let k: ?u32 = try c->engine_find_attached(s, "new")
+    if k == null {
+        return null
+    }
+    let key: EngineSignature = try c->engine_signature_at(k)
+    let sig: SignatureRow = try c->signature_declaration(key)
+    var args: String = ""
+    for i, p in sig.callee.types.params {
+        if i != 0 {
+            args->append(", ")
+        }
+        args->append(p.name)
+    }
+    let name: String = try c.engine_type_named_text(s)
+    return "${name}.new(${args})"
 }
 
 // zig: exprs.zig:literalOf
-pub fn (c: mut Engine)->engine_literal_of(_: EngineRecordKey) String!BodyError {
-    return c->unported("zig:exprs.zig:literalOf")
+pub fn (c: mut Engine)->engine_literal_of(r: EngineRecordKey) String!BodyError {
+    var values = List<String>.new()
+    for _ in c.engine_record_fields(r) {
+        values->push("…")
+    }
+    let name: String = try c->engine_record_named(r)
+    return engine_write_fields(name, c.engine_record_fields(r), values)
 }
 
 // zig: exprs.zig:variantCalled
