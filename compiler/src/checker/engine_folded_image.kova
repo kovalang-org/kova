@@ -1,0 +1,172 @@
+//! Folded values in the installed library use object offsets. Decode them
+//! into the current body, sharing children but never sharing occurrence roots.
+
+import kova_selfhost::checked
+
+struct EngineFoldedFrame {
+    offset: u32,
+    children: bool = false,
+}
+
+// Each expression points backwards. Visit a run before making its parent,
+// without spending a native stack frame per nested record or optional.
+fn engine_folded_image(
+    out: mut checked::Bodies,
+    objects: []u8,
+    root: u32,
+) ?checked::ExprId!RowError {
+    var made = Map<u32, checked::ExprId>.new()
+    var stack = List<EngineFoldedFrame>.from([EngineFoldedFrame{ offset: root, .. }])
+    for stack.len() != 0 {
+        let frame: ?EngineFoldedFrame = stack->pop()
+        if frame == null {
+            panic("missing folded value")
+        }
+        let offset: u32 = frame.offset
+        if made.contains(offset) {
+            continue
+        }
+        let row: []u8 = try object_at(objects, [], offset, row_kind("checked.Expr"))
+        var r = In{ form: RefForm.Image, .. }
+        let t: checked::Type = try r->type(row)
+        let tag: u8 = try r->byte(row)
+        let kind: checked::ExprKind
+        match tag {
+            0 => {
+                kind = checked::ExprKind.Int{
+                    value: checked::Int128{ low: try r->wide(row), high: try r->wide(row) },
+                }
+            }
+            1 => kind = checked::ExprKind.String{ text: out->intern(try r->text(row)) }
+            22 => kind = checked::ExprKind.Float{ bits: try r->wide(row) }
+            25 => kind = checked::ExprKind.Bool{ value: try r->flag(row) }
+            46 => kind = checked::ExprKind.Null
+            62 => kind = checked::ExprKind.PtrNull
+            12, 42, 44, 47 => {
+                let arm: u32
+                if tag == 44 {
+                    arm = try r->word(row)
+                } else {
+                    arm = 0
+                }
+                let n: usize
+                if tag == 47 {
+                    n = 1
+                } else {
+                    n = try r->count(row)
+                }
+                if !frame.children && n != 0 {
+                    stack->push(EngineFoldedFrame{ offset: offset, children: true })
+                    for _ in 0..<n {
+                        let child: u32 = try r->word(row)
+                        if child >= offset {
+                            return RowError.Malformed
+                        }
+                        stack->push(EngineFoldedFrame{ offset: child, .. })
+                    }
+                    continue
+                }
+                var items = List<checked::ExprId>.new()
+                for _ in 0..<n {
+                    let id: ?checked::Id<checked::Expr> = made.get(try r->word(row))
+                    if id == null {
+                        return RowError.Malformed
+                    }
+                    items->push(id)
+                }
+                if tag == 47 {
+                    kind = checked::ExprKind.Wrap{ operand: items[0] }
+                } else if tag == 12 {
+                    kind = checked::ExprKind.ArrayLit{ items: out->add_items(items) }
+                } else if tag == 42 {
+                    kind = checked::ExprKind.StructLit{
+                        fields: out->add_items(items),
+                        loc: try r->folded_loc(row, mut out),
+                        view: try r->flag(row),
+                        borrowed: try r->flag(row),
+                    }
+                } else {
+                    let loc: ?checked::Loc
+                    if try r->flag(row) {
+                        loc = try r->folded_loc(row, mut out)
+                    } else {
+                        loc = null
+                    }
+                    kind = checked::ExprKind.Variant{
+                        index: arm,
+                        fields: out->add_items(items),
+                        loc: loc,
+                        borrowed: try r->flag(row),
+                    }
+                }
+            }
+            _ => return null
+        }
+        let array: bool = try r->flag(row)
+        let run: ?checked::RunItem
+        if try r->flag(row) {
+            run = checked::RunItem{ run: try r->word(row), index: try r->word(row) }
+        } else {
+            run = null
+        }
+        let items = usize(try r->byte(row))
+        let output = usize(try r->byte(row))
+        if items >= checked::ITEMS_INTENTS.len() || output >= checked::OUTPUT_INTENTS.len() {
+            return RowError.Malformed
+        }
+        let intent = checked::Intent{
+            items: checked::ITEMS_INTENTS[items],
+            output: checked::OUTPUT_INTENTS[output],
+            static_string: try r->flag(row),
+            write_back: try r->flag(row),
+            take: try r->flag(row),
+            run_base: try r->flag(row),
+            copied_at_turn: try r->flag(row),
+        }
+        if try r->byte(row) != 0 {
+            return RowError.Malformed
+        }
+        let origin: ?checked::LocId
+        let ref: ?u32 = try r->maybe_word(row)
+        if ref != null {
+            if ref >= offset {
+                return RowError.Malformed
+            }
+            let bytes: []u8 = try object_at(objects, [], ref, row_kind("checked.Loc"))
+            var pos = In{ form: RefForm.Image, .. }
+            let loc: checked::Loc = try pos->folded_loc(bytes, mut out)
+            if pos.at != bytes.len() {
+                return RowError.Malformed
+            }
+            origin = out->add_loc(loc)
+        } else {
+            origin = null
+        }
+        if r.at != row.len() {
+            return RowError.Malformed
+        }
+        made->put(
+            offset,
+            out->add_expr(
+                checked::Expr{
+                    type: t,
+                    kind: kind,
+                    constant_array: array,
+                    run_item: run,
+                    intent: intent,
+                    origin: origin,
+                },
+            ),
+        )
+    }
+    return made.get(root)
+}
+
+fn (r: mut In)->folded_loc(row: []u8, out: mut checked::Bodies) checked::Loc!RowError {
+    return checked::Loc{
+        file: out->intern(try r->text(row)),
+        line: try r->word(row),
+        col: try r->word(row),
+        in_std: try r->flag(row),
+    }
+}
