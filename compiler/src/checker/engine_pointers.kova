@@ -216,7 +216,7 @@ pub fn (c: mut Engine)->engine_whole_read(
     let x: String = c.engine_source(inner)
     let holder: String = c.engine_tn(read.holder)
     let field: String = try c->engine_first_field(value.type)
-    let root: String = try c->engine_pointers_root_name(inner)
+    let root: String = c.engine_pointers_root_name(inner)
     c->engine_report(
         c.file.arena.expr(e).start,
         "handle-pointer",
@@ -227,8 +227,25 @@ pub fn (c: mut Engine)->engine_whole_read(
 }
 
 // zig: pointers.zig:rootName
-pub fn (c: mut Engine)->engine_pointers_root_name(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:pointers.zig:rootName")
+pub fn (c: Engine).engine_pointers_root_name(e: ast::ExprRef) String {
+    var root: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        let next: ast::ExprRef
+        match k {
+            ast::ExprKind.Field => next = k.object
+            ast::ExprKind.Index => next = k.object
+            ast::ExprKind.PathCall => {
+                if k.args.len() == 0 {
+                    return "h"
+                }
+                next = c.file.arena.operands.get(k.args)[0]
+            }
+            ast::ExprKind.Name => return c.src.spelling(k.text).clone()
+            _ => return "h"
+        }
+        root = parser::strip_parens(next, c.file.arena)
+    }
 }
 
 // zig: pointers.zig:firstField
@@ -254,7 +271,7 @@ pub fn (c: mut Engine)->engine_pointers_in_place(
     }
     let x: String = c.engine_source(inner)
     let holder: String = c.engine_tn(read.holder)
-    let name: String = try c->engine_pointers_root_name(inner)
+    let name: String = c.engine_pointers_root_name(inner)
     c->engine_report(
         c.file.arena.expr(e).start,
         "handle-pointer",
@@ -330,13 +347,75 @@ pub fn (c: mut Engine)->engine_changes(
 
 // zig: pointers.zig:changesLocal
 pub fn (c: mut Engine)->engine_changes_local(
-    _: ast::ExprRef,
-    _: u32,
-    _: ?ast::ExprRef,
-    _: checked::Type,
-    _: String,
+    a: ast::ExprRef,
+    i: u32,
+    root: ?ast::ExprRef,
+    holder_type: checked::Type,
+    cause: String,
 ) bool!BodyError {
-    return c->unported("zig:pointers.zig:changesLocal")
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let at: u32 = c.file.arena.expr(a).start
+    if l.locked_data != null && l.locked_data.mut_ == null {
+        try c->engine_lock_read(at, l, "be changed: ${cause}")
+        return false
+    }
+    let param: bool = l.param == ParamMode.Borrow || l.param == ParamMode.Mut
+    if param && !l.mutable {
+        let name: String = c.engine_local_name(l)
+        let message = "${cause}, and `${name}` is read-only here"
+        let decl: ast::Decl = c.file.decls[c.decl]
+        let fix: String
+        match decl {
+            ast::Decl.Func => {
+                if i == 0 && decl.value.on_value {
+                    let short: String = decl.value.name.text(c.src).clone()
+                    let value: String = try c->engine_mut_value(short, name, l.type)
+                    fix = "${value}, and call it with `->`"
+                } else {
+                    fix = "take it as `mut`, `${name}: mut ${c.engine_tn(l.type)}`, so its callers pass it with `mut`"
+                }
+            }
+            _ => fix = "leave the test parameter unchanged and pass a writable local to C instead"
+        }
+        c->engine_report(at, "c-changes", own message, own fix)
+        return false
+    }
+    if !l.mutable && !param && l.binding == null && l.item == null && !l.capture {
+        let name: String = c.engine_local_name(l)
+        c->engine_report(
+            at,
+            "c-changes",
+            "${cause}, and `${name}` is declared with `let`, which is deeply immutable",
+            "declare it with `var` on line ${l.line}: `var ${name}`",
+        )
+        return false
+    }
+    let holder: String = c.engine_tn(holder_type)
+    if root != null {
+        match c.file.arena.expr(root).kind {
+            ast::ExprKind.Name => {
+                let text: checked::Text = c.out->intern(holder)
+                let how = EngineHow{
+                    arrow: false,
+                    callee: text,
+                    param: checked::EMPTY_TEXT,
+                    short: text,
+                    want: l.type,
+                    change: c.out->intern("be changed: ${cause}"),
+                    ..
+                }
+                if !try c->engine_borrowable(root, how, null) {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    var local: EngineLocal = c.rows.locals.rows[usize(i)]
+    local.writes += 1
+    c.rows.locals->put(i, local)
+    try c->engine_write_backing(i)
+    return true
 }
 
 // zig: pointers.zig:voidTarget
@@ -553,7 +632,7 @@ pub fn (c: mut Engine)->engine_cast(
         } else {
             item = checked::TYPE_U8
         }
-        var t: checked::Type = c.input.types->pointer(item)
+        var t: checked::Type = try c->engine_c_pointer(item)
         if want != null {
             let w: ?checked::Type = try c->engine_c_names_raw_pointer(want)
             if (
@@ -907,7 +986,7 @@ pub fn (c: mut Engine)->engine_pointers_call(
                     return try c->engine_pointers_in_place(e, v)
                 }
                 EnginePointerName.ReadString => {
-                    let bytes: checked::Type = c.input.types->pointer(checked::TYPE_U8)
+                    let bytes: checked::Type = try c->engine_c_pointer(checked::TYPE_U8)
                     let p: checked::ExprId = try c->engine_expr_in_place(first, bytes.optional())
                     let t: checked::Type = c.out.expr(p).type
                     if t == checked::ERR {
@@ -952,7 +1031,7 @@ pub fn (c: mut Engine)->engine_read_bytes(
     arg: ast::ExprRef,
     length: ast::ExprRef,
 ) checked::ExprId!BodyError {
-    let void_ptr: checked::Type = c.input.types->pointer(checked::VOID)
+    let void_ptr: checked::Type = try c->engine_c_pointer(checked::VOID)
     let p: checked::ExprId = try c->engine_expr_in_place(arg, void_ptr.optional())
     let n: checked::ExprId = try c->engine_expr(length, checked::USIZE)
     let ptr: checked::Expr = c.out.expr(p)
@@ -1354,7 +1433,7 @@ pub fn (c: mut Engine)->engine_address_of(
         checked::ExprKind.ListIndex => {
             match c.out.expr(value_kind.object).kind {
                 checked::ExprKind.StrBytes => {
-                    let ty: checked::Type = c.input.types->pointer(t)
+                    let ty: checked::Type = try c->engine_c_pointer(t)
                     return c->engine_new(ty, checked::ExprKind.PtrOf{ operand: v })
                 }
                 _ => {}
@@ -1400,7 +1479,7 @@ pub fn (c: mut Engine)->engine_address_of(
         try c->engine_end_borrowed(borrow.borrowing)
         try c->engine_borrowed_change(borrow.borrowing)
     }
-    let ty: checked::Type = c.input.types->pointer(t)
+    let ty: checked::Type = try c->engine_c_pointer(t)
     return c->engine_new(ty, checked::ExprKind.PtrOf{ operand: borrow.value })
 }
 
@@ -1591,26 +1670,98 @@ pub fn (c: mut Engine)->engine_address_fix(
 }
 
 // zig: pointers.zig:dereference
-pub fn (c: mut Engine)->engine_dereference(_: ast::ExprRef) checked::ExprId!BodyError {
-    return c->unported("zig:pointers.zig:dereference")
+pub fn (c: mut Engine)->engine_dereference(e: ast::ExprRef) checked::ExprId!BodyError {
+    return try c->engine_dereference_in(e, e)
 }
 
 // zig: pointers.zig:dereferenceIn
 pub fn (c: mut Engine)->engine_dereference_in(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
+    e: ast::ExprRef,
+    whole: ast::ExprRef,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:pointers.zig:dereferenceIn")
+    let u: ast::ExprKind = c.file.arena.expr(e).kind
+    let written: ast::ExprRef
+    let at: u32
+    let op: ast::UnaryOp
+    match u {
+        ast::ExprKind.Unary => {
+            written = u.operand
+            at = u.op_start
+            op = u.op
+        }
+        _ => panic("expected a dereference")
+    }
+    let x: String = c.engine_source(written)
+    let operand: ast::ExprRef = parser::strip_parens(written, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(operand).kind
+    let t: checked::Type
+    match kind {
+        ast::ExprKind.Name => {
+            // Look up a name without moving a value that is not a pointer.
+            let i: ?u32 = c.engine_find_local(c.src.spelling(kind.text))
+            if i != null {
+                t = c.rows.locals.rows[usize(i)].type
+            } else {
+                t = checked::ERR
+            }
+        }
+        _ => {
+            let v: checked::ExprId = try c->engine_expr(written, null)
+            t = c.out.expr(v).type
+        }
+    }
+    let added: ?String
+    if t == checked::ERR {
+        added = try c->engine_rust_add(operand)
+    } else {
+        added = null
+    }
+    let node: ast::Expr = c.file.arena.expr(whole)
+    if added != null || (t != checked::ERR && c.engine_types_pointee(t) != null) {
+        try c->engine_report_edit(
+            at,
+            "dereference",
+            "there is no dereference: what a raw pointer points to is read with `ptr::read(p)`, which copies it, and marks its line",
+            EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "ptr::read(${own added ?? own x})",
+                import_: "std::ptr",
+                ..
+            },
+        )
+    } else {
+        let message: String
+        if op == ast::UnaryOp.DerefAfter {
+            message = "`.*` stands only left of `=`, where the whole value is written through a writable view; read, borrowed, or with a field or an item after it, `${x}` is written alone"
+        } else {
+            message = "there is no dereference: a name is the value itself, a field marked `indirect` is read as any other field, and a raw pointer is read with `ptr::read(p)`"
+        }
+        let text: String = try c->engine_taken_text(e, written, t)
+        try c->engine_report_edit(at, "dereference", own message, EngineEdit.of(node, own text))
+    }
+    return c->engine_err_expr()
 }
 
 // zig: pointers.zig:rustAdd
-pub fn (c: mut Engine)->engine_rust_add(_: ast::ExprRef) ?String!BodyError {
-    return c->unported("zig:pointers.zig:rustAdd")
+pub fn (c: mut Engine)->engine_rust_add(e: ast::ExprRef) ?String!BodyError {
+    let m: ast::ExprKind = c.file.arena.expr(e).kind
+    match m {
+        ast::ExprKind.MethodCall => {
+            let name: String = m.name.text(c.src).clone()
+            if m.args.len() != 1 || !try c->engine_is_add(name) {
+                return null
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[0]
+            return "ptr::add(${c.engine_source(m.object)}, ${c.engine_source(arg)})"
+        }
+        _ => return null
+    }
 }
 
 // zig: pointers.zig:isAdd
-pub fn (c: mut Engine)->engine_is_add(_: String) bool!BodyError {
-    return c->unported("zig:pointers.zig:isAdd")
+pub fn (_: mut Engine)->engine_is_add(name: String) bool!BodyError {
+    return name == "add" || name == "offset" || name == "wrapping_add" || name == "byte_add"
 }
 
 // zig: pointers.zig:borrowedByPointer

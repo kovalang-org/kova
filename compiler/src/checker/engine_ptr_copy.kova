@@ -606,7 +606,7 @@ pub fn (c: mut Engine)->engine_counted(e: ast::ExprRef, dst_at: ?usize) !BodyErr
     }
     if args.len() == 3 {
         let count: ast::ExprRef = c.file.arena.operands.get(args)[2]
-        let cut: ?String = try c->engine_cut(place, s, count)
+        let cut: ?String = c.engine_cut(place, s, count)
         if cut == null {
             c->engine_report(
                 name.start,
@@ -640,7 +640,7 @@ pub fn (c: mut Engine)->engine_counted(e: ast::ExprRef, dst_at: ?usize) !BodyErr
 }
 
 // zig: ptr_copy.zig:cut
-fn (c: mut Engine)->engine_cut(place: ast::ExprRef, s: String, n: ast::ExprRef) ?String!BodyError {
+fn (c: Engine).engine_cut(place: ast::ExprRef, s: String, n: ast::ExprRef) ?String {
     let count: String = c.engine_source(parser::strip_parens(n, c.file.arena))
     if count == "${s}.len()" {
         return s.clone()
@@ -658,15 +658,15 @@ fn (c: mut Engine)->engine_cut(place: ast::ExprRef, s: String, n: ast::ExprRef) 
             let object: String = c.engine_source(kind.object)
             let start: ?ast::ExprRef = kind.start
             if start == null {
-                let bound: String = try c->engine_bound_text(n)
+                let bound: String = c.engine_bound_spelling(n)
                 return "${object}[..<${bound}]"
             }
-            let a: String = try c->engine_bound_text(start)
+            let a: String = c.engine_bound_spelling(start)
             return "${object}[${a}..<(${a} + ${count})]"
         }
         _ => {}
     }
-    let bound: String = try c->engine_bound_text(n)
+    let bound: String = c.engine_bound_spelling(n)
     return "${s}[0..<${bound}]"
 }
 
@@ -764,26 +764,142 @@ pub fn (c: mut Engine)->engine_write_run(
 
 // zig: ptr_copy.zig:memcpy
 pub fn (c: mut Engine)->engine_memcpy(
-    _: ast::ExprRef,
-    _: String,
-    _: checked::Run<checked::ForeignArg>,
+    e: ast::ExprRef,
+    name: String,
+    args: checked::Run<checked::ForeignArg>,
 ) bool!BodyError {
-    return c->unported("zig:ptr_copy.zig:memcpy")
+    if !parser::is_one_of(name, ["memcpy", "memmove"]) || args.count != 3 {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let written: ast::Run<ast::ExprRef>
+    match call {
+        ast::ExprKind.PathCall => written = call.args
+        _ => panic("expected a C call")
+    }
+    let own_at: usize
+    if engine_own_memory(c.out.foreign_arg_run(args)[0]) {
+        own_at = 0
+    } else if engine_own_memory(c.out.foreign_arg_run(args)[1]) {
+        own_at = 1
+    } else {
+        return false
+    }
+    let a: ast::ExprRef = c.file.arena.operands.get(written)[own_at]
+    let kind: ast::ExprKind = c.file.arena.expr(a).kind
+    let operand: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => operand = kind.value
+        _ => operand = a
+    }
+    let place: ast::ExprRef = parser::strip_parens(operand, c.file.arena)
+    let x: String = c.engine_source(place)
+    let how: String
+    let past: String
+    if own_at == 0 {
+        how = "writes"
+        past = "it writes over the program's memory"
+    } else {
+        how = "reads"
+        past = "it copies what lies beyond"
+    }
+    let message = "`c::${name}` is given `${x}`, the program's own memory, and ${how} as many bytes as its count says, which nothing checks against `${x}`: past its end, ${past}"
+    let other: usize = 1 - own_at
+    let words = "copy between a slice and a raw pointer with `ptr::copy(mut buf, p)` or `ptr::copy(p, items)`, whose count is the slice's: cut the slice to the run, as `buf[0..<n]`; a single value is read with `ptr::read(p)` and written with `ptr::write(p, x)`"
+    let arg: checked::ForeignArg = c.out.foreign_arg_run(args)[other]
+    if engine_own_memory(arg) {
+        return c->engine_report_true(
+            e,
+            "c-memcpy",
+            own message,
+            "between the program's own lists, arrays and slices, copy with `=`, as `dst[..<n] = src[..<n]`, for plain data",
+        )
+    }
+    let to: checked::Type
+    match arg {
+        checked::ForeignArg.Pointer => {
+            to = c.engine_ptr_copy_raw_pointer(c.out.expr(arg.value).type) ?? checked::ERR
+        }
+        _ => return c->engine_report_true(e, "c-memcpy", own message, own words)
+    }
+    let memory: checked::ForeignArg = c.out.foreign_arg_run(args)[own_at]
+    var bytes: ?String = null
+    match memory {
+        checked::ForeignArg.Items => {
+            let item: ?checked::Type = c.engine_run_items_of(c.out.expr(memory.value).type)
+            if (
+                (item == checked::TYPE_U8 || item == checked::TYPE_I8)
+                && (to == item || (to == checked::VOID && item == checked::TYPE_U8))
+            ) {
+                bytes = x.clone()
+            }
+        }
+        checked::ForeignArg.String => {
+            if own_at == 1 && (to == checked::TYPE_U8 || to == checked::VOID) {
+                match c.file.arena.expr(place).kind {
+                    ast::ExprKind.Binary => bytes = "(${x}).bytes()"
+                    _ => bytes = "${x}.bytes()"
+                }
+            }
+        }
+        _ => {}
+    }
+    if bytes == null {
+        return c->engine_report_true(e, "c-memcpy", own message, own words)
+    }
+    let s: ?String = c.engine_cut(place, bytes, c.file.arena.operands.get(written)[2])
+    if s == null {
+        return c->engine_report_true(e, "c-memcpy", own message, own words)
+    }
+    let ptr: ast::ExprRef = c.file.arena.operands.get(written)[other]
+    let p: String = c.engine_source(parser::strip_parens(ptr, c.file.arena))
+    let text: String
+    if own_at == 0 {
+        text = "ptr::copy(mut ${s}, ${p})"
+    } else {
+        text = "ptr::copy(${p}, ${s})"
+    }
+    try c->engine_report_edit(
+        node.start,
+        "c-memcpy",
+        own message,
+        EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own text,
+            import_: "std::ptr",
+            note: ", whose count is the slice's",
+            ..
+        },
+    )
+    return true
 }
 
 // zig: ptr_copy.zig:reportTrue
-pub fn (c: mut Engine)->engine_report_true(
-    _: ast::ExprRef,
-    _: String,
-    _: String,
-    _: String,
-) bool!BodyError {
-    return c->unported("zig:ptr_copy.zig:reportTrue")
+fn (c: mut Engine)->engine_report_true(
+    e: ast::ExprRef,
+    rule: own String,
+    message: own String,
+    fix: own String,
+) bool {
+    c->engine_report(c.file.arena.expr(e).start, own rule, own message, own fix)
+    return true
 }
 
 // zig: ptr_copy.zig:ownMemory
-pub fn (c: mut Engine)->engine_own_memory(_: checked::ForeignArg) bool!BodyError {
-    return c->unported("zig:ptr_copy.zig:ownMemory")
+fn engine_own_memory(a: checked::ForeignArg) bool {
+    match a {
+        checked::ForeignArg.Items,
+        checked::ForeignArg.Borrowed,
+        checked::ForeignArg.Read,
+        checked::ForeignArg.String,
+        checked::ForeignArg.Counted,
+        checked::ForeignArg.Context => return true
+        checked::ForeignArg.Value, checked::ForeignArg.Null, checked::ForeignArg.Pointer => {
+            return false
+        }
+    }
 }
 
 // Written

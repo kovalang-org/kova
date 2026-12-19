@@ -102,7 +102,7 @@ pub fn (c: mut Engine)->engine_place_return(
         if iterator_ && reaches_ret {
             try c->engine_end_yield(inner, coerced)
         }
-        let root: ast::ExprRef = try c->engine_place_root(inner)
+        let root: ast::ExprRef = c.engine_place_root(inner)
         try c->engine_wrote(root)
         let n: ?String = try c->engine_root_name(inner)
         if n != null {
@@ -156,8 +156,21 @@ pub fn (c: mut Engine)->engine_place_return(
 }
 
 // zig: places.zig:maybeValue
-pub fn (c: mut Engine)->engine_maybe_value(_: ast::ExprRef, _: checked::ExprId) bool!BodyError {
-    return c->unported("zig:places.zig:maybeValue")
+pub fn (c: mut Engine)->engine_maybe_value(e: ast::ExprRef, v: checked::ExprId) bool!BodyError {
+    if c.engine_maybe_place(v) != null {
+        return true
+    }
+    if !(try c->engine_is_place_call(e)) {
+        return false
+    }
+    let kind: checked::ExprKind = c.out.expr(v).kind
+    match kind {
+        checked::ExprKind.Call => {
+            let sig: EngineSignature = try c->engine_signature_at(kind.call.func)
+            return (try c->signature_result(sig)).place == checked::ResultPlace.Maybe
+        }
+        _ => return false
+    }
 }
 
 // zig: places.zig:endYield
@@ -166,8 +179,18 @@ pub fn (c: mut Engine)->engine_end_yield(_: ast::ExprRef, _: checked::ExprId) !B
 }
 
 // zig: places.zig:placeRoot
-pub fn (c: mut Engine)->engine_place_root(_: ast::ExprRef) ast::ExprRef!BodyError {
-    return c->unported("zig:places.zig:placeRoot")
+pub fn (c: Engine).engine_place_root(e: ast::ExprRef) ast::ExprRef {
+    var root: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        match k {
+            ast::ExprKind.Field => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Index => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Paren => root = parser::strip_parens(k.value, c.file.arena)
+            ast::ExprKind.Try => root = parser::strip_parens(k.value, c.file.arena)
+            _ => return root
+        }
+    }
 }
 
 // zig: places.zig:rootName
@@ -176,13 +199,124 @@ pub fn (c: mut Engine)->engine_root_name(_: ast::ExprRef) ?String!BodyError {
 }
 
 // zig: places.zig:notInside
-pub fn (c: mut Engine)->engine_not_inside(_: ast::ExprRef, _: u32) ?String!BodyError {
-    return c->unported("zig:places.zig:notInside")
+pub fn (c: mut Engine)->engine_not_inside(e: ast::ExprRef, k: u32) ?String!BodyError {
+    let root: ast::ExprRef = c.engine_place_root(e)
+    let kind: ast::ExprKind = c.file.arena.expr(root).kind
+    match kind {
+        ast::ExprKind.String,
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Bool,
+        ast::ExprKind.Char,
+        ast::ExprKind.Null => return "a literal, which lies in no parameter"
+        ast::ExprKind.Slice => {
+            return "a slice, a view made here, which is no place: hand out what holds the items"
+        }
+        ast::ExprKind.Name => {
+            let n: String = c.src.spelling(kind.text).clone()
+            let i: ?u32 = c.engine_find_local(n)
+            if i == null {
+                return "no place in it"
+            }
+            if i == k {
+                return null
+            }
+            let l: EngineLocal = c.rows.locals.rows[usize(i)]
+            let paths: checked::Run<EnginePath>
+            if c.engine_place_in(l) {
+                paths = l.holds
+                for at in paths.start..<paths.end() {
+                    let w: EnginePath = c.rows.paths[usize(at)]
+                    if w.kind == EngineWithinKind.Place && w.local == k {
+                        return null
+                    }
+                }
+            } else {
+                paths = l.within
+            }
+            let prefix: String
+            if root == e {
+                prefix = ""
+            } else {
+                prefix = "in `${n}`, "
+            }
+            if c.ctx.iter_sig != null && l.role == EngineItemRole.Yielded {
+                let item: ?checked::Text = l.item
+                if item == null {
+                    panic("expected a yielded item")
+                }
+                return "${prefix}an item of `${String.over(c.out.text(item))}`, whose iterator has no writable twin"
+            }
+            if l.param == ParamMode.Borrow || l.param == ParamMode.Mut {
+                return "in the parameter `${n}`"
+            }
+            for at in paths.start..<paths.end() {
+                let w: EnginePath = c.rows.paths[usize(at)]
+                let j: ?u32 = w.local
+                if w.kind != EngineWithinKind.Place || j == null || j == i {
+                    continue
+                }
+                let text: String = String.over(c.out.text(w.text)).clone()
+                if j == k && c.input.twin {
+                    let word: String
+                    if c.ctx.iter_sig != null {
+                        word = "yield"
+                    } else {
+                        word = "return"
+                    }
+                    return "${prefix}a read-only name of `${text}`, which nothing changes through: in the `.` body a twin is checked from, a call hands out its place only where it is written in the `${word}`"
+                }
+                if j == k {
+                    return "${prefix}a read-only name of `${text}`, which nothing changes through: name it with `mut`, `let ${n} = mut ${text}`"
+                }
+                return "${prefix}${c.engine_lying(j, text)}"
+            }
+            return "${prefix}a value the function holds, a copy of a place or a new value, which it drops as it returns"
+        }
+        _ => {}
+    }
+    var pos: usize = c.rows.within.len()
+    for pos > 0 {
+        pos -= 1
+        let entry: EngineEntry<checked::Run<EnginePath>> = c.rows.within[pos]
+        if entry.key != root.index {
+            continue
+        }
+        if try c->engine_is_place_call(root) {
+            let ws: checked::Run<EnginePath> = entry.value
+            for at in ws.start..<ws.end() {
+                let w: EnginePath = c.rows.paths[usize(at)]
+                if w.kind == EngineWithinKind.Place && w.local == k {
+                    return null
+                }
+            }
+            for at in ws.start..<ws.end() {
+                let w: EnginePath = c.rows.paths[usize(at)]
+                let j: ?u32 = w.local
+                if w.kind == EngineWithinKind.Place && j != null {
+                    return c.engine_lying(j, String.over(c.out.text(w.text)))
+                }
+            }
+            return "a place in another value"
+        }
+        if c.engine_is_call(root) {
+            return "a read-only view the call returns, which nothing changes through"
+        }
+        break
+    }
+    if c.ctx.iter_sig != null && c.engine_is_call(root) {
+        return "a value the call gives, not a writable place"
+    }
+    return "a new value, which lies in no parameter"
 }
 
 // zig: places.zig:lying
-pub fn (c: mut Engine)->engine_lying(_: u32, _: String) String!BodyError {
-    return c->unported("zig:places.zig:lying")
+pub fn (c: Engine).engine_lying(j: u32, text: String) String {
+    let l: EngineLocal = c.rows.locals.rows[usize(j)]
+    if l.param == ParamMode.Borrow || l.param == ParamMode.Mut {
+        return "a place in the parameter `${c.engine_local_name(l)}`"
+    }
+    return "a place in `${text}`, a value the function holds, which it drops as it returns"
 }
 
 // zig: places.zig:isPlaceCall
@@ -456,8 +590,26 @@ pub fn (c: Engine).engine_borrowed_base(place: ast::ExprRef) ast::ExprRef {
 }
 
 // zig: places.zig:abandonBorrowed
-pub fn (c: mut Engine)->engine_abandon_borrowed(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:places.zig:abandonBorrowed")
+pub fn (c: mut Engine)->engine_abandon_borrowed(place: ast::ExprRef) !BodyError {
+    if c.rows.binds.rows.len() == 0 {
+        return
+    }
+    let root: ast::ExprRef = parser::strip_parens(c.engine_borrowed_base(place), c.file.arena)
+    var hidden: ?u32 = null
+    for entry in c.rows.stood.reversed() {
+        if entry.key == root.index {
+            hidden = entry.value
+            break
+        }
+    }
+    if hidden == null || c->take_binding(hidden) == null {
+        return
+    }
+    c->forget_stood_place(root)
+    // Keep the slot stable without leaving a usable declaration.
+    var local: EngineLocal = c.rows.locals.rows[usize(hidden)]
+    local.discard = true
+    c.rows.locals->put(hidden, local)
 }
 
 // zig: places.zig:madeAt
@@ -475,10 +627,20 @@ pub fn (c: mut Engine)->engine_made_at(i: ?u32, v: checked::ExprId) checked::Exp
 
 // zig: places.zig:madeFor
 pub fn (c: mut Engine)->engine_made_for(
-    _: checked::ExprId,
-    _: checked::ExprId,
+    borrowed: checked::ExprId,
+    v: checked::ExprId,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:places.zig:madeFor")
+    let b: checked::ExprKind = c.out.expr(borrowed).kind
+    match b {
+        checked::ExprKind.PlaceBound => {
+            let t: checked::Type = c.out.expr(v).type
+            return c->engine_new(
+                t,
+                checked::ExprKind.PlaceBound{ local: b.local, call: b.call, then: v },
+            )
+        }
+        _ => return v
+    }
 }
 
 // zig: places.zig:allMade

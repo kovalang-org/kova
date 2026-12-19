@@ -52,3 +52,76 @@ test "a call repair quotes only the replacement across lines" {
     )
     testing::expect(c.engine_call_example(multi, last, "y") == "y")
 }
+
+test "a borrow keeps the outer narrowing and rolls back a possible writer assignment" {
+    var c: Engine = trial_engine()
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: null,
+            type: checked::VOID,
+            start: 0,
+            line: 1,
+            wraps: 2,
+            ..
+        },
+    )
+    c->put_flow_at(0, null, EngineFlow{ gone: true, .. })
+    let path = EnginePath{ local: 0, .. }
+    let note = EngineNote{
+        path: path,
+        test_: ast::ExprRef{ index: 0 },
+        kind: EngineNoteKind.Narrowed,
+        ..
+    }
+    c.rows.notes.rows->push(note)
+    c.rows.notes.rows->push(note)
+    let before: EngineSnapshot = c->snapshot()
+    try c->engine_end_borrowed(
+        EngineBorrow{
+            path: path,
+            at: 7,
+            keep: 1,
+            end: EngineEnd{ at: 7, borrowed: [7, 8], .. },
+            steps: checked::Run<checked::PathStep>{ .. },
+        },
+    )
+    testing::expect(c.rows.notes.rows[0].ended == null && c.rows.notes.rows[1].ended != null)
+    let flow: EngineFlow = c.flow_at(0, null)
+    testing::expect(!flow.gone && flow.given == 7)
+    try c->rollback(before)
+    testing::expect(c.rows.notes.rows[1].ended == null && c.flow_at(0, null).gone)
+}
+
+test "a writable name separates fields only through an exact origin" {
+    var c: Engine = trial_engine()
+    let root = EnginePath{ local: 0, .. }
+    var local = EngineLocal{
+        local: checked::LocalId.of(0),
+        name: null,
+        type: checked::VOID,
+        start: 0,
+        line: 1,
+        ..
+    }
+    c.rows.locals.rows->push(local)
+    local.local = checked::LocalId.of(1)
+    local.origin = EnginePlaceOrigin{ path: root, exact: true }
+    c.rows.locals.rows->push(local)
+    let a: checked::Text = c.out->intern("a")
+    let b: checked::Text = c.out->intern("b")
+    let item: checked::Text = c.out->intern("[]")
+    let union_field: checked::Text = c.out->intern("|b")
+    let found = EnginePath{ local: 1, fields: c.out->add_text_run([a]), .. }
+    var borrowed = EnginePath{ local: 0, fields: c.out->add_text_run([b]), .. }
+    testing::expect(try c->engine_separate_fields(found, borrowed))
+    testing::expect(try c->engine_separate_fields(borrowed, found))
+    borrowed.fields = c.out->add_text_run([item])
+    testing::expect(!try c->engine_separate_fields(found, borrowed))
+    borrowed.fields = c.out->add_text_run([union_field])
+    testing::expect(!try c->engine_separate_fields(found, borrowed))
+    borrowed.fields = c.out->add_text_run([b])
+    local.origin = EnginePlaceOrigin{ path: root, exact: false }
+    c.rows.locals->put(1, local)
+    testing::expect(!try c->engine_separate_fields(found, borrowed))
+}
