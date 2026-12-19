@@ -1,0 +1,83 @@
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+test "declared scaling keeps a single slot and commutes only multiplication" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "fn (a: Vec) * (b: u8) Vec {}")
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.source_files->push("body.kova")
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "Vec", src: SourceRef.File{ index: 0 }, .. },
+    )
+    let a = ast::Param{ name: ast::Name.span(4, 5), mode: null, type_name: ast::Name.span(7, 10) }
+    let b = ast::Param{
+        name: ast::Name.span(15, 16),
+        mode: null,
+        type_name: ast::Name.span(18, 20),
+    }
+    let f = ast::Fn{
+        start: 0,
+        operator: ast::Operator.Mul,
+        name: ast::Name.span(12, 13),
+        params: List<ast::Param>.from([a, b]),
+        ret: ast::Name.span(22, 25),
+        body: ast::Stmts{ .. },
+        end: 27,
+        ..
+    }
+    let types = SignatureTypes{
+        params: List<ParamType>.from([
+            ParamType{ name: "a", type: t, writable: false, owned: false, start: 4 },
+            ParamType{
+                name: "b",
+                type: checked::TYPE_U8,
+                writable: false,
+                owned: false,
+                start: 15,
+            },
+        ]),
+        ret: t,
+        ret_at: 22,
+    }
+    let label: String = c.engine_label(ast::Operator.Mul, types.params)
+    testing::expect(label == "Vec * u8")
+    let sig = SignatureRow{
+        callee: Callee{ slot: 0, types: own types, .. },
+        name: own label,
+        name_start: 12,
+        line: 1,
+        ..
+    }
+    var ops = List<EngineOperatorEntry>.new()
+    try c->engine_register(mut ops, f, sig)
+    testing::expect(ops.len() == 1 && c.diags.items.len() == 0)
+    testing::expect(ops[0].key.right == checked::ERR && ops[0].slot == 0)
+    c.input.sigs->push(sig.clone())
+    try c->engine_register(mut ops, f, sig)
+    testing::expect(ops.len() == 1 && c.diags.items.len() == 1)
+    testing::expect(c.diags.items[0].name == "duplicate-operator")
+    testing::expect(
+        c.diags.items[0].message.contains("`Vec * u8` is already declared at body.kova:1"),
+    )
+    c.input.operators->push(
+        DeclaredOperator{
+            op: ops[0].key.op,
+            name: sig.name.clone(),
+            callee: sig.callee.clone(),
+            line: sig.line,
+            ..
+        },
+    )
+    let found: ?EngineCandidateKey = try c->engine_lookup(
+        ast::Operator.Mul,
+        checked::TYPE_U8,
+        t,
+        true,
+    )
+    testing::expect(found != null && found.func == 0 && found.reversed)
+    testing::expect(try c->engine_lookup(ast::Operator.Mul, checked::TYPE_U8, t, false) == null)
+    let fix: ?String = try c->engine_declaration_fix(ast::Operator.Add, t, t)
+    testing::expect(fix == "declare the operator, as in `fn (a: Vec) + (b: Vec) Vec`")
+}

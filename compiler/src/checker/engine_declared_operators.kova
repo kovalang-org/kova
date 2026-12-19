@@ -1,3 +1,4 @@
+import std
 import kova_selfhost::std_assets
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -5,21 +6,49 @@ import kova_selfhost::diag
 import kova_selfhost::parser
 
 // zig: declared_operators.zig:nominal
-pub fn (c: mut Engine)->engine_nominal(_: TypeStore, _: checked::Type) ?u32!BodyError {
-    return c->unported("zig:declared_operators.zig:nominal")
+fn (c: mut Engine)->engine_nominal(t: checked::Type) ?u32!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let info: TypeRow = try c->engine_stored_type_at(i)
+    if (
+        info.param
+        || info.iface != null
+        || info.array != null
+        || info.pointer
+        || info.func != null
+        || info.c_record != null
+        || (c.engine_slice_item(t) != null && !c.engine_source_in_std(info.src))
+    ) {
+        return null
+    }
+    return info.engine_types_decl(i)
 }
 
 // zig: declared_operators.zig:number
-pub fn (c: mut Engine)->engine_number(_: TypeStore, _: checked::Type) bool!BodyError {
-    return c->unported("zig:declared_operators.zig:number")
+fn (c: mut Engine)->engine_number(t: checked::Type) bool!BodyError {
+    if t.is_number() {
+        return true
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_stored_type_at(i)
+    return info.param && info.numeric != 0
 }
 
 // zig: declared_operators.zig:plain
-pub fn (c: mut Engine)->engine_declared_operators_plain(
-    _: TypeStore,
-    _: checked::Type,
-) bool!BodyError {
-    return c->unported("zig:declared_operators.zig:plain")
+fn (c: mut Engine)->engine_declared_operators_plain(t: checked::Type) bool!BodyError {
+    return (
+        t != checked::VOID
+        && !t.is_optional()
+        && !t.is_union()
+        && try c->engine_iface_in(t) == null
+        && try c->engine_types_capability_in(t) == null
+        && try c->engine_classify_plain(t) == Plain.Plain
+    )
 }
 
 // zig: declared_operators.zig:scopeOf
@@ -32,56 +61,483 @@ pub fn (c: mut Engine)->engine_scope_of(
 }
 
 // zig: declared_operators.zig:label
-pub fn (c: mut Engine)->engine_label(
-    _: diag::DiagnosticList,
-    _: TypeStore,
-    _: diag::Source,
-    _: ast::Operator,
-    _: []ParamType,
-) String!BodyError {
-    return c->unported("zig:declared_operators.zig:label")
+pub fn (c: Engine).engine_label(op: ast::Operator, params: []ParamType) String {
+    let l: String = c.engine_type_name_in(params[0].type, c.input.source_ref)
+    if params.len() == 1 {
+        return "-${l}"
+    }
+    return "${l} ${op.symbol()} ${c.engine_type_name_in(params[1].type, c.input.source_ref)}"
 }
 
 // zig: declared_operators.zig:shape
-pub fn (c: mut Engine)->engine_shape(
-    _: TypeStore,
-    _: ast::Operator,
-    _: checked::Type,
-    _: checked::Type,
-    _: checked::Type,
+fn (c: mut Engine)->engine_shape(
+    op: ast::Operator,
+    l: checked::Type,
+    r: checked::Type,
+    out: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:declared_operators.zig:shape")
+    if op.is_comparison() {
+        return l == r && out == checked::BOOL
+    }
+    if (
+        l == checked::BOOL
+        || r == checked::BOOL
+        || try c->engine_number(l)
+        || !try c->engine_declared_operators_plain(l)
+        || !try c->engine_declared_operators_plain(out)
+    ) {
+        return false
+    }
+    if op == ast::Operator.Neg {
+        return out == l
+    }
+    if !try c->engine_declared_operators_plain(r) {
+        return false
+    }
+    if try c->engine_number(r) {
+        return (op == ast::Operator.Mul || op == ast::Operator.Div) && out == l
+    }
+    return op != ast::Operator.Add || out == l || out == r
 }
 
 // zig: declared_operators.zig:register
 pub fn (c: mut Engine)->engine_register(
-    _: diag::DiagnosticList,
-    _: TypeStore,
-    _: mut List<DeclaredOperator>,
-    _: PackageSignatures,
-    _: ast::Fn,
-    _: EngineSignature,
+    operators: mut List<EngineOperatorEntry>,
+    f: ast::Fn,
+    sig: SignatureRow,
 ) !BodyError {
-    return c->unported("zig:declared_operators.zig:register")
+    let op: ?ast::Operator = f.operator
+    if op == null {
+        panic("expected operator declaration")
+    }
+    let at: u32 = sig.name_start
+    let params: []ParamType = sig.callee.types.params
+    let l: checked::Type = params[0].type
+    let r: checked::Type
+    if params.len() == 2 {
+        r = params[1].type
+    } else {
+        r = checked::VOID
+    }
+    let out: checked::Type = sig.callee.types.ret ?? checked::VOID
+    var valid: bool = l != checked::ERR && r != checked::ERR && out != checked::ERR
+    for j, p in params {
+        let w: ast::Param = f.params[j]
+        let mode: ?ast::Mode = w.mode
+        if mode != null {
+            valid = false
+            let word: String
+            if mode.kind == ast::ModeKind.Mut {
+                word = "mut"
+            } else {
+                word = "own"
+            }
+            let form: String
+            if op.is_comparison() {
+                form = "a comparison"
+            } else {
+                form = "an arithmetic operator"
+            }
+            let pieces = List<diag::Piece>.from([
+                diag::Piece{ start: mode.start, end: w.type_name.start, text: "", .. },
+            ])
+            c.diags->add_edit(
+                c.src,
+                mode.start,
+                "operator-mode",
+                "${form} reads its operands; it can't change or take them",
+                "remove `${word}`, leaving `${w.name.text(c.src)}: ${w.type_name.text(c.src)}`",
+                own pieces,
+            )
+        }
+        if !op.is_comparison() && p.type == checked::BOOL {
+            valid = false
+            report(
+                mut c.diags,
+                c.src,
+                w.type_name.start,
+                "operator-operand",
+                "a `bool` is not an arithmetic operand",
+                "use a named function for a boolean choice, or scale by a number after an explicit conversion",
+            )
+        }
+        if (
+            !op.is_comparison()
+            && p.type != checked::ERR
+            && !try c->engine_declared_operators_plain(p.type)
+        ) {
+            valid = false
+            report(
+                mut c.diags,
+                c.src,
+                w.type_name.start,
+                "operator-operand",
+                "an arithmetic operand must be plain data, not an optional, result, view or capability",
+                NAMED_OPERATOR_FIX,
+            )
+        }
+    }
+    if op.is_comparison() {
+        if l != checked::ERR && r != checked::ERR && l != r {
+            valid = false
+            report(
+                mut c.diags,
+                c.src,
+                f.params[1].type_name.start,
+                "operator-operand",
+                "a comparison reads two operands of the same type",
+                "give both operands the same type, or ${NAMED_OPERATOR_FIX}",
+            )
+        }
+        if out != checked::ERR && (out != checked::BOOL || f.view != null || f.place != null) {
+            valid = false
+            report(
+                mut c.diags,
+                c.src,
+                sig.callee.types.ret_at ?? at,
+                "operator-result",
+                "a comparison returns a `bool` value",
+                "write `bool` as the result, or ${NAMED_OPERATOR_FIX}",
+            )
+        }
+    } else if (
+        out != checked::ERR
+        && (!try c->engine_declared_operators_plain(out) || f.view != null || f.place != null)
+    ) {
+        valid = false
+        report(
+            mut c.diags,
+            c.src,
+            sig.callee.types.ret_at ?? at,
+            "operator-result",
+            "an arithmetic operator returns plain data, not an optional, result or view",
+            "return a plain-data value, or ${NAMED_OPERATOR_FIX}",
+        )
+    }
+    if !valid {
+        return
+    }
+    if (
+        !op.is_comparison()
+        && (
+            try c->engine_number(l)
+            || (try c->engine_number(r) && !(op == ast::Operator.Mul || op == ast::Operator.Div))
+        )
+    ) {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "operator-scalar",
+            "a number can only be the right operand of a declared `*` or `/`, scaling the left value",
+            "declare `fn (v: T) * (k: N) T` or `fn (v: T) / (k: N) T`; the multiplication also accepts `k * v`",
+        )
+        return
+    }
+    let left: ?u32 = try c->engine_nominal(l)
+    let right: ?u32 = try c->engine_nominal(r)
+    var local_operand = false
+    for operand in [left, right] {
+        if operand != null {
+            let src: SourceRef = (try c->engine_stored_type_at(operand)).src
+            if try c->engine_same_module(src) {
+                local_operand = true
+                break
+            }
+        }
+    }
+    if !local_operand {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "operator-home",
+            "an operator is declared in the module that declares one of its operand types",
+            "move the declaration to an operand's module, or ${NAMED_OPERATOR_FIX}",
+        )
+        return
+    }
+    if !op.is_comparison() && !try c->engine_shape(op, l, r, out) {
+        let reason: String
+        if try c->engine_number(r) {
+            reason = "scaling by a number must return the left operand's type"
+        } else if op == ast::Operator.Neg {
+            reason = "unary `-` must return its operand's type"
+        } else {
+            reason = "`+` must return one of its operand types"
+        }
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "operator-result",
+            own reason,
+            "use the required type in the signature, or ${NAMED_OPERATOR_FIX}",
+        )
+        return
+    }
+    for j, param in params {
+        let written: ast::Name = f.params[j].type_name
+        let open: bool = c.engine_types_is_open(param.type)
+        let i: ?u32 = try c->engine_nominal(param.type)
+        if i != null {
+            let info: TypeRow = (try c->engine_stored_type_at(i)).clone()
+            if try c->engine_same_module(info.src) {
+                let text: String = written.text(c.src)
+                if info.generic != null && !open && ast::attachment_base(text).len() == text.len() {
+                    report(
+                        mut c.diags,
+                        c.src,
+                        written.start,
+                        "operator-specialisation",
+                        "a type alias can't specialise an operator on its module's generic type",
+                        "write `${info.name}` with its own type parameters, or use a named function for the concrete instance",
+                    )
+                    return
+                }
+                continue
+            }
+        }
+        if open && !try c->engine_number(param.type) {
+            report(
+                mut c.diags,
+                c.src,
+                written.start,
+                "operator-specialisation",
+                "a generic operand can use type parameters only on a type this module declares",
+                "give that operand a concrete type, or ${NAMED_OPERATOR_FIX}",
+            )
+            return
+        }
+    }
+    let is_scalar: bool = try c->engine_number(r)
+    let rhs: checked::Type
+    if is_scalar {
+        rhs = checked::ERR
+    } else {
+        rhs = r
+    }
+    let key: EngineOperatorKey = try c->engine_key(op, l, rhs)
+    for entry in operators {
+        if entry.key != key {
+            continue
+        }
+        let first: SignatureRow = c.input.sigs[usize(entry.slot - c.input.written.start)].clone()
+        let file: String = try c->engine_source_file(first.callee.access.src)
+        let what: String
+        if is_scalar {
+            what = "only one number type can scale a given left type with this operator"
+        } else {
+            what = "an operator can be declared once for a pair of bare operand types; type arguments don't distinguish declarations"
+        }
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "duplicate-operator",
+            "${what}; `${first.name}` is already declared at ${file}:${first.line}",
+            "keep one declaration, or give the other operation a function name",
+        )
+        return
+    }
+    // The declaration is registered immediately before its signature is appended.
+    let slot: u32 = c.input.written.start + u32(c.input.sigs.len())
+    operators->push(EngineOperatorEntry{ key: key, slot: slot })
 }
 
 // zig: declared_operators.zig:habit
-pub fn (c: mut Engine)->engine_habit(
-    _: diag::DiagnosticList,
-    _: TypeStore,
-    _: ast::Fn,
-    _: EngineSignature,
-) !BodyError {
-    return c->unported("zig:declared_operators.zig:habit")
+pub fn (c: mut Engine)->engine_habit(f: ast::Fn, sig: SignatureRow) !BodyError {
+    if (
+        !f.on_value
+        || f.iterator_
+        || f.view != null
+        || f.place != null
+        || f.arrow
+        || f.type_params.len() != 0
+    ) {
+        return
+    }
+    let name: String = f.name.text(c.src)
+    let op: ?ast::Operator
+    match name {
+        "plus" => op = ast::Operator.Add
+        "minus" => op = ast::Operator.Sub
+        "times" => op = ast::Operator.Mul
+        "negated" => op = ast::Operator.Neg
+        _ => op = engine_comparison_habit(name)
+    }
+    if op == null {
+        return
+    }
+    let params: []ParamType = sig.callee.types.params
+    let count: usize
+    if op == ast::Operator.Neg {
+        count = 1
+    } else {
+        count = 2
+    }
+    if params.len() != count {
+        return
+    }
+    for j, w in f.params {
+        if w.mode != null || params[j].type == checked::ERR {
+            return
+        }
+    }
+    let out: ?checked::Type = sig.callee.types.ret
+    if out == null || out == checked::ERR {
+        return
+    }
+    let r: checked::Type
+    if op != ast::Operator.Neg {
+        r = params[1].type
+    } else {
+        r = checked::VOID
+    }
+    if !try c->engine_shape(op, params[0].type, r, out) {
+        return
+    }
+    let ret: ?ast::Name = f.ret
+    if ret == null {
+        panic("operator method without return type")
+    }
+    let h: ast::FnHeader = ast::FnHeader{
+        operator: op,
+        name: op.symbol(),
+        params: f.params.clone(),
+        ret: ret.text(c.src).clone(),
+        ..
+    }
+    let prefix: String
+    if f.public {
+        prefix = "pub "
+    } else {
+        prefix = ""
+    }
+    report(
+        mut c.diags,
+        c.src,
+        f.name.start,
+        "operator-name",
+        "`${f.name.text(c.src)}` has the shape of `${op.symbol()}`; an operator is declared and used by its symbol",
+        "write `${prefix}${h.render(c.src)}` and use `${op.symbol()}` at its calls",
+    )
 }
 
 // zig: declared_operators.zig:declarationFix
-pub fn (c: mut Engine)->engine_declaration_fix(
-    _: ast::Operator,
-    _: checked::Type,
-    _: checked::Type,
+fn (c: mut Engine)->engine_declaration_fix(
+    op: ast::Operator,
+    l: checked::Type,
+    r: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:declared_operators.zig:declarationFix")
+    if l == checked::ERR || r == checked::ERR || !try c->engine_shape(op, l, r, l) {
+        return null
+    }
+    let left: ?u32 = try c->engine_nominal(l)
+    let right: ?u32 = try c->engine_nominal(r)
+    if (
+        left != null
+        && (try c->engine_stored_type_at(left)).engine_types_is_enum()
+        && (
+            r == checked::VOID
+            || try c->engine_number(r)
+            || (right != null && (try c->engine_stored_type_at(right)).engine_types_is_enum())
+        )
+    ) {
+        return null
+    }
+    if left != null && left == right && l != r {
+        return null
+    }
+    let names: [2]?u32 = [left, right]
+    var home: ?SourceRef = null
+    for operand in names {
+        if operand == null {
+            continue
+        }
+        let src: SourceRef = (try c->engine_stored_type_at(operand)).src
+        match src {
+            SourceRef.File => {
+                let unit: diag::Source = c.input.units[usize(src.index)].src
+                if unit.in_std || engine_of_dep(unit) {
+                    continue
+                }
+            }
+            SourceRef.Std, SourceRef.Object => continue
+        }
+        if try c->engine_same_module(src) {
+            home = src
+            break
+        }
+        if home == null {
+            home = src
+        }
+    }
+    if home == null {
+        return null
+    }
+    let file: usize
+    match home {
+        SourceRef.File => file = usize(home.index)
+        _ => panic("operator fix outside the source package")
+    }
+    let params: [2]checked::Type = [l, r]
+    var written = List<ast::Param>.new()
+    var source = diag::Source.init("", "")
+    for k, t in params {
+        if t == checked::VOID {
+            break
+        }
+        let i: ?u32 = names[k]
+        var shown: checked::Type = t
+        let local: bool
+        if i != null {
+            let src: SourceRef = (try c->engine_stored_type_at(i)).src
+            match src {
+                SourceRef.File => {
+                    local = same_module(
+                        c.input.units[file].src,
+                        c.input.units[usize(src.index)].src,
+                    )
+                }
+                SourceRef.Std, SourceRef.Object => local = false
+            }
+            if local {
+                shown = checked::Type.of_named(i)
+            }
+        } else {
+            local = false
+        }
+        if !local && c.engine_types_is_open(t) {
+            return null
+        }
+        let name: String
+        if k != 0 {
+            name = "b"
+        } else {
+            name = "a"
+        }
+        let text: String = c.engine_type_name_in(shown, home)
+        written->push(
+            ast::Param{
+                name: ast::Name{ start: 0, spelling: source->synthesize_spelling(name) },
+                mode: null,
+                type_name: ast::Name{ start: 0, spelling: source->synthesize_spelling(text) },
+            },
+        )
+    }
+    let ret: String = written[0].type_name.text(source).clone()
+    let h: ast::FnHeader = ast::FnHeader{
+        operator: op,
+        name: op.symbol(),
+        params: own written,
+        ret: own ret,
+        ..
+    }
+    if try c->engine_same_module(home) {
+        return "declare the operator, as in `${h.render(source)}`"
+    }
+    return "declare the operator, as in `pub ${h.render(source)}` in the operand's module"
 }
 
 // zig: declared_operators.zig:comparisonHabit
@@ -104,27 +560,46 @@ pub fn engine_comparison_habit(name: String) ?ast::Operator {
 
 // zig: declared_operators.zig:comparison
 pub fn (c: mut Engine)->engine_comparison(
-    _: List<DeclaredOperator>,
-    _: TypeStore,
-    _: ast::Operator,
-    _: checked::Type,
+    operators: []EngineOperatorEntry,
+    op: ast::Operator,
+    t: checked::Type,
 ) ?u32!BodyError {
-    return c->unported("zig:declared_operators.zig:comparison")
+    let key: EngineOperatorKey = try c->engine_key(op, t, t)
+    for entry in operators {
+        if entry.key == key {
+            return entry.slot
+        }
+    }
+    return null
 }
 
 // zig: declared_operators.zig:bare
-pub fn (c: mut Engine)->engine_bare(_: TypeStore, _: checked::Type) checked::Type!BodyError {
-    return c->unported("zig:declared_operators.zig:bare")
+fn (c: mut Engine)->engine_bare(t: checked::Type) checked::Type!BodyError {
+    let nominal: ?u32 = try c->engine_nominal(t)
+    if nominal != null {
+        return checked::Type.of_named(nominal)
+    }
+    let i: ?u32 = t.named_index()
+    if i != null {
+        let info: TypeRow = try c->engine_stored_type_at(i)
+        if info.pointer && info.args[0] != checked::VOID {
+            return checked::Type.of_named(info.engine_types_decl(i))
+        }
+    }
+    return t
 }
 
 // zig: declared_operators.zig:key
-pub fn (c: mut Engine)->engine_key(
-    _: TypeStore,
-    _: ast::Operator,
-    _: checked::Type,
-    _: checked::Type,
+fn (c: mut Engine)->engine_key(
+    op: ast::Operator,
+    left: checked::Type,
+    right: checked::Type,
 ) EngineOperatorKey!BodyError {
-    return c->unported("zig:declared_operators.zig:key")
+    return EngineOperatorKey{
+        op: op,
+        left: try c->engine_bare(left),
+        right: try c->engine_bare(right),
+    }
 }
 
 fn (c: Engine).engine_has_declared_operators() bool!BodyError {
@@ -140,7 +615,7 @@ fn (c: Engine).engine_has_declared_operators() bool!BodyError {
 }
 
 // zig: declared_operators.zig:lookup
-pub fn (c: Engine).engine_lookup(
+pub fn (c: mut Engine)->engine_lookup(
     op: ast::Operator,
     lhs: checked::Type,
     rhs: checked::Type,
@@ -155,12 +630,19 @@ pub fn (c: Engine).engine_lookup(
     if lhs.named_index() == null && rhs.named_index() == null {
         return null
     }
-    let slot: ?u32 = try c.engine_operator_slot(op, lhs, rhs)
+    let right: checked::Type
+    if try c->engine_number(rhs) {
+        right = checked::ERR
+    } else {
+        right = rhs
+    }
+    let key: EngineOperatorKey = try c->engine_key(op, lhs, right)
+    let slot: ?u32 = try c.engine_operator_slot(key)
     if slot != null {
         return EngineCandidateKey{ func: slot, .. }
     }
-    if commute && op == ast::Operator.Mul && c.input.types.operator_number(lhs) {
-        let reversed: ?u32 = try c.engine_scalar_for(op, rhs)
+    if commute && op == ast::Operator.Mul && try c->engine_number(lhs) {
+        let reversed: ?u32 = try c->engine_scalar_for(op, rhs)
         if reversed != null {
             return EngineCandidateKey{ func: reversed, reversed: true }
         }
@@ -205,8 +687,9 @@ pub fn (c: mut Engine)->engine_bind(
 }
 
 // zig: declared_operators.zig:scalarFor
-pub fn (c: Engine).engine_scalar_for(op: ast::Operator, on: checked::Type) ?u32!BodyError {
-    return try c.engine_operator_slot(op, on, checked::ERR)
+pub fn (c: mut Engine)->engine_scalar_for(op: ast::Operator, on: checked::Type) ?u32!BodyError {
+    let key: EngineOperatorKey = try c->engine_key(op, on, checked::ERR)
+    return try c.engine_operator_slot(key)
 }
 
 // zig: declared_operators.zig:scalarContext
@@ -222,7 +705,7 @@ pub fn (c: mut Engine)->engine_scalar_context(
     if kind == null || (kind != ast::Operator.Mul && (kind != ast::Operator.Div || literal_left)) {
         return null
     }
-    let f: ?u32 = try c.engine_scalar_for(kind, on)
+    let f: ?u32 = try c->engine_scalar_for(kind, on)
     if f == null {
         return null
     }
@@ -246,10 +729,10 @@ pub fn (c: mut Engine)->engine_reversed_division(
     lhs: ?checked::Type,
     rhs: checked::Type,
 ) bool!BodyError {
-    if lhs != null && !c.input.types.operator_number(lhs) {
+    if lhs != null && !try c->engine_number(lhs) {
         return false
     }
-    if try c.engine_scalar_for(ast::Operator.Div, rhs) == null {
+    if try c->engine_scalar_for(ast::Operator.Div, rhs) == null {
         return false
     }
     let fix = "to scale by division, write `${c.engine_source(right)} / ${c.engine_source(left)}`; for the inverse use a named function"
@@ -315,7 +798,7 @@ pub fn (c: mut Engine)->engine_resolve(
                 continue
             }
             let advice: String
-            if c.input.types.operator_number(given) && c.input.types.operator_number(wanted) {
+            if try c->engine_number(given) && try c->engine_number(wanted) {
                 advice = "convert the scalar to `${c.engine_tn(wanted)}` explicitly, as in `${c.engine_tn(wanted)}(value)`"
             } else {
                 advice = "supply ${diag::an(c.engine_tn(wanted))} instead"
@@ -434,7 +917,7 @@ pub fn (c: mut Engine)->engine_expression(
     } else {
         r = null
     }
-    let found: ?EngineCandidateKey = try c.engine_lookup(op, l, r ?? checked::VOID, true)
+    let found: ?EngineCandidateKey = try c->engine_lookup(op, l, r ?? checked::VOID, true)
     if found == null {
         return null
     }
@@ -528,7 +1011,7 @@ pub fn (c: mut Engine)->engine_assignment(
     if op == null {
         return null
     }
-    let candidate: ?EngineCandidateKey = try c.engine_lookup(op, left, right, false)
+    let candidate: ?EngineCandidateKey = try c->engine_lookup(op, left, right, false)
     if candidate == null {
         return null
     }
@@ -579,8 +1062,15 @@ struct EngineDeclarationsResolverKey {
     index: u32,
 }
 
+// The declaration index stores only keys and signature slots. Registration
+// sees the local run; comparison reads the complete index, local run first.
+struct EngineOperatorEntry {
+    key: EngineOperatorKey,
+    slot: u32,
+}
+
 // Key
-struct EngineOperatorKey {
+struct EngineOperatorKey implements std::Equality {
     op: ast::Operator,
     left: checked::Type,
     right: checked::Type,
