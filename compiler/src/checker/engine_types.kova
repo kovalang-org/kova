@@ -1982,10 +1982,10 @@ pub fn (c: mut Engine)->engine_order_fix(i: u32) String!BodyError {
     }
     let decl: TypeRow = try c->engine_info_at(d)
     let name: String = c.spelled_in(decl, c.input.source_ref)
-    let line: String = c.input.types.implements_line(d, "std::Order")
+    let line: String = try c->engine_implements_line(d, "std::Order")
     let origin: SourceRef = (try c->engine_info_at(d)).src
     let hint: String = c.engine_std_import(origin)
-    let header: String = c.input.types.row(d).std_fn_header(c.input.types, ORD_TAG)
+    let header: String = try c->engine_std_fn_header(d, ORD_TAG)
     return "give `${name}` an order: `${line}`${hint}, and `${header} { … }`, true when `a` comes before `b`"
 }
 
@@ -2874,4 +2874,171 @@ fn (s: mut TypeStore)->engine_add_c(header: u32, list: HeaderList, item: ObjectR
         s.headers[usize(header)].lists[column]->push(item)
     }
     return k
+}
+
+struct EngineNeed {
+    parameter: u32,
+    bound: Target,
+}
+
+struct EngineNeeds {
+    owner: u32,
+    items: List<EngineNeed> = List<EngineNeed>.new(),
+    clones: Set<u32> = Set<u32>.new(),
+    failure: ?BodyError = null,
+}
+
+struct EngineNeedRequest {
+    type: checked::Type,
+    bound: Target,
+}
+
+// zig: types.zig:needsIn
+fn (c: mut Engine)->engine_needs_in(
+    t: checked::Type,
+    bound: Target,
+    walk: mut EngineNeeds,
+) !BodyError {
+    walk.clones = Set<u32>.new()
+    try c->engine_needs_walk(t, bound, mut walk)
+}
+
+export fn engine_needs_continue(c: mut Engine, req: EngineNeedRequest, walk: mut EngineNeeds) {
+    let result: !BodyError = c->engine_needs_walk_inner(req.type, req.bound, mut walk)
+    walk.failure = result.error
+}
+
+#c(blocks)
+// zig: types.zig:needsWalk
+fn (c: mut Engine)->engine_needs_walk(
+    t: checked::Type,
+    bound: Target,
+    walk: mut EngineNeeds,
+) !BodyError {
+    if host::stack_low() {
+        let req = EngineNeedRequest{ type: t, bound: bound }
+        let err: i32 = c::kova_host_fresh_stack(engine_needs_continue, mut c, req, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return
+    }
+    try c->engine_needs_walk_inner(t, bound, mut walk)
+}
+
+fn (c: mut Engine)->engine_needs_walk_inner(
+    t: checked::Type,
+    bound: Target,
+    walk: mut EngineNeeds,
+) !BodyError {
+    if t == checked::ERR {
+        return
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        try c->engine_needs_walk(b.union_value(), bound, mut walk)
+        try c->engine_needs_walk(b.union_error(), bound, mut walk)
+        return
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return
+    }
+    let info: TypeRow = try c->engine_info_at(i)
+    if info.param {
+        for k, p in c.input.types.row(walk.owner).args {
+            if p != b {
+                continue
+            }
+            for n in walk.items {
+                if n.parameter == u32(k) && n.bound.engine_target_eql(bound) {
+                    return
+                }
+            }
+            walk.items->push(EngineNeed{ parameter: u32(k), bound: bound })
+            return
+        }
+        return
+    }
+    if info.iface != null || info.pointer {
+        return
+    }
+    if info.array != null && info.generic != i {
+        let item: checked::Type = info.args[0]
+        try c->engine_needs_walk(item, bound, mut walk)
+        return
+    }
+    let di: u32 = info.engine_types_decl(i)
+    let drops: bool = info.drops
+    let func: bool = info.func != null
+    let count: usize = info.args.len()
+    let d: TypeRow = try c->engine_info_at(di)
+    if bound.engine_target_eql(Target.Std{ tag: CLONE_TAG }) {
+        if walk.clones.contains(i) {
+            return
+        }
+        walk.clones->add(i)
+        if !drops {
+            if (
+                func
+                || d.name == SLICE_DECL
+                || try c->engine_handle_pointer(i) != null
+                || try c->engine_c_owner(i) != null
+            ) {
+                return
+            }
+            for k in 0..<c.input.types.row(i).lists() {
+                for j in 0..<c.input.types.row(i).list(k).len() {
+                    let field: checked::Type = c.input.types.row(i).list(k)[j].type
+                    try c->engine_needs_walk(field, bound, mut walk)
+                }
+            }
+            return
+        }
+    } else if di == walk.owner && count == d.args.len() {
+        var same = true
+        for j, arg in d.args {
+            if c.input.types.row(i).args[j] != arg {
+                same = false
+                break
+            }
+        }
+        if same {
+            return
+        }
+    }
+    let on: Target
+    match bound {
+        Target.Std => {
+            if (d.std_ifaces & (u8(1) << bound.tag)) == 0 {
+                return
+            }
+            on = bound
+        }
+        Target.Iface => {
+            var found: ?Target = null
+            for k in 0..<d.implemented.len() {
+                let j: u32 = c.input.types.row(di).implemented[k]
+                try c->engine_info_at(j)
+                if try c->engine_iface_reaches(j, bound.index) {
+                    found = Target.Iface{ index: j }
+                    break
+                }
+            }
+            if found == null {
+                return
+            }
+            on = found
+        }
+    }
+    for j in 0..<c.input.types.row(di).conditions.len() {
+        let cond: Condition = c.input.types.row(di).conditions[j]
+        if cond.on.engine_target_eql(on) && usize(cond.parameter) < count {
+            let arg: checked::Type = c.input.types.row(i).args[usize(cond.parameter)]
+            try c->engine_needs_walk(arg, cond.bound, mut walk)
+        }
+    }
 }

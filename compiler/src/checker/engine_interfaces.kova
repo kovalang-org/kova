@@ -1,3 +1,4 @@
+import kova_selfhost::ast
 import kova_selfhost::diag
 import kova_selfhost::checked
 
@@ -378,8 +379,9 @@ pub fn (c: mut Engine)->engine_equality_fix(t: checked::Type) String!BodyError {
     }
     try c->engine_info_at(d)
     let decl: TypeRow = try c->engine_info_at(d)
-    let line: String = c.input.types.implements_line(d, "std::Equality")
-    return "add `std::Equality` to `${c.spelled_in(decl, c.input.source_ref)}`'s line: `${line}`; the compiler then writes its `==`, which compares ${how}"
+    let declared: String = c.spelled_in(decl, c.input.source_ref)
+    let line: String = try c->engine_implements_line(d, "std::Equality")
+    return "add `std::Equality` to `${declared}`'s line: `${line}`; the compiler then writes its `==`, which compares ${how}"
 }
 
 // zig: interfaces.zig:hashFix
@@ -428,8 +430,8 @@ pub fn (c: mut Engine)->engine_interfaces_hash_fix(t: checked::Type) String!Body
         try c->engine_info_at(d)
         let decl: TypeRow = try c->engine_info_at(d)
         let name: String = c.spelled_in(decl, c.input.source_ref)
-        let line: String = c.input.types.implements_line(d, "std::Hash")
-        return "give `${name}` a hash: `${line}`, and, since it writes its own `==`, `${decl.std_fn_header(c.input.types, HASH_TAG)} { … }`, ${try c->engine_hash_how(d)}"
+        let line: String = try c->engine_implements_line(d, "std::Hash")
+        return "give `${name}` a hash: `${line}`, and, since it writes its own `==`, `${try c->engine_std_fn_header(d, HASH_TAG)} { … }`, ${try c->engine_hash_how(d)}"
     }
     let add: String
     let what: String
@@ -443,7 +445,7 @@ pub fn (c: mut Engine)->engine_interfaces_hash_fix(t: checked::Type) String!Body
     try c->engine_info_at(d)
     let decl: TypeRow = try c->engine_info_at(d)
     let name: String = c.spelled_in(decl, c.input.source_ref)
-    let line: String = c.input.types.implements_line(d, add)
+    let line: String = try c->engine_implements_line(d, add)
     try c->engine_info_at(d)
     return "add `${add}` to `${name}`'s line: `${line}`; the compiler then writes its `${what}` from the fields"
 }
@@ -642,7 +644,7 @@ fn (c: mut Engine)->engine_unmet_fix_in(
                 }
                 _ => return BodyError.PrefixDamage
             }
-            let line: String = c.input.types.implements_line(decl_id, there)
+            let line: String = try c->engine_implements_line(decl_id, there)
             let who: String = c.spelled_in(c.input.types.row(decl_id), c.input.source_ref)
             if errors {
                 return "declare `${who}` an error type, `${line}`"
@@ -727,4 +729,198 @@ fn (c: mut Engine)->engine_said_text(s: u32, on: Target) String!BodyError {
         last = cond.parameter
     }
     return text
+}
+
+// zig: interfaces.zig:givenBy
+fn (c: mut Engine)->engine_given_by(p: checked::Type, bound: Target) bool!BodyError {
+    let i: ?u32 = p.named_index()
+    if i == null {
+        panic("expected named parameter")
+    }
+    let param: TypeRow = try c->engine_info_at(i)
+    match bound {
+        Target.Std => return (param.std_ifaces & (u8(1) << bound.tag)) != 0
+        Target.Iface => {
+            for j in 0..<param.constraints.len() {
+                let k: u32 = c.input.types.row(i).constraints[j]
+                try c->engine_info_at(k)
+                if try c->engine_iface_reaches(k, bound.index) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+}
+
+// zig: interfaces.zig:neededIf
+fn (c: mut Engine)->engine_needed_if(s: u32, tag: u8) String!BodyError {
+    let row: TypeRow = try c->engine_info_at(s)
+    if (
+        row.generic == null
+        || (tag != EQ_TAG && tag != HASH_TAG)
+        || (tag == EQ_TAG && row.own_eq)
+        || (tag == HASH_TAG && row.own_hash)
+    ) {
+        return ""
+    }
+    let reader: SourceRef = row.src
+    var walk = EngineNeeds{ owner: s, .. }
+    for k in 0..<row.lists() {
+        for j in 0..<c.input.types.row(s).list(k).len() {
+            let field: checked::Type = c.input.types.row(s).list(k)[j].type
+            try c->engine_needs_in(field, Target.Std{ tag: tag }, mut walk)
+        }
+    }
+    var text = ""
+    for j in 0..<c.input.types.row(s).args.len() {
+        let arg: checked::Type = c.input.types.row(s).args[j]
+        var first = true
+        for n in walk.items {
+            if n.parameter != u32(j) || try c->engine_given_by(arg, n.bound) {
+                continue
+            }
+            if first {
+                if text.len() == 0 {
+                    text->append(" if ")
+                } else {
+                    text->append(" && ")
+                }
+                let i: ?u32 = arg.named_index()
+                if i == null {
+                    panic("expected named parameter")
+                }
+                text->append("${(try c->engine_info_at(i)).name}:")
+                first = false
+            } else {
+                text->append(" &")
+            }
+            text->append(" ${try c->engine_target_name(n.bound, reader)}")
+        }
+    }
+    return text
+}
+
+// zig: interfaces.zig:saidIf
+fn (c: mut Engine)->engine_said_if(s: u32, on: Target) String!BodyError {
+    let text: String = try c->engine_said_text(s, on)
+    if text.len() == 0 {
+        return ""
+    }
+    return " if ${text}"
+}
+
+// zig: interfaces.zig:declParams
+fn (c: mut Engine)->engine_decl_params(i: u32) String!BodyError {
+    let d: TypeRow = try c->engine_info_at(i)
+    if d.generic == null {
+        return ""
+    }
+    return "<${c.engine_args_text_in(d.args, d.src)}>"
+}
+
+// zig: interfaces.zig:stdFnHeader
+fn (c: mut Engine)->engine_std_fn_header(i: u32, tag: u8) String!BodyError {
+    try c->engine_info_at(i)
+    let name: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: i })
+    let t: String = "${name}${try c->engine_decl_params(i)}"
+    match tag {
+        HASH_TAG => return "fn (a: ${t}).hash() u64"
+        FORMAT_TAG => return "fn (x: ${t}).format(out: mut String)"
+        _ => return "fn (a: ${t}) ${engine_std_iface_function(tag)} (b: ${t}) bool"
+    }
+}
+
+// zig: interfaces.zig:implementsLine
+fn (c: mut Engine)->engine_implements_line(owner: u32, add: String) String!BodyError {
+    let row: TypeRow = try c->engine_info_at(owner)
+    var bits: u8 = row.std_ifaces
+    var error_type: bool = row.is_error
+    var others = ""
+    for text in add.split(", ") {
+        if text == "std::Error" {
+            error_type = true
+            continue
+        }
+        var known = false
+        for n in 0..<STD_TAG_NAMES.len() {
+            if text == engine_std_iface_name(u8(n)) {
+                bits |= u8(1) << u8(n)
+                known = true
+                break
+            }
+        }
+        if !known {
+            others->append(", ${text}")
+        }
+    }
+    var list = ""
+    if error_type {
+        list->append(", std::Error")
+    }
+    if row.drops {
+        list->append(", std::Cleanup")
+    }
+    for j in 0..<row.implemented.len() {
+        let k: u32 = c.input.types.row(owner).implemented[j]
+        let text: String = c.input.types.row(owner).implements_at[j].text.clone()
+        let on = Target.Iface{ index: k }
+        list->append(", ${text}${try c->engine_said_if(owner, on)}")
+    }
+    for j in 0..<STD_TAG_NAMES.len() {
+        let bit: u8 = u8(1) << u8(j)
+        if (bits & bit) == 0 {
+            continue
+        }
+        list->append(", ${engine_std_iface_name(u8(j))}")
+        if (c.input.types.row(owner).std_ifaces & bit) != 0 {
+            list->append(try c->engine_said_if(owner, Target.Std{ tag: u8(j) }))
+        } else {
+            list->append(try c->engine_needed_if(owner, u8(j)))
+        }
+    }
+    list->append(others)
+    let d: TypeRow = c.input.types.row(owner)
+    var header = ""
+    if d.public {
+        header->append("pub ")
+    }
+    if !d.engine_types_is_enum() {
+        header->append("struct")
+    } else {
+        header->append("enum")
+    }
+    let name: String
+    if c.engine_source_in_std(d.src) {
+        name = d.name.clone()
+    } else {
+        name = engine_path_last(d.name).clone()
+    }
+    return "${header} ${name}${try c->engine_decl_params(owner)} implements ${list[2..]} {"
+}
+
+// zig: interfaces.zig:StdIface.operator
+fn engine_std_iface_operator(tag: u8) ?ast::Operator {
+    match tag {
+        EQ_TAG => return ast::Operator.Eq
+        ORD_TAG => return ast::Operator.Lt
+        _ => return null
+    }
+}
+
+// zig: interfaces.zig:StdIface.function
+fn engine_std_iface_function(tag: u8) String {
+    match tag {
+        EQ_TAG, ORD_TAG => {
+            let op: ?ast::Operator = engine_std_iface_operator(tag)
+            if op == null {
+                panic("expected a comparison")
+            }
+            return op.symbol()
+        }
+        HASH_TAG => return "hash"
+        FORMAT_TAG => return "format"
+        CLONE_TAG => return "clone"
+        _ => panic("interface has no function")
+    }
 }
