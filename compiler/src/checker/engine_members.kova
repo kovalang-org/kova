@@ -765,8 +765,26 @@ pub fn (c: mut Engine)->engine_array_slice(v: checked::ExprId) checked::ExprId!B
 }
 
 // zig: members.zig:sliceableField
-pub fn (c: mut Engine)->engine_sliceable_field(_: checked::Type) ?String!BodyError {
-    return c->unported("zig:members.zig:sliceableField")
+fn (c: mut Engine)->engine_sliceable_field(t: checked::Type) ?String!BodyError {
+    let s: ?u32 = t.named_index()
+    if s == null {
+        return null
+    }
+    c.input.types->demand(s)
+    let info: TypeRow = c.input.types.row(s)
+    if c.engine_source_in_std(info.src) || info.engine_types_is_enum() {
+        return null
+    }
+    for f in info.fields {
+        if (
+            f.type == checked::STRING
+            || c.engine_types_list_of(f.type) != null
+            || c.engine_array_of(f.type) != null
+        ) {
+            return f.name.clone()
+        }
+    }
+    return null
 }
 
 // zig: members.zig:indexRead
@@ -2021,13 +2039,63 @@ pub fn (c: mut Engine)->engine_clone_need(
 }
 
 // zig: members.zig:valueCall
-pub fn (c: mut Engine)->engine_members_value_call(
-    _: EngineSignature,
-    _: String,
-    _: ast::ExprRef,
-    _: ast::Run<ast::ExprRef>,
-) String!BodyError {
-    return c->unported("zig:members.zig:valueCall")
+fn (c: Engine).engine_members_value_call(
+    sig: SignatureRow,
+    written: String,
+    first_arg: ast::ExprRef,
+    rest: []ast::ExprRef,
+) String {
+    let first_kind: ast::ExprKind = c.file.arena.expr(first_arg).kind
+    let first: ast::ExprRef
+    match first_kind {
+        ast::ExprKind.BorrowMut => first = first_kind.value
+        _ => first = first_arg
+    }
+    let wrap: bool
+    match c.file.arena.expr(first).kind {
+        ast::ExprKind.Unary,
+        ast::ExprKind.Binary,
+        ast::ExprKind.If,
+        ast::ExprKind.Match,
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Try => wrap = true
+        _ => wrap = false
+    }
+    var out = ""
+    if wrap {
+        out->append("(")
+    }
+    out->append(c.engine_source(first))
+    if wrap {
+        out->append(")")
+    }
+    if sig.arrow() {
+        out->append("->")
+    } else {
+        out->append(".")
+    }
+    out->append("${sig.callee.short}${written}(")
+    for k, a in rest {
+        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+        let inner: ast::ExprRef
+        match kind {
+            ast::ExprKind.BorrowMut => inner = kind.value
+            _ => inner = a
+        }
+        let with_mut: bool = (
+            k + 1 < sig.callee.types.params.len() && sig.callee.types.params[k + 1].writable
+        )
+        if k > 0 {
+            out->append(", ")
+        }
+        if with_mut {
+            out->append("mut ")
+        }
+        out->append(c.engine_source(inner))
+    }
+    out->append(")")
+    return out
 }
 
 // zig: members.zig:attached
@@ -2073,10 +2141,8 @@ pub fn (c: mut Engine)->engine_attached(
     }
     if c.input.types.row(s).param {
         if c.input.types.row(s).constraints.len() > 0 {
-            let names: checked::Run<EngineNameOnlyKey> = try c->engine_constraint_names(
-                checked::Type.of_named(s),
-            )
-            let list: String = try c->engine_constraint_list(names)
+            let names: List<String> = try c->engine_constraint_names(s)
+            let list: String = engine_write_names(names)
             let ty: String = try c.engine_type_named_text(s)
             let message = "`${c.engine_source(object)}` is ${diag::an(ty)}, and the functions of `${ty}` are those its constraints grant, ${list}: none is `${name}`"
             let fix: String = try c->engine_attached_list(s, name, on_type)
@@ -2149,10 +2215,6 @@ fn (info: TypeRow).engine_member_index(name: String) ?usize {
     return null
 }
 
-fn (c: mut Engine)->engine_constraint_list(_: checked::Run<EngineNameOnlyKey>) String!BodyError {
-    return c->unported("zig:written_types.zig:writeNames")
-}
-
 // zig: members.zig:requiredOfType
 pub fn (c: mut Engine)->engine_required_of_type(
     s: u32,
@@ -2186,10 +2248,14 @@ pub fn (c: mut Engine)->engine_required_of_type(
 }
 
 // zig: members.zig:constraintNames
-pub fn (c: mut Engine)->engine_constraint_names(
-    _: checked::Type,
-) checked::Run<EngineNameOnlyKey>!BodyError {
-    return c->unported("zig:members.zig:constraintNames")
+fn (c: mut Engine)->engine_constraint_names(s: u32) List<String>!BodyError {
+    var out = List<String>.new()
+    for j in 0..<c.input.types.row(s).constraints.len() {
+        let k: u32 = c.input.types.row(s).constraints[j]
+        c.input.types->demand(k)
+        out->push(try c.engine_type_named_text(k))
+    }
+    return out
 }
 
 // zig: members.zig:Owners.has
@@ -2704,7 +2770,7 @@ pub fn (c: mut Engine)->engine_field_of(s: u32, e: ast::ExprRef, write: bool) ?u
             let named: String = c.engine_named_type_info(c.input.types.row(s))
             fix = "no variant of `${named}` has a field `${word}`; ${try c->engine_variant_list(checked::Type.of_named(s))}"
         } else {
-            let record: EngineRecordKey = try c->engine_seen_record(s)
+            let record: EngineSeenRecord = try c->engine_seen_record(s)
             fix = try c->engine_field_list(record)
         }
         c->engine_report(
@@ -2717,31 +2783,46 @@ pub fn (c: mut Engine)->engine_field_of(s: u32, e: ast::ExprRef, write: bool) ?u
     return null
 }
 
+// A null selection keeps the entire declaration. Otherwise the indices
+// preserve the visible fields in declaration order without copying types.
+struct EngineSeenRecord {
+    key: EngineRecordKey,
+    selection: ?List<usize> = null,
+}
+
 // zig: members.zig:seenRecord
-pub fn (c: mut Engine)->engine_seen_record(_: u32) EngineRecordKey!BodyError {
-    return c->unported("zig:members.zig:seenRecord")
+fn (c: mut Engine)->engine_seen_record(s: u32) EngineSeenRecord!BodyError {
+    c.input.types->demand(s)
+    let r: EngineRecordKey = engine_types_record(s)
+    if !try c->engine_hidden(s) {
+        return EngineSeenRecord{ key: r, .. }
+    }
+    var seen = List<usize>.new()
+    for k in 0..<c.engine_record_fields(r).len() {
+        if try c->engine_sees_field(s, u32(k)) {
+            seen->push(k)
+        }
+    }
+    return EngineSeenRecord{ key: r, selection: own seen }
 }
 
 // zig: members.zig:fieldList
-pub fn (c: mut Engine)->engine_field_list(r: EngineRecordKey) String!BodyError {
-    let row: TypeRow = c.input.types.row(r.index)
-    let fields: []Field
-    let variant: ?u32 = r.variant
-    if variant != null {
-        let variants: ?List<Variant> = row.variants
-        if variants == null {
-            panic("variant record of a non-enum")
-        }
-        fields = variants[usize(variant)].fields
-    } else {
-        fields = row.fields
-    }
-    if fields.len() == 0 {
-        return "`${try c->engine_record_named(r)}` has no fields"
-    }
+fn (c: mut Engine)->engine_field_list(record: EngineSeenRecord) String!BodyError {
+    let r: EngineRecordKey = record.key
+    let fields: []Field = c.engine_record_fields(r)
+    let selected: ?List<usize> = record.selection
     var names = List<String>.new()
-    for field in fields {
-        names->push(field.name.clone())
+    if selected == null {
+        for field in fields {
+            names->push(field.name.clone())
+        }
+    } else {
+        for k in selected {
+            names->push(fields[k].name.clone())
+        }
+    }
+    if names.len() == 0 {
+        return "`${try c->engine_record_named(r)}` has no fields"
     }
     let list: String = engine_write_names(names)
     let named: String = try c->engine_record_named(r)
@@ -5029,7 +5110,7 @@ pub fn (c: mut Engine)->engine_literal_fields(
             ok = false
             if !try c->engine_cookie_field(ty, f.name) {
                 let named: String = try c->engine_record_named(r)
-                let list: String = try c->engine_field_list(r)
+                let list: String = try c->engine_field_list(EngineSeenRecord{ key: r, .. })
                 c->engine_report(
                     f.name.start,
                     "unknown-field",
@@ -5243,11 +5324,6 @@ enum EngineIndexUse {
         whole: bool,
         assign: ast::Assign,
     },
-}
-
-// NameOnly
-struct EngineNameOnlyKey {
-    index: u32,
 }
 
 // Parts
