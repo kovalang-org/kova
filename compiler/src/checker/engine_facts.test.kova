@@ -211,6 +211,97 @@ test "a mutable plain binding shares its cell only in iterator captures" {
     testing::expect(captures[2].type.mode == checked::Mode.WritePlace)
 }
 
+test "task arguments keep a List whole until invocation while ordinary calls release its backing" {
+    var c: Engine = trial_engine()
+    let mark: checked::FactMark = c.out.fact_rows().mark()
+    var b: EngineFactBuilder = test_fact_builder(mark)
+    let root: checked::OccId = b->engine_builder_open(mut c.out, checked::Role.Root, null)
+    let signature: checked::Signature = b.signature
+    c.fact_builders->push(own b)
+    var invoke = List<checked::Action>.new()
+    var buffers = List<checked::Action>.new()
+    let source = EngineItemSourceKey{ site: root, owns: true }
+    let enqueue: checked::Point = engine_argument_point(root, checked::PointRole.TaskEnqueue, 2)
+    let task: checked::ItemAdaptation = try c->engine_builder_prepare_items(
+        0,
+        checked::ItemsIntent.List,
+        source,
+        root,
+        root,
+        checked::Extent.TaskGroup,
+        enqueue,
+        mut invoke,
+        mut buffers,
+    )
+    match task {
+        checked::ItemAdaptation.List => {
+            testing::expect(task.items.owner.index == 0 && task.items.backing.index == 2)
+            testing::expect(task.items.record == checked::PlaceId{ index: 1 })
+        }
+        _ => panic("lost task List adaptation")
+    }
+    testing::expect(invoke.len() == 0 && buffers.len() == 0)
+    let direct: checked::ItemAdaptation = try c->engine_builder_prepare_items(
+        0,
+        checked::ItemsIntent.List,
+        source,
+        root,
+        root,
+        checked::Extent.Expression,
+        null,
+        mut invoke,
+        mut buffers,
+    )
+    match direct {
+        checked::ItemAdaptation.List => {
+            testing::expect(direct.items.record == null && direct.items.backing.index == 4)
+        }
+        _ => panic("lost direct List adaptation")
+    }
+    testing::expect(invoke.len() == 1 && invoke[0].kind == checked::ActionKind.Transfer)
+    testing::expect(buffers.len() == 1 && buffers[0].kind == checked::ActionKind.ReleaseStorage)
+    testing::expect(c.fact_builders[0].temporary_homes.len() == 2)
+    c.fact_builders[0]->engine_builder_close(mut c.out->fact_rows(), root)
+    let id: checked::FactsId = c.out->fact_rows()->seal(mark, 0, signature, c.input.fact_key)
+    let rows: checked::FactRows = c.out.fact_rows()
+    let storage: []checked::Storage = rows.storage_rows(rows.template(rows.facts(id).template))
+    testing::expect(
+        storage[1].begin.role == checked::PointRole.TaskEnqueue && storage[1].begin.ordinal == 3,
+    )
+    testing::expect(
+        storage[2].begin.role == checked::PointRole.TaskInvoked && storage[2].begin.ordinal == 3,
+    )
+    testing::expect(storage[4].begin.role == checked::PointRole.CallInvoke)
+}
+
+test "a null foreign argument takes no occurrence and a call closes its result row" {
+    var c: Engine = trial_engine()
+    let mark: checked::FactMark = c.out.fact_rows().mark()
+    var b: EngineFactBuilder = test_fact_builder(mark)
+    let root: checked::OccId = b->engine_builder_open(mut c.out, checked::Role.Root, null)
+    c.fact_builders->push(own b)
+    let args: checked::Run<checked::ForeignArg> = c.out->add_foreign_args([
+        checked::ForeignArg.Null,
+    ])
+    try c->engine_builder_foreign_args(0, root, args, null)
+    let boundary: checked::Boundary = c.fact_builders[0].boundaries[0]
+    testing::expect(
+        boundary.input == checked::ROOT && boundary.foreign == checked::ForeignOperand.NullPointer,
+    )
+    testing::expect(boundary.adjustment == checked::Adjustment.Pass)
+    let call = checked::Call{
+        func: 0,
+        args: checked::ExprRun{ .. },
+        facts_result: checked::BOOL,
+        ..
+    }
+    try c->engine_checked_call(EngineCheckedWalk.Facts{ index: 0 }, call)
+    testing::expect(c.fact_builders[0].current == root)
+    let site = checked::OccId{ index: 1 }
+    testing::expect(c.out.fact_rows().occurrence_role(mark, site) == checked::Role.Call)
+    testing::expect(c.out.fact_rows().after_occurrence(mark, site).index == 2)
+}
+
 test "a prefix take advances its cursor while adoption hands off the run and clears its flag" {
     var c: Engine = trial_engine()
     let mark: checked::FactMark = c.out.fact_rows().mark()

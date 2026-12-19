@@ -111,6 +111,13 @@ struct EngineFactBuilder {
     bindings: List<EngineFactBinding> = List<EngineFactBinding>.new(),
     boundaries: List<checked::Boundary> = List<checked::Boundary>.new(),
     temporary_homes: List<checked::TemporaryHome> = List<checked::TemporaryHome>.new(),
+    join: ?checked::OccId = null,
+    join_arm: u32 = 0,
+    task_call: ?EngineTaskCall = null,
+    item_source: ?EngineItemSourceKey = null,
+    taken_operand: ?checked::OccId = null,
+    origin_argument: ?checked::OccId = null,
+    handed: Set<u32> = Set<u32>.new(),
     expression_tails: Set<u32> = Set<u32>.new(),
     current: checked::OccId = checked::ROOT,
     tail: ?checked::TailId = null,
@@ -166,11 +173,17 @@ pub fn (c: mut Engine)->engine_seal(
         if drops {
             c.out->fact_rows()->add_owner(checked::BindingOwner{ binding: local, mode: mode })
         }
+        let place: checked::PlaceId
         if selected {
-            // A selection needs its own place above the implicit binding places.
-            return c->unported("zig:facts.zig:Builder.addPlace")
+            place = engine_builder_add_place(
+                mut c.out,
+                b.mark,
+                u32(c.rows.locals.rows.len()),
+                checked::Place.Selection{ binding: checked::BindingId{ index: local } },
+            )
+        } else {
+            place = checked::PlaceId{ index: local }
         }
-        let place = checked::PlaceId{ index: local }
         b.bindings->push(EngineFactBinding{ place: place, mode: mode, drops: drops })
         let row: EngineFactValue = b.engine_builder_value_row(id)
         row.engine_set_place(mut c.out, place)
@@ -388,17 +401,18 @@ fn engine_builder_finish_body_temporary_home_less(
     return a.site < b.site
 }
 
+// zig: facts.zig:Builder.next
+fn (c: Engine).engine_builder_next(slot: usize) checked::OccId {
+    let rows: checked::FactRows = c.out.fact_rows()
+    return rows.next(c.fact_builders[slot].mark)
+}
+
 // zig: facts.zig:Builder.verifyIndex
 pub fn (c: mut Engine)->engine_builder_verify_index(
     _: EngineFactBuilderKey,
     _: checked::BodyId,
 ) !BodyError {
     return c->unported("zig:facts.zig:Builder.verifyIndex")
-}
-
-// zig: facts.zig:Builder.next
-pub fn (c: mut Engine)->engine_builder_next(_: EngineFactBuilderKey) checked::OccId!BodyError {
-    return c->unported("zig:facts.zig:Builder.next")
 }
 
 // zig: facts.zig:Builder.open
@@ -450,27 +464,43 @@ pub fn (b: EngineFactBuilder).engine_builder_operand_base(
 }
 
 // zig: facts.zig:Builder.addPlace
-pub fn (c: mut Engine)->engine_builder_add_place(_: checked::Place) checked::PlaceId!BodyError {
-    return c->unported("zig:facts.zig:Builder.addPlace")
-}
-
-// zig: facts.zig:Builder.projection
-pub fn (c: mut Engine)->engine_builder_projection(
-    _: checked::Projection,
-) checked::PlaceId!BodyError {
-    return c->unported("zig:facts.zig:Builder.projection")
+fn engine_builder_add_place(
+    out: mut checked::Bodies,
+    mark: checked::FactMark,
+    bindings: u32,
+    place: checked::Place,
+) checked::PlaceId {
+    return out->fact_rows()->add_place(mark, bindings, place)
 }
 
 // zig: facts.zig:Builder.temporary
 pub fn (c: mut Engine)->engine_builder_temporary(
-    _: usize,
-    _: checked::OccId,
-    _: checked::SyntheticRole,
-    _: checked::Point,
-    _: checked::Extent,
-    _: checked::Acquisition,
+    slot: usize,
+    value: checked::OccId,
+    role: checked::SyntheticRole,
+    begin: checked::Point,
+    extent: checked::Extent,
+    acquire: checked::Acquisition,
 ) checked::PlaceId!BodyError {
-    return c->unported("zig:facts.zig:Builder.temporary")
+    let place: checked::PlaceId = engine_builder_add_place(
+        mut c.out,
+        c.fact_builders[slot].mark,
+        u32(c.fact_builders[slot].bindings.len()),
+        checked::Place.Synthetic{ synthetic: checked::Synthetic{ value: value, role: role } },
+    )
+    if (
+        role == checked::SyntheticRole.PendingOwner
+        || role == checked::SyntheticRole.MatchSubject
+        || role == checked::SyntheticRole.ArgumentHome
+    ) {
+        c.fact_builders[slot].temporary_homes->push(
+            checked::TemporaryHome{ site: value.index, place: place },
+        )
+    }
+    c.out->fact_rows()->add_storage(
+        checked::Storage{ place: place, begin: begin, extent: extent, acquisition: acquire },
+    )
+    return place
 }
 
 // zig: facts.zig:Builder.acquireDuty
@@ -526,16 +556,6 @@ pub fn (c: mut Engine)->engine_builder_pending_owner(
         extent,
         checked::Acquisition.OwnedValue{ site: value },
     )
-}
-
-// zig: facts.zig:Builder.projectPath
-pub fn (c: mut Engine)->engine_builder_project_path(
-    _: usize,
-    _: checked::PlaceId,
-    _: checked::Run<checked::Step>,
-    _: checked::OccId,
-) checked::PlaceId!BodyError {
-    return c->unported("zig:facts.zig:Builder.projectPath")
 }
 
 // zig: facts.zig:Builder.implicitMode
@@ -790,31 +810,175 @@ pub fn (c: mut Engine)->engine_builder_record_run(
 
 // zig: facts.zig:Builder.foreignArgs
 pub fn (c: mut Engine)->engine_builder_foreign_args(
-    _: usize,
-    _: checked::OccId,
-    _: checked::Run<checked::ForeignArg>,
-    _: ?checked::ExportFn,
+    slot: usize,
+    site: checked::OccId,
+    args: checked::Run<checked::ForeignArg>,
+    export_sig: ?checked::ExportFn,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.foreignArgs")
+    for i in 0..<args.count {
+        let arg: checked::ForeignArg = c.out.foreign_arg_run(args)[usize(i)]
+        let input: checked::OccId
+        match arg {
+            checked::ForeignArg.Null => input = checked::ROOT
+            _ => input = c.engine_builder_next(slot)
+        }
+        try c->engine_checked_foreign_arg(EngineCheckedWalk.Facts{ index: slot }, arg)
+        match arg {
+            checked::ForeignArg.String => try c->engine_builder_borrow_owner(slot, input, arg.value)
+            checked::ForeignArg.Counted => {
+                if c.out.expr(arg.value).type == checked::STRING && !arg.by_ref {
+                    try c->engine_builder_borrow_owner(slot, input, arg.value)
+                }
+            }
+            _ => {}
+        }
+        let how: checked::ForeignOperand
+        match arg {
+            checked::ForeignArg.Value => {
+                if export_sig != null {
+                    let storage: ?checked::Module = c.input.entries.storage
+                    if storage == null {
+                        panic("missing checked export signature")
+                    }
+                    match storage.export_param_run(export_sig.kinds)[usize(i)].kind {
+                        checked::ExportKind.Pointer, checked::ExportKind.Handle => {
+                            how = checked::ForeignOperand.PlaceAddress
+                        }
+                        _ => how = checked::ForeignOperand.Value
+                    }
+                } else {
+                    how = checked::ForeignOperand.Value
+                }
+            }
+            checked::ForeignArg.Null => how = checked::ForeignOperand.NullPointer
+            checked::ForeignArg.Pointer => how = checked::ForeignOperand.Pointer
+            checked::ForeignArg.Read => how = checked::ForeignOperand.SnapshotAddress
+            checked::ForeignArg.Borrowed => how = checked::ForeignOperand.PlaceAddress
+            checked::ForeignArg.Context => how = checked::ForeignOperand.CallbackContext
+            checked::ForeignArg.Items => how = checked::ForeignOperand.Items
+            checked::ForeignArg.String => how = checked::ForeignOperand.String
+            checked::ForeignArg.Counted => {
+                if arg.by_ref {
+                    how = checked::ForeignOperand.CountedAddress
+                } else {
+                    how = checked::ForeignOperand.Counted
+                }
+            }
+        }
+        let mode: checked::Mode
+        match how {
+            checked::ForeignOperand.Value => mode = checked::Mode.Copy
+            checked::ForeignOperand.NullPointer, checked::ForeignOperand.Pointer => {
+                mode = checked::Mode.Value
+            }
+            checked::ForeignOperand.SnapshotAddress, checked::ForeignOperand.CallbackContext => {
+                mode = checked::Mode.ReadPlace
+            }
+            checked::ForeignOperand.PlaceAddress, checked::ForeignOperand.CountedAddress => {
+                mode = checked::Mode.WritePlace
+            }
+            checked::ForeignOperand.Items => {
+                match arg {
+                    checked::ForeignArg.Items => {
+                        if (
+                            c.fact_builders[slot].intents.get(arg.value.index)
+                            == checked::Mode.WriteView
+                        ) {
+                            mode = checked::Mode.WriteView
+                        } else {
+                            mode = checked::Mode.ReadView
+                        }
+                    }
+                    _ => panic("missing checked foreign items")
+                }
+            }
+            checked::ForeignOperand.String, checked::ForeignOperand.Counted => {
+                mode = checked::Mode.ReadView
+            }
+        }
+        let adjustment: checked::Adjustment
+        match how {
+            checked::ForeignOperand.Value, checked::ForeignOperand.SnapshotAddress => {
+                adjustment = checked::Adjustment.Copy
+            }
+            checked::ForeignOperand.NullPointer, checked::ForeignOperand.Pointer => {
+                adjustment = checked::Adjustment.Pass
+            }
+            _ => adjustment = checked::Adjustment.Borrow
+        }
+        let write_back: bool
+        match arg {
+            checked::ForeignArg.Borrowed => write_back = c.out.expr(arg.value).intent.write_back
+            checked::ForeignArg.Value => {
+                write_back = (
+                    how == checked::ForeignOperand.PlaceAddress
+                    && c.out.expr(arg.value).intent.write_back
+                )
+            }
+            checked::ForeignArg.Counted => {
+                write_back = arg.by_ref && c.out.expr(arg.value).intent.write_back
+            }
+            _ => write_back = false
+        }
+        c.fact_builders[slot].boundaries->push(
+            checked::Boundary{
+                ordinal: i,
+                site: site,
+                role: checked::BoundaryRole.ForeignArgument,
+                input: input,
+                destination: checked::Destination.Mode{ mode: mode },
+                adjustment: adjustment,
+                write_back: write_back,
+                foreign: how,
+                ..
+            },
+        )
+    }
 }
 
 // zig: facts.zig:Builder.condition
-pub fn (c: mut Engine)->engine_builder_condition(_: usize, _: checked::ExprId) !BodyError {
-    return c->unported("zig:facts.zig:Builder.condition")
+pub fn (c: mut Engine)->engine_builder_condition(
+    slot: usize,
+    test_value: checked::ExprId,
+) !BodyError {
+    let before: ?checked::TailId = c.fact_builders[slot].tail
+    let site: checked::OccId = c.engine_builder_next(slot)
+    try c->engine_checked_of_expr(EngineCheckedWalk.Facts{ index: slot }, test_value)
+    if c.fact_builders[slot].tail != before {
+        try c->engine_builder_point(
+            slot,
+            site,
+            checked::PointRole.ExpressionEnd,
+            0,
+            [],
+            before,
+            checked::Range{ .. },
+        )
+    }
+    c.fact_builders[slot].tail = before
 }
 
 // zig: facts.zig:Builder.ifOperands
 pub fn (c: mut Engine)->engine_builder_if_operands(
-    _: usize,
-    _: checked::ExprRun,
-    _: checked::Run<checked::Block>,
+    slot: usize,
+    conds: checked::ExprRun,
+    blocks: checked::Run<checked::Block>,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.ifOperands")
+    for i in 0..<usize(conds.count) {
+        let value: checked::ExprId = c.out.item_run(conds)[i]
+        try c->engine_builder_condition(slot, value)
+    }
+    try c->engine_checked_blocks(EngineCheckedWalk.Facts{ index: slot }, blocks)
 }
 
 // zig: facts.zig:Builder.borrowOperand
-pub fn (c: mut Engine)->engine_builder_borrow_operand(_: usize, _: checked::ExprId) !BodyError {
-    return c->unported("zig:facts.zig:Builder.borrowOperand")
+pub fn (c: mut Engine)->engine_builder_borrow_operand(
+    slot: usize,
+    operand: checked::ExprId,
+) !BodyError {
+    let input: checked::OccId = c.engine_builder_next(slot)
+    try c->engine_checked_of_expr(EngineCheckedWalk.Facts{ index: slot }, operand)
+    try c->engine_builder_borrow_owner(slot, input, operand)
 }
 
 // zig: facts.zig:Builder.borrowOwner
@@ -913,12 +1077,55 @@ pub fn (c: mut Engine)->engine_builder_interpolation(
 
 // zig: facts.zig:Builder.aggregate
 pub fn (c: mut Engine)->engine_builder_aggregate(
-    _: usize,
-    _: checked::ExprRun,
-    _: bool,
-    _: ?EngineComponentsKey,
+    slot: usize,
+    fields: checked::ExprRun,
+    owned: bool,
+    members: ?EngineComponentsKey,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.aggregate")
+    let before: ?checked::TailId = c.fact_builders[slot].tail
+    for i in 0..<fields.count {
+        let field: checked::ExprId = c.out.item_run(fields)[usize(i)]
+        let operand: checked::OccId = c.engine_builder_next(slot)
+        if owned {
+            try c->engine_checked_of_expr(EngineCheckedWalk.Facts{ index: slot }, field)
+        } else {
+            try c->engine_builder_borrow_operand(slot, field)
+        }
+        if members != null && c.engine_view_type(c.out.expr(field).type) {
+            let variant: ?u32 = members.variant
+            let step: checked::ComponentStep
+            if variant != null {
+                step = checked::ComponentStep.VariantField{
+                    at: checked::VariantField{ variant: variant, field: i },
+                }
+            } else {
+                step = checked::ComponentStep.Field{ field: i }
+            }
+            c.out->fact_rows()->push_component(
+                checked::Component{ object: members.object, input: operand, step: step },
+            )
+        }
+        if owned && c.input.facts_census != null {
+            c.fact_builders[slot].handed->add(operand.index)
+        }
+        if owned && i + 1 < fields.count && (try c->engine_builder_owns_value(slot, field)) {
+            try c->engine_builder_pending_owner(
+                slot,
+                operand,
+                checked::Extent.Expression,
+                EnginePending.Operand,
+            )
+            c.fact_builders[slot]->engine_builder_keep(
+                mut c.out,
+                checked::Action{
+                    target: checked::Target.Temporary{ site: operand },
+                    kind: checked::ActionKind.Drop,
+                    ..
+                },
+            )
+        }
+    }
+    try c->engine_builder_keep_only_expression_tails(slot, before)
 }
 
 // zig: facts.zig:Builder.indirectPart
@@ -1127,9 +1334,305 @@ pub fn (c: mut Engine)->engine_builder_prepare_items(
     }
 }
 
+enum EngineDescriptor {
+    String {
+        owned: bool,
+    },
+    Slice {
+        item: checked::Type,
+    },
+}
+
+// zig: checked.zig:value_types.descriptorLayout
+fn engine_descriptor_layout(
+    t: checked::Type,
+    slice_item: ?checked::Type,
+    owned: bool,
+) ?EngineDescriptor {
+    if t == checked::STRING {
+        return EngineDescriptor.String{ owned: owned }
+    }
+    if slice_item != null {
+        return EngineDescriptor.Slice{ item: slice_item }
+    }
+    return null
+}
+
+// zig: checked.zig:value_types.laneView
+fn engine_lane_view(t: checked::Type) bool {
+    return t.is_number() || t == checked::BOOL || t.is_lanes()
+}
+
 // zig: facts.zig:Builder.call
-pub fn (c: mut Engine)->engine_builder_call(_: usize, _: checked::Call) !BodyError {
-    return c->unported("zig:facts.zig:Builder.call")
+pub fn (c: mut Engine)->engine_builder_call(slot: usize, call: checked::Call) !BodyError {
+    let task: ?EngineTaskCall = c.fact_builders[slot].task_call
+    c.fact_builders[slot].task_call = null
+    let before: ?checked::TailId = c.fact_builders[slot].tail
+    let current: checked::OccId = c.fact_builders[slot].current
+    let mark: checked::FactMark = c.fact_builders[slot].mark
+    let result_id: ?checked::OccId
+    if c.out.fact_rows().occurrence_role(mark, current) == checked::Role.Expression {
+        result_id = current
+    } else {
+        result_id = null
+    }
+    let result: ?checked::ValueType
+    let ty: ?checked::Type = call.facts_result
+    if ty != null {
+        result = checked::ValueType{ source: ty, .. }
+    } else {
+        result = null
+    }
+    let id: checked::OccId = c.fact_builders[slot]->engine_builder_open(
+        mut c.out,
+        checked::Role.Call,
+        result,
+    )
+    let through: ?checked::ExprId = call.through
+    let sig: ?EngineSignature
+    if through == null && call.func < c.engine_sig_count() {
+        sig = try c->engine_signature_at(call.func)
+    } else {
+        sig = null
+    }
+    let func: ?EngineTypesFuncOf
+    if through != null {
+        func = c.engine_types_func_of(c.out.expr(through).type)
+    } else {
+        func = null
+    }
+    var buffers = List<checked::Action>.new()
+    var invoke = List<checked::Action>.new()
+    let walk = EngineCheckedWalk.Facts{ index: slot }
+    for i in 0..<call.args.count {
+        let arg: checked::ExprId = c.out.item_run(call.args)[usize(i)]
+        let input: checked::OccId = c.engine_builder_next(slot)
+        let param: ?EngineAnonFormal = c.engine_builder_formal_at(
+            sig,
+            func,
+            usize(engine_call_formal(call, i)),
+        )
+        let borrows: bool = sig != null && c.table_callee(sig).view == i
+        if borrows && param != null && !param.writable {
+            c.fact_builders[slot].origin_argument = input
+        }
+        if task != null {
+            let given: checked::Run<bool> = task.task.given
+            if (
+                (i < given.count && c.out.flag_run(given)[usize(i)])
+                || (param != null && param.owned)
+            ) {
+                c.fact_builders[slot].taken_operand = input
+            }
+        }
+        try c->engine_checked_of_expr(walk, arg)
+        let pending: bool = task != null || i + 1 < call.args.count
+        let borrowed: bool = task == null && param != null && !param.owned
+        let extent: checked::Extent
+        if task != null {
+            extent = checked::Extent.TaskGroup
+        } else if sig != null && c.table_callee(sig).iterator_ {
+            extent = checked::Extent.Call
+        } else {
+            extent = checked::Extent.Expression
+        }
+        let t: checked::Type = c.out.expr(arg).type
+        let intent: checked::Intent = c.out.expr(arg).intent
+        let items: ?checked::ItemAdaptation
+        if param != null && param.owned && c.engine_types_is_slice(t) {
+            let enqueue: ?checked::Point
+            if task != null {
+                enqueue = engine_argument_point(task.site, checked::PointRole.TaskEnqueue, i)
+            } else {
+                enqueue = null
+            }
+            let source: ?EngineItemSourceKey = c.fact_builders[slot].item_source
+            items = try c->engine_builder_prepare_items(
+                slot,
+                intent.items,
+                source,
+                input,
+                id,
+                extent,
+                enqueue,
+                mut invoke,
+                mut buffers,
+            )
+        } else {
+            items = null
+        }
+        let owner_home: bool = (
+            items == null
+            && (pending || borrowed || (param != null && param.owned))
+            && (try c->engine_builder_owns_value(slot, arg))
+        )
+        if owner_home {
+            let kind: EnginePending
+            if borrowed {
+                kind = EnginePending.Borrowed
+            } else {
+                kind = EnginePending.Operand
+            }
+            try c->engine_builder_pending_owner(slot, input, extent, kind)
+            let target = checked::Target.Temporary{ site: input }
+            if borrowed {
+                let live = checked::Action{ target: target, kind: checked::ActionKind.SetLive, .. }
+                try c->engine_builder_expect_at(input, checked::PointRole.Acquisition, live)
+                let tail: ?checked::TailId = c.fact_builders[slot].tail
+                try c->engine_builder_point(
+                    slot,
+                    input,
+                    checked::PointRole.Acquisition,
+                    0,
+                    [live],
+                    tail,
+                    checked::Range{ .. },
+                )
+                c.fact_builders[slot]->engine_builder_keep_expression_owner(mut c.out, target)
+            } else {
+                c.fact_builders[slot]->engine_builder_keep(
+                    mut c.out,
+                    checked::Action{ target: target, kind: checked::ActionKind.Drop, .. },
+                )
+                if task == null {
+                    let transfer = checked::Action{
+                        target: target,
+                        kind: checked::ActionKind.Transfer,
+                        ..
+                    }
+                    try c->engine_builder_expect_at(id, checked::PointRole.CallInvoke, transfer)
+                    invoke->push(transfer)
+                }
+            }
+        }
+        if param != null {
+            let declared: ParamMode
+            if param.owned {
+                declared = ParamMode.Own
+            } else if param.writable {
+                declared = ParamMode.Mut
+            } else {
+                declared = ParamMode.Borrow
+            }
+            let mode: checked::Mode
+            if c.engine_borrowed_callback(declared, param.type) {
+                mode = checked::Mode.Callback
+            } else if param.writable && !c.engine_types_is_slice(t) {
+                mode = checked::Mode.WritePlace
+            } else if param.writable {
+                mode = checked::Mode.WriteView
+            } else if param.owned && c.engine_types_is_slice(t) {
+                mode = checked::Mode.ItemRun
+            } else if param.owned {
+                mode = checked::Mode.Value
+            } else if borrows {
+                mode = checked::Mode.ReadPlace
+            } else if c.engine_view_type(param.type) {
+                mode = checked::Mode.ReadView
+            } else {
+                mode = checked::Mode.Copy
+            }
+            let materialize: bool
+            if borrows {
+                materialize = (
+                    mode == checked::Mode.ReadPlace
+                    && (
+                        engine_descriptor_layout(t, c.engine_slice_item(t), false) != null
+                        || engine_lane_view(t)
+                    )
+                )
+            } else {
+                materialize = mode == checked::Mode.ReadView
+            }
+            var needs_copy = false
+            if task == null && (materialize || mode == checked::Mode.ReadPlace) {
+                match c.fact_builders[slot].engine_builder_operand_base(c.out.fact_rows(), input) {
+                    checked::ProjectionBase.Operand => {
+                        needs_copy = !c.engine_builder_static_borrow(arg)
+                    }
+                    checked::ProjectionBase.Place => {}
+                }
+            }
+            var boundary = checked::Boundary{
+                ordinal: i,
+                site: id,
+                role: checked::BoundaryRole.Argument,
+                input: input,
+                destination: checked::Destination.Mode{ mode: mode },
+                write_back: intent.write_back,
+                copied_at_turn: intent.copied_at_turn,
+                materialize_argument: materialize && needs_copy,
+                items: items,
+                ..
+            }
+            if task != null {
+                boundary.borrow_group = checked::BindingId{ index: task.task.group }
+            }
+            if borrows {
+                boundary.borrow_result = result_id
+            }
+            if mode == checked::Mode.Callback {
+                boundary.adjustment = checked::Adjustment.AdaptCallback
+            } else if param.owned {
+                boundary.adjustment = checked::Adjustment.Take
+            } else if mode == checked::Mode.Copy {
+                boundary.adjustment = checked::Adjustment.Copy
+            } else {
+                boundary.adjustment = checked::Adjustment.Borrow
+            }
+            c.fact_builders[slot].boundaries->push(boundary)
+            if (
+                mode == checked::Mode.ReadPlace
+                && needs_copy
+                && !materialize
+                && !owner_home
+                && (try c->engine_builder_expr_mode_for(slot, arg, true))
+                    != checked::Mode.ReadPlaceLeaf
+            ) {
+                try c->engine_builder_temporary(
+                    slot,
+                    input,
+                    checked::SyntheticRole.ArgumentHome,
+                    checked::Point{ site: input, role: checked::PointRole.Acquisition, .. },
+                    extent,
+                    checked::Acquisition.Cell,
+                )
+            }
+        }
+    }
+    // The indirect callee is evaluated first but numbered last.
+    let after: ?checked::TailId = c.fact_builders[slot].tail
+    c.fact_builders[slot].tail = before
+    try c->engine_checked_of_expr(walk, through)
+    c.fact_builders[slot].tail = after
+    if task == null {
+        try c->engine_builder_keep_only_expression_tails(slot, before)
+    }
+    let tail: ?checked::TailId = c.fact_builders[slot].tail
+    if invoke.len() != 0 {
+        try c->engine_builder_point(
+            slot,
+            id,
+            checked::PointRole.CallInvoke,
+            0,
+            invoke,
+            tail,
+            checked::Range{ .. },
+        )
+    }
+    if buffers.len() != 0 {
+        buffers->reverse()
+        try c->engine_builder_point(
+            slot,
+            id,
+            checked::PointRole.CallReturn,
+            0,
+            buffers,
+            tail,
+            checked::Range{ .. },
+        )
+    }
+    c.fact_builders[slot]->engine_builder_close(mut c.out->fact_rows(), id)
 }
 
 // zig: facts.zig:Builder.block
@@ -1199,8 +1702,44 @@ pub fn (b: mut EngineFactBuilder)->engine_builder_conversion(
 }
 
 // zig: facts.zig:Builder.branchBlock
-pub fn (c: mut Engine)->engine_builder_branch_block(_: usize, _: checked::Block) !BodyError {
-    return c->unported("zig:facts.zig:Builder.branchBlock")
+pub fn (c: mut Engine)->engine_builder_branch_block(slot: usize, input: checked::Block) !BodyError {
+    let parent: checked::OccId = c.fact_builders[slot].current
+    let arm: u32 = c.fact_builders[slot].join_arm
+    let joins_here: bool = c.fact_builders[slot].join == parent
+    if joins_here {
+        c.fact_builders[slot].join_arm += 1
+    }
+    let before: ?checked::TailId = c.fact_builders[slot].tail
+    let id: checked::OccId = c.fact_builders[slot]->engine_builder_open(
+        mut c.out,
+        checked::Role.Block,
+        null,
+    )
+    let walk = EngineCheckedWalk.Facts{ index: slot }
+    for i in input.stmts.start..<input.stmts.end() {
+        try c->engine_checked_stmt(walk, checked::StmtId.of(i))
+    }
+    let value: checked::OccId = c.engine_builder_next(slot)
+    try c->engine_checked_of_expr(walk, input.value)
+    if joins_here && input.value != null {
+        c.fact_builders[slot]->engine_builder_join_input(
+            parent,
+            arm,
+            value,
+            checked::Adjustment.Pass,
+        )
+    }
+    try c->engine_builder_point(
+        slot,
+        id,
+        checked::PointRole.ScopeEnd,
+        0,
+        [],
+        before,
+        checked::Range{ .. },
+    )
+    c.fact_builders[slot].tail = before
+    c.fact_builders[slot]->engine_builder_close(mut c.out->fact_rows(), id)
 }
 
 // zig: facts.zig:Builder.iterateBody
@@ -1855,6 +2394,11 @@ struct EngineComponentsKey {
 struct EngineItemSourceKey {
     site: checked::OccId,
     owns: bool,
+}
+
+struct EngineTaskCall {
+    site: checked::OccId,
+    task: checked::Spawn,
 }
 
 enum EngineDutyResource {
