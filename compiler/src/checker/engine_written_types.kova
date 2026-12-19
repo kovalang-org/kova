@@ -824,10 +824,23 @@ fn (c: mut Engine)->engine_with_args(
                 report(mut c.diags, c.src, start, "unmet-constraint", own u.message, own u.fix)
                 return checked::ERR
             }
-            // Body jobs start after the declaration checker has finished functions
-            // and fields, so all deferred checks run at the argument site.
             for tag in [HASH_TAG, EQ_TAG, ORD_TAG, THREAD_TAG, CLONE_TAG] {
                 if (c.input.types.row(idx).std_ifaces & (u8(1) << tag)) == 0 {
+                    continue
+                }
+                if c.deferred_args != null && tag != ORD_TAG {
+                    c.deferred_args.standard->push(
+                        EngineStdCheck{
+                            src: c.input.source_ref,
+                            at: start,
+                            decl: d_name.clone(),
+                            param: param.clone(),
+                            text: text.clone(),
+                            arg: a,
+                            tag: tag,
+                            ..
+                        },
+                    )
                     continue
                 }
                 let u: ?EngineStdUnmet = try c->engine_std_unmet_fix(a, tag)
@@ -885,7 +898,17 @@ fn (c: mut Engine)->engine_with_args(
                 )
                 return checked::ERR
             }
-            if !try c->engine_types_pointer_arg(start, i, p, a) {
+            if c.deferred_args != null {
+                c.deferred_args.pointers->push(
+                    EnginePointerCheck{
+                        src: c.input.source_ref,
+                        at: start,
+                        decl: i,
+                        param: p,
+                        arg: a,
+                    },
+                )
+            } else if !try c->engine_types_pointer_arg(start, i, p, a) {
                 return checked::ERR
             }
         }
@@ -3843,4 +3866,69 @@ struct EngineWkey {
     references: List<EngineAliasReference> = List<EngineAliasReference>.new(),
     failure: ?BodyError = null,
     answer: checked::Type = checked::ERR,
+}
+
+struct EngineDeferredArgs {
+    standard: List<EngineStdCheck> = List<EngineStdCheck>.new(),
+    pointers: List<EnginePointerCheck> = List<EnginePointerCheck>.new(),
+}
+
+struct EngineStdCheck {
+    src: SourceRef,
+    at: u32,
+    decl: String,
+    param: String,
+    text: String,
+    arg: checked::Type,
+    tag: u8,
+    failed: bool = false,
+}
+
+struct EnginePointerCheck {
+    src: SourceRef,
+    at: u32,
+    decl: u32,
+    param: checked::Type,
+    arg: checked::Type,
+}
+
+// zig: types.zig:Types.checkStdLater
+fn (c: mut Engine)->engine_check_std_later(checks: mut List<EngineStdCheck>, tag: u8) !BodyError {
+    for k in 0..<checks.len() {
+        let x: EngineStdCheck = checks[k]
+        if x.tag != tag {
+            continue
+        }
+        c->argument_source(x.src)
+        let unmet: ?EngineStdUnmet = try c->engine_std_unmet_fix(x.arg, tag)
+        if unmet == null {
+            continue
+        }
+        var already = false
+        for y in checks {
+            if y.failed && y.src == x.src && y.at == x.at {
+                already = true
+                break
+            }
+        }
+        if !already {
+            report(
+                mut c.diags,
+                c.src,
+                x.at,
+                "unmet-constraint",
+                "`${x.decl}` takes ${diag::an(x.param)} that ${engine_std_meeting(tag)}, and `${x.text}` doesn't${unmet.why}",
+                own unmet.fix,
+            )
+        }
+        checks[k].failed = true
+    }
+}
+
+// zig: types.zig:Types.checkPointerArgs
+fn (c: mut Engine)->engine_check_pointer_args(checks: []EnginePointerCheck) !BodyError {
+    for x in checks {
+        c->argument_source(x.src)
+        try c->engine_types_pointer_arg(x.at, x.decl, x.param, x.arg)
+    }
 }
