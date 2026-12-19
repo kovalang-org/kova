@@ -18,17 +18,63 @@ fn (c: mut Engine)->engine_builder_expression_inner(_: usize, _: checked::ExprId
 }
 
 // zig: facts.zig:Builder.ownsValue
-pub fn (c: mut Engine)->engine_builder_owns_value(value: checked::ExprId) bool!BodyError {
+pub fn (c: mut Engine)->engine_builder_owns_value(
+    slot: usize,
+    value: checked::ExprId,
+) bool!BodyError {
     if host::stack_low() {
-        let turn = EngineTurn.BuilderOwnsValue{ value: value }
+        let turn = EngineTurn.BuilderOwnsValue{ slot: slot, value: value }
         let reply: EngineAnswer = try c->engine_fresh_stack(turn)
         return reply.yes
     }
-    return try c->engine_builder_owns_value_inner(value)
+    return try c->engine_builder_owns_value_inner(slot, value)
 }
 
-fn (c: mut Engine)->engine_builder_owns_value_inner(_: checked::ExprId) bool!BodyError {
-    return c->unported("zig:facts.zig:Builder.ownsValue")
+fn (c: mut Engine)->engine_builder_owns_value_inner(
+    slot: usize,
+    value: checked::ExprId,
+) bool!BodyError {
+    let row: checked::Expr = c.out.expr(value)
+    let kind: checked::ExprKind = row.kind
+    match kind {
+        checked::ExprKind.ArrayLit => {
+            if row.constant_array || kind.items.count == 0 {
+                return false
+            }
+        }
+        _ => {}
+    }
+    if c.engine_is_plain(row.type) || c.engine_types_is_slice(row.type) {
+        return false
+    }
+    match kind {
+        checked::ExprKind.Wrap => return try c->engine_builder_owns_value(slot, kind.operand)
+        checked::ExprKind.Fail => return try c->engine_builder_owns_value(slot, kind.operand)
+        checked::ExprKind.Ok => {
+            if kind.operand == null {
+                return false
+            }
+            return try c->engine_builder_owns_value(slot, kind.operand)
+        }
+        checked::ExprKind.Call => {
+            if row.type.is_union() && !c.engine_is_plain(row.type.union_error()) {
+                return true
+            }
+        }
+        checked::ExprKind.TakenFrom => return true
+        checked::ExprKind.Payload, checked::ExprKind.ErrorOf => return row.intent.take
+        checked::ExprKind.String,
+        checked::ExprKind.Null,
+        checked::ExprKind.Field,
+        checked::ExprKind.Local,
+        checked::ExprKind.PtrAt,
+        checked::ExprKind.ListIndex => return false
+        _ => {}
+    }
+    return (
+        !c.fact_builders[slot].intents.contains(value.index)
+        && (try c->engine_builder_expr_mode(slot, value)) == checked::Mode.Value
+    )
 }
 
 // zig: facts.zig:note
@@ -59,7 +105,12 @@ struct EngineFactBuilder {
     mark: checked::FactMark,
     signature: checked::Signature,
     anons: checked::Run<checked::Anon>,
+    intents: Map<u32, checked::Mode> = Map<u32, checked::Mode>.new(),
+    captures: List<checked::Capture> = List<checked::Capture>.new(),
     bindings: List<EngineFactBinding> = List<EngineFactBinding>.new(),
+    boundaries: List<checked::Boundary> = List<checked::Boundary>.new(),
+    temporary_homes: List<checked::TemporaryHome> = List<checked::TemporaryHome>.new(),
+    expression_tails: Set<u32> = Set<u32>.new(),
     current: checked::OccId = checked::ROOT,
     tail: ?checked::TailId = null,
 }
@@ -141,6 +192,14 @@ pub fn (c: mut Engine)->engine_seal(
         }
         try c->engine_builder_install(b, root, checked::PointRole.Entry, local, local, true)
         try c->engine_builder_own(mut b, local)
+    }
+    // The two journaled intent columns become one lookup for this walk.
+    // A writable use overrides a read even if the read was noted later.
+    for id in c.rows.read_views {
+        b.intents->put(id, checked::Mode.ReadView)
+    }
+    for id in c.rows.writable_items {
+        b.intents->put(id, checked::Mode.WriteView)
     }
     try c->engine_builder_finish_body(mut b, body)
 }
@@ -389,11 +448,11 @@ fn (c: mut Engine)->engine_builder_acquire_duty(_: EngineOdutyKey) !BodyError {
 
 // zig: facts.zig:Builder.expectAt
 pub fn (c: mut Engine)->engine_builder_expect_at(
-    _: checked::OccId,
-    _: checked::PointRole,
-    _: checked::Action,
+    site: checked::OccId,
+    role: checked::PointRole,
+    action: checked::Action,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.expectAt")
+    try c->engine_builder_expect_ordinal(site, role, 0, action)
 }
 
 // zig: facts.zig:Builder.expectOrdinal
@@ -428,34 +487,178 @@ pub fn (c: mut Engine)->engine_builder_project_path(
 }
 
 // zig: facts.zig:Builder.implicitMode
-pub fn (c: mut Engine)->engine_builder_implicit_mode(
-    _: checked::Expr,
-    _: bool,
+fn (c: mut Engine)->engine_builder_implicit_mode(
+    slot: usize,
+    e: checked::Expr,
+    origin_argument: bool,
 ) checked::Mode!BodyError {
-    return c->unported("zig:facts.zig:Builder.implicitMode")
+    let kind: checked::ExprKind = e.kind
+    match kind {
+        checked::ExprKind.Local => {
+            let mode: checked::Mode = c.fact_builders[slot].bindings[usize(kind.local)].mode
+            match mode {
+                checked::Mode.Value,
+                checked::Mode.ItemRun,
+                checked::Mode.WritePlace,
+                checked::Mode.WritePlaceLeaf => {
+                    if !c.engine_is_plain(e.type) {
+                        return checked::Mode.ReadView
+                    }
+                }
+                _ => return mode
+            }
+        }
+        checked::ExprKind.Call => {
+            if kind.call.through == null && kind.call.func < c.engine_sig_count() {
+                let sig: EngineSignature = try c->engine_signature_at(kind.call.func)
+                let result: EngineResultType = try c->signature_result(sig)
+                return result.engine_result_type().mode
+            }
+        }
+        checked::ExprKind.Ref => return checked::Mode.WritePlace
+        checked::ExprKind.PlaceBound => return try c->engine_builder_expr_mode(slot, kind.then)
+        checked::ExprKind.String => return checked::Mode.Copy
+        checked::ExprKind.ArrayLit => {
+            if e.constant_array {
+                return checked::Mode.ReadPlace
+            }
+        }
+        checked::ExprKind.Null => {
+            if origin_argument && e.type.is_optional() {
+                return checked::Mode.ReadPlaceLeaf
+            }
+            return checked::Mode.Copy
+        }
+        checked::ExprKind.OwnItems => return checked::Mode.ItemRun
+        checked::ExprKind.Anon => return checked::Mode.Callback
+        checked::ExprKind.StrSlice,
+        checked::ExprKind.StrBytes,
+        checked::ExprKind.BytesStr,
+        checked::ExprKind.ListSlice,
+        checked::ExprKind.AsSlice,
+        checked::ExprKind.ArraySlice,
+        checked::ExprKind.BorrowedItems => return checked::Mode.ReadView
+        checked::ExprKind.Field, checked::ExprKind.ListIndex, checked::ExprKind.PtrAt => {
+            if !c.engine_is_plain(e.type) {
+                return checked::Mode.ReadView
+            }
+        }
+        checked::ExprKind.BorrowedSlice => return checked::Mode.WriteView
+        checked::ExprKind.StructLit => {
+            if kind.view || kind.borrowed {
+                return checked::Mode.ReadView
+            }
+        }
+        checked::ExprKind.Variant => {
+            if kind.borrowed {
+                return checked::Mode.ReadView
+            }
+        }
+        checked::ExprKind.Dyn => {
+            if kind.borrowed {
+                return checked::Mode.WriteView
+            }
+            return checked::Mode.ReadView
+        }
+        checked::ExprKind.Upcast => {
+            if kind.borrowed {
+                return checked::Mode.WriteView
+            }
+            return checked::Mode.ReadView
+        }
+        checked::ExprKind.Wrap => {
+            return engine_builder_wrapped(try c->engine_builder_expr_mode(slot, kind.operand))
+        }
+        checked::ExprKind.Ok => {
+            if kind.operand != null {
+                return engine_builder_wrapped(try c->engine_builder_expr_mode(slot, kind.operand))
+            }
+        }
+        checked::ExprKind.Try => return try c->engine_builder_expr_mode(slot, kind.operand)
+        checked::ExprKind.ErrorOf => {
+            if !e.intent.take && !c.engine_is_plain(e.type) {
+                return checked::Mode.ReadView
+            }
+        }
+        checked::ExprKind.Payload => {
+            let inner: checked::Mode = try c->engine_builder_expr_mode(slot, kind.operand)
+            if inner == checked::Mode.Value && !e.intent.take && !c.engine_is_plain(e.type) {
+                return checked::Mode.ReadView
+            }
+            return inner
+        }
+        _ => {}
+    }
+    return checked::Mode.Value
 }
 
 // zig: facts.zig:Builder.wrapped
-pub fn (c: mut Engine)->engine_builder_wrapped(_: checked::Mode) checked::Mode!BodyError {
-    return c->unported("zig:facts.zig:Builder.wrapped")
+fn engine_builder_wrapped(inner: checked::Mode) checked::Mode {
+    match inner {
+        checked::Mode.ReadPlace => return checked::Mode.ReadPlaceLeaf
+        checked::Mode.WritePlace => return checked::Mode.WritePlaceLeaf
+        _ => return inner
+    }
 }
 
 // zig: facts.zig:Builder.originalPlace
-pub fn (c: mut Engine)->engine_builder_original_place(_: checked::Expr) checked::Mode!BodyError {
-    return c->unported("zig:facts.zig:Builder.originalPlace")
+pub fn (b: EngineFactBuilder).engine_builder_original_place(e: checked::Expr) checked::Mode {
+    match e.kind {
+        checked::ExprKind.Local => {
+            if b.bindings[usize(e.kind.local)].mode == checked::Mode.WritePlaceLeaf {
+                return checked::Mode.WritePlaceLeaf
+            }
+        }
+        _ => {}
+    }
+    return checked::Mode.WritePlace
 }
 
 // zig: facts.zig:Builder.exprMode
-pub fn (c: mut Engine)->engine_builder_expr_mode(_: checked::ExprId) checked::Mode!BodyError {
-    return c->unported("zig:facts.zig:Builder.exprMode")
+fn (c: mut Engine)->engine_builder_expr_mode(
+    slot: usize,
+    value: checked::ExprId,
+) checked::Mode!BodyError {
+    return try c->engine_builder_expr_mode_for(slot, value, false)
 }
 
 // zig: facts.zig:Builder.exprModeFor
-pub fn (c: mut Engine)->engine_builder_expr_mode_for(
-    _: checked::ExprId,
-    _: bool,
+fn (c: mut Engine)->engine_builder_expr_mode_for(
+    slot: usize,
+    value: checked::ExprId,
+    origin_argument: bool,
 ) checked::Mode!BodyError {
-    return c->unported("zig:facts.zig:Builder.exprModeFor")
+    if host::stack_low() {
+        let turn = EngineTurn.BuilderExprMode{
+            slot: slot,
+            value: value,
+            origin_argument: origin_argument,
+        }
+        let reply: EngineAnswer = try c->engine_fresh_stack(turn)
+        return reply.mode
+    }
+    return try c->engine_builder_expr_mode_for_inner(slot, value, origin_argument)
+}
+
+fn (c: mut Engine)->engine_builder_expr_mode_for_inner(
+    slot: usize,
+    value: checked::ExprId,
+    origin_argument: bool,
+) checked::Mode!BodyError {
+    let e: checked::Expr = c.out.expr(value)
+    let mode: checked::Mode = try c->engine_builder_implicit_mode(slot, e, origin_argument)
+    let intent: ?checked::Mode = c.fact_builders[slot].intents.get(value.index)
+    if (
+        intent != null
+        && (
+            intent == checked::Mode.WriteView
+            || mode == checked::Mode.Value
+            || mode == checked::Mode.Copy
+        )
+    ) {
+        return intent
+    }
+    return mode
 }
 
 // zig: facts.zig:Builder.checkRunField
@@ -581,22 +784,41 @@ pub fn (c: mut Engine)->engine_builder_block(_: usize, _: checked::Run<checked::
 }
 
 // zig: facts.zig:Builder.joinInput
-pub fn (c: mut Engine)->engine_builder_join_input(
-    _: checked::OccId,
-    _: u32,
-    _: checked::OccId,
-    _: EngineFieldTypeFboundaryAdjustmentKey,
-) !BodyError {
-    return c->unported("zig:facts.zig:Builder.joinInput")
+pub fn (b: mut EngineFactBuilder)->engine_builder_join_input(
+    site: checked::OccId,
+    arm: u32,
+    input: checked::OccId,
+    adjustment: checked::Adjustment,
+) {
+    b.boundaries->push(
+        checked::Boundary{
+            ordinal: arm,
+            site: site,
+            role: checked::BoundaryRole.JoinInput,
+            input: input,
+            destination: checked::Destination.Join{ site: site },
+            adjustment: adjustment,
+            ..
+        },
+    )
 }
 
 // zig: facts.zig:Builder.conversion
-pub fn (c: mut Engine)->engine_builder_conversion(
-    _: checked::OccId,
-    _: checked::OccId,
-    _: EngineFieldTypeFboundaryAdjustmentKey,
-) !BodyError {
-    return c->unported("zig:facts.zig:Builder.conversion")
+pub fn (b: mut EngineFactBuilder)->engine_builder_conversion(
+    site: checked::OccId,
+    input: checked::OccId,
+    adjustment: checked::Adjustment,
+) {
+    b.boundaries->push(
+        checked::Boundary{
+            site: site,
+            role: checked::BoundaryRole.Projection,
+            input: input,
+            destination: checked::Destination.Join{ site: site },
+            adjustment: adjustment,
+            ..
+        },
+    )
 }
 
 // zig: facts.zig:Builder.branchBlock
@@ -653,35 +875,100 @@ pub fn (c: mut Engine)->engine_builder_assignment(_: usize, _: checked::Assign) 
 
 // zig: facts.zig:Builder.bind
 pub fn (c: mut Engine)->engine_builder_bind(
-    _: checked::OccId,
-    _: checked::OccId,
-    _: u32,
-    _: checked::ExprId,
-    _: EngineFieldTypeFboundaryRoleKey,
+    slot: usize,
+    site: checked::OccId,
+    input: checked::OccId,
+    local: u32,
+    value: checked::ExprId,
+    role: checked::BoundaryRole,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.bind")
+    var edge = checked::Boundary{
+        site: site,
+        role: role,
+        input: input,
+        destination: checked::Destination.Binding{ binding: checked::BindingId{ index: local } },
+        ..
+    }
+    if c.engine_selects_place(c.rows.locals.rows[usize(local)]) {
+        if try c->engine_builder_owns_value(slot, value) {
+            edge.select = checked::Select.Home
+            edge.adjustment = checked::Adjustment.Take
+        } else {
+            edge.select = checked::Select.Operand
+            edge.adjustment = checked::Adjustment.Pass
+        }
+    }
+    c.fact_builders[slot].boundaries->push(edge)
 }
 
 // zig: facts.zig:Builder.writableResult
-pub fn (c: mut Engine)->engine_builder_writable_result(_: EngineFactBuilderKey) bool!BodyError {
-    return c->unported("zig:facts.zig:Builder.writableResult")
+pub fn (b: EngineFactBuilder).engine_builder_writable_result() bool {
+    match b.signature.result.mode {
+        checked::Mode.WritePlace, checked::Mode.WritePlaceLeaf, checked::Mode.WritePlaceSuccess => {
+            return true
+        }
+        _ => return false
+    }
 }
 
 // zig: facts.zig:Builder.resultAdjustment
 pub fn (c: mut Engine)->engine_builder_result_adjustment(
-    _: checked::ExprId,
-) EngineFieldTypeFboundaryAdjustmentKey!BodyError {
-    return c->unported("zig:facts.zig:Builder.resultAdjustment")
+    slot: usize,
+    value: checked::ExprId,
+) checked::Adjustment!BodyError {
+    let output: checked::OutputIntent
+    if c.fact_builders[slot].signature.result.mode == checked::Mode.Value {
+        output = checked::OutputIntent.ByValue
+    } else {
+        output = c.out.expr(value).intent.output
+    }
+    match output {
+        checked::OutputIntent.Borrow, checked::OutputIntent.BorrowSuccess => {
+            return checked::Adjustment.Borrow
+        }
+        checked::OutputIntent.Forward => return checked::Adjustment.Pass
+        checked::OutputIntent.ByValue => {
+            if try c->engine_builder_owns_value(slot, value) {
+                return checked::Adjustment.Take
+            }
+            return checked::Adjustment.Pass
+        }
+    }
 }
 
 // zig: facts.zig:Builder.staticBorrow
-pub fn (c: mut Engine)->engine_builder_static_borrow(_: checked::ExprId) bool!BodyError {
-    return c->unported("zig:facts.zig:Builder.staticBorrow")
+pub fn (c: Engine).engine_builder_static_borrow(value: checked::ExprId) bool {
+    var operand: checked::ExprId = value
+    for !c.out.expr(operand).constant_array {
+        let kind: checked::ExprKind = c.out.expr(operand).kind
+        match kind {
+            checked::ExprKind.Wrap => operand = kind.operand
+            checked::ExprKind.ListIndex => operand = kind.object
+            checked::ExprKind.Field => operand = kind.object
+            _ => return false
+        }
+    }
+    return true
 }
 
 // zig: facts.zig:Builder.staticArray
-pub fn (c: mut Engine)->engine_builder_static_array(_: checked::ExprId) bool!BodyError {
-    return c->unported("zig:facts.zig:Builder.staticArray")
+pub fn (c: mut Engine)->engine_builder_static_array(
+    slot: usize,
+    value: checked::ExprId,
+) bool!BodyError {
+    let kind: checked::ExprKind = c.out.expr(value).kind
+    match kind {
+        checked::ExprKind.ArrayLit => {
+            for i in 0..<usize(kind.items.count) {
+                let item: checked::ExprId = c.out.item_run(kind.items)[i]
+                if try c->engine_builder_owns_value(slot, item) {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => return false
+    }
 }
 
 // zig: facts.zig:Builder.replace
@@ -700,13 +987,41 @@ fn (b: EngineFactBuilder).engine_builder_drops(id: u32) bool {
 
 // zig: facts.zig:Builder.point
 pub fn (c: mut Engine)->engine_builder_point(
-    _: checked::OccId,
-    _: checked::PointRole,
-    _: u32,
-    _: checked::Run<checked::Action>,
-    _: EnginePath,
+    slot: usize,
+    site: checked::OccId,
+    role: checked::PointRole,
+    ordinal: u32,
+    actions: []checked::Action,
+    stop: ?checked::TailId,
+    after: checked::Range,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.point")
+    let checkpoint = checked::Point{ site: site, role: role, ordinal: ordinal }
+    if c.input.facts_census != null {
+        return c->unported("zig:facts_obligations.zig:Inventory.edge")
+    }
+    let b: EngineFactBuilder = c.fact_builders[slot]
+    if actions.len() == 0 && b.tail == stop {
+        match role {
+            checked::PointRole.ExpressionEnd => return
+            checked::PointRole.ScopeEnd => {
+                match c.out.fact_rows().occurrence_role(b.mark, site) {
+                    checked::Role.Root, checked::Role.Block => return
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let rows: checked::Range = b.engine_builder_append_actions(mut c.out, actions)
+    c.out->fact_rows()->add_point(
+        checked::Cleanup{
+            point: checkpoint,
+            actions: rows,
+            head: b.tail,
+            stop: stop,
+            after: after,
+        },
+    )
 }
 
 // zig: facts.zig:Builder.install
@@ -775,13 +1090,62 @@ fn (b: mut EngineFactBuilder)->engine_builder_keep(
 }
 
 // zig: facts.zig:Builder.keepExpressionOwner
-pub fn (c: mut Engine)->engine_builder_keep_expression_owner(_: checked::Target) !BodyError {
-    return c->unported("zig:facts.zig:Builder.keepExpressionOwner")
+pub fn (b: mut EngineFactBuilder)->engine_builder_keep_expression_owner(
+    out: mut checked::Bodies,
+    target: checked::Target,
+) {
+    b->engine_builder_keep_actions(
+        mut out,
+        [
+            checked::Action{
+                target: target,
+                kind: checked::ActionKind.Drop,
+                guard: checked::Guard.Live,
+            },
+            checked::Action{ target: target, kind: checked::ActionKind.ClearLive, .. },
+        ],
+    )
+    let tail: ?checked::TailId = b.tail
+    if tail == null {
+        panic("missing expression cleanup")
+    }
+    b.expression_tails->add(tail.index)
 }
 
 // zig: facts.zig:Builder.keepOnlyExpressionTails
-pub fn (c: mut Engine)->engine_builder_keep_only_expression_tails(_: EnginePath) !BodyError {
-    return c->unported("zig:facts.zig:Builder.keepOnlyExpressionTails")
+pub fn (c: mut Engine)->engine_builder_keep_only_expression_tails(
+    slot: usize,
+    before: ?checked::TailId,
+) !BodyError {
+    if c.input.facts_census != null {
+        return c->unported("zig:facts_obligations.zig:Inventory.commit")
+    }
+    let b: mut EngineFactBuilder = mut c.fact_builders[slot]
+    var cursor: ?checked::TailId = b.tail
+    for cursor != before && cursor != null && b.expression_tails.contains(cursor.index) {
+        cursor = c.out.fact_rows().open_tail(b.mark, cursor).parent
+    }
+    if cursor == before {
+        return
+    }
+    var kept = List<checked::Range>.new()
+    cursor = b.tail
+    for cursor != before {
+        if cursor == null {
+            panic("expression lost its enclosing cleanup path")
+        }
+        let entry: checked::Tail = c.out.fact_rows().open_tail(b.mark, cursor)
+        if b.expression_tails.contains(cursor.index) {
+            kept->push(entry.actions)
+        }
+        cursor = entry.parent
+    }
+    b.tail = before
+    for let actions = kept->pop() {
+        let tail: checked::TailId = c.out->fact_rows()->add_tail(b.mark, b.tail, actions)
+        b.tail = tail
+        b.expression_tails->add(tail.index)
+    }
 }
 
 // zig: facts.zig:Builder.beginStorage
@@ -816,13 +1180,18 @@ fn (b: mut EngineFactBuilder)->engine_builder_begin_storage(
 fn (c: mut Engine)->engine_builder_own(b: mut EngineFactBuilder, local: u32) !BodyError {
     let run: bool = b.bindings[usize(local)].mode == checked::Mode.ItemRun
     let root = checked::Target.Binding{ binding: checked::BindingId{ index: local } }
-    try c->engine_builder_acquire_duty(EngineOdutyKey{ target: root, run: run, conditional: true })
+    let resource: EngineDutyResource
     let kind: checked::ActionKind
     if run {
+        resource = EngineDutyResource.Run
         kind = checked::ActionKind.DropRemainder
     } else {
+        resource = EngineDutyResource.Value
         kind = checked::ActionKind.Drop
     }
+    try c->engine_builder_acquire_duty(
+        EngineOdutyKey{ target: root, resource: resource, conditional: true },
+    )
     b->engine_builder_keep(
         mut c.out,
         checked::Action{ target: root, kind: kind, guard: checked::Guard.Live },
@@ -830,13 +1199,25 @@ fn (c: mut Engine)->engine_builder_own(b: mut EngineFactBuilder, local: u32) !Bo
 }
 
 // zig: facts.zig:Builder.taskArgumentAction
-pub fn (c: mut Engine)->engine_builder_task_argument_action(
-    _: checked::OccId,
-    _: u32,
-    _: checked::PointRole,
-    _: checked::Action,
-) !BodyError {
-    return c->unported("zig:facts.zig:Builder.taskArgumentAction")
+pub fn (b: EngineFactBuilder).engine_builder_task_argument_action(
+    out: mut checked::Bodies,
+    site: checked::OccId,
+    ordinal: u32,
+    role: checked::PointRole,
+    action: checked::Action,
+) {
+    let actions: checked::Range = b.engine_builder_append_actions(mut out, [action])
+    let point: checked::Point = engine_argument_point(site, role, ordinal)
+    out->fact_rows()->add_point(checked::Cleanup{ point: point, actions: actions, .. })
+}
+
+// zig: checked.zig:facts.TaskRecord.argumentPoint
+fn engine_argument_point(
+    site: checked::OccId,
+    role: checked::PointRole,
+    ordinal: u32,
+) checked::Point {
+    return checked::Point{ site: site, role: role, ordinal: ordinal + 1 }
 }
 
 // zig: facts.zig:Builder.withoutPending
@@ -849,11 +1230,13 @@ pub fn (c: mut Engine)->engine_builder_without_pending(
 }
 
 // zig: facts.zig:Builder.hasTemporaryHome
-pub fn (c: mut Engine)->engine_builder_has_temporary_home(
-    _: EngineFactBuilderKey,
-    _: checked::OccId,
-) bool!BodyError {
-    return c->unported("zig:facts.zig:Builder.hasTemporaryHome")
+pub fn (b: EngineFactBuilder).engine_builder_has_temporary_home(site: checked::OccId) bool {
+    for home in b.temporary_homes {
+        if home.site == site.index {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: facts.zig:Builder.spawnRecord
@@ -866,22 +1249,107 @@ pub fn (c: mut Engine)->engine_builder_spawn_record(
 }
 
 // zig: facts.zig:Builder.iterator
-pub fn (c: mut Engine)->engine_builder_iterator(_: checked::OccId, _: checked::Iterate) !BodyError {
-    return c->unported("zig:facts.zig:Builder.iterator")
+pub fn (c: mut Engine)->engine_builder_iterator(
+    slot: usize,
+    id: checked::OccId,
+    loop: checked::Iterate,
+) {
+    let start = u32(c.fact_builders[slot].captures.len())
+    for i in 0..<usize(loop.captures.count) {
+        let entry: checked::IterCapture = c.out.iter_capture_run(loop.captures)[i]
+        c->engine_builder_add_capture(slot, entry.local, checked::CaptureRole.Iterator, entry.uses)
+    }
+    let entries: checked::Range = engine_span(start, u32(c.fact_builders[slot].captures.len()))
+    c.out->fact_rows()->push_capture_site(checked::CaptureSite{ site: id, entries: entries })
 }
 
 // zig: facts.zig:Builder.lexical
-pub fn (c: mut Engine)->engine_builder_lexical(_: checked::OccId, _: checked::Anon) !BodyError {
-    return c->unported("zig:facts.zig:Builder.lexical")
+pub fn (c: mut Engine)->engine_builder_lexical(
+    slot: usize,
+    id: checked::OccId,
+    anon: checked::Anon,
+) {
+    let start = u32(c.fact_builders[slot].captures.len())
+    for i in 0..<usize(anon.captures.count) {
+        let local: u32 = c.out.anon_capture_run(anon.captures)[i].local
+        let role = checked::CaptureRole.Lexical{ binding: checked::BindingId{ index: local } }
+        c->engine_builder_add_capture(slot, local, role, checked::Uses{ read: true, .. })
+    }
+    let entries: checked::Range = engine_span(start, u32(c.fact_builders[slot].captures.len()))
+    c.out->fact_rows()->push_capture_site(checked::CaptureSite{ site: id, entries: entries })
 }
 
 // zig: facts.zig:Builder.addCapture
-pub fn (c: mut Engine)->engine_builder_add_capture(
-    _: u32,
-    _: EngineFieldTypeFcaptureRoleKey,
-    _: checked::Uses,
-) !BodyError {
-    return c->unported("zig:facts.zig:Builder.addCapture")
+fn (c: mut Engine)->engine_builder_add_capture(
+    slot: usize,
+    local: u32,
+    role: checked::CaptureRole,
+    uses: checked::Uses,
+) {
+    let l: EngineLocal = c.rows.locals.rows[usize(local)]
+    let mode: checked::Mode
+    if c.engine_selects_place(l) {
+        mode = checked::Mode.ReadView
+    } else {
+        mode = c.fact_builders[slot].bindings[usize(local)].mode
+    }
+    var action: checked::CaptureAction = checked::CaptureAction.Forward
+    match mode {
+        checked::Mode.Callback, checked::Mode.GroupHandle => {
+            action = checked::CaptureAction.Snapshot
+        }
+        checked::Mode.ReadView,
+        checked::Mode.WriteView,
+        checked::Mode.ReadPlace,
+        checked::Mode.WritePlace,
+        checked::Mode.ReadPlaceLeaf,
+        checked::Mode.WritePlaceLeaf,
+        checked::Mode.WritePlaceSuccess => {}
+        checked::Mode.ItemRun => action = checked::CaptureAction.ShareCell
+        checked::Mode.Value, checked::Mode.Copy => {
+            match role {
+                checked::CaptureRole.Iterator => {
+                    if (
+                        l.mutable
+                        || l.once
+                        || uses.write
+                        || uses.move
+                        || uses.borrow
+                        || (!l.caller_param() && c.fact_builders[slot].engine_builder_drops(local))
+                        || l.param == ParamMode.Own
+                    ) {
+                        action = checked::CaptureAction.ShareCell
+                    }
+                }
+                _ => {}
+            }
+            if action != checked::CaptureAction.ShareCell && c.engine_is_plain(l.type) {
+                action = checked::CaptureAction.Snapshot
+            }
+        }
+    }
+    var entry = checked::Capture{
+        source: checked::CaptureSource.Binding{ binding: checked::BindingId{ index: local } },
+        role: role,
+        type: checked::ValueType{ source: l.type, mode: mode },
+        action: action,
+        uses: uses,
+        ..
+    }
+    if action == checked::CaptureAction.ShareCell {
+        if uses.write || uses.move {
+            entry.type.mode = checked::Mode.WritePlace
+        } else {
+            entry.type.mode = checked::Mode.ReadPlace
+        }
+    }
+    if (
+        action == checked::CaptureAction.Forward
+        && (mode == checked::Mode.Value || mode == checked::Mode.Copy)
+    ) {
+        entry.type.mode = checked::Mode.ReadView
+    }
+    c.fact_builders[slot].captures->push(entry)
 }
 
 // zig: facts.zig:rawRunWriteViolation
@@ -936,21 +1404,6 @@ struct EngineFieldTypeCexprKindInterpKey {
     index: u32,
 }
 
-// @FieldType(F.Boundary, "adjustment")
-struct EngineFieldTypeFboundaryAdjustmentKey {
-    index: u32,
-}
-
-// @FieldType(F.Boundary, "role")
-struct EngineFieldTypeFboundaryRoleKey {
-    index: u32,
-}
-
-// @FieldType(F.Capture, "role")
-struct EngineFieldTypeFcaptureRoleKey {
-    index: u32,
-}
-
 // @FieldType(F.Projection, "base")
 struct EngineFieldTypeFprojectionBaseKey {
     index: u32,
@@ -976,11 +1429,18 @@ struct EngineNoreturnKey {
     index: u32,
 }
 
+enum EngineDutyResource {
+    Value,
+    Run,
+    Allocation,
+    Group,
+}
+
 // O.Duty
 struct EngineOdutyKey {
     target: checked::Target,
-    run: bool,
-    conditional: bool,
+    resource: EngineDutyResource,
+    conditional: bool = false,
 }
 
 // Pending

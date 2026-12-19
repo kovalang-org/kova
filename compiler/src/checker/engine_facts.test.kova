@@ -93,3 +93,118 @@ test "selection changes the occurrence mode without losing the binding's drop" {
     testing::expect(c.engine_binding_drops(local.type, mode))
     testing::expect(!c.engine_binding_drops(local.type, checked::Mode.ReadView))
 }
+
+fn test_fact_builder(mark: checked::FactMark) EngineFactBuilder {
+    return EngineFactBuilder{
+        mark: mark,
+        signature: checked::Signature{
+            formals: checked::Range{ .. },
+            result: checked::ValueType{ source: checked::VOID, .. },
+            ..
+        },
+        anons: checked::Run<checked::Anon>{ .. },
+        ..
+    }
+}
+
+test "committing operands keeps borrowed owners and reuses an unchanged path" {
+    var c: Engine = trial_engine()
+    let mark: checked::FactMark = c.out.fact_rows().mark()
+    var b: EngineFactBuilder = test_fact_builder(mark)
+    let target = checked::Target.Temporary{ site: checked::OccId{ index: 1 } }
+    b->engine_builder_keep_expression_owner(mut c.out, target)
+    b->engine_builder_keep(
+        mut c.out,
+        checked::Action{ target: target, kind: checked::ActionKind.Drop, .. },
+    )
+    b->engine_builder_keep_expression_owner(
+        mut c.out,
+        checked::Target.Temporary{ site: checked::OccId{ index: 2 } },
+    )
+    c.fact_builders->push(own b)
+    try c->engine_builder_keep_only_expression_tails(0, null)
+    let top: ?checked::TailId = c.fact_builders[0].tail
+    if top == null {
+        panic("lost borrowed operands")
+    }
+    let link: checked::Tail = c.out.fact_rows().open_tail(mark, top)
+    testing::expect(link.actions.start == 3 && link.actions.len == 2)
+    let parent: ?checked::TailId = link.parent
+    if parent == null {
+        panic("lost first borrow")
+    }
+    let first: checked::Tail = c.out.fact_rows().open_tail(mark, parent)
+    testing::expect(first.actions.start == 0 && first.parent == null)
+    let before: checked::FactMark = c.out.fact_rows().mark()
+    try c->engine_builder_keep_only_expression_tails(0, null)
+    testing::expect(c.out.fact_rows().mark() == before && c.fact_builders[0].tail == top)
+}
+
+test "ownership and mode walks carry the same occurrence intent across deep wrappers" {
+    var c: Engine = trial_engine()
+    c.fact_builders->push(test_fact_builder(c.out.fact_rows().mark()))
+    let base: checked::ExprId = c->engine_new(checked::STRING, checked::ExprKind.Moved{ local: 0 })
+    var value: checked::ExprId = base
+    for _ in 0..<1500 {
+        value = c->engine_new(checked::STRING.optional(), checked::ExprKind.Wrap{ operand: value })
+    }
+    testing::expect(try c->engine_builder_owns_value(0, value))
+    testing::expect((try c->engine_builder_expr_mode(0, value)) == checked::Mode.Value)
+    c.fact_builders[0].intents->put(base.index, checked::Mode.ReadView)
+    testing::expect(!(try c->engine_builder_owns_value(0, value)))
+    testing::expect((try c->engine_builder_expr_mode(0, value)) == checked::Mode.ReadView)
+    let absent: checked::ExprId = c->engine_new(checked::STRING.optional(), checked::ExprKind.Null)
+    testing::expect(
+        (try c->engine_builder_expr_mode_for(0, absent, true)) == checked::Mode.ReadPlaceLeaf,
+    )
+    testing::expect((try c->engine_builder_expr_mode(0, absent)) == checked::Mode.Copy)
+    c.fact_builders[0].intents->put(absent.index, checked::Mode.WriteView)
+    testing::expect(
+        (try c->engine_builder_expr_mode_for(0, absent, true)) == checked::Mode.WriteView,
+    )
+}
+
+test "a mutable plain binding shares its cell only in iterator captures" {
+    var c: Engine = trial_engine()
+    try c->engine_append_local(
+        EngineLocal{
+            local: c.out.next_local(),
+            name: null,
+            type: checked::BOOL,
+            start: 0,
+            line: 1,
+            mutable: true,
+            ..
+        },
+    )
+    var b: EngineFactBuilder = test_fact_builder(c.out.fact_rows().mark())
+    b.bindings->push(
+        EngineFactBinding{
+            place: checked::PlaceId{ index: 0 },
+            mode: checked::Mode.Value,
+            drops: false,
+        },
+    )
+    c.fact_builders->push(own b)
+    let lexical = checked::CaptureRole.Lexical{ binding: checked::BindingId{ index: 0 } }
+    c->engine_builder_add_capture(0, 0, lexical, checked::Uses{ read: true, .. })
+    c->engine_builder_add_capture(
+        0,
+        0,
+        checked::CaptureRole.Iterator,
+        checked::Uses{ read: true, .. },
+    )
+    c->engine_builder_add_capture(
+        0,
+        0,
+        checked::CaptureRole.Iterator,
+        checked::Uses{ move: true, .. },
+    )
+    let captures: []checked::Capture = c.fact_builders[0].captures
+    testing::expect(captures[0].action == checked::CaptureAction.Snapshot)
+    testing::expect(
+        captures[1].action == checked::CaptureAction.ShareCell
+        && captures[1].type.mode == checked::Mode.ReadPlace,
+    )
+    testing::expect(captures[2].type.mode == checked::Mode.WritePlace)
+}
