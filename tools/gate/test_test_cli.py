@@ -261,25 +261,37 @@ class Fast(unittest.TestCase):
     def test_command_ratchet_uses_the_compiler_build_without_a_second_install(self):
         diff = Diff(('compiler/src/checker/array_lengths.kova',))
         with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE=''):
-            for only in (None, 'command-ratchet'):
-                planned, _ = steps(diff, only=only, command_count=1)
-                self.assertNotIn('build', planned)
-                self.assertIn('cases-runner', planned['release-build'].argv)
-                ratchet = planned['command-ratchet']
-                self.assertEqual(ratchet.after, ('compiler-build',))
-                self.assertIn(str(t.COMPILER_SCRATCH / 'compiler-out/kova'), ratchet.argv)
-                self.assertIn('--no-crash', ratchet.argv)
-                self.assertEqual(ratchet.env['KOVA_SELFHOST_STD_PREFIX'],
-                                 str(t.RELEASE_PREFIX / 'bin/kova-runtime/std-prefix.image'))
-            planned, _ = steps(diff, command_count=1, development=True)
+            planned, _ = steps(diff, only='command-ratchet')
+            self.assertNotIn('build', planned)
+            self.assertIn('cases-runner', planned['release-build'].argv)
+            ratchet = planned['command-ratchet']
+            self.assertEqual(ratchet.after, ('compiler-build',))
+            self.assertIn(str(t.COMPILER_SCRATCH / 'compiler-out/kova'), ratchet.argv)
+            self.assertIn('--no-crash', ratchet.argv)
+            self.assertEqual(ratchet.env['KOVA_SELFHOST_STD_PREFIX'],
+                             str(t.RELEASE_PREFIX / 'bin/kova-runtime/std-prefix.image'))
+            planned, _ = steps(diff, only='command-ratchet', development=True)
             self.assertEqual(planned['command-ratchet'].env['KOVA_SELFHOST_STD_PREFIX'],
                              '<scratch>/bootstrap/dev/bin/kova-runtime/std-prefix.image')
         with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE='/other/kova'):
-            planned, _ = steps(diff, only='command-ratchet', command_count=1)
+            planned, _ = steps(diff, only='command-ratchet')
             self.assertEqual(set(planned), {'build', 'command-ratchet'})
             self.assertIn('cases-runner', planned['build'].argv)
             self.assertEqual(planned['command-ratchet'].after, ('build',))
-        self.assertEqual(set(steps(diff, only='command-ratchet')[0]), {'command-ratchet'})
+        with patch.object(t, 'command_ratchet', return_value=set()), self.assertRaisesRegex(ValueError, 'empty'):
+            steps(diff, only='command-ratchet')
+
+    def test_checker_keeps_focused_tests_and_routed_cases(self):
+        path = 'compiler/src/checker/engine_moves.kova'
+        planned, _ = steps(Diff((path, 'tests/cases/programs/hello/src/main.kova')), development=True)
+        self.assertNotIn('command-ratchet', planned)
+        self.assertEqual(planned['compiler-tests'].argv[8:], ['src/checker'])
+        self.assertIn('cases', planned)
+        self.assertIn('check', planned)
+        for shared in ('compiler/c.h', 'compiler/kova.toml'):
+            tests = steps(Diff((path, shared)), development=True)[0]['compiler-tests']
+            self.assertEqual(tests.argv[-2], 'test')
+        self.assertNotIn('compiler-tests', steps(Diff(('compiler/tests/body_slice/src/main.kova',)))[0])
 
     def test_a_mir_change_runs_the_package_and_core_checks(self):
         # A MIR edit reaches some receipt drivers, but not all of them.
@@ -373,7 +385,7 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('release-build', planned)
                 self.assertIn(t.VERIFY, planned['build'].argv)
                 self.assertEqual(planned['compiler-build'].after, ('build',))
-                self.assertEqual(planned['compiler-tests'].argv[3], str(t.ROOT / 'zig-out/bin/kova'))
+                self.assertEqual(planned['compiler-tests'].argv[6], str(t.ROOT / 'zig-out/bin/kova'))
 
     def test_mirror_copies_the_tree_and_keeps_its_outputs(self):
         with TemporaryDirectory() as tmp:
@@ -1445,7 +1457,8 @@ class FastCheckout(unittest.TestCase):
     def bootstrap(self, root, out, source, **options):
         self.assertEqual(root, self.root)
         self.dev = self.write(out / 'dev/bin/kova',
-                              f'#!/bin/sh\necho "$0 $1" >> "{root}/zig-out/ran"\n')
+                              f'#!/bin/sh\necho "$0 $1" >> "{root}/zig-out/ran"\n'
+                              'if [ "$1 $2" = "test --list" ]; then echo "src/checker/a.test.kova: example"; fi\n')
         self.dev.chmod(0o755)
         self.write(out / 'compiler.txt', source)
         self.write(out / 'builder.txt', 'builder: seed')
@@ -1506,12 +1519,6 @@ class FastSelection(FastCheckout):
             self.assertIn(f'{self.dev} doc', calls)
         if not development:
             self.assertFalse(calls)
-        if 'command-ratchet' in planned:
-            ratchet = self.commands['command-ratchet']
-            self.assertEqual(ratchet[3:7], [str(self.release / 'bin/kova'), str(self.dev),
-                                           '--runner', str(self.release / 'bin/cases')])
-            self.assertIn('--no-crash', ratchet)
-            self.assertIn(str(self.release / 'bin/kova'), self.commands['compiler-receipts'])
         return dry
 
     def test_doc_tools_cases_std_and_runtime(self):
@@ -1534,9 +1541,25 @@ class FastSelection(FastCheckout):
                 if path == 'guide.md':
                     self.git('restore', path)
 
+    def test_explicit_broad_checks_even_without_a_compiler_edit(self):
+        self.write('guide.md')
+        self.fast('--only', 'command-ratchet')
+        ratchet = self.commands['command-ratchet']
+        self.assertEqual(ratchet[3:7], [str(self.release / 'bin/kova'), str(self.dev),
+                                        '--runner', str(self.release / 'bin/cases')])
+        self.assertIn('--no-crash', ratchet)
+        self.commands.clear()
+        self.fast('--only', 'compiler-tests', '--no-cache')
+        self.assertEqual(self.commands['compiler-tests'],
+                         [str(self.dev), 'test', '--no-cache', str(self.package / 'compiler')])
+        self.commands.clear()
+        self.fast('--only', 'compiler-receipts')
+        self.assertIn(str(self.release / 'bin/kova'), self.commands['compiler-receipts'])
+        self.assertEqual(self.commands['compiler-receipts'][-1], '--fit-memory')
+
     def test_compiler_and_mixed_edits(self):
         self.enterContext(patch.dict('os.environ', KOVA_TOOL_LINKER_DIR='/test/linker'))
-        package = {'compiler-build', 'compiler-tests', 'release-build', 'compiler-receipts', 'command-ratchet'}
+        package = {'compiler-build', 'compiler-tests', 'release-build', 'compiler-receipts'}
         for path, extra, dev in (
             ('checker/engine_moves.kova', [], []), ('parser/new.kova', ['selfhost'], []),
             ('mir/allocate.kova', ['build', 'core'], ['core']), ('target/target.kova', [], []),
@@ -1562,7 +1585,7 @@ class FastSelection(FastCheckout):
         self.write('tests/cases/programs/example/main.kova')
         dry = self.check_run(package | {'build', 'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost'},
                              ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64'])
-        self.assertEqual(self.commands['compiler-tests'][:2], [str(self.dev), 'test'])
+        self.assertEqual(self.commands['compiler-tests'][-3:], ['src', 'src/parser', '--no-cache'])
         self.assertIn('package initialization', dry)
         self.assertIn('Git dependencies', dry)
         self.assertIn('=example', dry)

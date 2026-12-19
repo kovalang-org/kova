@@ -69,14 +69,14 @@ def manifest(package):
     return tomllib.loads((package / 'kova.toml').read_text(encoding='utf-8'))
 
 
-def package_modules(package, *, tests=False):
+def package_modules(package):
     spec = manifest(package)
     name = spec['name']
     if not re.fullmatch(NAME, name) or spec.get('deps'):
         raise Uncertain('expected a compiler package with no package dependencies')
     graph = {}
     for file in sources(package / 'src'):
-        if tests or not file.name.endswith('.test.kova'):
+        if not file.name.endswith('.test.kova'):
             key = module(name, file.parent.relative_to(package / 'src').parts)
             graph.setdefault(key, set()).update(imports(file))
     return name, graph
@@ -90,29 +90,18 @@ def changed_module(package, name, path):
     return module(name, parts[1:-1])
 
 
-def test_modules(root, paths):
-    """Affected package or command directories, or None for a package-wide run."""
-    try:
-        package = root / 'compiler'
-        name, graph = package_modules(package, tests=True)
-        if (cmd := package / 'cmd').exists():
-            for file in sources(cmd):
-                relative = file.relative_to(package)
-                if len(relative.parts) != 3:
-                    raise Uncertain(f'not a command source: {relative}')
-                graph.setdefault(relative.parent.as_posix(), set()).update(imports(file))
-        changed = set()
-        for path in paths:
+def test_modules(paths):
+    """Edited modules, or None for inputs shared by the whole package."""
+    modules = set()
+    for path in paths:
+        if path in ('compiler/kova.toml', 'compiler/c.h'):
+            return None
+        if path.startswith(('compiler/src/', 'compiler/cmd/')):
             relative = Path(path).relative_to('compiler')
-            if (len(relative.parts) == 3 and relative.parts[0] == 'cmd' and relative.name.endswith('.kova')
-                    and (package / relative).is_file()):
-                changed.add(relative.parent.as_posix())
-            else:
-                changed.add(changed_module(package, name, relative))
-        return sorted(key if key.startswith('cmd/') else '/'.join(('src', *key.split('::')[1:]))
-                      for key in users(graph, changed))
-    except (KeyError, OSError, TypeError, ValueError):
-        return None
+            if 'testdata' in relative.parts:
+                relative = Path(*relative.parts[:relative.parts.index('testdata') + 1])
+            modules.add(relative.parent.as_posix())
+    return sorted(modules)
 
 
 def test_targets(files, modules):
@@ -124,19 +113,22 @@ def test_targets(files, modules):
 
 def run_tests(kova, package, modules, cold):
     command = [kova, 'test', *(['--no-cache'] if cold else [])]
-    listing = subprocess.run([kova, 'test', '--list', package], capture_output=True, text=True)
+    listing = subprocess.run([kova, 'test', '--list', package], stdout=subprocess.PIPE, text=True)
     if listing.returncode:
-        return subprocess.call([*command, package])
+        return listing.returncode
     files = set()
     for line in listing.stdout.splitlines():
         path, sep, _ = line.partition(': ')
         if not sep or not path.endswith('.test.kova'):
-            return subprocess.call([*command, package])
+            raise ValueError(f'unrecognized test listing: {line!r}')
         files.add(Path(path))
-    targets = test_targets(files, set(map(Path, modules)))
-    # A catalog without any selected tests does not establish that the affected
-    # modules' test files are valid. Let the package-wide check decide.
-    for target in targets or [Path('.')]:
+    if not files:
+        raise ValueError('empty compiler test listing')
+    edited = set(map(Path, modules))
+    # A new, moved or deleted module may have no tests of its own.
+    if edited - {file.parent for file in files}:
+        return subprocess.call([*command, package])
+    for target in test_targets(files, edited):
         if rc := subprocess.call([*command, package / target]):
             return rc
     return 0
@@ -197,7 +189,7 @@ def receipt_selection(root, paths):
 
 
 def command_ratchet(root):
-    """Read the case/command/fixture/occurrence keys that must stay equal in fast."""
+    """Read the case/command/fixture/occurrence keys that must stay equal in the command comparison."""
     path = root / 'tools/selfhost/cases-ratchet.tsv'
     entries = set()
     for line in path.read_text(encoding='utf-8').splitlines():

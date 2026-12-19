@@ -2,6 +2,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import routing
 
@@ -27,14 +28,33 @@ class Selection(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def test_transitive_users_across_hosts_and_test_only_imports(self):
+    def test_only_edited_modules_but_transitive_drivers_across_hosts(self):
         changed = ['compiler/src/input/linux.kova']
-        self.assertEqual(routing.test_modules(self.root, changed), ['cmd/tool', 'src/input', 'src/other', 'src/shared'])
+        self.assertEqual(routing.test_modules(changed), ['src/input'])
         self.assertEqual(routing.receipt_selection(self.root, changed), (['generated', 'shared'], ['other']))
 
-    def test_deletion_rename_mixed_or_unknown_inputs_widen_both_selections(self):
+    def test_missing_modules_widen_even_in_mixed_edits(self):
+        package = self.root / 'compiler'
+        with patch('routing.subprocess.run') as listing, patch('routing.subprocess.call', return_value=0) as run:
+            listing.return_value.returncode = 0
+            listing.return_value.stdout = 'src/shared/a.test.kova: example\n'
+            for modules in (['src/new'], ['src/input'], ['src/old', 'src/shared']):
+                with self.subTest(modules=modules):
+                    self.assertEqual(routing.run_tests('kova', package, modules, False), 0)
+                    run.assert_called_once_with(['kova', 'test', package])
+                    run.reset_mock()
+            self.assertEqual(routing.run_tests('kova', package, ['src/shared'], True), 0)
+            run.assert_called_once_with(['kova', 'test', '--no-cache', package / 'src/shared'])
+            for text in ('', 'not a listing'):
+                listing.return_value.stdout = text
+                with self.assertRaises(ValueError):
+                    routing.run_tests('kova', package, ['src/shared'], False)
+            listing.return_value.returncode = 1
+            self.assertEqual(routing.run_tests('kova', package, ['src/shared'], False), 1)
+            self.assertEqual(run.call_count, 1)
+
+    def test_deletion_rename_mixed_or_unknown_inputs_widen_receipt_selection(self):
         for extra in ('compiler/src/old/name.kova', 'compiler/src/generated.inc', 'tools/helper.py'):
             with self.subTest(extra=extra):
                 changed = ['compiler/src/input/linux.kova', extra]
-                self.assertIsNone(routing.test_modules(self.root, changed))
                 self.assertIsNone(routing.receipt_selection(self.root, changed))

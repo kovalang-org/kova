@@ -58,12 +58,12 @@ class ReceiptRouting(unittest.TestCase):
         self.write('src/middle/a.kova', 'import unsupported/path\n')
         self.assertIsNone(self.select('compiler/src/lower/lower.kova'))
 
-    def test_tests_reach_imports_of_test_files_and_commands(self):
-        self.write('src/lower/lower.test.kova', 'import compiler::middle\n')
-        self.write('cmd/tool/main.kova', 'import compiler::lower\n')
-        affected = routing.test_modules(self.root, ['compiler/src/nested/checker/check.linux.kova'])
-        self.assertEqual(affected, ['cmd/tool', 'src', 'src/lower', 'src/middle', 'src/nested/checker'])
-        self.assertIsNone(routing.test_modules(self.root, ['compiler/c.h']))
+    def test_module_selection_includes_deleted_sources_and_commands_not_other_packages(self):
+        paths = ['compiler/src/nested/checker/check.linux.kova', 'compiler/src/nested/checker/a.test.kova',
+                 'compiler/src/deleted.kova', 'compiler/cmd/tool/main.kova', 'tests/cases/a/main.kova',
+                 'compiler/tests/lower/src/main.kova', 'compiler/src/host/host.c',
+                 'compiler/src/lower/testdata/example.kova']
+        self.assertEqual(routing.test_modules(paths), ['cmd/tool', 'src', 'src/host', 'src/lower', 'src/nested/checker'])
 
     def test_test_targets_do_not_include_unaffected_descendants(self):
         files = set(map(Path, ['src/root.test.kova', 'src/a/own.test.kova', 'src/a/sub/child.test.kova',
