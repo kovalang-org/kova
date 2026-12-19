@@ -1,5 +1,6 @@
 //! Recursive body checking. The stores move in for the walk, not their contents.
 import kova_selfhost::target
+import kova_selfhost::host
 import kova_selfhost::parser
 import std::mem
 import kova_selfhost::ast
@@ -509,13 +510,40 @@ pub fn (_: Engine).engine_is_run(d: EngineLocal) bool {
 }
 
 // zig: checker.zig:loopNamesOf
-pub fn (c: mut Engine)->engine_loop_names_of(_: EngineLocal) String!BodyError {
-    return c->unported("zig:checker.zig:loopNamesOf")
+pub fn (c: Engine).engine_loop_names_of(d: EngineLocal) String {
+    let other: ?checked::Text = d.other
+    if other != null {
+        return "${String.over(c.out.text(other))}, ${c.engine_local_name(d)}"
+    }
+    return c.engine_local_name(d)
 }
 
 // zig: checker.zig:keptForTask
-pub fn (c: mut Engine)->engine_kept_for_task(_: checked::ExprId, _: u32) bool!BodyError {
-    return c->unported("zig:checker.zig:keptForTask")
+pub fn (c: mut Engine)->engine_kept_for_task(x: checked::ExprId, gi: u32) bool!BodyError {
+    if host::stack_low() {
+        let turn = EngineTurn.KeptForTask{ x: x, gi: gi }
+        let answer: EngineAnswer = try c->engine_fresh_stack(turn)
+        return answer.yes
+    }
+    let k: checked::ExprKind = c.out.expr(x).kind
+    match k {
+        checked::ExprKind.Local => {
+            if k.local <= gi {
+                return true
+            }
+            let d: EngineLocal = c.rows.locals.rows[usize(k.local)]
+            return c.engine_writable(d) || c.engine_mut_by_ref(d) || c.engine_read_in_place(d)
+        }
+        checked::ExprKind.Field => return try c->engine_kept_for_task(k.object, gi)
+        checked::ExprKind.ListIndex => {
+            match k.at.of {
+                checked::IndexOf.Array => return try c->engine_kept_for_task(k.object, gi)
+                _ => return true
+            }
+        }
+        checked::ExprKind.Payload => return try c->engine_kept_for_task(k.operand, gi)
+        _ => return false
+    }
 }
 
 // Child bodies can interrupt the reserved local suffix. Their runs and
@@ -651,7 +679,7 @@ pub fn (c: mut Engine)->engine_warn_unused() !BodyError {
                 } else {
                     kind = "item"
                 }
-                let names: String = try c->engine_loop_names_of(l)
+                let names: String = c.engine_loop_names_of(l)
                 let item: String = String.over(c.out.text(l.item ?? checked::EMPTY_TEXT))
                 let fix = "write `for ${names} in ${item} {`, whose ${kind}s are read-only"
                 c->engine_warn(
@@ -1006,8 +1034,8 @@ pub fn (c: mut Engine)->engine_warn_unused_own(i: u32) !BodyError {
 }
 
 // zig: checker.zig:model
-pub fn (c: mut Engine)->engine_model() target::CdataModel!BodyError {
-    return c->unported("zig:checker.zig:model")
+pub fn (c: Engine).engine_model() target::CdataModel {
+    return c.input.types.build_for.c_data_model()
 }
 
 // zig: checker.zig:tn
@@ -1091,8 +1119,11 @@ pub fn engine_typed(name: String, t: checked::Type, written: String) String {
 }
 
 // zig: checker.zig:mutValue
-pub fn (c: mut Engine)->engine_mut_value(_: String, _: String, _: checked::Type) String!BodyError {
-    return c->unported("zig:checker.zig:mutValue")
+pub fn (c: Engine).engine_mut_value(short: String, name: String, t: checked::Type) String {
+    if t == checked::ERR {
+        return "declare `${short}` on a `mut` value, with `mut` before the type of `${name}` and `->` before `${short}`"
+    }
+    return "declare `${short}` on a `mut` value, `fn (${name}: mut ${c.engine_tn(t)})->${short}(…)`"
 }
 
 // zig: checker.zig:print
@@ -1124,10 +1155,6 @@ pub fn (c: Engine).engine_c_call_note() String {
         return "; add a `#c(…)` mark on the line above the declaration, `#c(thread_bound)` if unsure"
     }
     return ""
-}
-
-pub fn (c: mut Engine)->engine_c_call_fix_note() String!BodyError {
-    return c->unported("zig:checker.zig:cCallFixNote")
 }
 
 // zig: checker.zig:requireCMark
@@ -1231,10 +1258,6 @@ pub fn (c: mut Engine)->engine_text(e: ast::ExprRef) String!BodyError {
 // zig: checker.zig:boundText
 pub fn (c: Engine).engine_bound_spelling(e: ast::ExprRef) String {
     return parser::range_bound_text(c.src.text, e, c.file.arena)
-}
-
-pub fn (c: mut Engine)->engine_bound_text(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:checker.zig:boundText")
 }
 
 // zig: checker.zig:findLocal
@@ -1445,10 +1468,44 @@ pub fn (c: Engine).engine_place_in(d: EngineLocal) bool {
 
 // zig: checker.zig:withPlace
 pub fn (c: mut Engine)->engine_with_place(
-    _: checked::Run<EnginePath>,
-    _: EnginePath,
+    ws: checked::Run<EnginePath>,
+    p: EnginePath,
 ) checked::Run<EnginePath>!BodyError {
-    return c->unported("zig:checker.zig:withPlace")
+    let i: ?u32 = p.local
+    if i == null {
+        return ws
+    }
+    let local: EngineLocal = c.rows.locals.rows[usize(i)]
+    let outer: checked::Run<EnginePath>
+    if c.engine_place_in(local) {
+        outer = local.holds
+    } else {
+        outer = checked::Run<EnginePath>{ .. }
+    }
+    let start = u32(c.rows.paths.len())
+    for j in ws.start..<ws.end() {
+        let w: EnginePath = c.rows.paths[usize(j)]
+        c.rows.paths->push(w)
+    }
+    for j in 0..<(1 + outer.count) {
+        let w: EnginePath
+        if j == 0 {
+            w = p
+        } else {
+            w = c.rows.paths[usize(outer.start + j - 1)]
+        }
+        var found = false
+        for k in usize(start)..<c.rows.paths.len() {
+            if c.engine_same_within(c.rows.paths[k], w) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            c.rows.paths->push(w)
+        }
+    }
+    return checked::Run<EnginePath>{ start: start, count: u32(c.rows.paths.len()) - start }
 }
 
 // zig: checker.zig:closeScope
