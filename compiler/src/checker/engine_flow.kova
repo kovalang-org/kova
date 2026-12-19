@@ -424,8 +424,18 @@ pub fn (c: mut Engine)->engine_narrows_place(v: checked::ExprId) bool!BodyError 
 }
 
 // zig: flow.zig:holdsNothing
-pub fn (c: mut Engine)->engine_holds_nothing(_: checked::ExprId) bool!BodyError {
-    return c->unported("zig:flow.zig:holdsNothing")
+pub fn (c: mut Engine)->engine_holds_nothing(v: checked::ExprId) bool!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.HoldsNothing{ v: v })
+        return answer.yes
+    }
+    let k: checked::ExprKind = c.out.expr(v).kind
+    match k {
+        checked::ExprKind.Null, checked::ExprKind.Fail => return true
+        checked::ExprKind.Ok => return k.operand != null && try c->engine_holds_nothing(k.operand)
+        checked::ExprKind.Wrap => return try c->engine_holds_nothing(k.operand)
+        _ => return false
+    }
 }
 
 // zig: flow.zig:nonNull
@@ -1470,51 +1480,186 @@ pub fn (c: Engine).engine_in_place(
 
 // zig: flow.zig:bindText
 pub fn (c: mut Engine)->engine_bind_text(
-    _: EnginePath,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: bool,
+    p: EnginePath,
+    e: ast::ExprRef,
+    t: checked::Type,
+    in_loop: bool,
 ) String!BodyError {
-    return c->unported("zig:flow.zig:bindText")
+    let text = String.over(c.out.text(p.text)).clone()
+    if !try c->engine_moves(t) {
+        return text
+    }
+    let i: ?u32 = p.local
+    if i != null {
+        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+        if p.fields.count == 0 && !l.caller_param() && l.binding == null && !in_loop {
+            return "own ${text}"
+        }
+    } else if c.engine_is_call(parser::strip_parens(e, c.file.arena)) {
+        return text
+    }
+    return try c->engine_copy_of(text, t) ?? own text
+}
+
+struct EngineLiteralText {
+    out: String = "",
+    at: u32,
 }
 
 // zig: flow.zig:letText
-pub fn (c: mut Engine)->engine_let_text(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:flow.zig:letText")
+pub fn (c: mut Engine)->engine_let_text(e: ast::ExprRef) String!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    var text = EngineLiteralText{ at: node.start, .. }
+    try c->engine_flow_own_items(e, node.end, mut text)
+    text.out->append(c.src.text[usize(text.at)..<usize(node.end)])
+    return text.out
 }
 
 // zig: flow.zig:ownItems
-pub fn (c: mut Engine)->engine_flow_own_items(
-    _: ast::ExprRef,
-    _: u32,
-    _: List<u8>,
-    _: u32,
+fn (c: mut Engine)->engine_flow_own_items(
+    e: ast::ExprRef,
+    end: u32,
+    text: mut EngineLiteralText,
 ) !BodyError {
-    return c->unported("zig:flow.zig:ownItems")
+    if host::stack_low() {
+        let turn = EngineTurn.OwnItems{ e: e, end: end, at: text.at }
+        let answer: EngineAnswer = try c->engine_fresh_stack(turn)
+        let part: ?EngineLiteralPart = answer.literal_part
+        if part == null {
+            panic("missing literal rewrite")
+        }
+        text.out->append(String.over(c.out.text(part.out)))
+        text.at = part.at
+        return
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Paren => try c->engine_flow_own_items(k.value, end, mut text)
+        ast::ExprKind.ArrayLit => {
+            for j in 0..<k.items.len() {
+                let x: ast::ExprRef = c.file.arena.operands.get(k.items)[j]
+                try c->engine_own_item(x, "", end, mut text)
+            }
+        }
+        ast::ExprKind.StructLit => {
+            for j in 0..<k.value.fields.len() {
+                let f: ast::FieldInit = c.file.arena.field_inits.get(k.value.fields)[j]
+                let label: String
+                if c.file.arena.expr(f.value).start == f.name.start {
+                    label = "${f.name.text(c.src)}: "
+                } else {
+                    label = ""
+                }
+                try c->engine_own_item(f.value, label, end, mut text)
+            }
+        }
+        _ => {}
+    }
 }
 
 // zig: flow.zig:ownItem
-pub fn (c: mut Engine)->engine_own_item(
-    _: ast::ExprRef,
-    _: String,
-    _: u32,
-    _: List<u8>,
-    _: u32,
+fn (c: mut Engine)->engine_own_item(
+    x: ast::ExprRef,
+    label: String,
+    end: u32,
+    text: mut EngineLiteralText,
 ) !BodyError {
-    return c->unported("zig:flow.zig:ownItem")
+    let inner: ast::ExprRef = parser::strip_parens(x, c.file.arena)
+    match c.file.arena.expr(inner).kind {
+        ast::ExprKind.ArrayLit, ast::ExprKind.StructLit => {
+            return try c->engine_flow_own_items(inner, end, mut text)
+        }
+        ast::ExprKind.Name, ast::ExprKind.Field => {}
+        _ => return
+    }
+    let p: EnginePath = try c->engine_path_of(inner)
+    let t: ?checked::Type = try c->engine_views_path_type(p)
+    let i: ?u32 = p.local
+    if t == null || i == null || t == checked::ERR {
+        return
+    }
+    let later: bool = p.fields.count == 0 && try c->engine_read_again(i, inner, end)
+    let value: String = try c->engine_bind_text(p, inner, t, later || c.ctx.depth > 0)
+    if value == c.engine_source(inner) {
+        return
+    }
+    let node: ast::Expr = c.file.arena.expr(x)
+    text.out->append(c.src.text[usize(text.at)..<usize(node.start)])
+    text.out->append(label)
+    text.out->append(value)
+    text.at = node.end
 }
 
 // zig: flow.zig:readAgain
-pub fn (c: mut Engine)->engine_read_again(_: u32, _: ast::ExprRef, _: u32) bool!BodyError {
-    return c->unported("zig:flow.zig:readAgain")
+fn (c: mut Engine)->engine_read_again(i: u32, x: ast::ExprRef, end: u32) bool!BodyError {
+    var names = List<String>.new()
+    names->push(c.engine_local_name(c.rows.locals.rows[usize(i)]))
+    for j in 0..<u32(c.rows.locals.rows.len()) {
+        let l: EngineLocal = c.rows.locals.rows[usize(j)]
+        if j == i || l.hidden {
+            continue
+        }
+        let here: checked::Run<EnginePath> = try c->engine_views_here(j)
+        for ws in [here, l.holds] {
+            for k in ws.start..<ws.end() {
+                let w: EnginePath = c.rows.paths[usize(k)]
+                if w.kind == EngineWithinKind.Place && w.local == i {
+                    names->push(c.engine_local_name(l))
+                }
+            }
+        }
+    }
+    let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+    let from: u32
+    if current != null {
+        from = try c.engine_stmt_start(current)
+    } else {
+        from = end
+    }
+    var n = EngineReadAgain{
+        src: mem::replace(mut c.src, diag::Source.empty()),
+        names: own names,
+        from: from,
+        skip: c.file.arena.expr(x).start,
+        ..
+    }
+    ast::walk(c.ctx.statement.body, c.file.arena, mut n)
+    c.src = own n.src
+    return n.found
 }
 
 // zig: flow.zig:readAgain.Names.expr
-pub fn (c: mut Engine)->engine_read_again_names_expr(
-    _: mut EngineReadAgain,
-    _: ast::ExprRef,
-) !BodyError {
-    return c->unported("zig:flow.zig:readAgain.Names.expr")
+fn (n: mut EngineReadAgain)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let node: ast::Expr = arena.expr(e)
+    if n.found || node.end <= n.from {
+        return ast::Walked.Next
+    }
+    let k: ast::ExprKind = node.kind
+    if node.start >= n.from && node.start != n.skip {
+        match k {
+            ast::ExprKind.Name => {
+                for name in n.names {
+                    if n.src.spelling(k.text) == name {
+                        n.found = true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineReadAgain)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineReadAgain)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineReadAgain)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: flow.zig:notNarrowed
@@ -1804,18 +1949,72 @@ pub fn (c: mut Engine)->engine_not_narrowed(e: ast::ExprRef, t: checked::Type) b
 }
 
 // zig: flow.zig:wordsFor
-pub fn (c: mut Engine)->engine_words_for(_: String, _: checked::Type) EngineWords!BodyError {
-    return c->unported("zig:flow.zig:wordsFor")
+pub fn (c: mut Engine)->engine_words_for(x: String, t: checked::Type) EngineWords!BodyError {
+    if t.is_union() {
+        let leave: String = try c->engine_result_leave(x, t)
+        return EngineWords{
+            may: c.out->intern("hold an error"),
+            is: c.out->intern("holds an error"),
+            guard: c.out->intern("if ${x}.error != null { ${leave} }"),
+            other: c.out->intern(", not an error,"),
+            result: true,
+            maybe: c.out->intern("maybe-error"),
+        }
+    }
+    let leave: String = try c->engine_guard_leave(x, EngineGuardLeave.NullValue)
+    return EngineWords{
+        may: c.out->intern("be null"),
+        is: c.out->intern("is null"),
+        guard: c.out->intern("if ${x} == null { ${leave} }"),
+        other: c.out->intern(" that isn't null"),
+        result: false,
+        maybe: c.out->intern("maybe-null"),
+    }
 }
 
 // zig: flow.zig:endedInLoop
 pub fn (c: mut Engine)->engine_ended_in_loop(
-    _: ast::ExprRef,
-    _: EngineNote,
-    _: EngineInLoop,
-    _: EngineWords,
+    e: ast::ExprRef,
+    note: EngineNote,
+    l: EngineInLoop,
+    w: EngineWords,
 ) !BodyError {
-    return c->unported("zig:flow.zig:endedInLoop")
+    let p: EnginePath = try c->engine_path_of(e)
+    let x = String.over(c.out.text(p.text))
+    let end: ?EngineEnd = note.ended
+    if end == null {
+        panic("expected ended narrowing")
+    }
+    let m: u32 = c.engine_line_of(end.at)
+    let way: String
+    match l.via {
+        EngineVia.End => way = "the end of its body"
+        EngineVia.Continue => way = "the `continue` on line ${c.engine_line_of(l.via.at)}"
+    }
+    let loop: u32 = c.engine_line_of(l.span[0])
+    let gone: String
+    if note.after != null {
+        gone = "${try c.engine_narrowing_text(note)},"
+    } else if note.by != NoteBy.Tested {
+        gone = try c.engine_narrowing_text(note)
+    } else {
+        gone = "`${c.engine_source(note.test_)}` on line ${c.engine_line_of(c.file.arena.expr(note.test_).start)}"
+    }
+    let may = String.over(c.out.text(w.may))
+    let guard = String.over(c.out.text(w.guard))
+    let other = String.over(c.out.text(w.other))
+    let message = "`${x}` may ${may} here: ${try c.engine_end_text(end)} reaches the next pass of the loop on line ${loop} through ${way}, so on a later pass ${gone} no longer holds"
+    let test_fix = "test it in the loop, before this use: `${guard}`, then use `${x}`"
+    let fix: String
+    match l.via {
+        EngineVia.End => {
+            fix = "${test_fix}; or give it a value${other} after line ${m}, before the next pass"
+        }
+        EngineVia.Continue => {
+            fix = "${test_fix}; or give it a value${other} after line ${m}, before ${way}"
+        }
+    }
+    c->engine_report(c.file.arena.expr(e).start, "narrowing-loop", own message, own fix)
 }
 
 // zig: flow.zig:resultLeave
