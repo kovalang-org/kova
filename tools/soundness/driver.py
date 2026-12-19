@@ -1,6 +1,7 @@
 """Bounded compiler invocations and the driver protocol."""
 
 import concurrent.futures as cf
+from contextlib import contextmanager
 from enum import Enum, auto
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ from selectors import DefaultSelector, EVENT_READ
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
 
@@ -131,8 +133,37 @@ def execute(rows, jobs, stop, work, record):
                     record(row)
 
 
+@contextmanager
+def staged_census(env):
+    # A slice can kill a check mid-write. Publish its reports only with its verdict,
+    # before permitting the next row; interrupted attempts leave nothing for resume.
+    key = 'KOVA_INTERNAL_FACTS_CENSUS'
+    if key not in env:
+        yield env, lambda: None
+        return
+    reports = Path(env[key])
+    with TemporaryDirectory(dir=reports) as pending:
+        def publish():
+            # A formatter recheck can produce multiple reports for one verdict.
+            files = list(Path(pending).glob('*.json'))
+            if not files:
+                raise ValueError('incomplete facts census: no report for completed check')
+            for report in files:
+                try:
+                    json.loads(report.read_text())
+                except ValueError as exc:
+                    raise ValueError(f'incomplete facts census: {report.name}: {exc}') from exc
+            for report in files:
+                report.rename(reports / report.name)
+
+        yield {**env, key: pending}, publish
+
+
 def single_check(kova, pkg, env, timeout, stop):
-    checked = call([kova, 'check', source_target(pkg).relative_to(pkg)], pkg, env, timeout, stop)
+    with staged_census(env) as (child_env, publish):
+        checked = call([kova, 'check', source_target(pkg).relative_to(pkg)], pkg, child_env, timeout, stop)
+        if checked is not None and checked[0] in (0, 1):
+            publish()
     if checked is None:
         return None
     rc, out, err = checked
@@ -172,6 +203,11 @@ def batch_check(kova, paths, cwd, env, timeout, stop, prepare=None):
     waits again. Only the permitted row can be interrupted or time out.
     Prepare each copy outside its check cap; a stopped copy has not started a check.
     """
+    with staged_census(env) as (child_env, publish):
+        return _batch_check(kova, paths, cwd, child_env, timeout, stop, prepare, publish)
+
+
+def _batch_check(kova, paths, cwd, env, timeout, stop, prepare, publish):
     records = []
     if stop.requested():
         return records, None
@@ -220,6 +256,7 @@ def batch_check(kova, paths, cwd, env, timeout, stop, prepare=None):
                         records.append(batch_record(line, index))
                     except ValueError:
                         return records, BatchEnd.REPLAY
+                    publish()
                     break
                 else:
                     return records, BatchEnd.INTERRUPTED

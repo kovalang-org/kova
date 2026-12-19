@@ -30,7 +30,14 @@ def note(parts):
 
 def mode_in(pkg):
     f, = pkg.glob('*.test.kova')
-    return f.read_text().splitlines()[0].split()[1]
+    mode = f.read_text().splitlines()[0].split()[1]
+    reports = os.environ.get('KOVA_INTERNAL_FACTS_CENSUS')
+    if reports and mode != 'nocensus':
+        report = Path(reports) / f'{os.getpid()}-{mode}.json'
+        # Cut the batch mid-write, but the standalone retry after writing a complete report.
+        cut = mode == 'stopalone' and args[1] == '--internal-check-batch'
+        report.write_text('' if cut or mode == 'emptycensus' else json.dumps(mode))
+    return mode
 
 def check(mode):
     if mode.startswith('reject:'):
@@ -122,8 +129,8 @@ class Matrix(unittest.TestCase):
         (d / 'p.test.kova').write_text(f'// {mode}\ntest "p" {{\n' + ('    spawn a()\n' if spawn else '') + '}\n')
         (d / 'expect').write_text(f'{expect} why\nid={name}\n')
 
-    def run_cli(self, *args, resume=False):
-        env = dict(os.environ, FAKE_LOG=str(self.log))
+    def run_cli(self, *args, resume=False, **extra):
+        env = dict(os.environ, FAKE_LOG=str(self.log), **extra)
         if resume:
             env['FAKE_RESUME'] = '1'
         base = ['merge', self.receipts] if args == ('merge',) else [self.rows, '--kova', self.fake, *args]
@@ -239,6 +246,35 @@ class Matrix(unittest.TestCase):
         self.assertIn('3 verdicts: 2 accepted, 0 expected rejects, 1 failed', result.stdout)
         self.assertEqual(['batch good', 'batch cutcheck', 'batch good', 'check cutcheck'],
                          self.log.read_text().splitlines())
+
+    def test_census_keeps_only_completed_checks_across_slice_stops(self):
+        self.row('a', 'good')
+        self.row('b', 'reject:borrowed', 'reject[borrowed]')
+        self.row('c', 'stopalone')
+        reports = self.tmp / 'reports'
+        reports.mkdir()
+        args = ('--receipts', self.receipts, '--verdict-only', '-j', 1)
+        for status in (75, 75, 0):  # Interrupted batch, interrupted standalone retry, success.
+            result = self.run_cli(*args, resume=status == 0, KOVA_INTERNAL_FACTS_CENSUS=str(reports))
+            self.assert_status(status, result)
+            if status == 75:
+                self.assertIn('incomplete; rerun', result.stdout)
+            expected = ['good', 'reject:borrowed'] + (['stopalone'] if status == 0 else [])
+            self.assertCountEqual(expected, [json.loads(p.read_text()) for p in reports.glob('*.json')])
+
+    def test_completed_check_requires_readable_census(self):
+        for mode in ('nocensus', 'emptycensus'):
+            with self.subTest(mode=mode):
+                self.rows = self.tmp / mode / 'rows'
+                self.row('a', 'good')
+                self.row('b', mode)
+                reports = self.tmp / mode / 'reports'
+                reports.mkdir()
+                result = self.run_cli('--verdict-only', '--receipts', self.tmp / mode / 'receipts', '-j', 1,
+                                      KOVA_INTERNAL_FACTS_CENSUS=str(reports))
+                self.assert_status(2, result)
+                self.assertIn('incomplete facts census', result.stderr)
+                self.assertEqual(['good'], [json.loads(p.read_text()) for p in reports.glob('*.json')])
 
     def test_interrupted_retries_rotate_behind_one_another(self):
         self.row('a', 'stopalone')
