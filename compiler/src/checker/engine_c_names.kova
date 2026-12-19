@@ -153,7 +153,7 @@ pub fn (c: mut Engine)->engine_c_names_value(
         let ct: c_table::TypeId = constant.type_
         let kind: c_table::ConstantKind = constant.kind
         let c_type: String = header.text(constant.c_type)
-        if (try c->engine_type_allowed(at_name, name, ct)) == null {
+        if (try c->engine_type_allowed(at_name.start, name, ct)) == null {
             return c->engine_err_expr()
         }
         let noun: String
@@ -267,7 +267,7 @@ pub fn (c: mut Engine)->engine_c_names_value(
             )
             return c->engine_err_expr()
         }
-        let ty: ?checked::Type = try c->engine_type_allowed(at_name, name, typedef.type_)
+        let ty: ?checked::Type = try c->engine_type_allowed(at_name.start, name, typedef.type_)
         if ty == null {
             for j in 0..<args.len() {
                 let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
@@ -332,7 +332,8 @@ pub fn (c: mut Engine)->engine_function_value(
     if try c->engine_io_export(at, name, f) {
         return c->engine_err_expr()
     }
-    if (try c->engine_callable(h, at, name, f, mut params, false)) == null {
+    let proto = EnginePrototype.Declared{ index: f }
+    if (try c->engine_callable(h, at.start, name, proto, mut params, false)) == null {
         return c->engine_err_expr()
     }
     let signature: u32 = ForeignHeader.bound(c.input.c).table.functions()[usize(f)].value.signature
@@ -580,7 +581,14 @@ pub fn (c: mut Engine)->engine_call_of(
     if try c->engine_io_export(at, name, null) {
         ret = null
     } else {
-        ret = try c->engine_callable(h, at, name, f, mut params, alone)
+        ret = try c->engine_callable(
+            h,
+            at.start,
+            name,
+            EnginePrototype.Declared{ index: f },
+            mut params,
+            alone,
+        )
     }
     if ret == null {
         for j in 0..<args.len() {
@@ -638,23 +646,36 @@ pub fn (c: mut Engine)->engine_call_of(
 }
 
 // zig: c_names.zig:pointerCall
-pub fn (c: mut Engine)->engine_c_names_pointer_call(
-    _: ast::ExprRef,
-    _: checked::HeaderUse,
-    _: String,
-    _: c_table::Function,
-    _: ast::Run<ast::ExprRef>,
-    _: bool,
+fn (c: mut Engine)->engine_c_names_pointer_call(
+    e: ast::ExprRef,
+    ft: EngineHeaderFnType,
+    x: String,
+    args: ast::Run<ast::ExprRef>,
+    alone: bool,
 ) ?EngineCnamesPointerCallResultKey!BodyError {
-    return c->unported("zig:c_names.zig:pointerCall")
+    if c.ctx.c_call == null {
+        c.ctx.c_call = c.out->intern(x)
+    }
+    var params = List<EngineCparam>.new()
+    let f = EnginePrototype.Indirect{ signature: ft.signature }
+    let start: u32 = c.file.arena.expr(e).start
+    let ret: ?checked::Type = try c->engine_callable(ft.header, start, x, f, mut params, alone)
+    if ret == null {
+        for k in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[k]
+            try c->engine_arg_alone(arg)
+        }
+        return null
+    }
+    let values: ?checked::Run<checked::ForeignArg> = try c->engine_args(e, x, params, args)
+    if values == null {
+        return null
+    }
+    return EngineCnamesPointerCallResultKey{ ret: ret, args: values }
 }
 
 // zig: c_names.zig:pointerBridge
-pub fn (c: mut Engine)->engine_pointer_bridge(
-    _: checked::HeaderUse,
-    _: c_table::Signature,
-    _: ?String,
-) String!BodyError {
+pub fn (c: mut Engine)->engine_pointer_bridge(_: EngineHeaderFnType, _: ?String) String!BodyError {
     return c->unported("zig:c_names.zig:pointerBridge")
 }
 
@@ -677,20 +698,20 @@ fn (h: ForeignHeader).engine_extern_name(name: String) String {
 // zig: c_names.zig:callable
 pub fn (c: mut Engine)->engine_callable(
     h: u32,
-    at: ast::Name,
+    at: u32,
     name: String,
-    f: u32,
+    f: EnginePrototype,
     params: mut List<EngineCparam>,
     alone: bool,
 ) ?checked::Type!BodyError {
     let header: ForeignHeader = ForeignHeader.bound(c.input.c)
-    let fun: c_table::Function = header.table.functions()[usize(f)].value
+    let fun: EnginePrototypeRow = header.engine_prototype(f)
     let result: c_table::TypeId = fun.result
     let count: usize = fun.params.len
     let c_result: String = header.text(fun.c_result)
     if fun.old_style {
         c->engine_report(
-            at.start,
+            at,
             "c-prototype",
             "`c::${name}` is declared in C with no parameter list, as `${c_result} ${name}()`, so C doesn't say what it takes",
             "declare it in `c.h` with its parameters, as `int ${name}(void)` for none",
@@ -706,7 +727,7 @@ pub fn (c: mut Engine)->engine_callable(
         }
         let note: String = c.engine_c_call_note()
         c->engine_report(
-            at.start,
+            at,
             "c-inline",
             "`c::${name}` is defined in a header, as a `static inline` function is, and takes `...`: it is called through a function of C's, which can't pass on the arguments `...` takes",
             "add to `c.h` a function with the parameters this call passes that calls it, as `static inline ${decl} { ${prefix}${name}(…, x); }` with its parameters for `…`, and write `c::${name}_int(…)`${note}",
@@ -727,9 +748,8 @@ pub fn (c: mut Engine)->engine_callable(
     }
     for k in 0..<count {
         let table: c_table::Table = ForeignHeader.bound(c.input.c).table
-        let row: c_table::Function = table.functions()[usize(f)].value
-        let id: c_table::TypeId = table.parameters(row.params)[k]
-        let cp: c_table::Span = row.c_params[k]
+        let id: c_table::TypeId = table.parameters(fun.params)[k]
+        let cp: c_table::Span = ForeignHeader.bound(c.input.c).engine_prototype_params(f)[k]
         let p: c_table::Ctype = table.type_at(id)
         match p {
             c_table::Ctype.Pointer => {
@@ -754,7 +774,7 @@ pub fn (c: mut Engine)->engine_callable(
                         if to == null {
                             let spelling: String = ForeignHeader.bound(c.input.c).text(cp)
                             c->engine_report(
-                                at.start,
+                                at,
                                 "not-built",
                                 "`c::${name}` takes `${spelling}`, a pointer to a C function pointer, which is not built yet",
                                 "until it is, use the C functions whose parameters and result are numbers",
@@ -814,7 +834,7 @@ pub fn (c: mut Engine)->engine_callable(
             let t: ?checked::Type = try c->engine_pointer_here(h, ret.to)
             if t == null {
                 c->engine_report(
-                    at.start,
+                    at,
                     "not-built",
                     "`c::${name}` returns `${c_result}`, a C function pointer, which is not built yet",
                     "until it is, call a C function that returns a number or a pointer to data",
@@ -828,14 +848,14 @@ pub fn (c: mut Engine)->engine_callable(
 
 // zig: c_names.zig:transparent
 pub fn (c: mut Engine)->engine_transparent(
-    at: ast::Name,
+    at: u32,
     name: String,
-    f: u32,
+    f: EnginePrototype,
     k: usize,
 ) !BodyError {
     let h: ForeignHeader = ForeignHeader.bound(c.input.c)
-    let fun: c_table::Function = h.table.functions()[usize(f)].value
-    let spelling: String = h.text(fun.c_params[k])
+    let fun: EnginePrototypeRow = h.engine_prototype(f)
+    let spelling: String = h.text(h.engine_prototype_params(f)[k])
     var first = "T"
     let td: ?u32 = h.typedefs.get(spelling)
     if td != null {
@@ -855,7 +875,7 @@ pub fn (c: mut Engine)->engine_transparent(
     }
     var params = ""
     var args = ""
-    for j, cp in fun.c_params {
+    for j, cp in h.engine_prototype_params(f) {
         if j != 0 {
             params->append(", ")
             args->append(", ")
@@ -877,7 +897,7 @@ pub fn (c: mut Engine)->engine_transparent(
     }
     let note: String = c.engine_c_call_note()
     c->engine_report(
-        at.start,
+        at,
         "c-type",
         "`c::${name}` takes `${spelling}` for its ${engine_ordinal(k)} value, a `transparent_union`, which C fills from a value of any of its members' types, and which has no form here",
         "add to `c.h` `static inline ${signature} { ${prefix}${name}(${args}); }`, with the member's type the call passes, and write `c::${wrapper}(…)`${note}",
@@ -908,7 +928,7 @@ pub fn (c: mut Engine)->engine_c_names_raw_pointer(want: checked::Type) ?checked
 // zig: c_names.zig:recordHere
 pub fn (c: mut Engine)->engine_record_here(
     h: u32,
-    at: ast::Name,
+    at: u32,
     spelling: String,
 ) ?checked::Type!BodyError {
     let t: checked::Type = try c->engine_record_type(h, spelling)
@@ -921,13 +941,13 @@ pub fn (c: mut Engine)->engine_record_here(
         panic("expected a named C record")
     }
     let shown: String = c.input.types.row(i).name.clone()
-    try c->engine_unbuilt_record(at.start, unbuilt.why, shown)
+    try c->engine_unbuilt_record(at, unbuilt.why, shown)
     return null
 }
 
 // zig: c_names.zig:typeAllowed
 pub fn (c: mut Engine)->engine_type_allowed(
-    at: ast::Name,
+    at: u32,
     name: String,
     id: c_table::TypeId,
 ) ?checked::Type!BodyError {
@@ -942,7 +962,7 @@ pub fn (c: mut Engine)->engine_type_allowed(
             report(
                 mut c.diags,
                 c.src,
-                at.start,
+                at,
                 "not-built",
                 "`c::${name}` has a C pointer in its type, and a C pointer is not built yet",
                 "until it is, use the C functions whose parameters and result are numbers",
@@ -953,7 +973,7 @@ pub fn (c: mut Engine)->engine_type_allowed(
             report(
                 mut c.diags,
                 c.src,
-                at.start,
+                at,
                 "c-type",
                 "`c::${name}` has `${r}` in its type, a C struct, where only a number goes",
                 "give it a `static inline` function in `c.h` that returns the number wanted, and call that",
@@ -963,7 +983,7 @@ pub fn (c: mut Engine)->engine_type_allowed(
             report(
                 mut c.diags,
                 c.src,
-                at.start,
+                at,
                 "c-type",
                 "`c::${name}` has a C array in its type, which C passes as a pointer to its first item",
                 "declare it in `c.h` with a pointer",
@@ -973,7 +993,7 @@ pub fn (c: mut Engine)->engine_type_allowed(
             report(
                 mut c.diags,
                 c.src,
-                at.start,
+                at,
                 "not-built",
                 "`c::${name}` has a C function in its type, and a C function pointer is not built yet",
                 "until it is, use the C functions whose parameters and result are numbers",
@@ -984,7 +1004,7 @@ pub fn (c: mut Engine)->engine_type_allowed(
             report(
                 mut c.diags,
                 c.src,
-                at.start,
+                at,
                 "c-type",
                 "`c::${name}` has ${what} in its type, which is not in the first version",
                 "give it a `static inline` function in `c.h` that takes and returns the numbers the language has, as `double` for a `long double`, and call that",
@@ -994,7 +1014,7 @@ pub fn (c: mut Engine)->engine_type_allowed(
             report(
                 mut c.diags,
                 c.src,
-                at.start,
+                at,
                 "c-type",
                 "`c::${name}` stands for `void`, which holds no value",
                 "name a C type that holds one",
@@ -1577,7 +1597,7 @@ pub fn (c: mut Engine)->engine_type_here(
         }
         _ => {}
     }
-    return try c->engine_type_allowed(at, name, id)
+    return try c->engine_type_allowed(at.start, name, id)
 }
 
 // zig: c_names.zig:pointerHere
@@ -1699,13 +1719,36 @@ pub fn (c: mut Engine)->engine_in_export(
 }
 
 // zig: c_names.zig:externType
-pub fn (c: mut Engine)->engine_extern_type(
-    _: TypeStore,
-    _: checked::HeaderUse,
-    _: diag::Source,
-    _: c_table::TypeId,
-) checked::ExternType!BodyError {
-    return c->unported("zig:c_names.zig:externType")
+pub fn (c: mut Engine)->engine_extern_type(id: c_table::TypeId) checked::ExternType!BodyError {
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Pointer => return checked::ExternType.Pointer{ read_only: ct.const_ }
+        c_table::Ctype.Record => {
+            let t: checked::Type = try c->engine_record_type(h.number, h.text(ct.name))
+            return checked::ExternType.Value{ type: t }
+        }
+        c_table::Ctype.Int => {
+            let rank: checked::ForeignRank
+            match ct.value.rank {
+                c_table::Rank.Byte => rank = checked::ForeignRank.Byte
+                c_table::Rank.Short => rank = checked::ForeignRank.Short
+                c_table::Rank.Int => rank = checked::ForeignRank.Int
+                c_table::Rank.Long => rank = checked::ForeignRank.Long
+                c_table::Rank.LongLong => rank = checked::ForeignRank.LongLong
+            }
+            return checked::ExternType.Int{
+                int: checked::ForeignInt{
+                    bits: ct.value.bits,
+                    signed: ct.value.signed,
+                    rank: rank,
+                    char: ct.value.char,
+                    size: ct.value.size,
+                },
+            }
+        }
+        _ => return checked::ExternType.Value{ type: c.engine_type_of(id) ?? checked::ERR }
+    }
 }
 
 // zig: c_names.zig:headers

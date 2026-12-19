@@ -170,3 +170,80 @@ test "a deeply nested callback pointer keeps all its stars across stack changes"
     let text: String = try c.engine_c_text(t, false, false)
     testing::expect(text.len() == 1508 && text.starts_with("uint8_t *"))
 }
+
+test "native calls keep parameter rank and constness when the Kova types coincide" {
+    var c: Engine = try counted_callback(false, 4)
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let row: c_table::Signature = h.table.signature(0)
+    let ids: []c_table::TypeId = h.table.parameters(row.params)
+    let first: c_table::TypeId = ids[0]
+    let second: c_table::TypeId = ids[1]
+    let result: c_table::TypeId = row.result
+    let p: checked::ExternType = try c->engine_extern_type(first)
+    match p {
+        checked::ExternType.Pointer => testing::expect(p.read_only)
+        _ => panic("expected a pointer")
+    }
+    let n: checked::ExternType = try c->engine_extern_type(second)
+    match n {
+        checked::ExternType.Int => {
+            testing::expect(n.int.rank == checked::ForeignRank.LongLong && !n.int.signed)
+        }
+        _ => panic("expected a length")
+    }
+    let ret: checked::ExternType = try c->engine_extern_type(result)
+    match ret {
+        checked::ExternType.Value => testing::expect(ret.type == checked::VOID)
+        _ => panic("expected void")
+    }
+}
+
+test "pointer calls check for the import before looking up the native declaration" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "fn g() { ptr::call(f, null, (n)) }\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let stmt: ast::Stmt = c.file.arena.all_statements()[0]
+    match stmt {
+        ast::Stmt.Expr => {
+            let call: ast::ExprKind = c.file.arena.expr(stmt.value).kind
+            match call {
+                ast::ExprKind.PathCall => {
+                    let rest = ast::Run<ast::ExprRef>{ start: call.args.start + 1, count: 2 }
+                    testing::expect(c.engine_fn_pointers_args_text(rest) == "null, (n)")
+                    let empty = ast::Run<ast::ExprRef>{ .. }
+                    let e: ast::ExprRef = stmt.value
+                    let fv: checked::ExprId = c->engine_err_expr()
+                    let ft = EngineFnTypeKey{ record: checked::Type.of_named(0) }
+                    let v: checked::ExprId = try c->engine_call_c(e, fv, ft, "f", false, empty)
+                    testing::expect(c.out.expr(v).type == checked::ERR)
+                }
+                _ => panic("expected ptr::call")
+            }
+        }
+        _ => panic("expected statement")
+    }
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "missing-import")
+}
+
+test "an indirect prototype reads its parameter spans without a named function" {
+    var c: Engine = try counted_callback(false, 4)
+    let f = EnginePrototype.Indirect{ signature: 0 }
+    var params = List<EngineCparam>.new()
+    let ret: ?checked::Type = try c->engine_callable(0, 0, "f", f, mut params, false)
+    testing::expect(ret == checked::VOID && params.len() == 2)
+    let first: EngineCparam = params[0]
+    match first {
+        EngineCparam.Pointer => {
+            testing::expect(first.pointer.read_only && first.pointer.chars)
+            testing::expect(
+                ForeignHeader.bound(c.input.c).text(first.pointer.c_type) == "const char *",
+            )
+        }
+        _ => panic("expected a pointer")
+    }
+    let second: EngineCparam = params[1]
+    match second {
+        EngineCparam.Number => testing::expect(second.type == checked::TYPE_U64)
+        _ => panic("expected a length")
+    }
+}
