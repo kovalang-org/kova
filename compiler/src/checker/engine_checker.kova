@@ -71,7 +71,12 @@ fn (w: mut BodyWorkspace)->recursive_block(
     c.ctx.test_c_mark = w.c_mark
     c.ctx.statement.body = block.stmts
     c.rows.flows->push(EngineFlow{ .. })
-    let result: checked::Run<checked::Stmt>!BodyError = c->engine_top_level(block, w.iterator_body)
+    var least: ?ast::Name = null
+    let result: checked::Run<checked::Stmt>!BodyError = c->engine_top_level(
+        block,
+        w.iterator_body,
+        mut least,
+    )
     if result.error == null {
         w.locals_base = c.out.next_local().index - u32(c.rows.locals.rows.len())
         w.modes->clear()
@@ -90,7 +95,7 @@ fn (w: mut BodyWorkspace)->recursive_block(
     if result.error != null {
         return result.error
     }
-    w->finish_walk(c.ctx, c.rows, out)
+    w->finish_walk(c.ctx, c.rows, out, least)
     w.called->append(own c.rows.calls)
     w.function_values->append(own c.rows.function_values)
     w.formats->append(own c.rows.formats)
@@ -103,6 +108,7 @@ fn (w: mut BodyWorkspace)->recursive_block(
 fn (c: mut Engine)->engine_top_level(
     block: ast::Block,
     iterator_: bool,
+    least: mut ?ast::Name,
 ) checked::Run<checked::Stmt>!BodyError {
     if iterator_ {
         c.ctx.iter_sig = EngineSignature.Current
@@ -186,6 +192,9 @@ fn (c: mut Engine)->engine_top_level(
     if locals.end() != c.out.next_local().index {
         panic("incomplete local publication")
     }
+    if !c.input.fact_key.test_ && (try c.engine_fixed_by()) == null && !c.src.in_std {
+        least.* = c->engine_least_authority(stmts)
+    }
     return c.out->add_stmts(rows)
 }
 
@@ -243,19 +252,78 @@ pub fn (c: mut Engine)->engine_note_compute_use(e: ast::ExprRef) !BodyError {
 }
 
 // zig: checker.zig:leastAuthority
-pub fn (c: mut Engine)->engine_least_authority(
-    _: ast::Stmts,
-    _: ast::Run<ast::Param>,
-) ?ast::Name!BodyError {
-    return c->unported("zig:checker.zig:leastAuthority")
+fn (c: mut Engine)->engine_least_authority(stmts: ast::Stmts) ?ast::Name {
+    if c.rows.compute_uses.len() == 0 {
+        return null
+    }
+    let header: ast::Decl = c.file.decls[c.decl]
+    let params: []ast::Param
+    match header {
+        ast::Decl.Func => params = header.value.params
+        _ => return null
+    }
+    for i, p in params {
+        if !c.engine_types_is_io(c.input.params[i]) {
+            continue
+        }
+        // The visitor needs the source spelling and the exact expression identities.
+        // Lend it both stores for the non-failing walk, without copying the file.
+        var scan = EngineComputeUses{
+            name: p.name,
+            src: mem::replace(mut c.src, diag::Source.empty()),
+            uses: mem::replace(mut c.rows.compute_uses, List<ast::ExprRef>.new()),
+            ..
+        }
+        ast::walk(stmts, c.file.arena, mut scan)
+        c.src = own scan.src
+        c.rows.compute_uses = own scan.uses
+        if scan.compute && !scan.other {
+            return p.name
+        }
+    }
+    return null
+}
+
+struct EngineComputeUses implements ast::Visitor {
+    name: ast::Name,
+    src: diag::Source,
+    uses: List<ast::ExprRef>,
+    compute: bool = false,
+    other: bool = false,
 }
 
 // zig: checker.zig:ComputeUses.expr
-pub fn (c: mut Engine)->engine_compute_uses_expr(
-    _: EngineComputeUsesKey,
-    _: ast::ExprRef,
-) !BodyError {
-    return c->unported("zig:checker.zig:ComputeUses.expr")
+fn (v: mut EngineComputeUses)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    if v.other {
+        return ast::Walked.Next
+    }
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.Name => {
+            if v.src.spelling(k.text) == v.name.text(v.src) {
+                if v.uses.contains(e) {
+                    v.compute = true
+                } else {
+                    v.other = true
+                }
+                return ast::Walked.Next
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineComputeUses)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineComputeUses)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineComputeUses)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: checker.zig:LocalDecl.uses
@@ -2006,87 +2074,123 @@ pub fn (c: mut Engine)->engine_declare(
     mutable: bool,
     what: EngineDeclareKind,
 ) u32!BodyError {
-    let text: String = name.text(c.src)
+    let text: String = name.text(c.src).clone()
     let parameter: bool = what == EngineDeclareKind.Parameter
     let mode: ?ParamMode
+    let kind: String
     if parameter {
         mode = ParamMode.Borrow
+        kind = "parameter"
     } else {
         mode = null
+        kind = "local"
     }
-    let earlier: ?u32 = c.engine_find_local(text)
-    let line: ?u32
-    if earlier != null {
-        let d: EngineLocal = c.rows.locals.rows[usize(earlier)]
-        let short: ?EngineShortDecl = d.short_decl
-        if short != null && short.header {
-            return c->unported("zig:flow.zig:freshNamed")
+    let cap: ?EngineCapability = c.engine_types_capability(ty)
+    if cap != null {
+        let word: String
+        if cap == EngineCapability.Capability {
+            word = text
+        } else {
+            word = ast::capability_word(text) ?? ""
         }
-        line = d.line
-    } else {
-        line = null
+        let required: String = cap.engine_word()
+        if word != required && text != "_" {
+            let fix: String
+            if parameter {
+                fix = "rename it `${required}`"
+            } else {
+                fix = "use `${required}` itself, or rename this one `${required}_` and a suffix, as `${required}_main`"
+            }
+            let label: String = c.engine_tn(ty)
+            c->engine_report(
+                name.start,
+                "capability-name",
+                "`${text}` holds ${diag::an(label)}, a capability, so it is named `${required}`, or `${required}_` and a suffix: a reader sees by the name what a call can reach",
+                own fix,
+            )
+        }
+    } else if ty != checked::ERR || ast::capability_word(text) == null {
+        c->engine_check_name(name, kind)
     }
-    let cap: ?String = c.input.types.capability(ty)
-    if text != "_" && !(ty == checked::ERR && ast::capability_word(text) != null) {
-        if cap == "std::Capability" {
-            return c->unported("zig:checker.zig:declare")
+    if checked::Type.from_name(text) == null {
+        let earlier: ?u32 = c.engine_find_local(text)
+        let in_test_body: bool = c.input.fact_key.test_ && !c.ctx.anon
+        if earlier != null {
+            var d: EngineLocal = c.rows.locals.rows[usize(earlier)]
+            var short: ?EngineShortDecl = d.short_decl
+            if short != null && short.header {
+                if short.again == null {
+                    let line: u32 = c.src.line_col(name.start).line
+                    let rename: String = try c->engine_fresh_named(text)
+                    short.again = EngineAgain{ line: line, rename: c.out->intern(rename) }
+                    d.short_decl = short
+                    c.rows.locals->put(earlier, d)
+                }
+            } else {
+                let body: String
+                if in_test_body {
+                    body = "test"
+                } else {
+                    body = "function"
+                }
+                c->engine_report(
+                    name.start,
+                    "shadowing",
+                    "`${text}` is already declared on line ${d.line}",
+                    "choose another name: a name means one thing throughout ${diag::article(body)} ${body}",
+                )
+            }
+        } else {
+            let key: ?EngineSignature = try c->engine_find_fn(text)
+            if key != null {
+                let f: SignatureRow = try c->signature_declaration(key)
+                let random_seed: bool = (
+                    parameter
+                    && c.src.in_std
+                    && f.name == "random::seed"
+                    && !in_test_body
+                    && c.input.name == "random::PredictableGenerator.new"
+                )
+                if try c->engine_visible(key) && !random_seed {
+                    let file: String = try c->engine_source_file(f.callee.access.src)
+                    c->engine_report(
+                        name.start,
+                        "shadowing",
+                        "`${text}` is the name of a function, at ${file}:${f.line}",
+                        "choose another name: a name means one thing throughout a module",
+                    )
+                }
+            }
         }
-        if cap == null && ast::capability_word(text) != null {
-            return c->unported("zig:declarations.zig:checkName")
-        }
-        try check_binding_name(
-            c.src,
-            c.input,
-            name,
-            ty,
-            mode,
-            line,
-            false,
-            mut c.diags,
-            mut c.refused,
-        )
     }
     var t: checked::Type = ty
     if !parameter {
-        let iface: ?u32 = c.input.types.iface_in(ty)
+        let iface: ?u32 = c.engine_iface_in(ty)
         if iface != null {
-            let label: String = c.type_name_in(checked::Type.of_named(iface))
-            c.diags->add(
-                c.src,
+            let label: String = try c.engine_type_named_text(iface)
+            let actual: String = c.engine_tn(ty)
+            c->engine_report(
                 name.start,
                 "interface-place",
-                "`${text}` can't hold ${diag::an(c.type_name_in(ty))}: an interface value is a borrow of a value that implements `${label}`, which only a parameter holds",
+                "`${text}` can't hold ${diag::an(actual)}: an interface value is a borrow of a value that implements `${label}`, which only a parameter holds",
                 "pass the value on itself where ${diag::an(label)} is taken: the call borrows it as one",
             )
             t = checked::ERR
         }
         if !c.src.in_std && t != checked::ERR && cap == null {
-            let inner: ?String = c.input.types.capability_in(t)
+            let inner: ?EngineCapability = c.engine_types_capability_in(ty)
             if inner != null {
-                let word: String
-                if inner == "std::Cpu" {
-                    word = "cpu"
-                } else if inner == "std::Io" {
-                    word = "io"
-                } else {
-                    return c->unported("zig:checker.zig:declare")
-                }
-                c.diags->add(
-                    c.src,
+                let word: String = inner.engine_word()
+                let actual: String = c.engine_tn(ty)
+                c->engine_report(
                     name.start,
                     "capability-place",
-                    "`${text}` can't hold ${diag::an(c.type_name_in(ty))}: `${inner}` is a capability, which only a parameter or a local holds, whole",
+                    "`${text}` can't hold ${diag::an(actual)}: `${inner.engine_capability_type_name()}` is a capability, which only a parameter or a local holds, whole",
                     "use `${word}` itself where it is needed, and pass `${word}` down",
                 )
                 t = checked::ERR
             }
         }
-    }
-    let wraps: ?u32
-    if parameter {
-        wraps = null
-    } else {
-        wraps = c.engine_writer_in(t)
     }
     let slot = u32(c.rows.locals.rows.len())
     try c->engine_append_local(
@@ -2103,11 +2207,16 @@ pub fn (c: mut Engine)->engine_declare(
             in_unreachable_code: c.ctx.unreachable_code,
             hidden: parameter && text == "_",
             block_start: c.ctx.block_start,
-            writer: wraps != null,
-            wraps: wraps ?? 0,
             ..
         },
     )
+    if !parameter {
+        let wraps: ?u32 = c.engine_writer_in(t)
+        if wraps != null {
+            c.rows.locals.rows[usize(slot)].writer = true
+            c.rows.locals.rows[usize(slot)].wraps = wraps
+        }
+    }
     return slot
 }
 
@@ -2183,7 +2292,12 @@ pub fn (c: mut Engine)->engine_walk_fields(
 
 // Materialize only the final local state. The publication code reads these
 // rows for unused warnings, binding modes and call transport, never a trial.
-fn (w: mut BodyWorkspace)->finish_walk(ctx: EngineContext, rows: EngineRows, out: checked::Bodies) {
+fn (w: mut BodyWorkspace)->finish_walk(
+    ctx: EngineContext,
+    rows: EngineRows,
+    out: checked::Bodies,
+    least: ?ast::Name,
+) {
     if ctx.trial {
         panic("body finished with an open trial")
     }
@@ -2214,6 +2328,12 @@ fn (w: mut BodyWorkspace)->finish_walk(ctx: EngineContext, rows: EngineRows, out
         w.decls[i].hidden = l.hidden
         w.decls[i].unreached = l.in_unreachable_code
         w.decls[i].reads = l.reads
+        // PackageAuthority consumes the all-compute verdict as a read count.
+        if least != null && l.start == least.start && l.param != null {
+            w.decls[i].compute_reads = l.reads
+        } else {
+            w.decls[i].compute_reads = 0
+        }
         w.decls[i].moves = l.moves
         w.decls[i].writes = l.writes
         w.decls[i].indirect_writes = l.indirect_writes
@@ -2306,11 +2426,6 @@ struct EngineWalkTypeKey {
 
 // At
 struct EngineAtKey {
-    index: u32,
-}
-
-// ComputeUses
-struct EngineComputeUsesKey {
     index: u32,
 }
 
