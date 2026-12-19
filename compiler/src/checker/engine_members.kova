@@ -3801,8 +3801,13 @@ pub fn (c: mut Engine)->engine_made_by_fix(_: u32) String!BodyError {
 }
 
 // zig: members.zig:firstHidden
-pub fn (c: mut Engine)->engine_first_hidden(_: checked::Type) usize!BodyError {
-    return c->unported("zig:members.zig:firstHidden")
+fn (c: Engine).engine_first_hidden(s: u32) usize {
+    for k, f in c.input.types.row(s).fields {
+        if !f.public {
+            return k
+        }
+    }
+    panic("expected a hidden field")
 }
 
 // zig: members.zig:structLit
@@ -3896,7 +3901,7 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
             message = "`${name}` is a type of `std`, whose fields have no `pub`, so only `std` sees them, and it has no ${what}"
         } else {
             let name: String = try c.engine_type_named_text(s)
-            let hidden: usize = try c->engine_first_hidden(ty)
+            let hidden: usize = c.engine_first_hidden(s)
             let field: String = c.input.types.row(s).fields[hidden].name.clone()
             let module: String = try c.engine_literal_module(src)
             message = "`${name}` has a field with no `pub`, `${field}`, which only its own module, `${module}`, sees, so a literal of it compiles only there"
@@ -4115,64 +4120,370 @@ pub fn (c: mut Engine)->engine_borrow_struct_fields(
 }
 
 // zig: members.zig:removeRest
-pub fn (c: mut Engine)->engine_remove_rest(_: ast::ExprRef, _: ast::StructLit) !BodyError {
-    return c->unported("zig:members.zig:removeRest")
+fn (c: mut Engine)->engine_remove_rest(e: ast::ExprRef, lit: ast::StructLit) !BodyError {
+    let at: ?u32 = lit.rest
+    if at == null {
+        return BodyError.WrongDeclaration
+    }
+    let end: u32 = at + 2
+    let fields: []ast::FieldInit = c.file.arena.field_inits.get(lit.fields)
+    var before: u32 = lit.open + 1
+    if fields.len() != 0 {
+        before = c.file.arena.expr(fields[fields.len() - 1].value).end
+    }
+    let close: u32 = c.file.arena.expr(e).end - 1
+    let gap: String = c.src.text[usize(before)..<usize(at)]
+    let tail: String = c.src.text[usize(end)..<usize(close)]
+    var fix = EngineFix{ text: "remove `..`", .. }
+    var plain = true
+    for s in [gap, tail] {
+        for b in s.bytes() {
+            if b != ',' && b != ' ' && b != '\r' && b != '\n' && b != '\t' {
+                plain = false
+                break
+            }
+        }
+    }
+    let prior: ?usize = gap.last_index_of("\n")
+    let next: ?usize = tail.index_of("\n")
+    if plain && (fields.len() == 0 || prior == null) {
+        let text: String
+        if fields.len() != 0 {
+            text = " "
+        } else {
+            text = ""
+        }
+        fix.edit->push(diag::Piece{ start: before, end: close, text: own text, .. })
+    } else if plain && prior != null && next != null {
+        fix.edit->push(
+            diag::Piece{ start: before + u32(prior), end: end + u32(next), text: "", .. },
+        )
+    } else {
+        // Don't drop a comment with the marker.
+        fix.edit->push(diag::Piece{ start: at, end: end, text: "", .. })
+        if lit.rest_comma != 0 {
+            fix.edit->push(
+                diag::Piece{ start: lit.rest_comma, end: lit.rest_comma + 1, text: "", .. },
+            )
+        }
+    }
+    c->engine_report_fix(
+        at,
+        "redundant-defaults",
+        "`..` has no omitted field default to fill",
+        own fix,
+    )
 }
 
 // zig: members.zig:addRest
-pub fn (c: mut Engine)->engine_add_rest(_: ast::ExprRef, _: ast::StructLit) !BodyError {
-    return c->unported("zig:members.zig:addRest")
+fn (c: mut Engine)->engine_add_rest(e: ast::ExprRef, lit: ast::StructLit) !BodyError {
+    let close: u32 = c.file.arena.expr(e).end - 1
+    let fields: []ast::FieldInit = c.file.arena.field_inits.get(lit.fields)
+    var before: u32 = lit.open + 1
+    if fields.len() != 0 {
+        before = c.file.arena.expr(fields[fields.len() - 1].value).end
+    }
+    let gap: String = c.src.text[usize(before)..<usize(close)]
+    let line: ?usize = gap.last_index_of("\n")
+    var edit = diag::Piece{ start: before, end: before, text: ", ..", .. }
+    if line != null {
+        edit = diag::Piece{ start: close, end: close, text: "    ..\n${gap[line + 1..]}", .. }
+    } else if fields.len() == 0 {
+        edit.text = " .. "
+    }
+    var fix = EngineFix{
+        text: "add `..` at the end of the literal, or give the omitted fields explicitly",
+        ..
+    }
+    fix.edit->push(own edit)
+    c->engine_report_fix(
+        lit.type_name.start,
+        "missing-defaults",
+        "this literal omits fields with defaults; taking them must be explicit",
+        own fix,
+    )
 }
 
 // zig: members.zig:literalWithDefaults
-pub fn (c: mut Engine)->engine_literal_with_defaults(
-    _: ast::StructLit,
-    _: EngineRecordKey,
-    _: []?checked::ExprId,
-) String!BodyError {
-    return c->unported("zig:members.zig:literalWithDefaults")
+fn (c: Engine).engine_literal_with_defaults(
+    lit: ast::StructLit,
+    r: EngineRecordKey,
+    values: []?checked::ExprId,
+) String {
+    let written: String = c.engine_literal_name(lit)
+    var texts = List<?String>.new()
+    for i, field in c.engine_record_fields(r) {
+        if values[i] == null && field.default != null {
+            texts->push(null)
+            continue
+        }
+        var text = "…"
+        for f in c.file.arena.field_inits.get(lit.fields) {
+            if field.name == f.name.text(c.src) {
+                text = c.engine_source(f.value).clone()
+                break
+            }
+        }
+        texts->push(own text)
+    }
+    return engine_write_fields_rest(written, c.engine_record_fields(r), texts)
 }
 
 // zig: members.zig:fieldOrderFix
-pub fn (c: mut Engine)->engine_field_order_fix(
-    _: ast::ExprRef,
-    _: ast::StructLit,
-    _: EngineRecordKey,
-    _: []?checked::ExprId,
+fn (c: mut Engine)->engine_field_order_fix(
+    e: ast::ExprRef,
+    lit: ast::StructLit,
+    r: EngineRecordKey,
+    values: []?checked::ExprId,
 ) EngineFix!BodyError {
-    return c->unported("zig:members.zig:fieldOrderFix")
+    var written = List<ast::ExprRef>.new()
+    for f in c.file.arena.field_inits.get(lit.fields) {
+        written->push(f.value)
+    }
+    var taken = List<?usize>.new()
+    for field in c.engine_record_fields(r) {
+        var slot: ?usize = null
+        for j, x in c.file.arena.field_inits.get(lit.fields) {
+            if x.name.text(c.src) == field.name {
+                slot = j
+                break
+            }
+        }
+        taken->push(slot)
+    }
+    let literal: String = c.engine_literal_with_defaults(lit, r, values)
+    let order: EngineOrder = try c->engine_order_of(written, taken)
+    var texts = List<?String>.new()
+    for i in taken {
+        if i != null {
+            texts->push(c.engine_source(written[i]).clone())
+        } else {
+            texts->push(null)
+        }
+    }
+    let clash: ?EngineClash = c.engine_order_clash(order)
+    if clash == null {
+        let fix: EngineFix = try c->engine_ordered_fix(
+            e,
+            literal,
+            written,
+            taken,
+            "a literal evaluates its values in the order written",
+        )
+        return c.engine_keep_comments(e, lit, r, taken, texts, own fix)
+    }
+    var labels = List<String>.new()
+    for x in c.file.arena.field_inits.get(lit.fields) {
+        labels->push(
+            c.src.text[usize(x.name.start)..<usize(c.file.arena.expr(x.value).end)].clone(),
+        )
+    }
+    let why: String = c.engine_order_clash_words(order, clash, labels)
+    var bound = List<checked::Text>.new()
+    var binds = List<String>.new()
+    var lets = ""
+    var plain = true
+    let first: List<usize> = order.engine_order_bound()
+    for n, pos in first {
+        var k: usize = 0
+        for taken[k] != pos {
+            k += 1
+        }
+        let v: ?checked::ExprId = values[k]
+        if v == null {
+            return BodyError.WrongDeclaration
+        }
+        let t: checked::Type = c.out.expr(v).type
+        plain = plain && !try c->engine_moves(t)
+        let base: String = c.engine_record_fields(r)[k].name.clone()
+        let avoid: checked::Run<checked::Text> = c.out->add_text_run(bound)
+        let name: String = try c->engine_fresh_avoiding(base, avoid)
+        bound->push(c.out->intern(name))
+        if try c->engine_moves(t) {
+            texts[k] = "own ${name}"
+        } else {
+            texts[k] = name.clone()
+        }
+        let value: String = c.engine_source(written[pos]).clone()
+        let binding: String = try c->engine_typed_name(name, t, value, c.file.arena.expr(e).start)
+        let bind = "let ${binding} = ${value}"
+        if n != 0 {
+            if n + 1 == first.len() {
+                lets->append(" and ")
+            } else {
+                lets->append(", ")
+            }
+        }
+        lets->append("`${bind}`")
+        binds->push(own bind)
+    }
+    let new: String = engine_write_fields_rest(
+        c.engine_literal_name(lit),
+        c.engine_record_fields(r),
+        texts,
+    )
+    if try c->engine_order_named_beside(order, first, e) {
+        let named: String = try c->engine_record_named(r)
+        return EngineFix{
+            text: "declare the fields of `${named}` in the order written here: ${why}, and the rest of the statement reads what they change, so a `let` on the line before would change what it reads",
+            ..
+        }
+    }
+    if plain {
+        let at: ?EngineMathLineBefore = try c->engine_habits_math_line_before(e)
+        if at != null {
+            var lines = ""
+            for b in binds {
+                lines->append("${at.indent}${b}\n")
+            }
+            var edit = EngineEdit.of(c.file.arena.expr(e), own new)
+            edit.typed = true
+            edit.also->push(diag::Piece{ start: at.start, end: at.start, text: own lines, .. })
+            edit.note = ", with ${lets} on the lines before, so the values run in the order written: ${why}"
+            let fix: EngineFix = try c->fix_of(own edit)
+            return c.engine_keep_comments(e, lit, r, taken, texts, own fix)
+        }
+    }
+    let named: String = try c->engine_record_named(r)
+    return EngineFix{
+        text: "bind the values written first to locals, in the order written, ${lets}, then write `${new}`; or declare the fields of `${named}` in the order written here: ${why}",
+        typed: true,
+        ..
+    }
 }
 
 // zig: members.zig:keepComments
-pub fn (c: mut Engine)->engine_keep_comments(
-    _: ast::ExprRef,
-    _: ast::StructLit,
-    _: EngineRecordKey,
-    _: checked::Run<?usize>,
-    _: []?String,
-    _: EngineFix,
-) EngineFix!BodyError {
-    return c->unported("zig:members.zig:keepComments")
+fn (c: Engine).engine_keep_comments(
+    e: ast::ExprRef,
+    lit: ast::StructLit,
+    r: EngineRecordKey,
+    taken: []?usize,
+    texts: []?String,
+    fix: own EngineFix,
+) EngineFix {
+    let fields: []ast::FieldInit = c.file.arena.field_inits.get(lit.fields)
+    let n: usize = fields.len()
+    if fix.edit.len() == 0 || n == 0 {
+        return fix
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let src: String = c.src.text
+    var gaps = List<String>.new()
+    var commented = false
+    var start: u32 = lit.open + 1
+    for j in 0..=n {
+        var end: u32 = node.end - 1
+        if j != n {
+            end = fields[j].name.start
+        }
+        let gap: String = src[usize(start)..<usize(end)]
+        gaps->push(gap.clone())
+        commented = commented || gap.contains("//")
+        if j != n {
+            start = c.file.arena.expr(fields[j].value).end
+        }
+    }
+    if !commented {
+        return fix
+    }
+    let line: ?usize = src[..<usize(node.start)].last_index_of("\n")
+    let from: usize
+    if line != null {
+        from = line + 1
+    } else {
+        from = 0
+    }
+    var end: usize = from
+    for end < usize(node.start) && (src[end] == ' ' || src[end] == '\t') {
+        end += 1
+    }
+    let indent: String = src[from..<end]
+    var out: String = c.engine_literal_name(lit)
+    out->append("{\n")
+    var rest = false
+    for i, field in c.engine_record_fields(r) {
+        let value: ?String = texts[i]
+        if value == null {
+            rest = true
+            continue
+        }
+        let j: ?usize = taken[i]
+        if j == null {
+            panic("explicit field has no source")
+        }
+        engine_comment_lines(mut out, gaps[j], j == 0, indent)
+        out->append("${indent}    ${field.name}: ${value},")
+        let trail: ?String = engine_line_comment(gaps[j + 1])
+        if trail != null {
+            out->append("  ${trail}")
+        }
+        out->append("\n")
+    }
+    engine_comment_lines(mut out, gaps[n], false, indent)
+    if rest {
+        out->append("${indent}    ..\n")
+    }
+    out->append("${indent}}")
+    var result: EngineFix = own fix
+    for p in mut result.edit {
+        if p.start == node.start && p.end == node.end {
+            p.text = out.clone()
+        }
+    }
+    result.text->append(", one field a line, each comment with its field")
+    return result
 }
 
 // zig: members.zig:lineComment
-pub fn (c: mut Engine)->engine_line_comment(_: String) ?String!BodyError {
-    return c->unported("zig:members.zig:lineComment")
+fn engine_line_comment(gap: String) ?String in gap {
+    let end: ?usize = gap.index_of("\n")
+    if end == null {
+        return null
+    }
+    let line: String = gap[..<end]
+    let at: ?usize = line.index_of("//")
+    if at == null {
+        return null
+    }
+    var n: usize = line.len()
+    for line[n - 1] == ' ' || line[n - 1] == '\t' || line[n - 1] == '\r' {
+        n -= 1
+    }
+    return line[at..<n]
 }
 
 // zig: members.zig:commentLines
-pub fn (c: mut Engine)->engine_comment_lines(
-    _: List<u8>,
-    _: String,
-    _: bool,
-    _: String,
-) !BodyError {
-    return c->unported("zig:members.zig:commentLines")
+fn engine_comment_lines(out: mut String, gap: String, all: bool, indent: String) {
+    let first: usize
+    if all {
+        first = 0
+    } else {
+        let end: ?usize = gap.index_of("\n")
+        if end == null {
+            return
+        }
+        first = end + 1
+    }
+    for line in gap[first..].split("\n") {
+        let at: ?usize = line.index_of("//")
+        if at != null {
+            var n: usize = line.len()
+            for line[n - 1] == ' ' || line[n - 1] == '\t' || line[n - 1] == '\r' {
+                n -= 1
+            }
+            out->append("${indent}    ${line[at..<n]}\n")
+        }
+    }
 }
 
 // zig: members.zig:literalName
-pub fn (c: mut Engine)->engine_literal_name(_: ast::StructLit) String!BodyError {
-    return c->unported("zig:members.zig:literalName")
+fn (c: Engine).engine_literal_name(lit: ast::StructLit) String {
+    let name: String = lit.type_name.text(c.src)
+    let variant: ?ast::Name = lit.variant
+    if variant != null {
+        return "${name}.${variant.text(c.src)}"
+    }
+    return name.clone()
 }
 
 // zig: members.zig:literalFields
@@ -4316,7 +4627,7 @@ pub fn (c: mut Engine)->engine_literal_fields(
             why = "a literal gives every field"
         }
         let named: String = try c->engine_record_named(r)
-        let write: String = try c->engine_literal_with_defaults(lit, r, values)
+        let write: String = c.engine_literal_with_defaults(lit, r, values)
         c->engine_report(
             lit.type_name.start,
             "missing-field",
