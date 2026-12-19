@@ -27,6 +27,7 @@ struct InterfaceSlot {
 }
 
 struct InterfaceMember {
+    slot: u32 = 0,
     decl: ast::Fn,
     sig: PublishedSignature,
     // The unit that declares it: an inherited member's is its interface's.
@@ -88,9 +89,16 @@ struct InstalledMembers {
     slots: List<InstalledMember> = List<InstalledMember>.new(),
 }
 
-fn (library: Prefix).conformance_slots(object: ?ObjectRef) InstalledMembers!RowError {
+fn (library: Prefix).conformance_slots(iface: u32, object: ?ObjectRef) InstalledMembers!RowError {
     if object == null {
         return RowError.Malformed
+    }
+    if library.from_source() {
+        let members: ?InstalledMembers = library.live[0].interfaces.get(iface)
+        if members == null {
+            return RowError.Malformed
+        }
+        return members.clone()
     }
     let objects: []u8 = library.section(std_assets::PrefixSection.Objects)
     let row: []u8 = try object_at(objects, [], object.id, row_kind("checker.tables.Iface"))
@@ -197,22 +205,28 @@ fn check_package_interfaces(
                     }
                     diags.items->keep_first(before)
                 } else {
-                    for slot in list {
+                    for member in mut list {
+                        member.slot = next_slot
                         if (
                             u.src.in_std
                             && types.row(owner).name == "std::Format"
-                            && slot.sig.short == "format"
+                            && member.sig.short == "format"
                         ) {
                             inherit_format = true
                         }
-                        let callee: Callee = slot.dispatch(
+                        let callee: Callee = member.dispatch(
                             next_slot,
                             owner,
                             d.value.public,
                             u32(a.unit),
                             u.src,
                         )
-                        out->add_slot(mut signatures, own callee, slot.unit, slot.decl.name.start)
+                        out->add_slot(
+                            mut signatures,
+                            own callee,
+                            member.unit,
+                            member.decl.name.start,
+                        )
                         next_slot += 1
                     }
                     members->put(owner, own list)
@@ -223,7 +237,7 @@ fn check_package_interfaces(
     }
     // Inherited members are called on a value of the interface that
     // inherits them, so each has its slot there too.
-    let full: Map<u32, List<InterfaceMember>> = inherit_members(
+    var full: Map<u32, List<InterfaceMember>> = inherit_members(
         units,
         first,
         at,
@@ -236,27 +250,29 @@ fn check_package_interfaces(
     // is in every table but is not a function the implementor has to write.
     for j, a in at {
         let k: u32 = first + u32(j)
-        let all: ?List<InterfaceMember> = full.get(k)
         let mine: ?List<InterfaceMember> = members.get(k)
         if mine == null {
             continue
         }
-        if all != null {
-            for slot in all[mine.len()..] {
-                let callee: Callee = slot.dispatch(
+        if full.contains(k) {
+            let all: mut List<InterfaceMember> = mut full->at(k)
+            for member in mut all[mine.len()..] {
+                member.slot = next_slot
+                let callee: Callee = member.dispatch(
                     next_slot,
                     k,
                     types.row(k).public,
-                    slot.unit,
-                    units[usize(slot.unit)].src,
+                    member.unit,
+                    units[usize(member.unit)].src,
                 )
-                out->add_slot(mut signatures, own callee, slot.unit, slot.decl.name.start)
+                out->add_slot(mut signatures, own callee, member.unit, member.decl.name.start)
                 next_slot += 1
             }
         }
         if !inherit_format {
             continue
         }
+        let all: ?List<InterfaceMember> = full.get(k)
         let format: Callee = default_format_slot(next_slot, k, u32(a.unit), units[a.unit].src)
         if (
             all != null
@@ -389,7 +405,10 @@ fn package_conformance(
                         continue
                     }
                 }
-                let installed: InstalledMembers = try library.conformance_slots(types.row(k).iface)
+                let installed: InstalledMembers = try library.conformance_slots(
+                    k,
+                    types.row(k).iface,
+                )
                 for sig in installed.slots {
                     types->demand_signature_types(sig.callee.types)
                     try types.prefix_status()
@@ -619,7 +638,7 @@ fn constraint_sigs_of(
                 }
             }
         } else if c < types.frozen_len() && library != null {
-            let installed: InstalledMembers = try library.conformance_slots(types.row(c).iface)
+            let installed: InstalledMembers = try library.conformance_slots(c, types.row(c).iface)
             for x in installed.slots {
                 slots->push(
                     ConstraintMember{
@@ -820,6 +839,7 @@ fn interface_members(
                     ..
                 },
                 unit: file,
+                ..
             },
         )
     }

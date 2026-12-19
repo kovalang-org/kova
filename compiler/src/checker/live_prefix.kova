@@ -9,6 +9,8 @@ import kova_selfhost::diag
 
 struct LivePrefix {
     leaves: ?LibraryLeaves = null,
+    interfaces: Map<u32, InstalledMembers> = Map<u32, InstalledMembers>.new(),
+    defaults: PackageDefaults = PackageDefaults{ .. },
     types: List<TypeRow> = List<TypeRow>.new(),
     callback_slots: List<checked::Type> = List<checked::Type>.new(),
     made: MadeIndex = MadeIndex{ .. },
@@ -269,6 +271,48 @@ fn (p: mut LivePrefix)->freeze(
     return null
 }
 
+// A flattened interface may inherit headers from several source files.
+// Keep just the spellings those headers borrow, in one source per table.
+fn live_param(param: ast::Param, src: diag::Source, dest: mut diag::Source) ast::Param {
+    var copy: ast::Param = param
+    copy.name.spelling = dest->synthesize_spelling(param.name.text(src))
+    copy.type_name.spelling = dest->synthesize_spelling(param.type_name.text(src))
+    return copy
+}
+
+fn (p: mut LivePrefix)->publish_interfaces(interfaces: CheckedInterfaces, units: []Unit) {
+    for entry in interfaces.members.entries() {
+        var table = InstalledMembers{ src: diag::Source.init("", ""), .. }
+        for value in [true, false] {
+            for member in entry.value {
+                if member.sig.on_value != value {
+                    continue
+                }
+                let src: diag::Source = units[usize(member.unit)].src
+                var header = ast::FnHeader.of(member.decl, src)
+                if header.value != null {
+                    header.value = live_param(header.value, src, mut table.src)
+                }
+                for param in mut header.params {
+                    param.* = live_param(param, src, mut table.src)
+                }
+                for t in mut header.type_params {
+                    t.name.spelling = table.src->synthesize_spelling(t.name.text(src))
+                }
+                let sig: SignatureRow = p.sigs[usize(member.slot)]
+                table.slots->push(
+                    InstalledMember{
+                        callee: sig.callee.clone(),
+                        start: sig.name_start,
+                        header: own header,
+                    },
+                )
+            }
+        }
+        p.interfaces->put(entry.key, own table)
+    }
+}
+
 // Transfer the arena-backed table to the consumer. All source ordinals
 // change domains together; expression and type ordinals do not change.
 fn (p: mut LivePrefix)->publish_table(
@@ -276,6 +320,7 @@ fn (p: mut LivePrefix)->publish_table(
     input: mut BodyInput,
     units: mut List<Unit>,
     modules: []String,
+    interfaces: CheckedInterfaces,
 ) {
     p.nominal = input.nominal.end
     p.written = input.written.end
@@ -284,6 +329,8 @@ fn (p: mut LivePrefix)->publish_table(
     for k in 0..<p.sigs.len() {
         p.sigs[k].callee.access.src = p.sigs[k].callee.access.src.frozen_source()
     }
+    p->publish_interfaces(interfaces, units)
+    p.defaults = mem::replace(mut input.field_defaults, PackageDefaults{ .. })
     p.functions = mem::replace(mut image.functions, List<checked::Function>.new())
     for k in 0..<p.functions.len() {
         p.functions[k].reached = false
