@@ -1,6 +1,7 @@
 //! Type queries of the recursive walk over the shared declaration rows.
 import c
 import std
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::host
@@ -622,6 +623,9 @@ pub fn (c: Engine).engine_types_is_open(t: checked::Type) bool {
 }
 
 enum EngineTypeRead {
+    Params {
+        t: checked::Type,
+    },
     Name {
         t: checked::Type,
     },
@@ -642,6 +646,7 @@ struct EngineTypeRequest {
 }
 
 struct EngineTypeAnswer {
+    params: List<checked::Type> = List<checked::Type>.new(),
     name: String = "",
     iface: ?u32 = null,
     capability: ?EngineCapability = null,
@@ -658,6 +663,7 @@ export fn engine_type_read_continue(
         panic("missing type query")
     }
     match req {
+        EngineTypeRead.Params => c.engine_params_in_inner(req.t, mut out.params)
         EngineTypeRead.Name => out.name = c.type_name_in_inner(req.t)
         EngineTypeRead.Interface => out.iface = c.engine_iface_in_inner(req.t)
         EngineTypeRead.Capability => out.capability = c.engine_types_capability_in_inner(req.t)
@@ -1757,4 +1763,52 @@ pub fn (c: mut Engine)->engine_why_lacks(t: checked::Type, tag: u8) ?EngineUnmet
         return null
     }
     return try c->engine_unmet_condition(i, Target.Std{ tag: tag }, [])
+}
+
+#c(blocks)
+// zig: types.zig:Types.paramsIn
+fn (c: Engine).engine_params_in(t: checked::Type, out: mut List<checked::Type>) {
+    if host::stack_low() {
+        var req = EngineTypeRequest{
+            turns: List<EngineTypeRead>.from([EngineTypeRead.Params{ t: t }]),
+        }
+        var answer = EngineTypeAnswer{ .. }
+        mem::swap(mut answer.params, mut out)
+        let err: i32 = c::kova_host_fresh_stack(engine_type_read_continue, mut req, c, mut answer)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        mem::swap(mut answer.params, mut out)
+        return
+    }
+    c.engine_params_in_inner(t, mut out)
+}
+
+fn (c: Engine).engine_params_in_inner(t: checked::Type, out: mut List<checked::Type>) {
+    if t == checked::ERR {
+        return
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        c.engine_params_in(b.union_value(), mut out)
+        c.engine_params_in(b.union_error(), mut out)
+        return
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return
+    }
+    let info: TypeRow = c.input.types.row(i)
+    if info.param {
+        if !out.contains(b) {
+            out->push(b)
+        }
+        return
+    }
+    if info.generic == i {
+        return
+    }
+    for a in info.args {
+        c.engine_params_in(a, mut out)
+    }
 }

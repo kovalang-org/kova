@@ -4748,14 +4748,6 @@ pub fn (c: Engine).engine_call_example(e: ast::ExprRef, arg: ast::ExprRef, with:
     return with.clone()
 }
 
-pub fn (c: mut Engine)->engine_in_call(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: String,
-) String!BodyError {
-    return c->unported("zig:views.zig:inCall")
-}
-
 // zig: views.zig:shapeMismatch
 pub fn (c: mut Engine)->engine_shape_mismatch(
     _: ast::ExprRef,
@@ -4770,25 +4762,119 @@ pub fn (c: mut Engine)->engine_shape_mismatch(
 }
 
 // zig: views.zig:shapeFix
-pub fn (c: mut Engine)->engine_shape_fix(_: checked::Type, _: ?checked::Type) String!BodyError {
-    return c->unported("zig:views.zig:shapeFix")
+pub fn (c: Engine).engine_shape_fix(want: checked::Type, t: ?checked::Type) String {
+    var params = List<checked::Type>.new()
+    c.engine_params_in(want, mut params)
+    var out = "pass ${diag::an(c.engine_tn(want))}"
+    for k, q in params {
+        if k == 0 {
+            out->append(", whatever ")
+        } else if k + 1 == params.len() {
+            out->append(" and ")
+        } else {
+            out->append(", ")
+        }
+        out->append("`${c.engine_tn(q)}`")
+    }
+    if params.len() == 1 {
+        out->append(" is")
+    } else if params.len() > 1 {
+        out->append(" are")
+    }
+    if t != null {
+        out->append("; there is no conversion from `${c.engine_tn(t)}`")
+    }
+    return out
 }
 
 // zig: views.zig:mayFail
-pub fn (c: mut Engine)->engine_may_fail(_: ast::ExprRef, _: ast::ExprRef) String!BodyError {
-    return c->unported("zig:views.zig:mayFail")
+pub fn (c: Engine).engine_may_fail(e: ast::ExprRef, arg: ast::ExprRef) String {
+    return "pass the result of a call that may fail, as in `${c.engine_call_example(e, arg, "parse(text)")}`"
 }
 
 // zig: views.zig:returnsOther
 pub fn (c: mut Engine)->engine_returns_other(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Type,
-    _: EngineTypeText,
-    _: String,
-    _: String,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    want: checked::Type,
+    wanted: EngineTypeText,
+    callee: String,
+    param: String,
 ) bool!BodyError {
-    return c->unported("zig:views.zig:returnsOther")
+    let wf: ?EngineTypesFuncOf = c.engine_types_func_of(want)
+    if wf == null {
+        return false
+    }
+    let tf: ?EngineTypesFuncOf = c.engine_types_func_of(t)
+    if tf == null || wf.ret == tf.ret {
+        return false
+    }
+    let w: TypeRow = c.input.types.row(wf.index)
+    let given: TypeRow = c.input.types.row(tf.index)
+    if w.func == null || given.func == null {
+        panic("function type without a shape")
+    }
+    if w.args[..<wf.count] != given.args[..<tf.count] || w.func.modes != given.func.modes {
+        return false
+    }
+    let x: String = try c->engine_text(arg)
+    let gives: String
+    if tf.ret != null {
+        gives = "returns ${diag::an(c.engine_tn(tf.ret))}"
+    } else {
+        gives = "returns nothing"
+    }
+    let wants: String
+    if wf.ret != null {
+        wants = "returns ${diag::an(c.engine_tn(wf.ret))}"
+    } else {
+        wants = "returns nothing"
+    }
+    let at: u32 = c.file.arena.expr(arg).start
+    let message = "`${callee}` takes ${wanted.with_article()} for ${param}, which ${wants}, and `${x}` ${gives}"
+    if tf.ret == null {
+        c->engine_report(at, "type-mismatch", own message, "pass a function that ${wants}")
+        return true
+    }
+    let want_text: String = c.engine_tn(want)
+    let end: usize
+    if wf.ret != null {
+        end = want_text.len() - c.engine_tn(wf.ret).len() - 1
+    } else {
+        end = want_text.len()
+    }
+    let retyped = "have `${callee}` take `${want_text[..<end]} ${c.engine_tn(tf.ret)}` for ${param}"
+    let f: ?EngineSignature = try c->engine_find_fn(x)
+    let fix: String
+    if wf.ret == null && f != null && c.engine_find_local(x) == null {
+        let sig: ?Callee = c.signature_callee(f)
+        if sig == null {
+            return c->missing_callee(f)
+        }
+        let row: TypeRow = c.input.types.row(tf.index)
+        if row.func == null {
+            panic("function type without a shape")
+        }
+        var decl = ""
+        var args = ""
+        for k, mode in row.func.modes {
+            if k > 0 {
+                decl->append(", ")
+                args->append(", ")
+            }
+            let name: String = sig.types.params[k].name
+            decl->append("${name}: ${mode.engine_mode_word()}${c.engine_tn(row.args[k])}")
+            if mode == ParamMode.Mut {
+                args->append("mut ")
+            }
+            args->append(name)
+        }
+        fix = "declare a function that calls it and drops its result, `fn ${x}_dropped(${decl}) { ${x}(${args}) }`, and pass that; or ${retyped}"
+    } else {
+        fix = "pass a function that ${wants}; or ${retyped}"
+    }
+    c->engine_report(at, "type-mismatch", own message, own fix)
+    return true
 }
 
 // zig: views.zig:borrowArg
@@ -5103,25 +5189,114 @@ fn (c: mut Engine)->engine_borrow_want(
 
 // zig: views.zig:narrowedMismatch
 pub fn (c: mut Engine)->engine_narrowed_mismatch(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: checked::Run<u32>,
-    _: ast::Run<ast::ExprRef>,
-    _: EngineWaiting,
-    _: checked::Type,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    params: checked::Run<u32>,
+    args: ast::Run<ast::ExprRef>,
+    n: EngineWaiting,
+    b: checked::Type,
 ) !BodyError {
-    return c->unported("zig:views.zig:narrowedMismatch")
+    let place: ast::ExprRef = parser::strip_parens(n.borrowed.place, c.file.arena)
+    let x: String = c.engine_source(place)
+    let tp: String = c.engine_tn(n.param)
+    let levels: []checked::Type = c.out.type_run(n.borrowed.levels)
+    var can = ""
+    for k, l in levels {
+        if k > 0 {
+            if k + 1 == levels.len() {
+                can->append(" or ")
+            } else {
+                can->append(", ")
+            }
+        }
+        can->append("${diag::an(c.engine_tn(l))}")
+    }
+    let signature: ?Callee = c.signature_callee(sig)
+    if signature == null {
+        return c->missing_callee(sig)
+    }
+    let ps: []ParamType = signature.types.params[usize(params.start)..<usize(params.end())]
+    let actual: []ast::ExprRef = c.file.arena.operands.get(args)
+    var j: usize = 0
+    for j < ps.len() {
+        let kind: ast::ExprKind = c.file.arena.expr(actual[j]).kind
+        let same: bool
+        match kind {
+            ast::ExprKind.BorrowMut => {
+                same = parser::strip_parens(kind.value, c.file.arena) == place
+            }
+            _ => same = false
+        }
+        if !same && c.engine_mentions(ps[j].type, n.param) {
+            break
+        }
+        j += 1
+    }
+    let other: ast::ExprRef = actual[j]
+    let pname = "`${ps[j].name}`"
+    let want: checked::Type = levels[0]
+    let pass: String
+    if ps[j].type != n.param {
+        pass = "pass a value for ${pname} whose `${tp}` is ${diag::an(c.engine_tn(want))}"
+    } else if ps[j].writable {
+        pass = "pass a place of ${diag::an(c.engine_tn(want))} for ${pname}"
+    } else if try c->engine_converts(b, want) {
+        let verb: String = try c->engine_convert_verb(other, "it")
+        let text: String = try c->engine_converted(want, other)
+        pass = "${verb}, as in `${c.engine_call_example(e, other, text)}`"
+    } else {
+        pass = "pass ${diag::an(c.engine_tn(want))} for ${pname}"
+    }
+    let name: String = try c->engine_named(sig)
+    let param = String.over(c.out.text(n.borrowed.how.param))
+    let kind: ast::ExprKind = c.file.arena.expr(other).kind
+    let raw: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => raw = kind.value
+        _ => raw = other
+    }
+    let source: String = c.engine_source(parser::strip_parens(raw, c.file.arena))
+    let article = "${diag::an(c.engine_tn(b))}"
+    let message = "`${name}` takes one `${tp}` for ${param} and ${pname}, and `${source}` makes it ${article}, but `${x}` can be borrowed only as ${can}: a place borrowed with `mut` is never converted"
+    let fix = "${pass}; or pass a place that holds ${article} for ${param}"
+    c->engine_report(c.file.arena.expr(place).start, "type-mismatch", own message, own fix)
 }
 
 // zig: views.zig:narrowestFit
-pub fn (c: mut Engine)->engine_narrowest_fit(
-    _: checked::Run<checked::Type>,
-    _: checked::Type,
-    _: EngineSignature,
-    _: ast::Run<ast::ExprRef>,
-    _: []EngineWaiting,
-) checked::Type!BodyError {
-    return c->unported("zig:views.zig:narrowestFit")
+pub fn (c: Engine).engine_narrowest_fit(
+    levels: []checked::Type,
+    param: checked::Type,
+    params: []ParamType,
+    args: []ast::ExprRef,
+    waiting: []EngineWaiting,
+) checked::Type {
+    for j, p in params {
+        if p.type == param {
+            match c.file.arena.expr(parser::strip_parens(args[j], c.file.arena)).kind {
+                ast::ExprKind.Null => {
+                    for l in levels {
+                        if l.is_optional() {
+                            return l
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for l in levels {
+        var shared = true
+        for w in waiting {
+            if w.param == param && !c.out.type_run(w.borrowed.levels).contains(l) {
+                shared = false
+                break
+            }
+        }
+        if shared {
+            return l
+        }
+    }
+    return levels[0]
 }
 
 // zig: views.zig:fixedCall
