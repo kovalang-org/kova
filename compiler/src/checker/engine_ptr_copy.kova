@@ -251,10 +251,11 @@ pub fn (c: mut Engine)->engine_copy(e: ast::ExprRef) ?checked::ExprId!BodyError 
 
 // zig: ptr_copy.zig:made
 pub fn (c: mut Engine)->engine_made(
-    _: ast::ExprRef,
-    _: checked::Run<checked::ForeignArg>,
+    e: ast::ExprRef,
+    args: checked::Run<checked::ForeignArg>,
 ) checked::ExprId!BodyError {
-    return c->unported("zig:ptr_copy.zig:made")
+    let loc: checked::Loc = c.engine_loc(c.file.arena.expr(e).start)
+    return c->engine_new(checked::VOID, checked::ExprKind.PtrCopyItems{ args: args, loc: loc })
 }
 
 // zig: ptr_copy.zig:callee
@@ -391,18 +392,64 @@ fn (c: mut Engine)->engine_ptr_copy_written(a: ast::ExprRef) ?EngineWrittenKey!B
 }
 
 // zig: ptr_copy.zig:stringWritten
-pub fn (c: mut Engine)->engine_string_written(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:ptr_copy.zig:stringWritten")
+pub fn (c: mut Engine)->engine_string_written(place: ast::ExprRef) !BodyError {
+    let x: String = c.engine_source(parser::strip_parens(place, c.file.arena))
+    c->engine_report(
+        c.file.arena.expr(place).start,
+        "string-bytes",
+        "the bytes of a `String` can't change, so `ptr::copy` can't fill `${x}`",
+        "fill a `List<u8>` or an array, as `var buf = List<u8>.filled(n, 0)` and `ptr::copy(mut buf, p)`; `String.over(buf).clone()` makes a string of them",
+    )
 }
 
 // zig: ptr_copy.zig:pointer
 pub fn (c: mut Engine)->engine_pointer(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
+    e: ast::ExprRef,
+    a: ast::ExprRef,
+    dst: ast::ExprRef,
+    slice: checked::Type,
 ) ?checked::ExprId!BodyError {
-    return c->unported("zig:ptr_copy.zig:pointer")
+    let v: checked::ExprId = try c->engine_expr_in_place(a, null)
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return null
+    }
+    let item: ?checked::Type = c.engine_run_items_of(slice)
+    if item == null {
+        panic("expected a slice destination")
+    }
+    if c.engine_ptr_copy_raw_pointer(t) == null {
+        let d: ast::ExprKind = c.file.arena.expr(dst).kind
+        let place: ast::ExprRef
+        match d {
+            ast::ExprKind.BorrowMut => place = parser::strip_parens(d.value, c.file.arena)
+            _ => panic("expected a writable destination")
+        }
+        let x: String = c.engine_source(parser::strip_parens(a, c.file.arena))
+        if c.engine_run_items_of(t) != null || t == checked::STRING {
+            let message = "`ptr::copy` copies between a slice and the memory a raw pointer points to, and `${x}` is ${diag::an(c.engine_tn(t))}: the items of a list, an array or a slice are copied over a run of another's with `=`, for plain data"
+            let call: ast::ExprKind = c.file.arena.expr(e).kind
+            match call {
+                ast::ExprKind.PathCall => {
+                    try c->engine_report_copy(e, call.name.start, message, place, x, t, item)
+                }
+                _ => panic("expected a path call")
+            }
+            return null
+        }
+        c->engine_report(
+            c.file.arena.expr(a).start,
+            "type-mismatch",
+            "`ptr::copy` fills `${c.engine_source(place)}` from the memory a raw pointer points to, and `${x}` is ${diag::an(c.engine_tn(t))}",
+            "give a `Ptr<T>` or a `?Ptr<T>`, as C hands over, or `ptr::add(p, i)` of one",
+        )
+        return null
+    }
+    let to: ?checked::Type = try c->engine_ptr_copy_pointee(a, v, null)
+    if to == null || !try c->engine_ptr_copy_fits(e, a, dst, to, item) {
+        return null
+    }
+    return v
 }
 
 // zig: ptr_copy.zig:pointee
@@ -431,13 +478,45 @@ pub fn (c: mut Engine)->engine_ptr_copy_pointee(
 
 // zig: ptr_copy.zig:fits
 pub fn (c: mut Engine)->engine_ptr_copy_fits(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Type,
+    e: ast::ExprRef,
+    p: ast::ExprRef,
+    slice: ast::ExprRef,
+    to: checked::Type,
+    item: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:ptr_copy.zig:fits")
+    let x: String = c.engine_source(parser::strip_parens(p, c.file.arena))
+    let kind: ast::ExprKind = c.file.arena.expr(slice).kind
+    let value: ast::ExprRef
+    match kind {
+        ast::ExprKind.BorrowMut => value = kind.value
+        _ => value = slice
+    }
+    let s: String = c.engine_source(parser::strip_parens(value, c.file.arena))
+    if to == checked::VOID {
+        if item == checked::TYPE_U8 {
+            return true
+        }
+        let name: String = c.engine_tn(item)
+        c->engine_report(
+            c.file.arena.expr(p).start,
+            "type-mismatch",
+            "`${x}` is an `AnyPtr`, which points to something the program can't name, and `${s}` holds `${name}`s: only a slice of bytes takes it",
+            "cast it to the pointer it is on a typed binding first, as `let typed: Ptr<${name}> = ptr::cast(${x})`, and copy from that",
+        )
+        return false
+    }
+    if to != item {
+        let name: String = c.engine_tn(item)
+        let target: String = c.engine_tn(to)
+        c->engine_report(
+            c.file.arena.expr(p).start,
+            "type-mismatch",
+            "`ptr::copy` copies items of one type, and `${x}` points to `${target}`s where `${s}` holds `${name}`s",
+            "give a slice of `${target}`s, or cast the pointer on a typed binding first, as `let typed: Ptr<${name}> = ptr::cast(${x})`",
+        )
+        return false
+    }
+    return try c->engine_copies(e, p, to, "copy")
 }
 
 // zig: ptr_copy.zig:sliceFirst

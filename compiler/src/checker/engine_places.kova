@@ -378,12 +378,35 @@ pub fn (c: Engine).engine_call_place(e: ast::ExprRef) ?EnginePath {
 
 // zig: places.zig:untried
 pub fn (c: mut Engine)->engine_untried(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: ?ast::ExprRef,
-    _: EngineFix,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    led: ?ast::ExprRef,
+    fix: own EngineFix,
 ) bool!BodyError {
-    return c->unported("zig:places.zig:untried")
+    if !c.out.expr(v).type.is_union() {
+        return false
+    }
+    let other: String
+    if led != null {
+        other = ", and the `try` that leads the line takes `${c.engine_source(led)}`"
+    } else {
+        other = ""
+    }
+    let k: checked::ExprKind = c.out.expr(v).kind
+    let f: u32
+    match k {
+        checked::ExprKind.Call => f = k.call.func
+        _ => panic("expected a call returning a place or an error")
+    }
+    let sig: EngineSignature = try c->engine_signature_at(f)
+    let ret: String = try c->engine_result_text(sig)
+    c->engine_report_fix(
+        c.file.arena.expr(e).start,
+        "result-value",
+        "`${c.engine_source(e)}` gives `${ret}`, a place or an error, so it is changed only past its error, which `try` passes up${other}",
+        own fix,
+    )
+    return true
 }
 
 // zig: places.zig:triedPlace
@@ -439,12 +462,70 @@ pub fn (c: mut Engine)->engine_result_text(sig: EngineSignature) String!BodyErro
 
 // zig: places.zig:namedCall
 pub fn (c: mut Engine)->engine_named_call(
-    _: ast::Local,
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: ?checked::Type,
+    l: ast::Local,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    declared: ?checked::Type,
 ) ?EngineWritablePlace!BodyError {
-    return c->unported("zig:places.zig:namedCall")
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(inner).kind
+    let call: ast::ExprRef
+    match k {
+        ast::ExprKind.Try => call = parser::strip_parens(k.value, c.file.arena)
+        _ => call = inner
+    }
+    if l.value == null {
+        panic("expected a writable initializer")
+    }
+    let lv: ast::Expr = c.file.arena.expr(l.value)
+    let start = usize(c.file.arena.expr(call).start)
+    let prefix: String
+    if lv.start == c.file.arena.expr(e).start {
+        prefix = "mut "
+    } else {
+        prefix = ""
+    }
+    let edit = EngineEdit{
+        start: l.start,
+        end: lv.end,
+        text: "${c.src.text[usize(l.start)..<start]}${prefix}try ${c.src.text[start..<usize(lv.end)]}",
+        lead: "pass its error up: write ",
+        ..
+    }
+    let fix: EngineFix = try c->fix_of(own edit)
+    if try c->engine_untried(call, v, null, own fix) {
+        return null
+    }
+    let f: u32 = c.engine_places_call_of(v)
+    let sig: EngineSignature = try c->engine_signature_at(f)
+    let maybe: bool = (try c->signature_result(sig)).place == checked::ResultPlace.Maybe
+    if !try c->engine_check_writable_type(l, declared, v, maybe, "") {
+        return null
+    }
+    var lies = checked::Run<EnginePath>{ .. }
+    for entry in c.rows.within.reversed() {
+        if entry.key == call.index {
+            lies = entry.value
+            break
+        }
+    }
+    try c->engine_wrote(call)
+    let path: ?EnginePath = c.engine_call_place(call)
+    let origin: ?EnginePlaceOrigin
+    if path != null {
+        origin = EnginePlaceOrigin{ path: path, exact: false }
+    } else {
+        origin = null
+    }
+    return EngineWritablePlace{
+        value: v,
+        type: c.out.expr(v).type,
+        lies: lies,
+        holds: lies,
+        origin: origin,
+        call: f,
+        maybe: maybe,
+    }
 }
 
 // zig: places.zig:readOnlyPlace
@@ -555,8 +636,112 @@ pub fn (c: mut Engine)->engine_read_only_place(
 }
 
 // zig: places.zig:standPlace
-pub fn (c: mut Engine)->engine_stand_place(_: ast::Assign, _: ast::ExprRef) ?u32!BodyError {
-    return c->unported("zig:places.zig:standPlace")
+pub fn (c: mut Engine)->engine_stand_place(a: ast::Assign, root: ast::ExprRef) ?u32!BodyError {
+    let start: u32 = c.file.arena.expr(a.target).start
+    let end: u32 = c.file.arena.expr(a.value).end
+    let op: ?ast::BinOp = a.op
+    let pre: ?checked::ExprId
+    if try c->engine_order_free(a.value) {
+        pre = null
+    } else if op == null {
+        let target: String = c.engine_source(a.target)
+        let sink = EngineSink{
+            into: c.out->intern("into `${target}`"),
+            span: checked::Span{ start: start, end: end },
+            to: EngineDestination.Owner,
+            ..
+        }
+        pre = try c->engine_move_result(a.value, null, sink)
+    } else {
+        pre = try c->engine_expr(a.value, null)
+    }
+    let tried: ?ast::ExprRef = c.ctx.tried
+    let v: checked::ExprId
+    if tried != null {
+        v = try c->engine_try_value(tried, root)
+    } else {
+        v = try c->engine_expr_any(root, null)
+    }
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR || (pre != null && c.out.expr(pre).type == checked::ERR) {
+        if pre == null {
+            try c->engine_arg_alone(a.value)
+        }
+        return null
+    }
+    let x: String = c.engine_source(root)
+    if !c.engine_is_place_call(root) {
+        if pre == null {
+            try c->engine_arg_alone(a.value)
+        }
+        if t.is_union() {
+            try c->engine_result_use(root, t)
+            return null
+        }
+        let star: ?ast::ExprRef = c.engine_c_star(a.target)
+        if c.engine_types_pointee(t) != null {
+            let target: ast::ExprRef = a.target.whole_write(c.file.arena) ?? (star ?? a.target)
+            if parser::strip_parens(target, c.file.arena) == root {
+                try c->engine_pointer_write(a, root, t, star != null)
+                return null
+            }
+        }
+        let symbol: String
+        if op != null {
+            symbol = "${op.symbol()}="
+        } else {
+            symbol = "="
+        }
+        let kind: checked::ExprKind = c.out.expr(v).kind
+        var view = false
+        match kind {
+            checked::ExprKind.Call => {
+                if kind.call.through == null {
+                    let sig: EngineSignature = try c->engine_signature_at(kind.call.func)
+                    let callee: ?Callee = c.signature_callee(sig)
+                    if callee == null {
+                        return c->missing_callee(sig)
+                    }
+                    view = callee.view != null
+                }
+            }
+            _ => {}
+        }
+        let what: String
+        if view {
+            what = "a read-only view"
+        } else {
+            what = "a new value"
+        }
+        let message = "`${x}` gives ${what}, no place, so a change to it with `${symbol}` would be lost"
+        if try c->engine_write_error(root, v, start, "assign-target", message) {
+            return null
+        }
+        c->engine_report(
+            start,
+            "assign-target",
+            "${message}: only a variable, a field or an item of one, or a place a call hands out with `mut` on its result can be on the left",
+            "assign to a `var` by its name, as in `total = 2`, or to a field or an item of one; or hand out a place: `fn (m: mut T)->f(…) mut V in m`",
+        )
+        return null
+    }
+    let edit = EngineEdit{
+        start: start,
+        end: end,
+        text: "try ${c.src.text[usize(start)..<usize(end)]}",
+        lead: "pass its error up: write ",
+        ..
+    }
+    let fix: EngineFix = try c->fix_of(own edit)
+    if try c->engine_untried(root, v, null, own fix) {
+        if pre == null {
+            try c->engine_arg_alone(a.value)
+        }
+        return null
+    }
+    let h: u32 = try c->engine_hidden_local(root, v)
+    c.ctx.standing = EngineStanding{ local: h, call: v, value: pre }
+    return h
 }
 
 // zig: places.zig:orderFree
@@ -670,7 +855,7 @@ pub fn (c: mut Engine)->engine_stand_borrowed(place: ast::ExprRef) bool!BodyErro
             text: "name the place on the line before, `let ${y} = mut try ${x}`, and write `${c.engine_source(place).replace_all(x, y)}` here",
             ..
         }
-        try c->engine_untried(root, v, led, fix)
+        try c->engine_untried(root, v, led, own fix)
         return false
     }
     let h: u32 = try c->engine_hidden_local(root, v)
@@ -783,8 +968,51 @@ pub fn (c: Engine).engine_places_call_of(v: checked::ExprId) u32 {
 }
 
 // zig: places.zig:hiddenLocal
-pub fn (c: mut Engine)->engine_hidden_local(_: ast::ExprRef, _: checked::ExprId) u32!BodyError {
-    return c->unported("zig:places.zig:hiddenLocal")
+pub fn (c: mut Engine)->engine_hidden_local(root: ast::ExprRef, v: checked::ExprId) u32!BodyError {
+    try c->engine_wrote(root)
+    let x: String = c.engine_source(root)
+    let f: u32 = c.engine_places_call_of(v)
+    var lies = checked::Run<EnginePath>{ .. }
+    for entry in c.rows.within.reversed() {
+        if entry.key == root.index {
+            lies = entry.value
+            break
+        }
+    }
+    let node: ast::Expr = c.file.arena.expr(root)
+    try c->engine_append_local(
+        EngineLocal{
+            local: c.out.next_local(),
+            name: diag::Spelling.span(node.start, node.end),
+            type: c.out.expr(v).type,
+            start: node.start,
+            line: c.src.line_col(node.start).line,
+            mutable: true,
+            in_unreachable_code: c.ctx.unreachable_code,
+            block_start: c.ctx.block_start,
+            ..
+        },
+    )
+    let h = u32(c.rows.locals.rows.len() - 1)
+    var l: EngineLocal = c.rows.locals.rows[usize(h)]
+    let sig: EngineSignature = try c->engine_signature_at(f)
+    let maybe: bool = (try c->signature_result(sig)).place == checked::ResultPlace.Maybe
+    l.binding = EngineBinding{
+        subject: c.out->intern(x),
+        match_at: node.start,
+        call: f,
+        maybe: maybe,
+        stands: true,
+        ..
+    }
+    l.lies = lies
+    l.holds = lies
+    let p: ?EnginePath = c.engine_call_place(root)
+    if p != null {
+        l.origin = EnginePlaceOrigin{ path: p, exact: false }
+    }
+    c.rows.locals->put(h, l)
+    return h
 }
 
 // zig: places.zig:callNoteSince
