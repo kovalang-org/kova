@@ -1601,7 +1601,7 @@ fn (c: mut Engine)->engine_written_length(w: mut EngineWkey, text: String, at: u
     let start: u32 = at + 1
     let spelling: diag::Spelling = c.src->save_spelling(start, text)
     let name = ast::Name{ start: start, spelling: spelling }
-    let found: ?EngineLength = try c->engine_resolve_local_type_names_length(w.diagnostics, name)
+    let found: ?EngineLength = try c->engine_resolve_local_type_names_length(name)
     if found == null {
         report(
             mut c.diags,
@@ -3088,10 +3088,23 @@ fn (c: mut Engine)->engine_resolve_local_type_names_named(
 
 // zig: written_types.zig:resolveLocalType.Names.length
 pub fn (c: mut Engine)->engine_resolve_local_type_names_length(
-    _: EngineNameDiagnostics,
-    _: ast::Name,
+    name: ast::Name,
 ) ?EngineLength!BodyError {
-    return c->unported("zig:written_types.zig:resolveLocalType.Names.length")
+    let text: String = name.text(c.src)
+    if c.engine_find_local(text) != null {
+        c->engine_report(
+            name.start,
+            "array-length",
+            "`${text}` is a local, known only as the program runs, and the length of an array is known before it runs: an integer literal or a constant",
+            "for a length known only as the program runs, hold the items in a `List`, as `List<T>.filled(${text}, x)`",
+        )
+        return EngineLength{ type: checked::ERR, .. }
+    }
+    let k: ?u32 = try c.engine_find_const(text)
+    if k == null {
+        return null
+    }
+    return try c->engine_length_of(name, k)
 }
 
 // zig: written_types.zig:lengthOf
@@ -3164,50 +3177,25 @@ pub fn (c: mut Engine)->engine_primitive_named(object: ast::ExprRef) ?checked::T
     return null
 }
 
-// Signature results in the current body can also recover a bare alias from the header.
+// The spelling belongs to the declaring file, not the caller's imports.
 pub fn (c: mut Engine)->engine_type_at(
     t: checked::Type,
     sig: EngineSignature,
     at: ?u32,
 ) EngineTypeText!BodyError {
-    let resolved: String = c.type_name_in(t)
-    if at == null || c.input.alias_targets.len() == 0 {
-        return EngineTypeText{ resolved: own resolved, .. }
-    }
+    let src: SourceRef
     match sig {
-        EngineSignature.Current => {}
-        _ => return c->unported("zig:written_types.zig:aliasSpelling")
-    }
-    let recorded: ?u32 = recorded_alias(c.rows.spellings, at)
-    if recorded != null {
-        return try c->engine_alias_text(t, recorded)
-    }
-    let d: ast::Decl = c.file.decls[c.decl]
-    match d {
-        ast::Decl.Func => {
-            let ret: ?ast::Name = d.value.ret
-            if ret != null && ret.start == at {
-                let text: String = ret.text(c.src)
-                if text == resolved {
-                    return EngineTypeText{ resolved: own resolved, .. }
-                }
-                let alias: ?u32 = try c.input.written_alias(c.src, text)
-                if alias != null {
-                    return try c->engine_alias_text(t, alias)
-                }
+        EngineSignature.Current => src = c.input.source_ref
+        _ => {
+            try c->project_signature(sig)
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee == null {
+                return c->missing_callee(sig)
             }
+            src = callee.access.src
         }
-        _ => {}
     }
-    return c->unported("zig:written_types.zig:aliasSpelling")
-}
-
-fn (c: mut Engine)->engine_alias_text(t: checked::Type, alias: u32) EngineTypeText!BodyError {
-    let name: ?String = c.input.alias_spelling(c.src, alias, t)
-    if name == null {
-        return c->unported("zig:written_types.zig:aliasSpelling")
-    }
-    return EngineTypeText{ resolved: c.type_name_in(t), written: own name }
+    return try c->engine_type_at_source(t, src, at)
 }
 
 // zig: written_types.zig:typeAt
@@ -3230,11 +3218,41 @@ pub fn (c: mut Engine)->engine_alias_spelling(
         return null
     }
     let site = EngineTypeSite{ src: src, start: at }
-    let spelling: ?checked::Id<EngineAliasSpelling> = c.body_type_spelling(site)
-    if spelling != null {
-        return c.alias_spelling_row(spelling).clone()
+    let spelling: ?checked::Id<EngineAliasSpelling> = try c->engine_spelling_at(site)
+    if spelling == null {
+        return null
     }
-    return c->unported("zig:written_types.zig:aliasSpelling")
+    return c.alias_spelling_row(spelling).clone()
+}
+
+// zig: type_job.zig:Overlay.get
+fn (c: mut Engine)->engine_spelling_at(
+    site: EngineTypeSite,
+) ?checked::Id<EngineAliasSpelling>!BodyError {
+    let local: ?checked::Id<EngineAliasSpelling> = c.body_type_spelling(site)
+    if local != null {
+        return local
+    }
+    match site.src {
+        SourceRef.Std => {
+            try c->load_builtin_indexes()
+            if c.builtin_indexes == null {
+                panic("missing builtin indexes")
+            }
+            let key: u64 = (u64(site.src.index) << 32) | u64(site.start)
+            let found: ?EngineAliasSpelling = c.builtin_indexes.type_spellings.get(key)
+            if found != null {
+                return c->add_alias_spelling(found.clone())
+            }
+        }
+        SourceRef.File => {
+            if c.input.alias_targets.len() != 0 {
+                return c->unported("zig:written_types.zig:resolveWritten")
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 // zig: written_types.zig:spelling
