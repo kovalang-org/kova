@@ -192,3 +192,54 @@ test "whole number examples truncate fractions and reject overflowing examples" 
     testing::expect(first != null && first.starts_with("write an integer, as in `-5`;"))
     testing::expect(second != null && second.starts_with("write an integer;"))
 }
+
+test "constant form keeps the field context across a deep expression" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("field.kova", "null")
+    var e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 4, kind: ast::ExprKind.Null },
+    )
+    for _ in 0..<1500 {
+        e = c.file.arena->add_expr(
+            ast::Expr{ start: 0, end: 4, kind: ast::ExprKind.Paren{ value: e } },
+        )
+    }
+    testing::expect(try c->engine_const_form(e, checked::BOOL.optional(), true))
+    testing::expect(!try c->engine_const_form(e, checked::BOOL.optional(), false))
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "constant-value")
+}
+
+test "deep constant folding returns the first deferred type to the default" {
+    var c: Engine = trial_engine()
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: SourceRef.Std{ index: 0 }, param: true, open: true, .. },
+    )
+    var v: checked::ExprId = c->engine_new(t, checked::ExprKind.Int{ value: checked::Int128{ .. } })
+    for _ in 0..<1500 {
+        v = c->engine_new(t.optional(), checked::ExprKind.Wrap{ operand: v })
+    }
+    var needed: ?checked::Type = null
+    let folded: ?checked::ExprId = try c->engine_fold(
+        v,
+        EngineFoldTypes{ needed: 0, .. },
+        mut needed,
+    )
+    testing::expect(folded != null && needed == t)
+}
+
+test "an exported constant missing its type gets a fixed-width edit" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("constant.kova", "export const COUNT = 12345678901\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let d: ast::Decl = c.file.decls[0]
+    match d {
+        ast::Decl.Const => {
+            let decl: ast::Const = d.value
+            try c->engine_missing_type(decl)
+        }
+        _ => panic("expected a constant")
+    }
+    testing::expect(!c.ctx.in_constant && c.diags.items.len() == 1)
+    testing::expect(c.diags.items[0].name == "missing-type")
+    testing::expect(c.diags.items[0].edit[0].text == ": u64 = 12345678901")
+}

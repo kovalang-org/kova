@@ -1,3 +1,4 @@
+import std
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -69,4 +70,177 @@ fn (c: mut Engine)->engine_check_name(name: ast::Name, what: String) {
             own fix,
         )
     }
+}
+
+// zig: declarations.zig:isContainer
+fn (c: mut Engine)->engine_is_container(t: checked::Type) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_stored_type_at(i)
+    if info.param || !c.engine_source_in_std(info.src) {
+        return false
+    }
+    let decl: u32 = info.engine_types_decl(i)
+    let base: TypeRow = try c->engine_stored_type_at(decl)
+    let name: String = base.name.trim_prefix("std::")
+    return name == "List" || name == "Map" || name == "Set"
+}
+
+// zig: declarations.zig:aggregateConstType
+fn (c: mut Engine)->engine_aggregate_const_type(t: checked::Type) bool!BodyError {
+    var item: checked::Type = t
+    for let array = c.engine_array_of(item) {
+        item = array.item
+    }
+    let i: ?u32 = item.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_stored_type_at(i)
+    return (
+        !info.open
+        && !info.param
+        && !info.pointer
+        && info.iface == null
+        && info.func == null
+        && info.c_record == null
+        && info.alias == null
+        && !c.engine_std_time(info, "std::Duration")
+    )
+}
+
+// zig: declarations.zig:stdTime
+fn (c: Engine).engine_std_time(info: TypeRow, name: String) bool {
+    return c.engine_source_in_std(info.src) && info.name == name
+}
+
+enum EngineConstClock implements std::Equality {
+    Instant,
+    Timestamp,
+}
+
+// zig: declarations.zig:Clock.of
+fn (c: Engine).engine_const_clock_of(info: TypeRow) ?EngineConstClock {
+    if c.engine_std_time(info, "std::Instant") {
+        return EngineConstClock.Instant
+    }
+    if c.engine_std_time(info, "std::Timestamp") {
+        return EngineConstClock.Timestamp
+    }
+    return null
+}
+
+// zig: declarations.zig:constFunctionFix
+fn (c: Engine).engine_const_function_fix(d: ast::Const, t: String) String {
+    let name: String = ast::to_snake_case(d.name.text(c.src))
+    let written: String
+    if d.type_name != null {
+        written = d.type_name.text(c.src)
+    } else {
+        written = t
+    }
+    return "make it once, as `let ${name}: ${written} = …` in `main` or in a constructor, and pass `${name}` to what needs it"
+}
+
+// zig: declarations.zig:notConstType
+fn (c: mut Engine)->engine_not_const_type(
+    at: u32,
+    d: ?ast::Const,
+    t: checked::Type,
+) bool!BodyError {
+    if try c->engine_is_container(t) {
+        return false
+    }
+    var item: checked::Type = t
+    for let array = c.engine_array_of(item) {
+        item = array.item
+    }
+    if (
+        item == checked::ERR || item.is_number() || item == checked::BOOL || item == checked::STRING
+    ) {
+        return false
+    }
+    let i: ?u32 = item.named_index()
+    let clock: ?EngineConstClock
+    if i != null {
+        let info: TypeRow = try c->engine_stored_type_at(i)
+        clock = c.engine_const_clock_of(info)
+        if c.engine_std_time(info, "std::Duration") {
+            return false
+        }
+    } else {
+        clock = null
+    }
+    if (
+        clock == null && try c->engine_aggregate_const_type(item) && try c->engine_is_plain_in(item)
+    ) {
+        return false
+    }
+    let written: String = c.type_name_in(t)
+    if item.is_optional() {
+        let base: String = c.type_name_in(item.base())
+        let fix: String
+        if d == null {
+            fix = "use `${base}` in place of the optional field type, or build the value in a function instead"
+        } else {
+            fix = "a constant always has its value: write `${base}`"
+        }
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "not-built",
+            "`${written}` is an optional, and a constant of an optional type is not built yet",
+            own fix,
+        )
+        return true
+    }
+    let cap: ?EngineCapability = c.engine_types_capability_in(t)
+    if cap != null {
+        let source: String = cap.engine_capability_source()
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "constant-type",
+            "a constant can't hold `${written}`: `${cap.engine_capability_type_name()}` is a capability, which only a parameter or a local holds, and ${source}",
+            cap.engine_pass_fix(),
+        )
+    } else if clock == EngineConstClock.Instant {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "constant-type",
+            "a constant can't hold `${written}`: a point in time has no literal, and only a clock gives one, `time::monotonic(io)`, when the program runs",
+            "read the clock in the function that needs the point, `time::monotonic(io)`; a constant holds a span of time, as `const IDLE: std::Duration = 30s`, and `time::monotonic(io) + IDLE` is a point that far ahead",
+        )
+    } else if clock == EngineConstClock.Timestamp {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "constant-type",
+            "a constant can't hold `${written}`: a timestamp has no literal",
+            "make it in a function with `std::Timestamp.from_unix_seconds(n)` for its Unix seconds `n`, or read the clock with `time::now(io)`",
+        )
+    } else {
+        let fix: String
+        if d != null {
+            fix = c.engine_const_function_fix(d, written)
+        } else {
+            fix = "write the value it comes to; or make it once, in `main` or in a constructor, and pass it to what needs it"
+        }
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "constant-type",
+            "a constant holds a number, a `bool`, a `String`, a `std::Duration`, a plain-data struct or enum, an array of those, or an empty `List`, `Map` or `Set`, and `${written}` is not one",
+            own fix,
+        )
+    }
+    return true
 }
