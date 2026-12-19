@@ -135,7 +135,7 @@ Unsupported declarations, target selection, checking or native stages refuse on 
 - Expression fixes using Zig trim sets or byte substitutions use byte scans and `String` operations. Leading-zero diagnostics reuse `lexer::parse_int` with `0o` for the C reading and decimal `u64.parse` without grouping underscores. C words use `Tag.is_reserved` rather than reflecting the token variant names.
 - Expression helpers with no mutable work take read-only receivers; `bound_text`, `default_side` and `guard_words` are called with `.`, as is the loop repair `range_fix` that uses `bound_text`. `bad_int` retains the syntax result signature used by type reading, even when it only reports a diagnostic.
 
-- Formatter repair helpers share the parser module; `range_bound_text` takes the arena that owns the expression, and `replacement_stmt` returns null on bad input rather than propagating an allocation-only error.
+- Formatter repair helpers share the parser module; `range_bound_text` takes the arena that owns the expression, and `layout_replacement` returns null on bad input rather than propagating an allocation-only error.
 - `TypeNode` pointers → owned nodes behind `indirect` fields and in lists, with a `TypeReturn` variant instead of an `indirect` optional. The ternary repair's recursive branch likewise owns its child indirectly.
 - Temporary type names carry spelling spans. A contiguous path reuses the source bytes; trivia and repairs use the synthesized buffer. A bare type name needs no intermediate rendering.
 - `takeParens`'s borrowed result slice → a half-open token index pair so callers can report while reading the tokens. The loop fix's `i128` literal helper uses `checked::IntBound` (sign and `u64` magnitude).
