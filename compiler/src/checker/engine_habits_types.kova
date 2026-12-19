@@ -1,14 +1,17 @@
+import std::ascii
+import kova_selfhost::parser
+import kova_selfhost::std_assets
 import kova_selfhost::ast
 import kova_selfhost::checked
 
 // zig: habits/types.zig:TypeFix.advice
-pub fn (c: mut Engine)->engine_type_fix_advice(_: String) TypeFix!BodyError {
-    return c->unported("zig:habits/types.zig:TypeFix.advice")
+pub fn engine_type_fix_advice(text: String) TypeFix {
+    return TypeFix{ advice: text.clone(), .. }
 }
 
 // zig: habits/types.zig:TypeFix.replace
-pub fn (c: mut Engine)->engine_type_fix_replace(_: String) TypeFix!BodyError {
-    return c->unported("zig:habits/types.zig:TypeFix.replace")
+pub fn engine_type_fix_replace(text: String) TypeFix {
+    return TypeFix{ replace: text.clone(), .. }
 }
 
 // zig: habits/types.zig:TypeFix.words
@@ -27,21 +30,65 @@ fn (fix: TypeFix).engine_type_fix_words(std_imported: bool) String {
 }
 
 // zig: habits/types.zig:TypeRow.byLast
-pub fn (c: mut Engine)->engine_type_row_by_last(
-    _: checked::Run<checked::Text>,
-    _: String,
-) EngineTypeRowKey!BodyError {
-    return c->unported("zig:habits/types.zig:TypeRow.byLast")
+fn engine_type_row_by_last(names: []String, text: String) TypeHabitRow {
+    let fix: TypeFix = engine_type_fix_advice(text)
+    return TypeHabitRow{
+        names: names.clone(),
+        matching: TypeMatch.Last,
+        bare: fix.clone(),
+        std_root: fix.clone(),
+        missing_module: own fix,
+    }
 }
 
 // zig: habits/types.zig:findType
-fn (c: mut Engine)->engine_find_type(_: TypeSite, _: String) ?TypeFix!BodyError {
-    return c->unported("zig:habits/types.zig:findType")
+fn (site: TypeSite).engine_find_type(name: String) ?TypeFix {
+    let short: String
+    if site == TypeSite.StdRoot {
+        short = name[5..]
+    } else {
+        short = name
+    }
+    let last: String = engine_path_last(name)
+    let written: String
+    if site == TypeSite.MissingModule {
+        written = name[0..<(name.index_of("<") ?? name.len())]
+    } else {
+        written = name
+    }
+    let rows: List<TypeHabitRow> = type_habit_rows()
+    for row in rows {
+        let fix: ?TypeFix
+        match site {
+            TypeSite.Bare => fix = row.bare
+            TypeSite.StdRoot => fix = row.std_root
+            TypeSite.MissingModule => fix = row.missing_module
+        }
+        if fix == null {
+            continue
+        }
+        let spelling: String
+        match row.matching {
+            TypeMatch.Exact, TypeMatch.StdCasefold => spelling = short
+            TypeMatch.Last => spelling = last
+            TypeMatch.Written => spelling = written
+        }
+        for alias in row.names {
+            if row.matching == TypeMatch.StdCasefold && site == TypeSite.StdRoot {
+                if ascii::equal_ignore_case(spelling, alias) {
+                    return fix.clone()
+                }
+            } else if spelling == alias {
+                return fix.clone()
+            }
+        }
+    }
+    return null
 }
 
 // zig: habits/types.zig:stdTypeFix
 pub fn (c: mut Engine)->engine_std_type_fix(name: String) ?String!BodyError {
-    let fix: ?TypeFix = try c->engine_find_type(TypeSite.StdRoot, name)
+    let fix: ?TypeFix = TypeSite.StdRoot.engine_find_type(name)
     if fix != null {
         return fix.engine_type_fix_words(true)
     }
@@ -56,25 +103,202 @@ pub fn (c: mut Engine)->engine_near_std_type_fix(name: String) ?String!BodyError
     return near.fix()
 }
 
+enum EngineImportFix {
+    Flags,
+    BeforeModuleFix {
+        text: String,
+    },
+    Advice {
+        text: ?String,
+    },
+}
+
 // zig: habits/types.zig:findImport
-pub fn (c: mut Engine)->engine_find_import(_: ast::Import) EngineImportFixKey!BodyError {
-    return c->unported("zig:habits/types.zig:findImport")
+pub fn (c: Engine).engine_find_import(imp: ast::Import) EngineImportFix {
+    let short: String
+    if imp.path.starts_with("std::") {
+        short = imp.path[5..]
+    } else {
+        short = imp.path
+    }
+    if parser::is_one_of(
+        imp.path,
+        ["std::flag", "std::cli", "std::args", "std::getopt", "std::argparse"],
+    ) {
+        return EngineImportFix.Flags
+    }
+    if parser::is_one_of(imp.path, ["std::http::testing"]) {
+        return EngineImportFix.BeforeModuleFix{
+            text: "write `import std::httptest`, whose `httptest::call(routes, app, request, io)` runs a server's routes in the test's task: `http::testing` and `std::testing` would both be `testing` at a call",
+        }
+    }
+    if parser::is_one_of(imp.last.text(c.src), ["httptest"]) {
+        return EngineImportFix.BeforeModuleFix{
+            text: "write `import std::httptest`, whose `httptest::call(routes, app, request, io)` runs a server's routes in the test's task: `http::testing` and `std::testing` would both be `testing` at a call",
+        }
+    }
+    if parser::is_one_of(imp.path, ["std::encoding"]) {
+        return EngineImportFix.Advice{
+            text: "import the encoding by name: `std::hex`, `std::base64`, `std::base64url` or `std::base32`, each with `encode(bytes)` and `decode(text)`",
+        }
+    }
+    if parser::is_one_of(short, ["heapq"]) {
+        return EngineImportFix.Advice{
+            text: "write `import std`; write `std::MinHeap<T>` for smallest first, or `std::MaxHeap<T>` for largest first",
+        }
+    }
+    if parser::is_one_of(short, ["pseudorandom"]) {
+        return EngineImportFix.Advice{
+            text: "replace this with `import std::random` and use `random::PredictableGenerator.new(seed)`",
+        }
+    }
+    if parser::is_one_of(short, ["rand", "rng", "rand_core"]) {
+        return EngineImportFix.Advice{
+            text: "write `import std::random`: use `random::PredictableGenerator.new(seed)` for predictable draws, or `random::below(n, io)` and `random::fill(mut buf, io)` when prediction is unsafe",
+        }
+    }
+    if parser::is_one_of(imp.last.text(c.src), ["bufio"]) {
+        return EngineImportFix.Advice{
+            text: "remove this line: the buffered types are `std`'s, `std::BufferedReader<R>` and `std::BufferedWriter<W>`, generic over the stream each owns, which `import std` reaches",
+        }
+    }
+    if parser::is_one_of(short, ["hash"]) {
+        return EngineImportFix.Advice{
+            text: "write `import std::checksum` to detect accidental corruption (`checksum::crc32(bytes)` or `checksum::crc32c(bytes)`), or `import std::crypto` for a cryptographic digest (`crypto::sha256(bytes)`)",
+        }
+    }
+    if parser::is_one_of(short, ["fnv", "xxhash"]) {
+        return EngineImportFix.Advice{
+            text: "`x.hash()` is seeded per process; for a stable digest, write `checksum::crc32(bytes)` with `import std::checksum`, or `crypto::sha256(bytes)` with `import std::crypto` when the bytes may be chosen by an attacker",
+        }
+    }
+    if parser::is_one_of(short, ["crc", "crc32", "crc32c", "crc32fast"]) {
+        return EngineImportFix.Advice{
+            text: "write `import std::checksum`: `checksum::crc32(bytes)` for IEEE CRC-32, or `checksum::crc32c(bytes)` for Castagnoli CRC-32C",
+        }
+    }
+    if parser::is_one_of(short, ["md5"]) {
+        return EngineImportFix.Advice{
+            text: "write `import std::crypto` and call `crypto::md5(bytes)` for a format that requires MD5; use `crypto::sha256(bytes)` for a new cryptographic digest",
+        }
+    }
+    if parser::is_one_of(
+        short,
+        ["hashlib", "hasher", "digest", "sha1", "sha2", "sha256", "sha512"],
+    ) {
+        return EngineImportFix.Advice{
+            text: "write `import std::crypto`: `crypto::sha256(bytes) [32]u8`, `crypto::sha384` and `crypto::sha512` hash bytes, and `crypto::sha1` and `crypto::md5` for a format that names them",
+        }
+    }
+    if parser::is_one_of(imp.path, ["std::cmp"]) {
+        return EngineImportFix.Advice{
+            text: "import `std::math`, which holds `math::min`, `math::max` and `math::clamp`",
+        }
+    }
+    if parser::is_one_of(imp.path, ["std::f64"]) {
+        return EngineImportFix.Advice{
+            text: "import `std::math` for `math::PI`; a float's other constants are on its type, as `f64.INF`, which needs no import",
+        }
+    }
+    if parser::is_one_of(imp.path, ["std::float"]) {
+        return EngineImportFix.Advice{
+            text: "remove this line: text becomes an `f64` through `f64.parse(text)`, a function on the number type, which needs no import",
+        }
+    }
+    if parser::is_one_of(imp.path, ["std::concurrent"]) {
+        return EngineImportFix.Advice{
+            text: "remove this line; there are no concurrent loops: a loop whose items each run on a task is a `for` that spawns, in a `taskgroup` block, as `taskgroup (cpu) { for x in xs { spawn f(x) } }`",
+        }
+    }
+    return EngineImportFix.Advice{ text: null }
+}
+
+struct EngineTypeNameEntry {
+    key: String,
+    value: u32,
+}
+
+// Read the entries of one closed type-name bucket in image order.
+fn (p: Prefix).engine_type_name_bucket(b: usize) List<EngineTypeNameEntry>!RowError {
+    let bucket: []u8 = try p.row(std_assets::PrefixSection.TypeByName, b, NAME_BUCKET)
+    var cursor = In{ form: RefForm.Image, .. }
+    var entries = List<EngineTypeNameEntry>.new()
+    for _ in 0..<try cursor->count(bucket) {
+        let key: []u8 = try cursor->bytes(bucket)
+        let value: u32 = try cursor->word(bucket)
+        if value >= p.type_count() {
+            return RowError.Malformed
+        }
+        entries->push(EngineTypeNameEntry{ key: String.over(key).clone(), value: value })
+    }
+    if cursor.at != bucket.len() {
+        return RowError.Malformed
+    }
+    return entries
 }
 
 // zig: habits/types.zig:nearModuleTypes
-pub fn (c: mut Engine)->engine_near_module_types(_: mut Nearest, _: u32) !BodyError {
-    return c->unported("zig:habits/types.zig:nearModuleTypes")
+pub fn (c: mut Engine)->engine_near_module_types(near: mut Nearest, m: u32) !BodyError {
+    // The package's map contains only user names when std is installed.
+    if m >= c.input.modules.user || c.input.types.installed() == null {
+        var names = List<EngineTypeNameEntry>.new()
+        for entry in c.input.type_names.package.entries() {
+            names->push(EngineTypeNameEntry{ key: entry.key.clone(), value: entry.value })
+        }
+        for entry in names {
+            try c->engine_near_module_type(mut near, m, entry.key, entry.value)
+        }
+    }
+    let installed: ?Prefix = c.input.types.installed()
+    if installed == null {
+        return
+    }
+    let count: usize!RowError = installed.count(std_assets::PrefixSection.TypeByName)
+    if count.error != null {
+        return BodyError.PrefixDamage
+    }
+    for b in 0..<count {
+        let p: ?Prefix = c.input.types.installed()
+        if p == null {
+            panic("expected installed type index")
+        }
+        let entries: List<EngineTypeNameEntry>!RowError = p.engine_type_name_bucket(b)
+        if entries.error != null {
+            return BodyError.PrefixDamage
+        }
+        for entry in entries {
+            try c->engine_near_module_type(mut near, m, entry.key, entry.value)
+        }
+    }
 }
 
 // zig: habits/types.zig:nearModuleType
-pub fn (c: mut Engine)->engine_near_module_type(
-    _: EngineNearestKey,
-    _: FileScope,
-    _: u32,
-    _: String,
-    _: u32,
+fn (c: mut Engine)->engine_near_module_type(
+    near: mut Nearest,
+    m: u32,
+    key: String,
+    t: u32,
 ) !BodyError {
-    return c->unported("zig:habits/types.zig:nearModuleType")
+    let prefix: String = c.input.modules.prefixes[usize(m)]
+    if prefix.len() > 0 {
+        let start: usize = prefix.len() + 2
+        if (
+            !key.starts_with(prefix)
+            || key.len() <= start
+            || key[prefix.len()..<start] != "::"
+            || key[start..].contains("::")
+        ) {
+            return
+        }
+    } else if key.contains("::") {
+        return
+    }
+    try c->engine_info_at(t)
+    if !try c->engine_sees_type(c.src.clone(), checked::Type.of_named(t)) {
+        return
+    }
+    let last: String = engine_path_last(key)
+    near->add(last, "${c.input.modules.engine_module_last(m)}::${last}")
 }
 
 // zig: habits/types.zig:nearStdTypes
@@ -108,19 +332,4 @@ fn (c: mut Engine)->engine_near_std_types(near: mut Nearest, end: u32) !BodyErro
             near->add(short, c.input.types.row(i).name)
         }
     }
-}
-
-// ImportFix
-struct EngineImportFixKey {
-    index: u32,
-}
-
-// Nearest
-struct EngineNearestKey {
-    index: u32,
-}
-
-// TypeRow
-struct EngineTypeRowKey {
-    index: u32,
 }

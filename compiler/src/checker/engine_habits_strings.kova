@@ -1,4 +1,6 @@
 import c
+import std::mem
+import kova_selfhost::diag
 import kova_selfhost::host
 import kova_selfhost::parser
 import kova_selfhost::lexer
@@ -545,8 +547,12 @@ fn (c: Engine).engine_join_operand(e: ast::ExprRef) ?String {
 }
 
 // zig: habits/strings.zig:asciiLoose
-pub fn (c: mut Engine)->engine_ascii_loose() EngineAsciiNamesLenConstU8Key!BodyError {
-    return c->unported("zig:habits/strings.zig:asciiLoose")
+pub fn engine_ascii_loose() List<String> {
+    var out = List<String>.new()
+    for pair in ENGINE_ASCII_NAMES {
+        out->push(pair[0].clone())
+    }
+    return out
 }
 
 // zig: habits/strings.zig:method
@@ -1528,7 +1534,7 @@ pub fn (c: mut Engine)->engine_text_builders(body: ast::Stmts, errors: usize) !B
     if c.src.in_std || c.ctx.diagnostic_trial || c.ctx.met_err || c.engine_erred_since(errors) {
         return
     }
-    var uses = EngineBuilderUsesKey{ .. }
+    var uses = EngineBuilderUsesKey{ src: diag::Source.empty(), .. }
     for i in 0..<c.rows.locals.rows.len() {
         let l: EngineLocal = c.rows.locals.rows[i]
         let decl: ?ast::Local = l.bound_decl
@@ -1536,10 +1542,7 @@ pub fn (c: mut Engine)->engine_text_builders(body: ast::Stmts, errors: usize) !B
         if decl == null || value == null || !l.mutable || l.capture || l.in_unreachable_code {
             continue
         }
-        if (
-            c.input.types.list_item(l.type) != checked::TYPE_U8
-            && c.input.types.array_item(l.type) != checked::TYPE_U8
-        ) {
+        if c.engine_run_items_of(l.type) != checked::TYPE_U8 {
             continue
         }
         let k: checked::ExprKind = c.out.expr(value).kind
@@ -1601,10 +1604,11 @@ pub fn (c: mut Engine)->engine_text_builders(body: ast::Stmts, errors: usize) !B
             }
         }
     }
-    let refs: List<ast::ExprRef> = c.body_expressions(body)
-    for x in refs {
-        try c->engine_builder_uses_expr(mut uses, x)
-    }
+    uses.src = mem::replace(mut c.src, diag::Source.empty())
+    uses.writes = mem::replace(mut c.rows.text_writes, List<ast::ExprRef>.new())
+    ast::walk(body, c.file.arena, mut uses)
+    c.src = own uses.src
+    c.rows.text_writes = own uses.writes
     for b in uses.lists {
         let conversion: ?ast::ExprRef = b.conversion
         if b.other || !b.wrote || conversion == null {
@@ -1619,19 +1623,117 @@ pub fn (c: mut Engine)->engine_text_builders(body: ast::Stmts, errors: usize) !B
 }
 
 // zig: habits/strings.zig:BuilderUses.local
-pub fn (c: mut Engine)->engine_builder_uses_local(
-    _: mut EngineBuilderUsesKey,
-    _: ast::ExprRef,
-) ?EngineStringBuilder!BodyError {
-    return c->unported("zig:habits/strings.zig:BuilderUses.local")
+fn (v: EngineBuilderUsesKey).local(e: ast::ExprRef, arena: ast::Arena) ?usize {
+    let k: ast::ExprKind = arena.expr(parser::strip_parens(e, arena)).kind
+    match k {
+        ast::ExprKind.Name => {
+            for i, b in v.lists {
+                if b.decl.name.text(v.src) == v.src.spelling(k.text) {
+                    return i
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
+struct EngineBuilderVisit {
+    e: ast::ExprRef,
+    result: ast::Walked = ast::Walked.Next,
+}
+
+export fn engine_builder_continue(
+    v: mut EngineBuilderUsesKey,
+    arena: ast::Arena,
+    visit: mut EngineBuilderVisit,
+) {
+    visit.result = v->expr(visit.e, arena)
+}
+
+#c(blocks)
 // zig: habits/strings.zig:BuilderUses.expr
-pub fn (c: mut Engine)->engine_builder_uses_expr(
-    _: mut EngineBuilderUsesKey,
-    _: ast::ExprRef,
-) !BodyError {
-    return c->unported("zig:habits/strings.zig:BuilderUses.expr")
+fn (v: mut EngineBuilderUsesKey)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    if host::stack_low() {
+        var visit = EngineBuilderVisit{ e: e, .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_builder_continue, mut v, arena, mut visit)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return visit.result
+    }
+    let m: ast::ExprKind = arena.expr(e).kind
+    match m {
+        ast::ExprKind.Name => {
+            let i: ?usize = v.local(e, arena)
+            if i != null {
+                v.lists[i].other = true
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            let i: ?usize = v.local(m.object, arena)
+            if i != null {
+                let prior: ?usize = v.writing
+                if v.writes.contains(e) {
+                    v.lists[i].wrote = true
+                    v.writing = i
+                } else if m.arrow {
+                    if !parser::is_one_of(m.name.text(v.src), ["reserve", "clear"]) {
+                        v.lists[i].other = true
+                    }
+                } else if v.writing == i || m.name.text(v.src) != "len" {
+                    v.lists[i].other = true
+                }
+                ast::walk_list(arena.operands.get(m.args), arena, mut v)
+                v.writing = prior
+                return ast::Walked.Next
+            }
+            let object: ast::ExprKind = arena.expr(parser::strip_parens(m.object, arena)).kind
+            if !m.arrow && m.args.len() == 1 {
+                match object {
+                    ast::ExprKind.Name => {
+                        if v.src.spelling(object.text) == "String" {
+                            let arg: ast::ExprRef = arena.operands.get(m.args)[0].strip_parens(
+                                arena,
+                            )
+                            let k: ast::ExprKind = arena.expr(arg).kind
+                            var plain: ?ast::ExprRef = null
+                            if m.name.text(v.src) == "over" {
+                                plain = arg
+                            } else if m.name.text(v.src) == "from" {
+                                match k {
+                                    ast::ExprKind.Give => plain = k.value
+                                    _ => {}
+                                }
+                            }
+                            if plain != null {
+                                let b: ?usize = v.local(plain, arena)
+                                if b != null {
+                                    v.lists[b].conversion = e
+                                    return ast::Walked.Next
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineBuilderUsesKey)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineBuilderUsesKey)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineBuilderUsesKey)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: habits/strings.zig:padLoop
@@ -1807,13 +1909,9 @@ struct EngineStringBuilder {
     other: bool = false,
 }
 
-// [ascii_names.len][]const u8
-struct EngineAsciiNamesLenConstU8Key {
-    index: u32,
-}
-
-// BuilderUses
-struct EngineBuilderUsesKey {
+struct EngineBuilderUsesKey implements ast::Visitor {
+    src: diag::Source,
+    writes: List<ast::ExprRef> = List<ast::ExprRef>.new(),
     lists: List<EngineStringBuilder> = List<EngineStringBuilder>.new(),
     writing: ?usize = null,
 }
