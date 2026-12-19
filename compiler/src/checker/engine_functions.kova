@@ -1036,40 +1036,334 @@ fn (c: mut Engine)->engine_header_mode_said(_: ParamMode) String!BodyError {
 
 // zig: functions.zig:passesOn
 pub fn (c: mut Engine)->engine_passes_on(
-    _: ast::ExprRef,
-    _: String,
-    _: String,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Anon,
+    call: ast::ExprRef,
+    callee: String,
+    param: String,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    anon: checked::Anon,
 ) bool!BodyError {
-    return c->unported("zig:functions.zig:passesOn")
+    let kind: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+    let a: ast::Anon
+    match kind {
+        ast::ExprKind.Anon => a = kind.value
+        _ => panic("expected anonymous argument")
+    }
+    if a.body.stmts.count != 1 || a.params.len() == 0 {
+        return false
+    }
+    let stmt: ast::Stmt = c.file.arena.all_statements()[usize(a.body.stmts.start)]
+    let written_body: ast::ExprRef
+    match stmt {
+        ast::Stmt.Expr => written_body = stmt.value
+        ast::Stmt.Ret => {
+            let value: ?ast::ExprRef = stmt.value.value
+            if value == null {
+                return false
+            }
+            written_body = value
+        }
+        _ => return false
+    }
+    let outer: ast::ExprKind = c.file.arena.expr(written_body).kind
+    let body: ast::ExprRef
+    match outer {
+        ast::ExprKind.Try => body = outer.value
+        _ => body = written_body
+    }
+    let node: ast::Expr = c.file.arena.expr(body)
+    let k: ast::ExprKind = node.kind
+    let name: ?String
+    let args: ast::Run<ast::ExprRef>
+    var receiver: ?ast::ExprRef = null
+    match k {
+        ast::ExprKind.Call => {
+            let types: ?ast::Ref<ast::TypeArgs> = k.type_args
+            if types != null {
+                let end: u32 = c.file.arena.type_args.get(types).end
+                name = c.src.text[usize(node.start)..<usize(end)].clone()
+            } else {
+                name = k.callee.text(c.src).clone()
+            }
+            args = k.args
+        }
+        ast::ExprKind.PathCall => {
+            if k.value {
+                return false
+            }
+            let types: ?ast::Ref<ast::TypeArgs> = k.type_args
+            let end: usize
+            if types != null {
+                end = usize(c.file.arena.type_args.get(types).end)
+            } else {
+                end = usize(k.name.start) + k.name.text(c.src).len()
+            }
+            name = c.src.text[usize(node.start)..<end].clone()
+            args = k.args
+        }
+        ast::ExprKind.MethodCall => {
+            let object: ast::Expr = c.file.arena.expr(k.object)
+            let target: ast::ExprKind = object.kind
+            match target {
+                ast::ExprKind.Name => {
+                    let first: ast::Name = c.file.arena.anon_params.get(a.params)[0].name
+                    if c.src.spelling(target.text) == first.text(c.src) {
+                        receiver = k.object
+                    }
+                }
+                _ => {}
+            }
+            if receiver != null {
+                name = null
+            } else {
+                let types: ?ast::Ref<ast::TypeArgs> = k.type_args
+                let end: usize
+                if types != null {
+                    end = usize(c.file.arena.type_args.get(types).end)
+                } else {
+                    end = usize(k.name.start) + k.name.text(c.src).len()
+                }
+                name = c.src.text[usize(object.start)..<end].clone()
+            }
+            args = k.args
+        }
+        _ => return false
+    }
+    let skip: usize
+    if receiver != null {
+        skip = 1
+    } else {
+        skip = 0
+    }
+    if args.len() + skip != a.params.len() {
+        return false
+    }
+    for i, n in c.file.arena.anon_params.get(a.params) {
+        let x: ast::ExprRef
+        if i == 0 && receiver != null {
+            x = receiver
+        } else {
+            x = c.file.arena.operands.get(args)[i - skip]
+        }
+        let written: ast::ExprKind = c.file.arena.expr(x).kind
+        var inner: ast::ExprRef = x
+        match written {
+            ast::ExprKind.BorrowMut => inner = written.value
+            ast::ExprKind.Give => {
+                let mode: ?ast::Mode = n.mode
+                if mode != null && mode.kind == ast::ModeKind.Own {
+                    inner = written.value
+                }
+            }
+            _ => {}
+        }
+        let value: ast::ExprKind = c.file.arena.expr(inner).kind
+        match value {
+            ast::ExprKind.Name => {
+                let formal: String = n.name.text(c.src)
+                if c.src.spelling(value.text) != formal || formal == "_" {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    match k {
+        ast::ExprKind.Call => {
+            let named: String = k.callee.text(c.src).clone()
+            let i: ?u32 = c.engine_find_local(named)
+            if i != null {
+                if c.rows.locals.rows[usize(i)].type != t {
+                    return false
+                }
+                try c->engine_report_forward(call, callee, param, arg, t, named, false)
+                return true
+            }
+        }
+        _ => {}
+    }
+    let run: checked::Run<checked::Stmt> = c.out.body(anon.body).stmts
+    if run.count != 1 {
+        return false
+    }
+    let only: checked::Stmt = c.out.stmt_run(run)[0]
+    let initial: checked::ExprId
+    match only {
+        checked::Stmt.Call => {
+            let direct: checked::Call = only.call
+            return try c->engine_passes_on_to(call, callee, param, arg, t, name, direct)
+        }
+        checked::Stmt.Ret => {
+            let value: ?checked::Id<checked::Expr> = only.value
+            if value == null {
+                return false
+            }
+            initial = value
+        }
+        checked::Stmt.Eval => initial = only.value
+        _ => return false
+    }
+    var x: checked::ExprId = initial
+    for {
+        let value: checked::ExprKind = c.out.expr(x).kind
+        match value {
+            checked::ExprKind.Ok => {
+                let inner: ?checked::Id<checked::Expr> = value.operand
+                if inner == null {
+                    return false
+                }
+                x = inner
+            }
+            checked::ExprKind.Try => x = value.operand
+            checked::ExprKind.Call => {
+                let direct: checked::Call = value.call
+                return try c->engine_passes_on_to(call, callee, param, arg, t, name, direct)
+            }
+            _ => return false
+        }
+    }
 }
 
 // zig: functions.zig:passesOnTo
 pub fn (c: mut Engine)->engine_passes_on_to(
-    _: ast::ExprRef,
-    _: String,
-    _: String,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: ?String,
-    _: checked::Call,
+    call: ast::ExprRef,
+    callee: String,
+    param: String,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    name: ?String,
+    k: checked::Call,
 ) bool!BodyError {
-    return c->unported("zig:functions.zig:passesOnTo")
+    if k.through != null {
+        return false
+    }
+    let sig: EngineSignature = try c->engine_signature_at(k.func)
+    let row: SignatureRow = try c->signature_declaration(sig)
+    if row.callee.view != null || row.callee.kind != SignatureKind.Declared {
+        return false
+    }
+    let inferred: bool = row.callee.type_params.len() > row.owner_type_params
+    if inferred {
+        let bound: checked::Run<?checked::Type> = try c->engine_unbound(sig)
+        for i in 0..<row.owner_type_params {
+            c.rows.bounds->put(bound.start + u32(i), c.out.type_run(k.type_args)[i])
+        }
+        var mismatch: ?usize = null
+        if !try c->engine_match_value(sig, row.callee.type_params, bound, t, false, mut mismatch) {
+            return false
+        }
+        for i, actual in c.out.type_run(k.type_args) {
+            if c.rows.bounds.rows[usize(bound.start) + i] != actual {
+                return false
+            }
+        }
+    }
+    let value: checked::Type = try c->engine_sig_type(sig, k.type_args)
+    if value == checked::ERR || !c.input.types.engine_stands_for(value, t) {
+        return false
+    }
+    let ft: ?EngineTypesFuncOf = c.engine_types_func_of(value)
+    if ft == null {
+        panic("expected a function value")
+    }
+    for i in 0..<ft.count {
+        let info: TypeRow = c.input.types.row(ft.index)
+        let shape: ?FuncShape = info.func
+        if shape == null {
+            panic("expected a function type")
+        }
+        let given: checked::Type = info.args[i]
+        let mode: ParamMode = shape.modes[i]
+        if try c->engine_callback_layout_changes(sig, u32(i), given, mode) {
+            return false
+        }
+    }
+    let named: String
+    if name != null {
+        named = name
+    } else {
+        let owner: ?checked::Type = row.owner_type
+        if owner == null {
+            return false
+        }
+        let qualifier: String
+        if inferred {
+            let kind: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+            )
+            match kind {
+                ast::ExprKind.Anon => {
+                    qualifier = (
+                        c.file.arena.anon_params.get(kind.value.params)[0].type_name
+                        .text(c.src)
+                        .clone()
+                    )
+                }
+                _ => panic("expected anonymous argument")
+            }
+        } else {
+            let from: checked::Run<checked::Type> = c.out->add_types(row.callee.type_params)
+            let ty: checked::Type = try c->engine_types_subst(owner, from, k.type_args)
+            qualifier = c.engine_tn(ty)
+        }
+        named = "${qualifier}.${row.callee.short}"
+    }
+    try c->engine_report_forward(call, callee, param, arg, t, named, inferred)
+    return true
 }
 
 // zig: functions.zig:reportForward
 pub fn (c: mut Engine)->engine_report_forward(
-    _: ast::ExprRef,
-    _: String,
-    _: String,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: String,
-    _: bool,
+    call: ast::ExprRef,
+    callee: String,
+    param: String,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    named: String,
+    inferred: bool,
 ) !BodyError {
-    return c->unported("zig:functions.zig:reportForward")
+    let expr: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(expr).kind
+    let a: ast::Anon
+    match kind {
+        ast::ExprKind.Anon => a = kind.value
+        _ => panic("expected anonymous argument")
+    }
+    let start = usize(c.file.arena.expr(expr).start)
+    var end = usize(a.body.start)
+    for end > start {
+        match c.src.text[end - 1] {
+            ' ', '\t', '\r', '\n' => end -= 1
+            _ => break
+        }
+    }
+    let names: String = c.src.text[start..<end]
+    let message = "`${names} { … }` only passes its parameters on to `${named}`, a function of the type `${callee}` takes for ${param}, `${c.engine_tn(t)}`"
+    let node: ast::Expr = c.file.arena.expr(arg)
+    let whole: ast::Expr = c.file.arena.expr(call)
+    let before: String = c.src.text[usize(whole.start)..<usize(node.start)]
+    let after: String = c.src.text[usize(node.end)..<usize(whole.end)]
+    let at: u32 = node.start
+    if inferred && !before.contains("\n") && !after.contains("\n") {
+        let edit = EngineEdit{
+            start: at,
+            end: node.end,
+            text: named.clone(),
+            lead: "pass its name: ",
+            ..
+        }
+        try c->engine_report_edit(at, "anonymous-forward", own message, own edit)
+    } else if inferred {
+        c->engine_report(
+            at,
+            "anonymous-forward",
+            own message,
+            "replace the anonymous function with `${named}`",
+        )
+    } else {
+        let fix = "pass its name: `${before}${named}${after}`"
+        c->engine_report(at, "anonymous-forward", own message, own fix)
+    }
 }
 
 // zig: functions.zig:anonFunction
