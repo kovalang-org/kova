@@ -53,10 +53,10 @@ FS_VERITY_FL = 0x00100000
 FS_IOC_ENABLE_VERITY = 0x40806685  # version 1, SHA-256, 4 KiB blocks, as tools/seal_static_runtime.zig
 
 
-def sources(root):
+def sources(root, inputs=INPUTS):
     """A digest of the build's inputs under `root`: every path, its kind, executable bit and bytes."""
     h = hashlib.sha256()
-    for top, pattern in INPUTS:
+    for top, pattern in inputs:
         start = root / top
         if not start.is_dir():
             h.update(top.encode() + b'\0' + (file_bytes(start) if start.exists() else b'missing') + b'\n')
@@ -97,7 +97,14 @@ def toolchain(env):
         if not match:
             raise ValueError(f'zig env names no {field}')
         paths.append((match[1], depth))
-    return dict(zig=zig, files=baseline.tool_files(paths), cpu=baseline.cpu_identity(env), system=list(os.uname()))
+    if env.get('GITHUB_ACTIONS') != 'true' or env.get('SHARD') != 'bootstrap':
+        return dict(zig=zig, files=baseline.tool_files(paths), cpu=baseline.cpu_identity(env), system=list(os.uname()))
+    # Each fresh runner unpacks the toolchain anew. Compare its actual bytes,
+    # not host-local inode numbers, timestamps or an ephemeral machine name.
+    system = os.uname()
+    files = sources(Path('/'), [(path, '*') for path, _ in paths])
+    return dict(zig=zig, files=files, cpu=baseline.cpu_identity(env),
+                system=[system.sysname, system.release, system.version, system.machine])
 
 
 def inputs(root, args, env):

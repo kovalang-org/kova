@@ -92,7 +92,25 @@ class BootstrapFailure(ValueError):
     """A compiler build or product check failed, not the setup of its tools."""
 
 
-def bootstrap(root, out, source, *, mode, compare=False, queue_log=None):
+def export_install(out, dest, sha):
+    # Keep only the two installs and provenance, not source copies or intermediate generations.
+    dest.mkdir()
+    for name in ('reference', 'dev', 'builder.txt'):
+        (out / name).rename(dest / name)
+    (dest / 'source').write_text(sha)
+    (dest / 'dev/bin/kova-runtime').unlink()  # absolute link into the producer's scratch
+
+
+def import_install(root, dest, sha):
+    require((dest / 'source').read_text() == sha, 'wrong bootstrap commit')
+    binary, prefix = dest / 'dev/bin/kova', dest / 'reference'
+    builder = (dest / 'builder.txt').read_text().strip()
+    require(builder.endswith(' C=' + digest(binary)), 'wrong development compiler')
+    binary.with_name('kova-runtime').symlink_to(prefix / 'bin/kova-runtime')
+    return binary, runtime(root, prefix)
+
+
+def bootstrap(root, out, source, *, mode, compare=False, queue_log=None, portable=False):
     """Keep all inputs fixed across the system-linked development builds."""
     require(mode in ('fast', 'main', 'reference'), f'unknown bootstrap mode: {mode}')
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
@@ -154,7 +172,8 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None):
     # The current tree still supplies the runtime, std, runner and reference fixtures.
     snapshot = std_inputs(root)
     run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'), 'zig', 'build', 'install',
-        'cases-runner', '-Doptimize=ReleaseFast', '--summary', 'line', env=zig_environment(environment))
+        'cases-runner', '-Doptimize=ReleaseFast', *(['-Dcpu=baseline'] if portable else []),
+        '--summary', 'line', env=zig_environment(environment))
     require(snapshot == std_inputs(root), 'std changed during install')
     bind_std(prefix / 'bin/kova-runtime', snapshot)
     zig = prefix / 'bin/kova'

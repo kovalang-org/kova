@@ -42,6 +42,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -132,12 +133,22 @@ def as_main(root=ROOT):
                          f'(it is never moved): {made.stderr.strip()}')
 
 
+def restore_green(tier, green, sha):
+    # A bisect can select a commit older than the last pass. Never route
+    # backwards or against another branch; leave the root fallback intact.
+    if green and re.fullmatch('[0-9a-f]{40}', green) and not subprocess.run(
+            ['git', 'merge-base', '--is-ancestor', green, sha], cwd=ROOT).returncode:
+        subprocess.run(['git', 'update-ref', f'refs/kova-test/{tier}-green', green], cwd=ROOT, check=True)
+
+
 def setup(directory):
     if (only := os.environ.get('ONLY')) in NO_JOB:
         raise SystemExit(f'workflow.py: no job of this workflow runs {only} (no hosted runner has its kernel): it '
                          'runs only in the arm64 Linux VM, through tools/remote_run.py from a machine with a route '
                          f'to the Mac: KOVA_REMOTE_HOST=<the Mac> python3 tools/test.py full --only {only}')
     as_main()
+    if green := os.environ.get('GREEN'):
+        restore_green(os.environ['TIER'], green, tested_commit())
     if sys.platform == 'darwin':
         subprocess.run(['brew', 'install', '--quiet', *BREW], check=True, env=dict(os.environ, **BREW_ENV))
     else:
@@ -229,6 +240,12 @@ def receipt_folders(tier):
     return [path for path in (Path(common) / 'kova-test' / tier).glob('*') if (path / 'plan.json').is_file()]
 
 
+def artifact_output(tier, sha):
+    if shard := os.environ.get('SHARD'):
+        sha += '-' + shard
+    return 'name=' + artifact(tier, sha)
+
+
 def report(out):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -236,7 +253,7 @@ def report(out):
     folders = receipt_folders(tier)
     if len(folders) != 1:
         output('GITHUB_STEP_SUMMARY', f'# {tier}\n\ntools/test.py wrote no report; see the Run step\'s log.')
-        output('GITHUB_OUTPUT', f'name={tier}-{os.environ["GITHUB_SHA"]}')
+        output('GITHUB_OUTPUT', artifact_output(tier, os.environ['GITHUB_SHA']))
         return 0
     folder = folders[0]
     red = keep(folder, out)
@@ -262,6 +279,10 @@ def commit_statuses(end, *, tier, platform, posted=(), result=None, red=(), job_
     it wrote none), the lanes that didn't pass, `job.status` and the Host tools step's outcome."""
     contexts = {target: f'{tier} / {name}' for target, name in JOBS.items()}
     own = contexts.pop(platform)
+    if shard := os.environ.get('SHARD'):
+        own += ' / ' + shard
+    if os.environ.get('SPLIT') == 'true':
+        contexts.pop('linux-x86_64', None)
     if not end:  # the others' first, so that a job starting at the same moment likelier posts its own after them
         waiting = [] if posted is None else [context for context in contexts.values() if context not in posted]
         return [(context, 'pending', WAITING) for context in waiting] + [(own, 'pending', 'running')]
