@@ -1,30 +1,115 @@
+import kova_selfhost::checked
 import kova_selfhost::ast
 import kova_selfhost::diag
 import kova_selfhost::parser
 
 // zig: habits/checksum.zig:binding
-pub fn (c: mut Engine)->engine_habits_checksum_binding() FixModule!BodyError {
-    return c->unported("zig:habits/checksum.zig:binding")
+fn (c: Engine).engine_habits_checksum_binding() FixModule!BodyError {
+    let m: ?u32 = c.input.modules.engine_modules_find("std::checksum")
+    if m == null {
+        panic("expected the checksum module")
+    }
+    return try c.engine_fix_module(m)
 }
 
 // zig: habits/checksum.zig:edit
-pub fn (c: mut Engine)->engine_edit(_: HabitShape, _: String) EngineEdit!BodyError {
-    return c->unported("zig:habits/checksum.zig:edit")
+fn (c: Engine).engine_edit(s: HabitShape, text: own String) EngineEdit {
+    var change: EngineEdit = c.engine_shape_edit(s, own text)
+    change.import_ = "std::checksum"
+    return change
 }
 
 // zig: habits/checksum.zig:Crc.typeName
-pub fn (c: mut Engine)->engine_crc_type_name(_: EngineCrcKey) String!BodyError {
-    return c->unported("zig:habits/checksum.zig:Crc.typeName")
+fn (crc: EngineCrcKey).engine_crc_type_name() String {
+    match crc {
+        EngineCrcKey.Crc32c => return "Crc32c"
+        EngineCrcKey.Crc32 => return "Crc32"
+    }
 }
 
 // zig: habits/checksum.zig:stream
-pub fn (c: mut Engine)->engine_stream(_: FixModule, _: EngineCrcKey) String!BodyError {
-    return c->unported("zig:habits/checksum.zig:stream")
+fn (bind: FixModule).engine_stream(crc: EngineCrcKey) String {
+    return "write `var h = ${bind.name}::${crc.engine_crc_type_name()}.new()`, `h->update(bytes)` for each piece in order, then `h.digest()`${bind.engine_hint()}"
 }
 
 // zig: habits/checksum.zig:oneShot
-pub fn (c: mut Engine)->engine_one_shot(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/checksum.zig:oneShot")
+fn (c: mut Engine)->engine_one_shot(s: HabitShape, args: ast::Run<ast::ExprRef>) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let bind: FixModule = try c.engine_habits_checksum_binding()
+    let crc: EngineCrcKey
+    if s.name == "crc32c" {
+        crc = EngineCrcKey.Crc32c
+    } else {
+        crc = EngineCrcKey.Crc32
+    }
+    if args.len() == 2 && parser::is_one_of(s.qualifier, ["zlib", "binascii"]) {
+        for i in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+            try c->engine_arg_alone(a)
+        }
+        let missing: String = try c->engine_shape_missing(s)
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "checksum-habit",
+            "${missing}: `new()` starts from empty bytes; a running CRC keeps its state between updates, not a seed argument",
+            bind.engine_stream(crc),
+        )
+        return true
+    }
+    var exact: bool = args.len() == 1
+    for i in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        let t: checked::Type = try c->engine_arg_alone_type(a)
+        let k: ast::ExprKind = c.file.arena.expr(a.strip_parens(c.file.arena)).kind
+        match k {
+            ast::ExprKind.BorrowMut, ast::ExprKind.Give => exact = false
+            _ => {
+                exact = (
+                    exact
+                    && (
+                        t == checked::STRING
+                        || (c.engine_slice_item(t) ?? (c.engine_run_items_of(t) ?? checked::ERR))
+                            == checked::TYPE_U8
+                    )
+                )
+            }
+        }
+    }
+    let arg: String
+    if exact {
+        arg = c.engine_source(c.file.arena.operands.get(args)[0])
+    } else {
+        arg = "bytes"
+    }
+    let word: String
+    let label: String
+    match crc {
+        EngineCrcKey.Crc32 => {
+            word = "crc32"
+            label = "CRC-32"
+        }
+        EngineCrcKey.Crc32c => {
+            word = "crc32c"
+            label = "CRC-32C"
+        }
+    }
+    let text: String = "${bind.name}::${word}(${arg})"
+    let missing: String = try c->engine_shape_missing(s)
+    let msg: String = "${missing}: ${label} of whole bytes is in `std::checksum`"
+    if !exact {
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "checksum-habit",
+            own msg,
+            "write `${text}`${bind.engine_hint()}",
+        )
+        return true
+    }
+    let change: EngineEdit = c.engine_edit(s, own text)
+    try c->engine_report_edit(s.engine_shape_missing_at(), "checksum-habit", own msg, own change)
+    return true
 }
 
 // zig: habits/checksum.zig:go
@@ -33,7 +118,7 @@ pub fn (c: mut Engine)->engine_go(s: HabitShape, args: ast::Run<ast::ExprRef>) b
         return false
     }
     if s.name == "ChecksumIEEE" {
-        return try c->engine_one_shot(s)
+        return try c->engine_one_shot(s, args)
     }
     let make_table: bool = s.name == "MakeTable"
     var polynomial: ?EngineCrcKey = null
@@ -72,7 +157,7 @@ pub fn (c: mut Engine)->engine_go(s: HabitShape, args: ast::Run<ast::ExprRef>) b
         }
         try c->engine_arg_alone(a)
     }
-    let bind: FixModule = try c->engine_habits_checksum_binding()
+    let bind: FixModule = try c.engine_habits_checksum_binding()
     if make_table {
         let hint: String = bind.engine_hint()
         let fix: String
@@ -94,7 +179,7 @@ pub fn (c: mut Engine)->engine_go(s: HabitShape, args: ast::Run<ast::ExprRef>) b
             own fix,
         )
     } else {
-        let fix: String = try c->engine_stream(bind, polynomial ?? EngineCrcKey.Crc32)
+        let fix: String = bind.engine_stream(polynomial ?? EngineCrcKey.Crc32)
         let recipe: String
         if polynomial != null {
             recipe = own fix
@@ -113,22 +198,77 @@ pub fn (c: mut Engine)->engine_go(s: HabitShape, args: ast::Run<ast::ExprRef>) b
 }
 
 // zig: habits/checksum.zig:hasher
-pub fn (c: mut Engine)->engine_hasher(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/checksum.zig:hasher")
+fn (c: mut Engine)->engine_hasher(s: HabitShape, args: ast::Run<ast::ExprRef>) bool!BodyError {
+    if c.src.in_std || !parser::is_one_of(s.qualifier, ["crc32fast.Hasher", "crc32fast::Hasher"]) {
+        return false
+    }
+    for i in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(a)
+    }
+    let bind: FixModule = try c.engine_habits_checksum_binding()
+    let missing: String = try c->engine_shape_missing(s)
+    let msg: String = "${missing}: a running CRC-32 uses `Crc32` from `std::checksum`"
+    if args.len() == 0 {
+        let change: EngineEdit = c.engine_edit(s, "${bind.name}::Crc32.new()")
+        try c->engine_report_edit(
+            s.engine_shape_missing_at(),
+            "checksum-habit",
+            own msg,
+            own change,
+        )
+    } else {
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "checksum-habit",
+            own msg,
+            bind.engine_stream(EngineCrcKey.Crc32),
+        )
+    }
+    return true
 }
 
 // zig: habits/checksum.zig:hasherTypeHabit
-pub fn (c: mut Engine)->engine_hasher_type_habit(
-    _: diag::DiagnosticList,
-    _: FileScope,
-    _: ast::Name,
-) !BodyError {
-    return c->unported("zig:habits/checksum.zig:hasherTypeHabit")
+fn (c: mut Engine)->engine_hasher_type_habit(at: u32, name: String) !BodyError {
+    let bind: FixModule = try c.engine_habits_checksum_binding()
+    let ty: String = "${bind.name}::Crc32"
+    let fix: String = "write `${ty}`${bind.engine_hint()}"
+    var pieces = List<diag::Piece>.new()
+    pieces->push(diag::Piece{ start: at, end: at + u32(name.len()), text: own ty, .. })
+    let line: ?String = bind.engine_import_line()
+    if line != null {
+        pieces->push(c.engine_import_piece(line))
+    }
+    c.diags->add_edit(
+        c.src,
+        at,
+        "unknown-type",
+        "there is no type `crc32fast::Hasher`: a running CRC-32 uses `Crc32` from `std::checksum`",
+        own fix,
+        own pieces,
+    )
 }
 
 // zig: habits/checksum.zig:stable
-pub fn (c: mut Engine)->engine_habits_checksum_stable(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/checksum.zig:stable")
+fn (c: mut Engine)->engine_habits_checksum_stable(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    for i in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(a)
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    c->engine_report(
+        s.engine_shape_missing_at(),
+        "checksum-habit",
+        "${missing}: `std` has no FNV or xxHash",
+        "`x.hash()` is seeded per process; for a stable digest, write `checksum::crc32(bytes)` with `import std::checksum`, or `crypto::sha256(bytes)` with `import std::crypto` when the bytes may be chosen by an attacker",
+    )
+    return true
 }
 
 // zig: habits/checksum.zig:castagnoliHabit
@@ -145,7 +285,7 @@ pub fn (c: mut Engine)->engine_castagnoli_habit(
     ) {
         return false
     }
-    let bind: FixModule = try c->engine_habits_checksum_binding()
+    let bind: FixModule = try c.engine_habits_checksum_binding()
     c->engine_report(
         c.file.arena.expr(e).start,
         "checksum-habit",

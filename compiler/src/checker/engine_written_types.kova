@@ -211,7 +211,8 @@ pub fn (c: mut Engine)->engine_module_type(
                 return checked::ERR
             }
             if !c.src.in_std && written == "crc32fast::Hasher" {
-                return c->unported("zig:habits/checksum.zig:hasherTypeHabit")
+                try c->engine_hasher_type_habit(at, name)
+                return checked::ERR
             }
             let fix: ?TypeFix = try c->engine_find_type(TypeSite.MissingModule, name)
             if fix != null {
@@ -2558,18 +2559,91 @@ fn (c: mut Engine)->engine_self_type(at: u32, iface: ?String, on_self: bool) {
 }
 
 // zig: written_types.zig:selfOwner
-pub fn (c: mut Engine)->engine_self_owner(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: ast::Fn,
-    _: ?String,
-) !BodyError {
-    return c->unported("zig:written_types.zig:selfOwner")
-}
-
-// zig: written_types.zig:selfWord
-pub fn (c: mut Engine)->engine_self_word(_: String) ?usize!BodyError {
-    return c->unported("zig:written_types.zig:selfWord")
+fn (c: mut Engine)->engine_self_owner(f: ast::Fn, known: ?String) {
+    let owner: ?ast::Name = f.owner
+    if owner == null {
+        panic("self owner without attachment")
+    }
+    let into: String = known.clone() ?? "Point"
+    let src: String = c.src.text
+    let to: usize = math::min(usize(f.end) + 1, src.len())
+    let lexed: lexer::Lexed = lexer::tokenize(src[usize(f.start)..<to])
+    var edit = List<diag::Piece>.new()
+    var header = ""
+    var from = usize(f.start)
+    var header_end: ?usize = null
+    for t in lexed.tokens {
+        let at: u32 = f.start + t.start
+        if t.tag == lexer::Tag.Lbrace && header_end == null {
+            header_end = usize(at)
+        }
+        if t.tag != lexer::Tag.Keyword || src[usize(at)..<usize(f.start + t.end)] != "Self" {
+            continue
+        }
+        edit->push(diag::Piece{ start: at, end: at + 4, text: into.clone(), .. })
+        if header_end != null {
+            continue
+        }
+        header->append(src[from..<usize(at)])
+        header->append(into)
+        from = usize(at) + 4
+    }
+    header->append(src[from..<(header_end ?? to)])
+    var fixed = ""
+    var k: usize = 0
+    for k < header.len() {
+        if header[k] != ' ' && header[k] != '\n' {
+            fixed->push(header[k])
+            k += 1
+            continue
+        }
+        var next: usize = k
+        var broken = false
+        for next < header.len() && (header[next] == ' ' || header[next] == '\n') {
+            broken = broken || header[next] == '\n'
+            next += 1
+        }
+        if next == header.len() {
+            break
+        }
+        if !broken {
+            fixed->append(header[k..<next])
+        } else {
+            let last: u8
+            if fixed.len() > 0 {
+                last = fixed[fixed.len() - 1]
+            } else {
+                last = '('
+            }
+            if last == ',' && header[next] == ')' {
+                fixed->pop()
+            } else if last != '(' && header[next] != ')' {
+                fixed->append(" ")
+            }
+        }
+        k = next
+    }
+    let name: String = f.name.text(c.src)
+    let message = "`Self` names the type that implements an interface, and only inside the interface, as in `fn (x: Self).f(…)` or `fn Self.f(…) Self` there: outside one it names no type"
+    if known != null {
+        c.diags->add_edit(
+            c.src,
+            owner.start,
+            "self-type",
+            own message,
+            "attach `${name}` to `${known}`, the type it returns: `${fixed}`",
+            own edit,
+        )
+    } else {
+        report(
+            mut c.diags,
+            c.src,
+            owner.start,
+            "self-type",
+            own message,
+            "write the type `${name}` belongs to for `Self`, as in `${fixed}` for a `struct Point`",
+        )
+    }
 }
 
 // zig: written_types.zig:seesType
@@ -2710,15 +2784,96 @@ pub fn (c: mut Engine)->engine_other_module_type(name: String) ?u32!BodyError {
 }
 
 // zig: written_types.zig:unknownType
-pub fn (c: mut Engine)->engine_unknown_type(
-    _: diag::DiagnosticList,
-    _: FileScope,
-    _: ast::Name,
-    _: usize,
-    _: DeclarationRuns,
-    _: Names,
-) !BodyError {
-    return c->unported("zig:written_types.zig:unknownType")
+fn (c: mut Engine)->engine_unknown_type(at: u32, name: String, arity: usize) !BodyError {
+    if c.engine_file_erred(name) {
+        return
+    }
+    let imported: bool = c.engine_imported(ROOT_MODULE)
+    if try c->engine_type_habit(at, name, imported) {
+        return
+    }
+    let m: ?u32 = try c->engine_other_module_type(name)
+    if m != null {
+        let bind: FixModule = try c.engine_fix_module(m)
+        let written: String = "${bind.name}::${name}"
+        var pieces = List<diag::Piece>.new()
+        pieces->push(diag::Piece{ start: at, end: at + u32(name.len()), text: written.clone(), .. })
+        let line: ?String = bind.engine_import_line()
+        if line != null {
+            pieces->push(c.engine_import_piece(line))
+        }
+        let path: String = c.input.modules.engine_module_path(m)
+        c.diags->add_edit(
+            c.src,
+            at,
+            "unknown-type",
+            "there is no type `${name}` in this module, and `${path}` has one",
+            "write `${written}`${bind.engine_hint()}",
+            own pieces,
+        )
+        return
+    }
+    if name == "OpenOptions" {
+        let fix: String = try c.engine_open_options_fix()
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "unknown-type",
+            "there is no options builder: the file's type says what it does, and `IfExists` or `IfMissing` says what happens at the open",
+            own fix,
+        )
+        return
+    }
+    var near = Nearest{ name: name.clone(), .. }
+    let nominal: DeclarationRuns = c.input.nominal
+    let end: u32
+    if nominal.start == 0 {
+        end = nominal.end
+    } else {
+        end = nominal.prefix_end
+    }
+    try c->engine_near_std_types(mut near, end)
+    var names = List<String>.new()
+    var i: u32 = c.input.types.frozen_len()
+    for i < nominal.end {
+        let origin: SourceRef = c.input.types.row(i).src
+        if try c->engine_same_module(origin) {
+            let row: TypeRow = c.input.types.row(i)
+            let short: String = last_name(row.name)
+            near->add(short, short)
+            if row.iface == null && !parser::is_one_of(short, names) {
+                names->push(short.clone())
+            }
+        }
+        i += 1
+    }
+    let message: String = "there is no type `${name}`"
+    let nearest: ?String = near.fix()
+    if nearest != null {
+        report(mut c.diags, c.src, at, "unknown-type", own message, own nearest)
+        return
+    }
+    let fix: ?String
+    if names.len() > 0 {
+        var text = "this module's types: "
+        for k, n in names {
+            if k != 0 {
+                if k + 1 == names.len() {
+                    text->append(" and ")
+                } else {
+                    text->append(", ")
+                }
+            }
+            text->append("`${n}`")
+        }
+        fix = own text
+    } else if ast::is_type_shaped(name) {
+        fix = "declare it, as in `${engine_struct_example(name, arity)}`"
+    } else {
+        fix = null
+    }
+    report(mut c.diags, c.src, at, "unknown-type", own message, own fix)
 }
 
 // zig: written_types.zig:structExample
@@ -2911,7 +3066,13 @@ fn (c: mut Engine)->engine_resolve_local_type_names_named(
         return try c->engine_with_args(start, name, i, args, hint)
     }
     if diagnostics != EngineNameDiagnostics.Speculative {
-        return c->unported("zig:written_types.zig:unknownType")
+        let arity: usize
+        if args != null {
+            arity = args.texts.len()
+        } else {
+            arity = 0
+        }
+        try c->engine_unknown_type(start, name, arity)
     }
     return checked::ERR
 }
