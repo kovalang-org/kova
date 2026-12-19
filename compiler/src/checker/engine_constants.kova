@@ -1,11 +1,18 @@
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::std_assets
 import kova_selfhost::diag
 
-// zig: declarations.zig:Resolver.constType
-pub fn (c: mut Engine)->engine_const_type(_: u32) !BodyError {
-    return c->unported("zig:declarations.zig:Resolver.constType")
+// zig: tables.zig:Consts.markUsed
+fn (consts: mut PackageConsts)->engine_mark_used(k: u32) {
+    if k >= consts.frozen {
+        let local = usize(k - consts.frozen)
+        consts.rows[local].used = true
+        if local < consts.values.rows.len() {
+            consts.values.rows[local].read_by_constant = true
+        }
+    }
 }
 
 // zig: exprs.zig:constRead
@@ -16,7 +23,7 @@ pub fn (c: mut Engine)->engine_const_read(e: ast::ExprRef, k: u32) checked::Expr
 }
 
 fn (c: mut Engine)->constant_named(at: u32, name: String, k: u32) checked::ExprId!BodyError {
-    let ct: ConstantRow = try c.input.constant_at(k)
+    var ct: ConstantRow = try c.input.constant_at(k)
     if !(try c.engine_const_visible(k)) {
         let file: String
         match ct.access.src {
@@ -38,11 +45,54 @@ fn (c: mut Engine)->constant_named(at: u32, name: String, k: u32) checked::ExprI
         )
         return c->engine_err_expr()
     }
-    if c.input.consts.resolving {
-        try c->engine_const_type(k)
+    if (
+        (c.input.consts.resolving || c.input.consts.values.resolving)
+        && try c->engine_aggregate_const_type(ct.type)
+    ) {
+        c->engine_report(
+            at,
+            "constant-value",
+            "an array length must be computed without struct or enum values",
+            "write an integer constant using only numbers and built-in operators",
+        )
+        return c->engine_err_expr()
     }
-    if c.input.consts.stack.len() != 0 || ct.state != ConstState.Checked {
+    // Declaration checking owns file-local slots. Body reads use the package
+    // table, whose installed prefix does not take part in the dependency stack.
+    if c.input.consts.stack.len() != 0 || c.input.consts.values.stack.len() != 0 {
+        c.input.consts->engine_mark_used(k)
+    }
+    if ct.state == ConstState.Refused {
         return c->unported("zig:declarations.zig:checkConstant")
+    }
+    if ct.state != ConstState.Checked {
+        let local = usize(k - c.input.consts.frozen)
+        if local >= c.input.consts.values.rows.len() {
+            return c->unported("zig:declarations.zig:checkConstant")
+        }
+        let state: ConstState = c.input.consts.values.rows[local].state
+        if state == ConstState.Checking {
+            c.input.consts.values.constant_cycle(c.src, u32(local), at, mut c.diags)
+            return c->engine_err_expr()
+        }
+        if state == ConstState.Refused {
+            let why: String = c.input.consts.values.rows[local].why.clone()
+            return c->unported(why)
+        }
+        // checkConstant shares Resolver.constType with declaration collection;
+        // a read must not independently resolve an annotation in the use scope.
+        let outer: ?usize = c.ctx.const_diags
+        if outer != null {
+            mem::swap(mut c.diags, mut c.const_diagnostics[outer])
+        }
+        let result: !BodyError = c->check_constant(local)
+        if outer != null {
+            mem::swap(mut c.diags, mut c.const_diagnostics[outer])
+        }
+        if result.error != null {
+            return result.error
+        }
+        ct = try c.input.constant_at(k)
     }
     c.rows.consts->push(k)
     if ct.type == checked::ERR {
