@@ -39,6 +39,25 @@ extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int siz
 
 extern char **environ;
 
+#if defined(__GLIBC__)
+// The compiler and its exec helpers link the private heap. Its startup
+// options belong to the user's runtime, not to every process on the way to
+// it. Bracket the bundled heap's priority-101 constructor; restore the
+// original vector before any command, loaded runtime or child sees it.
+static char **launch_environment;
+static void compiler_heap_environment(void) {
+    static char *empty[] = {NULL};
+    launch_environment = environ;
+    environ = empty;
+}
+__attribute__((used, section(".init_array.00100")))
+static void (*const before_heap)(void) = compiler_heap_environment;
+
+__attribute__((constructor(102))) static void restore_environment(void) {
+    environ = launch_environment;
+}
+#endif
+
 static const int kova_host_signals[3] = {SIGPIPE, SIGIO, SIGCHLD};
 
 static struct {
@@ -146,6 +165,14 @@ __attribute__((constructor)) static void kova_host_capture(int argc, char **argv
 #else
     // glibc and macOS's dyld give a constructor the program's arguments.
     const char *command = argc > 1 && argv != NULL && argv[1] != NULL ? argv[1] : "";
+#endif
+#if defined(__GLIBC__)
+    // Only the loaded program should start a runtime in the native helper.
+    // In particular it must not see the compiler's signal handlers or have
+    // its inherited descriptors opened by the compiler's runtime first.
+    extern uint8_t kova_early_helper(int32_t, char **) __attribute__((weak));
+    if (kova_early_helper && strcmp(command, "--internal-native-helper") == 0)
+        _exit(kova_early_helper(argc, argv));
 #endif
     if (kova_host_helper(command)) return;
     uint8_t mask = 0;

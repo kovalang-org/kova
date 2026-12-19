@@ -11,6 +11,10 @@ bundle = Path('kova-runtime', f'{os.uname().machine}-linux-musl')
 copy_bin = scratch / 'copy'
 # copytree copies bytes, not fs-verity state. Keep the real install untouched.
 shutil.copytree(kova.parent / bundle, copy_bin / bundle)
+# Keep the install's source binding so a restored index is eligible again.
+binding = kova.parent / 'kova-runtime/std.inputs'
+if binding.is_file():
+    shutil.copy2(binding, copy_bin / 'kova-runtime')
 copy_kova = copy_bin / kova.name
 shutil.copy2(kova, copy_kova)
 package = scratch / 'program'

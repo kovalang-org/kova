@@ -32,7 +32,7 @@ EOF
 for release in '' --release; do
     MIMALLOC_VERBOSE=1 "$kova" run ${release:+"$release"} heap.kova > out 2> err
     [[ $(cat out) == hello ]]
-    grep -q 'mimalloc: process init:' err
+    [[ $(grep -c 'mimalloc: process init:' err) == 1 ]]
     MIMALLOC_VERBOSE=1 "$kova" run ${release:+"$release"} --internal-checked-heap heap.kova > out 2> err
     [[ $(cat out) == hello ]]
     if grep -q 'mimalloc: process init:' err; then

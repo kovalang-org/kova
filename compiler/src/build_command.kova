@@ -54,19 +54,7 @@ fn build_command(
     )
     (own pins).finish(io)
     if result.error != null {
-        let failure: host::FileFailure = host::FileFailure.at(
-            host::Doing.ReadPackage{ path: input.clone() },
-            result.error,
-        )
-        // As Zig's `main`, which suggests `--release` only where it wasn't given.
-        let suggest: ?String
-        if opts.release {
-            suggest = null
-        } else {
-            suggest = command.clone()
-        }
-        stderr::print(failure.message(suggest), io)
-        return 1
+        return report_package_error(command, input, opts.release, result.error, io)
     }
     return result
 }
@@ -438,10 +426,9 @@ fn (out: mut ProgramCheck)->check_program(
     var local: package::Local = own chosen.local
     var selection: diag::DiagnosticList = own chosen.reports
     var roots: ?SelectedRoots = null
-    var layout = package::Layout.new()
+    var layout: package::Layout = own chosen.layout
     var needs_deps = true
     if resolved.layout_scope != null {
-        layout = package::Layout.deferred()
         roots = SelectedRoots{ with_tests: false, .. }
         if !resolved.programs.focused() {
             roots.sources = resolved.layout_scope.clone()
@@ -466,7 +453,7 @@ fn (out: mut ProgramCheck)->check_program(
     if needs_deps && manifest != null && manifest.requires.len() != 0 {
         if !try local->add_dependencies(mut pins, mut layout, mut selection, io) {
             if resolved.layout_scope != null {
-                layout.report(resolved.layout_scope, mut selection)
+                layout->report(resolved.layout_scope, mut selection)
             }
             seam::empty_checked_bodies(io)
             return try diagnosed_target(no_files(chosen.dir, mut selection), false, io)
@@ -486,6 +473,7 @@ fn (out: mut ProgramCheck)->check_program(
         dir: chosen.dir.clone(),
         local: own local,
         roots: own roots,
+        layout: own layout,
         focused: resolved.programs.focused(),
         selection: selection_diagnostics(own selection),
         release: release,
@@ -1055,7 +1043,7 @@ fn link_written(
     // The declaration image and static runtime are bootstrap install inputs.
     // The expected runtime identity comes from that install's configuration,
     // not from the index we are about to validate.
-    let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
+    let bin: ?String = static_bin(io)
     let digest: ?[32]u8 = bootstrap_runtime_digest(io)
     if bin == null || digest == null {
         return print_refusal(
@@ -1070,7 +1058,8 @@ fn link_written(
         name,
         bin,
         backend,
-        runtime_index_build(bin, digest, io),
+        digest,
+        runtime_index_matches(bin, digest, io),
         outputs != null && (!opts.release || opts.symbols),
         mut placement,
         io,

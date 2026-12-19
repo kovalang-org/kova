@@ -4,10 +4,14 @@
 import std
 import std::env
 import std::fs
+import std::path
+import std::process
 import std::stderr
-import kova_selfhost::image
+import kova_selfhost::c_build
 import kova_selfhost::host
+import kova_selfhost::image
 import kova_selfhost::link
+import kova_selfhost::store
 import kova_selfhost::target
 
 pub enum NativeLinkFault implements std::Error {
@@ -55,24 +59,70 @@ pub fn (p: own NativeProbe).elf(
         bin,
         backend,
         compiler,
+        true,
         symbols,
         mut rows,
         io,
     )
 }
 
+// A relocated installation owns its whole bundle, including any missing or
+// broken files. Only a bare bootstrap executable uses the external kit.
+fn static_bin(io: std::Io) ?String {
+    let exe: String!std::IoError = process::executable(io)
+    if exe.error == null {
+        let bin: String = path::dirname(exe)
+        let info: ?fs::Stat!std::IoError = fs::stat("${bin}/kova-runtime", io)
+        if info.error != null || info != null {
+            return bin.clone()
+        }
+    }
+    return env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
+}
+
+// Name the archives themselves, not the optional index. Replacing an input
+// with one of the same size and mtime must still change the key.
+fn runtime_key(base: store::KeyBuilder, bin: String, inputs: []String) ?store::Key {
+    var key: store::KeyBuilder = base
+    for input in inputs {
+        let file = "${bin}/${input}"
+        let stamp: c_build::Stamp!c_build::StatError = c_build::stat_path(file)
+        if stamp.error != null || stamp.kind != c_build::KIND_FILE {
+            return null
+        }
+        key->add(file)
+        key->add(u64.to_little_endian(stamp.inode))
+        key->add(u64.to_little_endian(stamp.size))
+        key->add(u64.to_little_endian(stamp.mtime.low))
+        key->add(u64.to_little_endian(stamp.ctime.low))
+    }
+    return key.finish()
+}
+
+fn cached_runtime(cache: ?store::Blobs, key: ?store::Key, io: std::Io) ?link::Source {
+    if cache == null || key == null {
+        return null
+    }
+    let hit: ?List<u8> = cache.get(key, store::MAX_PAYLOAD, null, io)
+    if hit == null {
+        return null
+    }
+    let cached: link::Source!link::LinkError = link::decode(own hit)
+    if cached.error != null {
+        return null
+    }
+    return cached
+}
+
 // A legacy install without the binding can still link from the archives.
 // Never use an index just because its own header supplied the launch ID.
-fn runtime_index_build(bin: String, expected: [32]u8, io: std::Io) ?[32]u8 {
+fn runtime_index_matches(bin: String, expected: [32]u8, io: std::Io) bool {
     let dir: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
     if dir == null {
-        return null
+        return false
     }
     let inputs: ?StdInputs!std::IoError = std_inputs("${bin}/kova-runtime", dir, io)
-    if inputs.error != null || inputs == null || inputs.build != expected {
-        return null
-    }
-    return expected
+    return inputs.error == null && inputs != null && inputs.build == expected
 }
 
 // zig: driver/native_build.zig:linkNative
@@ -81,7 +131,8 @@ fn (p: own NativeProbe).link_native(
     name: String,
     bin: String,
     backend: host::IoBackend,
-    compiler: ?[32]u8,
+    compiler: [32]u8,
+    use_index: bool,
     symbols: bool,
     rows: mut link::Placement,
     io: std::Io,
@@ -99,11 +150,22 @@ fn (p: own NativeProbe).link_native(
     let path: String = host::runtime_index(machine.target, mode, backend)
     let inputs: List<String> = machine.static_inputs(mode, backend, p.checked_heap)
     let face = link::Interface.of(machine, p.emitted)
-    let runtime: ?link::Source
-    if compiler != null {
-        runtime = link::load_index(bin, path, inputs, p.checked_heap, compiler, face, io)
+    var base = store::KeyBuilder.new(compiler, "runtime link", "2")
+    base->add(machine.target.name())
+    base->add("${machine.libc}")
+    base->add(mode.name(backend))
+    base->add("${p.checked_heap}")
+    face.add_to(mut base)
+    let key: ?store::Key = runtime_key(base, bin, inputs)
+    let cache: ?store::Blobs
+    if key != null {
+        cache = store::Blobs.for_build(io)
     } else {
-        runtime = null
+        cache = null
+    }
+    var runtime: ?link::Source = cached_runtime(cache, key, io)
+    if runtime == null && use_index {
+        runtime = link::load_index(bin, path, inputs, p.checked_heap, compiler, face, io)
     }
     if runtime != null {
         return try link_with(
@@ -125,6 +187,9 @@ fn (p: own NativeProbe).link_native(
     let data: ?List<u8> = machine.derive(own encoded, archives.clone(), face, mut rows)
     if data == null {
         return try link_with(machine, name, own p.emitted, own crt, own archives, mut rows, symbols)
+    }
+    if cache != null && key != null && runtime_key(base, bin, inputs) == key {
+        if !cache.put(key, data, null, io) {}
     }
     let bound: link::Source!link::LinkError = link::decode(own data)
     if bound.error != null {
@@ -197,14 +262,16 @@ fn bundle_bytes(bin: String, path: String, io: std::Io) List<u8>!NativeLinkFault
         }
         return bundle_error(host::Cause.of(file.error).name())
     }
-    let data: String!std::IoError = file->read_all(64 << 20, io)
+    let data: String!std::IoError = file->read_all((64 << 20) - 1, io)
+    if data.error == std::IoError.TooLarge {
+        return bundle_error("StreamTooLong")
+    }
     if data.error != null {
         return bundle_error(host::Cause.of(data.error).name())
     }
     return List<u8>.from(data)
 }
 
-// zig: driver/native_build.zig:linkWith
 // zig: driver/native_build.zig:linkWith
 fn link_with(
     machine: link::Machine,
@@ -227,7 +294,7 @@ fn link_with(
                 text: "error[native-link]: the native image has no C `main`; ${host::BUG_REPORT}\n",
             }
         }
-        return bundle_error("InvalidObject")
+        return bundle_error("${opened.error}")
     }
     var program: link::Link = own opened
     let bytes: List<u8>!link::LinkError
