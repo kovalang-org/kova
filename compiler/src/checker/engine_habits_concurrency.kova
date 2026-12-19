@@ -20,8 +20,18 @@ pub fn (c: mut Engine)->engine_wait_all(s: HabitShape) bool!BodyError {
 }
 
 // zig: habits/concurrency.zig:concurrent
-pub fn (c: mut Engine)->engine_concurrent(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/concurrency.zig:concurrent")
+pub fn (c: mut Engine)->engine_concurrent(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    c->engine_report(
+        s.at,
+        "unknown-module",
+        "there is no module `${s.qualifier}`",
+        "there are no concurrent loops: a loop whose items each run on a task is a `for` that spawns, in a `taskgroup` block, as `taskgroup (cpu) { for x in xs { spawn f(x) } }`",
+    )
+    return true
 }
 
 // zig: habits/concurrency.zig:then
@@ -33,8 +43,8 @@ pub fn (c: mut Engine)->engine_then(e: ast::ExprRef, t: checked::Type) bool!Body
 }
 
 // zig: habits/concurrency.zig:thenMethod
-pub fn (c: mut Engine)->engine_then_method(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/concurrency.zig:thenMethod")
+pub fn (c: mut Engine)->engine_then_method(m: EngineHabitMethod) bool!BodyError {
+    return !m.on_type && try c->engine_then_call(m.e)
 }
 
 // zig: habits/concurrency.zig:thenCall
@@ -84,12 +94,29 @@ pub fn (c: mut Engine)->engine_then_call(e: ast::ExprRef) bool!BodyError {
 
 // zig: habits/concurrency.zig:noLock
 pub fn (c: mut Engine)->engine_no_lock(
-    _: u32,
-    _: String,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
+    at: u32,
+    sep: String,
+    object: ast::ExprRef,
+    e: ast::ExprRef,
 ) !BodyError {
-    return c->unported("zig:habits/concurrency.zig:noLock")
+    let u: ?EngineUntyped = c.ctx.statement.untyped_let
+    let into: ?String
+    if u != null && u.value == e {
+        let decl = String.over(c.out.text(u.decl))
+        let space: ?usize = decl.index_of(" ")
+        if space == null {
+            panic("expected binding name")
+        }
+        into = decl[(space + 1)..].clone()
+    } else {
+        into = null
+    }
+    let words: ast::Words = ast::no_lock(
+        sep,
+        c.engine_source(parser::strip_parens(object, c.file.arena)),
+        into,
+    )
+    c->engine_report(at, "lock-form", words.message.clone(), words.fix.clone())
 }
 
 // zig: habits/concurrency.zig:fieldWord
@@ -145,13 +172,38 @@ pub fn (c: mut Engine)->engine_field_word(
 }
 
 // zig: habits/concurrency.zig:hasMember
-pub fn (c: mut Engine)->engine_has_member(_: checked::Type, _: String) bool!BodyError {
-    return c->unported("zig:habits/concurrency.zig:hasMember")
+pub fn (c: mut Engine)->engine_has_member(t: checked::Type, name: String) bool!BodyError {
+    var u: checked::Type = t
+    for {
+        if u.is_union() {
+            u = u.union_value()
+        } else if u.is_optional() {
+            u = u.item()
+        } else {
+            let p: ?checked::Type = c.engine_types_pointee(u)
+            if p == null {
+                break
+            }
+            u = p
+        }
+    }
+    let s: ?u32 = u.named_index()
+    if s == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_table_type_at(s)
+    return (
+        info.c_record != null
+        || c.engine_types_field(s, name) != null
+        || c.engine_types_variant_with_field(s, name) != null
+        || try c->engine_find_attached(s, name) != null
+    )
 }
 
 // zig: habits/concurrency.zig:channel
-pub fn (c: mut Engine)->engine_channel(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/concurrency.zig:channel")
+pub fn (c: mut Engine)->engine_channel(m: EngineHabitMethod) bool!BodyError {
+    let name: String = m.name.text(c.src).clone()
+    return try c->engine_channel_habit(m.name.start, m.s, m.object, name, m.on_type)
 }
 
 // zig: habits/concurrency.zig:channelArgs
@@ -160,8 +212,50 @@ pub fn (c: mut Engine)->engine_channel_args(a: EngineHabitArgs) bool!BodyError {
 }
 
 // zig: habits/concurrency.zig:mutex
-pub fn (c: mut Engine)->engine_mutex(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/concurrency.zig:mutex")
+pub fn (c: mut Engine)->engine_mutex(m: EngineHabitMethod) bool!BodyError {
+    if m.on_type {
+        return false
+    }
+    let mx: ?MutexInfo = c.engine_mutex_of(checked::Type.of_named(m.s))
+    if mx == null {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    let x: String = c.engine_source(parser::strip_parens(m.object, c.file.arena)).clone()
+    if name == "lock" {
+        let call: ast::ExprKind = c.file.arena.expr(m.e).kind
+        var sep = "."
+        match call {
+            ast::ExprKind.MethodCall => {
+                if call.arrow {
+                    sep = "->"
+                }
+            }
+            _ => {}
+        }
+        try c->engine_no_lock(m.name.start, sep, m.object, m.e)
+        return true
+    }
+    let fix: String
+    match name {
+        "read", "rlock" => {
+            let beside: String
+            if mx.rw {
+                beside = " beside other tasks that read"
+            } else {
+                beside = ""
+            }
+            fix = "write `lock ${x} { … }`: inside the block `${x}` is the data, read${beside}"
+        }
+        "write" => {
+            fix = "write `lock mut ${x} { … }`: inside the block `${x}` is the data, changed by one task alone"
+        }
+        _ => fix = try c.engine_lock_fix(m.object)
+    }
+    let info: TypeRow = try c->engine_table_type_at(m.s)
+    let message = "`${c.engine_named_type_info(info)}` has no function `${name}`: the data of a `${mx.engine_mutex_name()}` is reached only by the `lock` statement, which unlocks as its block ends"
+    c->engine_report(m.name.start, "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/concurrency.zig:FieldWord

@@ -157,8 +157,8 @@ pub fn (c: mut Engine)->engine_client_fix() String!BodyError {
 }
 
 // zig: habits/tls.zig:rootsCallFix
-pub fn (c: mut Engine)->engine_roots_call_fix() String!BodyError {
-    return c->unported("zig:habits/tls.zig:rootsCallFix")
+pub fn (c: Engine).engine_roots_call_fix() String {
+    return "write `tls::Roots.system(io)` for the system's roots, or `tls::Roots.parse_pem(text)` for a program's own; `roots->add_pem(text)` adds one beside the system's${c.engine_imports_fix(false)}"
 }
 
 // zig: habits/tls.zig:tlsCall
@@ -171,7 +171,7 @@ pub fn (c: mut Engine)->engine_tls_call(
     let kind: ?EngineTlsHabit = engine_tls_habit_of_type(engine_path_last(s.qualifier))
     if kind == EngineTlsHabit.Roots {
         let message = "there is no `${what}`: the certificates a client trusts are a `tls::Roots`"
-        let fix: String = try c->engine_roots_call_fix()
+        let fix: String = c.engine_roots_call_fix()
         c->engine_report(s.at, "unknown-function", own message, own fix)
         return true
     }
@@ -182,13 +182,121 @@ pub fn (c: mut Engine)->engine_tls_call(
 }
 
 // zig: habits/tls.zig:rootsCall
-pub fn (c: mut Engine)->engine_roots_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/tls.zig:rootsCall")
+pub fn (c: mut Engine)->engine_roots_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    try c->engine_calls_args_alone(args)
+    let what: String = try c->engine_shape_what(s)
+    let fix: String = c.engine_roots_call_fix()
+    c->engine_report(
+        s.at,
+        "unknown-function",
+        "there is no `${what}`: the certificates a client trusts are a `tls::Roots`",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/tls.zig:tlsMethodHabit
-pub fn (c: mut Engine)->engine_tls_method_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/tls.zig:tlsMethodHabit")
+pub fn (c: mut Engine)->engine_tls_method_habit(m: EngineHabitMethod) bool!BodyError {
+    let info: TypeRow = try c->engine_table_type_at(m.s)
+    if !c.engine_source_in_std(info.src) {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    let at: u32 = m.name.start
+    if info.name == "tls::Connection" {
+        if m.on_type {
+            try c->engine_calls_args_alone(m.args)
+            let fix: String = try c->engine_client_fix()
+            c->engine_report(
+                at,
+                "unknown-function",
+                "`tls::Connection` has no function `${name}`: a client's connection is made by `client`, over a TCP connection already open",
+                own fix,
+            )
+            return true
+        }
+        let x: String = c.engine_source(m.object).clone()
+        if parser::is_one_of(
+            name,
+            [
+                "shutdown",
+                "close_notify",
+                "send_close_notify",
+                "close_write",
+                "Close",
+                "disconnect",
+                "end",
+            ],
+        ) {
+            try c->engine_calls_args_alone(m.args)
+            c->engine_report(
+                at,
+                "unknown-function",
+                "`tls::Connection` has no function `${name}`: `close(io)` ends it, sending close_notify, which tells the peer that what was written is whole",
+                "write `try ${x}.close(io)`",
+            )
+            return true
+        }
+        if parser::is_one_of(name, ["split", "try_clone", "clone", "into_split"]) {
+            try c->engine_calls_args_alone(m.args)
+            c->engine_report(
+                at,
+                "unknown-function",
+                "`tls::Connection` has no function `${name}`: one task reads and writes it, as what it reads may owe the peer a reply",
+                "read and write `${x}` from the one task that holds it",
+            )
+            return true
+        }
+        return false
+    }
+    if info.name == "tls::Roots" {
+        try c->engine_calls_args_alone(m.args)
+        if m.on_type {
+            let fix: String = c.engine_roots_call_fix()
+            c->engine_report(
+                at,
+                "unknown-function",
+                "`tls::Roots` has no function `${name}`: roots are the system's, or a program's own from PEM",
+                own fix,
+            )
+            return true
+        }
+        if (
+            !parser::is_one_of(
+                name,
+                [
+                    "add",
+                    "add_cert",
+                    "add_certificate",
+                    "append",
+                    "append_certs_from_pem",
+                    "AppendCertsFromPEM",
+                    "AddCert",
+                    "add_parsable_certificates",
+                    "add_pem_file",
+                    "load_verify_locations",
+                ],
+            )
+        ) {
+            return false
+        }
+        let text: String
+        if m.args.len() == 1 {
+            text = c.engine_source(c.file.arena.operands.get(m.args)[0]).clone()
+        } else {
+            text = "text"
+        }
+        let fix = "write `${c.engine_source(m.object)}->add_pem(${text})`, and test or `try` its result"
+        c->engine_report(
+            at,
+            "unknown-function",
+            "`tls::Roots` has no function `${name}`: a program's own root is added as PEM text, which fails with an `x509::ParseError` where it doesn't parse",
+            own fix,
+        )
+        return true
+    }
+    return false
 }
 
 // zig: habits/tls.zig:TlsHabit

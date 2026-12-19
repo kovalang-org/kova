@@ -1,20 +1,81 @@
+import kova_selfhost::parser
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
 // zig: habits/pointers.zig:addressOf
-pub fn (c: mut Engine)->engine_habits_pointers_address_of(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/pointers.zig:addressOf")
+pub fn (c: mut Engine)->engine_habits_pointers_address_of(s: HabitShape) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if args.len() != 1 {
+        return false
+    }
+    let a: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let k: ast::ExprKind = c.file.arena.expr(a).kind
+    let place: ast::ExprRef
+    let prefix: String
+    match k {
+        ast::ExprKind.BorrowMut => {
+            prefix = "mut "
+            place = k.value
+        }
+        _ => {
+            if s.name.ends_with("_mut") {
+                prefix = "mut "
+            } else {
+                prefix = ""
+            }
+            place = a
+        }
+    }
+    try c->engine_arg_alone(place)
+    let written = "ptr::of(${prefix}${c.engine_source(place)})"
+    let node: ast::Expr = c.file.arena.expr(s.node)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: own written,
+        import_: "std::ptr",
+        ..
+    }
+    try c->engine_report_edit(
+        s.name_at,
+        "unknown-function",
+        "`std::ptr` has no function `${s.name}`: the address of a place is `ptr::of(x)`, or `ptr::of(mut x)` where C writes there",
+        own edit,
+    )
+    return true
 }
 
 // zig: habits/pointers.zig:view
-pub fn (c: mut Engine)->engine_view(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/pointers.zig:view")
+pub fn (c: mut Engine)->engine_view(s: HabitShape) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    c->engine_report(
+        s.name_at,
+        "unknown-function",
+        "`std::ptr` has no function `${s.name}`: what a pointer points to is copied out where it is read, so nothing of C's is held after the line",
+        "copy a counted byte buffer with `ptr::read_bytes(p, n)`, an item with `ptr::read(ptr::add(p, i))`, or a C string with `ptr::read_string(p)`",
+    )
+    return true
 }
 
 // zig: habits/pointers.zig:copyNamed
-pub fn (c: mut Engine)->engine_copy_named(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/pointers.zig:copyNamed")
+pub fn (c: mut Engine)->engine_copy_named(s: HabitShape) bool!BodyError {
+    let dst_at: usize
+    match s.name {
+        "copy_from", "copy_from_nonoverlapping", "memcpy", "memmove" => dst_at = 0
+        _ => dst_at = 1
+    }
+    try c->engine_counted(s.node, dst_at)
+    return true
 }
 
 // zig: habits/pointers.zig:pointerMethod
@@ -114,6 +175,38 @@ pub fn (c: mut Engine)->engine_pointer_method(e: ast::ExprRef, t: checked::Type)
 }
 
 // zig: habits/pointers.zig:stringFromC
-pub fn (c: mut Engine)->engine_string_from_c(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/pointers.zig:stringFromC")
+pub fn (c: mut Engine)->engine_string_from_c(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let m: ast::ExprKind = node.kind
+    match m {
+        ast::ExprKind.MethodCall => {
+            let name: String = m.name.text(c.src).clone()
+            if (
+                m.args.len() != 1
+                || !parser::is_one_of(
+                    name,
+                    ["from_c", "from_c_str", "from_cstr", "from_ptr", "from_raw"],
+                )
+            ) {
+                return false
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[0]
+            try c->engine_arg_alone(arg)
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "ptr::read_string(${c.engine_source(arg)})",
+                import_: "std::ptr",
+                ..
+            }
+            try c->engine_report_edit(
+                m.name.start,
+                "unknown-function",
+                "`String` has no function `${name}`: a C string is read with `ptr::read_string(p)`, which copies its bytes up to the NUL into a `?String`, null for a null `p`",
+                own edit,
+            )
+            return true
+        }
+        _ => panic("expected method call")
+    }
 }
