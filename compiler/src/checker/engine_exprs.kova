@@ -1831,7 +1831,7 @@ pub fn (c: mut Engine)->engine_expr_of_scoped(
                         fix = "a span of time is never a bare number, so its unit shows: write `${text}s` for seconds, or `${text}ms` or the unit it counts"
                     }
                 }
-            } else if try c->engine_is_stop(w) {
+            } else if c.engine_is_stop(w) {
                 let text: String = try c->engine_text(e)
                 fix = "pass a `std::Stop`, as in `io.until(shutdown)` or `io.until(shutdown.after(1s))`; for a time limit, write `io.within(${text}ms)`"
             } else if id != null && try c->engine_is_handle(id) {
@@ -3845,24 +3845,198 @@ pub fn (c: mut Engine)->engine_literal_of(r: EngineRecordKey) String!BodyError {
 
 // zig: exprs.zig:variantCalled
 pub fn (c: mut Engine)->engine_variant_called(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: String,
-    _: EngineRecordKey,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    at: u32,
+    written: String,
+    full: String,
+    r: EngineRecordKey,
+    args: ast::Run<ast::ExprRef>,
 ) !BodyError {
-    return c->unported("zig:exprs.zig:variantCalled")
+    if c.engine_record_fields(r).len() > 0 {
+        let message = "`${written}` is a variant, not a function: its value is a literal that gives each field by name"
+        let fix: EngineFix = try c->engine_positional_literal(e, full, r, args)
+        c->engine_report_fix(at, "variant-call", own message, own fix)
+        return
+    }
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let edit = EngineEdit.of(c.file.arena.expr(e), full.clone())
+    try c->engine_report_edit(
+        at,
+        "variant-call",
+        "`${written}` is a variant, not a function, so it takes no parentheses",
+        own edit,
+    )
 }
 
 // zig: exprs.zig:positionalLiteral
 pub fn (c: mut Engine)->engine_positional_literal(
-    _: ast::ExprRef,
-    _: String,
-    _: EngineRecordKey,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    name: String,
+    r: EngineRecordKey,
+    args: ast::Run<ast::ExprRef>,
 ) EngineFix!BodyError {
-    return c->unported("zig:exprs.zig:positionalLiteral")
+    let n: usize = c.engine_record_fields(r).len()
+    var values = List<ast::ExprRef>.new()
+    var named = false
+    for a in c.file.arena.operands.get(args) {
+        let k: ast::ExprKind = c.file.arena.expr(a).kind
+        match k {
+            ast::ExprKind.NamedArg => {
+                values->push(k.value)
+                named = true
+            }
+            _ => values->push(a)
+        }
+    }
+    let arm: ?u32 = r.variant
+    if arm != null {
+        let variants: ?List<Variant> = c.input.types.row(r.index).variants
+        if variants == null {
+            panic("variant of a non-enum")
+        }
+        if variants[usize(arm)].tuple && args.len() == n && !named {
+            var texts = List<String>.new()
+            for a in values {
+                try c->engine_arg_alone(a)
+                texts->push(c.engine_source(a))
+            }
+            let text: String = engine_write_fields(name, c.engine_record_fields(r), texts)
+            return try c->fix_of(EngineEdit.of(c.file.arena.expr(e), own text))
+        }
+    }
+    var fits = List<bool>.new()
+    for a in values {
+        let v: checked::ExprId = try c->engine_arg_alone_value(a)
+        for k in 0..<n {
+            let t: checked::Type = c.engine_record_fields(r)[k].type
+            fits->push(try c->engine_fits_field(a, v, t))
+        }
+    }
+    var taken = List<?usize>.new()
+    for _ in 0..<n {
+        taken->push(null)
+    }
+    var placed = List<bool>.new()
+    for _ in values {
+        placed->push(false)
+    }
+    var unplaced: ?String = null
+    var twice = false
+    for i, a in c.file.arena.operands.get(args) {
+        let arg: ast::ExprKind = c.file.arena.expr(a).kind
+        match arg {
+            ast::ExprKind.NamedArg => {
+                let written: String = arg.name.text(c.src)
+                let field: ?u32 = engine_record_field(c.engine_record_fields(r), written)
+                if field == null || taken[usize(field)] != null {
+                    if unplaced == null {
+                        unplaced = written.clone()
+                        twice = field != null
+                    }
+                    continue
+                }
+                let k: usize = usize(field)
+                taken[k] = i
+                placed[i] = true
+                for j in 0..<args.len() {
+                    fits[j * n + k] = false
+                }
+            }
+            _ => {}
+        }
+    }
+    // A uniquely fitting argument cannot disambiguate another by elimination.
+    if args.len() == n && unplaced == null {
+        var only = List<?usize>.new()
+        for i, p in placed {
+            if p {
+                only->push(null)
+            } else {
+                only->push(engine_only_field(fits[(i * n)..<((i + 1) * n)]))
+            }
+        }
+        for i, k in only {
+            if k != null {
+                var count: usize = 0
+                for other in only {
+                    if other == k {
+                        count += 1
+                    }
+                }
+                if count == 1 {
+                    taken[k] = i
+                    placed[i] = true
+                }
+            }
+        }
+        if c.engine_same_rest(values, placed, fits, taken) {
+            var i: usize = 0
+            for k in 0..<n {
+                if taken[k] == null {
+                    for placed[i] {
+                        i += 1
+                    }
+                    taken[k] = i
+                    placed[i] = true
+                }
+            }
+        }
+    }
+    let all: bool = !placed.contains(false)
+    var texts = List<?String>.new()
+    var complete = true
+    for k, t in taken {
+        if t != null {
+            texts->push(c.engine_source(values[t]))
+        } else if all && c.engine_record_fields(r)[k].default != null {
+            texts->push(null)
+        } else {
+            texts->push("…")
+            complete = false
+        }
+    }
+    let literal: String = engine_write_fields_rest(name, c.engine_record_fields(r), texts)
+    if all && complete {
+        return try c->engine_ordered_fix(
+            e,
+            literal,
+            values,
+            taken,
+            "a literal evaluates its values in the order of its fields",
+        )
+    }
+    if all || (args.len() != n && !named) {
+        return EngineFix{ text: "write `${literal}`", .. }
+    }
+    var left = List<ast::ExprRef>.new()
+    for i, a in values {
+        if !placed[i] {
+            left->push(a)
+        }
+    }
+    let why: String
+    if unplaced != null {
+        if twice {
+            why = "`${unplaced}` is given twice"
+        } else {
+            let record: String = try c->engine_record_named(r)
+            why = "`${record}` has no field `${unplaced}`"
+        }
+    } else {
+        why = "the order of the arguments doesn't say which"
+    }
+    let each: String
+    if left.len() == 1 {
+        each = ""
+    } else {
+        each = " each"
+    }
+    return EngineFix{
+        text: "write `${literal}`, with ${c.engine_list_of(left)}${each} after the field it is for: ${why}",
+        ..
+    }
 }
 
 // zig: exprs.zig:orderedFix
@@ -4150,8 +4324,158 @@ fn engine_uses_local_of(e: ast::ExprRef, arena: ast::Arena) ?diag::Spelling {
 }
 
 // zig: exprs.zig:positionalBraces
-pub fn (c: mut Engine)->engine_positional_braces(_: ast::ExprRef, _: ?checked::Type) !BodyError {
-    return c->unported("zig:exprs.zig:positionalBraces")
+pub fn (c: mut Engine)->engine_positional_braces(e: ast::ExprRef, want: ?checked::Type) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let lit: ast::ExprKind = node.kind
+    let type_name: ?ast::Name
+    let variant: ?ast::Name
+    let items: ast::Run<ast::ExprRef>
+    match lit {
+        ast::ExprKind.Positional => {
+            type_name = lit.type_name
+            variant = lit.variant
+            items = lit.items
+        }
+        _ => panic("expected a positional literal")
+    }
+    var named: bool = items.len() > 0
+    for a in c.file.arena.operands.get(items) {
+        match c.file.arena.expr(a).kind {
+            ast::ExprKind.NamedArg => {}
+            _ => {
+                named = false
+                break
+            }
+        }
+    }
+    let message: String
+    if type_name == null {
+        message = "there is no `{…}` without a type: a struct literal names its type, and gives each field as `name: value`"
+    } else {
+        let what: String
+        if variant == null {
+            what = "struct"
+        } else {
+            what = "variant's"
+        }
+        let how: String
+        if named {
+            how = "not `name = value`"
+        } else {
+            how = "never by position"
+        }
+        message = "a ${what} literal gives each field as `name: value`, ${how}"
+    }
+    var unnamed = true
+    for a in c.file.arena.operands.get(items) {
+        match c.file.arena.expr(a).kind {
+            ast::ExprKind.NamedArg => {
+                unnamed = false
+                break
+            }
+            _ => {}
+        }
+    }
+    if (
+        type_name == null
+        && unnamed
+        && want != null
+        && (
+            c.engine_array_of(want) != null
+            || (c.engine_types_list_of(want) != null && !c.engine_types_is_slice(want))
+        )
+    ) {
+        for i in 0..<items.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(items)[i])
+        }
+        let args: []ast::ExprRef = c.file.arena.operands.get(items)
+        let array: String
+        if args.len() == 0 {
+            array = "[]"
+        } else {
+            let start: u32 = c.file.arena.expr(args[0]).start
+            let end: u32 = c.file.arena.expr(args[args.len() - 1]).end
+            array = "[${c.src.text[usize(start)..<usize(end)]}]"
+        }
+        let brackets = "there is no `{…}` without a type: an array literal is written in brackets"
+        if c.engine_array_of(want) != null {
+            try c->engine_report_edit(
+                node.start,
+                "positional-literal",
+                own brackets,
+                EngineEdit.of(node, own array),
+            )
+        } else {
+            c->engine_report(
+                node.start,
+                "positional-literal",
+                own brackets,
+                "write `List.from(${array})`, which moves the items of an array into a new list",
+            )
+        }
+        return
+    }
+    let t: ?checked::Type
+    if type_name != null {
+        t = try c->engine_resolve_type(type_name)
+    } else if want != null && want.is_optional() {
+        t = want.item()
+    } else {
+        t = want
+    }
+    if t != null {
+        let s: ?u32 = t.named_index()
+        if (
+            s != null
+            && c.input.types.row(s).c_record == null
+            && !c.input.types.row(s).param
+            && !try c->engine_hidden(s)
+            && c.engine_types_iface(t) == null
+        ) {
+            let info: TypeRow = c.input.types.row(s)
+            var record: ?EngineRecordKey = null
+            var name = ""
+            if variant != null {
+                if info.engine_types_is_enum() {
+                    let arm: ?u32 = info.engine_variant(variant.text(c.src))
+                    if arm != null {
+                        if type_name == null {
+                            panic("expected a written variant type")
+                        }
+                        name = "${type_name.text(c.src)}.${variant.text(c.src)}"
+                        record = engine_types_variant_record(s, arm)
+                    }
+                }
+            } else if !info.engine_types_is_enum() {
+                if type_name != null {
+                    name = type_name.text(c.src).clone()
+                } else {
+                    name = c.engine_named_type_info(info)
+                }
+                record = engine_types_record(s)
+            }
+            if record != null {
+                let fix: EngineFix = try c->engine_positional_literal(e, name, record, items)
+                c->engine_report_fix(node.start, "positional-literal", own message, own fix)
+                return
+            }
+        }
+    }
+    for i in 0..<items.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(items)[i]
+        let arg: ast::ExprKind = c.file.arena.expr(a).kind
+        match arg {
+            ast::ExprKind.NamedArg => try c->engine_arg_alone(arg.value)
+            _ => try c->engine_arg_alone(a)
+        }
+    }
+    let fix: String
+    if type_name != null {
+        fix = "give each field by its name, as in `${type_name.text(c.src)}{ x: 1, y: 2 }`"
+    } else {
+        fix = "write the struct's literal, as in `Point{ x: 1, y: 2 }`, or an array literal, `[a, b]`"
+    }
+    c->engine_report(node.start, "positional-literal", own message, own fix)
 }
 
 // zig: exprs.zig:listOf
@@ -4198,27 +4522,91 @@ pub fn (c: Engine).engine_fixed_value(a: ast::ExprRef) bool!BodyError {
 }
 
 // zig: exprs.zig:onlyField
-pub fn (c: mut Engine)->engine_only_field(_: checked::Run<bool>) ?usize!BodyError {
-    return c->unported("zig:exprs.zig:onlyField")
+fn engine_only_field(fits: []bool) ?usize {
+    var one: ?usize = null
+    for k, f in fits {
+        if f {
+            if one != null {
+                return null
+            }
+            one = k
+        }
+    }
+    return one
 }
 
 // zig: exprs.zig:sameRest
-pub fn (c: mut Engine)->engine_same_rest(
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Run<bool>,
-    _: checked::Run<bool>,
-    _: checked::Run<?usize>,
-) bool!BodyError {
-    return c->unported("zig:exprs.zig:sameRest")
+fn (c: Engine).engine_same_rest(
+    args: []ast::ExprRef,
+    placed: []bool,
+    fits: []bool,
+    taken: []?usize,
+) bool {
+    var first: ?String = null
+    for i, a in args {
+        if placed[i] {
+            continue
+        }
+        let x: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+        match c.file.arena.expr(x).kind {
+            ast::ExprKind.Match => return false
+            ast::ExprKind.Bool, ast::ExprKind.String => {}
+            _ => {
+                if !parser::needs_context(x, c.file.arena) {
+                    return false
+                }
+            }
+        }
+        let text: String = c.engine_source(a)
+        if first != null && first != text {
+            return false
+        }
+        first = own text
+        for k, t in taken {
+            if fits[i * taken.len() + k] != (t == null) {
+                return false
+            }
+        }
+    }
+    return first != null
 }
 
 // zig: exprs.zig:fitsField
 pub fn (c: mut Engine)->engine_fits_field(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: checked::Type,
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    t: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:exprs.zig:fitsField")
+    if t == checked::ERR || c.engine_types_is_open(t) {
+        return true
+    }
+    let x: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+    if parser::needs_context(x, c.file.arena) {
+        match c.file.arena.expr(x).kind {
+            ast::ExprKind.Match => {}
+            _ => {
+                let b: checked::Type = t.base()
+                let w: checked::Type
+                if b.is_union() {
+                    w = b.union_value().base()
+                } else {
+                    w = b
+                }
+                return w.is_float() || w.is_lanes() || (w.is_int() && !c.engine_has_float(x))
+            }
+        }
+    }
+    if c.out.expr(v).type == checked::ERR {
+        return true
+    }
+    let slice: checked::ExprId = c->engine_as_slice(v, t)
+    let r: checked::ExprId = try c->coerce(slice, t)
+    let got: checked::Type = c.out.expr(r).type
+    return (
+        got == t
+        || (got.is_optional() && got.item() == t)
+        || (got.is_union() && got.union_value() == t)
+    )
 }
 
 fn (c: Engine).engine_any_operators() bool!BodyError {

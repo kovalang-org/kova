@@ -1,3 +1,7 @@
+import std
+import kova_selfhost::ast
+import kova_selfhost::parser
+import kova_selfhost::diag
 import std::testing
 import kova_selfhost::checked
 
@@ -32,4 +36,51 @@ test "a value example and an initializer distinguish sample text from empty text
         [checked::TYPE_U32, checked::STRING, checked::BOOL],
     )
     testing::expect(c.engine_fn_example(f) == "fn f(a: mut u32, b: own String) bool")
+}
+
+test "only interchangeable arguments can fill ambiguous literal fields" (io: std::Io) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init(
+        "point.kova",
+        "fn f() {\nPoint(1, 2)\nPoint(0, 0)\nPoint(y = 2, x = 1)\n}\n",
+    )
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    testing::expect(c.diags.items.len() == 0)
+    var row = TypeRow{ name: "Point", src: SourceRef.Std{ index: 0 }, .. }
+    row.fields->push(Field{ name: "x", start: 0, type: checked::TYPE_I32, .. })
+    row.fields->push(Field{ name: "y", start: 0, type: checked::TYPE_I32, .. })
+    let t: checked::Type = c.input.types->append(own row)
+    let record_index: ?u32 = t.named_index()
+    if record_index == null {
+        panic("expected a named record")
+    }
+    let record: EngineRecordKey = engine_types_record(record_index)
+    let decl: ast::Decl = c.file.decls[0]
+    let body: ast::Stmts
+    match decl {
+        ast::Decl.Func => body = decl.value.body
+        _ => panic("expected a function")
+    }
+    let literals: [3]String = [
+        "Point{ x: …, y: … }",
+        "Point{ x: 0, y: 0 }",
+        "Point{ x: 1, y: 2 }",
+    ]
+    for i in 0..<c.file.arena.stmts(body).len() {
+        let stmt: ast::Stmt = c.file.arena.stmts(body)[i]
+        let e: ast::ExprRef
+        match stmt {
+            ast::Stmt.Expr => e = stmt.value
+            _ => panic("expected a call")
+        }
+        let call: ast::ExprKind = c.file.arena.expr(e).kind
+        match call {
+            ast::ExprKind.Call => {
+                let fix: EngineFix = try c->engine_positional_literal(e, "Point", record, call.args)
+                testing::expect(fix.text.contains(literals[i]))
+                testing::expect((fix.edit.len() == 0) == (i == 0))
+            }
+            _ => panic("expected a constructor call")
+        }
+    }
 }
