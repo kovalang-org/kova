@@ -170,10 +170,6 @@ fn (c: Engine).type_name_in(t: checked::Type) String {
     let i: ?u32 = b.named_index()
     let text: String
     if i != null {
-        let callable: ?String = c.input.types.c_function_name(t)
-        if callable != null {
-            return callable
-        }
         let r: TypeRow = c.input.types.row(i)
         let g: ?u32 = r.generic
         if g == i && r.name == SLICE_DECL {
@@ -185,20 +181,47 @@ fn (c: Engine).type_name_in(t: checked::Type) String {
         } else {
             text = c.engine_named_in(r)
         }
+        if t.depth() <= 1 && r.pointer && g != i {
+            let to: checked::Type = r.args[0]
+            let record: ?ForeignLayout = c.input.types.record_layout(to)
+            if record != null {
+                if record.callback != null {
+                    let func: String = c.type_name_in(record.callback.func)
+                    if t.is_optional() {
+                        return "?export ${func}"
+                    }
+                    return "export ${func}"
+                }
+                if record.signature != null {
+                    // The C function record stores the displayed pointer name on its row.
+                    return c.input.types.row(to.named_index() ?? 0).name.clone()
+                }
+                if t.is_optional() && record.pointer_shown != null {
+                    return record.pointer_shown.clone()
+                }
+            }
+        }
     } else if b.is_union() {
         let v: checked::Type = b.union_value()
+        let value: String = c.type_name_in(v)
         let err: String = c.spelled_in(c.input.types.row(b.union_error().named_index() ?? 0))
-        var result: String = "!${err}"
-        if v != checked::VOID {
-            result = "${c.type_name_in(v)}!${err}"
-        }
+        let result: String = result_spelling(v, value, err)
         if t.is_optional() {
             text = "(${result})"
         } else {
             text = own result
         }
     } else {
-        return c.input.types.type_name(t)
+        if b == checked::VOID {
+            text = "void"
+        } else if b == checked::ERR {
+            text = "err"
+        } else {
+            text = SPELLINGS[usize(b.word())].clone()
+        }
+    }
+    if !t.is_optional() {
+        return text
     }
     var out: String = ""
     for _ in 0..<t.depth() {
@@ -363,6 +386,20 @@ pub fn (c: Engine).engine_types_field(i: u32, name: String) ?u32 {
 // zig: types.zig:TypeInfo.variantRecord
 fn engine_types_variant_record(i: u32, v: u32) EngineRecordKey {
     return EngineRecordKey{ index: i, variant: v }
+}
+
+// zig: types.zig:TypeInfo.variant
+pub fn (s: TypeRow).engine_variant(name: String) ?u32 {
+    let variants: ?List<Variant> = s.variants
+    if variants == null {
+        return null
+    }
+    for i, v in variants {
+        if v.name.text == name {
+            return u32(i)
+        }
+    }
+    return null
 }
 
 // zig: types.zig:TypeInfo.isEnum
@@ -535,9 +572,17 @@ pub fn (c: Engine).engine_types_is_open(t: checked::Type) bool {
     return i != null && c.input.types.row(i).open
 }
 
-struct EngineTypeRead {
-    t: checked::Type,
-    param: ?checked::Type = null,
+enum EngineTypeRead {
+    Interface {
+        t: checked::Type,
+    },
+    Capability {
+        t: checked::Type,
+    },
+    Mentions {
+        t: checked::Type,
+        param: checked::Type,
+    },
 }
 
 struct EngineTypeRequest {
@@ -546,6 +591,7 @@ struct EngineTypeRequest {
 
 struct EngineTypeAnswer {
     iface: ?u32 = null,
+    capability: ?EngineCapability = null,
     mentions: bool = false,
 }
 
@@ -558,10 +604,10 @@ export fn engine_type_read_continue(
     if req == null {
         panic("missing type query")
     }
-    if req.param == null {
-        out.iface = c.engine_iface_in_inner(req.t)
-    } else {
-        out.mentions = c.engine_mentions_inner(req.t, req.param)
+    match req {
+        EngineTypeRead.Interface => out.iface = c.engine_iface_in_inner(req.t)
+        EngineTypeRead.Capability => out.capability = c.engine_types_capability_in_inner(req.t)
+        EngineTypeRead.Mentions => out.mentions = c.engine_mentions_inner(req.t, req.param)
     }
 }
 
@@ -570,7 +616,7 @@ export fn engine_type_read_continue(
 pub fn (c: Engine).engine_iface_in(t: checked::Type) ?u32 {
     if host::stack_low() {
         var req = EngineTypeRequest{
-            turns: List<EngineTypeRead>.from([EngineTypeRead{ t: t, .. }]),
+            turns: List<EngineTypeRead>.from([EngineTypeRead.Interface{ t: t }]),
         }
         var out = EngineTypeAnswer{ .. }
         let err: i32 = c::kova_host_fresh_stack(engine_type_read_continue, mut req, c, mut out)
@@ -619,7 +665,7 @@ fn (c: Engine).engine_iface_in_inner(t: checked::Type) ?u32 {
 pub fn (c: Engine).engine_mentions(t: checked::Type, param: checked::Type) bool {
     if host::stack_low() {
         var req = EngineTypeRequest{
-            turns: List<EngineTypeRead>.from([EngineTypeRead{ t: t, param: param }]),
+            turns: List<EngineTypeRead>.from([EngineTypeRead.Mentions{ t: t, param: param }]),
         }
         var out = EngineTypeAnswer{ .. }
         let err: i32 = c::kova_host_fresh_stack(engine_type_read_continue, mut req, c, mut out)
@@ -675,9 +721,27 @@ pub fn (k: EngineCapability).engine_capability_type_name() String {
     }
 }
 
+// zig: types.zig:Capability.word
+pub fn (k: EngineCapability).engine_word() String {
+    match k {
+        EngineCapability.Io => return "io"
+        EngineCapability.Cpu => return "cpu"
+        EngineCapability.Capability => return "capability"
+    }
+}
+
+// zig: types.zig:Capability.param
+pub fn (k: EngineCapability).engine_param() String {
+    match k {
+        EngineCapability.Io => return "io: std::Io"
+        EngineCapability.Cpu => return "cpu: std::Cpu"
+        EngineCapability.Capability => return "capability: std::Capability"
+    }
+}
+
 // zig: types.zig:TypeInfo.capability
-fn (info: TypeRow).engine_info_capability() ?EngineCapability {
-    if info.param || !info.src.in_std() {
+fn (c: Engine).engine_info_capability(info: TypeRow) ?EngineCapability {
+    if info.param || !c.engine_source_in_std(info.src) {
         return null
     }
     return engine_capability_named(info.name)
@@ -689,7 +753,57 @@ pub fn (c: Engine).engine_types_capability(t: checked::Type) ?EngineCapability {
     if i == null {
         return null
     }
-    return c.input.types.row(i).engine_info_capability()
+    return c.engine_info_capability(c.input.types.row(i))
+}
+
+#c(blocks)
+// zig: types.zig:Types.capabilityIn
+pub fn (c: Engine).engine_types_capability_in(t: checked::Type) ?EngineCapability {
+    if host::stack_low() {
+        var req = EngineTypeRequest{
+            turns: List<EngineTypeRead>.from([EngineTypeRead.Capability{ t: t }]),
+        }
+        var out = EngineTypeAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_type_read_continue, mut req, c, mut out)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return out.capability
+    }
+    return c.engine_types_capability_in_inner(t)
+}
+
+fn (c: Engine).engine_types_capability_in_inner(t: checked::Type) ?EngineCapability {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: ?EngineCapability = c.engine_types_capability_in(b.union_value())
+        if value != null {
+            return value
+        }
+        return c.engine_types_capability_in(b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    let info: TypeRow = c.input.types.row(i)
+    let cap: ?EngineCapability = c.engine_info_capability(info)
+    if cap != null {
+        return cap
+    }
+    if info.generic == i || info.func != null {
+        return null
+    }
+    for a in info.args {
+        let k: ?EngineCapability = c.engine_types_capability_in(a)
+        if k != null {
+            return k
+        }
+    }
+    return null
 }
 
 // zig: types.zig:isStrings
@@ -705,7 +819,28 @@ pub fn (c: Engine).engine_types_is_io(t: checked::Type) bool {
         return false
     }
     let info: TypeRow = c.input.types.row(i)
-    return info.src.in_std() && info.name == "std::Io"
+    return c.engine_source_in_std(info.src) && info.name == "std::Io"
+}
+
+// zig: types.zig:isTestingWorld
+pub fn (c: Engine).engine_types_is_testing_world(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = c.input.types.row(i)
+    return c.engine_source_in_std(info.src) && info.name == "testing::World"
+}
+
+// zig: types.zig:holder
+pub fn (c: Engine).engine_holder(t: checked::Type) EngineHolder {
+    if c.engine_array_of(t) != null {
+        return EngineHolder.Array
+    }
+    if c.engine_types_is_slice(t) {
+        return EngineHolder.Slice
+    }
+    return EngineHolder.List
 }
 
 // zig: types.zig:mutexOf
@@ -870,6 +1005,7 @@ fn (c: Engine).engine_named_in(r: TypeRow) String {
     return c.spelled_in(r)
 }
 
+// zig: checker.zig:named
 pub fn (c: Engine).engine_type_named_text(i: u32) String!BodyError {
     return c.engine_named_in(c.input.types.row(i))
 }
@@ -953,6 +1089,14 @@ pub fn (c: mut Engine)->engine_order_fix(_: u32) String!BodyError {
 }
 
 // zig: types.zig:iface
+pub fn (c: Engine).engine_types_iface(t: checked::Type) ?u32 {
+    let i: ?u32 = t.named_index()
+    if i == null || c.input.types.row(i).iface == null {
+        return null
+    }
+    return i
+}
+
 pub fn (c: mut Engine)->engine_operand_slots(_: checked::Type) List<EngineOperandSlot>!BodyError {
     return c->unported("zig:types.zig:iface")
 }
