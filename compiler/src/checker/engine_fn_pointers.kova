@@ -1,3 +1,5 @@
+import kova_selfhost::parser
+import kova_selfhost::diag
 import kova_selfhost::image
 import std::mem
 import kova_selfhost::host
@@ -1164,8 +1166,95 @@ pub fn (c: mut Engine)->engine_entries(_: TypeStore) checked::Run<checked::FnEnt
 }
 
 // zig: fn_pointers.zig:call
-pub fn (c: mut Engine)->engine_call(_: ast::ExprRef, _: bool) checked::ExprId!BodyError {
-    return c->unported("zig:fn_pointers.zig:call")
+pub fn (c: mut Engine)->engine_call(e: ast::ExprRef, alone: bool) checked::ExprId!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let at: u32 = node.start
+    let args: ast::Run<ast::ExprRef>
+    match node.kind {
+        ast::ExprKind.PathCall => args = node.kind.args
+        _ => panic("expected a ptr::call expression")
+    }
+    if args.len() == 0 {
+        c->engine_report(
+            at,
+            "argument-count",
+            "`ptr::call` takes the function pointer, then the arguments it is called with",
+            "write `ptr::call(f, …)`",
+        )
+        return c->engine_err_expr()
+    }
+    let f: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let rest = ast::Run<ast::ExprRef>{ start: args.start + 1, count: args.count - 1 }
+    let x: String = c.engine_source(parser::strip_parens(f, c.file.arena)).clone()
+    let fv: checked::ExprId = try c->engine_expr_in_place(f, null)
+    let t: checked::Type = c.out.expr(fv).type
+    if t == checked::ERR {
+        try c->engine_args_alone(rest)
+        return c->engine_err_expr()
+    }
+    let ft: ?EngineFnTypeKey = try c->engine_c_function(t)
+    let start: u32 = c.file.arena.expr(f).start
+    if ft == null {
+        try c->engine_args_alone(rest)
+        let fix: String
+        if try c->engine_types_func_of(t) != null {
+            fix = "a function value is called by its name: `${x}(${c.engine_fn_pointers_args_text(rest)})`"
+        } else {
+            fix = "give it a C function pointer: a value of an `export fn` type, or of a typedef of `c.h` of one"
+        }
+        let shown: String = try c->engine_tn(t)
+        c->engine_report(
+            start,
+            "type-mismatch",
+            "`ptr::call` calls a C function pointer, and `${x}` is ${diag::an(shown)}",
+            own fix,
+        )
+        return c->engine_err_expr()
+    }
+    if t.is_optional() {
+        try c->engine_args_alone(rest)
+        if try c->engine_not_narrowed(f, t) {
+            return c->engine_err_expr()
+        }
+        let shown: String = try c->engine_tn(t)
+        c->engine_report(
+            start,
+            "optional-use",
+            "`${x}` is `${shown}`, which may be null, and `ptr::call` jumps to the address it holds",
+            "test it first, `if ${x} != null { … }`, and call `ptr::call` inside",
+        )
+        return c->engine_err_expr()
+    }
+    let shown: String = try c->engine_tn(t)
+    let abi: EngineAbiSignature = c.engine_abi_signature(c.engine_abi_key(ft.record))
+    if abi.variadic || abi.convention {
+        try c->engine_args_alone(rest)
+        let why: String
+        if abi.variadic {
+            why = "takes more arguments after `...`"
+        } else {
+            why = "C calls by another calling convention"
+        }
+        c->engine_report(
+            at,
+            "not-built",
+            "`${x}` is `${shown}`, which ${why}, and calling one is not in the first version",
+            "pass it to the C function that calls it; or add to `c.h` a `static inline` function that calls it with the arguments this call passes, and call that",
+        )
+        return c->engine_err_expr()
+    }
+    let ours: ?checked::Type = try c->engine_ours(t)
+    let called: checked::ExprId
+    if ours != null {
+        called = try c->engine_call_ours(e, fv, ours, x, shown, rest)
+    } else {
+        called = try c->engine_call_c(e, fv, ft, x, alone, rest)
+    }
+    match c.out.expr(called).kind {
+        checked::ExprKind.PointerCall => c->engine_foreign_call(at, null)
+        _ => {}
+    }
+    return called
 }
 
 // zig: fn_pointers.zig:argsText
@@ -1184,7 +1273,7 @@ pub fn (c: Engine).engine_fn_pointers_args_text(rest: ast::Run<ast::ExprRef>) St
 pub fn (c: mut Engine)->engine_call_ours(
     _: ast::ExprRef,
     _: checked::ExprId,
-    _: checked::ExportFn,
+    _: checked::Type,
     _: String,
     _: String,
     _: ast::Run<ast::ExprRef>,
