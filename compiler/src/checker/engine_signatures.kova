@@ -1,5 +1,6 @@
 //! Project the live declaration or its cached callee; no parameter lists
 //! are copied across recursive calls.
+import std::math
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -16,6 +17,10 @@ struct EngineResultType {
 
 pub fn (c: Engine).signature_callee(sig: EngineSignature) ?Callee in c {
     match sig {
+        EngineSignature.Current => {
+            let slot: u32 = c.input.fact_key.ordinal
+            return c.input.sigs[usize(slot - c.input.written.start)].callee
+        }
         EngineSignature.ProjectedFunction => {
             return c.rows.function_signatures[usize(sig.projection)]
         }
@@ -31,6 +36,15 @@ pub fn (c: Engine).signature_callee(sig: EngineSignature) ?Callee in c {
         EngineSignature.Qualified => return c.input.qualified.get(sig.key)
         _ => return null
     }
+}
+
+// storage: A key obtained from the signature table always denotes a declaration.
+fn (c: Engine).table_callee(sig: EngineSignature) Callee in c {
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        panic("expected a table signature")
+    }
+    return callee
 }
 
 // The call expression supplies the name offset. The anonymous formals have
@@ -270,6 +284,60 @@ enum EngineReadKind {
     Constant,
     Function,
     Decl,
+}
+
+// zig: checked.zig:Frozen.get
+fn (s: mut TypeStore)->engine_frozen_info(i: u32) TypeRow!BodyError in s {
+    if s->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    return s.row(i)
+}
+
+// zig: checked.zig:Frozen.all
+fn (s: mut TypeStore)->engine_frozen_infos(end: u32) !BodyError {
+    for i in 0..<end {
+        try s->engine_frozen_info(i)
+    }
+}
+
+// zig: tables.zig:infoAt
+fn (c: mut Engine)->engine_info_at(i: u32) TypeRow!BodyError in c {
+    try c->engine_reads_note(EngineReadKind.Info, usize(i))
+    if i < c.input.types.frozen_len() {
+        return try c.input.types->engine_frozen_info(i)
+    }
+    return c.input.types.row(i)
+}
+
+// zig: tables.zig:storedTypeAt
+fn (c: mut Engine)->engine_stored_type_at(i: u32) TypeRow!BodyError in c {
+    return try c->engine_info_at(i)
+}
+
+// zig: tables.zig:Table.typeAt
+fn (c: mut Engine)->engine_table_type_at(i: u32) TypeRow!BodyError in c {
+    return try c->engine_stored_type_at(i)
+}
+
+// The frozen and local runs share one index space. Capture the end before
+// walking, since a body can append instances during a scan.
+// zig: tables.zig:allInfos
+pub fn (c: mut Engine)->engine_all_infos(end: u32) u32!BodyError {
+    try c->engine_reads_note(EngineReadKind.Info, null)
+    try c.input.types->engine_frozen_infos(math::min(end, c.input.types.frozen_len()))
+    return end
+}
+
+// zig: tables.zig:storedTypes
+fn (c: mut Engine)->engine_stored_types() u32!BodyError {
+    try c->engine_reads_note(EngineReadKind.Info, null)
+    return c.input.types.len()
+}
+
+// zig: tables.zig:Table.allTypes
+pub fn (c: mut Engine)->engine_table_all_types() u32!BodyError {
+    return try c->engine_stored_types()
 }
 
 // zig: checked.zig:Reads.note
