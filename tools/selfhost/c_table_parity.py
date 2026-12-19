@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Compare the Zig and Kova table consumers using the installed native reader."""
+"""Compare the Zig and Kova table consumers using their respective native readers."""
 import hashlib
 import os
 from pathlib import Path
-import platform
-import shlex
 import shutil
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cread  # noqa: E402
+from target_cases import host_target  # noqa: E402
 
 
 def main(scratch: Path, compiler: Path):
     install = compiler.parent.parent
-    system = {'Linux': 'linux', 'Darwin': 'macos'}[platform.system()]
-    arch = {'x86_64': 'x86_64', 'aarch64': 'arm64', 'arm64': 'arm64'}[platform.machine()]
-    target = f'{system}-{arch}'
+    target = host_target()
     fixture = ROOT / 'compiler/pilots/c_table'
     package = scratch / 'package'
     shutil.copytree(ROOT / 'compiler/src/c_table', package / 'src/c_table',
                     ignore=shutil.ignore_patterns('*.test.kova'))
-    shutil.copyfile(install / 'include/kova_cread.h', package / 'c.h')
+    include, library = cread.reader_dirs(ROOT, target, install)
+    shutil.copyfile(include / 'kova_cread.h', package / 'c.h')
     # The fixture links only the reader, independently of other compiler modules.
     (package / 'kova.toml').write_text('name = "kova_selfhost"\nversion = "0.1.0"\n'
                                       'public = ["c_table"]\n\n[c]\nlibs = ["kova_cread"]\n')
@@ -30,7 +30,7 @@ def main(scratch: Path, compiler: Path):
     shutil.copyfile(fixture / 'main.kova', command / 'main.kova')
     shutil.copytree(fixture / 'input', scratch / 'input')
     env = dict(os.environ, LC_ALL='C', SOURCE_DATE_EPOCH='1', KOVA_CACHE='0')
-    env['CC'] = env.get('CC', 'cc') + ' ' + shlex.quote(f'-L{install / "lib"}')
+    env['CC'] = cread.driver(target, env, library)
 
     def run(*argv):
         subprocess.run(argv, cwd=scratch, env=env, check=True)

@@ -230,8 +230,6 @@ class Slots:
 def link_reference_tools(target, prefix):
     for name in ('cases', 'kova-threads', 'c-table-fixture'):
         target.with_name(name).symlink_to(prefix / 'bin' / name)
-    for name in ('include', 'lib'):
-        (target.parent.parent / name).symlink_to(prefix / name)
 
 
 class Gate:

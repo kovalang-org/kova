@@ -29,8 +29,9 @@ class Seed(unittest.TestCase):
         compiler.with_name('kova-runtime').symlink_to(base / 'gone')
         write('self/bin/kova')
         write('compiler.txt', f'compiler: gone sha256={seed.digest(compiler)} source={source}'.encode())
-        write('reference/include/kova_cread.h')
-        write('reference/lib/libkova_cread.a')
+        write('reader/kova_cread.h')
+        write('reader/libkova_cread.a')
+        self.enterContext(patch.object(seed, 'reader', return_value=proof / 'reader'))
         for name in seed.runtime_files():
             write('reference' / seed.ASSETS / name)
         write('reference' / seed.ASSETS / 'commit', source.encode())
@@ -65,6 +66,8 @@ class Seed(unittest.TestCase):
         self.assertEqual(env['KOVA_SELFHOST_STD_SOURCE'], str(self.root / 'lib/std'))
         self.assertEqual(env['CPATH'], f'{self.root}/kit/include:{self.root}/kit/kstash')
         self.assertEqual(env['LIBRARY_PATH'], f'{self.root}/kit/lib:{self.root}/kit/kstash')
+        self.assertEqual(env['CC'], f'cc -L{self.work}/kit/lib -L{self.work}/kit/kstash')
+        self.assertEqual((self.work / 'kit').resolve(), self.root / 'kit')
         self.assertEqual(env['PATH'], f'{self.work}:/usr/bin')
         self.assertEqual((self.work / 'ld').readlink(), Path('/usr/bin/ld.lld'))
 

@@ -1,32 +1,64 @@
 #!/usr/bin/env python3
-"""Compare the installed C reader against a build with shifted source and cache paths."""
-
+"""Check pinned C readers; --rebuild also checks the independent producer in two clean roots."""
+import argparse
 import filecmp
 from pathlib import Path
+import platform
 import shutil
 import subprocess
-import sys
+
+import cread
+
+ROOT = Path(__file__).resolve().parents[1]
+VENDOR = ROOT / 'vendor/cread'
 
 
-def main(scratch):
-    root = Path(__file__).resolve().parents[1]
-    shifted = scratch / 'shifted-checkout'
-    shifted.mkdir()
-    for name in ('build.zig', 'build.zig.zon', 'build_runtime.zig'):
-        shutil.copy2(root / name, shifted / name)
-    for name in ('docs', 'lib', 'src', 'tools', 'vendor'):
-        shutil.copytree(root / name, shifted / name)
+def rebuild(work, variant):
+    copies = []
+    for name in ('first', 'shifted-source'):
+        source = shutil.copytree(VENDOR / 'source', work / name)
+        shutil.copytree(ROOT / 'vendor/aro', source / 'vendor/aro')
+        subprocess.run(['sh', 'build.sh', variant], cwd=source, check=True)
+        copies.append(source)
+    for name in ('binding.zig', 'libkova_cread.a', 'kova_cread.h'):
+        if not filecmp.cmp(*(d / name for d in copies), shallow=False):
+            raise SystemExit(f'C reader: {name} differs across source and cache paths in {work}')
+    print('C reader builds are byte-identical across source and cache paths')
+    return copies[0]
 
-    archives = []
-    for source, cache, install in ((root, root / '.zig-cache', scratch / 'original-install'),
-                                   (shifted, scratch / 'shifted-cache', scratch / 'shifted-install')):
-        subprocess.run(['zig', 'build', 'c-reader', '-j3', '--cache-dir', str(cache),
-                        '--prefix', str(install)], cwd=source, check=True)
-        archives.append(install / 'lib/libkova_cread.a')
-    if not filecmp.cmp(*archives, shallow=False):
-        raise SystemExit(f'C reader archives differ: {archives[0]} and {archives[1]}')
-    print('C reader archives are byte-identical across checkout and cache paths')
+
+def probe(work, reader):
+    subprocess.run(['cc', '-I', reader, VENDOR / 'probe.c', reader / 'libkova_cread.a', '-lm', '-o', 'probe'],
+                   cwd=work, check=True)
+    (work / 'unit.h').write_text('#include "nested.h"\n')
+    (work / 'nested.h').write_text('#include <stddef.h>\nsize_t example_func(void);\n')
+    subprocess.run(['./probe'], cwd=work, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('scratch', type=Path)
+    parser.add_argument('--rebuild', choices=cread.ARCHIVES)
+    args = parser.parse_args()
+    work = args.scratch.resolve() / 'cread'
+    work.mkdir(parents=True)
+    for variant in cread.ARCHIVES:
+        reader = cread.verified(ROOT, variant)
+        archive = (reader / 'libkova_cread.a').read_bytes()
+        for header in (ROOT / 'vendor/aro/include').glob('*.h'):
+            if header.read_bytes() not in archive:
+                raise SystemExit(f'C reader: {header.name} not embedded in {variant}')
+    if platform.system() == 'Linux' and platform.machine() == 'x86_64':
+        probe(work, cread.verified(ROOT, 'linux-x86_64'))
+    elif args.rebuild:
+        parser.error('rebuild on x86-64 Linux')
+    if args.rebuild:
+        built = rebuild(work, args.rebuild)
+        probe(work, built)
+        for name in ('libkova_cread.a', 'kova_cread.h'):
+            if not filecmp.cmp(built / name, VENDOR / args.rebuild / name, shallow=False):
+                raise SystemExit(f'C reader: rebuilt {name} differs from the pin')
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]).resolve())
+    main()

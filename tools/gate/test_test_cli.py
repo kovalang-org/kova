@@ -59,9 +59,33 @@ def whole(names):
 
 class Routing(unittest.TestCase):
     def test_reader_archive_fast_check_tracks_the_build_and_normalizer(self):
-        for path in ('build.zig', 'vendor/aro/aro.zig', 'tools/static_archive.zig', 'tools/check_cread_archive.py'):
+        for path in ('build.zig', 'vendor/aro/aro.zig', 'tools/static_archive.zig', 'tools/check_cread_archive.py',
+                     'tools/cread.py', 'vendor/cread/linux-x86_64/libkova_cread.a'):
             with self.subTest(path=path):
                 self.assertIn('cread-archive', steps(Diff((path,)))[0])
+
+    def test_compiler_refuses_missing_mixed_or_shadowed_reader(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            host = 'linux-x86_64'
+            source = t.ROOT / 'vendor/cread' / host
+            reader = root / 'vendor/cread' / host
+            reader.mkdir(parents=True)
+            for name in ('kova_cread.h', 'libkova_cread.a'):
+                with self.assertRaisesRegex(SystemExit, name):
+                    t.cread.compiler_env(root, host, root)
+                (reader / name).write_bytes(b'not the pinned version')
+                with self.assertRaisesRegex(SystemExit, name):
+                    t.cread.compiler_env(root, host, root)
+                shutil.copyfile(source / name, reader / name)
+            env = t.cread.compiler_env(root, host, root)
+            self.assertTrue(env['CPATH'].startswith(f'{reader}:'))
+            self.assertTrue(env['CC'].startswith(f'cc -L{reader} '))
+            with self.assertRaisesRegex(SystemExit, 'CC'):
+                t.cread.compiler_env(root, host, root, {'CC': 'cc -L/other'})
+            (reader / 'libkova_cread.so').touch()
+            with self.assertRaisesRegex(SystemExit, 'shadowing'):
+                t.cread.compiler_env(root, host, root)
 
     def test_seam_fixture_smoke_tracks_the_fixture_codec_and_checked_rows(self):
         for path in ('src/checked.zig', 'src/seam_wire.zig', 'src/checker/std_prefix_wire.zig',
@@ -214,6 +238,10 @@ class Routing(unittest.TestCase):
 
 
 class Fast(unittest.TestCase):
+    def assert_reader(self, step):
+        reader = t.ROOT / 'vendor/cread/linux-x86_64' if t.X86_LINUX else t.RELEASE_PREFIX / 'lib'
+        self.assertIn(f'-L{reader}', step.env['CC'])
+
     def setUp(self):
         # A shared host's plan, wherever the tests run: commands queue in heavy.sh.
         self.enterContext(patch.object(t, 'SHARED_HOST', True))
@@ -270,7 +298,7 @@ class Fast(unittest.TestCase):
         self.assertEqual((build.after, tests.after), (('release-build',), ('compiler-build',)))
         self.assertEqual(build.argv[:4], [t.HEAVY, 'test', '--', str(t.RELEASE_PREFIX / 'bin/kova')])
         for step in (build, tests):
-            self.assertIn(f'-L{t.RELEASE_PREFIX / "lib"}', step.env['CC'])
+            self.assert_reader(step)
         # The same copy of compiler/ each run, so the build and pass caches hit; the pass cache unless cold.
         package = str(t.COMPILER_SCRATCH / 'compiler')
         self.assertEqual(build.argv[-1], package)
@@ -310,7 +338,7 @@ class Fast(unittest.TestCase):
                 self.assertEqual(receipts.argv[:6], [t.HEAVY, 'test', '--', sys.executable, '-B',
                                                      str(t.ROOT / 'tools/selfhost/receipts.py')])
                 self.assertEqual(receipts.argv[6:8], [str(t.RELEASE_PREFIX / 'bin/kova'), package])
-                self.assertIn(f'-L{t.RELEASE_PREFIX / "lib"}', receipts.env['CC'])
+                self.assert_reader(receipts)
                 self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '0')
         for path in ('compiler/cmd/kova_format/main.kova', 'compiler/PORTING.md',
                      'tools/selfhost/oracle.py', 'src/checker/body.zig'):
@@ -497,6 +525,7 @@ class Fast(unittest.TestCase):
                     ('input', 'runs.txt', 'std/fs/fs.kova:1')):
                 (root / 'tests/cases/errors' / case).mkdir(parents=True)
                 (root / 'tests/cases/errors' / case / file).write_text(text + '\n')
+            (root / 'vendor').symlink_to(t.ROOT / 'vendor')
             with patch.object(t, 'ROOT', root):
                 fs = steps(Diff(('lib/std/fs/fs.kova',)))[0]['cases'].argv
                 both = steps(Diff(('lib/std/fs/fs.kova', 'lib/std/io.kova')))[0]['cases'].argv
@@ -518,6 +547,7 @@ class Fast(unittest.TestCase):
             base = git('rev-parse', 'HEAD').strip()
             git('mv', 'lib/std/old.kova', 'lib/std/new.kova')
             git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'rename')
+            (root / 'vendor').symlink_to(t.ROOT / 'vendor')
             with patch.object(t, 'ROOT', root), patch.object(t, 'git', git):
                 changed = t.changes(base, worktree=False, end='HEAD')
                 self.assertEqual(changed.paths, ('lib/std/new.kova', 'lib/std/old.kova'))
@@ -1383,6 +1413,7 @@ class FastCheckout(unittest.TestCase):
         self.write('tests/cases/programs/example/expected.txt', 'run: ok\n')
         self.write('zig-out/bin/cases', '#!/bin/sh\nexec "$@"\n').chmod(0o755)
         self.write('tools/selfhost/routing.py', (t.ROOT / 'tools/selfhost/routing.py').read_text())
+        (self.root / 'vendor').symlink_to(t.ROOT / 'vendor')
         self.write('compiler/kova.toml', 'name = "compiler"')
         self.write('compiler/tests/generated/receipt.toml', 'generate = "fixture.py"')
         self.write('compiler/src/parser/expr.kova')
@@ -1833,6 +1864,7 @@ class GateSummary(unittest.TestCase):
         for broken, code, red in [('self', 73, True), ('dev', -signal.SIGSEGV, True), ('missing', 0, True),
                                   ('empty', 0, True), ('seed', 128 + signal.SIGABRT, True),
                                   ('diff', 1, True), ('cmp', 1, True), ('self', 127, False),
+                                  ('reader', 0, True),
                                   ('cmp', 2, False), ('setup', 1, False), ('dev', -signal.SIGKILL, False),
                                   ('seed', -signal.SIGTERM, False), ('self', 130, False)]:
             with (self.subTest(broken=broken, code=code), TemporaryDirectory() as tmp,
@@ -1840,11 +1872,15 @@ class GateSummary(unittest.TestCase):
                   patch('batch.verify_switch.runtime', return_value={}), patch.dict('os.environ', KOVA_SELFHOST_CHECKER=''),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
                 (root / 'compiler').mkdir()
+                if broken != 'reader':
+                    (root / 'vendor').symlink_to(t.ROOT / 'vendor')
                 status = execute(root, config, diff, 'c' * 40)
                 verdicts = json.loads((root / 'verdicts.json').read_text())
                 self.assertEqual(status, 'FAIL' if red else 'incomplete', (root / 'REPORT.md').read_text())
                 self.assertEqual(red_lanes(verdicts), ['bootstrap'] if red else [])
-                if red:
+                if broken == 'reader':
+                    self.assertIn('wrong SHA-256', (root / 'REPORT.md').read_text())
+                elif red:
                     self.assertIn('### bootstrap: FAIL', (root / 'REPORT.md').read_text())
                     self.assertTrue((root / verdicts['receipts'] / 'bootstrap/seed.log').is_file())
 

@@ -37,6 +37,10 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import cread  # noqa: E402
+from target_cases import host_target  # noqa: E402
+
 LINUX = platform.system() == 'Linux'
 MACOS = platform.system() == 'Darwin'
 QEMU_RELAYS = LINUX and platform.machine() in ('x86_64', 'aarch64')
@@ -45,17 +49,10 @@ TIMEOUT = 60
 OPEN_FILES = 256
 
 
-def stash():
-    arch = {'x86_64': 'x86_64', 'AMD64': 'x86_64', 'aarch64': 'arm64', 'arm64': 'arm64'}[platform.machine()]
-    return ROOT / 'vendor/kstash' / (f'linux-{arch}' if LINUX else f'macos-{arch}')
-
-
 def build(kova, package, out):
     """`kova build` of a copy of `package` (a development build rewrites unformatted files) into `out`."""
     prefix = Path(kova).resolve().parents[1]
-    env = dict(os.environ)
-    env['CC'] = ' '.join((os.environ.get('CC', 'cc'), f'-L{prefix / "lib"}', f'-L{stash()}'))
-    env['CPATH'] = os.pathsep.join(filter(None, (str(prefix / 'include'), str(stash()), os.environ.get('CPATH'))))
+    env = dict(os.environ, **cread.compiler_env(ROOT, host_target(), prefix, os.environ))
     subprocess.run([kova, 'build', f'--out-dir={out}', str(package)], check=True, env=env, stdout=subprocess.DEVNULL)
 
 

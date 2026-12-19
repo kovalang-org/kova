@@ -2,14 +2,22 @@
 
 The lexer, syntax tree, parser, document printer and formatter mirror the Zig front end at `666185402`, with the omissions below. This package builds `kova_format` and a cold `kova check`, not the full compiler. It uses the repository's [licence](../LICENSE).
 
-From the repository root:
+From the repository root on x86-64 Linux, verify the [host C reader](../vendor/cread/VENDOR.md) before building. For arm64 Linux or macOS use the matching `vendor/kstash` directory and the local reader in `zig-out/include` and `zig-out/lib` instead.
+
+With a [development compiler](../tools/gate/README.md#development-compiler) and its runtime and standard library environment already set, build the compiler command without Zig:
+
+```sh
+reader=$(python3 tools/cread.py linux-x86_64) || exit 1
+stash=$PWD/vendor/kstash/linux-x86_64
+export CPATH="$reader:$stash${CPATH:+:$CPATH}"
+export CC="cc -L$reader -L$stash"
+"$KOVA" build compiler/cmd/kova
+```
+
+For comparison, the historical commands below use the Zig reference install. Keep the same `CC` and `CPATH` settings:
 
 ```sh
 zig build
-# Use the native archive: linux-x86_64, linux-arm64 or macos-arm64.
-stash=$PWD/vendor/kstash/linux-x86_64
-export CPATH="$PWD/zig-out/include:$stash${CPATH:+:$CPATH}"
-export CC="cc -L$PWD/zig-out/lib -L$stash"
 zig-out/bin/kova build compiler/
 zig-out/bin/kova build --release compiler/
 zig-out/bin/kova test compiler/

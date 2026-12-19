@@ -18,6 +18,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 PY = [sys.executable, '-B']
 sys.path.insert(0, str(ROOT / 'tools'))
+import cread  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
 
 
@@ -56,6 +57,10 @@ def bootstrap(root, out, source, *, compare=False, queue_log=None):
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
     out.mkdir()
     prefix = out / 'reference'
+    try:
+        deps = cread.compiler_env(root, 'linux-x86_64', prefix)
+    except SystemExit as exc:
+        raise BootstrapFailure(str(exc)) from exc
 
     def queue(kind):
         return [root / 'tools/heavy.sh', kind, '--'] if SHARED_HOST else []
@@ -65,10 +70,8 @@ def bootstrap(root, out, source, *, compare=False, queue_log=None):
         'cases-runner', '-Doptimize=ReleaseFast', '--summary', 'line', env=environment)
     zig = prefix / 'bin/kova'
     print('reference', digest(zig), flush=True)
-    stash = root / 'vendor/kstash/linux-x86_64'
     inputs = runtime(root, prefix)
-    env = dict(environment, **inputs, CC='cc', CPATH=f'{prefix}/include:{stash}',
-               LIBRARY_PATH=f'{prefix}/lib:{stash}')
+    env = dict(environment, **inputs, **deps)
     linker = Path.home() / '.cache/kova-candidate-bin'
     if (linker / 'ld').is_file():
         env['PATH'] = f'{linker}:{env["PATH"]}'

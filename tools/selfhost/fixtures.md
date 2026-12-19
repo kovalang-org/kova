@@ -6,7 +6,7 @@ For a command inside a package, use `seam_fixtures.py --in-place KOVA compiler/c
 
 ### Compiler command receipts
 
-For a candidate source tree, build its receipt drivers with the reference install's headers and archives on `CPATH` and `CC` as for `compiler/`. `BIN` is the reference install's `bin/`, `DRIVERS` a new directory for the candidate drivers, `CAPTURES` the parent of the two in-place captures above. The candidate CLI alone does not read checked-image fixtures.
+For a candidate source tree, build its receipt drivers with the C reader and kstash headers and archives on `CPATH` and `CC` as for [the compiler](../../compiler/PORTING.md). `BIN` is the reference install's `bin/`, `DRIVERS` a new directory for the candidate drivers, `CAPTURES` the parent of the two in-place captures above. The candidate CLI alone does not read checked-image fixtures.
 
 ```sh
 for d in lower_slice native_pipeline link_write; do

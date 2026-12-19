@@ -7,6 +7,7 @@ Kova is licensed under Apache-2.0 WITH LLVM-exception ([LICENSE](LICENSE)). The 
 | Part | Where | Licence | Licence text | Source and version |
 | --- | --- | --- | --- | --- |
 | [Aro](https://github.com/Vexu/arocc), the C front end that reads `c.h` | `vendor/aro/` | MIT | [vendor/aro/LICENSE](vendor/aro/LICENSE) (Zig's, under which Zig 0.17.1 ships this copy) | [vendor/aro/README.md](vendor/aro/README.md), with Kova's patches |
+| C reader archives (Aro, Zig standard library and compiler support) | `vendor/cread/` | MIT; LLVM and musl ports retain additional terms | [Zig licence](vendor/aro/LICENSE), [compiler-rt and musl notices in the runtime bundle](vendor/runtime/VENDOR.md) | [vendor/cread/VENDOR.md](vendor/cread/VENDOR.md) |
 | [kstash](https://github.com/kovalang-org/kstash), the compiler's body store | `vendor/kstash/` | Apache-2.0 | [vendor/kstash/source/LICENSE](vendor/kstash/source/LICENSE) | [vendor/kstash/VENDOR.md](vendor/kstash/VENDOR.md) |
 | [mimalloc](https://github.com/microsoft/mimalloc), the bundled heap | `vendor/mimalloc/` | MIT | [vendor/mimalloc/LICENSE](vendor/mimalloc/LICENSE) | 2.2.7, [vendor/mimalloc/README.kova.md](vendor/mimalloc/README.kova.md), with Kova's patches |
 | [HACL\*](https://github.com/hacl-star/hacl-star), with karamel's headers and Vale's assembly, for `std::crypto` | `lib/std/crypto/hacl/` | MIT (generated code); Apache-2.0 (the rest) | [LICENSE.txt](lib/std/crypto/hacl/LICENSE.txt) (MIT), [LICENSE](lib/std/crypto/hacl/LICENSE) (Apache-2.0) | [lib/std/crypto/VENDOR.md](lib/std/crypto/VENDOR.md) |

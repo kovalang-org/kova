@@ -154,10 +154,10 @@ KOVA_CLI = (r'compiler/(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_re
 ROUTES = (
     Route('compiler source', r'(?:src/|lib/|vendor/|build(?:_runtime)?\.zig)(?!.*\.md$)', fast=frozenset({'units', 'build'}),
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
-    Route('C reader archive', r'(?:build\.zig(?:\.zon)?$|src/c_header(?:_\w+)?\.zig$|vendor/aro/(?!.*\.md$)'
-          r'|tools/(?:static_archive\.zig|check_cread_archive\.py)$)', fast=frozenset({'cread-archive'})),
+    Route('C reader archive', r'(?:build\.zig(?:\.zon)?$|src/c_header(?:_\w+)?\.zig$|vendor/(?:aro|cread)/(?!.*\.md$)'
+          r'|tools/(?:static_archive\.zig|cread\.py|check_cread_archive\.py)$)', fast=frozenset({'cread-archive'})),
     Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|src/c_(?:header.*|symbols|target|table_fixture)\.zig$'
-          r'|vendor/aro/(?!.*\.md$)|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
+          r'|vendor/(?:aro|cread)/(?!.*\.md$)|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
     Route('code generation or std', KOVA_NATIVE + rf'|(?:src/(?:core|lower|opt|mir|native|image)(?:/|\.zig$)'
           rf'|{DRIVER_CORE}|src/system_cc\.zig$|lib/std/)(?!.*\.md$)',
@@ -403,6 +403,7 @@ sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
 from verdicts import SUMMARY, UNITS, build as build_verdict, cases as case_verdict, excerpt, target_skips  # noqa: E402
+import cread  # noqa: E402
 import verify_switch  # noqa: E402
 import batch  # noqa: E402
 import shared_build  # noqa: E402
@@ -857,7 +858,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*ratchet_argv, 'zig-out/bin/kova', '--ratchet', '--scratch', str(scratch)],
             after=('build',) if command_count else ())
     if c_table:
-        add('c-table-parity', 'Zig and Kova C table readers on the native archive',
+        add('c-table-parity', 'Zig and Kova C table readers on their host archives',
             [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table'), *([dev] if dev else [])])
     if seam:
         add('seam-fixtures', extra.get('seam-fixtures', '--only=seam-fixtures'),
@@ -868,7 +869,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*heavy, 'zig', 'build', 'fixture-schema-check', '--summary', 'line'])
     if 'cread-archive' in extra or only == 'cread-archive':
         add('cread-archive', extra.get('cread-archive', '--only=cread-archive'),
-            [*queued('build'), sys.executable, '-B', 'tools/check_cread_archive.py', str(scratch)], after=('build',))
+            [*heavy, sys.executable, '-B', 'tools/check_cread_archive.py', str(scratch)])
     if kova_steps:
         if release:
             prefix, compiler = RELEASE_PREFIX, 'release-build'
@@ -880,13 +881,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             prefix, compiler = ROOT / 'zig-out', 'build'
         binary = str(prefix / 'bin/kova')
         package, output = COMPILER_SCRATCH / 'compiler', COMPILER_SCRATCH / 'compiler-out'
-        stash = ROOT / 'vendor/kstash' / str(host_target())
-        includes = (str(prefix / 'include'), str(stash), os.environ.get('CPATH'))
-        compiler_env = {
-            'CC': ' '.join((os.environ.get('CC', 'cc'), shlex.quote(f'-L{prefix / "lib"}'),
-                            shlex.quote(f'-L{stash}'))),
-            'CPATH': os.pathsep.join(filter(None, includes)),
-        }
+        compiler_env = cread.compiler_env(ROOT, host_target(), prefix, os.environ)
         # KOVA_TOOL_LINKER_DIR (an `ld`, e.g. a link to ld.lld) links what these steps only execute: the development
         # compiler and its test programs. Receipt drivers use it for their own builds only (receipts.py).
         tool_linker = os.environ.get('KOVA_TOOL_LINKER_DIR')

@@ -90,6 +90,16 @@ def runtime_files():
         yield f'x86_64-linux-gnu/kova-runtime-{mode}-threads-library.o'
 
 
+def reader(source):
+    # Capture runs in the checkout. Keep run independent of it, including under -I.
+    checkout = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(checkout / 'tools'))
+    import cread
+    variant = ('linux-x86_64-native' if source == '2dabda44b17ed670bff1783f3aec3f1e72bf2d24'
+               else 'linux-x86_64')
+    return cread.verified(checkout, variant)
+
+
 def capture(proof, root):
     # Trust the supplied verification run, not any paths recorded in it (including
     # dev/bin/kova-runtime, an absolute link which can outlive its destination).
@@ -121,8 +131,9 @@ def capture(proof, root):
 
     copy(proof / 'dev/bin/kova', 'bin/kova')
     require(digest(root / 'bin/kova') == expected, 'development compiler digest mismatch')
-    for name in ('include/kova_cread.h', 'lib/libkova_cread.a'):
-        copy(reference / name, 'kit/' + name)
+    pair = reader(source)
+    copy(pair / 'kova_cread.h', 'kit/include/kova_cread.h')
+    copy(pair / 'libkova_cread.a', 'kit/lib/libkova_cread.a')
     for name in sorted(runtime_files(), key=lambda name: name.endswith('.idx')):
         copy(reference / ASSETS / name, ASSETS / name)
     for path in root.rglob('*'):
@@ -154,8 +165,11 @@ def environment(root, pin, work):
     # GCC looks for ld on PATH. Never depend on a pre-existing user linker shim.
     (work / 'ld').symlink_to('/usr/bin/ld.lld')
     kit = root / 'kit'
-    return dict(SYSTEM, PATH=f'{work}:/usr/bin', HOME=str(work), TMPDIR=str(work), CC='cc',
-                CPATH=f'{kit}/include:{kit}/kstash', LIBRARY_PATH=f'{kit}/lib:{kit}/kstash',
+    # CC splits on spaces. Use the temporary directory even if the seed path contains spaces.
+    (work / 'kit').symlink_to(kit)
+    return dict(SYSTEM, PATH=f'{work}:/usr/bin', HOME=str(work), TMPDIR=str(work),
+                CC=f'cc -L{work}/kit/lib -L{work}/kit/kstash', CPATH=f'{kit}/include:{kit}/kstash',
+                LIBRARY_PATH=f'{kit}/lib:{kit}/kstash',
                 KOVA=str(root / 'bin/kova'), KOVA_SELFHOST_RUNTIME_BIN=str(root / 'bin'),
                 KOVA_SELFHOST_RUNTIME_ID=manifest['runtime_id'],
                 KOVA_SELFHOST_STD_PREFIX=str(root / ASSETS / 'std-prefix.image'),
