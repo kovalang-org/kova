@@ -1,4 +1,5 @@
 import std::ascii
+import std::mem
 import kova_selfhost::host
 import kova_selfhost::parser
 import kova_selfhost::ast
@@ -1903,18 +1904,149 @@ pub fn (c: mut Engine)->engine_constraint_names(
 }
 
 // zig: members.zig:Owners.has
-pub fn (c: mut Engine)->engine_owners_has(_: EngineOwners, _: ?u32) bool!BodyError {
-    return c->unported("zig:members.zig:Owners.has")
+fn (o: EngineOwners).engine_owners_has(owner: ?u32) bool {
+    return owner != null && (owner == o.own_decl || owner == o.slice)
 }
 
 // zig: members.zig:ownersOf
-pub fn (c: mut Engine)->engine_owners_of(_: u32, _: bool) EngineOwners!BodyError {
-    return c->unported("zig:members.zig:ownersOf")
+pub fn (c: mut Engine)->engine_owners_of(s: u32, on_type: bool) EngineOwners!BodyError {
+    if c.input.types->demand(s) == null {
+        return BodyError.PrefixDamage
+    }
+    var slice: ?u32 = null
+    if !on_type {
+        let ty: checked::Type = checked::Type.of_named(s)
+        let l: ?EngineTypesListOf = c.engine_types_list_of(ty)
+        if l != null && !c.engine_types_is_slice(ty) {
+            let t: checked::Type = try c->engine_slice(l.item)
+            let i: ?u32 = t.named_index()
+            if i == null {
+                panic("expected a named slice")
+            }
+            if c.input.types->demand(i) == null {
+                return BodyError.PrefixDamage
+            }
+            slice = c.input.types.row(i).engine_types_decl(i)
+        }
+    }
+    return EngineOwners{ own_decl: c.input.types.row(s).engine_types_decl(s), slice: slice }
 }
 
 // zig: members.zig:attachedList
-pub fn (c: mut Engine)->engine_attached_list(_: u32, _: String, _: bool) String!BodyError {
-    return c->unported("zig:members.zig:attachedList")
+pub fn (c: mut Engine)->engine_attached_list(s: u32, name: String, on_type: bool) String!BodyError {
+    if c.input.types->demand(s) == null {
+        return BodyError.PrefixDamage
+    }
+    let t: checked::Type = checked::Type.of_named(s)
+    if try c.engine_is_std_type(t, "std::Cpu") {
+        return "derive a `std::Cpu` with `let cpu = io.cpu()`; on a value, call `cancelled()`, `timed_out()` or `until(stop)`"
+    }
+    let iface: bool = c.input.types.row(s).iface != null
+    if (
+        iface
+        && engine_count_interface_methods(try c->engine_dispatch_slots(s)) == 0
+        && name.len() > 0
+    ) {
+        let ty: String = try c.engine_type_named_text(s)
+        return "call `${name}` where the value's type is known, in the caller, and pass the result in: `${ty}` has only `format`, which every interface has"
+    }
+    var names = List<String>.new()
+    if iface || c.input.types.row(s).param {
+        let end: u32 = try c->engine_sig_scan_end()
+        for i in 0..<end {
+            let key: EngineSignature = try c->engine_signature_at(i)
+            let sig: SignatureRow = try c->signature_declaration(key)
+            if sig.callee.owner == s && try c->engine_internal_capability_method(key) == null {
+                names->push(sig.callee.short.clone())
+            }
+        }
+        if names.len() == 0 {
+            return "`${try c.engine_type_named_text(s)}` has no functions"
+        }
+        let list: String = engine_write_names(names)
+        return "the functions of `${try c.engine_type_named_text(s)}` are ${list}"
+    }
+    let owners: EngineOwners = try c->engine_owners_of(s, on_type)
+    let end: u32 = try c->engine_sig_scan_end()
+    for i in 0..<end {
+        let key: EngineSignature = try c->engine_signature_at(i)
+        let sig: SignatureRow = try c->signature_declaration(key)
+        if (
+            !owners.engine_owners_has(sig.callee.owner)
+            || !try c->engine_reaches(key)
+            || sig.engine_drops()
+            || try c->engine_internal_capability_method(key) != null
+        ) {
+            continue
+        }
+        var seen = false
+        for n in names {
+            if n == sig.callee.short {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            names->push(sig.callee.short.clone())
+        }
+    }
+    let list: String = engine_write_names(names)
+    if try c->engine_is_handle(s) {
+        return "a handle is made by its handle map's `add`, as in `let h = m->add(x)`, copied without a word, compared with `==`, and hashed with `.hash()`, so it can be a map's key"
+    }
+    if try c.engine_is_std_type(t, "std::Duration") {
+        return "a span takes `+` and `-` of two, `*` and `/` by an `i64`, `==` and `<`; its count in a unit is the span divided by one, as `d / 1ms`, and `d.scaled(k)` multiplies it by an `f64`"
+    }
+    if try c.engine_is_std_type(t, "std::Instant") {
+        return "a point in time has no functions: two give the span between them, `a - b`, and a span added or taken away gives a point, `a + d`"
+    }
+    let src: SourceRef = c.input.types.row(s).src
+    if c.engine_source_in_std(src) {
+        let ty: String = try c.engine_type_named_text(s)
+        if names.len() == 0 {
+            if c.input.types.row(s).variants != null {
+                let variants: String = try c->engine_variant_list(t)
+                return "`${ty}` has no function a program calls: ${variants}, compared with `==` or told apart with `match`"
+            }
+            return "`${ty}` has no function a program calls"
+        }
+        return "the functions of `${ty}` are ${list}"
+    }
+    if c.input.types.row(s).c_record != null {
+        return "a C struct has no functions attached: declare a plain one that takes it, as `fn ${name}(x: ${try c.engine_type_named_text(s)})`, and call `${name}(…)`"
+    }
+    let file: usize
+    match src {
+        SourceRef.File => file = usize(src.index)
+        _ => return BodyError.PrefixDamage
+    }
+    if engine_of_dep(c.input.units[file].src) || name.len() == 0 {
+        let compares: String
+        if try c->engine_unequal(t) == null {
+            compares = "; `==` compares two"
+        } else {
+            compares = ""
+        }
+        let ty: String = try c.engine_type_named_text(s)
+        if names.len() == 0 {
+            return "`${ty}` has no functions${compares}"
+        }
+        return "the functions of `${ty}` are ${list}${compares}"
+    }
+    // A declaration is written in the type's file, not the caller's.
+    mem::swap(mut c.src, mut c.input.units[file].src)
+    let local: String = c.engine_named_in(c.input.types.row(s))
+    mem::swap(mut c.src, mut c.input.units[file].src)
+    let decl: String
+    if on_type {
+        decl = "fn ${local}.${name}(…)"
+    } else {
+        decl = "fn (${engine_helpers_value_name("_", local)}: ${local}).${name}(…)"
+    }
+    if names.len() == 0 {
+        return "declare it, as in `${decl}`"
+    }
+    return "the functions attached to `${try c.engine_type_named_text(s)}` are ${list}; or declare it, as in `${decl}`"
 }
 
 // zig: members.zig:structOf
@@ -3117,7 +3249,7 @@ pub fn (c: mut Engine)->engine_missing_method_parens(s: u32, name: String) bool!
         || f.iterator_
         || f.types.ret == null
         || f.types.ret == checked::ERR
-        || try c->engine_method_drops(sig)
+        || sig.engine_drops()
         || f.type_params.len() != sig.owner_type_params
         || (try c->engine_internal_capability_method(key)) != null
         || !try c->engine_reaches(key)
@@ -3141,10 +3273,6 @@ pub fn (c: mut Engine)->engine_missing_method_parens(s: u32, name: String) bool!
         }
     }
     return true
-}
-
-fn (c: mut Engine)->engine_method_drops(_: SignatureRow) bool!BodyError {
-    return c->unported("zig:tables.zig:Signature.drops")
 }
 
 // zig: members.zig:arrayLit
@@ -3839,8 +3967,63 @@ pub fn (c: mut Engine)->engine_array_receiver(
 }
 
 // zig: members.zig:madeByFix
-pub fn (c: mut Engine)->engine_made_by_fix(_: u32) String!BodyError {
-    return c->unported("zig:members.zig:madeByFix")
+pub fn (c: mut Engine)->engine_made_by_fix(s: u32) String!BodyError {
+    if c.input.types->demand(s) == null {
+        return BodyError.PrefixDamage
+    }
+    let ty: checked::Type = checked::Type.of_named(s)
+    if try c->engine_is_handle(s) {
+        return "put the value in a handle map with `let h = m->add(x)`, which gives its handle"
+    }
+    let i: ?u32 = try c->engine_find_attached(s, "new")
+    let has_new: bool
+    if i != null {
+        has_new = try c->engine_reaches(c.signature_scan_key(i))
+    } else {
+        has_new = false
+    }
+    let src: SourceRef = c.input.types.row(s).src
+    match src {
+        SourceRef.File => {
+            if engine_of_dep(c.input.units[usize(src.index)].src) {
+                if has_new {
+                    return "make it with `${try c.engine_type_named_text(s)}.new(…)`"
+                }
+                return try c->engine_attached_list(s, "", true)
+            }
+        }
+        _ => {}
+    }
+    if c.engine_source_in_std(src) {
+        if c.engine_mutex_of(ty) != null {
+            return "write `${try c.engine_type_named_text(s)}.new(value)`, which moves the value in"
+        }
+        if has_new {
+            return "write `${try c.engine_type_named_text(s)}.new()`"
+        }
+        if try c.engine_is_std_type(ty, "std::Instant") {
+            return "only a clock gives one: write `time::monotonic(io)`"
+        }
+        if try c.engine_is_std_type(ty, "std::Timestamp") {
+            return "the calendar's clock gives one, `time::now(io)`, and Unix seconds make one, `std::Timestamp.from_unix_seconds(n)`"
+        }
+        if try c.engine_is_std_type(ty, "std::Duration") {
+            return "write a span literal, as `5s` or `250ms`, or `i64(n) * 1ms` for a count in a variable"
+        }
+        return try c->engine_attached_list(s, "", true)
+    }
+    let field: Field = c.input.types.row(s).fields[c.engine_first_hidden(s)]
+    let source: diag::Source
+    match src {
+        SourceRef.File => source = c.input.units[usize(src.index)].src
+        _ => return BodyError.PrefixDamage
+    }
+    let pub_fix = "write `pub` before `${field.name}`, at ${source.name}:${source.line_col(field.start).line}"
+    let named: String = try c.engine_type_named_text(s)
+    if has_new {
+        return "make it with `${named}.new(…)`; or ${pub_fix}"
+    }
+    return "${pub_fix}; or make it with a function of `${named}`"
 }
 
 // zig: members.zig:firstHidden

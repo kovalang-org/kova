@@ -1,0 +1,45 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+test "clock names and duration prefixes select distinct time repairs" {
+    testing::expect(engine_clock_named("perf_counter_ns") == EngineClock.Monotonic)
+    testing::expect(engine_clock_named("UtcNow") == EngineClock.Calendar)
+    testing::expect(engine_unix_unit("unix_micros") == EngineUnixUnit.Micros)
+    testing::expect(
+        engine_time_habit_unit_of_get("As__Millis", ["as", ""], ENGINE_SPAN_UNITS) == "ms",
+    )
+    testing::expect(engine_time_habit_unit_of_get("as_millis", [""], ENGINE_SPAN_UNITS) == null)
+    testing::expect(engine_time_habit_unit_of_get("FromMinutes", [""], ENGINE_SPAN_UNITS) == "min")
+}
+
+test "deadline advice takes numbers as milliseconds and keeps an explicit capability" (
+    io: std::Io,
+) {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "fn f() { timeout(25, io_job) }\n")
+    c.file = try parser::parse(mut c.src, mut c.diags, io)
+    let stmt: ast::Stmt = c.file.arena.all_statements()[0]
+    match stmt {
+        ast::Stmt.Expr => {
+            let e: ast::ExprRef = stmt.value
+            let s: HabitShape = HabitShape.bare(c.src, c.file.arena, stmt.value)
+            let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+            let resource: EngineFix = try c->engine_deadline_fix(e, args, null, "socket")
+            testing::expect(
+                resource.text.starts_with(
+                    "pass `io_job.within(25ms)` in place of `io_job` to the calls on `socket`",
+                ),
+            )
+            let explicit: EngineFix = try c->engine_deadline_fix(e, args, "io_outer", null)
+            testing::expect(
+                explicit.text.starts_with(
+                    "pass `io_outer.within(25ms)` in place of `io_outer` to the call it bounds",
+                ),
+            )
+        }
+        _ => panic("expected a call")
+    }
+}

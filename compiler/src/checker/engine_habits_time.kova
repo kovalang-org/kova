@@ -1,21 +1,168 @@
 import std
+import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::parser
 
 // zig: habits/time.zig:clockDot
-pub fn (c: mut Engine)->engine_clock_dot(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/time.zig:clockDot")
+pub fn (c: mut Engine)->engine_clock_dot(s: HabitShape) bool!BodyError {
+    if s.form == HabitForm.Path {
+        return try c->engine_clock_path(s)
+    }
+    if s.form != HabitForm.Dot {
+        return false
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    var given: ?String = null
+    var given_type: checked::Type = checked::ERR
+    for i in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        let t: checked::Type = try c->engine_arg_alone_type(a)
+        if c.engine_types_capability(t) == null && given == null {
+            given = c.engine_source(a)
+            given_type = t
+        }
+    }
+    let arg: String = given.clone() ?? "start"
+    let unit: ?EngineUnixUnit = engine_unix_unit(s.name)
+    if unit != null {
+        return try c->engine_unix_fix(
+            s,
+            "there is no `time.${s.name}`: a timestamp from Unix time is made by `std::Timestamp`'s own function",
+            unit,
+        )
+    }
+    let message = "there is no `time.${s.name}`: a function of a module is written with `::`, and the clock is reached through `io`, as all I/O is"
+    let sleep: bool = ascii::equal_ignore_case(s.name, "sleep")
+    let clock: EngineClock
+    if try c.engine_is_std_type(given_type, "std::Timestamp") {
+        clock = EngineClock.Calendar
+    } else {
+        clock = EngineClock.Monotonic
+    }
+    let wanted: ?EngineClock = try c.engine_clock_wanted()
+    var code: ?String = null
+    if sleep {
+        let d: String = own given ?? "100ms"
+        code = "time::sleep(${d}, io)"
+    } else if ascii::equal_ignore_case(s.name, "since") && given != null {
+        code = "${clock.engine_habits_time_clock_read()} - ${arg}"
+    } else if ascii::equal_ignore_case(s.name, "until") && given != null {
+        code = "${arg} - ${clock.engine_habits_time_clock_read()}"
+    } else {
+        let k: ?EngineClock = engine_clock_named(s.name)
+        if k != null {
+            code = (wanted ?? k).engine_habits_time_clock_read()
+        }
+    }
+    if code != null {
+        let node: ast::Expr = c.file.arena.expr(s.node)
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own code,
+            import_: "std::time",
+            io: true,
+            ..
+        }
+        let ret: checked::Type
+        if sleep {
+            ret = try c->engine_std_ret("std::time", "sleep")
+        } else {
+            ret = checked::VOID
+        }
+        let fix: EngineFix = try c->engine_call_fix(edit, ret)
+        c->engine_report_fix(s.at, "unknown-function", own message, own fix)
+        return true
+    }
+    let advice: String
+    if ascii::equal_ignore_case(s.name, "since") {
+        advice = "`time::monotonic(io) - ${arg}`"
+    } else {
+        advice = "`time::now(io)`, the time on the calendar, `time::monotonic(io)`, to measure a span, or `try time::sleep(d, io)`"
+    }
+    let module: ?u32 = c.input.modules.engine_modules_find("std::time")
+    if module == null {
+        panic("missing std::time")
+    }
+    let hint: String = c.engine_import_it(module)
+    c->engine_report(s.at, "unknown-function", own message, "write ${advice}${hint}")
+    return true
 }
 
 // zig: habits/time.zig:timeTypeCall
-pub fn (c: mut Engine)->engine_time_type_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/time.zig:timeTypeCall")
+pub fn (c: mut Engine)->engine_time_type_call(s: HabitShape) bool!BodyError {
+    if s.form != HabitForm.Path {
+        return false
+    }
+    let t: ?u32 = try c->engine_std_type("std::${s.name}")
+    if t == null {
+        return false
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let fix: String = try c->engine_made_by_fix(t)
+    c->engine_report(
+        s.name_at,
+        "unknown-function",
+        "`std::time` has no function `${s.name}`: spans and points of time are types of `std`, which `std::time`'s functions take and give, and `std::${s.name}` is not called",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/time.zig:clockPath
-pub fn (c: mut Engine)->engine_clock_path(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/time.zig:clockPath")
+pub fn (c: mut Engine)->engine_clock_path(s: HabitShape) bool!BodyError {
+    let named: EngineClock
+    if engine_is_one_of_loose(
+        s.name,
+        [
+            "wall",
+            "walltime",
+            "utc",
+            "utcnow",
+            "nowutc",
+            "timestamp",
+            "calendar",
+            "realtime",
+            "system",
+            "systemtime",
+            "today",
+        ],
+    ) {
+        named = EngineClock.Calendar
+    } else if engine_is_one_of_loose(
+        s.name,
+        ["instant", "perfcounter", "mono", "monotime", "monotonicnow", "steady", "stopwatch"],
+    ) {
+        named = EngineClock.Monotonic
+    } else {
+        return false
+    }
+    let k: EngineClock = try c.engine_clock_wanted() ?? named
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let node: ast::Expr = c.file.arena.expr(s.node)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: k.engine_habits_time_clock_read(),
+        import_: "std::time",
+        io: true,
+        ..
+    }
+    let fix: EngineFix = try c->engine_call_fix(edit, checked::VOID)
+    c->engine_report_fix(
+        s.name_at,
+        "unknown-function",
+        "`std::time` has no function `${s.name}`: ${k.engine_clock_why()}",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/time.zig:clockRead
@@ -73,9 +220,9 @@ pub fn (c: mut Engine)->engine_clock_read(s: HabitShape) bool!BodyError {
         try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
     }
     let what: String = try c->engine_shape_what(s)
-    let why: String = try c->engine_clock_why(k)
+    let why: String = k.engine_clock_why()
     let node: ast::Expr = c.file.arena.expr(s.node)
-    let text: String = try c->engine_habits_time_clock_read(k)
+    let text: String = k.engine_habits_time_clock_read()
     let edit = EngineEdit{
         start: node.start,
         end: node.end,
@@ -105,37 +252,126 @@ pub fn (c: Engine).engine_clock_wanted() ?EngineClock!BodyError {
 }
 
 // zig: habits/time.zig:Clock.read
-pub fn (c: mut Engine)->engine_habits_time_clock_read(_: EngineClock) String!BodyError {
-    return c->unported("zig:habits/time.zig:Clock.read")
+fn (k: EngineClock).engine_habits_time_clock_read() String {
+    if k == EngineClock.Calendar {
+        return "time::now(io)"
+    }
+    return "time::monotonic(io)"
 }
 
 // zig: habits/time.zig:Clock.why
-pub fn (c: mut Engine)->engine_clock_why(_: EngineClock) String!BodyError {
-    return c->unported("zig:habits/time.zig:Clock.why")
+fn (k: EngineClock).engine_clock_why() String {
+    if k == EngineClock.Calendar {
+        return "the time on the calendar is `time::now(io)`, a `std::Timestamp`, read through `io`, as all I/O is"
+    }
+    return "a span is measured on the monotonic clock, `time::monotonic(io)`, a `std::Instant`, read through `io`, as all I/O is"
 }
 
 // zig: habits/time.zig:Clock.named
-pub fn (c: mut Engine)->engine_clock_named(_: String) ?EngineClock!BodyError {
-    return c->unported("zig:habits/time.zig:Clock.named")
+fn engine_clock_named(name: String) ?EngineClock {
+    if engine_is_one_of_loose(name, ["now", "time", "timens", "utcnow", "wall"]) {
+        return EngineClock.Calendar
+    }
+    if engine_is_one_of_loose(name, ["monotonic", "monotonicns", "perfcounter", "perfcounterns"]) {
+        return EngineClock.Monotonic
+    }
+    return null
 }
 
 // zig: habits/time.zig:UnixUnit.per
-pub fn (c: mut Engine)->engine_unix_unit_per(_: EngineUnixUnit) [2]String!BodyError {
-    return c->unported("zig:habits/time.zig:UnixUnit.per")
+fn (unit: EngineUnixUnit).engine_unix_unit_per() [2]String {
+    match unit {
+        EngineUnixUnit.Seconds => return ["1", "1s"]
+        EngineUnixUnit.Millis => return ["1000", "1ms"]
+        EngineUnixUnit.Micros => return ["1000000", "1us"]
+        EngineUnixUnit.Nanos => return ["1000000000", "1ns"]
+    }
 }
 
 // zig: habits/time.zig:unixUnit
-pub fn (c: mut Engine)->engine_unix_unit(_: String) ?EngineUnixUnit!BodyError {
-    return c->unported("zig:habits/time.zig:unixUnit")
+fn engine_unix_unit(name: String) ?EngineUnixUnit {
+    if engine_is_one_of_loose(name, ["unix", "fromunix"]) {
+        return EngineUnixUnit.Seconds
+    }
+    if engine_is_one_of_loose(name, ["unixmilli", "unixmillis"]) {
+        return EngineUnixUnit.Millis
+    }
+    if engine_is_one_of_loose(name, ["unixmicro", "unixmicros"]) {
+        return EngineUnixUnit.Micros
+    }
+    if engine_is_one_of_loose(name, ["unixnano", "unixnanos"]) {
+        return EngineUnixUnit.Nanos
+    }
+    return null
 }
 
 // zig: habits/time.zig:unixFix
 pub fn (c: mut Engine)->engine_unix_fix(
-    _: HabitShape,
-    _: String,
-    _: EngineUnixUnit,
+    s: HabitShape,
+    message: String,
+    unit: EngineUnixUnit,
 ) bool!BodyError {
-    return c->unported("zig:habits/time.zig:unixFix")
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let n: String
+    var simple = false
+    if args.len() > 0 {
+        n = c.engine_source(c.file.arena.operands.get(args)[0])
+        match c.file.arena.expr(c.file.arena.operands.get(args)[0]).kind {
+            ast::ExprKind.Name, ast::ExprKind.Int => simple = true
+            _ => {}
+        }
+    } else {
+        n = "n"
+    }
+    let counted: String
+    if simple {
+        counted = n.clone()
+    } else {
+        counted = "(${n})"
+    }
+    let range = "null outside years 0 to 9999"
+    if unit == EngineUnixUnit.Seconds {
+        let exact: bool = (
+            args.len() == 1
+            || (args.len() == 2 && c.engine_source(c.file.arena.operands.get(args)[1]) == "0")
+        )
+        let node: ast::Expr = c.file.arena.expr(s.node)
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "std::Timestamp.from_unix_seconds(${n})",
+            import_: "std",
+            ..
+        }
+        if exact {
+            try c->engine_report_edit(s.at, "unknown-function", message.clone(), own edit)
+        } else {
+            let ns: String
+            if args.len() > 1 {
+                ns = c.engine_source(c.file.arena.operands.get(args)[1])
+            } else {
+                ns = "ns"
+            }
+            c->engine_report(
+                s.at,
+                "unknown-function",
+                message.clone(),
+                "write `std::Timestamp.from_unix_seconds(${n})`, ${range}, then add the nanoseconds to it, `+ i64(${ns}) * 1ns`",
+            )
+        }
+        return true
+    }
+    let per: [2]String = unit.engine_unix_unit_per()
+    c->engine_report(
+        s.at,
+        "unknown-function",
+        message.clone(),
+        "write `std::Timestamp.from_unix_seconds(${counted} / ${per[0]})`, ${range}, then add the rest to it, `+ (${counted} % ${per[0]}) * ${per[1]}`",
+    )
+    return true
 }
 
 // zig: habits/time.zig:timedOut
@@ -200,8 +436,54 @@ pub fn (c: mut Engine)->engine_signal_send(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/time.zig:deadlineIo
-pub fn (c: mut Engine)->engine_deadline_io(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/time.zig:deadlineIo")
+pub fn (c: mut Engine)->engine_deadline_io(s: HabitShape) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let d: String
+    if args.len() > 0 {
+        d = c.engine_source(c.file.arena.operands.get(args)[0])
+    } else {
+        d = "d"
+    }
+    if s.name == "new" {
+        let capability: String
+        if args.len() > 1 {
+            capability = c.engine_source(c.file.arena.operands.get(args)[1])
+        } else {
+            capability = "io"
+        }
+        c->engine_report(
+            s.at,
+            "unknown-type",
+            "there is no type `${s.qualifier}`: a time limit is the `io` narrowed, `io.within(d)`, written in the call it bounds",
+            "write `${capability}.within(${d})` in the call it bounds; for several calls under one limit, `let io_timed = ${capability}.within(${d})` above them",
+        )
+    } else {
+        let capability: String
+        if args.len() > 2 {
+            capability = c.engine_source(c.file.arena.operands.get(args)[2])
+        } else {
+            capability = "io"
+        }
+        let after: String
+        if args.len() > 1 {
+            after = c.engine_source(c.file.arena.operands.get(args)[1])
+        } else {
+            after = "io_after"
+        }
+        c->engine_report(
+            s.at,
+            "unknown-type",
+            "there is no type `${s.qualifier}`: a grace period is an `io` that stops a set time after a `std::Stop` happens",
+            "take `shutdown: std::Stop` where `${after}` was, before the capabilities, then `let cutoff = shutdown.after(${d})` and `let io_x = ${capability}.until(cutoff)`, and pass `io_x` to the calls it ends",
+        )
+    }
+    return true
 }
 
 // zig: habits/time.zig:signalType
@@ -210,8 +492,39 @@ pub fn (c: mut Engine)->engine_signal_type(_: HabitShape) bool!BodyError {
 }
 
 // zig: habits/time.zig:deadlineOn
-pub fn (c: mut Engine)->engine_deadline_on(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/time.zig:deadlineOn")
+pub fn (c: mut Engine)->engine_deadline_on(m: EngineHabitMethod) bool!BodyError {
+    let name: String = m.name.text(c.src).clone()
+    if (
+        c.src.in_std
+        || !engine_is_deadline_habit(name)
+        || !c.engine_source_in_std(c.input.types.row(m.s).src)
+    ) {
+        return false
+    }
+    let args: ast::Run<ast::ExprRef> = m.args
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let ty: String = try c.engine_type_named_text(m.s)
+    if m.on_type {
+        let fix: EngineFix = try c->engine_deadline_fix(m.e, args, null, null)
+        c->engine_report_fix(
+            m.name.start,
+            "unknown-function",
+            "`${ty}` has no function `${name}`: a time limit is the `io` narrowed, `io.within(d)`, written in the call it bounds",
+            own fix,
+        )
+    } else {
+        let x: String = c.engine_source(m.object)
+        let fix: EngineFix = try c->engine_deadline_fix(m.e, args, null, x)
+        c->engine_report_fix(
+            m.name.start,
+            "unknown-function",
+            "`${ty}` has no function `${name}`: a time limit is no setting of a resource but the `io` narrowed, `io.within(d)`, written in the calls it bounds",
+            own fix,
+        )
+    }
+    return true
 }
 
 // zig: habits/time.zig:signalValue
@@ -370,33 +683,673 @@ pub fn (c: mut Engine)->engine_signal_of(_: String) ?String!BodyError {
     return c->unported("zig:habits/time.zig:signalOf")
 }
 
+const ENGINE_SPAN_UNITS: [44][2]String = [
+    ["h", "h"],
+    ["h", "hour"],
+    ["h", "hours"],
+    ["h", "fromhours"],
+    ["h", "ofhours"],
+    ["min", "min"],
+    ["min", "m"],
+    ["min", "mins"],
+    ["min", "minute"],
+    ["min", "minutes"],
+    ["min", "frommins"],
+    ["min", "fromminutes"],
+    ["min", "ofminutes"],
+    ["s", "s"],
+    ["s", "sec"],
+    ["s", "secs"],
+    ["s", "second"],
+    ["s", "seconds"],
+    ["s", "fromsecs"],
+    ["s", "fromseconds"],
+    ["s", "ofseconds"],
+    ["ms", "ms"],
+    ["ms", "milli"],
+    ["ms", "millis"],
+    ["ms", "millisecond"],
+    ["ms", "milliseconds"],
+    ["ms", "frommillis"],
+    ["ms", "frommilliseconds"],
+    ["ms", "ofmillis"],
+    ["us", "us"],
+    ["us", "micro"],
+    ["us", "micros"],
+    ["us", "microsecond"],
+    ["us", "microseconds"],
+    ["us", "frommicros"],
+    ["us", "frommicroseconds"],
+    ["ns", "ns"],
+    ["ns", "nano"],
+    ["ns", "nanos"],
+    ["ns", "nanosecond"],
+    ["ns", "nanoseconds"],
+    ["ns", "fromnanos"],
+    ["ns", "fromnanoseconds"],
+    ["ns", "ofnanos"],
+]
+
+const ENGINE_TIME_OPERATORS: [16][3]String = [
+    ["plus", "+", "added"],
+    ["add", "+", "added"],
+    ["minus", "-", "taken away"],
+    ["sub", "-", "taken away"],
+    ["subtract", "-", "taken away"],
+    ["since", "-", "taken away"],
+    ["durationsince", "-", "taken away"],
+    ["times", "*", "multiplied"],
+    ["mul", "*", "multiplied"],
+    ["before", "<", "compared"],
+    ["isbefore", "<", "compared"],
+    ["after", ">", "compared"],
+    ["isafter", ">", "compared"],
+    ["equal", "==", "compared"],
+    ["equals", "==", "compared"],
+    ["isequal", "==", "compared"],
+]
+
+const ENGINE_CALENDAR_FIELDS: [26][2]String = [
+    ["year", "year"],
+    ["year", "getfullyear"],
+    ["year", "getutcfullyear"],
+    ["year", "getyear"],
+    ["month", "month"],
+    ["month", "getmonth"],
+    ["month", "getutcmonth"],
+    ["day", "day"],
+    ["day", "getdate"],
+    ["day", "getutcdate"],
+    ["day", "dayofmonth"],
+    ["hour", "hour"],
+    ["hour", "gethours"],
+    ["hour", "getutchours"],
+    ["minute", "minute"],
+    ["minute", "getminutes"],
+    ["minute", "getutcminutes"],
+    ["second", "second"],
+    ["second", "getseconds"],
+    ["second", "getutcseconds"],
+    ["nanosecond", "nanosecond"],
+    ["weekday()", "weekday"],
+    ["weekday()", "getday"],
+    ["weekday()", "getutcday"],
+    ["weekday()", "dayofweek"],
+    ["weekday()", "isoweekday"],
+]
+
+const ENGINE_TIME_PARSE_NAMES: [11]String = [
+    "parse",
+    "parseinlocation",
+    "strptime",
+    "fromisoformat",
+    "parserfc3339",
+    "parsefromrfc3339",
+    "fromrfc3339",
+    "parseiso",
+    "parseiso8601",
+    "fromiso",
+    "fromiso8601",
+]
+
 // zig: habits/time.zig:timeHabit
-pub fn (c: mut Engine)->engine_time_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/time.zig:timeHabit")
+pub fn (c: mut Engine)->engine_time_habit(m: EngineHabitMethod) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let t: checked::Type = checked::Type.of_named(m.s)
+    let span: bool = try c.engine_is_std_type(t, "std::Duration")
+    let stamp: bool = try c.engine_is_std_type(t, "std::Timestamp")
+    if !span && !try c.engine_is_point(t) {
+        return false
+    }
+    if stamp && try c->engine_stamp_habit(m) {
+        return true
+    }
+    let name: String = m.name.text(c.src).clone()
+    let x: String = c.engine_source(m.object)
+    let args: ast::Run<ast::ExprRef> = m.args
+    let arg: String
+    if args.len() > 0 {
+        arg = c.engine_source(c.file.arena.operands.get(args)[0])
+    } else {
+        arg = "b"
+    }
+    let message: String
+    let edit: EngineEdit
+    let exact: bool
+    if m.on_type {
+        if !span && parser::eql_loose(name, "now") {
+            let ty: String = try c.engine_type_named_text(m.s)
+            message = "`${ty}` has no function `now`: the time now is read from the clock through `io`, as all I/O is"
+            let clock: EngineClock
+            if stamp {
+                clock = EngineClock.Calendar
+            } else {
+                clock = EngineClock.Monotonic
+            }
+            let k: EngineClock = try c.engine_clock_wanted() ?? clock
+            let node: ast::Expr = c.file.arena.expr(m.e)
+            edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: k.engine_habits_time_clock_read(),
+                import_: "std::time",
+                io: true,
+                ..
+            }
+            exact = true
+        } else {
+            if !span {
+                return false
+            }
+            let unit: ?String = engine_time_habit_unit_of_get(name, [""], ENGINE_SPAN_UNITS)
+            if unit == null {
+                return false
+            }
+            var lit: ?String = null
+            if args.len() == 1 {
+                let kind: ast::ExprKind = c.file.arena.expr(c.file.arena.operands.get(args)[0]).kind
+                match kind {
+                    ast::ExprKind.Int => {
+                        if !kind.negative {
+                            lit = "${arg}${unit}"
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let count: String
+            if args.len() > 0 {
+                count = arg.clone()
+            } else {
+                count = "n"
+            }
+            let counted = "i64(${count}) * 1${unit}"
+            message = "`std::Duration` has no function `${name}`: a span is a literal with its unit, as `250ms`, and a count in a variable is multiplied by one of its unit, as `i64(n) * 1ms`"
+            edit = c.engine_method_edit(m, own lit ?? own counted)
+            exact = args.len() == 1
+        }
+    } else {
+        let unit: ?String
+        if span {
+            unit = engine_time_habit_unit_of_get(name, ["to", "as", "in", ""], ENGINE_SPAN_UNITS)
+        } else {
+            unit = null
+        }
+        if unit != null {
+            message = "`std::Duration` has no function `${name}`: a span's count in a unit is the span divided by one of it, an `i64` that drops the rest"
+            edit = c.engine_method_edit(m, "${x} / 1${unit}")
+            exact = args.len() == 0
+        } else {
+            var found: ?usize = null
+            for i, h in ENGINE_TIME_OPERATORS {
+                if parser::eql_loose(name, h[0]) {
+                    found = i
+                    break
+                }
+            }
+            if found != null {
+                let h: [3]String = ENGINE_TIME_OPERATORS[found]
+                let ty: String = try c.engine_type_named_text(m.s)
+                message = "`${ty}` has no function `${name}`: spans and points of time are ${h[2]} with `${h[1]}`, as numbers are"
+                edit = c.engine_method_edit(m, "${x} ${h[1]} ${arg}")
+                exact = args.len() == 1
+            } else if !span && parser::eql_loose(name, "elapsed") {
+                let ty: String = try c.engine_type_named_text(m.s)
+                let clock: String
+                let read: String
+                if stamp {
+                    clock = "the calendar's clock"
+                    read = "time::now(io)"
+                } else {
+                    clock = "the monotonic clock"
+                    read = "time::monotonic(io)"
+                }
+                message = "`${ty}` has no function `elapsed`: the span since a point is the time now minus it, read from ${clock} through `io`"
+                let node: ast::Expr = c.file.arena.expr(m.e)
+                edit = EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${read} - ${x}",
+                    import_: "std::time",
+                    io: true,
+                    ..
+                }
+                exact = args.len() == 0
+            } else {
+                return false
+            }
+        }
+    }
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let fix: EngineFix = try c->fix_of(own edit)
+    if exact {
+        c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+    } else {
+        c->engine_report_fix(
+            m.name.start,
+            "unknown-function",
+            own message,
+            EngineFix{ text: own fix.text, .. },
+        )
+    }
+    return true
 }
 
 // zig: habits/time.zig:timeHabit.unitOf.get
-pub fn (c: mut Engine)->engine_time_habit_unit_of_get(
-    _: String,
-    _: checked::Run<checked::Text>,
-    _: checked::Run<EngineUnitWordsKey>,
-) ?String!BodyError {
-    return c->unported("zig:habits/time.zig:timeHabit.unitOf.get")
+fn engine_time_habit_unit_of_get(n: String, prefixes: []String, units: [][2]String) ?String {
+    for p in prefixes {
+        if p.len() > 0 && !(n.len() > p.len() && ascii::equal_ignore_case(n[..<p.len()], p)) {
+            continue
+        }
+        var i: usize = p.len()
+        for i < n.len() && n[i] == '_' {
+            i += 1
+        }
+        let rest: String = n[i..]
+        for u in units {
+            if parser::eql_loose(rest, u[1]) {
+                return u[0].clone()
+            }
+        }
+    }
+    return null
 }
 
 // zig: habits/time.zig:stampHabit
-pub fn (c: mut Engine)->engine_stamp_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/time.zig:stampHabit")
+pub fn (c: mut Engine)->engine_stamp_habit(m: EngineHabitMethod) bool!BodyError {
+    let name: String = m.name.text(c.src).clone()
+    let x: String = c.engine_source(m.object)
+    let args: ast::Run<ast::ExprRef> = m.args
+    let n: String
+    if args.len() > 0 {
+        n = c.engine_source(c.file.arena.operands.get(args)[0])
+    } else {
+        n = "n"
+    }
+    if m.on_type {
+        if engine_is_one_of_loose(
+            name,
+            [
+                "fromunix",
+                "unix",
+                "fromunixsecs",
+                "fromunixseconds",
+                "fromsecs",
+                "fromseconds",
+                "fromtimestamp",
+                "fromepochsecond",
+                "ofepochsecond",
+            ],
+        ) {
+            for i in 0..<args.len() {
+                try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+            }
+            var edit: EngineEdit = c.engine_method_edit(m, "std::Timestamp.from_unix_seconds(${n})")
+            edit.import_ = "std"
+            let fix: EngineFix = try c->fix_of(own edit)
+            let message = "`std::Timestamp` has no function `${name}`: a timestamp from Unix time is made from its whole seconds, `from_unix_seconds(n)`"
+            if args.len() == 1 {
+                c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+            } else {
+                c->engine_report_fix(
+                    m.name.start,
+                    "unknown-function",
+                    own message,
+                    EngineFix{ text: own fix.text, .. },
+                )
+            }
+            return true
+        }
+        if engine_is_one_of_loose(
+            name,
+            ["fromunixmillis", "fromunixmilli", "frommillis", "fromepochmilli", "ofepochmilli"],
+        ) {
+            for i in 0..<args.len() {
+                try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+            }
+            c->engine_report(
+                m.name.start,
+                "unknown-function",
+                "`std::Timestamp` has no function `${name}`: a timestamp from Unix time is made from its whole seconds, `from_unix_seconds(n)`",
+                "write `std::Timestamp.from_unix_seconds(${n} / 1000)`, null outside years 0 to 9999, then add the rest to it, `+ (${n} % 1000) * 1ms`",
+            )
+            return true
+        }
+        return false
+    }
+    let since_epoch: bool = (
+        engine_is_one_of_loose(name, ["durationsince", "since"])
+        && args.len() == 1
+        && c.engine_source(c.file.arena.operands.get(args)[0]).ends_with("UNIX_EPOCH")
+    )
+    let per: String
+    let unit: String
+    if (
+        engine_is_one_of_loose(
+            name,
+            [
+                "unix",
+                "unixseconds",
+                "unixsecs",
+                "unixtimestamp",
+                "timestamp",
+                "epochsecond",
+                "getepochsecond",
+                "tounix",
+                "asunix",
+                "tounixseconds",
+            ],
+        )
+        || since_epoch
+    ) {
+        per = ""
+        unit = ""
+    } else if engine_is_one_of_loose(
+        name,
+        ["unixmilli", "unixmillis", "gettime", "valueof", "toepochmilli", "timestampmillis"],
+    ) {
+        per = "1000"
+        unit = "1ms"
+    } else if engine_is_one_of_loose(name, ["unixmicro", "unixmicros", "timestampmicros"]) {
+        per = "1000000"
+        unit = "1us"
+    } else if engine_is_one_of_loose(name, ["unixnano", "unixnanos", "timestampnanos"]) {
+        per = "1000000000"
+        unit = "1ns"
+    } else {
+        if engine_is_one_of_loose(name, ["iszero", "isempty", "isnull", "isnone", "isvalid"]) {
+            for i in 0..<args.len() {
+                try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+            }
+            c->engine_report(
+                m.name.start,
+                "unknown-function",
+                "`std::Timestamp` has no function `${name}`: every timestamp is a moment, and none stands for no time, as Go's zero `time.Time{}` did",
+                "where a time may be missing, hold a `?std::Timestamp`, null for none, and test it with `${x} == null`",
+            )
+            return true
+        }
+        return false
+    }
+    // UNIX_EPOCH names nothing here, so it isn't checked.
+    if !since_epoch {
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+    }
+    let message = "`std::Timestamp` has no function `${name}`: Unix time is its whole seconds, `${x}.unix_seconds()`, rounded down, and the rest below a second, `${x}.subsecond()`, a span"
+    if per == "" {
+        try c->engine_report_edit(
+            m.name.start,
+            "unknown-function",
+            own message,
+            c.engine_method_edit(m, "${x}.unix_seconds()"),
+        )
+    } else {
+        try c->engine_report_edit(
+            m.name.start,
+            "unknown-function",
+            own message,
+            c.engine_method_edit(m, "${x}.unix_seconds() * ${per} + ${x}.subsecond() / ${unit}"),
+        )
+    }
+    return true
 }
 
 // zig: habits/time.zig:textCall
-pub fn (c: mut Engine)->engine_habits_time_text_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/time.zig:textCall")
+pub fn (c: mut Engine)->engine_habits_time_text_call(s: HabitShape) bool!BodyError {
+    let bare: bool = s.qualifier.len() == 0
+    if s.form == HabitForm.Dot && try c->engine_written_types_names_type(s.qualifier) {
+        return false
+    }
+    let parse: bool = engine_is_one_of_loose(s.name, ENGINE_TIME_PARSE_NAMES)
+    if bare && !engine_is_one_of_loose(s.name, ["strptime", "strftime", "fromisoformat"]) {
+        return false
+    }
+    if (
+        !parse
+        && !parser::is_one_of(last_name(s.qualifier), ["time", "datetime", "datetime.datetime", ""])
+    ) {
+        return false
+    }
+    let layout_first: bool = (
+        engine_is_one_of_loose(s.name, ["parse", "parseinlocation"])
+        && last_name(s.qualifier) == "time"
+        && s.form == HabitForm.Dot
+    )
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        if !(layout_first && i == 0 && c.engine_source(a).starts_with("time.")) {
+            try c->engine_arg_alone(a)
+        }
+    }
+    if !parse {
+        let missing: String = try c->engine_shape_missing(s)
+        let module: ?u32 = c.input.modules.engine_modules_find("std::time")
+        if module == null {
+            panic("missing std::time")
+        }
+        let hint: String = c.engine_import_it(module)
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            "${missing}: a timestamp's one text form is RFC 3339 in UTC, `\"\${t}\"`, and there is no layout language",
+            "write `\"\${t}\"`; for another layout, interpolate the fields of `let dt = time::DateTime.from(t, 0s)`, at the offset the line names, as `\"\${dt.day:02}/\${dt.month:02}/\${dt.year}\"`${hint}",
+        )
+        return true
+    }
+    let k: usize
+    if layout_first {
+        k = 1
+    } else {
+        k = 0
+    }
+    let text: String
+    if args.len() > k {
+        text = c.engine_source(c.file.arena.operands.get(args)[k])
+    } else {
+        text = "text"
+    }
+    let layout_is_rfc: bool = (
+        layout_first
+        && args.len() == 2
+        && c.engine_source(c.file.arena.operands.get(args)[0]).ends_with("RFC3339")
+    )
+    let exact: bool = (args.len() == 1 && !layout_first) || layout_is_rfc
+    let missing: String = try c->engine_shape_missing(s)
+    let message = "${missing}: a time is read from text in RFC 3339 alone, by `std::Timestamp.parse(text)`, null for anything else; there is no layout language"
+    let node: ast::Expr = c.file.arena.expr(s.node)
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "std::Timestamp.parse(${text})",
+        import_: "std",
+        ..
+    }
+    if exact {
+        try c->engine_report_edit(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            own message,
+            own edit,
+        )
+    } else {
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            own message,
+            "write `std::Timestamp.parse(${text})` for RFC 3339, or `time::DateTime.parse(${text})` to keep its offset; text in another layout is read field by field into a `time::DateTime{ … }`, whose `timestamp()` gives the moment",
+        )
+    }
+    return true
 }
 
 // zig: habits/time.zig:calendarHabit
-pub fn (c: mut Engine)->engine_calendar_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/time.zig:calendarHabit")
+pub fn (c: mut Engine)->engine_calendar_habit(m: EngineHabitMethod) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let t: checked::Type = checked::Type.of_named(m.s)
+    let stamp: bool = try c.engine_is_std_type(t, "std::Timestamp")
+    if !stamp && !try c.engine_is_std_type(t, "time::DateTime") {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    let ty: String = try c.engine_type_named_text(m.s)
+    let args: ast::Run<ast::ExprRef> = m.args
+    if m.on_type {
+        if (
+            !engine_is_one_of_loose(name, ENGINE_TIME_PARSE_NAMES)
+            || parser::eql_loose(name, "parse")
+        ) {
+            return false
+        }
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+        let text: String
+        if args.len() > 0 {
+            text = c.engine_source(c.file.arena.operands.get(args)[0])
+        } else {
+            text = "text"
+        }
+        let fix: EngineFix = try c->fix_of(c.engine_method_edit(m, "${ty}.parse(${text})"))
+        let message = "`${ty}` has no function `${name}`: RFC 3339 is its one text form, read by `parse(text)`, null for anything else"
+        if args.len() == 1 {
+            c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+        } else {
+            c->engine_report_fix(
+                m.name.start,
+                "unknown-function",
+                own message,
+                EngineFix{ text: own fix.text, .. },
+            )
+        }
+        return true
+    }
+    let x: String = c.engine_source(m.object)
+    for f in ENGINE_CALENDAR_FIELDS {
+        if !engine_is_one_of_loose(name, [f[1]]) {
+            continue
+        }
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+        let js: bool = name.len() >= 3 && ascii::equal_ignore_case(name[..<3], "get")
+        let field: String = f[0]
+        let note: String
+        if js && field == "month" {
+            note = "; `month` counts from 1, where JS's `getMonth()` counts from 0"
+        } else if js && field.ends_with(")") {
+            note = "; it gives a `time::Weekday`, `Monday` to `Sunday`"
+        } else {
+            note = ""
+        }
+        let fix: EngineFix
+        let message: String
+        if !stamp {
+            fix = try c->fix_of(c.engine_method_edit(m, "${x}.${field}"))
+            message = "`time::DateTime` has no function `${name}`: its calendar fields are `pub` fields, read as `${x}.${field}`${note}"
+        } else {
+            let node: ast::Expr = c.file.arena.expr(m.e)
+            fix = try c->fix_of(
+                EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "time::DateTime.from(${x}, 0s).${field}",
+                    import_: "std::time",
+                    ..
+                },
+            )
+            message = "`std::Timestamp` has no function `${name}`: a timestamp, a moment in UTC, has no calendar fields until an offset from UTC is named, `time::DateTime.from(t, offset)`, `0s` for UTC's${note}"
+        }
+        if args.len() == 0 {
+            c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+        } else {
+            c->engine_report_fix(
+                m.name.start,
+                "unknown-function",
+                own message,
+                EngineFix{ text: own fix.text, .. },
+            )
+        }
+        return true
+    }
+    let rfc: bool = engine_is_one_of_loose(
+        name,
+        [
+            "tostring",
+            "toisostring",
+            "torfc3339",
+            "rfc3339",
+            "isoformat",
+            "tojson",
+            "formatrfc3339",
+            "toiso8601",
+            "iso8601",
+            "toiso",
+        ],
+    )
+    let layout: bool = engine_is_one_of_loose(
+        name,
+        [
+            "format",
+            "strftime",
+            "formatted",
+            "toformat",
+            "toutcstring",
+            "tolocalestring",
+            "tolocaledatestring",
+            "tolocaletimestring",
+            "todatestring",
+            "totimestring",
+            "togmtstring",
+            "ctime",
+            "asctime",
+        ],
+    )
+    if !rfc && !layout {
+        return false
+    }
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let what: String
+    let dt: String
+    let of: String
+    if stamp {
+        what = "a timestamp's one text form is RFC 3339 in UTC"
+        dt = "dt"
+        of = "`let dt = time::DateTime.from(t, 0s)`, at the offset the line names"
+    } else {
+        what = "a date and time's one text form is RFC 3339 at its offset"
+        dt = x.clone()
+        of = "`${x}`"
+    }
+    let text = "\"\${${x}}\""
+    let fields_fix = "for another layout, interpolate the fields of ${of}, as `\"\${${dt}.day:02}/\${${dt}.month:02}/\${${dt}.year}\"`: there is no layout language"
+    let message = "`${ty}` has no function `${name}`: ${what}, which `\${…}` writes"
+    if rfc && args.len() == 0 {
+        try c->engine_report_edit(
+            m.name.start,
+            "unknown-function",
+            own message,
+            c.engine_method_edit(m, text),
+        )
+    } else {
+        c->engine_report(
+            m.name.start,
+            "unknown-function",
+            own message,
+            "write `${text}` for RFC 3339; ${fields_fix}",
+        )
+    }
+    return true
 }
 
 // zig: habits/time.zig:isSignalFn
@@ -515,8 +1468,92 @@ pub fn (c: mut Engine)->engine_stop_on_habit(call: EngineHabitArgs) bool!BodyErr
 }
 
 // zig: habits/time.zig:stopHabit
-pub fn (c: mut Engine)->engine_stop_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/time.zig:stopHabit")
+pub fn (c: mut Engine)->engine_stop_habit(m: EngineHabitMethod) bool!BodyError {
+    if m.on_type || c.src.in_std || !c.engine_is_stop(checked::Type.of_named(m.s)) {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    let x: String = c.engine_source(m.object)
+    let args: ast::Run<ast::ExprRef> = m.args
+    if engine_is_one_of_loose(
+        name,
+        [
+            "fire",
+            "set",
+            "trigger",
+            "raise",
+            "cancel",
+            "signal",
+            "notify",
+            "stop",
+            "abort",
+            "requeststop",
+            "now",
+        ],
+    ) {
+        try c->engine_report_edit(
+            m.name.start,
+            "unknown-function",
+            "`std::Stop` has no function `${name}`: a stop happens when it is requested, `request()`, once; a second request does nothing",
+            c.engine_method_edit(m, "${x}.request()"),
+        )
+    } else if engine_is_one_of_loose(
+        name,
+        [
+            "fired",
+            "isfired",
+            "isset",
+            "cancelled",
+            "canceled",
+            "iscancelled",
+            "triggered",
+            "istriggered",
+            "isrequested",
+            "stoprequested",
+            "isstoprequested",
+            "stopped",
+            "isstopped",
+            "done",
+            "isdone",
+            "happened",
+            "hashappened",
+        ],
+    ) {
+        try c->engine_report_edit(
+            m.name.start,
+            "unknown-function",
+            "`std::Stop` has no function `${name}`: whether a stop has happened is `requested()`",
+            c.engine_method_edit(m, "${x}.requested()"),
+        )
+    } else if engine_is_one_of_loose(
+        name,
+        ["delayed", "delay", "plus", "then", "later", "afterdelay", "deferred"],
+    ) {
+        let d: String
+        if args.len() > 0 {
+            d = c.engine_source(c.file.arena.operands.get(args)[0])
+        } else {
+            d = "d"
+        }
+        let message = "`std::Stop` has no function `${name}`: a stop that happens a set time after this one does is `after(d)`, counted from when this one happens"
+        let fix: EngineFix = try c->fix_of(c.engine_method_edit(m, "${x}.after(${d})"))
+        if args.len() == 1 {
+            c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+        } else {
+            c->engine_report_fix(
+                m.name.start,
+                "unknown-function",
+                own message,
+                EngineFix{ text: own fix.text, .. },
+            )
+        }
+    } else {
+        return false
+    }
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    return true
 }
 
 // zig: habits/time.zig:isCancelCall
@@ -566,23 +1603,139 @@ pub fn engine_is_timed_out_habit(name: String) bool {
 }
 
 // zig: habits/time.zig:isDeadlineHabit
-pub fn (c: mut Engine)->engine_is_deadline_habit(_: String) bool!BodyError {
-    return c->unported("zig:habits/time.zig:isDeadlineHabit")
+pub fn engine_is_deadline_habit(name: String) bool {
+    return engine_is_one_of_loose(
+        name,
+        [
+            "withdeadline",
+            "withtimeout",
+            "deadline",
+            "timeout",
+            "atmost",
+            "setdeadline",
+            "setreaddeadline",
+            "setwritedeadline",
+            "settimeout",
+            "setreadtimeout",
+            "setwritetimeout",
+            "failafter",
+            "moveonafter",
+        ],
+    )
 }
 
 // zig: habits/time.zig:isUntilHabit
-pub fn (c: mut Engine)->engine_is_until_habit(_: String) bool!BodyError {
-    return c->unported("zig:habits/time.zig:isUntilHabit")
+pub fn engine_is_until_habit(name: String) bool {
+    return engine_is_one_of_loose(
+        name,
+        [
+            "stoppedby",
+            "unless",
+            "withstop",
+            "withcancel",
+            "untilstopped",
+            "stopon",
+            "stopwhen",
+            "cancelon",
+            "cancelledby",
+        ],
+    )
 }
 
 // zig: habits/time.zig:deadlineFix
 pub fn (c: mut Engine)->engine_deadline_fix(
-    _: ast::ExprRef,
-    _: ast::Run<ast::ExprRef>,
-    _: ?String,
-    _: ?String,
+    e: ast::ExprRef,
+    args: ast::Run<ast::ExprRef>,
+    cap: ?String,
+    resource: ?String,
 ) EngineFix!BodyError {
-    return c->unported("zig:habits/time.zig:deadlineFix")
+    var capability: String = cap.clone() ?? "io"
+    var span: ?ast::ExprRef = null
+    var callee: ?usize = null
+    for k in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        let src: String = c.engine_source(a)
+        let kind: ast::ExprKind = c.file.arena.expr(a).kind
+        match kind {
+            ast::ExprKind.Name => {
+                if src.starts_with("io") {
+                    if cap == null {
+                        capability = own src
+                    }
+                    continue
+                }
+            }
+            _ => {}
+        }
+        if span == null {
+            span = a
+        } else if callee == null {
+            match kind {
+                ast::ExprKind.Name => {
+                    if try c->engine_find_fn(src) != null {
+                        callee = k
+                    }
+                }
+                ast::ExprKind.PathCall => {
+                    if kind.value {
+                        callee = k
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    var d = "5s"
+    if span != null {
+        d = c.engine_source(span)
+        match c.file.arena.expr(span).kind {
+            ast::ExprKind.Int => d = "${d}ms"
+            ast::ExprKind.Name => {
+                let i: ?u32 = c.engine_find_local(d)
+                if (
+                    i != null
+                    && !try c.engine_is_std_type(c.rows.locals.rows[usize(i)].type, "std::Duration")
+                ) {
+                    d = "i64(${d}) * 1ms"
+                }
+            }
+            _ => {}
+        }
+    }
+    let within = "${capability}.within(${d})"
+    let several = "; for several calls under one limit, `let io_timed = ${within}` above them, and pass `io_timed`"
+    if cap != null {
+        return EngineFix{
+            text: "pass `${within}` in place of `${capability}` to the call it bounds${several}",
+            ..
+        }
+    }
+    if resource != null {
+        return EngineFix{
+            text: "pass `${within}` in place of `${capability}` to the calls on `${resource}` it bounds${several}",
+            ..
+        }
+    }
+    if callee == null {
+        return EngineFix{
+            text: "pass `${within}` in place of `${capability}` to the call it bounds${several}",
+            ..
+        }
+    }
+    var call = "${c.engine_source(c.file.arena.operands.get(args)[callee])}("
+    for i in (callee + 1)..<args.len() {
+        let src: String = c.engine_source(c.file.arena.operands.get(args)[i])
+        if i > callee + 1 {
+            call->append(", ")
+        }
+        if src == capability {
+            call->append(within)
+        } else {
+            call->append(src)
+        }
+    }
+    call->append(")")
+    return try c->fix_of(EngineEdit.of(c.file.arena.expr(e), own call))
 }
 
 // zig: habits/time.zig:Clock
@@ -612,13 +1765,8 @@ struct EngineSignalNumberedArg2Key {
     index: u32,
 }
 
-// UnitWords
-struct EngineUnitWordsKey {
-    index: u32,
-}
-
 // zig: habits/time.zig:UnixUnit
-enum EngineUnixUnit {
+enum EngineUnixUnit implements std::Equality {
     Seconds,
     Millis,
     Micros,
