@@ -943,10 +943,186 @@ fn (c: mut Engine)->engine_optional_format_fix(
 
 // zig: format.zig:formatCall
 pub fn (c: mut Engine)->engine_format_call(
-    _: ast::ExprRef,
-    _: checked::ExprId,
+    e: ast::ExprRef,
+    receiver: checked::ExprId,
 ) ?EngineMethod!BodyError {
-    return c->unported("zig:format.zig:formatCall")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let object: ast::ExprRef
+    let args: ast::Run<ast::ExprRef>
+    let at: u32
+    let arrow: bool
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            args = call.args
+            at = call.name.start
+            arrow = call.arrow
+        }
+        _ => panic("format outside method call")
+    }
+    let x: String = c.engine_source(object)
+    let t: checked::Type = c.out.expr(receiver).type
+    let usage = "write `${x}.format(mut out)`, where `out` is a `String`"
+    if t == checked::STRING {
+        let arg: ?ast::ExprRef
+        if args.len() == 1 {
+            arg = parser::strip_parens(c.file.arena.operands.get(args)[0], c.file.arena)
+        } else {
+            arg = null
+        }
+        var borrowed: ?ast::ExprRef = null
+        if arg != null {
+            let kind: ast::ExprKind = c.file.arena.expr(arg).kind
+            match kind {
+                ast::ExprKind.BorrowMut => borrowed = kind.value
+                _ => {}
+            }
+        }
+        if c.engine_body(object) != null && borrowed == null {
+            var values = List<ast::ExprRef>.new()
+            values->push(object)
+            values->append(c.file.arena.operands.get(args))
+            let refs: ast::Run<ast::ExprRef> = c.file.arena.operands->add(own values)
+            var types = List<checked::Type>.new()
+            types->push(checked::STRING)
+            let rest: EngineArgsAlone = try c->engine_calls_args_alone(args)
+            types->append(c.out.type_run(rest.types))
+            let run: checked::Run<checked::Type> = c.out->add_types(types)
+            let literal: ?String = c.engine_habits_formats_text(
+                refs,
+                run,
+                EngineStyleKey.Python,
+                "",
+            )
+            try c->engine_report_text(
+                e,
+                at,
+                "a `String` has no function `format` that fills in a format string",
+                literal,
+            )
+            return null
+        }
+        for i in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+            try c->engine_arg_alone(a)
+        }
+        let msg = "a `String` already holds text: append it directly; `.format` writes a value as text"
+        if borrowed != null {
+            let edit: EngineEdit = EngineEdit.of(node, "${c.engine_source(borrowed)}->append(${x})")
+            try c->engine_report_edit(at, "string-format", own msg, own edit)
+        } else {
+            let out: String
+            if arg != null {
+                out = c.engine_source(arg)
+            } else {
+                out = "out"
+            }
+            c->engine_report(
+                at,
+                "string-format",
+                own msg,
+                "write `${out}->append(${x})` on a `String` or byte list",
+            )
+        }
+        return null
+    }
+    if arrow {
+        for i in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+            try c->engine_arg_alone(a)
+        }
+        c->engine_report(
+            at,
+            "extra-arrow",
+            "`format` only reads `${x}`, so it is called with `.`: `->` marks a call that may change the value it is called on",
+            own usage,
+        )
+        return null
+    }
+    if args.len() != 1 {
+        for i in 0..<args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+            try c->engine_arg_alone(a)
+        }
+        let name: String = c.engine_tn(t)
+        c->engine_report(
+            node.start,
+            "argument-count",
+            "`format` takes 1 value besides the `${name}` it is called on, the string it writes into, but is given ${args.len()}",
+            own usage,
+        )
+        return null
+    }
+    let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    if try c->engine_format_mutex(object, t, EngineFormatUseKey.FormatCall) {
+        try c->engine_arg_alone(arg)
+        return null
+    }
+    var types = SignatureTypes{ .. }
+    types.params->push(ParamType{ name: "x", type: t, writable: false, owned: false, start: 0 })
+    types.params->push(
+        ParamType{ name: "out", type: checked::STRING, writable: true, owned: false, start: 0 },
+    )
+    let sig = EngineSignature.ProjectedFunction{
+        projection: u32(c.rows.function_signatures.len()),
+        type: null,
+    }
+    c.rows.function_signatures->push(
+        Callee{
+            slot: u32.MAX,
+            types: own types,
+            short: "format",
+            on_value: true,
+            access: MemberAccess{ src: c.input.source_ref, public: false, in_test_file: false },
+            ..
+        },
+    )
+    let mark: usize = c.rows.borrowed_log.len()
+    let given: checked::Run<EngineGiven> = try c->engine_given_of(e, sig, true, false, args)
+    if try c->engine_given_twice(e, sig, given) {
+        try c->engine_arg_alone(arg)
+        return null
+    }
+    let p = EngineCallParam{
+        declared: EngineGivenParam{ sig: sig, index: 1 },
+        type: checked::STRING,
+    }
+    let result: EngineBorrowed = try c->engine_borrow_arg(e, sig, arg, p, "`out`", null)
+    let borrow: EngineBorrowResult
+    match result {
+        EngineBorrowed.Borrow => borrow = result.result
+        _ => return null
+    }
+    if try c->engine_borrowed_narrowed(e, null, args, borrow.borrowing, EngineNarrowedBy.Call) {
+        return null
+    }
+    try c->engine_end_borrowed(borrow.borrowing)
+    try c->engine_borrowed_change(borrow.borrowing)
+    var first: EngineGiven = c.rows.given.rows[usize(given.start)]
+    first.type = t
+    c.rows.given->put(given.start, first)
+    var second: EngineGiven = c.rows.given.rows[usize(given.start + 1)]
+    second.type = c.out.expr(borrow.value).type
+    c.rows.given->put(given.start + 1, second)
+    if try c->engine_given_twice(e, sig, given) {
+        return null
+    }
+    for i in given.start..<given.end() {
+        let g: EngineGiven = c.rows.given.rows[usize(i)]
+        let ty: ?checked::Type = g.type
+        if ty == null {
+            panic("missing format operand type")
+        }
+        if g.held == EngineHold.Write || (g.held == EngineHold.Read && !c.engine_primitive(ty)) {
+            if try c->engine_later_use(e, g, mark, EngineReaderKey.Call) {
+                return null
+            }
+        }
+    }
+    c->engine_formatted(t)
+    let kind = checked::ExprKind.Format{ value: receiver, out: borrow.value, loc: c.engine_loc(at) }
+    return EngineMethod.Value{ expr: c->engine_new(checked::VOID, kind) }
 }
 
 // FormatUse
