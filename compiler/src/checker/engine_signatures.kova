@@ -1130,82 +1130,85 @@ fn (r: mut In)->frozen_ast_name(row: []u8, src: mut diag::Source) ast::Name!RowE
     return ast::Name{ start: n.start, spelling: src->synthesize_spelling(n.text) }
 }
 
+struct EngineDispatchSlot {
+    sig: u32,
+    format: bool,
+}
+
 // zig: tables.zig:Iface.functions
-pub fn (c: mut Engine)->engine_count_interface_methods(iface: u32) usize!BodyError {
+fn engine_count_interface_methods(slots: []EngineDispatchSlot) usize {
+    var n: usize = 0
+    for slot in slots {
+        if !slot.format {
+            n += 1
+        }
+    }
+    return n
+}
+
+// storage: Iface.slots is the owner's dispatch run, including automatic format.
+fn (c: mut Engine)->engine_dispatch_slots(iface: u32) List<EngineDispatchSlot>!BodyError {
     if c.input.types->demand(iface) == null {
         return BodyError.PrefixDamage
     }
     let info: TypeRow = c.input.types.row(iface)
-    if info.src.in_std() && info.name == "std::Format" {
-        // The every-type interface's own slot is itself automatic.
-        return 0
-    }
     if iface < c.input.types.frozen_len() {
         let p: ?Prefix = c.input.types.installed()
-        if p == null {
+        if p == null || info.iface == null {
             return BodyError.PrefixDamage
         }
-        let format: ?u32!RowError = c.input.types.std_decl("std::Format")
-        if format.error != null {
+        let slots: List<EngineDispatchSlot>!RowError = p.installed_dispatch_slots(iface)
+        if slots.error != null {
             return BodyError.PrefixDamage
         }
-        let n: usize!RowError = p.engine_installed_interface_methods(iface, format)
-        if n.error != null {
-            return BodyError.PrefixDamage
-        }
-        return n
+        return slots
     }
-    var count: usize = 0
+    var slots = List<EngineDispatchSlot>.new()
+    let every: bool = info.name == "std::Format" && c.engine_source_in_std(info.src)
     for decl in c.input.sigs {
         if decl.callee.owner == iface && decl.callee.kind == SignatureKind.Dispatch {
-            // index_signatures copies the source position of collected slots;
-            // only the compiler's implicit format has no declaring unit.
-            if decl.callee.short != "format" || decl.line != 0 || decl.name_start != 0 {
-                count += 1
-            }
+            // Package signatures use an absent declaring position for implicit format.
+            let automatic: bool = (
+                every || (decl.callee.short == "format" && decl.line == 0 && decl.name_start == 0)
+            )
+            slots->push(EngineDispatchSlot{ sig: decl.callee.slot, format: automatic })
         }
     }
-    return count
+    return slots
 }
 
-fn (p: Prefix).engine_installed_interface_methods(iface: u32, format: ?u32) usize!RowError {
-    // Inherited signatures retain the source and name position of the
-    // original slot even when their owner is rebound to this interface.
-    var format_slot: ?SignatureRow = null
-    var named_format: ?SignatureRow = null
-    var count: usize = 0
+// Rebound installed slots keep the declaring source position. It identifies
+// std::Format's slot even when an interface writes a method of the same name.
+// storage: Installed Iface.slots, including the declaring identity of format.
+fn (p: Prefix).installed_dispatch_slots(iface: u32) List<EngineDispatchSlot>!RowError {
+    var slots = List<EngineDispatchSlot>.new()
+    var automatic: ?SignatureRow = null
+    var format: ?SignatureRow = null
+    var at: usize = 0
     for j in 0..<try p.count(std_assets::PrefixSection.Signatures) {
-        let id = u32(j)
-        let bytes: []u8 = try p.signature_bytes(id)
-        var reader = In{ form: RefForm.Image, .. }
-        let owner: ?u32 = try reader->template_owner_word(bytes)
-        if owner == null || (owner != iface && owner != format) {
-            continue
-        }
-        let decl: SignatureRow = try p.signature_row(id)
+        let decl: SignatureRow = try p.signature_row(u32(j))
         if decl.callee.kind != SignatureKind.Dispatch {
             continue
         }
-        if decl.callee.short == "format" {
-            if owner == format {
-                format_slot = own decl
-            } else {
-                named_format = own decl
+        if decl.callee.owner == iface {
+            slots->push(
+                EngineDispatchSlot{ sig: u32(j), format: decl.name == "std::Format.format" },
+            )
+            if decl.callee.short == "format" && decl.name != "std::Format.format" {
+                at = slots.len() - 1
+                format = own decl
             }
-        } else if owner == iface {
-            count += 1
+        } else if decl.name == "std::Format.format" {
+            automatic = own decl
         }
     }
-    if named_format != null {
-        if (
-            format_slot == null
-            || named_format.callee.access.src != format_slot.callee.access.src
-            || named_format.name_start != format_slot.name_start
-        ) {
-            count += 1
-        }
+    if format != null && automatic != null {
+        slots[at].format = (
+            format.callee.access.src == automatic.callee.access.src
+            && format.name_start == automatic.name_start
+        )
     }
-    return count
+    return slots
 }
 
 // zig: checked.zig:Call.formal
