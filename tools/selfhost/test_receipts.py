@@ -49,6 +49,23 @@ class ReceiptBuildOnly(unittest.TestCase):
 
 
 class ReceiptHosts(unittest.TestCase):
+    def test_separate_builder_does_not_replace_the_recorder(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        declaration = root / 'tests/scoped/receipt.toml'
+        declaration.parent.mkdir(parents=True)
+        declaration.write_text('generate = ["{bin}/kova"]\nargv = ["{bin}/kova"]\n[record]\none = { source = "a.kova" }\n')
+        recorder, builder, completed = root / 'reference/kova', root / 'candidate/kova', root / 'completed'
+        argv = ['receipts.py', str(recorder), str(root), str(root / 'out'), str(root / 'scratch'),
+                '--builder', str(builder), '--completed', str(completed)]
+        with patch.object(sys, 'argv', argv), patch.object(receipts, 'run', return_value='') as run:
+            receipts.main()
+        calls = {label: args for args, label in (call.args for call in run.call_args_list)}
+        self.assertEqual(calls['building scoped'][0], builder)
+        self.assertEqual(calls['scoped inputs'], [str(recorder)])
+        self.assertEqual(calls['scoped receipt'][-1], str(recorder))
+        self.assertIn(recorder, next(args for label, args in calls.items() if label.startswith('recording ')))
+        self.assertEqual(completed.read_text(), 'scoped\n')
+
     def test_explicit_selection_builds_only_on_the_declared_host(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         declaration = root / 'tests/scoped/receipt.toml'

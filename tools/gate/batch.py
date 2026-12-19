@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 
 sys.dont_write_bytecode = True
 from chunks import compiler, CASE_JOBS, case_paths, CLASSES, CaseLanes, Lane, case_rows, check_rows, class_counts, diagnostic_only, select
@@ -917,7 +918,7 @@ def plan(cfg, support):
     if cfg.get('compiler'):
         rows['kova-check'] = (True, '`kova check` of every selected case on the candidate')
     if cfg.get('compiler') == 'development':
-        rows['compiler-package'] = (True, 'development bootstrap: build compiler/, check the formatter, command ratchet and check inventories')
+        rows['compiler-package'] = (True, 'development bootstrap: build and test compiler/, verify the formatter, command ratchet, check inventories and receipts')
     if only := cfg.get('only'):
         needed = prerequisites(only, full=full)
         if only == target_cases().IN_PLACE_LANE:  # a target's machine: its lane, and what every machine runs
@@ -1594,7 +1595,7 @@ def compiler_package(g, candidate):
     source, package = g.root / 'compiler', g.tmp / 'compiler'
     reference = Path(g.env['KOVA_SELFHOST_RUNTIME_BIN']) / 'kova'
     g.compiler_roles[reference] = 'zig-reference'
-    _, env = routing().package_environment(g.root, reference.parent.parent)
+    compiler_env, env = routing().package_environment(g.root, reference.parent.parent)
     routing().mirror(source, package)
     products = {}
 
@@ -1640,8 +1641,32 @@ def compiler_package(g, candidate):
     errors = package_commands(g, lane, reference, rebuilt)
     if errors:
         return fail('commands', errors)
-    g.finish(lane)
-    return True
+
+    catalog = g.run(lane, 'list', [candidate, 'test', '--list', package], env=env, suite_cap=True)
+    if errors := catalog.errors():
+        return fail('list', errors)
+    tests = g.run(lane, 'tests', [candidate, 'test', '--no-cache', package], env=env, suite_cap=True, cpus=4)
+    failures = tests.errors() or verdicts.package_tests(out / 'list.log', out / 'tests.log')
+    failures += routing().rewritten(source, package)
+    if failures:
+        g.alarm(lane, 'tests', failures)
+
+    # Keep the reference's recordings and verifier policy, but compile the drivers with the candidate.
+    host = target_cases().host_target()
+    selected = [p.parent.name for p in source.glob('tests/*/receipt.toml')
+                if tomllib.loads(p.read_text()).get('host', host) == host]
+    completed = out / 'completed.txt'
+    step = g.run(lane, 'receipts', [sys.executable, '-B', g.root / 'tools/selfhost/receipts.py', reference, package,
+                                    g.tmp / 'drivers', g.tmp / 'fixtures', '--builder', candidate,
+                                    '--completed', completed, '--fit-memory'], env=dict(compiler_env, KOVA_SLICE_TRACE_LINES='0'),
+                 suite_cap=True, evidence=(completed,), cpus=4)
+    errors = step.errors() or verdicts.completed('receipt drivers', selected,
+                                                completed.read_text().splitlines() if completed.is_file() else [])
+    errors += routing().rewritten(source, package)
+    if errors:
+        g.alarm(lane, 'receipts', errors)
+    g.finish(lane, failures + errors)
+    return not (failures or errors)
 
 
 def package_commands(g, lane, reference, rebuilt):

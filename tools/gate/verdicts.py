@@ -7,6 +7,35 @@ import re
 import subprocess
 
 
+def completed(label, expected, actual):
+    want, got = Counter(expected), Counter(actual)
+    if not want:
+        return [f'no {label} selected']
+    if want != got:
+        return [f'{label}: missing {list((want - got).elements())[:5]}, extra {list((got - want).elements())[:5]}']
+    return []
+
+
+def package_tests(catalog, report):
+    # The first line of each command log is its invocation.
+    selected = []
+    rows = catalog.read_text().splitlines()[1:]
+    # The log combines the catalog on stdout and the package banner on stderr.
+    if rows and rows[0].startswith('package kova_selfhost at '):
+        rows.pop(0)
+    for row in rows:
+        path, sep, name = row.partition(': ')
+        if not sep or not path.endswith('.test.kova'):
+            return [f'invalid test listing: {row}']
+        selected.append(f'pass  {path} "{name}"')
+    lines = report.read_text().splitlines()[1:]
+    errors = completed('package tests', selected, [s for s in lines if s.startswith(('pass  ', 'cached  ', 'FAIL  '))])
+    n = len(selected)
+    if error := require(lines, f"{n} test{'' if n == 1 else 's'}: {n} passed, 0 failed"):
+        errors.append(error)
+    return errors
+
+
 def compiler_digest(path):
     with path.open('rb') as binary:
         return hashlib.file_digest(binary, 'sha256').hexdigest()

@@ -4,7 +4,8 @@
   receipts.py KOVA PACKAGE OUT SCRATCH [--driver NAME ...] [--build-only]
 
 KOVA is an installed compiler (`bin/kova`) built from this
-tree's Zig sources; PACKAGE is a copy of compiler/; drivers build into OUT and recordings go under SCRATCH. CC and
+tree's Zig sources. --builder changes only the compiler building the drivers, never the recorder.
+PACKAGE is a copy of compiler/; drivers build into OUT and recordings go under SCRATCH. CC and
 CPATH name the C reader and kstash archives and headers, as for building compiler/. For a Debug compiler
 or one built with -Dverify-lowered, set KOVA_SLICE_TRACE_LINES=1 so the native pipeline checks trace lines
 under the same policy as KOVA. The fast check sets this for its chosen install.
@@ -144,6 +145,8 @@ def main():
     parser.add_argument('package', type=Path)
     parser.add_argument('out', type=Path)
     parser.add_argument('scratch', type=Path)
+    parser.add_argument('--builder', type=Path, help='build drivers with this compiler instead of KOVA')
+    parser.add_argument('--completed', type=Path, help='write one name per successful driver execution')
     parser.add_argument('--driver', action='append', help='select this receipt driver (repeatable)')
     parser.add_argument('--fit-memory', action='store_true', help='reduce concurrency when memory is scarce')
     parser.add_argument('--build-only', action='store_true', help='build drivers without recording or comparing fixtures')
@@ -174,7 +177,7 @@ def main():
     def build(driver):
         # The driver executable is only run, never compared: its link may use the tool linker.
         # Recordings and receipts keep the caller's environment.
-        run([kova, 'build', f'--out-dir={args.out / driver.name}', driver.names['dir']], f'building {driver.name}',
+        run([args.builder or kova, 'build', f'--out-dir={args.out / driver.name}', driver.names['dir']], f'building {driver.name}',
             env=tool_linker_env())
 
     def record(key, into):
@@ -204,10 +207,14 @@ def main():
 
     if args.build_only:
         return
+    completed = []
     for driver in drivers:
         stack = driver.spec.get('stack_kib')
         print(run([args.out / driver.name / driver.name, *driver.argv()], f'{driver.name} receipt',
                   stack=stack and stack * 1024), end='')
+        completed.append(driver.name)
+    if args.completed:
+        args.completed.write_text(''.join(f'{name}\n' for name in completed))
 
 
 if __name__ == '__main__':

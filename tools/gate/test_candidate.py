@@ -171,6 +171,23 @@ class CompilerPackage(unittest.TestCase):
         candidate.write_text('''#!/bin/sh
 set -eu
 if [ "$1" = --version ]; then echo compiler; exit; fi
+if [ "$1" = test ]; then
+    if [ "$2" = --list ]; then
+        echo "package kova_selfhost at $3" >&2
+        echo 'src/a.test.kova: first'
+        echo 'src/a.test.kova: second'
+        exit 0
+    fi
+    [ "$2" = --no-cache ]
+    echo 'pass  src/a.test.kova "first"'
+    case "$FAULT" in
+        duplicate) echo 'pass  src/a.test.kova "first"' ;;
+        cached) echo 'cached  src/a.test.kova "second"' ;;
+        *) echo 'pass  src/a.test.kova "second"' ;;
+    esac
+    if [ "$FAULT" != truncated ]; then echo '2 tests: 2 passed, 0 failed'; fi
+    exit 0
+fi
 [ "$1" = build ] && [ "$2" = --no-cache ]
 out=${3#--out-dir=}
 case "$out" in
@@ -225,12 +242,34 @@ if fault == 'crash':
         oracle.write_text('import os\nif os.environ["FAULT"] != "silent":\n'
                           '    print("front-end: 13 compared, 0 different, 0 unmatched, 2 skipped")\n'
                           'if os.environ["FAULT"] == "conflict": print("front-end: 1 different")\n')
+        for name, spec in [('one', ''), ('two', ''), ('elsewhere', 'host = "other"')]:
+            declaration = root / 'compiler/tests' / name / 'receipt.toml'
+            declaration.parent.mkdir(parents=True)
+            declaration.write_text(spec)
+        oracle.with_name('receipts.py').write_text(r'''
+import os, sys
+from pathlib import Path
+assert sys.argv[1] == os.environ['KOVA_SELFHOST_RUNTIME_BIN'] + '/kova'
+assert sys.argv[sys.argv.index('--builder') + 1].endswith('/candidate/bin/kova')
+assert os.environ['KOVA_SLICE_TRACE_LINES'] == '0'
+fault = os.environ['FAULT']
+if fault != 'no-report':
+    Path(sys.argv[sys.argv.index('--completed') + 1]).write_text('one\none\n' if fault == 'repeat' else 'one\ntwo\n')
+''')
         with patch.object(batch.target_cases(), 'DELEGATED', []), redirect_stdout(io.StringIO()):
             ok = batch.compiler_package(g, candidate)
         self.assertEqual(source.read_text(), 'original')
         self.assertEqual(ok, not fault)
         g.verify_compilers()
         return g
+
+    def test_missing_or_substituted_results_fail_even_with_zero_exit(self):
+        for fault, message in [('duplicate', 'second'), ('cached', 'cached'), ('truncated', 'expected one verdict'),
+                               ('repeat', 'two'), ('no-report', 'receipt drivers')]:
+            with self.subTest(fault=fault):
+                state, errors = self.exercise(fault).verdicts['compiler-package']
+                self.assertEqual(state, 'FAIL')
+                self.assertIn(message, ' '.join(errors))
 
     def test_bad_build_or_missing_smoke_receipt_fails_the_lane(self):
         for fault, message in [('missing', 'invalid product'), ('empty', 'invalid product'),
@@ -256,6 +295,8 @@ if fault == 'crash':
         self.assertIn('command ratchet: 777 keys, 0 failures', report)
         self.assertIn('check inventory: 1 cases, 0 skipped, 2 actions', report)
         self.assertIn('runner: cases sha256=', report)
+        self.assertIn('2 tests: 2 passed, 0 failed', (products / 'tests.log').read_text())
+        self.assertEqual((products / 'completed.txt').read_text().splitlines(), ['one', 'two'])
         sums = (products / 'SHA256SUMS').read_text().splitlines()
         self.assertEqual([line.split()[1] for line in sums], ['build/kova', 'build/kova_format', 'rebuild/kova_format'])
         for line in sums:
