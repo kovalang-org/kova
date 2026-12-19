@@ -158,3 +158,161 @@ test "scaling a duration never moves a nonliteral factor past the span" {
     )
     testing::expect(c.diags.items[1].edit[0].text == "k.scaled(f64(d))")
 }
+
+test "folded null tests join every covered use and restore separate edits on rollback" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "x\n(x == null)\nx != null")
+    var stmts = List<ast::Stmt>.new()
+    for start in [u32(3), u32(14)] {
+        var x: ast::ExprRef = c.file.arena->add_expr(
+            ast::Expr{
+                start: start,
+                end: start + 1,
+                kind: ast::ExprKind.Name{ text: diag::Spelling.span(start, start + 1) },
+            },
+        )
+        for _ in 0..<1500 {
+            x = c.file.arena->add_expr(
+                ast::Expr{ start: start, end: start + 1, kind: ast::ExprKind.Paren{ value: x } },
+            )
+        }
+        stmts->push(ast::Stmt.Expr{ value: x })
+    }
+    let body: ast::Stmts = c.file.arena->add_stmts(own stmts)
+    c.ctx.statement.body = body
+    c.file.decls->push(
+        ast::Decl.Func{
+            value: ast::Fn{
+                start: 0,
+                name: ast::Name.span(0, 1),
+                params: List<ast::Param>.new(),
+                ret: null,
+                body: body,
+                end: 23,
+                ..
+            },
+        },
+    )
+    c.input.fixed_by = "Reader"
+    c.input.params->push(checked::BOOL)
+    try c->engine_append_local(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: diag::Spelling.span(0, 1),
+            type: checked::BOOL,
+            start: 0,
+            line: 1,
+            param: ParamMode.Borrow,
+            ..
+        },
+    )
+    try c->engine_report_edit(
+        14,
+        "never-null",
+        "later",
+        EngineEdit{ start: 14, end: 23, text: "true", .. },
+    )
+    try c->engine_complete_never_null_fixes(0)
+    testing::expect(c.diags.items[0].edit.len() == 1)
+    try c->engine_report_edit(
+        3,
+        "never-null",
+        "inner",
+        EngineEdit{ start: 3, end: 12, text: "false", .. },
+    )
+    try c->engine_report_edit(
+        2,
+        "never-null",
+        "outer",
+        EngineEdit{ start: 2, end: 13, text: "false", .. },
+    )
+    c.input.view = 0
+    try c->engine_complete_never_null_fixes(0)
+    testing::expect(c.diags.items[1].edit.len() == 1)
+    c.input.view = null
+    let before: EngineSnapshot = c->snapshot()
+    try c->engine_complete_never_null_fixes(0)
+    for d in c.diags.items {
+        testing::expect(
+            d.fix
+            == "write `false` in place of `(x == null)` at 2:1, write `true` in place of the null test at 3:1, and rename `x` to `_`",
+        )
+        testing::expect(diag::apply_edit(c.src.text, d.edit) == "_\nfalse\ntrue")
+    }
+    try c->rollback(before)
+    testing::expect(c.diags.items[1].edit.len() == 1 && c.diags.items[1].edit[0].start == 3)
+    let child: EngineStatement = c->engine_anon_statement(
+        ast::Stmts{ .. },
+        EngineSignature.Function{ type: checked::ERR },
+        0,
+    )
+    c.ctx.statement = child
+    c.ctx.anon = true
+    c.input.fixed_by = null
+    var gone = EngineFix{ text: "remove both tests", .. }
+    gone.edit->push(diag::Piece{ start: 2, end: 23, text: "", .. })
+    let rename: EngineFix = try c.engine_rename_gone(own gone)
+    testing::expect(rename.text == "remove both tests, and rename `x` to `_`")
+}
+
+test "null conversion preserves the default's type only where context needs it" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "null ?? 1")
+    let left: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 4, kind: ast::ExprKind.Null },
+    )
+    let right: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 8,
+            end: 9,
+            kind: ast::ExprKind.Int{ magnitude: 1, negative: false, c: null },
+        },
+    )
+    c.ctx.statement.defaulted = c.file.arena->add_expr(
+        ast::Expr{
+            start: 0,
+            end: 9,
+            kind: ast::ExprKind.Binary{
+                op: ast::BinOp.Default,
+                op_start: 5,
+                lhs: left,
+                rhs: right,
+                catch: false,
+            },
+        },
+    )
+    let explicit: EngineEdit = try c->engine_null_fix(left, "u8")
+    testing::expect(explicit.start == 0 && explicit.end == 9 && explicit.text == "u8(1)")
+    c.ctx.statement.typed = true
+    let implicit: EngineEdit = try c->engine_null_fix(left, "u8")
+    testing::expect(implicit.text == "1")
+    c.ctx.statement.defaulted = null
+    c.ctx.statement.untyped_let = EngineUntyped{
+        value: left,
+        decl: c.out->intern("let x"),
+        span: checked::Span{ start: 0, end: 4 },
+    }
+    let optional: EngineEdit = try c->engine_null_fix(left, "u8")
+    testing::expect(optional.text == "let x: ?u8 = null")
+}
+
+test "narrowing offers wrap only for integer conversions" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "u8(x)")
+    let x: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 3, end: 4, kind: ast::ExprKind.Name{ text: diag::Spelling.span(3, 4) } },
+    )
+    let name: ast::Name = ast::Name.span(0, 2)
+    c->engine_check_cast_range(name, checked::TYPE_U8, x, checked::TYPE_U8)
+    testing::expect(c.diags.items.len() == 0)
+    c->engine_check_cast_range(name, checked::TYPE_U8, x, checked::TYPE_U32)
+    c->engine_check_cast_range(name, checked::TYPE_U8, x, checked::TYPE_F64)
+    testing::expect((c.diags.items[0].fix.clone() ?? "").starts_with("write `u8.wrap(x)`"))
+    testing::expect((c.diags.items[1].fix.clone() ?? "").starts_with("write `u8.checked(x)`"))
+    let words: EngineFix = try c->engine_text_fix(x, checked::BOOL, "x", true)
+    testing::expect(
+        words.edit.len() == 0 && words.text == "compare the text, as in `x == \"true\"`",
+    )
+    let edit: EngineFix = try c->engine_text_fix(x, checked::TYPE_U8, "x", true)
+    testing::expect(edit.edit[0].text == "u8.parse(x)")
+}
