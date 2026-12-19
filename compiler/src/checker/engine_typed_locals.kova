@@ -8,65 +8,191 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
 
+// zig: typed_locals.zig:Typed.Entry
+pub struct TypedEntry {
+    pub file: usize,
+    pub start: u32,
+    pub mutable: bool,
+    pub insertion: diag::Piece,
+    pub bytes: ?diag::Piece = null,
+    pub imports: List<String> = List<String>.new(),
+    pub last_import: ?u32,
+    pub kept: bool = true,
+}
+
+struct TypedKey implements std::Equality, std::Hash {
+    file: usize,
+    start: u32,
+}
+
+pub struct Typed {
+    pub rechecked: bool = false,
+    pub entries: List<TypedEntry> = List<TypedEntry>.new(),
+    at: Map<TypedKey, usize> = Map<TypedKey, usize>.new(),
+}
+
+// The two bodies of #also_mut share one source. Publish the first entry
+// only, and write neither type if the second body gives a different one.
+fn (t: mut Typed)->publish_entries(body: mut List<TypedEntry>) {
+    body->reverse()
+    for let e = body->pop() {
+        let key = TypedKey{ file: e.file, start: e.start }
+        let i: ?usize = t.at.get(key)
+        if i != null {
+            if t.entries[i].insertion.text != e.insertion.text {
+                t.entries[i].kept = false
+            }
+            continue
+        }
+        t.at->put(key, t.entries.len())
+        t.entries->push(own e)
+    }
+}
+
+pub fn Typed.new() Typed {
+    return Typed{ .. }
+}
+
+pub fn (t: Typed).empty() bool {
+    return t.entries.len() == 0
+}
+
 // zig: typed_locals.zig:Typed.diagnostics
-pub fn (c: mut Engine)->engine_typed_diagnostics(
-    _: EngineTypedLocals,
-    _: mut diag::DiagnosticList,
-) !BodyError {
-    return c->unported("zig:typed_locals.zig:Typed.diagnostics")
+pub fn (t: Typed).diagnostics(sources: []diag::Source, reports: mut diag::DiagnosticList) {
+    t.typed_report(sources, mut reports, null, [])
 }
 
 // zig: typed_locals.zig:Typed.editedDiagnostics
-pub fn (c: mut Engine)->engine_typed_edited_diagnostics(
-    _: EngineTypedLocals,
-    _: mut diag::DiagnosticList,
-    _: String,
-    _: []diag::Piece,
-) !BodyError {
-    return c->unported("zig:typed_locals.zig:Typed.editedDiagnostics")
-}
-
-// zig: typed_locals.zig:Typed.report
-pub fn (c: mut Engine)->engine_typed_report(
-    _: EngineTypedLocals,
-    _: mut diag::DiagnosticList,
-    _: ?EngineTypedReport,
-) !BodyError {
-    return c->unported("zig:typed_locals.zig:Typed.report")
-}
-
-// zig: typed_locals.zig:Typed.edits
-pub fn (c: mut Engine)->engine_typed_edits(_: EngineTypedLocals) List<EngineFileEdit>!BodyError {
-    return c->unported("zig:typed_locals.zig:Typed.edits")
-}
-
-// zig: typed_locals.zig:Typed.kept
-pub fn (c: mut Engine)->engine_typed_kept(
-    _: EngineTypedLocals,
-    _: EngineTypedEntry,
-    _: usize,
-) bool!BodyError {
-    return c->unported("zig:typed_locals.zig:Typed.kept")
-}
-
-// zig: typed_locals.zig:Typed.insertion
-pub fn (c: mut Engine)->engine_typed_insertion(_: EngineTypedEntry) diag::Piece!BodyError {
-    return c->unported("zig:typed_locals.zig:Typed.insertion")
+pub fn (t: Typed).edited_diagnostics(
+    sources: []diag::Source,
+    reports: mut diag::DiagnosticList,
+    name: String,
+    edit: []diag::Piece,
+) {
+    t.typed_report(sources, mut reports, name, edit)
 }
 
 // zig: typed_locals.zig:declares
-pub fn (c: mut Engine)->engine_declares(_: u32, _: []diag::Piece) bool!BodyError {
-    return c->unported("zig:typed_locals.zig:declares")
+fn edit_declares(at: u32, edit: []diag::Piece) bool {
+    var sorted: List<diag::Piece> = edit.clone()
+    sorted->sort_by(piece_before)
+    var shift: i64 = 0
+    for p in sorted {
+        let begin: i64 = i64(p.start) + shift
+        if i64(at) >= begin && i64(at) < begin + i64(p.text.len()) {
+            return true
+        }
+        shift += i64(p.text.len()) - i64(p.end - p.start)
+    }
+    return false
 }
 
 // zig: typed_locals.zig:declares.before
-pub fn (c: mut Engine)->engine_declares_before(_: diag::Piece, _: diag::Piece) bool!BodyError {
-    return c->unported("zig:typed_locals.zig:declares.before")
+fn piece_before(a: diag::Piece, b: diag::Piece) bool {
+    return a.start < b.start
 }
 
 // zig: typed_locals.zig:importLines
-pub fn (c: mut Engine)->engine_import_lines(_: []String) String!BodyError {
-    return c->unported("zig:typed_locals.zig:importLines")
+fn import_lines(paths: []String) String {
+    var out = ""
+    for path in paths {
+        if out != "" {
+            out->append("\n")
+        }
+        out->append("import ${path}")
+    }
+    return out
+}
+
+// zig: typed_locals.zig:Typed.report
+fn (t: Typed).typed_report(
+    sources: []diag::Source,
+    reports: mut diag::DiagnosticList,
+    file: ?String,
+    edit: []diag::Piece,
+) {
+    for e in t.entries {
+        if !e.kept {
+            continue
+        }
+        let src: diag::Source = sources[e.file]
+        if file != null && (file != src.name || !edit_declares(e.start, edit)) {
+            continue
+        }
+        var pieces = List<diag::Piece>.new()
+        pieces->push(e.insertion.clone())
+        let value: String
+        let bytes: ?diag::Piece = e.bytes
+        if bytes != null {
+            pieces->push(bytes.clone())
+            value = " = ${bytes.text}"
+        } else {
+            value = ""
+        }
+        let advice: String
+        if e.imports.len() != 0 {
+            pieces->push(src.import_piece(e.last_import, import_lines(e.imports)))
+            advice = engine_import_advice(e.imports)
+        } else {
+            advice = ""
+        }
+        let keyword: String
+        if e.mutable {
+            keyword = "var"
+        } else {
+            keyword = "let"
+        }
+        let name: String = src.text[usize(e.start)..<usize(e.insertion.start)]
+        let ty: String = e.insertion.text[2..]
+        reports->add_edit(
+            src,
+            e.start,
+            "untyped-local",
+            "`${name}` is declared without its type, `${ty}`, which its value doesn't start with: a `${keyword}` shows its type after its name unless its value names it first, as `User.new(…)` does",
+            "write `${keyword} ${name}: ${ty}${value}`${advice}; a build without `--release` writes it itself",
+            own pieces,
+        )
+    }
+}
+
+pub struct TypedFile {
+    pub file: usize,
+    pub pieces: List<diag::Piece> = List<diag::Piece>.new(),
+    imports: List<String> = List<String>.new(),
+    last_import: ?u32,
+}
+
+// zig: typed_locals.zig:Typed.edits
+pub fn (t: Typed).edits(sources: []diag::Source) List<TypedFile> {
+    var files = List<TypedFile>.new()
+    for e in t.entries {
+        if !e.kept {
+            continue
+        }
+        var i: usize = 0
+        for i < files.len() && files[i].file != e.file {
+            i += 1
+        }
+        if i == files.len() {
+            files->push(TypedFile{ file: e.file, last_import: e.last_import, .. })
+        }
+        let f: mut TypedFile = mut files[i]
+        f.pieces->push(e.insertion.clone())
+        if e.bytes != null {
+            f.pieces->push(e.bytes.clone())
+        }
+        for path in e.imports {
+            if !f.imports.contains(path) {
+                f.imports->push(path.clone())
+            }
+        }
+    }
+    for f in mut files {
+        if f.imports.len() != 0 {
+            f.pieces->push(sources[f.file].import_piece(f.last_import, import_lines(f.imports)))
+        }
+    }
+    return files
 }
 
 enum EngineMissing {
@@ -80,7 +206,7 @@ enum EngineMissing {
 
 // zig: typed_locals.zig:record
 pub fn (c: mut Engine)->engine_record(l: ast::Local) !BodyError {
-    if c.src.inferred_types == null || c.ctx.diagnostic_trial {
+    if !c.input.request_types || c.ctx.diagnostic_trial {
         return
     }
     let m: EngineMissing = try c->engine_typed_locals_missing(l, null)
@@ -93,22 +219,18 @@ pub fn (c: mut Engine)->engine_record(l: ast::Local) !BodyError {
         EngineMissing.Type => {
             let end: u32 = l.name.start + u32(l.name.text(c.src).len())
             let text = ": ${m.spelling.text}"
-            for i in 0..<c.rows.inferred.len() {
-                let prior: diag::Piece = c.rows.inferred[i]
-                if prior.start == end && prior.end == end {
-                    if prior.text != text {
-                        return c->unported("zig:typed_locals.zig:Typed.kept")
-                    }
-                    return
-                }
-            }
-            if m.spelling.imports.len() != 0 {
-                return c->unported("zig:typed_locals.zig:Typed.edits")
-            }
-            c.rows.inferred->push(diag::Piece{ start: end, end: end, text: own text, .. })
-            if m.bytes != null {
-                c.rows.inferred->push(own m.bytes)
-            }
+            c.rows.inferred->push(
+                TypedEntry{
+                    file: c.src.source_index,
+                    start: l.name.start,
+                    mutable: l.mutable,
+                    insertion: diag::Piece{ start: end, end: end, text: own text, .. },
+                    bytes: own m.bytes,
+                    imports: own m.spelling.imports,
+                    last_import: c.input.scope.last_import,
+                    ..
+                },
+            )
         }
     }
 }
@@ -154,7 +276,7 @@ pub fn (c: mut Engine)->engine_typed_locals_missing(
         ast::ExprKind.BorrowMut => {
             let binding: ?EngineBinding = local.binding
             if binding == null || bound == null {
-                return c->unported("zig:typed_locals.zig:placeSpelling")
+                panic("a writable local has a binding and a bound value")
             }
             let place: ?EngineSpelling = try c->engine_place_spelling(
                 ty,
@@ -515,21 +637,14 @@ fn engine_import_advice(imports: []String) String {
 
 // zig: type_job.zig:Overlay.any
 fn (c: mut Engine)->engine_type_spellings_any() bool!BodyError {
-    if c.has_body_type_spellings() {
+    if c.has_body_type_spellings() || c.input.types.type_spellings.len() != 0 {
         return true
     }
     try c->load_builtin_indexes()
     if c.builtin_indexes == null {
         panic("missing builtin indexes")
     }
-    if c.builtin_indexes.type_spellings.len() != 0 {
-        return true
-    }
-    // Declaration resolution does not yet publish package spelling sites.
-    if c.input.alias_targets.len() != 0 {
-        return c->unported("zig:written_types.zig:resolveWritten")
-    }
-    return false
+    return c.builtin_indexes.type_spellings.len() != 0
 }
 
 // zig: typed_locals.zig:spelling
@@ -1338,29 +1453,6 @@ pub fn (c: mut Engine)->engine_typed_locals_binding_type(
     return try c->engine_spelling(ty, expr, at, null)
 }
 
-// File indices name the package source and its corresponding scope.
-struct EngineTypedLocals {
-    entries: List<EngineTypedEntry> = List<EngineTypedEntry>.new(),
-    // File in the high word, name offset in the low word; null on disagreement.
-    at: Map<u64, ?u32> = Map<u64, ?u32>.new(),
-    left: u32 = 0,
-}
-
-struct EngineTypedEntry {
-    file: u32,
-    keyword: String,
-    name: ast::Name,
-    type: String,
-    text: String,
-    bytes: ?diag::Piece = null,
-    imports: List<String>,
-}
-
-struct EngineFileEdit {
-    file: u32,
-    pieces: List<diag::Piece>,
-}
-
 // RepairSource
 struct EngineRepairSourceKey {
     index: u32,
@@ -1381,12 +1473,6 @@ struct EngineSiteKey {
     name_end: usize,
     text: String,
     file_name_end: ?u32 = null,
-}
-
-// struct { name: []const u8, edit: []const diag.Piece }
-struct EngineTypedReport {
-    name: String,
-    edit: List<diag::Piece>,
 }
 
 // Typing

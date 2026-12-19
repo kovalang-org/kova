@@ -28,6 +28,16 @@ pub fn (c: mut Engine)->resolve_local_type(
     return try c->engine_resolve_local_text(text.clone(), written.start, options)
 }
 
+// The type reader borrows these four fields itself; the active body
+// supplies the rest of the state when it asks for a constant length.
+fn (c: mut Engine)->swap_length_body(other: mut Engine) {
+    mem::swap(mut c, mut other)
+    mem::swap(mut c.src, mut other.src)
+    mem::swap(mut c.input.types, mut other.input.types)
+    mem::swap(mut c.diags, mut other.diags)
+    mem::swap(mut c.local_names, mut other.local_names)
+}
+
 fn (c: mut Engine)->engine_resolve_local_text(
     text: own String,
     start: u32,
@@ -39,14 +49,36 @@ fn (c: mut Engine)->engine_resolve_local_text(
     if reader_gap(text) != null {
         return c->unported("zig:written_types.zig:selfType")
     }
-    if c.local_names == null {
-        c.local_names = c.input.body_names(c.src)
-    }
     let reader = WrittenType{ text: own text, start: start, at: TypeAt.Local, file: 0 }
     let first: usize = c.diags.items.len()
     let lines: usize = engine_lines(c.diags)
     let scope: List<Scoped> = c.input.type_scope()
-    var written = Written{ .. }
+    var written = Written{ local: true, .. }
+    // Lend the current body to the length callback. The reader itself
+    // holds the type store and diagnostics between calls.
+    if reader.text.contains("[") {
+        written.body->push(
+            Engine{
+                src: diag::Source.empty(),
+                file: ast::File{
+                    imports: List<ast::Import>.new(),
+                    decls: List<ast::Decl>.new(),
+                    ..
+                },
+                decl: 0,
+                input: BodyInput.new(TypeStore.new(null)),
+                out: checked::Bodies.new(),
+                diags: diag::DiagnosticList{ .. },
+                warnings: diag::DiagnosticList{ .. },
+                seal: SealWork.new(),
+                ..
+            },
+        )
+        c->swap_length_body(mut written.body[0])
+    }
+    if c.local_names == null {
+        c.local_names = c.input.body_names(c.src)
+    }
     let t: checked::Type = written->resolve_over(
         reader,
         options.hole,
@@ -56,6 +88,12 @@ fn (c: mut Engine)->engine_resolve_local_text(
         mut c.input.types,
         mut c.diags,
     )
+    if written.body.len() != 0 {
+        c->swap_length_body(mut written.body[0])
+    }
+    if written.failure != null {
+        return written.failure
+    }
     if c.input.types.damaged() != null {
         return BodyError.PrefixDamage
     }

@@ -13,6 +13,7 @@ import kova_selfhost::host
 import std
 import std::ascii
 import std::math
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::package
 import kova_selfhost::checked
@@ -121,6 +122,10 @@ pub struct Written {
     // the same type can have different bindings in the reader's module.
     alias: ?u32 = null,
     spelling: ?EngineAliasSpelling = null,
+    // A local array length reads constants in the active body's scope.
+    local: bool = false,
+    body: List<Engine> = List<Engine>.new(),
+    failure: ?BodyError = null,
     references: List<EngineAliasReference> = List<EngineAliasReference>.new(),
     names_c: bool = false,
     exposed: ?ForeignExposure = null,
@@ -178,6 +183,11 @@ fn (r: mut Written)->resolve_over(
     r.names_c = false
     let t: checked::Type = r->resolve(0, w.text.len(), src, scope, mut names, mut store, mut diags)
     r.spelling = r.resolved_spelling(t, store)
+    // zig: written_types.zig:resolveWritten
+    if store.collecting_declarations && r.spelling != null && !r.local {
+        let site = EngineTypeSite{ src: SourceRef.File{ index: w.file }, start: w.start }
+        store.type_spellings->put(site, r.spelling.clone())
+    }
     if t == checked::ERR {
         return t
     }
@@ -1421,7 +1431,26 @@ fn (w: mut Written)->length(
             _ => return null
         }
     }
-    let read: LengthRead = names->length_constant(w.file, src, text, at + 1, mut store, mut diags)
+    let read: LengthRead
+    if w.body.len() != 0 {
+        let c: mut Engine = mut w.body[0]
+        if c.src.name == "" {
+            c.src = src.clone()
+        }
+        mem::swap(mut c.input.types, mut store)
+        mem::swap(mut c.diags, mut diags)
+        let name = ast::Name{ start: at + 1, spelling: c.src->save_spelling(at + 1, text) }
+        let n: ?EngineLength!BodyError = c->engine_resolve_local_type_names_length(name)
+        mem::swap(mut c.diags, mut diags)
+        mem::swap(mut c.input.types, mut store)
+        if n.error != null {
+            w.failure = n.error
+            return null
+        }
+        read = LengthRead{ length: n, .. }
+    } else {
+        read = names->length_constant(w.file, src, text, at + 1, mut store, mut diags)
+    }
     if read.gap != null {
         w->unported(src, at + 1, read.gap.clone())
         return null

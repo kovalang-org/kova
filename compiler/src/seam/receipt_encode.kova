@@ -8,10 +8,33 @@ import kova_selfhost::store
 import kova_selfhost::std_assets
 import std
 
+// The payload is a graph, but the resolution walk visits every occurrence.
+// Keep each node's run of decisions so another edge can replay the whole
+// subtree without adding a second node or visiting its edges again.
+enum ResolutionStep {
+    Substitute {
+        text: String,
+    },
+    Direct {
+        target: ReceiptTarget,
+        receiver: ?String,
+    },
+    Indirect,
+    Replay {
+        run: ResolutionRun,
+    },
+}
+
+struct ResolutionRun {
+    start: usize,
+    end: usize = 0,
+}
+
 struct ReceiptEncode {
     types: store::Blake3,
     edges: store::Blake3,
-    resolution: store::Blake3,
+    steps: List<ResolutionStep> = List<ResolutionStep>.new(),
+    runs: List<ResolutionRun> = List<ResolutionRun>.new(),
     seen: Map<u32, usize> = Map<u32, usize>.new(),
     hashes: List<String> = List<String>.new(),
     refs: List<usize> = List<usize>.new(),
@@ -183,7 +206,7 @@ fn (e: mut ReceiptEncode)->type_ref(
         if !e.held_instance && needs_instance(types, t) {
             e.held_instance = true
         }
-        receipt_substitute(mut e.resolution, text)
+        e.steps->push(ResolutionStep.Substitute{ text: own text })
     }
 }
 
@@ -247,8 +270,10 @@ fn (e: mut ReceiptEncode)->link(id: checked::ExprId) ?usize {
     receipt_count(mut e.edges, ordinal)
     e.refs->push(ordinal)
     if prior != null {
+        e.steps->push(ResolutionStep.Replay{ run: e.runs[prior] })
         return null
     }
+    e.runs->push(ResolutionRun{ start: e.steps.len(), .. })
     e.seen->put(id.index, ordinal)
     e.hashes->push("")
     return ordinal
@@ -630,6 +655,7 @@ fn (e: mut ReceiptEncode)->binary(
         }
         l.intent_fields(b, mut node, x)
         e.hashes[ordinal] = receipt_digest(node)
+        e.runs[ordinal].end = e.steps.len()
     }
     e.parent = parent
 }
@@ -667,7 +693,7 @@ fn (e: mut ReceiptEncode)->statements(
                 if rhs_first {
                     let text: ?String = l.receipt_type(types, a.type)
                     if text != null {
-                        receipt_substitute(mut e.resolution, text)
+                        e.steps->push(ResolutionStep.Substitute{ text: own text })
                     }
                 }
             }
@@ -797,12 +823,7 @@ fn (l: ReceiptLane).payload(
     body: checked::Body,
     emit: bool,
 ) ?BodyPayload {
-    var e = ReceiptEncode{
-        types: store::Blake3.new(),
-        edges: store::Blake3.new(),
-        resolution: store::Blake3.new(),
-        ..
-    }
+    var e = ReceiptEncode{ types: store::Blake3.new(), edges: store::Blake3.new(), .. }
     var nodes = store::Blake3.new()
     receipt_count(mut nodes, usize(body.locals.count))
     for v in b.local_run(body.locals) {
@@ -832,7 +853,28 @@ fn (l: ReceiptLane).payload(
     if !e.complete {
         return null
     }
-    receipt_bytes(mut e.resolution, "body")
+    var resolution = store::Blake3.new()
+    var pending = List<ResolutionRun>.new()
+    pending->push(ResolutionRun{ start: 0, end: e.steps.len() })
+    for let run = pending->pop() {
+        for i in run.start..<run.end {
+            let step: ResolutionStep = e.steps[i]
+            match step {
+                ResolutionStep.Substitute => receipt_substitute(mut resolution, step.text)
+                ResolutionStep.Direct => {
+                    receipt_bytes(mut resolution, "direct")
+                    step.target.encode(mut resolution, step.receiver, mut e.types, true)
+                }
+                ResolutionStep.Indirect => receipt_bytes(mut resolution, "indirect")
+                ResolutionStep.Replay => {
+                    pending->push(ResolutionRun{ start: i + 1, end: run.end })
+                    pending->push(step.run)
+                    break
+                }
+            }
+        }
+    }
+    receipt_bytes(mut resolution, "body")
     let occ: String
     let facts: String
     let id: ?checked::FactsId = body.facts
@@ -860,7 +902,7 @@ fn (l: ReceiptLane).payload(
         instance: e.instance,
         held_instance: e.held_instance,
         fields: "${receipt_digest(e.types)}\t${receipt_digest(nodes)}\t${occ}\t${receipt_digest(e.edges)}\t${facts}",
-        resolution: receipt_digest(e.resolution),
+        resolution: receipt_digest(resolution),
     }
 }
 
@@ -990,10 +1032,9 @@ fn (e: mut ReceiptEncode)->call(
             return
         }
         target.encode(mut h, receiver, mut e.types, false)
-        receipt_bytes(mut e.resolution, "direct")
-        target.encode(mut e.resolution, receiver, mut e.types, true)
+        e.steps->push(ResolutionStep.Direct{ target: own target, receiver: own receiver })
     } else {
-        receipt_bytes(mut e.resolution, "indirect")
+        e.steps->push(ResolutionStep.Indirect)
     }
     e->items(l, types, b, mut h, c.args)
     receipt_count(mut h, usize(c.type_args.count))

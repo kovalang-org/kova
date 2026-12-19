@@ -52,6 +52,7 @@ pub fn check_package<Observer>(
     inventory: mut CheckInventory,
     image: mut PackageImage,
     templates: mut StdTemplates,
+    annotations: mut Typed,
     observer: mut Observer,
     declarations: fn(mut Observer, []diag::Diagnostic),
     publish: fn(
@@ -62,13 +63,14 @@ pub fn check_package<Observer>(
         []diag::Diagnostic,
         []diag::Diagnostic,
         []u32,
-        bool,
+        []TypedEntry,
         Unit,
         usize,
         bool,
     ),
     io: std::Io,
 ) ?CheckGap!RowError {
+    let first_diag: usize = diags.items.len()
     var declared: Declared = try collect_scopes(units, request, prefix, mut diags)
     expand_twins(mut units, mut diags)
     let first_slot = u32(try prefix.count(std_assets::PrefixSection.Signatures))
@@ -77,6 +79,7 @@ pub fn check_package<Observer>(
         image.hashing = try prefix.hashing_slots()
     }
     var types = TypeStore.new(own prefix)
+    types.collecting_declarations = true
     var cross_constants = List<CrossConstant>.new()
     let decl_gap: ?CheckGap = try declaration_gap(
         mut units,
@@ -143,6 +146,7 @@ pub fn check_package<Observer>(
         return transport_gap
     }
     mem::swap(mut declared.header, mut unbound)
+    types.collecting_declarations = false
     let functions: PackageFunctions = own signatures.functions
     let record_sources: Map<u64, RecordFieldSource> = record_field_sources(units, types)
     var input = BodyInput{
@@ -220,12 +224,14 @@ pub fn check_package<Observer>(
     // zig: checker.zig:checkImpl
     // Only the errors pass continues into bodies after declaration errors.
     declarations(mut observer, diags.items)
+    // The fast walk ends at its first error. Only a fix trial asks the
+    // errors walk for further local types (diagnoseWith's reparsed units).
+    var fast: bool = !has_error(diags.items[first_diag..])
     let partial_scope: bool = inventory.incomplete
     var used: Set<u32> = interface_uses(interfaces.fixed_by)
     var authority = PackageAuthority{ .. }
     var unit: ?usize = null
     var function_scope: ?usize = null
-    var typing = List<CheckGap>.new()
     var reach = ErrorReach{ .. }
     var marks = ForeignReachGraph{ .. }
     // Declaration errors can hide calls in any function or test.
@@ -250,6 +256,7 @@ pub fn check_package<Observer>(
             }
             workspace.constants = constants->remove(k) ?? Constants{ .. }
         }
+        input.request_types = units[k].typed && (fast || annotations.rechecked)
         input.span = job.span
         input.fact_key = checked::FactKey{ ordinal: job.slot, test_: job.test_, .. }
         input.is_main = job.is_main
@@ -333,6 +340,10 @@ pub fn check_package<Observer>(
         // zig: src/checker.zig:checkImpl
         let export_root: bool = job.export_entry == ExportEntry.Package && !is_test_file(src.name)
         // zig: checker/declarations.zig:checkAndPublishBody
+        let first_type: usize = annotations.entries.len()
+        if input.request_types {
+            annotations->publish_entries(mut workspace.typed)
+        }
         publish(
             mut observer,
             input,
@@ -341,11 +352,14 @@ pub fn check_package<Observer>(
             diags.items[before..],
             workspace.warnings.items,
             workspace.called,
-            workspace.typed_locals().len() != 0,
+            annotations.entries[first_type..],
             units[k],
             job.decl,
             export_root,
         )
+        if fast && has_error(diags.items[before..]) {
+            fast = false
+        }
         match outcome {
             BodyOutcome.Published => {
                 errors_end = diags.items.len()
@@ -403,12 +417,6 @@ pub fn check_package<Observer>(
                     if inventory->stop(reason, "body facts") {
                         return reason
                     }
-                }
-                for piece in workspace.typed_locals() {
-                    if !inventory.enabled && typing.len() != 0 {
-                        break
-                    }
-                    typing->push(CheckGap.of(src, piece.start, "inserting inferred local types"))
                 }
             }
             BodyOutcome.Unparsed => {
@@ -486,7 +494,6 @@ pub fn check_package<Observer>(
         functions.jobs,
         used,
         signatures.usage,
-        typing,
         diags,
         mut inventory,
     )

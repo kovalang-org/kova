@@ -171,6 +171,7 @@ struct ReceiptRow {
     data: ?String = null,
     edits: ?String = null,
     emitted: ?String = null,
+    retry_edits: ?String = null,
 }
 
 struct ReceiptTarget {
@@ -330,10 +331,32 @@ fn (l: ReceiptLane).file_ref(h: mut store::Blake3, name: String) {
 }
 
 // zig: checker/body_receipt.zig:editDigest
-fn (l: ReceiptLane).edit_digest(edits: []diag::Diagnostic, warnings: []diag::Diagnostic) String {
+fn (l: ReceiptLane).edit_digest(
+    edits: []diag::Diagnostic,
+    warnings: []diag::Diagnostic,
+    file: String,
+    typed: []checker::TypedEntry,
+) String {
     var h = store::Blake3.new()
     l.hash_edits(mut h, edits)
     l.hash_edits(mut h, warnings)
+    for entry in typed {
+        receipt_bytes(mut h, "typed-local")
+        l.file_ref(mut h, file)
+        receipt_integer(mut h, entry.start)
+        receipt_bytes(mut h, entry.insertion.text)
+        receipt_count(mut h, entry.imports.len())
+        for name in entry.imports {
+            receipt_bytes(mut h, name)
+        }
+        let piece: ?diag::Piece = entry.bytes
+        h->update([u8(piece != null)])
+        if piece != null {
+            receipt_integer(mut h, piece.start)
+            receipt_integer(mut h, piece.end)
+            receipt_bytes(mut h, piece.text)
+        }
+    }
     return receipt_digest(h)
 }
 
@@ -359,7 +382,7 @@ fn (l: mut ReceiptLane)->observe(key: String, kind: String, outcome: String, has
 }
 
 // zig: checker/body_receipt.zig:Dump.write
-fn (l: ReceiptLane).write(rows: mut String, i: usize, mode: String) {
+fn (l: ReceiptLane).write(rows: mut String, i: usize, mode: String, retry: bool) {
     var keys: List<String> = l.keys.clone()
     keys->sort()
     var trees: usize = 0
@@ -377,14 +400,18 @@ fn (l: ReceiptLane).write(rows: mut String, i: usize, mode: String) {
         let row: ?ReceiptRow = l.rows.get(key)
         if row != null {
             let data: String
-            if i == 0 && row.emitted != null {
+            if !retry && row.emitted != null {
                 data = row.emitted
             } else {
                 data = row.data ?? "-\t-\t-\t-\t-"
             }
-            rows->append(
-                "body\t${i}\t${key}\t${row.status}\t${data}\t${row.edits.clone() ?? "-"}\n",
-            )
+            let edits: ?String
+            if retry && row.retry_edits != null {
+                edits = row.retry_edits.clone()
+            } else {
+                edits = row.edits.clone()
+            }
+            rows->append("body\t${i}\t${key}\t${row.status}\t${data}\t${own edits ?? "-"}\n")
         }
     }
     for seq, event in l.events {
@@ -399,8 +426,19 @@ fn (l: mut ReceiptLane)->record_tree(
     edits: []diag::Diagnostic,
     warnings: []diag::Diagnostic,
     emitted: own ?String,
+    file: String,
+    typed: []checker::TypedEntry,
+    fast: bool,
 ) {
-    let hash: String = l.edit_digest(edits, warnings)
+    let hash: String = l.edit_digest(edits, warnings, file, typed)
+    // The errors pass either has no Typed or shares the first pass's
+    // table. Locals already recorded there are not new entries on retry.
+    let retry: ?String
+    if fast && typed.len() != 0 {
+        retry = l.edit_digest(edits, warnings, file, [])
+    } else {
+        retry = null
+    }
     l.rows->put(
         key.clone(),
         ReceiptRow{
@@ -408,6 +446,7 @@ fn (l: mut ReceiptLane)->record_tree(
             data: data.fields.clone(),
             edits: own hash,
             emitted: own emitted,
+            retry_edits: own retry,
         },
     )
     l->observe(key, "types_published", "published", null)
@@ -489,7 +528,7 @@ pub fn (d: mut CheckedDump)->declarations(diags: []diag::Diagnostic) {
     // only new errors cause the fast lane to retry.
     d.declarations_erred = checker::has_error(diags)
     if checker::has_error(diags[d.before..]) {
-        d.lane.write(mut d.rows, d.prior, d.mode)
+        d.lane.write(mut d.rows, d.prior, d.mode, false)
     }
 }
 
@@ -534,7 +573,7 @@ pub fn (d: mut CheckedDump)->publish_body(
     edits: []diag::Diagnostic,
     warnings: []diag::Diagnostic,
     calls: []u32,
-    typed: bool,
+    typed: []checker::TypedEntry,
     unit: checker::Unit,
     decl: usize,
     exported: bool,
@@ -591,13 +630,6 @@ pub fn (d: mut CheckedDump)->publish_body(
             }
         }
     }
-    // zig: driver/diagnose.zig:diagnoseWith
-    // A parse error disables inferred annotations. Otherwise the insertions
-    // lack the names, imports and byte rewrites needed for TypedEdits.
-    if typed && !d.lane.erred.contains(i) {
-        d->unported("zig:checker/body_receipt.zig:editDigest")
-        return
-    }
     // Start-up formats an error returned by main. The resulting formatter
     // and its library calls are not ordinary edges in the checked body.
     if input.is_main && input.result != null && input.result.is_union() {
@@ -646,7 +678,7 @@ pub fn (d: mut CheckedDump)->publish_body(
             let emitted: ?String
             // zig: checker/declarations.zig:checkBody
             // An error expression can be discarded before the tree is published.
-            if d.emit && d.rows == "" && d.prior == 0 && body.facts != null {
+            if d.emit && d.rows == "" && body.facts != null {
                 if d.lane.erred.contains(i) {
                     var recovery = ReceiptRecovery{ .. }
                     ast::walk(unit.file.decls[decl], unit.file.arena, mut recovery)
@@ -666,7 +698,16 @@ pub fn (d: mut CheckedDump)->publish_body(
             }
             // Zig records warning edits before suppressing warnings in a
             // body with errors. Published warnings are already in edits.
-            d.lane->record_tree(key, data, edits, warnings, own emitted)
+            d.lane->record_tree(
+                key,
+                data,
+                edits,
+                warnings,
+                own emitted,
+                unit.src.name,
+                typed,
+                d.rows == "",
+            )
             // zig: checker/generics.zig:Mono.visitDeclared
             // A template is checked, but only its concrete instances are visited.
             if input.type_parameters.len() == 0 {
@@ -696,7 +737,7 @@ pub fn (d: mut CheckedDump)->publish_body(
             var row = ReceiptRow{ status: "incomplete", .. }
             for diag in edits {
                 if diag.edit.len() != 0 {
-                    row.edits = d.lane.edit_digest(edits, [])
+                    row.edits = d.lane.edit_digest(edits, [], unit.src.name, [])
                     break
                 }
             }
@@ -709,7 +750,7 @@ pub fn (d: mut CheckedDump)->publish_body(
         d.calls->put(slot, own edges)
     }
     if d.rows == "" && checker::has_error(edits) {
-        d.lane.write(mut d.rows, d.prior, d.mode)
+        d.lane.write(mut d.rows, d.prior, d.mode, false)
     }
 }
 
@@ -903,10 +944,10 @@ pub fn (d: mut CheckedDump)->write_checked_bodies(
         return null
     }
     if d.rows == "" {
-        d.lane.write(mut d.rows, d.prior, d.mode)
+        d.lane.write(mut d.rows, d.prior, d.mode, false)
     }
     if errors {
-        d.lane.write(mut d.rows, d.prior + 1, d.retry)
+        d.lane.write(mut d.rows, d.prior + 1, d.retry, true)
     }
     if d.prior == 0 {
         if (

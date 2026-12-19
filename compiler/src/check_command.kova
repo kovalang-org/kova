@@ -482,6 +482,7 @@ fn (trial: mut CheckTrial)->recheck(
     inputs: SourceInputs,
     io: std::Io,
 ) ?FixSnapshot!host::FileFailure {
+    trial.input.skip_format = false
     trial.input.report_format = true
     trial.input.inputs.replaced = inputs.replaced.clone()
     var normal = checker::CheckInventory{ .. }
@@ -734,6 +735,7 @@ fn (input: CheckInput).attempt(
                             sub_path: name.clone(),
                             name: name.clone(),
                             text: formatted.src.text.clone(),
+                            ..
                         },
                     )
                     // Only text and its dependent spans change; package metadata
@@ -749,6 +751,14 @@ fn (input: CheckInput).attempt(
                 }
             }
             parser::Outcome.Bug => return check_refusal(u.src.name, "formatter guard")
+        }
+        // zig: driver/diagnose.zig:diagnoseWith
+        let replaced: ?ReplacedSource = input.inputs.replacement(u.src.name)
+        if (
+            read.declared.is_empty()
+            && (input.inputs.replaced.len() == 0 || (replaced != null && replaced.edit.len() != 0))
+        ) {
+            u.typed = true
         }
     }
     // A rewrite uses the full tree. Only the projected parse supplies
@@ -815,11 +825,6 @@ fn (input: CheckInput).attempt(
                     own fix,
                 )
             }
-        }
-    }
-    if input.collect_types {
-        for u in mut units {
-            u.src.inferred_types = List<diag::Piece>.new()
         }
     }
     if input.program && emission_gap == null {
@@ -927,6 +932,14 @@ fn (input: CheckInput).attempt(
         input.collect_types,
         io,
     )
+    var typed = checker::Typed.new()
+    for r in input.inputs.replaced {
+        if r.edit.len() != 0 {
+            typed.rechecked = true
+            break
+        }
+    }
+    let before: usize = reports.items.len()
     let gap: ?checker::CheckGap = try checker::check_package(
         mut units,
         request,
@@ -937,6 +950,7 @@ fn (input: CheckInput).attempt(
         mut inv,
         mut image,
         mut templates,
+        mut typed,
         mut receipt,
         seam::CheckedDump.declarations,
         seam::CheckedDump.publish_body,
@@ -984,6 +998,35 @@ fn (input: CheckInput).attempt(
     let lanes: ?usize = receipt->write_checked_bodies(reports.items, input.summaries, io)
     for i in 0..<units.len() {
         sources[i] = mem::replace(mut units[i].src, diag::Source.empty())
+    }
+    if input.collect_types {
+        for change in typed.edits(sources) {
+            sources[change.file].inferred_types = change.pieces.clone()
+        }
+    } else if !typed.empty() && inv.records == "" {
+        if typed.rechecked {
+            for r in input.inputs.replaced {
+                if r.edit.len() != 0 {
+                    typed.edited_diagnostics(sources, mut reports, r.file, r.edit)
+                }
+            }
+        } else if input.inputs.replaced.len() == 0 && can_type(reports.items, before) {
+            if !input.release && !input.report_format {
+                let again: ?CheckAttempt = input.write_types(
+                    typed.edits(sources),
+                    sources,
+                    mut reports,
+                    rewrites,
+                    lanes,
+                    io,
+                )
+                if again != null {
+                    return again
+                }
+            } else {
+                typed.diagnostics(sources, mut reports)
+            }
+        }
     }
     if selection != null {
         var i: usize = 0
@@ -1148,4 +1191,83 @@ fn installed_std(io: std::Io) ?checker::Prefix {
         return null
     }
     return opened
+}
+
+// zig: driver/diagnose.zig:diagnoseWith
+fn can_type(diags: []diag::Diagnostic, before: usize) bool {
+    // Zig decides before development mode demotes unreached errors.
+    if checker::unreached_or_error(diags[before..]) {
+        return false
+    }
+    for d in diags[..<before] {
+        if !d.warning && d.name != "format" && d.name != "debug-print-release" {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: driver/diagnose.zig:writeTypes
+fn (input: CheckInput).write_types(
+    files: []checker::TypedFile,
+    sources: []diag::Source,
+    reports: mut diag::DiagnosticList,
+    rewrites: []SourceRewrite,
+    lanes: ?usize,
+    io: std::Io,
+) ?CheckAttempt {
+    var trial: CheckInput = input.clone()
+    trial.prior_lanes = lanes
+    for change in rewrites {
+        if trial.inputs->record_rewrite(change.name, change.text.clone()).error != null {
+            panic("a second check cannot write local types")
+        }
+    }
+    if files.len() == 0 {
+        return null
+    }
+    for file in files {
+        let src: diag::Source = sources[file.file]
+        trial.inputs.replaced->push(
+            ReplacedSource{
+                file: src.name.clone(),
+                text: diag::apply_edit(src.text, file.pieces),
+                ..
+            },
+        )
+    }
+    // The shared check formats each proposed file before checking it. No
+    // rewrite reaches disk until the whole package passes with those texts.
+    var normal = checker::CheckInventory{ .. }
+    var again: CheckAttempt = trial.run(mut normal, io)
+    match again {
+        CheckAttempt.Checked => {
+            if !checker::unreached_or_error(again.snapshot.diags) {
+                again.rewrites = rewrites.clone()
+                for file in files {
+                    let src: diag::Source = again.snapshot.sources[file.file]
+                    again.rewrites->push(
+                        SourceRewrite{
+                            sub_path: src.name.clone(),
+                            name: src.name.clone(),
+                            text: src.text.clone(),
+                            typed: true,
+                        },
+                    )
+                }
+                return again
+            }
+        }
+        _ => return again
+    }
+    for file in files {
+        reports->add(
+            sources[file.file],
+            0,
+            "typed-locals-bug",
+            "writing the types of this file's `let`s and `var`s gave a file that failed its own check, so it was left as it is",
+            "${host::BUG_REPORT}; the file is checked as it is",
+        )
+    }
+    return null
 }
