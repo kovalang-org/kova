@@ -1004,3 +1004,119 @@ fn (c: mut Engine)->engine_type_params(
     }
     return out
 }
+
+// zig: interfaces.zig:StdIface.habit
+fn engine_std_iface_habit(text: String) ?u8 {
+    let bare: String = text.trim_prefix("std::")
+    let tag: u8
+    match bare {
+        "Eq", "PartialEq", "Equatable", "Equality" => tag = EQ_TAG
+        "Ord", "PartialOrd", "Comparable", "Order" => tag = ORD_TAG
+        "Hash", "Hashable" => tag = HASH_TAG
+        "Format", "Display", "Debug", "ToString", "Stringer", "Show", "Formatter" => {
+            tag = FORMAT_TAG
+        }
+        _ => return null
+    }
+    if text == engine_std_iface_name(tag) {
+        return null
+    }
+    return tag
+}
+
+// zig: interfaces.zig:nearStdIfaces
+fn (c: mut Engine)->engine_near_std_ifaces(text: String) ?String!BodyError {
+    var near: Nearest = Nearest{ name: engine_path_last(text).clone(), .. }
+    for j in 0..<STD_TAG_NAMES.len() {
+        let name: String = engine_std_iface_name(u8(j))
+        near->add(engine_path_last(name), name)
+    }
+    for n in ENGINE_NUMERICS {
+        let name: String = n.engine_numeric_name()
+        near->add(engine_path_last(name), name)
+    }
+    let end: u32 = try c->engine_all_infos(c.input.types.len())
+    for i in 0..<end {
+        let t: TypeRow = c.input.types.row(i)
+        if (
+            t.iface != null
+            && t.public
+            && c.engine_source_in_std(t.src)
+            && c.engine_source_module(t.src) == "std"
+            && engine_capability_named(t.name) == null
+        ) {
+            near->add(engine_path_last(t.name), t.name)
+        }
+    }
+    return near.fix()
+}
+
+// zig: interfaces.zig:stdStream
+fn (c: mut Engine)->engine_std_stream(text: String) bool!BodyError {
+    if !text.starts_with("std::") || engine_capability_named(text) != null {
+        return false
+    }
+    let i: ?u32 = try c->engine_type_index(text)
+    if i == null {
+        return false
+    }
+    let source: SourceRef = (try c->engine_stored_type_at(i)).src
+    return c.engine_source_in_std(source) && (try c->engine_stored_type_at(i)).iface != null
+}
+
+// zig: interfaces.zig:namesCopy
+fn (c: mut Engine)->engine_names_copy(text: String) bool!BodyError {
+    return text == "std::Copy" || (text == "Copy" && try c->engine_type_index(text) == null)
+}
+
+// zig: interfaces.zig:namesDrop
+fn (c: mut Engine)->engine_names_drop(p: ast::Path) bool!BodyError {
+    return p.text == "std::Drop" || (p.text == "Drop" && try c->engine_type_index(p.text) == null)
+}
+
+// zig: interfaces.zig:oldCleanup
+fn (c: mut Engine)->engine_old_cleanup(p: ast::Path, what: String) bool!BodyError {
+    if !try c->engine_names_drop(p) {
+        return false
+    }
+    report(
+        mut c.diags,
+        c.src,
+        p.start,
+        "unknown-type",
+        "there is no `${p.text}`: the interface of a type that frees something of its own as a value of it goes out of scope is `std::Cleanup`, which only `implements` names",
+        "remove `${p.text}` after ${what}",
+    )
+    return true
+}
+
+// zig: interfaces.zig:sendSync
+fn (c: mut Engine)->engine_send_sync(p: ast::Path, what: String) bool!BodyError {
+    let bare: String = p.text.trim_prefix("std::")
+    if bare != "Send" && bare != "Sync" {
+        return false
+    }
+    if bare == p.text && (try c->engine_type_index(p.text)) != null {
+        return false
+    }
+    if bare == "Send" {
+        report(
+            mut c.diags,
+            c.src,
+            p.start,
+            "unknown-type",
+            "there is no `${p.text}`: what a `spawn` line takes has `std::AnyThread`, which every type has from its fields, but one that holds a raw pointer",
+            "write `std::AnyThread` after ${what}",
+        )
+    } else {
+        report(
+            mut c.diags,
+            c.src,
+            p.start,
+            "unknown-type",
+            "there is no `${p.text}`: a value borrowed read-only is unchanged, so any task may read it, and what tasks change together goes in a `std::Mutex`",
+            "remove `${p.text}` after ${what}",
+        )
+    }
+    return true
+}
