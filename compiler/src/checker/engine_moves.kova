@@ -1,6 +1,6 @@
-import kova_selfhost::host
 import std
 import std::math
+import kova_selfhost::host
 import kova_selfhost::ast
 import kova_selfhost::diag
 import kova_selfhost::parser
@@ -1118,7 +1118,7 @@ pub fn (c: mut Engine)->engine_unmarked_take(
     let text: String = c.engine_source(x)
     var keep = ""
     if sink.string_from {
-        let alternatives: String = try c->engine_string_over_alternatives(text)
+        let alternatives: String = engine_string_over_alternatives(text)
         keep = "; to keep `${text}`, ${alternatives}"
     } else {
         let into = String.over(c.out.text(sink.into)).clone()
@@ -1148,8 +1148,43 @@ pub fn (c: mut Engine)->engine_unmarked_take(
 }
 
 // zig: moves.zig:takeResultWhole
-pub fn (c: mut Engine)->engine_take_result_whole(_: u32, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:moves.zig:takeResultWhole")
+pub fn (c: mut Engine)->engine_take_result_whole(i: u32, e: ast::ExprRef) !BodyError {
+    if c.ctx.dead {
+        return
+    }
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
+    if flow.moved != null || flow.parts.count == 0 {
+        return
+    }
+    let p: EnginePartMove = c.rows.part_moves[usize(flow.parts.start)]
+    let m: EngineMove = p.moved
+    let diag_mark: usize = c.diags.items.len()
+    let key: u64 = try c->engine_move_key(i, m.at)
+    if c.rows.reported_moves.contains(key) {
+        return
+    }
+    c.rows.reported_moves->push(key)
+    let x: String = c.engine_source(e)
+    let name: String = c.engine_local_name(l)
+    let moved: String = c.src.text[usize(m.at)..<usize(m.end)].clone()
+    let message = "`${x}` and `${name}` are one value, so taking `${x}` takes `${name}` whole, and `${name}` had ${String.over(c.out.text(p.text))} moved out ${String.over(c.out.text(m.into))} on line ${c.engine_line_of(m.at)}"
+    let narrowed = "take the error where it is known, inside `if ${x} != null { … }`, where `${name}` holds no success"
+    let keep: String = try c->engine_keep_copy_fix(
+        "`${name}` whole",
+        "`${moved}`",
+        "`${name}`",
+        m,
+        p.type,
+    )
+    let fix: String
+    if l.mutable && p.assignable {
+        fix = "${narrowed}; or give `${moved}` a new value after the move, as in `${moved} = …`; or ${keep}"
+    } else {
+        fix = "${narrowed}; or ${keep}"
+    }
+    c->engine_report(c.file.arena.expr(e).start, "moved", own message, own fix)
+    try c->engine_caused_by(diag_mark, m)
 }
 
 // zig: moves.zig:markTakeThrough
@@ -1181,11 +1216,109 @@ pub fn (c: mut Engine)->engine_error_of_temp(
 
 // zig: moves.zig:lookupMove
 pub fn (c: mut Engine)->engine_lookup_move(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: EngineSink,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    sink: EngineSink,
 ) bool!BodyError {
-    return c->unported("zig:moves.zig:lookupMove")
+    if (
+        sink.to != EngineDestination.Owner
+        && !(sink.to == EngineDestination.Let && sink.own_let != null)
+    ) {
+        return false
+    }
+    var root: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        match k {
+            ast::ExprKind.Field => root = parser::strip_parens(k.object, c.file.arena)
+            _ => break
+        }
+    }
+    var w: checked::ExprId = v
+    for {
+        let k: checked::ExprKind = c.out.expr(w).kind
+        match k {
+            checked::ExprKind.Field => w = k.object
+            _ => break
+        }
+    }
+    let call: ast::ExprKind = c.file.arena.expr(root).kind
+    let object: ast::ExprRef
+    let name: ast::Name
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            name = call.name
+        }
+        _ => return false
+    }
+    let k: checked::ExprKind = c.out.expr(w).kind
+    let f: u32
+    match k {
+        checked::ExprKind.Call => {
+            if k.call.through != null {
+                return false
+            }
+            f = k.call.func
+        }
+        _ => return false
+    }
+    let sig: SignatureRow!RowError = c.input.sig_at(f)
+    if sig.error != null {
+        return BodyError.PrefixDamage
+    }
+    let pair: ?u32 = sig.pair
+    if pair == null {
+        return false
+    }
+    let slot: u32
+    if sig.callee.twin {
+        slot = f
+    } else {
+        slot = pair
+    }
+    let twin: SignatureRow!RowError = c.input.sig_at(slot)
+    if twin.error != null {
+        return BodyError.PrefixDamage
+    }
+    let holder: String = c.engine_source(object)
+    let x: String = c.engine_source(e)
+    let node: ast::Expr = c.file.arena.expr(e)
+    let start = usize(name.start)
+    let place = "${holder}->${c.src.text[start..<usize(node.end)]}"
+    let t: checked::Type = c.out.expr(v).type
+    let leave: String = try c->engine_leave_value(t) ?? "…"
+    let replace = "`mem::replace(mut ${place}, ${leave})`"
+    let remove: ?u32
+    let s: ?u32 = twin.attached_to()
+    if s != null {
+        remove = try c->engine_find_attached(s, "remove")
+    } else {
+        remove = null
+    }
+    var take = "take it out with ${replace}, which leaves another in its place"
+    if e == root && remove != null {
+        let remover: SignatureRow!RowError = c.input.sig_at(remove)
+        if remover.error != null {
+            return BodyError.PrefixDamage
+        }
+        if remover.arrow() && remover.callee.types.params.len() == twin.callee.types.params.len() {
+            let after: usize = start + name.text(c.src).len()
+            let args: String = c.src.text[after..<usize(c.file.arena.expr(root).end)]
+            take = "take it out of `${holder}`: `${holder}->remove${args}` gives it, and ${replace} leaves another in its place"
+        }
+    }
+    let inside: String
+    if e == root {
+        inside = ""
+    } else {
+        inside = "in "
+    }
+    let message = "`${x}` is ${inside}a value in `${holder}`, which still holds it, so it can't be moved ${String.over(c.out.text(sink.into))}"
+    let copy: ?String = try c->engine_copy_fix(node.start, node.end, sink, t)
+    let fix: String = engine_either(own copy, own take)
+    try c->engine_refuse(e, sink, t, "move-item", message, fix)
+    return true
 }
 
 // zig: moves.zig:itemMove
@@ -1388,7 +1521,7 @@ pub fn (c: mut Engine)->engine_move(
         let held: checked::Type = try c->engine_held_type(e, row.type)
         let message = "`${String.over(c.out.text(name))}` is a `mut` parameter, whose value the caller still owns and sees after the call, so it can't be moved ${String.over(c.out.text(sink.into))}: something must stay behind"
         let view: ?String = try c->engine_in_fix(i, sink)
-        let suggestion: String = try c->engine_view_first(view, fix, c.engine_is_plain(l.type))
+        let suggestion: String = engine_view_first(view, own fix, c.engine_is_plain(l.type))
         try c->engine_refuse(e, sink, held, "move-parameter", message, suggestion)
         return
     }
@@ -1410,7 +1543,7 @@ pub fn (c: mut Engine)->engine_move(
         if sink.view && (l.type == checked::STRING || c.engine_types_is_slice(l.type)) {
             let range = "${String.over(c.out.text(name))}[0..]"
             let span: [2]u32 = [sink.span.start, sink.span.end]
-            let slice: String = try c.engine_around(span, node.start, node.end, range)
+            let slice: String = c.engine_around(span, node.start, node.end, range)
             if in_it {
                 fix = "for a view of it, a slice of all of it: `${slice}`; or ${copy}"
             } else {
@@ -1422,7 +1555,7 @@ pub fn (c: mut Engine)->engine_move(
         let held: checked::Type = try c->engine_held_type(e, row.type)
         let message = "`${String.over(c.out.text(name))}` is a parameter, which borrows ${diag::an(c.engine_tn(l.type))} the caller still owns, so it can't be moved ${String.over(c.out.text(sink.into))}"
         let view: ?String = try c->engine_in_fix(i, sink)
-        let suggestion: String = try c->engine_view_first(view, fix, c.engine_is_plain(l.type))
+        let suggestion: String = engine_view_first(view, own fix, c.engine_is_plain(l.type))
         try c->engine_refuse(e, sink, held, "move-parameter", message, suggestion)
         return
     }
@@ -1469,25 +1602,118 @@ pub fn (c: mut Engine)->engine_replace_or_copy(
 
 // zig: moves.zig:ownOrCopy
 pub fn (c: mut Engine)->engine_own_or_copy(
-    _: u32,
-    _: ast::ExprRef,
-    _: EngineSink,
-    _: checked::Type,
+    i: u32,
+    e: ast::ExprRef,
+    sink: EngineSink,
+    t: checked::Type,
 ) String!BodyError {
-    return c->unported("zig:moves.zig:ownOrCopy")
+    let take: ?String = try c->engine_own_fix(i)
+    if take == null {
+        return try c->engine_copy_or_borrow(e, sink, t)
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let copy: ?String = try c.engine_slice_copy(node.start, node.end, sink, t)
+    if copy != null {
+        return engine_either(own copy, own take)
+    }
+    let fix: ?String = try c->engine_copy_fix(node.start, node.end, sink, t)
+    return engine_either(own take, own fix)
 }
 
 // zig: moves.zig:ownFix
-pub fn (c: mut Engine)->engine_own_fix(_: u32) ?String!BodyError {
-    return c->unported("zig:moves.zig:ownFix")
+pub fn (c: mut Engine)->engine_own_fix(i: u32) ?String!BodyError {
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    if (
+        !try c->engine_moves(l.type) || c.engine_is_plain(l.type) || c.engine_types_is_slice(l.type)
+    ) {
+        return null
+    }
+    let scope: EngineScope = c.engine_scope(null)
+    let key: ?EngineSignature = scope.signature
+    if key == null {
+        return null
+    }
+    // Anonymous signatures have no declaration, receiver, export or interface.
+    let sig: ?SignatureRow
+    if scope.anon {
+        sig = null
+    } else {
+        sig = try c->signature_declaration(key)
+    }
+    if sig != null && sig.callee.iterator_ {
+        return null
+    }
+    let name: String = c.engine_local_name(l)
+    let t: String = c.engine_tn(l.type)
+    if sig != null {
+        if sig.exported {
+            if !c.input.types.callback_handle(l.type) {
+                return null
+            }
+            return "take it with `own`, `${name}: own ${t}`, so C gives the handle up"
+        }
+        let by: ?String = sig.fixed_by
+        let short: String = sig.callee.short
+        if by != null {
+            if by.starts_with("std::") {
+                return null
+            }
+            let function: String = try c->engine_named(key)
+            if i == 0 && sig.callee.on_value {
+                return "declare `${short}` on an `own` value in `${by}` too, which gives `${function}` its signature: `own Self` there, `${name}: own ${t}` here"
+            }
+            return "take it with `own` in `${by}`'s `${short}` too, which gives `${function}` its signature: `${name}: own ${t}` in both"
+        }
+        if i == 0 && sig.callee.on_value {
+            let args: String
+            if sig.callee.types.params.len() > 1 {
+                args = "…"
+            } else {
+                args = ""
+            }
+            return "declare `${short}` on an `own` value, `fn (${name}: own ${t}).${short}(${args})`, so its callers give `${name}` away, as `(own ${name}).${short}(${args})`"
+        }
+    }
+    return "take it with `own`, `${name}: own ${t}`, so its callers give it away, with `own` before it"
 }
 
 // zig: moves.zig:dropsAround
-pub fn (c: mut Engine)->engine_drops_around(
-    _: checked::Type,
-    _: checked::Run<checked::Part>,
-) ?checked::Type!BodyError {
-    return c->unported("zig:moves.zig:dropsAround")
+pub fn (c: Engine).engine_drops_around(
+    t: checked::Type,
+    steps: checked::Run<checked::Part>,
+) ?checked::Type {
+    var at: checked::Type = t
+    for p in c.out.part_run(steps) {
+        if at == checked::ERR {
+            return null
+        }
+        if at.is_union() {
+            at = at.union_value()
+        }
+        let b: checked::Type = at.base()
+        let s: ?u32 = b.named_index()
+        if s == null {
+            return null
+        }
+        let info: TypeRow = c.input.types.row(s)
+        if info.drops {
+            return b
+        }
+        let v: ?u32 = p.variant
+        if v != null {
+            let variants: ?List<Variant> = info.variants
+            if variants == null {
+                return null
+            }
+            at = variants[usize(v)].fields[usize(p.field)].type
+        } else {
+            if usize(p.field) >= info.fields.len() {
+                return null
+            }
+            at = info.fields[usize(p.field)].type
+        }
+    }
+    return null
 }
 
 // zig: moves.zig:dropsWhole
@@ -1495,28 +1721,374 @@ pub fn (c: mut Engine)->engine_drops_whole(_: checked::Type, _: checked::Type) S
     return c->unported("zig:moves.zig:dropsWhole")
 }
 
+// zig: checked.zig:Part.eql
+fn engine_part_eql(a: checked::Part, b: checked::Part) bool {
+    return a.variant == b.variant && a.field == b.field
+}
+
+// zig: checked.zig:Part.eqlPath
+fn engine_part_eql_path(a: []checked::Part, b: []checked::Part) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..<a.len() {
+        if !engine_part_eql(a[i], b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
 // zig: moves.zig:recordPart
-pub fn (c: mut Engine)->engine_record_part(_: u32, _: checked::Run<checked::Part>) !BodyError {
-    return c->unported("zig:moves.zig:recordPart")
+pub fn (c: mut Engine)->engine_record_part(i: u32, steps: checked::Run<checked::Part>) {
+    var l: EngineLocal = c.rows.locals.rows[usize(i)]
+    for p in c.out.path_run(l.parts) {
+        if engine_part_eql_path(c.out.part_run(p), c.out.part_run(steps)) {
+            return
+        }
+    }
+    var paths = List<checked::Run<checked::Part>>.new()
+    paths->append(c.out.path_run(l.parts))
+    paths->push(steps)
+    l.parts = c.out->add_part_paths(paths)
+    c.rows.locals->put(i, l)
 }
 
 // zig: moves.zig:markPart
-pub fn (c: mut Engine)->engine_mark_part(_: u32, _: EnginePartMove) !BodyError {
-    return c->unported("zig:moves.zig:markPart")
+pub fn (c: mut Engine)->engine_mark_part(i: u32, p: EnginePartMove) {
+    var l: EngineLocal = c.rows.locals.rows[usize(i)]
+    var flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
+    let start = u32(c.rows.part_moves.len())
+    for j in flow.parts.start..<flow.parts.end() {
+        let part: EnginePartMove = c.rows.part_moves[usize(j)]
+        c.rows.part_moves->push(part)
+    }
+    c.rows.part_moves->push(p)
+    flow.parts = checked::Run<EnginePartMove>{ start: start, count: flow.parts.count + 1 }
+    l.flow = checked::Id<EngineFlow>{ index: u32(c.rows.flows.len()) }
+    c.rows.flows->push(flow)
+    c.rows.locals->put(i, l)
 }
 
 // zig: moves.zig:reach
-pub fn (c: mut Engine)->engine_reach(_: checked::ExprId) EngineReach!BodyError {
-    return c->unported("zig:moves.zig:reach")
+pub fn (c: mut Engine)->engine_reach(v: checked::ExprId) EngineReach!BodyError {
+    var steps = List<checked::Part>.new()
+    var r = EngineReach{ root: v, steps: checked::Run<checked::Part>{ .. }, .. }
+    var deeper: bool = false
+    for {
+        let k: checked::ExprKind = c.out.expr(r.root).kind
+        let inner: checked::ExprId
+        let error_of: bool
+        match k {
+            checked::ExprKind.Field => {
+                if deeper {
+                    r.nested = true
+                }
+                let arm: ?checked::ArmId = k.arm
+                var part = checked::Part{ field: k.index, .. }
+                if arm != null {
+                    part.variant = c.out.arm(arm).index
+                }
+                steps->push(part)
+                r.root = k.object
+                continue
+            }
+            checked::ExprKind.Payload => {
+                inner = k.operand
+                error_of = false
+            }
+            checked::ExprKind.ErrorOf => {
+                inner = k.operand
+                error_of = true
+            }
+            _ => break
+        }
+        if r.through == null {
+            r.through = r.root
+            r.above = steps.len()
+            r.whole = c.out.expr(inner).type
+        } else if steps.len() != r.above {
+            deeper = true
+            if error_of {
+                r.nested = true
+            }
+        }
+        if error_of && steps.len() == r.above {
+            r.error_of = true
+        }
+        r.root = inner
+    }
+    if r.through != null && !r.error_of && steps.len() == r.above {
+        match c.out.expr(r.root).kind {
+            checked::ExprKind.Local => r.through = null
+            _ => {}
+        }
+    }
+    // fieldMove needs root-first order. Reverse before publishing the immutable run.
+    steps->reverse()
+    r.steps = c.out->add_parts(steps)
+    return r
 }
 
 // zig: moves.zig:fieldMove
 pub fn (c: mut Engine)->engine_field_move(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: EngineSink,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    sink: EngineSink,
 ) !BodyError {
-    return c->unported("zig:moves.zig:fieldMove")
+    let t: checked::Type = c.out.expr(v).type
+    let field: String = c.engine_source(e)
+    let r: EngineReach = try c->engine_reach(v)
+    let x: checked::Expr = c.out.expr(r.root)
+    let through: ?checked::ExprId = r.through
+    let node: ast::Expr = c.file.arena.expr(e)
+    var names = List<checked::Text>.new()
+    var root: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        match k {
+            ast::ExprKind.Field => {
+                names->push(c.out->intern(k.name.text(c.src)))
+                root = parser::strip_parens(k.object, c.file.arena)
+            }
+            _ => break
+        }
+    }
+    names->reverse()
+    match x.kind {
+        checked::ExprKind.ListIndex => {
+            match c.file.arena.expr(root).kind {
+                ast::ExprKind.Index => {
+                    let object: checked::Type = c.out.expr(x.kind.object).type
+                    let holder: EngineHolder = c.engine_holder(object)
+                    try c->engine_item_move(e, root, t, sink, holder)
+                    return
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let i: u32
+    match x.kind {
+        checked::ExprKind.Local => i = x.kind.local
+        _ => {
+            let object: String = c.engine_source(root)
+            let s: ?u32 = x.type.base().named_index()
+            let name: String
+            if s != null {
+                name = engine_helpers_value_name("_", (try c->engine_table_type_at(s)).name)
+            } else {
+                name = "x"
+            }
+            var path: String = name.clone()
+            for n in names {
+                path->append(".${String.over(c.out.text(n))}")
+            }
+            let producer: checked::ExprKind
+            match x.kind {
+                checked::ExprKind.Try => producer = c.out.expr(x.kind.operand).kind
+                _ => producer = x.kind
+            }
+            var fresh: bool = false
+            if through == null {
+                match producer {
+                    checked::ExprKind.Call => {
+                        if producer.call.through != null {
+                            fresh = true
+                        } else {
+                            let sig: SignatureRow!RowError = c.input.sig_at(producer.call.func)
+                            if sig.error != null {
+                                return BodyError.PrefixDamage
+                            }
+                            fresh = sig.callee.view == null
+                        }
+                    }
+                    checked::ExprKind.StructLit,
+                    checked::ExprKind.Clone,
+                    checked::ExprKind.Default => fresh = true
+                    _ => {}
+                }
+            }
+            if fresh {
+                let d: ?checked::Type = c.engine_drops_around(x.type, r.steps)
+                if d != null {
+                    let m: ?u32 = c.input.modules.engine_modules_find("std::mem")
+                    if m == null {
+                        panic("expected std::mem")
+                    }
+                    let leave: String = try c->engine_leave_value(t) ?? "…"
+                    let suffix: String
+                    if c.engine_imported(m) {
+                        suffix = ""
+                    } else {
+                        suffix = ", with `import std::mem`"
+                    }
+                    let named = "name the value first, as in `var ${name} = ${object}`, then move `${path}` out with `mem::replace(mut ${path}, ${leave})`, which leaves another in its place${suffix}"
+                    let why: String = try c->engine_drops_whole(x.type, d)
+                    let message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of `${object}`, ${why}"
+                    let copy: ?String = try c->engine_copy_fix(node.start, node.end, sink, t)
+                    let fix: String = engine_either(own named, own copy)
+                    c->engine_report(node.start, "move-field", own message, own fix)
+                    return
+                }
+                var row: checked::Expr = c.out.expr(v)
+                row.kind = checked::ExprKind.TakenFrom{ object: r.root, path: r.steps }
+                row.intent.take = true
+                c->patch_expr(v, row)
+                return
+            }
+            let named = "name the value first, as in `let ${name} = ${object}`, then move `${path}`"
+            let message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of `${object}`, and a field moves only out of a local the function owns or a new value, such as a call's result"
+            let copy: ?String = try c->engine_copy_fix(node.start, node.end, sink, t)
+            let fix: String = engine_either(own named, own copy)
+            try c->engine_refuse(e, sink, t, "move-field", message, fix)
+            return
+        }
+    }
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let name: String = c.engine_local_name(l)
+    let b: ?EngineBinding = l.binding
+    if b != null {
+        let message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of `${name}`, a writable view of `${String.over(c.out.text(b.subject))}`: something must stay behind"
+        let fix: String = try c->engine_replace_or_copy(e, sink, t)
+        try c->engine_refuse(e, sink, t, "move-field", message, fix)
+        return
+    }
+    if l.capture {
+        let message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of `${name}`, a local of the body this anonymous function is written in, which it borrows read-only for the call"
+        let fix: String = try c->engine_copy_or_borrow(e, sink, t)
+        c->engine_report(node.start, "capture-move", own message, own fix)
+        return
+    }
+    let each: ?EngineEachItem = l.each
+    if each != null && each.writable {
+        let item: ?checked::Text = l.item
+        if item == null {
+            panic("expected a loop item")
+        }
+        let message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of `${name}`, an item of `${String.over(c.out.text(item))}` that the loop changes where it lies: something must stay behind"
+        let fix: String = try c->engine_replace_or_copy(e, sink, t)
+        try c->engine_refuse(e, sink, t, "move-field", message, fix)
+        return
+    }
+    if l.locked != null {
+        let message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of `${name}`, the data the mutex keeps, borrowed by this `lock`'s block alone: something must stay behind"
+        let fix: String = try c->engine_replace_or_copy(e, sink, t)
+        try c->engine_refuse(e, sink, t, "move-field", message, fix)
+        return
+    }
+    if c.engine_mut_param(l) {
+        let message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of the `mut` parameter `${name}`, whose value the caller still owns: something must stay behind"
+        let view: ?String = try c->engine_in_fix(i, sink)
+        let copy: String = try c->engine_replace_or_copy(e, sink, t)
+        let fix: String = engine_view_first(view, own copy, c.engine_is_plain(t))
+        try c->engine_refuse(e, sink, t, "move-field", message, fix)
+        return
+    }
+    if l.caller_param() {
+        let copy: String = try c->engine_own_or_copy(i, e, sink, t)
+        let message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of the parameter `${name}`, which only borrows its value"
+        let view: ?String = try c->engine_in_fix(i, sink)
+        let fix: String = engine_view_first(view, own copy, c.engine_is_plain(t))
+        try c->engine_refuse(e, sink, t, "move-field", message, fix)
+        return
+    }
+    if through != null {
+        var held: ast::ExprRef = e
+        for _ in 0..<r.above {
+            let k: ast::ExprKind = c.file.arena.expr(held).kind
+            match k {
+                ast::ExprKind.Field => held = parser::strip_parens(k.object, c.file.arena)
+                _ => panic("expected a field above the payload")
+            }
+        }
+        let subject: String = c.engine_source(held)
+        let message: String
+        if r.error_of {
+            message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of what `${subject}` holds, and an error is changed as a whole"
+        } else if r.whole.is_union() {
+            message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of what `${subject}` holds, ${diag::an(c.engine_tn(r.whole))}, which is changed as a whole"
+        } else {
+            message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of what the optional `${subject}` holds, and an optional is changed as a whole"
+        }
+        if r.nested {
+            let fix: String = try c->engine_copy_or_borrow(e, sink, t)
+            try c->engine_refuse(e, sink, t, "move-field", message, fix)
+            return
+        }
+        let s: ?u32 = c.out.expr(through).type.base().named_index()
+        let base: String
+        if s != null {
+            base = engine_helpers_value_name("_", (try c->engine_table_type_at(s)).name)
+        } else {
+            base = "y"
+        }
+        let y: String = try c.engine_fresh_named(base)
+        var moved: String = y.clone()
+        for n in names[(names.len() - r.above)..] {
+            moved->append(".${String.over(c.out.text(n))}")
+        }
+        let named = "name the value first, as in `let ${y} = own ${subject}`, then take `own ${moved}`"
+        let copy: ?String = try c->engine_copy_fix(node.start, node.end, sink, t)
+        let fix: String = engine_either(own named, own copy)
+        try c->engine_refuse(e, sink, t, "move-field", message, fix)
+        return
+    }
+    let d: ?checked::Type = c.engine_drops_around(x.type, r.steps)
+    if d != null {
+        let why: String = try c->engine_drops_whole(x.type, d)
+        let message = "this moves `${field}`, ${diag::an(c.engine_tn(t))}, out of `${name}`, ${why}"
+        let fix: String = try c->engine_replace_or_copy(e, sink, t)
+        try c->engine_refuse(e, sink, t, "move-field", message, fix)
+        return
+    }
+    let fields: checked::Run<checked::Text> = c.out->add_text_run(names)
+    let path = EnginePath{ local: i, fields: fields, text: c.out->intern(field), .. }
+    let how = "moved ${String.over(c.out.text(sink.into))}"
+    try c->engine_end_views_with(path, node.start, how, sink.string_from)
+    var row: checked::Expr = c.out.expr(v)
+    var projection: ?checked::ExprId = null
+    for j in 0..<usize(r.steps.count) {
+        if c.out.part_run(r.steps)[j].variant != null {
+            projection = c.out->add_expr(row)
+            break
+        }
+    }
+    row.kind = checked::ExprKind.Taken{ local: i, path: r.steps, projection: projection }
+    row.intent.take = true
+    c->patch_expr(v, row)
+    var current: EngineLocal = c.rows.locals.rows[usize(i)]
+    current.moves += 1
+    c.rows.locals->put(i, current)
+    c->engine_record_part(i, r.steps)
+    let flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
+    if c.ctx.dead || flow.moved != null {
+        return
+    }
+    for j in flow.parts.start..<flow.parts.end() {
+        if c.engine_meets(c.rows.part_moves[usize(j)].names, fields, false) {
+            return
+        }
+    }
+    let moved = EngineMove{
+        at: node.start,
+        end: node.end,
+        into: sink.into,
+        span: sink.span,
+        could_borrow: sink.could_borrow,
+        string_from: sink.string_from,
+        ..
+    }
+    let part = EnginePartMove{
+        names: fields,
+        moved: moved,
+        text: c.out->intern("`${field}`"),
+        type: t,
+        assignable: true,
+        ..
+    }
+    c->engine_mark_part(i, part)
 }
 
 // zig: moves.zig:withCopy
@@ -1526,65 +2098,63 @@ pub fn (c: mut Engine)->engine_with_copy(
     span: [2]u32,
     ty: checked::Type,
 ) ?String!BodyError {
-    let text: String = c.src.text[usize(start)..<usize(end)].clone()
-    let copied: ?String = try c->engine_copy_of(text, ty)
+    let x: String = c.src.text[usize(start)..<usize(end)].clone()
+    let copied: ?String = try c->engine_copy_of(x, ty)
     if copied == null {
         return null
     }
-    let word: String = copied[text.len()..]
-    let tried: bool = text.starts_with("try ")
-    let fails: bool = ty.is_union() && end > start && text[text.len() - 1] == ')'
+    let word: String = copied[usize(end - start)..]
+    let tried: bool = x.starts_with("try ")
+    let fails: bool = ty.is_union() && end > start && x[x.len() - 1] == ')'
     if word.len() > 0 && (tried || fails) {
-        let y: String = try c->engine_fresh_name()
-        var rest: String = try c.engine_around(span, start, end, "${y}${word}")
-        if rest.contains("\n") {
-            rest = "${y}${word}"
-        }
-        let next: String
-        if !tried {
-            next = "then, once its error is tested,"
+        let y: String = try c.engine_fresh_name()
+        let replacement = "${y}${word}"
+        let rest: String = c.engine_around(span, start, end, replacement)
+        let joining: String
+        if tried {
+            joining = "then"
         } else {
-            next = "then"
+            joining = "then, once its error is tested,"
         }
-        return "let ${y} = ${text}`, ${next} `${rest}"
+        if !rest.contains("\n") {
+            return "let ${y} = ${x}`, ${joining} `${rest}"
+        }
+        return "let ${y} = ${x}`, ${joining} `${replacement}"
     }
-    let whole: String = try c.engine_around(span, start, end, copied)
+    let whole: String = c.engine_around(span, start, end, copied)
     if !whole.contains("\n") {
         return whole
     }
-    return "${text}${word}"
+    return "${x}${word}"
 }
 
 // zig: moves.zig:around
-pub fn (c: Engine).engine_around(
-    span: [2]u32,
-    start: u32,
-    end: u32,
-    middle: String,
-) String!BodyError {
-    let t: String = c.src.text
+pub fn (c: Engine).engine_around(span: [2]u32, start: u32, end: u32, middle: String) String {
+    let lo = usize(span[0])
+    let hi = usize(span[1])
     var a = usize(start)
     var b = usize(end)
     if (
-        a >= usize(span[0]) + 4
-        && t[(a - 4)..<a] == "own "
-        && (a == usize(span[0]) + 4 || !engine_helpers_is_name_byte(t[a - 5]))
+        a >= lo + 4
+        && c.src.text[(a - 4)..<a] == "own "
+        && (a == lo + 4 || !engine_helpers_is_name_byte(c.src.text[a - 5]))
     ) {
         a -= 4
+        // Remove the grouping in `(own x).f()`, not the arguments of `f(own x)`.
         let opened: bool = (
-            a > usize(span[0])
-            && t[a - 1] == '('
+            a > lo
+            && c.src.text[a - 1] == '('
             && (
-                a - 1 == usize(span[0])
-                || !(engine_helpers_is_name_byte(t[a - 2]) || t[a - 2] == '>')
+                a - 1 == lo
+                || !(engine_helpers_is_name_byte(c.src.text[a - 2]) || c.src.text[a - 2] == '>')
             )
         )
-        if opened && b + 1 < usize(span[1]) && t[b] == ')' && t[b + 1] == '.' {
+        if opened && b + 1 < hi && c.src.text[b] == ')' && c.src.text[b + 1] == '.' {
             a -= 1
             b += 1
         }
     }
-    return "${t[usize(span[0])..<a]}${middle}${t[b..<usize(span[1])]}"
+    return "${c.src.text[lo..<a]}${middle}${c.src.text[b..<hi]}"
 }
 
 // zig: moves.zig:copyFix
@@ -1599,10 +2169,10 @@ pub fn (c: mut Engine)->engine_copy_fix(
         return null
     }
     if sink.string_from {
-        let bytes: String = c.src.text[usize(start)..<usize(end)].clone()
-        return try c->engine_string_over_alternatives(bytes)
+        let x: String = c.src.text[usize(start)..<usize(end)].clone()
+        return engine_string_over_alternatives(x)
     }
-    let slice: ?String = try c->engine_slice_copy(start, end, sink, ty)
+    let slice: ?String = try c.engine_slice_copy(start, end, sink, ty)
     if slice != null {
         return slice
     }
@@ -1614,13 +2184,51 @@ pub fn (c: mut Engine)->engine_copy_fix(
 }
 
 // zig: moves.zig:sliceCopy
-pub fn (c: mut Engine)->engine_slice_copy(
-    _: u32,
-    _: u32,
-    _: EngineSink,
-    _: checked::Type,
+pub fn (c: Engine).engine_slice_copy(
+    start: u32,
+    end: u32,
+    sink: EngineSink,
+    ty: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:moves.zig:sliceCopy")
+    if !sink.items {
+        return null
+    }
+    let l: ?EngineTypesListOf = c.engine_types_list_of(ty)
+    if l == null || !c.engine_is_plain(l.item) {
+        return null
+    }
+    let x: String = c.src.text[usize(start)..<usize(end)].clone()
+    let dot: ?usize = x.last_index_of(".")
+    let first: usize
+    if dot != null {
+        first = dot + 1
+    } else {
+        first = 0
+    }
+    let last: String = x[first..]
+    var named: bool = last.len() > 0 && last.len() < x.len()
+    if named {
+        for ch in last.bytes() {
+            if !engine_helpers_is_name_byte(ch) {
+                named = false
+                break
+            }
+        }
+    }
+    let y: String
+    if named {
+        y = try c.engine_fresh_named(last)
+    } else {
+        y = try c.engine_fresh_named("items")
+    }
+    let rest: String = c.engine_around([sink.span.start, sink.span.end], start, end, y)
+    let use: String
+    if !rest.contains("\n") {
+        use = rest
+    } else {
+        use = y
+    }
+    return "borrow it as a slice, whose plain items `own []T` copies: `let ${y}: []${c.engine_tn(l.item)} = ${x}`, then `${use}`"
 }
 
 // zig: moves.zig:noCopy
@@ -1639,8 +2247,17 @@ pub fn (c: mut Engine)->engine_no_copy(t: checked::Type) ?String!BodyError {
 }
 
 // zig: moves.zig:either
-pub fn (c: mut Engine)->engine_either(_: ?String, _: ?String) String!BodyError {
-    return c->unported("zig:moves.zig:either")
+fn engine_either(first: own ?String, second: own ?String) String {
+    if first == null {
+        if second == null {
+            panic("expected a move fix")
+        }
+        return second
+    }
+    if second == null {
+        return first
+    }
+    return "${first}; or ${second}"
 }
 
 // zig: moves.zig:refuse
@@ -1755,7 +2372,7 @@ pub fn (c: mut Engine)->engine_keep_copy_fix(
     }
     let why: ?String = try c->engine_no_copy(ty)
     if why == null {
-        panic("missing reason a moved value cannot be copied")
+        panic("a move without a copy fix or an ender has no copy")
     }
     if !m.could_borrow {
         return "${why}: move ${moved} after ${last}"
@@ -1765,19 +2382,19 @@ pub fn (c: mut Engine)->engine_keep_copy_fix(
 
 // zig: moves.zig:usedAfterTake
 pub fn (c: mut Engine)->engine_used_after_take(m: EngineMove, ty: checked::Type) !BodyError {
-    for k in 0..<c.diags.items.len() {
-        let row: diag::Diagnostic = c.diags.items[k]
+    for j in 0..<c.diags.items.len() {
+        let d: diag::Diagnostic = c.diags.items[j]
         if (
-            row.name != "own-missing"
-            || row.file != c.src.name
-            || row.edit.len() == 0
-            || row.edit[0].start != m.at
-            || row.edit[0].end != m.end
+            d.name != "own-missing"
+            || d.file != c.src.name
+            || d.edit.len() == 0
+            || d.edit[0].start != m.at
+            || d.edit[0].end != m.end
         ) {
             continue
         }
         let x: String = c.src.text[usize(m.at)..<usize(m.end)].clone()
-        let written: String = row.edit[0].text.clone()
+        let written: String = d.edit[0].text.clone()
         let into = String.over(c.out.text(m.into)).clone()
         let name: ?String = try c->engine_ender_name(into, m.ended, ty)
         let fix: EngineFix
@@ -1787,7 +2404,7 @@ pub fn (c: mut Engine)->engine_used_after_take(m: EngineMove, ty: checked::Type)
                 ..
             }
         } else if m.string_from {
-            fix = EngineFix{ text: try c->engine_string_over_alternatives(x), .. }
+            fix = EngineFix{ text: engine_string_over_alternatives(x), .. }
         } else {
             let copy: ?String = try c->engine_copy_of(x, ty)
             if copy != null {
@@ -1811,10 +2428,10 @@ pub fn (c: mut Engine)->engine_used_after_take(m: EngineMove, ty: checked::Type)
                 }
             }
         }
-        var d: diag::Diagnostic = c.replacement_diagnostic(false, k)
-        d.fix = own fix.text
-        d.edit = own fix.edit
-        c->patch_diagnostic(false, k, own d)
+        var updated: diag::Diagnostic = c.diags.items[j].clone()
+        updated.fix = own fix.text
+        updated.edit = own fix.edit
+        c->patch_diagnostic(false, j, own updated)
         return
     }
 }
@@ -1892,11 +2509,30 @@ fn engine_top_level_default(x: String) bool {
 
 // zig: moves.zig:copyInto
 pub fn (c: mut Engine)->engine_copy_into(
-    _: String,
-    _: ast::ExprRef,
-    _: checked::Type,
+    start: String,
+    e: ast::ExprRef,
+    t: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:moves.zig:copyInto")
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let x: String = c.engine_source(inner)
+    match c.file.arena.expr(inner).kind {
+        ast::ExprKind.Try => {
+            if try c->engine_moves(t) {
+                let y: String = try c.engine_fresh_name()
+                let copy: ?String = try c->engine_copy_of(y, t)
+                if copy == null {
+                    return null
+                }
+                return "let ${y} = ${x}`, then `${start}${copy}"
+            }
+        }
+        _ => {}
+    }
+    let copy: ?String = try c->engine_copy_of(x, t)
+    if copy == null {
+        return null
+    }
+    return "${start}${copy}"
 }
 
 // zig: moves.zig:explainMove
@@ -2008,7 +2644,7 @@ fn (c: mut Engine)->engine_report_moved_scoped(
         let fix: String
         if path != null && try c->engine_uncloned(path.type) == null {
             let last = String.over(c.out.text(path.last)).clone()
-            let y: String = try c->engine_fresh_named(last)
+            let y: String = try c.engine_fresh_named(last)
             let text = String.over(c.out.text(path.text)).clone()
             let copy: ?String = try c->engine_copy_of(text, path.type)
             if copy == null {
@@ -2041,30 +2677,243 @@ pub fn (c: mut Engine)->engine_caused_by(from: usize, m: EngineMove) !BodyError 
 }
 
 // zig: moves.zig:fieldPathAt
-pub fn (c: mut Engine)->engine_field_path_at(_: u32, _: checked::Type) ?EngineFieldPath!BodyError {
-    return c->unported("zig:moves.zig:fieldPathAt")
+pub fn (c: mut Engine)->engine_field_path_at(at: u32, t: checked::Type) ?EngineFieldPath!BodyError {
+    let src: String = c.src.text
+    var end = usize(at)
+    for end < src.len() && engine_helpers_is_name_byte(src[end]) {
+        end += 1
+    }
+    var ty: checked::Type = t
+    var last: usize = end
+    for end < src.len() && src[end] == '.' {
+        var k: usize = end + 1
+        for k < src.len() && engine_helpers_is_name_byte(src[k]) {
+            k += 1
+        }
+        if k == end + 1 || (k < src.len() && src[k] == '(') {
+            break
+        }
+        let s: ?u32 = ty.named_index()
+        if s == null {
+            break
+        }
+        let f: ?u32 = c.engine_types_field(s, src[(end + 1)..<k])
+        if f == null {
+            break
+        }
+        ty = c.input.types.row(s).fields[usize(f)].type
+        last = end + 1
+        end = k
+    }
+    if last == end {
+        return null
+    }
+    return EngineFieldPath{
+        text: c.out->intern(src[usize(at)..<end]),
+        last: c.out->intern(src[last..<end]),
+        type: ty,
+    }
 }
 
 // zig: moves.zig:reportPart
 pub fn (c: mut Engine)->engine_report_part(
-    _: u32,
-    _: u32,
-    _: EnginePartMove,
-    _: checked::Run<checked::Text>,
-    _: bool,
-    _: bool,
-    _: ?EngineCaptureRead,
-    _: checked::Run<EnginePartMove>,
+    i: u32,
+    at: u32,
+    p: EnginePartMove,
+    names: checked::Run<checked::Text>,
+    assign: bool,
+    earlier_pass: bool,
+    capture: ?EngineCaptureRead,
+    parts: checked::Run<EnginePartMove>,
 ) bool!BodyError {
-    return c->unported("zig:moves.zig:reportPart")
+    let m: EngineMove = p.moved
+    let diag_mark: usize = c.diags.items.len()
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    if try c->engine_classify_plain(p.type) == Plain.Unknown {
+        return false
+    }
+    let extraction: ?EngineFix
+    if capture != null {
+        extraction = try c->engine_capture_part_fix(l, at, capture, parts)
+    } else {
+        extraction = null
+    }
+    if extraction == null || earlier_pass || c.rows.loops.rows.len() != 0 {
+        let key: u64 = try c->engine_move_key(i, m.at)
+        if c.rows.reported_moves.contains(key) {
+            return false
+        }
+        c.rows.reported_moves->push(key)
+    }
+    let name: String = c.engine_local_name(l)
+    let part = String.over(c.out.text(p.text)).clone()
+    let into = String.over(c.out.text(m.into)).clone()
+    let pass: String
+    if earlier_pass {
+        pass = " in an earlier pass of the loop"
+    } else {
+        pass = ""
+    }
+    if extraction != null {
+        let message = "this anonymous function captures all of `${name}`, but ${part} was moved ${into} on line ${c.engine_line_of(m.at)}${pass}"
+        c->engine_report_fix(at, "moved", own message, own extraction)
+        try c->engine_caused_by(diag_mark, m)
+        return true
+    }
+    if engine_closed_into(into) {
+        try c->engine_used_after_take(m, p.type)
+        let text: String = c.src.text[usize(m.at)..<usize(m.end)].clone()
+        let closed: !BodyError = c->engine_report_closed(at, text, m, earlier_pass)
+        try c->engine_caused_by(diag_mark, m)
+        if closed.error != null {
+            return closed.error
+        }
+        return false
+    }
+    var used: String = name.clone()
+    for field in c.out.text_run(names) {
+        let n: String = String.over(c.out.text(field))
+        if n == "[]" {
+            used->append("[…]")
+        } else {
+            used->append(".${n}")
+        }
+    }
+    let line: u32 = c.src.line_col(m.at).line
+    let where: String
+    if c.src.line_col(at).line == line {
+        where = "on this line"
+    } else {
+        where = "on line ${line}"
+    }
+    let verb: String
+    if assign {
+        verb = "assigned"
+    } else {
+        verb = "used"
+    }
+    let inside: bool = c.engine_starts_with(names, p.names)
+    let message: String
+    if earlier_pass && at == m.at {
+        message = "${part} was moved ${into} here in an earlier pass of the loop, so it can't be moved again"
+    } else if inside {
+        let subject: String
+        if names.count == p.names.count {
+            subject = "it"
+        } else {
+            subject = "`${used}`"
+        }
+        message = "${part} was moved ${into} ${where}${pass}, so ${subject} can't be ${verb} here"
+    } else {
+        message = "`${used}` had ${part} moved out ${into} ${where}${pass}, so it can't be ${verb} here"
+    }
+    let moved = "`${c.src.text[usize(m.at)..<usize(m.end)]}`"
+    let whole = "`${used}`"
+    let keep: String
+    if inside {
+        keep = try c->engine_keep_copy_fix(moved, moved, null, m, p.type)
+    } else {
+        keep = try c->engine_keep_copy_fix("${whole} whole", moved, whole, m, p.type)
+    }
+    let after: String
+    if earlier_pass {
+        after = ", before the next pass"
+    } else {
+        after = ""
+    }
+    let fix: String
+    if !l.mutable {
+        fix = own keep
+    } else if p.assignable {
+        fix = "${keep}; or give ${moved} a new value after the move${after}, as in `${c.src.text[usize(m.at)..<usize(m.end)]} = …`"
+    } else {
+        fix = "${keep}; or give `${name}` a new value after the move${after}"
+    }
+    c->engine_report(at, "moved", own message, own fix)
+    try c->engine_caused_by(diag_mark, m)
+    return false
 }
 
 // zig: moves.zig:capturePartFix
 pub fn (c: mut Engine)->engine_capture_part_fix(
-    _: EngineLocal,
-    _: u32,
-    _: EngineCaptureRead,
-    _: checked::Run<EnginePartMove>,
+    l: EngineLocal,
+    at: u32,
+    read: EngineCaptureRead,
+    parts: checked::Run<EnginePartMove>,
 ) ?EngineFix!BodyError {
-    return c->unported("zig:moves.zig:capturePartFix")
+    let path: ?EngineFieldPath = try c->engine_field_path_at(at, l.type)
+    if path == null {
+        return null
+    }
+    let text = String.over(c.out.text(path.text)).clone()
+    let dot: ?usize = text.index_of(".")
+    if dot == null {
+        panic("field path without a dot")
+    }
+    if text[0..<dot] != c.engine_local_name(l) {
+        return null
+    }
+    let fields: String = text[(dot + 1)..]
+    for j in parts.start..<parts.end() {
+        let p: EnginePartMove = c.rows.part_moves[usize(j)]
+        var pos: usize = 0
+        var separate: bool = false
+        for moved in c.out.text_run(p.names) {
+            if pos >= fields.len() {
+                return null
+            }
+            let rest: String = fields[pos..]
+            let end: usize = rest.index_of(".") ?? rest.len()
+            if rest[0..<end] != String.over(c.out.text(moved)) {
+                separate = true
+                break
+            }
+            pos += end + 1
+        }
+        if !separate {
+            return null
+        }
+    }
+    let last = String.over(c.out.text(path.last)).clone()
+    let name: String = try c.engine_fresh_named(last)
+    let bind = "let ${name}: ${c.engine_tn(path.type)} = ${text}"
+    match read {
+        EngineCaptureRead.EditCall => {
+            if (
+                fields == last
+                && (
+                    path.type == checked::STRING
+                    || path.type == checked::BOOL
+                    || path.type.is_number()
+                )
+            ) {
+                let line: ?EngineMathLineBefore = try c->engine_habits_math_line_before(read.call)
+                if line != null {
+                    let note = " and put `${bind}` before the call"
+                    let add = diag::Piece{
+                        start: line.start,
+                        end: line.start,
+                        text: "${line.indent}${bind}\n",
+                        ..
+                    }
+                    return try c->fix_of(
+                        EngineEdit{
+                            start: at,
+                            end: at + u32(text.len()),
+                            text: own name,
+                            lead: "capture the field instead: replace this field path with ",
+                            note: own note,
+                            also: List<diag::Piece>.from([own add]),
+                            ..
+                        },
+                    )
+                }
+            }
+        }
+        EngineCaptureRead.Words => {}
+    }
+    return EngineFix{
+        text: "bind each intact field the anonymous function reads before the call, as in `${bind}`; inside the function, use `${name}` for every read of `${text}`",
+        ..
+    }
 }

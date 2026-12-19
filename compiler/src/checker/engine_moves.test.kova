@@ -99,3 +99,72 @@ test "move explanations look through nested array instances" {
     }
     testing::expect(!try c->engine_explain_move(t))
 }
+
+test "a partial move reports once with its cause and rolls back with indirect writes" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "x.f\nx")
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: diag::Spelling.span(0, 1),
+            type: checked::STRING,
+            start: 0,
+            line: 1,
+            mutable: true,
+            ..
+        },
+    )
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(1),
+            name: null,
+            type: checked::STRING,
+            start: 0,
+            line: 1,
+            origin: EnginePlaceOrigin{ path: EnginePath{ local: 0, .. }, exact: true },
+            ..
+        },
+    )
+    let field: checked::Text = c.out->intern("f")
+    let part = EnginePartMove{
+        names: c.out->add_text_run([field]),
+        moved: EngineMove{
+            at: 0,
+            end: 3,
+            into: c.out->intern("into the call"),
+            span: checked::Span{ start: 0, end: 3 },
+            ..
+        },
+        text: c.out->intern("`x.f`"),
+        type: checked::STRING,
+        assignable: true,
+        ..
+    }
+    let mark: EngineSnapshot = c->snapshot()
+    c->engine_write_origins(1)
+    testing::expect(c.rows.locals.rows[0].indirect_writes == 1)
+    testing::expect(c.rows.locals.rows[1].indirect_writes == 1)
+    for _ in 0..<2 {
+        testing::expect(
+            !try c->engine_report_part(
+                0,
+                4,
+                part,
+                checked::Run<checked::Text>{ .. },
+                false,
+                false,
+                null,
+                checked::Run<EnginePartMove>{ .. },
+            ),
+        )
+    }
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].cause == 0)
+    testing::expect(
+        c.diags.items[0].message
+        == "`x` had `x.f` moved out into the call on line 1, so it can't be used here",
+    )
+    try c->rollback(mark)
+    testing::expect(c.diags.items.len() == 0 && c.rows.reported_moves.len() == 0)
+    testing::expect(c.rows.locals.rows[0].indirect_writes == 0)
+    testing::expect(c.rows.locals.rows[1].indirect_writes == 0)
+}

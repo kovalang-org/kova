@@ -40,13 +40,26 @@ fn engine_op_make(read: bool, big: bool) EngineOpKey {
 }
 
 // zig: habits/byte_order.zig:word
-pub fn (c: mut Engine)->engine_word(_: checked::Type) ?checked::Type!BodyError {
-    return c->unported("zig:habits/byte_order.zig:word")
+fn engine_byte_order_word(t: checked::Type) ?checked::Type {
+    if t == checked::TYPE_U16 || t == checked::TYPE_I16 {
+        return checked::TYPE_U16
+    }
+    if t == checked::TYPE_U32 || t == checked::TYPE_I32 || t == checked::TYPE_F32 {
+        return checked::TYPE_U32
+    }
+    if t == checked::TYPE_U64 || t == checked::TYPE_I64 || t == checked::TYPE_F64 {
+        return checked::TYPE_U64
+    }
+    return null
 }
 
 // zig: habits/byte_order.zig:ways
-pub fn (c: mut Engine)->engine_ways(_: checked::Type) String!BodyError {
-    return c->unported("zig:habits/byte_order.zig:ways")
+fn engine_ways(t: checked::Type) String {
+    if engine_byte_order_word(t) == null {
+        return ""
+    }
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    return "; byte order is `${ty}.from_little_endian(b)`, `${ty}.to_little_endian(n)`, `${ty}.from_big_endian(b)` or `${ty}.to_big_endian(n)`"
 }
 
 // zig: habits/byte_order.zig:TypeHabit.of
@@ -66,11 +79,55 @@ pub fn (c: mut Engine)->engine_type_habit_of(name: String) ?EngineTypeHabit!Body
 
 // zig: habits/byte_order.zig:typeCall
 pub fn (c: mut Engine)->engine_habits_byte_order_type_call(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: EngineTypeHabit,
+    e: ast::ExprRef,
+    t: checked::Type,
+    habit: EngineTypeHabit,
 ) bool!BodyError {
-    return c->unported("zig:habits/byte_order.zig:typeCall")
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if call.args.len() != 1 {
+                return false
+            }
+            let arg: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+            let got: checked::Type = try c->engine_arg_alone_type(arg)
+            if got != checked::ERR {
+                let at: u32 = call.name.start
+                let name: String = call.name.text(c.src).clone()
+                match habit {
+                    EngineTypeHabit.Conversion => {
+                        try c->engine_habits_byte_order_report(
+                            e,
+                            at,
+                            name,
+                            habit.op,
+                            t,
+                            arg,
+                            got,
+                            null,
+                        )
+                    }
+                    EngineTypeHabit.Order => {
+                        try c->engine_habits_byte_order_report(
+                            e,
+                            at,
+                            name,
+                            engine_op_make(!got.is_number(), habit.big),
+                            t,
+                            arg,
+                            got,
+                            null,
+                        )
+                    }
+                    EngineTypeHabit.Swap => {
+                        try c->engine_habits_byte_order_swap(e, at, name, t, arg, got, habit.little)
+                    }
+                }
+            }
+            return true
+        }
+        _ => panic("expected byte order method call")
+    }
 }
 
 // zig: habits/byte_order.zig:shortOp
@@ -92,34 +149,217 @@ pub fn (_: mut Engine)->engine_short_op(n: String) ?EngineOpKey!BodyError {
 
 // zig: habits/byte_order.zig:report
 pub fn (c: mut Engine)->engine_habits_byte_order_report(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: EngineOpKey,
-    _: checked::Type,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    at: u32,
+    name: String,
+    op: EngineOpKey,
+    t: checked::Type,
+    arg: ast::ExprRef,
+    got: checked::Type,
+    want: ?checked::Type,
 ) !BodyError {
-    return c->unported("zig:habits/byte_order.zig:report")
+    let x: String = try c->engine_text(arg)
+    let message = "`${name}` is not a byte-order conversion here: the fixed-width type names the direction and the order"
+    if t == checked::BOOL {
+        let fix: String
+        if op.engine_op_from() {
+            fix = "read the field's number type, as in `u16.${op.tag_name()}(${x})`, then compare it with the value that means true"
+        } else {
+            fix = "if the format uses 0 and 1, start with `var field: u16 = 0`, set it with `if ${x} { field = 1 }`, then write `u16.${op.tag_name()}(field)` (or use `u8` and push the byte for a one-byte field)"
+        }
+        c->engine_report(at, "byte-order-habit", own message, own fix)
+        return
+    }
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    if t == checked::USIZE || t == checked::ISIZE {
+        let fixed: String
+        if t == checked::USIZE {
+            fixed = "u64"
+        } else {
+            fixed = "i64"
+        }
+        let replacement: String
+        if op.engine_op_from() {
+            replacement = "${ty}(${fixed}.${op.tag_name()}(${x}))"
+        } else {
+            replacement = "${fixed}.${op.tag_name()}(${fixed}(${x}))"
+        }
+        c->engine_report(
+            at,
+            "byte-order-habit",
+            own message,
+            "name the field's width explicitly, as in `${replacement}` for an 8-byte field",
+        )
+        return
+    }
+    if t == checked::TYPE_U8 || t == checked::TYPE_I8 {
+        let item = "${try c->engine_default_side(arg)}[0]"
+        let replacement: String
+        if op.engine_op_from() {
+            if t == checked::TYPE_I8 {
+                replacement = "i8.wrap(${item})"
+            } else {
+                replacement = own item
+            }
+        } else if t == checked::TYPE_I8 {
+            replacement = "out->push(u8.wrap(${x}))"
+        } else {
+            replacement = "out->push(${x})"
+        }
+        c->engine_report(
+            at,
+            "byte-order-habit",
+            own message,
+            "one byte has no byte order; write `${replacement}`",
+        )
+        return
+    }
+    let word: ?checked::Type = engine_byte_order_word(t)
+    if word == null {
+        panic("expected a fixed-width number")
+    }
+    let n: u64 = u64(word.bits()) / 8
+    let replacement = "${ty}.${op.tag_name()}(${x})"
+    let result_array: ?EngineTypesArrayOf
+    if want != null {
+        result_array = c.engine_array_of(want)
+    } else {
+        result_array = null
+    }
+    if (
+        !op.engine_op_from()
+        && got == t
+        && (
+            want == null
+            || (
+                result_array != null
+                && result_array.len == n
+                && result_array.item == checked::TYPE_U8
+            )
+        )
+    ) {
+        return try c->engine_report_edit(
+            at,
+            "byte-order-habit",
+            own message,
+            EngineEdit.of(c.file.arena.expr(e), own replacement),
+        )
+    }
+    if op.engine_op_from() && (want == null || want == t) {
+        let a: ?EngineTypesArrayOf = c.engine_array_of(got)
+        if a != null && a.len == n && a.item == checked::TYPE_U8 {
+            return try c->engine_report_edit(
+                at,
+                "byte-order-habit",
+                own message,
+                EngineEdit.of(c.file.arena.expr(e), own replacement),
+            )
+        }
+    }
+    if op.engine_op_from() {
+        let run: ?String = try c->engine_exact_run(arg, n)
+        if run != null {
+            let read = "${ty}.${op.tag_name()}(${run})"
+            if want == null || want == t {
+                return try c->engine_report_edit(
+                    at,
+                    "byte-order-habit",
+                    own message,
+                    EngineEdit.of(c.file.arena.expr(e), own read),
+                )
+            }
+            c->engine_report(at, "byte-order-habit", own message, "write `${read}`")
+            return
+        }
+    }
+    let fix: String
+    if op.engine_op_from() {
+        let bound: String = parser::binary_range_bound("at + ${n}")
+        fix = "write `${replacement}` with exactly ${n} bytes, for example `data[at..<${bound}]`"
+    } else {
+        fix = "write `${replacement}` with a `${ty}`; append the array or assign it to a run of ${n} bytes"
+    }
+    c->engine_report(at, "byte-order-habit", own message, own fix)
 }
 
 // zig: habits/byte_order.zig:exactRun
-pub fn (c: mut Engine)->engine_exact_run(_: ast::ExprRef, _: u64) ?String!BodyError {
-    return c->unported("zig:habits/byte_order.zig:exactRun")
+pub fn (c: mut Engine)->engine_exact_run(arg: ast::ExprRef, n: u64) ?String!BodyError {
+    let x: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+    match x {
+        ast::ExprKind.Slice => {
+            if x.end != null || x.inclusive || x.start == null {
+                return null
+            }
+            let start: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(x.start, c.file.arena)).kind
+            )
+            let object: String = try c->engine_default_side(x.object)
+            match start {
+                ast::ExprKind.Int => {
+                    if !start.negative && start.magnitude <= u64.MAX - n {
+                        return "${object}[${start.magnitude}..<${start.magnitude + n}]"
+                    }
+                }
+                ast::ExprKind.Name => {
+                    let name: String = c.src.spelling(start.text)
+                    let bound: String = parser::binary_range_bound("${name} + ${n}")
+                    return "${object}[${name}..<${bound}]"
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 // zig: habits/byte_order.zig:swap
 pub fn (c: mut Engine)->engine_habits_byte_order_swap(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: checked::Type,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: bool,
+    e: ast::ExprRef,
+    at: u32,
+    name: String,
+    t: checked::Type,
+    arg: ast::ExprRef,
+    got: checked::Type,
+    identity: bool,
 ) !BodyError {
-    return c->unported("zig:habits/byte_order.zig:swap")
+    if engine_byte_order_word(t) == null {
+        return try c->engine_habits_byte_order_report(
+            e,
+            at,
+            name,
+            EngineOpKey.ToBigEndian,
+            t,
+            arg,
+            got,
+            null,
+        )
+    }
+    let x: String = try c->engine_text(arg)
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    let message: String
+    let replacement: String
+    if identity {
+        message = "the target already uses little-endian byte order"
+        replacement = try c->engine_default_side(arg)
+    } else {
+        message = "a byte swap reads back the same bytes in the opposite order"
+        replacement = "${ty}.from_big_endian(${ty}.to_little_endian(${x}))"
+    }
+    if got == t {
+        return try c->engine_report_edit(
+            at,
+            "byte-order-habit",
+            own message,
+            EngineEdit.of(c.file.arena.expr(e), own replacement),
+        )
+    }
+    c->engine_report(
+        at,
+        "byte-order-habit",
+        own message,
+        "with `${x}` of type `${ty}`, write `${replacement}`",
+    )
 }
 
 // zig: habits/byte_order.zig:valueCall
@@ -136,12 +376,12 @@ pub fn (c: mut Engine)->engine_habits_byte_order_value_call(
             }
             let name: String = call.name.text(c.src).clone()
             if call.args.len() == 2 && name == "to_bytes" {
-                let w: ?checked::Type = try c->engine_word(t)
+                let w: ?checked::Type = engine_byte_order_word(t)
                 if w == null {
                     return false
                 }
                 let second: ast::ExprRef = c.file.arena.operands.get(call.args)[1]
-                let big: ?bool = try c->engine_order(second)
+                let big: ?bool = c.engine_order(second)
                 if big == null {
                     return false
                 }
@@ -265,8 +505,20 @@ pub fn (c: mut Engine)->engine_store(
 }
 
 // zig: habits/byte_order.zig:order
-pub fn (c: mut Engine)->engine_order(_: ast::ExprRef) ?bool!BodyError {
-    return c->unported("zig:habits/byte_order.zig:order")
+pub fn (c: Engine).engine_order(e: ast::ExprRef) ?bool {
+    let kind: ast::ExprKind = c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind
+    let text: String
+    match kind {
+        ast::ExprKind.String => text = c.src.spelling(kind.bytes).clone()
+        _ => text = c.engine_source(parser::strip_parens(e, c.file.arena))
+    }
+    if parser::is_one_of(text, ["big", ".big"]) {
+        return true
+    }
+    if parser::is_one_of(text, ["little", ".little", "native"]) {
+        return false
+    }
+    return null
 }
 
 // zig: habits/byte_order.zig:zigMem
@@ -367,7 +619,7 @@ pub fn (c: mut Engine)->engine_habits_byte_order_array_type_call(
                 }
             }
             let number: checked::Type
-            if (try c->engine_word(got)) == field {
+            if engine_byte_order_word(got) == field {
                 number = got
             } else {
                 number = field
@@ -556,21 +808,4 @@ pub fn (c: mut Engine)->engine_data_view(e: ast::ExprRef, want: ?checked::Type) 
     }
     try c->engine_read_at(e, bytes, first, t, !little, bt, want)
     return true
-}
-
-// Op
-enum EngineOpKey {
-    FromLittleEndian,
-    ToLittleEndian,
-    FromBigEndian,
-    ToBigEndian,
-}
-
-pub fn (op: EngineOpKey).tag_name() String {
-    match op {
-        EngineOpKey.FromLittleEndian => return "from_little_endian"
-        EngineOpKey.ToLittleEndian => return "to_little_endian"
-        EngineOpKey.FromBigEndian => return "from_big_endian"
-        EngineOpKey.ToBigEndian => return "to_big_endian"
-    }
 }

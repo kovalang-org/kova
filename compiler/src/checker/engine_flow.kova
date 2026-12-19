@@ -353,12 +353,21 @@ pub fn (c: Engine).engine_live_count(notes: []EngineNote, p: EnginePath) u32!Bod
 }
 
 // zig: flow.zig:lastNarrowing
-pub fn (c: mut Engine)->engine_last_narrowing(
-    _: checked::Run<EngineNote>,
-    _: EnginePath,
-    _: bool,
-) ?EngineNote!BodyError {
-    return c->unported("zig:flow.zig:lastNarrowing")
+pub fn (c: Engine).engine_last_narrowing(
+    notes: []EngineNote,
+    p: EnginePath,
+    ended: bool,
+) ?EngineNote {
+    for x in notes.reversed() {
+        if (
+            x.kind == EngineNoteKind.Narrowed
+            && (x.ended != null) == ended
+            && c.engine_path_eql(x.path, p)
+        ) {
+            return x
+        }
+    }
+    return null
 }
 
 // zig: flow.zig:lastVariant
@@ -651,7 +660,7 @@ pub fn (c: mut Engine)->engine_c_places(
         let name: checked::Text = c.out.text_run(names)[usize(j)]
         if String.over(c.out.text(name)) == "[]" {
             fields->push(name)
-            at = c.input.types.engine_alignment_indexed(at.base()) ?? checked::ERR
+            at = c.engine_alignment_indexed(at.base()) ?? checked::ERR
             continue
         }
         let s: ?u32 = at.base().named_index()
@@ -824,13 +833,80 @@ pub fn (c: Engine).engine_pull_head(n: EngineNote) ?u32!BodyError {
 }
 
 // zig: flow.zig:narrowingText
-pub fn (c: mut Engine)->engine_narrowing_text(_: EngineNote) String!BodyError {
-    return c->unported("zig:flow.zig:narrowingText")
+pub fn (c: Engine).engine_narrowing_text(n: EngineNote) String!BodyError {
+    let line: u32 = c.engine_line_of(c.file.arena.expr(n.test_).start)
+    let result: bool = try c.engine_result_note(n)
+    let at: ?u32 = try c.engine_pull_head(n)
+    let x: String = String.over(c.out.text(n.path.text))
+    if at != null {
+        return "the narrowing by the `for let` on line ${c.engine_line_of(at)}, which ends where `${x}` is null"
+    }
+    let a: ?EngineAfter = n.after
+    if a != null {
+        let word: String = c.engine_after_word(a)
+        let after: u32 = c.engine_line_of(a.at)
+        if a.kind == EngineAfterKind.Loop {
+            if n.by == NoteBy.Assigned {
+                return "the narrowing after the loop on line ${after}, which leaves `${x}` with a value on every path out of it"
+            }
+            let state: String
+            if result {
+                state = "holds a value"
+            } else {
+                state = "isn't null"
+            }
+            return "the narrowing after the loop on line ${after}, which is left only where `${x}` ${state}"
+        }
+        if n.by == NoteBy.Assigned {
+            return "the narrowing after the ${word} on line ${after}, which leaves `${x}` with a value on every path that reaches the code after"
+        }
+        let state: String
+        if result {
+            state = "holds an error"
+        } else {
+            state = "is null"
+        }
+        return "the narrowing after the ${word} on line ${after}, which leaves when `${x}` ${state}"
+    }
+    match n.by {
+        NoteBy.Tested => return "the narrowing by `${c.engine_source(n.test_)}` on line ${line}"
+        NoteBy.Matched => return "the narrowing by the arm of the `match` on line ${line}"
+        NoteBy.Assigned => return "the narrowing by the assignment on line ${line}"
+        NoteBy.Declared => return "the narrowing by the value it is declared with on line ${line}"
+    }
 }
 
 // zig: flow.zig:endText
-pub fn (c: mut Engine)->engine_end_text(_: EngineEnd) String!BodyError {
-    return c->unported("zig:flow.zig:endText")
+pub fn (c: Engine).engine_end_text(end: EngineEnd) String!BodyError {
+    let line: u32 = c.engine_line_of(end.at)
+    if end.yielded {
+        return "the writable `yield` on line ${line}"
+    }
+    let span: ?[2]u32 = end.borrowed
+    if span == null {
+        return "the assignment on line ${line}"
+    }
+    let place: String = c.src.text[usize(span[0])..<usize(span[1])]
+    var i = usize(span[0])
+    for i > 0 && c.src.text[i - 1] == ' ' {
+        i -= 1
+    }
+    if c.src.text[0..<i].ends_with("mut") {
+        i -= 3
+        for i > 0 && c.src.text[i - 1] == ' ' {
+            i -= 1
+        }
+        if i > 0 && c.src.text[i - 1] == '=' {
+            return "naming `${place}` with a writable `let` on line ${line}"
+        }
+    }
+    let how: String
+    if end.arrow {
+        how = "->"
+    } else {
+        how = "mut"
+    }
+    return "borrowing `${place}` with `${how}` on line ${line}"
 }
 
 // zig: flow.zig:endNarrowing
@@ -1271,18 +1347,18 @@ pub fn (c: Engine).engine_line_of(offset: u32) u32 {
 }
 
 // zig: flow.zig:freshName
-pub fn (c: mut Engine)->engine_fresh_name() String!BodyError {
-    return try c->engine_fresh_named("y")
+pub fn (c: Engine).engine_fresh_name() String!BodyError {
+    return try c.engine_fresh_named("y")
 }
 
 // zig: flow.zig:freshNamed
-pub fn (c: mut Engine)->engine_fresh_named(base: String) String!BodyError {
-    return try c->engine_fresh_avoiding(base, checked::Run<checked::Text>{ .. })
+pub fn (c: Engine).engine_fresh_named(base: String) String!BodyError {
+    return try c.engine_fresh_avoiding(base, checked::Run<checked::Text>{ .. })
 }
 
 // zig: flow.zig:freshAvoiding
-pub fn (c: mut Engine)->engine_fresh_avoiding(
-    _: String,
+pub fn (c: Engine).engine_fresh_avoiding(
+    base: String,
     taken: checked::Run<checked::Text>,
 ) String!BodyError {
     var all = List<String>.new()
@@ -1298,7 +1374,7 @@ pub fn (c: mut Engine)->engine_fresh_avoiding(
             }
         }
     }
-    return c->unported("zig:tables.zig:FileScope.freshName")
+    return try c.engine_file_scope_fresh_name(c.ctx.statement.text, all, base)
 }
 
 // zig: flow.zig:nameFree
@@ -1473,7 +1549,7 @@ pub fn (c: mut Engine)->engine_not_narrowed(e: ast::ExprRef, t: checked::Type) b
     let ty: String = c.engine_tn(t)
     let test_: String = c.engine_source(note.test_)
     let line: u32 = c.engine_line_of(c.file.arena.expr(note.test_).start)
-    let y: String = try c->engine_fresh_name()
+    let y: String = try c.engine_fresh_name()
     let bind: checked::Type
     if result {
         bind = t.union_value()
@@ -1527,8 +1603,8 @@ pub fn (c: mut Engine)->engine_not_narrowed(e: ast::ExprRef, t: checked::Type) b
             } else {
                 before = "line ${m}"
             }
-            let change: String = try c->engine_end_text(end)
-            let narrowing: String = try c->engine_narrowing_text(note)
+            let change: String = try c.engine_end_text(end)
+            let narrowing: String = try c.engine_narrowing_text(note)
             let payload: checked::Type
             if result {
                 payload = t.union_value()
@@ -1597,7 +1673,7 @@ pub fn (c: mut Engine)->engine_not_narrowed(e: ast::ExprRef, t: checked::Type) b
             if exit.null_there {
                 there = "`${x}` ${String.over(c.out.text(w.is))} there"
             } else if end != null {
-                let change: String = try c->engine_end_text(end)
+                let change: String = try c.engine_end_text(end)
                 there = "${change} ended its narrowing"
             } else {
                 match way {
@@ -1825,7 +1901,7 @@ pub fn (c: mut Engine)->engine_narrow_call(
         return null
     }
     if !c.src.in_std && kind == EngineNarrowing.Cpu && c.ctx.cpu_initializer != e {
-        let local: String = try c->engine_fresh_cpu()
+        let local: String = try c.engine_fresh_cpu()
         let root: ?ast::ExprRef = c.ctx.cpu_initializer
         if root != null {
             let outer: ast::ExprKind = c.file.arena.expr(root).kind
@@ -1968,7 +2044,7 @@ pub fn (c: mut Engine)->engine_bind_narrowed(i: u32, e: ast::ExprRef, assigned: 
         }
         if at != null {
             let made: String = c.engine_source(at)
-            let fresh: String = try c->engine_fresh_named("io_x")
+            let fresh: String = try c.engine_fresh_named("io_x")
             let start: u32 = c.file.arena.expr(at).start
             if c.rows.sim_root.contains(at) {
                 let object: ast::ExprRef
@@ -1978,7 +2054,7 @@ pub fn (c: mut Engine)->engine_bind_narrowed(i: u32, e: ast::ExprRef, assigned: 
                     _ => panic("a simulated root comes from a method call")
                 }
                 let world: String = c.engine_source(object)
-                let sim: String = try c->engine_fresh_named("sim")
+                let sim: String = try c.engine_fresh_named("sim")
                 let name = String.over(c.out.text(c.out.local_row(l.local).name))
                 let message = "`${made}` borrows the unnamed world `${world}`, which is dropped at the end of this statement, but `${name}` would still use it"
                 let fix = "name the world first, `let ${sim} = ${world}`, then bind `let ${fresh}: std::Io = ${sim}.io()` and make `${name}` from `${fresh}`"
@@ -2141,7 +2217,7 @@ pub fn (c: mut Engine)->engine_untimed_wait(
     if signature == null {
         return c->missing_callee(sig)
     }
-    if !signature.access.src.in_std() {
+    if !c.engine_source_in_std(signature.access.src) {
         return
     }
     let skip: usize = signature.types.params.len() - args.len()

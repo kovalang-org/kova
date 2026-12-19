@@ -1275,7 +1275,7 @@ pub fn (c: mut Engine)->engine_view_of_temp(
     } else {
         hint = "items"
     }
-    let y: String = try c->engine_fresh_named(hint)
+    let y: String = try c.engine_fresh_named(hint)
     let start: u32 = c.file.arena.expr(inner).start
     let end: u32 = c.file.arena.expr(inner).end
     let ty: checked::Type = c.out.expr(v).type
@@ -1312,13 +1312,47 @@ pub fn (c: mut Engine)->engine_view_of_temp(
 }
 
 // zig: views.zig:namedTake
-pub fn (c: mut Engine)->engine_named_take(_: ast::ExprRef) ?String!BodyError {
-    return c->unported("zig:views.zig:namedTake")
+pub fn (c: mut Engine)->engine_named_take(e: ast::ExprRef) ?String!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(inner).kind
+    let i: ?u32
+    match k {
+        ast::ExprKind.Name => i = c.engine_find_local(c.src.spelling(k.text))
+        _ => return null
+    }
+    if i == null {
+        return null
+    }
+    let place: ?ast::ExprRef = c.rows.locals.rows[usize(i)].named
+    if place == null {
+        return null
+    }
+    let p: EnginePath = try c->engine_path_of(place)
+    for f in c.out.text_run(p.fields) {
+        if String.over(c.out.text(f)) == "[]" {
+            return null
+        }
+    }
+    let local: ?u32 = p.local
+    if local == null || !c.engine_takeable(c.rows.locals.rows[usize(local)]) {
+        return null
+    }
+    return "own ${c.engine_source(place)}"
 }
 
 // zig: views.zig:takeable
-pub fn (c: mut Engine)->engine_takeable(_: EngineLocal) bool!BodyError {
-    return c->unported("zig:views.zig:takeable")
+pub fn (c: Engine).engine_takeable(l: EngineLocal) bool {
+    if (
+        l.caller_param()
+        || c.engine_mut_param(l)
+        || l.binding != null
+        || l.item != null
+        || l.counter != null
+        || l.capture
+    ) {
+        return false
+    }
+    return l.within.count == 0 && l.lies.count == 0 && l.holds.count == 0
 }
 
 // zig: views.zig:placeWithin
@@ -1498,7 +1532,7 @@ pub fn (c: mut Engine)->engine_write_backing(local: u32) !BodyError {
     }
     let i: ?u32 = l.engine_origin_local(local)
     if i != null {
-        try c->engine_write_origins(i)
+        c->engine_write_origins(i)
     }
     try c->engine_write_held(local, l.holds)
 }
@@ -1517,8 +1551,18 @@ fn (l: EngineLocal).engine_origin_local(local: u32) ?u32 {
 }
 
 // zig: views.zig:writeOrigins
-pub fn (c: mut Engine)->engine_write_origins(_: u32) !BodyError {
-    return c->unported("zig:views.zig:writeOrigins")
+pub fn (c: mut Engine)->engine_write_origins(local: u32) {
+    var i: u32 = local
+    for {
+        var l: EngineLocal = c.rows.locals.rows[usize(i)]
+        l.indirect_writes += 1
+        c.rows.locals->put(i, l)
+        let parent: ?u32 = l.engine_origin_local(i)
+        if parent == null {
+            return
+        }
+        i = parent
+    }
 }
 
 // zig: views.zig:writeHeld
@@ -1526,7 +1570,7 @@ fn (c: mut Engine)->engine_write_held(local: u32, held: checked::Run<EnginePath>
     for k in held.start..<held.end() {
         let w: EnginePath = c.rows.paths[usize(k)]
         if w.kind == EngineWithinKind.Place && w.local != null && w.local != local {
-            try c->engine_write_origins(w.local)
+            c->engine_write_origins(w.local)
         }
     }
 }
@@ -1723,7 +1767,7 @@ pub fn (c: mut Engine)->engine_end_views_with(
         let message = "`${text}` is ${how} in the loop over `${list}` on line ${line}, ${reads}, so the loop can't change it"
         let fix: String
         if string_from && !fr.exclusive {
-            fix = try c->engine_string_over_alternatives(text.clone())
+            fix = engine_string_over_alternatives(text)
         } else if fr.over == EngineOver.Iterated {
             fix = "make the change after the loop, keeping what it needs in a `var`"
         } else if fr.over != EngineOver.ListValue || fr.held {
@@ -2252,7 +2296,7 @@ pub fn (c: mut Engine)->engine_report_held_once(
     }
     let message = "${lead}${bound}, is a view of `${holder}` and ${read}"
     if ch.string_from {
-        let alternatives: String = try c->engine_string_over_alternatives(place)
+        let alternatives: String = engine_string_over_alternatives(place)
         c->engine_report(ch.at, "borrowed", own message, own alternatives)
         return
     }
@@ -2426,12 +2470,245 @@ pub fn (c: mut Engine)->engine_owner_decl(l: EngineLocal, assign: String) ?Strin
 
 // zig: views.zig:viewMoved
 pub fn (c: mut Engine)->engine_view_moved(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: checked::Run<EnginePath>,
-    _: EngineSink,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    ws: checked::Run<EnginePath>,
+    sink: EngineSink,
 ) !BodyError {
-    return c->unported("zig:views.zig:viewMoved")
+    let t: checked::Type = c.out.expr(v).type
+    let node: ast::Expr = c.file.arena.expr(e)
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let value: ast::Expr = c.file.arena.expr(inner)
+    let x: String = c.engine_source(inner)
+    let of: String = c.engine_within_text(ws)
+    if sink.string_from && t == try c->engine_byte_list() {
+        let message = "`${x}` is a view of ${of}; `String.from` takes an owned `List<u8>`"
+        c->engine_report(node.start, "view-store", own message, engine_string_over_alternatives(x))
+        return
+    }
+    let span: [2]u32 = [sink.span.start, sink.span.end]
+    let owner: ?String
+    let literal: ?String = try c->engine_lit_owner(e, v)
+    if literal != null {
+        let before: String = c.src.text[usize(span[0])..<usize(value.start)]
+        let after: String = c.src.text[usize(value.end)..<usize(span[1])]
+        owner = "${before}${literal}${after}"
+    } else {
+        owner = try c->engine_with_copy(node.start, node.end, span, t)
+    }
+    let cannot_copy: String
+    if owner == null {
+        let why: ?String = try c->engine_no_copy(t)
+        if why == null {
+            panic("expected a reason the view has no copy")
+        }
+        cannot_copy = "${why}, so no copy stands in for it: move what it is a view of instead"
+    } else {
+        cannot_copy = ""
+    }
+    let given: ?String = try c->engine_named_take(e)
+    let line: String
+    let place: String
+    let give: String
+    if given != null {
+        let taken: String
+        if sink.receiver {
+            taken = "(${given})"
+        } else {
+            taken = given.clone()
+        }
+        let around: String = c.engine_around(span, value.start, value.end, taken)
+        if around.contains("\n") {
+            line = own taken
+        } else {
+            line = own around
+        }
+        place = given[4..].clone()
+        give = "give the place itself, which gives it up: `${line}`; or "
+    } else {
+        line = ""
+        place = ""
+        give = ""
+    }
+    match sink.to {
+        EngineDestination.Let => {}
+        EngineDestination.Var => {
+            let decl: String = c.src.text[usize(span[0])..<usize(span[1])]
+            let at = usize(value.start - span[0])
+            let as_let: String
+            if at <= decl.len() && decl[..<at].ends_with("own ") {
+                as_let = "let${decl[3..<(at - 4)]}${decl[at..]}"
+            } else {
+                as_let = "let${decl[3..]}"
+            }
+            let or_owner: String
+            if owner != null {
+                if given != null {
+                    or_owner = "; or, for a `var` that owns its value: `${line}`, which gives up `${place}`, or a copy, `${owner}`"
+                } else {
+                    or_owner = "; or, for a `var` that owns its value: `${owner}`"
+                }
+            } else {
+                or_owner = ""
+            }
+            let walk: ?String = c.engine_walk_up(e, sink)
+            let or_walk: String
+            if walk != null {
+                or_walk = "; ${walk}"
+            } else {
+                or_walk = ""
+            }
+            let message = "`${x}` is a view of ${of}, and a `var` can't hold a view: a view is bound with `let`"
+            c->engine_report(
+                node.start,
+                "view-var",
+                own message,
+                "bind it with `let`: `${as_let}`${or_owner}${or_walk}",
+            )
+        }
+        EngineDestination.Ret => {
+            let scope: EngineScope = c.engine_scope(null)
+            let sig: ?EngineSignature = scope.signature
+            if sig == null {
+                panic("expected a signature for the returned view")
+            }
+            let said: EngineSaid = try c.engine_said()
+            var borrow: ?String = null
+            for j in ws.start..<ws.end() {
+                let w: EnginePath = c.rows.paths[usize(j)]
+                if w.kind == EngineWithinKind.Place {
+                    let i: ?u32 = w.local
+                    if i == null {
+                        panic("expected a local for the returned place")
+                    }
+                    if i < scope.params.count && c.rows.locals.rows[usize(i)].caller_param() {
+                        borrow = c.engine_local_name(c.rows.locals.rows[usize(i)])
+                        break
+                    }
+                }
+            }
+            let y: String
+            let tried: ?String
+            if t.is_union() && x.ends_with(")") && try c->engine_moves(t) {
+                y = try c.engine_fresh_name()
+                tried = try c->engine_copy_of(y, t.union_value())
+            } else {
+                y = ""
+                tried = null
+            }
+            let copy: String
+            if tried != null {
+                copy = "${said.word} an owner: `let ${y} = try ${x}`, then `${said.word} ${tried}`"
+            } else if owner != null {
+                copy = "${said.word} an owner: `${owner}`"
+            } else {
+                copy = own cannot_copy
+            }
+            let handed: String
+            if given != null {
+                handed = "${said.word} the place itself, which gives it up: `${said.word} ${place}`; or "
+            } else {
+                handed = ""
+            }
+            var places: usize = 0
+            for j in ws.start..<ws.end() {
+                if c.rows.paths[usize(j)].kind != EngineWithinKind.Static {
+                    places += 1
+                }
+            }
+            let fix: String
+            if places == 1 && borrow != null {
+                let header: String = try c->engine_view_header(sig, borrow)
+                fix = engine_view_first(
+                    "${said.views}: `${header}`",
+                    own copy,
+                    c.engine_is_plain(t),
+                )
+            } else {
+                fix = "${handed}${copy}"
+            }
+            let function: String = try c->engine_named(sig)
+            let message = "`${function}` ${said.gives} an owner, and `${x}` is a view of ${of}"
+            c->engine_report(node.start, "view-return", own message, own fix)
+        }
+        EngineDestination.Field => {}
+        EngineDestination.Default => {
+            let message = "`${x}` is a view of ${of}, and the left side of `??` is an owner, which it moves, so its value is an owner too: a view can't stand in for one"
+            let fix: String
+            if owner != null {
+                fix = "move an owner: `${owner}`"
+            } else {
+                fix = own cannot_copy
+            }
+            c->engine_report(node.start, "view-store", own message, own fix)
+        }
+        EngineDestination.Owner => {
+            for j in ws.start..<ws.end() {
+                let w: EnginePath = c.rows.paths[usize(j)]
+                let i: ?u32 = w.local
+                if w.kind != EngineWithinKind.Place || i == null {
+                    continue
+                }
+                let l: EngineLocal = c.rows.locals.rows[usize(i)]
+                if l.param != ParamMode.Own {
+                    continue
+                }
+                let item: ?checked::Type = c.engine_slice_item(l.type)
+                if item == null {
+                    continue
+                }
+                let take = "move them all into a list, `var ys = List<${c.engine_tn(item)}>.from(${c.engine_local_name(l)})`, and take one out of that: `ys->pop()` gives the last item"
+                let fix: String
+                if owner != null {
+                    fix = "move an owner: `${owner}`; or ${take}"
+                } else {
+                    fix = own take
+                }
+                let sig: ?EngineSignature = c.engine_scope(null).signature
+                if sig == null {
+                    panic("expected a signature taking the items")
+                }
+                let function: String = try c->engine_named(sig)
+                let message = "`${x}` is a view of ${of}, so it can't be moved ${String.over(c.out.text(sink.into))}: moving the items `${function}` takes with `own` out one by one is not built yet"
+                c->engine_report(node.start, "view-store", own message, own fix)
+                return
+            }
+            var list: ?checked::Text = null
+            for j in ws.start..<ws.end() {
+                let w: EnginePath = c.rows.paths[usize(j)]
+                let i: ?u32 = w.local
+                if w.kind == EngineWithinKind.Place && i != null {
+                    let ty: checked::Type = c.rows.locals.rows[usize(i)].type
+                    if c.engine_types_list_of(ty) != null && !c.engine_types_is_slice(ty) {
+                        list = w.text
+                        break
+                    }
+                }
+            }
+            let fix: String
+            if owner != null {
+                fix = "${give}move an owner: `${owner}`"
+            } else if list != null {
+                let why: ?String = try c->engine_no_copy(t)
+                if why == null {
+                    panic("expected a reason the list item has no copy")
+                }
+                let name = String.over(c.out.text(list))
+                fix = "${why}, so no copy stands in for it: take the item out of `${name}`, as `${name}->pop()` takes the last, and move that"
+            } else {
+                fix = own cannot_copy
+            }
+            let walk: ?String = c.engine_walk_up(e, sink)
+            let suggestion: String
+            if walk != null {
+                suggestion = "${walk}; or ${fix}"
+            } else {
+                suggestion = own fix
+            }
+            let message = "`${x}` is a view of ${of}, so it can't be moved ${String.over(c.out.text(sink.into))}: only an owner can"
+            c->engine_report(node.start, "view-store", own message, own suggestion)
+        }
+    }
 }
 
 // zig: views.zig:leftView
@@ -2519,7 +2796,7 @@ pub fn (c: mut Engine)->engine_default_view(
         if right.count == 1 {
             let w: EnginePath = c.rows.paths[usize(right.start)]
             if w.kind == EngineWithinKind.Temp && String.over(c.out.text(w.text)) == x {
-                let y: String = try c->engine_fresh_named("fallback")
+                let y: String = try c.engine_fresh_named("fallback")
                 let ty: checked::Type = c.out.expr(optional).type
                 let copied: ?String = try c->engine_copy_of(a, ty)
                 let copy: String
@@ -2577,13 +2854,33 @@ pub fn (c: mut Engine)->engine_default_view(
 }
 
 // zig: views.zig:viewFirst
-pub fn (c: mut Engine)->engine_view_first(_: ?String, _: String, _: bool) String!BodyError {
-    return c->unported("zig:views.zig:viewFirst")
+fn engine_view_first(view: ?String, rest: own String, plain: bool) String {
+    if view == null {
+        return rest
+    }
+    if plain {
+        return "${rest}; or ${view}"
+    }
+    return "${view}; or ${rest}"
 }
 
 // zig: views.zig:inFix
-pub fn (c: mut Engine)->engine_in_fix(_: u32, _: EngineSink) ?String!BodyError {
-    return c->unported("zig:views.zig:inFix")
+pub fn (c: mut Engine)->engine_in_fix(i: u32, sink: EngineSink) ?String!BodyError {
+    if sink.to != EngineDestination.Ret {
+        return null
+    }
+    let sig: ?EngineSignature = c.engine_scope(null).signature
+    if sig == null {
+        return null
+    }
+    let result: EngineResultType = try c->signature_result(sig)
+    if result.ret == null || result.ret == checked::ERR || result.view != null {
+        return null
+    }
+    let said: EngineSaid = try c.engine_said()
+    let name: String = c.engine_local_name(c.rows.locals.rows[usize(i)])
+    let header: String = try c->engine_view_header(sig, name)
+    return "${said.views}: `${header}`"
 }
 
 // zig: views.zig:viewHeader
@@ -2797,7 +3094,7 @@ pub fn (c: mut Engine)->engine_bind_view(
                     c->engine_report(start, "view-temp", own message, own fix)
                     return
                 }
-                let y: String = try c->engine_fresh_name()
+                let y: String = try c.engine_fresh_name()
                 let root: ?ast::ExprRef = c.engine_expr_of_text(e, w)
                 let named: String
                 if root != null {
@@ -2852,7 +3149,7 @@ pub fn (c: mut Engine)->engine_bind_view(
             EngineWithinKind.Copy => {
                 let t = String.over(c.out.text(w.text)).clone()
                 let last: String = engine_views_last_name(t)
-                let y: String = try c->engine_fresh_named(last)
+                let y: String = try c.engine_fresh_named(last)
                 let where: String
                 if assigned && c.ctx.block_start > l.block_start {
                     where = " beside `${name}`'s declaration"
@@ -2896,7 +3193,7 @@ pub fn (c: mut Engine)->engine_bind_view(
                     ast::ExprKind.Name => {
                         whole = (
                             c.engine_find_local(c.src.spelling(written.text)) == j
-                            && try c->engine_takeable(holder)
+                            && c.engine_takeable(holder)
                             && holder.type == l.type
                         )
                     }
@@ -2961,7 +3258,7 @@ pub fn (c: mut Engine)->engine_bind_view(
         let owned: bool
         if owner != null {
             let holder: EngineLocal = c.rows.locals.rows[usize(owner)]
-            owned = try c->engine_takeable(holder)
+            owned = c.engine_takeable(holder)
         } else {
             owned = false
         }
@@ -3035,7 +3332,7 @@ pub fn (c: mut Engine)->engine_bind_view(
         c.rows.flows->push(flow)
         c.rows.locals->put(i, local)
     }
-    try c->engine_views_owned_too(i)
+    c->engine_views_owned_too(i)
     local = c.rows.locals.rows[usize(i)]
     if c.out.text(local.owner_fix).len() == 0 {
         local.owner_fix = owner_fix
@@ -3433,8 +3730,27 @@ pub fn (c: mut Engine)->engine_owned_literal(
 }
 
 // zig: views.zig:viewsOwnedToo
-pub fn (c: mut Engine)->engine_views_owned_too(_: u32) !BodyError {
-    return c->unported("zig:views.zig:viewsOwnedToo")
+pub fn (c: mut Engine)->engine_views_owned_too(i: u32) {
+    var local: EngineLocal = c.rows.locals.rows[usize(i)]
+    if local.owned_at == null || local.within.count == 0 {
+        return
+    }
+    for j in local.within.start..<local.within.end() {
+        let w: EnginePath = c.rows.paths[usize(j)]
+        if w.kind == EngineWithinKind.Place && w.local == i {
+            return
+        }
+    }
+    let start = u32(c.rows.paths.len())
+    for j in local.within.start..<local.within.end() {
+        let w: EnginePath = c.rows.paths[usize(j)]
+        c.rows.paths->push(w)
+    }
+    let name: String = c.engine_local_name(local)
+    c.rows.paths->push(EnginePath{ local: i, text: c.out->intern(name), .. })
+    local.within = checked::Run<EnginePath>{ start: start, count: local.within.count + 1 }
+    local.holds = local.within
+    c.rows.locals->put(i, local)
 }
 
 // zig: views.zig:offAlignmentBinding
@@ -3443,7 +3759,7 @@ pub fn (c: mut Engine)->engine_off_alignment_binding(
     binding: String,
     field: String,
 ) !BodyError {
-    let name: String = try c->engine_fresh_named(engine_views_last_name(field))
+    let name: String = try c.engine_fresh_named(engine_views_last_name(field))
     c->engine_report(
         c.file.arena.expr(e).start,
         "off-alignment",
@@ -3458,7 +3774,7 @@ pub fn (c: mut Engine)->engine_off_alignment_call(
     callee: String,
     field: String,
 ) !BodyError {
-    let name: String = try c->engine_fresh_named(engine_views_last_name(field))
+    let name: String = try c.engine_fresh_named(engine_views_last_name(field))
     c->engine_report(
         c.file.arena.expr(e).start,
         "off-alignment",
@@ -4380,7 +4696,7 @@ pub fn (c: mut Engine)->engine_copy_before_block(
         ast::ExprKind.Name => hint = "${c.src.spelling(kind.text)}_copy"
         _ => hint = "copy"
     }
-    let name: String = try c->engine_fresh_named(hint)
+    let name: String = try c.engine_fresh_named(hint)
     let action: String
     if b.receiver {
         action = "call it on that"
@@ -4967,7 +5283,7 @@ pub fn (c: mut Engine)->engine_later_use_of(
                     let binary: ast::ExprKind = c.file.arena.expr(e).kind
                     match binary {
                         ast::ExprKind.Binary => {
-                            let before: String = try c->engine_line_before(e, binary.rhs)
+                            let before: String = try c.engine_line_before(e, binary.rhs)
                             fix = "to read it as it was, ${how}; to read it changed, make the change on a line before: ${before}"
                         }
                         _ => panic("expected binary expression")
@@ -4983,7 +5299,7 @@ pub fn (c: mut Engine)->engine_later_use_of(
                         break
                     }
                 }
-                let before: String = try c->engine_line_before(e, operand)
+                let before: String = try c.engine_line_before(e, operand)
                 fix = "make the change on a line before: ${before}"
             }
             EngineReaderKey.Interp => {
@@ -5000,7 +5316,7 @@ pub fn (c: mut Engine)->engine_later_use_of(
                     }
                     as_was = own suggestion
                 } else {
-                    let name: String = try c->engine_fresh_named("before")
+                    let name: String = try c.engine_fresh_named("before")
                     let call: String = c.engine_call_example(e, g.expr, name)
                     as_was = "write it first: `let ${name} = \"\${${c.engine_source(g.expr)}}\"`, then `${call}`"
                 }
@@ -5015,7 +5331,7 @@ pub fn (c: mut Engine)->engine_later_use_of(
                 if operand == null {
                     fix = "to read it as it was, ${as_was}"
                 } else {
-                    let before: String = try c->engine_line_before(e, operand)
+                    let before: String = try c.engine_line_before(e, operand)
                     fix = "to read it as it was, ${as_was}; to read it changed, make the change on a line before: ${before}"
                 }
             }
@@ -5196,11 +5512,8 @@ pub fn (c: mut Engine)->engine_views_path_type(p: EnginePath) ?checked::Type!Bod
 }
 
 // zig: views.zig:lineBefore
-pub fn (c: mut Engine)->engine_line_before(
-    e: ast::ExprRef,
-    operand: ast::ExprRef,
-) String!BodyError {
-    let name: String = try c->engine_fresh_name()
+pub fn (c: Engine).engine_line_before(e: ast::ExprRef, operand: ast::ExprRef) String!BodyError {
+    let name: String = try c.engine_fresh_name()
     return "`let ${name} = ${c.engine_source(operand)}`, then `${c.engine_call_example(e, operand, name)}`"
 }
 
@@ -5216,7 +5529,7 @@ pub fn (c: mut Engine)->engine_copy_first(
     if value == null {
         return null
     }
-    let name: String = try c->engine_fresh_name()
+    let name: String = try c.engine_fresh_name()
     let before: String
     if c.engine_is_call(e) {
         before = " the call"
@@ -5462,10 +5775,10 @@ pub fn (c: mut Engine)->engine_borrow_arg(
                 let call: String = try c->engine_fixed_call(e, sig)
                 fix = try c->engine_mut_arg_fix(arg, path.local, call)
             } else {
-                let name: String = try c->engine_fresh_name()
+                let name: String = try c.engine_fresh_name()
                 let t: String = c.engine_tn(p.type)
                 let x: String = c.engine_source(arg)
-                let pass: String = try c->engine_fresh_name()
+                let pass: String = try c.engine_fresh_name()
                 fix = EngineFix{
                     text: "with `mut`, the call borrows a place: hold the value in a `var` first, as in `var ${name}: ${t} = ${x}`, and pass `mut ${pass}`",
                     ..
@@ -6284,7 +6597,7 @@ pub fn (c: mut Engine)->engine_borrowable(
                 }
             }
         }
-        let y: String = try c->engine_fresh_name()
+        let y: String = try c.engine_fresh_name()
         let holding: String
         if try c->engine_view_in(inner, ty) != null {
             let copy: String = (try c->engine_copy_of(x, ty)) ?? x.clone()
@@ -6685,7 +6998,7 @@ pub fn (c: mut Engine)->engine_borrowed_ref(
             checked::ExprKind.Local => break
             _ => {
                 let message = "`${x}` is the error of a value or an error, which can't be borrowed: a `T!E` is changed as a whole"
-                let fresh: String = try c->engine_fresh_name()
+                let fresh: String = try c.engine_fresh_name()
                 let fix = "pass the whole value, or copy the error into a `var` and pass that: `var ${fresh}: ${c.engine_tn(original)} = ${x}`"
                 c->engine_report(start, "borrow-value", own message, own fix)
                 return null

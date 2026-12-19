@@ -1,3 +1,5 @@
+import c
+import kova_selfhost::host
 import std
 import std::ascii
 import std::math
@@ -617,7 +619,7 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
     let called: bool = c->engine_has_call(base_ref)
     let bind: String
     if called {
-        bind = try c->engine_fresh_name()
+        bind = try c.engine_fresh_name()
     } else {
         bind = own x
     }
@@ -691,7 +693,7 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
             }
         }
         if below != null {
-            let p: String = try c->engine_fresh_named("p")
+            let p: String = try c.engine_fresh_named("p")
             let fix = EngineFix{
                 text: "${first}write it in `f64`: `var ${p}: f64 = 1.0`, then `for _ in 0..<${below} { ${p} *= f64(${bind}) }`, and `1.0 / ${p}` in its place",
                 ..
@@ -719,7 +721,7 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
         } else {
             count = c.engine_bound_spelling(exp_ref)
         }
-        let p: String = try c->engine_fresh_named("p")
+        let p: String = try c.engine_fresh_named("p")
         let fix = EngineFix{
             text: "${first}write `var ${p}: ${tn} = 1`, then `for _ in 0..<${count} { ${p} *= ${bind} }`, and `${p}` in its place",
             ..
@@ -756,8 +758,8 @@ pub fn (c: mut Engine)->engine_power_habit(e: ast::ExprRef, want: ?checked::Type
 
 // zig: habits/math.zig:powerLoop
 pub fn (c: mut Engine)->engine_power_loop(ty: String, count: String, x: String) String!BodyError {
-    let p: String = try c->engine_fresh_named("p")
-    let q: String = try c->engine_fresh_named("q")
+    let p: String = try c.engine_fresh_named("p")
+    let q: String = try c.engine_fresh_named("q")
     let m: ?u32 = c.input.modules.engine_modules_find("std::math")
     let hint: String
     if m != null {
@@ -1733,7 +1735,7 @@ pub fn (c: mut Engine)->engine_twice_of(t: mut EngineTwice, x: EngineArgKey) Str
         taken->push(c.out->intern(n))
     }
     let avoid: checked::Run<checked::Text> = c.out->add_text_run(taken)
-    let name: String = try c->engine_fresh_avoiding("y", avoid)
+    let name: String = try c.engine_fresh_avoiding("y", avoid)
     t.names->push(name.clone())
     t.values->push(try c->engine_text(x.e))
     t.args->push(x)
@@ -1804,19 +1806,153 @@ pub fn (c: mut Engine)->engine_twice_fix(t: EngineTwice, edit: own EngineEdit) E
 
 // zig: habits/math.zig:lineBefore
 pub fn (c: mut Engine)->engine_habits_math_line_before(
-    _: ast::ExprRef,
+    target: ast::ExprRef,
 ) ?EngineMathLineBefore!BodyError {
-    return c->unported("zig:habits/math.zig:lineBefore")
+    let ref: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+    if ref == null {
+        return null
+    }
+    let start: u32 = try c.engine_stmt_start(ref)
+    let nl: ?usize = c.src.text[0..<usize(start)].last_index_of("\n")
+    let line_at: usize
+    if nl == null {
+        line_at = 0
+    } else {
+        line_at = nl + 1
+    }
+    let indent: String = c.src.text[line_at..<usize(start)].clone()
+    for ch in indent.bytes() {
+        if ch != ' ' && ch != '\t' {
+            return null
+        }
+    }
+    let s: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+    var w = EngineWhere{ target: target, src: mem::replace(mut c.src, diag::Source.empty()), .. }
+    match s {
+        ast::Stmt.Local,
+        ast::Stmt.Assign,
+        ast::Stmt.Ret,
+        ast::Stmt.Expr,
+        ast::Stmt.Panic,
+        ast::Stmt.DebugPrint => ast::walk(s, c.file.arena, mut w)
+        ast::Stmt.For => {
+            match s.value.header {
+                ast::ForHeader.Range, ast::ForHeader.Each => {
+                    ast::walk(s.value.header, c.file.arena, mut w)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    c.src = own w.src
+    if w.found != true {
+        return null
+    }
+    return EngineMathLineBefore{ start: u32(line_at), indent: own indent }
 }
 
+struct EngineWhere implements ast::Visitor {
+    target: ast::ExprRef,
+    src: diag::Source,
+    depth: u32 = 0,
+    called: bool = false,
+    found: ?bool = null,
+}
+
+struct EngineWhereVisit {
+    e: ast::ExprRef,
+    result: ast::Walked = ast::Walked.Next,
+}
+
+export fn engine_where_continue(
+    w: mut EngineWhere,
+    arena: ast::Arena,
+    visit: mut EngineWhereVisit,
+) {
+    visit.result = w->expr(visit.e, arena)
+}
+
+#c(blocks)
 // zig: habits/math.zig:Where.expr
-pub fn (c: mut Engine)->engine_where_expr(_: EngineWhereKey, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:habits/math.zig:Where.expr")
+fn (w: mut EngineWhere)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    if w.found != null {
+        return ast::Walked.Next
+    }
+    if e == w.target {
+        w.found = w.depth == 0 && !w.called
+        return ast::Walked.Next
+    }
+    if host::stack_low() {
+        var visit = EngineWhereVisit{ e: e, .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_where_continue, mut w, arena, mut visit)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return visit.result
+    }
+    let node: ast::Expr = arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Binary => {
+            if k.op == ast::BinOp.And || k.op == ast::BinOp.Or || k.op == ast::BinOp.Default {
+                w->expr(k.lhs, arena)
+                w.depth += 1
+                w->expr(k.rhs, arena)
+                w.depth -= 1
+                return ast::Walked.Next
+            }
+        }
+        ast::ExprKind.If => {
+            w->expr(arena.branches.get(k.value.branches)[0].cond, arena)
+            w.depth += 1
+            node.children(arena, mut w)
+            w.depth -= 1
+            return ast::Walked.Next
+        }
+        ast::ExprKind.Match => {
+            w->expr(k.value.subject, arena)
+            w.depth += 1
+            node.children(arena, mut w)
+            w.depth -= 1
+            return ast::Walked.Next
+        }
+        ast::ExprKind.Anon => {
+            w.depth += 1
+            node.children(arena, mut w)
+            w.depth -= 1
+            return ast::Walked.Next
+        }
+        _ => {}
+    }
+    node.children(arena, mut w)
+    if w.found == null && engine_is_call_node(node, w.src) {
+        w.called = true
+    }
+    return ast::Walked.Next
+}
+
+fn (_: mut EngineWhere)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineWhere)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineWhere)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: habits/math.zig:isCallNode
-pub fn (c: mut Engine)->engine_is_call_node(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/math.zig:isCallNode")
+fn engine_is_call_node(e: ast::Expr, src: diag::Source) bool {
+    let k: ast::ExprKind = e.kind
+    match k {
+        ast::ExprKind.Call => return checked::Type.from_name(k.callee.text(src)) == null
+        ast::ExprKind.MethodCall, ast::ExprKind.Spawn => return true
+        ast::ExprKind.PathCall => return !k.value
+        _ => return false
+    }
 }
 
 // zig: habits/math.zig:minMax
@@ -2738,9 +2874,4 @@ struct EngineTwice {
     names: List<String> = List<String>.new(),
     values: List<String> = List<String>.new(),
     args: List<EngineArgKey> = List<EngineArgKey>.new(),
-}
-
-// Where
-struct EngineWhereKey {
-    index: u32,
 }

@@ -15,7 +15,7 @@ pub fn (c: mut Engine)->engine_hold_stmt(h: ast::Hold) ?checked::Stmt!BodyError 
         t = checked::ERR
     }
     if h.body.stmts.count == 0 {
-        let fix: String = try c->engine_empty_fix(h, t)
+        let fix: String = try c.engine_empty_fix(h, t)
         c->engine_report(
             h.start,
             "hold-empty",
@@ -76,7 +76,7 @@ fn (c: mut Engine)->engine_hold_scoped(
 }
 
 // zig: held.zig:emptyFix
-pub fn (c: mut Engine)->engine_empty_fix(h: ast::Hold, t: checked::Type) String!BodyError {
+pub fn (c: Engine).engine_empty_fix(h: ast::Hold, t: checked::Type) String!BodyError {
     let inside: String
     if c.ctx.statement.after.count > 0 {
         inside = "move the lines after it that need the value into its block: they run only once it is held, and it lets go at its `}`"
@@ -115,7 +115,7 @@ pub fn (c: mut Engine)->engine_empty_fix(h: ast::Hold, t: checked::Type) String!
     if probe != null {
         return "${inside}; ${probe}"
     }
-    let tested: String = try c->engine_tested_hold_saying(open, "")
+    let tested: String = try c.engine_tested_hold_saying(open, "")
     return "${inside}; to choose what runs where another holds the lock, and the open fails with `std::IoError.TimedOut`, ${tested}"
 }
 
@@ -183,7 +183,7 @@ pub fn (c: mut Engine)->engine_hold_value(h: ast::Hold) ?checked::ExprId!BodyErr
             let fix: EngineFix = try c->fix_of(own edit)
             c->engine_report_fix(start, "hold-type", own said, own fix)
         } else {
-            let fix: String = try c->engine_tested_hold(c.engine_source(x), t)
+            let fix: String = try c.engine_tested_hold(c.engine_source(x), t)
             c->engine_report(start, "hold-type", own said, own fix)
         }
         return null
@@ -528,7 +528,7 @@ pub fn (c: mut Engine)->engine_not_held(value: ast::ExprRef, t: checked::Type) !
             }
             _ => {}
         }
-        let y: String = try c->engine_fresh_named(ast::type_word(name) ?? "value")
+        let y: String = try c.engine_fresh_named(ast::type_word(name) ?? "value")
         c->engine_report(
             start,
             "hold-type",
@@ -577,18 +577,18 @@ pub fn (c: mut Engine)->engine_hold_fix(
         )
         return EngineFix{ text: own fix.text, .. }
     }
-    return EngineFix{ text: try c->engine_tested_hold(x, t), .. }
+    return EngineFix{ text: try c.engine_tested_hold(x, t), .. }
 }
 
 // zig: held.zig:testedHold
-pub fn (c: mut Engine)->engine_tested_hold(x: String, t: checked::Type) String!BodyError {
+pub fn (c: Engine).engine_tested_hold(x: String, t: checked::Type) String!BodyError {
     let said: String = c.engine_busy(x, t)
-    return try c->engine_tested_hold_saying(x, said)
+    return try c.engine_tested_hold_saying(x, said)
 }
 
 // zig: held.zig:testedHoldSaying
-pub fn (c: mut Engine)->engine_tested_hold_saying(x: String, said: String) String!BodyError {
-    let y: String = try c->engine_fresh_name()
+pub fn (c: Engine).engine_tested_hold_saying(x: String, said: String) String!BodyError {
+    let y: String = try c.engine_fresh_name()
     return "bind it and test its error, then hold it on the line after the test: `let ${y} = ${x}`, `if ${y}.error != null { … }`, whose block leaves${said}, then `hold own ${y} { … }`"
 }
 
@@ -629,9 +629,9 @@ pub fn (c: mut Engine)->engine_held_use(e: ast::ExprRef, t: checked::Type) Strin
         _ => {}
     }
     if !t.is_union() || !try c->engine_may_try(t) {
-        return try c->engine_tested_hold(x, t)
+        return try c.engine_tested_hold(x, t)
     }
-    let tested: String = try c->engine_tested_hold_saying(x, "")
+    let tested: String = try c.engine_tested_hold_saying(x, "")
     let busy: String
     if c.engine_busy_try(x, t) {
         busy = ", which fails with `std::IoError.TimedOut` while another holds the lock"
@@ -717,11 +717,47 @@ pub fn (c: mut Engine)->engine_held_end(i: u32) bool!BodyError {
 
 // zig: held.zig:discardedCleanup
 pub fn (c: mut Engine)->engine_discarded_cleanup(
-    _: ast::Local,
-    _: checked::ExprId,
-    _: ?EngineFix,
+    l: ast::Local,
+    v: checked::ExprId,
+    keep: ?EngineFix,
 ) ?EngineDiscardedCleanupResult!BodyError {
-    return c->unported("zig:held.zig:discardedCleanup")
+    let ty: checked::Type = c.out.expr(v).type
+    if ty == checked::ERR || ty.is_union() || !try c->engine_drops_cleanup(ty) {
+        return null
+    }
+    let keyword: String
+    if l.mutable {
+        keyword = "var"
+    } else {
+        keyword = "let"
+    }
+    let t: String = c.engine_tn(ty)
+    let init: ?ast::ExprRef = l.value
+    if init == null {
+        panic("discarded value without an initializer")
+    }
+    let value: String = c.engine_source(init)
+    let message = "`${keyword} _` drops ${diag::an(t)} at once: its `cleanup` runs here"
+    let ended: ?String = try c->engine_bind_and_end(value, ty, "")
+    let fix: EngineFix
+    if ended != null {
+        fix = EngineFix{ text: own ended, .. }
+    } else if try c->engine_held_only(ty) {
+        fix = try c->engine_hold_fix(l.start, c.file.arena.expr(init).end, value, ty)
+    } else {
+        let name: String = try c.engine_fresh_named(ast::type_word(t) ?? "value")
+        let now: String
+        if keep != null {
+            now = "; or, ${keep.text}"
+        } else {
+            now = ""
+        }
+        fix = EngineFix{
+            text: "to keep it, name it, `${keyword} ${name} = ${value}`, and read `${name}` where it is needed${now}",
+            ..
+        }
+    }
+    return EngineDiscardedCleanupResult{ message: own message, fix: own fix }
 }
 
 // zig: held.zig:heldOnly
@@ -760,7 +796,7 @@ pub fn (c: mut Engine)->engine_held_why(t: checked::Type) ?String!BodyError {
     let named: u8 = c.input.types.row(i).std_ifaces & ~ANY_THREAD
     for tag in 0..<STD_TAG_NAMES.len() {
         if (named & (u8(1) << u8(tag))) != 0 {
-            let name: String = try c->engine_held_iface_name(u8(tag))
+            let name: String = engine_std_iface_name(u8(tag))
             return "it implements `${name}`, whose functions read it"
         }
     }
@@ -772,10 +808,6 @@ pub fn (c: mut Engine)->engine_held_why(t: checked::Type) ?String!BodyError {
         return "its function `${row.callee.short}` reads it"
     }
     return null
-}
-
-fn (c: mut Engine)->engine_held_iface_name(_: u8) String!BodyError {
-    return c->unported("zig:interfaces.zig:StdIface.name")
 }
 
 // zig: held.zig:holdsHeldOnly
@@ -840,8 +872,12 @@ fn (c: mut Engine)->engine_holds_held(
 }
 
 // zig: held.zig:dropsCleanup
-pub fn (c: mut Engine)->engine_drops_cleanup(_: checked::Type) bool!BodyError {
-    return c->unported("zig:held.zig:dropsCleanup")
+pub fn (c: mut Engine)->engine_drops_cleanup(t: checked::Type) bool!BodyError {
+    var walk = EngineCleanupWalk{ .. }
+    for _ in 0..<c.input.types.len() {
+        walk.seen->push(false)
+    }
+    return try c->engine_runs_cleanup(t, mut walk, true)
 }
 
 // zig: held.zig:holdsCleanup
