@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from batch import PLAN_VERSION, STAGES, Gate, Step, Support, batch, configure, plan, reuse, routing
-from test_test_cli import Diff
+from test_test_cli import Diff, FastCheckout
 from test_verdicts import sequential
 
 t = routing()
@@ -193,6 +193,28 @@ class DryRun(unittest.TestCase):
         self.assertEqual(lines[-1], '  reused: 11 lanes passed in main cccccccccccc, 22 CPU-s of its run')
         for argv in ('main', 'full --only core'):
             self.assertFalse([line for line in outputs[argv] if 'reuse' in line], argv)
+
+
+class FastReuse(FastCheckout):
+    def test_saved_cost_is_not_charged_to_the_new_invocation(self):
+        self.write('tools/helper.py')
+        with patch.object(t, 'usage', side_effect=[(10, 1), (22, 55), (22, 55), (22.1, 55)]):
+            self.assertIn('cpu 12.0s, peak RSS 55 MiB', self.fast())
+            self.assertIn('py-tools', self.commands)
+            self.commands.clear()
+            saved = self.fast('-v')
+        self.assertFalse(self.commands)
+        self.assertIn('cpu 0.1s', saved)
+        self.assertIn('saved (same tree, base and selection)', saved)
+        self.assertIn('py-tools: tools (tools/helper.py)', saved)
+
+    def test_parallel_queue_intervals_are_counted_once(self):
+        log = self.write('queue.log', '5 1\n7 -1\n1 1\n6 -1\n2 1\n3 -1\n10 1\n11 -1\n')
+        self.assertEqual(t.queue_seconds(log), 7)
+        log.write_text('1 1\n3 1\n4 -1\n')
+        with patch.object(t, 'time') as clock:
+            clock.clock_gettime.return_value = 6
+            self.assertEqual(t.queue_seconds(log), 5)
 
 
 if __name__ == '__main__':

@@ -192,6 +192,7 @@ queue() {
         fi
         exec 9>&-
         if [[ -z $warned ]]; then
+            queue_event 1
             if (( hold_tests )); then
                 echo 'waiting for measure-quiet --hold-tests admission' >&2
             else
@@ -497,6 +498,15 @@ if [[ $class == measure-quiet ]]; then
         fi
     fi
 fi
+waiting=0
+queue_event() {
+    local stamp
+    if [[ -n ${KOVA_SELFHOST_QUEUE_LOG-} ]]; then
+        read -r stamp _ </proc/uptime
+        printf '%s %s\n' "$stamp" "$1" >>"$KOVA_SELFHOST_QUEUE_LOG"
+        waiting=$((waiting + $1))
+    fi
+}
 # Keep this inode in place. Do not unlink it on release: waiters may have it open.
 if (( hold_tests )) || [[ $class == test && -z $quiet_mode ]]; then
     shopt -u varredir_close
@@ -504,6 +514,7 @@ if (( hold_tests )) || [[ $class == test && -z $quiet_mode ]]; then
     if [[ $class == test ]]; then
         flock -sn -E 75 "$quiet_fd" || {
             [[ $? == 75 ]] || exit 1
+            queue_event 1
             echo 'waiting for quiet session to release tests' >&2
             flock -s "$quiet_fd"
         }
@@ -511,6 +522,9 @@ if (( hold_tests )) || [[ $class == test && -z $quiet_mode ]]; then
 fi
 if [[ $class != test ]]; then
     queue
+fi
+if (( waiting )); then queue_event -1; fi
+if [[ $class != test ]]; then
     if [[ $class == measure || $class == measure-quiet ]]; then
         bench_probe
         if [[ -n $bench || $class == measure-quiet ]]; then

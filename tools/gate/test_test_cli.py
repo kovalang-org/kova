@@ -174,6 +174,26 @@ class Routing(unittest.TestCase):
         for route in t.ROUTES:
             self.assertLessEqual(route.gate, set(t.GATE_TRIGGERED), route.why)
 
+    def test_kova_behavior_routes_cover_the_corresponding_contracts(self):
+        for path, counterpart in (
+            ('checker/engine_moves.kova', 'checker/moves.zig'), ('checker/engine_operators.kova', 'checker/operators.zig'),
+            ('check_report.kova', 'driver/diagnose.zig'), ('apply.kova', 'driver/fixes.zig'),
+            ('parser/expr.kova', 'parser/expr.zig'), ('init.kova', 'driver/init.zig'), ('add.kova', 'driver/add.zig'),
+            ('command_line.kova', 'driver/cli.zig'), ('doc_search.kova', 'driver/doc_search.zig'),
+            ('abi/placement.kova', 'core/abi/placement.zig'), ('mir/emit_arm64.kova', 'mir/emit_arm64.zig'),
+            ('native_link.kova', 'native/link.zig'), ('link/elf.kova', 'native/elf.zig'),
+            ('target/target.kova', 'target.zig'), ('host/c_tools.kova', 'host/c_tools.zig'),
+            ('c_build/cross.kova', 'cflags.zig'), ('library_outputs.kova', 'driver/library.zig'),
+        ):
+            with self.subTest(path=path):
+                kova, zig = Diff(('compiler/src/' + path,)), Diff(('src/' + counterpart,))
+                self.assertLessEqual(t.gate_lanes(zig).keys(), t.gate_lanes(kova).keys())
+                old = {route.why for route, _ in t.matches(zig)} - {'compiler source', 'seam fixture schema'}
+                self.assertLessEqual(old, {route.why for route, _ in t.matches(kova)})
+        self.assertIn('value-fuzz', t.gate_lanes(Diff(('compiler/src/new/generated.inc',))))
+        for path in ('compiler/src/abi/new.kova', 'compiler/src/core/c_entries.kova'):
+            self.assertLessEqual({'c-hosts', 'c-calls', 'scalar'}, set(t.routed_sections((path,))))
+
     def test_python_suites_only_for_their_routes(self):
         self.assertEqual(t.python_suites(Diff(('bench/bench.py', 'bench/README.md'))),
                          {'bench': ['bench (bench/bench.py, +1 more)']})
@@ -211,7 +231,7 @@ class Fast(unittest.TestCase):
         self.assertTrue({'release-build', 'compiler-build', 'selfhost-units', 'selfhost'}.isdisjoint(unrelated))
 
     def test_command_ratchet_uses_the_compiler_build_without_a_second_install(self):
-        diff = Diff(('compiler/src/check_command.kova',))
+        diff = Diff(('compiler/src/checker/array_lengths.kova',))
         with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE=''):
             for only in (None, 'command-ratchet'):
                 planned, _ = steps(diff, only=only, command_count=1)
@@ -230,14 +250,14 @@ class Fast(unittest.TestCase):
             self.assertEqual(planned['command-ratchet'].after, ('build',))
         self.assertEqual(set(steps(diff, only='command-ratchet')[0]), {'command-ratchet'})
 
-    def test_a_kova_only_compiler_change_runs_only_kova_checks(self):
+    def test_a_mir_change_runs_the_package_and_core_checks(self):
         # A MIR edit reaches some receipt drivers, but not all of them.
         changed = Diff(('compiler/src/mir/allocate.kova',))
         planned, notes = steps(changed)
         self.assertEqual(set(planned) - set(t.LINTS),
-                         {'release-build', 'compiler-build', 'compiler-tests', 'compiler-receipts'})
-        self.assertTrue(notes)
-        self.assertTrue(all(n.endswith(': not run: unaffected') for n in notes))
+                         {'release-build', 'compiler-build', 'compiler-tests', 'compiler-receipts', 'build', 'core'})
+        self.assertTrue(any(n.endswith(': not run: unaffected') for n in notes))
+        self.assertTrue(all(n.startswith('not run: ') or n.endswith(': not run: unaffected') for n in notes))
         # Its Python suites are tools/selfhost's own; a compiler/ change runs none.
         self.assertEqual(t.python_suites(changed), {})
         self.assertIn('selfhost-units', steps(Diff(('tools/selfhost/oracle.py',)))[0])
@@ -924,6 +944,7 @@ class Fast(unittest.TestCase):
             "  step linux-arm64: env KOVA_INTERNAL_RUNNER=qemu-aarch64-static zig-out/bin/cases "
             "'<scratch>/bootstrap/dev/bin/kova' '<scratch>/linux-arm64-cases' --mode=written-static --target=linux-arm64 --jobs=3 "
             "'--report=<scratch>/linux-arm64.jsonl' (code generation or std (src/opt/a.zig): hello)",
+            '  prerequisite bootstrap: reference → seed → self → dev (self and dev must match)',
             "  note: not run: the documentation examples: main's check-docs lane compiles them; --only docs runs them "
             'here',
             "  note: not run: linux-arm64 over every case: main's linux-arm64 lane runs every case on arm64 Linux; "
@@ -1205,7 +1226,7 @@ class FastRun(unittest.TestCase):
         self.assertEqual(status, 0)
         header, result = text.splitlines()
         self.assertEqual(header, 'fast  bbbbbbbbbbbb→cccccccccccc (1 file: tools)')
-        self.assertRegex(result, r'^PASS \d+\.\ds \(cpu 4s\) · private-refs \d+\.\ds · doc-links \d+\.\ds · py-gate \d+\.\ds \(12 tests\) · py-tools \d+\.\ds \(3 tests\)$')
+        self.assertRegex(result, r'^PASS \d+\.\ds \(cpu \d+\.\ds, peak RSS \d+ MiB, queue \d+\.\d\ds\) · private-refs \d+\.\ds · doc-links \d+\.\ds · py-gate \d+\.\ds \(12 tests\) · py-tools \d+\.\ds \(3 tests\)$')
 
     def test_private_references_fail_fast(self):
         finding = 'docs/net.md:2: task ID\n'
@@ -1223,7 +1244,7 @@ class FastRun(unittest.TestCase):
         self.assertRegex(lines[1], rf'^FAIL py-tools \(exit 1\)  log: {self.scratch_path}/py-tools\.log$')
         self.assertEqual(lines[2:-1], [f'  line {i}' for i in range(22, 50)]
                          + ['  FAIL: test_x', '  AssertionError: boom'])
-        self.assertRegex(lines[-1], rf'^FAIL \d+\.\ds · py-tools failed \(logs: {self.scratch_path}\)$')
+        self.assertRegex(lines[-1], rf'^FAIL \d+\.\ds \(cpu .*?\) · py-tools failed \(logs: {self.scratch_path}\)$')
         self.assertNotIn('py-gate', text)  # nothing from the step that passed
 
     def test_a_first_red_names_the_steps_not_run(self):
@@ -1351,6 +1372,157 @@ def init_repo(root):
     return git
 
 
+class FastCheckout(unittest.TestCase):
+    """Drive main(['fast', ...]) in a Git checkout. Record at the command boundary,
+    not at plan construction. Stand-ins keep the tools tests from testing themselves."""
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory(dir='/var/tmp')))
+        self.git = init_repo(self.root)
+        self.write('.gitignore', 'zig-out/\n')
+        self.write('tools/selfhost/cases-ratchet.tsv', 'programs/example\tcheck\tformat probe\t1\n')
+        self.write('tests/cases/programs/example/expected.txt', 'run: ok\n')
+        self.write('zig-out/bin/cases', '#!/bin/sh\nexec "$@"\n').chmod(0o755)
+        self.write('tools/selfhost/routing.py', (t.ROOT / 'tools/selfhost/routing.py').read_text())
+        self.write('compiler/kova.toml', 'name = "compiler"')
+        self.write('compiler/tests/generated/receipt.toml', 'generate = "fixture.py"')
+        self.write('compiler/src/parser/expr.kova')
+        self.write('compiler/src/add.kova')
+        self.write('lib/std/API.txt')
+        self.git('add', '-A')
+        self.git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'sources')
+        self.commands = {}
+        self.release = self.root / 'zig-out/release-fast'
+        self.package = self.root / 'zig-out/fast-compiler'
+        self.enterContext(patch.multiple(t, ROOT=self.root, git=self.git, RELEASE_PREFIX=self.release,
+                                         COMPILER_SCRATCH=self.package, X86_LINUX=True, HOST_PASSES={},
+                                         SHARED_HOST=False, DELEGATED=[]))
+        self.enterContext(patch.object(t.verify_switch, 'bootstrap', self.bootstrap))
+        self.enterContext(patch.object(t.Commands, 'call', self.command))
+        self.enterContext(patch.object(t.shutil, 'which', return_value='/bin/qemu'))
+        self.enterContext(patch.object(t, 'target_verdict', return_value=[]))
+
+    def write(self, name, text=''):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def bootstrap(self, root, out, source, **options):
+        self.assertEqual(root, self.root)
+        self.dev = self.write(out / 'dev/bin/kova',
+                              f'#!/bin/sh\necho "$0 $1" >> "{root}/zig-out/ran"\n')
+        self.dev.chmod(0o755)
+        self.write(out / 'compiler.txt', source)
+        self.index = self.write(out / 'reference/bin/kova-runtime/x86_64-linux-musl/runtime-dev.idx', 'a' * 40)
+        self.dev.with_name('kova-runtime').symlink_to(out / 'reference/bin/kova-runtime')
+        self.runtime = t.verify_switch.runtime(root, out / 'reference')
+        return self.dev, self.runtime
+
+    def command(self, argv, *, stdout, env, **options):
+        name = Path(stdout.name).stem
+        self.commands[name] = list(map(str, argv))
+        if name in t.NATIVE_STEPS:
+            self.assertLessEqual(self.runtime.items(), env.items())
+        if name == 'units':
+            stdout.write('Build Summary: 1/1 steps succeeded; 1/1 tests passed\n')
+        if name == 'checked-heap':
+            report = next(a.split('=', 1)[1] for a in argv if a.startswith('--report='))
+            Path(report).write_text(json.dumps({'case': 'example', 'class': 'eligible', 'status': 'pass'}) + '\n')
+            stdout.write('checked-heap cases: 1 cases, 0 failed\n')
+        if name == 'compiler-tests' or argv[0] == 'zig-out/bin/cases' or argv[0] == str(getattr(self, 'dev', None)):
+            return subprocess.call(argv, cwd=self.root, env=env, stdout=stdout), 0
+        return 0, 0
+
+    def fast(self, *args, status=0):
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(t.main(['fast', *args]), status, out.getvalue())
+        return out.getvalue()
+
+
+class FastSelection(FastCheckout):
+    def check_run(self, expected, development=()):
+        self.commands.clear()
+        trace = self.write('zig-out/ran')
+        dry = self.fast('--dry-run', '-v')
+        self.assertFalse(self.commands)
+        self.assertFalse(trace.read_text())
+        planned = set(re.findall(r'^  step ([\w-]+):', dry, re.M))
+        self.assertEqual(planned - set(t.LINTS), {'private-refs', *expected}, dry)
+        self.assertEqual('prerequisite bootstrap:' in dry, bool(development))
+        receipt = self.fast('--no-cache', '-v')
+        self.assertEqual(set(self.commands), planned - {'api'}, receipt)
+        self.assertEqual('bootstrap:' in receipt, bool(development))
+        for name in development:
+            self.assertIn(str(self.dev), self.commands[name], name)
+        calls = trace.read_text().splitlines()
+        if 'compiler-build' in planned:
+            self.assertIn(f'{self.dev} build', calls)
+        if 'compiler-tests' in planned:
+            self.assertIn(f'{self.dev} test', calls)
+        if 'cases' in planned:
+            self.assertIn(f'{self.dev} tests/cases', calls)
+        if 'api' in planned:
+            self.assertIn(f'{self.dev} doc', calls)
+        if not development:
+            self.assertFalse(calls)
+        if 'command-ratchet' in planned:
+            ratchet = self.commands['command-ratchet']
+            self.assertEqual(ratchet[3:7], [str(self.release / 'bin/kova'), str(self.package / 'compiler-out/kova'),
+                                           '--runner', str(self.release / 'bin/cases')])
+            self.assertIn('--no-crash', ratchet)
+            self.assertIn(str(self.release / 'bin/kova'), self.commands['compiler-receipts'])
+        return dry
+
+    def test_doc_tools_cases_std_and_runtime(self):
+        for path, steps, dev in (
+            ('guide.md', [], []), ('tools/helper.py', ['py-tools', 'py-gate'], []),
+            ('tests/cases/programs/example/main.kova', ['build', 'cases', 'checked-heap', 'linux-arm64'],
+             ['cases', 'checked-heap', 'linux-arm64']),
+            ('lib/std/new.kova', ['build', 'units', 'compiler-build', 'compiler-receipts', 'cases', 'api', 'std-check'],
+             ['compiler-build', 'cases', 'std-check']),
+            ('lib/runtime/object.c', ['build', 'cases', 'runtime-conformance', 'probe-c'], ['cases']),
+        ):
+            with self.subTest(path=path):
+                file = self.write(path, '// edit\n')
+                self.check_run(steps, dev)
+                if 'cases' in steps:
+                    self.assertEqual(self.commands['cases'][:2], ['zig-out/bin/cases', str(self.dev)])
+                if 'compiler-receipts' in steps:
+                    self.assertIn(str(self.root / 'zig-out/bin/kova'), self.commands['compiler-receipts'])
+                file.unlink()
+                if path == 'guide.md':
+                    self.git('restore', path)
+
+    def test_compiler_and_mixed_edits(self):
+        package = {'compiler-build', 'compiler-tests', 'release-build', 'compiler-receipts', 'command-ratchet'}
+        for path, extra, dev in (
+            ('checker/engine_moves.kova', [], []), ('parser/new.kova', ['selfhost'], []),
+            ('mir/allocate.kova', ['build', 'core'], ['core']), ('target/target.kova', [], []),
+            ('native_link.kova', ['build', 'core', 'cli-smoke'], ['core', 'cli-smoke']),
+            ('check_report.kova', ['build', 'core', 'cli-smoke'], ['core', 'cli-smoke']),
+        ):
+            with self.subTest(path=path):
+                file = self.write('compiler/src/' + path)
+                dry = self.check_run(package.union(extra), ['compiler-build', 'compiler-tests', *dev])
+                self.assertIn(str(self.root / 'tools/selfhost/routing.py'), self.commands['compiler-tests'])
+                if 'core' in extra:
+                    self.assertIn('zig-out/bin/kova', self.commands['core'])
+                if 'selfhost' in extra:
+                    self.assertIn(str(self.package / 'compiler-out/kova_format'), self.commands['selfhost'])
+                if path.startswith('target/'):
+                    self.assertIn('arm64 code', dry)
+                file.unlink()
+        (self.root / 'compiler/src/parser/expr.kova').unlink()
+        (self.root / 'compiler/src/add.kova').rename(self.root / 'compiler/src/init.kova')
+        self.write('tests/cases/programs/example/main.kova')
+        dry = self.check_run(package | {'build', 'cases', 'check', 'checked-heap', 'linux-arm64', 'selfhost'},
+                             ['compiler-build', 'compiler-tests', 'cases', 'check', 'checked-heap', 'linux-arm64'])
+        self.assertEqual(self.commands['compiler-tests'][:2], [str(self.dev), 'test'])
+        self.assertIn('package initialization', dry)
+        self.assertIn('Git dependencies', dry)
+        self.assertIn('=example', dry)
+
+
 class FastReceipts(unittest.TestCase):
     def test_routing_uses_the_same_snapshot_as_the_receipt(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
@@ -1425,7 +1597,7 @@ class FastReceipts(unittest.TestCase):
             with (patch.object(t, 'ROOT', linked), patch.object(t, 'git', partial(t.git, cwd=linked)),
                   patch.object(t, 'run_steps', side_effect=AssertionError('reran checks'))):
                 self.assertEqual(t.main(['fast']), 0)
-            self.assertEqual(out.getvalue(), 'PASS 1.0s · saved\n')
+            self.assertIn('saved (same tree, base and selection) · previous: PASS 1.0s', out.getvalue())
             self.assertEqual([p.read_bytes() for p in indexes], before)
 
     def test_save_only_passes_and_match_tree_base_filter_and_step(self):
@@ -1444,7 +1616,7 @@ class FastReceipts(unittest.TestCase):
             self.assertEqual(t.fast(args), 0)
             self.assertEqual(t.fast(args), 0)
             # A saved pass keeps its notes: what it didn't run.
-            self.assertEqual(out.getvalue(), 'PASS 1.0s · saved\nnote: not run: core: why\n')
+            self.assertIn('previous: PASS 1.0s\nnote: not run: core: why\n', out.getvalue())
             t.fast(Namespace(**{**vars(args), 'base': 'other'}))
             t.fast(Namespace(**{**vars(args), 'filter': ['hello']}))
             t.fast(Namespace(**{**vars(args), 'only': 'units'}))

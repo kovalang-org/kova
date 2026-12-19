@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import batch
+from test_test_cli import FastCheckout
 
 
 CANDIDATE = batch.CANDIDATE_LANES
@@ -148,3 +149,37 @@ class Candidate(unittest.TestCase):
                 if external:
                     self.assertIn('zig-release kova ', saved['compilers']['core'][1])
                 self.assertIn('zig-release kova-threads', saved['compilers']['native-probes'][1])
+
+
+class FastCandidate(FastCheckout):
+    def test_refusing_development_compiler_stops_api_without_fallback(self):
+        self.write('lib/std/API.txt', 'expected\n')
+        bootstrap = self.bootstrap
+
+        def refusing(*args, **kwargs):
+            binary, env = bootstrap(*args, **kwargs)
+            self.addCleanup(shutil.rmtree, binary.parents[3], ignore_errors=True)
+            marker = self.write('zig-out/invoked')
+            binary.write_text(f'#!/bin/sh\n[ "$1" = doc ] || exit 0\necho "$@" > "{marker}"\nexit 42\n')
+            return binary, env
+
+        with patch.object(batch.routing().verify_switch, 'bootstrap', refusing):
+            self.assertIn('api failed', self.fast(status=1))
+        self.assertEqual((self.root / 'zig-out/invoked').read_text(), 'doc --list\n')
+        self.assertFalse((self.root / '.git/kova-test/fast').exists())
+
+    def test_mismatched_runtime_blocks_dispatch(self):
+        self.write('compiler/src/checker/new.kova')
+        bootstrap = self.bootstrap
+
+        def mismatched(*args, **kwargs):
+            binary, env = bootstrap(*args, **kwargs)
+            assets = binary.with_name('kova-runtime')
+            assets.unlink()
+            assets.mkdir()
+            return binary, env
+
+        with patch.object(batch.routing().verify_switch, 'bootstrap', mismatched):
+            with self.assertRaisesRegex(ValueError, 'runtime mismatch'):
+                self.fast()
+        self.assertFalse(self.commands)

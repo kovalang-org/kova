@@ -51,7 +51,7 @@ class BootstrapFailure(ValueError):
     """A compiler build or product check failed, not the setup of its tools."""
 
 
-def bootstrap(root, out, source, *, compare=False):
+def bootstrap(root, out, source, *, compare=False, queue_log=None):
     """Keep all inputs fixed across the system-linked development builds."""
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
     out.mkdir()
@@ -60,12 +60,14 @@ def bootstrap(root, out, source, *, compare=False):
     def queue(kind):
         return [root / 'tools/heavy.sh', kind, '--'] if SHARED_HOST else []
 
+    environment = os.environ | ({'KOVA_SELFHOST_QUEUE_LOG': str(queue_log)} if queue_log else {})
     run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'), 'zig', 'build', 'install',
-        'cases-runner', '-Doptimize=ReleaseFast', '--summary', 'line')
+        'cases-runner', '-Doptimize=ReleaseFast', '--summary', 'line', env=environment)
     zig = prefix / 'bin/kova'
     print('reference', digest(zig), flush=True)
     stash = root / 'vendor/kstash/linux-x86_64'
-    env = dict(os.environ, **runtime(root, prefix), CC='cc', CPATH=f'{prefix}/include:{stash}',
+    inputs = runtime(root, prefix)
+    env = dict(environment, **inputs, CC='cc', CPATH=f'{prefix}/include:{stash}',
                LIBRARY_PATH=f'{prefix}/lib:{stash}')
     linker = Path.home() / '.cache/kova-candidate-bin'
     if (linker / 'ld').is_file():
@@ -117,7 +119,8 @@ def bootstrap(root, out, source, *, compare=False):
     identity = f'compiler: {binary} sha256={digest(binary)} source={source}'
     print(identity, flush=True)
     (out / 'compiler.txt').write_text(identity + '\n')
-    return binary, runtime(root, prefix)
+    require(inputs == runtime(root, prefix), 'runtime changed during bootstrap')
+    return binary, inputs
 
 
 def actions(rows):

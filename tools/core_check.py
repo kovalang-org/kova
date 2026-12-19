@@ -2279,7 +2279,9 @@ def section(run, *, fixtures=(), cases=(), native=(), hosted=(), paths=()):
 
 
 # Where C calls and entries are placed and lowered: a change there reruns the C sections.
-C_ABI_SOURCES = ('src/core/abi.zig', 'src/core/abi', 'src/core/foreign.zig', 'src/core/c_entry.zig')
+C_ABI_SOURCES = ('src/core/abi.zig', 'src/core/abi', 'src/core/foreign.zig', 'src/core/c_entry.zig',
+                 'compiler/src/abi', 'compiler/src/core/foreign_calls.kova', 'compiler/src/core/c_entries.kova',
+                 'compiler/src/core/plan_foreign.kova')
 
 # Put the longer sections first so they overlap when running the whole suite.
 SECTIONS = {
@@ -2361,7 +2363,7 @@ SECTIONS = {
 }
 SMOKE = ('scalar', 'discovery')
 SMOKE_FILES = ('tools/core_check.py', 'tools/no_core_dumps.py')
-SMOKE_PREFIXES = ('src/core/', 'tests/cases/native/dev_core_', 'tools/core_cases/')
+SMOKE_PREFIXES = ('src/core/', 'compiler/src/core/', 'tests/cases/native/dev_core_', 'tools/core_cases/')
 
 
 def routed_sections(paths, *, shared_change=False):

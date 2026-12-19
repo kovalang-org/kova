@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from batch import Gate, execute, read_plan
 from chunks import CaseLanes, Lane
+from test_test_cli import FastCheckout
 
 
 class Resume(unittest.TestCase):
@@ -76,3 +77,16 @@ class Resume(unittest.TestCase):
                 plan.write_text(contents)
                 with self.assertRaisesRegex(ValueError, 'cannot resume this plan'):
                     read_plan(Path(tmp), 'current')
+
+
+class FastSnapshot(FastCheckout):
+    def command(self, *args, **kwargs):
+        self.write('guide.md', 'changed again\n')
+        return super().command(*args, **kwargs)
+
+    def test_input_changed_after_planning_cannot_pass_or_be_reused(self):
+        self.write('guide.md', 'edit\n')
+        with self.assertRaisesRegex(ValueError, 'source changed during fast'):
+            self.fast()
+        self.assertFalse((self.root / '.git/kova-test/fast').exists())
+        self.assertIn('markdown', self.commands)

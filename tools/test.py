@@ -3,10 +3,10 @@
 
   fast   The working-tree change itself, on any branch: does it build, is it formatted and lint-clean, do
          its own units and its own cases pass (those it touches and those it routes to), as fast as it can,
-         since everyone who changes the code runs it: a typical compiler change about 25-40 s wall and
-         60-100 CPU-s beside other work, a tools change about 15 s. Not in it: whatever samples
-         cases the change didn't touch, sweeps a corpus or hunts for bugs the change didn't aim at; the
-         scheduled runs cover those (`main` every 30 minutes, `full` nightly, on GitHub-hosted runners):
+         since everyone who changes the code runs it. On x86-64 Linux compiler edits also run the
+         command comparison and a corpus-wide check for crashes. Allow minutes including bootstrap;
+         see tools/gate/README.md for measurements. The scheduled runs cover the broader checks
+         (`main` every 30 minutes, `full` nightly, on GitHub-hosted runners):
          kova check of every case (main's kova-check lane), linux-arm64 beyond the changed cases (main's
          linux-arm64 lane; a change to the lane's own tooling runs a sample), checked-heap, sanitized-runtime
          and written-static over a runtime change's routed cases (main's checking-heap, sanitized-runtime and
@@ -41,6 +41,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -90,7 +91,8 @@ import uuid
 C_ABI = ('c_library', 'export', 'cabi')
 RUNTIME_LANES = frozenset({'sanitized-runtime', 'written-static', 'runtime-probes'})
 DRIVER_CORE = r'src/driver/(?:route|fragment_cache_test|plan_receipt)\.zig$'
-CORE_SOURCE = (rf'(?:src/(?:core|mir)/.*\.zig$|src/driver/(?:core_oracle|diagnose)\.zig$|{DRIVER_CORE}'
+CORE_SOURCE = (r'compiler/(?:cmd/kova/|src/(?:(?:core|mir|checked)/|start\.|native_|target_route|route_gap|check_report))|'
+               rf'(?:src/(?:core|mir)/.*\.zig$|src/driver/(?:core_oracle|diagnose)\.zig$|{DRIVER_CORE}'
                r'|src/(?:main|facts|value_types|checked_walk)\.zig$)')
 # Writers of the build/test/diagnostic contract, not the whole driver or checker.
 CLI_OUTPUT = (r'src/(?:(?:main|diag|io_failure|native/report)\.zig|driver/'
@@ -137,6 +139,18 @@ def fixture_schema_sources():
     return '(?:' + '|'.join(re.escape(path) for path in sorted(files)) + ')$'
 
 
+# Kova modules split several former files (notably the driver, instruction
+# encoders and checker). Match their contracts, including tests and generated
+# inputs, without selecting Zig unit tests for changes to the Kova package.
+KOVA_NATIVE = (r'compiler/src/(?:(?:abi|core|lower|mir|native|opt|image|link|target)/|native_|cross_cc|target_route'
+               r'|sanitized_image|c_build/system_link|(?:build|run|test)_command|test_cache|backend_report|route_gap'
+               r'|library_outputs|checker/target_limit|seam/fragment_hashes)')
+KOVA_ABI = r'compiler/src/(?:abi/|core/(?:c_entries|(?:plan_)?foreign))'
+KOVA_CLI = (r'compiler/(?:cmd/kova/|src/(?:start\.|command_|\w+_command\.|\w+_report\.|diag/|host/io_failure'
+            r'|test_|build_outputs|library_outputs|output_products|native_|target_route|route_gap|core/backend_report'
+            r'|build_package_c|c_build/cross|c_objects|format_probe|package_io|hosted/launch|sanitized_image'
+            r'|source_std|std_executable|std_units|checker/target_limit))')
+
 ROUTES = (
     Route('compiler source', r'(?:src/|lib/|vendor/|build(?:_runtime)?\.zig)(?!.*\.md$)', fast=frozenset({'units', 'build'}),
           hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
@@ -145,11 +159,12 @@ ROUTES = (
     Route('C table parity', r'(?:compiler/(?:src/c_table/|pilots/c_table/|c\.h$)|src/c_(?:header.*|symbols|target|table_fixture)\.zig$'
           r'|vendor/aro/(?!.*\.md$)|tools/selfhost/c_table_parity\.py$)', fast=frozenset({'c-table-parity'})),
     # What a program for arm64 Linux is made of: by hand, a sample of the cases that pass there.
-    Route('code generation or std', rf'(?:src/(?:core|lower|opt|mir|native|image)(?:/|\.zig$)'
+    Route('code generation or std', KOVA_NATIVE + rf'|(?:src/(?:core|lower|opt|mir|native|image)(?:/|\.zig$)'
           rf'|{DRIVER_CORE}|src/system_cc\.zig$|lib/std/)(?!.*\.md$)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64'})),
     # How a program for arm64 Linux is built: by hand, every case, to find new passes too.
-    Route('arm64 code', r'src/(?:native/arm64/|mir/(?:emit_arm64|arm64_env)\.zig|native/elf\.zig|target\.zig)',
+    Route('arm64 code', r'compiler/src/(?:abi/arm|native/arm64/|mir/(?:emit_arm64|env)|link/elf|target/|target_route)|'
+          r'src/(?:native/arm64/|mir/(?:emit_arm64|arm64_env)\.zig|native/elf\.zig|target\.zig)',
           fast=frozenset({'linux-arm64 cases'}), hand=frozenset({'linux-arm64 corpus'})),
     # The lane's own tooling, which runs and judges the cases: the sample; by hand, every case.
     Route('arm64 case lane', r'(?:src/cases(?:/|\.zig)|tests/targets/|tools/target_cases\.py$)',
@@ -158,6 +173,8 @@ ROUTES = (
     Route('case runner', r'src/cases(?:/|\.zig$)', fast=frozenset({'check sample'})),
     # The self-hosted compiler: built, and its package tests run (fast_plan's kova_steps).
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
+    Route('compiler implementation', r'compiler/(?:src/|cmd/|c\.h$|kova\.toml$|.*\.kova$)',
+          hand=frozenset({'docs'}), gate=frozenset({'value-fuzz'})),
     # The slice receipts (tools/selfhost/receipts.py): each driver under compiler/tests/ with a receipt.toml against
     # what the Zig sources record for small programs. Narrow the driver set in fast_plan.
     Route('compiler receipts', r'(?:compiler/(?:(?:src|tests)/|kova\.toml$|c\.h$)|'
@@ -176,14 +193,16 @@ ROUTES = (
     Route('docs', r'(?:docs/.*\.md$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
           fast=frozenset({'docs'})),
     # Each std module's C, built for programs and libraries; a library's object keeps its exports alone.
-    Route('std C', r'(?:lib/std/.*\.(?:c|h|S|inc)|lib/std/kova\.toml|src/(?:std_c|cflags)\.zig)$',
+    Route('std C', r'compiler/src/(?:c_build/|build_package_c|std_|target/cflags|sanitized_image|seam/fragment_hashes)|'
+          r'(?:lib/std/.*\.(?:c|h|S|inc)|lib/std/kova\.toml|src/(?:std_c|cflags)\.zig)$',
           cases=('crypto', 'math', 'password')),
-    Route('library symbols', r'src/driver/(?:library|elf_keep)\.zig$', cases=C_ABI),
+    Route('library symbols', r'compiler/src/(?:library_outputs|link/elf_keep)|src/driver/(?:library|elf_keep)\.zig$', cases=C_ABI),
     # Whether a warm build reuses every C object: a flag the cache refuses recompiles all C each build.
-    Route('C object cache', r'src/(?:objects|cflags|c_cache|c_tools|c_include_closure|host/c_include_trace'
+    Route('C object cache', r'compiler/src/(?:c_build/|c_objects|c_input|build_package_c|target/cflags)|'
+          r'src/(?:objects|cflags|c_cache|c_tools|c_include_closure|host/c_include_trace'
           r'|driver/native_build)\.zig$', gate=frozenset({'native-probes'})),
     # Where C calls and entries are placed: the probe that pairs Kova and C across every shape.
-    Route('C calling convention', r'src/core/(?:abi(?:/|\.zig$)|foreign\.zig$|c_entry\.zig$)', cases=C_ABI,
+    Route('C calling convention', KOVA_ABI + r'|src/core/(?:abi(?:/|\.zig$)|foreign\.zig$|c_entry\.zig$)', cases=C_ABI,
           gate=frozenset({'native-probes'})),
     Route('runtime conformance suite', r'tools/runtime_conformance\.py$', fast=frozenset({'runtime-conformance'}),
           hand=frozenset({'runtime-conformance targets'}), gate=frozenset({'runtime-conformance'})),
@@ -207,17 +226,22 @@ ROUTES = (
           gate=frozenset({'value-fuzz'})),
     # A case's change can't change another case's outcome: the target lane runs the changed cases alone.
     Route('case', r'tests/cases/[^/]+/([^/]+)/', cases=(r'\1',), fast=frozenset({'checked-heap', 'linux-arm64 cases'})),
-    Route('command line and package lookup', r'src/(?:main\.zig|driver/(?:cli|target|doc)\.zig)$',
+    Route('command line and package lookup', r'compiler/(?:cmd/kova/|src/(?:start\.|command_|doc_command|test_selection|std_executable|std_units))|'
+          r'src/(?:main\.zig|driver/(?:cli|target|doc)\.zig)$',
           fast=frozenset({'api'}), gate=frozenset({'native-probes'})),
     # buildSearchIndex uses docTopicsModule's top-level Markdown and loadStdEmbedded's Kova sources.
     # Match whole std files: declarations as well as comments affect search and lookup.
-    Route('doc lookup and search', r'(?s)(?:src/(?:api|doc_index_gen|driver/doc(?:_search|_topics)?)\.zig'
+    Route('doc lookup and search', r'(?s)(?:compiler/src/doc_(?:api|command|search|topics)(?:\.test)?\.kova|'
+          r'src/(?:api|doc_index_gen|driver/doc(?:_search|_topics)?)\.zig'
           r'|docs/[^/]*\.md|lib/std/.*\.kova)\Z', case_globs=('*/*/docs.txt', '*/*/expected-doc.txt')),
-    Route('CLI output contract', CLI_OUTPUT + r'|tools/(?:kova_output|cli_smoke)\.py$',
+    Route('CLI output contract', KOVA_CLI + '|' + CLI_OUTPUT + r'|tools/(?:kova_output|cli_smoke)\.py$',
           fast=frozenset({'cli-smoke'})),
-    Route('build outputs', r'src/driver/(?:build_outputs|library)\.zig$', gate=frozenset({'native-probes'})),
-    Route('package initialization', r'src/(?:package|driver/(?:cli|init))\.zig$', gate=frozenset({'native-probes'})),
-    Route('Git dependencies', r'src/(?:deps|package|driver/(?:add|cli))\.zig$',
+    Route('build outputs', r'compiler/src/(?:build_outputs|library_outputs|output_products)|'
+          r'src/driver/(?:build_outputs|library)\.zig$', gate=frozenset({'native-probes'})),
+    Route('package initialization', r'compiler/src/(?:package|command_line|init\.)|'
+          r'src/(?:package|driver/(?:cli|init))\.zig$', gate=frozenset({'native-probes'})),
+    Route('Git dependencies', r'compiler/src/(?:package|command_line|add\.)|'
+          r'src/(?:deps|package|driver/(?:add|cli))\.zig$',
           cases=('deps', 'err_manifest', 'doc_deps', 'doc_written_deps', 'doc_written_partial_deps'),
           gate=frozenset({'native-probes'})),
     Route('native probe', r'tests/probes/([^/]+)/', probes=(r'\1',)),
@@ -241,17 +265,24 @@ ROUTES = (
     Route('runtime', r'lib/runtime/', cases=C_ABI, gate=RUNTIME_LANES | {'runtime-conformance'},
           fast=frozenset({'runtime-conformance', 'probe-c'}),
           hand=frozenset({'checked-heap', 'sanitized-runtime', 'written-static', 'units', 'runtime-conformance targets'})),
-    Route('value walks', r'src/(?:core/(?:clone|display|drop|translate|values|walk)|checker/(?:format|operators))\.zig$',
+    Route('value walks', r'compiler/src/(?:core/|opt/memory|checker/.*(?:format|operators))|'
+          r'src/(?:core/(?:clone|display|drop|translate|values|walk)|checker/(?:format|operators))\.zig$',
           gate=frozenset({'runtime-probes'})),
-    Route('link or std I/O', r'(?:src/native/(?:static_)?link|lib/std/(?:net|io|fs|task|process)\b)', gate=RUNTIME_LANES),
-    Route('lowering, optimiser or native', r'src/(?:lower|opt|mir|native|host|image|system_cc)(?:/|\.zig$)',
+    Route('link or std I/O', r'compiler/src/(?:link/|native_link|native/(?:static_)?link)|'
+          r'(?:src/native/(?:static_)?link|lib/std/(?:net|io|fs|task|process)\b)', gate=RUNTIME_LANES),
+    Route('lowering, optimiser or native', KOVA_NATIVE + r'|compiler/src/(?:host|hosted|store)/|'
+          r'src/(?:lower|opt|mir|native|host|image|system_cc)(?:/|\.zig$)',
           gate=frozenset({'native-probes'})),
     # Syntax, formatting and diagnostic handling can all change the check verdict.
-    Route('front end', r'src/(?:parser(?:/.*)?|lexer|ast|format|doc|diag|driver/(?:diagnose|fixes))\.zig$',
+    Route('front end', r'compiler/src/(?:(?:parser|lexer|ast|diag|doc)/|format_probe|fixes|apply[._]|check_report'
+          r'|check_command|test_command|source_std|std_headers)|'
+          r'src/(?:parser(?:/.*)?|lexer|ast|format|doc|diag|driver/(?:diagnose|fixes))\.zig$',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),
-    Route('checker', r'src/(?:checker(?:/|\.zig$)|driver/iterator_captures_test\.zig$)',
+    Route('checker', r'compiler/src/(?:checker|checked|seam)/|'
+          r'src/(?:checker(?:/|\.zig$)|driver/iterator_captures_test\.zig$)',
           fast=frozenset({'check'}), hand=frozenset({'check sample'})),
-    Route('move, view or spawn rules', r'src/checker/(?:moves|views|concurrency|held)\.zig$',
+    Route('move, view or spawn rules', r'compiler/src/checker/|'
+          r'src/checker/(?:moves|views|concurrency|held)\.zig$',
           gate=frozenset({'ownership-fuzz'})),
     Route('crypto, x509 or tls', r'lib/std/(?:crypto|x509|tls)/', gate=frozenset({'tls-suites'})),
     Route('bench', r'bench/', python=('bench',), gate=frozenset({'bench'})),
@@ -1288,7 +1319,45 @@ def run_step(step, commands, scratch, title, verbose, index_env):
     return Row(step.name, ok, time.monotonic() - begun, summary, tally(picked), cpu, rc)
 
 
-def run_steps(title, changed, routes, steps, notes, scratch, verbose=False, index_env=None, source=None):
+def usage():
+    # Children include waited-for descendants, even through wait4. Summing
+    # command rows instead misses bootstrap and in-process checks.
+    own = resource.getrusage(resource.RUSAGE_SELF)
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime
+    return cpu, max(own.ru_maxrss, children.ru_maxrss) / (2**20 if sys.platform == 'darwin' else 1024)
+
+
+def queue_seconds(path):
+    """Time with at least one command waiting for host admission, even in parallel."""
+    if not path.exists():
+        return 0.0
+    waiting = 0
+    last = total = 0.0
+    for stamp, delta in sorted(tuple(map(float, line.split())) for line in path.read_text().splitlines()):
+        if waiting > 0:
+            total += stamp - last
+        waiting += delta
+        last = stamp
+    # A failing sibling can stop a waiter before admission. heavy.sh timestamps
+    # events with Linux /proc/uptime, which includes time spent suspended.
+    if waiting:
+        total += time.clock_gettime(time.CLOCK_BOOTTIME) - last
+    return total
+
+
+def cost(start, scratch):
+    started, initial_cpu = start
+    cpu, rss = usage()
+    return (f'{time.monotonic() - started:.1f}s (cpu {cpu - initial_cpu:.1f}s, peak RSS {rss:.0f} MiB, '
+            f'queue {queue_seconds(scratch / "queue.log"):.2f}s)')
+
+
+def needs_bootstrap(steps):
+    return X86_LINUX and any(step.name in NATIVE_STEPS for step in steps)
+
+
+def run_steps(title, changed, routes, steps, notes, scratch, *, start, source, verbose, index_env, update):
     """Each step as soon as the steps it comes after have passed, the others alongside; the first red
     stops the rest, which count as not run."""
     if verbose:
@@ -1297,21 +1366,33 @@ def run_steps(title, changed, routes, steps, notes, scratch, verbose=False, inde
             print(f'{title}: nothing to check')
     else:
         print(headline(title, changed, routes, target(changed)), flush=True)
-    started = time.monotonic()
-    bootstrap = source and any(step.name in NATIVE_STEPS for step in steps)
+    queue_log = scratch / 'queue.log'
+    bootstrap = needs_bootstrap(steps)
     if bootstrap:
         out = scratch / 'bootstrap'
         head = commit('HEAD')
         identity = head if git('rev-parse', head + '^{tree}').strip() == source else f'tree:{source} (HEAD={head})'
-        binary, env = verify_switch.bootstrap(ROOT, out, identity)
+        before = time.monotonic()
+        binary, env = verify_switch.bootstrap(ROOT, out, identity, queue_log=queue_log)
+        bootstrap_seconds = time.monotonic() - before
         expected = verify_switch.digest(binary)
+
+        def check_runtime():
+            if (not binary.with_name('kova-runtime').samefile(out / 'reference/bin/kova-runtime')
+                    or env != verify_switch.runtime(ROOT, out / 'reference')):
+                raise ValueError('bootstrap runtime mismatch')
+
+        check_runtime()
         if worktree_tree(scratch)[0] != source:
             raise ValueError('source changed during compiler bootstrap')
         batch.link_reference_tools(binary, ROOT / 'zig-out')
         for step in steps:
             if step.name in NATIVE_STEPS:
                 step.env = (step.env or {}) | env
-        notes.append((out / 'compiler.txt').read_text().strip())
+        notes.append((out / 'compiler.txt').read_text().strip() + f' runtime={env["KOVA_SELFHOST_RUNTIME_ID"]}')
+    if SHARED_HOST:
+        for step in steps:
+            step.env = (step.env or {}) | {'KOVA_SELFHOST_QUEUE_LOG': str(queue_log)}
     planned = {step.name for step in steps}
     pending, running, rows, failed = list(steps), {}, {}, None
     commands = Commands()
@@ -1338,12 +1419,15 @@ def run_steps(title, changed, routes, steps, notes, scratch, verbose=False, inde
         except BaseException:
             commands.stop()
             raise
-    total = time.monotonic() - started
     finished = [rows[step.name] for step in steps if step.name in rows]
     unrun = [step.name for step in steps if step.name not in rows]
-    cpu = sum(row.cpu for row in finished)
-    if bootstrap and verify_switch.digest(binary) != expected:
-        raise ValueError('development compiler changed during fast')
+    if not failed and not update and worktree_tree(scratch)[0] != source:
+        raise ValueError('source changed during fast')
+    if bootstrap:
+        if verify_switch.digest(binary) != expected:
+            raise ValueError('development compiler changed during fast')
+        check_runtime()
+    elapsed = cost(start, scratch)
     if failed:
         log = scratch / f'{failed.name}.log'
         if failed.name == 'private-refs':
@@ -1354,27 +1438,39 @@ def run_steps(title, changed, routes, steps, notes, scratch, verbose=False, inde
             print(f'FAIL {failed.name}{f" (exit {failed.rc})" if failed.rc is not None else ""}  log: {log}')
             print(''.join(f'  {line}\n' for line in excerpt(log, 30, pick=None)), end='')
     parts = [f'{row.name} {row.seconds:.1f}s' + (f' ({row.count})' if row.count else '') for row in finished]
-    pass_line = ' · '.join([f'PASS {total:.1f}s (cpu {cpu:.0f}s)', *(parts or ['nothing to check'])])
+    if bootstrap:
+        parts.insert(0, f'bootstrap {bootstrap_seconds:.1f}s')
+    pass_line = ' · '.join([f'PASS {elapsed}', *(parts or ['nothing to check'])])
+    reasons = [f'  {step.name}: {step.why}' for step in steps]
+    if bootstrap:
+        reasons.insert(0, f'  bootstrap: {bootstrap_seconds:.1f}s, development compiler for ' + ', '.join(
+            step.name for step in steps if step.name in NATIVE_STEPS))
+    if failed:
+        detail = [f'FAIL {elapsed} · {failed.name}', *reasons,
+                  *(f'  {row.name}: {row.seconds:.1f}s {row.summary}' for row in finished),
+                  *(f'  {name}: not run after {failed.name} failed' for name in unrun), *notes]
+        (scratch / 'receipt.txt').write_text('\n'.join(detail) + '\n')
     if verbose:
         print(f'\n{title} receipt (base {changed.base[:12]}, head {git("rev-parse", "--short=12", "HEAD").strip()}'
               f'{" + working tree" if changed.worktree else ""}):')
+        print('\n'.join(reasons))
         for row in finished:
             print(f'  {row.name:<9} {"pass" if row.ok else "FAIL":<4} {row.seconds:7.1f} s  {row.cpu:7.1f} cpu-s  {row.summary}')
         for name in unrun:
             print(f'  {name:<9} not run (after {failed.name} failed)')
         for note in notes:
             print(f'  note: {note}')
-        print(f'  result: {"FAIL; logs: " + str(scratch) if failed else "pass"}')
+        print(f'  result: {"FAIL " + elapsed + "; logs: " + str(scratch) if failed else "pass"}')
         if not failed:
             print(pass_line)
     elif failed:
-        print(f'FAIL {total:.1f}s · {failed.name} failed{", not run: " + ", ".join(unrun) if unrun else ""}'
+        print(f'FAIL {elapsed} · {failed.name} failed{", not run: " + ", ".join(unrun) if unrun else ""}'
               f' (logs: {scratch})')
     else:
         print(pass_line)
         for note in notes:
             print(f'note: {note}')
-    return None if failed else '\n'.join([pass_line, *(f'note: {note}' for note in notes)])
+    return None if failed else '\n'.join([pass_line, *(f'note: {note}' for note in notes), *reasons])
 
 
 def dry_run(title, changed, routes, steps, notes, verbose=False):
@@ -1387,6 +1483,8 @@ def dry_run(title, changed, routes, steps, notes, verbose=False):
         print(headline(f'{title} (dry run)', changed, routes, target(changed)))
         for step in steps:
             print(f'  step {step.name}: {short(step)} ({step.why})')
+    if needs_bootstrap(steps):
+        print('  prerequisite bootstrap: reference → seed → self → dev (self and dev must match)')
     if not steps:
         print('  nothing to check')
     for note in notes:
@@ -1432,6 +1530,7 @@ NATIVE_STEPS = {'compiler-build', 'compiler-tests', 'cases', 'check', 'api', 'do
 
 
 def fast(args):
+    start = time.monotonic(), usage()[0]
     drivers = args.receipts or ()
     plan = dict(development=X86_LINUX, filters=args.filter or (), only='compiler-receipts' if drivers else args.only,
                 snapshot_checks=True, update=args.update, cold=args.no_cache, receipt_drivers=drivers)
@@ -1452,22 +1551,27 @@ def fast(args):
             if receipt.is_file() and not args.no_cache:
                 # The pass line, then its notes (what didn't run and why).
                 line, *notes = receipt.read_text().rstrip().split('\n')
-                print('\n'.join([line + ' · saved', *notes]))
+                print(f'PASS {cost(start, scratch)} · saved (same tree, base and selection) · previous: {line}')
+                for note in notes:
+                    if args.verbose or note.startswith('note:'):
+                        print(note)
                 return 0
         if args.dry_run:
             return dry_run('fast', changed, *fast_plan(changed, **plan), verbose=args.verbose)
         result = run_steps('fast', changed, *fast_plan(changed, scratch=scratch, **plan), scratch,
-                           verbose=args.verbose, index_env=env, source=tree if X86_LINUX else None)
+                           verbose=args.verbose, index_env=env, source=tree, start=start, update=args.update)
         if result is None:
             keep_logs = True
             return 1
-        # A check that rewrites an input did not check a single working-tree snapshot.
-        if cacheable and worktree_tree(scratch)[0] == tree:
+        if cacheable:
             receipt.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(mode='w', dir=receipt.parent, delete=False) as out:
                 out.write(result + '\n')
             Path(out.name).replace(receipt)
         return 0
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        print(f'FAIL {cost(start, scratch)}', flush=True)
+        raise
     finally:
         if keep_logs:
             shutil.rmtree(scratch / 'objects', ignore_errors=True)

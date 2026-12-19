@@ -67,7 +67,7 @@ def stop(proc):
 def check(root, children):
     cpu = private_tools(root)
     env = dict(os.environ, KOVA_HEAVY_DIR=str(root / 'queue'), KOVA_BENCH_MODE='0', PATH=f'{root}:{os.environ["PATH"]}')
-    for var in ('KOVA_HEAVY_QUIET', 'KOVA_HEAVY_TOKEN'):
+    for var in ('KOVA_HEAVY_QUIET', 'KOVA_HEAVY_TOKEN', 'KOVA_SELFHOST_QUEUE_LOG'):
         env.pop(var, None)
 
     def start(kind, script, *args, gate=HEAVY, hold_tests=False, **kwargs):
@@ -226,11 +226,16 @@ def check(root, children):
     eventually((root / 'test-child-done').exists)
     eventually(lambda: 'held' in order())
     see('holding', 'measure-quiet', holding_tests)
+    queue_log = root / 'queue.log'
+    env['KOVA_SELFHOST_QUEUE_LOG'] = str(queue_log)
     queued_test = waiting('test', MARK, 'queued-test')
+    del env['KOVA_SELFHOST_QUEUE_LOG']
+    assert queue_log.read_text().split()[1:] == ['1']
     assert 'queued-test' not in order()
     (root / 'release-tests').touch()
     for proc in (holding_tests, queued_test):
         assert proc.wait(timeout=10) == 0, proc.args
+    assert queue_log.read_text().split()[1::2] == ['1', '-1']
     assert order()[-3:] == ['test-during-drain', 'held', 'queued-test'], order()
     assert not status()
     print('test and plain quiet dependencies, env -i + setsid nesting, and inherited shared/exclusive locks: OK')
