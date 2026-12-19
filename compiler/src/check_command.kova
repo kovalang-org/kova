@@ -1282,7 +1282,25 @@ fn (input: CheckInput).attempt(
             try templates.publish_headers(mut image, library, c_target(input.build_for), io)
         }
         tables = mem::replace(mut image.c_tables, List<c_table::Table>.new())
-        module = (own image).finish()
+        let made: ?checked::Module = (own image).finish()
+        // Pure native builds link shipped objects. Only a system link needs
+        // a cache for the C sources of the std modules it actually calls.
+        if (
+            made != null
+            && library != null
+            && (
+                input.sanitized
+                || uses_program_c(made, c)
+                || (input.written_only && has_program_exports(made))
+            )
+            && store::cache_path("std-c", io) == null
+            && try missing_std_c_cache(made, library, units, sources, mut reports)
+        ) {
+            diag::sort(mut reports.items)
+            module = null
+        } else {
+            module = own made
+        }
     } else {
         tables = own image.c_tables
         module = null
@@ -1303,6 +1321,66 @@ fn (input: CheckInput).attempt(
         tables: own tables,
         pack: own pack,
     }
+}
+
+// Prefer a direct import, then the first import that reaches the module.
+fn missing_std_c_cache(
+    m: checked::Module,
+    library: checker::Prefix,
+    units: []checker::Unit,
+    sources: []diag::Source,
+    reports: mut diag::DiagnosticList,
+) bool!checker::RowError {
+    let files: checker::StdFiles = library.std_files()
+    let slots: ?std_assets::HeaderSlots = files.slots
+    if slots == null {
+        return false
+    }
+    let called: List<bool> = m.std_c_called(slots)
+    let first: ?usize = called.index_of(true)
+    if first == null {
+        return false
+    }
+    let module = "std::${slots.names()[first].replace_all("/", "::")}"
+    let index: ?u32 = files.module_index(module)
+    if index == null {
+        return checker::RowError.Malformed
+    }
+    for direct in [true, false] {
+        for i, u in units {
+            for imp in u.file.imports {
+                if imp.path == module {
+                    report_std_c_cache(mut reports, sources[i], imp.start, "`${module}`")
+                    return true
+                }
+                if direct || files.module_index(imp.path) == null {
+                    continue
+                }
+                let reach: checker::Reach = try checker::Reach.from_import(library, imp.path)
+                if reach.reached[usize(index)] {
+                    report_std_c_cache(
+                        mut reports,
+                        sources[i],
+                        imp.start,
+                        "`${imp.path}` imports `${module}`, which",
+                    )
+                    return true
+                }
+            }
+        }
+    }
+    report_std_c_cache(mut reports, sources[0], 0, "`${module}`")
+    return true
+}
+
+fn report_std_c_cache(reports: mut diag::DiagnosticList, src: diag::Source, at: u32, what: String) {
+    reports->add(
+        src,
+        at,
+        "std-c-cache",
+        "${what} has C of its own, which a build writes into a cache in `$XDG_CACHE_HOME`, or else in `$HOME/.cache`, and neither is set",
+        "set `HOME`, or `XDG_CACHE_HOME`",
+    )
 }
 
 // zig: driver/diagnose.zig:diagnoseWith
