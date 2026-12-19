@@ -2612,20 +2612,16 @@ pub fn (c: mut Engine)->engine_literal_view(
     var first: ?ast::FieldInit = null
     for i in 0..<lit.fields.len() {
         let f: ast::FieldInit = c.file.arena.field_inits.get(lit.fields)[i]
-        let k: ?usize
+        let k: ?u32
         if lit.rest == null {
-            k = i
+            k = u32(i)
         } else {
-            k = literal_field_index(
-                c.input.types.row(record).literal_members(null),
-                f.name.text(c.src),
-                0,
-            )
+            k = engine_record_field(c.input.types.row(record).fields, f.name.text(c.src))
         }
         if k == null {
             return BodyError.WrongDeclaration
         }
-        let v: checked::ExprId = c.out.item_run(values)[k]
+        let v: checked::ExprId = c.out.item_run(values)[usize(k)]
         let t: checked::Type = c.out.expr(v).type
         if t == checked::ERR || try c.engine_copied_view(t) {
             continue
@@ -2662,17 +2658,16 @@ pub fn (c: mut Engine)->engine_literal_view(
     if erred {
         return true
     }
-    let view_field: ?usize = literal_field_index(
-        c.input.types.row(record).literal_members(null),
+    let view_field: ?u32 = engine_record_field(
+        c.input.types.row(record).fields,
         first.name.text(c.src),
-        0,
     )
     if view_field == null {
         return BodyError.WrongDeclaration
     }
-    let view_type: checked::Type = c.input.types.row(record).literal_members(null)[view_field].type
+    let view_type: checked::Type = c.input.types.row(record).fields[usize(view_field)].type
     let view_node: ast::Expr = c.file.arena.expr(first.value)
-    if !c.input.types.view_copies(ty, 0) {
+    if !try c->engine_view_copies_in(ty) {
         let why: String = try c->engine_not_copied(ty)
         let copy: ?String = try c->engine_with_copy(
             view_node.start,
@@ -2702,20 +2697,16 @@ pub fn (c: mut Engine)->engine_literal_view(
     }
     for i in 0..<lit.fields.len() {
         let f: ast::FieldInit = c.file.arena.field_inits.get(lit.fields)[i]
-        let k: ?usize
+        let k: ?u32
         if lit.rest == null {
-            k = i
+            k = u32(i)
         } else {
-            k = literal_field_index(
-                c.input.types.row(record).literal_members(null),
-                f.name.text(c.src),
-                0,
-            )
+            k = engine_record_field(c.input.types.row(record).fields, f.name.text(c.src))
         }
         if k == null {
             return BodyError.WrongDeclaration
         }
-        let v: checked::ExprId = c.out.item_run(values)[k]
+        let v: checked::ExprId = c.out.item_run(values)[usize(k)]
         let t: checked::Type = c.out.expr(v).type
         if t == checked::ERR || !try c->engine_moves(t) || try c->engine_owns_nothing(v) {
             continue
@@ -2754,18 +2745,94 @@ pub fn (c: mut Engine)->engine_literal_view(
 }
 
 // zig: views.zig:notCopied
-pub fn (c: mut Engine)->engine_not_copied(_: checked::Type) String!BodyError {
-    return c->unported("zig:views.zig:notCopied")
+pub fn (c: mut Engine)->engine_not_copied(ty: checked::Type) String!BodyError {
+    let s: ?u32 = ty.named_index()
+    if s == null {
+        return BodyError.WrongDeclaration
+    }
+    let r = EngineRecordKey{ index: s, .. }
+    let count: usize = c.input.types.row(s).fields.len()
+    for i in 0..<count {
+        let f: Field = c.input.types.row(s).fields[i]
+        let t: checked::Type = f.type
+        let cut: bool = f.is_indirect
+        if !try c->engine_field_copies(t, cut) {
+            let named: String = try c->engine_record_named(r)
+            let field: String = c.input.types.row(s).fields[i].name
+            return "`${named}.${field}` is ${diag::an(c.engine_tn(t))}"
+        }
+    }
+    let drops: bool = c.input.types.row(s).drops
+    let named: String = try c->engine_record_named(r)
+    if drops {
+        return "`${named}` has a `cleanup`"
+    }
+    return "`${named}` is not one"
 }
 
 // zig: views.zig:literalOfLiterals
-pub fn (c: mut Engine)->engine_literal_of_literals(_: checked::ExprId) ?checked::ExprId!BodyError {
-    return c->unported("zig:views.zig:literalOfLiterals")
+pub fn (c: mut Engine)->engine_literal_of_literals(v: checked::ExprId) ?checked::ExprId!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.LiteralOfLiterals{ v: v })
+        return answer.expr
+    }
+    var lit: checked::ExprId = v
+    for {
+        let k: checked::ExprKind = c.out.expr(lit).kind
+        match k {
+            checked::ExprKind.Wrap => lit = k.operand
+            _ => break
+        }
+    }
+    let kind: checked::ExprKind = c.out.expr(lit).kind
+    let fields: checked::ExprRun
+    match kind {
+        checked::ExprKind.StructLit => fields = kind.fields
+        _ => return null
+    }
+    for i in 0..<usize(fields.count) {
+        let f: checked::ExprId = c.out.item_run(fields)[i]
+        let t: checked::Type = c.out.expr(f).type
+        if (
+            t == checked::ERR
+            || (
+                try c->engine_moves(t)
+                && !try c->engine_owns_nothing(f)
+                && (try c->engine_literal_of_literals(f)) == null
+            )
+        ) {
+            return null
+        }
+    }
+    return lit
 }
 
 // zig: views.zig:ownsNothing
-pub fn (c: mut Engine)->engine_owns_nothing(_: checked::ExprId) bool!BodyError {
-    return c->unported("zig:views.zig:ownsNothing")
+pub fn (c: mut Engine)->engine_owns_nothing(v: checked::ExprId) bool!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.OwnsNothing{ v: v })
+        return answer.yes
+    }
+    let k: checked::ExprKind = c.out.expr(v).kind
+    let fields: checked::ExprRun
+    match k {
+        checked::ExprKind.String,
+        checked::ExprKind.Null,
+        checked::ExprKind.Int,
+        checked::ExprKind.Float,
+        checked::ExprKind.Bool => return true
+        checked::ExprKind.Wrap => return try c->engine_owns_nothing(k.operand)
+        checked::ExprKind.Variant => fields = k.fields
+        checked::ExprKind.StructLit => fields = k.fields
+        _ => return false
+    }
+    for i in 0..<usize(fields.count) {
+        let f: checked::ExprId = c.out.item_run(fields)[i]
+        if !try c->engine_owns_nothing(f) {
+            return false
+        }
+    }
+    return true
 }
 
 // zig: views.zig:litOwner
@@ -2795,13 +2862,119 @@ pub fn (c: mut Engine)->engine_lit_owner(e: ast::ExprRef, v: checked::ExprId) ?S
     }
 }
 
+struct EngineOwnedLiteralTurn {
+    e: ast::ExprRef,
+    ty: checked::Type,
+    values: checked::ExprRun,
+}
+
+struct EngineOwnedLiteralAnswer {
+    value: ?String = null,
+    failure: ?BodyError = null,
+}
+
+export fn engine_owned_literal_continue(
+    c: mut Engine,
+    turn: EngineOwnedLiteralTurn,
+    answer: mut EngineOwnedLiteralAnswer,
+) {
+    let result: ?String!BodyError = c->engine_owned_literal(turn.e, turn.ty, turn.values)
+    answer.failure = result.error
+    if result.error == null {
+        answer.value = own result
+    }
+}
+
+#c(blocks)
 // zig: views.zig:ownedLiteral
 pub fn (c: mut Engine)->engine_owned_literal(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::ExprRun,
+    e: ast::ExprRef,
+    ty: checked::Type,
+    values: checked::ExprRun,
 ) ?String!BodyError {
-    return c->unported("zig:views.zig:ownedLiteral")
+    if host::stack_low() {
+        let turn = EngineOwnedLiteralTurn{ e: e, ty: ty, values: values }
+        var answer = EngineOwnedLiteralAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(
+            engine_owned_literal_continue,
+            mut c,
+            turn,
+            mut answer,
+        )
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if answer.failure != null {
+            return answer.failure
+        }
+        return answer.value
+    }
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let lit: ast::StructLit
+    match kind {
+        ast::ExprKind.StructLit => lit = kind.value
+        _ => panic("expected a struct literal")
+    }
+    var out = ""
+    let node: ast::Expr = c.file.arena.expr(e)
+    var at: u32 = node.start
+    let record: ?u32 = ty.named_index()
+    if record == null {
+        return BodyError.WrongDeclaration
+    }
+    for i in 0..<lit.fields.len() {
+        let f: ast::FieldInit = c.file.arena.field_inits.get(lit.fields)[i]
+        let k: ?u32
+        if lit.rest == null {
+            k = u32(i)
+        } else {
+            k = engine_record_field(c.input.types.row(record).fields, f.name.text(c.src))
+        }
+        if k == null {
+            return BodyError.WrongDeclaration
+        }
+        let v: checked::ExprId = c.out.item_run(values)[usize(k)]
+        let t: checked::Type = c.out.expr(v).type
+        if (
+            t == checked::ERR
+            || try c.engine_copied_view(t)
+            || (try c->engine_view_in(f.value, t)) == null
+        ) {
+            continue
+        }
+        let part: ast::ExprRef = parser::strip_parens(f.value, c.file.arena)
+        let value: checked::ExprKind = c.out.expr(v).kind
+        var nested: ?checked::ExprRun = null
+        match c.file.arena.expr(part).kind {
+            ast::ExprKind.StructLit => {
+                match value {
+                    checked::ExprKind.StructLit => nested = value.fields
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        let copy: ?String
+        if nested != null {
+            copy = try c->engine_owned_literal(part, t, nested)
+        } else {
+            let text: String = c.engine_source(f.value)
+            copy = try c->engine_copy_of(text, t)
+        }
+        if copy == null {
+            return null
+        }
+        let written: ast::Expr = c.file.arena.expr(f.value)
+        out->append(c.src.text[usize(at)..<usize(written.start)])
+        out->append(copy)
+        at = written.end
+    }
+    out->append(c.src.text[usize(at)..<usize(node.end)])
+    if out.contains("\n") {
+        return null
+    }
+    return out
 }
 
 // zig: views.zig:viewsOwnedToo
@@ -3075,7 +3248,7 @@ pub fn (c: mut Engine)->engine_view_return(
                     let lit: ?checked::ExprId = try c->engine_literal_of_literals(v)
                     if lit != null {
                         let lt: checked::Type = c.out.expr(lit).type
-                        if c.input.types.view_copies(lt, 0) {
+                        if try c->engine_view_copies_in(lt) {
                             continue
                         }
                         let n: String = try c->engine_named(sig)
