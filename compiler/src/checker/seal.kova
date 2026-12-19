@@ -26,10 +26,22 @@ enum SealFrame {
     },
     Block {
         stmts: checked::Run<checked::Stmt>,
+        value: ?checked::ExprId,
+        arm: u32,
+    },
+    JoinValue {
+        site: checked::OccId,
+        arm: u32,
+        value: checked::ExprId,
     },
     BlockEnd {
         id: checked::OccId,
         before: ?checked::TailId,
+    },
+    IfOperands {
+        conds: checked::ExprRun,
+        blocks: checked::Run<checked::Block>,
+        next: u32,
     },
     Condition {
         expr: checked::ExprId,
@@ -74,9 +86,20 @@ enum SealFrame {
         take: bool,
         drop_success: bool,
     },
+    PlaceBoundEnd {
+        site: checked::OccId,
+        call: checked::OccId,
+    },
+    TakenFromEnd {
+        site: checked::OccId,
+        input: checked::OccId,
+        type: checked::Type,
+        path: checked::Run<checked::Part>,
+    },
     IndexEnd {
         site: checked::OccId,
         object: checked::OccId,
+        raw: bool,
     },
     // Between the sides of `&&` or `||` at `id`, whose left side is the
     // occurrence `first`: the right side may not run.
@@ -548,6 +571,10 @@ fn (s: mut Seal)->borrow_owner(
         [checked::Action{ target: target, kind: checked::ActionKind.SetLive, .. }],
         s.tail,
     )
+    s->keep_expression_owner(mut out, target)
+}
+
+fn (s: mut Seal)->keep_expression_owner(out: mut checked::Bodies, target: checked::Target) {
     s->keep_actions(
         mut out,
         [
@@ -564,6 +591,40 @@ fn (s: mut Seal)->borrow_owner(
         panic("an expression owner without a cleanup path")
     }
     s.expression_tails->add(tail.index)
+}
+
+// A take from a temporary leaves the rest of that owner live until the
+// enclosing expression ends. Only the selected part changes hands here.
+fn (s: mut Seal)->take_member(
+    out: mut checked::Bodies,
+    types: TypeStore,
+    site: checked::OccId,
+    input: checked::OccId,
+    type: checked::Type,
+    path: checked::Run<checked::Part>,
+) {
+    let root: checked::PlaceId = s.pending_home(mut out, input, checked::Extent.Expression)
+    let paths: checked::Run<checked::Run<checked::Part>> = out->add_part_paths([path])
+    out->track_binding_parts(s.mark, root, paths)
+    let owner = checked::Target.Temporary{ site: input }
+    let member = checked::Target.Part{ part: checked::PartId{ root: root, ordinal: 0 } }
+    let acquired: [_]checked::Action = [
+        checked::Action{ target: owner, kind: checked::ActionKind.SetLive, .. },
+        checked::Action{ target: member, kind: checked::ActionKind.SetLive, .. },
+    ]
+    s.point(mut out, input, checked::PointRole.Acquisition, 0, acquired, s.tail)
+    let steps: [_]checked::Action = [
+        checked::Action{ target: member, kind: checked::ActionKind.ReleaseStorage, .. },
+        checked::Action{ target: member, kind: checked::ActionKind.ClearLive, .. },
+    ]
+    let start: usize
+    if types.indirect_part(type, out.part_run(path)) {
+        start = 0
+    } else {
+        start = 1
+    }
+    s.point(mut out, site, checked::PointRole.Take, 0, steps[start..], s.tail)
+    s->keep_expression_owner(mut out, owner)
 }
 
 // Pending arguments unwind until invocation, when the callee takes them.
@@ -818,14 +879,58 @@ fn (w: mut SealWork)->body(
             }
             SealFrame.Block => {
                 let before: ?checked::TailId = s.tail
+                let parent: checked::OccId = s.current
                 let id: checked::OccId = s->open(mut out, checked::Role.Block, null)
                 w.frames->push(SealFrame.BlockEnd{ id: id, before: before })
+                let value: ?checked::ExprId = frame.value
+                if value != null {
+                    w.frames->push(
+                        SealFrame.JoinValue{ site: parent, arm: frame.arm, value: value },
+                    )
+                }
                 w.frames->push(SealFrame.Stmts{ run: frame.stmts, next: 0 })
+            }
+            SealFrame.JoinValue => {
+                let input: checked::OccId = out.fact_rows().next(s.mark)
+                out->fact_rows()->add_boundary(
+                    checked::Boundary{
+                        ordinal: frame.arm,
+                        site: frame.site,
+                        role: checked::BoundaryRole.JoinInput,
+                        input: input,
+                        destination: checked::Destination.Join{ site: frame.site },
+                        ..
+                    },
+                )
+                w.frames->push(SealFrame.Expr{ expr: frame.value })
             }
             SealFrame.BlockEnd => {
                 s.point(mut out, frame.id, checked::PointRole.ScopeEnd, 0, [], frame.before)
                 s.tail = frame.before
                 s->close(mut out, frame.id)
+            }
+            // Finish each condition before the next, then visit the blocks
+            // in order. Keep only the next arm on the work stack.
+            SealFrame.IfOperands => {
+                if frame.next < frame.conds.count + frame.blocks.count {
+                    w.frames->push(
+                        SealFrame.IfOperands{
+                            conds: frame.conds,
+                            blocks: frame.blocks,
+                            next: frame.next + 1,
+                        },
+                    )
+                    if frame.next < frame.conds.count {
+                        let cond: checked::ExprId = out.item_run(frame.conds)[usize(frame.next)]
+                        w.frames->push(SealFrame.Condition{ expr: cond })
+                    } else {
+                        let arm: u32 = frame.next - frame.conds.count
+                        let block: checked::Block = out.block_run(frame.blocks)[usize(arm)]
+                        w.frames->push(
+                            SealFrame.Block{ stmts: block.stmts, value: block.value, arm: arm },
+                        )
+                    }
+                }
             }
             SealFrame.Condition => {
                 let site: checked::OccId = out.fact_rows().next(s.mark)
@@ -970,18 +1075,32 @@ fn (w: mut SealWork)->body(
                 }
                 s->close(mut out, frame.site)
             }
+            SealFrame.PlaceBoundEnd => {
+                let then_site: checked::OccId = out.fact_rows().after_occurrence(s.mark, frame.call)
+                let source: checked::ProjectionBase = (
+                    out
+                    .fact_rows()
+                    .operand_base(s.mark, then_site)
+                )
+                match source {
+                    checked::ProjectionBase.Place => {
+                        out->fact_rows()->set_place(s.mark, frame.site, source.place)
+                    }
+                    checked::ProjectionBase.Operand => {}
+                }
+                s->close(mut out, frame.site)
+            }
+            SealFrame.TakenFromEnd => {
+                s->take_member(mut out, types, frame.site, frame.input, frame.type, frame.path)
+                s->close(mut out, frame.site)
+            }
             SealFrame.IndexEnd => {
                 let subscript: checked::OccId = (
                     out
                     .fact_rows()
                     .after_occurrence(s.mark, frame.object)
                 )
-                let holder: checked::ProjectionBase = (
-                    out
-                    .fact_rows()
-                    .operand_base(s.mark, frame.object)
-                )
-                s->item_projection(mut out, frame.site, holder, subscript)
+                s->item_projection(mut out, frame.site, frame.object, subscript, frame.raw)
             }
             SealFrame.NullTestEnd => {
                 out->fact_rows()->add_boundary(
@@ -1090,13 +1209,19 @@ fn (w: mut SealWork)->body(
                 w.frames->push(SealFrame.MatchEnd{ site: frame.site, before: s.tail })
                 w.match_subject_home(mut out, mut s, types, frame.subject, frame.input)
                 if frame.null_block != null {
-                    w.frames->push(SealFrame.Block{ stmts: out.block(frame.null_block).stmts })
+                    w.frames->push(
+                        SealFrame.Block{
+                            stmts: out.block(frame.null_block).stmts,
+                            value: null,
+                            arm: 0,
+                        },
+                    )
                 }
                 let blocks: []checked::Block = out.block_run(frame.blocks)
                 var k: usize = blocks.len()
                 for k > 0 {
                     k -= 1
-                    w.frames->push(SealFrame.Block{ stmts: blocks[k].stmts })
+                    w.frames->push(SealFrame.Block{ stmts: blocks[k].stmts, value: null, arm: 0 })
                 }
             }
             SealFrame.MatchEnd => {
@@ -1194,10 +1319,7 @@ fn (w: mut SealWork)->body(
                     let arg: checked::ForeignArg = (
                         out.foreign_arg_run(frame.args)[usize(frame.next)]
                     )
-                    let sealed: ?SealedArgument = w.foreign_seal_arg(out, arg)
-                    if sealed == null {
-                        panic("a foreign argument reached sealing without its fact form")
-                    }
+                    let sealed: SealedArgument = w.foreign_seal_arg(out, arg)
                     w.frames->push(
                         SealFrame.ForeignArgs{
                             site: frame.site,
@@ -1205,7 +1327,7 @@ fn (w: mut SealWork)->body(
                             next: frame.next + 1,
                         },
                     )
-                    w->argument(mut out, s, frame.site, frame.next, sealed)
+                    w->argument(mut out, s, types, frame.site, frame.next, sealed)
                 }
             }
             SealFrame.Pass => {
@@ -1361,22 +1483,11 @@ fn (w: mut SealWork)->statement(
                 w.frames->push(SealFrame.Expr{ expr: value })
             }
         }
-        checked::Stmt.Block => w.frames->push(SealFrame.Block{ stmts: row.stmts })
+        checked::Stmt.Block => {
+            w.frames->push(SealFrame.Block{ stmts: row.stmts, value: null, arm: 0 })
+        }
         checked::Stmt.If => {
-            // Each condition is a full expression, ending before the next
-            // condition or any block runs; then the blocks, in order.
-            let blocks: []checked::Block = out.block_run(row.blocks)
-            var k: usize = blocks.len()
-            for k > 0 {
-                k -= 1
-                w.frames->push(SealFrame.Block{ stmts: blocks[k].stmts })
-            }
-            let conds: []checked::ExprId = out.item_run(row.conds)
-            k = conds.len()
-            for k > 0 {
-                k -= 1
-                w.frames->push(SealFrame.Condition{ expr: conds[k] })
-            }
+            w.frames->push(SealFrame.IfOperands{ conds: row.conds, blocks: row.blocks, next: 0 })
         }
         checked::Stmt.Match => {
             w.frames->push(
@@ -1540,7 +1651,13 @@ fn (w: mut SealWork)->statement(
             w.frames->push(SealFrame.Destination{ stmt: stmt, input: input })
             w->borrow_run(out, types, copy.src, input)
         }
-        _ => panic("a statement outside the sealed slice")
+        checked::Stmt.PtrFree => w.frames->push(SealFrame.Expr{ expr: row.ptr })
+        checked::Stmt.PtrCopy => {
+            w.frames->push(SealFrame.Expr{ expr: row.count })
+            w.frames->push(SealFrame.Expr{ expr: row.from })
+            w.frames->push(SealFrame.Expr{ expr: row.to })
+        }
+        checked::Stmt.AdoptRun => {}
     }
 }
 
@@ -1639,9 +1756,19 @@ fn (w: mut SealWork)->project_path(
 fn (s: mut Seal)->item_projection(
     out: mut checked::Bodies,
     site: checked::OccId,
-    base: checked::ProjectionBase,
+    object: checked::OccId,
     subscript: checked::OccId,
+    raw: bool,
 ) {
+    let base: checked::ProjectionBase
+    let step: checked::Step
+    if raw {
+        base = checked::ProjectionBase.Operand{ operand: object }
+        step = checked::Step.RawItem{ index: subscript }
+    } else {
+        base = out.fact_rows().operand_base(s.mark, object)
+        step = checked::Step.Item{ index: subscript }
+    }
     let place: checked::PlaceId = (
         out
         ->fact_rows()
@@ -1649,11 +1776,7 @@ fn (s: mut Seal)->item_projection(
             s.mark,
             s.locals.count,
             checked::Place.Projected{
-                projection: checked::Projection{
-                    base: base,
-                    step: checked::Step.Item{ index: subscript },
-                    result: site,
-                },
+                projection: checked::Projection{ base: base, step: step, result: site },
             },
         )
     )
@@ -2075,6 +2198,25 @@ fn (w: SealWork).end_statement(
             s.point(mut out, id, checked::PointRole.Yielded, 0, [], s.tail)
             s.point(mut out, id, checked::PointRole.Resumed, 0, end[0..], s.tail)
             s.point(mut out, id, checked::PointRole.Stopped, 0, end[0..], null)
+        }
+        checked::Stmt.AdoptRun => {
+            let binding = checked::BindingId{ index: row.run }
+            let target = checked::Target.Binding{ binding: binding }
+            let role = checked::PointRole.CallInvoke
+            out->fact_rows()->push_run_effect(
+                checked::RunEffect{
+                    point: checked::Point{ site: id, role: role, .. },
+                    run: binding,
+                    effect: checked::RunEffectKind.Adopt{
+                        binding: checked::BindingId{ index: row.destination },
+                    },
+                },
+            )
+            let actions: [_]checked::Action = [
+                checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. },
+                checked::Action{ target: target, kind: checked::ActionKind.ClearLive, .. },
+            ]
+            s.point(mut out, id, role, 0, actions, s.tail)
         }
         checked::Stmt.Iterate => s->seal_captures(mut out, types, id, row.iterate.captures)
         // Each unwinds what its pass holds, to where its loop started.
@@ -2508,12 +2650,14 @@ struct SealedArgument {
     value: ?checked::ExprId,
     mode: checked::Mode,
     adjustment: checked::Adjustment,
-    foreign: ?checked::ForeignOperand = null,
+    foreign: checked::ForeignOperand,
+    borrow_owner: bool = false,
+    write_back: bool = false,
 }
 
 // A foreign argument's transport controls its edge. A null pointer has
 // no evaluated operand, and a static string borrows no temporary owner.
-fn (w: SealWork).foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg) ?SealedArgument {
+fn (w: SealWork).foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg) SealedArgument {
     match arg {
         checked::ForeignArg.Value => {
             return SealedArgument{
@@ -2521,6 +2665,7 @@ fn (w: SealWork).foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg
                 mode: checked::Mode.Copy,
                 adjustment: checked::Adjustment.Copy,
                 foreign: checked::ForeignOperand.Value,
+                ..
             }
         }
         checked::ForeignArg.Null => {
@@ -2529,6 +2674,7 @@ fn (w: SealWork).foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg
                 mode: checked::Mode.Value,
                 adjustment: checked::Adjustment.Pass,
                 foreign: checked::ForeignOperand.NullPointer,
+                ..
             }
         }
         checked::ForeignArg.Pointer => {
@@ -2537,6 +2683,7 @@ fn (w: SealWork).foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg
                 mode: checked::Mode.Value,
                 adjustment: checked::Adjustment.Pass,
                 foreign: checked::ForeignOperand.Pointer,
+                ..
             }
         }
         checked::ForeignArg.Read => {
@@ -2545,6 +2692,7 @@ fn (w: SealWork).foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg
                 mode: checked::Mode.ReadPlace,
                 adjustment: checked::Adjustment.Copy,
                 foreign: checked::ForeignOperand.SnapshotAddress,
+                ..
             }
         }
         checked::ForeignArg.Borrowed => {
@@ -2553,6 +2701,8 @@ fn (w: SealWork).foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg
                 mode: checked::Mode.WritePlace,
                 adjustment: checked::Adjustment.Borrow,
                 foreign: checked::ForeignOperand.PlaceAddress,
+                write_back: out.expr(arg.value).intent.write_back,
+                ..
             }
         }
         checked::ForeignArg.Items => {
@@ -2561,20 +2711,48 @@ fn (w: SealWork).foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg
                 mode: w.item_view(arg.value),
                 adjustment: checked::Adjustment.Borrow,
                 foreign: checked::ForeignOperand.Items,
+                ..
             }
         }
         checked::ForeignArg.String => {
-            if !out.expr(arg.value).intent.static_string {
-                return null
-            }
             return SealedArgument{
                 value: arg.value,
                 mode: checked::Mode.ReadView,
                 adjustment: checked::Adjustment.Borrow,
                 foreign: checked::ForeignOperand.String,
+                borrow_owner: true,
+                ..
             }
         }
-        _ => return null
+        checked::ForeignArg.Context => {
+            return SealedArgument{
+                value: arg.value,
+                mode: checked::Mode.ReadPlace,
+                adjustment: checked::Adjustment.Borrow,
+                foreign: checked::ForeignOperand.CallbackContext,
+                ..
+            }
+        }
+        checked::ForeignArg.Counted => {
+            if arg.by_ref {
+                return SealedArgument{
+                    value: arg.value,
+                    mode: checked::Mode.WritePlace,
+                    adjustment: checked::Adjustment.Borrow,
+                    foreign: checked::ForeignOperand.CountedAddress,
+                    write_back: out.expr(arg.value).intent.write_back,
+                    ..
+                }
+            }
+            return SealedArgument{
+                value: arg.value,
+                mode: checked::Mode.ReadView,
+                adjustment: checked::Adjustment.Borrow,
+                foreign: checked::ForeignOperand.Counted,
+                borrow_owner: out.expr(arg.value).type == checked::STRING,
+                ..
+            }
+        }
     }
 }
 
@@ -2588,6 +2766,7 @@ fn (w: SealWork).item_view(items: checked::ExprId) checked::Mode {
 fn (w: mut SealWork)->argument(
     out: mut checked::Bodies,
     s: Seal,
+    types: TypeStore,
     site: checked::OccId,
     ordinal: u32,
     arg: SealedArgument,
@@ -2598,25 +2777,21 @@ fn (w: mut SealWork)->argument(
         input = checked::ROOT
     } else {
         input = out.fact_rows().next(s.mark)
-        w.frames->push(SealFrame.Expr{ expr: value })
-    }
-    let role: checked::BoundaryRole
-    if arg.foreign == null {
-        role = checked::BoundaryRole.Argument
-    } else {
-        role = checked::BoundaryRole.ForeignArgument
+        if arg.borrow_owner {
+            w->borrow_run(out, types, value, input)
+        } else {
+            w.frames->push(SealFrame.Expr{ expr: value })
+        }
     }
     out->fact_rows()->add_boundary(
         checked::Boundary{
             ordinal: ordinal,
             site: site,
-            role: role,
+            role: checked::BoundaryRole.ForeignArgument,
             input: input,
             destination: checked::Destination.Mode{ mode: arg.mode },
             adjustment: arg.adjustment,
-            copied_at_turn: arg.foreign == null
-            && value != null
-            && out.expr(value).intent.copied_at_turn,
+            write_back: arg.write_back,
             foreign: arg.foreign,
             ..
         },
@@ -2776,6 +2951,7 @@ fn (w: SealWork).expression_mode(
                 break
             }
             checked::ExprKind.Try => leaf = kind.operand
+            checked::ExprKind.PlaceBound => leaf = kind.then
             _ => break
         }
     }
@@ -2788,7 +2964,8 @@ fn (w: SealWork).expression_mode(
         checked::ExprKind.Ref => mode = checked::Mode.WritePlace
         checked::ExprKind.Local => mode = s.bindings[usize(node.kind.local)].read_mode
         checked::ExprKind.Call => mode = w.call_result_mode(node.kind.call)
-        checked::ExprKind.Field, checked::ExprKind.ListIndex => {
+        checked::ExprKind.BorrowedSlice => mode = checked::Mode.WriteView
+        checked::ExprKind.Field, checked::ExprKind.ListIndex, checked::ExprKind.PtrAt => {
             if !types.is_plain(node.type) {
                 mode = checked::Mode.ReadView
             }
@@ -2941,7 +3118,7 @@ fn (w: mut SealWork)->expression(
             }
         }
         checked::ExprKind.ListIndex => {
-            w.frames->push(SealFrame.IndexEnd{ site: id, object: first })
+            w.frames->push(SealFrame.IndexEnd{ site: id, object: first, raw: false })
             w.frames->push(SealFrame.Expr{ expr: node.kind.at.index })
             if original_storage {
                 w.frames->push(SealFrame.ResultBase{ expr: node.kind.object })
@@ -2977,6 +3154,66 @@ fn (w: mut SealWork)->expression(
                 // A member of a new owner borrows it to the full expression's end.
                 w->borrow_run(out, types, node.kind.object, first)
             }
+        }
+        checked::ExprKind.If => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w.frames->push(
+                SealFrame.IfOperands{ conds: node.kind.conds, blocks: node.kind.blocks, next: 0 },
+            )
+        }
+        checked::ExprKind.PlaceBound => {
+            w.frames->push(SealFrame.PlaceBoundEnd{ site: id, call: first })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.then })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.call })
+        }
+        checked::ExprKind.TakenFrom => {
+            w.frames->push(
+                SealFrame.TakenFromEnd{
+                    site: id,
+                    input: first,
+                    type: out.expr(node.kind.object).type,
+                    path: node.kind.path,
+                },
+            )
+            w.frames->push(SealFrame.Expr{ expr: node.kind.object })
+        }
+        checked::ExprKind.Select => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.b })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.a })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.mask })
+        }
+        checked::ExprKind.Format => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.out })
+            w->borrow_run(out, types, node.kind.value, first)
+        }
+        checked::ExprKind.BorrowedSlice => w->operand(id, node.kind.operand)
+        checked::ExprKind.PtrReadString => w->operand(id, node.kind.operand)
+        checked::ExprKind.PtrCopyItems => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w.frames->push(SealFrame.ForeignArgs{ site: id, args: node.kind.args, next: 0 })
+        }
+        checked::ExprKind.PtrAt => {
+            w.frames->push(SealFrame.IndexEnd{ site: id, object: first, raw: true })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.index })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.ptr })
+        }
+        checked::ExprKind.PtrReadBytes => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.count })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.ptr })
+        }
+        checked::ExprKind.PtrResize => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.count })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.ptr })
+        }
+        checked::ExprKind.PtrTryFillBytes => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w.frames->push(SealFrame.BorrowValue{ operand: node.kind.seed })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.count })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.ptr })
         }
         checked::ExprKind.PtrRead => {
             w.frames->push(
@@ -3276,9 +3513,6 @@ fn (w: mut SealWork)->expression(
         checked::ExprKind.GroupError,
         checked::ExprKind.PtrNull,
         checked::ExprKind.PtrDrops => s->close(mut out, id)
-        // Closing a form with operands unvisited would publish a tape short
-        // of its occurrences, which core reads as a malformed image.
-        _ => panic("an expression form outside the sealed slice")
     }
 }
 

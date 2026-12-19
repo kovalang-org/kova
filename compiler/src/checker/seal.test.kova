@@ -176,3 +176,132 @@ test "replacing a caller's String drops the old value without a local live flag"
     }
     testing::expect(drops == 1)
 }
+
+test "foreign transports distinguish borrowed text, temporary text and a writable slice" {
+    var rows = checked::Bodies.new()
+    let name: checked::Text = rows->intern("send")
+    let leaf: checked::ExprId = rows->add_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.String{ text: name }, .. },
+    )
+    let field: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.Field{ object: leaf, index: 0, arm: null },
+            ..
+        },
+    )
+    let temporary: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.PtrReadString{ operand: leaf },
+            ..
+        },
+    )
+    let view: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.BorrowedSlice{ operand: leaf },
+            intent: checked::Intent{ write_back: true, .. },
+            ..
+        },
+    )
+    let args: checked::Run<checked::ForeignArg> = rows->add_foreign_args([
+        checked::ForeignArg.Null,
+        checked::ForeignArg.String{ value: field },
+        checked::ForeignArg.Counted{ value: temporary, by_ref: false },
+        checked::ForeignArg.Counted{ value: view, by_ref: true },
+        checked::ForeignArg.Context{ value: leaf },
+    ])
+    let call: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::VOID,
+            kind: checked::ExprKind.ForeignCall{ name: name, args: args },
+            ..
+        },
+    )
+    let stmts: checked::Run<checked::Stmt> = rows->add_stmts([checked::Stmt.Eval{ value: call }])
+    var seal = SealWork.new()
+    let id: checked::FactsId = seal->body(
+        mut rows,
+        stmts,
+        checked::Run<checked::Local>{ .. },
+        0,
+        null,
+        null,
+        checked::ResultPlace.None,
+        false,
+        [],
+        TypeStore.new(null),
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    let facts: checked::FactRows = rows.fact_rows()
+    let packet: checked::Facts = facts.facts(id)
+    let template: checked::Template = facts.template(packet.template)
+    testing::expect(facts.check_template(template).error == null)
+    let edges: []checked::Boundary = facts.boundaries_at(packet, checked::OccId{ index: 2 })
+    testing::expect(edges.len() == 5 && edges[0].input == checked::ROOT)
+    testing::expect(edges[1].foreign == checked::ForeignOperand.String)
+    testing::expect(facts.temporary_home(packet, edges[1].input) == null)
+    testing::expect(edges[2].foreign == checked::ForeignOperand.Counted)
+    testing::expect(facts.temporary_home(packet, edges[2].input) != null)
+    testing::expect(
+        edges[3].foreign == checked::ForeignOperand.CountedAddress && edges[3].write_back,
+    )
+    let value: ?checked::ValueRow = facts.value(packet, edges[3].input)
+    testing::expect(value != null && value.mode == checked::Mode.WriteView)
+    testing::expect(edges[4].foreign == checked::ForeignOperand.CallbackContext)
+}
+
+test "taking a temporary's member keeps the rest alive for the expression" {
+    var rows = checked::Bodies.new()
+    var types = TypeStore.new(null)
+    let record: checked::Type = types->append(
+        TypeRow{
+            name: "Box",
+            src: SourceRef.File{ index: 0 },
+            fields: List<Field>.from([Field{ name: "s", start: 0, type: checked::STRING, .. }]),
+            ..
+        },
+    )
+    let object: checked::ExprId = rows->add_expr(
+        checked::Expr{ type: record, kind: checked::ExprKind.ZeroRecord, .. },
+    )
+    let path: checked::Run<checked::Part> = rows->add_parts([checked::Part{ field: 0, .. }])
+    let take: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.TakenFrom{ object: object, path: path },
+            ..
+        },
+    )
+    let stmts: checked::Run<checked::Stmt> = rows->add_stmts([checked::Stmt.Eval{ value: take }])
+    var seal = SealWork.new()
+    let id: checked::FactsId = seal->body(
+        mut rows,
+        stmts,
+        checked::Run<checked::Local>{ .. },
+        0,
+        null,
+        null,
+        checked::ResultPlace.None,
+        false,
+        [],
+        types,
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    let facts: checked::FactRows = rows.fact_rows()
+    let packet: checked::Facts = facts.facts(id)
+    let template: checked::Template = facts.template(packet.template)
+    testing::expect(facts.check_template(template).error == null)
+    testing::expect(template.tracked_parts.count == 1)
+    testing::expect(facts.temporary_home(packet, checked::OccId{ index: 3 }) != null)
+    var takes: u32 = 0
+    for point in facts.point_rows(template) {
+        if point.point.role == checked::PointRole.Take {
+            let actions: []checked::Action = facts.action_run(packet, point.actions)
+            testing::expect(actions.len() == 1 && actions[0].kind == checked::ActionKind.ClearLive)
+            takes += 1
+        }
+    }
+    testing::expect(takes == 1)
+}
