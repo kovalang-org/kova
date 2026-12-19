@@ -1,0 +1,90 @@
+import std::testing
+import kova_selfhost::checked
+
+test "callback signatures expand strings and rewind the record and pointer together" {
+    var c: Engine = trial_engine()
+    c.input.types->append(TypeRow{ name: "Start", src: SourceRef.Std{ index: 0 }, .. })
+    let shape = FuncShape{
+        modes: List<ParamMode>.from([ParamMode.Borrow, ParamMode.Mut]),
+        ret: true,
+    }
+    let f: checked::Type = try c->engine_types_function(
+        own shape,
+        [checked::STRING, checked::TYPE_U32, checked::BOOL],
+    )
+    let before: EngineSnapshot = c->snapshot()
+    let i: u32 = c.input.types.len()
+    let text = "export fn(String, mut u32) bool"
+    let pointer: checked::Type = try c->engine_fn_pointers_written(0, text, f)
+    let record: checked::Type = checked::Type.of_named(i)
+    testing::expect(c.engine_types_pointee(pointer) == record)
+    let layout: ?ForeignLayout = c.input.types.record_layout(record)
+    testing::expect(
+        layout != null && layout.spelling == "bool (*)(const char *, size_t, uint32_t *)",
+    )
+    testing::expect(
+        layout != null && layout.callback != null && layout.callback.signature.primitive_abi,
+    )
+    testing::expect(try c->engine_fn_pointers_written(0, text, f) == pointer)
+    try c->rollback(before)
+    testing::expect(c.input.types.len() == i)
+    testing::expect(try c->engine_fn_pointers_written(0, text, f) == pointer)
+}
+
+test "callback pointer values retain the pointee chain across a stack change" {
+    var c: Engine = trial_engine()
+    var t: checked::Type = checked::TYPE_U8
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{
+                name: "Ptr",
+                src: SourceRef.Std{ index: 0 },
+                args: List<checked::Type>.from([t]),
+                pointer: true,
+                ..
+            },
+        )
+    }
+    var pointees = List<CallbackCtype>.new()
+    let value: CallbackType = try c->engine_fn_pointers_value_of(t, mut pointees)
+    testing::expect(pointees.len() == 1500 && value.text.len() == 1508)
+    testing::expect(try c->engine_primitive_export_abi(value.ct, pointees, t))
+    let suffix: String = try c->engine_adapter_suffix(t)
+    testing::expect(suffix.len() == 6002 && suffix.ends_with("ptr_u8"))
+}
+
+test "C adapter symbols use logical header identity, type arguments and framed modules" {
+    var c: Engine = trial_engine()
+    var names = List<String>.new()
+    for package in ["p", "p", "q"] {
+        let i: u32 = c.input.types.len()
+        let t: checked::Type = c.input.types->append(
+            TypeRow{
+                name: "c::struct_counter",
+                src: SourceRef.Std{ index: 0 },
+                c_record: ObjectRef{ id: i },
+                identity_header: IdentityHeader{
+                    package: package.clone(),
+                    name: "c.h",
+                    table: ObjectRef{ id: i },
+                },
+                ..
+            },
+        )
+        let layout = ForeignLayout{ header: i, spelling: "struct counter", record: null, .. }
+        c.input.types->finish_record(i, own layout, List<Field>.new())
+        names->push(try c->engine_adapter_suffix(t))
+    }
+    testing::expect(names[0] == names[1] && names[1] != names[2])
+    testing::expect(names[0].len() == 32 && names[0].ends_with("_struct_counter"))
+    testing::expect(engine_c_module("p::a_12::b") == "1p4a_121b")
+    let shape = FuncShape{
+        modes: List<ParamMode>.from([ParamMode.Borrow, ParamMode.Mut]),
+        ret: true,
+    }
+    let f: checked::Type = try c->engine_types_function(
+        own shape,
+        [checked::STRING, checked::TYPE_U32, checked::BOOL],
+    )
+    testing::expect(try c->engine_adapter_suffix(f.optional()) == "o1_fn_bmr_3_string_u32_bool")
+}

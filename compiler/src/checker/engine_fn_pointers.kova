@@ -1,89 +1,546 @@
+import kova_selfhost::image
+import std::mem
 import kova_selfhost::target
 import kova_selfhost::ast
 import kova_selfhost::c_table
 import kova_selfhost::checked
-import kova_selfhost::diag
+import c
+import kova_selfhost::host
 
 // zig: fn_pointers.zig:written
-pub fn (c: mut Engine)->engine_fn_pointers_written(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: TypeStore,
-    _: u32,
-    _: String,
-    _: checked::Type,
+fn (c: mut Engine)->engine_fn_pointers_written(
+    at: u32,
+    text: String,
+    f: checked::Type,
 ) checked::Type!BodyError {
-    return c->unported("zig:fn_pointers.zig:written")
+    let ft: ?EngineTypesFuncOf = c.engine_types_func_of(f)
+    if ft == null {
+        panic("a callback without a function row")
+    }
+    var kinds = List<checked::ExportKind>.new()
+    var ok = true
+    var open = false
+    for k in 0..<ft.count {
+        let mode: ParamMode = c.input.types.row(ft.index).shape().modes[k]
+        let t: checked::Type = c.input.types.row(ft.index).args[k]
+        if !try c->engine_allowed(at, text, t, mut open) {
+            ok = false
+            continue
+        }
+        let kind: ?checked::ExportKind = try c->engine_kind_of(mode, t)
+        if kind == null {
+            ok = false
+            let word: String
+            match mode {
+                ParamMode.Borrow => word = ""
+                ParamMode.Mut => word = "mut "
+                ParamMode.Own => word = "own "
+            }
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "export-type",
+                "an `export fn` type takes what an `export fn` takes, and C can't pass `${word}${c.engine_type_name_in(t, c.input.source_ref)}`, in `${text}`",
+                "take numbers, `bool`, `String`, slices of numbers, an `export struct`, or a struct or an enum of this package, which C holds as a handle; each but `String` may be borrowed with `mut` to change; or a raw pointer, as `?AnyPtr` for a context C hands back",
+            )
+            continue
+        }
+        kinds->push(kind)
+    }
+    var ret = checked::ExportRet.Value
+    let r: ?checked::Type = ft.ret
+    if r != null {
+        if !try c->engine_allowed(at, text, r, mut open) {
+            ok = false
+        } else {
+            let kind: ?checked::ExportRet = try c->engine_ret_kind(r)
+            if kind != null {
+                ret = kind
+            } else {
+                ok = false
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "export-type",
+                    "an `export fn` type returns what an `export fn` returns, and C can't be given `${c.engine_type_name_in(r, c.input.source_ref)}`, in `${text}`",
+                    "return a number, a `bool`, an `export struct`, a struct or an enum of this package, which C gets a handle to, or nothing",
+                )
+            }
+        }
+    }
+    if !ok {
+        return checked::ERR
+    }
+    let key = Made.ExportFn{ func: f }
+    let found: ?u32!RowError = c.input.types.find(key)
+    if found.error != null {
+        return BodyError.PrefixDamage
+    }
+    if found != null {
+        return try c->engine_c_pointer(checked::Type.of_named(found))
+    }
+    let shown: String = "export ${c.engine_type_name_in(f, null)}"
+    let signature: CallbackSignature = try c->engine_signature(ft, kinds, ret)
+    let i: u32 = c.input.types.len()
+    let row = TypeRow{
+        name: shown.clone(),
+        src: c.input.source_ref,
+        public: true,
+        c_record: ObjectRef{ id: i },
+        settled: true,
+        ..
+    }
+    let standard: bool = c.src.in_std
+    if c.input.types->append_type(own row, standard) == checked::ERR {
+        return BodyError.PrefixDamage
+    }
+    let layout = ForeignLayout{
+        header: 0,
+        spelling: signature.spelling.clone(),
+        record: null,
+        pointer_shown: own shown,
+        callback: Callback{
+            func: f,
+            kinds: own kinds,
+            ret_kind: ret,
+            header: signature.spelling.clone(),
+            signature: own signature,
+        },
+        unbuilt: "an `export fn` type points to a C function, which no value of the program is, and reading through one is",
+        ..
+    }
+    let jobs: usize = c.input.types.jobs.len()
+    if jobs > 0 {
+        c.input.types.jobs[jobs - 1].records->put(i, own layout)
+    } else {
+        c.input.types.records->put(i, own layout)
+    }
+    c.input.types->engine_intern(own key, i)
+    return try c->engine_c_pointer(checked::Type.of_named(i))
 }
 
 // zig: fn_pointers.zig:allowed
-pub fn (c: mut Engine)->engine_allowed(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: TypeStore,
-    _: u32,
-    _: String,
-    _: checked::Type,
-    _: bool,
+fn (c: mut Engine)->engine_allowed(
+    at: u32,
+    text: String,
+    t: checked::Type,
+    open: mut bool,
 ) bool!BodyError {
-    return c->unported("zig:fn_pointers.zig:allowed")
+    if t == checked::ERR {
+        return false
+    }
+    if try c->engine_types_capability_in(t) != null {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "export-type",
+            "`${c.engine_type_name_in(t, c.input.source_ref)}` stands in no `export fn` type, `${text}`: C's call through a pointer gives no `io`, so a function C calls back does no I/O",
+            "remove it; the callback records what it is given in its context, and its caller does the I/O after the `c::` call returns",
+        )
+        return false
+    }
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return true
+    }
+    let info: TypeRow = try c->engine_stored_type_at(i)
+    if !info.open && !info.param {
+        return true
+    }
+    if !open {
+        open.* = true
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "export-type",
+            "an `export fn` type is the type of a C function pointer, whose types C fixes, and `${c.engine_type_name_in(t, c.input.source_ref)}` holds a type parameter, in `${text}`",
+            "name the type C passes, as `?AnyPtr` for a context it hands back",
+        )
+    }
+    return false
+}
+
+// zig: exports.zig:scalar
+fn engine_export_scalar(t: checked::Type) bool {
+    return checked::INTEGERS.contains(t) || checked::FLOATS.contains(t) || t == checked::BOOL
+}
+
+// zig: exports.zig:exportStruct
+fn (c: mut Engine)->engine_export_struct(t: checked::Type) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    return (
+        (try c->engine_stored_type_at(i)).exported
+        || (try c->engine_stored_type_at(i)).c_record != null
+    )
 }
 
 // zig: fn_pointers.zig:kindOf
-pub fn (c: mut Engine)->engine_kind_of(
-    _: TypeStore,
-    _: checked::ParamMode,
-    _: checked::Type,
-) ?checked::ExportParam!BodyError {
-    return c->unported("zig:fn_pointers.zig:kindOf")
+fn (c: mut Engine)->engine_kind_of(
+    mode: ParamMode,
+    t: checked::Type,
+) ?checked::ExportKind!BodyError {
+    if c.engine_optional_handle(t) != null {
+        if t.is_optional() && mode == ParamMode.Mut {
+            return null
+        }
+        return checked::ExportKind.Handle
+    }
+    if mode == ParamMode.Own {
+        return null
+    }
+    var raw: checked::Type = t
+    if t.is_optional() && t.depth() == 1 {
+        raw = t.item()
+    }
+    if c.engine_types_pointee(raw) != null {
+        if mode == ParamMode.Mut {
+            return null
+        }
+        return checked::ExportKind.Raw
+    }
+    if engine_export_scalar(t) || try c->engine_export_struct(t) {
+        if mode == ParamMode.Mut {
+            return checked::ExportKind.Pointer
+        }
+        return checked::ExportKind.Value
+    }
+    if t == checked::STRING {
+        if mode == ParamMode.Mut {
+            return null
+        }
+        return checked::ExportKind.String
+    }
+    let item: ?checked::Type = c.engine_slice_item(t)
+    if item != null && engine_export_scalar(item) {
+        if mode == ParamMode.Mut {
+            return checked::ExportKind.MutSlice
+        }
+        return checked::ExportKind.Slice
+    }
+    return null
 }
 
 // zig: fn_pointers.zig:retKind
-pub fn (c: mut Engine)->engine_ret_kind(
-    _: TypeStore,
-    _: checked::Type,
-) ?checked::ExportRet!BodyError {
-    return c->unported("zig:fn_pointers.zig:retKind")
+fn (c: mut Engine)->engine_ret_kind(t: checked::Type) ?checked::ExportRet!BodyError {
+    if engine_export_scalar(t) || try c->engine_export_struct(t) {
+        return checked::ExportRet.Value
+    }
+    if c.engine_optional_handle(t) != null {
+        if t.is_optional() {
+            return checked::ExportRet.Optional
+        }
+        return checked::ExportRet.Handle
+    }
+    return null
 }
 
 // zig: fn_pointers.zig:signature
-pub fn (c: mut Engine)->engine_signature(
-    _: TypeStore,
-    _: checked::Run<checked::ExportParam>,
-    _: checked::Run<checked::ExportParam>,
-    _: ?checked::Type,
-    _: checked::ExportRet,
-) EngineFnTypeKey!BodyError {
-    return c->unported("zig:fn_pointers.zig:signature")
+fn (c: mut Engine)->engine_signature(
+    ft: EngineTypesFuncOf,
+    kinds: []checked::ExportKind,
+    ret: checked::ExportRet,
+) CallbackSignature!BodyError {
+    let model: target::CdataModel = c.input.types.build_for.c_data_model()
+    let size = CallbackCtype.Int{ value: engine_abi_int(checked::USIZE, model) }
+    var pointees = List<CallbackCtype>.new()
+    var params = List<CallbackType>.new()
+    var primitive = true
+    for k, kind in kinds {
+        let t: checked::Type = c.input.types.row(ft.index).args[k]
+        let arg: CallbackType
+        match kind {
+            checked::ExportKind.Value => arg = try c->engine_fn_pointers_value_of(t, mut pointees)
+            checked::ExportKind.Raw => {
+                var raw: checked::Type = t
+                if t.is_optional() {
+                    raw = t.item()
+                }
+                arg = try c->engine_fn_pointers_value_of(raw, mut pointees)
+            }
+            checked::ExportKind.Pointer => {
+                let value: CallbackType = try c->engine_fn_pointers_value_of(t, mut pointees)
+                arg = (own value).engine_fn_pointers_pointer_to(false, mut pointees)
+            }
+            checked::ExportKind.String => {
+                let char = c_table::IntType{
+                    bits: 8,
+                    signed: model.char_signed,
+                    rank: c_table::Rank.Byte,
+                    char: true,
+                    size: false,
+                }
+                let value = CallbackType{ ct: CallbackCtype.Int{ value: char }, text: "char" }
+                arg = (own value).engine_fn_pointers_pointer_to(true, mut pointees)
+            }
+            checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
+                let i: ?u32 = t.named_index()
+                if i == null {
+                    panic("a callback slice without a type row")
+                }
+                let item: checked::Type = c.input.types.row(i).args[0]
+                let value: CallbackType = try c->engine_fn_pointers_value_of(item, mut pointees)
+                arg = (own value).engine_fn_pointers_pointer_to(
+                    kind == checked::ExportKind.Slice,
+                    mut pointees,
+                )
+            }
+            checked::ExportKind.Handle => {
+                let value: CallbackType = try c->engine_fn_pointers_value_of(t.base(), mut pointees)
+                arg = (own value).engine_fn_pointers_pointer_to(
+                    c.input.types.row(ft.index).shape().modes[k] == ParamMode.Borrow,
+                    mut pointees,
+                )
+            }
+        }
+        primitive = primitive && try c->engine_primitive_export_abi(arg.ct, pointees, t)
+        params->push(own arg)
+        if (
+            kind == checked::ExportKind.String
+            || kind == checked::ExportKind.Slice
+            || kind == checked::ExportKind.MutSlice
+        ) {
+            params->push(CallbackType{ ct: size.clone(), text: "size_t" })
+        }
+    }
+    let result: CallbackType
+    let result_type: checked::Type
+    let r: ?checked::Type = ft.ret
+    if r != null {
+        result_type = r
+        if ret == checked::ExportRet.Value {
+            result = try c->engine_fn_pointers_value_of(result_type, mut pointees)
+        } else {
+            let value: CallbackType = try c->engine_fn_pointers_value_of(
+                result_type.base(),
+                mut pointees,
+            )
+            result = (own value).engine_fn_pointers_pointer_to(false, mut pointees)
+        }
+    } else {
+        result_type = checked::VOID
+        result = CallbackType{ ct: CallbackCtype.Void, text: "void" }
+    }
+    var spelling: String = result.text.clone()
+    if !spelling.ends_with("*") {
+        spelling->append(" ")
+    }
+    spelling->append("(*)(")
+    for k, param in params {
+        if k != 0 {
+            spelling->append(", ")
+        }
+        spelling->append(param.text)
+    }
+    if params.len() == 0 {
+        spelling->append("void")
+    }
+    spelling->append(")")
+    primitive = primitive && try c->engine_primitive_export_abi(result.ct, pointees, result_type)
+    return CallbackSignature{
+        pointees: own pointees,
+        params: own params,
+        result: own result,
+        spelling: own spelling,
+        primitive_abi: primitive,
+    }
 }
 
 // zig: fn_pointers.zig:primitiveExportAbi
-pub fn (c: mut Engine)->engine_primitive_export_abi(
-    _: c_table::TypeId,
-    _: checked::Type,
+fn (c: mut Engine)->engine_primitive_export_abi(
+    ct: CallbackCtype,
+    pointees: []CallbackCtype,
+    t: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:fn_pointers.zig:primitiveExportAbi")
+    var leaf: CallbackCtype = ct.clone()
+    var depth: usize = 0
+    for {
+        match leaf {
+            CallbackCtype.Pointer => {
+                leaf = pointees[leaf.to].clone()
+                depth += 1
+            }
+            CallbackCtype.Function => {
+                if depth != 1 {
+                    return false
+                }
+                if try c->engine_ours(t) == null {
+                    return false
+                }
+                let record: ?ForeignLayout = c.input.types.record_layout(
+                    checked::Type.of_named(leaf.row),
+                )
+                if record == null || record.callback == null {
+                    panic("missing callback signature")
+                }
+                return record.callback.signature.primitive_abi
+            }
+            CallbackCtype.Record => return false
+            _ => return true
+        }
+    }
 }
 
 // zig: fn_pointers.zig:pointerTo
-pub fn (c: mut Engine)->engine_fn_pointers_pointer_to(
-    _: EngineTypedC,
-    _: bool,
-) EngineTypedC!BodyError {
-    return c->unported("zig:fn_pointers.zig:pointerTo")
+fn (to: own CallbackType).engine_fn_pointers_pointer_to(
+    read_only: bool,
+    pointees: mut List<CallbackCtype>,
+) CallbackType {
+    var text = ""
+    if read_only {
+        text = "const "
+    }
+    text->append(to.text)
+    if !text.ends_with("*") {
+        text->append(" ")
+    }
+    text->append("*")
+    let slot: usize = pointees.len()
+    pointees->push(own to.ct)
+    return CallbackType{
+        ct: CallbackCtype.Pointer{ to: slot, const_: read_only, to_c: own to.text },
+        text: own text,
+    }
 }
 
+struct EngineCallbackValue {
+    pointees: List<CallbackCtype>,
+    result: ?CallbackType = null,
+    failure: ?BodyError = null,
+}
+
+export fn engine_value_of_continue(c: mut Engine, t: checked::Type, out: mut EngineCallbackValue) {
+    let value: CallbackType!BodyError = c->engine_fn_pointers_value_of_inner(t, mut out.pointees)
+    if value.error != null {
+        out.failure = value.error
+    } else {
+        out.result = own value
+    }
+}
+
+#c(blocks)
 // zig: fn_pointers.zig:valueOf
-pub fn (c: mut Engine)->engine_fn_pointers_value_of(
-    _: TypeStore,
-    _: checked::Type,
-) EngineTypedC!BodyError {
-    return c->unported("zig:fn_pointers.zig:valueOf")
+fn (c: mut Engine)->engine_fn_pointers_value_of(
+    t: checked::Type,
+    pointees: mut List<CallbackCtype>,
+) CallbackType!BodyError {
+    if host::stack_low() {
+        var out = EngineCallbackValue{ pointees: List<CallbackCtype>.new(), .. }
+        mem::swap(mut out.pointees, mut pointees)
+        let err: i32 = c::kova_host_fresh_stack(engine_value_of_continue, mut c, t, mut out)
+        mem::swap(mut out.pointees, mut pointees)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if out.failure != null {
+            return out.failure
+        }
+        let value: ?CallbackType = own out.result
+        if value == null {
+            panic("missing callback value")
+        }
+        return value
+    }
+    return try c->engine_fn_pointers_value_of_inner(t, mut pointees)
+}
+
+fn (c: mut Engine)->engine_fn_pointers_value_of_inner(
+    t: checked::Type,
+    pointees: mut List<CallbackCtype>,
+) CallbackType!BodyError {
+    if t == checked::VOID {
+        return CallbackType{ ct: CallbackCtype.Void, text: "void" }
+    }
+    if t == checked::BOOL {
+        return CallbackType{ ct: CallbackCtype.Bool, text: "bool" }
+    }
+    if t == checked::TYPE_F32 {
+        return CallbackType{ ct: CallbackCtype.Float{ bits: 32 }, text: "float" }
+    }
+    if t == checked::TYPE_F64 {
+        return CallbackType{ ct: CallbackCtype.Float{ bits: 64 }, text: "double" }
+    }
+    if t.is_int() {
+        return CallbackType{
+            ct: CallbackCtype.Int{
+                value: engine_abi_int(t, c.input.types.build_for.c_data_model()),
+            },
+            text: engine_int_text(t),
+        }
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        panic("a C value without a type row")
+    }
+    let info: TypeRow = try c->engine_stored_type_at(i)
+    if info.pointer {
+        let to: checked::Type = info.args[0]
+        let k: ?u32 = to.named_index()
+        if k != null {
+            try c->engine_stored_type_at(k)
+            let record: ?ForeignLayout = c.input.types.record_layout(to)
+            if record != null && (record.signature != null || record.callback != null) {
+                let slot: usize = pointees.len()
+                pointees->push(CallbackCtype.Function{ row: k })
+                let nested: ?Callback = record.callback
+                let text: String
+                if nested != null {
+                    text = nested.header.clone()
+                } else {
+                    text = record.spelling.clone()
+                }
+                return CallbackType{
+                    ct: CallbackCtype.Pointer{
+                        to: slot,
+                        const_: false,
+                        to_c: record.spelling.clone(),
+                    },
+                    text: own text,
+                }
+            }
+        }
+        var inner: checked::Type = to
+        if to.is_optional() {
+            inner = to.item()
+        }
+        let value: CallbackType = try c->engine_fn_pointers_value_of(inner, mut pointees)
+        return (own value).engine_fn_pointers_pointer_to(false, mut pointees)
+    }
+    let record: ?ForeignLayout = c.input.types.record_layout(t)
+    if record != null {
+        return CallbackType{
+            ct: CallbackCtype.Record{ name: record.spelling.clone() },
+            text: record.spelling.clone(),
+        }
+    }
+    return CallbackType{
+        ct: CallbackCtype.Record{ name: engine_marker(i) },
+        text: engine_path_last(info.name).clone(),
+    }
 }
 
 // zig: fn_pointers.zig:marker
-pub fn (c: mut Engine)->engine_marker(_: u32) String!BodyError {
-    return c->unported("zig:fn_pointers.zig:marker")
+fn engine_marker(i: u32) String {
+    return "\x02${i}"
+}
+
+// zig: fn_pointers.zig:abiInt
+fn engine_abi_int(t: checked::Type, model: target::CdataModel) c_table::IntType {
+    let bits = u16(t.bits())
+    let size: bool = t == checked::USIZE || t == checked::ISIZE
+    return c_table::IntType{
+        bits: bits,
+        signed: t.is_signed(),
+        rank: callback_abi_rank(bits, size, model),
+        char: false,
+        size: t == checked::USIZE,
+    }
 }
 
 // zig: fn_pointers.zig:markedType
@@ -94,17 +551,36 @@ fn engine_marked_type(spelling: String) ?u32 {
     return u32.parse(spelling[1..])
 }
 
-// zig: fn_pointers.zig:abiInt
-pub fn (c: mut Engine)->engine_abi_int(
-    _: checked::Type,
-    _: target::CdataModel,
-) c_table::IntType!BodyError {
-    return c->unported("zig:fn_pointers.zig:abiInt")
-}
-
 // zig: fn_pointers.zig:intText
-pub fn (c: mut Engine)->engine_int_text(_: checked::Type) String!BodyError {
-    return c->unported("zig:fn_pointers.zig:intText")
+fn engine_int_text(t: checked::Type) String {
+    if t == checked::TYPE_U8 {
+        return "uint8_t"
+    }
+    if t == checked::TYPE_U16 {
+        return "uint16_t"
+    }
+    if t == checked::TYPE_U32 {
+        return "uint32_t"
+    }
+    if t == checked::TYPE_U64 {
+        return "uint64_t"
+    }
+    if t == checked::USIZE {
+        return "size_t"
+    }
+    if t == checked::TYPE_I8 {
+        return "int8_t"
+    }
+    if t == checked::TYPE_I16 {
+        return "int16_t"
+    }
+    if t == checked::TYPE_I32 {
+        return "int32_t"
+    }
+    if t == checked::TYPE_I64 {
+        return "int64_t"
+    }
+    return "ptrdiff_t"
 }
 
 // zig: fn_pointers.zig:one
@@ -290,18 +766,199 @@ pub fn (c: mut Engine)->engine_imported_entry(
 }
 
 // zig: fn_pointers.zig:adapterTypeName
-pub fn (c: mut Engine)->engine_adapter_type_name(_: TypeStore, _: u32) String!BodyError {
-    return c->unported("zig:fn_pointers.zig:adapterTypeName")
+fn (c: mut Engine)->engine_adapter_type_name(i: u32) String!BodyError {
+    let info: TypeRow = try c->engine_info_at(i)
+    let record: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(i))
+    if record != null {
+        // Hash logical header identity, never its absolute file system path.
+        var bytes = List<u8>.new()
+        let header: ?IdentityHeader = info.identity_header
+        if header != null {
+            bytes->append(header.package)
+            bytes->push(0)
+            bytes->append(header.name)
+        }
+        bytes->push(0)
+        let start: usize = bytes.len()
+        bytes->append(record.spelling)
+        let function: bool = record.signature != null || record.callback != null
+        let x: ?Callback = record.callback
+        if x != null {
+            let slot: ?u32 = x.func.named_index()
+            if slot == null {
+                panic("a callback without a function row")
+            }
+            let n: usize = x.kinds.len()
+            for k in 0..<n {
+                let mode: ParamMode = c.input.types.row(slot).shape().modes[k]
+                bytes->push(0)
+                match mode {
+                    ParamMode.Borrow => bytes->push(0)
+                    ParamMode.Mut => bytes->push(1)
+                    ParamMode.Own => bytes->push(2)
+                }
+                let t: checked::Type = c.input.types.row(slot).args[k]
+                bytes->append(try c->engine_adapter_suffix(t))
+            }
+            if c.input.types.row(slot).shape().ret {
+                bytes->push(1)
+                let t: checked::Type = c.input.types.row(slot).args[n]
+                bytes->append(try c->engine_adapter_suffix(t))
+            }
+        }
+        let hash: u64 = image::wyhash(0, bytes)
+        let digits = "${hash:x}"
+        var out = "c"
+        out->append("0000000000000000"[digits.len()..])
+        out->append(digits)
+        if function {
+            out->append("_fn")
+            return out
+        }
+        out->append("_")
+        for b in bytes[start..] {
+            if b == ' ' || b == '.' {
+                out->append("_")
+            } else {
+                out->push(b)
+            }
+        }
+        return out
+    }
+    let g: ?u32 = info.generic
+    if info.pointer {
+        if g == i {
+            return "ptr_T"
+        }
+        let item: checked::Type = info.args[0]
+        return "ptr_${try c->engine_adapter_suffix(item)}"
+    }
+    let f: ?FuncShape = info.func
+    let n: usize = info.args.len()
+    if f != null {
+        var out = "fn_"
+        for mode in f.modes {
+            match mode {
+                ParamMode.Borrow => out->append("b")
+                ParamMode.Mut => out->append("m")
+                ParamMode.Own => out->append("o")
+            }
+        }
+        if f.ret {
+            out->append("r")
+        }
+        if g == i {
+            return out
+        }
+        out->append("_${n}")
+        for k in 0..<n {
+            let t: checked::Type = c.input.types.row(i).args[k]
+            out->append("_${try c->engine_adapter_suffix(t)}")
+        }
+        return out
+    }
+    let length: ?u64 = info.array
+    if length != null {
+        if g == i {
+            return "arr${length}"
+        }
+        let item: checked::Type = info.args[0]
+        return "arr${length}_1_${try c->engine_adapter_suffix(item)}"
+    }
+    let declared: String = try c.engine_declared_c_name(info)
+    if g == null || g == i {
+        return declared
+    }
+    let generic: TypeRow = try c->engine_info_at(g)
+    var out = "${try c.engine_declared_c_name(generic)}_${n}"
+    for k in 0..<n {
+        let t: checked::Type = c.input.types.row(i).args[k]
+        out->append("_${try c->engine_adapter_suffix(t)}")
+    }
+    return out
 }
 
 // zig: fn_pointers.zig:declaredCName
-pub fn (c: mut Engine)->engine_declared_c_name(_: checked::Type) String!BodyError {
-    return c->unported("zig:fn_pointers.zig:declaredCName")
+fn (c: Engine).engine_declared_c_name(info: TypeRow) String!BodyError {
+    if info.name.starts_with("std::") {
+        return "std_${info.name[5..]}"
+    }
+    if !info.name.contains("::") {
+        return info.name.clone()
+    }
+    let path: ?String = c.engine_source_module(info.src)
+    if path == null {
+        return BodyError.PrefixDamage
+    }
+    return "${engine_c_module(path)}__${engine_path_last(info.name)}"
 }
 
+// zig: tables.zig:cModule
+fn engine_c_module(path: String) String {
+    var out = ""
+    for part in path.split("::") {
+        out->append("${part.len()}${part}")
+    }
+    return out
+}
+
+struct EngineAdapterResult {
+    text: String = "",
+    failure: ?BodyError = null,
+}
+
+export fn engine_adapter_continue(c: mut Engine, t: checked::Type, out: mut EngineAdapterResult) {
+    let suffix: String!BodyError = c->engine_adapter_suffix_inner(t)
+    if suffix.error != null {
+        out.failure = suffix.error
+    } else {
+        out.text = own suffix
+    }
+}
+
+#c(blocks)
 // zig: fn_pointers.zig:adapterSuffix
-pub fn (c: mut Engine)->engine_adapter_suffix(_: TypeStore, _: checked::Type) String!BodyError {
-    return c->unported("zig:fn_pointers.zig:adapterSuffix")
+fn (c: mut Engine)->engine_adapter_suffix(t: checked::Type) String!BodyError {
+    if host::stack_low() {
+        var out = EngineAdapterResult{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_adapter_continue, mut c, t, mut out)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if out.failure != null {
+            return out.failure
+        }
+        return out.text
+    }
+    return try c->engine_adapter_suffix_inner(t)
+}
+
+fn (c: mut Engine)->engine_adapter_suffix_inner(t: checked::Type) String!BodyError {
+    let b: checked::Type = t.base()
+    let i: ?u32 = b.named_index()
+    let rest: String
+    if i != null {
+        rest = try c->engine_adapter_type_name(i)
+    } else if b.is_union() {
+        let value: String = try c->engine_adapter_suffix(b.union_value())
+        let e: ?u32 = b.union_error().named_index()
+        if e == null {
+            panic("a result without an error row")
+        }
+        rest = "r_${value}_${try c->engine_adapter_type_name(e)}"
+    } else if b == checked::STRING {
+        rest = "string"
+    } else if b == checked::VOID {
+        rest = "void"
+    } else if b == checked::ERR {
+        rest = "err"
+    } else {
+        rest = SPELLINGS[usize(b.word())].clone()
+    }
+    if !t.is_optional() {
+        return rest
+    }
+    return "o${t.depth()}_${rest}"
 }
 
 // zig: fn_pointers.zig:entries
@@ -398,9 +1055,4 @@ pub fn (c: mut Engine)->engine_call_c(
         call.ret,
         checked::ExprKind.PointerCall{ through: fv, target: side, args: call.args },
     )
-}
-
-struct EngineTypedC {
-    ct: c_table::TypeId,
-    text: String,
 }
