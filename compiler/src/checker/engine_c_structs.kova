@@ -808,9 +808,126 @@ struct EngineHeldMember {
     no_form: bool,
 }
 
+#c(blocks)
 // zig: c_structs.zig:heldMember
-pub fn (c: mut Engine)->engine_held_member(_: u32, _: String) ?EngineHeldMember!BodyError {
-    return c->unported("zig:c_structs.zig:heldMember")
+pub fn (c: mut Engine)->engine_held_member(s: u32, name: String) ?EngineHeldMember!BodyError {
+    if host::stack_low() {
+        let turn = EngineCturn.Held{ s: s, name: name.clone() }
+        var answer = EngineCresult{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_c_continue, mut c, turn, mut answer)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if answer.failure != null {
+            return answer.failure
+        }
+        return answer.held
+    }
+    return try c->engine_held_member_inner(s, name)
+}
+
+fn (c: mut Engine)->engine_held_member_inner(s: u32, name: String) ?EngineHeldMember!BodyError {
+    if (try c->engine_info_at(s)).c_record == null {
+        return null
+    }
+    let data: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
+    if data == null {
+        return c->unported("zig:c_structs.zig:recordType")
+    }
+    if data.layout == null || data.record == null {
+        return null
+    }
+    let slot: u32 = data.record
+    let header: ?ForeignHeader = c.input.c
+    if header == null || header.number != data.header {
+        return c->unported("zig:c_structs.zig:recordType")
+    }
+    let count: usize = header.table.records()[usize(slot)].value.fields.len()
+    for k in 0..<count {
+        let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+        let f: c_table::Field = h.table.records()[usize(slot)].value.fields[k]
+        if k + 1 == count && f.size == 0 {
+            match h.table.type_at(f.type_) {
+                c_table::Ctype.Unsupported => continue
+                _ => {}
+            }
+        }
+        let word: String = h.text(f.name)
+        if word == name {
+            // Held members retain their original C declaration. A visible member
+            // of the same name has a field and cannot be the missing member.
+            let why: String
+            var no_form = true
+            if f.bits != null {
+                why = "a bit-field"
+            } else if f.volatile_ {
+                why = "a `volatile` field"
+            } else {
+                var item: c_table::Ctype = h.table.type_at(f.type_)
+                var array = false
+                for {
+                    match item {
+                        c_table::Ctype.Array => {
+                            array = true
+                            item = h.table.type_at(item.item)
+                        }
+                        _ => break
+                    }
+                }
+                match item {
+                    c_table::Ctype.Unsupported => why = "a field of ${h.text(item.spelling)}"
+                    c_table::Ctype.Bool => {
+                        if !array {
+                            continue
+                        }
+                        no_form = false
+                        why = "an array of C `bool`s, and reading or assigning one is"
+                    }
+                    c_table::Ctype.Pointer => {
+                        var reachable = false
+                        for x in c.input.types.row(s).fields {
+                            if x.name == name {
+                                reachable = true
+                                break
+                            }
+                        }
+                        if reachable {
+                            continue
+                        }
+                        no_form = false
+                        why = "a C pointer to a type with no form here, which is held, and reading or assigning one is"
+                    }
+                    _ => continue
+                }
+            }
+            return EngineHeldMember{
+                name: own word,
+                why: own why,
+                bits: f.bits,
+                c_type: h.text(f.c_type),
+                no_form: no_form,
+            }
+        }
+        if f.name.len != 0 || f.bits != null {
+            continue
+        }
+        let outer = ObjectRef{ id: (u32(k) << 1) | 1 }
+        let n: usize = (try c->engine_info_at(s)).fields.len()
+        for j in 0..<n {
+            if c.input.types.row(s).fields[j].c == outer {
+                let nested: ?u32 = (try c->engine_info_at(s)).fields[j].type.named_index()
+                if nested == null {
+                    return BodyError.PrefixDamage
+                }
+                let inner: ?EngineHeldMember = try c->engine_held_member(nested, name)
+                if inner != null {
+                    return inner
+                }
+                break
+            }
+        }
+    }
+    return null
 }
 
 // zig: c_structs.zig:accessorFix
@@ -1303,6 +1420,10 @@ pub fn (_: mut Engine)->engine_lies(off: EngineOffAlign) String!BodyError {
 }
 
 enum EngineCturn {
+    Held {
+        s: u32,
+        name: String,
+    },
     Record {
         header: u32,
         spelling: String,
@@ -1318,6 +1439,7 @@ enum EngineCturn {
 }
 
 struct EngineCresult {
+    held: ?EngineHeldMember = null,
     record_type: checked::Type = checked::ERR,
     member: EngineMemberKey = EngineMemberKey.Held,
     needed: ?checked::Type = null,
@@ -1331,6 +1453,7 @@ export fn engine_c_continue(c: mut Engine, turn: EngineCturn, result: mut Engine
 
 fn (c: mut Engine)->engine_c_resume(turn: EngineCturn, result: mut EngineCresult) !BodyError {
     match turn {
+        EngineCturn.Held => result.held = try c->engine_held_member_inner(turn.s, turn.name)
         EngineCturn.Record => {
             result.record_type = try c->engine_record_type_inner(turn.header, turn.spelling)
         }
