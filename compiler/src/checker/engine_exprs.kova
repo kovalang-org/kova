@@ -4192,21 +4192,81 @@ fn (o: EngineOrder).engine_order_bound() List<usize> {
 }
 
 // zig: exprs.zig:Order.namedBeside
-pub fn (c: mut Engine)->engine_order_named_beside(
-    _: EngineOrder,
-    _: []usize,
-    _: ast::ExprRef,
-) bool!BodyError {
-    return c->unported("zig:exprs.zig:Order.namedBeside")
+fn (c: mut Engine)->engine_order_named_beside(
+    o: EngineOrder,
+    first: own List<usize>,
+    e: ast::ExprRef,
+) bool {
+    let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+    if current == null {
+        return true
+    }
+    let s: ast::Stmt = c.file.arena.all_statements()[usize(current.index)]
+    var b = EngineBeside{ skip: e, first: own first, .. }
+    var walk = EngineBesideWalk{ .. }
+    match s {
+        ast::Stmt.For => ast::walk(s.value.header, c.file.arena, mut walk)
+        _ => ast::walk(s, c.file.arena, mut walk)
+    }
+    walk.pending->reverse()
+    for {
+        let x: ?ast::ExprRef = walk.pending->pop()
+        if x == null || b.found {
+            return b.found
+        }
+        let base: usize = walk.pending.len()
+        c->engine_beside_expr(o, mut b, x, mut walk)
+        walk.pending[base..]->reverse()
+    }
+}
+
+// The visitor queues direct children. Test their names against the current checked
+// texts outside the arena borrow, before walking the next sibling.
+struct EngineBesideWalk implements ast::Visitor {
+    pending: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+}
+
+fn (w: mut EngineBesideWalk)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+    w.pending->push(e)
+    return ast::Walked.Next
+}
+
+fn (_: mut EngineBesideWalk)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineBesideWalk)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineBesideWalk)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: exprs.zig:Order.namedBeside.Beside.expr
-pub fn (c: mut Engine)->engine_order_named_beside_beside_expr(
-    _: mut EngineBeside,
-    _: EngineOrder,
-    _: ast::ExprRef,
-) !BodyError {
-    return c->unported("zig:exprs.zig:Order.namedBeside.Beside.expr")
+fn (c: mut Engine)->engine_beside_expr(
+    o: EngineOrder,
+    b: mut EngineBeside,
+    x: ast::ExprRef,
+    walk: mut EngineBesideWalk,
+) {
+    if x == b.skip {
+        return
+    }
+    let node: ast::Expr = c.file.arena.expr(x)
+    let kind: ast::ExprKind = node.kind
+    match kind {
+        ast::ExprKind.Name => {
+            let name: checked::Text = c.out->intern(c.src.spelling(kind.text))
+            for i in b.first {
+                if c.engine_uses_changed(o.uses[i], name) != null {
+                    b.found = true
+                }
+            }
+        }
+        _ => {}
+    }
+    node.children(c.file.arena, mut walk)
 }
 
 // zig: exprs.zig:Order.clashWords

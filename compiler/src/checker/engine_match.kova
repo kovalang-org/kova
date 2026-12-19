@@ -807,8 +807,53 @@ pub fn (c: Engine).engine_match_error_of(e: ast::ExprRef) ?ast::ExprRef {
 }
 
 // zig: match.zig:nullArmInPlace
-pub fn (c: mut Engine)->engine_null_arm_in_place(_: ast::ExprRef) EngineFix!BodyError {
-    return c->unported("zig:match.zig:nullArmInPlace")
+pub fn (c: Engine).engine_null_arm_in_place(e: ast::ExprRef) EngineFix {
+    var words = EngineFix{ text: "write the `null` arm's body in place of the `match`", .. }
+    let file: String = c.src.text
+    let node: ast::Expr = c.file.arena.expr(e)
+    let arm: ?ast::Arm
+    match node.kind {
+        ast::ExprKind.Match => arm = c.engine_null_arm(node.kind.value)
+        _ => panic("expected a match")
+    }
+    if arm == null {
+        return words
+    }
+    let at: ?EngineSpanLinesResultKey = c.engine_span_lines(node.start, node.end)
+    if at == null || arm.guard != null {
+        return words
+    }
+    let body: ast::Block = arm.body
+    if engine_braced_arm(file, body) {
+        if engine_blank(file[usize(body.start + 1)..<usize(body.end)]) {
+            let gone: ?List<diag::Piece> = c.engine_lines_gone(at.from, at.to)
+            return EngineFix{
+                text: "remove the `match`",
+                edit: own gone ?? List<diag::Piece>.new(),
+                ..
+            }
+        }
+        return c.engine_block_in_place(words.text, e, body)
+    }
+    let start: u32 = c.file.arena.patterns.get(arm.patterns)[0].start
+    let arm_line: ?EngineSpanLinesResultKey = c.engine_span_lines(start, body.end)
+    if arm_line == null {
+        return words
+    }
+    let end: u32
+    if c.engine_leaving(body) != null {
+        end = engine_block_rest(file, at.to, engine_indent_of(file[usize(at.from)..]))
+    } else {
+        end = at.to
+    }
+    let indent: String = file[usize(at.from)..<usize(node.start)]
+    var replacement = "${indent}${file[usize(body.start)..<usize(arm_line.to)]}"
+    let note: ?u32 = at.note
+    if note != null {
+        replacement->append("${indent}${file[usize(note)..<usize(at.to)]}")
+    }
+    words.edit->push(diag::Piece{ start: at.from, end: end, text: own replacement, .. })
+    return words
 }
 
 // zig: match.zig:constantCondition
@@ -828,7 +873,7 @@ pub fn (c: mut Engine)->engine_constant_condition(
             let s: ast::Stmt = c.file.arena.all_statements()[usize(head.stmt.index)]
             match s {
                 ast::Stmt.For => {
-                    let gone: ?List<diag::Piece> = try c->engine_statement_gone(
+                    let gone: ?List<diag::Piece> = c.engine_statement_gone(
                         s.value.start,
                         s.value.body.end + 1,
                     )
@@ -862,7 +907,7 @@ pub fn (c: mut Engine)->engine_constant_condition(
                         ..
                     }
                 }
-                let start: u32 = try c->engine_if_keyword(branch.cond)
+                let start: u32 = c.engine_if_keyword(branch.cond)
                 var pieces = List<diag::Piece>.new()
                 pieces->push(diag::Piece{ start: start, end: block.start, text: "", .. })
                 let suffix: String
@@ -880,7 +925,7 @@ pub fn (c: mut Engine)->engine_constant_condition(
                 }
                 for j in 0..<(k + 1) {
                     let b: ast::Block = c.file.arena.branches.get(choice.branches)[j].block
-                    if try c->engine_leaving(b) == null {
+                    if c.engine_leaving(b) == null {
                         return fix
                     }
                 }
@@ -888,8 +933,8 @@ pub fn (c: mut Engine)->engine_constant_condition(
                 if lines == null {
                     return fix
                 }
-                let indent: usize = c.engine_indent_of(lines.from)
-                let end: u32 = try c->engine_block_rest(lines.to, indent)
+                let indent: usize = engine_indent_of(c.src.text[usize(lines.from)..])
+                let end: u32 = engine_block_rest(c.src.text, lines.to, indent)
                 if end == lines.to {
                     return fix
                 }
@@ -901,7 +946,7 @@ pub fn (c: mut Engine)->engine_constant_condition(
             }
             if !holds && choice.branches.count > 1 {
                 let next: ast::ExprRef = c.file.arena.branches.get(choice.branches)[1].cond
-                let end: u32 = try c->engine_if_keyword(next)
+                let end: u32 = c.engine_if_keyword(next)
                 let p = diag::Piece{ start: node.start, end: end, text: "", .. }
                 return EngineFix{
                     text: "remove the `if` and its block, so that the `else if` after it is the `if`",
@@ -925,7 +970,7 @@ pub fn (c: mut Engine)->engine_constant_condition(
                 }
             }
             if runs == null || empty {
-                let gone: ?List<diag::Piece> = try c->engine_statement_gone(node.start, node.end)
+                let gone: ?List<diag::Piece> = c.engine_statement_gone(node.start, node.end)
                 return EngineFix{
                     text: "remove the `if`",
                     edit: own gone ?? List<diag::Piece>.new(),
@@ -940,14 +985,18 @@ pub fn (c: mut Engine)->engine_constant_condition(
             } else {
                 words = "write the `if` block's body in place of the `if`"
             }
-            return try c->engine_block_in_place(words, head.e, runs)
+            return c.engine_block_in_place(words, head.e, runs)
         }
     }
 }
 
 // zig: match.zig:ifKeyword
-pub fn (c: mut Engine)->engine_if_keyword(_: ast::ExprRef) u32!BodyError {
-    return c->unported("zig:match.zig:ifKeyword")
+fn (c: Engine).engine_if_keyword(cond: ast::ExprRef) u32 {
+    let at: ?usize = c.src.text[..<usize(c.file.arena.expr(cond).start)].last_index_of("if")
+    if at == null {
+        panic("expected an if condition")
+    }
+    return u32(at)
 }
 
 // zig: match.zig:spanLines
@@ -972,41 +1021,221 @@ fn (c: Engine).engine_span_lines(start: u32, end: u32) ?EngineSpanLinesResultKey
 }
 
 // zig: match.zig:statementGone
-pub fn (c: mut Engine)->engine_statement_gone(_: u32, _: u32) ?List<diag::Piece>!BodyError {
-    return c->unported("zig:match.zig:statementGone")
+fn (c: Engine).engine_statement_gone(start: u32, end: u32) ?List<diag::Piece> {
+    let at: ?EngineSpanLinesResultKey = c.engine_span_lines(start, end)
+    if at == null {
+        return null
+    }
+    return c.engine_lines_gone(at.from, at.to)
 }
 
 // zig: match.zig:linesGone
-pub fn (c: mut Engine)->engine_lines_gone(_: u32, _: u32) ?checked::Run<diag::Piece>!BodyError {
-    return c->unported("zig:match.zig:linesGone")
+fn (c: Engine).engine_lines_gone(from: u32, to: u32) ?List<diag::Piece> {
+    let file: String = c.src.text
+    let depth: usize = engine_indent_of(file[usize(from)..])
+    let prev: checked::Span = engine_code_line(file, from, true)
+    let next: checked::Span = engine_code_line(file, to, false)
+    let before: String = file[usize(prev.start)..<usize(prev.end)]
+    let after: String = file[usize(next.start)..<usize(next.end)]
+    if engine_indent_of(before) < depth && engine_indent_of(after) < depth {
+        var open: u32 = prev.end
+        for open > prev.start && file[usize(open - 1)] == ' ' {
+            open -= 1
+        }
+        let close: u32 = next.start + u32(engine_indent_of(after))
+        if (
+            open == prev.start
+            || file[usize(open - 1)] != '{'
+            || close == next.end
+            || file[usize(close)] != '}'
+        ) {
+            return null
+        }
+        if (
+            engine_blank(file[usize(open)..<usize(from)])
+            && engine_blank(file[usize(to)..<usize(close)])
+        ) {
+            return List<diag::Piece>.from([diag::Piece{ start: open, end: close, text: "", .. }])
+        }
+    }
+    var a: u32 = from
+    var b: u32 = to
+    for a > 0 && engine_blank(file[usize(engine_line_start(file, a - 1))..<usize(a)]) {
+        a = engine_line_start(file, a - 1)
+    }
+    for usize(b) < file.len() && engine_blank(file[usize(b)..<usize(engine_line_end(file, b))]) {
+        b = engine_line_end(file, b)
+    }
+    let above: String
+    if a == 0 {
+        above = ""
+    } else {
+        let start: u32 = engine_line_start(file, a - 1)
+        var end: u32 = a
+        for end > start && (file[usize(end - 1)] == ' ' || file[usize(end - 1)] == '\n') {
+            end -= 1
+        }
+        above = file[usize(start)..<usize(end)]
+    }
+    let below: String = file[usize(b)..<usize(engine_line_end(file, b))]
+    let one: bool = (
+        (a != from || b != to)
+        && !above.ends_with("{")
+        && !above.ends_with("=>")
+        && !below[engine_indent_of(below)..].starts_with("}")
+    )
+    let text: String
+    if one {
+        text = "\n"
+    } else {
+        text = ""
+    }
+    return List<diag::Piece>.from([diag::Piece{ start: a, end: b, text: own text, .. }])
 }
 
 // zig: match.zig:blockInPlace
-pub fn (c: mut Engine)->engine_block_in_place(
-    _: String,
-    _: ast::ExprRef,
-    _: ast::Block,
-) EngineFix!BodyError {
-    return c->unported("zig:match.zig:blockInPlace")
+fn (c: Engine).engine_block_in_place(words: String, e: ast::ExprRef, block: ast::Block) EngineFix {
+    let file: String = c.src.text
+    let node: ast::Expr = c.file.arena.expr(e)
+    let at: ?EngineSpanLinesResultKey = c.engine_span_lines(node.start, node.end)
+    if at == null {
+        return EngineFix{ text: words.clone(), .. }
+    }
+    let open_end: u32 = engine_line_end(file, block.start)
+    var first: u32 = block.start + 1
+    for first < open_end && (file[usize(first)] == ' ' || file[usize(first)] == '\n') {
+        first += 1
+    }
+    let note: ?u32
+    if first == open_end {
+        note = null
+    } else if file[usize(first)..<usize(open_end)].starts_with("//") {
+        note = first
+    } else {
+        return EngineFix{ text: words.clone(), .. }
+    }
+    let close: u32 = engine_line_start(file, block.end)
+    if !engine_blank(file[usize(close)..<usize(block.end)]) {
+        return EngineFix{ text: words.clone(), .. }
+    }
+    let lines = EngineLinesKey{
+        from: at.from,
+        to: at.to,
+        body_from: open_end,
+        body_to: close,
+        head_note: note,
+        tail_note: at.note,
+    }
+    return c.engine_match_in_place(words, block, lines)
 }
 
 // zig: match.zig:inPlace
-pub fn (c: mut Engine)->engine_match_in_place(
-    _: String,
-    _: ast::Block,
-    _: EngineLinesKey,
-) EngineFix!BodyError {
-    return c->unported("zig:match.zig:inPlace")
+fn (c: Engine).engine_match_in_place(
+    words: String,
+    block: ast::Block,
+    at: EngineLinesKey,
+) EngineFix {
+    let file: String = c.src.text
+    let depth: usize = engine_indent_of(file[usize(at.from)..])
+    let lead: usize = engine_indent_of(file[usize(at.body_from)..<usize(at.body_to)])
+    var fix = EngineFix{ text: words.clone(), .. }
+    if lead <= depth {
+        return fix
+    }
+    let exit: ?Leave = c.engine_leaving(block)
+    let end: u32 = engine_block_rest(file, at.to, depth)
+    // Moving a local can extend its lifetime or put it in scope beside another use.
+    let text: checked::Text = c.ctx.statement.text
+    for i in 0..<block.stmts.count {
+        let st: ast::Stmt = c.file.arena.all_statements()[usize(block.stmts.start + i)]
+        match st {
+            ast::Stmt.Local => {
+                if exit == null && end != at.to {
+                    return fix
+                }
+                if text.count() == 0 {
+                    continue
+                }
+                let base: u32 = c.input.span.start
+                let name: String = st.value.name.text(c.src)
+                let before = EngineNameSpan{ text: text, start: 0, end: usize(at.body_from - base) }
+                let after = EngineNameSpan{
+                    text: text,
+                    start: usize(at.body_to - base),
+                    end: usize(text.count()),
+                }
+                if c.engine_written_in(before, name) || c.engine_written_in(after, name) {
+                    return fix
+                }
+            }
+            _ => {}
+        }
+    }
+    let indent: String = file[usize(at.from)..<(usize(at.from) + depth)]
+    var head = diag::Piece{ start: at.from, end: at.head_note ?? at.body_from, text: "", .. }
+    if at.head_note != null {
+        head.text = indent.clone()
+    }
+    fix.edit->push(own head)
+    var k: u32 = at.body_from
+    for k < at.body_to {
+        let stop: u32 = engine_line_end(file, k)
+        let line: String = file[usize(k)..<usize(stop)]
+        var cut: usize = engine_indent_of(line)
+        if !engine_blank(line) && cut > lead - depth {
+            cut = lead - depth
+        }
+        if cut > 0 {
+            fix.edit->push(diag::Piece{ start: k, end: k + u32(cut), text: "", .. })
+        }
+        k = stop
+    }
+    var tail = diag::Piece{ start: at.body_to, end: at.tail_note ?? at.to, text: "", .. }
+    if at.tail_note != null {
+        tail.text = indent.clone()
+    }
+    fix.edit->push(own tail)
+    if exit == null || end == at.to {
+        return fix
+    }
+    fix.edit->push(diag::Piece{ start: at.to, end: end, text: "", .. })
+    let how: String
+    match exit.kind {
+        LeaveKind.Return => how = "after its `return`"
+        LeaveKind.Break => how = "after its `break`"
+        LeaveKind.Continue => how = "after its `continue`"
+        LeaveKind.Panic => how = "after its `panic`"
+        LeaveKind.Loop => how = "after its loop, which no `break` leaves"
+        LeaveKind.If => how = "once every block of its `if` leaves"
+        LeaveKind.Match => how = "once every arm of its `match` leaves"
+    }
+    fix.text->append(" and of the code after it, which can't run ${how}")
+    return fix
 }
 
 // zig: match.zig:blockRest
-pub fn (c: mut Engine)->engine_block_rest(_: u32, _: usize) u32!BodyError {
-    return c->unported("zig:match.zig:blockRest")
+fn engine_block_rest(file: String, to: u32, depth: usize) u32 {
+    var end: u32 = to
+    for usize(end) < file.len() {
+        let next: u32 = engine_line_end(file, end)
+        let line: String = file[usize(end)..<usize(next)]
+        if !engine_blank(line) && engine_indent_of(line) < depth {
+            break
+        }
+        end = next
+    }
+    return end
 }
 
 // zig: match.zig:leaving
-pub fn (c: mut Engine)->engine_leaving(_: ast::Block) ?Leave!BodyError {
-    return c->unported("zig:match.zig:leaving")
+fn (c: Engine).engine_leaving(block: ast::Block) ?Leave {
+    for i in 0..<block.stmts.count {
+        let leave: ?Leave = c.engine_leaves(ast::Ref<ast::Stmt>{ index: block.stmts.start + i })
+        if leave != null {
+            return leave
+        }
+    }
+    return null
 }
 
 // zig: match.zig:lineEnd
@@ -1029,17 +1258,44 @@ fn engine_blank(text: String) bool {
 }
 
 // zig: match.zig:codeLine
-pub fn (c: mut Engine)->engine_code_line(
-    _: String,
-    _: u32,
-    _: EngineCodeLineArg2Key,
-) String!BodyError {
-    return c->unported("zig:match.zig:codeLine")
+fn engine_code_line(file: String, at: u32, back: bool) checked::Span {
+    var k: u32 = at
+    for {
+        if (back && k == 0) || (!back && usize(k) >= file.len()) {
+            return checked::Span{ start: 0, end: 0 }
+        }
+        let start: u32
+        if back {
+            start = engine_line_start(file, k - 1)
+        } else {
+            start = k
+        }
+        let offset: ?usize = file[usize(start)..].index_of("\n")
+        let end: u32
+        if offset == null {
+            end = u32(file.len())
+        } else {
+            end = start + u32(offset)
+        }
+        var first: u32 = start
+        for first < end && file[usize(first)] == ' ' {
+            first += 1
+        }
+        if first != end && !file[usize(first)..<usize(end)].starts_with("//") {
+            return checked::Span{ start: start, end: end }
+        }
+        if back {
+            k = start
+        } else if offset != null {
+            k = end + 1
+        } else {
+            k = end
+        }
+    }
 }
 
 // zig: match.zig:indentOf
-fn (c: Engine).engine_indent_of(start: u32) usize {
-    let line: String = c.src.text[usize(start)..]
+fn engine_indent_of(line: String) usize {
     var n: usize = 0
     for n < line.len() && line[n] == ' ' {
         n += 1
@@ -1048,8 +1304,15 @@ fn (c: Engine).engine_indent_of(start: u32) usize {
 }
 
 // zig: match.zig:nullArm
-pub fn (c: mut Engine)->engine_null_arm(_: ast::Match) ?ast::Arm!BodyError {
-    return c->unported("zig:match.zig:nullArm")
+fn (c: Engine).engine_null_arm(m: ast::Match) ?ast::Arm {
+    for arm in c.file.arena.arms.get(m.arms) {
+        for p in c.file.arena.patterns.get(arm.patterns) {
+            if c.engine_is_null_pattern(p) {
+                return arm
+            }
+        }
+    }
+    return null
 }
 
 // zig: match.zig:nullPair
@@ -1270,7 +1533,7 @@ pub fn (c: mut Engine)->engine_arms_as_if(
     } else {
         replacement = "if ${test_} {\n${yes_notes}${yes_body}\n} else {\n${no_notes}${no_body}\n${end_notes}}"
     }
-    let indent: usize = c.engine_indent_of(engine_line_start(file, node.start))
+    let indent: usize = engine_indent_of(file[usize(engine_line_start(file, node.start))..])
     let in_std: bool = c.src.in_std
     return try c->engine_replacement_stmt(replacement, u32(indent), in_std)
 }
@@ -4770,11 +5033,6 @@ pub fn (c: mut Engine)->engine_reject_choice_value(e: ast::ExprRef) checked::Exp
     return c->engine_err_expr()
 }
 
-// enum { back, forward }
-struct EngineCodeLineArg2Key {
-    index: u32,
-}
-
 // ConstPatternResult
 enum EngineConstPatternResultKey {
     Value {
@@ -4815,7 +5073,12 @@ enum EngineHeadKey {
 
 // Lines
 struct EngineLinesKey {
-    index: u32,
+    from: u32,
+    to: u32,
+    body_from: u32,
+    body_to: u32,
+    head_note: ?u32,
+    tail_note: ?u32,
 }
 
 // MatchHead
