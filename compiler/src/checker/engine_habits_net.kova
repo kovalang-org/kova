@@ -26,23 +26,104 @@ pub fn (c: mut Engine)->engine_net_call(
 }
 
 // zig: habits/net.zig:httpCall
-pub fn (c: mut Engine)->engine_http_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/net.zig:httpCall")
+pub fn (c: mut Engine)->engine_http_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    if parser::eql_loose(s.name, "setcookie") {
+        let message = "an HTTP answer carries its own headers; `add_cookie` appends a Set-Cookie line"
+        if (
+            a.types.count == 2
+            && try c.engine_is_std_type(c.out.type_run(a.types)[0], "http::Response")
+            && try c.engine_is_std_type(c.out.type_run(a.types)[1], "http::Cookie")
+        ) {
+            let first: String = String.over(c.out.text(c.out.text_run(a.texts)[0]))
+            let second: String = String.over(c.out.text(c.out.text_run(a.texts)[1]))
+            let edit: EngineEdit = c.engine_shape_edit(s, "${first}.headers->add_cookie(${second})")
+            try c->engine_report_edit(
+                s.engine_shape_missing_at(),
+                "unknown-function",
+                own message,
+                own edit,
+            )
+        } else {
+            c->engine_report(
+                s.engine_shape_missing_at(),
+                "unknown-function",
+                own message,
+                HTTP_ADD_COOKIE_FIX,
+            )
+        }
+        return true
+    }
+    let what: String = try c->engine_shape_what(s)
+    try c->engine_http_habit(s.at, what, s.name, a)
+    return true
 }
 
 // zig: habits/net.zig:queryParse
-pub fn (c: mut Engine)->engine_query_parse(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/net.zig:queryParse")
+pub fn (c: mut Engine)->engine_query_parse(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let what: String = try c->engine_shape_what(s)
+    c->engine_report(
+        s.name_at,
+        "unknown-function",
+        "there is no `${what}`: a request's query is already decoded, and reading a form needs the request's media type and a body limit",
+        "read `req.query`, or, for a form body, write `let form = try req->read_form(limit, io)` before any read of `req.body`",
+    )
+    return true
 }
 
 // zig: habits/net.zig:urlencodeCall
-pub fn (c: mut Engine)->engine_urlencode_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/net.zig:urlencodeCall")
+pub fn (c: mut Engine)->engine_urlencode_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let what: String = try c->engine_shape_what(s)
+    c->engine_report(
+        s.name_at,
+        "unknown-function",
+        "there is no `${what}`: a path segment, a query and a form are encoded where they are used",
+        HTTP_ENCODE_PAIRS_FIX,
+    )
+    return true
 }
 
 // zig: habits/net.zig:limitReaderCall
-pub fn (c: mut Engine)->engine_limit_reader_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/net.zig:limitReaderCall")
+pub fn (c: mut Engine)->engine_limit_reader_call(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let body: bool = (
+        a.texts.count == 2 && try c.engine_is_std_type(c.out.type_run(a.types)[0], "http::Body")
+    )
+    let what: String = try c->engine_shape_what(s)
+    let receiver: String
+    let limit: String
+    if body {
+        receiver = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+        limit = String.over(c.out.text(c.out.text_run(a.texts)[1])).clone()
+    } else {
+        receiver = "body"
+        limit = "n"
+    }
+    c->engine_report(
+        s.name_at,
+        "unknown-function",
+        "there is no `${what}`: an HTTP body's read takes its byte limit directly",
+        "for an HTTP body, write `try ${receiver}->read_up_to(${limit}, io_request)` for a prefix, or `read_all(limit, io_request)` if a longer body should be an error",
+    )
+    return true
 }
 
 // zig: habits/net.zig:failNext
@@ -182,38 +263,190 @@ pub fn (c: mut Engine)->engine_body_for_text(_: checked::Type, _: checked::Type)
 }
 
 // zig: habits/net.zig:bodyRead
-pub fn (c: mut Engine)->engine_body_read(_: ast::ExprRef) ?EngineBodyRead!BodyError {
-    return c->unported("zig:habits/net.zig:bodyRead")
+fn (c: Engine).engine_body_read(call: ast::ExprRef) ?EngineBodyRead!BodyError {
+    let node: ast::ExprKind = c.file.arena.expr(parser::strip_parens(call, c.file.arena)).kind
+    let args: ast::Run<ast::ExprRef>
+    match node {
+        ast::ExprKind.PathCall => args = node.args
+        ast::ExprKind.Call => args = node.args
+        _ => return null
+    }
+    if args.len() != 1 {
+        return null
+    }
+    var x: ast::ExprRef = parser::strip_parens(c.file.arena.operands.get(args)[0], c.file.arena)
+    let arg: ast::ExprKind = c.file.arena.expr(x).kind
+    match arg {
+        ast::ExprKind.Name => {
+            let local: ?u32 = c.engine_find_local(c.src.spelling(arg.text))
+            if local == null {
+                return null
+            }
+            let bound: ?ast::Local = c.rows.locals.rows[usize(local)].bound_decl
+            if bound == null {
+                return null
+            }
+            let value: ?ast::ExprRef = bound.value
+            if value == null {
+                return null
+            }
+            x = parser::strip_parens(value, c.file.arena)
+        }
+        _ => {}
+    }
+    let inner: ast::ExprKind = c.file.arena.expr(x).kind
+    match inner {
+        ast::ExprKind.Try => x = parser::strip_parens(inner.value, c.file.arena)
+        _ => {}
+    }
+    let m: ast::ExprKind = c.file.arena.expr(x).kind
+    match m {
+        ast::ExprKind.MethodCall => {
+            if !m.arrow || m.name.text(c.src) != "read_all" || m.args.len() != 2 {
+                return null
+            }
+            let f: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(m.object, c.file.arena)).kind
+            )
+            match f {
+                ast::ExprKind.Field => {
+                    if f.name.text(c.src) != "body" {
+                        return null
+                    }
+                    let req: ?String = try c.engine_request_named(f.object)
+                    if req == null {
+                        return null
+                    }
+                    let items: []ast::ExprRef = c.file.arena.operands.get(m.args)
+                    let start: u32 = c.file.arena.expr(items[0]).start
+                    let end: u32 = c.file.arena.expr(items[1]).end
+                    return EngineBodyRead{
+                        req: req.clone(),
+                        args: c.src.text[usize(start)..<usize(end)].clone(),
+                    }
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
 }
 
 // zig: habits/net.zig:requestNamed
-pub fn (c: mut Engine)->engine_request_named(_: ast::ExprRef) ?String!BodyError {
-    return c->unported("zig:habits/net.zig:requestNamed")
+fn (c: Engine).engine_request_named(e: ast::ExprRef) ?String!BodyError {
+    return try c.engine_habits_net_local_of(e, "http::Request")
 }
 
 // zig: habits/net.zig:localOf
-pub fn (c: mut Engine)->engine_habits_net_local_of(_: ast::ExprRef, _: String) ?String!BodyError {
-    return c->unported("zig:habits/net.zig:localOf")
+fn (c: Engine).engine_habits_net_local_of(e: ast::ExprRef, type_name: String) ?String!BodyError {
+    let x: ast::ExprKind = c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind
+    match x {
+        ast::ExprKind.Name => {
+            let name: String = c.src.spelling(x.text)
+            let l: ?u32 = c.engine_find_local(name)
+            if l == null {
+                return null
+            }
+            if try c.engine_is_std_type(c.rows.locals.rows[usize(l)].type, type_name) {
+                return name.clone()
+            }
+            return null
+        }
+        _ => return null
+    }
 }
 
 // zig: habits/net.zig:readJsonFix
-pub fn (c: mut Engine)->engine_read_json_fix(_: String, _: String, _: ?String) String!BodyError {
-    return c->unported("zig:habits/net.zig:readJsonFix")
+fn (c: Engine).engine_read_json_fix(call: String, req: String, read: ?String) String {
+    let open: ?usize = call.index_of("(")
+    let paren: usize
+    if open == null {
+        paren = call.len()
+    } else {
+        paren = open
+    }
+    let lt: ?usize = call[..<paren].index_of("<")
+    let types: String
+    if lt != null {
+        types = call[lt..<paren]
+    } else {
+        types = "<T>"
+    }
+    var capability = "io"
+    var naming = ""
+    if read == null {
+        let scope: EngineScope = c.engine_scope(null)
+        if scope.signature != null {
+            for i in scope.params.start..<scope.params.end() {
+                let p: EngineLocal = c.engine_scope_param(null, i)
+                if c.engine_types_is_io(p.type) {
+                    let name: String = c.engine_local_name(p)
+                    if name == "_" {
+                        naming = ", with the handler's `_: std::Io` renamed `io`"
+                    } else {
+                        capability = own name
+                    }
+                    break
+                }
+            }
+        }
+    }
+    let args: String
+    if read == null {
+        args = "64 * 1024, ${capability}"
+    } else {
+        args = read.clone()
+    }
+    let item: String
+    if types.len() > 2 {
+        item = types[1..<(types.len() - 1)]
+    } else {
+        item = "T"
+    }
+    return "read it with `try ${req}->read_json${types}(${args})`${naming}, in place of the body's read and `json::deserialize`: when `try` passes its error up, `std` answers a body that isn't `application/json` 415, one past the limit 413, and a document `${item}` can't read 400, with the fault and its path"
 }
 
 // zig: habits/net.zig:answersClient
-pub fn (c: mut Engine)->engine_answers_client(_: checked::Type) bool!BodyError {
-    return c->unported("zig:habits/net.zig:answersClient")
+fn (c: Engine).engine_answers_client(ret: checked::Type) bool!BodyError {
+    return (
+        ret.is_union()
+        && try c.engine_is_std_type(ret.union_value(), "http::Response")
+        && try c.engine_is_std_type(ret.union_error(), "std::IoError")
+    )
 }
 
 // zig: habits/net.zig:handlerAnswer
-pub fn (c: mut Engine)->engine_handler_answer() EngineHandlerAnswer!BodyError {
-    return c->unported("zig:habits/net.zig:handlerAnswer")
+fn (c: Engine).engine_handler_answer() EngineHandlerAnswer!BodyError {
+    let out: ?String = try c.engine_open_stream()
+    if out != null {
+        return EngineHandlerAnswer{
+            lead: "test the error and cut the answer short on a line of its own: `${out}` sent its status at `open`, and `discard` ends it, so the client sees a short answer, as in:",
+            leave: "return (own ${out}).discard()",
+        }
+    }
+    return EngineHandlerAnswer{
+        lead: "test the error and answer the client on a line of its own, 400 where the request is at fault, `http::Response.empty(500)` where the server failed, as in:",
+        leave: "return http::Response.text(400, \"…\")",
+    }
 }
 
 // zig: habits/net.zig:openStream
-pub fn (c: mut Engine)->engine_open_stream() ?String!BodyError {
-    return c->unported("zig:habits/net.zig:openStream")
+fn (c: Engine).engine_open_stream() ?String!BodyError {
+    var i: usize = c.rows.locals.rows.len()
+    for i > 0 {
+        i -= 1
+        let l: EngineLocal = c.rows.locals.rows[i]
+        let flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
+        if (
+            !l.hidden
+            && !flow.gone
+            && flow.moved == null
+            && try c.engine_is_std_type(l.type, "http::Stream")
+        ) {
+            return c.engine_local_name(l)
+        }
+    }
+    return null
 }
 
 // zig: habits/net.zig:requestFor
@@ -395,18 +628,44 @@ pub fn (c: mut Engine)->engine_http_field_habit(
 }
 
 // zig: habits/net.zig:routesFix
-pub fn (c: mut Engine)->engine_routes_fix() String!BodyError {
-    return c->unported("zig:habits/net.zig:routesFix")
+fn (c: Engine).engine_routes_fix() String {
+    let m: ?u32 = c.input.modules.engine_modules_find("std::http")
+    if m == null {
+        panic("expected the http module")
+    }
+    let hint: String = c.engine_import_it(m)
+    return "make a table of routes, `var table = http::Routes<App>.new()`, add each with `table->add(http::Method.Get, \"/items/{id}\", get_item)`, its handler a declared function `fn get_item(req: http::Request, app: App, io: std::Io) http::Response!std::IoError`, and serve it with `http::serve(mut listener, table, app, http::Limits{ .. }, shutdown, http::report_faults_to_stderr, io)`${hint}"
 }
 
 // zig: habits/net.zig:httpHabit
-pub fn (c: mut Engine)->engine_http_habit(
-    _: u32,
-    _: String,
-    _: String,
-    _: EngineHttpHabitArg4Key,
+fn (c: mut Engine)->engine_http_habit(
+    at: u32,
+    what: String,
+    name: String,
+    args: EngineArgsAlone,
 ) !BodyError {
-    return c->unported("zig:habits/net.zig:httpHabit")
+    if (
+        engine_http_method_of(name) != null
+        || parser::is_one_of(
+            name,
+            ["fetch", "request", "NewRequest", "Do", "Client", "send", "Send"],
+        )
+    ) {
+        let request: String = try c->engine_request_for(name, args.texts, args.types)
+        c->engine_report(
+            at,
+            "unknown-function",
+            "there is no `${what}`: a request goes through a client, one value for the program that keeps its connections, and `client.send(request, io)` returns at the response's head",
+            "make the client once, `let client = http::Client.new(http::ClientConfig.standard())`, pass it where requests are sent, and write `var response = try client.send(${request}, io.within(5s))`; then test `response.status` and read `response.body->read_all(limit, io)`",
+        )
+        return
+    }
+    c->engine_report(
+        at,
+        "unknown-function",
+        "there is no `${what}`: a server is a table of routes, an `http::Routes<A>` whose handlers are declared functions that return their answer, which `http::serve` runs",
+        c.engine_routes_fix(),
+    )
 }
 
 // zig: habits/net.zig:cookieField
@@ -1434,11 +1693,6 @@ pub fn (c: mut Engine)->engine_net_method_habit(m: EngineHabitMethod) bool!BodyE
 struct EngineHandlerAnswer {
     lead: String,
     leave: String,
-}
-
-// anytype
-struct EngineHttpHabitArg4Key {
-    index: u32,
 }
 
 // zig: habits/net.zig:NetHabit
