@@ -113,6 +113,7 @@ struct EngineFactBuilder {
     expression_tails: Set<u32> = Set<u32>.new(),
     current: checked::OccId = checked::ROOT,
     tail: ?checked::TailId = null,
+    loop_base: ?checked::TailId = null,
 }
 
 // zig: facts.zig:seal
@@ -201,7 +202,13 @@ pub fn (c: mut Engine)->engine_seal(
     for id in c.rows.writable_items {
         b.intents->put(id, checked::Mode.WriteView)
     }
-    try c->engine_builder_finish_body(mut b, body)
+    let slot: usize = c.fact_builders.len()
+    c.fact_builders->push(own b)
+    let finished: !BodyError = c->engine_builder_finish_body(slot, body)
+    c.fact_builders->pop()
+    if finished.error != null {
+        return finished.error
+    }
 }
 
 // zig: facts.zig:dispatchSignature
@@ -334,27 +341,50 @@ pub fn (c: mut Engine)->engine_builder_deinit() !BodyError {
 }
 
 // zig: facts.zig:Builder.finishBody
-pub fn (c: mut Engine)->engine_builder_finish_body(
-    _: mut EngineFactBuilder,
-    _: checked::BodyId,
-) !BodyError {
-    return c->unported("zig:facts.zig:Builder.finishBody")
+fn (c: mut Engine)->engine_builder_finish_body(slot: usize, body: checked::BodyId) !BodyError {
+    let walk = EngineCheckedWalk.Facts{ index: slot }
+    // Capture operands belong to construction, not to the nested frame.
+    let anons: checked::Run<checked::Anon> = c.out.body(body).anons
+    for i in 0..<usize(anons.count) {
+        let captures: checked::Run<checked::AnonCapture> = c.out.anon_run(anons)[i].captures
+        try c->engine_checked_captures(walk, captures)
+    }
+    let stmts: checked::Run<checked::Stmt> = c.out.body(body).stmts
+    for i in stmts.start..<stmts.end() {
+        try c->engine_checked_stmt(walk, checked::StmtId.of(i))
+    }
+    try c->engine_builder_point(
+        slot,
+        checked::ROOT,
+        checked::PointRole.ScopeEnd,
+        0,
+        [],
+        null,
+        checked::Range{ .. },
+    )
+    c.fact_builders[slot]->engine_builder_close(mut c.out->fact_rows(), checked::ROOT)
+    if c.input.facts_census != null {
+        return c->unported("zig:facts.zig:Builder.verifyIndex")
+    }
+    c.fact_builders[slot].boundaries->sort_by(engine_builder_finish_body_boundary_less)
+    c.fact_builders[slot].temporary_homes->sort_by(engine_builder_finish_body_temporary_home_less)
+    return c->unported("zig:checked.zig:facts.store")
 }
 
 // zig: facts.zig:Builder.finishBody.Boundary.less
-pub fn (c: mut Engine)->engine_builder_finish_body_boundary_less(
-    _: checked::Boundary,
-    _: checked::Boundary,
-) bool!BodyError {
-    return c->unported("zig:facts.zig:Builder.finishBody.Boundary.less")
+fn engine_builder_finish_body_boundary_less(a: checked::Boundary, b: checked::Boundary) bool {
+    if a.site != b.site {
+        return a.site.index < b.site.index
+    }
+    return a.ordinal < b.ordinal
 }
 
 // zig: facts.zig:Builder.finishBody.TemporaryHome.less
-pub fn (c: mut Engine)->engine_builder_finish_body_temporary_home_less(
-    _: checked::TemporaryHome,
-    _: checked::TemporaryHome,
-) bool!BodyError {
-    return c->unported("zig:facts.zig:Builder.finishBody.TemporaryHome.less")
+fn engine_builder_finish_body_temporary_home_less(
+    a: checked::TemporaryHome,
+    b: checked::TemporaryHome,
+) bool {
+    return a.site < b.site
 }
 
 // zig: facts.zig:Builder.verifyIndex
@@ -447,7 +477,7 @@ fn (c: mut Engine)->engine_builder_acquire_duty(_: EngineOdutyKey) !BodyError {
 }
 
 // zig: facts.zig:Builder.expectAt
-pub fn (c: mut Engine)->engine_builder_expect_at(
+fn (c: mut Engine)->engine_builder_expect_at(
     site: checked::OccId,
     role: checked::PointRole,
     action: checked::Action,
@@ -779,8 +809,31 @@ pub fn (c: mut Engine)->engine_builder_call(_: usize, _: checked::Call) !BodyErr
 }
 
 // zig: facts.zig:Builder.block
-pub fn (c: mut Engine)->engine_builder_block(_: usize, _: checked::Run<checked::Stmt>) !BodyError {
-    return c->unported("zig:facts.zig:Builder.block")
+fn (c: mut Engine)->engine_builder_block(
+    slot: usize,
+    stmts: checked::Run<checked::Stmt>,
+) !BodyError {
+    let before: ?checked::TailId = c.fact_builders[slot].tail
+    let id: checked::OccId = c.fact_builders[slot]->engine_builder_open(
+        mut c.out,
+        checked::Role.Block,
+        null,
+    )
+    let walk = EngineCheckedWalk.Facts{ index: slot }
+    for i in stmts.start..<stmts.end() {
+        try c->engine_checked_stmt(walk, checked::StmtId.of(i))
+    }
+    try c->engine_builder_point(
+        slot,
+        id,
+        checked::PointRole.ScopeEnd,
+        0,
+        [],
+        before,
+        checked::Range{ .. },
+    )
+    c.fact_builders[slot].tail = before
+    c.fact_builders[slot]->engine_builder_close(mut c.out->fact_rows(), id)
 }
 
 // zig: facts.zig:Builder.joinInput
@@ -837,21 +890,105 @@ pub fn (c: mut Engine)->engine_builder_iterate_body(
 
 // zig: facts.zig:Builder.builtinPass
 pub fn (c: mut Engine)->engine_builder_builtin_pass(
-    _: usize,
-    _: checked::OccId,
-    _: checked::Run<checked::Stmt>,
-    _: [2]?u32,
+    slot: usize,
+    site: checked::OccId,
+    body: checked::Run<checked::Stmt>,
+    bindings: [2]?u32,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.builtinPass")
+    let caller: ?checked::TailId = c.fact_builders[slot].tail
+    c.fact_builders[slot].loop_base = caller
+    let scope: checked::OccId = c.fact_builders[slot]->engine_builder_open(
+        mut c.out,
+        checked::Role.Block,
+        null,
+    )
+    for binding in bindings {
+        if binding != null {
+            c.fact_builders[slot]->engine_builder_begin_storage(
+                mut c.out,
+                scope,
+                checked::PointRole.Install,
+                binding,
+                checked::Extent.IteratorPass,
+            )
+        }
+    }
+    let walk = EngineCheckedWalk.Facts{ index: slot }
+    for i in body.start..<body.end() {
+        try c->engine_checked_stmt(walk, checked::StmtId.of(i))
+    }
+    let empty = checked::Range{ .. }
+    try c->engine_builder_point(slot, scope, checked::PointRole.ScopeEnd, 0, [], caller, empty)
+    try c->engine_builder_point(slot, site, checked::PointRole.LoopBackedge, 0, [], caller, empty)
+    c.fact_builders[slot].tail = caller
+    c.fact_builders[slot]->engine_builder_close(mut c.out->fact_rows(), scope)
+    try c->engine_builder_point(slot, site, checked::PointRole.LoopExhausted, 0, [], caller, empty)
 }
 
 // zig: facts.zig:Builder.groupBody
 pub fn (c: mut Engine)->engine_builder_group_body(
-    _: usize,
-    _: checked::OccId,
-    _: checked::Group,
+    slot: usize,
+    id: checked::OccId,
+    group: checked::Group,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.groupBody")
+    let walk = EngineCheckedWalk.Facts{ index: slot }
+    try c->engine_checked_of_expr(walk, group.cap)
+    try c->engine_checked_of_expr(walk, group.limit)
+    let target = checked::Target.Binding{ binding: checked::BindingId{ index: group.local } }
+    let before: ?checked::TailId = c.fact_builders[slot].tail
+    let close = checked::Action{ target: target, kind: checked::ActionKind.Close, .. }
+    let end = checked::Action{ target: target, kind: checked::ActionKind.EndBorrow, .. }
+    try c->engine_builder_acquire_duty(
+        EngineOdutyKey{ target: target, resource: EngineDutyResource.Group, .. },
+    )
+    let wait = checked::Action{ target: target, kind: checked::ActionKind.Wait, .. }
+    c.fact_builders[slot]->engine_builder_keep_actions(
+        mut c.out,
+        [checked::Action{ target: target, kind: checked::ActionKind.Cancel, .. }, wait, close, end],
+    )
+    let opened: ?checked::TailId = c.fact_builders[slot].tail
+    let scope: checked::OccId = c.fact_builders[slot]->engine_builder_open(
+        mut c.out,
+        checked::Role.Block,
+        null,
+    )
+    for i in group.body.start..<group.body.end() {
+        try c->engine_checked_stmt(walk, checked::StmtId.of(i))
+    }
+    c.fact_builders[slot]->engine_builder_close(mut c.out->fact_rows(), scope)
+    // Record `after` on insertion, while the cleanup row is still private.
+    let after: checked::Range = c.fact_builders[slot].engine_builder_append_actions(
+        mut c.out,
+        [close, end],
+    )
+    let publish = checked::Action{ target: target, kind: checked::ActionKind.Publish, .. }
+    try c->engine_builder_expect_at(id, checked::PointRole.GroupSuccess, publish)
+    try c->engine_builder_expect_at(id, checked::PointRole.GroupSuccess, close)
+    try c->engine_builder_point(
+        slot,
+        id,
+        checked::PointRole.GroupSuccess,
+        0,
+        [wait, publish],
+        opened,
+        after,
+    )
+    if group.fail != null {
+        let take = checked::Action{ target: target, kind: checked::ActionKind.TakeError, .. }
+        try c->engine_builder_expect_at(id, checked::PointRole.GroupFailure, take)
+        try c->engine_builder_expect_at(id, checked::PointRole.GroupFailure, close)
+        try c->engine_builder_point(
+            slot,
+            id,
+            checked::PointRole.GroupFailure,
+            0,
+            [wait, take],
+            opened,
+            after,
+        )
+    }
+    c.fact_builders[slot].tail = before
+    try c->engine_checked_of_expr(walk, group.fail)
 }
 
 // zig: facts.zig:Builder.matchBody
@@ -986,7 +1123,7 @@ fn (b: EngineFactBuilder).engine_builder_drops(id: u32) bool {
 }
 
 // zig: facts.zig:Builder.point
-pub fn (c: mut Engine)->engine_builder_point(
+fn (c: mut Engine)->engine_builder_point(
     slot: usize,
     site: checked::OccId,
     role: checked::PointRole,
