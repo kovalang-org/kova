@@ -74,12 +74,12 @@ pub fn parse_skipping(
     entry: own Entry,
     diags: mut diag::DiagnosticList,
     std_source: bool,
-    io: std::Io,
+    _: std::Io,
 ) ast::File!Error {
     var p = Parser.new(mut src, own tokens, mut diags)
     p.std_source = std_source
     p.skips = own entry.skips
-    let parsed: ast::File!Error = p->parse_file(io)
+    let parsed: ast::File!Error = p->parse_file()
     p->restore(mut src, mut diags)
     if parsed.error != null {
         return parsed.error
@@ -105,7 +105,7 @@ pub fn pending_body(
     start: u32,
     end: u32,
     diags: mut diag::DiagnosticList,
-    io: std::Io,
+    _: std::Io,
 ) ast::Block {
     let cached: ?ast::Block = arena.pending.get(pending).read
     if cached != null {
@@ -129,17 +129,9 @@ pub fn pending_body(
     }
     let read: ast::Block!Error
     match kind {
-        ast::PendingKind.TestBlock => {
-            read = p->parse_block(kw, "test", "`{` after the test's name", io)
-        }
+        ast::PendingKind.TestBlock => read = p->parse_block(kw, "test", "`{` after the test's name")
         ast::PendingKind.Iterator => {
-            read = p->parse_fn_block(
-                kw,
-                "iterator",
-                "`{` after the iterator's signature",
-                false,
-                io,
-            )
+            read = p->parse_fn_block(kw, "iterator", "`{` after the iterator's signature", false)
         }
         _ => {
             read = p->parse_fn_block(
@@ -147,7 +139,6 @@ pub fn pending_body(
                 "function",
                 "`{` after the function's signature",
                 kind == ast::PendingKind.Place,
-                io,
             )
         }
     }
@@ -233,7 +224,7 @@ pub fn (w: mut ParseWorkspace)->parse(
     std_source: bool,
     declared: Habits,
     collect_identifiers: bool,
-    io: std::Io,
+    _: std::Io,
 ) ast::File!Error {
     var p = Parser.new(mut src, mem::replace(mut tokens, List<Token>.new()), mut diags)
     mem::swap(mut p.arena, mut w.arena)
@@ -242,7 +233,7 @@ pub fn (w: mut ParseWorkspace)->parse(
     p.std_source = std_source
     p.declared = declared
     p.collect_identifiers = collect_identifiers
-    let file: ast::File!Error = p->parse_file(io)
+    let file: ast::File!Error = p->parse_file()
     p->restore(mut src, mut diags)
     mem::swap(mut p.tokens, mut tokens)
     mem::swap(mut p.expr_items, mut w.operands)
@@ -267,7 +258,6 @@ pub fn parse_local_alone(
     src: mut diag::Source,
     tokens: own List<Token>,
     diags: mut diag::DiagnosticList,
-    io: std::Io,
 ) ?ast::Local {
     if tokens.len() == 0 || (tokens[0].tag != Tag.KwLet && tokens[0].tag != Tag.KwVar) {
         return null
@@ -280,7 +270,7 @@ pub fn parse_local_alone(
     let before: usize = diags.items.len()
     var p = Parser.new(mut src, own tokens, mut diags)
     mem::swap(mut p.arena, mut arena)
-    let local: ast::Local!Error = p->parse_local(io)
+    let local: ast::Local!Error = p->parse_local()
     mem::swap(mut p.arena, mut arena)
     p->restore(mut src, mut diags)
     if local.error != null || diags.items.len() > before {
@@ -747,23 +737,27 @@ pub fn (p: mut Parser)->too_deep_operand() ast::ExprRef {
 }
 
 fn (p: Parser).stack_boundary() bool {
-    // Joined I/O tasks give recursive descent another 8 MiB stack without a stack query.
+    // Resume on a joined host stack before descent exhausts the current one.
     return p.depth % 32 == 0
 }
 
 // Reads a statement inside another's line, at one more level of nesting.
-pub fn (p: mut Parser)->inner_stmt(io: std::Io) ast::Stmt!Error {
+pub fn (p: mut Parser)->inner_stmt() ast::Stmt!Error {
     if p.depth == MAX_DEPTH {
         return ast::Stmt.Expr{ value: p->too_deep_operand() }
     }
     p.depth += 1
     let stmt: ast::Stmt!Error
     if p.stack_boundary() {
-        taskgroup (io) {
-            stmt = spawn p->parse_stmt_body(io)
+        var answer = ParseAnswer{ .. }
+        p->resume_parse(ParseTurn.Statement, mut answer)
+        if answer.stmt == null {
+            stmt = Error.Syntax
+        } else {
+            stmt = own answer.stmt
         }
     } else {
-        stmt = p->parse_stmt_body(io)
+        stmt = p->parse_stmt_body()
     }
     p.depth -= 1
     if stmt.error != null {
@@ -1064,7 +1058,7 @@ fn (p: mut Parser)->file_without_decls() ast::File {
     }
 }
 
-fn (p: mut Parser)->parse_file(io: std::Io) ast::File!Error {
+fn (p: mut Parser)->parse_file() ast::File!Error {
     if p.tokens.len() >= 2 {
         let last: lexer::Token = p.tokens[p.tokens.len() - 2]
         if last.tag == Tag.UnterminatedFencedString {
@@ -1161,7 +1155,7 @@ fn (p: mut Parser)->parse_file(io: std::Io) ast::File!Error {
         }
         if p.is_keyword(t, "interface") {
             seen_decl = true
-            let decl: ast::Decl!Error = p->parse_interface(io)
+            let decl: ast::Decl!Error = p->parse_interface()
             if decl.error != null {
                 p->erred_decl(decl_at, reported)
                 p->skip_statement()
@@ -1185,7 +1179,7 @@ fn (p: mut Parser)->parse_file(io: std::Io) ast::File!Error {
         }
         if p.is_word(t, "type") {
             seen_decl = true
-            let decl: ast::Decl!Error = p->parse_alias(io)
+            let decl: ast::Decl!Error = p->parse_alias()
             if decl.error != null {
                 p->erred_decl(decl_at, reported)
                 p->skip_statement()
@@ -1199,7 +1193,7 @@ fn (p: mut Parser)->parse_file(io: std::Io) ast::File!Error {
         }
         if t.tag == Tag.KwLet || t.tag == Tag.KwVar || p.is_keyword(t, "const") {
             seen_decl = true
-            let parsed: ast::Decl!Error = p->parse_const(io)
+            let parsed: ast::Decl!Error = p->parse_const()
             if parsed.error != null {
                 p->erred_decl(decl_at, reported)
                 p->skip_statement()
@@ -1215,7 +1209,7 @@ fn (p: mut Parser)->parse_file(io: std::Io) ast::File!Error {
         }
         if p.is_keyword(t, "iterator") {
             seen_decl = true
-            let decl: ast::Decl!Error = p->parse_iterator(io)
+            let decl: ast::Decl!Error = p->parse_iterator()
             if decl.error != null {
                 p->erred_decl(decl_at, reported)
                 p->skip_statement()
@@ -1274,10 +1268,10 @@ fn (p: mut Parser)->parse_file(io: std::Io) ast::File!Error {
                 p.exporting = exported != null
                 let decl: ast::Decl!Error
                 match tag {
-                    Tag.KwTest => decl = p->parse_test(io)
-                    Tag.KwFn => decl = p->parse_fn(io)
-                    Tag.KwStruct => decl = p->parse_struct(io)
-                    _ => decl = p->parse_enum(io)
+                    Tag.KwTest => decl = p->parse_test()
+                    Tag.KwFn => decl = p->parse_fn()
+                    Tag.KwStruct => decl = p->parse_struct()
+                    _ => decl = p->parse_enum()
                 }
                 if decl.error != null {
                     p->erred_decl(decl_at, reported)

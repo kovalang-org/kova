@@ -1,22 +1,25 @@
 //! Parse unary operators and their operands.
 
-import std
 import std::math
 import kova_selfhost::ast
 import kova_selfhost::lexer
 
-pub fn (p: mut Parser)->parse_unary(io: std::Io) ast::ExprRef!Error {
+pub fn (p: mut Parser)->parse_unary() ast::ExprRef!Error {
     if p.depth == MAX_DEPTH {
         return p->too_deep_operand()
     }
     p.depth += 1
     let operand: ast::ExprRef!Error
     if p.stack_boundary() {
-        taskgroup (io) {
-            operand = spawn p->unary_operand(io)
+        var answer = ParseAnswer{ .. }
+        p->resume_parse(ParseTurn.Operand, mut answer)
+        if answer.expr == null {
+            operand = Error.Syntax
+        } else {
+            operand = answer.expr
         }
     } else {
-        operand = p->unary_operand(io)
+        operand = p->unary_operand()
     }
     p.depth -= 1
     if operand.error != null {
@@ -25,13 +28,13 @@ pub fn (p: mut Parser)->parse_unary(io: std::Io) ast::ExprRef!Error {
     return operand
 }
 
-fn (p: mut Parser)->unary_operand(io: std::Io) ast::ExprRef!Error {
+pub fn (p: mut Parser)->unary_operand() ast::ExprRef!Error {
     let t: Token = p->peek()
     let next: Token = p->peek_next()
     if t.tag == Tag.Less && next.tag == Tag.Minus && next.start == t.end {
         p->advance()
         p->advance()
-        let from: ast::ExprRef = try p->parse_unary(io)
+        let from: ast::ExprRef = try p->parse_unary()
         let fix: String = "write `${p.source(from)}.receive(io)`, where `${p.source(from)}` is a `std::Receiver`, as the `receiver` of a `std::Channel`"
         p->report(
             t.start,
@@ -43,49 +46,49 @@ fn (p: mut Parser)->unary_operand(io: std::Io) ast::ExprRef!Error {
     }
     if t.tag == Tag.PlusPlus || t.tag == Tag.MinusMinus {
         p->advance()
-        let operand: ast::ExprRef = try p->parse_unary(io)
+        let operand: ast::ExprRef = try p->parse_unary()
         p->no_increment(t, operand)
         return p->new_expr(t.start, p.arena.expr(operand).end, ast::ExprKind.Bad)
     }
     if t.tag == Tag.Minus {
         p->advance()
-        let operand: ast::ExprRef = try p->parse_unary(io)
+        let operand: ast::ExprRef = try p->parse_unary()
         // Keep negation's temporaries off the recursive operand frame in development builds.
         return p->finish_negation(t, operand)
     }
     if p.is_word(t, "await") && (next.tag == Tag.Ident || next.tag == Tag.KwTry) {
         p->advance()
-        let operand: ast::ExprRef = try p->parse_unary(io)
+        let operand: ast::ExprRef = try p->parse_unary()
         p->no_await(t.start, operand, [t.start, p.arena.expr(operand).start])
         return operand
     }
     if p.is_word(t, "async") && next.tag == Tag.KwFn {
         p->async_prefix()
-        return try p->parse_unary(io)
+        return try p->parse_unary()
     }
     if (
         p.is_word(t, "async")
         && !p.in_header
         && (next.tag == Tag.Lbrace || (p.is_word(next, "move") && p.peek_at(2).tag == Tag.Lbrace))
     ) {
-        return try p->async_block(io)
+        return try p->async_block()
     }
     if p.is_keyword(t, "spawn") {
-        return try p->parse_spawn(io)
+        return try p->parse_spawn()
     }
     if p.is_keyword(t, "own") {
         p->advance()
-        let operand: ast::ExprRef = try p->parse_unary(io)
+        let operand: ast::ExprRef = try p->parse_unary()
         return p->new_expr(t.start, p.arena.expr(operand).end, ast::ExprKind.Give{ value: operand })
     }
     if t.tag == Tag.KwTry {
         p->advance()
-        let operand: ast::ExprRef = try p->parse_unary(io)
+        let operand: ast::ExprRef = try p->parse_unary()
         return p->new_expr(t.start, p.arena.expr(operand).end, ast::ExprKind.Try{ value: operand })
     }
     if t.tag == Tag.Ellipsis {
         p->advance()
-        let operand: ast::ExprRef = try p->parse_unary(io)
+        let operand: ast::ExprRef = try p->parse_unary()
         return p->new_expr(
             t.start,
             p.arena.expr(operand).end,
@@ -99,7 +102,7 @@ fn (p: mut Parser)->unary_operand(io: std::Io) ast::ExprRef!Error {
         if with_mut {
             p->advance()
         }
-        let operand: ast::ExprRef = try p->parse_unary(io)
+        let operand: ast::ExprRef = try p->parse_unary()
         let x: String = p.source(operand)
         let word: String
         if with_mut {
@@ -118,7 +121,7 @@ fn (p: mut Parser)->unary_operand(io: std::Io) ast::ExprRef!Error {
     }
     if t.tag == Tag.Star || t.tag == Tag.StarStar {
         p->advance()
-        let operand: ast::ExprRef = try p->parse_unary(io)
+        let operand: ast::ExprRef = try p->parse_unary()
         let end: u32 = p.arena.expr(operand).end
         var once: ast::ExprRef = operand
         if t.tag == Tag.StarStar {
@@ -151,7 +154,7 @@ fn (p: mut Parser)->unary_operand(io: std::Io) ast::ExprRef!Error {
     }
     if t.tag == Tag.Bang || word_not || t.tag == Tag.Tilde {
         p->advance()
-        let operand: ast::ExprRef = try p->parse_unary(io)
+        let operand: ast::ExprRef = try p->parse_unary()
         let op: ast::UnaryOp
         if t.tag == Tag.Tilde {
             op = ast::UnaryOp.BitNot
@@ -164,10 +167,10 @@ fn (p: mut Parser)->unary_operand(io: std::Io) ast::ExprRef!Error {
             ast::ExprKind.Unary{ op: op, op_start: t.start, operand: operand },
         )
     }
-    let primary: ast::ExprRef = try p->parse_primary(io)
+    let primary: ast::ExprRef = try p->parse_primary()
     var e: ast::ExprRef = primary
     if !is_choice(primary, p.arena) {
-        e = try p->parse_postfix(primary, io)
+        e = try p->parse_postfix(primary)
     }
     let suffix: Token = p->peek()
     if suffix.tag == Tag.PlusPlus || suffix.tag == Tag.MinusMinus {
@@ -176,7 +179,7 @@ fn (p: mut Parser)->unary_operand(io: std::Io) ast::ExprRef!Error {
         return p->new_expr(p.arena.expr(e).start, suffix.end, ast::ExprKind.Bad)
     }
     if suffix.tag == Tag.StarStar {
-        return try p->no_power(e, io)
+        return try p->no_power(e)
     }
     return e
 }
@@ -247,13 +250,13 @@ fn (p: mut Parser)->finish_negation(t: Token, operand: ast::ExprRef) ast::ExprRe
     )
 }
 
-fn (p: mut Parser)->no_power(base: ast::ExprRef, io: std::Io) ast::ExprRef!Error {
+fn (p: mut Parser)->no_power(base: ast::ExprRef) ast::ExprRef!Error {
     let op: Token = p->advance()
     let next: Token = p->peek()
     let start: u32 = p.arena.expr(base).start
     if next.tag == Tag.Equal && next.start == op.end {
         p->advance()
-        let exponent: ast::ExprRef = try p->parse_expr(io)
+        let exponent: ast::ExprRef = try p->parse_expr()
         let end: u32 = p.arena.expr(exponent).end
         let x: String = p.source(base)
         let kind: ast::ExprKind = p.arena.expr(exponent).kind
@@ -272,7 +275,7 @@ fn (p: mut Parser)->no_power(base: ast::ExprRef, io: std::Io) ast::ExprRef!Error
         }
         return p->new_expr(start, end, ast::ExprKind.Bad)
     }
-    let exponent: ast::ExprRef = try p->parse_unary(io)
+    let exponent: ast::ExprRef = try p->parse_unary()
     p->report(
         op.start,
         "power",
@@ -295,13 +298,13 @@ pub fn (p: Parser).after_dot_is_field(t: Token) bool {
     return t.tag == Tag.Dot && p.tokens[p.pos + 1].tag != Tag.Lparen
 }
 
-fn (p: mut Parser)->async_block(io: std::Io) ast::ExprRef!Error {
+fn (p: mut Parser)->async_block() ast::ExprRef!Error {
     let kw: Token = p->advance()
     let next: Token = p->peek()
     if p.is_word(next, "move") {
         p->advance()
     }
-    let block: ast::Block = try p->parse_block(kw, "`async` block", "`{`", io)
+    let block: ast::Block = try p->parse_block(kw, "`async` block", "`{`")
     let end: u32 = p.last_end()
     let message: String = "there is no `async` block: code is written in plain blocking style, and runs where it is written"
     let stmts: []ast::Stmt = p.arena.stmts(block.stmts)

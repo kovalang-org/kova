@@ -1,5 +1,4 @@
 //! Parse blocks, bindings, assignments and control flow other than loops.
-import std
 import std::mem
 import kova_selfhost::ast
 import kova_selfhost::diag
@@ -11,11 +10,10 @@ pub fn (p: mut Parser)->parse_fn_block(
     what: String,
     open_what: String,
     returns_place: bool,
-    io: std::Io,
 ) ast::Block!Error {
     let outer: bool = p.returns_place
     p.returns_place = returns_place
-    let block: ast::Block!Error = p->parse_block(kw, what, open_what, io)
+    let block: ast::Block!Error = p->parse_block(kw, what, open_what)
     p.returns_place = outer
     if block.error != null {
         return block.error
@@ -30,14 +28,9 @@ struct Separator {
 }
 
 // Reads a braced block; newlines end statements even inside an enclosing expression.
-pub fn (p: mut Parser)->parse_block(
-    kw: Token,
-    what: String,
-    open_what: String,
-    io: std::Io,
-) ast::Block!Error {
+pub fn (p: mut Parser)->parse_block(kw: Token, what: String, open_what: String) ast::Block!Error {
     var body = List<ast::Stmt>.new()
-    var block: ast::Block = try p->read_block(kw, what, open_what, mut body, io)
+    var block: ast::Block = try p->read_block(kw, what, open_what, mut body)
     block.stmts = p.arena->add_stmts(own body)
     return block
 }
@@ -47,7 +40,6 @@ fn (p: mut Parser)->read_block(
     what: String,
     open_what: String,
     body: mut List<ast::Stmt>,
-    io: std::Io,
 ) ast::Block!Error {
     let open: lexer::Token = try p->expect_brace(open_what)
     if p.depth == MAX_DEPTH {
@@ -63,11 +55,13 @@ fn (p: mut Parser)->read_block(
     p.in_header = false
     let end: u32
     if p.stack_boundary() {
-        taskgroup (io) {
-            end = spawn p->block_statements(kw, what, open_pos, mut body, io)
-        }
+        var answer = ParseAnswer{ .. }
+        mem::swap(mut answer.body, mut body)
+        p->resume_parse(ParseTurn.Block{ kw: kw, what: what, open_pos: open_pos }, mut answer)
+        mem::swap(mut answer.body, mut body)
+        end = answer.end
     } else {
-        end = p->block_statements(kw, what, open_pos, mut body, io)
+        end = p->block_statements(kw, what, open_pos, mut body)
     }
     p.refused->keep_first(refused)
     p.in_header = in_header
@@ -81,12 +75,11 @@ fn (p: mut Parser)->read_block(
     }
 }
 
-fn (p: mut Parser)->block_statements(
+pub fn (p: mut Parser)->block_statements(
     kw: Token,
     what: String,
     open_pos: usize,
     body: mut List<ast::Stmt>,
-    io: std::Io,
 ) u32 {
     var separators = List<Separator>.new()
     var split_at: ?u32 = null
@@ -114,11 +107,11 @@ fn (p: mut Parser)->block_statements(
         p.deep_reported = false
         let stmt: ast::Stmt!Error
         if t.tag == Tag.KwIf && p.go_if_at(p.pos) {
-            stmt = p->go_if(mut body, io)
+            stmt = p->go_if(mut body)
         } else if p.is_word(t, "switch") && p.go_short_at(p.pos + 1) {
-            stmt = p->go_switch(mut body, io)
+            stmt = p->go_switch(mut body)
         } else {
-            stmt = p->parse_stmt_body(io)
+            stmt = p->parse_stmt_body()
         }
         if stmt.error != null {
             p->skip_statement()
@@ -203,18 +196,9 @@ pub fn (p: mut Parser)->parse_body(
     open_what: String,
     head_start: u32,
     body_of: String,
-    io: std::Io,
 ) ast::Block!Error {
     var stmts = List<ast::Stmt>.new()
-    var block: ast::Block = try p->read_body(
-        kw,
-        what,
-        open_what,
-        head_start,
-        body_of,
-        mut stmts,
-        io,
-    )
+    var block: ast::Block = try p->read_body(kw, what, open_what, head_start, body_of, mut stmts)
     block.stmts = p.arena->add_stmts(own stmts)
     return block
 }
@@ -226,10 +210,9 @@ fn (p: mut Parser)->read_body(
     head_start: u32,
     body_of: String,
     stmts: mut List<ast::Stmt>,
-    io: std::Io,
 ) ast::Block!Error {
     if !p.braceless_ahead() {
-        return try p->read_block(kw, what, open_what, mut stmts, io)
+        return try p->read_block(kw, what, open_what, mut stmts)
     }
     let head_end: u32 = p.last_end()
     let at: lexer::Token = p.tokens[p.pos]
@@ -243,7 +226,7 @@ fn (p: mut Parser)->read_body(
     p.paren_depth = 0
     p.in_header = false
     let diags_len: usize = p.diags.items.len()
-    let stmt: ast::Stmt!Error = p->parse_stmt_body(io)
+    let stmt: ast::Stmt!Error = p->parse_stmt_body()
     let tag: lexer::Tag = p.tokens[p.pos].tag
     let valid: bool = (
         tag == Tag.Newline || tag == Tag.Eof || tag == Tag.Rbrace || tag == Tag.Semicolon
@@ -334,26 +317,22 @@ fn (p: mut Parser)->expect_brace(open_what: String) Token!Error {
 }
 
 // Reads `match` even in value position so a caller can diagnose that use.
-pub fn (p: mut Parser)->parse_match(io: std::Io) ast::ExprRef!Error {
+pub fn (p: mut Parser)->parse_match() ast::ExprRef!Error {
     var unused = List<ast::Stmt>.new()
-    return try p->match_in(mut unused, false, io)
+    return try p->match_in(mut unused, false)
 }
 
-fn (p: mut Parser)->go_switch(body: mut List<ast::Stmt>, io: std::Io) ast::Stmt!Error {
-    let e: ast::ExprRef = try p->match_in(mut body, true, io)
-    return ast::Stmt.Expr{ value: try p->no_else(e, GuardAt.Statement, io) }
+fn (p: mut Parser)->go_switch(body: mut List<ast::Stmt>) ast::Stmt!Error {
+    let e: ast::ExprRef = try p->match_in(mut body, true)
+    return ast::Stmt.Expr{ value: try p->no_else(e, GuardAt.Statement) }
 }
 
-fn (p: mut Parser)->match_in(
-    inits: mut List<ast::Stmt>,
-    go_header: bool,
-    io: std::Io,
-) ast::ExprRef!Error {
+fn (p: mut Parser)->match_in(inits: mut List<ast::Stmt>, go_header: bool) ast::ExprRef!Error {
     let paren_depth: u32 = p.paren_depth
     let in_header: bool = p.in_header
     p.paren_depth = 0
     p.in_header = true
-    let e: ast::ExprRef!Error = p->match_subject_and_arms(mut inits, go_header, io)
+    let e: ast::ExprRef!Error = p->match_subject_and_arms(mut inits, go_header)
     p.in_header = in_header
     p.paren_depth = paren_depth
     if e.error != null {
@@ -365,14 +344,12 @@ fn (p: mut Parser)->match_in(
 fn (p: mut Parser)->match_subject_and_arms(
     inits: mut List<ast::Stmt>,
     go_header: bool,
-    io: std::Io,
 ) ast::ExprRef!Error {
     let kw: Token = p->advance()
     var go: ?ast::Ref<ast::Local> = null
     if go_header {
         let local: ast::Local = try p->parse_go_short(
             ast::GoHeader{ at: kw.start, after: 0, first: true, match_: true },
-            io,
         )
         inits->push(ast::Stmt.Local{ value: local })
         go = p.arena.locals->add(local)
@@ -394,7 +371,7 @@ fn (p: mut Parser)->match_subject_and_arms(
     if old_mut {
         p->advance()
     }
-    let value: ast::ExprRef = try p->parse_value(io)
+    let value: ast::ExprRef = try p->parse_value()
     let subject: ast::ExprRef
     if old_mut {
         subject = p->new_expr(
@@ -442,13 +419,13 @@ fn (p: mut Parser)->match_subject_and_arms(
         }
         let first_diag: usize = p.diags.items.len()
         var skipped_head = false
-        let head: ArmHead!Error = p->parse_arm_head(mut skipped_head, io)
+        let head: ArmHead!Error = p->parse_arm_head(mut skipped_head)
         if head.error != null {
             if inline_body != null {
                 var previous: InlineArm = own inline_body
                 if (
                     before != null
-                    && try previous->recover(mut p, before, own before_chain, first_diag, io)
+                    && try previous->recover(mut p, before, own before_chain, first_diag)
                 ) {
                     inline_body = own previous
                     continue
@@ -471,7 +448,7 @@ fn (p: mut Parser)->match_subject_and_arms(
         let first: Token = p->peek()
         let body: ast::Block
         if first.tag == Tag.Lbrace {
-            body = try p->parse_arm_block(first, io)
+            body = try p->parse_arm_block(first)
             p->arm_comma()
         } else {
             var inline_ = InlineArm{ arrow: head.arrow, .. }
@@ -479,7 +456,7 @@ fn (p: mut Parser)->match_subject_and_arms(
                 p->arm_comma()
             }
             if !ends_statement(first.tag) {
-                let read: !Error = inline_->read(mut p, io)
+                let read: !Error = inline_->read(mut p)
                 if read.error != null {
                     skipped = true
                     p->skip_statement()
@@ -524,7 +501,7 @@ struct ArmHead {
     arrow: Token,
 }
 
-fn (p: mut Parser)->parse_arm_head(skipped: mut bool, io: std::Io) ArmHead!Error {
+fn (p: mut Parser)->parse_arm_head(skipped: mut bool) ArmHead!Error {
     let first: Token = p->peek()
     let case: ?Token
     if (
@@ -536,7 +513,7 @@ fn (p: mut Parser)->parse_arm_head(skipped: mut bool, io: std::Io) ArmHead!Error
         case = null
     }
     var patterns = List<ast::Pattern>.new()
-    patterns->push(try p->parse_pattern(mut skipped, io))
+    patterns->push(try p->parse_pattern(mut skipped))
     for p->peek().tag == Tag.Comma || p->peek().tag == Tag.Pipe {
         let separator: Token = p->advance()
         if separator.tag == Tag.Pipe {
@@ -548,12 +525,12 @@ fn (p: mut Parser)->parse_arm_head(skipped: mut bool, io: std::Io) ArmHead!Error
             )
         }
         p->skip_newlines()
-        patterns->push(try p->parse_pattern(mut skipped, io))
+        patterns->push(try p->parse_pattern(mut skipped))
     }
     let guard: ?ast::ExprRef
     if p->peek().tag == Tag.KwIf {
         let kw: Token = p->advance()
-        guard = try p->parse_expr(io)
+        guard = try p->parse_expr()
         p->report(
             kw.start,
             "arm-guard",
@@ -590,16 +567,16 @@ fn (p: mut Parser)->parse_arm_head(skipped: mut bool, io: std::Io) ArmHead!Error
     return ArmHead{ patterns: own patterns, guard: guard, arrow: arrow }
 }
 
-fn (p: mut Parser)->parse_arm_block(open: Token, io: std::Io) ast::Block!Error {
+fn (p: mut Parser)->parse_arm_block(open: Token) ast::Block!Error {
     let k: usize = p.token_after(p.pos)
     let word: lexer::Token = p.tokens[k]
     if !p.is_word(word, "pass") {
-        return try p->parse_block(open, "arm", "`{`", io)
+        return try p->parse_block(open, "arm", "`{`")
     }
     let after: usize = p.token_after(k)
     let close: lexer::Token = p.tokens[after]
     if close.tag != Tag.Rbrace {
-        return try p->parse_block(open, "arm", "`{`", io)
+        return try p->parse_block(open, "arm", "`{`")
     }
     let span: [2]u32
     if p.src.text[usize(open.end)..<usize(close.start)].contains("//") {
@@ -643,13 +620,13 @@ struct InlineArm {
     pass: bool = false,
 }
 
-fn (body: mut InlineArm)->read(p: mut Parser, io: std::Io) !Error {
+fn (body: mut InlineArm)->read(p: mut Parser) !Error {
     let first: Token = p->peek()
     if body.first == null && p.is_word(first, "pass") && ends_statement(p->peek_next().tag) {
         p->advance()
         body.pass = true
     } else {
-        body.stmts->push(try p->parse_stmt_body(io))
+        body.stmts->push(try p->parse_stmt_body())
     }
     body.last_end = p.last_end()
     if body.first == null {
@@ -782,7 +759,6 @@ fn (body: mut InlineArm)->recover(
     before: ArmState,
     before_chain: own ?Chain,
     first_diag: usize,
-    io: std::Io,
 ) bool!Error {
     if body.pass {
         return false
@@ -803,7 +779,7 @@ fn (body: mut InlineArm)->recover(
         last_end: body.last_end,
         ..
     }
-    if !trial->read_trial(mut p, io) {
+    if !trial->read_trial(mut p) {
         p.diags.items->keep_first(after_head)
         let after: ArmFound = p.arm_found()
         p->discard_arm_found(failed.found, after)
@@ -833,8 +809,8 @@ fn (body: mut InlineArm)->recover(
     return true
 }
 
-fn (trial: mut InlineArm)->read_trial(p: mut Parser, io: std::Io) bool {
-    let read: !Error = trial->read(mut p, io)
+fn (trial: mut InlineArm)->read_trial(p: mut Parser) bool {
+    let read: !Error = trial->read(mut p)
     if read.error != null {
         return false
     }
@@ -962,10 +938,10 @@ fn (body: own InlineArm).finish(p: mut Parser, block: mut ast::Block) {
 }
 
 // Reads a value or range pattern, keeping incomplete bounds for checker recovery.
-pub fn (p: mut Parser)->parse_pattern(skipped: mut bool, io: std::Io) ast::Pattern!Error {
+pub fn (p: mut Parser)->parse_pattern(skipped: mut bool) ast::Pattern!Error {
     let in_pattern: bool = p.in_pattern
     p.in_pattern = true
-    let pattern: ast::Pattern!Error = p->pattern_value(mut skipped, io)
+    let pattern: ast::Pattern!Error = p->pattern_value(mut skipped)
     p.in_pattern = in_pattern
     if pattern.error != null {
         return pattern.error
@@ -973,11 +949,11 @@ pub fn (p: mut Parser)->parse_pattern(skipped: mut bool, io: std::Io) ast::Patte
     return pattern
 }
 
-fn (p: mut Parser)->pattern_value(skipped: mut bool, io: std::Io) ast::Pattern!Error {
+fn (p: mut Parser)->pattern_value(skipped: mut bool) ast::Pattern!Error {
     let first: Token = p->peek()
     if is_range(first.tag) {
         p->advance()
-        let end: ast::ExprRef = try p->parse_default(io)
+        let end: ast::ExprRef = try p->parse_default()
         return ast::Pattern{
             start: first.start,
             end: p.arena.expr(end).end,
@@ -991,7 +967,7 @@ fn (p: mut Parser)->pattern_value(skipped: mut bool, io: std::Io) ast::Pattern!E
             },
         }
     }
-    let start: ast::ExprRef = try p->parse_default(io)
+    let start: ast::ExprRef = try p->parse_default()
     let at: u32 = p.arena.expr(start).start
     let op: Token = p->peek()
     if !is_range(op.tag) {
@@ -1027,7 +1003,7 @@ fn (p: mut Parser)->pattern_value(skipped: mut bool, io: std::Io) ast::Pattern!E
             },
         }
     }
-    let end: ast::ExprRef = try p->parse_default(io)
+    let end: ast::ExprRef = try p->parse_default()
     if op.tag == Tag.DotDot {
         p->bare_range(op, start, end)
         skipped.* = true
@@ -1047,7 +1023,7 @@ fn (p: mut Parser)->pattern_value(skipped: mut bool, io: std::Io) ast::Pattern!E
 }
 
 // Reads `if`, its `else if` branches and an optional `else`, with newline rules for headers.
-pub fn (p: mut Parser)->parse_if(io: std::Io) ast::ExprRef!Error {
+pub fn (p: mut Parser)->parse_if() ast::ExprRef!Error {
     let paren_depth: u32 = p.paren_depth
     let in_header: bool = p.in_header
     p.paren_depth = 0
@@ -1055,10 +1031,10 @@ pub fn (p: mut Parser)->parse_if(io: std::Io) ast::ExprRef!Error {
     let kw: Token = p->advance()
     let result: ast::ExprRef!Error
     if p->peek().tag == Tag.KwLet {
-        result = p->parse_if_let(kw, io)
+        result = p->parse_if_let(kw)
     } else {
         var unused = List<ast::Stmt>.new()
-        result = p->if_branches(kw, mut unused, false, null, io)
+        result = p->if_branches(kw, mut unused, false, null)
     }
     p.in_header = in_header
     p.paren_depth = paren_depth
@@ -1068,12 +1044,12 @@ pub fn (p: mut Parser)->parse_if(io: std::Io) ast::ExprRef!Error {
     return result
 }
 
-fn (p: mut Parser)->go_if(body: mut List<ast::Stmt>, io: std::Io) ast::Stmt!Error {
+fn (p: mut Parser)->go_if(body: mut List<ast::Stmt>) ast::Stmt!Error {
     let paren_depth: u32 = p.paren_depth
     let in_header: bool = p.in_header
     p.paren_depth = 0
     p.in_header = true
-    let stmt: ast::Stmt!Error = p->go_if_header_and_branches(mut body, io)
+    let stmt: ast::Stmt!Error = p->go_if_header_and_branches(mut body)
     p.in_header = in_header
     p.paren_depth = paren_depth
     if stmt.error != null {
@@ -1082,16 +1058,12 @@ fn (p: mut Parser)->go_if(body: mut List<ast::Stmt>, io: std::Io) ast::Stmt!Erro
     return stmt
 }
 
-fn (p: mut Parser)->go_if_header_and_branches(
-    body: mut List<ast::Stmt>,
-    io: std::Io,
-) ast::Stmt!Error {
+fn (p: mut Parser)->go_if_header_and_branches(body: mut List<ast::Stmt>) ast::Stmt!Error {
     let kw: Token = p->advance()
     let first: ?ast::Ref<ast::Local>
     if p.go_short_ahead() {
         let local: ast::Local = try p->parse_go_short(
             ast::GoHeader{ at: kw.start, after: 0, first: true, .. },
-            io,
         )
         let go: ?ast::Ref<ast::Go> = local.go
         if go != null && p.arena.go.get(go).check != null {
@@ -1102,8 +1074,8 @@ fn (p: mut Parser)->go_if_header_and_branches(
     } else {
         first = null
     }
-    let e: ast::ExprRef = try p->if_branches(kw, mut body, true, first, io)
-    return ast::Stmt.Expr{ value: try p->no_else(e, GuardAt.Statement, io) }
+    let e: ast::ExprRef = try p->if_branches(kw, mut body, true, first)
+    return ast::Stmt.Expr{ value: try p->no_else(e, GuardAt.Statement) }
 }
 
 fn (p: Parser).go_if_at(from: usize) bool {
@@ -1141,7 +1113,6 @@ fn (p: mut Parser)->if_branches(
     inits: mut List<ast::Stmt>,
     go: bool,
     first: ?ast::Ref<ast::Local>,
-    io: std::Io,
 ) ast::ExprRef!Error {
     var branches = List<ast::Branch>.new()
     var else_block: ?ast::Block = null
@@ -1154,20 +1125,18 @@ fn (p: mut Parser)->if_branches(
             } else if p.go_short_ahead() {
                 let local: ast::Local = try p->parse_go_short(
                     ast::GoHeader{ at: head_start, after: 0, first: false, .. },
-                    io,
                 )
                 inits->push(ast::Stmt.Local{ value: local })
                 init = p.arena.locals->add(local)
             }
         }
-        let cond: ast::ExprRef = try p->parse_value(io)
+        let cond: ast::ExprRef = try p->parse_value()
         let block: ast::Block = try p->parse_body(
             kw,
             "`if`",
             "`{` after the condition",
             head_start,
             "an `if`",
-            io,
         )
         branches->push(ast::Branch{ cond: cond, block: block, go: init })
         if !p->take_else() {
@@ -1184,7 +1153,6 @@ fn (p: mut Parser)->if_branches(
             "`{` or `if` after `else`",
             head_start,
             "an `else`",
-            io,
         )
         break
     }
@@ -1197,15 +1165,15 @@ fn (p: mut Parser)->if_branches(
     )
 }
 
-fn (p: mut Parser)->parse_if_let(kw: Token, io: std::Io) ast::ExprRef!Error {
+fn (p: mut Parser)->parse_if_let(kw: Token) ast::ExprRef!Error {
     let first_diag: usize = p.diags.items.len()
     p->advance()
     let rust_mut: ?u32 = p->take_muts()
     var skipped = false
-    let pattern: ast::Pattern = try p->parse_pattern(mut skipped, io)
+    let pattern: ast::Pattern = try p->parse_pattern(mut skipped)
     try p->expect(Tag.Equal, "`=` and the value to match after the pattern")
-    let subject: ast::ExprRef = try p->parse_value(io)
-    let block: ast::Block = try p->parse_block(kw, "`if`", "`{` after the value", io)
+    let subject: ast::ExprRef = try p->parse_value()
+    let block: ast::Block = try p->parse_block(kw, "`if`", "`{` after the value")
     var rest = ast::Block{ stmts: ast::Stmts{ .. }, start: block.end, end: block.end, .. }
     let has_else: bool = p->take_else()
     if has_else {
@@ -1217,11 +1185,15 @@ fn (p: mut Parser)->parse_if_let(kw: Token, io: std::Io) ast::ExprRef!Error {
                 p.depth += 1
                 let nested: ast::ExprRef!Error
                 if p.stack_boundary() {
-                    taskgroup (io) {
-                        nested = spawn p->parse_if(io)
+                    var answer = ParseAnswer{ .. }
+                    p->resume_parse(ParseTurn.IfBranch, mut answer)
+                    if answer.expr == null {
+                        nested = Error.Syntax
+                    } else {
+                        nested = answer.expr
                     }
                 } else {
-                    nested = p->parse_if(io)
+                    nested = p->parse_if()
                 }
                 p.depth -= 1
                 if nested.error != null {
@@ -1235,7 +1207,7 @@ fn (p: mut Parser)->parse_if_let(kw: Token, io: std::Io) ast::ExprRef!Error {
             let e: ast::Expr = p.arena.expr(inner)
             rest = ast::Block{ stmts: run, start: e.start, end: e.end, .. }
         } else {
-            rest = try p->parse_block(kw, "`if`", "`{` or `if` after `else`", io)
+            rest = try p->parse_block(kw, "`if`", "`{` or `if` after `else`")
         }
     }
     let end: u32 = p.last_end()
@@ -1323,7 +1295,7 @@ fn (p: mut Parser)->parse_if_let(kw: Token, io: std::Io) ast::ExprRef!Error {
         } else {
             replacement = "match ${value} {\n${pat} => ${body}\n_ => ${otherwise}\n}"
         }
-        fixed = replacement_stmt(replacement, indent, p.std_source, io)
+        fixed = layout_replacement(replacement, indent, p.std_source)
     } else {
         fixed = null
     }
@@ -1585,9 +1557,9 @@ pub fn assign_op(t: Token) ?AssignOp {
     return AssignOp{ op: op }
 }
 
-pub fn (p: mut Parser)->parse_stmt(io: std::Io) ast::Stmt!Error {
+pub fn (p: mut Parser)->parse_stmt() ast::Stmt!Error {
     p.paren_depth = 0
-    let stmt: ast::Stmt = try p->parse_stmt_body(io)
+    let stmt: ast::Stmt = try p->parse_stmt_body()
     p->end_statement()
     return stmt
 }
@@ -1614,7 +1586,7 @@ fn (p: Parser).defers_unlock() bool {
 }
 
 // Reads a statement without consuming its line ending or an arm's comma.
-pub fn (p: mut Parser)->parse_stmt_body(io: std::Io) ast::Stmt!Error {
+pub fn (p: mut Parser)->parse_stmt_body() ast::Stmt!Error {
     var t: Token = p->peek()
     for p.is_keyword(t, "pub") {
         p->report(
@@ -1634,11 +1606,11 @@ pub fn (p: mut Parser)->parse_stmt_body(io: std::Io) ast::Stmt!Error {
         )
     }
     if p->refused_next() {
-        return try p->expr_stmt(io)
+        return try p->expr_stmt()
     }
     match t.tag {
-        Tag.KwLet, Tag.KwVar => return ast::Stmt.Local{ value: try p->parse_local(io) }
-        Tag.KwFor => return ast::Stmt.For{ value: try p->parse_for(io) }
+        Tag.KwLet, Tag.KwVar => return ast::Stmt.Local{ value: try p->parse_local() }
+        Tag.KwFor => return ast::Stmt.For{ value: try p->parse_for() }
         Tag.KwStruct, Tag.KwEnum => {
             let what: String
             if t.tag == Tag.KwStruct {
@@ -1654,7 +1626,7 @@ pub fn (p: mut Parser)->parse_stmt_body(io: std::Io) ast::Stmt!Error {
         }
         Tag.KwFn => {
             if p->peek_next().tag == Tag.Ident {
-                return try p->local_fn(io)
+                return try p->local_fn()
             }
         }
         Tag.KwBreak, Tag.KwContinue => {
@@ -1678,27 +1650,27 @@ pub fn (p: mut Parser)->parse_stmt_body(io: std::Io) ast::Stmt!Error {
             }
             return ast::Stmt.Continue{ start: t.start }
         }
-        Tag.KwReturn => return try p->parse_return_stmt(t, io)
-        Tag.KwPanic => return ast::Stmt.Panic{ value: try p->parse_panic(io) }
+        Tag.KwReturn => return try p->parse_return_stmt(t)
+        Tag.KwPanic => return ast::Stmt.Panic{ value: try p->parse_panic() }
         Tag.KwTry => {
             let next: Token = p->peek_next()
             if p.is_keyword(next, "hold") {
-                return ast::Stmt.Hold{ value: try p->try_hold(io) }
+                return ast::Stmt.Hold{ value: try p->try_hold() }
             }
         }
         Tag.Keyword => {
             match p.text(t) {
-                "unsafe" => return ast::Stmt.Unsafe{ value: try p->parse_unsafe(io) }
+                "unsafe" => return ast::Stmt.Unsafe{ value: try p->parse_unsafe() }
                 "taskgroup" => {
                     return ast::Stmt.Taskgroup{
-                        value: try p->parse_task_group(GroupWord.Taskgroup, io),
+                        value: try p->parse_task_group(GroupWord.Taskgroup),
                     }
                 }
-                "lock" => return ast::Stmt.Lock{ value: try p->parse_lock(io) }
-                "hold" => return ast::Stmt.Hold{ value: try p->parse_hold(io) }
-                "yield" => return try p->parse_yield(io)
+                "lock" => return ast::Stmt.Lock{ value: try p->parse_lock() }
+                "hold" => return ast::Stmt.Hold{ value: try p->parse_hold() }
+                "yield" => return try p->parse_yield()
                 "debug_print" => {
-                    let d: ast::DebugPrint = try p->parse_debug_print(io)
+                    let d: ast::DebugPrint = try p->parse_debug_print()
                     p.found.debug_prints->push(d.start)
                     return ast::Stmt.DebugPrint{ value: d }
                 }
@@ -1716,24 +1688,24 @@ pub fn (p: mut Parser)->parse_stmt_body(io: std::Io) ast::Stmt!Error {
                         "a constant is declared at the top level of a file: inside a function or a test, a fixed value is a `let`",
                         fix,
                     )
-                    return ast::Stmt.Local{ value: try p->parse_local(io) }
+                    return ast::Stmt.Local{ value: try p->parse_local() }
                 }
                 _ => {}
             }
         }
-        Tag.Ident => return try p->ident_stmt(t, io)
+        Tag.Ident => return try p->ident_stmt(t)
         Tag.Invalid => {
             if p->zig_panic(t) {
                 p->no_at_panic(t)
-                return ast::Stmt.Panic{ value: try p->parse_panic(io) }
+                return ast::Stmt.Panic{ value: try p->parse_panic() }
             }
         }
         _ => {}
     }
-    return try p->expr_stmt(io)
+    return try p->expr_stmt()
 }
 
-fn (p: mut Parser)->parse_return_stmt(t: Token, io: std::Io) ast::Stmt!Error {
+fn (p: mut Parser)->parse_return_stmt(t: Token) ast::Stmt!Error {
     p->advance()
     let next: Token = p->peek()
     match next.tag {
@@ -1742,7 +1714,7 @@ fn (p: mut Parser)->parse_return_stmt(t: Token, io: std::Io) ast::Stmt!Error {
             let message = "`${word}` is a statement, not a value: ${exit_does(next.tag)}, so there is nothing to return"
             let fix = "remove `return`, and write the `${word}` alone"
             p->report(t.start, "exit-value", message, fix)
-            return try p->parse_stmt_body(io)
+            return try p->parse_stmt_body()
         }
         _ => {}
     }
@@ -1755,7 +1727,7 @@ fn (p: mut Parser)->parse_return_stmt(t: Token, io: std::Io) ast::Stmt!Error {
         p->advance()
     }
     p.return_value = p->peek().start
-    let stmt: ast::Stmt!Error = p->return_value_stmt(t, next, with_mut, io)
+    let stmt: ast::Stmt!Error = p->return_value_stmt(t, next, with_mut)
     p.return_value = outer
     if stmt.error != null {
         return stmt.error
@@ -1763,13 +1735,8 @@ fn (p: mut Parser)->parse_return_stmt(t: Token, io: std::Io) ast::Stmt!Error {
     return stmt
 }
 
-fn (p: mut Parser)->return_value_stmt(
-    t: Token,
-    next: Token,
-    with_mut: bool,
-    io: std::Io,
-) ast::Stmt!Error {
-    let value: ast::ExprRef = try p->parse_value(io)
+fn (p: mut Parser)->return_value_stmt(t: Token, next: Token, with_mut: bool) ast::Stmt!Error {
+    let value: ast::ExprRef = try p->parse_value()
     var more = List<ast::ExprRef>.new()
     for (
         !with_mut
@@ -1778,7 +1745,7 @@ fn (p: mut Parser)->return_value_stmt(
         && !ends_statement(p->peek_next().tag)
     ) {
         p->advance()
-        more->push(try p->parse_value(io))
+        more->push(try p->parse_value())
     }
     if with_mut {
         let message = "a writable view is marked `mut` in the result type, not in the `return`"
@@ -1804,23 +1771,23 @@ fn (p: mut Parser)->return_value_stmt(
     return ast::Stmt.Ret{ value: ast::Return{ start: t.start, value: value, go_more: own more } }
 }
 
-fn (p: mut Parser)->ident_stmt(t: Token, io: std::Io) ast::Stmt!Error {
+fn (p: mut Parser)->ident_stmt(t: Token) ast::Stmt!Error {
     if p.go_short_ahead() {
-        return ast::Stmt.Local{ value: try p->parse_go_short(null, io) }
+        return ast::Stmt.Local{ value: try p->parse_go_short(null) }
     }
     if p->fn_word_at(t) && p->peek_next().tag == Tag.Ident {
-        return try p->local_fn(io)
+        return try p->local_fn()
     }
     let next: Token = p->peek_next()
     if p.is_word(t, "while") && next.tag == Tag.KwLet {
-        return try p->parse_while_let(io)
+        return try p->parse_while_let()
     }
     if p.is_word(t, "while") && p->zig_capture_ahead() {
-        return ast::Stmt.For{ value: try p->parse_zig_while(io) }
+        return ast::Stmt.For{ value: try p->parse_zig_while() }
     }
     if p.is_word(t, "go") && next.tag == Tag.Ident && next.start > t.end {
         p->advance()
-        let call: ast::ExprRef = try p->parse_expr(io)
+        let call: ast::ExprRef = try p->parse_expr()
         let text: String = p.source(call)
         let fix = "write `spawn ${text}` inside `taskgroup (io) { … }`; a call that gives a value writes it to a place declared above the block, as `p = spawn ${text}`"
         p->report(
@@ -1832,10 +1799,10 @@ fn (p: mut Parser)->ident_stmt(t: Token, io: std::Io) ast::Stmt!Error {
         return ast::Stmt.Expr{ value: call }
     }
     if p.is_word(t, "group") && next.tag == Tag.Ident && p.peek_at(2).tag == Tag.Lparen {
-        return ast::Stmt.Taskgroup{ value: try p->parse_old_group(io) }
+        return ast::Stmt.Taskgroup{ value: try p->parse_old_group() }
     }
     if (p.is_word(t, "waitgroup") || p.is_word(t, "concurrently")) && p->starts_group_header() {
-        return ast::Stmt.Taskgroup{ value: try p->parse_task_group(GroupWord.Word, io) }
+        return ast::Stmt.Taskgroup{ value: try p->parse_task_group(GroupWord.Word) }
     }
     if (
         (
@@ -1850,7 +1817,7 @@ fn (p: mut Parser)->ident_stmt(t: Token, io: std::Io) ast::Stmt!Error {
             && next.start > t.end
         )
     ) {
-        return ast::Stmt.Expr{ value: try p->with_block(io) }
+        return ast::Stmt.Expr{ value: try p->with_block() }
     }
     if p.is_word(t, "select") && next.tag == Tag.Lbrace {
         p->report(
@@ -1878,17 +1845,17 @@ fn (p: mut Parser)->ident_stmt(t: Token, io: std::Io) ast::Stmt!Error {
         return ast::Stmt.Expr{ value: p->new_expr(t.start, p.last_end(), ast::ExprKind.Bad) }
     }
     if p->match_habit(t) {
-        return ast::Stmt.Expr{ value: try p->parse_match(io) }
+        return ast::Stmt.Expr{ value: try p->parse_match() }
     }
     if p.is_word(t, "while") && starts_value(next.tag) {
-        return try p->while_stmt(t, io)
+        return try p->while_stmt(t)
     }
     if (
         (p.is_word(t, "defer") || p.is_word(t, "errdefer"))
         && (starts_value(next.tag) || next.tag == Tag.Lbrace)
         && next.start > t.end
     ) {
-        return try p->defer_stmt(t, io)
+        return try p->defer_stmt(t)
     }
     if (
         is_limit_word(p.text(t))
@@ -1896,12 +1863,12 @@ fn (p: mut Parser)->ident_stmt(t: Token, io: std::Io) ast::Stmt!Error {
         && next.start > t.end
         && p.line_has_brace()
     ) {
-        return ast::Stmt.Expr{ value: try p->limit_block(io) }
+        return ast::Stmt.Expr{ value: try p->limit_block() }
     }
-    return try p->expr_stmt(io)
+    return try p->expr_stmt()
 }
 
-fn (p: mut Parser)->while_stmt(t: Token, io: std::Io) ast::Stmt!Error {
+fn (p: mut Parser)->while_stmt(t: Token) ast::Stmt!Error {
     let errors: usize = p.diags.items.len()
     p->report(
         t.start,
@@ -1909,7 +1876,7 @@ fn (p: mut Parser)->while_stmt(t: Token, io: std::Io) ast::Stmt!Error {
         "there is no `while`: a loop that runs while a condition holds is a `for` with the condition alone",
         null,
     )
-    var f: ast::For = try p->parse_for(io)
+    var f: ast::For = try p->parse_for()
     let header: ast::ForHeader = f.header
     match header {
         ast::ForHeader.Cond => {
@@ -1944,7 +1911,7 @@ fn (p: mut Parser)->while_stmt(t: Token, io: std::Io) ast::Stmt!Error {
     return ast::Stmt.For{ value: f }
 }
 
-fn (p: mut Parser)->defer_stmt(t: Token, io: std::Io) ast::Stmt!Error {
+fn (p: mut Parser)->defer_stmt(t: Token) ast::Stmt!Error {
     let word: String = p.text(t)
     let message: String
     let fix: String
@@ -1958,13 +1925,13 @@ fn (p: mut Parser)->defer_stmt(t: Token, io: std::Io) ast::Stmt!Error {
     p->report(t.start, "defer", message, fix)
     p->advance()
     if p->peek().tag == Tag.Lbrace {
-        try p->parse_block(t, "`defer` block", "`{` after `defer`", io)
+        try p->parse_block(t, "`defer` block", "`{` after `defer`")
         return ast::Stmt.Expr{ value: p->new_expr(t.start, p.last_end(), ast::ExprKind.Bad) }
     }
-    return try p->inner_stmt(io)
+    return try p->inner_stmt()
 }
 
-fn (p: mut Parser)->parse_yield(io: std::Io) ast::Stmt!Error {
+fn (p: mut Parser)->parse_yield() ast::Stmt!Error {
     let kw: Token = p->advance()
     let next: Token = p->peek()
     if next.tag == Tag.KwReturn {
@@ -1984,7 +1951,7 @@ fn (p: mut Parser)->parse_yield(io: std::Io) ast::Stmt!Error {
         && p->peek_next().start > next.end
     ) {
         p->advance()
-        let w: ast::ExprRef = try p->parse_expr(io)
+        let w: ast::ExprRef = try p->parse_expr()
         let end: u32 = p.arena.expr(w).end
         let fix = "write the loop: `for x in ${p.source(w)} {`, then `yield x` and `}`, each on a line of its own"
         p->report(
@@ -2017,12 +1984,12 @@ fn (p: mut Parser)->parse_yield(io: std::Io) ast::Stmt!Error {
             "write `yield` and the item, as in `yield x`; to end the iterator, write `return`",
         )
     }
-    return ast::Stmt.Yield{ value: ast::Yield{ start: kw.start, value: try p->parse_value(io) } }
+    return ast::Stmt.Yield{ value: ast::Yield{ start: kw.start, value: try p->parse_value() } }
 }
 
-fn (p: mut Parser)->parse_unsafe(io: std::Io) ast::Unsafe!Error {
+fn (p: mut Parser)->parse_unsafe() ast::Unsafe!Error {
     let kw: Token = p->advance()
-    let body: ast::Block = try p->parse_block(kw, "`unsafe` block", "`{` after `unsafe`", io)
+    let body: ast::Block = try p->parse_block(kw, "`unsafe` block", "`{` after `unsafe`")
     let message = "there is no `unsafe` block: a `c::` or `ptr::` call is the mark of its own line, and a block round it says nothing more"
     let fix = "remove `unsafe {` and its `}`"
     let edit: ?List<diag::Piece> = p.unwrap_block(kw.start, body)
@@ -2086,7 +2053,7 @@ fn (p: Parser).unwrap_block(at: u32, body: ast::Block) ?List<diag::Piece> {
     return pieces
 }
 
-fn (p: mut Parser)->parse_debug_print(io: std::Io) ast::DebugPrint!Error {
+fn (p: mut Parser)->parse_debug_print() ast::DebugPrint!Error {
     let kw: Token = p->advance()
     let example = "as in `debug_print(count)`"
     let next: Token = p->peek()
@@ -2107,7 +2074,7 @@ fn (p: mut Parser)->parse_debug_print(io: std::Io) ast::DebugPrint!Error {
         )
         return Error.Syntax
     }
-    let args: ast::Run<ast::ExprRef> = try p->parse_args(kw.start, io)
+    let args: ast::Run<ast::ExprRef> = try p->parse_args(kw.start)
     let end: u32 = p.last_end()
     if args.len() == 1 {
         return ast::DebugPrint{ start: kw.start, value: p.arena.operands.get(args)[0], end: end }
@@ -2143,8 +2110,8 @@ fn (p: mut Parser)->parse_debug_print(io: std::Io) ast::DebugPrint!Error {
 }
 
 // Reads a `debug_print` in value position, reports it, and returns a bad expression.
-pub fn (p: mut Parser)->debug_print_value(t: Token, io: std::Io) ast::ExprRef!Error {
-    try p->parse_debug_print(io)
+pub fn (p: mut Parser)->debug_print_value(t: Token) ast::ExprRef!Error {
+    try p->parse_debug_print()
     let end: u32 = p.last_end()
     let fix = "write `${p.src.text[usize(t.start)..<usize(end)]}` on a line of its own"
     p->report(
@@ -2156,15 +2123,15 @@ pub fn (p: mut Parser)->debug_print_value(t: Token, io: std::Io) ast::ExprRef!Er
     return p->new_expr(t.start, end, ast::ExprKind.Bad)
 }
 
-fn (p: mut Parser)->expr_stmt(io: std::Io) ast::Stmt!Error {
-    let e: ast::ExprRef = try p->parse_expr(io)
+fn (p: mut Parser)->expr_stmt() ast::Stmt!Error {
+    let e: ast::ExprRef = try p->parse_expr()
     if p->peek().tag == Tag.Comma && p.go_assign_ahead() {
-        return ast::Stmt.Assign{ value: try p->go_assign(e, io) }
+        return ast::Stmt.Assign{ value: try p->go_assign(e) }
     }
     let op_tok: Token = p->peek()
     let op: ?AssignOp = assign_op(op_tok)
     if op == null {
-        return ast::Stmt.Expr{ value: try p->no_else(e, GuardAt.Statement, io) }
+        return ast::Stmt.Expr{ value: try p->no_else(e, GuardAt.Statement) }
     }
     p->advance()
     let value_start: u32 = p->peek().start
@@ -2176,7 +2143,7 @@ fn (p: mut Parser)->expr_stmt(io: std::Io) ast::Stmt!Error {
         value_start: value_start,
         ..
     }
-    let value: ast::ExprRef!Error = p->parse_value(io)
+    let value: ast::ExprRef!Error = p->parse_value()
     p.into = own into
     if value.error != null {
         return value.error
@@ -2209,18 +2176,18 @@ fn (p: Parser).go_assign_ahead() bool {
     return false
 }
 
-fn (p: mut Parser)->go_assign(first: ast::ExprRef, io: std::Io) ast::Assign!Error {
+fn (p: mut Parser)->go_assign(first: ast::ExprRef) ast::Assign!Error {
     var targets = List<ast::ExprRef>.new()
     for p->peek().tag == Tag.Comma {
         p->advance()
-        targets->push(try p->parse_expr(io))
+        targets->push(try p->parse_expr())
     }
     let eq: lexer::Token = try p->expect(Tag.Equal, "`=` after the places assigned")
-    let value: ast::ExprRef = try p->parse_value(io)
+    let value: ast::ExprRef = try p->parse_value()
     var values = List<ast::ExprRef>.new()
     for p->peek().tag == Tag.Comma {
         p->advance()
-        values->push(try p->parse_value(io))
+        values->push(try p->parse_value())
     }
     let more: ast::Ref<ast::GoMore> = p.arena.go_more->add(
         ast::GoMore{ targets: own targets, values: own values },
@@ -2245,7 +2212,7 @@ pub fn (p: mut Parser)->no_at_panic(t: Token) {
 }
 
 // Reads a panic, retaining a panic node even when its reason is invalid.
-pub fn (p: mut Parser)->parse_panic(io: std::Io) ast::Panic!Error {
+pub fn (p: mut Parser)->parse_panic() ast::Panic!Error {
     let kw: Token = p->advance()
     let example = "as in `panic(\"the heap is empty\")`"
     if p.tokens[p.pos].tag == Tag.Bang {
@@ -2339,7 +2306,7 @@ pub fn (p: mut Parser)->parse_panic(io: std::Io) ast::Panic!Error {
         lexer::StringLiteral.BadLayout => p->bad_string_layout(first, decoded.layout)
         lexer::StringLiteral.BadEscape => p->bad_string_escape(first, decoded.at, decoded.len)
         lexer::StringLiteral.Interpolation => {
-            let pieces: ?List<ast::Piece> = try p->interpolation(first, io)
+            let pieces: ?List<ast::Piece> = try p->interpolation(first)
             if pieces != null {
                 let expr: ast::ExprRef = p->new_expr(
                     first.start,
@@ -2386,7 +2353,7 @@ pub fn (p: mut Parser)->take_parens(fix: String) [2]usize!Error {
     return [first, end]
 }
 
-pub fn (p: mut Parser)->parse_local(io: std::Io) ast::Local!Error {
+pub fn (p: mut Parser)->parse_local() ast::Local!Error {
     let in_loop: bool = p.pos > 0 && p.tokens[p.pos - 1].tag == Tag.KwFor
     let kw: Token = p->advance()
     let muts: ?u32 = p->take_muts()
@@ -2441,7 +2408,7 @@ pub fn (p: mut Parser)->parse_local(io: std::Io) ast::Local!Error {
             mode = null
         }
         let first: Token = p->peek()
-        let node: TypeNode!Error = p->type_node("a type after `:`", io)
+        let node: TypeNode!Error = p->type_node("a type after `:`")
         if node.error != null {
             p.type_place = TypePlace.Other
             return node.error
@@ -2528,7 +2495,7 @@ pub fn (p: mut Parser)->parse_local(io: std::Io) ast::Local!Error {
     if with_mut {
         p->advance()
     }
-    let parsed: ast::ExprRef!Error = p->parse_value(io)
+    let parsed: ast::ExprRef!Error = p->parse_value()
     p.into = own into
     if parsed.error != null {
         if in_loop {
@@ -2729,7 +2696,7 @@ fn (p: Parser).go_short_at(from: usize) bool {
     )
 }
 
-fn (p: mut Parser)->parse_go_short(header: ?ast::GoHeader, io: std::Io) ast::Local!Error {
+fn (p: mut Parser)->parse_go_short(header: ?ast::GoHeader) ast::Local!Error {
     var names = List<ast::Name>.new()
     for {
         let t: Token = p->advance()
@@ -2748,7 +2715,7 @@ fn (p: mut Parser)->parse_go_short(header: ?ast::GoHeader, io: std::Io) ast::Loc
         value_start: p->peek().start,
         ..
     }
-    let local: ast::Local!Error = p->go_short_value(colon, header, own names, io)
+    let local: ast::Local!Error = p->go_short_value(colon, header, own names)
     p.into = own into
     if local.error != null {
         return local.error
@@ -2760,9 +2727,8 @@ fn (p: mut Parser)->go_short_value(
     colon: Token,
     header: ?ast::GoHeader,
     names: own List<ast::Name>,
-    io: std::Io,
 ) ast::Local!Error {
-    let value: ast::ExprRef = try p->parse_value(io)
+    let value: ast::ExprRef = try p->parse_value()
     var head: ?ast::GoHeader = header
     var check: ?ast::GoCheck = null
     if head != null {
@@ -2770,13 +2736,13 @@ fn (p: mut Parser)->go_short_value(
         head.after = p->peek().start
         let discards: bool = names.len() == 2 && names[0].text(p.src) == "_"
         if head.first && !head.match_ && (names.len() == 1 || discards) {
-            check = try p->go_check(names[names.len() - 1].text(p.src).clone(), true, io)
+            check = try p->go_check(names[names.len() - 1].text(p.src).clone(), true)
             if check != null && !discards {
                 names->insert_at(0, p->save_name(head.at, "_"))
             }
         }
     } else if names.len() == 2 {
-        check = try p->go_check(names[1].text(p.src).clone(), false, io)
+        check = try p->go_check(names[1].text(p.src).clone(), false)
     }
     let first: ast::Name = names->remove_at(0)
     let go: ast::Ref<ast::Go> = p.arena.go->add(
@@ -2799,7 +2765,7 @@ fn (p: mut Parser)->go_short_value(
     }
 }
 
-fn (p: mut Parser)->go_check(err: String, header: bool, io: std::Io) ?ast::GoCheck!Error {
+fn (p: mut Parser)->go_check(err: String, header: bool) ?ast::GoCheck!Error {
     var i: usize = p.pos
     for p.tokens[i].tag == Tag.Newline {
         i += 1
@@ -2887,7 +2853,7 @@ fn (p: mut Parser)->go_check(err: String, header: bool, io: std::Io) ?ast::GoChe
     if comma != null {
         let after: usize = p.pos
         p.pos = ret + 1
-        zero = try p->parse_value(io)
+        zero = try p->parse_value()
         if p.pos != comma {
             p.pos = after
             return null
