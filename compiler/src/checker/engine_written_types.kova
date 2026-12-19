@@ -98,8 +98,11 @@ pub fn (c: mut Engine)->engine_module_type(
     var bound: ?u8 = engine_std_iface_of(name)
     if bound == null {
         let i: ?u32 = try c->engine_type_index(name)
-        if i != null && c.engine_source_in_std(c.input.types.row(i).src) {
-            bound = engine_std_iface_of(c.input.types.row(i).name)
+        if i != null {
+            let source: SourceRef = (try c->engine_info_at(i)).src
+            if c.engine_source_in_std(source) {
+                bound = engine_std_iface_of((try c->engine_info_at(i)).name)
+            }
         }
     }
     if bound != null && bound != FORMAT_TAG && bound != THREAD_TAG {
@@ -261,6 +264,9 @@ pub fn (c: mut Engine)->engine_module_type(
         let slot_id: ?u32 = try c->engine_type_index(name)
         if slot_id == null && diagnostics == EngineNameDiagnostics.Speculative {
             return checked::ERR
+        }
+        if slot_id != null {
+            try c->engine_info_at(slot_id)
         }
         if (
             slot_id == null
@@ -742,7 +748,7 @@ fn (c: mut Engine)->engine_with_args(
     args: ?EngineTypeArgs,
     hint: ?checked::Type,
 ) checked::Type!BodyError {
-    let d: TypeRow = c.input.types.row(i)
+    let d: TypeRow = try c->engine_stored_type_at(i)
     let d_name: String = c.spelled_in(d)
     let given: usize
     if args != null {
@@ -768,12 +774,14 @@ fn (c: mut Engine)->engine_with_args(
             if idx == null || c.input.types->demand(idx) == null {
                 return BodyError.PrefixDamage
             }
-            let param: String = c.input.types.row(idx).name.clone()
+            let param: String = (try c->engine_stored_type_at(idx)).name.clone()
             let n: usize = c.input.types.row(idx).constraints.len()
             for j in 0..<n {
                 let k: u32 = c.input.types.row(idx).constraints[j]
                 if !try c->engine_satisfies(a, k) {
-                    let iface: String = c.spelled_in(c.input.types.row(k))
+                    try c->engine_stored_type_at(k)
+                    let row: TypeRow = try c->engine_stored_type_at(k)
+                    let iface: String = c.spelled_in(row)
                     let prefix: ?Prefix = c.input.types.installed()
                     let indexes: EngineTypeIndexes
                     if prefix != null {
@@ -831,7 +839,8 @@ fn (c: mut Engine)->engine_with_args(
             }
             let key: ?u32 = a.named_index()
             if (
-                c.input.types.row(idx).is_error && !(key != null && c.input.types.row(key).is_error)
+                c.input.types.row(idx).is_error
+                && !(key != null && (try c->engine_stored_type_at(key)).is_error)
             ) {
                 report(
                     mut c.diags,
@@ -905,7 +914,7 @@ fn (c: mut Engine)->engine_with_args(
                 names->append(", ")
             }
         }
-        names->append("`${c.input.types.row(idx).name}`")
+        names->append("`${(try c->engine_stored_type_at(idx)).name}`")
     }
     var fixed = ""
     for k in 0..<count {
@@ -931,7 +940,7 @@ fn (c: mut Engine)->engine_with_args(
         let message = "`${d_name}` is generic, so its name is followed by its ${detail}"
         if hint != null {
             let k: ?u32 = hint.named_index()
-            if k != null && k != i && c.input.types.row(k).generic == i {
+            if k != null && k != i && (try c->engine_stored_type_at(k)).generic == i {
                 let shown: String = c.type_name_in(checked::Type.of_named(k))
                 report(
                     mut c.diags,
@@ -966,7 +975,7 @@ fn (c: mut Engine)->engine_with_args(
 }
 
 // zig: written_types.zig:cReads
-pub fn (c: Engine).engine_c_reads(t: checked::Type) bool {
+pub fn (c: mut Engine)->engine_c_reads(t: checked::Type) bool!BodyError {
     if t == checked::VOID || t == checked::BOOL || t.is_number() {
         return true
     }
@@ -974,7 +983,7 @@ pub fn (c: Engine).engine_c_reads(t: checked::Type) bool {
     if i == null {
         return false
     }
-    let info: TypeRow = c.input.types.row(i)
+    let info: TypeRow = try c->engine_info_at(i)
     if t.depth() > 0 {
         return t.depth() == 1 && info.pointer
     }
@@ -1199,7 +1208,7 @@ fn (c: mut Engine)->engine_written_resolve(
         }
         w.pointee = true
         let to: checked::Type = try c->engine_written_resolve(mut w, pos + 4, inner)
-        if to == checked::ERR || c->engine_written_value_meant(w, pos, text[..<d], rest, to) {
+        if to == checked::ERR || try c->engine_written_value_meant(w, pos, text[..<d], rest, to) {
             t = checked::ERR
         } else {
             t = try c->engine_c_pointer(to)
@@ -1418,7 +1427,9 @@ fn (c: mut Engine)->engine_written_slice_of(t: checked::Type, at: u32) checked::
     }
     let i: ?u32 = c.engine_iface_in(t)
     if i != null {
-        let iface: String = c.spelled_in(c.input.types.row(i))
+        try c->engine_stored_type_at(i)
+        let row: TypeRow = try c->engine_stored_type_at(i)
+        let iface: String = c.spelled_in(row)
         report(
             mut c.diags,
             c.src,
@@ -1507,7 +1518,9 @@ fn (c: mut Engine)->engine_written_array(
     }
     let i: ?u32 = c.engine_iface_in(t)
     if i != null {
-        let iface: String = c.spelled_in(c.input.types.row(i))
+        try c->engine_stored_type_at(i)
+        let row: TypeRow = try c->engine_stored_type_at(i)
+        let iface: String = c.spelled_in(row)
         report(
             mut c.diags,
             c.src,
@@ -1752,7 +1765,9 @@ fn (c: mut Engine)->engine_written_generic(
         let i: ?u32 = c.engine_iface_in(t)
         if i != null {
             ok = false
-            let iface: String = c.spelled_in(c.input.types.row(i))
+            try c->engine_stored_type_at(i)
+            let row: TypeRow = try c->engine_stored_type_at(i)
+            let iface: String = c.spelled_in(row)
             let what: String
             if iface == engine_std_iface_name(FORMAT_TAG) {
                 what = "of any type"
@@ -1898,7 +1913,9 @@ pub fn (c: mut Engine)->engine_written_func(
         } else {
             let i: ?u32 = c.engine_iface_in(t)
             if i != null {
-                let iface: String = c.spelled_in(c.input.types.row(i))
+                try c->engine_stored_type_at(i)
+                let row: TypeRow = try c->engine_stored_type_at(i)
+                let iface: String = c.spelled_in(row)
                 if t != checked::Type.of_named(i) {
                     ok = false
                     report(
@@ -2110,7 +2127,9 @@ pub fn (c: mut Engine)->engine_written_func(
                 let i: ?u32 = c.engine_iface_in(r)
                 if i != null {
                     ok = false
-                    let iface: String = c.spelled_in(c.input.types.row(i))
+                    try c->engine_stored_type_at(i)
+                    let row: TypeRow = try c->engine_stored_type_at(i)
+                    let iface: String = c.spelled_in(row)
                     let name: String = c.type_name_in(r)
                     report(
                         mut c.diags,
@@ -2211,7 +2230,7 @@ fn (c: mut Engine)->engine_written_result(
     let at: u32 = w.start
     let v_name: String = c.type_name_in(v)
     let e_name: String = c.type_name_in(e)
-    if !c.engine_written_is_error(e) {
+    if !try c->engine_written_is_error(e) {
         let iface: ?u32 = c.engine_types_iface(e)
         let i: ?u32 = e.named_index()
         if value_text.len() == 0 && iface == null {
@@ -2244,7 +2263,7 @@ fn (c: mut Engine)->engine_written_result(
                 "`${text}` has no error type: the value comes before `!` and the error type after it, and no error type is inferred",
                 "write `${e_name}!E`, with `E` the error type the function fails with${declare}",
             )
-        } else if c.engine_written_is_error(v) {
+        } else if try c->engine_written_is_error(v) {
             let fixed: String = result_spelling(e, e_name, v_name)
             report(
                 mut c.diags,
@@ -2290,7 +2309,7 @@ fn (c: mut Engine)->engine_written_result(
                     "`${shown}` is not an error type, so it can't be on the right of `!`",
                     "declare it an error type, `${kind} ${name} implements std::Error {`, or put an error type after `!`",
                 )
-            } else if e.is_optional() && c.engine_written_is_error(e.base()) {
+            } else if e.is_optional() && try c->engine_written_is_error(e.base()) {
                 let fixed: String = result_spelling(v, v_name, c.type_name_in(e.base()))
                 report(
                     mut c.diags,
@@ -2313,7 +2332,7 @@ fn (c: mut Engine)->engine_written_result(
         }
         return checked::ERR
     }
-    if c.engine_written_is_error(v) {
+    if try c->engine_written_is_error(v) {
         report(
             mut c.diags,
             c.src,
@@ -2378,9 +2397,9 @@ fn (c: mut Engine)->engine_written_c_named(
 }
 
 // zig: written_types.zig:Written.isError
-fn (c: Engine).engine_written_is_error(t: checked::Type) bool {
+fn (c: mut Engine)->engine_written_is_error(t: checked::Type) bool!BodyError {
     let i: ?u32 = t.named_index()
-    return i != null && c.input.types.row(i).is_error
+    return i != null && (try c->engine_stored_type_at(i)).is_error
 }
 
 // zig: written_types.zig:Written.valueMeant
@@ -2390,8 +2409,8 @@ fn (c: mut Engine)->engine_written_value_meant(
     q: String,
     written: String,
     to: checked::Type,
-) bool {
-    if c.src.in_std || c.engine_c_reads(to) {
+) bool!BodyError {
+    if c.src.in_std || try c->engine_c_reads(to) {
         return false
     }
     let shown: String = c.type_name_in(to)
@@ -2694,10 +2713,8 @@ fn (c: mut Engine)->engine_private_type(start: u32, i: u32) !BodyError {
         fix = near.fix()
     } else if source.in_std || dependency {
         var list = ""
-        for k in 0..<c.input.types.len() {
-            if c.input.types->demand(k) == null {
-                return BodyError.PrefixDamage
-            }
+        let end: u32 = try c->engine_all_infos(c.input.types.len())
+        for k in 0..<end {
             let row: TypeRow = c.input.types.row(k)
             if !row.public || !row.engine_is_decl(k) {
                 continue
@@ -2753,7 +2770,8 @@ fn (c: mut Engine)->engine_test_only_type(start: u32, i: u32) !BodyError {
 // zig: written_types.zig:otherModuleType
 pub fn (c: mut Engine)->engine_other_module_type(name: String) ?u32!BodyError {
     var found: ?u32 = null
-    for k, prefix in c.input.modules.prefixes {
+    for k in 0..<c.input.modules.prefixes.len() {
+        let prefix: String = c.input.modules.prefixes[k]
         let m = u32(k)
         if (
             c.input.modules.std_only(m)
@@ -2775,11 +2793,10 @@ pub fn (c: mut Engine)->engine_other_module_type(name: String) ?u32!BodyError {
         if i == null {
             continue
         }
-        if c.input.types->demand(i) == null {
-            return BodyError.PrefixDamage
-        }
-        let info: TypeRow = c.input.types.row(i)
-        if !info.public || (info.in_test_file && !c.input.scope.is_test_file) {
+        let info: TypeRow = try c->engine_info_at(i)
+        if (
+            !info.public || ((try c->engine_info_at(i)).in_test_file && !c.input.scope.is_test_file)
+        ) {
             continue
         }
         if c.engine_imported(m) {
@@ -3061,7 +3078,7 @@ fn (c: mut Engine)->engine_resolve_local_type_names_named(
         if (try c->engine_use_type(i, start, diagnostics)) == checked::ERR {
             return checked::ERR
         }
-        let alias: bool = args == null && c.input.types.row(i).alias != null
+        let alias: bool = args == null && (try c->engine_table_type_at(i)).alias != null
         decl.* = EngineNamedDecl{ index: i, alias: alias }
         if alias {
             // Body jobs read the declaration checker's resolved targets.
@@ -3167,7 +3184,7 @@ pub fn (c: mut Engine)->engine_primitive_named(object: ast::ExprRef) ?checked::T
     if c.input.types.prefix_status().error != null {
         return BodyError.PrefixDamage
     }
-    if c.input.types.row(i).alias == null {
+    if (try c->engine_table_type_at(i)).alias == null {
         return null
     }
     let t: checked::Type = try c->engine_resolve_type(name)
@@ -3286,10 +3303,7 @@ pub fn (c: mut Engine)->engine_signature_type(
     if i == null {
         return text
     }
-    if c.input.types->demand(i) == null {
-        return BodyError.PrefixDamage
-    }
-    let f: ?FuncShape = c.input.types.row(i).func
+    let f: ?FuncShape = (try c->engine_table_type_at(i)).func
     if f == null {
         return text
     }
@@ -3362,7 +3376,7 @@ pub fn (c: mut Engine)->engine_value_spelling(v: checked::ExprId) ?EngineAliasSp
             } else {
                 record = engine_types_record(i)
             }
-            let src: SourceRef = c.input.types.row(i).src
+            let src: SourceRef = (try c->engine_table_type_at(i)).src
             let at: u32 = c.engine_record_fields(record)[usize(k.index)].start
             return try c->engine_alias_spelling(src, at)
         }
@@ -3422,6 +3436,9 @@ pub fn (c: mut Engine)->engine_note_type_qualifier(v: checked::ExprId, e: ast::E
         _ => return
     }
     let alias: ?u32 = recorded_alias(c.rows.spellings, start)
+    if alias != null {
+        try c->engine_table_type_at(alias)
+    }
     if alias != null && c.input.alias_targets.get(alias) == t {
         c.rows.expr_aliases->push(EngineEntry<u32>{ key: v.index, value: alias })
     }
@@ -3490,6 +3507,7 @@ pub fn (c: mut Engine)->engine_value_alias(v: checked::ExprId, ty: checked::Type
     if alias == null {
         return null
     }
+    try c->engine_table_type_at(alias)
     let target: ?checked::Type = c.input.alias_targets.get(alias)
     if target == null {
         return c->unported("zig:written_types.zig:valueAlias")
@@ -3535,14 +3553,13 @@ pub fn (c: mut Engine)->engine_part_spelling(
 ) ?EngineAliasSpelling!BodyError {
     var parent: checked::Type = root
     var site: ?EngineTypeSite = null
-    for p in c.out.part_run(path) {
+    for k in 0..<usize(path.count) {
+        let p: checked::Part = c.out.part_run(path)[k]
         let i: ?u32 = parent.base().named_index()
         if i == null {
             break
         }
-        if c.input.types->demand(i) == null {
-            return BodyError.PrefixDamage
-        }
+        try c->engine_table_type_at(i)
         let record: EngineRecordKey
         if p.variant != null {
             record = engine_types_variant_record(i, p.variant)
@@ -3575,9 +3592,9 @@ pub fn (c: Engine).engine_view_type(t: checked::Type) bool {
 }
 
 // zig: written_types.zig:isParam
-pub fn (c: Engine).engine_is_param(t: checked::Type) bool!BodyError {
-    let row: ?TypeRow = c.input.types.at(t)
-    return row != null && row.param
+pub fn (c: mut Engine)->engine_is_param(t: checked::Type) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    return i != null && (try c->engine_table_type_at(i)).param
 }
 
 // zig: written_types.zig:typeScope
@@ -3624,10 +3641,7 @@ fn (c: mut Engine)->engine_use_type(
     diagnostics: EngineNameDiagnostics,
 ) checked::Type!BodyError {
     c.rows.types->push(i)
-    if c.input.types->demand(i) == null {
-        return BodyError.PrefixDamage
-    }
-    if c.input.types.row(i).in_test_file && !c.input.scope.is_test_file {
+    if (try c->engine_table_type_at(i)).in_test_file && !c.input.scope.is_test_file {
         if diagnostics != EngineNameDiagnostics.Speculative {
             try c->engine_test_only_type(start, i)
         }

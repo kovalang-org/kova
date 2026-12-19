@@ -770,7 +770,7 @@ fn (c: mut Engine)->engine_sliceable_field(t: checked::Type) ?String!BodyError {
     if s == null {
         return null
     }
-    c.input.types->demand(s)
+    try c->engine_table_type_at(s)
     let info: TypeRow = c.input.types.row(s)
     if c.engine_source_in_std(info.src) || info.engine_types_is_enum() {
         return null
@@ -972,9 +972,10 @@ pub fn (c: mut Engine)->engine_indexable(
     } else {
         let s: ?u32 = t.named_index()
         if s != null {
-            let row: TypeRow = c.input.types.row(s)
-            if row.fields.len() > 0 && !row.src.in_std() {
-                fix = "a struct's fields are read with `.`, as in `${text}.${row.fields[0].name}`"
+            let row: TypeRow = try c->engine_table_type_at(s)
+            if row.fields.len() > 0 && !(try c->engine_table_type_at(s)).src.in_std() {
+                let first: String = (try c->engine_table_type_at(s)).fields[0].name
+                fix = "a struct's fields are read with `.`, as in `${text}.${first}`"
             } else {
                 fix = null
             }
@@ -1800,6 +1801,7 @@ pub fn (c: mut Engine)->engine_copy_call(e: ast::ExprRef) checked::ExprId!BodyEr
             )
             return c->engine_err_expr()
         }
+        try c->engine_table_type_at(s)
         let site: ?FieldSite = try c->engine_handle_pointer(s)
         if site != null {
             let field: Field = c.input.types.row(s).list(usize(site.list))[usize(site.index)]
@@ -1808,6 +1810,7 @@ pub fn (c: mut Engine)->engine_copy_call(e: ast::ExprRef) checked::ExprId!BodyEr
             c->engine_report(at, "no-clone", own message, own fix)
             return c->engine_err_expr()
         }
+        try c->engine_table_type_at(s)
         let owner: ?EngineForeignOwner = try c->engine_c_owner(s)
         if owner != null {
             let detail: String = c.engine_c_owner_why(s, owner)
@@ -1923,7 +1926,11 @@ pub fn (c: mut Engine)->engine_clone_blocker(t: checked::Type) ?EngineCloneBlock
 pub fn (c: mut Engine)->engine_clone_bound_fix(blocker: EngineCloneBlocker) ?EngineFix!BodyError {
     let param: checked::Type = blocker.type
     let i: ?u32 = param.named_index()
-    if i == null || !c.input.types.row(i).param || c.input.types.row(i).src != c.input.source_ref {
+    if (
+        i == null
+        || !(try c->engine_table_type_at(i)).param
+        || c.input.types.row(i).src != c.input.source_ref
+    ) {
         return null
     }
     let enclosing: List<EngineSignature> = c.engine_enclosing_signatures()
@@ -1972,10 +1979,11 @@ pub fn (c: mut Engine)->engine_clone_bound_fix(blocker: EngineCloneBlocker) ?Eng
         } else {
             sep = ": "
         }
+        let bound: String = try c->engine_clone_bound_name(blocker)
         var edit = EngineEdit{
             start: u32(from),
             end: u32(end),
-            text: "${file[from..<end]}${sep}${c.engine_clone_bound_name(blocker)}",
+            text: "${c.src.text[from..<end]}${sep}${bound}",
             note: " on this function's header",
             fragment: true,
             ..
@@ -1990,11 +1998,14 @@ pub fn (c: mut Engine)->engine_clone_bound_fix(blocker: EngineCloneBlocker) ?Eng
 }
 
 // zig: members.zig:cloneBoundName
-pub fn (c: Engine).engine_clone_bound_name(blocker: EngineCloneBlocker) String {
+pub fn (c: mut Engine)->engine_clone_bound_name(blocker: EngineCloneBlocker) String!BodyError {
     let bound: Target = blocker.bound
     match bound {
         Target.Std => return STD_TAG_NAMES[usize(bound.tag)].clone()
-        Target.Iface => return c.engine_named_type_info(c.input.types.row(bound.index))
+        Target.Iface => {
+            let info: TypeRow = try c->engine_table_type_at(bound.index)
+            return c.engine_named_type_info(info)
+        }
     }
 }
 
@@ -2007,11 +2018,11 @@ pub fn (c: mut Engine)->engine_clone_need(
     copy: bool,
 ) bool!BodyError {
     let i: ?u32 = blocker.type.named_index()
-    if i == null || !c.input.types.row(i).param {
+    if i == null || !(try c->engine_table_type_at(i)).param {
         return false
     }
     let param: String = c.input.types.row(i).name.clone()
-    let bound: String = c.engine_clone_bound_name(blocker)
+    let bound: String = try c->engine_clone_bound_name(blocker)
     let kind: String
     let message: String
     if copy {
@@ -2139,7 +2150,7 @@ pub fn (c: mut Engine)->engine_attached(
     if try c->engine_required_of_type(s, object, word, on_type) {
         return null
     }
-    if c.input.types.row(s).param {
+    if (try c->engine_table_type_at(s)).param {
         if c.input.types.row(s).constraints.len() > 0 {
             let names: List<String> = try c->engine_constraint_names(s)
             let list: String = engine_write_names(names)
@@ -2227,7 +2238,8 @@ pub fn (c: mut Engine)->engine_required_of_type(
     if header == null {
         return false
     }
-    let iface: String = c.engine_named_type_info(c.input.types.row(s))
+    let info: TypeRow = try c->engine_table_type_at(s)
+    let iface: String = c.engine_named_type_info(info)
     if on_type {
         c->engine_report(
             name.start,
@@ -2252,7 +2264,7 @@ fn (c: mut Engine)->engine_constraint_names(s: u32) List<String>!BodyError {
     var out = List<String>.new()
     for j in 0..<c.input.types.row(s).constraints.len() {
         let k: u32 = c.input.types.row(s).constraints[j]
-        c.input.types->demand(k)
+        try c->engine_table_type_at(k)
         out->push(try c.engine_type_named_text(k))
     }
     return out
@@ -2265,9 +2277,7 @@ fn (o: EngineOwners).engine_owners_has(owner: ?u32) bool {
 
 // zig: members.zig:ownersOf
 pub fn (c: mut Engine)->engine_owners_of(s: u32, on_type: bool) EngineOwners!BodyError {
-    if c.input.types->demand(s) == null {
-        return BodyError.PrefixDamage
-    }
+    let decl: u32 = (try c->engine_table_type_at(s)).engine_types_decl(s)
     var slice: ?u32 = null
     if !on_type {
         let ty: checked::Type = checked::Type.of_named(s)
@@ -2278,13 +2288,10 @@ pub fn (c: mut Engine)->engine_owners_of(s: u32, on_type: bool) EngineOwners!Bod
             if i == null {
                 panic("expected a named slice")
             }
-            if c.input.types->demand(i) == null {
-                return BodyError.PrefixDamage
-            }
-            slice = c.input.types.row(i).engine_types_decl(i)
+            slice = (try c->engine_table_type_at(i)).engine_types_decl(i)
         }
     }
-    return EngineOwners{ own_decl: c.input.types.row(s).engine_types_decl(s), slice: slice }
+    return EngineOwners{ own_decl: decl, slice: slice }
 }
 
 // zig: members.zig:attachedList
@@ -2296,7 +2303,7 @@ pub fn (c: mut Engine)->engine_attached_list(s: u32, name: String, on_type: bool
     if try c.engine_is_std_type(t, "std::Cpu") {
         return "derive a `std::Cpu` with `let cpu = io.cpu()`; on a value, call `cancelled()`, `timed_out()` or `until(stop)`"
     }
-    let iface: bool = c.input.types.row(s).iface != null
+    let iface: bool = (try c->engine_table_type_at(s)).iface != null
     if (
         iface
         && engine_count_interface_methods(try c->engine_dispatch_slots(s)) == 0
@@ -2413,10 +2420,7 @@ pub fn (c: mut Engine)->engine_struct_of(
     let word: String = name.text(c.src).clone()
     let s: ?u32 = t.named_index()
     if s != null {
-        if c.input.types->demand(s) == null {
-            return BodyError.PrefixDamage
-        }
-        let info: TypeRow = c.input.types.row(s)
+        let info: TypeRow = try c->engine_table_type_at(s)
         let is_interface: bool = info.iface != null
         let param: bool = info.param
         if try c->engine_required_of_type(s, object, name, false) {
@@ -2539,7 +2543,7 @@ pub fn (c: mut Engine)->engine_variant_member(
     name: ast::Name,
     write: bool,
 ) ?EngineCvariantMemberKey!BodyError {
-    if c.input.types.row(s).variants == null {
+    if (try c->engine_table_type_at(s)).variants == null {
         return null
     }
     let original: EnginePath = try c->engine_path_of(object)
@@ -2617,7 +2621,7 @@ pub fn (c: mut Engine)->engine_field_of(s: u32, e: ast::ExprRef, write: bool) ?u
         }
         _ => panic("expected a field")
     }
-    let info: TypeRow = c.input.types.row(s)
+    let info: TypeRow = try c->engine_table_type_at(s)
     let src: SourceRef = info.src
     let c_record: ?ObjectRef = info.c_record
     if c_record != null {
@@ -2792,7 +2796,7 @@ struct EngineSeenRecord {
 
 // zig: members.zig:seenRecord
 fn (c: mut Engine)->engine_seen_record(s: u32) EngineSeenRecord!BodyError {
-    c.input.types->demand(s)
+    try c->engine_table_type_at(s)
     let r: EngineRecordKey = engine_types_record(s)
     if !try c->engine_hidden(s) {
         return EngineSeenRecord{ key: r, .. }
@@ -3381,7 +3385,7 @@ pub fn (c: mut Engine)->engine_field_read_in(
             )
             return c->engine_err_expr()
         }
-        let v: ?u32 = c.input.types.row(s).record_variant(name)
+        let v: ?u32 = (try c->engine_table_type_at(s)).record_variant(name)
         if v != null {
             let variants: ?List<Variant> = c.input.types.row(s).variants
             if variants == null {
@@ -3420,6 +3424,7 @@ pub fn (c: mut Engine)->engine_field_read_in(
         } else if c.input.types.row(s).variants != null {
             try c->engine_variant_of(s, word, EngineVariantUse.Bare)
         } else {
+            try c->engine_table_type_at(s)
             let named: String = try c.engine_type_named_text(s)
             c->engine_report(
                 at,
@@ -3542,7 +3547,7 @@ fn (c: mut Engine)->engine_field_read_scoped(
         )
         if member != null {
             let arm: u32 = c.out.arm(member.arm).index
-            let variants: ?List<Variant> = c.input.types.row(named).variants
+            let variants: ?List<Variant> = (try c->engine_table_type_at(named)).variants
             if variants == null {
                 panic("expected variant member")
             }
@@ -3566,7 +3571,7 @@ fn (c: mut Engine)->engine_field_read_scoped(
         let has_member: bool = (
             named != null
             && (
-                c.input.types.row(named).c_record != null
+                (try c->engine_table_type_at(named)).c_record != null
                 || c.input.types.row(named).engine_member_index(name) != null
                 || (try c->engine_find_attached(named, name)) != null
             )
@@ -3591,7 +3596,7 @@ fn (c: mut Engine)->engine_field_read_scoped(
     if k == null {
         return c->engine_err_expr()
     }
-    let field_type: checked::Type = c.input.types.row(s).fields[usize(k)].type
+    let field_type: checked::Type = (try c->engine_table_type_at(s)).fields[usize(k)].type
     if field_type == checked::ERR {
         return c->engine_err_expr()
     }
@@ -3631,7 +3636,7 @@ pub fn (c: mut Engine)->engine_missing_method_parens(s: u32, name: String) bool!
         if slot == null {
             panic("expected a named type parameter")
         }
-        let info: TypeRow = c.input.types.row(slot)
+        let info: TypeRow = try c->engine_table_type_at(slot)
         if (
             info.constraints.len() != 0
             || info.std_ifaces != 0
@@ -3741,12 +3746,14 @@ pub fn (c: mut Engine)->engine_borrowed_within(
     }
     if in_place {
         let text: String = c.engine_source(e)
-        ws->push(EnginePath{
-            kind: EngineWithinKind.Temp,
-            text: c.out->intern(text),
-            temp_start: c.file.arena.expr(e).start,
-            ..
-        })
+        ws->push(
+            EnginePath{
+                kind: EngineWithinKind.Temp,
+                text: c.out->intern(text),
+                temp_start: c.file.arena.expr(e).start,
+                ..
+            },
+        )
     }
     if ws.len() > 0 {
         let run = checked::Run<EnginePath>{ start: u32(c.rows.paths.len()), count: u32(ws.len()) }
@@ -3867,18 +3874,14 @@ pub fn (c: mut Engine)->engine_array_lit_of(
             return c->engine_err_expr()
         }
         let row: ?TypeRow = c.input.types.at(w)
+        let iface: bool = row != null && row.iface != null
         let array: ?EngineTypesArrayOf = c.engine_array_of(w)
         if array != null {
             item = array.item
             want_len = array.len
         } else {
             item = c.engine_slice_item(w)
-            if (
-                item == null
-                && w != checked::VOID
-                && !try c.engine_is_param(w)
-                && (row == null || row.iface == null)
-            ) {
+            if item == null && w != checked::VOID && !try c->engine_is_param(w) && !iface {
                 var types = List<checked::Type>.new()
                 for j in 0..<items.len() {
                     let x: ast::ExprRef = c.file.arena.operands.get(items)[j]
@@ -4352,7 +4355,7 @@ pub fn (c: mut Engine)->engine_made_by_fix(s: u32) String!BodyError {
     } else {
         has_new = false
     }
-    let src: SourceRef = c.input.types.row(s).src
+    let src: SourceRef = (try c->engine_table_type_at(s)).src
     match src {
         SourceRef.File => {
             if engine_of_dep(c.input.units[usize(src.index)].src) {
@@ -4441,11 +4444,11 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
     let ty: checked::Type = try c->engine_resolve_type(lit.type_name)
     let s: ?u32 = ty.named_index()
     let at: u32 = lit.type_name.start
-    if s != null && c.input.types.row(s).c_record != null {
+    if s != null && (try c->engine_table_type_at(s)).c_record != null {
         try c->engine_check_literal_children(lit)
         return try c->engine_literal(e, ty)
     }
-    if s != null && c.input.types.row(s).param {
+    if s != null && (try c->engine_table_type_at(s)).param {
         try c->engine_check_literal_children(lit)
         let name: String = lit.type_name.text(c.src).clone()
         c->engine_report(
@@ -4458,7 +4461,7 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
     }
     if s != null && try c->engine_hidden(s) {
         try c->engine_check_literal_children(lit)
-        let src: SourceRef = c.input.types.row(s).src
+        let src: SourceRef = (try c->engine_table_type_at(s)).src
         let from: ?diag::Source = record_source(c.input.units, src)
         if !src.in_std() && from == null {
             return c->unported("zig:tables.zig:ofDep")
@@ -4517,9 +4520,9 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
         return c->engine_err_expr()
     }
     let v: ?ast::Name = lit.variant
-    if s != null && (c.input.types.row(s).variants != null || v != null) {
+    if s != null && ((try c->engine_table_type_at(s)).variants != null || v != null) {
         let name: String = lit.type_name.text(c.src).clone()
-        let variants: ?List<Variant> = c.input.types.row(s).variants
+        let variants: ?List<Variant> = (try c->engine_table_type_at(s)).variants
         let is_enum: bool = variants != null
         var x: ?u32 = null
         if variants != null && v != null {
@@ -4615,7 +4618,9 @@ pub fn (c: mut Engine)->engine_struct_lit_of(
         return c->engine_err_expr()
     }
     let errors: usize = c.diags.items.len()
+    try c->engine_table_type_at(s)
     let r = EngineRecordKey{ index: s, .. }
+    try c->engine_table_type_at(s)
     let use: EnginePartsKey
     if c.engine_fields_borrowable(r) {
         use = parts
