@@ -1,3 +1,4 @@
+import std
 import kova_selfhost::host
 import kova_selfhost::ast
 import kova_selfhost::diag
@@ -440,10 +441,12 @@ fn (row: EngineFactValue).engine_set_place(out: mut checked::Bodies, place: chec
 }
 
 // zig: facts.zig:Builder.operandBase
-pub fn (c: mut Engine)->engine_builder_operand_base(
-    _: checked::OccId,
-) EngineFieldTypeFprojectionBaseKey!BodyError {
-    return c->unported("zig:facts.zig:Builder.operandBase")
+pub fn (b: EngineFactBuilder).engine_builder_operand_base(
+    rows: checked::FactRows,
+    site: checked::OccId,
+) checked::ProjectionBase {
+    let row: EngineFactValue = b.engine_builder_value_row(site)
+    return rows.operand_base(row.mark, row.id)
 }
 
 // zig: facts.zig:Builder.addPlace
@@ -460,8 +463,9 @@ pub fn (c: mut Engine)->engine_builder_projection(
 
 // zig: facts.zig:Builder.temporary
 pub fn (c: mut Engine)->engine_builder_temporary(
+    _: usize,
     _: checked::OccId,
-    _: EngineFieldTypeFsyntheticRoleKey,
+    _: checked::SyntheticRole,
     _: checked::Point,
     _: checked::Extent,
     _: checked::Acquisition,
@@ -499,11 +503,29 @@ pub fn (c: mut Engine)->engine_builder_expect_ordinal(
 
 // zig: facts.zig:Builder.pendingOwner
 pub fn (c: mut Engine)->engine_builder_pending_owner(
-    _: checked::OccId,
-    _: checked::Extent,
-    _: EnginePendingKey,
+    slot: usize,
+    value: checked::OccId,
+    extent: checked::Extent,
+    pending: EnginePending,
 ) checked::PlaceId!BodyError {
-    return c->unported("zig:facts.zig:Builder.pendingOwner")
+    if pending != EnginePending.Immediate {
+        try c->engine_builder_acquire_duty(
+            EngineOdutyKey{
+                target: checked::Target.Temporary{ site: value },
+                resource: EngineDutyResource.Value,
+                conditional: pending == EnginePending.Borrowed,
+                survives_operand_commit: pending == EnginePending.Borrowed,
+            },
+        )
+    }
+    return try c->engine_builder_temporary(
+        slot,
+        value,
+        checked::SyntheticRole.PendingOwner,
+        checked::Point{ site: value, role: checked::PointRole.Acquisition, .. },
+        extent,
+        checked::Acquisition.OwnedValue{ site: value },
+    )
 }
 
 // zig: facts.zig:Builder.projectPath
@@ -692,31 +714,78 @@ fn (c: mut Engine)->engine_builder_expr_mode_for_inner(
 }
 
 // zig: facts.zig:Builder.checkRunField
-pub fn (c: mut Engine)->engine_builder_check_run_field(
-    _: checked::OccId,
-    _: EngineFieldTypeFprojectionBaseKey,
-    _: u32,
-) !BodyError {
-    return c->unported("zig:facts.zig:Builder.checkRunField")
+pub fn (c: Engine).engine_builder_check_run_field(
+    site: checked::OccId,
+    base: checked::ProjectionBase,
+    field: u32,
+) {
+    let local: u32
+    match base {
+        checked::ProjectionBase.Operand => return
+        checked::ProjectionBase.Place => local = base.place.index
+    }
+    if usize(local) >= c.rows.locals.rows.len() {
+        return
+    }
+    let decl: EngineLocal = c.rows.locals.rows[usize(local)]
+    if decl.param != ParamMode.Own || !c.engine_types_is_slice(decl.type) {
+        return
+    }
+    let shape: ?EngineTypesListOf = c.engine_types_list_of(decl.type)
+    if shape != null && field == shape.items {
+        c.engine_builder_bad_run(site, local, "raw pointer escapes the item run")
+    }
 }
 
 // zig: facts.zig:Builder.badRun
-pub fn (c: mut Engine)->engine_builder_bad_run(
-    _: EngineFactBuilderKey,
-    _: checked::OccId,
-    _: u32,
-    _: String,
-) EngineNoreturnKey!BodyError {
-    return c->unported("zig:facts.zig:Builder.badRun")
+fn (c: Engine).engine_builder_bad_run(site: checked::OccId, run: u32, why: String) {
+    let name: String
+    if c.engine_scope(null).signature != null {
+        name = c.input.name
+    } else {
+        name = "anonymous body"
+    }
+    panic("invalid facts: ${c.src.name}:${name}: item run ${run}, edge ${site.index}: ${why}\ninvalid item run effect")
 }
 
 // zig: facts.zig:Builder.recordRun
 pub fn (c: mut Engine)->engine_builder_record_run(
-    _: checked::OccId,
-    _: u32,
-    _: EngineFieldTypeFrunEffectEffectKey,
+    slot: usize,
+    site: checked::OccId,
+    run: u32,
+    effect: checked::RunEffectKind,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.recordRun")
+    let binding = checked::BindingId{ index: run }
+    let role: checked::PointRole
+    match effect {
+        checked::RunEffectKind.Adopt => role = checked::PointRole.CallInvoke
+        checked::RunEffectKind.TakePrefix => role = checked::PointRole.Take
+    }
+    c.out->fact_rows()->push_run_effect(
+        checked::RunEffect{
+            point: checked::Point{ site: site, role: role, .. },
+            run: binding,
+            effect: effect,
+        },
+    )
+    let target = checked::Target.Binding{ binding: binding }
+    let prefix = checked::Action{ target: target, kind: checked::ActionKind.AdvanceCursor, .. }
+    let adopt: [_]checked::Action = [
+        checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. },
+        checked::Action{ target: target, kind: checked::ActionKind.ClearLive, .. },
+    ]
+    let tail: ?checked::TailId = c.fact_builders[slot].tail
+    match effect {
+        checked::RunEffectKind.Adopt => {
+            try c->engine_builder_expect_at(site, role, adopt[0])
+            try c->engine_builder_expect_at(site, role, adopt[1])
+            try c->engine_builder_point(slot, site, role, 0, adopt, tail, checked::Range{ .. })
+        }
+        checked::RunEffectKind.TakePrefix => {
+            try c->engine_builder_expect_at(site, role, prefix)
+            try c->engine_builder_point(slot, site, role, 0, [prefix], tail, checked::Range{ .. })
+        }
+    }
 }
 
 // zig: facts.zig:Builder.foreignArgs
@@ -735,7 +804,11 @@ pub fn (c: mut Engine)->engine_builder_condition(_: usize, _: checked::ExprId) !
 }
 
 // zig: facts.zig:Builder.ifOperands
-pub fn (c: mut Engine)->engine_builder_if_operands(_: usize, _: EngineCifKey) !BodyError {
+pub fn (c: mut Engine)->engine_builder_if_operands(
+    _: usize,
+    _: checked::ExprRun,
+    _: checked::Run<checked::Block>,
+) !BodyError {
     return c->unported("zig:facts.zig:Builder.ifOperands")
 }
 
@@ -746,19 +819,96 @@ pub fn (c: mut Engine)->engine_builder_borrow_operand(_: usize, _: checked::Expr
 
 // zig: facts.zig:Builder.borrowOwner
 pub fn (c: mut Engine)->engine_builder_borrow_owner(
-    _: checked::OccId,
-    _: checked::ExprId,
+    slot: usize,
+    input: checked::OccId,
+    operand: checked::ExprId,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.borrowOwner")
+    if !(try c->engine_builder_owns_value(slot, operand)) {
+        return
+    }
+    try c->engine_builder_pending_owner(
+        slot,
+        input,
+        checked::Extent.Expression,
+        EnginePending.Borrowed,
+    )
+    let target = checked::Target.Temporary{ site: input }
+    let live = checked::Action{ target: target, kind: checked::ActionKind.SetLive, .. }
+    try c->engine_builder_expect_at(input, checked::PointRole.Acquisition, live)
+    let tail: ?checked::TailId = c.fact_builders[slot].tail
+    try c->engine_builder_point(
+        slot,
+        input,
+        checked::PointRole.Acquisition,
+        0,
+        [live],
+        tail,
+        checked::Range{ .. },
+    )
+    c.fact_builders[slot]->engine_builder_keep_expression_owner(mut c.out, target)
 }
 
 // zig: facts.zig:Builder.interpolation
 pub fn (c: mut Engine)->engine_builder_interpolation(
-    _: usize,
-    _: checked::OccId,
-    _: EngineFieldTypeCexprKindInterpKey,
+    slot: usize,
+    id: checked::OccId,
+    out: ?checked::ExprId,
+    pieces: checked::Run<checked::Piece>,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.interpolation")
+    let before: ?checked::TailId = c.fact_builders[slot].tail
+    let walk = EngineCheckedWalk.Facts{ index: slot }
+    var builder: ?checked::PlaceId = null
+    if out != null {
+        try c->engine_checked_of_expr(walk, out)
+    } else {
+        let storage: checked::PlaceId = try c->engine_builder_temporary(
+            slot,
+            id,
+            checked::SyntheticRole.TextBuilder,
+            checked::Point{ site: id, role: checked::PointRole.BeginExpression, .. },
+            checked::Extent.Expression,
+            checked::Acquisition.TextBuilder{ site: id },
+        )
+        let target = checked::Target.Storage{ place: storage }
+        try c->engine_builder_acquire_duty(
+            EngineOdutyKey{ target: target, resource: EngineDutyResource.Allocation, .. },
+        )
+        c.fact_builders[slot]->engine_builder_keep(
+            mut c.out,
+            checked::Action{ target: target, kind: checked::ActionKind.ReleaseStorage, .. },
+        )
+        builder = storage
+    }
+    for i in 0..<usize(pieces.count) {
+        let piece: checked::Piece = c.out.piece_run(pieces)[i]
+        match piece {
+            checked::Piece.Bytes => {}
+            checked::Piece.Value => {
+                try c->engine_builder_borrow_operand(slot, piece.expr)
+                try c->engine_checked_of_expr(walk, piece.width)
+                try c->engine_checked_of_expr(walk, piece.places)
+            }
+        }
+    }
+    try c->engine_builder_keep_only_expression_tails(slot, before)
+    if builder != null {
+        let transfer = checked::Action{
+            target: checked::Target.Storage{ place: builder },
+            kind: checked::ActionKind.Transfer,
+            ..
+        }
+        try c->engine_builder_expect_at(id, checked::PointRole.ExpressionFinish, transfer)
+        let tail: ?checked::TailId = c.fact_builders[slot].tail
+        try c->engine_builder_point(
+            slot,
+            id,
+            checked::PointRole.ExpressionFinish,
+            0,
+            [transfer],
+            tail,
+            checked::Range{ .. },
+        )
+    }
 }
 
 // zig: facts.zig:Builder.aggregate
@@ -773,34 +923,208 @@ pub fn (c: mut Engine)->engine_builder_aggregate(
 
 // zig: facts.zig:Builder.indirectPart
 pub fn (c: mut Engine)->engine_builder_indirect_part(
-    _: EngineFactBuilderKey,
-    _: checked::Type,
-    _: checked::Run<checked::Part>,
+    root: checked::Type,
+    fields: checked::Run<checked::Part>,
 ) bool!BodyError {
-    return c->unported("zig:facts.zig:Builder.indirectPart")
+    var t: checked::Type = root
+    var is_indirect = false
+    for i in 0..<usize(fields.count) {
+        let p: checked::Part = c.out.part_run(fields)[i]
+        for t.is_optional() || t.is_union() {
+            if t.is_optional() {
+                t = t.item()
+            } else {
+                t = t.union_value()
+            }
+        }
+        let idx: ?u32 = t.named_index()
+        if idx == null {
+            return false
+        }
+        let ty: TypeRow = try c->engine_table_type_at(idx)
+        let variant: ?u32 = p.variant
+        let members: []Field
+        if variant != null {
+            members = ty.engine_variant_record(variant)
+        } else {
+            members = ty.fields
+        }
+        t = members[usize(p.field)].type
+        is_indirect = members[usize(p.field)].is_indirect
+    }
+    return is_indirect
 }
 
 // zig: facts.zig:Builder.formalAt
-pub fn (c: mut Engine)->engine_builder_formal_at(
-    _: ?EngineSignature,
-    _: ?FuncShape,
-    _: usize,
-) ?u32!BodyError {
-    return c->unported("zig:facts.zig:Builder.formalAt")
+pub fn (c: Engine).engine_builder_formal_at(
+    sig: ?EngineSignature,
+    func: ?EngineTypesFuncOf,
+    i: usize,
+) ?EngineAnonFormal {
+    if sig != null {
+        let callee: Callee = c.table_callee(sig)
+        if i >= callee.types.params.len() {
+            return null
+        }
+        let p: ParamType = callee.types.params[i]
+        return EngineAnonFormal{ type: p.type, writable: p.writable, owned: p.owned }
+    }
+    if func != null && i < func.count {
+        let row: TypeRow = c.input.types.row(func.index)
+        let shape: ?FuncShape = row.func
+        if shape == null {
+            panic("missing function type")
+        }
+        let mode: ParamMode = shape.modes[i]
+        return EngineAnonFormal{
+            type: row.args[i],
+            writable: mode == ParamMode.Mut,
+            owned: mode == ParamMode.Own,
+        }
+    }
+    return null
 }
 
 // zig: facts.zig:Builder.prepareItems
 pub fn (c: mut Engine)->engine_builder_prepare_items(
-    _: EngineFieldTypeCexprIntentItemsKey,
-    _: ?EngineItemSourceKey,
-    _: checked::OccId,
-    _: checked::OccId,
-    _: checked::Extent,
-    _: ?checked::Point,
-    _: List<checked::Action>,
-    _: List<checked::Action>,
+    slot: usize,
+    items: checked::ItemsIntent,
+    source: ?EngineItemSourceKey,
+    input: checked::OccId,
+    call_site: checked::OccId,
+    extent: checked::Extent,
+    enqueue: ?checked::Point,
+    invoke: mut List<checked::Action>,
+    buffers: mut List<checked::Action>,
 ) checked::ItemAdaptation!BodyError {
-    return c->unported("zig:facts.zig:Builder.prepareItems")
+    match items {
+        checked::ItemsIntent.Array, checked::ItemsIntent.List => {
+            if source == null {
+                panic("missing checked item source")
+            }
+            let site: checked::OccId = source.site
+            let owner: ?checked::PlaceId
+            let target = checked::Target.Temporary{ site: site }
+            if source.owns {
+                owner = try c->engine_builder_pending_owner(
+                    slot,
+                    site,
+                    extent,
+                    EnginePending.Operand,
+                )
+                c.fact_builders[slot]->engine_builder_keep(
+                    mut c.out,
+                    checked::Action{ target: target, kind: checked::ActionKind.Drop, .. },
+                )
+            } else {
+                owner = null
+            }
+            // A task keeps the List whole until the worker is invoked.
+            if items == checked::ItemsIntent.List && enqueue != null {
+                if owner == null {
+                    panic("missing task List owner")
+                }
+                let record: checked::PlaceId = try c->engine_builder_temporary(
+                    slot,
+                    site,
+                    checked::SyntheticRole.TaskArgument,
+                    enqueue,
+                    checked::Extent.TaskGroup,
+                    checked::Acquisition.TaskArgument{ place: owner },
+                )
+                var start: checked::Point = enqueue
+                start.role = checked::PointRole.TaskInvoked
+                let backing: checked::PlaceId = try c->engine_builder_temporary(
+                    slot,
+                    input,
+                    checked::SyntheticRole.ItemBacking,
+                    start,
+                    checked::Extent.TaskGroup,
+                    checked::Acquisition.ListBacking{ place: record },
+                )
+                return checked::ItemAdaptation.List{
+                    items: checked::ListItems{ owner: owner, backing: backing, record: record },
+                }
+            }
+            if owner != null && enqueue == null {
+                invoke->push(
+                    checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. },
+                )
+            }
+            if items == checked::ItemsIntent.Array {
+                return checked::ItemAdaptation.Array{
+                    items: checked::ArrayItems{ source: site, owner: owner },
+                }
+            }
+            if owner == null {
+                panic("missing List owner")
+            }
+            let home: checked::PlaceId = try c->engine_builder_temporary(
+                slot,
+                input,
+                checked::SyntheticRole.ItemBacking,
+                checked::Point{ site: call_site, role: checked::PointRole.CallInvoke, .. },
+                extent,
+                checked::Acquisition.ListBacking{ place: owner },
+            )
+            buffers->push(
+                checked::Action{
+                    target: checked::Target.Storage{ place: home },
+                    kind: checked::ActionKind.ReleaseStorage,
+                    ..
+                },
+            )
+            return checked::ItemAdaptation.List{
+                items: checked::ListItems{ owner: owner, backing: home, .. },
+            }
+        }
+        checked::ItemsIntent.Forward => {
+            let owner: checked::PlaceId = try c->engine_builder_temporary(
+                slot,
+                input,
+                checked::SyntheticRole.PendingOwner,
+                checked::Point{ site: input, role: checked::PointRole.Acquisition, .. },
+                extent,
+                checked::Acquisition.ItemRun{ site: input },
+            )
+            let target = checked::Target.Temporary{ site: input }
+            try c->engine_builder_acquire_duty(
+                EngineOdutyKey{ target: target, resource: EngineDutyResource.Run, .. },
+            )
+            c.fact_builders[slot]->engine_builder_keep(
+                mut c.out,
+                checked::Action{ target: target, kind: checked::ActionKind.DropRemainder, .. },
+            )
+            if enqueue == null {
+                invoke->push(
+                    checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. },
+                )
+            }
+            return checked::ItemAdaptation.Forward{ place: owner }
+        }
+        checked::ItemsIntent.Snapshot => {
+            let home: checked::PlaceId = try c->engine_builder_temporary(
+                slot,
+                input,
+                checked::SyntheticRole.ItemBacking,
+                checked::Point{ site: input, role: checked::PointRole.Acquisition, .. },
+                extent,
+                checked::Acquisition.SnapshotBacking{ site: input },
+            )
+            let target = checked::Target.Storage{ place: home }
+            let release = checked::Action{
+                target: target,
+                kind: checked::ActionKind.ReleaseStorage,
+                ..
+            }
+            try c->engine_builder_acquire_duty(
+                EngineOdutyKey{ target: target, resource: EngineDutyResource.Allocation, .. },
+            )
+            c.fact_builders[slot]->engine_builder_keep(mut c.out, release)
+            buffers->push(release)
+            return checked::ItemAdaptation.Snapshot{ place: home }
+        }
+    }
 }
 
 // zig: facts.zig:Builder.call
@@ -1327,7 +1651,7 @@ fn (c: mut Engine)->engine_builder_own(b: mut EngineFactBuilder, local: u32) !Bo
         kind = checked::ActionKind.Drop
     }
     try c->engine_builder_acquire_duty(
-        EngineOdutyKey{ target: root, resource: resource, conditional: true },
+        EngineOdutyKey{ target: root, resource: resource, conditional: true, .. },
     )
     b->engine_builder_keep(
         mut c.out,
@@ -1521,49 +1845,16 @@ struct EngineFactBuilderKey {
     index: u32,
 }
 
-// C.If
-struct EngineCifKey {
-    index: u32,
-}
-
 // Components
 struct EngineComponentsKey {
-    index: u32,
-}
-
-// @FieldType(C.Expr.Intent, "items")
-struct EngineFieldTypeCexprIntentItemsKey {
-    index: u32,
-}
-
-// @FieldType(C.Expr.Kind, "interp")
-struct EngineFieldTypeCexprKindInterpKey {
-    index: u32,
-}
-
-// @FieldType(F.Projection, "base")
-struct EngineFieldTypeFprojectionBaseKey {
-    index: u32,
-}
-
-// @FieldType(F.RunEffect, "effect")
-struct EngineFieldTypeFrunEffectEffectKey {
-    index: u32,
-}
-
-// @FieldType(F.Synthetic, "role")
-struct EngineFieldTypeFsyntheticRoleKey {
-    index: u32,
+    object: checked::OccId,
+    variant: ?u32 = null,
 }
 
 // ItemSource
 struct EngineItemSourceKey {
-    index: u32,
-}
-
-// noreturn
-struct EngineNoreturnKey {
-    index: u32,
+    site: checked::OccId,
+    owns: bool,
 }
 
 enum EngineDutyResource {
@@ -1578,11 +1869,14 @@ struct EngineOdutyKey {
     target: checked::Target,
     resource: EngineDutyResource,
     conditional: bool = false,
+    survives_operand_commit: bool = false,
 }
 
 // Pending
-struct EnginePendingKey {
-    index: u32,
+enum EnginePending implements std::Equality {
+    Operand,
+    Borrowed,
+    Immediate,
 }
 
 // Rows
