@@ -1,3 +1,4 @@
+import kova_selfhost::host
 import kova_selfhost::parser
 import kova_selfhost::diag
 import kova_selfhost::ast
@@ -104,7 +105,7 @@ pub fn (c: mut Engine)->engine_place_return(
         }
         let root: ast::ExprRef = c.engine_place_root(inner)
         try c->engine_wrote(root)
-        let n: ?String = try c->engine_root_name(inner)
+        let n: ?String = c.engine_root_name(inner)
         if n != null {
             let i: ?u32 = c.engine_find_local(n)
             if i != null {
@@ -174,8 +175,32 @@ pub fn (c: mut Engine)->engine_maybe_value(e: ast::ExprRef, v: checked::ExprId) 
 }
 
 // zig: places.zig:endYield
-pub fn (c: mut Engine)->engine_end_yield(_: ast::ExprRef, _: checked::ExprId) !BodyError {
-    return c->unported("zig:places.zig:endYield")
+pub fn (c: mut Engine)->engine_end_yield(inner: ast::ExprRef, v: checked::ExprId) !BodyError {
+    let p: EnginePath = try c->engine_path_of(inner)
+    if p.local == null || c.ctx.dead {
+        return
+    }
+    let start: u32 = c.file.arena.expr(inner).start
+    try c->engine_end_views(p, start, "yielded writable")
+    var keep: u32 = 0
+    var at: checked::ExprId = v
+    for {
+        let k: checked::ExprKind = c.out.expr(at).kind
+        match k {
+            checked::ExprKind.Payload => at = k.operand
+            _ => break
+        }
+        keep += 1
+    }
+    try c->engine_end_borrowed(
+        EngineBorrow{
+            path: p,
+            at: start,
+            keep: keep,
+            end: EngineEnd{ at: start, yielded: true, .. },
+            steps: checked::Run<checked::PathStep>{ .. },
+        },
+    )
 }
 
 // zig: places.zig:placeRoot
@@ -194,8 +219,18 @@ pub fn (c: Engine).engine_place_root(e: ast::ExprRef) ast::ExprRef {
 }
 
 // zig: places.zig:rootName
-pub fn (c: mut Engine)->engine_root_name(_: ast::ExprRef) ?String!BodyError {
-    return c->unported("zig:places.zig:rootName")
+pub fn (c: Engine).engine_root_name(e: ast::ExprRef) ?String {
+    var root: ast::ExprRef = e
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        match k {
+            ast::ExprKind.Field => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Index => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Paren => root = parser::strip_parens(k.value, c.file.arena)
+            ast::ExprKind.Name => return c.src.spelling(k.text).clone()
+            _ => return null
+        }
+    }
 }
 
 // zig: places.zig:notInside
@@ -352,8 +387,41 @@ pub fn (c: mut Engine)->engine_untried(
 }
 
 // zig: places.zig:triedPlace
-pub fn (c: mut Engine)->engine_tried_place(_: ast::Assign) bool!BodyError {
-    return c->unported("zig:places.zig:triedPlace")
+pub fn (c: mut Engine)->engine_tried_place(a: ast::Assign) bool!BodyError {
+    var root: ast::ExprRef = (
+        a.target.whole_write(c.file.arena) ?? parser::strip_parens(a.target, c.file.arena)
+    )
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(root).kind
+        match k {
+            ast::ExprKind.Field => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Index => root = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Slice => root = parser::strip_parens(k.object, c.file.arena)
+            _ => break
+        }
+    }
+    if c.engine_is_call(root) {
+        return true
+    }
+    let tried: ?ast::ExprRef = c.ctx.tried
+    if tried == null {
+        panic("expected try on an assignment")
+    }
+    try c->engine_arg_alone(a.target)
+    try c->engine_arg_alone(a.value)
+    let start: u32 = c.file.arena.expr(tried).start
+    let target: u32 = c.file.arena.expr(a.target).start
+    let end: u32 = c.file.arena.expr(a.value).end
+    let edit = EngineEdit{
+        start: start,
+        end: end,
+        text: c.src.text[usize(target)..<usize(end)].clone(),
+        lead: "remove `try`: write ",
+        ..
+    }
+    let message = "`try` before an assignment passes up the error of the call that hands out the place it changes, as in `try t->at(k).n += 1`, and `${c.engine_source(a.target)}` is in no call's result"
+    try c->engine_report_edit(start, "try-operand", own message, own edit)
+    return false
 }
 
 // zig: places.zig:resultText
@@ -407,7 +475,7 @@ pub fn (c: mut Engine)->engine_read_only_place(
         }
         _ => return false
     }
-    let func: u32 = try c->engine_places_call_of(v)
+    let func: u32 = c.engine_places_call_of(v)
     let sig: EngineSignature = try c->engine_signature_at(func)
     let t: checked::Type = c.out.expr(v).type
     let ty: checked::Type
@@ -484,8 +552,26 @@ pub fn (c: mut Engine)->engine_stand_place(_: ast::Assign, _: ast::ExprRef) ?u32
 }
 
 // zig: places.zig:orderFree
-pub fn (c: mut Engine)->engine_order_free(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:places.zig:orderFree")
+pub fn (c: mut Engine)->engine_order_free(e: ast::ExprRef) bool!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.OrderFree{ e: e })
+        return answer.yes
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Bool,
+        ast::ExprKind.Char,
+        ast::ExprKind.String,
+        ast::ExprKind.Null => return true
+        ast::ExprKind.Paren => return try c->engine_order_free(k.value)
+        ast::ExprKind.Unary => return try c->engine_order_free(k.operand)
+        ast::ExprKind.Binary => {
+            return try c->engine_order_free(k.lhs) && try c->engine_order_free(k.rhs)
+        }
+        _ => return false
+    }
 }
 
 // zig: places.zig:standBorrowed
@@ -676,8 +762,16 @@ pub fn (c: mut Engine)->engine_all_made(locals: usize, report_count: usize) !Bod
 }
 
 // zig: places.zig:callOf
-pub fn (c: mut Engine)->engine_places_call_of(_: checked::ExprId) u32!BodyError {
-    return c->unported("zig:places.zig:callOf")
+pub fn (c: Engine).engine_places_call_of(v: checked::ExprId) u32 {
+    var k: checked::ExprKind = c.out.expr(v).kind
+    match k {
+        checked::ExprKind.Try => k = c.out.expr(k.operand).kind
+        _ => {}
+    }
+    match k {
+        checked::ExprKind.Call => return k.call.func
+        _ => panic("expected a call returning a place")
+    }
 }
 
 // zig: places.zig:hiddenLocal

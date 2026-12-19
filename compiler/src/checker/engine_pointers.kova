@@ -1357,8 +1357,17 @@ pub fn (c: mut Engine)->engine_copies(
 }
 
 // zig: pointers.zig:lastName
-pub fn (c: mut Engine)->engine_last_name(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:pointers.zig:lastName")
+pub fn (c: Engine).engine_last_name(place: ast::ExprRef) String {
+    var p: ast::ExprRef = place
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(p).kind
+        match k {
+            ast::ExprKind.Paren => p = k.value
+            ast::ExprKind.Field => return k.name.text(c.src).clone()
+            ast::ExprKind.Name => return c.src.spelling(k.text).clone()
+            _ => return "v"
+        }
+    }
 }
 
 // zig: pointers.zig:addressOf
@@ -1449,7 +1458,7 @@ pub fn (c: mut Engine)->engine_address_of(
     let off: ?EngineOffAlign = try c->engine_off_align_of(borrow.value)
     if off != null {
         let x: String = c.engine_source(place)
-        let last: String = try c->engine_last_name(place)
+        let last: String = c.engine_last_name(place)
         let y: String = try c->engine_fresh_named(last)
         let lies: String = try c->engine_lies(off)
         c->engine_report(
@@ -1609,7 +1618,7 @@ pub fn (c: mut Engine)->engine_stays(
             t = t.union_value().base()
         }
         let held: String = c.engine_tn(t)
-        let last: String = try c->engine_last_name(inner)
+        let last: String = c.engine_last_name(inner)
         let y: String = try c->engine_fresh_named(last)
         let copy: String
         if c.engine_is_plain(c.out.expr(v).type) {
@@ -1660,13 +1669,70 @@ pub fn (c: mut Engine)->engine_made_here(
 
 // zig: pointers.zig:addressFix
 pub fn (c: mut Engine)->engine_address_fix(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: ?EngineArrayKey,
-    _: bool,
+    place: ast::ExprRef,
+    base: ast::ExprRef,
+    t: checked::Type,
+    array: ?EngineArrayKey,
+    with_mut: bool,
 ) String!BodyError {
-    return c->unported("zig:pointers.zig:addressFix")
+    let within: ?checked::Run<EnginePath> = try c->engine_view_in(base, t)
+    if within != null {
+        if with_mut {
+            return "take the address of a place in a named, writable buffer with `ptr::of(mut …)`; this view is read-only"
+        }
+        if try c.engine_copied_view(t) {
+            let from: String
+            if (
+                within.count == 1
+                && c.rows.paths[usize(within.start)].kind == EngineWithinKind.Place
+            ) {
+                from = "`${String.over(c.out.text(c.rows.paths[usize(within.start)].text))}`"
+            } else {
+                from = "the local or parameter that holds it"
+            }
+            if array == null {
+                return "a `let` copies ${diag::an(c.engine_tn(t))}, so naming `${c.engine_source(base)}` would give C the copy's address: write the place it views, starting from ${from}"
+            }
+            let a: ?EngineTypesArrayOf = c.engine_array_of(array.type)
+            if a == null {
+                panic("expected an array backing a view")
+            }
+            let last: String = c.engine_last_name(array.expr)
+            let name: String = try c->engine_fresh_named(last)
+            let tail: String = (
+                c.src.text[usize(c.file.arena.expr(array.expr).end)..<usize(
+                    c.file.arena.expr(place).end
+                )]
+            )
+            return "name the array as a slice, a view of it, as in `let ${name}: []${c.engine_tn(a.item)} = ${c.engine_source(array.expr)}`, then write `ptr::of(${name}${tail})`"
+        }
+    }
+    let inner: ast::ExprRef = parser::strip_parens(base, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(inner).kind
+    var hint: String = "held"
+    if base != place {
+        match k {
+            ast::ExprKind.MethodCall => hint = k.name.text(c.src).clone()
+            _ => {}
+        }
+    }
+    let name: String = try c->engine_fresh_named(hint)
+    let p: ast::Expr = c.file.arena.expr(place)
+    let b: ast::Expr = c.file.arena.expr(base)
+    let mark: String
+    let binding: String
+    if with_mut {
+        mark = "mut "
+        binding = "var"
+    } else {
+        mark = ""
+        binding = "let"
+    }
+    let fixed = "ptr::of(${mark}${c.src.text[usize(p.start)..<usize(b.start)]}${name}${c.src.text[usize(b.end)..<usize(p.end)]})"
+    if base == place {
+        return "hold it in a local first, as in `let ${name} = ${c.engine_source(base)}`, then write `${fixed}`"
+    }
+    return "name what holds it first, as in `${binding} ${name} = ${c.engine_source(base)}`, then write `${fixed}`"
 }
 
 // zig: pointers.zig:dereference
