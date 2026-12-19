@@ -103,6 +103,8 @@ class CasesRunner(unittest.TestCase):
             compiler.chmod(0o755)
             case = active.parent / 'input/native/example'
             case.mkdir(parents=True)
+            alias = active.parent / 'here'
+            alias.symlink_to(case, target_is_directory=True)
             receipt = active / 'receipts/example'
             (receipt / '0').mkdir(parents=True)  # skipped action
             dev = active / 'tmpdir/cases/cases-4/tmp/dev-copy/example/a.kova'
@@ -117,7 +119,8 @@ class CasesRunner(unittest.TestCase):
                 action = receipt / str(i)
                 action.mkdir()
                 (action / 'label').write_text('fixture')
-                subprocess.run([recorder, *argv], cwd=cwd, env={}, check=True)
+                env = {'PWD': str(alias)} if argv[0] == 'run' else {}
+                subprocess.run([recorder, *argv], cwd=cwd, env=env, check=True)
                 self.assertTrue((action / 'bodies.tsv').is_file())
                 self.assertEqual((action / 'hashes').exists(), image)
 

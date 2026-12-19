@@ -4,7 +4,6 @@
 # and waits for this process before creating the next one (skips count too).
 set -eu
 root=${0%/*}
-source=$PWD
 if [ "$1" = build ]; then
     # Builds run in a product directory. Their last argument is the absolute
     # source under the original case or its development copy.
@@ -15,6 +14,10 @@ if [ "$1" = build ]; then
         *) exec "$root/bin/kova" "$@" ;; # shared C warmup
     esac
     source=${source%%/*}
+else
+    # PWD can name a symlink supplied to the program. Leave it intact,
+    # but use the physical case name to find the runner's trace.
+    source=$(pwd -P)
 fi
 case_dir=$root/receipts/${source##*/}
 if [ -d "$case_dir/0" ]; then
