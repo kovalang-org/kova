@@ -1004,15 +1004,81 @@ pub fn (c: mut Engine)->engine_c_reads(t: checked::Type) bool!BodyError {
 
 // zig: written_types.zig:resolveWritten
 pub fn (c: mut Engine)->engine_resolve_written(
-    _: diag::DiagnosticList,
-    _: diag::Source,
-    _: TypeStore,
-    _: ast::Name,
-    _: TypeAt,
-    _: EngineNameDiagnostics,
-    _: EngineResolveOptions,
+    text: String,
+    start: u32,
+    at: TypeAt,
+    options: EngineResolveOptions,
 ) checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:resolveWritten")
+    var w = EngineWkey.init(start, text.len(), at, options)
+    let t: checked::Type = try c->engine_written_resolve(mut w, 0, text)
+    if options.remember_spelling && t != checked::ERR && w.alias != null {
+        let plain: bool = w.references.len() == 0
+        var spelling = EngineAliasSpelling{
+            text: text.clone(),
+            declaration: null,
+            references: own w.references,
+            repeatable: plain || (!c.engine_types_is_open(t) && !w.names_c),
+        }
+        if plain {
+            spelling.declaration = w.alias
+        }
+        let site = EngineTypeSite{ src: c.input.source_ref, start: start }
+        let id: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(own spelling)
+        c->set_body_type_spelling(site, id)
+    }
+    if t == checked::ERR {
+        return checked::ERR
+    }
+    let b: checked::Type = t.base()
+    if at == TypeAt.Field && !c.src.in_std {
+        let of: ?checked::Type = c.engine_slice_in(t)
+        if of != null {
+            var name = EngineTypeText{ resolved: c.engine_type_name_in(t, c.input.source_ref), .. }
+            if w.alias != null {
+                name.written = text.clone()
+            }
+            let item: String = c.engine_type_name_in(of, c.input.source_ref)
+            report(
+                mut c.diags,
+                c.src,
+                start,
+                "view-field",
+                "a field can't hold a slice, ${name.quoted()}: a slice is a view of items another value holds, and a field holds what it owns",
+                "hold the items, `List<${item}>`, and give the field `.clone()` of the slice",
+            )
+            return checked::ERR
+        }
+    }
+    if !c.src.in_std {
+        let cap: ?EngineCapability = try c->engine_types_capability_in(t)
+        if (
+            cap != null
+            && !((at == TypeAt.Param || at == TypeAt.Local) && c.engine_types_capability(t) != null)
+        ) {
+            c->engine_capability_place(start, t, cap, at)
+            return checked::ERR
+        }
+    }
+    if !b.is_union() || at != TypeAt.Param {
+        return t
+    }
+    let name: String = c.engine_type_name_in(t, c.input.source_ref)
+    let value: String = c.engine_type_name_in(b.union_value(), c.input.source_ref)
+    let fix: String
+    if b.union_value() == checked::VOID {
+        fix = "test the result before the call, and pass nothing"
+    } else {
+        fix = "take ${diag::an(value)}, and test the result before the call, as in `if r.error != null { … }`"
+    }
+    report(
+        mut c.diags,
+        c.src,
+        start,
+        "result-place",
+        "a parameter can't be ${diag::an(name)}: a value or an error is only the return type of a function or the type of a local",
+        own fix,
+    )
+    return checked::ERR
 }
 
 // zig: written_types.zig:sliceReturnOwner
