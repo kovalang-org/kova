@@ -1,0 +1,527 @@
+//! During a census, follow ownership independently of cleanup emission. A
+//! checkpoint saves both paths: the instructions the compiler emitted and
+//! the resources the language says are still live. Only compare them after
+//! publication, so the check includes packing, sorting and point lookup.
+import std
+import kova_selfhost::checked
+
+pub struct ObligationCounts {
+    pub bodies: usize = 0,
+    pub edges: usize = 0,
+    pub transitions: usize = 0,
+}
+
+struct CleanupPath implements std::Equality {
+    plan: ?checked::TailId = null,
+    debt: ?usize = null,
+}
+
+struct Acquisition {
+    duty: Duty,
+    parent: ?usize,
+}
+
+struct Unwind {
+    point: checked::Point,
+    head: ?usize,
+    stop: ?usize,
+}
+
+struct Transition {
+    point: checked::Point,
+    effect: checked::Action,
+}
+
+struct OwnershipInventory {
+    nodes: List<Acquisition> = List<Acquisition>.new(),
+    edges: List<Unwind> = List<Unwind>.new(),
+    direct: List<Transition> = List<Transition>.new(),
+}
+
+struct ObligationFailure {
+    point: checked::Point,
+    reason: String,
+}
+
+fn (i: mut OwnershipInventory)->acquire(parent: ?usize, duty: Duty) usize {
+    let id: usize = i.nodes.len()
+    i.nodes->push(Acquisition{ duty: duty, parent: parent })
+    return id
+}
+
+// A call commits all but borrowed operands. A task takes only the named
+// operands. Rebuild the changed prefix without touching alternative exits.
+fn (i: mut OwnershipInventory)->retain(
+    head: ?usize,
+    stop: ?usize,
+    handed: []checked::Target,
+) ?usize {
+    var cursor: ?usize = head
+    var kept = List<Duty>.new()
+    var changed = false
+    for cursor != stop {
+        if cursor == null {
+            panic("missing enclosing ownership path")
+        }
+        let node: Acquisition = i.nodes[cursor]
+        cursor = node.parent
+        let keep: bool
+        if handed.len() == 0 {
+            keep = node.duty.survives_operand_commit
+        } else {
+            keep = !engine_has_target(handed, node.duty.target)
+        }
+        if keep {
+            kept->push(node.duty)
+        } else {
+            changed = true
+        }
+    }
+    if !changed {
+        return head
+    }
+    var result: ?usize = stop
+    for let duty = kept->pop() {
+        result = i->acquire(result, duty)
+    }
+    return result
+}
+
+fn (i: mut OwnershipInventory)->require(point: checked::Point, effect: checked::Action) {
+    i.direct->push(Transition{ point: point, effect: effect })
+}
+
+fn (d: Duty).discharge() checked::Action {
+    let kind: checked::ActionKind
+    match d.resource {
+        EngineDutyResource.Value => kind = checked::ActionKind.Drop
+        EngineDutyResource.Run => kind = checked::ActionKind.DropRemainder
+        EngineDutyResource.Allocation => kind = checked::ActionKind.ReleaseStorage
+        EngineDutyResource.Group => kind = checked::ActionKind.Close
+    }
+    var action = checked::Action{ target: d.target, kind: kind, .. }
+    if d.conditional {
+        action.guard = checked::Guard.Live
+    }
+    return action
+}
+
+fn ownership_action(kind: checked::ActionKind) bool {
+    match kind {
+        checked::ActionKind.EndStorage,
+        checked::ActionKind.EndBorrow,
+        checked::ActionKind.Unlock,
+        checked::ActionKind.Wait,
+        checked::ActionKind.Cancel => return false
+        _ => return true
+    }
+}
+
+fn cleanup_at(
+    rows: checked::FactRows,
+    packet: checked::Facts,
+    point: checked::Point,
+) ?checked::Cleanup {
+    for entry in rows.points_at(packet, point.site) {
+        if entry.point == point {
+            return entry
+        }
+    }
+    // Empty root and block exits are implicit in the stored plan.
+    if point.ordinal == 0 && point.role == checked::PointRole.ScopeEnd {
+        let row: ?checked::Occurrence = rows.occurrence(packet, point.site)
+        if row != null && (row.role == checked::Role.Root || row.role == checked::Role.Block) {
+            return checked::Cleanup{ point: point, .. }
+        }
+    }
+    return null
+}
+
+fn (i: OwnershipInventory).check_unwind(
+    rows: checked::FactRows,
+    packet: checked::Facts,
+    edge: Unwind,
+) ?ObligationFailure {
+    let p: checked::Point = edge.point
+    let actual: ?checked::Cleanup = cleanup_at(rows, packet, p)
+    if actual == null {
+        if edge.head == edge.stop && p.role == checked::PointRole.ExpressionEnd {
+            return null
+        }
+        return ObligationFailure{ point: p, reason: "missing edge" }
+    }
+    var cursor: ?usize = edge.head
+    var tail: ?checked::TailId = actual.head
+    let tails: []checked::Tail = rows.tail_rows(rows.template(packet.template))
+    for tail != actual.stop {
+        if tail == null || usize(tail.index) >= tails.len() {
+            return ObligationFailure{ point: p, reason: "wrong discharge" }
+        }
+        let row: checked::Tail = tails[usize(tail.index)]
+        // The structural census runs later. Reject a cycle before following it.
+        let parent: ?checked::TailId = row.parent
+        if parent != null && parent.index >= tail.index {
+            return ObligationFailure{ point: p, reason: "wrong discharge" }
+        }
+        var clear: ?checked::Action = null
+        for action in rows.action_run(packet, row.actions) {
+            if clear != null {
+                if clear != action {
+                    return ObligationFailure{ point: p, reason: "wrong discharge" }
+                }
+                clear = null
+                continue
+            }
+            if !ownership_action(action.kind) {
+                continue
+            }
+            if cursor == edge.stop || cursor == null {
+                return ObligationFailure{ point: p, reason: "unexpected discharge" }
+            }
+            let node: Acquisition = i.nodes[cursor]
+            if node.duty.discharge() != action {
+                return ObligationFailure{ point: p, reason: "wrong discharge" }
+            }
+            if node.duty.conditional && node.duty.survives_operand_commit {
+                clear = checked::Action{
+                    target: node.duty.target,
+                    kind: checked::ActionKind.ClearLive,
+                    ..
+                }
+            }
+            cursor = node.parent
+        }
+        if clear != null {
+            return ObligationFailure{ point: p, reason: "missing discharge" }
+        }
+        tail = parent
+    }
+    if cursor != edge.stop {
+        return ObligationFailure{ point: p, reason: "missing discharge" }
+    }
+    return null
+}
+
+fn (i: OwnershipInventory).has_edge(p: checked::Point) bool {
+    for edge in i.edges {
+        if edge.point == p {
+            return true
+        }
+    }
+    return false
+}
+
+fn (i: OwnershipInventory).has_effect(p: checked::Point, action: checked::Action) bool {
+    for d in i.direct {
+        if d.point == p && d.effect == action {
+            return true
+        }
+    }
+    return false
+}
+
+fn (i: OwnershipInventory).verify(
+    rows: checked::FactRows,
+    packet: checked::Facts,
+) ?ObligationFailure {
+    let t: checked::Template = rows.template(packet.template)
+    for storage in rows.storage_rows(t) {
+        if !i.tracked(storage, rows.task_record_rows(t)) {
+            return ObligationFailure{ point: storage.begin, reason: "untracked acquisition" }
+        }
+    }
+    for edge in i.edges {
+        let failure: ?ObligationFailure = i.check_unwind(rows, packet, edge)
+        if failure != null {
+            return failure
+        }
+    }
+    // Check both directions. An extra edge, or an extra transition on an
+    // otherwise valid edge, must not escape by lacking an expectation.
+    let points: []checked::Cleanup = rows.point_rows(t)
+    for n, entry in points {
+        let p: checked::Point = entry.point
+        if n != 0 && points[n - 1].point == p {
+            return ObligationFailure{ point: p, reason: "duplicate edge" }
+        }
+        if (
+            (entry.head != entry.stop && !i.has_edge(p))
+            || (
+                p.role == checked::PointRole.Fatal
+                && (entry.head != entry.stop || entry.actions.len != 0 || entry.after.len != 0)
+            )
+        ) {
+            return ObligationFailure{ point: p, reason: "unexpected discharge" }
+        }
+        for run in [entry.actions, entry.after] {
+            for action in rows.action_run(packet, run) {
+                if ownership_action(action.kind) && !i.has_effect(p, action) {
+                    return ObligationFailure{ point: p, reason: "unexpected discharge" }
+                }
+            }
+        }
+    }
+    for d in i.direct {
+        let entry: ?checked::Cleanup = cleanup_at(rows, packet, d.point)
+        if entry == null {
+            return ObligationFailure{ point: d.point, reason: "missing edge" }
+        }
+        var found: bool = false
+        for run in [entry.actions, entry.after] {
+            for action in rows.action_run(packet, run) {
+                if action == d.effect {
+                    if found {
+                        return ObligationFailure{ point: d.point, reason: "unexpected discharge" }
+                    }
+                    found = true
+                }
+            }
+        }
+        if !found {
+            return ObligationFailure{ point: d.point, reason: "missing discharge" }
+        }
+    }
+    return null
+}
+
+fn (i: OwnershipInventory).tracked(storage: checked::Storage, records: []checked::TaskRecord) bool {
+    var target = checked::Target.Storage{ place: storage.place }
+    let a: checked::Acquisition = storage.acquisition
+    match a {
+        checked::Acquisition.Cell => return true
+        checked::Acquisition.OwnedValue => target = checked::Target.Temporary{ site: a.site }
+        checked::Acquisition.ItemRun => target = checked::Target.Temporary{ site: a.site }
+        checked::Acquisition.ErrorPayload => {
+            target = checked::Target.Projection{ place: storage.place }
+        }
+        checked::Acquisition.TaskResult => {
+            for record in records {
+                if record.result_home == storage.place {
+                    target = checked::Target.Binding{ binding: record.group }
+                    break
+                }
+            }
+        }
+        _ => {}
+    }
+    for node in i.nodes {
+        if node.duty.target == target {
+            return true
+        }
+    }
+    for d in i.direct {
+        if d.effect.target == target {
+            match d.effect.kind {
+                checked::ActionKind.Drop,
+                checked::ActionKind.DropRemainder,
+                checked::ActionKind.ReleaseStorage,
+                checked::ActionKind.Transfer => return true
+                _ => {}
+            }
+        }
+    }
+    return false
+}
+
+// Item adaptations create transitions in addition to those on the lexical
+// path. A queued call never invokes its callee in the parent.
+fn (i: mut OwnershipInventory)->adapt(
+    rows: checked::FactRows,
+    packet: checked::Facts,
+    boundary: checked::Boundary,
+) ?ObligationFailure {
+    let items: ?checked::ItemAdaptation = boundary.items
+    if items == null {
+        return null
+    }
+    var owner: ?checked::PlaceId = null
+    var backing: ?checked::PlaceId = null
+    var drop = checked::ActionKind.Drop
+    var queued: bool = boundary.borrow_group != null
+    match items {
+        checked::ItemAdaptation.Snapshot => {
+            backing = items.place
+            queued = false
+        }
+        checked::ItemAdaptation.List => {
+            owner = items.items.owner
+            backing = items.items.backing
+        }
+        checked::ItemAdaptation.Array => owner = items.items.owner
+        checked::ItemAdaptation.Forward => {
+            owner = items.place
+            drop = checked::ActionKind.DropRemainder
+        }
+    }
+    let invoke = checked::Point{ site: boundary.site, role: checked::PointRole.CallInvoke, .. }
+    if !queued && backing != null {
+        i->require(
+            checked::Point{ site: boundary.site, role: checked::PointRole.CallReturn, .. },
+            checked::Action{
+                target: checked::Target.Storage{ place: backing },
+                kind: checked::ActionKind.ReleaseStorage,
+                ..
+            },
+        )
+    }
+    var site: ?checked::OccId = null
+    if queued {
+        for record in rows.task_record_rows(rows.template(packet.template)) {
+            if record.call == boundary.site {
+                site = record.site
+                break
+            }
+        }
+        if site == null {
+            return ObligationFailure{ point: invoke, reason: "missing task home" }
+        }
+    }
+    if owner == null {
+        return null
+    }
+    let place: checked::Place = rows.place(packet, owner)
+    let target: checked::Target
+    match place {
+        checked::Place.Synthetic => {
+            target = checked::Target.Temporary{ site: place.synthetic.value }
+        }
+        _ => return ObligationFailure{ point: invoke, reason: "missing item owner" }
+    }
+    let transfer = checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. }
+    if site == null {
+        i->require(invoke, transfer)
+        return null
+    }
+    match items {
+        checked::ItemAdaptation.List => {
+            let a: u32 = boundary.ordinal
+            let enqueue: checked::Point = engine_argument_point(
+                site,
+                checked::PointRole.TaskEnqueue,
+                a,
+            )
+            let home: ?checked::PlaceId = items.items.record
+            if home == null {
+                return ObligationFailure{ point: enqueue, reason: "missing task home" }
+            }
+            let stored = checked::Target.Storage{ place: home }
+            i->require(enqueue, transfer)
+            i->require(
+                engine_argument_point(site, checked::PointRole.TaskUnstarted, a),
+                checked::Action{ target: stored, kind: checked::ActionKind.Drop, .. },
+            )
+            i->require(
+                engine_argument_point(site, checked::PointRole.TaskInvoked, a),
+                checked::Action{ target: stored, kind: checked::ActionKind.Transfer, .. },
+            )
+            i->require(
+                engine_argument_point(site, checked::PointRole.TaskCompleted, a),
+                checked::Action{
+                    target: checked::Target.Storage{ place: items.items.backing },
+                    kind: checked::ActionKind.ReleaseStorage,
+                    ..
+                },
+            )
+        }
+        _ => {
+            i->require(
+                checked::Point{ site: site, role: checked::PointRole.TaskUnstarted, .. },
+                checked::Action{ target: target, kind: drop, .. },
+            )
+            i->require(
+                checked::Point{ site: site, role: checked::PointRole.TaskInvoked, .. },
+                transfer,
+            )
+        }
+    }
+    return null
+}
+
+// Checking opened duties alone misses a fresh owner the producer forgot to
+// register. Follow transfers from parent to child in sealed boundary order.
+fn (b: mut EngineFactBuilder)->check_claims(
+    storage: []checked::Storage,
+    boundaries: []checked::Boundary,
+) ?ObligationFailure {
+    var acquired = Set<u32>.new()
+    for row in storage {
+        let a: checked::Acquisition = row.acquisition
+        let site: checked::OccId
+        match a {
+            checked::Acquisition.OwnedValue => site = a.site
+            checked::Acquisition.ItemRun => site = a.site
+            _ => continue
+        }
+        acquired->add(site.index)
+        b.handed->add(site.index)
+    }
+    for row in boundaries {
+        match row.role {
+            checked::BoundaryRole.Binding,
+            checked::BoundaryRole.Store,
+            checked::BoundaryRole.Returned,
+            checked::BoundaryRole.Yielded,
+            checked::BoundaryRole.JoinInput => b.handed->add(row.input.index)
+            checked::BoundaryRole.Projection => {
+                match row.adjustment {
+                    checked::Adjustment.InjectOptional,
+                    checked::Adjustment.InjectSuccess,
+                    checked::Adjustment.InjectError,
+                    checked::Adjustment.EraseInterface => b.handed->add(row.input.index)
+                    checked::Adjustment.Take => {
+                        if b.handed.contains(row.site.index) {
+                            b.handed->add(row.input.index)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    for fresh in b.fresh {
+        if !b.handed.contains(fresh.index) {
+            return ObligationFailure{
+                point: checked::Point{ site: fresh, role: checked::PointRole.Acquisition, .. },
+                reason: "unclaimed value",
+            }
+        }
+    }
+    for row in boundaries {
+        if row.role != checked::BoundaryRole.Projection {
+            continue
+        }
+        let shared: checked::OccId
+        match row.adjustment {
+            checked::Adjustment.Unwrap => shared = row.site
+            checked::Adjustment.Take => shared = row.input
+            _ => continue
+        }
+        if acquired.contains(shared.index) {
+            return ObligationFailure{
+                point: checked::Point{ site: shared, role: checked::PointRole.Acquisition, .. },
+                reason: "shared owner",
+            }
+        }
+    }
+    return null
+}
+
+fn (b: mut EngineFactBuilder)->verify_ownership(
+    rows: checked::FactRows,
+    packet: checked::Facts,
+) ?ObligationFailure {
+    let t: checked::Template = rows.template(packet.template)
+    let boundaries: []checked::Boundary = rows.boundary_rows(t)
+    for boundary in boundaries {
+        let failure: ?ObligationFailure = b.inventory->adapt(rows, packet, boundary)
+        if failure != null {
+            return failure
+        }
+    }
+    let failure: ?ObligationFailure = b.inventory.verify(rows, packet)
+    if failure != null {
+        return failure
+    }
+    return b->check_claims(rows.storage_rows(t), boundaries)
+}

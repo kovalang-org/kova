@@ -1,0 +1,331 @@
+import std
+import std::testing
+import kova_selfhost::checked
+
+fn expect_obligation(failure: ?ObligationFailure, point: checked::Point, reason: String) {
+    testing::expect(failure != null && failure.point == point && failure.reason == reason)
+}
+
+fn obligation_packet(rows: mut checked::FactRows, mark: checked::FactMark) checked::Facts {
+    rows->push_occurrence(
+        checked::Occurrence{ parent: checked::ROOT, end: 3, role: checked::Role.Root, value: null },
+    )
+    for n in 2..<4 {
+        rows->push_occurrence(
+            checked::Occurrence{
+                parent: checked::ROOT,
+                end: u32(n),
+                role: checked::Role.Statement,
+                value: null,
+            },
+        )
+    }
+    let id: checked::FactsId = rows->seal(
+        mark,
+        0,
+        test_fact_builder(mark).signature,
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    return rows.facts(id)
+}
+
+// Several alternative exits share one allocation. Store the rows in reverse
+// order so that the verifier also has to follow the published point index.
+fn check_releases(
+    missing: ?checked::PointRole,
+    copies: u32,
+    early: bool,
+    fatal: bool,
+) ?ObligationFailure {
+    var bodies = checked::Bodies.new()
+    let rows: mut checked::FactRows = mut bodies->fact_rows()
+    let mark: checked::FactMark = rows.mark()
+    var i = OwnershipInventory{ .. }
+    let target = checked::Target.Storage{ place: checked::PlaceId{ index: 1 } }
+    let debt: usize = i->acquire(
+        null,
+        Duty{ target: target, resource: EngineDutyResource.Allocation, .. },
+    )
+    let release = checked::Action{ target: target, kind: checked::ActionKind.ReleaseStorage, .. }
+    for _ in 0..<copies {
+        rows->push_action(release)
+    }
+    let tail: checked::TailId = rows->add_tail(mark, null, checked::Range{ len: copies, .. })
+    let before = checked::Point{
+        site: checked::OccId{ index: 1 },
+        role: checked::PointRole.FailedTry,
+        ..
+    }
+    i.edges->push(Unwind{ point: before, head: null, stop: null })
+    let site = checked::OccId{ index: 2 }
+    var panic_exit = checked::Cleanup{
+        point: checked::Point{ site: site, role: checked::PointRole.Fatal, .. },
+        ..
+    }
+    if fatal {
+        panic_exit.head = tail
+    }
+    rows->add_point(panic_exit)
+    for role in [
+        checked::PointRole.ScopeEnd,
+        checked::PointRole.FailedTry,
+        checked::PointRole.Break,
+        checked::PointRole.Continue,
+    ] {
+        let point = checked::Point{ site: site, role: role, .. }
+        i.edges->push(Unwind{ point: point, head: debt, stop: null })
+        var entry = checked::Cleanup{ point: point, head: tail, .. }
+        if missing == role {
+            entry.head = null
+        }
+        rows->add_point(entry)
+    }
+    var first = checked::Cleanup{ point: before, .. }
+    if early {
+        first.head = tail
+    }
+    rows->add_point(first)
+    let packet: checked::Facts = obligation_packet(mut rows, mark)
+    return i.verify(rows, packet)
+}
+
+test "allocation releases cannot be lost, duplicated, moved before acquisition or hidden on fatal exits" {
+    testing::expect(check_releases(null, 1, false, false) == null)
+    let site = checked::OccId{ index: 2 }
+    for role in [
+        checked::PointRole.ScopeEnd,
+        checked::PointRole.FailedTry,
+        checked::PointRole.Break,
+        checked::PointRole.Continue,
+    ] {
+        expect_obligation(
+            check_releases(role, 1, false, false),
+            checked::Point{ site: site, role: role, .. },
+            "missing discharge",
+        )
+    }
+    let end = checked::Point{ site: site, role: checked::PointRole.ScopeEnd, .. }
+    expect_obligation(check_releases(null, 0, false, false), end, "missing discharge")
+    expect_obligation(check_releases(null, 2, false, false), end, "unexpected discharge")
+    expect_obligation(
+        check_releases(checked::PointRole.FailedTry, 1, true, false),
+        checked::Point{ site: checked::OccId{ index: 1 }, role: checked::PointRole.FailedTry, .. },
+        "unexpected discharge",
+    )
+    expect_obligation(
+        check_releases(null, 1, false, true),
+        checked::Point{ site: site, role: checked::PointRole.Fatal, .. },
+        "unexpected discharge",
+    )
+}
+
+enum TaskFault implements std::Equality {
+    None,
+    MissingHome,
+    OrphanBacking,
+    DuplicateRelease,
+    DuplicatePoint,
+}
+
+fn check_list_task(omit: ?checked::PointRole, fault: TaskFault) ?ObligationFailure {
+    var bodies = checked::Bodies.new()
+    let rows: mut checked::FactRows = mut bodies->fact_rows()
+    let mark: checked::FactMark = rows.mark()
+    var b: EngineFactBuilder = test_fact_builder(mark)
+    let site = checked::OccId{ index: 1 }
+    let call = checked::OccId{ index: 2 }
+    let group = checked::BindingId{ index: 0 }
+    rows->push_task_record(
+        checked::TaskRecord{
+            site: site,
+            call: call,
+            publication: null,
+            group: group,
+            propagates_error: false,
+            ..
+        },
+    )
+    let parent: checked::PlaceId = rows->add_place(
+        mark,
+        0,
+        checked::Place.Synthetic{
+            synthetic: checked::Synthetic{ value: call, role: checked::SyntheticRole.ArgumentHome },
+        },
+    )
+    let home = checked::PlaceId{ index: 1 }
+    let backing = checked::PlaceId{ index: 2 }
+    var list = checked::ListItems{ owner: parent, backing: backing, record: home }
+    if fault == TaskFault.MissingHome {
+        list.record = null
+    }
+    rows->add_boundary(
+        checked::Boundary{
+            site: call,
+            role: checked::BoundaryRole.Argument,
+            input: call,
+            destination: checked::Destination.Mode{ mode: checked::Mode.ItemRun },
+            borrow_group: group,
+            items: checked::ItemAdaptation.List{ items: list },
+            ..
+        },
+    )
+    for role in [
+        checked::PointRole.TaskEnqueue,
+        checked::PointRole.TaskUnstarted,
+        checked::PointRole.TaskInvoked,
+        checked::PointRole.TaskCompleted,
+    ] {
+        var action = checked::Action{
+            target: checked::Target.Storage{ place: home },
+            kind: checked::ActionKind.Transfer,
+            ..
+        }
+        match role {
+            checked::PointRole.TaskEnqueue => {
+                action.target = checked::Target.Temporary{ site: call }
+            }
+            checked::PointRole.TaskUnstarted => action.kind = checked::ActionKind.Drop
+            checked::PointRole.TaskCompleted => {
+                action.target = checked::Target.Storage{ place: backing }
+                action.kind = checked::ActionKind.ReleaseStorage
+            }
+            _ => {}
+        }
+        var entry = checked::Cleanup{
+            point: checked::Point{ site: site, role: role, ordinal: 1 },
+            ..
+        }
+        if omit != role {
+            entry.actions = rows->add_actions(mark, [action])
+        }
+        match role {
+            checked::PointRole.TaskEnqueue => {
+                rows->add_storage(
+                    checked::Storage{
+                        place: home,
+                        begin: entry.point,
+                        extent: checked::Extent.TaskGroup,
+                        acquisition: checked::Acquisition.TaskArgument{ place: parent },
+                    },
+                )
+            }
+            checked::PointRole.TaskInvoked => {
+                var place: checked::PlaceId = backing
+                if fault == TaskFault.OrphanBacking {
+                    place = checked::PlaceId{ index: 3 }
+                }
+                rows->add_storage(
+                    checked::Storage{
+                        place: place,
+                        begin: entry.point,
+                        extent: checked::Extent.TaskGroup,
+                        acquisition: checked::Acquisition.ListBacking{ place: home },
+                    },
+                )
+            }
+            checked::PointRole.TaskCompleted => {
+                if fault == TaskFault.DuplicateRelease {
+                    entry.after = entry.actions
+                }
+                if fault == TaskFault.DuplicatePoint {
+                    rows->add_point(entry)
+                }
+            }
+            _ => {}
+        }
+        rows->add_point(entry)
+    }
+    let packet: checked::Facts = obligation_packet(mut rows, mark)
+    return b->verify_ownership(rows, packet)
+}
+
+test "a queued list needs its own home and all four record transitions" {
+    testing::expect(check_list_task(null, TaskFault.None) == null)
+    let site = checked::OccId{ index: 1 }
+    for role in [
+        checked::PointRole.TaskEnqueue,
+        checked::PointRole.TaskUnstarted,
+        checked::PointRole.TaskInvoked,
+        checked::PointRole.TaskCompleted,
+    ] {
+        expect_obligation(
+            check_list_task(role, TaskFault.None),
+            checked::Point{ site: site, role: role, ordinal: 1 },
+            "missing discharge",
+        )
+    }
+    let completed = checked::Point{ site: site, role: checked::PointRole.TaskCompleted, ordinal: 1 }
+    expect_obligation(check_list_task(null, TaskFault.DuplicatePoint), completed, "duplicate edge")
+    expect_obligation(
+        check_list_task(null, TaskFault.DuplicateRelease),
+        completed,
+        "unexpected discharge",
+    )
+    expect_obligation(
+        check_list_task(null, TaskFault.OrphanBacking),
+        checked::Point{ site: site, role: checked::PointRole.TaskInvoked, ordinal: 1 },
+        "untracked acquisition",
+    )
+    expect_obligation(
+        check_list_task(null, TaskFault.MissingHome),
+        checked::Point{ site: site, role: checked::PointRole.TaskEnqueue, ordinal: 1 },
+        "missing task home",
+    )
+}
+
+fn claim_failure(
+    storage: []checked::Storage,
+    boundaries: []checked::Boundary,
+    handed: bool,
+) ?ObligationFailure {
+    let bodies = checked::Bodies.new()
+    let rows: checked::FactRows = bodies.fact_rows()
+    var b: EngineFactBuilder = test_fact_builder(rows.mark())
+    b.fresh->push(checked::OccId{ index: 2 })
+    if handed {
+        b.handed->add(2)
+    }
+    return b->check_claims(storage, boundaries)
+}
+
+test "a projected read cannot claim the wrapper or acquire a second owner" {
+    let arm = checked::OccId{ index: 1 }
+    let value = checked::OccId{ index: 2 }
+    let begin = checked::Point{ site: value, role: checked::PointRole.Acquisition, .. }
+    let whole = checked::Storage{
+        place: checked::PlaceId{ index: 1 },
+        begin: begin,
+        extent: checked::Extent.Expression,
+        acquisition: checked::Acquisition.OwnedValue{ site: value },
+    }
+    let projected = checked::Storage{
+        place: checked::PlaceId{ index: 2 },
+        begin: begin,
+        extent: checked::Extent.Expression,
+        acquisition: checked::Acquisition.OwnedValue{ site: arm },
+    }
+    var projection = checked::Boundary{
+        site: arm,
+        role: checked::BoundaryRole.Projection,
+        input: value,
+        destination: checked::Destination.Mode{ mode: checked::Mode.Value },
+        adjustment: checked::Adjustment.Unwrap,
+        ..
+    }
+    expect_obligation(claim_failure([], [], false), begin, "unclaimed value")
+    expect_obligation(claim_failure([], [projection], false), begin, "unclaimed value")
+    expect_obligation(claim_failure([projected], [projection], false), begin, "unclaimed value")
+    testing::expect(claim_failure([whole], [projection], false) == null)
+    expect_obligation(
+        claim_failure([whole, projected], [projection], false),
+        checked::Point{ site: arm, role: checked::PointRole.Acquisition, .. },
+        "shared owner",
+    )
+    projection.adjustment = checked::Adjustment.Take
+    testing::expect(claim_failure([projected], [projection], false) == null)
+    expect_obligation(claim_failure([whole, projected], [projection], false), begin, "shared owner")
+    projection.role = checked::BoundaryRole.Binding
+    testing::expect(claim_failure([], [projection], false) == null)
+    testing::expect(claim_failure([whole], [], false) == null)
+    testing::expect(claim_failure([], [], true) == null)
+}
