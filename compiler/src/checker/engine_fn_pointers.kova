@@ -748,21 +748,104 @@ fn (c: Engine).engine_fn_pointers_export_header(
     return out
 }
 
+enum EngineFnEntryTarget {
+    Kova {
+        func: u32,
+    },
+    Imported {
+        name: String,
+        bridge: String,
+    },
+    ExternAlias {
+        name: String,
+        symbol: String,
+    },
+}
+
+struct EngineFnEntry {
+    target: EngineFnEntryTarget,
+    type: checked::Type,
+    symbol: String,
+}
+
 // zig: fn_pointers.zig:entryOf
-pub fn (c: mut Engine)->engine_entry_of(_: u32, _: checked::Type) String!BodyError {
-    return c->unported("zig:fn_pointers.zig:entryOf")
+pub fn (c: mut Engine)->engine_entry_of(i: u32, want: checked::Type) String!BodyError {
+    var t: checked::Type = want
+    if want.is_optional() {
+        t = want.item()
+    }
+    for x in c.fn_entries {
+        match x.target {
+            EngineFnEntryTarget.Kova => {
+                if x.target.func == i && x.type == t {
+                    return x.symbol.clone()
+                }
+            }
+            _ => {}
+        }
+    }
+    let key: EngineSignature = try c->engine_signature_at(i)
+    let sig: SignatureRow = try c->signature_declaration(key)
+    let path: ?String = c.engine_source_module(sig.callee.access.src)
+    if path == null {
+        return BodyError.PrefixDamage
+    }
+    let module: String = engine_c_module(path)
+    let short: String = sig.callee.short.clone()
+    let type_slot: ?u32 = t.named_index()
+    if type_slot == null {
+        panic("callback without a named type")
+    }
+    let ty: String = try c->engine_adapter_type_name(type_slot)
+    let symbol: String = c_table::SymbolRole.CallbackEntry.internal_symbol([module, short, ty])
+    c.fn_entries->push(
+        EngineFnEntry{
+            target: EngineFnEntryTarget.Kova{ func: i },
+            type: t,
+            symbol: symbol.clone(),
+        },
+    )
+    return symbol
 }
 
 // zig: fn_pointers.zig:importedEntry
 pub fn (c: mut Engine)->engine_imported_entry(
-    _: checked::HeaderUse,
-    _: String,
-    _: String,
-    _: EngineFnTypeKey,
-    _: checked::Type,
-    _: ?String,
+    native: String,
+    name: String,
+    ft: EngineHeaderFnType,
+    want: checked::Type,
+    exact_symbol: ?String,
 ) String!BodyError {
-    return c->unported("zig:fn_pointers.zig:importedEntry")
+    var t: checked::Type = want
+    if want.is_optional() {
+        t = want.item()
+    }
+    for x in c.fn_entries {
+        let imported: String
+        match x.target {
+            EngineFnEntryTarget.Imported => imported = x.target.name
+            EngineFnEntryTarget.ExternAlias => imported = x.target.name
+            EngineFnEntryTarget.Kova => continue
+        }
+        if x.type == t && imported == name {
+            return x.symbol.clone()
+        }
+    }
+    let type_slot: ?u32 = t.named_index()
+    if type_slot == null {
+        panic("callback without a named type")
+    }
+    let ty: String = try c->engine_adapter_type_name(type_slot)
+    let symbol: String = c_table::SymbolRole.CallbackImport.internal_symbol([name.clone(), ty])
+    let target: EngineFnEntryTarget
+    if exact_symbol != null {
+        target = EngineFnEntryTarget.ExternAlias{ name: name.clone(), symbol: exact_symbol.clone() }
+    } else {
+        let bridge: String = try c->engine_pointer_bridge(ft, native)
+        target = EngineFnEntryTarget.Imported{ name: name.clone(), bridge: own bridge }
+    }
+    c.fn_entries->push(EngineFnEntry{ target: own target, type: t, symbol: symbol.clone() })
+    return symbol
 }
 
 // zig: fn_pointers.zig:adapterTypeName
