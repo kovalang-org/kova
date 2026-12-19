@@ -298,12 +298,24 @@ struct EngineDefaultValue {
     value: checked::ExprId,
 }
 
+// Both references belong to the same template. Image offsets are not
+// expression IDs in the current body's arena.
+enum EngineDefaultSite {
+    Local {
+        key: EngineDefaultKey,
+        value: checked::ExprId,
+    },
+    Installed {
+        key: ObjectRef,
+        value: ObjectRef,
+    },
+}
+
 // zig: field_defaults.zig:Use
 struct EngineDefaultUse {
     signature: u32,
     owner: checked::Type,
-    default: EngineDefaultKey,
-    open_value: checked::ExprId,
+    site: EngineDefaultSite,
 }
 
 fn (state: EngineDefaultState).cached(
@@ -385,8 +397,7 @@ fn (c: mut Engine)->engine_use(
                 EngineDefaultUse{
                     signature: c.input.fact_key.ordinal,
                     owner: owner,
-                    default: key,
-                    open_value: open_value,
+                    site: EngineDefaultSite.Local{ key: key, value: open_value },
                 },
             )
         }
@@ -423,8 +434,26 @@ fn (c: mut Engine)->engine_installed_default(
 }
 
 // zig: field_defaults.zig:usesOf
-pub fn (c: mut Engine)->engine_field_defaults_uses_of(_: u32) List<EngineDefaultUse>!BodyError {
-    return c->unported("zig:field_defaults.zig:usesOf")
+pub fn (c: mut Engine)->engine_field_defaults_uses_of(id: u32) List<EngineDefaultUse>!BodyError {
+    if id < c.input.written.start {
+        try c->load_builtin_indexes()
+        let indexes: ?EngineTypeIndexes = c.builtin_indexes
+        if indexes == null {
+            return BodyError.PrefixDamage
+        }
+        let uses: ?List<EngineDefaultUse> = indexes.default_uses.get(id)
+        if uses != null {
+            return uses.clone()
+        }
+        return List<EngineDefaultUse>.new()
+    }
+    var uses = List<EngineDefaultUse>.new()
+    for u in c.rows.defaults.uses {
+        if u.signature == id {
+            uses->push(u)
+        }
+    }
+    return uses
 }
 
 // zig: field_defaults.zig:resolveUses
@@ -440,7 +469,12 @@ pub fn (c: mut Engine)->engine_resolve_uses(
         if owner == checked::ERR || try c->engine_types_is_open(owner) {
             continue
         }
-        let value: checked::ExprId = try c->engine_specialized(owner, u.default)
-        out.values->put(u.open_value.index, value)
+        match u.site {
+            EngineDefaultSite.Local => {
+                let value: checked::ExprId = try c->engine_specialized(owner, u.site.key)
+                out.values->put(u.site.value.index, value)
+            }
+            EngineDefaultSite.Installed => return c->unported("zig:field_defaults.zig:specialized")
+        }
     }
 }
