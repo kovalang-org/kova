@@ -4,47 +4,351 @@ import kova_selfhost::diag
 import kova_selfhost::parser
 
 // zig: habits/simd.zig:lanesOf
-pub fn (c: mut Engine)->engine_habits_simd_lanes_of(_: String) ?u8!BodyError {
-    return c->unported("zig:habits/simd.zig:lanesOf")
+pub fn (_: mut Engine)->engine_habits_simd_lanes_of(name: String) ?u8!BodyError {
+    match name {
+        "sqrt", "floor", "ceil", "round", "trunc", "copysign", "fma" => return 1
+        "abs" => return 2
+        "min", "max" => return 0
+        "saturating_add", "saturating_sub" => return 3
+        _ => return null
+    }
 }
 
 // zig: habits/simd.zig:saturatingName
-pub fn (c: mut Engine)->engine_saturating_name(_: String) ?String!BodyError {
-    return c->unported("zig:habits/simd.zig:saturatingName")
+pub fn (_: mut Engine)->engine_saturating_name(name: String) ?String!BodyError {
+    if parser::is_one_of(
+        name,
+        [
+            "saturating_add",
+            "add_sat",
+            "adds",
+            "add_saturate",
+            "saturate_add",
+            "sat_add",
+            "add_saturating",
+        ],
+    ) {
+        return "saturating_add"
+    }
+    if parser::is_one_of(
+        name,
+        [
+            "saturating_sub",
+            "sub_sat",
+            "subs",
+            "sub_saturate",
+            "saturate_sub",
+            "sat_sub",
+            "sub_saturating",
+        ],
+    ) {
+        return "saturating_sub"
+    }
+    return null
 }
 
 // zig: habits/simd.zig:laneName
-pub fn (c: mut Engine)->engine_lane_name(_: String) ?String!BodyError {
-    return c->unported("zig:habits/simd.zig:laneName")
+pub fn (c: mut Engine)->engine_lane_name(name: String) ?String!BodyError {
+    let sat: ?String = try c->engine_saturating_name(name)
+    if sat != null {
+        return sat
+    }
+    return parser::math_name(name)
 }
 
 // zig: habits/simd.zig:perLane
 pub fn (c: mut Engine)->engine_per_lane(
-    _: String,
-    _: checked::Type,
-    _: checked::Run<checked::Text>,
+    name: String,
+    t: checked::Type,
+    args: []String,
 ) String!BodyError {
-    return c->unported("zig:habits/simd.zig:perLane")
+    let n: usize
+    if args.len() < 1 {
+        n = 1
+    } else if args.len() > 3 {
+        n = 3
+    } else {
+        n = args.len()
+    }
+    let arrays: List<String>
+    if n == 1 {
+        arrays = List<String>.from(["lanes"])
+    } else {
+        arrays = List<String>.from(["xs", "ys", "zs"])
+    }
+    let library: bool = (
+        parser::math_name(name) != null
+        && (try c->engine_habits_simd_lanes_of(name)) == null
+        && !parser::is_one_of(name, ["clamp", "round_even", "is_nan", "is_inf", "is_finite"])
+        && !name.starts_with("checked_")
+    )
+    let widen: bool = (
+        (t.lane() == checked::TYPE_F32 && library)
+        || (
+            t.lane().is_int()
+            && (library || (try c->engine_habits_simd_lanes_of(name)) == 1 || name == "round_even")
+        )
+    )
+    let floats: bool = t.lane().is_int() && widen
+    var stores = ""
+    var items = ""
+    for k in 0..<n {
+        let a: String = arrays[k]
+        let x: String
+        if k < args.len() {
+            x = args[k].clone()
+        } else {
+            x = "v"
+        }
+        if k > 0 {
+            if k == n - 1 {
+                stores->append(" and ")
+            } else {
+                stores->append(", ")
+            }
+            items->append(", ")
+        }
+        stores->append("`${x}.store(mut ${a})`")
+        if widen {
+            items->append("f64(${a}[i])")
+        } else {
+            items->append("${a}[i]")
+        }
+    }
+    let call: String
+    if t.lane() == checked::TYPE_F32 && library {
+        call = "f32(math::${name}(${items}))"
+    } else {
+        call = "math::${name}(${items})"
+    }
+    let count: u32 = u32(t.lane_count())
+    let lane: String = checked::BUILTIN_NAMES[usize(t.lane().word())]
+    var lead = "store the lanes, ${stores} with `var ${arrays[0]}: [${count}]${lane} = …`"
+    if n > 1 {
+        lead->append(" and the others alike")
+    }
+    if floats {
+        let load: String
+        if count == 2 || count == 4 {
+            load = ", and load them, `f64x${count}.load(out)`"
+        } else {
+            load = ""
+        }
+        return "${lead}, and write `out[i] = ${call}` for each `i`, with `var out: [${count}]f64 = …`${load}"
+    }
+    return "${lead}, write `${arrays[0]}[i] = ${call}` for each `i`, and load them back, `${checked::BUILTIN_NAMES[usize(t.word())]}.load(${arrays[0]})`"
 }
 
 // zig: habits/simd.zig:joined
-pub fn (c: mut Engine)->engine_joined(_: []String) String!BodyError {
-    return c->unported("zig:habits/simd.zig:joined")
+pub fn (_: mut Engine)->engine_joined(args: []String) String!BodyError {
+    var out = ""
+    for k, a in args {
+        if k > 0 {
+            out->append(", ")
+        }
+        out->append(a)
+    }
+    return out
 }
 
 // zig: habits/simd.zig:laneFix
 pub fn (c: mut Engine)->engine_lane_fix(
-    _: ast::ExprRef,
-    _: String,
-    _: checked::Type,
-    _: []String,
+    e: ast::ExprRef,
+    name: String,
+    t: checked::Type,
+    args: []String,
 ) EngineFixedKey!BodyError {
-    return c->unported("zig:habits/simd.zig:laneFix")
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    let x: String
+    if args.len() > 0 {
+        x = args[0].clone()
+    } else {
+        x = "v"
+    }
+    let all: String = try c->engine_joined(args)
+    let start: u32 = c.file.arena.expr(e).start
+    let end: u32 = c.file.arena.expr(e).end
+    if (
+        t.lane().is_int()
+        && args.len() == 1
+        && parser::is_one_of(name, ["floor", "ceil", "round", "trunc", "round_even"])
+    ) {
+        let fix: EngineFix = try c->fix_of(
+            EngineEdit{
+                start: start,
+                end: end,
+                text: own x,
+                lead: "write the vector itself, ",
+                ..
+            },
+        )
+        return EngineFixedKey{
+            fix: own fix,
+            why: "${diag::an(ty)}'s lanes are whole numbers already",
+        }
+    }
+    let lanes: ?u8 = try c->engine_habits_simd_lanes_of(name)
+    if lanes != null {
+        if try c->engine_lanes_meets(lanes, t) {
+            let fix: EngineFix = try c->fix_of(
+                EngineEdit{
+                    start: start,
+                    end: end,
+                    text: "simd::${name}(${all})",
+                    import_: "std::simd",
+                    ..
+                },
+            )
+            return EngineFixedKey{ fix: own fix, why: "a function lane by lane is `std::simd`'s" }
+        }
+        if name == "abs" && args.len() == 1 {
+            let fix: EngineFix = try c->fix_of(
+                EngineEdit{
+                    start: start,
+                    end: end,
+                    text: own x,
+                    lead: "write the vector itself, ",
+                    ..
+                },
+            )
+            return EngineFixedKey{ fix: own fix, why: "${diag::an(ty)}'s lanes are never negative" }
+        }
+        if name.starts_with("saturating_") && args.len() == 2 {
+            let op: String
+            if name == "saturating_add" {
+                op = "+"
+            } else {
+                op = "-"
+            }
+            let fix: EngineFix = try c->fix_of(
+                EngineEdit{ start: start, end: end, text: "${args[0]} ${op} ${args[1]}", .. },
+            )
+            return EngineFixedKey{
+                fix: own fix,
+                why: "${diag::an(ty)}'s `${op}` is IEEE's, which never wraps: past the largest number it gives an infinity",
+            }
+        }
+        if name == "min" || name == "max" {
+            return EngineFixedKey{
+                fix: EngineFix{ text: "pass two vectors, as `simd::${name}(a, b)`", .. },
+                ..
+            }
+        }
+        let text: String = try c->engine_per_lane(name, t, args)
+        return EngineFixedKey{
+            fix: EngineFix{ text: own text, .. },
+            why: "no conversion between lane types is built, so the lanes are worked on one by one",
+        }
+    }
+    if name == "clamp" && args.len() == 3 {
+        let fix: EngineFix = try c->fix_of(
+            EngineEdit{
+                start: start,
+                end: end,
+                text: "simd::min(simd::max(${args[0]}, ${args[1]}), ${args[2]})",
+                import_: "std::simd",
+                ..
+            },
+        )
+        return EngineFixedKey{
+            fix: own fix,
+            why: "each lane is held between `lo`'s and `hi`'s by `simd::max` and `simd::min`",
+        }
+    }
+    if name == "is_nan" && t.lane().is_float() {
+        return EngineFixedKey{
+            fix: EngineFix{
+                text: "write `${x} != ${x}`, the mask of the lanes that are a NaN, the one value not equal to itself; `(${x} != ${x}).any()` where one is",
+                ..
+            },
+            why: "a test lane by lane gives a mask",
+        }
+    }
+    if name.starts_with("checked_") && !t.lane().is_float() {
+        let op: String = name[8..]
+        if op == "add" || op == "sub" {
+            let sym: String
+            if op[0] == 'a' {
+                sym = "+"
+            } else {
+                sym = "-"
+            }
+            return EngineFixedKey{
+                fix: EngineFix{
+                    text: "write `${sym}%`, which wraps each lane, or `simd::saturating_${op}(${all})`, which holds each lane at its bounds",
+                    ..
+                },
+                why: "an integer vector's lanes have no checks",
+            }
+        }
+    }
+    let text: String = try c->engine_per_lane(name, t, args)
+    return EngineFixedKey{
+        fix: EngineFix{ text: own text, .. },
+        why: "`std::simd` has the exact functions only, and `math::${name}` runs on each lane",
+    }
 }
 
 // zig: habits/simd.zig:otherName
-pub fn (c: mut Engine)->engine_habits_simd_other_name(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/simd.zig:otherName")
+pub fn (c: mut Engine)->engine_habits_simd_other_name(
+    s: HabitShape,
+    args: ast::Run<ast::ExprRef>,
+) bool!BodyError {
+    let name: ?String = try c->engine_lane_name(s.name)
+    if name == null {
+        return false
+    }
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let lead: String = try c->engine_shape_missing(s)
+    var t: ?checked::Type = null
+    for item in c.out.type_run(a.types) {
+        if item.is_vector() {
+            t = item
+            break
+        }
+    }
+    if t == null {
+        if (
+            (try c->engine_habits_simd_lanes_of(name)) == null
+            && args.len() > 0
+            && c.out.type_run(a.types)[0].is_number()
+        ) {
+            let values: List<EngineArgKey> = try c->engine_habits_math_args_of(args)
+            let f: EngineFixedKey = try c->engine_habits_math_call_fix(s.node, name, values)
+            c->engine_report_fix(
+                s.engine_shape_missing_at(),
+                "unknown-function",
+                "${lead}, and works on the lanes of vectors: a function of one number is `std::math`'s",
+                own f.fix,
+            )
+            return true
+        }
+        let example: String
+        if (try c->engine_habits_simd_lanes_of(name)) != null {
+            example = name.clone()
+        } else {
+            example = "sqrt"
+        }
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            "${lead}: `std::simd` has `sqrt`, `abs`, `floor`, `ceil`, `round`, `trunc`, `fma`, `copysign`, `min`, `max`, `saturating_add` and `saturating_sub`, on vectors",
+            "pass a vector, as `simd::${example}(v)`",
+        )
+        return true
+    }
+    var texts = List<String>.new()
+    for x in c.out.text_run(a.texts) {
+        texts->push(String.over(c.out.text(x)).clone())
+    }
+    let f: EngineFixedKey = try c->engine_lane_fix(s.node, name, t, texts)
+    c->engine_report_fix(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        "${lead}; ${f.why}",
+        own f.fix,
+    )
+    return true
 }
 
 // zig: habits/simd.zig:unmet
