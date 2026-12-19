@@ -1333,8 +1333,68 @@ pub fn (c: mut Engine)->engine_writer_ended(object: ast::ExprRef) !BodyError {
 }
 
 // zig: habits/io.zig:longestHabit
-pub fn (c: mut Engine)->engine_longest_habit(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/io.zig:longestHabit")
+pub fn (c: mut Engine)->engine_longest_habit(call: EngineHabitArgs) bool!BodyError {
+    let e: ast::Expr = c.file.arena.expr(call.e)
+    let sig: ?Callee = c.signature_callee(call.sig)
+    if sig == null {
+        return c->missing_callee(call.sig)
+    }
+    let args: []ast::ExprRef = c.file.arena.operands.get(call.args)
+    if sig.short == "new" && args.len() == 2 {
+        let source: String = c.engine_source(call.e)
+        let made: String = source[..<(source.index_of("(") ?? 0)]
+        let edit = EngineEdit{
+            start: e.start,
+            end: e.end,
+            text: "${made}(${c.engine_source(args[0])})",
+            note: ", and give the longest line where a line is read: `input->read_line(${c.engine_source(args[1])}, io)`",
+            ..
+        }
+        let at: u32 = c.file.arena.expr(args[1]).start
+        try c->engine_report_edit(
+            at,
+            "argument-count",
+            "`std::BufferedReader.new` takes the stream alone: the longest line is given to the call it limits, `read_line`, as a number beside the stream reads as the size of the buffer, which starts at 4096 bytes and grows as a line needs",
+            own edit,
+        )
+        return true
+    }
+    if sig.short == "read_line" && args.len() < 2 {
+        match e.kind {
+            ast::ExprKind.MethodCall => {
+                let cap: String
+                if args.len() == 1 {
+                    let given: ?u32 = c.engine_find_local(c.engine_source(args[0]))
+                    if (
+                        given == null
+                        || c.engine_types_capability(c.rows.locals.rows[usize(given)].type) == null
+                    ) {
+                        return false
+                    }
+                    cap = c.engine_source(args[0])
+                } else {
+                    cap = "io"
+                }
+                let edit = EngineEdit{
+                    start: e.start,
+                    end: e.end,
+                    text: "${c.engine_source(e.kind.object)}->read_line(4096, ${cap})",
+                    io: args.len() != 1,
+                    note: ", with the longest line the stream may send for 4096",
+                    ..
+                }
+                try c->engine_report_edit(
+                    e.start,
+                    "argument-count",
+                    "`read_line` takes the longest line it gives, `longest: usize`, before `io`, and is given none: a line past it fails with `std::IoError.LineTooLong`, so a peer that never sends a newline can't fill memory",
+                    own edit,
+                )
+                return true
+            }
+            _ => {}
+        }
+    }
+    return false
 }
 
 // zig: habits/io.zig:streamMethodHabit

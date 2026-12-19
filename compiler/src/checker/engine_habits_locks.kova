@@ -1,66 +1,362 @@
+import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
 
 // zig: habits/locks.zig:tries
-pub fn (c: mut Engine)->engine_tries(_: String, _: checked::Run<checked::Text>) bool!BodyError {
-    return c->unported("zig:habits/locks.zig:tries")
+fn (c: Engine).engine_tries(name: String, texts: checked::Run<checked::Text>) bool {
+    if name.starts_with("try") || name.starts_with("Try") {
+        return true
+    }
+    if (
+        engine_asks(name)
+        || ascii::lower(name).contains("nonblock")
+        || ascii::lower(name).contains("non_block")
+    ) {
+        return true
+    }
+    for text in c.out.text_run(texts) {
+        let x: String = String.over(c.out.text(text))
+        if x.contains("LOCK_NB") || x.contains("F_TLOCK") {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: habits/locks.zig:asks
-pub fn (c: mut Engine)->engine_asks(_: String) bool!BodyError {
-    return c->unported("zig:habits/locks.zig:asks")
-}
-
-// zig: habits/locks.zig:given
-pub fn (c: mut Engine)->engine_given(
-    _: checked::Run<checked::Text>,
-    _: checked::Run<checked::Type>,
-) EngineLockArguments!BodyError {
-    return c->unported("zig:habits/locks.zig:given")
-}
-
-// zig: habits/locks.zig:openText
-pub fn (c: mut Engine)->engine_open_text(_: String, _: String, _: bool) String!BodyError {
-    return c->unported("zig:habits/locks.zig:openText")
-}
-
-// zig: habits/locks.zig:fix
-pub fn (c: mut Engine)->engine_fix(
-    _: ast::ExprRef,
-    _: EngineLockArguments,
-    _: bool,
-) EngineFix!BodyError {
-    return c->unported("zig:habits/locks.zig:fix")
-}
-
-// zig: habits/locks.zig:inCondition
-pub fn (c: mut Engine)->engine_in_condition(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/locks.zig:inCondition")
-}
-
-// zig: habits/locks.zig:argsBut
-pub fn (c: mut Engine)->engine_args_but(
-    _: ast::Run<ast::ExprRef>,
-) EngineArgsButResultKey!BodyError {
-    return c->unported("zig:habits/locks.zig:argsBut")
-}
-
-// zig: habits/locks.zig:lockCall
-pub fn (c: mut Engine)->engine_lock_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/locks.zig:lockCall")
-}
-
-// zig: habits/locks.zig:lockMethod
-pub fn (c: mut Engine)->engine_lock_method(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/locks.zig:lockMethod")
-}
-
-// struct { texts: []const []const u8, types: []const Type }
-struct EngineArgsButResultKey {
-    index: u32,
+fn engine_asks(name: String) bool {
+    return parser::is_one_of(
+        name,
+        ["locked", "is_locked", "isLocked", "is_free", "isFree", "is_held", "isHeld", "held"],
+    )
 }
 
 struct EngineLockArguments {
-    path: ?String = null,
-    io: ?String = null,
+    path: ?checked::Text = null,
+    capability: ?checked::Text = null,
+}
+
+// zig: habits/locks.zig:given
+fn (c: Engine).engine_given(
+    texts: checked::Run<checked::Text>,
+    types: checked::Run<checked::Type>,
+) EngineLockArguments {
+    var g = EngineLockArguments{ .. }
+    for i, x in c.out.text_run(texts) {
+        let t: checked::Type = c.out.type_run(types)[i]
+        if g.capability == null && c.engine_types_capability(t) == EngineCapability.Io {
+            g.capability = x
+        }
+        if g.path == null && t == checked::STRING {
+            g.path = x
+        }
+    }
+    return g
+}
+
+// zig: habits/locks.zig:openText
+fn engine_open_text(p: String, x: String, once: bool) String {
+    if once {
+        return "fs::Lock.open(${p}, ${x}.within(0s))"
+    }
+    return "fs::Lock.open(${p}, ${x})"
+}
+
+// zig: habits/locks.zig:fix
+fn (c: mut Engine)->engine_fix(
+    e: ast::ExprRef,
+    g: EngineLockArguments,
+    once: bool,
+) EngineFix!BodyError {
+    let x: String
+    if g.capability != null {
+        x = String.over(c.out.text(g.capability)).clone()
+    } else {
+        x = "io"
+    }
+    if g.path == null {
+        let m: ?u32 = c.input.modules.engine_modules_find("std::fs")
+        if m == null {
+            panic("expected the fs module")
+        }
+        let hint: String = c.engine_import_it(m)
+        if once {
+            return EngineFix{
+                text: "open the lock by the file's path, through `${x}` narrowed to one try, and hold it by a block around the lines that need it: `hold try fs::Lock.open(path, ${x}.within(0s)) { … }`, which fails with `TimedOut` while another holds it, and lets go at its `}`${hint}",
+                ..
+            }
+        }
+        return EngineFix{
+            text: "open the lock by the file's path, and hold it by a block around the lines that need it: `hold try fs::Lock.open(path, ${x}) { … }`, which waits for it, and lets go at its `}`${hint}",
+            ..
+        }
+    }
+    let open: String = engine_open_text(String.over(c.out.text(g.path)), x, once)
+    if once && c.engine_in_condition(e) {
+        let y: String = try c->engine_fresh_name()
+        return EngineFix{
+            text: "whether another holds the lock shows at its open through `${x}.within(0s)`, which fails with `std::IoError.TimedOut` then: bind it and test its error, `let ${y} = ${open}`, `if ${y}.error != null { … }`, with the lines that run while another holds it, in a block that leaves, then hold it on the line after the test, `hold own ${y} { … }`, around the lines that run while it is held",
+            ..
+        }
+    }
+    let a: ?ast::ExprRef = c.ctx.statement.alone
+    if a != null {
+        let whole: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+        let kind: ast::ExprKind = c.file.arena.expr(whole).kind
+        let call: ast::ExprRef
+        match kind {
+            ast::ExprKind.Try => call = parser::strip_parens(kind.value, c.file.arena)
+            _ => call = whole
+        }
+        if !c.ctx.statement.alone_ret && call == e {
+            let node: ast::Expr = c.file.arena.expr(a)
+            return try c->fix_of(
+                EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "hold try ${open} { … }",
+                    import_: "std::fs",
+                    io: g.capability == null,
+                    fails: true,
+                    lead: "hold it by a block around the lines that need it: ",
+                    note: ", which lets go at its `}`",
+                    ..
+                },
+            )
+        }
+    }
+    let u: ?EngineUntyped = c.ctx.statement.untyped_let
+    if u != null {
+        let v: ast::ExprRef = parser::strip_parens(u.value, c.file.arena)
+        let kind: ast::ExprKind = c.file.arena.expr(v).kind
+        let tried: bool
+        match kind {
+            ast::ExprKind.Try => tried = parser::strip_parens(kind.value, c.file.arena) == e
+            _ => tried = false
+        }
+        if v == e || tried {
+            return try c->fix_of(
+                EngineEdit{
+                    start: u.span.start,
+                    end: u.span.end,
+                    text: "hold try ${open} { … }",
+                    import_: "std::fs",
+                    io: g.capability == null,
+                    fails: true,
+                    lead: "hold it by a block around the lines that need it, in place of the `let`: ",
+                    note: ", which lets go at its `}`",
+                    ..
+                },
+            )
+        }
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    return try c->fix_of(
+        EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own open,
+            import_: "std::fs",
+            io: g.capability == null,
+            ..
+        },
+    )
+}
+
+// zig: habits/locks.zig:inCondition
+fn (c: Engine).engine_in_condition(e: ast::ExprRef) bool {
+    let ref: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+    if ref == null {
+        return false
+    }
+    let s: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+    let subject: ast::ExprRef
+    match s {
+        ast::Stmt.Expr => subject = s.value
+        _ => return false
+    }
+    let k: ast::ExprKind = c.file.arena.expr(subject).kind
+    let first: ast::ExprRef
+    match k {
+        ast::ExprKind.If => first = c.file.arena.branches.get(k.value.branches)[0].cond
+        _ => return false
+    }
+    var cond: ast::ExprRef = parser::strip_parens(first, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(cond).kind
+    match kind {
+        ast::ExprKind.Unary => {
+            if kind.op == ast::UnaryOp.Not {
+                cond = parser::strip_parens(kind.operand, c.file.arena)
+            }
+        }
+        _ => {}
+    }
+    return cond == e
+}
+
+// zig: habits/locks.zig:argsBut
+fn (c: mut Engine)->engine_args_but(args: ast::Run<ast::ExprRef>) EngineArgsAlone!BodyError {
+    var texts = List<checked::Text>.new()
+    var types = List<checked::Type>.new()
+    for j in 0..<args.count {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[usize(j)]
+        let x: String = c.engine_source(arg)
+        if x.contains("LOCK_") || x.contains("F_LOCK") || x.contains("F_TLOCK") {
+            texts->push(c.out->intern(x))
+            types->push(checked::ERR)
+            continue
+        }
+        let one: EngineArgsAlone = try c->engine_calls_args_alone(
+            ast::Run<ast::ExprRef>{ start: args.start + j, count: 1 },
+        )
+        texts->push(c.out.text_run(one.texts)[0])
+        types->push(c.out.type_run(one.types)[0])
+    }
+    return EngineArgsAlone{ texts: c.out->add_text_run(texts), types: c.out->add_types(types) }
+}
+
+// zig: habits/locks.zig:lockCall
+pub fn (c: mut Engine)->engine_lock_call(s: HabitShape) bool!BodyError {
+    let a: EngineArgsAlone = try c->engine_args_but(s.engine_habit_operands(c.file.arena))
+    let once: bool = c.engine_tries(s.name, a.texts)
+    let missing: String = try c->engine_shape_missing(s)
+    let g: EngineLockArguments = c.engine_given(a.texts, a.types)
+    let fix: EngineFix = try c->engine_fix(s.node, g, once)
+    c->engine_report_fix(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        "${missing}: a file is locked across processes by its path, `fs::Lock.open(path, io)`, which waits for the lock and holds it until it is dropped",
+        own fix,
+    )
+    return true
+}
+
+// zig: habits/locks.zig:lockMethod
+pub fn (c: mut Engine)->engine_lock_method(m: EngineHabitMethod) bool!BodyError {
+    let info: TypeRow = try c->engine_table_type_at(m.s)
+    let of: String = info.name.clone()
+    let src: SourceRef = info.src
+    let name: String = m.name.text(c.src).clone()
+    let x: String = c.engine_source(parser::strip_parens(m.object, c.file.arena))
+    let t: checked::Type = checked::Type.of_named(m.s)
+    if (
+        !m.on_type
+        && try c->engine_held_only(t)
+        && parser::is_one_of(name, ["unlock", "release", "close", "drop", "free", "unlock_file"])
+    ) {
+        let held: String
+        let what: String
+        let fallback: String
+        if of == "fs::Lock" {
+            held = "an `fs::Lock`"
+            what = "the lock"
+            fallback = "hold try fs::Lock.open(path, io) { … }`"
+        } else {
+            held = "${diag::an(c.engine_tn(t))}"
+            what = "it"
+            fallback = "hold try … { … }`"
+        }
+        c->engine_report(
+            m.name.start,
+            "close",
+            "there is no `${x}.${name}()`: ${held} is held by a block, and let go at its `}` and on every other way out",
+            "remove the call, and hold ${what} by a block around the lines that need it: `${c.engine_hold_of(x, fallback)}",
+        )
+        let i: ?u32 = c.engine_find_local(x)
+        if i != null {
+            var l: EngineLocal = c.rows.locals.rows[usize(i)]
+            l.moves += 1
+            c.rows.locals->put(i, l)
+        }
+        return true
+    }
+    if !c.engine_source_in_std(src) {
+        return false
+    }
+    if of == "fs::Lock" {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(m.args)
+        if m.on_type {
+            let g: EngineLockArguments = c.engine_given(a.texts, a.types)
+            let once: bool = c.engine_tries(name, a.texts)
+            let fix: EngineFix = try c->engine_fix(m.e, g, once)
+            c->engine_report_fix(
+                m.name.start,
+                "unknown-function",
+                "`fs::Lock` has no function `${name}`: a lock is opened with `fs::Lock.open(path, io)`, which waits as long as `io` lets it",
+                own fix,
+            )
+            return true
+        }
+        if engine_asks(name) {
+            c->engine_report(
+                m.name.start,
+                "unknown-function",
+                "`fs::Lock` has no function `${name}`: an `fs::Lock` is held from its open to the `}` of its `hold`, and whether another holds it shows at the open: through `io.within(0s)`, it fails with `std::IoError.TimedOut` then",
+                "remove the call: the lines in the block of its `hold` run while it is held; to choose what runs where another holds it, open it through `io.within(0s)` and test the open's error before the `hold`",
+            )
+            return true
+        }
+        if parser::is_one_of(
+            name,
+            ["lock", "try_lock", "acquire", "lock_exclusive", "try_lock_exclusive"],
+        ) {
+            c->engine_report(
+                m.name.start,
+                "unknown-function",
+                "`fs::Lock` has no function `${name}`: `fs::Lock.open(path, io)` gives the lock held, and a try is that open through `io.within(0s)`",
+                "remove the call: the lock is held from its open, by the block of its `hold`",
+            )
+            return true
+        }
+        return false
+    }
+    if m.on_type || (of != "fs::FileReader" && of != "fs::FileWriter") {
+        return false
+    }
+    if name == "unlock" {
+        c->engine_report(
+            m.name.start,
+            "unknown-function",
+            "`${of}` has no function `unlock`: a lock across processes is an `fs::Lock` of its own, held by a block and let go at its `}`",
+            "remove the call; hold the lock by a block around the lines that need it: `hold try fs::Lock.open(path, io) { … }`",
+        )
+        return true
+    }
+    if (
+        !parser::is_one_of(name, ["lock", "flock"])
+        && !parser::is_one_of(
+            name,
+            [
+                "flock",
+                "Flock",
+                "lockf",
+                "LockFile",
+                "LockFileEx",
+                "lock_file",
+                "lockFile",
+                "try_lock",
+                "lock_exclusive",
+                "try_lock_exclusive",
+                "lock_shared",
+                "try_lock_shared",
+                "is_locked",
+                "isLocked",
+            ],
+        )
+    ) {
+        return false
+    }
+    let a: EngineArgsAlone = try c->engine_args_but(m.args)
+    let g: EngineLockArguments = c.engine_given(a.texts, a.types)
+    let once: bool = c.engine_tries(name, a.texts)
+    let fix: EngineFix = try c->engine_fix(m.e, g, once)
+    c->engine_report_fix(
+        m.name.start,
+        "unknown-function",
+        "`${of}` has no function `${name}`: a lock across processes is a value of its own, opened by the file's path, `fs::Lock.open(path, io)`, which waits for the lock and holds it until it is dropped",
+        own fix,
+    )
+    return true
 }
