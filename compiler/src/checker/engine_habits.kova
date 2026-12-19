@@ -334,11 +334,15 @@ fn (c: mut Engine)->engine_call_handler(handler: String, s: HabitShape) bool!Bod
         "process.stdio_call" => {
             return try c->engine_stdio_call(s, s.engine_habit_operands(c.file.arena))
         }
-        "tty.fd_call" => return try c->engine_fd_call(s)
-        "tty.stream_call" => return try c->engine_stream_call(s)
-        "tty.secret_call" => return try c->engine_habits_tty_secret_call(s)
-        "tty.size_call" => return try c->engine_size_call(s)
-        "tty.raw_call" => return try c->engine_raw_call(s)
+        "tty.fd_call" => return try c->engine_fd_call(s, s.engine_habit_operands(c.file.arena))
+        "tty.stream_call" => {
+            return try c->engine_stream_call(s, s.engine_habit_operands(c.file.arena))
+        }
+        "tty.secret_call" => {
+            return try c->engine_habits_tty_secret_call(s, s.engine_habit_operands(c.file.arena))
+        }
+        "tty.size_call" => return try c->engine_size_call(s, s.engine_habit_operands(c.file.arena))
+        "tty.raw_call" => return try c->engine_raw_call(s, s.engine_habit_operands(c.file.arena))
         "utf8.call" => {
             return try c->engine_habits_utf8_call(s, s.engine_habit_operands(c.file.arena))
         }
@@ -503,8 +507,54 @@ fn (c: mut Engine)->engine_call_handler(handler: String, s: HabitShape) bool!Bod
 }
 
 // zig: habits.zig:receiver
-pub fn (c: mut Engine)->engine_receiver(_: u32, _: String) bool!BodyError {
-    return c->unported("zig:habits.zig:receiver")
+pub fn (c: mut Engine)->engine_receiver(offset: u32, name: String) bool!BodyError {
+    let missing = "there is no `${name}` here"
+    let where: ?[2]String = engine_receiver_where(name)
+    if where != null {
+        c->engine_report(offset, "unknown-name", "${missing}: ${where[0]}", where[1].clone())
+        return true
+    }
+    let m: ?u32 = c.engine_file_scope_lookup(name)
+    if m != null && !c.input.modules.std_only(m) {
+        if m >= c.input.modules.user || c.engine_imported(m) {
+            return false
+        }
+        let path: String = c.input.modules.engine_module_path(m)
+        let last: String = c.input.modules.engine_module_last(m)
+        let message = "${missing}: `${path}` is a module, which this file doesn't import, and a module's names are written after `::`, not `.`"
+        let fix = "write `import ${path}` at the top of the file and `${last}::` before the name; `kova doc ${path}` lists its names"
+        c->engine_report(offset, "unknown-name", own message, own fix)
+        return true
+    }
+    // Look up Zig's foreign_modules in the same ordered qualifiers as call.
+    if name.len() == 0 || name[0] < 'a' || name[0] > 'z' || name == "std" {
+        return false
+    }
+    for row in CALL_ROWS {
+        for q in row[1].split(" ") {
+            var end: usize = 0
+            for ch in q.bytes() {
+                if ch == '.' || ch == ':' {
+                    break
+                }
+                end += 1
+            }
+            if q[..<end] != name {
+                continue
+            }
+            if checked::Type.from_name(name) != null {
+                return false
+            }
+            c->engine_report(
+                offset,
+                "unknown-name",
+                "${missing}: `${name}` is another language's module, and no module of `std` has its name",
+                "find the module of `std` that does it with `kova doc --search WORD`, import it, as `import std::fs`, and write its names after `::`, as `fs::cwd(io)`",
+            )
+            return true
+        }
+    }
+    return false
 }
 
 // zig: habits.zig:foreignRoot
