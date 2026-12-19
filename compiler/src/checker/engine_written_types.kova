@@ -1995,93 +1995,216 @@ pub fn (c: mut Engine)->engine_written_func(
             ok = false
             continue
         }
-        let at: u32 = c.engine_written_part_start(w, arg)
-        let name: String = try c->engine_type_name_in(t, type_reader)
-        if t.base().is_union() {
+        if !try c->engine_written_func_inner(w, text, [start, end], mode, t) {
             ok = false
-            let v: checked::Type = t.base().union_value()
-            let fix: String
-            if v == checked::VOID {
-                fix = "test the result before the call, and pass nothing"
-            } else {
-                fix = "take ${diag::an(try c->engine_type_name_in(v, type_reader))}, and test the result before the call"
+        }
+    }
+    if ok {
+        ok = try c->engine_written_func_scoped(w, text, close, written, args)
+    }
+    let has_result: bool = close + 1 < text.len()
+    if has_result {
+        let ret_text: String = text[(close + 2)..]
+        let at: u32 = c.engine_written_part_start(w, ret_text)
+        let r: checked::Type
+        if ret_text == "void" {
+            r = checked::ERR
+            ok = false
+            var cut: u32 = at
+            if at > 0 && c.src.text[usize(at) - 1] == ' ' {
+                cut -= 1
             }
-            report(
-                mut c.diags,
+            let piece = diag::Piece{ start: cut, end: at + 4, text: "", .. }
+            c.diags->add_edit(
                 c.src,
                 at,
-                "result-place",
-                "a parameter can't be ${diag::an(name)}: a value or an error is only the return type of a function or the type of a local",
-                own fix,
-            )
-        } else if (
-            mode != ParamMode.Borrow && !c.src.in_std && try c->engine_types_capability(t) != null
-        ) {
-            ok = false
-            let site: u32 = c.engine_written_part_start(w, full)
-            report(
-                mut c.diags,
-                c.src,
-                site,
-                "capability-mode",
-                engine_capability_mode("", mode == ParamMode.Mut),
-                "write `${text[..<start]}${text[(start+4)..]}`",
+                "void-return",
+                "there is no `void`: a function that returns nothing has no return type, and one that may fail writes the error type alone, as `!ParseError`",
+                "leave the return type out: `${text[..<(close+1)]}`",
+                List<diag::Piece>.from([own piece]),
             )
         } else {
-            let i: ?u32 = try c->engine_iface_in(t)
-            if i != null {
-                try c->engine_stored_type_at(i)
-                let row: TypeRow = try c->engine_stored_type_at(i)
-                let iface: String = c.spelled_in(row, c.input.source_ref)
-                if t != checked::Type.of_named(i) {
+            r = try c->engine_written_resolve(mut w, offset + close + 2, ret_text)
+            let cap: ?EngineCapability
+            if r != checked::ERR && !c.src.in_std {
+                cap = try c->engine_types_capability_in(r)
+            } else {
+                cap = null
+            }
+            if r == checked::ERR {
+                ok = false
+            } else if cap != null {
+                ok = false
+                try c->engine_capability_place(at, r, cap, TypeAt.Ret)
+            } else {
+                let i: ?u32 = try c->engine_iface_in(r)
+                if i != null {
                     ok = false
+                    try c->engine_stored_type_at(i)
+                    let row: TypeRow = try c->engine_stored_type_at(i)
+                    let iface: String = c.spelled_in(row, c.input.source_ref)
+                    let name: String = try c->engine_type_name_in(r, type_reader)
                     report(
                         mut c.diags,
                         c.src,
                         at,
                         "interface-place",
-                        "a parameter can't be ${diag::an(name)}: an interface is the whole of a parameter's type, a borrow of a value that implements `${iface}`",
-                        "take `${iface}` itself, and pass the value it holds",
+                        "a function can't return ${diag::an(name)}: an interface value is a borrow of a value that implements `${iface}`, which ends with the call it is passed to",
+                        "return the type that implements `${iface}`",
                     )
-                } else if mode == ParamMode.Own {
-                    ok = false
-                    report(
-                        mut c.diags,
-                        c.src,
-                        at,
-                        "not-built",
-                        "an owned interface value, `own ${iface}`, is not built yet: an interface value is a borrow of a value that implements `${iface}`",
-                        "take it read-only, `${iface}`, or `mut ${iface}`",
-                    )
-                }
-            } else if mode == ParamMode.Own && try c->engine_types_func_of(t) == null {
-                let item: ?checked::Type = try c->engine_slice_item(t)
-                if item != null {
-                    ok = false
-                    let elem: String = try c->engine_type_name_in(item, type_reader)
-                    report(
-                        mut c.diags,
-                        c.src,
-                        at,
-                        "not-built",
-                        "a function type that takes items with `own`, `own ${name}`, is not built yet",
-                        "take a list with `own`: `own List<${elem}>`",
-                    )
-                } else if try c->engine_types_primitive(t) {
-                    ok = false
-                    c->engine_own_plain_at(
-                        at,
-                        "`own` means nothing on ${diag::an(name)}, which is copied without a word",
-                        "remove it: `${text[..<start]}${text[(start+4)..]}`",
-                    )
-                } else if !try c->engine_own_plain(at, t, text, start) {
-                    // Body checking starts after all declaration fields have been read.
-                    ok = false
+                } else {
+                    let item: ?checked::Type = try c->engine_slice_in(r)
+                    if item != null {
+                        ok = false
+                        let fix: String = try c->engine_slice_return_owner(r, item)
+                        report(
+                            mut c.diags,
+                            c.src,
+                            at,
+                            "slice-return",
+                            "a function type can't return a slice, `${ret_text}`: a function returns one only inside a parameter that `in` names, and a function type names no parameters",
+                            own fix,
+                        )
+                    }
                 }
             }
         }
+        args->push(r)
     }
-    if ok && !c.src.in_std {
+    if !ok {
+        return checked::ERR
+    }
+    return try c->engine_types_function(
+        FuncShape{ modes: own modes, ret: close + 1 < text.len() },
+        args,
+    )
+}
+
+// Check each parameter before resolving the next, in both declarations and bodies.
+fn (c: mut Engine)->engine_written_func_inner(
+    w: EngineWkey,
+    text: String,
+    span: [2]usize,
+    mode: ParamMode,
+    t: checked::Type,
+) bool!BodyError {
+    let start: usize = span[0]
+    let full: String = text[start..<span[1]]
+    let arg: String
+    if mode == ParamMode.Borrow {
+        arg = full
+    } else {
+        arg = full[4..]
+    }
+    var ok = true
+    let type_reader: SourceRef = c.input.source_ref
+    let at: u32 = c.engine_written_part_start(w, arg)
+    let name: String = try c->engine_type_name_in(t, type_reader)
+    if t.base().is_union() {
+        ok = false
+        let v: checked::Type = t.base().union_value()
+        let fix: String
+        if v == checked::VOID {
+            fix = "test the result before the call, and pass nothing"
+        } else {
+            fix = "take ${diag::an(try c->engine_type_name_in(v, type_reader))}, and test the result before the call"
+        }
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "result-place",
+            "a parameter can't be ${diag::an(name)}: a value or an error is only the return type of a function or the type of a local",
+            own fix,
+        )
+    } else if (
+        mode != ParamMode.Borrow && !c.src.in_std && try c->engine_types_capability(t) != null
+    ) {
+        ok = false
+        let site: u32 = c.engine_written_part_start(w, full)
+        report(
+            mut c.diags,
+            c.src,
+            site,
+            "capability-mode",
+            engine_capability_mode("", mode == ParamMode.Mut),
+            "write `${text[..<start]}${text[(start+4)..]}`",
+        )
+    } else {
+        let i: ?u32 = try c->engine_iface_in(t)
+        if i != null {
+            try c->engine_stored_type_at(i)
+            let row: TypeRow = try c->engine_stored_type_at(i)
+            let iface: String = c.spelled_in(row, c.input.source_ref)
+            if t != checked::Type.of_named(i) {
+                ok = false
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "interface-place",
+                    "a parameter can't be ${diag::an(name)}: an interface is the whole of a parameter's type, a borrow of a value that implements `${iface}`",
+                    "take `${iface}` itself, and pass the value it holds",
+                )
+            } else if mode == ParamMode.Own {
+                ok = false
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "not-built",
+                    "an owned interface value, `own ${iface}`, is not built yet: an interface value is a borrow of a value that implements `${iface}`",
+                    "take it read-only, `${iface}`, or `mut ${iface}`",
+                )
+            }
+        } else if mode == ParamMode.Own && try c->engine_types_func_of(t) == null {
+            let item: ?checked::Type = try c->engine_slice_item(t)
+            if item != null {
+                ok = false
+                let elem: String = try c->engine_type_name_in(item, type_reader)
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "not-built",
+                    "a function type that takes items with `own`, `own ${name}`, is not built yet",
+                    "take a list with `own`: `own List<${elem}>`",
+                )
+            } else if try c->engine_types_primitive(t) {
+                ok = false
+                c->engine_own_plain_at(
+                    at,
+                    "`own` means nothing on ${diag::an(name)}, which is copied without a word",
+                    "remove it: `${text[..<start]}${text[(start+4)..]}`",
+                )
+            } else if !c.input.types.ready && c.deferred_args != null {
+                c.deferred_args.ownership->push(
+                    EngineOwnCheck{
+                        src: c.input.source_ref,
+                        at: at,
+                        t: t,
+                        text: text.clone(),
+                        start: start,
+                    },
+                )
+            } else if !try c->engine_own_plain(at, t, text, start) {
+                ok = false
+            }
+        }
+    }
+    return ok
+}
+
+// Only a valid parameter list reaches the capability order and count checks.
+fn (c: mut Engine)->engine_written_func_scoped(
+    w: EngineWkey,
+    text: String,
+    close: usize,
+    written: [][2]usize,
+    args: []checked::Type,
+) bool!BodyError {
+    var ok = true
+    if !c.src.in_std {
         var highest: u8 = 0
         var ranks = List<u8>.new()
         for t in args {
@@ -2206,82 +2329,7 @@ pub fn (c: mut Engine)->engine_written_func(
             break
         }
     }
-    let has_result: bool = close + 1 < text.len()
-    if has_result {
-        let ret_text: String = text[(close + 2)..]
-        let at: u32 = c.engine_written_part_start(w, ret_text)
-        let r: checked::Type
-        if ret_text == "void" {
-            r = checked::ERR
-            ok = false
-            var cut: u32 = at
-            if at > 0 && c.src.text[usize(at) - 1] == ' ' {
-                cut -= 1
-            }
-            let piece = diag::Piece{ start: cut, end: at + 4, text: "", .. }
-            c.diags->add_edit(
-                c.src,
-                at,
-                "void-return",
-                "there is no `void`: a function that returns nothing has no return type, and one that may fail writes the error type alone, as `!ParseError`",
-                "leave the return type out: `${text[..<(close+1)]}`",
-                List<diag::Piece>.from([own piece]),
-            )
-        } else {
-            r = try c->engine_written_resolve(mut w, offset + close + 2, ret_text)
-            let cap: ?EngineCapability
-            if r != checked::ERR && !c.src.in_std {
-                cap = try c->engine_types_capability_in(r)
-            } else {
-                cap = null
-            }
-            if r == checked::ERR {
-                ok = false
-            } else if cap != null {
-                ok = false
-                try c->engine_capability_place(at, r, cap, TypeAt.Ret)
-            } else {
-                let i: ?u32 = try c->engine_iface_in(r)
-                if i != null {
-                    ok = false
-                    try c->engine_stored_type_at(i)
-                    let row: TypeRow = try c->engine_stored_type_at(i)
-                    let iface: String = c.spelled_in(row, c.input.source_ref)
-                    let name: String = try c->engine_type_name_in(r, type_reader)
-                    report(
-                        mut c.diags,
-                        c.src,
-                        at,
-                        "interface-place",
-                        "a function can't return ${diag::an(name)}: an interface value is a borrow of a value that implements `${iface}`, which ends with the call it is passed to",
-                        "return the type that implements `${iface}`",
-                    )
-                } else {
-                    let item: ?checked::Type = try c->engine_slice_in(r)
-                    if item != null {
-                        ok = false
-                        let fix: String = try c->engine_slice_return_owner(r, item)
-                        report(
-                            mut c.diags,
-                            c.src,
-                            at,
-                            "slice-return",
-                            "a function type can't return a slice, `${ret_text}`: a function returns one only inside a parameter that `in` names, and a function type names no parameters",
-                            own fix,
-                        )
-                    }
-                }
-            }
-        }
-        args->push(r)
-    }
-    if !ok {
-        return checked::ERR
-    }
-    return try c->engine_types_function(
-        FuncShape{ modes: own modes, ret: close + 1 < text.len() },
-        args,
-    )
+    return ok
 }
 
 // zig: written_types.zig:Written.exportFn
@@ -3882,7 +3930,24 @@ struct EngineWkey {
     answer: checked::Type = checked::ERR,
 }
 
+struct EngineOwnCheck {
+    src: SourceRef,
+    at: u32,
+    t: checked::Type,
+    text: String,
+    start: usize,
+}
+
+// zig: types.zig:Types.checkOwnPlain
+pub fn (c: mut Engine)->engine_check_own_plain(checks: []EngineOwnCheck) !BodyError {
+    for x in checks {
+        c->argument_source(x.src)
+        try c->engine_own_plain(x.at, x.t, x.text, x.start)
+    }
+}
+
 struct EngineDeferredArgs {
+    ownership: List<EngineOwnCheck> = List<EngineOwnCheck>.new(),
     standard: List<EngineStdCheck> = List<EngineStdCheck>.new(),
     pointers: List<EnginePointerCheck> = List<EnginePointerCheck>.new(),
 }
