@@ -1,26 +1,126 @@
+import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::host
 
 // zig: slice_length.zig:range
 pub fn (c: mut Engine)->engine_slice_length_range(
-    _: ?checked::ExprId,
-    _: ?checked::ExprId,
-    _: bool,
-    _: ?u64,
+    start: ?checked::ExprId,
+    end: ?checked::ExprId,
+    inclusive: bool,
+    whole: ?u64,
 ) ?u64!BodyError {
-    return c->unported("zig:slice_length.zig:range")
+    let a: ?EngineOffsetKey
+    if start != null {
+        a = try c->engine_offset(start)
+    } else {
+        a = EngineOffsetKey{ delta: checked::Int128.of_u64(0), .. }
+    }
+    if a == null {
+        return null
+    }
+    let b: ?EngineOffsetKey
+    if end != null {
+        b = try c->engine_offset(end)
+    } else if whole != null {
+        b = EngineOffsetKey{ delta: checked::Int128.of_u64(whole), .. }
+    } else {
+        return null
+    }
+    if b == null || !try c->engine_same_base(a.base, b.base) {
+        return null
+    }
+    // Subtract in the checked literal's two words before narrowing to u64.
+    var low: u64 = b.delta.low -% a.delta.low
+    var high: u64 = b.delta.high -% a.delta.high -% u64(b.delta.low < a.delta.low)
+    if inclusive && end != null {
+        low = low +% 1
+        high = high +% u64(low == 0)
+    }
+    if high != 0 {
+        return null
+    }
+    return low
 }
 
 // zig: slice_length.zig:sameBase
-pub fn (c: mut Engine)->engine_same_base(_: ?checked::ExprId, _: ?checked::ExprId) bool!BodyError {
-    return c->unported("zig:slice_length.zig:sameBase")
+pub fn (c: mut Engine)->engine_same_base(a: ?checked::ExprId, b: ?checked::ExprId) bool!BodyError {
+    if host::stack_low() {
+        let reply: EngineAnswer = try c->engine_fresh_stack(EngineTurn.SameBase{ a: a, b: b })
+        return reply.yes
+    }
+    if a == null {
+        return b == null
+    }
+    if b == null {
+        return false
+    }
+    let x: checked::ExprKind = c.out.expr(a).kind
+    let y: checked::ExprKind = c.out.expr(b).kind
+    match x {
+        checked::ExprKind.Local => {
+            match y {
+                checked::ExprKind.Local => return x.local == y.local
+                _ => return false
+            }
+        }
+        checked::ExprKind.Field => {
+            match y {
+                checked::ExprKind.Field => {
+                    return x.index == y.index && try c->engine_same_base(x.object, y.object)
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
 }
 
 // zig: slice_length.zig:offset
-pub fn (c: mut Engine)->engine_offset(_: checked::ExprId) ?EngineOffsetKey!BodyError {
-    return c->unported("zig:slice_length.zig:offset")
+pub fn (c: mut Engine)->engine_offset(v: checked::ExprId) ?EngineOffsetKey!BodyError {
+    if host::stack_low() {
+        let reply: EngineAnswer = try c->engine_fresh_stack(EngineTurn.SliceOffset{ v: v })
+        return reply.offset
+    }
+    let k: checked::ExprKind = c.out.expr(v).kind
+    match k {
+        checked::ExprKind.Int => return EngineOffsetKey{ delta: k.value, .. }
+        checked::ExprKind.Local, checked::ExprKind.Field => {
+            return EngineOffsetKey{ base: v, delta: checked::Int128.of_u64(0) }
+        }
+        checked::ExprKind.Binary => {
+            if k.op != ast::BinOp.Add && k.op != ast::BinOp.Sub {
+                return null
+            }
+            let a: ?EngineOffsetKey = try c->engine_offset(k.lhs)
+            if a == null {
+                return null
+            }
+            let z: ?EngineOffsetKey = try c->engine_offset(k.rhs)
+            if z == null || (z.base != null && (a.base != null || k.op == ast::BinOp.Sub)) {
+                return null
+            }
+            let low: u64
+            let high: u64
+            if k.op == ast::BinOp.Add {
+                low = a.delta.low +% z.delta.low
+                high = a.delta.high +% z.delta.high +% u64(low < a.delta.low)
+            } else {
+                low = a.delta.low -% z.delta.low
+                high = a.delta.high -% z.delta.high -% u64(a.delta.low < z.delta.low)
+            }
+            let base: ?checked::ExprId
+            if a.base != null {
+                base = a.base
+            } else {
+                base = z.base
+            }
+            return EngineOffsetKey{ base: base, delta: checked::Int128{ low: low, high: high } }
+        }
+        _ => return null
+    }
 }
 
-// Offset
 struct EngineOffsetKey {
-    index: u32,
+    base: ?checked::ExprId = null,
+    delta: checked::Int128,
 }

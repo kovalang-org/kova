@@ -657,7 +657,7 @@ pub fn (c: mut Engine)->engine_rust_int_call(e: ast::ExprRef, t: checked::Type) 
                         } else {
                             why = "`${b_text}` is negative"
                         }
-                        let import_text: String = try c->engine_math_import()
+                        let import_text: String = c.engine_math_import()
                         c->engine_report(
                             call.name.start,
                             "not-built",
@@ -676,7 +676,7 @@ pub fn (c: mut Engine)->engine_rust_int_call(e: ast::ExprRef, t: checked::Type) 
                     } else {
                         arg_text = "b"
                     }
-                    let import_text: String = try c->engine_math_import()
+                    let import_text: String = c.engine_math_import()
                     c->engine_report(
                         call.name.start,
                         "not-built",
@@ -700,17 +700,65 @@ enum EngineRustIntCall implements std::Equality {
 }
 
 // zig: operators.zig:mathImport
-pub fn (c: mut Engine)->engine_math_import() String!BodyError {
-    return c->unported("zig:operators.zig:mathImport")
+pub fn (c: Engine).engine_math_import() String {
+    let m: ?u32 = c.input.modules.engine_modules_find("std::math")
+    if m == null {
+        return ""
+    }
+    return c.engine_import_it(m)
 }
 
 // zig: operators.zig:mathOnType
 pub fn (c: mut Engine)->engine_math_on_type(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: []checked::Type,
+    e: ast::ExprRef,
+    t: checked::Type,
+    types: []checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:operators.zig:mathOnType")
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let name: String = call.name.text(c.src).clone()
+            let f: ?String = parser::math_name(name)
+            if f == null {
+                return false
+            }
+            let m: ?u32 = c.input.modules.engine_modules_find("std::math")
+            if m == null {
+                return false
+            }
+            let key: ?EngineSignature = try c->engine_module_fn(m, f)
+            if key == null {
+                return false
+            }
+            let i: u32 = try c->signature_slot(key)
+            let sig: EngineSignature = try c->engine_signature_at(i)
+            if (
+                c.table_callee(sig).types.params.len() != call.args.len()
+                && !(f == "log" && call.args.len() == 2)
+            ) {
+                return false
+            }
+            var xs = List<EngineArgKey>.new()
+            for j, a in c.file.arena.operands.get(call.args) {
+                let at: ?checked::Type
+                if parser::needs_context(a, c.file.arena) {
+                    at = null
+                } else {
+                    at = types[j]
+                }
+                xs->push(EngineArgKey{ e: a, t: at, .. })
+            }
+            let fixed: EngineFixedKey = try c->engine_habits_math_call_fix(e, f, xs)
+            let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+            var message = "`${ty}` has no function `${name}`: a function on numbers is `std::math`'s, as `math::${f}`"
+            if fixed.why.len() > 0 {
+                message->append("; ${fixed.why}")
+            }
+            c->engine_report_fix(call.name.start, "unknown-function", own message, own fixed.fix)
+            return true
+        }
+        _ => panic("mathOnType expects a method call")
+    }
 }
 
 // zig: operators.zig:numberTypeOp
@@ -1767,7 +1815,7 @@ pub fn (c: mut Engine)->engine_endian_call(
         return null
     }
     if !op.engine_op_from() && t != word {
-        operand = try c->engine_endian_bits(word, operand)
+        operand = c->engine_endian_bits(word, operand)
     }
     let builtin: ?checked::Call = try c->engine_number_builtin_call(e, word, operand)
     if builtin == null {
@@ -1777,30 +1825,111 @@ pub fn (c: mut Engine)->engine_endian_call(
         return EngineMethod.Call{ call: builtin }
     }
     let value: checked::ExprId = c->engine_new(word, checked::ExprKind.Call{ call: builtin })
-    return EngineMethod.Value{ expr: try c->engine_endian_bits(t, value) }
+    return EngineMethod.Value{ expr: c->engine_endian_bits(t, value) }
 }
 
 // zig: operators.zig:byteLength
-pub fn (c: mut Engine)->engine_byte_length(_: checked::ExprId) ?u64!BodyError {
-    return c->unported("zig:operators.zig:byteLength")
+pub fn (c: mut Engine)->engine_byte_length(v: checked::ExprId) ?u64!BodyError {
+    if host::stack_low() {
+        let reply: EngineAnswer = try c->engine_fresh_stack(EngineTurn.ByteLength{ v: v })
+        return reply.bytes
+    }
+    let k: checked::ExprKind = c.out.expr(v).kind
+    let slice: checked::Slicing
+    match k {
+        checked::ExprKind.Local => {
+            let l: EngineLocal = c.rows.locals.rows[usize(k.local)]
+            if l.mutable || l.once || l.bound == null {
+                return null
+            }
+            return try c->engine_byte_length(l.bound)
+        }
+        checked::ExprKind.ArraySlice => {
+            let array: ?EngineTypesArrayOf = c.engine_array_of(c.out.expr(k.operand).type)
+            if array == null {
+                panic("expected array backing a slice")
+            }
+            return array.len
+        }
+        checked::ExprKind.StrBytes => return try c->engine_byte_length(k.operand)
+        checked::ExprKind.String => return u64(c.out.text(k.text).len())
+        checked::ExprKind.ListSlice => slice = k.slice
+        checked::ExprKind.StrSlice => slice = k.slice
+        _ => return null
+    }
+    let whole: ?u64
+    if slice.end == null {
+        whole = try c->engine_byte_length(slice.object)
+    } else {
+        whole = null
+    }
+    return try c->engine_slice_length_range(slice.start, slice.end, slice.inclusive, whole)
 }
 
 // zig: operators.zig:byteLengthFix
 pub fn (c: mut Engine)->engine_byte_length_fix(
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: u64,
-    _: u64,
+    arg: ast::ExprRef,
+    operand: checked::ExprId,
+    width: u64,
+    got: u64,
 ) String!BodyError {
-    return c->unported("zig:operators.zig:byteLengthFix")
+    let x: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+    let k: checked::ExprKind = c.out.expr(operand).kind
+    let v: checked::ExprKind
+    match k {
+        checked::ExprKind.StrBytes => v = c.out.expr(k.operand).kind
+        _ => v = k
+    }
+    match x {
+        ast::ExprKind.Slice => {
+            let slice: ?checked::Slicing
+            match v {
+                checked::ExprKind.ListSlice => slice = v.slice
+                checked::ExprKind.StrSlice => slice = v.slice
+                _ => slice = null
+            }
+            if slice != null {
+                let whole: ?u64 = try c->engine_byte_length(slice.object)
+                let available: ?u64 = try c->engine_slice_length_range(
+                    slice.start,
+                    null,
+                    false,
+                    whole,
+                )
+                let bytes: String = try c->engine_default_side(x.object)
+                if available == null || available >= width {
+                    let start: ?ast::ExprRef = x.start
+                    if start != null {
+                        let at: String = c.engine_bound_spelling(start)
+                        let bound: String = parser::binary_range_bound("${at} + ${width}")
+                        return "pass the exact field: `${bytes}[${at}..<${bound}]`"
+                    }
+                    return "pass the exact field: `${bytes}[..<${width}]`"
+                }
+                if whole == width {
+                    return "if the field starts at byte 0, pass all of `${bytes}`; otherwise read from a buffer with ${width} bytes at the field's offset"
+                }
+            }
+        }
+        _ => {}
+    }
+    let bound: String = parser::binary_range_bound("at + ${width}")
+    if got > width {
+        let bytes: String = try c->engine_default_side(arg)
+        return "slice the field out of the input: `${bytes}[at..<${bound}]`, where `at` is its byte offset"
+    }
+    return "read from a byte source with ${width} bytes at the field's offset, then pass `bytes[at..<${bound}]`"
 }
 
 // zig: operators.zig:endianBits
 pub fn (c: mut Engine)->engine_endian_bits(
-    _: checked::Type,
-    _: checked::ExprId,
-) checked::ExprId!BodyError {
-    return c->unported("zig:operators.zig:endianBits")
+    t: checked::Type,
+    operand: checked::ExprId,
+) checked::ExprId {
+    if t.is_float() || c.out.expr(operand).type.is_float() {
+        return c->engine_new(t, checked::ExprKind.BitsConvert{ operand: operand })
+    }
+    return c->engine_new(t, checked::ExprKind.WrapConvert{ operand: operand })
 }
 
 // zig: operators.zig:bitsConvert
@@ -1906,26 +2035,155 @@ pub fn (c: mut Engine)->engine_bits_convert(
 
 // zig: operators.zig:noBits
 pub fn (c: mut Engine)->engine_no_bits(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: String,
+    e: ast::ExprRef,
+    t: checked::Type,
+    given: String,
 ) ?EngineMethod!BodyError {
-    return c->unported("zig:operators.zig:noBits")
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            var got: checked::Type = checked::ERR
+            for i in 0..<call.args.len() {
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                got = try c->engine_arg_alone_type(a)
+            }
+            if call.args.len() != 1 {
+                got = checked::ERR
+            }
+            let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+            let message = "`${ty}` has no `${call.name.text(c.src)}`: a float's bits are read on its type, `f64.to_bits(x)` as a `u64` and `f32.to_bits(x)` as a `u32`, and `f64.from_bits(n)` and `f32.from_bits(n)` make the float back"
+            if t != checked::BOOL && got != checked::ERR {
+                let fix: EngineFix = try c->engine_bits_fix(e, t, got, given)
+                c->engine_report_fix(call.name.start, "unknown-function", own message, own fix)
+            } else {
+                c->engine_report(
+                    call.name.start,
+                    "unknown-function",
+                    own message,
+                    "write one of them, as in ${engine_bits_example(t)}",
+                )
+            }
+            return null
+        }
+        _ => panic("noBits expects a method call")
+    }
 }
 
 // zig: operators.zig:bitsExample
-pub fn (c: mut Engine)->engine_bits_example(_: checked::Type) String!BodyError {
-    return c->unported("zig:operators.zig:bitsExample")
+pub fn engine_bits_example(t: checked::Type) String {
+    let p: ?checked::Type = t.bits_pair()
+    if p == null {
+        return "`f64.to_bits(x)` with `x` an `f64`"
+    }
+    let pair: String = checked::BUILTIN_NAMES[usize(p.word())]
+    if t.is_float() {
+        let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+        return "`${ty}.from_bits(n)` with `n` ${diag::an(pair)}"
+    }
+    return "`${pair}.to_bits(x)` with `x` ${diag::an(pair)}"
 }
 
 // zig: operators.zig:bitsFix
 pub fn (c: mut Engine)->engine_bits_fix(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Type,
-    _: String,
+    e: ast::ExprRef,
+    t: checked::Type,
+    got: checked::Type,
+    given: String,
 ) EngineFix!BodyError {
-    return c->unported("zig:operators.zig:bitsFix")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    let actual: String = c.engine_tn(got)
+    if t.is_int() && got.is_int() {
+        let text: String
+        let lead: String
+        if t == got {
+            text = given.clone()
+            lead = "it is already ${diag::an(ty)}, with its bits: write "
+        } else if t.holds_all(got) {
+            text = "${ty}(${given})"
+            lead = "${diag::an(actual)} always fits in ${diag::an(ty)}: write "
+        } else {
+            text = "${ty}.wrap(${given})"
+            if t.bits() < got.bits() {
+                lead = "between integer types, `T.wrap(x)` keeps the low bits: write "
+            } else {
+                lead = "between integer types, `T.wrap(x)` keeps the bits: write "
+            }
+        }
+        var edit: EngineEdit = EngineEdit{ start: node.start, end: node.end, text: own text, .. }
+        edit.lead = own lead
+        return try c->fix_of(own edit)
+    }
+    if got.is_float() {
+        let bits: ?checked::Type = got.bits_pair()
+        if bits == null {
+            panic("a float has an integer of the same width")
+        }
+        let pair: String = checked::BUILTIN_NAMES[usize(bits.word())]
+        let read = "${actual}.to_bits(${given})"
+        var edit: EngineEdit = EngineEdit{ start: node.start, end: node.end, text: own read, .. }
+        if t.is_float() {
+            edit.lead = "for the bits of `${given}`, write "
+            if t != got {
+                edit.note = ", or `${ty}(${given})` for its value as ${diag::an(ty)}"
+            }
+        } else if t.is_signed() && t.bits() == bits.bits() {
+            edit.text = "${ty}.wrap(${edit.text})"
+            edit.lead = "the bits of ${diag::an(actual)} are ${diag::an(pair)}; as ${diag::an(ty)}, write "
+        } else {
+            edit.lead = "the bits of ${diag::an(actual)} are ${diag::an(pair)}: write "
+        }
+        return try c->fix_of(own edit)
+    }
+    if !got.is_int() {
+        let verb: String
+        if t.is_float() {
+            verb = "takes"
+        } else {
+            verb = "reads"
+        }
+        return EngineFix{
+            text: "pass the number whose bits it ${verb}, as in ${engine_bits_example(t)}",
+            ..
+        }
+    }
+    let unsigned: ?checked::Type
+    match got.bits() {
+        64 => unsigned = checked::TYPE_U64
+        32 => unsigned = checked::TYPE_U32
+        _ => unsigned = t.bits_pair()
+    }
+    if unsigned == null {
+        panic("expected the unsigned type of the target float")
+    }
+    let float: ?checked::Type = unsigned.bits_pair()
+    if float == null {
+        panic("expected the float of the same width")
+    }
+    let u: String = checked::BUILTIN_NAMES[usize(unsigned.word())]
+    let f: String = checked::BUILTIN_NAMES[usize(float.word())]
+    let inner: String
+    if got == unsigned {
+        inner = given.clone()
+    } else if unsigned.holds_all(got) {
+        inner = "${u}(${given})"
+    } else {
+        inner = "${u}.wrap(${given})"
+    }
+    var edit: EngineEdit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${f}.from_bits(${inner})",
+        ..
+    }
+    if float != t {
+        edit.lead = "${diag::an(actual)} holds the bits of ${diag::an(f)}: write "
+    } else if got == unsigned {
+        edit.lead = "${diag::an(ty)} is made of ${diag::an(actual)}'s bits on its type: write "
+    } else {
+        edit.lead = "make it ${diag::an(u)} first, keeping its bits: write "
+    }
+    return try c->fix_of(own edit)
 }
 
 // zig: operators.zig:searchSide
@@ -5138,8 +5396,11 @@ pub fn (c: Engine).engine_is_point(t: checked::Type) bool!BodyError {
 }
 
 // zig: operators.zig:clockOf
-pub fn (c: mut Engine)->engine_clock_of(_: checked::Type) String!BodyError {
-    return c->unported("zig:operators.zig:clockOf")
+pub fn (c: Engine).engine_clock_of(t: checked::Type) String!BodyError {
+    if try c.engine_is_std_type(t, "std::Timestamp") {
+        return "calendar's"
+    }
+    return "monotonic clock's"
 }
 
 // zig: operators.zig:timeLiteralContext
@@ -5443,19 +5704,220 @@ pub fn (c: mut Engine)->engine_time_scale_error(
     return true
 }
 
+const ENGINE_TIME_OPERATOR_USAGE: String = "spans and points of time take `D + D`, `D - D`, `-D`, `D * i64`, `i64 * D`, `D / i64`, `D / D` (an `i64`), `P - P` (a span), `P + D`, `P - D` for a point `P` of one clock, a `std::Instant` or a `std::Timestamp`, and `==` and `<` on two spans or two points of one clock"
+
 // zig: operators.zig:timeError
 pub fn (c: mut Engine)->engine_time_error(
-    _: String,
-    _: ast::BinOp,
-    _: u32,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: EngineTimeSideKey,
-    _: EngineTimeSideKey,
-    _: checked::Type,
-    _: checked::Type,
+    symbol: String,
+    op: ast::BinOp,
+    op_start: u32,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+    ls: EngineTimeSideKey,
+    rs: EngineTimeSideKey,
+    lt: checked::Type,
+    rt: checked::Type,
 ) !BodyError {
-    return c->unported("zig:operators.zig:timeError")
+    let x: String = c.engine_source(l).clone()
+    let y: String = c.engine_source(r).clone()
+    let arith: bool = (
+        op == ast::BinOp.Add || op == ast::BinOp.Sub || op == ast::BinOp.Mul || op == ast::BinOp.Div
+    )
+    let side: EngineTimeSideKey
+    let text: String
+    if ls == EngineTimeSideKey.Span || ls == EngineTimeSideKey.Point {
+        side = ls
+        text = x
+    } else {
+        side = rs
+        text = y
+    }
+    let assign: bool = symbol != op.symbol()
+    let message: String
+    let fix: String
+    if !arith && !op.is_comparison() {
+        if side == EngineTimeSideKey.Span {
+            message = "`${symbol}` doesn't work on a span of time, a `std::Duration`"
+            fix = "work on its count in a unit, `${text} / 1ns`, an `i64`, and make it a span again by `* 1ns`; ${ENGINE_TIME_OPERATOR_USAGE}"
+        } else {
+            let point: checked::Type
+            if ls == EngineTimeSideKey.Point {
+                point = lt
+            } else {
+                point = rt
+            }
+            message = "`${symbol}` doesn't work on a point in time, ${diag::an(c.engine_tn(point))}"
+            fix = "work on the span since another point, as in `${text} - start`; ${ENGINE_TIME_OPERATOR_USAGE}"
+        }
+    } else if assign && ls == EngineTimeSideKey.Point && rs == EngineTimeSideKey.Point {
+        message = "`${symbol}` moves a point in time by a span, and `${y}` is a point, ${diag::an(c.engine_tn(rt))}"
+        fix = "write a span after it, as in `${x} ${symbol} 5s`; two points of one clock give the span between them, `a - b`"
+    } else if (
+        ls == EngineTimeSideKey.Point
+        && rs == EngineTimeSideKey.Point
+        && lt != rt
+        && (op == ast::BinOp.Sub || op.is_comparison())
+    ) {
+        let left: String = try c.engine_clock_of(lt)
+        let right: String = try c.engine_clock_of(rt)
+        message = "`${symbol}` doesn't take points of two clocks: `${x}` is ${diag::an(c.engine_tn(lt))}, the ${left} point, and `${y}` ${diag::an(c.engine_tn(rt))}, the ${right}"
+        fix = "read both from one clock: `time::now(io)`, the calendar's, for a moment to keep, show or compare with another machine's, as a file's time; `time::monotonic(io)` to measure a span or set a deadline"
+    } else {
+        let other: EngineTimeSideKey
+        let num: String
+        let ty: checked::Type
+        if side == ls {
+            other = rs
+            num = y
+            ty = rt
+        } else {
+            other = ls
+            num = x
+            ty = lt
+        }
+        let what: String
+        if ty == checked::ERR {
+            what = "a number"
+        } else {
+            what = "${diag::an(c.engine_tn(ty))}"
+        }
+        if op == ast::BinOp.Mul && side == EngineTimeSideKey.Span && ty.is_float() {
+            message = "`${symbol}` multiplies a span by an `i64`, not a float"
+            if c.ctx.in_constant {
+                fix = "write the span as a literal here; use `d.scaled(k)` with an `f64` factor when the program runs"
+            } else {
+                let factor: String
+                if ty == checked::TYPE_F64 {
+                    factor = num.clone()
+                } else {
+                    factor = "f64(${num})"
+                }
+                let span: ast::ExprRef
+                if ls == EngineTimeSideKey.Span {
+                    span = parser::strip_parens(l, c.file.arena)
+                } else {
+                    span = parser::strip_parens(r, c.file.arena)
+                }
+                let named: bool
+                match c.file.arena.expr(span).kind {
+                    ast::ExprKind.Name => named = true
+                    _ => named = false
+                }
+                if assign && !named {
+                    fix = "read the span, call `d.scaled(k)` with an `f64` factor, and store the result back; bind any index first so it is evaluated once"
+                } else {
+                    let receiver: String = try c->engine_receiver_text(span)
+                    let scaled = "${receiver}.scaled(${factor})"
+                    if assign || ls == EngineTimeSideKey.Span || try c->engine_literal_only(l) {
+                        let replacement: String
+                        if assign {
+                            replacement = "${x} = ${scaled}"
+                        } else {
+                            replacement = own scaled
+                        }
+                        let edit = EngineEdit{
+                            start: c.file.arena.expr(l).start,
+                            end: c.file.arena.expr(r).end,
+                            text: own replacement,
+                            ..
+                        }
+                        try c->engine_report_edit(op_start, "operand-type", own message, own edit)
+                        return
+                    }
+                    fix = "use `scaled`, as in `${scaled}`; bind the factor first if it must be evaluated before the span"
+                }
+            }
+        } else if (
+            (op == ast::BinOp.Mul || op == ast::BinOp.Div)
+            && side == EngineTimeSideKey.Span
+            && other == EngineTimeSideKey.Number
+            && !(op == ast::BinOp.Div && side != ls)
+        ) {
+            message = "`${symbol}` takes a span and a count, an `i64`, and `${num}` is ${what}"
+            if side == ls {
+                fix = "convert it: `${x} ${symbol} i64(${y})`"
+            } else {
+                fix = "convert it: `i64(${x}) ${symbol} ${y}`"
+            }
+        } else if (
+            (other == EngineTimeSideKey.Number || other == EngineTimeSideKey.Count)
+            && (
+                op == ast::BinOp.Add
+                || op == ast::BinOp.Sub
+                || (op.is_comparison() && side == EngineTimeSideKey.Span)
+            )
+        ) {
+            let with: String
+            if side == ls {
+                with = "`${x} ${symbol} i64(${y}) * 1s`"
+            } else {
+                with = "`i64(${x}) * 1s ${symbol} ${y}`"
+            }
+            message = "`${symbol}` takes a span of time, and `${num}` is ${what}, a number with no unit"
+            fix = "give it its unit: ${with}, with the unit `${num}` counts"
+        } else if (
+            op == ast::BinOp.Mul && ls == EngineTimeSideKey.Span && rs == EngineTimeSideKey.Span
+        ) {
+            message = "`${symbol}` doesn't multiply two spans of time: a span is multiplied by a count, an `i64`"
+            fix = "multiply by the count, as in `${x} ${symbol} 2`; a span's count in a unit is the span divided by it, `${y} / 1ms`"
+        } else if (
+            op == ast::BinOp.Add && ls == EngineTimeSideKey.Point && rs == EngineTimeSideKey.Point
+        ) {
+            message = "`+` doesn't add two points in time: two points give the span between them, `a - b`, and a point plus a span is a point"
+            if lt == rt {
+                fix = "write `${x} - ${y}` for the span between them, or add a span to one, as in `${x} + 5s`"
+            } else {
+                fix = "add a span to one, as in `${x} + 5s`; points of two clocks give no span between them"
+            }
+        } else if (
+            !assign
+            && op == ast::BinOp.Add
+            && ls == EngineTimeSideKey.Span
+            && rs == EngineTimeSideKey.Point
+        ) {
+            message = "`+` adds a span to a point in time written first"
+            fix = "${y} + ${x}"
+        } else if (
+            !assign
+            && op == ast::BinOp.Sub
+            && ls == EngineTimeSideKey.Span
+            && rs == EngineTimeSideKey.Point
+        ) {
+            message = "`-` doesn't take a point in time from a span: a span is taken from a point, which gives a point"
+            fix = "${y} - ${x}"
+        } else {
+            let left: String
+            let right: String
+            if lt == checked::ERR {
+                left = "a number"
+            } else {
+                left = "${diag::an(c.engine_tn(lt))}"
+            }
+            if rt == checked::ERR {
+                right = "a number"
+            } else {
+                right = "${diag::an(c.engine_tn(rt))}"
+            }
+            message = "`${symbol}` doesn't take ${left} and ${right}"
+            fix = ENGINE_TIME_OPERATOR_USAGE.clone()
+        }
+    }
+    if (
+        assign
+        || ls != EngineTimeSideKey.Span
+        || rs != EngineTimeSideKey.Point
+        || (op != ast::BinOp.Add && op != ast::BinOp.Sub)
+    ) {
+        c->engine_report(op_start, "operand-type", own message, own fix)
+    } else {
+        let edit = EngineEdit{
+            start: c.file.arena.expr(l).start,
+            end: c.file.arena.expr(r).end,
+            text: own fix,
+            ..
+        }
+        try c->engine_report_edit(op_start, "operand-type", own message, own edit)
+    }
 }
 
 pub fn (c: mut Engine)->engine_binary_scoped(
