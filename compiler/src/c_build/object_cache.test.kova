@@ -3,6 +3,7 @@ import std::fs
 import std::testing
 import std::time
 import kova_selfhost::c_table
+import kova_selfhost::core
 import kova_selfhost::store
 
 const OBJECT_STEM: String = "000102030405060708090a0b0c0d0e0f"
@@ -169,6 +170,93 @@ fn (record: ObjectRecord).cache_record_bytes() List<u8> {
 test "C object records recheck negative probes, relocation and include identity" (io: std::Io) {
     let root: String = try fs::mkdtemp(io)
     let status: !std::IoError = object_fixture(root, io)
+    try fs::remove_tree(root, io)
+    if status.error != null {
+        panic("${status.error}")
+    }
+}
+
+// Tests run undumpable: feed the publisher observations directly instead of
+// relying on permission to trace a child compiler.
+fn support_fixture(root: String, io: std::Io) !std::IoError {
+    let dir = try fs::Dir.open(root, io)
+    try dir.create_dir("build", io)
+    try dir.create_dir("cache", io)
+    let cache: fs::Dir = try dir.open_dir("cache", io)
+    try cache_write(dir, "support.c", "#include \"v.h\"\n", io)
+    try cache_write(dir, "v.h", "#define V 1\n", io)
+    try cache_write(dir, "cold.o", "object", io)
+    let source = SourceJob{ dir: root.clone(), path: "support.c", .. }
+    let primary: ?Primary = Primary.open(root, source)
+    if primary == null {
+        panic("missing primary")
+    }
+    let names = "v.hextra.hsupport.c"
+    try dir.hard_link("v.h", dir, "alias.h", io)
+    let traced = ObjectClosure{
+        names: names.bytes().clone(),
+        observations: List<c_table::Observation>.from([
+            observed(root, names, 0, 3),
+            observed(root, names, 3, 7),
+            observed(root, names, 10, 9),
+        ]),
+    }
+    let build = "${root}/build"
+    let env: [1]String = ["CPATH=one"]
+    try cache_write(dir, "driver", "first", io)
+    let flags = Flags{
+        cc: List<String>.from(["${root}/driver"]),
+        release: true,
+        sanitizer: core::Sanitizer.Address,
+        ..
+    }
+    let words: List<String> = source.words(flags.object_words(Flavor.Std))
+    let key: ?String = support_key(env, words, primary.digest, false, io)
+    if key == null {
+        panic("missing key")
+    }
+    testing::expect(support_key(["CPATH=two"], words, primary.digest, false, io) != key)
+    var changed: List<String> = words.clone()
+    changed[1] = "-O0"
+    testing::expect(support_key(env, changed, primary.digest, false, io) != key)
+    testing::expect(
+        support_key(["CLANG_CONFIG_FILE_USER_DIR=two"], words, primary.digest, false, io)
+        != support_key([], words, primary.digest, false, io),
+    )
+    try dir.remove_file("driver", io)
+    try cache_write(dir, "driver", "replacement", io)
+    testing::expect(support_key(env, words, primary.digest, false, io) != key)
+    let support = SupportInput{ primary: own primary, generated: false, record: key.clone() }
+    try support.publish(
+        cache,
+        root,
+        traced.clone(),
+        ["${root}/support.c", "${root}/alias.h"],
+        "${root}/cold.o",
+        io,
+    )
+    testing::expect(!cache_exists(cache, key, io))
+    try support.publish(
+        cache,
+        root,
+        own traced,
+        ["${root}/support.c", "${root}/v.h"],
+        "${root}/cold.o",
+        io,
+    )
+    let hit: ?CompiledObject = try lookup(cache, build, "${build}/warm.o", root, source, key, io)
+    testing::expect(hit != null && hit.cached && hit.inputs[1] == "${root}/v.h")
+    try cache_write(dir, "extra.h", "new winner", io)
+    testing::expect(try lookup(cache, build, "${build}/extra.o", root, source, key, io) == null)
+    try dir.remove_file("extra.h", io)
+    try dir.remove_file("v.h", io)
+    try cache_write(dir, "v.h", "#define V 2\n", io)
+    testing::expect(try lookup(cache, build, "${build}/stale.o", root, source, key, io) == null)
+}
+
+test "sanitized C support reuses only the same flags and header searches" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let status: !std::IoError = support_fixture(root, io)
     try fs::remove_tree(root, io)
     if status.error != null {
         panic("${status.error}")

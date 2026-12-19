@@ -2,10 +2,12 @@
 
 import std
 import std::fs
+import std::hex
 import std::path
 import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::package
+import kova_selfhost::store
 import kova_selfhost::target
 
 pub enum Flavor implements std::Equality {
@@ -138,11 +140,13 @@ pub enum BatchResult {
 pub struct Objects {
     pub dir: String,
     pub env: List<String>,
+    cache: ?fs::Dir = null,
+    missed: bool = false,
     next: usize = 0,
 }
 
 pub fn Objects.new(dir: own String, env: own List<String>) Objects {
-    return Objects{ dir: own dir, env: own env, .. }
+    return Objects{ dir: own dir, env: host::tool_env(env), .. }
 }
 
 pub fn (batch: mut Objects)->compile(
@@ -153,7 +157,12 @@ pub fn (batch: mut Objects)->compile(
     var objects = List<CompiledObject>.new()
     var first: ?BatchResult = null
     for i, source in sources {
-        let result: CompileResult = try batch->one(prefix, source, io)
+        let made: CompileResult!CompileError = batch->object_one(prefix, source, io)
+        if made.error != null {
+            batch->sweep_misses(io)
+            return made.error
+        }
+        let result: CompileResult = own made
         match result {
             CompileResult.Made => objects->push(own result.object)
             CompileResult.Rejected => {
@@ -163,6 +172,7 @@ pub fn (batch: mut Objects)->compile(
             }
         }
     }
+    batch->sweep_misses(io)
     if first != null {
         return first
     }
@@ -174,53 +184,260 @@ pub fn (batch: mut Objects)->one(
     source: SourceJob,
     io: std::Io,
 ) CompileResult!CompileError {
+    let made: CompileResult!CompileError = batch->object_one(prefix, source, io)
+    batch->sweep_misses(io)
+    if made.error != null {
+        return made.error
+    }
+    return made
+}
+
+// Only the compiler's own sanitizer support units use this cache. Call after
+// package C: a user command may have unobserved inputs or extra outputs.
+pub fn (batch: mut Objects)->begin_support(flags: Flags, io: std::Io) {
+    if (
+        flags.sanitizer == core::Sanitizer.None
+        || flags.cc.len() != 1
+        || flags.cross != null
+        || !host::include_trace_supported()
+        || !host::is_clang_driver(flags.cc[0])
+    ) {
+        return
+    }
+    let root: ?String = store::cache_path("obj", io)
+    if root == null || fs::mkdir(root, io).error != null {
+        return
+    }
+    let dir: fs::Dir!std::IoError = fs::Dir.open(root, io)
+    if dir.error == null {
+        batch.cache = own dir
+    }
+}
+
+fn (batch: mut Objects)->sweep_misses(io: std::Io) {
+    if batch.missed && batch.cache != null {
+        batch.missed = false
+        sweep_objects(
+            batch.cache,
+            store::cache_share(host::env_value(batch.env, "KOVA_CACHE_MIB") ?? ""),
+            io,
+        )
+    }
+}
+
+struct SupportInput {
+    primary: Primary,
+    generated: bool,
+    record: String,
+}
+
+fn (batch: Objects).support_input(
+    cwd: String,
+    source: SourceJob,
+    words: mut []String,
+    io: std::Io,
+) ?SupportInput {
+    if (
+        batch.cache == null
+        || source.shown != null
+        || !source.path.ends_with(".c")
+        || source.path.starts_with("@")
+        || source.path.starts_with("-")
+    ) {
+        return null
+    }
+    // Resolve once, before changing cwd. The key, compile and clock check
+    // must all use the same executable, even on a changing PATH.
+    let exe: ?String = host::find_program(batch.env, words[0], io)
+    if exe == null || !trusted_clang(batch.env, exe, io) {
+        return null
+    }
+    words[0] = own exe
+    let primary: ?Primary = Primary.open(cwd, source)
+    if primary == null {
+        return null
+    }
+    let record: ?String = support_key(batch.env, words, primary.digest, source.generated, io)
+    if record == null {
+        return null
+    }
+    return SupportInput{ primary: own primary, generated: source.generated, record: own record }
+}
+
+struct Primary {
+    path: String,
+    stamp: Stamp,
+    digest: store::Key,
+}
+
+fn (source: SourceJob).primary_path(cwd: String) String {
+    if source.shown != null {
+        return package::join(package::join(cwd, source.shown), source.path)
+    }
+    return package::join(cwd, source.path)
+}
+
+fn Primary.open(cwd: String, source: SourceJob) ?Primary {
+    let path: String = source.primary_path(cwd)
+    let stamp: Stamp!StatError = stat_path(path)
+    if stamp.error != null {
+        return null
+    }
+    let digest: store::Key!DigestError = file_digest(path, stamp)
+    if digest.error != null {
+        return null
+    }
+    return Primary{ path: own path, stamp: stamp, digest: digest }
+}
+
+fn (batch: mut Objects)->object_one(
+    prefix: []String,
+    source: SourceJob,
+    io: std::Io,
+) CompileResult!CompileError {
+    var words: List<String> = source.words(prefix)
     let prepared: String!std::IoError = source.working_dir(batch.dir, io)
     if prepared.error != null {
         return CompileError.File{ why: prepared.error }
     }
     let cwd: String = own prepared
-    let out = "${batch.dir}/.loose-${batch.next}.o"
+    var out = "${batch.dir}/.loose-${batch.next}.o"
     batch.next += 1
-    let deps = "${out}.d"
-    let words: List<String> = source.words(prefix)
-    var argv: List<String> = words.clone()
-    let exe: String = path::basename(words[0])
-    var env: List<String> = batch.env.clone()
-    // The same source and debug paths as a system C build, with only the
-    // compiler's cwd spelling virtualized. User-supplied path flags are not rewritten.
-    if host::include_trace_supported() {
-        let here: String
-        if exe == "cc" || exe == "gcc" || host::is_clang_driver(exe) {
-            here = host::TRACE_VIRTUAL_CWD
-        } else {
-            here = cwd.clone()
+    var input: ?SupportInput = batch.support_input(cwd, source, mut words, io)
+    if input != null && batch.cache != null {
+        let hit: ?CompiledObject!std::IoError = lookup(
+            batch.cache,
+            batch.dir,
+            out,
+            cwd,
+            source,
+            input.record,
+            io,
+        )
+        if hit.error == null && hit != null {
+            return CompileResult.Made{ object: own hit }
         }
-        if !here.contains("=") {
-            argv->push("-ffile-prefix-map=${here}=.")
-            env->push("PWD=${here}")
+        batch.missed = true
+        // Clang renames a temporary next to its output. Give it a fresh directory,
+        // never exempt the caller's TMPDIR or the directory containing the source.
+        let scratch = "${batch.dir}/.work-${object_token(io)}"
+        let build: fs::Dir!std::IoError = fs::Dir.open(batch.dir, io)
+        if build.error != null || build.create_dir(path::basename(scratch), io).error != null {
+            input = null
+        } else {
+            out = "${scratch}/${path::basename(out)}"
         }
     }
-    argv->push("-o")
-    argv->push(out.clone())
-    argv->push("-MD")
-    argv->push("-MF")
-    argv->push(deps.clone())
-    let options = host::RunOptions{ cwd: cwd.clone(), env: own env, .. }
-    let ran: host::RunResult!host::RunError = host::run_c_compile(argv, options, io)
+    let deps = "${out}.d"
+    let ran: CompileRun!host::RunError = batch.compile_c(words, cwd, out, deps, input != null, io)
     if ran.error != null {
         return CompileError.Tool{ why: ran.error }
     }
-    let result: host::RunResult = own ran
-    if result.term != host::Term.Exited{ code: 0 } {
-        var text = String.from(own result.stdout)
-        text->append(String.over(result.stderr))
-        return CompileResult.Rejected{ text: own text }
+    let run: CompileRun = own ran
+    if run.result.term != host::Term.Exited{ code: 0 } {
+        return rejected(own run.result)
     }
-    let inputs: List<String>!std::IoError = source.read_inputs(cwd, deps, out, io)
-    if inputs.error != null {
-        return CompileError.File{ why: inputs.error }
+    let read: List<String>!std::IoError = source.read_inputs(cwd, deps, out, io)
+    if read.error != null {
+        return CompileError.File{ why: read.error }
+    }
+    var inputs: List<String> = own read
+    if (
+        input != null
+        && batch.cache != null
+        && run.trace != null
+        && support_key(batch.env, words, input.primary.digest, source.generated, io) == input.record
+    ) {
+        let kept: !std::IoError = input.keep(batch.cache, cwd, run.trace, inputs, out, io)
+        if kept.error != null {}
+    }
+    for file in mut inputs {
+        file.* = source.input_path(cwd, file)
     }
     return CompileResult.Made{ object: CompiledObject{ path: own out, inputs: own inputs, .. } }
+}
+
+fn rejected(result: own host::RunResult) CompileResult {
+    var text = String.from(own result.stdout)
+    text->append(String.over(result.stderr))
+    return CompileResult.Rejected{ text: own text }
+}
+
+fn (batch: Objects).compile_c(
+    words: []String,
+    cwd: String,
+    out: String,
+    deps: String,
+    observe: bool,
+    io: std::Io,
+) CompileRun!host::RunError {
+    var argv = List<String>.new()
+    target::append_c_flags(mut argv, words)
+    var env: List<String> = batch.env.clone()
+    let here: String
+    if virtual_cwd_driver(words[0]) {
+        here = host::TRACE_VIRTUAL_CWD
+    } else {
+        here = cwd
+    }
+    let map_flag = "-ffile-prefix-map=${here}=."
+    if host::include_trace_supported() && !here.contains("=") {
+        argv->push(map_flag.clone())
+        env->push("PWD=${here}")
+    }
+    target::append_c_flags(mut argv, ["-o", out.clone(), "-MD", "-MF", deps.clone()])
+    if observe {
+        env->push("TMPDIR=${path::dirname(out)}")
+    }
+    let options = host::RunOptions{ cwd: cwd.clone(), env: own env, .. }
+    if !observe {
+        let result: host::RunResult = try host::run_c_compile(argv, options, io)
+        return CompileRun{ result: own result, trace: null }
+    }
+    let run: host::ObservedRun = try host::run_observed(argv, options, io)
+    if (
+        run.result.term == host::Term.Exited{ code: 0 }
+        && run.trace.count != 0
+        && clean_preprocess(words, map_flag, own options, io)
+    ) {
+        return CompileRun{ result: own run.result, trace: own run.trace }
+    }
+    return CompileRun{ result: own run.result, trace: null }
+}
+
+// Only publish when even token-pasted uses of the clock macros are absent.
+fn clean_preprocess(
+    words: []String,
+    map_flag: String,
+    options: own host::RunOptions,
+    io: std::Io,
+) bool {
+    let opened: ?host::MemoryFile!host::SystemError = host::MemoryFile.create("kova-clock-check")
+    if opened.error != null || opened == null {
+        return false
+    }
+    let input: host::MemoryFile = own opened
+    if input.write_at("#pragma GCC poison __DATE__ __TIME__ __TIMESTAMP__\n", 0).error != null {
+        return false
+    }
+    var probe: host::RunOptions = own options
+    probe.stdin = host::Stream.Fd{ fd: input.descriptor() }
+    var argv = List<String>.from([words[0].clone(), "-imacros", "/dev/stdin"])
+    target::append_c_flags(mut argv, words[1..<(words.len() - 2)])
+    target::append_c_flags(
+        mut argv,
+        [
+            map_flag.clone(),
+            "-E",
+            "-w",
+            "-Wno-error",
+            "-o",
+            "/dev/null",
+            words[words.len() - 1].clone(),
+        ],
+    )
+    let result: host::RunResult!host::RunError = host::run_c_compile(argv, probe, io)
+    return result.error == null && result.term == host::Term.Exited{ code: 0 }
 }
 
 fn (source: SourceJob).working_dir(scratch: String, io: std::Io) String!std::IoError {
@@ -259,13 +476,7 @@ fn (source: SourceJob).read_inputs(
     let input: fs::FileReader!std::IoError = fs::FileReader.open(deps, io)
     if input.error != null {
         if input.error == std::IoError.NotFound && source.path.ends_with(".s") {
-            let primary: String
-            if source.shown == null {
-                primary = source.path
-            } else {
-                primary = package::join(source.shown, source.path)
-            }
-            return List<String>.from([source.input_path(cwd, primary)])
+            return List<String>.from([source.primary_path(cwd)])
         }
         return input.error
     }
@@ -273,12 +484,12 @@ fn (source: SourceJob).read_inputs(
     let text: String = try file->read_all(usize.MAX, io)
     var names: List<String> = dep_names(text, out)
     for entry in mut names {
-        entry.* = source.input_path(cwd, entry)
+        entry.* = absolute_input(cwd, entry)
     }
     return names
 }
 
-fn (source: SourceJob).input_path(cwd: String, name: String) String {
+fn absolute_input(cwd: String, name: String) String {
     let absolute: String
     let virtual: []u8 = host::TRACE_VIRTUAL_CWD
     if is_within(virtual, name) {
@@ -288,6 +499,11 @@ fn (source: SourceJob).input_path(cwd: String, name: String) String {
     } else {
         absolute = package::join(cwd, name)
     }
+    return absolute
+}
+
+fn (source: SourceJob).input_path(cwd: String, name: String) String {
+    let absolute: String = absolute_input(cwd, name)
     // Replace the build-local link before resolving '..' in the dependency name.
     if source.shown != null {
         let link: String = package::join(cwd, source.shown)
@@ -343,4 +559,104 @@ fn dep_names(text: String, out: String) List<String> {
         names->push(own name)
     }
     return names
+}
+
+fn virtual_cwd_driver(program: String) bool {
+    let name: String = path::basename(program)
+    return name == "cc" || name == "gcc" || host::is_clang_driver(program)
+}
+
+fn trusted_clang(env: []String, program: String, io: std::Io) bool {
+    for key in [
+        "CCC_OVERRIDE_OPTIONS",
+        "DEPENDENCIES_OUTPUT",
+        "SUNPRO_DEPENDENCIES",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+    ] {
+        if host::env_value(env, key) != null {
+            return false
+        }
+    }
+    if !program.starts_with("/") || !host::is_clang_driver(program) || !host::executable(program) {
+        return false
+    }
+    let resolved: ?String!std::IoError = fs::realpath(program, io)
+    if resolved.error != null || resolved == null {
+        return false
+    }
+    let real: String = own resolved
+    let system = "/usr/bin/clang"
+    let installed: ?String!std::IoError = fs::realpath(system, io)
+    if installed.error != null || installed != real {
+        return false
+    }
+    let file: fs::FileReader!std::IoError = fs::FileReader.open(real, io)
+    if file.error != null {
+        return false
+    }
+    var magic = [4]u8.filled(0)
+    return file.read_exact_at(0, mut magic, io).error == null && magic == "\x7fELF".bytes()
+}
+
+// The primary is keyed by content; all other input paths are rechecked
+// against the observed reads and searches before an object can be pinned.
+fn support_key(
+    env: []String,
+    words: []String,
+    digest: store::Key,
+    generated: bool,
+    io: std::Io,
+) ?String {
+    let exe: String = words[0]
+    let real: ?String!std::IoError = fs::realpath(exe, io)
+    if real.error != null || real == null {
+        return null
+    }
+    let stamp: Stamp!StatError = stat_path(exe)
+    if stamp.error != null {
+        return null
+    }
+    var key = store::KeyBuilder.new(digest, "C support", "2")
+    key->add([u8(generated)])
+    key->add(real)
+    key->add(u64.to_little_endian(stamp.inode))
+    key->add(u64.to_little_endian(stamp.size))
+    for t in [stamp.mtime, stamp.ctime] {
+        key->add(u64.to_little_endian(t.low))
+        key->add(i32.to_little_endian(t.high))
+    }
+    // Include the effective environment, not just the known include paths:
+    // driver and loader switches vary across toolchain versions. PWD and TMPDIR
+    // are replaced for the compile; the other omissions control Kova and Git.
+    var settings = List<String>.new()
+    for entry in env {
+        if (
+            entry.starts_with("PWD=")
+            || entry.starts_with("TMPDIR=")
+            || entry.starts_with("KOVA_")
+            || entry.starts_with("GIT_")
+            || entry.starts_with("XDG_CACHE_HOME=")
+        ) {
+            continue
+        }
+        settings->push(entry.clone())
+    }
+    settings->sort()
+    key->add(u64.to_little_endian(u64(settings.len())))
+    for entry in settings {
+        key->add(entry)
+    }
+    for word in words {
+        key->add(word)
+    }
+    return "${hex::encode(key.finish())}.deps"
+}
+
+struct CompileRun {
+    result: host::RunResult,
+    trace: ?host::IncludeTrace,
 }

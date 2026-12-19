@@ -4,8 +4,10 @@ import std
 import std::ascii
 import std::fs
 import std::hex
+import std::path
 import std::random
 import kova_selfhost::c_table
+import kova_selfhost::host
 import kova_selfhost::store
 
 pub struct ObjectRecord {
@@ -144,4 +146,168 @@ pub fn object_token(io: std::Io) String {
 fn write_record_bytes(file: own fs::FileWriter, bytes: []u8, io: std::Io) !std::IoError {
     var out: fs::FileWriter = own file
     try out->write(bytes, io)
+}
+
+fn lookup(
+    dir: fs::Dir,
+    build: String,
+    out: String,
+    root: String,
+    source: SourceJob,
+    record: String,
+    io: std::Io,
+) ?CompiledObject!std::IoError {
+    hold try dir.open_lock(".", fs::LockMode.Shared, io) {
+        let loaded: ?ObjectRecord = load_object_record(dir, record, io)
+        if loaded == null {
+            return null
+        }
+        var m: ObjectRecord = own loaded
+        let check: ObjectCheck = m->check(root)
+        if check == ObjectCheck.Stale {
+            return null
+        }
+        let name = "${m.object_name()}.o"
+        var inputs = List<String>.new()
+        for r in m.read {
+            let expanded: ?List<u8> = expand(root, r.local, path_name(m.names(), r))
+            if expanded == null {
+                return null
+            }
+            inputs->push(source.input_path(root, String.over(expanded)))
+        }
+        let dest: fs::Dir = try fs::Dir.open(build, io)
+        if !pin_object(dir, name, dest, path::basename(out), io) {
+            return null
+        }
+        if check == ObjectCheck.Refreshed {
+            let bytes: List<u8> = encode_object_record(
+                m.object_name(),
+                root,
+                m.names(),
+                m.observations,
+                m.read,
+            )
+            if write_object_record(dir, record, bytes, io).error != null {}
+        }
+        let file: fs::FileReader!std::IoError = dir.open_reader(record, io)
+        if file.error == null && file.touch_atime(io).error != null {}
+        return CompiledObject{ path: out.clone(), inputs: own inputs, cached: true }
+    }
+}
+
+// A depfile omits negative lookups, but every listed input must be present in the trace.
+fn (input: SupportInput).keep(
+    dir: fs::Dir,
+    cwd: String,
+    trace: host::IncludeTrace,
+    read: []String,
+    out: String,
+    io: std::Io,
+) !std::IoError {
+    let generated: ?String
+    if input.generated {
+        generated = input.primary.path
+    } else {
+        generated = null
+    }
+    let traced: ?ObjectClosure = object_closure(
+        trace,
+        cwd,
+        generated,
+        [],
+        [path::dirname(out).clone()],
+    )
+    if traced == null {
+        return
+    }
+    try input.publish(dir, cwd, own traced, read, out, io)
+}
+
+fn (support: SupportInput).publish(
+    dir: fs::Dir,
+    cwd: String,
+    traced: own ObjectClosure,
+    read: []String,
+    out: String,
+    io: std::Io,
+) !std::IoError {
+    if !read.contains(support.primary.path) {
+        return
+    }
+    var closure: ObjectClosure = own traced
+    for obs in closure.observations {
+        if obs.source == null {
+            continue
+        }
+        for part in String.over(path_name(closure.names, obs.path)).split("/") {
+            if part.ends_with(".gch") || part.ends_with(".pch") {
+                return
+            }
+        }
+    }
+    var paths = List<c_table::FilePath>.new()
+    for p in read {
+        if support.generated && p == support.primary.path {
+            continue
+        }
+        // A hard link with the same stamp is not an observation of this
+        // spelling: either name can be replaced independently.
+        let relative: ?[]u8 = local_name(cwd, p)
+        var found = false
+        for obs in closure.observations {
+            if (
+                obs.source != null
+                && obs.source.kind == KIND_FILE
+                && obs.path.local == (relative != null)
+                && path_name(closure.names, obs.path) == (relative ?? p)
+            ) {
+                paths->push(obs.path)
+                found = true
+                break
+            }
+        }
+        if !found {
+            return
+        }
+    }
+    for obs in mut closure.observations {
+        if !obs.path.local || obs.source == null || obs.source.kind != KIND_FILE {
+            continue
+        }
+        let path: ?List<u8> = expand(cwd, true, path_name(closure.names, obs.path))
+        if path == null {
+            return
+        }
+        let digest: store::Key!DigestError = file_digest(path, Stamp.recorded(obs.source))
+        if digest.error != null {
+            return
+        }
+        obs.source.digest = digest
+    }
+    let now: Stamp!StatError = stat_path(support.primary.path)
+    if now.error != null || now != support.primary.stamp {
+        return
+    }
+    if !validate(cwd, closure.names, mut closure.observations, false) {
+        return
+    }
+    hold try dir.open_lock(".", fs::LockMode.Shared, io) {
+        let name: String = object_token(io)
+        let file = "${name}.o"
+        let input: fs::FileReader = try fs::FileReader.open(out, io)
+        try copy_new_object(input, dir, file, io)
+        let bytes: List<u8> = encode_object_record(
+            name,
+            cwd,
+            closure.names,
+            closure.observations,
+            paths,
+        )
+        let wrote: !std::IoError = write_object_record(dir, support.record, bytes, io)
+        if wrote.error != null {
+            if dir.remove_file(file, io).error != null {}
+            return wrote.error
+        }
+    }
 }
