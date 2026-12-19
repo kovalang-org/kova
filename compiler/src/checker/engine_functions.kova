@@ -1,3 +1,4 @@
+import std::math
 import kova_selfhost::host
 import kova_selfhost::diag
 import kova_selfhost::ast
@@ -1073,13 +1074,314 @@ pub fn (c: mut Engine)->engine_report_forward(
 
 // zig: functions.zig:anonFunction
 pub fn (c: mut Engine)->engine_anon_function(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: EngineTypesFuncOf,
-    _: String,
+    call: ast::ExprRef,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    f: EngineTypesFuncOf,
+    callee: String,
 ) ?checked::ExprId!BodyError {
-    return c->unported("zig:functions.zig:anonFunction")
+    if host::stack_low() {
+        let text: checked::Text = c.out->intern(callee)
+        let answer: EngineAnswer = try c->engine_fresh_stack(
+            EngineTurn.AnonFunction{ call: call, arg: arg, type: t, func: f, callee: text },
+        )
+        return answer.expr
+    }
+    let expr: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+    let a: ast::Anon
+    let kind: ast::ExprKind = c.file.arena.expr(expr).kind
+    match kind {
+        ast::ExprKind.Anon => a = kind.value
+        _ => panic("expected anonymous argument")
+    }
+    let at: u32 = c.file.arena.expr(arg).start
+    let start: u32 = c.file.arena.expr(expr).start
+    var end = usize(a.body.start)
+    for end > usize(start) {
+        match c.src.text[end - 1] {
+            ' ', '\t', '\r', '\n' => end -= 1
+            _ => break
+        }
+    }
+    let names: String = c.src.text[usize(start)..<end].clone()
+    var projected: Callee = c.engine_function_signature(names, f)
+    var params = List<checked::Type>.new()
+    for i, n in c.file.arena.anon_params.get(a.params) {
+        projected.types.params[i].name = n.name.text(c.src).clone()
+        projected.types.params[i].start = n.name.start
+        params->push(projected.types.params[i].type)
+    }
+    let scope: List<Scoped> = try c->engine_type_scope()
+    if c.engine_scope(null).signature != null {
+        for p in scope {
+            projected.type_params->push(p.type)
+        }
+    }
+    let sig = EngineSignature.ProjectedFunction{
+        projection: u32(c.rows.function_signatures.len()),
+        type: t,
+    }
+    c.rows.function_signatures->push(own projected)
+    let span = checked::Span{
+        start: start,
+        end: math::min(c.file.arena.expr(expr).end, u32(c.src.text.len())),
+    }
+    if c.input.receipt != null {
+        return c->unported("zig:body_receipt.zig:Lane.closureOrigin")
+    }
+    var key: checked::FactKey = c.input.fact_key
+    let ordinal = u32(c.rows.anons.len())
+    if c.ctx.export_facts {
+        key = c->engine_nested_key(key, ordinal)
+    }
+    let statement: EngineStatement = c->engine_anon_statement(a.body.stmts, sig, u32(f.count))
+    var frame: EngineAnonFrame = c->enter_anon(
+        statement,
+        key,
+        "${names} { … }",
+        own params,
+        f.ret,
+    )
+    let result: ?checked::Anon!BodyError = c->engine_anon_function_inner(
+        call,
+        arg,
+        at,
+        a,
+        f,
+        callee,
+        span,
+        mut frame,
+    )
+    // Capture reads run in the parent. A refusal can leave either checker active.
+    if c.ctx.statement.enclosing != statement.enclosing {
+        c->exchange_anon(mut frame)
+    }
+    c->leave_anon(mut frame)
+    if result.error != null {
+        return result.error
+    }
+    let anon: ?checked::Anon = result
+    if anon == null {
+        return null
+    }
+    c.rows.anons->push(anon)
+    if c.input.receipt != null {
+        return c->unported("zig:body_receipt.zig:Lane.observe")
+    }
+    c.rows.generic_uses->append(own frame.rows.generic_uses)
+    return c->engine_new(t, checked::ExprKind.Anon{ anon: ordinal })
+}
+
+fn (c: mut Engine)->engine_anon_function_inner(
+    call: ast::ExprRef,
+    arg: ast::ExprRef,
+    arg_at: u32,
+    a: ast::Anon,
+    f: EngineTypesFuncOf,
+    callee: String,
+    span: checked::Span,
+    frame: mut EngineAnonFrame,
+) ?checked::Anon!BodyError {
+    let outer: u32 = c.ctx.statement.first_param
+    for l in frame.rows.locals.rows {
+        var x: EngineLocal = l
+        x.local = c.out.next_local()
+        x.capture = true
+        x.param = ParamMode.Borrow
+        x.mutable = false
+        x.once = false
+        x.once_failed = false
+        x.flow = checked::Id<EngineFlow>.of(0)
+        x.reads = 0
+        x.writes = 0
+        x.indirect_writes = 0
+        x.moves = 0
+        x.parts = checked::Run<checked::Run<checked::Part>>{ .. }
+        x.binding = null
+        x.item = null
+        x.counter = null
+        x.outlives = null
+        x.read_error = null
+        x.var_start = null
+        x.holds = checked::Run<EnginePath>{ .. }
+        x.first_use = null
+        try c->engine_append_local(x)
+    }
+    c.ctx.block_start = usize(outer)
+    for i in 0..<f.count {
+        let n: ast::Name = c.file.arena.anon_params.get(a.params)[i].name
+        let shape: ?FuncShape = c.input.types.row(f.index).func
+        if shape == null {
+            panic("expected a function type")
+        }
+        let mode: ParamMode = shape.modes[i]
+        let pt: checked::Type = c.input.params[i]
+        try c->engine_declare_param(n, pt, mode)
+    }
+    var out = List<checked::Stmt>.new()
+    let body_errors: usize = c.diags.items.len()
+    try c->engine_statements(a.body.stmts, mut out)
+    try c->engine_require_c_mark()
+    if c.ctx.met_err {
+        frame.ctx.met_err = true
+    }
+    try c->engine_unfinished(0, a.body.end, EngineWriterExit.End)
+    try c->engine_body_end(EngineSignature.Current, a.body.stmts, a.body.end, mut out)
+    try c->engine_never_assigned()
+    try c->engine_outlives_fixes()
+    try c->engine_complete_never_null_fixes(body_errors)
+    try c->engine_warn_unused()
+    try c->engine_habits_digests_check(a.body.stmts, body_errors)
+    if c.input.receipt != null {
+        return c->unported("zig:body_receipt.zig:Lane.closureEdits")
+    }
+    frame.rows.calls->append(c.rows.calls[0..])
+    frame.rows.function_values->append(c.rows.function_values[0..])
+    frame.rows.types->append(c.rows.types[0..])
+    frame.rows.consts->append(c.rows.consts[0..])
+    frame.rows.formats->append(c.rows.formats[0..])
+    frame.rows.names->append(c.rows.names[0..])
+    c->exchange_anon(mut frame)
+    for i in 0..<usize(outer) {
+        let x: EngineLocal = frame.rows.locals.rows[i]
+        let l: EngineLocal = c.rows.locals.rows[i]
+        if x.reads == 0 || l.capture {
+            continue
+        }
+        let cap: ?EngineCapability = c.engine_types_capability(l.type)
+        if cap == null {
+            continue
+        }
+        var with = "fn("
+        for j in 0..<f.count {
+            let row: TypeRow = c.input.types.row(f.index)
+            let shape: ?FuncShape = row.func
+            if shape == null {
+                panic("expected a function type")
+            }
+            with->append("${shape.modes[j].engine_mode_word()}${c.engine_tn(row.args[j])}, ")
+        }
+        let type_name: String = cap.engine_capability_type_name()
+        with->append("${type_name})")
+        let ret: ?checked::Type = f.ret
+        if ret != null {
+            with->append(" ${c.engine_tn(ret)}")
+        }
+        let name: String = c.engine_local_name(l)
+        let message = "an anonymous function reads no capability, and `${name}` is ${diag::an(c.engine_tn(l.type))}: `${callee}` would reach what `${name}` reaches through a call that shows no `${name}`"
+        let fix = "have `${callee}` take `${name}: ${type_name}` and hand it to the function as a parameter, `${with}`; or write the loop in place, where `${name}` is read as anywhere"
+        c->engine_report(x.first_use ?? arg_at, "anonymous-capability", own message, own fix)
+        return null
+    }
+    var captures = List<checked::AnonCapture>.new()
+    let invalid_body: bool = c.engine_erred_since(body_errors)
+    let empty = checked::Run<checked::Text>{ .. }
+    for i in 0..<outer {
+        let x: EngineLocal = frame.rows.locals.rows[usize(i)]
+        if x.reads == 0 && x.writes == 0 && x.moves == 0 {
+            continue
+        }
+        var l: EngineLocal = c.rows.locals.rows[usize(i)]
+        l.reads += 1
+        c.rows.locals->put(i, l)
+        if x.indirect_writes != 0 {
+            try c->engine_note_indirect_write(i)
+        }
+        if c.engine_types_func_of(l.type) != null {
+            var updated: EngineLocal = c.rows.locals.rows[usize(i)]
+            updated.moves += x.moves
+            c.rows.locals->put(i, updated)
+        }
+        let errors: usize = c.diags.items.len()
+        let at: u32 = x.first_use ?? arg_at
+        let described: bool
+        if x.moves != 0 || x.writes != 0 || invalid_body {
+            try c->engine_use_part(i, at, empty, false)
+            described = false
+        } else {
+            let read: EngineCaptureRead
+            if (
+                c.rows.flows[usize(l.flow.index)].parts.count != 0
+                && !l.mutable
+                && x.reads == 1
+                && frame.rows.anons.len() == 0
+                && c.rows.loops.rows.len() == 0
+                && c.engine_simple_capture_call(call, arg)
+            ) {
+                read = EngineCaptureRead.EditCall{ call: call }
+            } else {
+                read = EngineCaptureRead.Words
+            }
+            described = try c->engine_use_capture(i, at, read)
+        }
+        let first: usize
+        if described {
+            first = c.diags.items.len()
+        } else {
+            first = errors
+        }
+        if !c.ctx.dead {
+            let p = EnginePath{ local: i, text: c.out.local_row(l.local).name, .. }
+            try c->engine_borrow_met(p, at, null)
+            try c->engine_held_read(i, at, empty)
+            if c.rows.loops.rows.len() > 0 {
+                c.rows.change_log->push(EngineSpawnChange{ path: p, at: at, .. })
+            }
+        }
+        for k in first..<c.diags.items.len() {
+            var d: diag::Diagnostic = c.replacement_diagnostic(false, k)
+            d.message->append(
+                "; the anonymous function reads it where the function is made, on line ${c.engine_line_of(arg_at)}",
+            )
+            c->patch_diagnostic(false, k, own d)
+        }
+        let value: checked::ExprId = c->engine_new(l.type, checked::ExprKind.Local{ local: i })
+        captures->push(checked::AnonCapture{ local: i, value: value })
+    }
+    c->exchange_anon(mut frame)
+    let locals: checked::Run<checked::Local> = try c->engine_checked_locals()
+    let stmts: checked::Run<checked::Stmt> = c.out->add_stmts(out)
+    let formats: checked::Run<checked::Type> = c.out->add_types(c.rows.formats)
+    let anons: checked::Run<checked::Anon> = c.out->reserve_anons(u32(c.rows.anons.len()))
+    for i, child in c.rows.anons {
+        c.out->set_anon(anons.start + u32(i), child)
+    }
+    let body: checked::BodyId = c.out->add_body(
+        checked::Body{
+            locals: locals,
+            stmts: stmts,
+            end: c.engine_loc(a.body.end),
+            formats: formats,
+            anons: anons,
+            calls_c: c.ctx.c_call != null,
+            foreign_call: c.ctx.foreign_call,
+            ..
+        },
+    )
+    if c.ctx.export_facts && !c.engine_erred_since(body_errors) && !c.ctx.met_err {
+        if c.input.facts_census != null {
+            let key: checked::FactKey = c.input.fact_key
+            try c->engine_census_expect(key)
+        }
+        try c->engine_seal(body, u32(f.count))
+        if c.input.facts_census != null {
+            try c->engine_census_body(body, false)
+        }
+    }
+    if c.input.receipt != null {
+        try c->engine_admit_closure()
+    }
+    return checked::Anon{
+        body: body,
+        span: span,
+        first_param: outer,
+        params: u32(f.count),
+        ret: f.ret,
+        captures: c.out->add_anon_captures(captures),
+        file: c.file_name,
+        in_std: c.src.in_std,
+        own_lines: c.src.own_lines,
+    }
 }
 
 // zig: functions.zig:simpleCaptureCall
