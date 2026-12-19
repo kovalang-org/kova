@@ -505,15 +505,35 @@ fn (c: mut Engine)->engine_value_matches(t: checked::Type, id: c_table::TypeId) 
     }
 }
 
+// zig: exports.zig:handleOf
+fn (c: mut Engine)->engine_handle_of(t: checked::Type) ?u32!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let r: TypeRow = try c->engine_info_at(i)
+    if (
+        c.engine_source_in_std(r.src)
+        || r.generic != null
+        || r.param
+        || r.iface != null
+        || r.exported
+        || r.c_record != null
+    ) {
+        return null
+    }
+    return i
+}
+
 // zig: exports.zig:optionalHandle
-fn (c: Engine).engine_optional_handle(t: checked::Type) ?u32 {
+fn (c: mut Engine)->engine_optional_handle(t: checked::Type) ?u32!BodyError {
     if t.is_optional() {
         if t.depth() != 1 {
             return null
         }
-        return c.input.types.export_handle(t.item())
+        return try c->engine_handle_of(t.item())
     }
-    return c.input.types.export_handle(t)
+    return try c->engine_handle_of(t)
 }
 
 // zig: c_callbacks.zig:paramMismatch
@@ -551,13 +571,16 @@ fn (c: mut Engine)->engine_param_mismatch(
     if c.engine_non_abi_integer_pointee(EngineCallbackType.Native{ id: id }, c.engine_model()) {
         return "C passes `${c_type}` to ${shown}: the callback entry can convert an integer of another C rank only by value, not through a pointer"
     }
-    let handle: ?u32 = c.engine_optional_handle(t)
+    let handle: ?u32 = try c->engine_optional_handle(t)
     if handle != null {
         var ours = false
         if to != null {
-            let inner: c_table::Ctype = h.table.type_at(to)
+            let header: ForeignHeader = ForeignHeader.bound(c.input.c)
+            let inner: c_table::Ctype = header.table.type_at(to)
             match inner {
-                c_table::Ctype.Record => ours = engine_marked_type(h.text(inner.name)) == handle
+                c_table::Ctype.Record => {
+                    ours = engine_marked_type(header.text(inner.name)) == handle
+                }
                 _ => {}
             }
         }
@@ -917,7 +940,7 @@ fn (c: mut Engine)->engine_c_signature(sig: EngineSignature) String!BodyError {
                     try c->engine_c_text(
                         p.type,
                         address,
-                        c.engine_optional_handle(p.type) != null && !address,
+                        try c->engine_optional_handle(p.type) != null && !address,
                     ),
                 )
             }
@@ -977,7 +1000,7 @@ fn (c: mut Engine)->engine_c_text_inner(
     borrowed: bool,
     read_only: bool,
 ) String!BodyError {
-    let handle: ?u32 = c.engine_optional_handle(value)
+    let handle: ?u32 = try c->engine_optional_handle(value)
     if handle != null {
         let name: String = last_name((try c->engine_info_at(handle)).name)
         if read_only {
@@ -1073,9 +1096,12 @@ fn (c: mut Engine)->engine_mode_fixed(sig: EngineSignature, ft: EngineFnTypeKey)
         } else {
             k += 1
         }
+        if try c->engine_optional_handle(fixed.params[i].type) == null {
+            continue
+        }
         let h: ForeignHeader = ForeignHeader.bound(c.input.c)
         let types: []c_table::TypeId = h.table.parameters(h.table.signature(key.signature).params)
-        if c.engine_optional_handle(fixed.params[i].type) == null || at >= types.len() {
+        if at >= types.len() {
             continue
         }
         let ct: c_table::Ctype = h.table.type_at(types[at])
