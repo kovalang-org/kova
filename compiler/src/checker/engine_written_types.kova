@@ -1,6 +1,7 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 
 // zig: written_types.zig:declaredName
 pub fn (c: mut Engine)->engine_declared_name(_: diag::Source, _: String) String!BodyError {
@@ -34,13 +35,508 @@ pub fn (c: mut Engine)->engine_bare_builtins(_: String) String!BodyError {
 
 // zig: written_types.zig:moduleType
 pub fn (c: mut Engine)->engine_module_type(
-    _: diag::DiagnosticList,
-    _: FileScope,
-    _: ast::Name,
-    _: EngineNameDiagnostics,
-    _: Names,
+    at: u32,
+    name: String,
+    diagnostics: EngineNameDiagnostics,
 ) ?checked::Type!BodyError {
-    return c->unported("zig:written_types.zig:moduleType")
+    let report_missing: bool = diagnostics == EngineNameDiagnostics.All
+    var bound: ?u8 = engine_std_iface_of(name)
+    if bound == null {
+        let i: ?u32 = try c->engine_type_index(name)
+        if i != null && c.engine_source_in_std(c.input.types.row(i).src) {
+            bound = engine_std_iface_of(c.input.types.row(i).name)
+        }
+    }
+    if bound != null && bound != FORMAT_TAG && bound != THREAD_TAG {
+        let hint: String = c.engine_import_it(ROOT_MODULE)
+        let label: String = engine_std_iface_name(bound)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "constraint-type",
+            "`${label}` is a constraint, not a type: it grants ${engine_std_iface_grants(bound)} to a type parameter, not to an interface value",
+            "write the concrete type if it is known; if two parameters must share a type, put the bound on their shared type parameter, as in `fn f<T: ${label}>(_: T, _: T)`${hint}",
+        )
+        return checked::ERR
+    }
+    let k: ?usize = name.index_of("::")
+    if k == null {
+        if !try c->engine_is_builtin_name(name) {
+            return null
+        }
+        let builtin: ?u32 = try c.input.type_names.engine_slot(
+            c.input.types.installed(),
+            "std::${name}",
+        )
+        let i: ?u32 = try c->engine_type_index(name)
+        if i != null {
+            if i == builtin {
+                return null
+            }
+            return checked::ERR
+        }
+        if name == "String" {
+            return checked::STRING
+        }
+        return null
+    }
+    let head: String = name[..<k]
+    let bad: ?RejectedImport = c.input.scope.rejected_import(head)
+    if bad != null && bad.handles_uses {
+        return checked::ERR
+    }
+    if engine_numeric_of(name) != null {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "numeric-type",
+            "`${name}` is a numeric constraint, not a type: it constrains a type parameter, as an interface value would have no arithmetic",
+            "declare a type parameter constrained by it, as `<T: ${name}>` after the name of the function or the struct, and write `T` here",
+        )
+        return checked::ERR
+    }
+    let lanes: ?u8 = engine_lanes_of(name)
+    if lanes != null && lanes != 0 {
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "std-constraint",
+            "`${name}` is `std`'s own constraint, for the functions of `std::simd`, not a type",
+            "write one vector type, as `f32x8`",
+        )
+        return checked::ERR
+    }
+    let bare: ?String = try c->engine_std_builtin(name)
+    if bare != null {
+        c->engine_builtin_path(at, bare)
+        if bare == "String" {
+            return checked::STRING
+        }
+        if (try c.input.type_names.engine_slot(c.input.types.installed(), "std::${bare}")) != null {
+            return null
+        }
+        return checked::ERR
+    }
+    if head != "std" {
+        let written: String = name[..<(name.index_of("<") ?? name.len())]
+        let j: ?usize = written.last_index_of("::")
+        if j == null {
+            panic("qualified type without a module")
+        }
+        let m: ?u32 = c.engine_file_scope_lookup(head)
+        let imported: bool = m != null && c.engine_imported(m)
+        var dotted: bool = false
+        var added: bool = false
+        if !imported {
+            let repair: ?ast::Qualified = c.input.scope.dotted_repair(at)
+            dotted = repair != null
+            if repair != null && repair.repair == ast::Repair.AddImport {
+                added = true
+                if m == null || repair.module != c.input.modules.path(m) {
+                    return checked::ERR
+                }
+            }
+        }
+        if m == null {
+            if diagnostics == EngineNameDiagnostics.Speculative {
+                return checked::ERR
+            }
+            if written == "pseudorandom::Generator" {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "unknown-type",
+                    "there is no type `pseudorandom::Generator`",
+                    "write `random::PredictableGenerator` (`import std::random`) and construct it with `random::PredictableGenerator.new(seed)`",
+                )
+                return checked::ERR
+            }
+            if !c.src.in_std && written == "crc32fast::Hasher" {
+                return c->unported("zig:habits/checksum.zig:hasherTypeHabit")
+            }
+            let fix: ?TypeFix = try c->engine_find_type(TypeSite.MissingModule, name)
+            if fix != null {
+                let words: String = fix.engine_type_fix_words(c.engine_imported(ROOT_MODULE))
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "unknown-type",
+                    "there is no type `${name}`: there is no module `${head}`",
+                    own words,
+                )
+                return checked::ERR
+            }
+            if try c->engine_stream_habit(at, written, written[..<j], written[(j + 2)..], true) {
+                return checked::ERR
+            }
+            if parser::is_one_of(
+                head,
+                ["rustls", "native_tls", "openssl", "ssl", "tokio_rustls", "tokio_native_tls"],
+            ) {
+                let kind: ?EngineTlsHabit = engine_tls_habit_of_type(written[(j + 2)..])
+                if kind != null {
+                    report(
+                        mut c.diags,
+                        c.src,
+                        at,
+                        "unknown-type",
+                        kind.engine_tls_habit_message(name),
+                        kind.engine_tls_habit_fix(),
+                    )
+                    return checked::ERR
+                }
+            }
+            let near: ?String = c.engine_near_module(head)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "unknown-type",
+                "there is no type `${name}`: there is no module `${head}`",
+                own near,
+            )
+            return checked::ERR
+        }
+        let slot_id: ?u32 = try c->engine_type_index(name)
+        if slot_id == null && diagnostics == EngineNameDiagnostics.Speculative {
+            return checked::ERR
+        }
+        if (
+            slot_id == null
+            || !try c->engine_sees_type(c.src.clone(), checked::Type.of_named(slot_id))
+        ) {
+            if imported {
+                dotted = c.input.scope.dotted_repair(at) != null
+            }
+            if dotted {
+                return checked::ERR
+            }
+        }
+        let path: String = c.input.modules.path(m).clone()
+        if try c->engine_is_random_module(path) && slot_id == null {
+            try c->engine_random_name(at, "unknown-type", m, written[(k + 2)..])
+            return checked::ERR
+        }
+        if !c.src.in_std && c.input.modules.std_only(m) {
+            let only: ?StdOnly = std_only_of(path)
+            if only == null {
+                panic("missing standard module")
+            }
+            if report_missing {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "not-built",
+                    "`${name}` is a type of `${only.path}`, which only `std` imports so far: it holds ${only.holds}",
+                    only.instead.clone(),
+                )
+            }
+            return checked::ERR
+        }
+        if !imported && report_missing && !added {
+            c.input.scope.missing_import(
+                c.src,
+                at,
+                "`${head}` is not imported in this file",
+                m,
+                c.input.modules,
+                c.input.packages,
+                mut c.diags,
+            )
+        }
+        if slot_id != null {
+            return null
+        }
+        let last: String = name[(k + 2)..]
+        if c.input.modules.engine_erred_in(m, last) {
+            return checked::ERR
+        }
+        if (
+            path == "std::fs"
+            && try c->engine_stream_habit(at, written, written[..<j], written[(j + 2)..], true)
+        ) {
+            return checked::ERR
+        }
+        let to: ?String = engine_type_replacement(path, last)
+        if to != null {
+            c->engine_report_name(
+                at,
+                name,
+                "unknown-type",
+                "`std::flags` has no type `${last}`",
+                "${head}::${to}",
+            )
+            return checked::ERR
+        }
+        if path == "std::fs" && engine_is_draft_habit(last) {
+            c->engine_report_name(
+                at,
+                name,
+                "unknown-type",
+                "there is no `${name}`: a file replaced whole, which a reader sees old or new and never a part of, after a crash too, is written through an `fs::Draft`",
+                "${head}::Draft",
+            )
+            return checked::ERR
+        }
+        if path == "std::fs" && last == "OpenOptions" {
+            let fix: String = try c.engine_open_options_fix()
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "unknown-type",
+                "there is no options builder: the file's type says what it does, and `IfExists` or `IfMissing` says what happens at the open",
+                own fix,
+            )
+            return checked::ERR
+        }
+        if path == "std::fs" && last == "File" {
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "unknown-type",
+                "there is no `fs::File`: the file's type says how it is read or written",
+                "write `fs::FileReader` to read, `fs::FileWriter` to write, or `fs::RandomAccessFile` to do both at offsets",
+            )
+            return checked::ERR
+        }
+        if path == "std::fs" && last == "Error" {
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "unknown-type",
+                "there is no `fs::Error`: every function on a file fails with `std::IoError`, as all I/O does",
+                "write `std::IoError`",
+            )
+            return checked::ERR
+        }
+        if path == "std::crypto" {
+            let r: ?EngineTypeReplacement = engine_renamed_type(last)
+            if r != null {
+                c->engine_report_name(
+                    at,
+                    name,
+                    "unknown-type",
+                    "there is no `${name}`: ${r.why}",
+                    "${head}::${r.name}",
+                )
+                return checked::ERR
+            }
+        }
+        if path == "std::x509" {
+            let r: ?EngineTypeReplacement = engine_moved_type(last)
+            if r != null {
+                let message = "there is no `${name}`: ${r.why}"
+                let slot: ?u32 = c.input.modules.engine_modules_find("std::crypto")
+                if slot == null {
+                    panic("missing crypto module")
+                }
+                let crypto: FixModule = try c.engine_fix_module(slot)
+                if crypto.import_line == null {
+                    c->engine_report_name(
+                        at,
+                        name,
+                        "unknown-type",
+                        own message,
+                        "${crypto.name}::${r.name}",
+                    )
+                } else {
+                    report(
+                        mut c.diags,
+                        c.src,
+                        at,
+                        "unknown-type",
+                        own message,
+                        "write `${crypto.name}::${r.name}`${crypto.engine_hint()}",
+                    )
+                }
+                return checked::ERR
+            }
+        }
+        if path == "std::net" {
+            if last.ends_with("Error") {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "unknown-type",
+                    "there is no `${name}`: every function of the network fails with `std::IoError`, as files do, so a function that reads a file and answers a client names one error type",
+                    "write `std::IoError`",
+                )
+                return checked::ERR
+            }
+            let kind: ?EngineNetHabit = engine_net_habit_of_type(last)
+            if kind != null {
+                if kind == EngineNetHabit.Listen {
+                    report(
+                        mut c.diags,
+                        c.src,
+                        at,
+                        "unknown-type",
+                        "there is no `${name}`: a socket that listens is a `net::Listener`",
+                        "write `net::Listener`, opened with `net::Listener.open(address, io)`",
+                    )
+                } else {
+                    report(
+                        mut c.diags,
+                        c.src,
+                        at,
+                        "unknown-type",
+                        "there is no `${name}`: a TCP connection is a `net::Connection`, a `std::Reader` and a `std::Writer`",
+                        "write `net::Connection`, opened with `net::Connection.open(address, io)`, or accepted with `listener->accept(io)`",
+                    )
+                }
+                return checked::ERR
+            }
+        }
+        if path == "std::tls" {
+            let kind: ?EngineTlsHabit = engine_tls_habit_of_type(last)
+            if kind != null {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "unknown-type",
+                    kind.engine_tls_habit_message(name),
+                    kind.engine_tls_habit_fix(),
+                )
+                return checked::ERR
+            }
+        }
+        if path == "std::http" {
+            let handler = "declare the handler `fn name(req: http::Request, app: App, io: std::Io) http::Response!std::IoError`, and return its answer, as `return http::Response.text(200, text)`"
+            if parser::is_one_of(last, ["ResponseWriter", "Writer", "ResponseWriterImpl"]) {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "unknown-type",
+                    "there is no `${name}`: a handler returns its answer, an `http::Response`, which `std` sends, so every exit shows its outcome",
+                    own handler,
+                )
+                return checked::ERR
+            }
+            if parser::is_one_of(last, ["Handler", "HandlerFunc", "Handle"]) {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "unknown-type",
+                    "there is no `${name}`: a handler is a declared function of the type `fn(own http::Request, A, std::Io) http::Response!std::IoError`, added to an `http::Routes<A>`",
+                    own handler,
+                )
+                return checked::ERR
+            }
+            if parser::is_one_of(last, ["Error", "HttpError", "ClientError", "RequestError"]) {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "unknown-type",
+                    "there is no `${name}`: every failure of `std::http`, the client's and a body's read included, is a `std::IoError`, so a status is data, never an error",
+                    "write `std::IoError`, whose kinds for the client are `BadUrl`, `BadHeader`, `BadBody`, `BadResponse`, `TooLarge` and `RedirectFailed`, and over `https://` TLS's, as `TlsFailed` and `CertificateUntrusted`; test `response.status` for a status",
+                )
+                return checked::ERR
+            }
+            if parser::is_one_of(last, ["ServeMux", "Mux", "Router", "Server", "App"]) {
+                report(
+                    mut c.diags,
+                    c.src,
+                    at,
+                    "unknown-type",
+                    "there is no `${name}`: a server is a table of routes, an `http::Routes<A>`, which `http::serve` runs",
+                    "write `http::Routes<App>`, made with `http::Routes<App>.new()`, where `App` is the type of the value every handler is given",
+                )
+                return checked::ERR
+            }
+        }
+        if path == "std::time" && parser::is_one_of(last, ["Duration", "Instant", "Timestamp"]) {
+            c->engine_report_name(
+                at,
+                name,
+                "unknown-type",
+                "there is no `${name}`: spans and points of time are types of `std`, which `std::time`'s functions take and give",
+                "std::${last}",
+            )
+            return checked::ERR
+        }
+        if path == "std::time" && parser::is_one_of(last, ["Time", "SystemTime"]) {
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "unknown-type",
+                "there is no `${name}`: a moment on the calendar is a `std::Timestamp`, which `time::now(io)` gives",
+                "write `std::Timestamp`, or `?std::Timestamp` for a time that may be missing, null for none, where Go's zero `time.Time{}` stood for it",
+            )
+            return checked::ERR
+        }
+        if engine_is_test_io_habit(path, last) {
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "unknown-type",
+                "`std::testing` has no type `${last}`",
+                "take `sim: testing::World` for a simulated test; pass `sim.io()` to functions that take `std::Io`",
+            )
+            return checked::ERR
+        }
+        var near = Nearest{ name: last.clone(), .. }
+        try c->engine_near_module_types(mut near, m)
+        report(
+            mut c.diags,
+            c.src,
+            at,
+            "unknown-type",
+            "`${path}` has no type `${last}`",
+            near.fix(),
+        )
+        return checked::ERR
+    }
+    if !c.engine_imported(ROOT_MODULE) && report_missing {
+        c.input.scope.missing_import(
+            c.src,
+            at,
+            "`std` is not imported in this file",
+            ROOT_MODULE,
+            c.input.modules,
+            c.input.packages,
+            mut c.diags,
+        )
+    }
+    if !c.src.in_std && name == "std::NarrowedIo" {
+        c->engine_report_name(
+            at,
+            name,
+            "unknown-type",
+            "a narrowed capability has the same type as its source",
+            "std::Io",
+        )
+        return checked::ERR
+    }
+    if (try c.input.type_names.engine_slot(c.input.types.installed(), name)) != null {
+        return null
+    }
+    if diagnostics == EngineNameDiagnostics.Speculative {
+        return checked::ERR
+    }
+    let fix: ?TypeFix = try c->engine_find_type(TypeSite.StdRoot, name)
+    if fix != null {
+        c->engine_report_type_habit(at, name, fix, true)
+        return checked::ERR
+    }
+    let near: ?String = try c->engine_near_std_type_fix(name)
+    report(mut c.diags, c.src, at, "unknown-type", "there is no type `${name}`", own near)
+    return checked::ERR
 }
 
 // zig: written_types.zig:reportName
