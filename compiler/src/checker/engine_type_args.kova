@@ -251,10 +251,10 @@ pub fn (c: mut Engine)->engine_seed_value(
         let s: Callee = decl.callee
         let want: ?checked::Type = c.ctx.type_hint
         if want != null {
-            let f: ?EngineTypesFuncOf = c.engine_types_func_of(want)
+            let f: ?EngineTypesFuncOf = try c->engine_types_func_of(want)
             if f != null && f.count == s.types.params.len() {
                 for i, p in s.types.params {
-                    c.input.types.engine_unify(
+                    try c->engine_unify(
                         s.type_params,
                         mut guess,
                         p.type,
@@ -263,7 +263,7 @@ pub fn (c: mut Engine)->engine_seed_value(
                 }
                 let ret: ?checked::Type = s.types.ret
                 if ret != null && f.ret != null {
-                    c.input.types.engine_unify(s.type_params, mut guess, ret, f.ret)
+                    try c->engine_unify(s.type_params, mut guess, ret, f.ret)
                 }
             }
         }
@@ -498,7 +498,7 @@ pub fn (c: mut Engine)->engine_missing(
         let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
         let at: checked::Type = try c->engine_arg_alone_type(a)
         if k + skip < s.types.params.len() {
-            c.input.types.engine_unify(s.type_params, mut guess, s.types.params[k + skip].type, at)
+            try c->engine_unify(s.type_params, mut guess, s.types.params[k + skip].type, at)
         }
         last = at
     }
@@ -531,7 +531,7 @@ pub fn (c: mut Engine)->engine_missing(
         } else {
             actual = want
         }
-        c.input.types.engine_unify(s.type_params, mut guess, gives, actual)
+        try c->engine_unify(s.type_params, mut guess, gives, actual)
         if !guess[decl.owner_type_params..].contains(null) {
             var gave = false
             for j, b in before {
@@ -580,9 +580,10 @@ pub fn (c: mut Engine)->engine_reader_slot(
     if i == null {
         panic("a type parameter has no declaration")
     }
-    let count: usize = c.input.types.row(i).constraints.len()
+    let count: usize = (try c->engine_table_type_at(i)).constraints.len()
     for j in 0..<count {
         let iface: u32 = c.input.types.row(i).constraints[j]
+        try c->engine_table_type_at(iface)
         let slot: ?EngineRequiredSlot = try c->engine_required_slot(iface, name)
         if slot != null {
             return slot
@@ -606,7 +607,7 @@ pub fn (c: mut Engine)->engine_reader_given(
         return false
     }
     let reader: ast::ExprRef = c.file.arena.operands.get(args)[args.len() - 1]
-    let f: ?EngineTypesFuncOf = c.engine_types_func_of(reader_type)
+    let f: ?EngineTypesFuncOf = try c->engine_types_func_of(reader_type)
     if f == null {
         return false
     }
@@ -615,7 +616,8 @@ pub fn (c: mut Engine)->engine_reader_given(
         return false
     }
     let required: String = r.name
-    let iface_name: String = c.engine_named_type_info(c.input.types.row(r.iface))
+    let iface_row: TypeRow = try c->engine_table_type_at(r.iface)
+    let iface_name: String = c.engine_named_type_info(iface_row)
     var rest: String = ""
     for k in 0..<(args.len() - 1) {
         if k > 0 {
@@ -746,7 +748,8 @@ pub fn (c: mut Engine)->engine_reader_written(
     }
     if (
         params.count > 0
-        && c.engine_types_func_of(decl.callee.types.params[usize(params.end() - 1)].type) != null
+        && try c->engine_types_func_of(decl.callee.types.params[usize(params.end() - 1)].type)
+            != null
     ) {
         return false
     }
@@ -829,7 +832,7 @@ pub fn (c: mut Engine)->engine_reader_beside(
                 let at: checked::Type = try c->engine_arg_alone_type(a)
                 actual->push(at)
                 if at != checked::ERR {
-                    c.input.types.engine_unify(s.type_params, mut guess, formals[k].type, at)
+                    try c->engine_unify(s.type_params, mut guess, formals[k].type, at)
                 }
                 if k > 0 {
                     rest->append(", ")
@@ -842,7 +845,8 @@ pub fn (c: mut Engine)->engine_reader_beside(
             let end: u32 = c.file.arena.expr(e).end
             let name_end: u32 = try c.engine_name_end(e)
             let callee: String = c.src.text[usize(start)..<usize(name_end)].clone()
-            let iface_name: String = c.engine_named_type_info(c.input.types.row(r.iface))
+            let iface_row: TypeRow = try c->engine_table_type_at(r.iface)
+            let iface_name: String = c.engine_named_type_info(iface_row)
             let of: String
             if holder.type == tp {
                 of = "of `${holder.name}`'s type"
@@ -1028,7 +1032,7 @@ pub fn (c: mut Engine)->engine_anon_gives(
     generic: checked::Type,
     arg: ast::ExprRef,
 ) !BodyError {
-    let f: ?EngineTypesFuncOf = c.engine_types_func_of(generic)
+    let f: ?EngineTypesFuncOf = try c->engine_types_func_of(generic)
     if f == null {
         return
     }
@@ -1046,6 +1050,7 @@ pub fn (c: mut Engine)->engine_anon_gives(
     )
     let options = EngineResolveOptions{ name_diagnostics: EngineNameDiagnostics.Speculative, .. }
     // Read the return annotation last, after all the parameters that have a counterpart.
+    let variables = List<checked::Type>.from(c.out.type_run(params))
     var failure: ?BodyError = null
     for k in 0..<(a.params.len() + 1) {
         let name: ast::Name
@@ -1070,7 +1075,11 @@ pub fn (c: mut Engine)->engine_anon_gives(
             break
         }
         if t != checked::ERR {
-            c.input.types.engine_unify(c.out.type_run(params), mut inferred, want, t)
+            let result: !BodyError = c->engine_unify(variables, mut inferred, want, t)
+            if result.error != null {
+                failure = result.error
+                break
+            }
         }
     }
     c.diags.items->keep_first(errors)

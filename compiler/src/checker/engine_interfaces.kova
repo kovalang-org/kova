@@ -84,11 +84,11 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
     }
     let p: ?u32 = blocker.named_index()
     let iface: String = engine_std_iface_name(tag)
-    if p != null && c.input.types.row(p).param {
-        let param: TypeRow = c.input.types.row(p)
+    if p != null && (try c->engine_info_at(p)).param {
+        let param: TypeRow = try c->engine_info_at(p)
         let name: String = param.name.clone()
-        let numeric: u8 = param.numeric
-        if tag == HASH_TAG && numeric != 0 {
+        if tag == HASH_TAG && (try c->engine_info_at(p)).numeric != 0 {
+            let numeric: u8 = (try c->engine_info_at(p)).numeric
             return engine_hash_fix(numeric, name)
         }
         if tag != CLONE_TAG {
@@ -98,7 +98,7 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
         if lack == null {
             panic("clone fix without a blocker")
         }
-        let bound_name: String = c.engine_target_name(lack.bound)
+        let bound_name: String = try c->engine_target_name(lack.bound)
         return "write `${name}: ${bound_name}` where `${name}` is declared"
     }
     match tag {
@@ -125,10 +125,14 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
 }
 
 // zig: interfaces.zig:targetName
-fn (c: Engine).engine_target_name(target: Target) String {
+fn (c: mut Engine)->engine_target_name(target: Target) String!BodyError {
     match target {
         Target.Std => return engine_std_iface_name(target.tag)
-        Target.Iface => return c.spelled_in(c.input.types.row(target.index), c.input.source_ref)
+        Target.Iface => {
+            try c->engine_info_at(target.index)
+            let info: TypeRow = try c->engine_info_at(target.index)
+            return c.spelled_in(info, c.input.source_ref)
+        }
     }
 }
 
@@ -175,13 +179,13 @@ pub fn (c: mut Engine)->engine_lack_text(t: checked::Type, tag: u8) ?String!Body
         CLONE_TAG => none = "`clone`"
         _ => none = "hash"
     }
-    let a: ?EngineTypesArrayOf = c.engine_array_of(t)
+    let a: ?EngineTypesArrayOf = try c->engine_array_of(t)
     if a != null {
         return "its items are `${c.engine_type_name_in(a.item, c.input.source_ref)}`s, which have no ${none}"
     }
     let unmet: ?EngineUnmet = try c->engine_why_lacks(t, tag)
     if unmet != null {
-        return c.engine_condition_why(unmet)
+        return try c->engine_condition_why(unmet)
     }
     if tag == CLONE_TAG {
         let u: ?checked::Type = try c->engine_types_uncloned(t)
@@ -201,11 +205,11 @@ fn (c: mut Engine)->engine_uncloned_why(u: checked::Type) ?String!BodyError {
     if i == null {
         return null
     }
-    let info: TypeRow = c.input.types.row(i)
+    let info: TypeRow = try c->engine_info_at(i)
     if info.param || info.iface != null {
         return null
     }
-    if c.engine_mutex_of(u) != null {
+    if try c->engine_mutex_of(u) != null {
         return "a copy of a lock is never wanted"
     }
     let site: ?FieldSite = try c->engine_handle_pointer(i)
@@ -215,7 +219,7 @@ fn (c: mut Engine)->engine_uncloned_why(u: checked::Type) ?String!BodyError {
     }
     let owner: ?EngineForeignOwner = try c->engine_c_owner(i)
     if owner != null {
-        return c.engine_c_owner_why(i, owner)
+        return try c->engine_c_owner_why(i, owner)
     }
     if c.input.types.row(i).drops {
         return "it implements `std::Cleanup` and writes no `clone`: a resource has no meaningful copy"
@@ -224,8 +228,8 @@ fn (c: mut Engine)->engine_uncloned_why(u: checked::Type) ?String!BodyError {
 }
 
 // zig: interfaces.zig:cOwnerWhy
-pub fn (c: Engine).engine_c_owner_why(i: u32, owner: EngineForeignOwner) String {
-    let info: TypeRow = c.input.types.row(i)
+pub fn (c: mut Engine)->engine_c_owner_why(i: u32, owner: EngineForeignOwner) String!BodyError {
+    let info: TypeRow = try c->engine_info_at(i)
     let name: String = c.engine_named_in(info, c.input.source_ref)
     match owner {
         EngineForeignOwner.Field => {
@@ -243,18 +247,16 @@ pub fn (c: Engine).engine_c_owner_why(i: u32, owner: EngineForeignOwner) String 
             }
             let k: usize = usize(owner.index)
             let arg: String = c.engine_type_name_in(info.args[k], c.input.source_ref)
-            let param: String = c.engine_type_name_in(
-                c.input.types.row(g).args[k],
-                c.input.source_ref,
-            )
+            let formal: checked::Type = (try c->engine_info_at(g)).args[k]
+            let param: String = c.engine_type_name_in(formal, c.input.source_ref)
             return "`${name}` is given a C struct, `${arg}`, for `${param}`, so it has one owner on every target: a C type may hold a pointer on one target and not on the next"
         }
     }
 }
 
 // zig: interfaces.zig:conditionWhy
-pub fn (c: Engine).engine_condition_why(u: EngineUnmet) String {
-    let d: TypeRow = c.input.types.row(u.decl)
+pub fn (c: mut Engine)->engine_condition_why(u: EngineUnmet) String!BodyError {
+    try c->engine_info_at(u.decl)
     let on: Target = u.cond.on
     let has: String
     match on {
@@ -268,7 +270,9 @@ pub fn (c: Engine).engine_condition_why(u: EngineUnmet) String {
             }
         }
         Target.Iface => {
-            has = "implements `${c.spelled_in(c.input.types.row(on.index), c.input.source_ref)}`"
+            try c->engine_info_at(on.index)
+            let info: TypeRow = try c->engine_info_at(on.index)
+            has = "implements `${c.spelled_in(info, c.input.source_ref)}`"
         }
     }
     let bound: Target = u.cond.bound
@@ -284,18 +288,20 @@ pub fn (c: Engine).engine_condition_why(u: EngineUnmet) String {
             }
         }
         Target.Iface => {
-            lacks = "doesn't implement `${c.spelled_in(c.input.types.row(bound.index), c.input.source_ref)}`"
+            try c->engine_info_at(bound.index)
+            let info: TypeRow = try c->engine_info_at(bound.index)
+            lacks = "doesn't implement `${c.spelled_in(info, c.input.source_ref)}`"
         }
     }
-    let i: ?u32 = d.args[usize(u.cond.parameter)].named_index()
+    let i: ?u32 = c.input.types.row(u.decl).args[usize(u.cond.parameter)].named_index()
     if i == null {
         panic("expected named parameter")
     }
-    let p: String = c.input.types.row(i).name
+    let p: String = (try c->engine_info_at(i)).name.clone()
     let arg: String = c.engine_type_name_in(u.arg, c.input.source_ref)
     let k: ?u32 = u.arg.named_index()
     let subject: String
-    if k != null && c.input.types.row(k).param {
+    if k != null && (try c->engine_info_at(k)).param {
         subject = "the type parameter `${arg}`"
     } else {
         subject = "${diag::an(arg)}"
@@ -306,6 +312,7 @@ pub fn (c: Engine).engine_condition_why(u: EngineUnmet) String {
     } else {
         holds = ""
     }
+    let d: TypeRow = c.input.types.row(u.decl)
     let said: String = d.said_text(c.input.types, on)
     return "`${c.spelled_in(d, c.input.source_ref)}` ${has} if `${said}`, and its `${p}` is ${subject}, which ${lacks}${holds}"
 }
@@ -320,33 +327,36 @@ pub fn (c: mut Engine)->engine_equality_fix(t: checked::Type) String!BodyError {
     if i == null {
         return "`==` works on the numbers, `bool`, `String`, and each struct or enum that names `std::Equality`: pass one of those"
     }
-    if c.input.types->demand(i) == null {
-        return BodyError.PrefixDamage
-    }
-    let info: TypeRow = c.input.types.row(i)
+    let info: TypeRow = try c->engine_info_at(i)
     let name: String = c.engine_named_in(info, c.input.source_ref)
-    if info.func != null {
+    if (try c->engine_info_at(i)).func != null {
         return "`${name}` is a function type, which has no `==`: to tell functions apart, hold an enum with a variant for each, and `match` on it"
     }
-    if info.c_record != null {
-        if info.fields.len() > 0 {
-            let field: String = info.fields[0].name
+    if (try c->engine_info_at(i)).c_record != null {
+        if (try c->engine_info_at(i)).fields.len() > 0 {
+            try c->engine_info_at(i)
+            let field: String = (try c->engine_info_at(i)).fields[0].name
             return "a C struct has no `==`, its padding being whatever C left there: compare the fields that decide, as `a.${field} == b.${field}`"
         }
         return "a C struct has no `==`, its padding being whatever C left there: compare what decides"
     }
-    let d: u32 = info.engine_types_decl(i)
-    if info.iface != null {
+    let d: u32 = (try c->engine_info_at(i)).engine_types_decl(i)
+    if (try c->engine_info_at(i)).iface != null {
         return "`${name}` is an interface, whose value has only its functions: compare what one of them gives"
     }
-    let decl: TypeRow = c.input.types.row(d)
-    let variants: ?List<Variant> = decl.variants
-    if decl.src.in_std() && decl.engine_types_is_enum() && variants != null {
-        return "`${name}` has no `==`: tell its variants apart with `match`, an arm for each, as `match x { ${name}.${variants[0].name.text} => … }`"
+    if (
+        (try c->engine_info_at(d)).src.in_std() && (try c->engine_info_at(d)).engine_types_is_enum()
+    ) {
+        let variants: ?List<Variant> = (try c->engine_info_at(d)).variants
+        if variants != null {
+            return "`${name}` has no `==`: tell its variants apart with `match`, an arm for each, as `match x { ${name}.${variants[0].name.text} => … }`"
+        }
     }
-    if !c.engine_editable_source(decl.src) {
+    let src: SourceRef = (try c->engine_info_at(d)).src
+    if !c.engine_editable_source(src) {
         return "`${name}` has no `==`: compare what its functions give"
     }
+    let variants: ?List<Variant> = (try c->engine_info_at(d)).variants
     var fields = true
     if variants != null {
         fields = false
@@ -358,24 +368,21 @@ pub fn (c: mut Engine)->engine_equality_fix(t: checked::Type) String!BodyError {
         }
     }
     let how: String
-    if !decl.engine_types_is_enum() {
+    if !(try c->engine_info_at(d)).engine_types_is_enum() {
         how = "the fields"
     } else if fields {
         how = "the variants and their fields"
     } else {
         how = "the variants"
     }
+    try c->engine_info_at(d)
+    let decl: TypeRow = try c->engine_info_at(d)
     let line: String = c.input.types.implements_line(d, "std::Equality")
     return "add `std::Equality` to `${c.spelled_in(decl, c.input.source_ref)}`'s line: `${line}`; the compiler then writes its `==`, which compares ${how}"
 }
 
 // zig: interfaces.zig:hashFix
 pub fn (c: mut Engine)->engine_interfaces_hash_fix(t: checked::Type) String!BodyError {
-    c.input.types->demand_type(t)
-    if c.input.types.prefix_status().error != null {
-        return BodyError.PrefixDamage
-    }
-    let types: TypeStore = c.input.types
     let pass: String = "`std::Hash` is implemented by the integers, `bool`, `String`, each struct or enum that names it, and arrays of these"
     if t.is_float() {
         return "${pass}; not by a float, which isn't equal to itself when it is NaN: pass one of those, as an integer that counts what the float measures"
@@ -390,41 +397,54 @@ pub fn (c: mut Engine)->engine_interfaces_hash_fix(t: checked::Type) String!Body
     if i == null {
         return "${pass}: pass one of those"
     }
-    let info: TypeRow = types.row(i)
-    if info.c_record != null {
-        if info.fields.len() > 0 {
-            return "a C struct has no hash, its padding being whatever C left there: key on the fields that decide, as `${info.fields[0].name}`, or on a struct of the package's that holds them"
+    if (try c->engine_info_at(i)).c_record != null {
+        if (try c->engine_info_at(i)).fields.len() > 0 {
+            return "a C struct has no hash, its padding being whatever C left there: key on the fields that decide, as `${(try c->engine_info_at(i)).fields[0].name}`, or on a struct of the package's that holds them"
         }
         return "a C struct has no hash, its padding being whatever C left there: key on what decides"
     }
-    let d: u32 = info.decl(i)
-    let decl: TypeRow = types.row(d)
-    if decl.src.in_std() && decl.name == "List" && info.generic != i {
-        let item: checked::Type = info.args[0]
+    let d: u32 = (try c->engine_info_at(i)).decl(i)
+    if (
+        (try c->engine_info_at(d)).src.in_std()
+        && (try c->engine_info_at(d)).name == "List"
+        && (try c->engine_info_at(i)).generic != i
+    ) {
+        let item: checked::Type = (try c->engine_info_at(i)).args[0]
         var fix: String = "a `List` has no hash: hold the items in an array, `[N]${c.engine_type_name_in(item, c.input.source_ref)}`, when every value has the same count, N"
         if item == checked::TYPE_U8 {
             fix->append("; or in a `String` when they are text")
         }
         return fix
     }
-    if !decl.editable(c.input.units) || info.iface != null || info.func != null {
+    if (
+        !(try c->engine_info_at(d)).editable(c.input.units)
+        || (try c->engine_info_at(i)).iface != null
+        || (try c->engine_info_at(i)).func != null
+    ) {
         return "${pass}: pass one of those"
     }
-    let name: String = c.spelled_in(decl, c.input.source_ref)
-    if decl.own_eq {
-        let line: String = types.implements_line(d, "std::Hash")
-        return "give `${name}` a hash: `${line}`, and, since it writes its own `==`, `${decl.std_fn_header(types, HASH_TAG)} { … }`, ${decl.hash_how()}"
+    if (try c->engine_info_at(d)).own_eq {
+        try c->engine_info_at(d)
+        let decl: TypeRow = try c->engine_info_at(d)
+        let name: String = c.spelled_in(decl, c.input.source_ref)
+        let line: String = c.input.types.implements_line(d, "std::Hash")
+        return "give `${name}` a hash: `${line}`, and, since it writes its own `==`, `${decl.std_fn_header(c.input.types, HASH_TAG)} { … }`, ${decl.hash_how()}"
     }
     let add: String
     let what: String
-    if (decl.std_ifaces & EQUALITY_IFACE) != 0 {
+    if ((try c->engine_info_at(d)).std_ifaces & EQUALITY_IFACE) != 0 {
         add = "std::Hash"
         what = "hash"
     } else {
         add = "std::Equality, std::Hash"
         what = "==` and `hash"
     }
-    return "add `${add}` to `${name}`'s line: `${types.implements_line(d, add)}`; the compiler then writes its `${what}` from the fields"
+    try c->engine_info_at(d)
+    let decl: TypeRow = try c->engine_info_at(d)
+    let name: String = c.spelled_in(decl, c.input.source_ref)
+    let line: String = c.input.types.implements_line(d, add)
+    try c->engine_info_at(d)
+    return "add `${add}` to `${name}`'s line: `${line}`; the compiler then writes its `${what}` from the fields"
 }
 
 // zig: interfaces.zig:lineSaid
@@ -443,7 +463,7 @@ fn (c: mut Engine)->engine_line_said(line: EngineBuiltinLine, on: Target) String
             if i == null || c.input.types->demand(i) == null {
                 return BodyError.PrefixDamage
             }
-            text->append("${c.input.types.row(i).name}:")
+            text->append("${(try c->engine_info_at(i)).name}:")
         } else {
             text->append(" &")
         }
@@ -457,7 +477,7 @@ fn (c: mut Engine)->engine_line_said(line: EngineBuiltinLine, on: Target) String
             }
             Target.Std => {}
         }
-        text->append(" ${c.engine_target_name(bound)}")
+        text->append(" ${try c->engine_target_name(bound)}")
     }
     return text
 }
@@ -484,6 +504,9 @@ fn (c: mut Engine)->engine_unmet_fix_in(
                 }
             }
         }
+        if u.line == null {
+            try c->engine_info_at(u.decl)
+        }
         if u.nested {
             let inner: String = c.engine_type_name_in(u.arg, c.input.source_ref)
             let states: String
@@ -495,7 +518,7 @@ fn (c: mut Engine)->engine_unmet_fix_in(
             return "`?${inner}` is an optional of an optional, which has no form on the wire: a null is one null there, so the inner optional's null would read back as the outer's; ${states}"
         }
         let target: Target = u.cond.bound
-        let bound: String = c.engine_target_name(target)
+        let bound: String = try c->engine_target_name(target)
         let arg: String = c.engine_type_name_in(u.arg, c.input.source_ref)
         let fix: String
         match target {
@@ -504,7 +527,7 @@ fn (c: mut Engine)->engine_unmet_fix_in(
             Target.Iface => fix = try c->engine_unmet_fix_in(u.arg, target.index, indexes)
             Target.Std => fix = try c->engine_std_unmet_fix_only(u.arg, target.tag) ?? ""
         }
-        let on: String = c.engine_target_name(u.cond.on)
+        let on: String = try c->engine_target_name(u.cond.on)
         let who: String
         let said: String
         if u.line != null {
@@ -512,67 +535,90 @@ fn (c: mut Engine)->engine_unmet_fix_in(
             who = line.name.clone()
             said = try c->engine_line_said(line, u.cond.on)
         } else {
-            let d: TypeRow = c.input.types.row(u.decl)
+            let d: TypeRow = try c->engine_info_at(u.decl)
             who = c.spelled_in(d, c.input.source_ref)
             said = d.said_text(c.input.types, u.cond.on)
         }
         return "`${who}` implements `${on}` if `${said}`, and `${arg}` doesn't implement `${bound}`: ${fix}"
     }
-    let iface: TypeRow = c.input.types.row(i)
-    let standard: bool = c.engine_source_in_std(iface.src)
-    if t.named_index() == null && standard && iface.name == "serde::MapKey" {
-        return "a map's keys are text on the wire, and `String` is the one built-in `${c.spelled_in(iface, c.input.source_ref)}`: make its keys `String`s, written from each key with `\${k}` and read back with its type's `parse`"
-    }
-    if t == checked::TYPE_U8 && standard && iface.name.starts_with("serde::") {
-        let where: String
-        let l: ?EngineLineOf = indexes.line_of(checked::TYPE_U8)
-        if l != null {
-            let line: EngineBuiltinLine = indexes.lines[usize(l.line)]
-            let origin: SourceRef = line.src
-            match origin {
-                SourceRef.Std => {
-                    let p: ?Prefix = c.input.types.installed()
-                    if p == null {
-                        return BodyError.PrefixDamage
-                    }
-                    let file: BoundFile!RowError = p.scope(usize(origin.index))
-                    if file.error != null {
-                        return BodyError.PrefixDamage
-                    }
-                    var src: diag::Source = diag::Source.init("", "")
-                    src.line_starts = own file.line_starts
-                    where = " (${p.std_files().at(usize(origin.index)).name}:${src.line_col(line.at).line})"
-                }
-                SourceRef.File => {
-                    let src: diag::Source = c.input.units[usize(origin.index)].src
-                    where = " (${src.name}:${src.line_col(line.at).line})"
-                }
-                SourceRef.Object => return BodyError.PrefixDamage
-            }
-        } else {
-            where = ""
+    if t.named_index() == null {
+        let map_source: SourceRef = (try c->engine_info_at(i)).src
+        if (
+            c.engine_source_in_std(map_source) && (try c->engine_info_at(i)).name == "serde::MapKey"
+        ) {
+            try c->engine_info_at(i)
+            let iface: TypeRow = try c->engine_info_at(i)
+            return "a map's keys are text on the wire, and `String` is the one built-in `${c.spelled_in(iface, c.input.source_ref)}`: make its keys `String`s, written from each key with `\${k}` and read back with its type's `parse`"
         }
-        return "`u8` is bytes${where}: it implements no `${c.spelled_in(iface, c.input.source_ref)}`, so that a struct's `List<u8>` field is written as bytes, not as numbers; hold `u16`s for numbers, or the bytes in a field of a struct of your own"
     }
+    if t == checked::TYPE_U8 {
+        let byte_source: SourceRef = (try c->engine_info_at(i)).src
+        if (
+            c.engine_source_in_std(byte_source)
+            && (try c->engine_info_at(i)).name.starts_with("serde::")
+        ) {
+            let where: String
+            let l: ?EngineLineOf = indexes.line_of(checked::TYPE_U8)
+            if l != null {
+                let line: EngineBuiltinLine = indexes.lines[usize(l.line)]
+                let origin: SourceRef = line.src
+                match origin {
+                    SourceRef.Std => {
+                        let p: ?Prefix = c.input.types.installed()
+                        if p == null {
+                            return BodyError.PrefixDamage
+                        }
+                        let file: BoundFile!RowError = p.scope(usize(origin.index))
+                        if file.error != null {
+                            return BodyError.PrefixDamage
+                        }
+                        var src: diag::Source = diag::Source.init("", "")
+                        src.line_starts = own file.line_starts
+                        where = " (${p.std_files().at(usize(origin.index)).name}:${src.line_col(line.at).line})"
+                    }
+                    SourceRef.File => {
+                        let src: diag::Source = c.input.units[usize(origin.index)].src
+                        where = " (${src.name}:${src.line_col(line.at).line})"
+                    }
+                    SourceRef.Object => return BodyError.PrefixDamage
+                }
+            } else {
+                where = ""
+            }
+            try c->engine_info_at(i)
+            let iface: TypeRow = try c->engine_info_at(i)
+            return "`u8` is bytes${where}: it implements no `${c.spelled_in(iface, c.input.source_ref)}`, so that a struct's `List<u8>` field is written as bytes, not as numbers; hold `u16`s for numbers, or the bytes in a field of a struct of your own"
+        }
+    }
+    try c->engine_info_at(i)
+    let iface: TypeRow = try c->engine_info_at(i)
     let name: String = c.spelled_in(iface, c.input.source_ref)
-    if standard {
+    let cap_source: SourceRef = (try c->engine_info_at(i)).src
+    if c.engine_source_in_std(cap_source) {
         let cap: ?EngineCapability = engine_capability_named(name)
         if cap != null {
             return cap.engine_pass_fix()
         }
     }
-    let errors: bool = standard && iface.name == "std::Error"
+    let error_info: TypeRow = try c->engine_info_at(i)
+    let errors: bool = c.engine_source_in_std(error_info.src) && error_info.name == "std::Error"
     let k: ?u32 = t.named_index()
     if k != null {
-        let info: TypeRow = c.input.types.row(k)
+        let info: TypeRow = try c->engine_info_at(k)
         if info.param {
             return "constrain `${info.name}` by it, as in `${info.name}: ${name}` where `${info.name}` is declared"
         }
         if info.iface == null {
             let decl_id: u32 = info.engine_types_decl(k)
-            let d: TypeRow = c.input.types.row(decl_id)
+            let d: TypeRow = try c->engine_info_at(decl_id)
             if c.engine_source_in_std(d.src) {
-                if standard && iface.name == "std::Writer" && d.name == "http::ClientStream" {
+                let stream: bool = d.name == "http::ClientStream"
+                let writer_source: SourceRef = (try c->engine_info_at(i)).src
+                if (
+                    c.engine_source_in_std(writer_source)
+                    && (try c->engine_info_at(i)).name == "std::Writer"
+                    && stream
+                ) {
                     return "write directly to the client stream and check each result for `http::Upload.Refused`, then use `finish` to get the response; a `Writer` would hide the refusal"
                 }
                 let held: String = c.engine_type_name_in(t, c.input.source_ref)
@@ -582,34 +628,45 @@ fn (c: mut Engine)->engine_unmet_fix_in(
                 return "hold it in a struct of your own that implements `${name}`, as in `struct Held implements ${name} { inner: ${held} }`, and give it `${name}`'s functions"
             }
             let source: SourceRef = d.src
+            try c->engine_info_at(i)
+            let declared: TypeRow = try c->engine_info_at(i)
             let there: String
             match source {
                 SourceRef.File => {
-                    there = iface.spelled_in(c.input.units[usize(source.index)].src, c.input.units)
+                    there = declared.spelled_in(
+                        c.input.units[usize(source.index)].src,
+                        c.input.units,
+                    )
                 }
                 _ => return BodyError.PrefixDamage
             }
             let line: String = c.input.types.implements_line(decl_id, there)
-            let who: String = c.spelled_in(d, c.input.source_ref)
+            let who: String = c.spelled_in(c.input.types.row(decl_id), c.input.source_ref)
             if errors {
                 return "declare `${who}` an error type, `${line}`"
             }
+            let wire_source: SourceRef = (try c->engine_info_at(i)).src
             if (
-                standard && (iface.name == "serde::Serialize" || iface.name == "serde::Deserialize")
+                c.engine_source_in_std(wire_source)
+                && (
+                    (try c->engine_info_at(i)).name == "serde::Serialize"
+                    || (try c->engine_info_at(i)).name == "serde::Deserialize"
+                )
             ) {
                 let verb: String
-                if iface.name == "serde::Serialize" {
+                if (try c->engine_info_at(i)).name == "serde::Serialize" {
                     verb = "serialize"
                 } else {
                     verb = "deserialize"
                 }
+                let row: TypeRow = c.input.types.row(decl_id)
                 let marks: String
-                if d.marks_whole {
+                if row.marks_whole {
                     marks = "its marks"
                 } else {
                     marks = "them"
                 }
-                return "add `${name}` to what `${who}` implements, `${line}`${d.wire_marks_of()}: the compiler writes its `${verb}` from ${marks}"
+                return "add `${name}` to what `${who}` implements, `${line}`${row.wire_marks_of()}: the compiler writes its `${verb}` from ${marks}"
             }
             return "add `${name}` to what `${who}` implements, `${line}`, and give it `${name}`'s functions"
         }

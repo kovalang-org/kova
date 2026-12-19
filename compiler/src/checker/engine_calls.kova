@@ -11,12 +11,12 @@ import kova_selfhost::std_assets
 import kova_selfhost::package
 
 // zig: calls.zig:unify
-fn (types: TypeStore).engine_unify(
+fn (c: mut Engine)->engine_unify(
     params: []checked::Type,
     bound: mut []?checked::Type,
     written: checked::Type,
     actual: checked::Type,
-) {
+) !BodyError {
     if written == checked::ERR || actual == checked::ERR {
         return
     }
@@ -25,8 +25,8 @@ fn (types: TypeStore).engine_unify(
         if !pb.is_union() || !actual.is_union() || written.depth() != actual.depth() {
             return
         }
-        types.engine_unify(params, mut bound, pb.union_value(), actual.base().union_value())
-        types.engine_unify(params, mut bound, pb.union_error(), actual.base().union_error())
+        try c->engine_unify(params, mut bound, pb.union_value(), actual.base().union_value())
+        try c->engine_unify(params, mut bound, pb.union_error(), actual.base().union_error())
         return
     }
     for k, p in params {
@@ -49,14 +49,18 @@ fn (types: TypeStore).engine_unify(
         if actual.is_optional() {
             arg = actual.item()
         }
-        types.engine_unify(params, mut bound, written.item(), arg)
+        try c->engine_unify(params, mut bound, written.item(), arg)
         return
     }
-    let p: ?TypeRow = types.at(pb)
-    let a: ?TypeRow = types.at(actual)
-    if p == null || a == null {
+    let pi: ?u32 = pb.named_index()
+    let ai: ?u32 = actual.named_index()
+    if pi == null || ai == null {
         return
     }
+    try c->engine_table_type_at(pi)
+    try c->engine_table_type_at(ai)
+    let p: TypeRow = c.input.types.row(pi)
+    let a: TypeRow = c.input.types.row(ai)
     let f: ?FuncShape = p.func
     let g: ?FuncShape = a.func
     let funcs: bool = f != null && g != null && p.args.len() == a.args.len() && f.ret == g.ret
@@ -66,8 +70,11 @@ fn (types: TypeStore).engine_unify(
     if p.pointer && a.args[0] == checked::VOID {
         return
     }
-    for i, arg in p.args {
-        types.engine_unify(params, mut bound, arg, a.args[i])
+    let count: usize = p.args.len()
+    for i in 0..<count {
+        let arg: checked::Type = c.input.types.row(pi).args[i]
+        let given: checked::Type = c.input.types.row(ai).args[i]
+        try c->engine_unify(params, mut bound, arg, given)
     }
 }
 
@@ -114,7 +121,10 @@ fn (types: mut TypeStore)->engine_applied(
 }
 
 // zig: calls.zig:asSlice
-fn (c: mut Engine)->engine_as_slice(v: checked::ExprId, expected: checked::Type) checked::ExprId {
+fn (c: mut Engine)->engine_as_slice(
+    v: checked::ExprId,
+    expected: checked::Type,
+) checked::ExprId!BodyError {
     var want: checked::Type = expected
     if want.is_optional() {
         want = want.item()
@@ -123,10 +133,10 @@ fn (c: mut Engine)->engine_as_slice(v: checked::ExprId, expected: checked::Type)
     if t == checked::STRING {
         return c->engine_calls_string_bytes(v, want)
     }
-    if t == checked::ERR || !c.engine_types_is_slice(want) || c.engine_types_is_slice(t) {
+    if t == checked::ERR || !try c->engine_types_is_slice(want) || try c->engine_types_is_slice(t) {
         return v
     }
-    let array: ?EngineTypesArrayOf = c.engine_array_of(t)
+    let array: ?EngineTypesArrayOf = try c->engine_array_of(t)
     if array != null {
         let slice: checked::Type = c.input.types->slice(array.item)
         if !c.input.types.is_open(want) && slice != want {
@@ -134,7 +144,7 @@ fn (c: mut Engine)->engine_as_slice(v: checked::ExprId, expected: checked::Type)
         }
         return c->engine_new(slice, checked::ExprKind.ArraySlice{ operand: v })
     }
-    let list: ?EngineTypesListOf = c.engine_types_list_of(t)
+    let list: ?EngineTypesListOf = try c->engine_types_list_of(t)
     if list == null {
         return v
     }
@@ -279,11 +289,11 @@ pub fn (c: mut Engine)->engine_call_through(e: ast::ExprRef) ?checked::Call!Body
             let v: checked::ExprId = read
             let t: checked::Type = c.out.expr(v).type
             let foreign: bool = (try c->engine_c_function(t)) != null
-            try c->engine_on_local(e, foreign || c.engine_types_func_of(t) != null)
+            try c->engine_on_local(e, foreign || try c->engine_types_func_of(t) != null)
             if foreign {
                 return try c->engine_called(e, at, name, t, call.args)
             }
-            let f: ?EngineTypesFuncOf = c.engine_types_func_of(t)
+            let f: ?EngineTypesFuncOf = try c->engine_types_func_of(t)
             if f == null {
                 for j in 0..<call.args.len() {
                     let a: ast::ExprRef = c.file.arena.operands.get(call.args)[j]
@@ -294,7 +304,7 @@ pub fn (c: mut Engine)->engine_call_through(e: ast::ExprRef) ?checked::Call!Body
                 }
                 let tn: String = c.engine_tn(t)
                 let shown: diag::Article = diag::an(tn)
-                if t.is_optional() && c.engine_types_func_of(t.item()) != null {
+                if t.is_optional() && try c->engine_types_func_of(t.item()) != null {
                     c->engine_report(
                         at,
                         "optional-call",
@@ -381,7 +391,7 @@ pub fn (c: mut Engine)->engine_bound_by(
     var inferred = List<?checked::Type>.from(
         c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
     )
-    c.input.types.engine_unify(decl.params, mut inferred, written, on)
+    try c->engine_unify(decl.params, mut inferred, written, on)
     for k, t in inferred {
         if t != null {
             c.rows.bounds->put(bound.start + u32(k), t)
@@ -412,7 +422,8 @@ pub fn (c: mut Engine)->engine_callee_name(e: ast::ExprRef, call: checked::Call)
 pub fn (c: mut Engine)->engine_call_ret(call: checked::Call) ?checked::Type!BodyError {
     let v: ?checked::Id<checked::Expr> = call.through
     if v != null {
-        let f: ?EngineTypesFuncOf = c.engine_types_func_of(c.out.expr(v).type)
+        let func_ty: checked::Type = c.out.expr(v).type
+        let f: ?EngineTypesFuncOf = try c->engine_types_func_of(func_ty)
         if f == null {
             panic("expected a function value")
         }
@@ -438,7 +449,7 @@ pub fn (c: mut Engine)->engine_string_bytes_call(
     x: String,
     ty: checked::Type,
 ) bool!BodyError {
-    if ty == checked::STRING || c.engine_run_items_of(ty) != checked::TYPE_U8 {
+    if ty == checked::STRING || try c->engine_run_items_of(ty) != checked::TYPE_U8 {
         return false
     }
     let node: ast::Expr = c.file.arena.expr(e)
@@ -1662,7 +1673,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     var inferred = List<?checked::Type>.from(
                         c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
                     )
-                    c.input.types.engine_unify(variables, mut inferred, t, d)
+                    try c->engine_unify(variables, mut inferred, t, d)
                     for k, inferred_type in inferred {
                         if c.rows.bounds.rows[usize(bound.start) + k] != inferred_type {
                             c.rows.bounds->put(bound.start + u32(k), inferred_type)
@@ -1932,7 +1943,8 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 let idx: ?u32 = base.named_index()
                 let bare: bool = idx != null && (try c->engine_table_type_at(idx)).param
                 let items: bool = (
-                    c.engine_slice_item(base) != null || c.engine_run_items_of(base) != null
+                    try c->engine_slice_item(base) != null
+                    || try c->engine_run_items_of(base) != null
                 )
                 let fills: bool
                 let what: String
@@ -2044,8 +2056,8 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 ast::ExprKind.Name => c.ctx.callback_ok = takes_func && !owned
                 _ => c.ctx.callback_ok = false
             }
-            let items: bool = owned && c.engine_types_is_slice(generic_type)
-            let task_slice: bool = own_x && c.engine_types_is_slice(p.type)
+            let items: bool = owned && try c->engine_types_is_slice(generic_type)
+            let task_slice: bool = own_x && try c->engine_types_is_slice(p.type)
             let value: checked::ExprId
             if known == null {
                 to.none = !ok
@@ -2060,7 +2072,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     v = try c->engine_own_items(e, sig, arg, null, to)
                 } else if task_slice {
                     let moved: checked::Id<checked::Expr> = try c->engine_move_value(arg, null, to)
-                    v = c->engine_as_slice(moved, p.type)
+                    v = try c->engine_as_slice(moved, p.type)
                 } else if moving {
                     v = try c->engine_move_value(arg, null, to)
                 } else if is_default {
@@ -2078,7 +2090,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                         null,
                         sides,
                     )
-                    v = c->engine_as_slice(joined, p.type)
+                    v = try c->engine_as_slice(joined, p.type)
                 } else if any {
                     v = try c->engine_expr_any(arg, null)
                 } else {
@@ -2090,7 +2102,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                         name,
                         mut inlines,
                     )
-                    v = c->engine_as_slice(read, p.type)
+                    v = try c->engine_as_slice(read, p.type)
                 }
                 let actual_type: checked::Type = c.out.expr(v).type
                 if actual_type == checked::ERR {
@@ -2099,7 +2111,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 var inferred = List<?checked::Type>.from(
                     c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
                 )
-                c.input.types.engine_unify(variables, mut inferred, p.type, actual_type)
+                try c->engine_unify(variables, mut inferred, p.type, actual_type)
                 for k, inferred_type in inferred {
                     if c.rows.bounds.rows[usize(bound.start) + k] != inferred_type {
                         c.rows.bounds->put(bound.start + u32(k), inferred_type)
@@ -2124,7 +2136,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     value = try c->engine_own_items(e, sig, arg, p.type, to)
                 } else if task_slice {
                     let moved: checked::Id<checked::Expr> = try c->engine_move_value(arg, null, to)
-                    let slice: checked::ExprId = c->engine_as_slice(moved, p.type)
+                    let slice: checked::ExprId = try c->engine_as_slice(moved, p.type)
                     value = try c->coerce(slice, p.type)
                 } else if moving {
                     value = try c->engine_move_value(arg, p.type, to)
@@ -2310,8 +2322,8 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     fix = "pass a callback of type `${c.engine_tn(p.type)}`; `export fn` signatures must match, including modes and `?`"
                 } else {
                     let callback: ?String = try c->engine_callback_interface_fix(value, p.type)
-                    let item: ?checked::Type = c.engine_slice_item(p.type)
-                    let from: ?checked::Type = c.engine_run_items_of(t)
+                    let item: ?checked::Type = try c->engine_slice_item(p.type)
+                    let from: ?checked::Type = try c->engine_run_items_of(t)
                     if callback != null {
                         fix = own callback
                     } else if c.input.types.is_func(p.type) {
@@ -2775,7 +2787,7 @@ fn (c: mut Engine)->engine_arguments_beside(
     if target == null {
         return c->missing_callee(sig)
     }
-    let want: ?EngineTypesFuncOf = c.engine_types_func_of(
+    let want: ?EngineTypesFuncOf = try c->engine_types_func_of(
         target.types.params[usize(params.start) + count - 1].type,
     )
     if want == null {
@@ -2811,7 +2823,8 @@ fn (c: mut Engine)->engine_arguments_beside(
         }
         return true
     }
-    let f: ?EngineTypesFuncOf = c.engine_types_func_of(c.out.expr(v).type)
+    let func_ty: checked::Type = c.out.expr(v).type
+    let f: ?EngineTypesFuncOf = try c->engine_types_func_of(func_ty)
     if f == null || f.count != want.count + (args.len() - count) {
         return false
     }
@@ -2983,7 +2996,7 @@ pub fn (c: mut Engine)->engine_own_items(
 ) checked::ExprId!BodyError {
     let want_item: ?checked::Type
     if want != null {
-        want_item = c.engine_slice_item(want)
+        want_item = try c->engine_slice_item(want)
     } else {
         want_item = null
     }
@@ -3047,7 +3060,7 @@ pub fn (c: mut Engine)->engine_own_items(
     if try c->misfit(v, want, sink) {
         items_sink.none = true
     }
-    let item: ?checked::Type = c.engine_slice_item(t)
+    let item: ?checked::Type = try c->engine_slice_item(t)
     if item != null {
         // The body's own items, passed on.
         let kind: checked::ExprKind = c.out.expr(v).kind
@@ -3103,7 +3116,7 @@ pub fn (c: mut Engine)->engine_own_items(
         )
         return c->engine_err_expr()
     }
-    let array: ?EngineTypesArrayOf = c.engine_array_of(t)
+    let array: ?EngineTypesArrayOf = try c->engine_array_of(t)
     if array != null {
         try c->move_out(arg, v, items_sink)
         let slice: checked::Type = try c->engine_slice(array.item)
@@ -3113,7 +3126,7 @@ pub fn (c: mut Engine)->engine_own_items(
         c->patch_expr(run, row)
         return run
     }
-    let list: ?EngineTypesListOf = c.engine_types_list_of(t)
+    let list: ?EngineTypesListOf = try c->engine_types_list_of(t)
     if list != null {
         if from_list {
             let fix: String
@@ -3685,8 +3698,8 @@ pub fn (c: mut Engine)->engine_parts_borrowable(
         ast::ExprKind.StructLit => return true
         ast::ExprKind.ArrayLit => {
             return (
-                c.engine_types_is_slice(t)
-                || c.engine_array_of(t) != null
+                try c->engine_types_is_slice(t)
+                || try c->engine_array_of(t) != null
                 || try c->engine_is_param(t)
             )
         }
@@ -3704,7 +3717,7 @@ pub fn (c: mut Engine)->engine_whole_slice(
         return v
     }
     try c->engine_bytes_borrowed(e, v, want)
-    let slice: checked::ExprId = c->engine_as_slice(v, want)
+    let slice: checked::ExprId = try c->engine_as_slice(v, want)
     if slice == v {
         return v
     }
@@ -3721,7 +3734,7 @@ pub fn (c: mut Engine)->engine_borrowed_slice(
     want: checked::Type,
 ) checked::ExprId!BodyError {
     try c->engine_bytes_borrowed(e, v, want)
-    return c->engine_as_slice(v, want)
+    return try c->engine_as_slice(v, want)
 }
 
 // zig: calls.zig:stringBytes
@@ -3908,7 +3921,7 @@ pub fn (c: mut Engine)->engine_constraints_met(
             )
             return false
         }
-        let of: ?checked::Type = c.engine_slice_in(a)
+        let of: ?checked::Type = try c->engine_slice_in(a)
         if of != null {
             let item: String = c.engine_tn(of)
             let param: String = try c.engine_type_named_text(idx)
@@ -4833,7 +4846,7 @@ pub fn (c: mut Engine)->engine_method_call_as(
             if ty.is_number() || ty.is_lanes() || ty == checked::BOOL || ty == checked::STRING {
                 return try c->engine_primitive_type_call(e, ty)
             }
-            if c.engine_array_of(ty) != null {
+            if try c->engine_array_of(ty) != null {
                 return EngineResolvedMethod{ builtin: try c->engine_array_type_call(e, ty), .. }
             }
             let s: ?u32 = ty.named_index()
@@ -5037,7 +5050,7 @@ pub fn (c: mut Engine)->engine_method_on_value(
     if try c->engine_js_buffer(e, original, want) {
         return EngineResolvedMethod{ .. }
     }
-    if c.engine_types_list_of(original) != null || c.engine_array_of(original) != null {
+    if try c->engine_types_list_of(original) != null || try c->engine_array_of(original) != null {
         if name == "chunks" {
             return EngineResolvedMethod{ builtin: try c->engine_chunks_form(e, receiver, form), .. }
         }
@@ -5052,7 +5065,7 @@ pub fn (c: mut Engine)->engine_method_on_value(
         }
     }
     var whole: ?checked::ExprId = null
-    if c.engine_array_of(original) != null && name != "format" && name != "hash" {
+    if try c->engine_array_of(original) != null && name != "format" && name != "hash" {
         whole = receiver
         let v: ?checked::Id<checked::Expr> = try c->engine_array_receiver(e, receiver)
         if v == null {
@@ -6982,7 +6995,7 @@ pub fn (c: mut Engine)->engine_ptr_call(
                 panic("pointerArg must return a pointer")
             }
             if name == "take_run_item" {
-                let take: ?checked::RunItem = c->engine_run_item(p)
+                let take: ?checked::RunItem = try c->engine_run_item(p)
                 if take == null {
                     c->engine_report(
                         node.start,
@@ -7108,7 +7121,7 @@ pub fn (c: mut Engine)->engine_ptr_call(
 }
 
 // zig: calls.zig:runItem
-fn (c: mut Engine)->engine_run_item(p: checked::ExprId) ?checked::RunItem {
+fn (c: mut Engine)->engine_run_item(p: checked::ExprId) ?checked::RunItem!BodyError {
     let offset: checked::ExprKind = c.out.expr(p).kind
     let ptr: checked::ExprId
     let idx: checked::ExprId
@@ -7146,10 +7159,10 @@ fn (c: mut Engine)->engine_run_item(p: checked::ExprId) ?checked::RunItem {
         _ => return null
     }
     let local: EngineLocal = c.rows.locals.rows[usize(id)]
-    if local.param != ParamMode.Own || !c.engine_types_is_slice(local.type) {
+    if local.param != ParamMode.Own || !try c->engine_types_is_slice(local.type) {
         return null
     }
-    let buf: ?EngineTypesListOf = c.engine_types_list_of(local.type)
+    let buf: ?EngineTypesListOf = try c->engine_types_list_of(local.type)
     if buf == null || slot != buf.items {
         return null
     }
@@ -7212,11 +7225,11 @@ fn (c: mut Engine)->engine_adopt_run(e: ast::ExprRef) ?checked::Stmt!BodyError {
                 && second
                 && c.engine_mut_param(c.rows.locals.rows[0])
                 && c.rows.locals.rows[1].param == ParamMode.Own
-                && !c.engine_types_is_slice(dest.type)
-                && c.engine_slice_item(run.type) != null
+                && !try c->engine_types_is_slice(dest.type)
+                && try c->engine_slice_item(run.type) != null
             ) {
-                let list: ?EngineTypesListOf = c.engine_types_list_of(dest.type)
-                if list != null && list.item == c.engine_slice_item(run.type) {
+                let list: ?EngineTypesListOf = try c->engine_types_list_of(dest.type)
+                if list != null && list.item == try c->engine_slice_item(run.type) {
                     var xs: EngineLocal = c.rows.locals.rows[0]
                     var items: EngineLocal = c.rows.locals.rows[1]
                     xs.writes += 1
@@ -7281,7 +7294,7 @@ fn (c: mut Engine)->engine_pointer_arg(arg: ast::ExprRef, name: String) ?checked
     if t == checked::ERR {
         return null
     }
-    if c.engine_types_pointee(t) == null {
+    if try c->engine_types_pointee(t) == null {
         c->engine_report(
             c.file.arena.expr(arg).start,
             "type-mismatch",
@@ -7437,8 +7450,8 @@ fn (c: mut Engine)->engine_move_items(e: ast::ExprRef) ?checked::Stmt!BodyError 
     let pt: checked::Type = c.out.expr(p).type
     let qt: checked::Type = c.out.expr(q).type
     if qt != pt {
-        let x: ?checked::Type = c.engine_types_pointee(pt)
-        let y: ?checked::Type = c.engine_types_pointee(qt)
+        let x: ?checked::Type = try c->engine_types_pointee(pt)
+        let y: ?checked::Type = try c->engine_types_pointee(qt)
         if x == null || y == null {
             panic("pointerArg must return a pointer")
         }
@@ -8062,11 +8075,12 @@ pub fn (c: mut Engine)->engine_mem_fix(
     var vars = List<diag::Piece>.new()
     var note = ""
     var exact = true
-    for k, arg in c.out.text_run(args) {
+    for k in 0..<usize(args.count) {
+        let arg: checked::Text = c.out.text_run(args)[k]
         if k >= 2 || (k == 1 && name != "swap") {
             break
         }
-        let x = String.over(c.out.text(arg))
+        let x = String.over(c.out.text(arg)).clone()
         let i: ?u32 = c.engine_find_local(x)
         if i == null {
             continue
@@ -8084,7 +8098,7 @@ pub fn (c: mut Engine)->engine_mem_fix(
             || l.caller_param()
             || l.start < 4
             || c.src.text[usize(l.start - 4)..<usize(l.start)] != "let "
-            || c.engine_types_is_slice(l.type)
+            || try c->engine_types_is_slice(l.type)
         ) {
             continue
         }

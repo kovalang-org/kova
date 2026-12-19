@@ -45,7 +45,7 @@ fn (c: mut Engine)->engine_builder_owns_value_inner(
         }
         _ => {}
     }
-    if c.engine_is_plain(row.type) || c.engine_types_is_slice(row.type) {
+    if c.engine_is_plain(row.type) || try c->engine_types_is_slice(row.type) {
         return false
     }
     match kind {
@@ -162,14 +162,14 @@ pub fn (c: mut Engine)->engine_seal(
     for i in 0..<c.rows.locals.rows.len() {
         let local = u32(i)
         let d: EngineLocal = c.rows.locals.rows[i]
-        let mode: checked::Mode = c.engine_local_mode(d, local)
+        let mode: checked::Mode = try c->engine_local_mode(d, local)
         let selected: bool = c.engine_selects_place(d)
         var value = checked::ValueType{ source: d.type, mode: mode }
         if selected {
             value.mode = checked::Mode.ReadView
         }
         let id: checked::OccId = b->engine_builder_open(mut c.out, checked::Role.Binding, value)
-        let drops: bool = c.engine_binding_drops(d.type, mode)
+        let drops: bool = try c->engine_binding_drops(d.type, mode)
         if drops {
             c.out->fact_rows()->add_owner(checked::BindingOwner{ binding: local, mode: mode })
         }
@@ -256,14 +256,14 @@ fn (sig: EngineResultType).engine_result_type() checked::ValueType {
 }
 
 // zig: facts.zig:localMode
-pub fn (c: Engine).engine_local_mode(d: EngineLocal, id: u32) checked::Mode {
+pub fn (c: mut Engine)->engine_local_mode(d: EngineLocal, id: u32) checked::Mode!BodyError {
     if d.group != null {
         return checked::Mode.GroupHandle
     }
     if d.callback {
         return checked::Mode.Callback
     }
-    if d.param == ParamMode.Own && c.engine_types_is_slice(d.type) {
+    if d.param == ParamMode.Own && try c->engine_types_is_slice(d.type) {
         return checked::Mode.ItemRun
     }
     if d.capture {
@@ -273,13 +273,13 @@ pub fn (c: Engine).engine_local_mode(d: EngineLocal, id: u32) checked::Mode {
         return checked::Mode.ReadView
     }
     if c.engine_mut_param(d) {
-        if c.engine_is_run(d) || (d.caller_param() && c.engine_types_is_slice(d.type)) {
+        if c.engine_is_run(d) || (d.caller_param() && try c->engine_types_is_slice(d.type)) {
             return checked::Mode.WriteView
         }
         return checked::Mode.WritePlace
     }
     if d.binding != null {
-        if c.engine_types_is_slice(d.type) {
+        if try c->engine_types_is_slice(d.type) {
             return checked::Mode.WriteView
         }
         if d.binding.maybe {
@@ -307,7 +307,7 @@ pub fn (c: Engine).engine_local_mode(d: EngineLocal, id: u32) checked::Mode {
 // zig: facts.zig:heldAsCopy
 pub fn (c: mut Engine)->engine_held_as_copy(id: u32) bool!BodyError {
     let d: EngineLocal = c.rows.locals.rows[usize(id)]
-    if !c.engine_selects_place(d) && c.engine_local_mode(d, id) != checked::Mode.ReadView {
+    if !c.engine_selects_place(d) && try c->engine_local_mode(d, id) != checked::Mode.ReadView {
         return false
     }
     var t: checked::Type = d.type.base()
@@ -323,10 +323,10 @@ pub fn (_: Engine).engine_selects_place(d: EngineLocal) bool {
 }
 
 // zig: facts.zig:bindingDrops
-fn (c: Engine).engine_binding_drops(t: checked::Type, mode: checked::Mode) bool {
+fn (c: mut Engine)->engine_binding_drops(t: checked::Type, mode: checked::Mode) bool!BodyError {
     match mode {
         checked::Mode.ItemRun => return true
-        checked::Mode.Value => return !c.engine_is_plain(t) && !c.engine_types_is_slice(t)
+        checked::Mode.Value => return !c.engine_is_plain(t) && !try c->engine_types_is_slice(t)
         checked::Mode.ReadView, checked::Mode.WriteView, checked::Mode.WritePlaceSuccess => {
             return t.is_union() && !c.engine_is_plain(t.union_error())
         }
@@ -734,11 +734,11 @@ fn (c: mut Engine)->engine_builder_expr_mode_for_inner(
 }
 
 // zig: facts.zig:Builder.checkRunField
-pub fn (c: Engine).engine_builder_check_run_field(
+pub fn (c: mut Engine)->engine_builder_check_run_field(
     site: checked::OccId,
     base: checked::ProjectionBase,
     field: u32,
-) {
+) !BodyError {
     let local: u32
     match base {
         checked::ProjectionBase.Operand => return
@@ -748,10 +748,10 @@ pub fn (c: Engine).engine_builder_check_run_field(
         return
     }
     let decl: EngineLocal = c.rows.locals.rows[usize(local)]
-    if decl.param != ParamMode.Own || !c.engine_types_is_slice(decl.type) {
+    if decl.param != ParamMode.Own || !try c->engine_types_is_slice(decl.type) {
         return
     }
-    let shape: ?EngineTypesListOf = c.engine_types_list_of(decl.type)
+    let shape: ?EngineTypesListOf = try c->engine_types_list_of(decl.type)
     if shape != null && field == shape.items {
         c.engine_builder_bad_run(site, local, "raw pointer escapes the item run")
     }
@@ -1397,7 +1397,8 @@ pub fn (c: mut Engine)->engine_builder_call(slot: usize, call: checked::Call) !B
     }
     let func: ?EngineTypesFuncOf
     if through != null {
-        func = c.engine_types_func_of(c.out.expr(through).type)
+        let func_ty: checked::Type = c.out.expr(through).type
+        func = try c->engine_types_func_of(func_ty)
     } else {
         func = null
     }
@@ -1439,7 +1440,7 @@ pub fn (c: mut Engine)->engine_builder_call(slot: usize, call: checked::Call) !B
         let t: checked::Type = c.out.expr(arg).type
         let intent: checked::Intent = c.out.expr(arg).intent
         let items: ?checked::ItemAdaptation
-        if param != null && param.owned && c.engine_types_is_slice(t) {
+        if param != null && param.owned && try c->engine_types_is_slice(t) {
             let enqueue: ?checked::Point
             if task != null {
                 enqueue = engine_argument_point(task.site, checked::PointRole.TaskEnqueue, i)
@@ -1515,13 +1516,13 @@ pub fn (c: mut Engine)->engine_builder_call(slot: usize, call: checked::Call) !B
                 declared = ParamMode.Borrow
             }
             let mode: checked::Mode
-            if c.engine_borrowed_callback(declared, param.type) {
+            if try c->engine_borrowed_callback(declared, param.type) {
                 mode = checked::Mode.Callback
-            } else if param.writable && !c.engine_types_is_slice(t) {
+            } else if param.writable && !try c->engine_types_is_slice(t) {
                 mode = checked::Mode.WritePlace
             } else if param.writable {
                 mode = checked::Mode.WriteView
-            } else if param.owned && c.engine_types_is_slice(t) {
+            } else if param.owned && try c->engine_types_is_slice(t) {
                 mode = checked::Mode.ItemRun
             } else if param.owned {
                 mode = checked::Mode.Value
@@ -1537,7 +1538,7 @@ pub fn (c: mut Engine)->engine_builder_call(slot: usize, call: checked::Call) !B
                 materialize = (
                     mode == checked::Mode.ReadPlace
                     && (
-                        engine_descriptor_layout(t, c.engine_slice_item(t), false) != null
+                        engine_descriptor_layout(t, try c->engine_slice_item(t), false) != null
                         || engine_lane_view(t)
                     )
                 )
