@@ -1,4 +1,5 @@
 import c
+import kova_selfhost::parser
 import kova_selfhost::host
 import kova_selfhost::diag
 import kova_selfhost::ast
@@ -75,13 +76,52 @@ fn (c: mut Engine)->engine_hold_scoped(
 }
 
 // zig: held.zig:emptyFix
-pub fn (c: mut Engine)->engine_empty_fix(_: ast::Hold, _: checked::Type) String!BodyError {
-    return c->unported("zig:held.zig:emptyFix")
+pub fn (c: mut Engine)->engine_empty_fix(h: ast::Hold, t: checked::Type) String!BodyError {
+    let inside: String
+    if c.ctx.statement.after.count > 0 {
+        inside = "move the lines after it that need the value into its block: they run only once it is held, and it lets go at its `}`"
+    } else {
+        inside = "write the lines that need the value inside its block, which it lets go of at its `}`"
+    }
+    var x: ast::ExprRef = parser::strip_parens(h.value, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Try => x = parser::strip_parens(k.value, c.file.arena)
+        _ => {}
+    }
+    let inner: ast::ExprKind = c.file.arena.expr(x).kind
+    var local: ?u32 = null
+    match inner {
+        ast::ExprKind.Name => local = c.engine_find_local(c.src.spelling(inner.text))
+        _ => {}
+    }
+    let open: String
+    if local != null {
+        let call: ?checked::Text = c.rows.locals.rows[usize(local)].call
+        if call == null {
+            return inside
+        }
+        open = String.over(c.out.text(call)).clone()
+    } else {
+        open = c.engine_source(x).clone()
+    }
+    if !c.engine_busy_try(open, t) {
+        return inside
+    }
+    if local != null {
+        return "${inside}; the lines that run where another holds the lock go in the block of the test of its error, `if ${c.engine_source(x)}.error != null { … }`, which is `std::IoError.TimedOut` then"
+    }
+    let probe: ?String = c.engine_lock_probe(open, t)
+    if probe != null {
+        return "${inside}; ${probe}"
+    }
+    let tested: String = try c->engine_tested_hold_saying(open, "")
+    return "${inside}; to choose what runs where another holds the lock, and the open fails with `std::IoError.TimedOut`, ${tested}"
 }
 
 // zig: held.zig:holdValue
 pub fn (c: mut Engine)->engine_hold_value(h: ast::Hold) ?checked::ExprId!BodyError {
-    let x: ast::ExprRef = h.value.strip_parens(c.file.arena)
+    let x: ast::ExprRef = parser::strip_parens(h.value, c.file.arena)
     let k: ast::ExprKind = c.file.arena.expr(x).kind
     match k {
         ast::ExprKind.Name => {
@@ -91,7 +131,7 @@ pub fn (c: mut Engine)->engine_hold_value(h: ast::Hold) ?checked::ExprId!BodyErr
             }
         }
         ast::ExprKind.Try => {
-            let inner: ast::ExprRef = k.value.strip_parens(c.file.arena)
+            let inner: ast::ExprRef = parser::strip_parens(k.value, c.file.arena)
             let kind: ast::ExprKind = c.file.arena.expr(inner).kind
             match kind {
                 ast::ExprKind.Name => {
@@ -156,23 +196,359 @@ pub fn (c: mut Engine)->engine_hold_value(h: ast::Hold) ?checked::ExprId!BodyErr
 }
 
 // zig: held.zig:heldLocal
-pub fn (c: mut Engine)->engine_held_local(_: ast::Hold, _: u32) ?checked::ExprId!BodyError {
-    return c->unported("zig:held.zig:heldLocal")
+pub fn (c: mut Engine)->engine_held_local(h: ast::Hold, i: u32) ?checked::ExprId!BodyError {
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let name: String = c.engine_local_name(l)
+    let start: u32 = c.file.arena.expr(h.value).start
+    let end: u32 = c.file.arena.expr(h.value).end
+    if l.param != null {
+        let t: String = c.engine_tn(l.type)
+        try c->engine_expr_any(c.engine_past_own(h.value), null)
+        if l.param != ParamMode.Own {
+            c->engine_report(
+                start,
+                "hold-type",
+                "`${name}` is a parameter, ${diag::an(t)} the caller holds and lets go of: this function's `hold` can't",
+                "remove the `hold`, and write its lines in its place: the caller holds `${name}` until the call returns",
+            )
+        } else {
+            c->engine_report(
+                start,
+                "hold-type",
+                "`${name}` is a parameter, ${diag::an(t)} given with `own`, held from the call until this function returns: a `hold` can't hold it again",
+                "remove the `hold`, and write its lines in its place: `${name}` lets go as this function returns",
+            )
+        }
+        return null
+    }
+    var want: ?checked::Type = null
+    if l.type != checked::ERR {
+        if l.type.is_union() {
+            want = l.type.union_value()
+        }
+        let held: checked::Type = want ?? l.type
+        if !try c->engine_holds_held_only(held) {
+            try c->engine_expr_any(c.engine_past_own(h.value), null)
+            try c->engine_not_held(h.value, held)
+            return null
+        }
+    }
+    let sink = EngineSink{
+        into: c.out->intern("into the `hold`"),
+        span: checked::Span{ start: h.start, end: end },
+        ..
+    }
+    let before: ?ast::Ref<ast::Stmt> = c.ctx.statement.before
+    let tested: EngineHoldTest
+    if before != null {
+        tested = c.engine_test_of(before, name)
+    } else {
+        tested = EngineHoldTest.None
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(parser::strip_parens(h.value, c.file.arena)).kind
+    let tried: bool
+    let v: checked::ExprId
+    match kind {
+        ast::ExprKind.Try => {
+            tried = true
+            v = try c->engine_expr_any(kind.value, null)
+            var local: EngineLocal = c.rows.locals.rows[usize(i)]
+            local.moves += 1
+            c.rows.locals->put(i, local)
+        }
+        _ => {
+            tried = false
+            v = try c->engine_move_result(h.value, want, sink)
+        }
+    }
+    if c.out.expr(v).type == checked::ERR || l.type == checked::ERR {
+        return null
+    }
+    let narrowed: bool = want != null && c.out.expr(v).type == want
+    let owned = "own ${name}"
+    match tested {
+        EngineHoldTest.None => {}
+        _ => {
+            if narrowed {
+                if !tried {
+                    return v
+                }
+                let fix: EngineFix = try c->fix_of(
+                    EngineEdit{ start: start, end: end, text: own owned, .. },
+                )
+                c->engine_report_fix(
+                    start,
+                    "hold-type",
+                    "`try` takes a call, and `${name}` is a local whose error the line before tests: it is held with `own`",
+                    own fix,
+                )
+                return null
+            }
+        }
+    }
+    match tested {
+        EngineHoldTest.One => {
+            let message = "`${name}` may still hold an error here: the `if` on the line before leaves only where it holds `${c.engine_source(tested.rhs)}`"
+            let leave: String = try c->engine_result_leave(name, l.type)
+            if leave != "return" && !leave.starts_with("return …") {
+                let line: u32 = c.src.line_starts[usize(c.engine_line_of(h.start) - 1)]
+                let indent: String = c.src.text[usize(line)..<usize(h.start)]
+                let test_text = "${indent}if ${name}.error != null {\n${indent}    ${leave}\n${indent}}\n"
+                let tests = "test the rest of its errors on the line before: `if ${name}.error != null { ${leave} }`"
+                var edit = EngineEdit{ start: start, end: end, text: own owned, .. }
+                edit.also->push(diag::Piece{ start: line, end: line, text: own test_text, .. })
+                if tried {
+                    edit.note = ", and ${tests}"
+                } else {
+                    edit.lead = "${tests}, and keep "
+                }
+                let fix: EngineFix = try c->fix_of(own edit)
+                c->engine_report_fix(start, "hold-type", own message, own fix)
+                return null
+            }
+            c->engine_report(
+                start,
+                "hold-type",
+                own message,
+                "test the rest of its errors on the line before, in an `if` that leaves, `if ${name}.error != null { ${leave} }`, and hold it with `hold own ${name} {`",
+            )
+            return null
+        }
+        EngineHoldTest.Match, EngineHoldTest.NullTest => {
+            let written: String
+            if tried {
+                written = ", and hold it with `hold own ${name} {`"
+            } else {
+                written = ""
+            }
+            let leave: String = try c->engine_result_leave(name, l.type)
+            match tested {
+                EngineHoldTest.Match => {
+                    c->engine_report(
+                        start,
+                        "hold-type",
+                        "`${name}` may still hold an error here: the `match` on the line before tests it, and an arm where it holds one doesn't leave",
+                        "leave in each arm but `null`, as `_ => ${leave}`${written}",
+                    )
+                }
+                _ => {
+                    c->engine_report(
+                        start,
+                        "hold-type",
+                        "`${name}` may still hold an error here: the `if` on the line before tests it, and its block doesn't leave",
+                        "leave in that block, as `if ${name}.error != null { ${leave} }`, so `${name}` holds the value here${written}",
+                    )
+                }
+            }
+            return null
+        }
+        EngineHoldTest.None => {}
+    }
+    let line: u32 = l.line
+    if narrowed {
+        if before == null {
+            c->engine_report(
+                start,
+                "hold-late",
+                "`${name}` is held from its `let` on line ${line}, and this `hold` is the first line of a block, not the line after the test of its error: a local is held there, outside any block",
+                "write this `hold` on the line after the `if` or `match` that tests `${name}.error`, with the lines that need it, and leave in its branches where `${name}` holds an error; a `match` keeps its `null` arm, as `null => {}`",
+            )
+            return null
+        }
+        c->engine_report(
+            start,
+            "hold-late",
+            "`${name}` is held from its `let` on line ${line}, and lines run between the test of its error and this `hold`: they hold it with nothing to show it",
+            "hold it on the line straight after the `if` that tests `${name}.error`, and move the lines between them into its block",
+        )
+        return null
+    }
+    let b: ?ast::Local = l.bound_decl
+    if b == null {
+        c->engine_report(
+            start,
+            "hold-late",
+            "`${name}` is held from where it is given its value, before this `hold`",
+            "hold the value where it is made: `hold try … {`, in place of the line that gives it, with no name",
+        )
+        return null
+    }
+    let lv: ?ast::ExprRef = b.value
+    if lv == null {
+        panic("missing held initializer")
+    }
+    let made: String
+    match c.file.arena.expr(lv).kind {
+        ast::ExprKind.Try => made = c.engine_source(lv).clone()
+        _ => {
+            if want == null {
+                made = c.engine_source(lv).clone()
+            } else {
+                made = "try ${c.engine_source(lv)}"
+            }
+        }
+    }
+    let message = "`${name}` is held from its `let` on line ${line}, before this `hold`: a value is held where it is made, with no name"
+    let fixed = "hold ${made} {"
+    if before != null {
+        let prev: ast::Stmt = c.file.arena.all_statements()[usize(before.index)]
+        match prev {
+            ast::Stmt.Local => {
+                if prev.value.start == b.start {
+                    let first: u32 = c.src.line_starts[usize(c.engine_line_of(h.start) - 1)]
+                    var after: usize = usize(h.start)
+                    for after < c.src.text.len() {
+                        after += 1
+                        if c.src.text[after - 1] == '\n' {
+                            break
+                        }
+                    }
+                    let edit = EngineEdit{
+                        start: b.start,
+                        end: c.file.arena.expr(lv).end,
+                        text: own fixed,
+                        lead: "write ",
+                        note: " on line ${line}, and remove this line",
+                        also: List<diag::Piece>.from([
+                            diag::Piece{ start: first, end: u32(after), text: "", .. },
+                        ]),
+                        ..
+                    }
+                    let fix: EngineFix = try c->fix_of(own edit)
+                    c->engine_report_fix(start, "hold-late", own message, own fix)
+                    return null
+                }
+            }
+            _ => {}
+        }
+    }
+    c->engine_report(
+        start,
+        "hold-late",
+        own message,
+        "write `${fixed}` in place of the `let` on line ${line}, around the lines that need it, and remove the line of this `hold`",
+    )
+    return null
+}
+
+enum EngineHoldTest {
+    None,
+    NullTest,
+    One {
+        rhs: ast::ExprRef,
+    },
+    Match,
 }
 
 // zig: held.zig:testOf
-pub fn (c: mut Engine)->engine_test_of(_: ast::Ref<ast::Stmt>, _: String) EngineTestKey!BodyError {
-    return c->unported("zig:held.zig:testOf")
+fn (c: Engine).engine_test_of(ref: ast::Ref<ast::Stmt>, x: String) EngineHoldTest {
+    let s: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+    let e: ast::ExprRef
+    match s {
+        ast::Stmt.Expr => e = s.value
+        _ => return EngineHoldTest.None
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.If => {
+            let cond: ast::ExprRef = c.file.arena.branches.get(k.value.branches)[0].cond
+            let b: ast::ExprKind = c.file.arena.expr(parser::strip_parens(cond, c.file.arena)).kind
+            match b {
+                ast::ExprKind.Binary => {
+                    if !c.engine_is_error_of(b.lhs, x) {
+                        return EngineHoldTest.None
+                    }
+                    if b.op == ast::BinOp.Eq {
+                        match c.file.arena.expr(parser::strip_parens(b.rhs, c.file.arena)).kind {
+                            ast::ExprKind.Null => {}
+                            _ => return EngineHoldTest.One{ rhs: b.rhs }
+                        }
+                    }
+                    return EngineHoldTest.NullTest
+                }
+                _ => return EngineHoldTest.None
+            }
+        }
+        ast::ExprKind.Match => {
+            if c.engine_is_error_of(k.value.subject, x) {
+                return EngineHoldTest.Match
+            }
+        }
+        _ => {}
+    }
+    return EngineHoldTest.None
 }
 
 // zig: held.zig:isErrorOf
-pub fn (c: mut Engine)->engine_is_error_of(_: ast::ExprRef, _: String) bool!BodyError {
-    return c->unported("zig:held.zig:isErrorOf")
+fn (c: Engine).engine_is_error_of(e: ast::ExprRef, x: String) bool {
+    let lhs: ast::ExprKind = c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind
+    match lhs {
+        ast::ExprKind.Field => {
+            if lhs.name.text(c.src) != "error" {
+                return false
+            }
+            let object: ast::ExprKind = (
+                c.file.arena.expr(parser::strip_parens(lhs.object, c.file.arena)).kind
+            )
+            match object {
+                ast::ExprKind.Name => return c.src.spelling(object.text) == x
+                _ => return false
+            }
+        }
+        _ => return false
+    }
 }
 
 // zig: held.zig:notHeld
-pub fn (c: mut Engine)->engine_not_held(_: ast::ExprRef, _: checked::Type) !BodyError {
-    return c->unported("zig:held.zig:notHeld")
+pub fn (c: mut Engine)->engine_not_held(value: ast::ExprRef, t: checked::Type) !BodyError {
+    let e: ast::ExprRef = parser::strip_parens(value, c.file.arena)
+    let x: String = c.engine_source(e).clone()
+    let start: u32 = c.file.arena.expr(value).start
+    let name: String = c.engine_tn(t)
+    if c.engine_types_is_slice(t) {
+        c->engine_report(
+            start,
+            "hold-type",
+            "`${x}` is ${diag::an(name)}, a view of items it doesn't own, so its drop runs nothing to hold it for",
+            "remove the `hold`, and write its lines in its place",
+        )
+        return
+    }
+    if try c->engine_drops_cleanup(t) {
+        let reads: String = (try c->engine_held_why(t.base())) ?? "it holds such values"
+        match c.file.arena.expr(e).kind {
+            ast::ExprKind.Name => {
+                c->engine_report(
+                    start,
+                    "hold-type",
+                    "`${x}` is ${diag::an(name)}, which is read through its name, and a `hold` gives its value none: ${reads}",
+                    "remove the `hold`, and write its lines in its place: `${x}` is dropped as it goes out of scope",
+                )
+                return
+            }
+            _ => {}
+        }
+        let y: String = try c->engine_fresh_named(ast::type_word(name) ?? "value")
+        c->engine_report(
+            start,
+            "hold-type",
+            "`${x}` is ${diag::an(name)}, which is read through a name, and a `hold` gives its value none: ${reads}",
+            "bind it, `let ${y} = ${x}`, and read `${y}`: it is dropped as it goes out of scope",
+        )
+        return
+    }
+    let why: String
+    if try c->engine_holds_cleanup(t) {
+        why = "it only frees memory, as `std`'s containers do"
+    } else {
+        why = "neither it nor anything it holds implements `std::Cleanup`"
+    }
+    c->engine_report(
+        start,
+        "hold-type",
+        "`${x}` is ${diag::an(name)}, whose drop runs no `cleanup` to hold it for: ${why}",
+        "remove the `hold`, and write its lines in its place; a value they read is bound with `let`",
+    )
 }
 
 // zig: held.zig:holdFix
@@ -186,43 +562,93 @@ pub fn (c: mut Engine)->engine_hold_fix(
 }
 
 // zig: held.zig:testedHold
-pub fn (c: mut Engine)->engine_tested_hold(_: String, _: checked::Type) String!BodyError {
-    return c->unported("zig:held.zig:testedHold")
+pub fn (c: mut Engine)->engine_tested_hold(x: String, t: checked::Type) String!BodyError {
+    let said: String = c.engine_busy(x, t)
+    return try c->engine_tested_hold_saying(x, said)
 }
 
 // zig: held.zig:testedHoldSaying
-pub fn (c: mut Engine)->engine_tested_hold_saying(_: String, _: String) String!BodyError {
-    return c->unported("zig:held.zig:testedHoldSaying")
+pub fn (c: mut Engine)->engine_tested_hold_saying(x: String, said: String) String!BodyError {
+    let y: String = try c->engine_fresh_name()
+    return "bind it and test its error, then hold it on the line after the test: `let ${y} = ${x}`, `if ${y}.error != null { … }`, whose block leaves${said}, then `hold own ${y} { … }`"
 }
 
 // zig: held.zig:busy
-pub fn (c: mut Engine)->engine_busy(_: String, _: checked::Type) String!BodyError {
-    return c->unported("zig:held.zig:busy")
+pub fn (c: Engine).engine_busy(x: String, t: checked::Type) String {
+    if c.engine_busy_try(x, t) {
+        return " (its error is `std::IoError.TimedOut` while another holds the lock)"
+    }
+    return ""
 }
 
 // zig: held.zig:lockProbe
-pub fn (c: mut Engine)->engine_lock_probe(_: String, _: checked::Type) ?String!BodyError {
-    return c->unported("zig:held.zig:lockProbe")
+pub fn (c: Engine).engine_lock_probe(x: String, t: checked::Type) ?String {
+    if !c.input.scope.is_test_file || !c.engine_busy_try(x, t) {
+        return null
+    }
+    return "to check that the lock is free, with nothing to run under it, write `testing::expect(${x}.error == null)`, which lets go of it at once"
 }
 
 // zig: held.zig:busyTry
-pub fn (c: mut Engine)->engine_busy_try(_: String, _: checked::Type) bool!BodyError {
-    return c->unported("zig:held.zig:busyTry")
+fn (c: Engine).engine_busy_try(x: String, t: checked::Type) bool {
+    var value: checked::Type = t
+    if t.is_union() {
+        value = t.union_value()
+    }
+    return c.engine_is_lock(value) && x.contains(".within(")
 }
 
 // zig: held.zig:heldUse
-pub fn (c: mut Engine)->engine_held_use(_: ast::ExprRef, _: checked::Type) String!BodyError {
-    return c->unported("zig:held.zig:heldUse")
+pub fn (c: mut Engine)->engine_held_use(e: ast::ExprRef, t: checked::Type) String!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let x: String = c.engine_source(inner).clone()
+    match c.file.arena.expr(inner).kind {
+        ast::ExprKind.Name => {
+            let busy: String = c.engine_busy(x, t)
+            return "a `hold` holds it, by a block around the lines that need it: test its error in an `if` whose block leaves, `if ${x}.error != null { … }`${busy}, and hold it on the line after the test, `hold own ${x} { … }`"
+        }
+        _ => {}
+    }
+    if !t.is_union() || !try c->engine_may_try(t) {
+        return try c->engine_tested_hold(x, t)
+    }
+    let tested: String = try c->engine_tested_hold_saying(x, "")
+    let busy: String
+    if c.engine_busy_try(x, t) {
+        busy = ", which fails with `std::IoError.TimedOut` while another holds the lock"
+    } else {
+        busy = ""
+    }
+    return "hold it by a block around the lines that need it, `hold try ${x} { … }`${busy}; or, to choose what runs where it can't be held, ${tested}"
 }
 
 // zig: held.zig:isLock
-pub fn (c: mut Engine)->engine_is_lock(_: checked::Type) bool!BodyError {
-    return c->unported("zig:held.zig:isLock")
+fn (c: Engine).engine_is_lock(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = c.input.types.row(i)
+    return c.engine_source_in_std(info.src) && info.name == "fs::Lock"
 }
 
 // zig: held.zig:holdOf
-pub fn (c: mut Engine)->engine_hold_of(_: String, _: String) String!BodyError {
-    return c->unported("zig:held.zig:holdOf")
+pub fn (c: Engine).engine_hold_of(x: String, fallback: String) String {
+    let i: ?u32 = c.engine_find_local(x)
+    if i != null {
+        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+        if l.call != null {
+            let call: String = String.over(c.out.text(l.call))
+            let prefix: String
+            if !call.starts_with("try ") && l.type.is_union() {
+                prefix = "try "
+            } else {
+                prefix = ""
+            }
+            return "hold ${prefix}${call} { … }` in place of the `let` on line ${l.line}"
+        }
+    }
+    return fallback.clone()
 }
 
 // zig: held.zig:heldEnd
@@ -263,7 +689,7 @@ pub fn (c: mut Engine)->engine_held_end(i: u32) bool!BodyError {
     let source: String = c.engine_source(lv)
     var fix: EngineFix = try c->engine_hold_fix(b.start, end, source, l.type)
     if l.type.is_union() {
-        let busy: String = try c->engine_busy(source, l.type)
+        let busy: String = c.engine_busy(source, l.type)
         fix.text = "${fix.text}; or, to test its error by hand, test it in an `if` whose block leaves, `if ${name}.error != null { … }`${busy}, and hold it on the line after the test, `hold own ${name} { … }`"
     }
     c->engine_report_fix(l.start, "dropped-result", own message, own fix)
@@ -510,9 +936,4 @@ fn (c: mut Engine)->engine_runs_cleanup(
         }
     }
     return false
-}
-
-// Test
-struct EngineTestKey {
-    index: u32,
 }
