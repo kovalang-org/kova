@@ -41,8 +41,11 @@ class ReceiptRouting(unittest.TestCase):
     def test_direct_driver_edits_and_cross_driver_inputs(self):
         self.driver('fixture_consumer', 'import compiler::lower\n',
                     '[record]\nx = { source = "{dir}/../direct/input.kova" }\n')
+        fixture = self.write('tests/direct/input.kova', '')
         self.assertEqual(self.select('compiler/tests/direct/input.kova'),
                          (['direct', 'fixture_consumer'], ['indirect', 'lower']))
+        fixture.unlink()
+        self.assertIsNone(self.select('compiler/tests/direct/input.kova'))
 
     def test_unknown_driver_inputs_only_force_that_driver(self):
         self.driver('generated', 'import compiler::lower\n', 'generate = ["{python}", "{dir}/generate.py"]\n')

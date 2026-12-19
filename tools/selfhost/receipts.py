@@ -31,6 +31,17 @@ interpreter) and `{fixtures}` (its recordings, each `{fixtures}/NAME/one`):
 
 `record = "{in}/record.toml"` instead takes the same table from a file the generate step writes.
 
+Two optional declarations narrow local selection, never the full run:
+
+  via = ["checker.Engine", "mir", "opt"]   # stages reached indirectly by this driver
+  generator_reads = ["c_compile"]         # other drivers read by the generator
+
+`via` lists which of parser, checker.Engine, mir and opt the driver runs through other APIs, not which
+results it reads from recordings. Direct module imports still count. Include checker.Engine for live
+engine use, including type resolution, not for reading checker rows. `generator_reads` promises the
+generator and generated recordings have no other inputs under compiler/ outside their own directory
+and the named siblings. Omit either key when unsure: its selection defaults to the wider check.
+
 A positional argument with `*` stands for the paths it matches, sorted, and must match one. Options beginning
 with `-` are not globbed. Drivers that record the same program with the same flags share one recording.
 
@@ -106,7 +117,7 @@ class Driver:
     def __init__(self, declaration, names):
         self.name = declaration.parent.name
         self.spec = tomllib.loads(declaration.read_text())
-        unknown = set(self.spec) - {'generate', 'stack_kib', 'host', 'argv', 'record'}
+        unknown = set(self.spec) - {'generate', 'stack_kib', 'host', 'argv', 'record', 'via', 'generator_reads'}
         if unknown or 'argv' not in self.spec:
             raise Failure(f'{declaration}: unknown keys {sorted(unknown)} or no argv')
         self.names = dict(names, dir=declaration.parent, **{'in': names['in'] / self.name},

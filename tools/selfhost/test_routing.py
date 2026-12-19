@@ -58,3 +58,28 @@ class Selection(unittest.TestCase):
             with self.subTest(extra=extra):
                 changed = ['compiler/src/input/linux.kova', extra]
                 self.assertIsNone(routing.receipt_selection(self.root, changed))
+
+    def test_audited_api_does_not_hide_a_new_transitive_user(self):
+        self.write('src/parser/read.kova')
+        self.write('src/checker/read.kova', 'import compiler::parser')
+        self.write('tests/shared/src/main.kova', 'import compiler::checker')
+        self.write('tests/shared/receipt.toml', 'argv = []\nvia = []')
+        changed = ['compiler/src/parser/read.kova']
+        self.assertIsNone(routing.receipt_selection(self.root, changed))
+        self.write('src/input/macos.kova', 'import compiler::parser')
+        self.write('src/checker/read.kova', 'import compiler::parser\nimport compiler::input')
+        self.assertEqual(routing.receipt_selection(self.root, changed)[0], ['generated', 'shared'])
+
+    def test_unclassified_declarations_and_empty_selection_widen(self):
+        self.write('tests/shared/src/main.kova', 'import compiler::checker')
+        self.write('tests/shared/receipt.toml', 'argv = []\nvia = []')
+        self.write('src/checker/engine_new.kova', 'pub fn (e: Engine).read() {}\npub const VALUE = 0')
+        self.assertIn('shared', routing.receipt_selection(self.root, ['compiler/src/checker/engine_new.kova'])[0])
+        self.write('tests/generated/receipt.toml', 'argv = []\ngenerator_reads = []\ngenerate = ["fixture.py"]')
+        self.write('src/unread/new.kova')
+        self.assertIsNone(routing.receipt_selection(self.root, ['compiler/src/unread/new.kova']))
+
+    def test_unclaimed_module_widens_even_with_another_hit_and_an_opaque_generator(self):
+        self.write('src/new_module/read.kova')
+        changed = ['compiler/src/input/linux.kova', 'compiler/src/new_module/read.kova']
+        self.assertIsNone(routing.receipt_selection(self.root, changed))

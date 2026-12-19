@@ -378,6 +378,38 @@ class Fast(unittest.TestCase):
         self.assertEqual(set(named), set(planned))
         self.assertEqual(named['compiler-receipts'].argv[-2:], ['--driver=body_slice', '--driver=c_checking'])
 
+    def receipt_drivers(self, *paths):
+        receipts = steps(Diff(paths))[0]['compiler-receipts']
+        return {arg.removeprefix('--driver=') for arg in receipts.argv if arg.startswith('--driver=')}
+
+    def test_engine_methods_and_recorded_checker_rows(self):
+        engine = self.receipt_drivers('compiler/src/checker/engine_moves.kova')
+        self.assertEqual(engine, {'body_slice', 'c_checking', 'native_pipeline', 'symbols', 'types_slice'})
+        self.assertIn('checked_image', self.receipt_drivers('compiler/src/checker/row_hash.kova'))
+
+    def test_direct_and_indirect_parser_and_native_users(self):
+        parser = 'compiler/src/parser/binary.kova'
+        native = 'compiler/src/mir/allocate.kova'
+        front = self.receipt_drivers(parser)
+        self.assertTrue({'package_selection', 'c_headers', 'written_outputs'} <= front)
+        self.assertNotIn('checked_image', front)
+        back = self.receipt_drivers(native)
+        self.assertEqual(back, {'alloc_slice', 'body_slice', 'emit_slice', 'mir_slice', 'native_pipeline'})
+        self.assertEqual(self.receipt_drivers(parser, native), front | back)
+
+    def test_driver_and_shared_fixture_inputs(self):
+        for path in ('checked_image/src/main.kova', 'checked_image/receipt.toml', 'body_slice/generate.py'):
+            self.assertFalse(self.receipt_drivers('compiler/tests/' + path))
+        self.assertEqual(self.receipt_drivers('compiler/tests/c_compile/recorder.c'), {'c_compile', 'link_write'})
+        self.assertEqual(self.receipt_drivers('compiler/tests/lower_slice/input/list_moves.kova'),
+                         {'lower_slice', 'native_pipeline', 'plan_slice'})
+
+    def test_std_deletion_and_both_ends_of_a_rename_widen(self):
+        for paths in (['lib/std/slice.kova'], ['compiler/tests/checked_image/src/deleted.kova'],
+                      ['compiler/src/checker/old_name.kova', 'compiler/src/checker/engine_moves.kova']):
+            with self.subTest(paths=paths):
+                self.assertFalse(self.receipt_drivers(*paths))  # no selectors runs all
+
     def test_a_change_to_the_zig_build_inputs_tests_compiler_with_the_debug_build(self):
         for other in ('src/format.zig', 'docs/guide.md', 'build.zig', 'tools/static_archive.zig'):
             with self.subTest(other=other):

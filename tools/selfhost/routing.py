@@ -146,44 +146,104 @@ def receipt_imports(driver, compiler):
             for dep in imports(file)}
 
 
-def receipt_uses_other_inputs(declaration, driver_edit):
-    spec = tomllib.loads(declaration.read_text(encoding='utf-8'))
-    # A generator is executable code, not a list of inputs. Likewise a
-    # declaration can pass a driver another program or package to read.
-    if 'generate' in spec:
-        return True
+# The compiler entry module and the fixture readers expose several independent
+# pipelines. Importing a recorded result isn't running the pipeline that made it.
+# An audited driver names which of these stages it reaches through those APIs.
+STAGE_APIS = {'parser': ('', 'seam', 'checker'), 'mir': ('',), 'opt': ('',)}
+
+
+def receipt_stage(package, path):
+    if len(path.parts) == 3:
+        directory = path.parts[1]
+        if directory in STAGE_APIS:
+            return directory
+        if directory == 'checker' and path.name.startswith('engine_'):
+            # Other checker APIs (including the row hash used by fixture readers)
+            # can live beside engine methods. Don't narrow a mixed or unknown file.
+            lines = (package / path).read_text(encoding='utf-8').splitlines()
+            public = [line for line in lines if re.match(r'\s*pub\b', line)]
+            if public and all(re.match(r'pub fn \(\w+: (?:mut )?Engine\)', line) for line in public):
+                return 'checker.Engine'
+    return None
+
+
+def receipt_users(compiler, graph, key, stage):
+    """Return unconditional users and those reached through an audited API."""
+    reached = users(graph, {key})
+    if stage is None:
+        return reached, set()
+    if stage == 'checker.Engine':
+        return set(), reached
+    # A direct import, or a new path through another module, still counts.
+    apis = {module(compiler, [api]) if api else compiler for api in STAGE_APIS[stage]}
+    other = {name: deps - {key} if name in apis else deps for name, deps in graph.items()}
+    return users(other, {key}), reached
+
+
+def receipt_uses_other_inputs(spec, edited_drivers, drivers):
+    # Generators are opaque unless they declare all their other inputs under
+    # compiler/. A generated recording table is part of that same contract.
     record = spec.get('record', {})
-    if isinstance(record, str):
+    if 'generate' in spec or isinstance(record, str):
+        reads = spec.get('generator_reads')
+        if not isinstance(reads, list) or not drivers.issuperset(reads) or edited_drivers.intersection(reads):
+            return True
+        if isinstance(record, str):
+            record = {}
+    if not isinstance(record, dict):
         return True
-    inputs = [spec['argv'], [entry['source'] for entry in record.values()]]
-    areas = ('{root}/compiler/', '{dir}/..') if driver_edit else ('{root}/compiler/src/', '{dir}/../../')
-    return any(area in text for group in inputs for text in group for area in areas)
+    for text in [*spec['argv'], *(entry['source'] for entry in record.values())]:
+        if '{root}/compiler/' in text or '{dir}/..' in text:
+            sibling = re.match(r'(?:\{root\}/compiler/tests/|\{dir\}/\.\./)(\w+)/(.+)$', text)
+            if not sibling or '..' in sibling[2] or sibling[1] not in drivers or sibling[1] in edited_drivers:
+                return True
+    return False
 
 
 def receipt_selection(root, paths):
     """Return (selected, unaffected) driver names, or None to run all."""
     try:
         package = root / 'compiler'
-        local = [Path(path).relative_to('compiler') for path in paths]
         compiler, graph = package_modules(package)
-        edited_drivers, edited_modules = set(), set()
-        for path in local:
+        edited_drivers, edits = set(), {}
+        for name in paths:
+            path = Path(name).relative_to('compiler')
             if len(path.parts) > 2 and path.parts[0] == 'tests':
+                # A change to the driver or generator can invalidate its input declarations.
+                if (not (package / path).is_file() or path.parts[2] == 'src'
+                        or path.suffix in ('.py', '.toml')):
+                    return None
                 edited_drivers.add(path.parts[1])
             else:
-                edited_modules.add(changed_module(package, compiler, path))
-        affected = users(graph, edited_modules)
+                key = changed_module(package, compiler, path)
+                stage = receipt_stage(package, path)
+                if (key, stage) not in edits:
+                    edits[key, stage] = receipt_users(compiler, graph, key, stage)
+        uncovered = set(edits)
+        declarations = receipt_paths(package)
+        drivers = {d.parent.name for d in declarations}
+        if not drivers.issuperset(edited_drivers):
+            return None
+        stages = {*STAGE_APIS, 'checker.Engine'}
         selected, unaffected = [], []
-        for declaration in receipt_paths(package):
+        for declaration in declarations:
             driver = declaration.parent
             try:
-                run = (driver.name in edited_drivers
-                       or bool(affected & receipt_imports(driver, compiler))
-                       or receipt_uses_other_inputs(declaration, edited_drivers))
+                spec = tomllib.loads(declaration.read_text(encoding='utf-8'))
+                deps = receipt_imports(driver, compiler)
+                via = spec.get('via', list(stages))
+                if not isinstance(via, list) or not stages.issuperset(via):
+                    raise Uncertain('unknown receipt stage')
+                hits = {edit for edit, (required, optional) in edits.items()
+                        if deps & required or (edit[1] in via and deps & optional)}
+                uncovered.difference_update(hits)
+                run = (driver.name in edited_drivers or hits
+                       or receipt_uses_other_inputs(spec, edited_drivers, drivers))
             except (KeyError, OSError, TypeError, ValueError):
                 run = True
             (selected if run else unaffected).append(driver.name)
-        return selected, unaffected
+        # Neither another edit nor an opaque generator can vouch for an unclaimed module.
+        return (selected, unaffected) if selected and not uncovered else None
     except (KeyError, OSError, TypeError, ValueError):
         return None
 
