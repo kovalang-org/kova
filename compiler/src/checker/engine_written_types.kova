@@ -1934,7 +1934,6 @@ pub fn (c: mut Engine)->engine_written_func(
     offset: usize,
     text: String,
 ) checked::Type!BodyError {
-    let type_reader: SourceRef = c.input.source_ref
     var depth: usize = 0
     var close: usize = 2
     for close < text.len() {
@@ -2005,9 +2004,9 @@ pub fn (c: mut Engine)->engine_written_func(
     let has_result: bool = close + 1 < text.len()
     if has_result {
         let ret_text: String = text[(close + 2)..]
-        let at: u32 = c.engine_written_part_start(w, ret_text)
         let r: checked::Type
         if ret_text == "void" {
+            let at: u32 = c.engine_written_part_start(w, ret_text)
             r = checked::ERR
             ok = false
             var cut: u32 = at
@@ -2025,48 +2024,8 @@ pub fn (c: mut Engine)->engine_written_func(
             )
         } else {
             r = try c->engine_written_resolve(mut w, offset + close + 2, ret_text)
-            let cap: ?EngineCapability
-            if r != checked::ERR && !c.src.in_std {
-                cap = try c->engine_types_capability_in(r)
-            } else {
-                cap = null
-            }
-            if r == checked::ERR {
+            if !try c->engine_written_func_inner(w, text, [close + 2, text.len()], null, r) {
                 ok = false
-            } else if cap != null {
-                ok = false
-                try c->engine_capability_place(at, r, cap, TypeAt.Ret)
-            } else {
-                let i: ?u32 = try c->engine_iface_in(r)
-                if i != null {
-                    ok = false
-                    try c->engine_stored_type_at(i)
-                    let row: TypeRow = try c->engine_stored_type_at(i)
-                    let iface: String = c.spelled_in(row, c.input.source_ref)
-                    let name: String = try c->engine_type_name_in(r, type_reader)
-                    report(
-                        mut c.diags,
-                        c.src,
-                        at,
-                        "interface-place",
-                        "a function can't return ${diag::an(name)}: an interface value is a borrow of a value that implements `${iface}`, which ends with the call it is passed to",
-                        "return the type that implements `${iface}`",
-                    )
-                } else {
-                    let item: ?checked::Type = try c->engine_slice_in(r)
-                    if item != null {
-                        ok = false
-                        let fix: String = try c->engine_slice_return_owner(r, item)
-                        report(
-                            mut c.diags,
-                            c.src,
-                            at,
-                            "slice-return",
-                            "a function type can't return a slice, `${ret_text}`: a function returns one only inside a parameter that `in` names, and a function type names no parameters",
-                            own fix,
-                        )
-                    }
-                }
             }
         }
         args->push(r)
@@ -2080,16 +2039,60 @@ pub fn (c: mut Engine)->engine_written_func(
     )
 }
 
-// Check each parameter before resolving the next, in both declarations and bodies.
+// Check each resolved component before continuing. A result has no parameter mode.
 fn (c: mut Engine)->engine_written_func_inner(
     w: EngineWkey,
     text: String,
     span: [2]usize,
-    mode: ParamMode,
+    mode: ?ParamMode,
     t: checked::Type,
 ) bool!BodyError {
     let start: usize = span[0]
     let full: String = text[start..<span[1]]
+    if mode == null {
+        let at: u32 = c.engine_written_part_start(w, full)
+        if t == checked::ERR {
+            return false
+        }
+        if !c.src.in_std {
+            let cap: ?EngineCapability = try c->engine_types_capability_in(t)
+            if cap != null {
+                try c->engine_capability_place(at, t, cap, TypeAt.Ret)
+                return false
+            }
+        }
+        let i: ?u32 = try c->engine_iface_in(t)
+        if i != null {
+            try c->engine_stored_type_at(i)
+            let row: TypeRow = try c->engine_stored_type_at(i)
+            let reader: SourceRef = c.input.source_ref
+            let iface: String = c.spelled_in(row, reader)
+            let name: String = try c->engine_type_name_in(t, reader)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "interface-place",
+                "a function can't return ${diag::an(name)}: an interface value is a borrow of a value that implements `${iface}`, which ends with the call it is passed to",
+                "return the type that implements `${iface}`",
+            )
+            return false
+        }
+        let item: ?checked::Type = try c->engine_slice_in(t)
+        if item != null {
+            let fix: String = try c->engine_slice_return_owner(t, item)
+            report(
+                mut c.diags,
+                c.src,
+                at,
+                "slice-return",
+                "a function type can't return a slice, `${full}`: a function returns one only inside a parameter that `in` names, and a function type names no parameters",
+                own fix,
+            )
+            return false
+        }
+        return true
+    }
     let arg: String
     if mode == ParamMode.Borrow {
         arg = full
