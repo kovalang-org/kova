@@ -130,6 +130,7 @@ args=("$@")
 for ((i=0; i<$#; i++)); do
     case ${args[i]} in
         -o) output=${args[i+1]} ;;
+        native-runtime.c|*/native-runtime.c) touch "$PROBE_DIR/runtime-compiled" ;;
     esac
 done
 read -r -a driver <<< "$PROBE_CC"
@@ -162,6 +163,11 @@ PYTHON
 # Each test root and the runtime's test-status and simulated-world handoffs are present.
 nm --defined-only native.elf | sed -n 's/.* \(kova_native_test_.*\)$/\1/p' |
     diff -u <(printf '%s\n' kova_native_test_0 kova_native_test_1 kova_native_test_2 kova_native_test_status kova_native_test_world) -
+
+# Even an empty setting asks for the runtime to be compiled through CC.
+[[ ! -e runtime-compiled ]]
+CC="$scratch/capture-cc" KOVA_INTERNAL_RUNTIME_SOURCE= "$kova" build --out-dir=. "$scratch"
+[[ -e runtime-compiled ]]
 
 # A raw copy in a shared library must keep memmove's overlap semantics
 # without absolute text relocations.

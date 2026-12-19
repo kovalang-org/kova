@@ -10,6 +10,7 @@ import kova_selfhost::c_build
 import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::checker
+import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::link
@@ -158,6 +159,7 @@ fn read_product(path: String, io: std::Io) String!std::IoError {
     return try file->read_all(256 << 20, io)
 }
 
+const RUNTIME_SOURCE: String = "KOVA_INTERNAL_RUNTIME_SOURCE"
 const EVERY_STD_C: String = "KOVA_INTERNAL_EVERY_STD_C"
 
 // The case runner warms every std C slot even for an empty program.
@@ -210,8 +212,19 @@ fn compile_with(
     )
     let std_root: String = env::get("KOVA_SELFHOST_STD_SOURCE", io) ?? ""
     let runtime_object: String
-    if flags.cross != null {
-        runtime_object = try compile_runtime(mut batch, dir, std_root, runtime, flags, io)
+    if flags.cross != null || env::get(RUNTIME_SOURCE, io) != null {
+        let root = "${path::dirname(std_root)}/runtime"
+        let source: String!std::IoError = runtime_source(root, flags.sanitizer, io)
+        if source.error != null {
+            return c_build::SystemLinkError.File{ why: source.error }
+        }
+        let mode = RuntimeFlags{
+            checked_heap: runtime.checked_heap,
+            bundled_heap: flags.cross != null && !runtime.checked_heap,
+            traced: traces(runtime.release, flags.library),
+            io_auto: runtime.backend == host::IoBackend.Auto,
+        }
+        runtime_object = try compile_runtime(mut batch, flags, mode, source, io)
     } else {
         runtime_object = try gnu_runtime(bin, machine.target, runtime, io)
     }
@@ -402,39 +415,34 @@ fn cross_compiler(
     }
 }
 
+// zig: system_cc.zig:runtimeSource
+fn runtime_source(root: String, sanitizer: core::Sanitizer, io: std::Io) String!std::IoError {
+    var source = ""
+    try runtime_include(root, "object.c", mut source, io)
+    match sanitizer {
+        core::Sanitizer.None => {}
+        core::Sanitizer.Address => try runtime_include(root, "core/native_asan.h", mut source, io)
+        core::Sanitizer.Thread => try runtime_include(root, "core/native_tsan.h", mut source, io)
+    }
+    return source
+}
+
 // zig: driver/native_build.zig:ccSupportObject
 fn compile_runtime(
     batch: mut c_build::Objects,
-    dir: String,
-    std_root: String,
-    runtime: SystemRuntime,
     flags: c_build::Flags,
+    runtime: RuntimeFlags,
+    source: String,
     io: std::Io,
 ) String!c_build::SystemLinkError {
-    var source = ""
-    let read: !std::IoError = runtime_include(
-        "${path::dirname(std_root)}/runtime",
-        "object.c",
-        mut source,
-        io,
-    )
-    if read.error != null {
-        return c_build::SystemLinkError.File{ why: read.error }
-    }
     let name = "native-runtime.c"
-    let write: !std::IoError = c_build::write_link_input("${dir}/${name}", source, io)
-    if write.error != null {
-        return c_build::SystemLinkError.File{ why: write.error }
-    }
-    let options = RuntimeFlags{
-        checked_heap: runtime.checked_heap,
-        bundled_heap: !runtime.checked_heap,
-        traced: traces(runtime.release, flags.library),
-        io_auto: runtime.backend == host::IoBackend.Auto,
+    let wrote: !std::IoError = c_build::write_link_input("${batch.dir}/${name}", source, io)
+    if wrote.error != null {
+        return c_build::SystemLinkError.File{ why: wrote.error }
     }
     let made: c_build::CompileResult!c_build::CompileError = batch->one(
-        options.words(flags),
-        c_build::SourceJob{ dir: dir.clone(), path: name, generated: true, .. },
+        runtime.words(flags),
+        c_build::SourceJob{ dir: batch.dir.clone(), path: name, generated: true, .. },
         io,
     )
     if made.error == c_build::CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
@@ -446,7 +454,7 @@ fn compile_runtime(
         return made.error.link_error()
     }
     match made {
-        c_build::CompileResult.Made => return made.object.path.clone()
+        c_build::CompileResult.Made => return made.object.path
         c_build::CompileResult.Rejected => {
             return c_build::SystemLinkError.Diagnostic{
                 text: "error[c-link]: cannot compile native runtime support with `${flags.cc[0]}`\n${made.text}",

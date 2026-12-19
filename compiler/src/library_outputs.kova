@@ -201,58 +201,6 @@ fn (outputs: BuildOutputs).build_library(
 
 const ARCHIVE_INSTALL: String = "put GNU `ar` or LLVM `ar` (`llvm-ar`) on the PATH"
 
-// zig: system_cc.zig:runtimeSource
-fn library_runtime_source(
-    root: String,
-    sanitizer: core::Sanitizer,
-    io: std::Io,
-) String!std::IoError {
-    var source = ""
-    try runtime_include(root, "object.c", mut source, io)
-    match sanitizer {
-        core::Sanitizer.None => {}
-        core::Sanitizer.Address => try runtime_include(root, "core/native_asan.h", mut source, io)
-        core::Sanitizer.Thread => try runtime_include(root, "core/native_tsan.h", mut source, io)
-    }
-    return source
-}
-
-// zig: driver/native_build.zig:ccSupportObject
-fn library_support(
-    batch: mut c_build::Objects,
-    flags: c_build::Flags,
-    runtime: RuntimeFlags,
-    source: String,
-    io: std::Io,
-) String!c_build::SystemLinkError {
-    let name = "native-runtime.c"
-    let wrote: !std::IoError = c_build::write_link_input("${batch.dir}/${name}", source, io)
-    if wrote.error != null {
-        return c_build::SystemLinkError.File{ why: wrote.error }
-    }
-    let made: c_build::CompileResult!c_build::CompileError = batch->one(
-        runtime.words(flags),
-        c_build::SourceJob{ dir: batch.dir.clone(), path: name, generated: true, .. },
-        io,
-    )
-    if made.error == c_build::CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
-        return c_build::SystemLinkError.Diagnostic{
-            text: "error: there is no C compiler `${flags.cc[0]}`, to build the native runtime support: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
-        }
-    }
-    if made.error != null {
-        return made.error.link_error()
-    }
-    match made {
-        c_build::CompileResult.Made => return made.object.path
-        c_build::CompileResult.Rejected => {
-            return c_build::SystemLinkError.Diagnostic{
-                text: "error[c-link]: cannot compile native runtime support with `${flags.cc[0]}`\n${made.text}",
-            }
-        }
-    }
-}
-
 pub fn (outputs: BuildOutputs).stage_c_library(
     name: String,
     machine: target::Target,
@@ -323,7 +271,7 @@ fn (outputs: BuildOutputs).stage_library_inputs(
     let shipped: bool = (
         flags.sanitizer == core::Sanitizer.None
         && !checked_heap
-        && env::get("KOVA_INTERNAL_RUNTIME_SOURCE", io) == null
+        && env::get(RUNTIME_SOURCE, io) == null
     )
     let runtime: String!c_build::SystemLinkError
     if shipped {
@@ -336,12 +284,12 @@ fn (outputs: BuildOutputs).stage_library_inputs(
         runtime = gnu_runtime(bin, machine, mode, io)
     } else {
         let root = "${path::dirname(std_root)}/runtime"
-        let source: String!std::IoError = library_runtime_source(root, flags.sanitizer, io)
+        let source: String!std::IoError = runtime_source(root, flags.sanitizer, io)
         if source.error != null {
             return LibraryBuildError.File{ why: source.error }
         }
         let mode = RuntimeFlags{ checked_heap: checked_heap, traced: false, io_auto: false, .. }
-        runtime = library_support(mut batch, flags, mode, source, io)
+        runtime = compile_runtime(mut batch, flags, mode, source, io)
     }
     if runtime.error != null {
         return LibraryBuildError.Preflight{ why: own runtime.error }
