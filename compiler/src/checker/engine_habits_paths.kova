@@ -6,8 +6,34 @@ import kova_selfhost::lexer
 import kova_selfhost::parser
 
 // zig: habits/paths.zig:Ours.what
-pub fn (c: mut Engine)->engine_ours_what(_: EngineOursKey) String!BodyError {
-    return c->unported("zig:habits/paths.zig:Ours.what")
+fn (o: EngineOursKey).engine_ours_what() String {
+    match o {
+        EngineOursKey.Join => {
+            return "a path is built by interpolation, which reads as the path it makes; one that may be absolute is resolved against the other with `path::resolve`"
+        }
+        EngineOursKey.Basename => {
+            return "a path's last name is `path::basename`, a trailing `/` ignored"
+        }
+        EngineOursKey.Dirname => {
+            return "the directory a path's last name is in is `path::dirname`, `.` where it has none"
+        }
+        EngineOursKey.Extension => {
+            return "a path's extension is `path::extension`, a `?String` without the dot"
+        }
+        EngineOursKey.Stem => {
+            return "a path's last name without its extension is `path::basename` of `path::trim_extension`"
+        }
+        EngineOursKey.WithExtension, EngineOursKey.SetExtension => {
+            return "a path with another extension is written by interpolation after `path::trim_extension`"
+        }
+        EngineOursKey.Clean => return "a path's clean form is `path::clean`"
+        EngineOursKey.Relative => {
+            return "a path as seen from a directory is `path::relative`, the path first, null where the text can't tell"
+        }
+        EngineOursKey.IsAbsolute => {
+            return "whether a path starts at the root is `path::is_absolute`"
+        }
+    }
 }
 
 // zig: habits/paths.zig:ours
@@ -64,8 +90,7 @@ pub fn (c: mut Engine)->engine_path_call(s: HabitShape) bool!BodyError {
     // Go's `filepath.Rel(base, target)`: the directory first.
     let missing: String = try c->engine_shape_missing(s)
     let at: u32 = s.engine_shape_missing_at()
-    let operands = List<ast::ExprRef>.from(c.file.arena.operands.get(args))
-    return try c->engine_habits_paths_fix(s.node, missing, at, o, operands, s.name == "Rel")
+    return try c->engine_habits_paths_fix(s.node, missing, at, o, args, s.name == "Rel")
 }
 
 // zig: habits/paths.zig:walkUp
@@ -74,8 +99,18 @@ pub fn (c: mut Engine)->engine_walk_up(_: ast::ExprRef, _: EngineSink) ?String!B
 }
 
 // zig: habits/paths.zig:pathType
-pub fn (c: mut Engine)->engine_habits_paths_path_type(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:pathType")
+pub fn (c: mut Engine)->engine_habits_paths_path_type(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if args.len() != 1 {
+        return false
+    }
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let what: String = try c->engine_shape_what(s)
+    let message = "there is no `${what}`: a path is a `String`, and `std::path`'s functions read it; there is no path type"
+    let text: String = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+    let edit: EngineEdit = c.engine_shape_edit(s, own text)
+    try c->engine_report_edit(s.at, "unknown-function", own message, own edit)
+    return true
 }
 
 // zig: habits/paths.zig:pathOf
@@ -120,7 +155,7 @@ pub fn (c: mut Engine)->engine_habits_paths_path_of(
                     return false
                 }
                 let a: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
-                if !try c->engine_is_string(a) {
+                if !c.engine_is_string(a) {
                     return false
                 }
             }
@@ -134,7 +169,7 @@ pub fn (c: mut Engine)->engine_habits_paths_path_of(
                 "a `String` has no `${name}()`",
                 call.name.start,
                 o,
-                args,
+                c.file.arena.operands->add(own args),
                 false,
             )
         }
@@ -143,25 +178,171 @@ pub fn (c: mut Engine)->engine_habits_paths_path_of(
 }
 
 // zig: habits/paths.zig:rustAncestors
-pub fn (c: mut Engine)->engine_rust_ancestors(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:rustAncestors")
+fn (c: mut Engine)->engine_rust_ancestors(e: ast::ExprRef) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            for j in 0..<call.args.len() {
+                try c->engine_arg_alone(c.file.arena.operands.get(call.args)[j])
+            }
+            let p: String = try c->engine_text(call.object)
+            let message = "a `String` has no `ancestors()`: a path is a `String`, and the directories from it up are given by the iterator `path::ancestors(p)`, written after `in`"
+            let form: ?EngineLoopForm = c.ctx.form
+            if form != null && form.call == e && call.args.len() == 0 {
+                let edit = EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "path::ancestors(${p})",
+                    import_: "std::path",
+                    ..
+                }
+                try c->engine_report_edit(
+                    call.name.start,
+                    "unknown-function",
+                    own message,
+                    own edit,
+                )
+            } else {
+                c->engine_report(
+                    call.name.start,
+                    "unknown-function",
+                    own message,
+                    "loop over them where they are used: `for d in path::ancestors(${p}) {`",
+                )
+            }
+            return true
+        }
+        _ => panic("expected method call")
+    }
 }
 
 // zig: habits/paths.zig:isString
-pub fn (c: mut Engine)->engine_is_string(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:isString")
+fn (c: Engine).engine_is_string(arg: ast::ExprRef) bool {
+    let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+    match k {
+        ast::ExprKind.String, ast::ExprKind.Interp => return true
+        ast::ExprKind.Name => {
+            let i: ?u32 = c.engine_find_local(c.src.spelling(k.text))
+            return i != null && c.rows.locals.rows[usize(i)].type == checked::STRING
+        }
+        _ => return false
+    }
 }
 
 // zig: habits/paths.zig:fix
-pub fn (c: mut Engine)->engine_habits_paths_fix(
-    _: ast::ExprRef,
-    _: String,
-    _: u32,
-    _: EngineOursKey,
-    _: []ast::ExprRef,
-    _: bool,
+fn (c: mut Engine)->engine_habits_paths_fix(
+    e: ast::ExprRef,
+    missing: String,
+    at: u32,
+    o: EngineOursKey,
+    args: ast::Run<ast::ExprRef>,
+    swap: bool,
 ) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:fix")
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let message = "${missing}: ${o.engine_ours_what()}"
+    let texts: []checked::Text = c.out.text_run(a.texts)
+    let p: String
+    if texts.len() > 0 {
+        p = String.over(c.out.text(texts[0])).clone()
+    } else {
+        p = "p"
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    var edit = EngineEdit{ start: node.start, end: node.end, text: "", import_: "std::path", .. }
+    let items: []ast::ExprRef = c.file.arena.operands.get(args)
+    match o {
+        EngineOursKey.Join => {
+            if items.len() < 2 {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    own message,
+                    "write `\"\${a}/\${b}\"`, or `path::resolve(b, a)` where `b` may be absolute",
+                )
+                return true
+            }
+            var parts: String = "\""
+            for k, x in items {
+                if k > 0 {
+                    parts->append("/")
+                }
+                parts->append(c.engine_join_part(x))
+            }
+            parts->append("\"")
+            edit.text = own parts
+            edit.import_ = null
+            if items.len() == 2 {
+                match c.file.arena.expr(parser::strip_parens(items[1], c.file.arena)).kind {
+                    ast::ExprKind.String => {}
+                    _ => {
+                        let second: String = String.over(c.out.text(texts[1]))
+                        edit.note = ", or `path::resolve(${second}, ${p})` where `${second}` may be absolute"
+                    }
+                }
+            }
+        }
+        EngineOursKey.Stem => edit.text = "path::basename(path::trim_extension(${p}))"
+        EngineOursKey.WithExtension, EngineOursKey.SetExtension => {
+            let ext: String
+            if items.len() == 2 {
+                let k: ast::ExprKind = (
+                    c.file.arena.expr(parser::strip_parens(items[1], c.file.arena)).kind
+                )
+                match k {
+                    ast::ExprKind.String => {
+                        let bytes: String = c.src.spelling(k.bytes)
+                        if bytes.starts_with(".") {
+                            ext = bytes.clone()
+                        } else {
+                            ext = ".${bytes}"
+                        }
+                    }
+                    _ => ext = ".\${${String.over(c.out.text(texts[1]))}}"
+                }
+            } else {
+                ext = ".…"
+            }
+            let made = "\"\${path::trim_extension(${p})}${ext}\""
+            if o == EngineOursKey.SetExtension {
+                edit.text = "${p} = ${made}"
+            } else {
+                edit.text = own made
+            }
+        }
+        EngineOursKey.Relative => {
+            if items.len() != 2 {
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    own message,
+                    "write `path::relative(p, dir)`, which gives `p` as seen from `dir`",
+                )
+                return true
+            }
+            let first: String = String.over(c.out.text(texts[usize(swap)]))
+            let second: String = String.over(c.out.text(texts[usize(!swap)]))
+            edit.text = "path::relative(${first}, ${second})"
+        }
+        _ => {
+            let tag: String
+            match o {
+                EngineOursKey.Basename => tag = "basename"
+                EngineOursKey.Dirname => tag = "dirname"
+                EngineOursKey.Extension => tag = "extension"
+                EngineOursKey.Clean => tag = "clean"
+                EngineOursKey.IsAbsolute => tag = "is_absolute"
+                _ => panic("expected a single-path operation")
+            }
+            if items.len() != 1 {
+                c->engine_report(at, "unknown-function", own message, "write `path::${tag}(p)`")
+                return true
+            }
+            edit.text = "path::${tag}(${p})"
+        }
+    }
+    try c->engine_report_edit(at, "unknown-function", own message, own edit)
+    return true
 }
 
 // zig: habits/paths.zig:dottedExtension
@@ -326,29 +507,91 @@ pub fn (c: Engine).engine_seen(shape: HabitShape) HabitShape {
 }
 
 // zig: habits/paths.zig:cwdCall
-pub fn (c: mut Engine)->engine_cwd_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:cwdCall")
+pub fn (c: mut Engine)->engine_cwd_call(shape: HabitShape) bool!BodyError {
+    let s: HabitShape = c.engine_seen(shape)
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let x: ?String = c.engine_io_of(a.texts, a.types)
+    let m: ?u32 = c.input.modules.engine_modules_find("std::fs")
+    if m == null {
+        panic("expected the fs module")
+    }
+    let fs: FixModule = try c.engine_fix_module(m)
+    let at: u32 = s.engine_shape_missing_at()
+    let missing: String = try c->engine_shape_missing(s)
+    let message = "${missing}: the working directory is `fs::cwd(io)`, as the user reached it, through a link too"
+    let node: ast::Expr = c.file.arena.expr(s.node)
+    let cap: String = x.clone() ?? "io"
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${fs.name}::cwd(${cap})",
+        import_: "std::fs",
+        io: x == null,
+        ..
+    }
+    let ret: checked::Type = try c->engine_std_ret("std::fs", "cwd")
+    let fix: EngineFix = try c->engine_call_fix(edit, ret)
+    c->engine_report_fix(at, "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/paths.zig:chdirCall
-pub fn (c: mut Engine)->engine_chdir_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:chdirCall")
+pub fn (c: mut Engine)->engine_chdir_call(shape: HabitShape) bool!BodyError {
+    let s: HabitShape = c.engine_seen(shape)
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let dir: String = c.engine_path_of_args(a.texts, a.types) ?? "dir"
+    let at: u32 = s.engine_shape_missing_at()
+    let missing: String = try c->engine_shape_missing(s)
+    c->engine_report(
+        at,
+        "unknown-function",
+        "${missing}: the working directory is the world's, set by whoever started the program, and nothing changes it: a change would change, at a distance, what every relative path in every task means",
+        "resolve each path against that directory instead, `path::resolve(name, ${dir})`, and open what it gives",
+    )
+    return true
 }
 
 // zig: habits/paths.zig:realpathCall
-pub fn (c: mut Engine)->engine_realpath_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:realpathCall")
+pub fn (c: mut Engine)->engine_realpath_call(shape: HabitShape) bool!BodyError {
+    let s: HabitShape = c.engine_seen(shape)
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let missing: String = try c->engine_shape_missing(s)
+    let at: u32 = s.engine_shape_missing_at()
+    let p: ?String = c.engine_path_of_args(a.texts, a.types)
+    let x: ?String = c.engine_io_of(a.texts, a.types)
+    return try c->engine_realpath_fix(s.node, missing, at, p, x)
 }
 
 // zig: habits/paths.zig:realpathFix
 pub fn (c: mut Engine)->engine_realpath_fix(
-    _: ast::ExprRef,
-    _: String,
-    _: u32,
-    _: ?String,
-    _: ?String,
+    e: ast::ExprRef,
+    missing: String,
+    at: u32,
+    p: ?String,
+    x: ?String,
 ) bool!BodyError {
-    return c->unported("zig:habits/paths.zig:realpathFix")
+    let message = "${missing}: a path absolute, clean and with every link resolved is `fs::realpath(p, io)`, a `?String`, null where a part of it is missing"
+    if p == null {
+        c->engine_report(at, "unknown-function", own message, "write `fs::realpath(p, io)`")
+        return true
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let cap: String = x.clone() ?? "io"
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "fs::realpath(${p}, ${cap})",
+        import_: "std::fs",
+        io: x == null,
+        ..
+    }
+    let ret: checked::Type = try c->engine_std_ret("std::fs", "realpath")
+    let fix: EngineFix = try c->engine_call_fix(edit, ret)
+    c->engine_report_fix(at, "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/paths.zig:absCall
@@ -386,7 +629,7 @@ pub fn (c: mut Engine)->engine_abs_fix(
     let message = "${missing}: a path is made absolute by resolving it against the working directory, `path::resolve(p, cwd)`, where `cwd` is `fs::cwd(io)`"
     let given: String = p.clone() ?? "p"
     if try c->engine_may_try_io() {
-        let ref: ast::ExprRef = try c->engine_replace_tried_call(e)
+        let ref: ast::ExprRef = c.engine_replace_tried_call(e)
         let target: ast::Expr = c.file.arena.expr(ref)
         let edit = EngineEdit{
             start: target.start,
@@ -847,13 +1090,31 @@ pub fn (c: mut Engine)->engine_walk_method(m: EngineHabitMethod) bool!BodyError 
 }
 
 // zig: habits/paths.zig:skipDirName
-pub fn (c: mut Engine)->engine_skip_dir_name(_: u32, _: String) !BodyError {
-    return c->unported("zig:habits/paths.zig:skipDirName")
+pub fn (c: mut Engine)->engine_skip_dir_name(at: u32, written: String) !BodyError {
+    c->engine_report(
+        at,
+        "unknown-name",
+        "there is no `${written}`: a directory walk has no callback to return a skip value from",
+        "inside `for let e = try walk->next(io)`, write `walk->skip_children()` just after the directory to skip",
+    )
 }
 
 // zig: habits/paths.zig:replaceTriedCall
-pub fn (c: mut Engine)->engine_replace_tried_call(_: ast::ExprRef) ast::ExprRef!BodyError {
-    return c->unported("zig:habits/paths.zig:replaceTriedCall")
+fn (c: Engine).engine_replace_tried_call(e: ast::ExprRef) ast::ExprRef {
+    let t: ?EngineTryAt = c.ctx.statement.try_at
+    if t == null {
+        return e
+    }
+    let k: ast::ExprKind = c.file.arena.expr(t.e).kind
+    match k {
+        ast::ExprKind.Try => {
+            if parser::strip_parens(k.value, c.file.arena) == e {
+                return t.e
+            }
+        }
+        _ => {}
+    }
+    return e
 }
 
 // zig: habits/paths.zig:nameFix
@@ -892,7 +1153,7 @@ pub fn (c: mut Engine)->engine_name_fix(
         return true
     }
     if job == EngineNameJobKey.Exists && try c->engine_may_try_io() {
-        let ref: ast::ExprRef = try c->engine_replace_tried_call(e)
+        let ref: ast::ExprRef = c.engine_replace_tried_call(e)
         let target: ast::Expr = c.file.arena.expr(ref)
         let edit = EngineEdit{
             start: target.start,

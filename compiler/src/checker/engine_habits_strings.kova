@@ -1,6 +1,7 @@
 import c
 import kova_selfhost::host
 import kova_selfhost::parser
+import kova_selfhost::lexer
 import kova_selfhost::ast
 import kova_selfhost::checked
 
@@ -136,11 +137,28 @@ pub fn (c: mut Engine)->engine_part(a: EngineHabitArgs) bool!BodyError {
 
 // zig: habits/strings.zig:emptyCountPart
 pub fn (c: mut Engine)->engine_empty_count_part(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::ExprId,
+    e: ast::ExprRef,
+    part_expr: ast::ExprRef,
+    part_value: checked::ExprId,
 ) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:emptyCountPart")
+    if (try c->engine_byte_length(part_value)) != 0 {
+        return false
+    }
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let x: String
+    match call {
+        ast::ExprKind.MethodCall => x = c.engine_source(call.object)
+        _ => panic("expected a count method call")
+    }
+    let at: u32 = c.file.arena.expr(parser::strip_parens(part_expr, c.file.arena)).start
+    let part: String = c.engine_source(part_expr)
+    c->engine_report(
+        at,
+        "empty-part",
+        "`String.count` needs a non-empty part, and `${part}` has no bytes",
+        "pass the text to count, as in `${x}.count(\",\")`",
+    )
+    return true
 }
 
 // zig: habits/strings.zig:splitSeparator
@@ -206,13 +224,27 @@ pub fn (c: mut Engine)->engine_split_separator(a: EngineHabitArgs) bool!BodyErro
 }
 
 // zig: habits/strings.zig:rustNew
-pub fn (c: mut Engine)->engine_rust_new(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:rustNew")
+pub fn (c: mut Engine)->engine_rust_new(s: HabitShape) bool!BodyError {
+    if (
+        s.form != HabitForm.Path
+        || s.module_id != null
+        || s.engine_habit_operands(c.file.arena).len() != 0
+    ) {
+        return false
+    }
+    try c->engine_empty_string(s.node, s.engine_shape_missing_at())
+    return true
 }
 
 // zig: habits/strings.zig:emptyString
-pub fn (c: mut Engine)->engine_empty_string(_: ast::ExprRef, _: u32) !BodyError {
-    return c->unported("zig:habits/strings.zig:emptyString")
+pub fn (c: mut Engine)->engine_empty_string(e: ast::ExprRef, at: u32) !BodyError {
+    let edit: EngineEdit = EngineEdit.of(c.file.arena.expr(e), "\"\"")
+    try c->engine_report_edit(
+        at,
+        "unknown-function",
+        "an empty `String` is a literal, not a constructor call",
+        own edit,
+    )
 }
 
 // zig: habits/strings.zig:appendRepair
@@ -255,7 +287,7 @@ pub fn (c: mut Engine)->engine_append_habit(e: ast::ExprRef, missing: String) bo
                         if whole.strip_parens(c.file.arena) == e {
                             let written: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
                             let arg: ast::ExprRef = c.engine_string_of_bytes(written) ?? written
-                            let text: ?String = try c->engine_append_text(
+                            let text: ?String = c.engine_append_text(
                                 call.object,
                                 arg,
                                 checked::STRING,
@@ -321,7 +353,7 @@ pub fn (c: mut Engine)->engine_assign_join(
     let message = "`+` doesn't join strings: extend the existing `String` with `append`"
     let start: u32 = c.file.arena.expr(a.target).start
     let end: u32 = c.file.arena.expr(a.value).end
-    let text: ?String = try c->engine_append_text(dest, r, t)
+    let text: ?String = c.engine_append_text(dest, r, t)
     if text != null {
         let edit = EngineEdit{ start: start, end: end, text: own text, .. }
         let fix: ?EngineFix = try c->engine_append_repair(edit)
@@ -414,18 +446,18 @@ fn (c: mut Engine)->engine_stable_place(e: ast::ExprRef) bool {
 }
 
 // zig: habits/strings.zig:appendText
-pub fn (c: mut Engine)->engine_append_text(
+pub fn (c: Engine).engine_append_text(
     dest: ast::ExprRef,
     value: ast::ExprRef,
     t: checked::Type,
-) ?String!BodyError {
+) ?String {
     let x: ast::ExprRef = parser::strip_parens(value, c.file.arena)
     let source: String = c.engine_source(value).clone()
     var separate: bool = t != checked::STRING
     if !separate {
         let k: ast::ExprKind = c.file.arena.expr(x).kind
         match k {
-            ast::ExprKind.Interp => separate = !try c->engine_simple_interpolation(k.pieces)
+            ast::ExprKind.Interp => separate = !c.engine_simple_interpolation(k.pieces)
             _ => {}
         }
     }
@@ -439,25 +471,77 @@ pub fn (c: mut Engine)->engine_append_text(
 }
 
 // zig: habits/strings.zig:simpleInterpolation
-pub fn (c: mut Engine)->engine_simple_interpolation(_: ast::Run<ast::Piece>) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:simpleInterpolation")
+fn (c: Engine).engine_simple_interpolation(pieces: ast::Run<ast::Piece>) bool {
+    for piece in c.file.arena.pieces.get(pieces) {
+        let x: ast::ExprRef
+        match piece {
+            ast::Piece.Bytes => continue
+            ast::Piece.Value => x = parser::strip_parens(piece.expr, c.file.arena)
+        }
+        let k: ast::ExprKind = c.file.arena.expr(x).kind
+        match k {
+            ast::ExprKind.String, ast::ExprKind.Char, ast::ExprKind.Int, ast::ExprKind.Float => {}
+            ast::ExprKind.Name => {
+                let i: ?u32 = c.engine_find_local(c.src.spelling(k.text))
+                if i == null {
+                    return false
+                }
+                let t: checked::Type = c.rows.locals.rows[usize(i)].type
+                if t != checked::STRING && t != checked::BOOL && !t.is_number() {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
 }
 
 // zig: habits/strings.zig:reportJoin
 pub fn (c: mut Engine)->engine_report_join(
-    _: u32,
-    _: u32,
-    _: u32,
-    _: String,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
+    at: u32,
+    start: u32,
+    end: u32,
+    prefix: String,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
 ) !BodyError {
-    return c->unported("zig:habits/strings.zig:reportJoin")
+    let message = "`+` doesn't join strings: a new `String` is made by interpolation, which allocates where it is written"
+    let left: ?String = c.engine_join_operand(l)
+    let right: ?String = c.engine_join_operand(r)
+    if left != null && right != null {
+        let edit = EngineEdit{ start: start, end: end, text: "${prefix}\"${left}${right}\"", .. }
+        try c->engine_report_edit(at, "string-join", own message, own edit)
+    } else {
+        c->engine_report(
+            at,
+            "string-join",
+            own message,
+            "bind the operands separately and interpolate them in order, as in `\"\${left}\${right}\"`",
+        )
+    }
 }
 
 // zig: habits/strings.zig:joinOperand
-pub fn (c: mut Engine)->engine_join_operand(_: ast::ExprRef) ?String!BodyError {
-    return c->unported("zig:habits/strings.zig:joinOperand")
+fn (c: Engine).engine_join_operand(e: ast::ExprRef) ?String {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let source: String = c.engine_source(x)
+    if source.contains("\r") || source.contains("\n") {
+        return null
+    }
+    match c.file.arena.expr(x).kind {
+        ast::ExprKind.String => {
+            if source[0] == '"' && lexer::quote_width(source, 0) == 1 {
+                let body: String = source[1..<(source.len() - 1)]
+                // A trailing dollar must not start interpolation with the next operand.
+                if !body.ends_with("$") {
+                    return body.clone()
+                }
+            }
+        }
+        _ => {}
+    }
+    return "\${${source}}"
 }
 
 // zig: habits/strings.zig:asciiLoose
@@ -789,8 +873,18 @@ pub fn (c: mut Engine)->engine_habits_strings_named(
 }
 
 // zig: habits/strings.zig:known
-pub fn (c: mut Engine)->engine_habits_strings_known(_: String) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:known")
+fn engine_habits_strings_known(name: String) bool {
+    for n in ENGINE_STRING_NAMES {
+        if n[0] == name {
+            return true
+        }
+    }
+    for t in ENGINE_STRING_TAKE_NAMES {
+        if t[0] == name {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: habits/strings.zig:what
@@ -834,13 +928,96 @@ pub fn (c: mut Engine)->engine_text_of(arg: ast::ExprRef) String!BodyError {
 }
 
 // zig: habits/strings.zig:goStrings
-pub fn (c: mut Engine)->engine_go_strings(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:goStrings")
+pub fn (c: mut Engine)->engine_go_strings(s: HabitShape) bool!BodyError {
+    if s.name == "Count" {
+        return try c->engine_go_count(s)
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if args.len() == 0 {
+        return false
+    }
+    if s.name == "Join" {
+        let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+        let missing: String = try c->engine_shape_missing(s)
+        let message = "${missing}: a list's items with a separator between are `xs.join(sep)`, called on the items"
+        let texts: []checked::Text = c.out.text_run(a.texts)
+        let at: u32 = s.engine_shape_missing_at()
+        if texts.len() == 2 {
+            let xs: String = String.over(c.out.text(texts[0]))
+            let sep: String = String.over(c.out.text(texts[1]))
+            let edit: EngineEdit = c.engine_shape_edit(s, "${xs}.join(${sep})")
+            try c->engine_report_edit(at, "unknown-function", own message, own edit)
+        } else {
+            c->engine_report(at, "unknown-function", own message, "write `xs.join(sep)`")
+        }
+        return true
+    }
+    if !engine_habits_strings_known(s.name) {
+        return false
+    }
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    let at: u32 = s.engine_shape_missing_at()
+    let x: String = c.engine_source(c.file.arena.operands.get(args)[0])
+    let rest = ast::Run<ast::ExprRef>{ start: args.start + 1, count: args.count - 1 }
+    return try c->engine_habits_strings_named(s.node, missing, s.name, at, x, rest)
 }
 
 // zig: habits/strings.zig:goCount
-pub fn (c: mut Engine)->engine_go_count(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:goCount")
+fn (c: mut Engine)->engine_go_count(s: HabitShape) bool!BodyError {
+    let missing: String = try c->engine_shape_missing(s)
+    let message = "${missing}: the number of non-overlapping matches of a part is `count`"
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if args.len() == 2 {
+        let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let second: ast::ExprRef = c.file.arena.operands.get(args)[1]
+        let x: checked::ExprId = try c->engine_arg_alone_value(first)
+        let p: checked::ExprId = try c->engine_arg_alone_value(second)
+        let x_kind: ast::ExprKind = (
+            c.file.arena.expr(parser::strip_parens(first, c.file.arena)).kind
+        )
+        let p_kind: ast::ExprKind = (
+            c.file.arena.expr(parser::strip_parens(second, c.file.arena)).kind
+        )
+        let direct: bool
+        match x_kind {
+            ast::ExprKind.BorrowMut, ast::ExprKind.Give => direct = false
+            _ => direct = true
+        }
+        if c.out.expr(x).type == checked::STRING && direct {
+            let part: bool
+            match p_kind {
+                ast::ExprKind.BorrowMut, ast::ExprKind.Give => part = false
+                ast::ExprKind.Char => part = true
+                _ => {
+                    part = (
+                        c.out.expr(p).type == checked::STRING && (try c->engine_byte_length(p)) != 0
+                    )
+                }
+            }
+            if part {
+                let text: String = try c->engine_receiver_text(first)
+                let at: u32 = s.engine_shape_missing_at()
+                let value: String = try c->engine_text_of(second)
+                let edit: EngineEdit = c.engine_shape_edit(s, "${text}.count(${value})")
+                try c->engine_report_edit(at, "unknown-function", own message, own edit)
+                return true
+            }
+        }
+    } else {
+        for i in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+        }
+    }
+    c->engine_report(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        own message,
+        "call `s.count(part)` with a `String` to search and a non-empty `String` to count",
+    )
+    return true
 }
 
 // zig: habits/strings.zig:caseName
@@ -1235,8 +1412,100 @@ pub fn (c: mut Engine)->engine_byte_read(
 }
 
 // zig: habits/strings.zig:copiedBytes
-pub fn (c: mut Engine)->engine_copied_bytes(_: ast::ExprRef, _: checked::ExprId) !BodyError {
-    return c->unported("zig:habits/strings.zig:copiedBytes")
+pub fn (c: mut Engine)->engine_copied_bytes(e: ast::ExprRef, list: checked::ExprId) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let outer: ast::ExprKind = node.kind
+    let arg: ast::ExprRef
+    match outer {
+        ast::ExprKind.MethodCall => {
+            arg = parser::strip_parens(c.file.arena.operands.get(outer.args)[0], c.file.arena)
+        }
+        _ => panic("expected String.from")
+    }
+    let call: ast::ExprKind = c.file.arena.expr(arg).kind
+    let object: ast::ExprRef
+    let name: ast::Name
+    let args: ast::Run<ast::ExprRef>
+    match call {
+        ast::ExprKind.MethodCall => {
+            object = call.object
+            name = call.name
+            args = call.args
+        }
+        _ => return
+    }
+    let k: checked::ExprKind = c.out.expr(list).kind
+    let x: ast::ExprRef
+    let operand: checked::ExprId
+    let cloned: bool
+    match k {
+        checked::ExprKind.Clone => {
+            x = object
+            operand = k.operand
+            cloned = true
+        }
+        checked::ExprKind.Call => {
+            if k.call.through != null {
+                return
+            }
+            if name.text(c.src) == "clone" && args.len() == 0 {
+                let sig: EngineSignature = try c->engine_signature_at(k.call.func)
+                let callee: ?Callee = c.signature_callee(sig)
+                let in_std: bool
+                if callee == null {
+                    in_std = c.src.in_std
+                } else {
+                    in_std = c.engine_source_in_std(callee.access.src)
+                }
+                if !in_std {
+                    return
+                }
+                x = object
+            } else if args.len() == 1 {
+                let sig: EngineSignature = try c->engine_signature_at(k.call.func)
+                if !try c->engine_is_list_from(sig) {
+                    return
+                }
+                x = c.file.arena.operands.get(args)[0]
+            } else {
+                return
+            }
+            operand = c.out.item_run(k.call.args)[0]
+            cloned = false
+        }
+        _ => return
+    }
+    let bytes: String = c.engine_source(parser::strip_parens(x, c.file.arena))
+    let copy_text: String
+    let what: String
+    match c.out.expr(operand).kind {
+        checked::ExprKind.StrBytes => {
+            let source: ?ast::ExprRef = c.engine_string_of_bytes(x)
+            let text: String
+            if source != null {
+                text = c.engine_source(parser::strip_parens(source, c.file.arena))
+            } else {
+                text = bytes.clone()
+            }
+            copy_text = "${text}.clone()"
+            what = "`${text}` is a `String`, copied"
+        }
+        _ => {
+            copy_text = "String.over(${bytes}).clone()"
+            what = "bytes are copied into a `String`"
+        }
+    }
+    let message = "`${c.engine_source(arg)}` copies the bytes into a list for `String.from` to take over, which grows it again for the NUL a `String` ends in: ${what} with `${copy_text}`, which allocates once"
+    var edit: EngineEdit = EngineEdit.of(node, own copy_text)
+    edit.lead = "copy them into a `String` in one step: "
+    let copy: EngineFix = try c->fix_of(own edit)
+    let fix: EngineFix
+    if cloned {
+        fix = (try c->engine_take_over(x, e, copy, true)) ?? own copy
+    } else {
+        fix = own copy
+    }
+    c->engine_warn_fix(node.start, "copied-bytes", own message, own fix)
 }
 
 // zig: habits/strings.zig:stringOfBytes
@@ -1399,7 +1668,7 @@ pub fn (c: mut Engine)->engine_pad_loop(
     }
     let start: ast::ExprRef = r.start.strip_parens(c.file.arena)
     let end: ast::ExprRef = r.end.strip_parens(c.file.arena)
-    let len: ?ast::ExprRef = try c->engine_len_of(start)
+    let len: ?ast::ExprRef = c.engine_len_of(start)
     let text: ast::ExprRef
     if len != null {
         match c.out.expr(range.start).kind {
@@ -1432,7 +1701,7 @@ pub fn (c: mut Engine)->engine_pad_loop(
                     }
                     _ => return
                 }
-                let rhs: ?ast::ExprRef = try c->engine_len_of(last.rhs.strip_parens(c.file.arena))
+                let rhs: ?ast::ExprRef = c.engine_len_of(last.rhs.strip_parens(c.file.arena))
                 if rhs == null {
                     return
                 }
@@ -1446,9 +1715,9 @@ pub fn (c: mut Engine)->engine_pad_loop(
     let after: ast::Stmts = c.ctx.statement.after
     let before: ?ast::Ref<ast::Stmt> = c.ctx.statement.before
     let side: String
-    if after.count > 0 && try c->engine_appends(ast::Ref<ast::Stmt>{ index: after.start }, buf, s) {
+    if after.count > 0 && c.engine_appends(ast::Ref<ast::Stmt>{ index: after.start }, buf, s) {
         side = ">"
-    } else if before != null && try c->engine_appends(before, buf, s) {
+    } else if before != null && c.engine_appends(before, buf, s) {
         side = "<"
     } else {
         return
@@ -1492,17 +1761,42 @@ pub fn (c: Engine).engine_space_target(e: ast::ExprRef) ?ast::ExprRef {
 }
 
 // zig: habits/strings.zig:lenOf
-pub fn (c: mut Engine)->engine_len_of(_: ast::ExprRef) ?ast::ExprRef!BodyError {
-    return c->unported("zig:habits/strings.zig:lenOf")
+fn (c: Engine).engine_len_of(e: ast::ExprRef) ?ast::ExprRef {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            if !call.arrow && call.args.len() == 0 && call.name.text(c.src) == "len" {
+                return call.object
+            }
+            return null
+        }
+        _ => return null
+    }
 }
 
 // zig: habits/strings.zig:appends
-pub fn (c: mut Engine)->engine_appends(
-    _: ast::Ref<ast::Stmt>,
-    _: String,
-    _: String,
-) bool!BodyError {
-    return c->unported("zig:habits/strings.zig:appends")
+fn (c: Engine).engine_appends(st: ast::Ref<ast::Stmt>, buf: String, s: String) bool {
+    let stmt: ast::Stmt = c.file.arena.all_statements()[usize(st.index)]
+    let call: ast::ExprKind
+    match stmt {
+        ast::Stmt.Expr => call = c.file.arena.expr(stmt.value).kind
+        _ => return false
+    }
+    match call {
+        ast::ExprKind.MethodCall => {
+            return (
+                call.arrow
+                && call.name.text(c.src) == "append"
+                && call.args.len() == 1
+                && c.engine_source(parser::strip_parens(call.object, c.file.arena)) == buf
+                && c.engine_source(
+                        parser::strip_parens(c.file.arena.operands.get(call.args)[0], c.file.arena),
+                    )
+                    == s
+            )
+        }
+        _ => return false
+    }
 }
 
 // Builder
