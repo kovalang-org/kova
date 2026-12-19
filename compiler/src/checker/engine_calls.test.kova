@@ -281,3 +281,67 @@ test "a later read of a viewer restores the copying String fix and rolls back wi
     let freed: EngineFreedBy = try c->engine_freed_by(x, checked::TYPE_U8)
     testing::expect(freed.fix.contains("borrowed from the caller"))
 }
+
+test "builtin interface names include static requirements but not automatic format" {
+    var c: Engine = trial_engine()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let k: u32 = c.input.types.len()
+    c.input.types->append(TypeRow{ name: "Wire", src: src, iface: ObjectRef{ id: 0 }, .. })
+    c.input.sigs->push(dispatch_row(0, k, "format", SignatureKind.Dispatch, 0))
+    c.input.sigs->push(dispatch_row(1, k, "serialize", SignatureKind.Dispatch, 2))
+    c.input.sigs->push(dispatch_row(2, k, "deserialize", SignatureKind.Required, 3))
+    var indexes = EngineTypeIndexes{ .. }
+    indexes.lines->push(
+        EngineBuiltinLine{
+            of: checked::TYPE_U32,
+            src: src,
+            at: 0,
+            name: "u32",
+            implemented: List<u32>.from([k]),
+            implements_at: List<Path>.new(),
+            std_ifaces: 0,
+            ..
+        },
+    )
+    c.builtin_indexes = own indexes
+    testing::expect(try c->engine_line_iface(checked::TYPE_U8, "format") == null)
+    testing::expect(try c->engine_line_iface(checked::TYPE_U8, "serialize") == k)
+    testing::expect(try c->engine_line_iface(checked::TYPE_U8, "deserialize") == k)
+    testing::expect(try c->engine_line_iface(checked::TYPE_U32, "deserialize") == null)
+}
+
+test "std call spelling ties respect argument types and imported function values" {
+    var c: Engine = trial_engine()
+    c.input.modules = Modules.of(["std::alpha", "std::beta"], c.input.units)
+    c.input.scope.imports = List<?u32>.from([null, null, 0, null])
+    for i, module in ["alpha", "beta"] {
+        var src: diag::Source = c.src.clone()
+        src.in_std = true
+        src.module = "std::${module}"
+        c.input.units->push(Unit{ src: own src, file: c.file.clone(), .. })
+        var row: SignatureRow = dispatch_row(u32(i), 0, "read", SignatureKind.Declared, 1)
+        row.name = "${module}::read"
+        row.callee.owner = null
+        row.callee.access.src = SourceRef.File{ index: u32(i) }
+        row.callee.access.public = true
+        let types: [_]checked::Type = [checked::TYPE_U8, checked::BOOL]
+        row.callee.types.params->push(
+            ParamType{ name: "x", type: types[i], writable: false, owned: false, start: 0 },
+        )
+        c.input.sigs->push(own row)
+        let taken: ?u32 = try c.input.function_names->claim(null, "std::${module}::read", u32(i))
+        testing::expect(taken == null)
+    }
+    c.input.written.end = 2
+    let args: checked::Run<checked::Type> = c.out->add_types([checked::BOOL])
+    let exact: String = try c->engine_std_function_fix("read", args)
+    testing::expect(
+        exact
+        == "`read` is in `std::beta`: write `beta::read(…)`, with `import std::beta` at the top of the file",
+    )
+    let value: String = try c->engine_std_function_fix("read", null)
+    testing::expect(value.contains("alpha::read") && !value.contains("beta::read"))
+    let near: String = try c->engine_std_function_fix("reed", args)
+    testing::expect(near.contains("beta::read") && !near.contains("alpha::read"))
+}

@@ -5684,17 +5684,177 @@ pub fn (c: mut Engine)->engine_value_call(
 }
 
 // zig: calls.zig:lineIface
-pub fn (c: mut Engine)->engine_line_iface(_: checked::Type, _: String) ?u32!BodyError {
-    return c->unported("zig:calls.zig:lineIface")
+pub fn (c: mut Engine)->engine_line_iface(t: checked::Type, name: String) ?u32!BodyError {
+    try c->load_builtin_indexes()
+    if c.builtin_indexes == null {
+        panic("missing builtin indexes")
+    }
+    var lines = List<List<u32>>.new()
+    for line in c.builtin_indexes.lines {
+        lines->push(line.implemented.clone())
+    }
+    // The declaration store flattens both slot lists into generated signatures.
+    // Decode them once, not once per builtin line. The short name is the
+    // original declaration's even when its receiver has been rebound.
+    var receivers = List<SignatureRow>.new()
+    var statics = List<SignatureRow>.new()
+    for i in 0..<(c.input.written.start + u32(c.input.sigs.len())) {
+        let key: EngineSignature = c.signature_scan_key(i)
+        let decl: SignatureRow = try c->signature_declaration(key)
+        match decl.callee.kind {
+            SignatureKind.Dispatch => receivers->push(own decl)
+            SignatureKind.Required => statics->push(own decl)
+            _ => {}
+        }
+    }
+    for implemented in lines {
+        for k in implemented {
+            try c->engine_table_type_at(k)
+            for row in receivers {
+                if row.callee.owner != k || row.callee.short != name {
+                    continue
+                }
+                // Only a dispatch slot can carry the implicit format bit.
+                for slot in try c->engine_dispatch_slots(k) {
+                    if (
+                        slot.sig == row.callee.slot
+                        && !slot.format
+                        && !try c->engine_satisfies(t, k)
+                    ) {
+                        return k
+                    }
+                }
+            }
+            for row in statics {
+                if (
+                    row.callee.owner == k
+                    && row.callee.short == name
+                    && !try c->engine_satisfies(t, k)
+                ) {
+                    return k
+                }
+            }
+        }
+    }
+    return null
 }
 
 // zig: calls.zig:lineFunction
 pub fn (c: mut Engine)->engine_line_function(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: String,
+    e: ast::ExprRef,
+    t: checked::Type,
+    code: String,
 ) bool!BodyError {
-    return c->unported("zig:calls.zig:lineFunction")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let name: String = call.name.text(c.src).clone()
+            let k: ?u32 = try c->engine_line_iface(t, name)
+            if k == null {
+                return false
+            }
+            let on_value: bool = code == "no-function"
+            let what: String
+            if on_value {
+                let x: String = try c->engine_text(call.object)
+                what = "`${x}` is ${diag::an(c.engine_tn(t))}, which has"
+            } else {
+                what = "`${c.engine_tn(t)}` has"
+            }
+            try c->engine_info_at(k)
+            let iface: String = try c->engine_record_named(EngineRecordKey{ index: k, .. })
+            let message = "${what} no function `${name}`: it is `${iface}`'s, and `${c.engine_tn(t)}` doesn't implement it"
+            let helper: ?String
+            if t != checked::TYPE_U8 || call.arrow || call.type_args != null {
+                helper = null
+            } else if on_value && name == "serialize" {
+                helper = "write_field"
+            } else if !on_value && name == "deserialize" {
+                helper = "read_u8"
+            } else {
+                helper = null
+            }
+            var checked_arg = false
+            if helper != null && call.args.len() == 1 {
+                let a: ast::ExprRef = c.file.arena.operands.get(call.args)[0]
+                let arg: ast::ExprKind = c.file.arena.expr(a).kind
+                match arg {
+                    ast::ExprKind.BorrowMut => {
+                        let i: ?u32 = try c->engine_std_fn("std::serde", helper)
+                        if i != null {
+                            checked_arg = true
+                            let sig: EngineSignature = try c->engine_signature_at(i)
+                            let formal: ParamType = c.table_callee(sig).types.params[0]
+                            let p = EngineCallParam{
+                                declared: EngineGivenParam{ sig: sig, index: 0 },
+                                type: formal.type,
+                            }
+                            let param = "`${formal.name}`"
+                            let b: EngineBorrowed = try c->engine_borrow_arg(
+                                e,
+                                sig,
+                                a,
+                                p,
+                                param,
+                                null,
+                            )
+                            match b {
+                                EngineBorrowed.Borrow => {
+                                    try c->engine_end_borrowed(b.result.borrowing)
+                                    let edit: EngineEdit
+                                    if on_value {
+                                        let replacement = "${c.engine_source(arg.value)}->write_uint(u64(${c.engine_source(call.object)}))"
+                                        var writer: EngineEdit = EngineEdit.of(
+                                            node,
+                                            own replacement,
+                                        )
+                                        writer.lead = "`List<u8>` is bytes on the wire; to write one `u8` as a number, write "
+                                        edit = own writer
+                                    } else {
+                                        let row: Callee = c.table_callee(sig)
+                                        let module: ?String = c.engine_source_module(row.access.src)
+                                        if module == null {
+                                            return c->unported("zig:tables.zig:Table.sigAt")
+                                        }
+                                        var reader: EngineEdit = EngineEdit.of(
+                                            node,
+                                            "${last_name(module)}::${row.short}(${c.engine_source(a)})",
+                                        )
+                                        reader.import_ = module.clone()
+                                        reader.lead = "`u8` is bytes, so that a `List<u8>` is bytes on the wire, and one `u8` a number through `std::serde`'s function for it: write "
+                                        edit = own reader
+                                    }
+                                    try c->engine_report_edit(
+                                        call.name.start,
+                                        code.clone(),
+                                        own message,
+                                        own edit,
+                                    )
+                                    return true
+                                }
+                                EngineBorrowed.Failed => {}
+                                EngineBorrowed.Narrowed => {
+                                    panic("unexpected narrowed serde argument")
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !checked_arg {
+                for i in 0..<call.args.len() {
+                    let a: ast::ExprRef = c.file.arena.operands.get(call.args)[i]
+                    try c->engine_arg_alone(a)
+                }
+            }
+            let fix: String = try c->engine_unmet_fix(t, k)
+            c->engine_report(call.name.start, code.clone(), own message, own fix)
+            return true
+        }
+        _ => panic("lineFunction expects a method call")
+    }
 }
 
 // zig: calls.zig:noFunctions
@@ -7543,25 +7703,161 @@ pub fn (c: mut Engine)->engine_type_called(e: ast::ExprRef, want: ?checked::Type
 }
 
 // zig: calls.zig:stdUnknown
-pub fn (c: mut Engine)->engine_std_unknown(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:calls.zig:stdUnknown")
+pub fn (c: mut Engine)->engine_std_unknown(e: ast::ExprRef) !BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let args: EngineArgsAlone = try c->engine_calls_args_alone(call.args)
+            let types: ?checked::Run<checked::Type>
+            if call.value {
+                types = null
+            } else {
+                types = args.types
+            }
+            let name: String = call.name.text(c.src).clone()
+            let fix: String = try c->engine_std_function_fix(name, types)
+            if !c.engine_imported(ROOT_MODULE) {
+                c->engine_report(
+                    call.module.start,
+                    "unknown-module",
+                    "`std` is not an imported module",
+                    own fix,
+                )
+                return
+            }
+            c.rows.names->push(ROOT_MODULE)
+            c->engine_report(
+                call.name.start,
+                "unknown-function",
+                "`std` has no function `${name}`",
+                own fix,
+            )
+        }
+        _ => panic("stdUnknown expects a path call")
+    }
 }
 
 // zig: calls.zig:stdFunctionFix
 pub fn (c: mut Engine)->engine_std_function_fix(
-    _: String,
-    _: ?checked::Run<checked::Type>,
+    name: String,
+    args: ?checked::Run<checked::Type>,
 ) String!BodyError {
-    return c->unported("zig:calls.zig:stdFunctionFix")
+    var near: Nearest = Nearest{ name: name.clone(), .. }
+    var preferred: Nearest = Nearest{ name: name.clone(), .. }
+    var exact: ?u32 = null
+    for m in 2..<c.input.modules.user {
+        if !c.src.in_std && c.input.modules.std_only(m) {
+            continue
+        }
+        let key: ?EngineSignature = try c->engine_module_fn(m, name)
+        if key == null || !try c->engine_reaches(key) {
+            continue
+        }
+        let slot: u32 = try c->signature_slot(key)
+        let sig: EngineSignature = try c->engine_signature_at(slot)
+        let full: String = try c->signature_raw_name(sig)
+        near->add_at(0, full)
+        if exact == null {
+            exact = m
+        }
+        if try c->engine_prefer_function(m, sig, args) {
+            preferred->add_at(0, full)
+            exact = m
+        }
+    }
+    if exact == null {
+        let end: u32 = try c->engine_sig_scan_end()
+        for i in 0..<end {
+            let sig: EngineSignature = try c->engine_signature_at(i)
+            let row: Callee = c.table_callee(sig)
+            let src: SourceRef = row.access.src
+            if (
+                !c.engine_source_in_std(src)
+                || row.owner != null
+                || row.kind != SignatureKind.Declared
+            ) {
+                continue
+            }
+            let short: String = row.short.clone()
+            if !try c->engine_reaches(sig) {
+                continue
+            }
+            let path: ?String = c.engine_source_module(src)
+            if path == null {
+                return c->unported("zig:tables.zig:Table.sigAt")
+            }
+            let m: ?u32 = c.input.modules.engine_modules_find(path)
+            if m == null || m < 2 || (!c.src.in_std && c.input.modules.std_only(m)) {
+                continue
+            }
+            let full: String = try c->signature_raw_name(sig)
+            near->add(short, full)
+            if try c->engine_prefer_function(m, sig, args) {
+                preferred->add(short, full)
+            }
+        }
+    }
+    // A better type match must not displace a closer spelling.
+    if preferred.found.len() != 0 && preferred.found[0].edits == near.found[0].edits {
+        near = own preferred
+    }
+    if exact != null && args != null && near.found.len() == 1 {
+        return "`${name}` is in `${c.input.modules.engine_module_path(exact)}`: write `${near.found[0].text}(…)`${c.engine_import_it(exact)}"
+    }
+    let why = "`std` holds types only; its functions are in its modules"
+    let f: ?String = near.fix()
+    if f != null {
+        return "${why}: ${f}"
+    }
+    return why
 }
 
 // zig: calls.zig:preferFunction
 pub fn (c: mut Engine)->engine_prefer_function(
-    _: u32,
-    _: EngineSignature,
-    _: ?checked::Run<checked::Type>,
+    m: u32,
+    sig: EngineSignature,
+    args: ?checked::Run<checked::Type>,
 ) bool!BodyError {
-    return c->unported("zig:calls.zig:preferFunction")
+    if args == null {
+        return c.engine_imported(m)
+    }
+    if usize(args.count) != c.table_callee(sig).types.params.len() {
+        return false
+    }
+    for i in 0..<usize(args.count) {
+        let t: checked::Type = c.out.type_run(args)[i]
+        let param: checked::Type = c.table_callee(sig).types.params[i].type
+        if t == checked::ERR {
+            return false
+        }
+        if t == param {
+            continue
+        }
+        if c.table_callee(sig).type_params.len() == 0 {
+            return false
+        }
+        let k: ?u32 = param.named_index()
+        if k == null {
+            continue
+        }
+        let info: TypeRow = try c->engine_table_type_at(k)
+        let numeric: u8 = info.numeric
+        let lanes: ?u8 = info.lanes
+        if numeric != 0 && !try c->engine_meets_all(numeric, t) {
+            return false
+        }
+        if lanes != null && !try c->engine_lanes_meets(lanes, t) {
+            let actual: ?u32 = t.named_index()
+            if actual == null {
+                return false
+            }
+            let under: ?u8 = (try c->engine_table_type_at(actual)).lanes
+            if under == null || !try c->engine_lanes_implied(lanes, under) {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 // zig: calls.zig:leaveValue
