@@ -34,7 +34,8 @@ fn (m: EngineDiagnosticRemap).at(ordinal: ?usize) ?usize {
     return m.slots[ordinal - m.first]
 }
 
-enum EnginePatch {
+// Place slots are private to the current body, unlike syntax and diagnostics.
+enum EnginePlacePatch {
     Stood {
         at: usize,
         row: EngineEntry<u32>,
@@ -43,6 +44,9 @@ enum EnginePatch {
         at: usize,
         row: EngineEntry<checked::ExprId>,
     },
+}
+
+enum EnginePatch {
     RangeDrawClaim {
         slot: u32,
     },
@@ -107,7 +111,7 @@ pub fn (c: mut Engine)->forget_stood_place(root: ast::ExprRef) {
         if c.rows.stood[i].key == root.index {
             let row: EngineEntry<u32> = c.rows.stood->remove_at(i)
             if c.ctx.trial {
-                c.rows.changes->push(EnginePatch.Stood{ at: i, row: row })
+                c.rows.place_changes->push(EnginePlacePatch.Stood{ at: i, row: row })
             }
         }
     }
@@ -117,7 +121,7 @@ pub fn (c: mut Engine)->forget_stood_place(root: ast::ExprRef) {
         if c.rows.checked_values[i].key == root.index {
             let row: EngineEntry<checked::ExprId> = c.rows.checked_values->remove_at(i)
             if c.ctx.trial {
-                c.rows.changes->push(EnginePatch.CheckedValue{ at: i, row: row })
+                c.rows.place_changes->push(EnginePlacePatch.CheckedValue{ at: i, row: row })
             }
         }
     }
@@ -200,6 +204,7 @@ pub fn (c: mut Engine)->patch_spec_name(id: checked::SpecNameId, row: checked::S
     c.out->set_spec_name(id, row)
 }
 
+// storage: Replace a checked local, preserving its reserved row during trials.
 pub fn (c: mut Engine)->patch_local(id: checked::LocalId, row: checked::Local) {
     if c.ctx.trial {
         c.rows.changes->push(EnginePatch.Local{ id: id, row: c.out.local_row(id) })
@@ -369,13 +374,22 @@ fn (c: mut Engine)->undo_diagnostic_filter(undo: own EngineDiagnosticFilter) {
     }
 }
 
-fn (c: mut Engine)->undo_patches(end: usize) {
+fn (c: mut Engine)->undo_patches(end: usize, places: usize) {
+    for c.rows.place_changes.len() > places {
+        let patch: ?EnginePlacePatch = c.rows.place_changes->pop()
+        if patch != null {
+            match patch {
+                EnginePlacePatch.Stood => c.rows.stood->insert_at(patch.at, patch.row)
+                EnginePlacePatch.CheckedValue => {
+                    c.rows.checked_values->insert_at(patch.at, patch.row)
+                }
+            }
+        }
+    }
     for c.rows.changes.len() > end {
         let patch: ?EnginePatch = c.rows.changes->pop()
         if patch != null {
             match patch {
-                EnginePatch.Stood => c.rows.stood->insert_at(patch.at, patch.row)
-                EnginePatch.CheckedValue => c.rows.checked_values->insert_at(patch.at, patch.row)
                 EnginePatch.RangeDrawClaim => c.file.range_draws[usize(patch.slot)].claimed = false
                 EnginePatch.IfLet => c.file.arena.if_lets->get(patch.ref).edit = own patch.edit
                 EnginePatch.Counter => {
@@ -403,8 +417,7 @@ fn (c: mut Engine)->undo_patches(end: usize) {
     }
 }
 
-// Build a replacement only when a diagnostic actually changes. The old
-// row, including its edit pieces, belongs to the undo log during a retry.
+// storage: Borrow the indexed warning or error row.
 fn (c: Engine).diagnostic_row(warning: bool, at: usize) diag::Diagnostic in c {
     if warning {
         return c.warnings.items[at]
@@ -412,6 +425,7 @@ fn (c: Engine).diagnostic_row(warning: bool, at: usize) diag::Diagnostic in c {
     return c.diags.items[at]
 }
 
+// storage: Copy an optional diagnostic string into the replacement row.
 fn diagnostic_text(t: ?String) ?String {
     if t != null {
         return t.clone()
@@ -419,6 +433,7 @@ fn diagnostic_text(t: ?String) ?String {
     return null
 }
 
+// storage: Copy a diagnostic and its edits, leaving the original intact for rollback.
 pub fn (c: Engine).replacement_diagnostic(warning: bool, at: usize) diag::Diagnostic {
     let d: diag::Diagnostic = c.diagnostic_row(warning, at)
     var edit = List<diag::Piece>.new()

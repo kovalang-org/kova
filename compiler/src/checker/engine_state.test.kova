@@ -136,7 +136,9 @@ test "enclosing scopes preserve original parameters and rewind with a child tria
     c.input.params->push(checked::VOID)
     c.input.view = 0
     c.ctx.statement.body = ast::Stmts{ start: 7, count: 2 }
-    c.rows.locals.rows->push(
+    c.ctx.iter_sig = EngineSignature.Current
+    c.rows.paths->push(EnginePath{ local: 0, .. })
+    try c->engine_append_local(
         EngineLocal{
             local: checked::LocalId.of(0),
             name: null,
@@ -155,11 +157,26 @@ test "enclosing scopes preserve original parameters and rewind with a child tria
     )
     let parent: ?usize = child.enclosing
     testing::expect(parent != null && child.first_param == 1)
-    var capture: EngineLocal = c.rows.locals.rows[0]
+    c.read_scope = 9
+    let root: checked::FactKey = c.input.fact_key
+    let child_key: checked::FactKey = c->engine_nested_key(root, 3)
+    var frame: EngineAnonFrame = c->enter_anon(
+        child,
+        child_key,
+        "inner",
+        List<checked::Type>.new(),
+        checked::BOOL,
+    )
+    testing::expect(
+        c.input.fact_key == child_key && c.input.view == null && c.input.name == "inner",
+    )
+    testing::expect(c.ctx.iter_in_anon && c.ctx.iter_sig == null && c.ctx.trial)
+    testing::expect(c.rows.locals.rows.len() == 0 && c.rows.paths[0].local == 0)
+    var capture: EngineLocal = frame.rows.locals.rows[0]
+    capture.local = c.out.next_local()
     capture.param = ParamMode.Borrow
-    c.rows.locals->put(0, capture)
-    c.ctx.anon = true
-    c.ctx.statement = child
+    capture.capture = true
+    try c->engine_append_local(capture)
     let scope: EngineScope = c.engine_scope(parent)
     testing::expect(scope.body.start == 7 && scope.view == 0 && scope.params.count == 1)
     testing::expect(c.engine_scope_param(parent, 0).param == ParamMode.Own)
@@ -172,7 +189,104 @@ test "enclosing scopes preserve original parameters and rewind with a child tria
             _ => testing::expect(false)
         }
     }
+    let inner: EngineSnapshot = c->snapshot()
+    let nested: checked::FactKey = c->engine_nested_key(child_key, 1)
+    let id: ?checked::FrameId = nested.lexical
+    testing::expect(id != null && c.out.fact_rows().frame(id).parent == child_key.lexical)
+    let child_run: checked::Run<checked::Local> = try c->engine_checked_locals()
+    c.rows.stood->push(EngineEntry<u32>{ key: 4, value: 0 })
+    c->forget_stood_place(ast::ExprRef{ index: 4 })
+    c->commit_trial(inner)
+    c->leave_anon(mut frame)
+    testing::expect(c.input.fact_key == root && c.input.view == 0 && c.input.name == "main")
+    testing::expect(frame.rows.locals.rows[0].capture && !c.rows.locals.rows[0].capture)
+    testing::expect(c.rows.enclosing.len() == 0 && !c.ctx.anon)
+    testing::expect(c.out.local_run(child_run).len() == 1 && !c.out.local_run(child_run)[0].own_)
     try c->rollback(before)
+    testing::expect(c.rows.stood.len() == 0 && c.out.next_local().index == 1)
+    testing::expect(c.read_scope == 9)
+    let reused: checked::FactKey = c->engine_nested_key(root, 5)
+    let lexical: ?checked::FrameId = reused.lexical
+    testing::expect(
+        lexical == child_key.lexical
+        && lexical != null
+        && c.out.fact_rows().frame(lexical).ordinal == 5,
+    )
     testing::expect(c.rows.enclosing.len() == 0 && c.ctx.statement.enclosing == null)
     testing::expect(c.engine_scope_param(null, 0).param == ParamMode.Own)
+}
+
+test "record keys select the struct or variant fields in declaration order" {
+    var c: Engine = trial_engine()
+    let i: u32 = c.input.types.len()
+    let a = Field{ name: "a", start: 0, type: checked::BOOL, .. }
+    let b = Field{ name: "b", start: 1, type: checked::TYPE_I32, .. }
+    c.input.types->append(
+        TypeRow{
+            name: "Pair",
+            src: SourceRef.File{ index: 0 },
+            fields: List<Field>.from([own b, own a]),
+            ..
+        },
+    )
+    let pair = EngineRecordKey{ index: i, .. }
+    testing::expect(c.engine_record_fields(pair)[0].name == "b")
+    testing::expect(c.engine_record_fields(pair)[1].name == "a")
+    let j: u32 = c.input.types.len()
+    let value = Field{ name: "value", start: 3, type: checked::STRING, .. }
+    let arm = Variant{
+        name: Name{ text: "Some", start: 0 },
+        fields: List<Field>.from([own value]),
+        ..
+    }
+    c.input.types->append(
+        TypeRow{
+            name: "Choice",
+            src: SourceRef.File{ index: 0 },
+            variants: List<Variant>.from([own arm]),
+            ..
+        },
+    )
+    testing::expect(
+        c.engine_record_fields(EngineRecordKey{ index: j, variant: 0 })[0].name == "value",
+    )
+}
+
+test "publishing outer locals keeps the child run intact" {
+    var c: Engine = trial_engine()
+    c.ctx.anon = true
+    let first = EngineLocal{
+        local: c.out.next_local(),
+        name: null,
+        type: checked::TYPE_I32,
+        start: 0,
+        line: 1,
+        param: ParamMode.Own,
+        ..
+    }
+    try c->engine_append_local(first)
+    let st: EngineStatement = c->engine_anon_statement(ast::Stmts{ .. }, EngineSignature.Current, 0)
+    let root: checked::FactKey = c.input.fact_key
+    let nested: checked::FactKey = c->engine_nested_key(root, 0)
+    var frame: EngineAnonFrame = c->enter_anon(st, nested, "child", List<checked::Type>.new(), null)
+    var slot: EngineLocal = first
+    slot.local = c.out.next_local()
+    slot.type = checked::BOOL
+    slot.param = ParamMode.Borrow
+    try c->engine_append_local(slot)
+    c->exchange_anon(mut frame)
+    testing::expect(c.rows.locals.rows[0].type == checked::TYPE_I32)
+    c->exchange_anon(mut frame)
+    let child: checked::Run<checked::Local> = try c->engine_checked_locals()
+    c->leave_anon(mut frame)
+    slot.local = c.out.next_local()
+    slot.type = checked::TYPE_U8
+    try c->engine_append_local(slot)
+    let outer: checked::Run<checked::Local> = try c->engine_checked_locals()
+    testing::expect(outer.count == 2 && outer.start > child.start)
+    testing::expect(c.out.local_run(child)[0].type == checked::BOOL)
+    testing::expect(
+        c.out.local_run(outer)[0].own_ && c.out.local_run(outer)[1].type == checked::TYPE_U8,
+    )
+    testing::expect(c.rows.locals.rows[0].local.index == outer.start)
 }

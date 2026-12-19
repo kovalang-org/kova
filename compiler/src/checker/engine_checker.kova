@@ -7,6 +7,8 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 
 struct Engine {
+    // Reads.current follows the result hash walk, including abandoned trials.
+    read_scope: ?u32 = null,
     cast_probe: ?checked::CastProbe = null,
     src: diag::Source,
     file: ast::File,
@@ -67,6 +69,7 @@ fn (w: mut BodyWorkspace)->recursive_block(
     c.rows.flows->push(EngineFlow{ .. })
     let result: checked::Run<checked::Stmt>!BodyError = c->engine_top_level(block, w.iterator_body)
     if result.error == null {
+        w.locals_base = c.out.next_local().index - u32(c.rows.locals.rows.len())
         w.modes->clear()
         for i, local in c.rows.locals.rows {
             w.modes->push(c.engine_local_mode(local, u32(i)))
@@ -101,7 +104,6 @@ fn (c: mut Engine)->engine_top_level(
         c.ctx.iter_sig = EngineSignature.Current
     }
     let stmts: ast::Stmts = block.stmts
-    let base: u32 = c.out.next_local().index - u32(c.rows.locals.rows.len())
     var rows = List<checked::Stmt>.new()
     for i in 0..<c.input.params.len() {
         let ty: checked::Type = c.input.params[i]
@@ -177,7 +179,7 @@ fn (c: mut Engine)->engine_top_level(
     try c->engine_text_builders(stmts, errors)
     try c->engine_type_fixes([errors, warned], true)
     let locals: checked::Run<checked::Local> = try c->engine_checked_locals()
-    if locals.start != base {
+    if locals.end() != c.out.next_local().index {
         panic("incomplete local publication")
     }
     return c.out->add_stmts(rows)
@@ -516,14 +518,33 @@ pub fn (c: mut Engine)->engine_kept_for_task(_: checked::ExprId, _: u32) bool!Bo
     return c->unported("zig:checker.zig:keptForTask")
 }
 
+// Child bodies can interrupt the reserved local suffix. Their runs and
+// earlier trial IDs must stay put. Only the final parent needs a fresh run.
+// storage: Gather interrupted local reservations at the end of the checked column.
+fn (c: mut Engine)->pack_local_slots() u32 {
+    let count = u32(c.rows.locals.rows.len())
+    let end: u32 = c.out.next_local().index
+    if count == 0 || c.rows.locals.rows[0].local.index == end - count {
+        return end - count
+    }
+    for i in 0..<c.rows.locals.rows.len() {
+        var d: EngineLocal = c.rows.locals.rows[i]
+        let slot: checked::Local = c.out.local_row(d.local)
+        d.local = c.out->add_local(slot)
+        c.rows.locals->put(u32(i), d)
+    }
+    return end
+}
+
 // zig: checker.zig:checkedLocals
 pub fn (c: mut Engine)->engine_checked_locals() checked::Run<checked::Local>!BodyError {
-    if c.ctx.trial {
+    if c.ctx.trial && !c.ctx.anon {
         panic("local publication during a trial")
     }
     let count = u32(c.rows.locals.rows.len())
-    let start: u32 = c.out.next_local().index - count
-    for i, d in c.rows.locals.rows {
+    let start: u32 = c->pack_local_slots()
+    for i in 0..<c.rows.locals.rows.len() {
+        let d: EngineLocal = c.rows.locals.rows[i]
         if d.local.index != start + u32(i) {
             panic("noncontiguous body locals")
         }
@@ -543,7 +564,7 @@ pub fn (c: mut Engine)->engine_checked_locals() checked::Run<checked::Local>!Bod
         let in_place: bool = (
             c.engine_read_in_place(d) || (!writable && !c.ctx.anon && c.input.view == u32(i))
         )
-        c.out->set_local(
+        c->patch_local(
             d.local,
             checked::Local{
                 name: name,

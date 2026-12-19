@@ -30,6 +30,7 @@ fn (col: EngineColumn<T>).position() EnginePosition {
     return EnginePosition{ rows: col.rows.len(), undo: col.undo.len() }
 }
 
+// storage: Replace a column slot and journal the displaced row.
 pub fn (col: mut EngineColumn<T>)->put(at: u32, value: own T) {
     let old: T = mem::replace(mut col.rows[usize(at)], own value)
     col.undo->push(EngineEntry<T>{ key: at, value: own old })
@@ -190,6 +191,7 @@ pub fn (c: mut Engine)->set_constant_spelling(
 
 struct EngineRows {
     changes: List<EnginePatch> = List<EnginePatch>.new(),
+    place_changes: List<EnginePlacePatch> = List<EnginePlacePatch>.new(),
     viewers: List<[2]u32> = List<[2]u32>.new(),
     indices: List<usize> = List<usize>.new(),
     pieces: List<diag::Piece> = List<diag::Piece>.new(),
@@ -272,6 +274,8 @@ struct EngineRows {
     dead_arms: List<u32> = List<u32>.new(),
     reported_moves: List<u64> = List<u64>.new(),
     judged: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+    // Active field ancestry only. Alternative interface proofs have separate visited sets.
+    clone_path: List<u32> = List<u32>.new(),
     in_place: List<ast::ExprRef> = List<ast::ExprRef>.new(),
     borrowed_pointers: List<ast::ExprRef> = List<ast::ExprRef>.new(),
     claimed: List<u32> = List<u32>.new(),
@@ -287,8 +291,104 @@ struct EngineRows {
     contracts: List<EngineEntry<CallFlow>> = List<EngineEntry<CallFlow>>.new(),
 }
 
+// A suspended checker owns its local columns, not a second copy of the
+// file, type job, checked bodies or diagnostic lists.
+struct EngineAnonFrame {
+    signature: ClosureSignature,
+    ctx: EngineContext,
+    rows: EngineRows = EngineRows{ .. },
+    modes: List<checked::Mode> = List<checked::Mode>.new(),
+    local_names: ?Declared = null,
+}
+
+// storage: Exchange the active checker with a suspended lexical frame.
+pub fn (c: mut Engine)->exchange_anon(frame: mut EngineAnonFrame) {
+    mem::swap(mut c.ctx, mut frame.ctx)
+    mem::swap(mut c.local_names, mut frame.local_names)
+    mem::swap(mut c.seal.argument_modes, mut frame.modes)
+    mem::swap(mut c.input.name, mut frame.signature.name)
+    mem::swap(mut c.input.params, mut frame.signature.params)
+    mem::swap(mut c.input.result, mut frame.signature.result)
+    mem::swap(mut c.input.fact_key, mut frame.signature.key)
+    mem::swap(mut c.input.is_main, mut frame.signature.main)
+    mem::swap(mut c.input.view, mut frame.signature.view)
+    mem::swap(mut c.input.paired_view, mut frame.signature.paired)
+    mem::swap(mut c.input.twin, mut frame.signature.twin)
+    mem::swap(mut c.input.place, mut frame.signature.place)
+    mem::swap(mut c.input.fixed_by, mut frame.signature.fixed_by)
+    mem::swap(mut c.rows, mut frame.rows)
+    // Keep the backing runs of captured locals and suspended signatures live.
+    mem::swap(mut c.rows.paths, mut frame.rows.paths)
+    mem::swap(mut c.rows.end_holds, mut frame.rows.end_holds)
+    mem::swap(mut c.rows.enclosing, mut frame.rows.enclosing)
+    mem::swap(mut c.rows.function_signatures, mut frame.rows.function_signatures)
+    // These belong to the file, declaration table or enclosing body job.
+    mem::swap(mut c.rows.defaults, mut frame.rows.defaults)
+    mem::swap(mut c.rows.judged, mut frame.rows.judged)
+    mem::swap(mut c.rows.clone_path, mut frame.rows.clone_path)
+    mem::swap(mut c.rows.inferred, mut frame.rows.inferred)
+    mem::swap(mut c.rows.changes, mut frame.rows.changes)
+    mem::swap(mut c.rows.typed_fixes, mut frame.rows.typed_fixes)
+    mem::swap(mut c.rows.indices, mut frame.rows.indices)
+    mem::swap(mut c.rows.taken_over, mut frame.rows.taken_over)
+    mem::swap(mut c.rows.pieces, mut frame.rows.pieces)
+    mem::swap(mut c.rows.viewers, mut frame.rows.viewers)
+}
+
+// storage: Suspend the parent and start independent local, note and flow columns.
+pub fn (c: mut Engine)->enter_anon(
+    statement: EngineStatement,
+    key: checked::FactKey,
+    name: own String,
+    params: own List<checked::Type>,
+    result: ?checked::Type,
+) EngineAnonFrame {
+    var parent = EngineAnonFrame{
+        signature: ClosureSignature{
+            name: own name,
+            params: own params,
+            result: result,
+            key: key,
+            main: false,
+            view: null,
+            paired: false,
+            twin: false,
+            place: checked::ResultPlace.None,
+            fixed_by: null,
+        },
+        ctx: EngineContext{
+            export_facts: c.ctx.export_facts,
+            trial: c.ctx.trial,
+            diagnostic_trial: c.ctx.diagnostic_trial,
+            err_expr: c.ctx.err_expr,
+            anon: true,
+            statement: statement,
+            ..
+        },
+        ..
+    }
+    parent.ctx->inherit_iterator_scope(c.ctx)
+    parent.rows.flows->push(EngineFlow{ .. })
+    for note in c.rows.notes.rows {
+        parent.rows.notes.rows->push(note)
+    }
+    c->exchange_anon(mut parent)
+    return parent
+}
+
+// storage: Restore the parent, keeping shared undo records but not child place slots.
+pub fn (c: mut Engine)->leave_anon(frame: mut EngineAnonFrame) {
+    let parent: ?usize = c.ctx.statement.enclosing
+    if parent == null {
+        panic("anonymous body without a lexical parent")
+    }
+    c.rows.enclosing->keep_first(parent)
+    c->exchange_anon(mut frame)
+}
+
 struct EngineSnapshot {
     changes: usize,
+    place_changes: usize,
     viewers: usize,
     indices: usize,
     pieces: usize,
@@ -379,6 +479,7 @@ struct EngineSnapshot {
     dead_arms: usize,
     reported_moves: usize,
     judged: usize,
+    clone_path: usize,
     in_place: usize,
     borrowed_pointers: usize,
     claimed: usize,
@@ -398,6 +499,7 @@ struct EngineSnapshot {
 pub fn (c: mut Engine)->snapshot() EngineSnapshot {
     let before = EngineSnapshot{
         changes: c.rows.changes.len(),
+        place_changes: c.rows.place_changes.len(),
         viewers: c.rows.viewers.len(),
         indices: c.rows.indices.len(),
         pieces: c.rows.pieces.len(),
@@ -488,6 +590,7 @@ pub fn (c: mut Engine)->snapshot() EngineSnapshot {
         dead_arms: c.rows.dead_arms.len(),
         reported_moves: c.rows.reported_moves.len(),
         judged: c.rows.judged.len(),
+        clone_path: c.rows.clone_path.len(),
         in_place: c.rows.in_place.len(),
         borrowed_pointers: c.rows.borrowed_pointers.len(),
         claimed: c.rows.claimed.len(),
@@ -509,7 +612,7 @@ pub fn (c: mut Engine)->snapshot() EngineSnapshot {
 // zig: loops.zig:rollback
 pub fn (c: mut Engine)->rollback(before: EngineSnapshot) !BodyError {
     c.ctx = before.context
-    c->undo_patches(before.changes)
+    c->undo_patches(before.changes, before.place_changes)
     if c.diags.captured_lines != null {
         c.diags.captured_lines->keep_first(before.error_lines)
     }
@@ -609,6 +712,7 @@ pub fn (c: mut Engine)->rollback(before: EngineSnapshot) !BodyError {
     c.rows.dead_arms->keep_first(before.dead_arms)
     c.rows.reported_moves->keep_first(before.reported_moves)
     c.rows.judged->keep_first(before.judged)
+    c.rows.clone_path->keep_first(before.clone_path)
     c.rows.in_place->keep_first(before.in_place)
     c.rows.borrowed_pointers->keep_first(before.borrowed_pointers)
     c.rows.claimed->keep_first(before.claimed)
@@ -638,9 +742,11 @@ pub fn (c: mut Engine)->commit_trial(before: EngineSnapshot) {
     c.ctx.trial = before.context.trial
     if !c.ctx.trial {
         c.rows.changes->keep_first(before.changes)
+        c.rows.place_changes->keep_first(before.place_changes)
     }
 }
 
+// storage: Remove the latest binding for a local with a journaled tombstone.
 pub fn (c: mut Engine)->take_binding(local: u32) ?checked::ExprId {
     var i: usize = c.rows.binds.rows.len()
     for i > 0 {
