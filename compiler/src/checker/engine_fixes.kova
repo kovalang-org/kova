@@ -495,50 +495,35 @@ fn (c: Engine).engine_module_has(m: u32, name: String) bool!RowError {
 }
 
 // zig: checker.zig:typedLiteralText
-// A guarded entry has no Io capability. Recognize the numeric production
-// from the lexer's spans; an array type needs the full expression parser.
-fn engine_typed_literal(code: String) ?[2]String!BodyError {
+fn (c: Engine).engine_typed_literal(code: String) ?[2]String {
     if !code.contains("(") {
         return null
     }
-    let lexed: lexer::Lexed = lexer::tokenize(code)
-    let ts: List<lexer::Token> = lexed.tokens
-    var end: usize = ts.len() - 1
-    if end < 4 || usize(ts[end - 1].end) != code.len() {
+    let line = "let x = ${code}"
+    let lexed: lexer::Lexed = lexer::tokenize(line)
+    var src = diag::Source.init(c.src.name.clone(), own line)
+    var diags = diag::DiagnosticList{ .. }
+    var arena = ast::Arena.new()
+    let l: ?ast::Local = parser::parse_local_alone(mut arena, mut src, own lexed.tokens, mut diags)
+    if l == null {
         return null
     }
-    var i: usize = 0
-    for i < end && ts[i].tag == lexer::Tag.Lparen && ts[end - 1].tag == lexer::Tag.Rparen {
-        i += 1
-        end -= 1
-    }
-    if i + 4 > end || ts[end - 1].tag != lexer::Tag.Rparen {
+    let v: ?ast::ExprRef = l.value
+    if v == null || usize(arena.expr(v).end) != src.text.len() {
         return null
     }
-    if ts[i].tag == lexer::Tag.Lbracket {
-        return BodyError.OutsideSlice
-    }
-    if ts[i].tag != lexer::Tag.Ident || ts[i + 1].tag != lexer::Tag.Lparen {
+    let call: ?ast::ExprRef = parser::typed_literal(v, arena, src)
+    if call == null {
         return null
     }
-    let name: String = code[usize(ts[i].start)..<usize(ts[i].end)]
-    let t: ?checked::Type = checked::Type.from_name(name)
-    if t == null || !t.is_number() {
-        return null
+    let k: ast::ExprKind = arena.expr(call).kind
+    match k {
+        ast::ExprKind.Call => {
+            let arg: ast::Expr = arena.expr(arena.operands.get(k.args)[0].strip_parens(arena))
+            return [k.callee.text(src).clone(), src.text[usize(arg.start)..<usize(arg.end)].clone()]
+        }
+        _ => panic("a typed literal must be a call")
     }
-    i += 2
-    end -= 1
-    if ts[end - 1].tag == lexer::Tag.Comma {
-        end -= 1
-    }
-    for i < end && ts[i].tag == lexer::Tag.Lparen && ts[end - 1].tag == lexer::Tag.Rparen {
-        i += 1
-        end -= 1
-    }
-    if i + 1 != end || (ts[i].tag != lexer::Tag.Int && ts[i].tag != lexer::Tag.Float) {
-        return null
-    }
-    return [name.clone(), code[usize(ts[i].start)..<usize(ts[i].end)].clone()]
 }
 
 // zig: checker.zig:bitwiseBeside
@@ -771,10 +756,7 @@ fn (c: mut Engine)->fix_of(edit: own EngineEdit) EngineFix!BodyError {
         e.text = e.text[4..].clone()
     }
     if u != null && value {
-        let literal: ?[2]String!BodyError = engine_typed_literal(e.text)
-        if literal.error != null {
-            return c->unported("zig:checker.zig:typedLiteralText")
-        }
+        let literal: ?[2]String = c.engine_typed_literal(e.text)
         if literal != null {
             e.start = u.span.start
             e.end = u.span.end
