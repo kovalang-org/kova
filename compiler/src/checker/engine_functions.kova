@@ -1,3 +1,4 @@
+import std::mem
 import std::math
 import kova_selfhost::host
 import kova_selfhost::diag
@@ -40,7 +41,7 @@ pub fn (c: mut Engine)->engine_func_value(
     if cap != null {
         match cap {
             EngineCapability.Io => {
-                let raw: ?EngineRawIo = try c->engine_raw_io_named(short)
+                let raw: ?EngineRawIo = engine_raw_io_named(short)
                 if raw != null {
                     try c->engine_report_raw_io_value(e, sig, raw)
                     return c->engine_err_expr()
@@ -334,12 +335,33 @@ pub fn (c: mut Engine)->engine_internal_capability_method(
 }
 
 // zig: functions.zig:reportRawIoValue
-pub fn (c: mut Engine)->engine_report_raw_io_value(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: EngineRawIo,
+fn (c: mut Engine)->engine_report_raw_io_value(
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    r: EngineRawIo,
 ) !BodyError {
-    return c->unported("zig:functions.zig:reportRawIoValue")
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->missing_callee(sig)
+    }
+    let swapped: bool = callee.types.params.len() > 1
+    let node: ast::Expr = c.file.arena.expr(e)
+    let message = "`${c.engine_source(e)}` is a function of `std::Io` that only `std` calls: a program does I/O through the functions of a module, which take `io`"
+    var note = ", of type `${r.type}`"
+    if swapped {
+        note->append(", which takes `io` last: each call passes it after the rest")
+    }
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: r.value.clone(),
+        import_: r.module.clone(),
+        lead: "name ",
+        note: own note,
+        ..
+    }
+    let fix: EngineFix = try c->engine_fix_if(!swapped, own edit)
+    c->engine_report_fix(node.start, "not-built", own message, own fix)
 }
 
 // zig: functions.zig:narrowingExample
@@ -367,12 +389,43 @@ fn (cap: EngineCapability).engine_narrowing_example(name: String) ?String {
 
 // zig: functions.zig:reportInternalCapabilityMethod
 pub fn (c: mut Engine)->engine_report_internal_capability_method(
-    _: u32,
-    _: String,
-    _: String,
-    _: EngineCapability,
+    at: u32,
+    written: String,
+    name: String,
+    cap: EngineCapability,
 ) !BodyError {
-    return c->unported("zig:functions.zig:reportInternalCapabilityMethod")
+    let example: ?String = cap.engine_narrowing_example(name)
+    if example != null {
+        c->engine_report(
+            at,
+            "capability-place",
+            "a narrowing must be called on its capability, not named as a function",
+            "write `${example}` so the checker can track the borrowed world",
+        )
+        return
+    }
+    let raw: ?EngineRawIo
+    if cap == EngineCapability.Io {
+        raw = engine_raw_io_named(name)
+    } else {
+        raw = null
+    }
+    let fix: String
+    if raw != null {
+        let m: ?u32 = c.input.modules.engine_modules_find(raw.module)
+        if m == null {
+            panic("expected a standard module")
+        }
+        fix = "use `${raw.value}` instead, with `io` last${c.engine_import_it(m)}"
+    } else {
+        fix = "pass `${cap.engine_word()}` where a function takes it, or use `taskgroup (${cap.engine_word()}) { … }` to run tasks"
+    }
+    c->engine_report(
+        at,
+        "not-built",
+        "`${written}` is an internal requirement of `${cap.engine_capability_type_name()}` that only `std` calls",
+        own fix,
+    )
 }
 
 // zig: functions.zig:genericValueFix
@@ -504,17 +557,56 @@ pub fn (c: mut Engine)->engine_match_value(
 }
 
 // zig: functions.zig:concreteFor
-pub fn (c: mut Engine)->engine_concrete_for(_: checked::Type, _: checked::Type) bool!BodyError {
-    return c->unported("zig:functions.zig:concreteFor")
+fn (c: mut Engine)->engine_concrete_for(
+    iface: checked::Type,
+    concrete: checked::Type,
+) bool!BodyError {
+    let i: ?u32 = c.engine_types_iface(iface)
+    return (
+        i != null
+        && c.engine_types_iface(concrete) == null
+        && !c.engine_types_is_open(concrete)
+        && try c->engine_satisfies(concrete, i)
+    )
 }
 
 // zig: functions.zig:concreteParameterFix
-pub fn (c: mut Engine)->engine_concrete_parameter_fix(
-    _: EngineSignature,
-    _: usize,
-    _: checked::Type,
+fn (c: mut Engine)->engine_concrete_parameter_fix(
+    sig: EngineSignature,
+    k: usize,
+    concrete: checked::Type,
 ) String!BodyError {
-    return c->unported("zig:functions.zig:concreteParameterFix")
+    let row: SignatureRow = try c->signature_declaration(sig)
+    let p: ParamType = row.callee.types.params[k]
+    let typ: String = c->engine_table_type_name(concrete, row.callee.access.src)
+    let mode: String
+    if p.writable {
+        mode = "mut "
+    } else {
+        mode = ""
+    }
+    let name: String = try c->engine_named(sig)
+    return "declare `${p.name}: ${mode}${typ}` in `${name}` to match the callback type, or pass a wrapper with this exact function type if other uses need the interface parameter; implementing the interface does not make the function types match"
+}
+
+// zig: tables.zig:Table.typeName
+fn (c: mut Engine)->engine_table_type_name(t: checked::Type, reader: SourceRef) String {
+    match reader {
+        SourceRef.File => {
+            mem::swap(mut c.src, mut c.input.units[usize(reader.index)].src)
+            let text: String = c.type_name_in(t)
+            mem::swap(mut c.src, mut c.input.units[usize(reader.index)].src)
+            return text
+        }
+        SourceRef.Std, SourceRef.Object => {
+            // Installed readers keep every module qualifier.
+            let saved: bool = c.src.in_std
+            c.src.in_std = true
+            let text: String = c.type_name_in(t)
+            c.src.in_std = saved
+            return text
+        }
+    }
 }
 
 // zig: functions.zig:callbackInterfaceFix
