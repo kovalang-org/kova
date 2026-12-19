@@ -118,12 +118,85 @@ enum EngineAssignmentResultKey {
 
 // CField
 struct EngineCfieldKey {
-    place: checked::Run<checked::Text>,
+    place: List<String>,
     offset: u64,
     size: u64,
     alignment: u64,
     anonymous: bool = false,
     macro: ?checked::Text = null,
+}
+
+// Resolve the stored C member path against the immutable header. Rows made
+// during declaration collection have no member reference; those fields are
+// direct and retain their C name, even when held members precede them.
+// storage: Decode the C field reference and its chain of enclosing member slots.
+fn (c: mut Engine)->record_field_place(holder: u32, slot: usize) ?EngineCfieldKey!BodyError {
+    var s: u32 = holder
+    var k: usize = slot
+    var path = List<String>.new()
+    var offset: u64 = 0
+    for {
+        let row: TypeRow = try c->engine_stored_type_at(s)
+        let data: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(s))
+        let h: ?ForeignHeader = c.input.c
+        if data == null || data.record == null || h == null || data.header != h.number {
+            return null
+        }
+        let rec: c_table::Record = h.table.records()[usize(data.record)].value
+        let field: Field = row.fields[k]
+        var ref: ?ObjectRef = field.c
+        if ref == null {
+            for j, f in rec.fields {
+                if h.table.bytes(f.name) == field.name.bytes() {
+                    ref = engine_placed(j, false)
+                    break
+                }
+            }
+        }
+        if ref == null {
+            return BodyError.PrefixDamage
+        }
+        let f: c_table::Field = rec.fields[usize(ref.id >> 1)]
+        offset += f.offset_bits / 8
+        var direct: usize = k
+        if f.name.len == 0 && (ref.id & 1) == 0 {
+            let outer = ObjectRef{ id: ref.id | 1 }
+            for j in 0..<k {
+                if row.fields[j].c == outer {
+                    direct = j
+                    break
+                }
+            }
+        }
+        let word: String = row.fields[direct].name.clone()
+        if rec.union_ {
+            path->push("|${word}")
+        } else {
+            path->push(own word)
+        }
+        if direct == k {
+            return EngineCfieldKey{
+                place: own path,
+                offset: offset,
+                size: f.size,
+                alignment: f.alignment,
+                anonymous: f.name.len == 0,
+                ..
+            }
+        }
+        let child: ?u32 = row.fields[direct].type.named_index()
+        if child == null {
+            return BodyError.PrefixDamage
+        }
+        let name: String = field.name.clone()
+        s = child
+        try c->engine_stored_type_at(s)
+        let next: ?u32 = c.engine_types_field(s, name)
+        if next == null {
+            return BodyError.PrefixDamage
+        }
+        k = usize(next)
+    }
 }
 
 // C.VariantMember

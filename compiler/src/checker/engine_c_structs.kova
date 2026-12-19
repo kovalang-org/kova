@@ -4,7 +4,6 @@ import kova_selfhost::host
 import kova_selfhost::ast
 import kova_selfhost::c_table
 import kova_selfhost::checked
-import kova_selfhost::diag
 
 // zig: c_structs.zig:spellingOf
 pub fn (c: Engine).engine_spelling_of(name: String) ?String {
@@ -98,62 +97,300 @@ pub fn (c: mut Engine)->engine_unbuilt(t: checked::Type) ?EngineUnbuilt!BodyErro
     return EngineUnbuilt{ why: why.clone(), pointer_shown: record.pointer_shown.clone() }
 }
 
+// zig: c_structs.zig:pointerShown
+fn (h: ForeignHeader).engine_pointer_shown(spelling: String) ?String {
+    for row in h.table.typedefs() {
+        let t: c_table::Ctype = h.table.type_at(row.value.type_)
+        match t {
+            c_table::Ctype.Record => {
+                let name: []u8 = h.table.bytes(row.name)
+                if h.table.bytes(t.name) == spelling.bytes() && name.len() > 0 && name[0] != '_' {
+                    return null
+                }
+            }
+            _ => {}
+        }
+    }
+    for row in h.table.typedefs() {
+        let t: c_table::Ctype = h.table.type_at(row.value.type_)
+        match t {
+            c_table::Ctype.Pointer => {
+                let name: []u8 = h.table.bytes(row.name)
+                if name.len() == 0 || name[0] == '_' {
+                    continue
+                }
+                let to: c_table::Ctype = h.table.type_at(t.to)
+                match to {
+                    c_table::Ctype.Record => {
+                        if h.table.bytes(to.name) == spelling.bytes() {
+                            return "c::${String.over(name)}"
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+#c(blocks)
 // zig: c_structs.zig:recordType
-pub fn (c: mut Engine)->engine_record_type(_: u32, spelling: String) checked::Type!BodyError {
+pub fn (c: mut Engine)->engine_record_type(header: u32, spelling: String) checked::Type!BodyError {
+    if host::stack_low() {
+        let turn = EngineCturn.Record{ header: header, spelling: spelling.clone() }
+        var answer = EngineCresult{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_c_continue, mut c, turn, mut answer)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if answer.failure != null {
+            return answer.failure
+        }
+        return answer.record_type
+    }
+    return try c->engine_record_type_inner(header, spelling)
+}
+
+fn (c: mut Engine)->engine_record_type_inner(
+    header: u32,
+    spelling: String,
+) checked::Type!BodyError {
     let h: ForeignHeader = ForeignHeader.bound(c.input.c)
     let key = Made.ForeignRecord{ header: h.path.clone(), spelling: spelling.clone() }
-    let i: ?u32!RowError = c.input.types.find(key)
-    if i.error != null {
+    let found: ?u32!RowError = c.input.types.find(key)
+    if found.error != null {
         return BodyError.PrefixDamage
     }
-    if i != null {
-        return checked::Type.of_named(i)
+    if found != null {
+        return checked::Type.of_named(found)
     }
     let name: String = engine_c_structs_shown_name(h.table, spelling)
-    return try c->engine_reserve_c_record(name)
-}
-
-// The declaration needs the current reference or generic instantiation site.
-fn (c: mut Engine)->engine_reserve_c_record(_: String) checked::Type!BodyError {
-    return c->unported("zig:types.zig:Types.spotSeen")
-}
-
-// zig: c_structs.zig:restated
-pub fn (c: mut Engine)->engine_restated(
-    _: TypeStore,
-    _: checked::HeaderUse,
-    _: String,
-    _: String,
-    _: diag::Source,
-    _: checked::ForeignRecordId,
-    _: mut List<Field>,
-) ?String!BodyError {
-    return c->unported("zig:c_structs.zig:restated")
-}
-
-// zig: c_structs.zig:placed
-pub fn (c: mut Engine)->engine_placed(
-    in_union: bool,
-    name: String,
-    offset: u64,
-    size: u64,
-    alignment: u64,
-    anonymous: bool,
-) EngineCfieldKey {
-    let step: checked::Text
-    if in_union {
-        step = c.out->intern("|${name}")
-    } else {
-        step = c.out->intern(name)
-    }
-    return EngineCfieldKey{
-        place: c.out->add_text_run([step]),
-        offset: offset,
-        size: size,
-        alignment: alignment,
-        anonymous: anonymous,
+    var data = ForeignLayout{
+        header: header,
+        spelling: spelling.clone(),
+        record: h.records.get(spelling),
         ..
     }
+    let i: u32 = c.input.types.len()
+    let file: String
+    if h.prefix == "std" {
+        file = h.shown.clone()
+    } else {
+        file = "c.h"
+    }
+    let row = TypeRow{
+        name: name.clone(),
+        src: c.input.source_ref,
+        public: true,
+        c_record: ObjectRef{ id: i },
+        identity_header: IdentityHeader{
+            package: h.prefix.clone(),
+            name: own file,
+            table: ObjectRef{ id: header },
+        },
+        seen: c.input.types.engine_spot_seen(),
+        ..
+    }
+    let standard: bool = c.src.in_std
+    if c.input.types->append_type(own row, standard) == checked::ERR {
+        return BodyError.PrefixDamage
+    }
+    c.input.types->engine_put_layout(i, data.clone())
+    c.input.types->engine_intern(own key, i)
+    var fields = List<Field>.new()
+    let why: ?String = try c->engine_restated(name, mut data, mut fields)
+    if why != null {
+        data.unbuilt = own why
+        fields->clear()
+    } else {
+        c.input.types->engine_use_c_name(header, name[3..].replace_all(" ", "_"), true)
+    }
+    data.pointer_shown = ForeignHeader.bound(c.input.c).engine_pointer_shown(spelling)
+    c.input.types->engine_put_layout(i, own data)
+    try c->engine_stored_type_at(i)
+    c.input.types->engine_record_fields_at(i, own fields)
+    return checked::Type.of_named(i)
+}
+
+// zig: c_header_table.zig:numberText
+fn engine_c_number_text(t: c_table::Ctype) ?String {
+    match t {
+        c_table::Ctype.Bool => return "_Bool"
+        c_table::Ctype.Int => {
+            match t.value.bits {
+                8, 16, 32, 64 => {
+                    if t.value.signed {
+                        return "int${t.value.bits}_t"
+                    }
+                    return "uint${t.value.bits}_t"
+                }
+                _ => return null
+            }
+        }
+        c_table::Ctype.Float => {
+            if t.bits == 32 {
+                return "float"
+            }
+            if t.bits == 64 {
+                return "double"
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+// The immutable C table owns the ABI members, including held members, bit widths,
+// offsets and natural alignment. Field.c indexes that table, not the shorter list
+// of reachable fields. A promoted field starts at its enclosing anonymous member.
+// zig: c_structs.zig:restated
+fn (c: mut Engine)->engine_restated(
+    name: String,
+    data: mut ForeignLayout,
+    fields: mut List<Field>,
+) ?String!BodyError {
+    let slot: ?u32 = data.record
+    if slot == null {
+        return "`${name}` is a C struct `c.h` declares without its fields, so it is reached only through a pointer C hands over, and its value is"
+    }
+    let rec: c_table::Record = ForeignHeader.bound(c.input.c).table.records()[usize(slot)].value
+    let kind: String
+    if rec.union_ {
+        kind = "union"
+    } else {
+        kind = "struct"
+    }
+    let count: usize = rec.fields.len()
+    if count == 0 {
+        return "`${name}` has no fields, and a C ${kind} with none is"
+    }
+    if !engine_representable_layout(rec) {
+        return "C lays `${name}` out as ${rec.size} bytes aligned to ${rec.alignment}, which its fields' types and C's attributes don't restate; such a C ${kind} is"
+    }
+    let size: u64 = rec.size
+    let align: u64 = rec.alignment
+    let union_: bool = rec.union_
+    var anon: u32 = 0
+    for k in 0..<count {
+        let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+        let f: c_table::Field = h.table.records()[usize(slot)].value.fields[k]
+        let ct: c_table::Ctype = h.table.type_at(f.type_)
+        if k + 1 == count && f.size == 0 {
+            match ct {
+                c_table::Ctype.Unsupported => continue
+                _ => {}
+            }
+        }
+        if f.bits != null {
+            if engine_c_number_text(ct) == null {
+                return "`${name}` has a bit-field of a type with no form here, and a C ${kind} with one is"
+            }
+            continue
+        }
+        if f.name.len == 0 {
+            anon += 1
+            let spelling: String
+            match ct {
+                c_table::Ctype.Record => spelling = h.text(ct.name)
+                _ => return BodyError.PrefixDamage
+            }
+            let t: checked::Type = try c->engine_record_type(data.header, spelling)
+            let why: ?EngineUnbuilt = try c->engine_unbuilt(t)
+            if why != null {
+                return "`${name}` holds a C struct or union with no name, and ${why.why}"
+            }
+            fields->push(
+                Field{
+                    name: "kova_anon${anon}",
+                    start: 0,
+                    type: t,
+                    public: true,
+                    c: engine_placed(k, true),
+                    ..
+                },
+            )
+            let nested: ?u32 = t.named_index()
+            if nested == null {
+                return BodyError.PrefixDamage
+            }
+            let inner: TypeRow = try c->engine_stored_type_at(nested)
+            for x in inner.fields {
+                if x.c != null && (x.c.id & 1) != 0 {
+                    continue
+                }
+                fields->push(
+                    Field{
+                        name: x.name.clone(),
+                        start: 0,
+                        type: x.type,
+                        public: true,
+                        c: engine_placed(k, false),
+                        ..
+                    },
+                )
+            }
+            continue
+        }
+        let word: String = h.text(f.name)
+        let item: c_table::Ctype = h.table.type_at(engine_innermost(h.table, f.type_))
+        var unsupported: ?String = null
+        var pointer = false
+        match item {
+            c_table::Ctype.Unsupported => unsupported = h.text(item.spelling)
+            c_table::Ctype.Pointer => pointer = true
+            _ => {}
+        }
+        if f.volatile_ || unsupported != null {
+            if (
+                (!f.volatile_ && f.plain == null)
+                || (f.volatile_ && !pointer && engine_c_number_text(item) == null)
+            ) {
+                let what: String = own unsupported ?? "a `volatile` type"
+                return "`${name}` has a field `${word}` of ${what}, which has no form here, and a C ${kind} with one is"
+            }
+            continue
+        }
+        let m: EngineMemberKey = try c->engine_member(data.header, f.type_)
+        match m {
+            EngineMemberKey.Type => {
+                fields->push(
+                    Field{
+                        name: word.clone(),
+                        start: 0,
+                        type: m.value,
+                        public: true,
+                        c: engine_placed(k, false),
+                        ..
+                    },
+                )
+            }
+            EngineMemberKey.Unbuilt => {
+                return "`${name}` has a field `${word}` of ${m.what}, which has no form here, and a C ${kind} with one is"
+            }
+            EngineMemberKey.Nested => {
+                return "`${name}` holds a C struct in its field `${word}`, and ${m.why}"
+            }
+            EngineMemberKey.Held => {}
+        }
+    }
+    data.layout = checked::Layout{ size: size, align: align }
+    data.union_ = union_
+    return null
+}
+
+// The header owns the immutable place step, offset, size and alignment. Keep
+// the member slot and the anonymous bit together: a promoted field starts at
+// the same step but is itself visible. KCR1 uses at least 36 bytes per member
+// in a u32-sized wire, so the slot always fits in 31 bits.
+// zig: c_structs.zig:placed
+fn engine_placed(slot: usize, anonymous: bool) ObjectRef {
+    var id: u32 = u32(slot) << 1
+    if anonymous {
+        id |= 1
+    }
+    return ObjectRef{ id: id }
 }
 
 // zig: c_structs.zig:innermost
@@ -242,15 +479,86 @@ pub fn engine_representable_layout(rec: c_table::Record) bool {
     return false
 }
 
+enum EngineMemberKey {
+    Type {
+        value: checked::Type,
+    },
+    Held,
+    Nested {
+        why: String,
+    },
+    Unbuilt {
+        what: String,
+    },
+}
+
+#c(blocks)
 // zig: c_structs.zig:member
-pub fn (c: mut Engine)->engine_member(
-    _: TypeStore,
-    _: checked::HeaderUse,
-    _: diag::Source,
-    _: c_table::TypeId,
-    _: checked::Member,
+fn (c: mut Engine)->engine_member(header: u32, id: c_table::TypeId) EngineMemberKey!BodyError {
+    if host::stack_low() {
+        let turn = EngineCturn.Member{ header: header, id: id }
+        var answer = EngineCresult{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_c_continue, mut c, turn, mut answer)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if answer.failure != null {
+            return answer.failure
+        }
+        return answer.member
+    }
+    return try c->engine_member_inner(header, id)
+}
+
+fn (c: mut Engine)->engine_member_inner(
+    header: u32,
+    id: c_table::TypeId,
 ) EngineMemberKey!BodyError {
-    return c->unported("zig:c_structs.zig:member")
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Pointer => {
+            let t: ?checked::Type = try c->engine_pointer_here(header, ct.to)
+            if t != null {
+                return EngineMemberKey.Type{ value: t }
+            }
+            return EngineMemberKey.Held
+        }
+        c_table::Ctype.Bool => return EngineMemberKey.Type{ value: checked::BOOL }
+        c_table::Ctype.Record => {
+            let spelling: String = h.text(ct.name)
+            let t: checked::Type = try c->engine_record_type(header, spelling)
+            let why: ?EngineUnbuilt = try c->engine_unbuilt(t)
+            if why != null {
+                return EngineMemberKey.Nested{ why: why.why.clone() }
+            }
+            return EngineMemberKey.Type{ value: t }
+        }
+        c_table::Ctype.Array => {
+            match h.table.type_at(ct.item) {
+                c_table::Ctype.Bool => return EngineMemberKey.Held
+                _ => {}
+            }
+            let m: EngineMemberKey = try c->engine_member(header, ct.item)
+            match m {
+                EngineMemberKey.Type => {
+                    return EngineMemberKey.Type{ value: try c->engine_types_array(ct.len, m.value) }
+                }
+                _ => return m
+            }
+        }
+        c_table::Ctype.Unsupported => return EngineMemberKey.Unbuilt{ what: h.text(ct.spelling) }
+        _ => {
+            let t: ?checked::Type = c.engine_type_of(id)
+            if t == null {
+                return EngineMemberKey.Unbuilt{ what: "a type the first version has no row for" }
+            }
+            if t == checked::VOID {
+                return EngineMemberKey.Unbuilt{ what: "`void`" }
+            }
+            return EngineMemberKey.Type{ value: t }
+        }
+    }
 }
 
 // zig: c_structs.zig:namesCType
@@ -419,7 +727,7 @@ pub fn (c: mut Engine)->engine_field(
     let field: ?u32 = c.engine_types_field(s, word)
     if field != null {
         let ref: ?ObjectRef = info.fields[usize(field)].c
-        if ref == null || !(try c->record_field_place(ref)).anonymous {
+        if ref == null || (ref.id & 1) == 0 {
             return field
         }
     }
@@ -465,7 +773,7 @@ pub fn (c: mut Engine)->engine_field(
     var shown: usize = 0
     for i in 0..<count {
         let ref: ?ObjectRef = c.input.types.row(s).fields[i].c
-        if ref == null || !(try c->record_field_place(ref)).anonymous {
+        if ref == null || (ref.id & 1) == 0 {
             let n: String = c.input.types.row(s).fields[i].name
             near->add(n, "${x}.${n}")
             shown += 1
@@ -474,7 +782,7 @@ pub fn (c: mut Engine)->engine_field(
     var k: usize = 0
     for i in 0..<count {
         let ref: ?ObjectRef = c.input.types.row(s).fields[i].c
-        if ref == null || !(try c->record_field_place(ref)).anonymous {
+        if ref == null || (ref.id & 1) == 0 {
             if k != 0 {
                 if k + 1 == shown {
                     list->append(" and ")
@@ -724,12 +1032,14 @@ pub fn (c: mut Engine)->engine_off_align_steps(
                     known = null
                 } else {
                     let record: ?ForeignLayout = c.input.types.record_layout(t)
-                    let ref: ?ObjectRef = field.c
-                    if record == null || record.layout == null || ref == null {
+                    if record == null || record.layout == null {
                         return c->unported("zig:c_structs.zig:recordType")
                     }
                     let base: u64 = known ?? record.layout.align
-                    let place: EngineCfieldKey = try c->record_field_place(ref)
+                    let place: ?EngineCfieldKey = try c->record_field_place(idx, usize(step.field))
+                    if place == null {
+                        return c->unported("zig:c_structs.zig:recordType")
+                    }
                     known = engine_gcd(base, place.offset)
                     need = place.alignment
                     size = place.size
@@ -992,12 +1302,41 @@ pub fn (_: mut Engine)->engine_lies(off: EngineOffAlign) String!BodyError {
     return "it lies at a multiple of ${off.known} bytes"
 }
 
-// A record's foreign field metadata is an object reference, not a field ordinal.
-pub fn (c: mut Engine)->record_field_place(_: ObjectRef) EngineCfieldKey!BodyError {
-    return c->unported("zig:c_structs.zig:recordType")
+enum EngineCturn {
+    Record {
+        header: u32,
+        spelling: String,
+    },
+    Member {
+        header: u32,
+        id: c_table::TypeId,
+    },
+    Pointer {
+        header: u32,
+        id: c_table::TypeId,
+    },
 }
 
-// Member
-struct EngineMemberKey {
-    index: u32,
+struct EngineCresult {
+    record_type: checked::Type = checked::ERR,
+    member: EngineMemberKey = EngineMemberKey.Held,
+    needed: ?checked::Type = null,
+    failure: ?BodyError = null,
+}
+
+export fn engine_c_continue(c: mut Engine, turn: EngineCturn, result: mut EngineCresult) {
+    let err: !BodyError = c->engine_c_resume(turn, mut result)
+    result.failure = err.error
+}
+
+fn (c: mut Engine)->engine_c_resume(turn: EngineCturn, result: mut EngineCresult) !BodyError {
+    match turn {
+        EngineCturn.Record => {
+            result.record_type = try c->engine_record_type_inner(turn.header, turn.spelling)
+        }
+        EngineCturn.Member => result.member = try c->engine_member_inner(turn.header, turn.id)
+        EngineCturn.Pointer => {
+            result.needed = try c->engine_pointer_here_inner(turn.header, turn.id)
+        }
+    }
 }
