@@ -1393,7 +1393,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
             continue
         }
         if literals && pass == EngineArgumentPass.Scan {
-            pending_result = try c->engine_result_waiting(id)
+            pending_result = try c->engine_result_waiting(state, tps)
         }
         if literals && generic {
             for j in 0..<args.len() {
@@ -2234,7 +2234,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     c.file.arena,
                 )
                 == ll.use
-            && try c->engine_may_return_view(sig, bound)
+            && try c->engine_may_return_view(sig, tps, bound)
         )
         try c->engine_borrow_let(e, ll, view)
     }
@@ -3234,45 +3234,245 @@ pub fn (c: mut Engine)->engine_let_borrow_of(x: ast::ExprRef) ?EngineLetBorrow!B
 }
 
 // zig: calls.zig:mayReturnView
-pub fn (c: mut Engine)->engine_may_return_view(
-    _: EngineSignature,
-    _: checked::Run<?checked::Type>,
+fn (c: mut Engine)->engine_may_return_view(
+    sig: EngineSignature,
+    params: checked::Run<checked::Type>,
+    bound: checked::Run<?checked::Type>,
 ) bool!BodyError {
-    return c->unported("zig:calls.zig:mayReturnView")
+    let result: EngineResultType = try c->signature_result(sig)
+    let r: ?checked::Type = result.ret
+    if r == null {
+        return false
+    }
+    let t: checked::Type
+    if bound.count > 0 {
+        t = (try c->engine_applied(params, bound, r)) ?? r
+    } else {
+        t = r
+    }
+    return c.engine_view_type(t) || result.place != checked::ResultPlace.None
 }
 
 // zig: calls.zig:keepsView
-pub fn (c: mut Engine)->engine_keeps_view(_: ast::ExprRef, _: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:calls.zig:keepsView")
+fn (c: mut Engine)->engine_keeps_view(e: ast::ExprRef, call: ast::ExprRef) bool!BodyError {
+    if host::stack_low() {
+        let turn = EngineTurn.KeepsView{ e: e, call: call }
+        let reply: EngineAnswer = try c->engine_fresh_stack(turn)
+        return reply.yes
+    }
+    return try c->engine_keeps_view_inner(e, call)
+}
+
+fn (c: mut Engine)->engine_keeps_view_inner(e: ast::ExprRef, call: ast::ExprRef) bool!BodyError {
+    if e == call {
+        return true
+    }
+    if !c.engine_inside(e, call) {
+        return false
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Interp => return false
+        ast::ExprKind.Binary => {
+            if k.op != ast::BinOp.Default {
+                return false
+            }
+        }
+        ast::ExprKind.Field => {
+            if k.name.text(c.src) == "error" {
+                return false
+            }
+        }
+        ast::ExprKind.Index => return try c->engine_keeps_view(k.object, call)
+        ast::ExprKind.Slice => return try c->engine_keeps_view(k.object, call)
+        ast::ExprKind.Call => {
+            let name: String = k.callee.text(c.src).clone()
+            if c.engine_find_local(name) != null {
+                return false
+            }
+            let sig: ?EngineSignature = try c->engine_find_fn(name)
+            if sig != null {
+                return try c->engine_keeps_arg_view(sig, k.args, call)
+            }
+        }
+        ast::ExprKind.PathCall => {
+            let m: ?u32 = c.engine_file_scope_lookup(k.module.text(c.src))
+            if m != null {
+                let sig: ?EngineSignature = try c->engine_module_fn(m, k.name.text(c.src).clone())
+                if sig != null {
+                    return try c->engine_keeps_arg_view(sig, k.args, call)
+                }
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            let bytes: ?ast::ExprRef = c.engine_string_over_of(e)
+            if bytes != null {
+                return try c->engine_keeps_view(bytes, call)
+            }
+            let on_receiver: bool = c.engine_inside(k.object, call)
+            var arg: ?usize = null
+            if !on_receiver {
+                for i, a in c.file.arena.operands.get(k.args) {
+                    if c.engine_inside(a, call) {
+                        arg = i
+                        break
+                    }
+                }
+                if arg == null {
+                    return false
+                }
+            }
+            if on_receiver && k.name.text(c.src) == "bytes" {
+                return try c->engine_keeps_view(k.object, call)
+            }
+            // The initializer can fail before the receiver type is known.
+            let end: u32 = try c->engine_sig_scan_end()
+            for candidate in 0..<end {
+                let sig: EngineSignature = try c->engine_signature_at(candidate)
+                let result: EngineResultType = try c->signature_result(sig)
+                let p: ?u32 = result.view
+                if p == null {
+                    continue
+                }
+                let s: ?Callee = c.signature_callee(sig)
+                if s == null {
+                    return c->missing_callee(sig)
+                }
+                let receiver: bool = s.on_value
+                if s.short != k.name.text(c.src) || !try c->engine_view_result(sig) {
+                    continue
+                }
+                let i: ?usize = arg
+                if i != null {
+                    var slot: usize = i
+                    if receiver {
+                        slot += 1
+                    }
+                    if usize(p) == slot {
+                        let a: ast::ExprRef = c.file.arena.operands.get(k.args)[i]
+                        return try c->engine_keeps_view(a, call)
+                    }
+                } else if receiver && p == 0 {
+                    return try c->engine_keeps_view(k.object, call)
+                }
+            }
+            return false
+        }
+        _ => {}
+    }
+    var walker = EngineKeepsView{ call: call, .. }
+    var v = EngineExpressions{ direct: true, .. }
+    c.file.arena.expr(e).children(c.file.arena, mut v)
+    for child in v.refs {
+        try c->engine_keeps_view_expr(mut walker, child)
+    }
+    return walker.kept
 }
 
 // zig: calls.zig:keepsView.expr
-pub fn (c: mut Engine)->engine_keeps_view_expr(_: mut EngineKeepsView, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:calls.zig:keepsView.expr")
+fn (c: mut Engine)->engine_keeps_view_expr(w: mut EngineKeepsView, child: ast::ExprRef) !BodyError {
+    if !w.kept {
+        w.kept = try c->engine_keeps_view(child, w.call)
+    }
 }
 
 // zig: calls.zig:inside
-pub fn (c: mut Engine)->engine_inside(_: ast::ExprRef, _: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:calls.zig:inside")
+fn (c: Engine).engine_inside(parent: ast::ExprRef, child: ast::ExprRef) bool {
+    let p: ast::Expr = c.file.arena.expr(parent)
+    let x: ast::Expr = c.file.arena.expr(child)
+    return p.start <= x.start && x.end <= p.end
 }
 
 // zig: calls.zig:keepsArgView
-pub fn (c: mut Engine)->engine_keeps_arg_view(
-    _: EngineSignature,
-    _: ast::Run<ast::ExprRef>,
-    _: ast::ExprRef,
+fn (c: mut Engine)->engine_keeps_arg_view(
+    sig: EngineSignature,
+    args: ast::Run<ast::ExprRef>,
+    call: ast::ExprRef,
 ) bool!BodyError {
-    return c->unported("zig:calls.zig:keepsArgView")
+    let result: EngineResultType = try c->signature_result(sig)
+    let p: ?u32 = result.view
+    if p == null {
+        return false
+    }
+    let s: ?Callee = c.signature_callee(sig)
+    if s == null {
+        return c->missing_callee(sig)
+    }
+    let skip: usize
+    if s.on_value {
+        skip = 1
+    } else {
+        skip = 0
+    }
+    if usize(p) < skip || usize(p) - skip >= args.len() || !try c->engine_view_result(sig) {
+        return false
+    }
+    let a: ast::ExprRef = c.file.arena.operands.get(args)[usize(p) - skip]
+    return try c->engine_keeps_view(a, call)
 }
 
 // zig: calls.zig:viewResult
-pub fn (c: mut Engine)->engine_view_result(_: EngineSignature) bool!BodyError {
-    return c->unported("zig:calls.zig:viewResult")
+fn (c: mut Engine)->engine_view_result(sig: EngineSignature) bool!BodyError {
+    let result: EngineResultType = try c->signature_result(sig)
+    let r: ?checked::Type = result.ret
+    return r != null && (c.engine_view_type(r) || result.place != checked::ResultPlace.None)
 }
 
 // zig: calls.zig:borrowLet
-pub fn (c: mut Engine)->engine_borrow_let(_: ast::ExprRef, _: EngineLetBorrow, _: bool) !BodyError {
-    return c->unported("zig:calls.zig:borrowLet")
+fn (c: mut Engine)->engine_borrow_let(
+    call: ast::ExprRef,
+    ll: EngineLetBorrow,
+    view: bool,
+) !BodyError {
+    if !try c->engine_unchanging(ll.literal) {
+        return
+    }
+    let kept: ?ast::ExprRef = c.ctx.statement.value
+    match c.file.arena.expr(ll.literal).kind {
+        ast::ExprKind.ArrayLit => {
+            if view && kept != null {
+                let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+                var discard = false
+                if current != null {
+                    let s: ast::Stmt = c.file.arena.all_statements()[usize(current.index)]
+                    match s {
+                        ast::Stmt.Local => discard = s.value.name.text(c.src) == "_"
+                        _ => {}
+                    }
+                }
+                if !discard && try c->engine_keeps_view(kept, call) {
+                    return
+                }
+            }
+        }
+        _ => {}
+    }
+    let node: ast::Expr = c.file.arena.expr(call)
+    let use: ast::Expr = c.file.arena.expr(ll.use)
+    let before: String = c.src.text[usize(node.start)..<usize(use.start)]
+    let after: String = c.src.text[usize(use.end)..<usize(node.end)]
+    var edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${before}${c.engine_source(ll.literal)}${after}",
+        lead: "write the literal in the call that borrows it, ",
+        note: " on line ${c.src.line_col(node.start).line}, and remove this line",
+        ..
+    }
+    edit.also->push(diag::Piece{ start: ll.line.start, end: ll.line.end, text: "", .. })
+    let f: EngineFix = try c->fix_of(own edit)
+    for j in ll.diags.start..<ll.diags.end() {
+        let k: usize = c.rows.indices[usize(j)]
+        if k < c.diags.items.len() && engine_borrow_fix_kind(c.diags.items[k].name) != null {
+            var d: diag::Diagnostic = c.replacement_diagnostic(false, k)
+            d.fix = f.text.clone()
+            d.edit->clear()
+            for piece in f.edit {
+                d.edit->push(piece.clone())
+            }
+            c->patch_diagnostic(false, k, own d)
+        }
+    }
 }
 
 // zig: calls.zig:partsBorrowable
@@ -3422,11 +3622,24 @@ pub fn (c: mut Engine)->engine_valueless_met(
 }
 
 // zig: calls.zig:pointerTo
-pub fn (c: mut Engine)->engine_pointer_to(
-    _: EngineSignature,
-    _: checked::Type,
+fn (c: mut Engine)->engine_pointer_to(
+    sig: EngineSignature,
+    p: checked::Type,
 ) ?checked::Type!BodyError {
-    return c->unported("zig:calls.zig:pointerTo")
+    let s: ?Callee = c.signature_callee(sig)
+    if s == null {
+        return c->missing_callee(sig)
+    }
+    let r: ?checked::Type = s.types.ret
+    if r != null && c.engine_mentions_behind(r, p) {
+        return r
+    }
+    for x in s.types.params {
+        if c.engine_mentions_behind(x.type, p) {
+            return x.type
+        }
+    }
+    return null
 }
 
 // zig: calls.zig:GenericUse.text
@@ -4779,7 +4992,7 @@ pub fn (c: mut Engine)->engine_method_on_value(
                 ..
             }
         }
-        try c->engine_no_functions(e, x, t, fix)
+        try c->engine_no_functions(e, x, t, own fix)
         return EngineResolvedMethod{ .. }
     }
     if (
@@ -5196,12 +5409,24 @@ pub fn (c: mut Engine)->engine_line_function(
 
 // zig: calls.zig:noFunctions
 pub fn (c: mut Engine)->engine_no_functions(
-    _: ast::ExprRef,
-    _: String,
-    _: checked::Type,
-    _: EngineFix,
+    e: ast::ExprRef,
+    x: String,
+    t: checked::Type,
+    fix: own EngineFix,
 ) !BodyError {
-    return c->unported("zig:calls.zig:noFunctions")
+    let orders: String = try c->engine_ways(t)
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            c->engine_report_fix(
+                call.name.start,
+                "no-function",
+                "`${x}` is ${diag::an(c.engine_tn(t))}, which has no functions attached to it: a struct, an enum and the types of `std` do${orders}",
+                own fix,
+            )
+        }
+        _ => panic("expected a method call")
+    }
 }
 
 // zig: calls.zig:otherModule
@@ -6182,7 +6407,7 @@ pub fn (c: mut Engine)->engine_ptr_call(
                 panic("pointerArg must return a pointer")
             }
             if name == "take_run_item" {
-                let take: ?checked::RunItem = try c->engine_run_item(p)
+                let take: ?checked::RunItem = c->engine_run_item(p)
                 if take == null {
                     c->engine_report(
                         node.start,
@@ -6308,27 +6533,189 @@ pub fn (c: mut Engine)->engine_ptr_call(
 }
 
 // zig: calls.zig:runItem
-pub fn (c: mut Engine)->engine_run_item(_: checked::ExprId) ?checked::RunItem!BodyError {
-    return c->unported("zig:calls.zig:runItem")
+fn (c: mut Engine)->engine_run_item(p: checked::ExprId) ?checked::RunItem {
+    let offset: checked::ExprKind = c.out.expr(p).kind
+    let ptr: checked::ExprId
+    let idx: checked::ExprId
+    match offset {
+        checked::ExprKind.PtrAdd => {
+            if offset.wraps {
+                return null
+            }
+            ptr = offset.ptr
+            idx = offset.index
+        }
+        _ => return null
+    }
+    let at: checked::ExprKind = c.out.expr(idx).kind
+    let item: u32
+    match at {
+        checked::ExprKind.Local => item = at.local
+        _ => return null
+    }
+    var row: checked::Expr = c.out.expr(ptr)
+    let field: checked::ExprKind = row.kind
+    let object: checked::ExprId
+    let slot: u32
+    match field {
+        checked::ExprKind.Field => {
+            object = field.object
+            slot = field.index
+        }
+        _ => return null
+    }
+    let base: checked::ExprKind = c.out.expr(object).kind
+    let id: u32
+    match base {
+        checked::ExprKind.Local => id = base.local
+        _ => return null
+    }
+    let local: EngineLocal = c.rows.locals.rows[usize(id)]
+    if local.param != ParamMode.Own || !c.engine_types_is_slice(local.type) {
+        return null
+    }
+    let buf: ?EngineTypesListOf = c.engine_types_list_of(local.type)
+    if buf == null || slot != buf.items {
+        return null
+    }
+    row.intent.run_base = true
+    c->patch_expr(ptr, row)
+    return checked::RunItem{ run: id, index: item }
 }
 
 // zig: calls.zig:adoptRun
-pub fn (c: mut Engine)->engine_adopt_run(_: ast::ExprRef) ?checked::Stmt!BodyError {
-    return c->unported("zig:calls.zig:adoptRun")
+fn (c: mut Engine)->engine_adopt_run(e: ast::ExprRef) ?checked::Stmt!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let args: ast::Run<ast::ExprRef>
+    match call {
+        ast::ExprKind.PathCall => args = call.args
+        _ => panic("expected a path call")
+    }
+    if args.len() == 2 {
+        let a: checked::ExprId = try c->engine_expr(c.file.arena.operands.get(args)[0], null)
+        let b: checked::ExprId = try c->engine_expr(c.file.arena.operands.get(args)[1], null)
+        let dest: checked::Expr = c.out.expr(a)
+        let run: checked::Expr = c.out.expr(b)
+        if dest.type == checked::ERR || run.type == checked::ERR {
+            return null
+        }
+        let sig: ?EngineSignature = c.engine_scope(null).signature
+        if sig != null && c.src.name == "std/list.kova" {
+            let append: bool
+            match sig {
+                EngineSignature.Current => {
+                    let decl: ast::Decl = c.file.decls[c.decl]
+                    match decl {
+                        ast::Decl.Func => append = decl.value.name.text(c.src) == "append"
+                        _ => panic("expected a function declaration")
+                    }
+                }
+                _ => {
+                    let f: ?Callee = c.signature_callee(sig)
+                    if f == null {
+                        return c->missing_callee(sig)
+                    }
+                    append = f.short == "append"
+                }
+            }
+            let d: checked::ExprKind = dest.kind
+            let r: checked::ExprKind = run.kind
+            let first: bool
+            let second: bool
+            match d {
+                checked::ExprKind.Local => first = d.local == 0
+                _ => first = false
+            }
+            match r {
+                checked::ExprKind.Local => second = r.local == 1
+                _ => second = false
+            }
+            if (
+                append
+                && first
+                && second
+                && c.engine_mut_param(c.rows.locals.rows[0])
+                && c.rows.locals.rows[1].param == ParamMode.Own
+                && !c.engine_types_is_slice(dest.type)
+                && c.engine_slice_item(run.type) != null
+            ) {
+                let list: ?EngineTypesListOf = c.engine_types_list_of(dest.type)
+                if list != null && list.item == c.engine_slice_item(run.type) {
+                    var xs: EngineLocal = c.rows.locals.rows[0]
+                    var items: EngineLocal = c.rows.locals.rows[1]
+                    xs.writes += 1
+                    items.moves += 1
+                    c.rows.locals->put(0, xs)
+                    c.rows.locals->put(1, items)
+                    return checked::Stmt.AdoptRun{
+                        destination: 0,
+                        run: 1,
+                        loc: c.engine_loc(node.start),
+                    }
+                }
+            }
+        }
+    } else {
+        for k in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[k])
+        }
+    }
+    c->engine_report(
+        node.start,
+        "item-run",
+        "run adoption needs the writable List and owning slice parameters of List.append",
+        "give `ptr::adopt_run(xs, items)` after reserving room",
+    )
+    return null
 }
 
 // zig: calls.zig:movesPlain
-pub fn (c: mut Engine)->engine_moves_plain(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: String,
+fn (c: mut Engine)->engine_moves_plain(
+    e: ast::ExprRef,
+    to: checked::Type,
+    plain: String,
 ) bool!BodyError {
-    return c->unported("zig:calls.zig:movesPlain")
+    if !c.engine_is_plain(to) {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    match call {
+        ast::ExprKind.PathCall => {
+            let name: String = call.name.text(c.src)
+            let message = "`ptr::${name}` moves a value that owns, and ${diag::an(c.engine_tn(to))} is plain data, which `ptr::${plain}` copies"
+            let edit = EngineEdit{
+                start: call.module.start,
+                end: call.name.start + u32(name.len()),
+                text: "ptr::${plain}",
+                import_: "std::ptr",
+                ..
+            }
+            try c->engine_report_edit(node.start, "pointer-plain", own message, own edit)
+            return true
+        }
+        _ => panic("expected a path call")
+    }
 }
 
 // zig: calls.zig:pointerArg
-pub fn (c: mut Engine)->engine_pointer_arg(_: ast::ExprRef, _: String) ?checked::ExprId!BodyError {
-    return c->unported("zig:calls.zig:pointerArg")
+fn (c: mut Engine)->engine_pointer_arg(arg: ast::ExprRef, name: String) ?checked::ExprId!BodyError {
+    let p: checked::ExprId = try c->engine_expr(arg, null)
+    let t: checked::Type = c.out.expr(p).type
+    if t == checked::ERR {
+        return null
+    }
+    if c.engine_types_pointee(t) == null {
+        c->engine_report(
+            c.file.arena.expr(arg).start,
+            "type-mismatch",
+            "`ptr::${name}` takes a raw pointer, `Ptr<T>`, and `${c.engine_source(arg)}` is ${diag::an(c.engine_tn(t))}",
+            "give a field of a type `Ptr<T>`, or `ptr::add` of one",
+        )
+        return null
+    }
+    return p
 }
 
 // zig: calls.zig:ptrStmt
@@ -6442,8 +6829,62 @@ pub fn (c: mut Engine)->engine_ptr_stmt(e: ast::ExprRef) ?checked::Stmt!BodyErro
 }
 
 // zig: calls.zig:moveItems
-pub fn (c: mut Engine)->engine_move_items(_: ast::ExprRef) ?checked::Stmt!BodyError {
-    return c->unported("zig:calls.zig:moveItems")
+fn (c: mut Engine)->engine_move_items(e: ast::ExprRef) ?checked::Stmt!BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let args: ast::Run<ast::ExprRef>
+    match call {
+        ast::ExprKind.PathCall => args = call.args
+        _ => panic("expected a path call")
+    }
+    if args.len() != 3 {
+        for k in 0..<args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(args)[k])
+        }
+        c->engine_report(
+            node.start,
+            "argument-count",
+            "`ptr::move_items` takes 3 values, but is given ${args.len()}",
+            "write `ptr::move_items(to, from, count)`",
+        )
+        return null
+    }
+    let a: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let b: ast::ExprRef = c.file.arena.operands.get(args)[1]
+    let count: ast::ExprRef = c.file.arena.operands.get(args)[2]
+    let p: ?checked::ExprId = try c->engine_pointer_arg(a, "move_items")
+    let q: ?checked::ExprId = try c->engine_pointer_arg(b, "move_items")
+    let n: checked::ExprId = try c->engine_expr(count, checked::USIZE)
+    let nt: checked::Type = c.out.expr(n).type
+    if p == null || q == null || nt == checked::ERR {
+        return null
+    }
+    let pt: checked::Type = c.out.expr(p).type
+    let qt: checked::Type = c.out.expr(q).type
+    if qt != pt {
+        let x: ?checked::Type = c.engine_types_pointee(pt)
+        let y: ?checked::Type = c.engine_types_pointee(qt)
+        if x == null || y == null {
+            panic("pointerArg must return a pointer")
+        }
+        c->engine_report(
+            c.file.arena.expr(b).start,
+            "type-mismatch",
+            "`${c.engine_source(a)}` points to ${diag::an(c.engine_tn(x))}, and `${c.engine_source(b)}` to ${diag::an(c.engine_tn(y))}",
+            "move between pointers to the same type",
+        )
+        return null
+    }
+    if nt != checked::USIZE {
+        c->engine_report(
+            c.file.arena.expr(count).start,
+            "type-mismatch",
+            "`ptr::move_items` takes a `usize` count after the pointers, and `${c.engine_source(count)}` is ${diag::an(c.engine_tn(nt))}",
+            "write `ptr::move_items(to, from, count)`",
+        )
+        return null
+    }
+    return checked::Stmt.PtrCopy{ to: p, from: q, count: n }
 }
 
 // zig: calls.zig:typePath
@@ -6748,8 +7189,37 @@ pub fn (c: mut Engine)->engine_prefer_function(
 }
 
 // zig: calls.zig:leaveValue
-pub fn (c: mut Engine)->engine_leave_value(_: checked::Type) ?String!BodyError {
-    return c->unported("zig:calls.zig:leaveValue")
+pub fn (c: mut Engine)->engine_leave_value(t: checked::Type) ?String!BodyError {
+    if t.is_optional() {
+        return "null"
+    }
+    if t == checked::STRING {
+        return "\"\""
+    }
+    if t == checked::BOOL {
+        return "false"
+    }
+    if t.is_int() {
+        return "0"
+    }
+    if t.is_float() {
+        return "0.0"
+    }
+    let s: ?u32 = t.named_index()
+    if s == null {
+        return null
+    }
+    c.input.types->demand(s)
+    let variants: ?List<Variant> = c.input.types.row(s).variants
+    if variants == null {
+        return null
+    }
+    for k in 0..<variants.len() {
+        if variants[k].fields.len() == 0 {
+            return try c->engine_record_named(engine_types_variant_record(s, u32(k)))
+        }
+    }
+    return null
 }
 
 // zig: calls.zig:swapped
@@ -7221,10 +7691,35 @@ fn (c: mut Engine)->engine_literal_only_inner(e: ast::ExprRef) bool!BodyError {
 }
 
 // zig: calls.zig:resultWaiting
-pub fn (c: mut Engine)->engine_result_waiting(
-    _: checked::Id<EngineArguments>,
+fn (c: mut Engine)->engine_result_waiting(
+    state: EngineArguments,
+    tps: checked::Run<checked::Type>,
 ) ?checked::Type!BodyError {
-    return c->unported("zig:calls.zig:resultWaiting")
+    let f: ?EngineLiteralCallee = try c->engine_literal_callee(state.e)
+    if f == null {
+        return null
+    }
+    let k: ?usize = c.out.type_run(tps).index_of(f.result)
+    if k == null {
+        panic("literal result must be a type parameter")
+    }
+    if c.rows.bounds.rows[usize(state.bound.start) + k] != null {
+        return null
+    }
+    let sig: ?Callee = c.signature_callee(f.sig)
+    if sig == null {
+        return c->missing_callee(f.sig)
+    }
+    let first: usize = sig.types.params.len() - f.args.len()
+    for j in 0..<f.args.len() {
+        if (
+            c.engine_mentions(sig.types.params[first + j].type, f.result)
+            && !c.rows.deferred.rows[usize(state.deferred.start) + j]
+        ) {
+            return null
+        }
+    }
+    return f.result
 }
 
 // zig: calls.zig:scanRun

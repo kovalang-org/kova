@@ -115,3 +115,63 @@ test "a prepared call changes the first matching packet and rolls it back" {
     try c->rollback(before)
     testing::expect(c.rows.prepared.rows[0].args == null && c.rows.prepared.rows[0].errors == 3)
 }
+
+test "inline a borrowed literal only when the statement does not keep the view" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "let x = []\nf(x)")
+    let array = ast::ExprKind.ArrayLit{ items: ast::Run<ast::ExprRef>{ .. } }
+    let literal: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 8, end: 10, kind: array })
+    let name = ast::ExprKind.Name{ text: diag::Spelling.span(13, 14) }
+    let x: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 13, end: 14, kind: name })
+    let kind = ast::ExprKind.Call{
+        callee: ast::Name{ start: 11, spelling: diag::Spelling.span(11, 12) },
+        args: c.file.arena.operands->add([x]),
+        type_args: null,
+    }
+    let call: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 11, end: 15, kind: kind })
+    var nested: ast::ExprRef = call
+    for _ in 0..<1500 {
+        nested = c.file.arena->add_expr(
+            ast::Expr{ start: 11, end: 15, kind: ast::ExprKind.Paren{ value: nested } },
+        )
+    }
+    c.ctx.statement.value = nested
+    c->engine_report(8, "move-field", "move", "original")
+    c->engine_report(9, "view-store", "view", null)
+    c.rows.indices->append([usize(0), usize(1)])
+    let ll = EngineLetBorrow{
+        use: x,
+        literal: literal,
+        diags: checked::Run<usize>{ start: 0, count: 2 },
+        line: checked::Span{ start: 0, end: 11 },
+    }
+    try c->engine_borrow_let(call, ll, true)
+    testing::expect(c.diags.items[0].edit.len() == 0 && c.diags.items[1].edit.len() == 0)
+    let before: EngineSnapshot = c->snapshot()
+    try c->engine_borrow_let(call, ll, false)
+    for d in c.diags.items {
+        testing::expect(diag::apply_edit(c.src.text, d.edit) == "f([])")
+    }
+    try c->rollback(before)
+    testing::expect(c.diags.items[0].fix == "original" && c.diags.items[1].fix == null)
+}
+
+test "a parameter behind a pointer stays behind it through deeply nested arguments" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.File{ index: 0 }
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, .. },
+    )
+    var t: checked::Type = param
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{ name: "Box", src: src, args: List<checked::Type>.from([t]), .. },
+        )
+    }
+    testing::expect(!c.engine_mentions_behind(t, param))
+    let ptr: checked::Type = c.input.types->append(
+        TypeRow{ name: "Ptr", src: src, args: List<checked::Type>.from([t]), pointer: true, .. },
+    )
+    testing::expect(c.engine_mentions_behind(ptr, param))
+    testing::expect(!c.engine_mentions_behind(ptr, ptr))
+}
