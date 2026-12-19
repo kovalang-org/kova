@@ -1777,10 +1777,6 @@ pub fn (c: mut Engine)->engine_scalar_else(_: ast::Block, _: checked::Type) bool
     return c->unported("zig:match.zig:scalarElse")
 }
 
-fn (c: mut Engine)->match_variant_index(_: u32, _: String) ?u32!BodyError {
-    return c->unported("zig:types.zig:TypeInfo.variant")
-}
-
 // zig: match.zig:ifLetEdit
 pub fn (c: mut Engine)->engine_if_let_edit(
     e: ast::ExprRef,
@@ -1855,7 +1851,7 @@ pub fn (c: mut Engine)->engine_if_let_edit(
         return out
     }
     let word: String = variant.text(c.src).clone()
-    let v: ?u32 = try c->match_variant_index(s, word)
+    let v: ?u32 = c.input.types.row(s).engine_variant(word)
     if v == null {
         return out
     }
@@ -3192,11 +3188,49 @@ pub fn (c: mut Engine)->engine_string_pattern(
 
 // zig: match.zig:stringRange
 pub fn (c: mut Engine)->engine_string_range(
-    _: ast::Pattern,
-    _: ast::PatternRange,
-    _: ast::ExprRef,
+    p: ast::Pattern,
+    r: ast::PatternRange,
+    subject: ast::ExprRef,
 ) EnginePatternKey!BodyError {
-    return c->unported("zig:match.zig:stringRange")
+    let x: String = c.src.text[usize(p.start)..<usize(p.end)].clone()
+    let a: ?ast::ExprRef = r.start
+    let b: ?ast::ExprRef = r.end
+    var literal = false
+    if a != null && b != null {
+        let first: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+        match c.file.arena.expr(first).kind {
+            ast::ExprKind.String => {
+                let last: ast::ExprRef = parser::strip_parens(b, c.file.arena)
+                match c.file.arena.expr(last).kind {
+                    ast::ExprKind.String => literal = true
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let fix: String
+    if literal && a != null && b != null {
+        let left: String = try c->engine_text(subject)
+        let start: String = c.engine_source(a)
+        let right: String = try c->engine_text(subject)
+        let op: String
+        if r.inclusive {
+            op = "<="
+        } else {
+            op = "<"
+        }
+        fix = "compare it with `if`, as in `if ${left} >= ${start} && ${right} ${op} ${c.engine_source(b)} {`, before the `match` or inside its `_` arm"
+    } else {
+        fix = "write a string, as in `\"GET\" =>`, a constant, or `_ =>` for every other value"
+    }
+    c->engine_report(
+        p.start,
+        "pattern-range",
+        "`${x}` is not a pattern of a `match` on a `String`: a range in a pattern is of numbers or characters",
+        own fix,
+    )
+    return EnginePatternKey.Bad
 }
 
 // zig: match.zig:notAPattern
@@ -3389,47 +3423,163 @@ pub fn (c: mut Engine)->engine_const_pattern(
 
 // zig: match.zig:charPattern
 pub fn (c: mut Engine)->engine_char_pattern(
-    _: ast::ExprRef,
-    _: checked::Type,
+    e: ast::ExprRef,
+    t: checked::Type,
 ) EnginePatternKey!BodyError {
-    return c->unported("zig:match.zig:charPattern")
+    let node: ast::Expr = c.file.arena.expr(e)
+    match node.kind {
+        ast::ExprKind.Char => {
+            let message = "`${c.engine_source(e)}` is a `u8`, and the value matched is ${diag::an(c.engine_tn(t))}"
+            c->engine_report(
+                node.start,
+                "type-mismatch",
+                own message,
+                "match on a `u8`, or write the number, `${node.kind.value}`",
+            )
+        }
+        _ => panic("expected a character pattern")
+    }
+    return EnginePatternKey.Bad
 }
 
 // zig: match.zig:patternName
 pub fn (c: mut Engine)->engine_pattern_name(
-    _: ast::ExprRef,
-    _: String,
-    _: ast::ExprRef,
+    e: ast::ExprRef,
+    n: String,
+    subject: ast::ExprRef,
 ) EnginePatternKey!BodyError {
-    return c->unported("zig:match.zig:patternName")
+    let s: ast::ExprRef = parser::strip_parens(subject, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(s).kind
+    let fix: String
+    match kind {
+        ast::ExprKind.Name => {
+            fix = "write `_` to match every other value, and use `${c.src.spelling(kind.text)}` by its own name in the arm"
+        }
+        _ => {
+            let text: String = try c->engine_text(subject)
+            fix = "write `_` to match every other value; to use the value in the arm, name it first, as in `let x = ${text}`, and write `match x {`"
+        }
+    }
+    let start: u32 = c.file.arena.expr(e).start
+    c->engine_report(
+        start,
+        "pattern-name",
+        "a name in a pattern is a constant, and doesn't bind the value: the module has no constant `${n}`",
+        own fix,
+    )
+    return EnginePatternKey.Bad
 }
 
 // zig: match.zig:patternMisfit
 pub fn (c: mut Engine)->engine_pattern_misfit(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: EngineFix,
+    e: ast::ExprRef,
+    t: checked::Type,
+    fix: own EngineFix,
 ) EnginePatternKey!BodyError {
-    return c->unported("zig:match.zig:patternMisfit")
+    let start: u32 = c.file.arena.expr(e).start
+    let message: String = try c->engine_doesnt_fit(e, t)
+    c->engine_report_fix(start, "literal-range", own message, own fix)
+    return EnginePatternKey.Bad
 }
 
 // zig: match.zig:doesntFit
-pub fn (c: mut Engine)->engine_doesnt_fit(_: ast::ExprRef, _: checked::Type) String!BodyError {
-    return c->unported("zig:match.zig:doesntFit")
+pub fn (c: mut Engine)->engine_doesnt_fit(e: ast::ExprRef, t: checked::Type) String!BodyError {
+    let kind: ast::ExprKind = c.file.arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Int => {
+            let from: ?ast::Ref<ast::FromC> = kind.c
+            if from != null {
+                let k: ast::FromC = c.file.arena.from_c.get(from)
+                let sign: String
+                if kind.negative {
+                    sign = "-"
+                } else {
+                    sign = ""
+                }
+                return "`c::${k.name}` is ${sign}${kind.magnitude} (C: `${k.c_type}`), which doesn't fit in `${c.engine_tn(t)}`"
+            }
+        }
+        _ => {}
+    }
+    let text: String = try c->engine_text(e)
+    let name: String = c.engine_tn(t)
+    let min: checked::IntBound = t.min()
+    let lo: String
+    if min.negative {
+        lo = "-${min.magnitude}"
+    } else {
+        lo = "${min.magnitude}"
+    }
+    return "`${text}` doesn't fit in `${name}`, which holds ${lo} to ${t.max().magnitude}"
 }
 
 // zig: match.zig:openRange
 pub fn (c: mut Engine)->engine_open_range(
-    _: ast::Pattern,
-    _: ast::PatternRange,
-    _: ?checked::Type,
+    p: ast::Pattern,
+    r: ast::PatternRange,
+    t: ?checked::Type,
 ) EnginePatternKey!BodyError {
-    return c->unported("zig:match.zig:openRange")
+    let fix: EngineFix
+    if t == null {
+        fix = EngineFix{ text: "write both bounds, as in `0..=9`", .. }
+    } else if r.start != null {
+        let s: String = c.engine_bound_spelling(r.start)
+        fix = try c->fix_of(
+            EngineEdit{ start: p.start, end: p.end, text: "${s}..=${t.max().magnitude}", .. },
+        )
+    } else {
+        let end: ?ast::ExprRef = r.end
+        if end == null {
+            panic("expected a range bound")
+        }
+        let e: String = c.engine_bound_spelling(end)
+        let min: checked::IntBound = t.min()
+        let lo: String
+        if min.negative {
+            lo = "-${min.magnitude}"
+        } else {
+            lo = "${min.magnitude}"
+        }
+        if r.bare {
+            fix = EngineFix{
+                text: "write `${lo}..<${e}` to stop before `${e}`, or `${lo}..=${e}` to include it",
+                ..
+            }
+        } else {
+            let op: String
+            if r.inclusive {
+                op = "..="
+            } else {
+                op = "..<"
+            }
+            fix = try c->fix_of(
+                EngineEdit{ start: p.start, end: p.end, text: "${lo}${op}${e}", .. },
+            )
+        }
+    }
+    let x: String = c.src.text[usize(p.start)..<usize(p.end)]
+    let message = "`${x}` is not a pattern: a range in a pattern has two bounds"
+    c->engine_report_fix(p.start, "pattern-range", own message, own fix)
+    return EnginePatternKey.Bad
 }
 
 // zig: match.zig:openRanges
-pub fn (c: mut Engine)->engine_open_ranges(_: ast::Match) !BodyError {
-    return c->unported("zig:match.zig:openRanges")
+pub fn (c: mut Engine)->engine_open_ranges(m: ast::Match) !BodyError {
+    for i in 0..<m.arms.len() {
+        let arm: ast::Arm = c.file.arena.arms.get(m.arms)[i]
+        for j in 0..<arm.patterns.len() {
+            let p: ast::Pattern = c.file.arena.patterns.get(arm.patterns)[j]
+            match p.kind {
+                ast::PatternKind.Range => {
+                    let r: ast::PatternRange = p.kind.value
+                    if r.start == null || r.end == null {
+                        try c->engine_open_range(p, r, null)
+                    }
+                }
+                ast::PatternKind.Value => {}
+            }
+        }
+    }
 }
 
 // zig: match.zig:rangePattern
@@ -3551,7 +3701,7 @@ pub fn (c: mut Engine)->engine_range_pattern(
             offending = re
         }
         let k: ast::ExprRef = offending.strip_parens(c.file.arena)
-        return try c->engine_pattern_misfit(k, t, fix)
+        return try c->engine_pattern_misfit(k, t, own fix)
     }
     if a > b || (!r.inclusive && a == b) {
         let sa: String = c.engine_bound_spelling(rs)
@@ -3604,7 +3754,7 @@ fn (c: mut Engine)->engine_variant_pattern_scoped(
     match kind {
         ast::ExprKind.Name => {
             let name: String = c.src.spelling(kind.text).clone()
-            let v: ?u32 = c.input.types.row(s).record_variant(name)
+            let v: ?u32 = c.input.types.row(s).engine_variant(name)
             if v != null {
                 try c->engine_match_bare_variant(e, name, t)
                 return engine_one_pattern(v)
@@ -3620,7 +3770,7 @@ fn (c: mut Engine)->engine_variant_pattern_scoped(
         ast::ExprKind.DotVariant => {
             let name: String = kind.name.text(c.src).clone()
             try c->engine_match_bare_variant(e, name, t)
-            let v: ?u32 = c.input.types.row(s).record_variant(name)
+            let v: ?u32 = c.input.types.row(s).engine_variant(name)
             if v != null {
                 return engine_one_pattern(v)
             }
@@ -3652,7 +3802,7 @@ fn (c: mut Engine)->engine_variant_pattern_scoped(
                         c.engine_find_local(object_name) == null
                         && try c->engine_written_types_names_type(object_name)
                     ) {
-                        let v: ?u32 = c.input.types.row(s).record_variant(name.text(c.src))
+                        let v: ?u32 = c.input.types.row(s).engine_variant(name.text(c.src))
                         if v != null {
                             let ty: checked::Type = try c->engine_resolve_type(written)
                             if ty == checked::ERR {
@@ -3669,7 +3819,7 @@ fn (c: mut Engine)->engine_variant_pattern_scoped(
                             return try c->engine_variant_call(
                                 e,
                                 name.start,
-                                message,
+                                own message,
                                 v,
                                 s,
                                 args,
@@ -3686,13 +3836,13 @@ fn (c: mut Engine)->engine_variant_pattern_scoped(
             let name: ast::Name = kind.callee
             let args: ast::Run<ast::ExprRef> = kind.args
             let word: String = name.text(c.src)
-            let v: ?u32 = c.input.types.row(s).record_variant(word)
+            let v: ?u32 = c.input.types.row(s).engine_variant(word)
             if v != null && c.engine_find_local(word) == null {
                 let end: u32 = name.start + u32(word.len())
                 let written: String = c.src.text[usize(start)..<usize(end)].clone()
                 let full: String = try c->engine_record_named(EngineRecordKey{ index: s, .. })
                 let message: String = "`${written}` is a variant of `${full}`, not a function: a pattern is just the variant's full name"
-                return try c->engine_variant_call(e, name.start, message, v, s, args, subject)
+                return try c->engine_variant_call(e, name.start, own message, v, s, args, subject)
             }
         }
         // `removedHabits` reports destructuring; the arm still matches the variant.
@@ -3708,7 +3858,7 @@ fn (c: mut Engine)->engine_variant_pattern_scoped(
                 ) {
                     let ty: checked::Type = try c->engine_resolve_type(name)
                     if ty == t {
-                        let v: ?u32 = c.input.types.row(s).record_variant(variant.text(c.src))
+                        let v: ?u32 = c.input.types.row(s).engine_variant(variant.text(c.src))
                         if v != null {
                             return engine_one_pattern(v)
                         }
@@ -3724,15 +3874,105 @@ fn (c: mut Engine)->engine_variant_pattern_scoped(
 
 // zig: match.zig:variantCall
 pub fn (c: mut Engine)->engine_variant_call(
-    _: ast::ExprRef,
-    _: u32,
-    _: String,
-    _: u32,
-    _: u32,
-    _: ast::Run<ast::ExprRef>,
-    _: ast::ExprRef,
+    e: ast::ExprRef,
+    at: u32,
+    message: own String,
+    v: u32,
+    s: u32,
+    args: ast::Run<ast::ExprRef>,
+    subject: ast::ExprRef,
 ) EnginePatternKey!BodyError {
-    return c->unported("zig:match.zig:variantCall")
+    let r: EngineRecordKey = engine_types_variant_record(s, v)
+    let full: String = try c->engine_record_named(r)
+    var binds = false
+    var compared: ?ast::ExprRef = null
+    for a in c.file.arena.operands.get(args) {
+        let x: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+        let kind: ast::ExprKind = c.file.arena.expr(x).kind
+        match kind {
+            ast::ExprKind.Name => {
+                let name: String = c.src.spelling(kind.text)
+                if ast::is_type_shaped(name) || try c.engine_find_const(name) != null {
+                    compared = x
+                    break
+                }
+                if name != "_" {
+                    binds = true
+                }
+            }
+            _ => {
+                compared = x
+                break
+            }
+        }
+    }
+    if compared != null {
+        let text: String = c.engine_source(compared)
+        c->engine_report(
+            at,
+            "variant-call",
+            own message,
+            "write `${full}`, and move the comparison with `${text}` into the arm as an `if` on the field it means, read through the subject; the arms of one variant become one",
+        )
+        return EnginePatternKey.Bad
+    }
+    if !binds {
+        let edit = EngineEdit.of(c.file.arena.expr(e), own full)
+        try c->engine_report_edit(at, "variant-call", own message, own edit)
+        return engine_one_pattern(v)
+    }
+    let count: usize = c.engine_record_fields(r).len()
+    if count == 0 {
+        c->engine_report(
+            at,
+            "variant-call",
+            own message,
+            "write `${full}`, which has no fields to read",
+        )
+        return engine_one_pattern(v)
+    }
+    let path: EnginePath = try c->engine_path_of(subject)
+    let local: bool = (try c.engine_path_narrowable(path)).local != null
+    let name: String
+    if local {
+        name = c.engine_source(parser::strip_parens(subject, c.file.arena))
+    } else {
+        name = try c->engine_fresh_named("matched")
+    }
+    var reads: String = ""
+    for i, f in c.engine_record_fields(r) {
+        if i > 0 {
+            if i + 1 == count {
+                reads->append(" and ")
+            } else {
+                reads->append(", ")
+            }
+        }
+        reads->append("`${name}.${f.name}`")
+    }
+    for a in c.file.arena.operands.get(args) {
+        let x: ast::ExprRef = parser::strip_parens(a, c.file.arena)
+        let kind: ast::ExprKind = c.file.arena.expr(x).kind
+        match kind {
+            ast::ExprKind.Name => {
+                let n: String = c.src.spelling(kind.text)
+                if c.engine_find_local(n) != null {
+                    reads->append(
+                        "; the arm's `${n}` is the `${n}` declared before the match, not a field",
+                    )
+                }
+            }
+            _ => panic("expected a name after checking variant arguments")
+        }
+    }
+    let fix: String
+    if local {
+        fix = "write `${full}`, and read its fields through `${name}` in the arm: ${reads}"
+    } else {
+        fix = "name the subject first, `let ${name} = ${c.engine_source(subject)}`, then write `match ${name}` and `${full}`, and read its fields through `${name}` in the arm: ${reads}"
+    }
+    c->engine_report(at, "variant-call", own message, own fix)
+    return engine_one_pattern(v)
 }
 
 // zig: match.zig:patternVariant
@@ -3756,7 +3996,7 @@ pub fn (c: mut Engine)->engine_pattern_variant(
     if t == s {
         return try c->engine_variant_of(s, variant, EngineVariantUse.Pattern)
     }
-    if c.input.types.row(t).record_variant(variant.text(c.src)) != null {
+    if c.input.types.row(t).engine_variant(variant.text(c.src)) != null {
         let x: String = c.engine_source(e)
         let other: String = try c->engine_record_named(EngineRecordKey{ index: t, .. })
         let info: String = try c->engine_record_named(EngineRecordKey{ index: s, .. })
@@ -3781,7 +4021,7 @@ pub fn (c: mut Engine)->engine_variant_of(
     use: EngineVariantUse,
 ) ?u32!BodyError {
     let word: String = name.text(c.src).clone()
-    let found: ?u32 = c.input.types.row(s).record_variant(word)
+    let found: ?u32 = c.input.types.row(s).engine_variant(word)
     if found != null {
         return found
     }
@@ -3914,15 +4154,45 @@ pub fn (c: mut Engine)->engine_variant_list(t: checked::Type) String!BodyError {
 
 // zig: match.zig:bareVariant
 pub fn (c: mut Engine)->engine_match_bare_variant(
-    _: ast::ExprRef,
-    _: String,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    name: String,
+    want: ?checked::Type,
 ) !BodyError {
-    return c->unported("zig:match.zig:bareVariant")
-}
-
-fn (c: mut Engine)->match_nominal_count() u32!BodyError {
-    return c->unported("zig:tables.zig:Runs.count")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let written: String
+    var call = false
+    match node.kind {
+        ast::ExprKind.DotVariant => written = ".${name}"
+        ast::ExprKind.Call => {
+            call = true
+            let callee: ast::Name = node.kind.callee
+            let end: usize = usize(callee.start) + callee.text(c.src).len()
+            written = c.src.text[usize(node.start)..<end].clone()
+        }
+        _ => written = name.clone()
+    }
+    let message = "a variant is written after the name of its enum, and `${written}` doesn't name one"
+    let enums: List<String> = try c->engine_variant_enums(name, want)
+    if enums.len() == 1 && !call {
+        try c->engine_report_edit(
+            node.start,
+            "bare-variant",
+            own message,
+            EngineEdit.of(node, "${enums[0]}.${name}"),
+        )
+        return
+    }
+    let fix: ?String = try c->engine_variant_fix(name, want)
+    if fix == null {
+        c->engine_report(
+            node.start,
+            "bare-variant",
+            own message,
+            "no enum of this module has a variant `${name}`: add it to one, and write that enum's name before it",
+        )
+    } else {
+        c->engine_report(node.start, "bare-variant", own message, own fix)
+    }
 }
 
 // zig: match.zig:variantEnums
@@ -3935,16 +4205,16 @@ fn (c: mut Engine)->engine_variant_enums(
         let s: ?u32 = want.named_index()
         if (
             s != null
-            && (try c->match_variant_index(s, name)) != null
+            && c.input.types.row(s).engine_variant(name) != null
             && (try c->engine_sees_type(c.src.clone(), want))
         ) {
             found->push(try c->engine_record_named(EngineRecordKey{ index: s, .. }))
             return found
         }
     }
-    let count: u32 = try c->match_nominal_count()
+    let count: u32 = c.input.nominal.count()
     for k in 0..<count {
-        let i: u32 = c.input.nominal.id_at(k)
+        let i: u32 = c.input.nominal.engine_id_at(k)
         if !(try c->engine_sees_variant(i, name)) {
             continue
         }
@@ -3961,14 +4231,35 @@ fn (c: mut Engine)->engine_variant_enums(
 }
 
 // zig: match.zig:variantEnum
-pub fn (c: mut Engine)->engine_variant_enum(_: String, _: ?checked::Type) ?u32!BodyError {
-    return c->unported("zig:match.zig:variantEnum")
+pub fn (c: mut Engine)->engine_variant_enum(name: String, want: ?checked::Type) ?u32!BodyError {
+    if want != null {
+        let s: ?u32 = want.named_index()
+        if (
+            s != null
+            && c.input.types.row(s).engine_variant(name) != null
+            && try c->engine_sees_type(c.src.clone(), want)
+        ) {
+            return s
+        }
+    }
+    var one: ?u32 = null
+    for k in 0..<c.input.nominal.count() {
+        let i: u32 = c.input.nominal.engine_id_at(k)
+        if !try c->engine_sees_variant(i, name) {
+            continue
+        }
+        if one != null || c.input.types.row(i).generic != null {
+            return null
+        }
+        one = i
+    }
+    return one
 }
 
 // zig: match.zig:seesVariant
 fn (c: mut Engine)->engine_sees_variant(i: u32, name: String) bool!BodyError {
     if (
-        (try c->match_variant_index(i, name)) == null
+        c.input.types.row(i).engine_variant(name) == null
         || (c.input.types.row(i).in_test_file && !c.input.scope.is_test_file)
     ) {
         return false
