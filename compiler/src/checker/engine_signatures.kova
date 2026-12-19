@@ -223,10 +223,11 @@ pub fn (c: mut Engine)->engine_head(sig: EngineSignature) String!BodyError {
     }
     let row: SignatureRow = try c->signature_declaration(sig)
     let word: String = engine_fn_word(row.callee.iterator_)
-    let short: String = row.callee.short
+    let short: String = row.callee.short.clone()
     let owner: ?String = row.owner_text
     if row.callee.on_value {
         let p: ParamType = row.callee.types.params[0]
+        let param_name: String = p.name.clone()
         let mode: String
         let joint: String
         if p.writable {
@@ -246,25 +247,10 @@ pub fn (c: mut Engine)->engine_head(sig: EngineSignature) String!BodyError {
             // An attach error has no written owner. Spell the receiver in
             // the declaring module, not in the module reporting the error.
             let origin: SourceRef = row.callee.access.src
-            match origin {
-                SourceRef.File => {
-                    let src: diag::Source = c.input.units[usize(origin.index)].src
-                    ty = c.input.table_type_name(p.type, src, c.input.units)
-                }
-                SourceRef.Std => {
-                    let module: ?String = c.engine_source_module(origin)
-                    if module == null {
-                        return BodyError.PrefixDamage
-                    }
-                    var src = diag::Source.empty()
-                    src.in_std = true
-                    src.module = module.clone()
-                    ty = c.input.table_type_name(p.type, src, c.input.units)
-                }
-                SourceRef.Object => return BodyError.PrefixDamage
-            }
+            let receiver: checked::Type = p.type
+            ty = try c->engine_table_type_name(receiver, origin)
         }
-        return "${word} (${p.name}: ${mode}${ty})${joint}${short}"
+        return "${word} (${param_name}: ${mode}${ty})${joint}${short}"
     }
     if owner != null {
         return "${word} ${owner}.${short}"
@@ -638,8 +624,7 @@ fn (m: Modules).engine_modules_find(path: String) ?u32 {
 }
 
 // zig: tables.zig:FileScope.lookup
-pub fn (c: Engine).engine_file_scope_lookup(name: String) ?u32 {
-    let f: FileScope = c.input.scope
+pub fn (f: FileScope).engine_file_scope_lookup(modules: Modules, name: String) ?u32 {
     var found: ?u32 = null
     for i, binding in f.binds {
         if binding != name {
@@ -661,16 +646,16 @@ pub fn (c: Engine).engine_file_scope_lookup(name: String) ?u32 {
     if found != null {
         return found
     }
-    return c.input.modules.engine_modules_find(name)
+    return modules.engine_modules_find(name)
 }
 
 // zig: tables.zig:Table.findType
-pub fn (c: mut Engine)->engine_table_find_type(name: String) ?u32!BodyError {
-    return try c->engine_type_index(name)
+pub fn (c: Engine).engine_table_find_type(name: String) ?u32!BodyError {
+    return try c.engine_type_index(name)
 }
 
 // zig: types.zig:typeIndex
-fn (c: mut Engine)->engine_type_index(text: String) ?u32!BodyError {
+fn (c: Engine).engine_type_index(text: String) ?u32!BodyError {
     let installed: ?Prefix = c.input.types.installed()
     let sep: ?usize = text.last_index_of("::")
     if sep == null {
@@ -700,7 +685,7 @@ fn (c: mut Engine)->engine_type_index(text: String) ?u32!BodyError {
             }
             local = try c.input.type_names.engine_slot(installed, "${prefix}::${text}")
         }
-        if local == null && try c->engine_is_builtin_name(text) {
+        if local == null && engine_is_builtin_name(text) {
             if 5 + text.len() > 256 {
                 return null
             }
@@ -715,7 +700,7 @@ fn (c: mut Engine)->engine_type_index(text: String) ?u32!BodyError {
     if head == "std" {
         return try c.input.type_names.engine_slot(installed, text)
     }
-    let m: ?u32 = c.engine_file_scope_lookup(head)
+    let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, head)
     if m == null {
         return null
     }
@@ -1506,4 +1491,61 @@ fn (c: mut Engine)->argument_source(src: SourceRef) {
         }
         c.input.source_ref = src
     }
+}
+
+// zig: checked.zig:Frozen.get
+fn (p: Prefix).engine_frozen_constant(slot: u32) ConstantRow!BodyError {
+    let row: ConstantRow!RowError = p.constant_row(slot)
+    if row.error != null {
+        return BodyError.PrefixDamage
+    }
+    return row
+}
+
+// zig: checked.zig:Frozen.all
+fn (input: BodyInput).engine_frozen_constants() List<ConstantRow>!BodyError {
+    var rows = List<ConstantRow>.new()
+    let prefix: ?Prefix = input.types.installed()
+    for i in 0..<input.consts.frozen {
+        if prefix == null {
+            return BodyError.PrefixDamage
+        }
+        rows->push(try prefix.engine_frozen_constant(i))
+    }
+    return rows
+}
+
+// The local run stays in the input. Capture its end alongside the decoded prefix.
+struct EngineConstRuns {
+    installed: List<ConstantRow>,
+    end: u32,
+}
+
+// zig: tables.zig:Consts.runs
+fn (c: mut Engine)->engine_const_runs() EngineConstRuns!BodyError {
+    try c->engine_reads_note(EngineReadKind.Constant, null)
+    return EngineConstRuns{
+        installed: try c.input.engine_frozen_constants(),
+        end: c.input.consts.frozen + u32(c.input.consts.rows.len()),
+    }
+}
+
+// zig: tables.zig:Signatures.edit
+// The caller holds the local job index. Test jobs occupy rows but not signature slots.
+fn engine_signatures_edit(jobs: mut List<PackageJob>, at: usize, pair: u32) {
+    jobs[at].pair = pair
+}
+
+// zig: tables.zig:Signatures.append
+fn engine_signatures_append(
+    jobs: mut List<PackageJob>,
+    attached: mut List<Callee>,
+    job: own PackageJob,
+) {
+    let sig: ?Callee = job.callee
+    if sig != null && sig.kind == SignatureKind.Declared && sig.owner != null {
+        // Attached lookups retain declaration order: the original wins over its twin.
+        attached->push(sig.clone())
+    }
+    jobs->push(own job)
 }

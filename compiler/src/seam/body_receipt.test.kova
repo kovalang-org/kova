@@ -1,0 +1,56 @@
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+import std::testing
+import kova_selfhost::checker
+import kova_selfhost::store
+
+test "only dispatch slots have unkeyed resolution and publication admissions" {
+    let kinds: [_]checker::SignatureKind = [
+        checker::SignatureKind.Declared,
+        checker::SignatureKind.Dispatch,
+        checker::SignatureKind.Required,
+        checker::SignatureKind.Constraint,
+    ]
+    var input = checker::BodyInput.new(checker::TypeStore.new(null))
+    for i, kind in kinds {
+        input.attached->push(
+            checker::Callee{ slot: u32(i), types: checker::SignatureTypes{ .. }, kind: kind, .. },
+        )
+    }
+    for emit in [false, true] {
+        var dump = CheckedDump{
+            dest: "bodies.tsv",
+            lane: ReceiptLane{ snapshot: store::Blake3.new(), .. },
+            ..
+        }
+        dump->declarations([], [], input, [])
+        testing::expect(dump.lane.unkeyed == 0)
+        dump->instantiate(emit)
+        testing::expect(dump.lane.unkeyed == 1 + usize(emit))
+        testing::expect(dump.lane.events.len() == 0)
+    }
+}
+
+test "a method inherits its template key from the receiver signature" (io: std::Io) {
+    var src = diag::Source.init("box.kova", "fn (b: Box<T>).get() T { return b.value }\n")
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let sig = checker::Callee{
+        slot: 43,
+        types: checker::SignatureTypes{ .. },
+        type_params: List<checked::Type>.from([checked::Type.of_named(1)]),
+        ..
+    }
+    let d: ast::Decl = file.decls[0]
+    match d {
+        ast::Decl.Func => {
+            testing::expect(d.value.type_params.len() == 0)
+            let origin = ReceiptOrigin.function(src, d.value, LogicalFile.of(src), sig)
+            testing::expect(origin.key().ends_with("\tfunction\ttemplate"))
+        }
+        _ => panic("expected a method")
+    }
+}

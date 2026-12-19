@@ -1,5 +1,6 @@
 // Preserve the declaration's field sites and constant leaves without keeping
 // its arena in the body checker. Defaults always come from the defining file.
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -169,53 +170,65 @@ fn (input: BodyInput).record_field_source(
     }
 }
 
+// The declaration pass owns a different expression arena. Populate the
+// shared checker's declaration cache once per body for its closed folds.
+fn (w: mut BodyWorkspace)->load_package_default(
+    out: mut checked::Bodies,
+    defaults: PackageDefaults,
+    info: TypeRow,
+    row: u32,
+    pos: usize,
+) {
+    let field: Field = info.fields[pos]
+    let file: ?u32 = info.src.declaration_unit()
+    let ref: ?ObjectRef = field.default
+    if file == null || ref == null {
+        return
+    }
+    let decl: u32 = info.decl(row)
+    let owner = checked::Type.of_named(decl)
+    let key = EngineDefaultKey{ decl: decl, field: pos, expr: ref }
+    if w.defaults.cached(owner, key) != null {
+        return
+    }
+    let site: u64 = field.source_key(file)
+    let part: ?u32 = defaults.roots.get(site)
+    let id: checked::ExprId
+    if part != null {
+        let values: Constants = defaults.values
+        let run: checked::ExprRun = values.made_kids(mut out, part)
+        let expr: checked::Expr = values.made_part(mut out, part, run)
+        id = out->add_expr(expr)
+    } else if defaults.erred.contains(site) {
+        id = w->err(mut out)
+    } else {
+        return
+    }
+    w.defaults.values->push(EngineDefaultValue{ owner: owner, default: key, value: id })
+}
+
 fn (w: mut BodyWorkspace)->literal_default(
     out: mut checked::Bodies,
-    input: BodyInput,
-    decl: TypeRow,
-    field: Field,
+    input: mut BodyInput,
+    row: u32,
+    pos: usize,
+    at: u32,
+    diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
-    if decl.src.in_std() {
-        let prefix: ?Prefix = input.types.installed()
-        if prefix == null {
-            return BodyError.PrefixDamage
-        }
-        let folded: ?checked::ExprId!RowError = prefix.folded_field_default(
-            mut out,
-            input.types,
-            field,
-        )
-        if folded.error != null {
-            return BodyError.PrefixDamage
-        }
-        if folded != null {
-            return folded
-        }
-        w.refused = "an installed field default outside the folded plain-value slice"
-        return BodyError.OutsideSlice
+    let info: TypeRow = input.types.row(row)
+    let field: Field = info.fields[pos].clone()
+    w->load_package_default(mut out, input.field_defaults, info, row, pos)
+    var c: Engine = w.borrow_engine(mut out, mut input, mut diags)
+    mem::swap(mut c.rows.defaults, mut w.defaults)
+    var slot = checked::ExprId.of(0)
+    let result: !BodyError = c->engine_use(checked::Type.of_named(row), field, pos, at, mut slot)
+    mem::swap(mut c.rows.defaults, mut w.defaults)
+    c->restore_body(mut out, mut input, mut diags)
+    if result.error != null {
+        w.refused = own c.refused
+        return result.error
     }
-    let file: ?u32 = decl.src.declaration_unit()
-    if file != null {
-        let key: u64 = record_field_key(file, field.start)
-        let part: ?u32 = input.field_defaults.roots.get(key)
-        if part != null {
-            let run: checked::ExprRun = input.field_defaults.values.made_kids(mut out, part)
-            let expr: checked::Expr = input.field_defaults.values.made_part(mut out, part, run)
-            return out->add_expr(expr)
-        }
-        if input.field_defaults.erred.contains(key) {
-            return w->err(mut out)
-        }
-    }
-    let site: ?RecordFieldSource = input.record_field_source(decl.src, field)
-    if site != null {
-        let leaf: ?RecordDefault = site.leaf
-        if leaf != null {
-            return leaf.make(mut out, field.type)
-        }
-    }
-    w.refused = "zig:field_defaults.zig:use"
-    return BodyError.OutsideSlice
+    return slot
 }
 
 fn (w: mut BodyWorkspace)->private_record(

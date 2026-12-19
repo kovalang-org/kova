@@ -17,8 +17,6 @@ struct Engine {
     deferred_args: ?EngineDeferredArgs = null,
     // Adapter recipes belong to the body type job, shared across closure frames.
     fn_entries: List<EngineFnEntry> = List<EngineFnEntry>.new(),
-    // A generic declaration supplies the name for the duration of field substitution.
-    type_blame_name: ?String = null,
     // The checked walk carries a stable index across stack changes. Each
     // seal removes its scratch builder before returning, including refusal.
     fact_builders: List<EngineFactBuilder> = List<EngineFactBuilder>.new(),
@@ -412,7 +410,7 @@ pub fn (c: mut Engine)->engine_required_method(t: checked::Type, name: ast::Name
         found = try c->engine_find_builtin(t, text)
     }
     if found == null {
-        let label: String = "${c.engine_tn(t)}.${text}"
+        let label: String = "${try c->engine_tn(t)}.${text}"
         c->engine_missing_builtin(name.start, label)
     }
     return found
@@ -558,6 +556,7 @@ pub fn (c: mut Engine)->engine_body_end(
     end: u32,
     out: mut List<checked::Stmt>,
 ) !BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     let result: EngineResultType = try c->signature_result(sig)
     let ret: ?checked::Type = result.ret
     if ret == null || ret == checked::ERR {
@@ -571,14 +570,8 @@ pub fn (c: mut Engine)->engine_body_end(
     let fall: ?FallOff = c.engine_fall_off(stmts, end)
     if fall != null {
         let name: String = try c->engine_named(sig)
-        missing_return(
-            c.src,
-            name,
-            c.engine_type_name_in(ret, c.input.source_ref),
-            fall,
-            end,
-            mut c.diags,
-        )
+        let result_name: String = try c->engine_type_name_in(ret, type_reader)
+        missing_return(c.src, name, result_name, fall, end, mut c.diags)
     }
 }
 
@@ -741,7 +734,8 @@ pub fn (c: mut Engine)->engine_warn_unused() !BodyError {
         }
         if c.ctx.anon && l.caller_param() && !l.discard && l.reads == 0 {
             var header = "fn("
-            for k, ty in c.input.params {
+            for k in 0..<c.input.params.len() {
+                let ty: checked::Type = c.input.params[k]
                 let p: EngineLocal = c.rows.locals.rows[c.ctx.block_start + k]
                 if k > 0 {
                     header->append(", ")
@@ -757,12 +751,12 @@ pub fn (c: mut Engine)->engine_warn_unused() !BodyError {
                 } else if p.param == ParamMode.Own {
                     header->append("own ")
                 }
-                header->append(c.engine_tn(ty))
+                header->append(try c->engine_tn(ty))
             }
             header->append(")")
             let ret: ?checked::Type = c.input.result
             if ret != null {
-                header->append(" ${c.engine_tn(ret)}")
+                header->append(" ${try c->engine_tn(ret)}")
             }
             let message = "the parameter `${c.engine_local_name(l)}` is never read"
             c->engine_warn(
@@ -861,7 +855,7 @@ pub fn (c: mut Engine)->engine_warn_unused() !BodyError {
             if c.input.fixed_by != null || l.type == checked::ERR {
                 continue
             }
-            let t: String = c.engine_tn(l.type)
+            let t: String = try c->engine_tn(l.type)
             let fix: String
             if receiver != null {
                 let args: String
@@ -1002,8 +996,8 @@ pub fn (c: mut Engine)->engine_warn_unused() !BodyError {
                 } else {
                     kind = "function"
                 }
-                let short: String = receiver.text(c.src)
-                let t: String = c.engine_tn(l.type)
+                let short: String = receiver.text(c.src).clone()
+                let t: String = try c->engine_tn(l.type)
                 let fix = "declare the ${kind} on the type, `${word} ${t}.${short}(…)`, or name it `_` if the signature is fixed from outside: `${word} (_: ${t}).${short}(…)`"
                 c->engine_warn(l.start, "unused-parameter", own message, own fix)
             } else if c.ctx.c_call != null && c.input.types.capability(l.type) == "std::Io" {
@@ -1020,7 +1014,7 @@ pub fn (c: mut Engine)->engine_warn_unused() !BodyError {
                 if l.type == checked::ERR {
                     suffix = ""
                 } else {
-                    suffix = ": `_: ${c.engine_tn(l.type)}`"
+                    suffix = ": `_: ${try c->engine_tn(l.type)}`"
                 }
                 c->engine_warn(
                     l.start,
@@ -1110,7 +1104,7 @@ pub fn (c: mut Engine)->engine_warn_unused_own(i: u32) !BodyError {
     if function && c.ctx.test_c_mark == ast::CcallMark.Blocks {
         return
     }
-    let t: String = c.engine_tn(l.type)
+    let t: String = try c->engine_tn(l.type)
     let name: String = c.engine_local_name(l)
     let fix: String
     if receiver != null {
@@ -1156,8 +1150,9 @@ pub fn (c: Engine).engine_model() target::CdataModel {
 }
 
 // zig: checker.zig:tn
-pub fn (c: Engine).engine_tn(t: checked::Type) String {
-    return c.engine_type_name_in(t, c.input.source_ref)
+pub fn (c: mut Engine)->engine_tn(t: checked::Type) String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    return try c->engine_type_name_in(t, type_reader)
 }
 
 // zig: checker.zig:named
@@ -1195,7 +1190,7 @@ pub fn (c: mut Engine)->engine_named(sig: EngineSignature) String!BodyError {
             let op: ?ast::Operator = row.operator
             if op != null {
                 // An operator's label is made in the declaring file, not the caller.
-                return c->engine_operator_name(usize(source.index), op, k)
+                return try c->engine_operator_name(usize(source.index), op, k)
             }
             let decl: diag::Source = c.input.units[usize(source.index)].src
             let receiver: ?String = row.owner_text
@@ -1215,17 +1210,30 @@ pub fn (c: mut Engine)->engine_named(sig: EngineSignature) String!BodyError {
     }
 }
 
-fn (c: mut Engine)->engine_operator_name(file: usize, op: ast::Operator, k: usize) String {
+fn (c: mut Engine)->engine_operator_name(
+    file: usize,
+    op: ast::Operator,
+    k: usize,
+) String!BodyError {
     mem::swap(mut c.src, mut c.input.units[file].src)
-    let params: []ParamType = c.input.sigs[k].callee.types.params
-    let left: String = c.engine_tn(params[0].type)
+    let result: String!BodyError = c->engine_operator_name_scoped(op, k)
+    mem::swap(mut c.src, mut c.input.units[file].src)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_operator_name_scoped(op: ast::Operator, k: usize) String!BodyError {
+    let params: List<ParamType> = c.input.sigs[k].callee.types.params.clone()
+    let left: String = try c->engine_tn(params[0].type)
     let name: String
     if params.len() == 1 {
         name = "-${left}"
     } else {
-        name = "${left} ${op.symbol()} ${c.engine_tn(params[1].type)}"
+        name = "${left} ${op.symbol()} ${try c->engine_tn(params[1].type)}"
     }
-    mem::swap(mut c.src, mut c.input.units[file].src)
+
     return name
 }
 
@@ -1235,11 +1243,15 @@ pub fn engine_typed(name: String, t: checked::Type, written: String) String {
 }
 
 // zig: checker.zig:mutValue
-pub fn (c: Engine).engine_mut_value(short: String, name: String, t: checked::Type) String {
+pub fn (c: mut Engine)->engine_mut_value(
+    short: String,
+    name: String,
+    t: checked::Type,
+) String!BodyError {
     if t == checked::ERR {
         return "declare `${short}` on a `mut` value, with `mut` before the type of `${name}` and `->` before `${short}`"
     }
-    return "declare `${short}` on a `mut` value, `fn (${name}: mut ${c.engine_tn(t)})->${short}(…)`"
+    return "declare `${short}` on a `mut` value, `fn (${name}: mut ${try c->engine_tn(t)})->${short}(…)`"
 }
 
 // zig: checker.zig:foreignCall
@@ -1414,12 +1426,12 @@ fn (c: Engine).engine_file_erred(text: String) bool {
     if sep == null {
         return c.input.modules.engine_erred_key(c.src.prefix(), name)
     }
-    let m: ?u32 = c.engine_file_scope_lookup(name[..<sep])
+    let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, name[..<sep])
     return m != null && c.input.modules.engine_erred_in(m, name[(sep + 2)..])
 }
 
 // zig: tables.zig:FileScope.stdBuiltin
-fn (c: mut Engine)->engine_std_builtin(text: String) ?String!BodyError {
+fn (scope: FileScope).engine_std_builtin(modules: Modules, text: String) ?String {
     let k: ?usize = text.index_of("::")
     if k == null {
         return null
@@ -1432,7 +1444,7 @@ fn (c: mut Engine)->engine_std_builtin(text: String) ?String!BodyError {
         end += 1
     }
     let bare: String = text[(k + 2)..<end]
-    if !try c->engine_is_builtin_name(bare) || c.engine_file_scope_lookup(text[..<k]) != 0 {
+    if !engine_is_builtin_name(bare) || scope.engine_file_scope_lookup(modules, text[..<k]) != 0 {
         return null
     }
     return bare.clone()
@@ -1474,7 +1486,7 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
             return
         }
         let module: String = name[..<k]
-        let m: ?u32 = c.engine_file_scope_lookup(module)
+        let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, module)
         if m != null && !c.input.scope.engine_imported(m) {
             c.input.scope.missing_import(
                 c.src,
@@ -1547,7 +1559,7 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
             if l.type == checked::ERR {
                 ty = "u32"
             } else {
-                ty = c.engine_tn(l.type)
+                ty = try c->engine_tn(l.type)
             }
             c->engine_report(
                 offset,
@@ -1562,7 +1574,7 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
             if l.type == checked::ERR {
                 ty = "?u32"
             } else {
-                ty = c.engine_tn(l.type)
+                ty = try c->engine_tn(l.type)
             }
             c->engine_report(
                 offset,
@@ -1572,7 +1584,7 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
             )
             return
         }
-        let decl_text: String = engine_typed(name, l.type, c.engine_tn(l.type))
+        let decl_text: String = engine_typed(name, l.type, try c->engine_tn(l.type))
         c->engine_report(
             offset,
             "unknown-name",
@@ -1588,7 +1600,7 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
         _ => {}
     }
     let written: String = name[..<(name.index_of("<") ?? name.len())]
-    let bare: ?String = try c->engine_std_builtin(written)
+    let bare: ?String = c.input.scope.engine_std_builtin(c.input.modules, written)
     if bare != null {
         c->engine_builtin_path(offset, bare)
         return
@@ -1606,7 +1618,7 @@ pub fn (c: mut Engine)->engine_unknown_name(offset: u32, name: String, keyword: 
         if bad != null && bad.handles_uses {
             return
         }
-        let lookup: ?u32 = c.engine_file_scope_lookup(module)
+        let lookup: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, module)
         if lookup != null {
             let to: ?String = engine_type_replacement(c.input.modules.path(lookup), last)
             if to != null {
@@ -2129,7 +2141,7 @@ pub fn (c: mut Engine)->engine_declare(
             } else {
                 fix = "use `${required}` itself, or rename this one `${required}_` and a suffix, as `${required}_main`"
             }
-            let label: String = c.engine_tn(ty)
+            let label: String = try c->engine_tn(ty)
             c->engine_report(
                 name.start,
                 "capability-name",
@@ -2196,8 +2208,8 @@ pub fn (c: mut Engine)->engine_declare(
         let iface: ?u32 = try c->engine_iface_in(ty)
         if iface != null {
             try c->engine_table_type_at(iface)
-            let label: String = try c.engine_type_named_text(iface)
-            let actual: String = c.engine_tn(ty)
+            let label: String = try c->engine_type_named_text(iface)
+            let actual: String = try c->engine_tn(ty)
             c->engine_report(
                 name.start,
                 "interface-place",
@@ -2210,7 +2222,7 @@ pub fn (c: mut Engine)->engine_declare(
             let inner: ?EngineCapability = try c->engine_types_capability_in(ty)
             if inner != null {
                 let word: String = inner.engine_word()
-                let actual: String = c.engine_tn(ty)
+                let actual: String = try c->engine_tn(ty)
                 c->engine_report(
                     name.start,
                     "capability-place",
@@ -2397,10 +2409,11 @@ pub fn (c: mut Engine)->engine_bind_type_spelling(t: ?ast::Name, start: u32) !Bo
 // zig: checker.zig:named
 // Record overload.
 pub fn (c: mut Engine)->engine_record_named(r: EngineRecordKey) String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     if c.input.types->demand(r.index) == null {
         return BodyError.PrefixDamage
     }
-    let of: String = c.engine_named_in(c.input.types.row(r.index), c.input.source_ref)
+    let of: String = try c->engine_named_in(r.index, type_reader)
     let v: ?u32 = r.variant
     if v == null {
         return of

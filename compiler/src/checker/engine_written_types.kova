@@ -9,7 +9,7 @@ import kova_selfhost::diag
 import kova_selfhost::parser
 
 // zig: written_types.zig:declaredName
-pub fn (c: mut Engine)->engine_declared_name(src: diag::Source, name: String) String!BodyError {
+pub fn (_: mut Engine)->engine_declared_name(src: diag::Source, name: String) String!BodyError {
     if !src.in_std {
         if src.root {
             return name.clone()
@@ -26,7 +26,7 @@ pub fn (c: mut Engine)->engine_declared_name(src: diag::Source, name: String) St
         return "[]${name[6..<(name.len()-1)]}"
     }
     let end: usize = name.index_of("<") ?? name.len()
-    if try c->engine_is_builtin_name(name[..<end]) {
+    if engine_is_builtin_name(name[..<end]) {
         return name.clone()
     }
     return "std::${name}"
@@ -42,7 +42,7 @@ pub fn (c: mut Engine)->engine_own_name(key: EngineOwnNameArg0Key) String!BodyEr
 }
 
 // zig: written_types.zig:isBuiltinName
-pub fn (_: mut Engine)->engine_is_builtin_name(name: String) bool!BodyError {
+pub fn engine_is_builtin_name(name: String) bool {
     for b in ["String", "List", "Map", "Set"] {
         if b == name {
             return true
@@ -57,7 +57,7 @@ pub fn engine_is_pointer_name(name: String) bool {
 }
 
 // zig: written_types.zig:bareBuiltins
-fn (c: mut Engine)->engine_bare_builtins(text: String) String!BodyError {
+fn (_: mut Engine)->engine_bare_builtins(text: String) String!BodyError {
     if !text.contains("std::") {
         return text.clone()
     }
@@ -79,7 +79,7 @@ fn (c: mut Engine)->engine_bare_builtins(text: String) String!BodyError {
             for end < text.len() && (ascii::is_letter(text[end]) || ascii::is_digit(text[end])) {
                 end += 1
             }
-            if try c->engine_is_builtin_name(text[(i + 5)..<end]) {
+            if engine_is_builtin_name(text[(i + 5)..<end]) {
                 out->append(text[from..<i])
                 from = i + 5
                 i = end
@@ -101,7 +101,7 @@ pub fn (c: mut Engine)->engine_module_type(
     let report_missing: bool = diagnostics == EngineNameDiagnostics.All
     var bound: ?u8 = engine_std_iface_of(name)
     if bound == null {
-        let i: ?u32 = try c->engine_type_index(name)
+        let i: ?u32 = try c.engine_type_index(name)
         if i != null {
             let source: SourceRef = (try c->engine_info_at(i)).src
             if c.engine_source_in_std(source) {
@@ -124,14 +124,14 @@ pub fn (c: mut Engine)->engine_module_type(
     }
     let k: ?usize = name.index_of("::")
     if k == null {
-        if !try c->engine_is_builtin_name(name) {
+        if !engine_is_builtin_name(name) {
             return null
         }
         let builtin: ?u32 = try c.input.type_names.engine_slot(
             c.input.types.installed(),
             "std::${name}",
         )
-        let i: ?u32 = try c->engine_type_index(name)
+        let i: ?u32 = try c.engine_type_index(name)
         if i != null {
             if i == builtin {
                 return null
@@ -171,7 +171,7 @@ pub fn (c: mut Engine)->engine_module_type(
         )
         return checked::ERR
     }
-    let bare: ?String = try c->engine_std_builtin(name)
+    let bare: ?String = c.input.scope.engine_std_builtin(c.input.modules, name)
     if bare != null {
         c->engine_builtin_path(at, bare)
         if bare == "String" {
@@ -188,7 +188,7 @@ pub fn (c: mut Engine)->engine_module_type(
         if j == null {
             panic("qualified type without a module")
         }
-        let m: ?u32 = c.engine_file_scope_lookup(head)
+        let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, head)
         let imported: bool = m != null && c.input.scope.engine_imported(m)
         var dotted: bool = false
         var added: bool = false
@@ -267,7 +267,7 @@ pub fn (c: mut Engine)->engine_module_type(
             )
             return checked::ERR
         }
-        let slot_id: ?u32 = try c->engine_type_index(name)
+        let slot_id: ?u32 = try c.engine_type_index(name)
         if slot_id == null && diagnostics == EngineNameDiagnostics.Speculative {
             return checked::ERR
         }
@@ -754,6 +754,7 @@ fn (c: mut Engine)->engine_with_args(
     args: ?EngineTypeArgs,
     hint: ?checked::Type,
 ) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     let d: TypeRow = try c->engine_stored_type_at(i)
     let d_name: String = c.spelled_in(d, c.input.source_ref)
     let given: usize
@@ -872,7 +873,7 @@ fn (c: mut Engine)->engine_with_args(
                 return checked::ERR
             }
             if try c->engine_c_typedef_argument(i, a, text) {
-                let here: String = c.engine_type_name_in(a, c.input.source_ref)
+                let here: String = try c->engine_type_name_in(a, type_reader)
                 var as_here = ""
                 var held = ""
                 for j, x in args.texts {
@@ -973,9 +974,10 @@ fn (c: mut Engine)->engine_with_args(
         if hint != null {
             let k: ?u32 = hint.named_index()
             if k != null && k != i && (try c->engine_stored_type_at(k)).generic == i {
-                let shown: String = c.engine_type_name_in(
+                let local_reader: SourceRef = c.input.source_ref
+                let shown: String = try c->engine_type_name_in(
                     checked::Type.of_named(k),
-                    c.input.source_ref,
+                    local_reader,
                 )
                 report(
                     mut c.diags,
@@ -1053,14 +1055,15 @@ pub fn (c: mut Engine)->engine_resolve_written(
         return checked::ERR
     }
     let b: checked::Type = t.base()
+    let type_reader: SourceRef = c.input.source_ref
     if at == TypeAt.Field && !c.src.in_std {
         let of: ?checked::Type = try c->engine_slice_in(t)
         if of != null {
-            var name = EngineTypeText{ resolved: c.engine_type_name_in(t, c.input.source_ref), .. }
+            var name = EngineTypeText{ resolved: try c->engine_type_name_in(t, type_reader), .. }
             if w.alias != null {
                 name.written = text.clone()
             }
-            let item: String = c.engine_type_name_in(of, c.input.source_ref)
+            let item: String = try c->engine_type_name_in(of, type_reader)
             report(
                 mut c.diags,
                 c.src,
@@ -1081,15 +1084,15 @@ pub fn (c: mut Engine)->engine_resolve_written(
                 && try c->engine_types_capability(t) != null
             )
         ) {
-            c->engine_capability_place(start, t, cap, at)
+            try c->engine_capability_place(start, t, cap, at)
             return checked::ERR
         }
     }
     if !b.is_union() || at != TypeAt.Param {
         return t
     }
-    let name: String = c.engine_type_name_in(t, c.input.source_ref)
-    let value: String = c.engine_type_name_in(b.union_value(), c.input.source_ref)
+    let name: String = try c->engine_type_name_in(t, type_reader)
+    let value: String = try c->engine_type_name_in(b.union_value(), type_reader)
     let fix: String
     if b.union_value() == checked::VOID {
         fix = "test the result before the call, and pass nothing"
@@ -1112,7 +1115,8 @@ fn (c: mut Engine)->engine_slice_return_owner(
     ret: checked::Type,
     item: checked::Type,
 ) String!BodyError {
-    let name: String = c.engine_type_name_in(item, c.input.source_ref)
+    let type_reader: SourceRef = c.input.source_ref
+    let name: String = try c->engine_type_name_in(item, type_reader)
     if try c->engine_types_is_slice(ret) {
         return "return an owner, `List<${name}>`, and `.clone()` of the slice"
     }
@@ -1141,8 +1145,9 @@ fn (c: mut Engine)->engine_capability_place(
     t: checked::Type,
     cap: EngineCapability,
     at: TypeAt,
-) {
-    let name: String = c.engine_type_name_in(t, c.input.source_ref)
+) !BodyError {
+    let type_reader: SourceRef = c.input.source_ref
+    let name: String = try c->engine_type_name_in(t, type_reader)
     let fix: String = cap.engine_pass_fix()
     let source: String = cap.engine_capability_source()
     let ty: String = cap.engine_capability_type_name()
@@ -1280,7 +1285,7 @@ fn (c: mut Engine)->engine_written_resolve(
     } else if rest[0] == '(' {
         t = try c->engine_written_resolve(mut w, pos + 1, rest[1..<(rest.len() - 1)])
         if d > 0 && t != checked::ERR && t.is_union() {
-            return c->engine_written_optional_result(w, offset, text, text[..<d], t)
+            return try c->engine_written_optional_result(w, offset, text, text[..<d], t)
         }
     } else if rest == "Ptr<void>" {
         let at: u32 = c.engine_written_part_start(w, rest)
@@ -1506,7 +1511,8 @@ fn (c: mut Engine)->engine_written_variadic(
 
 // zig: written_types.zig:Written.sliceOf
 fn (c: mut Engine)->engine_written_slice_of(t: checked::Type, at: u32) checked::Type!BodyError {
-    let shown: String = c.engine_type_name_in(t, c.input.source_ref)
+    let type_reader: SourceRef = c.input.source_ref
+    let shown: String = try c->engine_type_name_in(t, type_reader)
     if t.base().is_union() {
         report(
             mut c.diags,
@@ -1549,7 +1555,7 @@ fn (c: mut Engine)->engine_written_slice_of(t: checked::Type, at: u32) checked::
     }
     let of: ?checked::Type = try c->engine_slice_in(t)
     if of != null {
-        let item: String = c.engine_type_name_in(of, c.input.source_ref)
+        let item: String = try c->engine_type_name_in(of, type_reader)
         report(
             mut c.diags,
             c.src,
@@ -1569,6 +1575,7 @@ fn (c: mut Engine)->engine_written_array(
     offset: usize,
     text: String,
 ) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     let hole: ?u64 = w.hole
     w.hole = null
     let close: ?usize = text.index_of("]")
@@ -1597,7 +1604,7 @@ fn (c: mut Engine)->engine_written_array(
     if n == null || t == checked::ERR {
         return checked::ERR
     }
-    let shown: String = c.engine_type_name_in(t, c.input.source_ref)
+    let shown: String = try c->engine_type_name_in(t, type_reader)
     if t.base().is_union() {
         report(
             mut c.diags,
@@ -1640,7 +1647,7 @@ fn (c: mut Engine)->engine_written_array(
     }
     let of: ?checked::Type = try c->engine_slice_in(t)
     if of != null {
-        let name: String = c.engine_type_name_in(of, c.input.source_ref)
+        let name: String = try c->engine_type_name_in(of, type_reader)
         report(
             mut c.diags,
             c.src,
@@ -1689,6 +1696,7 @@ fn (c: mut Engine)->engine_written_hole_length(
 
 // zig: written_types.zig:Written.length
 fn (c: mut Engine)->engine_written_length(w: mut EngineWkey, text: String, at: u32) ?u64!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     if ascii::is_digit(text[0]) {
         if lexer::span_literal(text) != lexer::SpanLiteral.None {
             report(
@@ -1742,7 +1750,7 @@ fn (c: mut Engine)->engine_written_length(w: mut EngineWkey, text: String, at: u
         )
     }
     if !found.type.is_int() {
-        let ty: String = c.engine_type_name_in(found.type, c.input.source_ref)
+        let ty: String = try c->engine_type_name_in(found.type, type_reader)
         let fix: String
         if ty == "std::Duration" {
             fix = "declare a count of it in a unit, as `const ${text}_SECONDS: usize = usize(${text} / 1s)`, and write `[${text}_SECONDS]`"
@@ -1787,6 +1795,7 @@ fn (c: mut Engine)->engine_written_generic(
     name: String,
     inner: String,
 ) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     var args = EngineTypeArgs{ types: List<checked::Type>.new(), texts: List<String>.new() }
     var ok = true
     var depth: usize = 0
@@ -1841,7 +1850,7 @@ fn (c: mut Engine)->engine_written_generic(
             if item == null {
                 panic("missing slice item")
             }
-            let shown: String = c.engine_type_name_in(item, c.input.source_ref)
+            let shown: String = try c->engine_type_name_in(item, type_reader)
             let at: u32 = c.engine_written_part_start(w, arg)
             report(
                 mut c.diags,
@@ -1893,12 +1902,12 @@ fn (c: mut Engine)->engine_written_generic(
         } else if t.base().is_union() {
             ok = false
             let b: checked::Type = t.base()
-            let err: String = c.engine_type_name_in(b.union_error(), c.input.source_ref)
+            let err: String = try c->engine_type_name_in(b.union_error(), type_reader)
             let fix: String
             if b.union_value() == checked::VOID {
                 fix = "give the error, `?${err}`"
             } else {
-                fix = "give the value's type, `${c.engine_type_name_in(b.union_value(), c.input.source_ref)}`, or the error's, `?${err}`"
+                fix = "give the value's type, `${try c->engine_type_name_in(b.union_value(), type_reader)}`, or the error's, `?${err}`"
             }
             let at: u32 = c.engine_written_part_start(w, arg)
             report(
@@ -1925,6 +1934,7 @@ pub fn (c: mut Engine)->engine_written_func(
     offset: usize,
     text: String,
 ) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     var depth: usize = 0
     var close: usize = 2
     for close < text.len() {
@@ -1986,7 +1996,7 @@ pub fn (c: mut Engine)->engine_written_func(
             continue
         }
         let at: u32 = c.engine_written_part_start(w, arg)
-        let name: String = c.engine_type_name_in(t, c.input.source_ref)
+        let name: String = try c->engine_type_name_in(t, type_reader)
         if t.base().is_union() {
             ok = false
             let v: checked::Type = t.base().union_value()
@@ -1994,7 +2004,7 @@ pub fn (c: mut Engine)->engine_written_func(
             if v == checked::VOID {
                 fix = "test the result before the call, and pass nothing"
             } else {
-                fix = "take ${diag::an(c.engine_type_name_in(v, c.input.source_ref))}, and test the result before the call"
+                fix = "take ${diag::an(try c->engine_type_name_in(v, type_reader))}, and test the result before the call"
             }
             report(
                 mut c.diags,
@@ -2048,7 +2058,7 @@ pub fn (c: mut Engine)->engine_written_func(
                 let item: ?checked::Type = try c->engine_slice_item(t)
                 if item != null {
                     ok = false
-                    let elem: String = c.engine_type_name_in(item, c.input.source_ref)
+                    let elem: String = try c->engine_type_name_in(item, type_reader)
                     report(
                         mut c.diags,
                         c.src,
@@ -2229,7 +2239,7 @@ pub fn (c: mut Engine)->engine_written_func(
                 ok = false
             } else if cap != null {
                 ok = false
-                c->engine_capability_place(at, r, cap, TypeAt.Ret)
+                try c->engine_capability_place(at, r, cap, TypeAt.Ret)
             } else {
                 let i: ?u32 = try c->engine_iface_in(r)
                 if i != null {
@@ -2237,7 +2247,7 @@ pub fn (c: mut Engine)->engine_written_func(
                     try c->engine_stored_type_at(i)
                     let row: TypeRow = try c->engine_stored_type_at(i)
                     let iface: String = c.spelled_in(row, c.input.source_ref)
-                    let name: String = c.engine_type_name_in(r, c.input.source_ref)
+                    let name: String = try c->engine_type_name_in(r, type_reader)
                     report(
                         mut c.diags,
                         c.src,
@@ -2294,17 +2304,18 @@ pub fn (c: mut Engine)->engine_written_optional_result(
     text: String,
     q: String,
     t: checked::Type,
-) checked::Type {
+) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     let v: checked::Type = t.union_value()
-    let e_name: String = c.engine_type_name_in(t.union_error(), c.input.source_ref)
+    let e_name: String = try c->engine_type_name_in(t.union_error(), type_reader)
     let fix: String
     if v == checked::VOID {
         fix = "write `!${e_name}` where nothing and success are one outcome; to tell the three apart, return an enum with a variant for each"
     } else {
-        fix = "write `${q}${c.engine_type_name_in(v, c.input.source_ref)}!${e_name}`, nothing, a value or an error, whose error is tested first"
+        fix = "write `${q}${try c->engine_type_name_in(v, type_reader)}!${e_name}`, nothing, a value or an error, whose error is tested first"
     }
     let at: u32 = w.engine_written_inner_start(offset, text) ?? w.start
-    let name: String = c.engine_type_name_in(t, c.input.source_ref)
+    let name: String = try c->engine_type_name_in(t, type_reader)
     report(
         mut c.diags,
         c.src,
@@ -2325,6 +2336,7 @@ fn (c: mut Engine)->engine_written_result(
     value_text: String,
     err_text: String,
 ) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     let v: checked::Type
     if value_text.len() != 0 {
         let pos: usize = offset + (bang - value_text.len()) / 2
@@ -2338,8 +2350,8 @@ fn (c: mut Engine)->engine_written_result(
         return checked::ERR
     }
     let at: u32 = w.start
-    let v_name: String = c.engine_type_name_in(v, c.input.source_ref)
-    let e_name: String = c.engine_type_name_in(e, c.input.source_ref)
+    let v_name: String = try c->engine_type_name_in(v, type_reader)
+    let e_name: String = try c->engine_type_name_in(e, type_reader)
     if !try c->engine_written_is_error(e) {
         let iface: ?u32 = try c->engine_types_iface(e)
         let i: ?u32 = e.named_index()
@@ -2402,10 +2414,10 @@ fn (c: mut Engine)->engine_written_result(
                     "put the error type the function fails with after `!`, an enum or a struct that declares `implements std::Error`, as in `enum ParseError implements std::Error { … }`; in a generic function, a type parameter it constrains, as `E` with `<E: std::Error>`",
                 )
             } else if i != null {
-                let info: TypeRow = try c->engine_stored_type_at(i)
-                let shown: String = c.engine_named_in(info, c.input.source_ref)
+                try c->engine_stored_type_at(i)
+                let shown: String = try c->engine_named_in(i, type_reader)
                 let kind: String
-                if info.engine_types_is_enum() {
+                if c.input.types.row(i).engine_types_is_enum() {
                     kind = "enum"
                 } else {
                     kind = "struct"
@@ -2423,7 +2435,7 @@ fn (c: mut Engine)->engine_written_result(
                 let fixed: String = result_spelling(
                     v,
                     v_name,
-                    c.engine_type_name_in(e.base(), c.input.source_ref),
+                    try c->engine_type_name_in(e.base(), type_reader),
                 )
                 report(
                     mut c.diags,
@@ -2524,10 +2536,11 @@ fn (c: mut Engine)->engine_written_value_meant(
     written: String,
     to: checked::Type,
 ) bool!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     if c.src.in_std || try c->engine_c_reads(to) {
         return false
     }
-    let shown: String = c.engine_type_name_in(to, c.input.source_ref)
+    let shown: String = try c->engine_type_name_in(to, type_reader)
     let at: u32 = (
         w.engine_written_inner_start(pos, written) ?? c.engine_written_part_start(w, written)
     )
@@ -3178,8 +3191,8 @@ fn (c: mut Engine)->engine_resolve_local_type_names_named(
     }
     let k: ?usize = name.index_of("::")
     if k != null {
-        let m: ?u32 = c.engine_file_scope_lookup(name[..<k])
-        if m != null && (try c->engine_std_builtin(name)) == null {
+        let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, name[..<k])
+        if m != null && (c.input.scope.engine_std_builtin(c.input.modules, name)) == null {
             c.rows.names->push(m)
         }
     }
@@ -3187,7 +3200,7 @@ fn (c: mut Engine)->engine_resolve_local_type_names_named(
     if module != null {
         return module
     }
-    let i: ?u32 = try c->engine_table_find_type(name)
+    let i: ?u32 = try c.engine_table_find_type(name)
     if i != null {
         if (try c->engine_use_type(i, start, diagnostics)) == checked::ERR {
             return checked::ERR
@@ -3256,22 +3269,17 @@ pub fn (c: mut Engine)->engine_length_of(name: ast::Name, k: u32) EngineLength!B
 
 // zig: written_types.zig:namesType
 pub fn (c: mut Engine)->engine_written_types_names_type(written: String) bool!BodyError {
-    if written.starts_with("[") {
+    if engine_is_array_type(written) {
         return true
     }
     let base: String = written[..<(written.index_of("<") ?? written.len())]
-    if c.input.type_parameters.get(base) != null {
-        return true
+    let scope: List<Scoped> = try c->engine_type_scope()
+    for param in scope {
+        if param.name == base {
+            return true
+        }
     }
-    if c.local_names == null {
-        c.local_names = c.input.body_names(c.src)
-    }
-    let named: ?u32!RowError = c.local_names.lookup(c.input.types.installed(), 0, base)
-    if named.error != null {
-        return BodyError.PrefixDamage
-    }
-    let slot: ?u32 = named
-    return slot != null
+    return (try c.engine_table_find_type(base)) != null
 }
 
 // zig: written_types.zig:primitiveNamed
@@ -3335,7 +3343,7 @@ pub fn (c: mut Engine)->engine_type_at_source(
     src: SourceRef,
     at: ?u32,
 ) EngineTypeText!BodyError {
-    let resolved: String = c.engine_tn(t)
+    let resolved: String = try c->engine_tn(t)
     let written: ?String = try c->engine_written_types_spelling(src, at)
     return EngineTypeText{ resolved: own resolved, written: own written }
 }
@@ -3448,7 +3456,7 @@ pub fn (c: mut Engine)->engine_signature_type(
         let at: u32 = try c->signature_param_start(sig, k)
         parts->push(try c->engine_written_types_spelling(result.src, at))
     }
-    let info: TypeRow = c.input.types.row(i)
+    let info: TypeRow = c.input.types.row(i).clone()
     let shape: ?FuncShape = info.func
     if shape == null {
         panic("a function type lost its shape")
@@ -3456,7 +3464,8 @@ pub fn (c: mut Engine)->engine_signature_type(
     if shape.ret {
         parts->push(own ret)
     }
-    text.written = c.engine_function_name(shape, info.args, parts, c.input.source_ref)
+    let local_reader: SourceRef = c.input.source_ref
+    text.written = try c->engine_function_name(shape, info.args, parts, local_reader)
     return text
 }
 
@@ -3656,7 +3665,7 @@ pub fn (c: mut Engine)->engine_value_type(v: checked::ExprId) EngineTypeText!Bod
         }
         _ => {}
     }
-    var text = EngineTypeText{ resolved: c.engine_tn(t), .. }
+    var text = EngineTypeText{ resolved: try c->engine_tn(t), .. }
     let spelling: ?EngineAliasSpelling = try c->engine_value_spelling(v)
     if spelling != null {
         text.written = own spelling.text

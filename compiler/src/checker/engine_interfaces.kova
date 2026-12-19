@@ -1,3 +1,4 @@
+import kova_selfhost::package
 import kova_selfhost::ast
 import kova_selfhost::diag
 import kova_selfhost::checked
@@ -67,7 +68,7 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
             if bound == null {
                 return null
             }
-            return c.input.types.transport_fix(bound, c.src, c.input.units, c.input.packages)
+            return try c->engine_thread_fix(bound)
         }
         EQ_TAG => blocker = try c->engine_unequal(t)
         ORD_TAG => {
@@ -111,10 +112,10 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
         }
         ORD_TAG => {
             if t.is_vector() {
-                return "${diag::an(c.engine_tn(t))}'s `<` gives a mask, one `bool` per lane, so it has no order: pass a number of its lanes, as `v.max()`, or test them, `(a < b).all()`"
+                return "${diag::an(try c->engine_tn(t))}'s `<` gives a mask, one `bool` per lane, so it has no order: pass a number of its lanes, as `v.max()`, or test them, `(a < b).all()`"
             }
             if t.is_mask() {
-                return "${diag::an(c.engine_tn(t))} has no order: pass a number of it, as `m.count()`"
+                return "${diag::an(try c->engine_tn(t))} has no order: pass a number of it, as `m.count()`"
             }
             let i: ?u32 = t.named_index()
             if i != null {
@@ -143,23 +144,24 @@ fn (c: mut Engine)->engine_interfaces_thread_why(
     t: checked::Type,
     bound: ThreadBound,
 ) String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     match bound {
         ThreadBound.Param => {
-            return "`${c.engine_type_name_in(bound.type, c.input.source_ref)}` could be a type tied to its thread"
+            return "`${try c->engine_type_name_in(bound.type, type_reader)}` could be a type tied to its thread"
         }
         ThreadBound.Pointer => {
-            return "${diag::an(c.engine_type_name_in(bound.type, c.input.source_ref))} is a raw pointer, to memory a C library may tie to its thread"
+            return "${diag::an(try c->engine_type_name_in(bound.type, type_reader))} is a raw pointer, to memory a C library may tie to its thread"
         }
         ThreadBound.Iface => {
-            return "`${c.engine_type_name_in(bound.type, c.input.source_ref)}` is an interface, which a value tied to its thread may implement"
+            return "`${try c->engine_type_name_in(bound.type, type_reader)}` is an interface, which a value tied to its thread may implement"
         }
         ThreadBound.Handle => {
-            let holder: String = c.engine_type_name_in(bound.holder, c.input.source_ref)
+            let holder: String = try c->engine_type_name_in(bound.holder, type_reader)
             let holds: String
             if bound.written != null {
                 holds = "`${holder}` holds `${bound.field}: ${bound.written}`, a type of `c.h`, which may hold a pointer on another target"
             } else {
-                holds = "`${holder}` holds `${bound.field}: ${c.engine_type_name_in(bound.field_type, c.input.source_ref)}`"
+                holds = "`${holder}` holds `${bound.field}: ${try c->engine_type_name_in(bound.field_type, type_reader)}`"
             }
             if t.base() == bound.holder.base() {
                 return holds
@@ -168,13 +170,14 @@ fn (c: mut Engine)->engine_interfaces_thread_why(
             if via == null || via.type.base() == bound.holder.base() {
                 return holds
             }
-            return "`${c.engine_type_name_in(t.base(), c.input.source_ref)}.${via.name}` is ${diag::an(c.engine_type_name_in(via.type, c.input.source_ref))}, and ${holds}"
+            return "`${try c->engine_type_name_in(t.base(), type_reader)}.${via.name}` is ${diag::an(try c->engine_type_name_in(via.type, type_reader))}, and ${holds}"
         }
     }
 }
 
 // zig: interfaces.zig:lackText
 pub fn (c: mut Engine)->engine_lack_text(t: checked::Type, tag: u8) ?String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     let none: String
     match tag {
         EQ_TAG => none = "`==`"
@@ -183,7 +186,7 @@ pub fn (c: mut Engine)->engine_lack_text(t: checked::Type, tag: u8) ?String!Body
     }
     let a: ?EngineTypesArrayOf = try c->engine_array_of(t)
     if a != null {
-        return "its items are `${c.engine_type_name_in(a.item, c.input.source_ref)}`s, which have no ${none}"
+        return "its items are `${try c->engine_type_name_in(a.item, type_reader)}`s, which have no ${none}"
     }
     let unmet: ?EngineUnmet = try c->engine_why_lacks(t, tag)
     if unmet != null {
@@ -193,7 +196,7 @@ pub fn (c: mut Engine)->engine_lack_text(t: checked::Type, tag: u8) ?String!Body
         let u: ?checked::Type = try c->engine_types_uncloned(t)
         if u != null {
             if u != t.base() {
-                return "it holds ${diag::an(c.engine_type_name_in(u, c.input.source_ref))}, which has no `clone`"
+                return "it holds ${diag::an(try c->engine_type_name_in(u, type_reader))}, which has no `clone`"
             }
             return try c->engine_uncloned_why(u)
         }
@@ -231,8 +234,10 @@ fn (c: mut Engine)->engine_uncloned_why(u: checked::Type) ?String!BodyError {
 
 // zig: interfaces.zig:cOwnerWhy
 pub fn (c: mut Engine)->engine_c_owner_why(i: u32, owner: EngineForeignOwner) String!BodyError {
-    let info: TypeRow = try c->engine_info_at(i)
-    let name: String = c.engine_named_in(info, c.input.source_ref)
+    let type_reader: SourceRef = c.input.source_ref
+    try c->engine_info_at(i)
+    let name: String = try c->engine_named_in(i, type_reader)
+    let info: TypeRow = c.input.types.row(i)
     match owner {
         EngineForeignOwner.Field => {
             let f: Field = info.list(usize(owner.site.list))[usize(owner.site.index)]
@@ -248,9 +253,9 @@ pub fn (c: mut Engine)->engine_c_owner_why(i: u32, owner: EngineForeignOwner) St
                 panic("a C type argument has no generic declaration")
             }
             let k: usize = usize(owner.index)
-            let arg: String = c.engine_type_name_in(info.args[k], c.input.source_ref)
+            let arg: String = try c->engine_type_name_in(info.args[k], type_reader)
             let formal: checked::Type = (try c->engine_info_at(g)).args[k]
-            let param: String = c.engine_type_name_in(formal, c.input.source_ref)
+            let param: String = try c->engine_type_name_in(formal, type_reader)
             return "`${name}` is given a C struct, `${arg}`, for `${param}`, so it has one owner on every target: a C type may hold a pointer on one target and not on the next"
         }
     }
@@ -258,6 +263,7 @@ pub fn (c: mut Engine)->engine_c_owner_why(i: u32, owner: EngineForeignOwner) St
 
 // zig: interfaces.zig:conditionWhy
 pub fn (c: mut Engine)->engine_condition_why(u: EngineUnmet) String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     try c->engine_info_at(u.decl)
     let on: Target = u.cond.on
     let has: String
@@ -300,7 +306,7 @@ pub fn (c: mut Engine)->engine_condition_why(u: EngineUnmet) String!BodyError {
         panic("expected named parameter")
     }
     let p: String = (try c->engine_info_at(i)).name.clone()
-    let arg: String = c.engine_type_name_in(u.arg, c.input.source_ref)
+    let arg: String = try c->engine_type_name_in(u.arg, type_reader)
     let k: ?u32 = u.arg.named_index()
     let subject: String
     if k != null && (try c->engine_info_at(k)).param {
@@ -310,7 +316,7 @@ pub fn (c: mut Engine)->engine_condition_why(u: EngineUnmet) String!BodyError {
     }
     let holds: String
     if u.blocker != u.arg {
-        holds = ": it holds ${diag::an(c.engine_type_name_in(u.blocker, c.input.source_ref))}"
+        holds = ": it holds ${diag::an(try c->engine_type_name_in(u.blocker, type_reader))}"
     } else {
         holds = ""
     }
@@ -321,6 +327,7 @@ pub fn (c: mut Engine)->engine_condition_why(u: EngineUnmet) String!BodyError {
 
 // zig: interfaces.zig:equalityFix
 pub fn (c: mut Engine)->engine_equality_fix(t: checked::Type) String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     if t.is_lanes() {
         let tag: String = SPELLINGS[usize(t.word())]
         return "${diag::an(tag)}'s `==` gives a mask, one `bool` per lane: two are equal where `(a == b).all()`"
@@ -329,8 +336,8 @@ pub fn (c: mut Engine)->engine_equality_fix(t: checked::Type) String!BodyError {
     if i == null {
         return "`==` works on the numbers, `bool`, `String`, and each struct or enum that names `std::Equality`: pass one of those"
     }
-    let info: TypeRow = try c->engine_info_at(i)
-    let name: String = c.engine_named_in(info, c.input.source_ref)
+    try c->engine_info_at(i)
+    let name: String = try c->engine_named_in(i, type_reader)
     if (try c->engine_info_at(i)).func != null {
         return "`${name}` is a function type, which has no `==`: to tell functions apart, hold an enum with a variant for each, and `match` on it"
     }
@@ -386,15 +393,16 @@ pub fn (c: mut Engine)->engine_equality_fix(t: checked::Type) String!BodyError {
 
 // zig: interfaces.zig:hashFix
 pub fn (c: mut Engine)->engine_interfaces_hash_fix(t: checked::Type) String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     let pass: String = "`std::Hash` is implemented by the integers, `bool`, `String`, each struct or enum that names it, and arrays of these"
     if t.is_float() {
         return "${pass}; not by a float, which isn't equal to itself when it is NaN: pass one of those, as an integer that counts what the float measures"
     }
     if t.is_lanes() {
-        return "${diag::an(c.engine_type_name_in(t, c.input.source_ref))} is no key: its `==` gives a mask, one `bool` per lane; key on what decides, a number of its lanes, or a struct of the package's whose fields hold them"
+        return "${diag::an(try c->engine_type_name_in(t, type_reader))} is no key: its `==` gives a mask, one `bool` per lane; key on what decides, a number of its lanes, or a struct of the package's whose fields hold them"
     }
     if t.is_optional() {
-        return "an optional has no hash of its own, but a field of one hashes its item: hold it in a struct that names `std::Hash`, as `struct Slot implements std::Equality, std::Hash { value: ${c.engine_type_name_in(t, c.input.source_ref)} }`"
+        return "an optional has no hash of its own, but a field of one hashes its item: hold it in a struct that names `std::Hash`, as `struct Slot implements std::Equality, std::Hash { value: ${try c->engine_type_name_in(t, type_reader)} }`"
     }
     let i: ?u32 = t.named_index()
     if i == null {
@@ -413,7 +421,7 @@ pub fn (c: mut Engine)->engine_interfaces_hash_fix(t: checked::Type) String!Body
         && (try c->engine_info_at(i)).generic != i
     ) {
         let item: checked::Type = (try c->engine_info_at(i)).args[0]
-        var fix: String = "a `List` has no hash: hold the items in an array, `[N]${c.engine_type_name_in(item, c.input.source_ref)}`, when every value has the same count, N"
+        var fix: String = "a `List` has no hash: hold the items in an array, `[N]${try c->engine_type_name_in(item, type_reader)}`, when every value has the same count, N"
         if item == checked::TYPE_U8 {
             fix->append("; or in a `String` when they are text")
         }
@@ -491,6 +499,7 @@ fn (c: mut Engine)->engine_unmet_fix_in(
     i: u32,
     indexes: EngineTypeIndexes,
 ) String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     let first: ?EngineUnmet = try c->engine_unmet_for(t, i, indexes)
     if first != null {
         var u: EngineUnmet = first
@@ -511,10 +520,10 @@ fn (c: mut Engine)->engine_unmet_fix_in(
             try c->engine_info_at(u.decl)
         }
         if u.nested {
-            let inner: String = c.engine_type_name_in(u.arg, c.input.source_ref)
+            let inner: String = try c->engine_type_name_in(u.arg, type_reader)
             let states: String
             if u.arg.depth() == 1 {
-                states = "tell the two nulls apart in a type of its own, a struct holding the inner optional as a field (`value: ${inner}`) or an enum with a variant for each state, or, for a field whose key may be left out, `serde::Presence<${c.engine_type_name_in(u.arg.item(), c.input.source_ref)}>` (absent, null or a value)"
+                states = "tell the two nulls apart in a type of its own, a struct holding the inner optional as a field (`value: ${inner}`) or an enum with a variant for each state, or, for a field whose key may be left out, `serde::Presence<${try c->engine_type_name_in(u.arg.item(), type_reader)}>` (absent, null or a value)"
             } else {
                 states = "tell the nulls apart in a type of its own, an enum with a variant for each state"
             }
@@ -523,7 +532,7 @@ fn (c: mut Engine)->engine_unmet_fix_in(
         let target: Target = u.cond.bound
         let reader: SourceRef = c.input.source_ref
         let bound: String = try c->engine_target_name(target, reader)
-        let arg: String = c.engine_type_name_in(u.arg, c.input.source_ref)
+        let arg: String = try c->engine_type_name_in(u.arg, reader)
         let fix: String
         match target {
             // The loop already followed every conditional interface. This
@@ -625,7 +634,7 @@ fn (c: mut Engine)->engine_unmet_fix_in(
                 ) {
                     return "write directly to the client stream and check each result for `http::Upload.Refused`, then use `finish` to get the response; a `Writer` would hide the refusal"
                 }
-                let held: String = c.engine_type_name_in(t, c.input.source_ref)
+                let held: String = try c->engine_type_name_in(t, type_reader)
                 if errors {
                     return "hold it in an error type of your own, as in `struct Failure implements std::Error { held: ${held} }`"
                 }
@@ -816,7 +825,9 @@ fn (c: mut Engine)->engine_decl_params(i: u32) String!BodyError {
     if d.generic == null {
         return ""
     }
-    return "<${c.engine_args_text_in(d.args, d.src)}>"
+    let args: List<checked::Type> = d.args.clone()
+    let reader: SourceRef = d.src
+    return "<${try c->engine_args_text_in(args, reader)}>"
 }
 
 // zig: interfaces.zig:stdFnHeader
@@ -925,6 +936,57 @@ fn engine_std_iface_function(tag: u8) String {
     }
 }
 
+// zig: interfaces.zig:threadFix
+fn (c: mut Engine)->engine_thread_fix(bound: ThreadBound) String!BodyError {
+    let reader: SourceRef = c.input.source_ref
+    match bound {
+        ThreadBound.Pointer => {
+            return "give the task the value the pointer reaches, read with `ptr::read`, or keep the pointer in this task"
+        }
+        ThreadBound.Param => {
+            let param: String = try c->engine_type_name_in(bound.type, reader)
+            return "constrain `${param}` where it is declared, `${param}: std::AnyThread`"
+        }
+        ThreadBound.Iface => {
+            let iface: String = try c->engine_type_name_in(bound.type, reader)
+            let pass: String = "pass the type that implements `${iface}`, or a type parameter constrained by it and `std::AnyThread`"
+            let k: ?u32 = bound.type.named_index()
+            if k == null {
+                panic("expected named interface")
+            }
+            let source: SourceRef = (try c->engine_info_at(k)).src
+            if c.engine_source_in_std(source) {
+                return pass
+            }
+            try c->engine_info_at(k)
+            let bare: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: k })
+            return "if every type that implements `${iface}` may go to another task, say so where it is declared: `interface ${bare} extends std::AnyThread`; or ${pass}"
+        }
+        ThreadBound.Handle => {
+            let i: ?u32 = bound.holder.base().named_index()
+            if i == null {
+                panic("expected named holder")
+            }
+            let d: u32 = (try c->engine_info_at(i)).engine_types_decl(i)
+            let holder: TypeRow = try c->engine_info_at(d)
+            var theirs = ""
+            match holder.src {
+                SourceRef.File => {
+                    let home: diag::Source = c.input.units[usize(holder.src.index)].src
+                    let pkg: ?package::Package = c.input.packages.get(home.package)
+                    if pkg != null && pkg.dep {
+                        theirs = " (the word goes in package `${pkg.name}`)"
+                    }
+                }
+                _ => {}
+            }
+            let name: String = c.spelled_in(holder, reader)
+            let line: String = try c->engine_implements_line(d, "std::AnyThread")
+            return "if the C library allows one `${name}` on different threads, one at a time, say so on its line: `${line}`${theirs}; if it doesn't, keep the value in this task, and send it work on a `std::Channel`"
+        }
+    }
+}
+
 // zig: interfaces.zig:typeParams
 fn (c: mut Engine)->engine_type_params(
     file: u32,
@@ -960,12 +1022,10 @@ fn (c: mut Engine)->engine_type_params(
                 "`${text}` is already a type parameter here",
                 "give each type parameter its own name",
             )
-        } else if (
-            !c.src.in_std && (try c->engine_is_builtin_name(text) || engine_is_pointer_name(text))
-        ) {
+        } else if !c.src.in_std && (engine_is_builtin_name(text) || engine_is_pointer_name(text)) {
             c->engine_builtin_name(name, "type parameter")
         } else {
-            let i: ?u32 = try c->engine_type_index(text)
+            let i: ?u32 = try c.engine_type_index(text)
             if i != null {
                 let t: TypeRow = try c->engine_stored_type_at(i)
                 let kind: String = t.declaration_kind()
@@ -1056,7 +1116,7 @@ fn (c: mut Engine)->engine_std_stream(text: String) bool!BodyError {
     if !text.starts_with("std::") || engine_capability_named(text) != null {
         return false
     }
-    let i: ?u32 = try c->engine_type_index(text)
+    let i: ?u32 = try c.engine_type_index(text)
     if i == null {
         return false
     }
@@ -1065,18 +1125,18 @@ fn (c: mut Engine)->engine_std_stream(text: String) bool!BodyError {
 }
 
 // zig: interfaces.zig:namesCopy
-fn (c: mut Engine)->engine_names_copy(text: String) bool!BodyError {
-    return text == "std::Copy" || (text == "Copy" && try c->engine_type_index(text) == null)
+fn (c: Engine).engine_names_copy(text: String) bool!BodyError {
+    return text == "std::Copy" || (text == "Copy" && try c.engine_type_index(text) == null)
 }
 
 // zig: interfaces.zig:namesDrop
-fn (c: mut Engine)->engine_names_drop(p: ast::Path) bool!BodyError {
-    return p.text == "std::Drop" || (p.text == "Drop" && try c->engine_type_index(p.text) == null)
+fn (c: Engine).engine_names_drop(p: ast::Path) bool!BodyError {
+    return p.text == "std::Drop" || (p.text == "Drop" && try c.engine_type_index(p.text) == null)
 }
 
 // zig: interfaces.zig:oldCleanup
 fn (c: mut Engine)->engine_old_cleanup(p: ast::Path, what: String) bool!BodyError {
-    if !try c->engine_names_drop(p) {
+    if !try c.engine_names_drop(p) {
         return false
     }
     report(
@@ -1096,7 +1156,7 @@ fn (c: mut Engine)->engine_send_sync(p: ast::Path, what: String) bool!BodyError 
     if bare != "Send" && bare != "Sync" {
         return false
     }
-    if bare == p.text && (try c->engine_type_index(p.text)) != null {
+    if bare == p.text && (try c.engine_type_index(p.text)) != null {
         return false
     }
     if bare == "Send" {

@@ -73,7 +73,7 @@ enum SealFrame {
     },
     TextEnd {
         site: checked::OccId,
-        builder: checked::PlaceId,
+        builder: ?checked::PlaceId,
         before: ?checked::TailId,
     },
     ResultBase {
@@ -528,28 +528,37 @@ fn (s: Seal).home_from(
     extent: checked::Extent,
     begin: checked::Point,
 ) checked::PlaceId {
-    let place: checked::PlaceId = (
-        out
-        ->fact_rows()
-        ->add_place(
-            s.mark,
-            s.locals.count,
-            checked::Place.Synthetic{
-                synthetic: checked::Synthetic{
-                    value: input,
-                    role: checked::SyntheticRole.PendingOwner,
-                },
-            },
-        )
+    return s.temporary(
+        mut out,
+        input,
+        checked::SyntheticRole.PendingOwner,
+        begin,
+        extent,
+        checked::Acquisition.OwnedValue{ site: input },
     )
-    out->fact_rows()->push_temporary_home(checked::TemporaryHome{ site: input.index, place: place })
+}
+
+fn (s: Seal).temporary(
+    out: mut checked::Bodies,
+    value: checked::OccId,
+    role: checked::SyntheticRole,
+    begin: checked::Point,
+    extent: checked::Extent,
+    acquisition: checked::Acquisition,
+) checked::PlaceId {
+    let place: checked::PlaceId = engine_builder_add_place(
+        mut out,
+        s.mark,
+        s.locals.count,
+        checked::Place.Synthetic{ synthetic: checked::Synthetic{ value: value, role: role } },
+    )
+    if role == checked::SyntheticRole.PendingOwner {
+        out->fact_rows()->push_temporary_home(
+            checked::TemporaryHome{ site: value.index, place: place },
+        )
+    }
     out->fact_rows()->add_storage(
-        checked::Storage{
-            place: place,
-            begin: begin,
-            extent: extent,
-            acquisition: checked::Acquisition.OwnedValue{ site: input },
-        },
+        checked::Storage{ place: place, begin: begin, extent: extent, acquisition: acquisition },
     )
     return place
 }
@@ -805,9 +814,20 @@ fn (w: mut SealWork)->body(
         }
         let id: checked::OccId = s->open(mut out, checked::Role.Binding, value)
         let plain: bool = types.is_plain(local.type)
+        // A borrowed success does not borrow the error arm (facts.zig:bindingDrops).
+        let borrowed_success: bool = (
+            mode == checked::Mode.ReadView
+            || mode == checked::Mode.WriteView
+            || mode == checked::Mode.WritePlaceSuccess
+        )
         let drops: bool = (
-            ((i >= formals || local.own_) && mode == checked::Mode.Value && !plain)
-            || mode == checked::Mode.ItemRun
+            mode == checked::Mode.ItemRun
+            || (mode == checked::Mode.Value && !plain && !types.is_slice(local.type))
+            || (
+                borrowed_success
+                && local.type.is_union()
+                && !types.is_plain(local.type.union_error())
+            )
         )
         var read_mode: checked::Mode = value.mode
         match value.mode {
@@ -964,19 +984,22 @@ fn (w: mut SealWork)->body(
             }
             SealFrame.TextEnd => {
                 s->keep_expression_tails(mut out, frame.before)
-                let transfer = checked::Action{
-                    target: checked::Target.Storage{ place: frame.builder },
-                    kind: checked::ActionKind.Transfer,
-                    ..
+                let builder: ?checked::PlaceId = frame.builder
+                if builder != null {
+                    let transfer = checked::Action{
+                        target: checked::Target.Storage{ place: builder },
+                        kind: checked::ActionKind.Transfer,
+                        ..
+                    }
+                    s.point(
+                        mut out,
+                        frame.site,
+                        checked::PointRole.ExpressionFinish,
+                        0,
+                        [transfer],
+                        s.tail,
+                    )
                 }
-                s.point(
-                    mut out,
-                    frame.site,
-                    checked::PointRole.ExpressionFinish,
-                    0,
-                    [transfer],
-                    s.tail,
-                )
                 s->close(mut out, frame.site)
             }
             SealFrame.ProjectionEnd => {
@@ -1202,7 +1225,7 @@ fn (w: mut SealWork)->body(
                 }
             }
             SealFrame.StoreEnd => {
-                w.store_end(mut s, mut out, types, frame.assign, frame.dest, frame.input)
+                w.store_end(s, mut out, types, frame.assign, frame.dest, frame.input)
             }
             SealFrame.MatchBlocks => {
                 // A plain subject keeps no temporary. The null block is last.
@@ -2029,7 +2052,7 @@ fn (w: SealWork).bind_value(
 }
 
 fn (w: SealWork).store_end(
-    s: mut Seal,
+    s: Seal,
     out: mut checked::Bodies,
     types: TypeStore,
     a: checked::Assign,
@@ -2563,7 +2586,7 @@ fn (w: SealWork).call_argument(
         }
         checked::Mode.ItemRun => {
             edge.adjustment = checked::Adjustment.Take
-            edge.items = s->run_argument(mut out, w, types, site, input, arg)
+            edge.items = s->run_argument(mut out, w, types, site, input, arg, null)
         }
         _ => edge.adjustment = checked::Adjustment.Borrow
     }
@@ -2803,28 +2826,15 @@ fn (s: mut Seal)->snapshot_item_argument(
     out: mut checked::Bodies,
     call: checked::OccId,
     input: checked::OccId,
+    extent: checked::Extent,
 ) checked::ItemAdaptation {
-    let place: checked::PlaceId = (
-        out
-        ->fact_rows()
-        ->add_place(
-            s.mark,
-            s.locals.count,
-            checked::Place.Synthetic{
-                synthetic: checked::Synthetic{
-                    value: input,
-                    role: checked::SyntheticRole.ItemBacking,
-                },
-            },
-        )
-    )
-    out->fact_rows()->add_storage(
-        checked::Storage{
-            place: place,
-            begin: checked::Point{ site: input, role: checked::PointRole.Acquisition, ordinal: 0 },
-            extent: checked::Extent.Expression,
-            acquisition: checked::Acquisition.SnapshotBacking{ site: input },
-        },
+    let place: checked::PlaceId = s.temporary(
+        mut out,
+        input,
+        checked::SyntheticRole.ItemBacking,
+        checked::Point{ site: input, role: checked::PointRole.Acquisition, .. },
+        extent,
+        checked::Acquisition.SnapshotBacking{ site: input },
     )
     let release = checked::Action{
         target: checked::Target.Storage{ place: place },
@@ -3267,7 +3277,9 @@ fn (w: mut SealWork)->expression(
             }
             s->close(mut out, id)
         }
-        checked::ExprKind.Interp => w->seal_interpolation(mut out, mut s, id, node.kind.pieces)
+        checked::ExprKind.Interp => {
+            w->seal_interpolation(mut out, mut s, id, node.kind.out, node.kind.pieces)
+        }
         checked::ExprKind.Binary => {
             let op: ast::BinOp = node.kind.op
             if op == ast::BinOp.And || op == ast::BinOp.Or {
@@ -3522,39 +3534,48 @@ fn (w: mut SealWork)->seal_interpolation(
     out: mut checked::Bodies,
     s: mut Seal,
     id: checked::OccId,
+    dest: ?checked::ExprId,
     run: checked::Run<checked::Piece>,
 ) {
-    let place: checked::PlaceId = (
-        out
-        ->fact_rows()
-        ->add_place(
-            s.mark,
-            s.locals.count,
-            checked::Place.Synthetic{
-                synthetic: checked::Synthetic{
-                    value: id,
-                    role: checked::SyntheticRole.TextBuilder,
+    if dest != null {
+        w.frames->push(SealFrame.TextEnd{ site: id, builder: null, before: s.tail })
+    } else {
+        let place: checked::PlaceId = (
+            out
+            ->fact_rows()
+            ->add_place(
+                s.mark,
+                s.locals.count,
+                checked::Place.Synthetic{
+                    synthetic: checked::Synthetic{
+                        value: id,
+                        role: checked::SyntheticRole.TextBuilder,
+                    },
                 },
+            )
+        )
+        out->fact_rows()->add_storage(
+            checked::Storage{
+                place: place,
+                begin: checked::Point{
+                    site: id,
+                    role: checked::PointRole.BeginExpression,
+                    ordinal: 0,
+                },
+                extent: checked::Extent.Expression,
+                acquisition: checked::Acquisition.TextBuilder{ site: id },
             },
         )
-    )
-    out->fact_rows()->add_storage(
-        checked::Storage{
-            place: place,
-            begin: checked::Point{ site: id, role: checked::PointRole.BeginExpression, ordinal: 0 },
-            extent: checked::Extent.Expression,
-            acquisition: checked::Acquisition.TextBuilder{ site: id },
-        },
-    )
-    w.frames->push(SealFrame.TextEnd{ site: id, builder: place, before: s.tail })
-    s->keep(
-        mut out,
-        checked::Action{
-            target: checked::Target.Storage{ place: place },
-            kind: checked::ActionKind.ReleaseStorage,
-            ..
-        },
-    )
+        w.frames->push(SealFrame.TextEnd{ site: id, builder: place, before: s.tail })
+        s->keep(
+            mut out,
+            checked::Action{
+                target: checked::Target.Storage{ place: place },
+                kind: checked::ActionKind.ReleaseStorage,
+                ..
+            },
+        )
+    }
     let pieces: []checked::Piece = out.piece_run(run)
     var i: usize = pieces.len()
     for i != 0 {
@@ -3572,6 +3593,9 @@ fn (w: mut SealWork)->seal_interpolation(
             }
             _ => {}
         }
+    }
+    if dest != null {
+        w.frames->push(SealFrame.Expr{ expr: dest })
     }
 }
 

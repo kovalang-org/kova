@@ -22,16 +22,10 @@ fn (w: mut SealWork)->task_call_flow(
     for i, id in out.item_run(args) {
         let formal: Formal = input.resolved_formal(callee, target, i)
         let arg: checked::Expr = out.expr(id)
-        if formal.owned || w.owns_value(out, input.types, id) {
-            // Any type crosses into a task by value. Items given with
-            // `own []T` would need the task record to hold the run.
-            if !input.by_value(arg.type) {
-                w.argument_modes->keep_first(usize(start))
-                return "a task argument of `own []T` items, which a task record does not hold yet"
-            }
-        }
         let mode: checked::Mode
-        if formal.owned {
+        if formal.owned && input.types.is_slice(arg.type) {
+            mode = checked::Mode.ItemRun
+        } else if formal.owned {
             mode = checked::Mode.Value
         } else if formal.writable {
             if input.types.is_slice(arg.type) {
@@ -77,11 +71,23 @@ fn (w: SealWork).task_argument(
 ) {
     let adjustment: checked::Adjustment
     match mode {
-        checked::Mode.Value => adjustment = checked::Adjustment.Take
+        checked::Mode.Value, checked::Mode.ItemRun => adjustment = checked::Adjustment.Take
         checked::Mode.Copy => adjustment = checked::Adjustment.Copy
         _ => adjustment = checked::Adjustment.Borrow
     }
     let expr: checked::Expr = out.expr(arg)
+    let items: ?checked::ItemAdaptation
+    if mode == checked::Mode.ItemRun {
+        let site: checked::OccId = out.fact_rows().open_parent(s.mark, call)
+        let enqueue: checked::Point = engine_argument_point(
+            site,
+            checked::PointRole.TaskEnqueue,
+            ordinal,
+        )
+        items = s->run_argument(mut out, w, types, call, input, expr, enqueue)
+    } else {
+        items = null
+    }
     out->fact_rows()->add_boundary(
         checked::Boundary{
             ordinal: ordinal,
@@ -93,10 +99,11 @@ fn (w: SealWork).task_argument(
             write_back: expr.intent.write_back,
             copied_at_turn: expr.intent.copied_at_turn,
             borrow_group: group,
+            items: items,
             ..
         },
     )
-    if w.owns_value(out, types, arg) {
+    if items == null && w.owns_value(out, types, arg) {
         s.pending_home(mut out, input, checked::Extent.TaskGroup)
         s->keep(mut out, task_operand_action(input, checked::ActionKind.Drop))
     }
@@ -111,29 +118,97 @@ fn (s: Seal).task_result_home(
     site: checked::OccId,
     call: checked::OccId,
 ) checked::PlaceId {
-    let place: checked::PlaceId = (
+    return s.temporary(
+        mut out,
+        call,
+        checked::SyntheticRole.TaskResult,
+        checked::Point{ site: site, role: checked::PointRole.TaskCompleted, .. },
+        checked::Extent.TaskGroup,
+        checked::Acquisition.TaskResult{ site: call },
+    )
+}
+
+// Unlike record-wide actions, these checkpoints belong to one argument.
+fn (s: Seal).task_action(
+    out: mut checked::Bodies,
+    ordinal: u32,
+    role: checked::PointRole,
+    target: checked::Target,
+    kind: checked::ActionKind,
+) {
+    let point: checked::Point = engine_argument_point(s.current, role, ordinal)
+    let actions: checked::Range = (
         out
         ->fact_rows()
-        ->add_place(
-            s.mark,
-            s.locals.count,
-            checked::Place.Synthetic{
-                synthetic: checked::Synthetic{
-                    value: call,
-                    role: checked::SyntheticRole.TaskResult,
-                },
-            },
-        )
+        ->add_actions(s.mark, [checked::Action{ target: target, kind: kind, .. }])
     )
-    out->fact_rows()->add_storage(
-        checked::Storage{
-            place: place,
-            begin: checked::Point{ site: site, role: checked::PointRole.TaskCompleted, .. },
-            extent: checked::Extent.TaskGroup,
-            acquisition: checked::Acquisition.TaskResult{ site: call },
-        },
-    )
-    return place
+    out->fact_rows()->add_point(checked::Cleanup{ point: point, actions: actions, .. })
+}
+
+fn (s: Seal).task_items(
+    out: mut checked::Bodies,
+    call: checked::OccId,
+    ordinal: u32,
+    operand: checked::OccId,
+    dropped: mut List<checked::Action>,
+    passed: mut List<checked::Action>,
+) {
+    let items: ?checked::ItemAdaptation = out.fact_rows().open_items(s.mark, call, ordinal)
+    if items == null {
+        panic("missing task item adaptation")
+    }
+    match items {
+        checked::ItemAdaptation.List => {
+            let home: ?checked::PlaceId = items.items.record
+            if home == null {
+                panic("missing task List home")
+            }
+            let source = checked::OccId{ index: operand.index + 1 }
+            let parent = checked::Target.Temporary{ site: source }
+            let record = checked::Target.Storage{ place: home }
+            let backing = checked::Target.Storage{ place: items.items.backing }
+            s.task_action(
+                mut out,
+                ordinal,
+                checked::PointRole.TaskEnqueue,
+                parent,
+                checked::ActionKind.Transfer,
+            )
+            s.task_action(
+                mut out,
+                ordinal,
+                checked::PointRole.TaskUnstarted,
+                record,
+                checked::ActionKind.Drop,
+            )
+            s.task_action(
+                mut out,
+                ordinal,
+                checked::PointRole.TaskInvoked,
+                record,
+                checked::ActionKind.Transfer,
+            )
+            s.task_action(
+                mut out,
+                ordinal,
+                checked::PointRole.TaskCompleted,
+                backing,
+                checked::ActionKind.ReleaseStorage,
+            )
+        }
+        checked::ItemAdaptation.Array => {
+            if items.items.owner != null {
+                let source: checked::OccId = items.items.source
+                dropped->push(task_operand_action(source, checked::ActionKind.Drop))
+                passed->push(task_operand_action(source, checked::ActionKind.Transfer))
+            }
+        }
+        checked::ItemAdaptation.Forward => {
+            dropped->push(task_operand_action(operand, checked::ActionKind.DropRemainder))
+            passed->push(task_operand_action(operand, checked::ActionKind.Transfer))
+        }
+        checked::ItemAdaptation.Snapshot => {}
+    }
 }
 
 fn group_action(local: u32, kind: checked::ActionKind) checked::Action {
@@ -312,19 +387,22 @@ fn (w: SealWork).end_spawn(
                     mode == checked::Mode.WritePlace || mode == checked::Mode.WriteView
                 )
                 let owner: bool = w.owns_value(out, types, arg)
-                let take: bool = mode == checked::Mode.Value || given || owner
+                let transferred: bool = mode == checked::Mode.Value || mode == checked::Mode.ItemRun
+                let take: bool = transferred || given || owner
                 let action: checked::CaptureAction
                 let delivery: checked::Delivery
                 let capture: checked::Mode
                 if take {
                     action = checked::CaptureAction.Take
                     capture = checked::Mode.Value
-                    if mode == checked::Mode.Value {
+                    if transferred {
                         delivery = checked::Delivery.PassedToWorker
                     } else {
                         delivery = checked::Delivery.RetainedByTask
                     }
-                    if !types.is_plain(source) && !types.is_slice(source) {
+                    if mode == checked::Mode.ItemRun {
+                        s.task_items(mut out, call, i, operand, mut dropped, mut passed)
+                    } else if !types.is_plain(source) && !types.is_slice(source) {
                         if !owner {
                             s.pending_home(mut out, operand, checked::Extent.TaskGroup)
                         }

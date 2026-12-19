@@ -45,6 +45,7 @@ pub struct Constant {
 // out, innermost last.
 pub struct Constants {
     pub rows: List<Constant> = List<Constant>.new(),
+    qualified: List<ConstantRow> = List<ConstantRow>.new(),
     used_types: List<u32> = List<u32>.new(),
     declarations: List<ConstantDecl> = List<ConstantDecl>.new(),
     resolving: bool = false,
@@ -265,6 +266,24 @@ fn (c: mut Engine)->prepare_constant_rows() !BodyError {
             },
         )
     }
+    // These rows already folded in their own files. Keep their slots out of
+    // the local declaration run and their names out of the bare-name table.
+    for row in c.input.consts.values.qualified {
+        let file: ?u32 = row.access.src.declaration_unit()
+        let decl: ?ast::Const = row.decl
+        if file == null || decl == null {
+            panic("expected a source constant")
+        }
+        let src: diag::Source = c.input.units[usize(file)].src
+        let key: String = key_of(src.prefix(), decl.name.text(src))
+        let slot: u32 = c.input.consts.frozen + u32(c.input.consts.rows.len())
+        let claimed: ?u32!RowError = c.input.consts.by_name->claim(prefix, key, slot)
+        if claimed.error != null {
+            return BodyError.PrefixDamage
+        }
+        c.input.consts.rows->push(row.clone())
+    }
+    c.input.consts.values.qualified->clear()
 }
 
 // zig: declarations.zig:checkConstant
@@ -867,7 +886,7 @@ fn (c: mut Engine)->declaration_constant(
         if written != null {
             ty = written.text(c.src).clone()
         } else {
-            ty = c.engine_tn(t)
+            ty = try c->engine_tn(t)
         }
         c->engine_report(
             at,
@@ -889,11 +908,11 @@ fn (c: mut Engine)->declaration_constant(
     if actual != t {
         let fix: String
         if converts(actual, t) {
-            let verb: String = try c->engine_convert_verb(d.value, "the value")
+            let verb: String = c.engine_convert_verb(d.value, "the value")
             let conversion_text: String = try c->engine_converted(t, d.value)
-            fix = "${verb}, as in `const ${name}: ${c.engine_tn(t)} = ${conversion_text}`, or declare `${name}: ${c.engine_tn(actual)}`"
+            fix = "${verb}, as in `const ${name}: ${try c->engine_tn(t)} = ${conversion_text}`, or declare `${name}: ${try c->engine_tn(actual)}`"
         } else {
-            fix = "declare `${name}: ${c.engine_tn(actual)}`"
+            fix = "declare `${name}: ${try c->engine_tn(actual)}`"
         }
         let ty: EngineTypeText = try c->engine_type_at(
             t,
@@ -1123,7 +1142,7 @@ fn (c: mut Engine)->missing_constant_type(d: ast::Const) !BodyError {
                 let k: ast::ExprKind = c.file.arena.expr(value.strip_parens(c.file.arena)).kind
                 match k {
                     ast::ExprKind.StructLit => ty = k.value.type_name.text(c.src).clone()
-                    _ => ty = c.engine_tn(t)
+                    _ => ty = try c->engine_tn(t)
                 }
             }
             c.diags.items->keep_first(before)
@@ -1276,7 +1295,7 @@ fn (c: mut Engine)->constant_form(
             let name: String = k.callee.text(c.src).clone()
             if (
                 checked::Type.from_name(name) != null
-                || (field && c.engine_param_named(name) != null)
+                || (field && (try c->engine_param_named(name)) != null)
             ) {
                 for i in 0..<k.args.count {
                     let a: ast::ExprRef = c.file.arena.operands.get(k.args)[usize(i)]
@@ -1416,7 +1435,7 @@ fn (c: mut Engine)->constant_form(
             } else {
                 example = try c->engine_value_example(want)
             }
-            fix = "declare it, as in `const ${spelled}: ${c.engine_tn(want)} = ${example}`${here}; or write the value itself"
+            fix = "declare it, as in `const ${spelled}: ${try c->engine_tn(want)} = ${example}`${here}; or write the value itself"
         }
     } else {
         match k {

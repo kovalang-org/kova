@@ -125,6 +125,50 @@ fn (w: BodyWorkspace).is_statement_value(node: ast::ExprRef) bool {
     return false
 }
 
+// moves.zig:moveValueOf and members.zig:partOf strip parentheses and
+// check a default directly. An operator inside the sink still uses exprAny.
+fn (w: BodyWorkspace).default_sink(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+) bool {
+    let frame: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if frame == null {
+        return false
+    }
+    match frame {
+        CheckFrame.Local,
+        CheckFrame.Discard,
+        CheckFrame.Ret,
+        CheckFrame.RecordField,
+        CheckFrame.DefaultValue => return true
+        CheckFrame.Assign => return frame.assign.op == null
+        CheckFrame.PlaceStoreRhs => return frame.store.assign.op == null
+        CheckFrame.ArrayRun => return !frame.run.process
+        CheckFrame.Call => {
+            // calls.zig:checkArgs also coalesces a borrowed argument directly
+            // when its type is still being inferred from that argument.
+            let call: PendingCall = frame.call
+            let k = usize(call.next)
+            let arg: ast::ExprRef = call_args(arena, call.node)[k]
+            let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+            let p: Formal = input.resolved_formal(callee, call.target, k + call.target.skipped())
+            if p.owned || (w.is_task(call.node) && task_own(arena, arg) != null) {
+                return true
+            }
+            if call.bindings.len == 0 || callee == null || !input.types.is_open(p.type) {
+                return false
+            }
+            return (
+                input.types.bound_type(p.type, callee.type_params, w.call_bindings(call.bindings))
+                == checked::ERR
+            )
+        }
+        _ => return false
+    }
+}
+
 // The check of `e` itself, before `Done`.
 fn (w: mut BodyWorkspace)->expr_of(
     out: mut checked::Bodies,
@@ -867,9 +911,17 @@ fn (w: mut BodyWorkspace)->done(
             // when the read is inside an implicit wrapper with no location.
             ast::ExprKind.Paren => {}
             _ => {
-                var placed: checked::Expr = row
-                placed.origin = out->add_loc(w.loc(src, node.start))
-                out->set_expr(v, placed)
+                // statements.zig:coalesce bypasses exprAny at a direct sink.
+                var sink_default = false
+                match row.kind {
+                    checked::ExprKind.Default => sink_default = w.default_sink(src, arena, input, e)
+                    _ => {}
+                }
+                if !sink_default {
+                    var placed: checked::Expr = row
+                    placed.origin = out->add_loc(w.loc(src, node.start))
+                    out->set_expr(v, placed)
+                }
             }
         }
     }
@@ -1148,7 +1200,8 @@ fn (w: mut BodyWorkspace)->binary_turn(
                     moved = null
                 }
                 if (
-                    !w.moves.dead
+                    input.export_facts
+                    && !w.moves.dead
                     && (change != null || (moved != null && moved.at >= arena.expr(b.lhs).end))
                 ) {
                     var left: checked::Expr = out.expr(turn.left)
@@ -1575,7 +1628,8 @@ fn (c: mut Engine)->fixed_comparison(
     c.file.arena = arena.clone()
     if endpoint != null {
         let side: String = try c->engine_text(sides[endpoint])
-        let name: String = c.engine_tn(c.out.expr(values[endpoint]).type)
+        let expr_type: checked::Type = c.out.expr(values[endpoint]).type
+        let name: String = try c->engine_tn(expr_type)
         reason = "`${side}` is the ${reason} value of `${name}`"
     }
     let result: String = "${answer}"

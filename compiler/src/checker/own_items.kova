@@ -330,74 +330,69 @@ fn (s: mut Seal)->own_run_argument(
     call: checked::OccId,
     input: checked::OccId,
     intent: checked::ItemsIntent,
+    extent: checked::Extent,
+    enqueue: ?checked::Point,
 ) checked::ItemAdaptation {
     let site: checked::OccId
-    if intent == checked::ItemsIntent.List {
-        site = checked::OccId{ index: input.index + 1 }
-    } else {
-        site = input
-    }
-    let owner: checked::PlaceId = (
-        out
-        ->fact_rows()
-        ->add_place(
-            s.mark,
-            s.locals.count,
-            checked::Place.Synthetic{
-                synthetic: checked::Synthetic{
-                    value: site,
-                    role: checked::SyntheticRole.PendingOwner,
-                },
-            },
-        )
-    )
-    out->fact_rows()->push_temporary_home(checked::TemporaryHome{ site: site.index, place: owner })
-    let acquisition: checked::Acquisition
+    let owner: checked::PlaceId
     let pending: checked::ActionKind
     if intent == checked::ItemsIntent.List {
-        acquisition = checked::Acquisition.OwnedValue{ site: site }
+        site = checked::OccId{ index: input.index + 1 }
+        owner = s.pending_home(mut out, site, extent)
         pending = checked::ActionKind.Drop
     } else {
-        acquisition = checked::Acquisition.ItemRun{ site: site }
+        site = input
+        owner = s.temporary(
+            mut out,
+            input,
+            checked::SyntheticRole.PendingOwner,
+            checked::Point{ site: input, role: checked::PointRole.Acquisition, .. },
+            extent,
+            checked::Acquisition.ItemRun{ site: input },
+        )
         pending = checked::ActionKind.DropRemainder
     }
-    out->fact_rows()->add_storage(
-        checked::Storage{
-            place: owner,
-            begin: checked::Point{ site: site, role: checked::PointRole.Acquisition, ordinal: 0 },
-            extent: checked::Extent.Expression,
-            acquisition: acquisition,
-        },
-    )
     let target = checked::Target.Temporary{ site: site }
     s->keep(mut out, checked::Action{ target: target, kind: pending, .. })
-    s.call_transfers->push(
-        checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. },
-    )
+    if enqueue == null {
+        s.call_transfers->push(
+            checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. },
+        )
+    }
     if intent != checked::ItemsIntent.List {
         return checked::ItemAdaptation.Forward{ place: owner }
     }
-    let backing: checked::PlaceId = (
-        out
-        ->fact_rows()
-        ->add_place(
-            s.mark,
-            s.locals.count,
-            checked::Place.Synthetic{
-                synthetic: checked::Synthetic{
-                    value: input,
-                    role: checked::SyntheticRole.ItemBacking,
-                },
-            },
+    // A queued List stays whole until the worker takes its items.
+    if enqueue != null {
+        let record: checked::PlaceId = s.temporary(
+            mut out,
+            site,
+            checked::SyntheticRole.TaskArgument,
+            enqueue,
+            extent,
+            checked::Acquisition.TaskArgument{ place: owner },
         )
-    )
-    out->fact_rows()->add_storage(
-        checked::Storage{
-            place: backing,
-            begin: checked::Point{ site: call, role: checked::PointRole.CallInvoke, ordinal: 0 },
-            extent: checked::Extent.Expression,
-            acquisition: checked::Acquisition.ListBacking{ place: owner },
-        },
+        var start: checked::Point = enqueue
+        start.role = checked::PointRole.TaskInvoked
+        let backing: checked::PlaceId = s.temporary(
+            mut out,
+            input,
+            checked::SyntheticRole.ItemBacking,
+            start,
+            extent,
+            checked::Acquisition.ListBacking{ place: record },
+        )
+        return checked::ItemAdaptation.List{
+            items: checked::ListItems{ owner: owner, backing: backing, record: record },
+        }
+    }
+    let backing: checked::PlaceId = s.temporary(
+        mut out,
+        input,
+        checked::SyntheticRole.ItemBacking,
+        checked::Point{ site: call, role: checked::PointRole.CallInvoke, .. },
+        extent,
+        checked::Acquisition.ListBacking{ place: owner },
     )
     let release = checked::Action{
         target: checked::Target.Storage{ place: backing },

@@ -41,10 +41,6 @@ fn check_function_signature(
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) FunctionAdmission!RowError {
-    // Writable twins share a body and require adjacent slots in the declaration table.
-    if f.synthetic_twin {
-        return unported_signature("zig:twins.zig:signature")
-    }
     let gap: ?String = function_gap(src, f)
     if gap != null {
         return unported_signature(gap.clone())
@@ -716,7 +712,12 @@ fn signature_label(f: ast::Fn, src: diag::Source, c: Callee, types: TypeStore) S
     if op != null {
         return operator_label(op, c.types, types)
     }
-    return shown_name(f, src)
+    let name: String = shown_name(f, src)
+    if c.twin {
+        let owner: String = name[..<(name.len() - c.short.len() - 1)]
+        return "${owner}->${c.short}"
+    }
+    return name
 }
 
 fn operator_label(op: ast::Operator, sig: SignatureTypes, types: TypeStore) String {
@@ -734,22 +735,23 @@ enum ExportEntry implements std::Equality {
     Dependency,
 }
 
-struct PackageJob {
+pub struct PackageJob {
+    pair: ?u32 = null,
     scope: List<Scoped> = List<Scoped>.new(),
-    owner_type: ?checked::Type = null,
+    pub owner_type: ?checked::Type = null,
     owner_count: usize = 0,
     shape_error: bool = false,
     view_error: bool = false,
     misdeclared: bool = false,
     single_type_params: List<SingleTypeParam> = List<SingleTypeParam>.new(),
-    unit: usize,
-    decl: usize,
+    pub unit: usize,
+    pub decl: usize,
     span: checked::Span,
     is_main: bool = false,
     test_: bool = false,
     export_entry: ExportEntry = ExportEntry.None,
-    slot: u32,
-    callee: ?Callee = null,
+    pub slot: u32,
+    pub callee: ?Callee = null,
     test_param: ?checked::Type = null,
 }
 
@@ -817,6 +819,23 @@ fn collect_package_signatures(
             match d {
                 ast::Decl.Func => {
                     let f: ast::Fn = d.value
+                    if f.synthetic_twin {
+                        // An incomplete inventory can have skipped the original declaration.
+                        if (
+                            jobs.len() == 0
+                            || jobs[jobs.len() - 1].unit != k
+                            || jobs[jobs.len() - 1].decl + 1 != i
+                        ) {
+                            inventory->unreached(
+                                CheckGap.of(u.src, f.start, "zig:twins.zig:signature").site(),
+                                "writable twin",
+                            )
+                            continue
+                        }
+                        engine_twins_signature(mut jobs, mut attached, f)
+                        next_fn += 1
+                        continue
+                    }
                     let short: String = f.name.text(u.src)
                     let in_test: bool = is_test_file(u.src.name)
                     let named_entry: bool = (

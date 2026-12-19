@@ -54,7 +54,7 @@ pub fn check_package<Observer>(
     templates: mut StdTemplates,
     annotations: mut Typed,
     observer: mut Observer,
-    declarations: fn(mut Observer, []diag::Diagnostic),
+    declarations: fn(mut Observer, []Unit, []PackageJob, BodyInput, []diag::Diagnostic),
     publish: fn(
         mut Observer,
         BodyInput,
@@ -94,6 +94,29 @@ pub fn check_package<Observer>(
     var unbound: ?ForeignHeader = own header
     bind_check_c(mut units, declared.files, unbound, mut types)
     mem::swap(mut declared.header, mut unbound)
+    if units.len() != 0 {
+        var reader = BodyInput.new(TypeStore.new(null))
+        reader.units = units.clone()
+        reader.packages = request.packages.clone()
+        declared.arguments->push(
+            Engine{
+                deferred_args: EngineDeferredArgs{ .. },
+                src: units[0].src.clone(),
+                file: ast::File{
+                    imports: List<ast::Import>.new(),
+                    decls: List<ast::Decl>.new(),
+                    ..
+                },
+                decl: 0,
+                input: own reader,
+                out: checked::Bodies.new(),
+                diags: diag::DiagnosticList{ .. },
+                warnings: diag::DiagnosticList{ .. },
+                seal: SealWork.new(),
+                ..
+            },
+        )
+    }
     let types_gap: ?CheckGap = try check_declaration_types(
         units,
         mut declared,
@@ -134,24 +157,26 @@ pub fn check_package<Observer>(
     if interfaces.gap != null {
         return interfaces.gap.clone()
     }
-    let transport_gap: ?CheckGap = try check_c_transports(
-        units,
-        mut types,
-        request.packages,
-        signatures.functions.jobs,
-        interfaces,
-        mut diags,
-    )
-    if transport_gap != null {
-        return transport_gap
+    if signatures.functions.jobs.len() != 0 {
+        let transport_gap: ?CheckGap = try declared.arguments[0]->check_c_transports(
+            units,
+            mut types,
+            request.packages,
+            signatures.functions.jobs,
+            interfaces,
+            mut diags,
+        )
+        if transport_gap != null {
+            return transport_gap
+        }
     }
-    mem::swap(mut declared.header, mut unbound)
     types.collecting_declarations = false
     let functions: PackageFunctions = own signatures.functions
     let record_sources: Map<u64, RecordFieldSource> = record_field_sources(units, types)
     var input = BodyInput{
         span: checked::Span{ start: 0, end: 0 },
         fact_key: checked::FactKey{ ordinal: 0, .. },
+        export_facts: request.export_facts,
         name: "",
         params: List<checked::Type>.new(),
         result: null,
@@ -166,6 +191,7 @@ pub fn check_package<Observer>(
         type_names: own declared.types,
         operators: own signatures.operators,
         alias_targets: own declared.aliases,
+        unbound_c: own declared.header,
         ..
     }
     try input->index_signatures(first_slot, functions.jobs, units, interfaces)
@@ -183,7 +209,9 @@ pub fn check_package<Observer>(
     let defaults: bool = input.has_source_defaults()
     // Constant initializers use the recursive engine even when bodies don't.
     if workspace.recursive || defaults || has_constants {
-        input.units = units.clone()
+        if declared.arguments.len() != 0 {
+            mem::swap(mut input.units, mut declared.arguments[0].input.units)
+        }
         input.file_scopes = declared.files.clone()
     }
     var constants = Map<usize, Constants>.new()
@@ -193,7 +221,6 @@ pub fn check_package<Observer>(
         functions,
         mut input,
         mut workspace,
-        mut unbound,
         mut diags,
         mut inventory,
         mut constants,
@@ -212,24 +239,21 @@ pub fn check_package<Observer>(
         declared.length_sources = null
     }
     if defaults {
-        let gap: ?CheckGap = try input->check_package_defaults(
-            mut unbound,
-            mut diags,
-            mut inventory,
-        )
+        let gap: ?CheckGap = try input->check_package_defaults(mut diags, mut inventory)
         if gap != null {
             return gap
         }
     }
     // zig: checker.zig:checkImpl
     // Only the errors pass continues into bodies after declaration errors.
-    declarations(mut observer, diags.items)
+    declarations(mut observer, units, functions.jobs, input, diags.items)
     // The fast walk ends at its first error. Only a fix trial asks the
     // errors walk for further local types (diagnoseWith's reparsed units).
     var fast: bool = !has_error(diags.items[first_diag..])
     let partial_scope: bool = inventory.incomplete
     var used: Set<u32> = interface_uses(interfaces.fixed_by)
     var authority = PackageAuthority{ .. }
+    var reported_missing = Set<String>.new()
     var unit: ?usize = null
     var function_scope: ?usize = null
     var reach = ErrorReach{ .. }
@@ -241,8 +265,12 @@ pub fn check_package<Observer>(
         let k: usize = job.unit
         if unit != k {
             unit = k
+            reported_missing->clear()
             let u: Unit = units[k]
-            declared.files[k].file_context(u, u32(k), mut input, mut unbound)
+            if reported_std_import(u.src, diags) {
+                reported_missing->add("`std` is not imported in this file")
+            }
+            declared.files[k].file_context(u, u32(k), mut input)
             if function_scope == null || !same_function_scope(u.src, units[function_scope].src) {
                 module_functions(
                     u.src,
@@ -263,6 +291,7 @@ pub fn check_package<Observer>(
         input.params->clear()
         input.result = null
         input.view = null
+        input.twin = false
         input.fixed_by = interfaces.fixed_by.get(job.slot).clone()
         input.place = checked::ResultPlace.None
         input.name = ""
@@ -277,6 +306,7 @@ pub fn check_package<Observer>(
                 _ => panic("a function job has a function declaration")
             }
             input.view = callee.view
+            input.twin = callee.twin
             input.place = callee.place
             for p in callee.types.params {
                 input.params->push(p.type)
@@ -360,6 +390,23 @@ pub fn check_package<Observer>(
             job.decl,
             export_root,
         )
+        // The observer sees the original body diagnostics. Only the first
+        // use of an unimported module goes into the file's error ranges.
+        var body_end: usize = before
+        for i in before..<diags.items.len() {
+            let d: diag::Diagnostic = diags.items[i]
+            if d.name == "missing-import" {
+                if reported_missing.contains(d.message) {
+                    continue
+                }
+                reported_missing->add(d.message.clone())
+            }
+            if body_end != i {
+                diags.items->swap(body_end, i)
+            }
+            body_end += 1
+        }
+        diags.items->keep_first(body_end)
         if fast && has_error(diags.items[before..]) {
             fast = false
         }
@@ -405,7 +452,14 @@ pub fn check_package<Observer>(
                     image.main = job.slot
                 }
                 if image.keep {
-                    image->publish(src, input, outcome.body, units[k].file.decls[job.decl], callee)
+                    image->publish(
+                        src,
+                        input,
+                        outcome.body,
+                        units[k].file.decls[job.decl],
+                        callee,
+                        job.pair,
+                    )
                 }
                 for d in diags.items[before..] {
                     if partial_scope && (d.name == "unknown-name" || d.name == "unknown-function") {
@@ -492,6 +546,7 @@ pub fn check_package<Observer>(
     authority.warn(units, mut diags)
     check_import_usage(units, declared.files, input.modules, mut diags)
     check_declaration_usage(units, declared.files, mut diags)
+    once_each_import(mut diags.items)
     let gap: ?CheckGap = package_usage_gap(
         units,
         functions.jobs,
@@ -523,11 +578,12 @@ pub fn check_package<Observer>(
     if image_gap == null && image.keep {
         // The last file may or may not bind the package's single header.
         if input.c != null {
-            mem::swap(mut input.c, mut unbound)
+            mem::swap(mut input.c, mut input.unbound_c)
         }
-        if unbound != null {
+        let header_to_publish: ?ForeignHeader = own input.unbound_c
+        if header_to_publish != null {
             let header_gap: ?CheckGap = image->publish_header(
-                own unbound,
+                own header_to_publish,
                 input.types,
                 units,
                 declared.files,
@@ -588,4 +644,36 @@ fn (image: mut PackageImage)->publish_header(
         break
     }
     return null
+}
+
+// Declarations and bodies report independently. Keep the first site in the
+// file, not the first phase that saw it, retaining that diagnostic's edit.
+// zig: checker.zig:onceEachImport
+fn once_each_import(all: mut List<diag::Diagnostic>) {
+    var kept: usize = 0
+    for i in 0..<all.len() {
+        let d: diag::Diagnostic = all[i]
+        var dropped = false
+        if d.name == "missing-import" {
+            for j, x in all {
+                if j == i || x.name != d.name || x.file != d.file || x.message != d.message {
+                    continue
+                }
+                if (
+                    x.line < d.line
+                    || (x.line == d.line && (x.col < d.col || (x.col == d.col && j < i)))
+                ) {
+                    dropped = true
+                    break
+                }
+            }
+        }
+        if !dropped {
+            if kept != i {
+                all->swap(kept, i)
+            }
+            kept += 1
+        }
+    }
+    all->keep_first(kept)
 }

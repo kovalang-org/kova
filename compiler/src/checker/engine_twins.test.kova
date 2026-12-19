@@ -1,8 +1,102 @@
 import std
 import std::testing
 import kova_selfhost::ast
+import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
+
+test "writable twins reuse the resolved shape and mark only returned calls" (io: std::Io) {
+    var src = diag::Source.init(
+        "pair.kova",
+        "#also_mut\nfn (b: Box).get() u8 in b {\n    b.get()\n    return b.get()\n}\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    var units = List<Unit>.new()
+    units->push(Unit{ src: own src, file: own file, .. })
+    expand_twins(mut units, mut diags)
+    testing::expect(diags.items.len() == 0 && units[0].file.decls.len() == 2)
+    var types = SignatureTypes{ ret: checked::TYPE_U8, .. }
+    types.params->push(
+        ParamType{
+            name: "b",
+            type: checked::Type.of_named(0),
+            writable: false,
+            owned: false,
+            start: 14,
+        },
+    )
+    let sig = Callee{
+        slot: 7,
+        types: own types,
+        short: "get",
+        owner: 0,
+        on_value: true,
+        view: 0,
+        ..
+    }
+    var jobs = List<PackageJob>.new()
+    // A preceding test has its own ordinal, independent of the installed signature prefix.
+    jobs->push(
+        PackageJob{
+            unit: 0,
+            decl: 0,
+            span: checked::Span{ start: 0, end: 1 },
+            test_: true,
+            slot: 0,
+            ..
+        },
+    )
+    jobs->push(
+        PackageJob{
+            unit: 0,
+            decl: 0,
+            span: checked::Span{ start: 0, end: 66 },
+            slot: 7,
+            callee: sig.clone(),
+            ..
+        },
+    )
+    var attached = List<Callee>.new()
+    attached->push(own sig)
+    let d: ast::Decl = units[0].file.decls[1]
+    let body: ast::Stmts
+    match d {
+        ast::Decl.Func => {
+            engine_twins_signature(mut jobs, mut attached, d.value)
+            body = d.value.body
+        }
+        _ => panic("expected the writable header")
+    }
+    testing::expect(jobs[0].pair == null)
+    testing::expect(jobs[1].pair == 8 && jobs[2].pair == 7 && jobs[2].decl == 1)
+    testing::expect(!attached[0].types.params[0].writable && attached[1].types.params[0].writable)
+    testing::expect(attached[1].twin && attached[1].place == checked::ResultPlace.Whole)
+    var c: Engine = trial_engine()
+    try c.input->index_signatures(7, jobs, units, CheckedInterfaces{ .. })
+    try c.input->index_methods()
+    c.src = units[0].src.clone()
+    c.file = units[0].file.clone()
+    testing::expect(c.input.sigs[1].name.ends_with("Box->get"))
+    try c->engine_returned_path(body)
+    testing::expect(c.rows.returned.len() == 1)
+    let call: ast::ExprRef = c.rows.returned[0]
+    testing::expect(c.file.arena.expr(call).start == u32(c.src.text.last_index_of("b.get") ?? 0))
+    testing::expect(try c->engine_chosen(call, 7) == 8)
+    let v: checked::ExprId = c->engine_new(
+        checked::TYPE_U8,
+        checked::ExprKind.Call{ call: checked::Call{ func: 7, args: checked::ExprRun{ .. }, .. } },
+    )
+    c.rows.checked_values->push(EngineEntry<checked::ExprId>{ key: call.index, value: v })
+    testing::expect(try c->engine_place_error(call, "cannot borrow"))
+    testing::expect(c.diags.items[0].edit[0].text == "->")
+    let tried: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Try{ value: call } },
+    )
+    try c->engine_wrote(tried)
+    try c->engine_wrote(call)
+    testing::expect(c.rows.written.len() == 1 && c.rows.written[0] == call)
+}
 
 test "a yielded item follows the outer binding of a shadowed collection" (io: std::Io) {
     var c: Engine = trial_engine()

@@ -1,17 +1,145 @@
 //! Usage and rewrite gaps after cold package body checking.
 
+import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::lexer
 
-// Once declarations and bodies have been checked, written qualifiers tell us
-// which imports they name. Code tokens exclude comments and string text but
-// include expressions inside interpolations, even in bodies read late.
-fn used_imports(src: diag::Source, scope: FileScope, modules: Modules, body: u32) Set<u32> {
-    let text: String = src.text[usize(body)..]
+// zig: tables.zig:declModules.Of.text
+fn (scope: FileScope).decl_text(modules: Modules, used: mut Set<u32>, text: String) {
+    var from: usize = 0
+    for let offset = text[from..].index_of("::") {
+        let k: usize = from + offset
+        from = k + 2
+        var a: usize = k
+        for (
+            a > 0
+            && (ascii::is_letter(text[a - 1]) || ascii::is_digit(text[a - 1]) || text[a - 1] == '_')
+        ) {
+            a -= 1
+        }
+        if a >= 2 && text[(a - 2)..<a] == "::" {
+            continue
+        }
+        if scope.engine_std_builtin(modules, text[a..]) != null {
+            continue
+        }
+        let m: ?u32 = scope.engine_file_scope_lookup(modules, text[a..<k])
+        if m != null && scope.engine_imported(m) {
+            used->add(m)
+        }
+    }
+}
+
+// zig: tables.zig:declModules.Of.fields
+fn (scope: FileScope).decl_fields(
+    modules: Modules,
+    used: mut Set<u32>,
+    u: Unit,
+    fields: []ast::Field,
+) {
+    for field in fields {
+        scope.decl_text(modules, mut used, field.type_name.text(u.src))
+        let value: ?ast::ExprRef = field.default
+        if value != null {
+            let e: ast::Expr = u.file.arena.expr(value)
+            scope.decl_text(modules, mut used, u.src.text[usize(e.start)..<usize(e.end)])
+        }
+    }
+}
+
+// zig: tables.zig:declModules.Of.params
+fn (scope: FileScope).decl_params(modules: Modules, used: mut Set<u32>, params: []ast::TypeParam) {
+    for param in params {
+        for path in param.constraints {
+            scope.decl_text(modules, mut used, path.text)
+        }
+    }
+}
+
+// zig: tables.zig:declModules.Of.head
+fn (scope: FileScope).decl_head(
+    modules: Modules,
+    used: mut Set<u32>,
+    src: diag::Source,
+    f: ast::Fn,
+) {
+    for p in f.params {
+        scope.decl_text(modules, mut used, p.type_name.text(src))
+    }
+    let ret: ?ast::Name = f.ret
+    if ret != null {
+        scope.decl_text(modules, mut used, ret.text(src))
+    }
+    let owner: ?ast::Name = f.owner
+    if owner != null {
+        scope.decl_text(modules, mut used, owner.text(src))
+    }
+    scope.decl_params(modules, mut used, f.type_params)
+}
+
+// zig: tables.zig:declModules
+fn (scope: FileScope).decl_modules(u: Unit, modules: Modules, used: mut Set<u32>) {
+    for d in u.file.decls {
+        match d {
+            ast::Decl.Struct => {
+                scope.decl_fields(modules, mut used, u, d.value.fields)
+                scope.decl_params(modules, mut used, d.value.params)
+                for p in d.value.implements_ {
+                    scope.decl_text(modules, mut used, p.text)
+                }
+            }
+            ast::Decl.Enum => {
+                for variant in d.value.variants {
+                    scope.decl_fields(modules, mut used, u, variant.fields)
+                }
+                scope.decl_params(modules, mut used, d.value.params)
+                for p in d.value.implements_ {
+                    scope.decl_text(modules, mut used, p.text)
+                }
+            }
+            ast::Decl.Interface => {
+                for f in d.value.fns {
+                    scope.decl_head(modules, mut used, u.src, f)
+                }
+                for p in d.value.extends_ {
+                    scope.decl_text(modules, mut used, p.text)
+                }
+            }
+            ast::Decl.Func => scope.decl_head(modules, mut used, u.src, d.value)
+            ast::Decl.Alias => scope.decl_text(modules, mut used, d.value.target.text(u.src))
+            ast::Decl.Builtin => {
+                for p in d.value.implements_ {
+                    scope.decl_text(modules, mut used, p.text)
+                }
+                for condition in d.value.conditions {
+                    for p in condition.param.constraints {
+                        scope.decl_text(modules, mut used, p.text)
+                    }
+                }
+            }
+            ast::Decl.Const => {
+                let t: ?ast::Name = d.value.type_name
+                if t != null {
+                    scope.decl_text(modules, mut used, t.text(u.src))
+                }
+                let e: ast::Expr = u.file.arena.expr(d.value.value)
+                scope.decl_text(modules, mut used, u.src.text[usize(e.start)..<usize(e.end)])
+            }
+            ast::Decl.Test => {
+                for p in d.value.params {
+                    scope.decl_text(modules, mut used, p.type_name.text(u.src))
+                }
+            }
+        }
+    }
+}
+
+// The body checker still uses code tokens for body references. Do not
+// reinterpret declaration paths here: a declaration uses the first segment.
+fn body_imports(text: String, scope: FileScope, modules: Modules, used: mut Set<u32>) {
     let tokens: List<lexer::Token> = lexer::code_tokens(text)
-    var used = Set<u32>.new()
     var prev: lexer::Tag = lexer::Tag.Eof
     for i, t in tokens {
         if t.tag == lexer::Tag.Newline {
@@ -49,7 +177,6 @@ fn used_imports(src: diag::Source, scope: FileScope, modules: Modules, body: u32
             used->add(m)
         }
     }
-    return used
 }
 
 fn next_import_token(tokens: []lexer::Token, from: usize) usize {
@@ -73,7 +200,27 @@ fn check_import_usage(
         if last == null || u.src.in_std {
             continue
         }
-        let used: Set<u32> = used_imports(u.src, scope, modules, after_import(u.src.text, last))
+        var used = Set<u32>.new()
+        scope.decl_modules(u, modules, mut used)
+        for d in u.file.decls {
+            let start: u32
+            let end: u32
+            match d {
+                ast::Decl.Func => {
+                    if d.value.bodyless {
+                        continue
+                    }
+                    start = d.value.open
+                    end = d.value.end
+                }
+                ast::Decl.Test => {
+                    start = d.value.open
+                    end = d.value.end
+                }
+                _ => continue
+            }
+            body_imports(u.src.text[usize(start)..<usize(end)], scope, modules, mut used)
+        }
         for i in scope.lone_aliases {
             let imp: ast::Import = u.file.imports[usize(i)]
             let m: ?u32 = modules.find(imp.path)

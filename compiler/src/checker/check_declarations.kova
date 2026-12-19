@@ -357,6 +357,7 @@ struct CrossConstant {
     read_in: usize,
     name: ast::Name,
     initializer: bool,
+    qualified: bool = false,
 }
 
 // A body or a constant initializer can read a folded value from a sibling.
@@ -440,6 +441,7 @@ fn sibling_constant_reads(
                     read_in: k,
                     name: read,
                     initializer: initializer,
+                    ..
                 },
             )
         }
@@ -1478,6 +1480,46 @@ struct PackageConsts {
     rows: List<ConstantRow> = List<ConstantRow>.new(),
 }
 
+fn (dest: mut Constants)->declaration_row(
+    u: Unit,
+    file: usize,
+    decl: ast::Const,
+    values: ?Constants,
+    local: usize,
+) ConstantRow {
+    var row = ConstantRow{
+        start: decl.start,
+        name_start: decl.name.start,
+        decl: decl,
+        written_var: u.src.text[usize(decl.start)..].starts_with("var"),
+        access: MemberAccess{
+            src: SourceRef.File{ index: u32(file) },
+            public: decl.public,
+            in_test_file: is_test_file(u.src.name),
+        },
+        type: checked::ERR,
+        value: null,
+        state: ConstState.Refused,
+        line: u.src.line_col(decl.name.start).line,
+        ..
+    }
+    // After a skipped initializer pass, body reads can seed a
+    // file with only sibling rows. Their names point at uses.
+    if (
+        values != null
+        && local < values.rows.len()
+        && values.rows[local].name.start == decl.name.start
+    ) {
+        let folded_row: Constant = values.rows[local]
+        row.type = folded_row.type
+        row.value = dest->publish_constant(values, local)
+        row.state = folded_row.state
+        row.used = folded_row.read_by_constant
+        row.empty_at = folded_row.empty_at
+    }
+    return row
+}
+
 fn (input: mut BodyInput)->index_constants(units: []Unit, folded: Map<usize, Constants>) !RowError {
     let prefix: ?Prefix = input.types.installed()
     var table = PackageConsts{ .. }
@@ -1496,36 +1538,13 @@ fn (input: mut BodyInput)->index_constants(units: []Unit, folded: Map<usize, Con
                     if (try input.function_names.get(prefix, key)) == null {
                         try table.by_name->claim(prefix, key, slot)
                     }
-                    var row = ConstantRow{
-                        start: decl.start,
-                        name_start: decl.name.start,
-                        decl: decl,
-                        written_var: u.src.text[usize(decl.start)..].starts_with("var"),
-                        access: MemberAccess{
-                            src: SourceRef.File{ index: u32(file) },
-                            public: decl.public,
-                            in_test_file: is_test_file(u.src.name),
-                        },
-                        type: checked::ERR,
-                        value: null,
-                        state: ConstState.Refused,
-                        line: u.src.line_col(decl.name.start).line,
-                        ..
-                    }
-                    // After a skipped initializer pass, body reads can seed a
-                    // file with only sibling rows. Their names point at uses.
-                    if (
-                        values != null
-                        && local < values.rows.len()
-                        && values.rows[local].name.start == decl.name.start
-                    ) {
-                        let folded_row: Constant = values.rows[local]
-                        row.type = folded_row.type
-                        row.value = table.values->publish_constant(values, local)
-                        row.state = folded_row.state
-                        row.used = folded_row.read_by_constant
-                        row.empty_at = folded_row.empty_at
-                    }
+                    let row: ConstantRow = table.values->declaration_row(
+                        u,
+                        file,
+                        decl,
+                        values,
+                        local,
+                    )
                     table.rows->push(own row)
                     local += 1
                 }
@@ -1562,19 +1581,84 @@ fn declares_constants(file: ast::File) bool {
     return false
 }
 
+// Only initializer dependencies need to be present before the package table
+// is published. Resolve qualifiers with the reading file's import bindings.
+fn qualified_constant_reads(
+    units: []Unit,
+    scopes: []FileScope,
+    modules: Modules,
+    reads: mut List<CrossConstant>,
+) {
+    var files = Map<String, usize>.new()
+    for file, u in units {
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Const => {
+                    let key: String = key_of(u.src.prefix(), d.value.name.text(u.src))
+                    if !files.contains(key) {
+                        files->put(own key, file)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if files.len() == 0 {
+        return
+    }
+    for file, u in units {
+        var scan = ConstantReads{ .. }
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Const => ast::walk(d.value.value, u.file.arena, mut scan)
+                _ => {}
+            }
+        }
+        var seen = Set<String>.new()
+        for ref in scan.qualified {
+            let k: ast::ExprKind = u.file.arena.expr(ref).kind
+            match k {
+                ast::ExprKind.PathCall => {
+                    let m: ?u32 = scopes[file].lookup(modules, k.module.text(u.src))
+                    if m == null {
+                        continue
+                    }
+                    let key: String = key_of(modules.prefixes[usize(m)], k.name.text(u.src))
+                    let source: ?usize = files.get(key)
+                    if source == null || source == file || seen.contains(key) {
+                        continue
+                    }
+                    seen->add(own key)
+                    reads->push(
+                        CrossConstant{
+                            declared_in: source,
+                            read_in: file,
+                            name: k.name,
+                            initializer: true,
+                            qualified: true,
+                        },
+                    )
+                }
+                _ => panic("expected qualified constant")
+            }
+        }
+    }
+}
+
 fn check_package_constants(
     units: []Unit,
     scopes: []FileScope,
     functions: PackageFunctions,
     input: mut BodyInput,
     workspace: mut BodyWorkspace,
-    unbound: mut ?ForeignHeader,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
     constants: mut Map<usize, Constants>,
     cross_constants: []CrossConstant,
 ) ?CheckGap!RowError {
-    let order: ConstantOrder = constant_order(units, cross_constants)
+    var dependencies = List<CrossConstant>.from(cross_constants)
+    qualified_constant_reads(units, scopes, input.modules, mut dependencies)
+    let order: ConstantOrder = constant_order(units, dependencies)
     if order.cycle != null {
         let gap: CheckGap = constant_scope_gap(units, order.cycle)
         if inventory->stop(gap, "constant initializers") {
@@ -1583,7 +1667,7 @@ fn check_package_constants(
     }
     for k in order.ready {
         let u: Unit = units[k]
-        scopes[k].file_context(u, u32(k), mut input, mut unbound)
+        scopes[k].file_context(u, u32(k), mut input)
         module_functions(
             u.src,
             functions.by_module,
@@ -1706,7 +1790,32 @@ fn seed_constants(
 ) ?CrossConstant {
     for read in reads {
         let source: ?Constants = constants.get(read.declared_in)
-        if source == null || !dest->take_sibling(source, units[read.read_in].src, read.name, true) {
+        if source == null {
+            return read
+        }
+        let src: diag::Source = units[read.read_in].src
+        if read.qualified {
+            let slot: ?u32 = source.find(read.name.text(src))
+            if slot == null {
+                return read
+            }
+            let local = usize(slot)
+            let u: Unit = units[read.declared_in]
+            let d: ast::Decl = u.file.decls[source.declarations[local].slot]
+            match d {
+                ast::Decl.Const => {
+                    let row: ConstantRow = dest->declaration_row(
+                        u,
+                        read.declared_in,
+                        d.value,
+                        source,
+                        local,
+                    )
+                    dest.qualified->push(own row)
+                }
+                _ => panic("expected constant declaration")
+            }
+        } else if !dest->take_sibling(source, src, read.name, true) {
             return read
         }
     }

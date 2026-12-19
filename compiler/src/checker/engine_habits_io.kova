@@ -956,7 +956,7 @@ pub fn (c: mut Engine)->engine_standard_stream_on(m: EngineHabitMethod) bool!Bod
         return false
     }
     let a: EngineArgsAlone = try c->engine_calls_args_alone(m.args)
-    let shown: String = c.engine_named_type_info(c.input.types.row(m.s))
+    let shown: String = try c->engine_type_named_text(m.s)
     let fix: EngineFix = try c->engine_stream_fix(m.e, stream, a.texts)
     c->engine_report_fix(
         m.name.start,
@@ -1376,8 +1376,13 @@ pub fn (c: mut Engine)->engine_exit_habit(
 }
 
 // zig: habits/io.zig:isStdType
-pub fn (c: Engine).engine_is_std_type(t: checked::Type, name: String) bool!BodyError {
-    return c.input.types.is_std_type(t, name)
+pub fn (c: mut Engine)->engine_is_std_type(t: checked::Type, name: String) bool!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_table_type_at(i)
+    return c.engine_source_in_std(info.src) && info.name == name
 }
 
 // zig: habits/io.zig:isGenerator
@@ -1981,7 +1986,7 @@ pub fn (c: mut Engine)->engine_positional_method_habit(m: EngineHabitMethod) boo
     if !random && !reader && !writer {
         return false
     }
-    let name: String = m.name.text(c.src)
+    let name: String = m.name.text(c.src).clone()
     let x: String = c.engine_source(m.object)
     let read_at: bool = parser::eql_loose(name, "readat") || parser::eql_loose(name, "pread")
     let resize: bool = (
@@ -2024,13 +2029,13 @@ pub fn (c: mut Engine)->engine_positional_method_habit(m: EngineHabitMethod) boo
         fix = "write `${x}.stat(io)`"
         why = "the metadata comes from the open file, even if its name now leads elsewhere"
     } else if random && engine_file_habit_of(name) == EngineFileHabit.Close {
-        let what = "${c.engine_named_type_info(info)}.${name}"
+        let what = "${try c->engine_type_named_text(m.s)}.${name}"
         try c->engine_close_habit(m.name.start, what, x, checked::Type.of_named(m.s))
         return true
     } else {
         return false
     }
-    let message = "`${c.engine_named_type_info(info)}` has no function `${name}`: ${why}"
+    let message = "`${try c->engine_type_named_text(m.s)}` has no function `${name}`: ${why}"
     let args: []ast::ExprRef = c.file.arena.operands.get(m.args)
     let edit: ?String
     if read_at && !writer && args.len() == 3 {
@@ -2078,7 +2083,7 @@ pub fn (c: mut Engine)->engine_file_method_habit(m: EngineHabitMethod) bool!Body
     let x: String = c.engine_source(m.object)
     match kind {
         EngineFileHabit.Close => {
-            let what = "${c.engine_named_type_info(info)}.${name}"
+            let what = "${try c->engine_type_named_text(m.s)}.${name}"
             try c->engine_close_habit(at, what, x, checked::Type.of_named(m.s))
         }
         EngineFileHabit.Read => {
@@ -2557,7 +2562,7 @@ pub fn (c: mut Engine)->engine_stream_method_habit(m: EngineHabitMethod) bool!Bo
         of == "std::BufferedWriter"
         && parser::is_one_of(name, ["stream", "inner", "into_inner", "get_ref", "get_mut"])
     ) {
-        let shown: String = c.engine_named_type_info(c.input.types.row(m.s))
+        let shown: String = try c->engine_type_named_text(m.s)
         c->engine_report(
             at,
             "unknown-function",
@@ -2765,7 +2770,7 @@ pub fn (c: mut Engine)->engine_header_edit(
     }
     let ret: ?String
     if fails && !try c->engine_passes_io_error() {
-        ret = c.engine_failing_ret()
+        ret = try c->engine_failing_ret()
     } else {
         ret = null
     }
@@ -2841,7 +2846,7 @@ pub fn (c: mut Engine)->engine_header_edit(
     let where = "as the last parameter of `${try c->engine_named(sig)}`"
     let text: String
     if scope.is_main && add_io {
-        text = ", and declare `io` on `main`: `${c.engine_main_with(ret)}`${first}"
+        text = ", and declare `io` on `main`: `${try c->engine_main_with(ret)}`${first}"
     } else if added != null && ret != null {
         text = ", take `${added.engine_param()}` ${where}, which each call passes, and declare `${try c->engine_named(sig)}` to return `${ret}`"
     } else if added != null {
@@ -2931,7 +2936,7 @@ fn (c: mut Engine)->engine_theirs(by: String) bool!BodyError {
 }
 
 // zig: habits/io.zig:failingRet
-fn (c: Engine).engine_failing_ret() ?String {
+fn (c: mut Engine)->engine_failing_ret() ?String!BodyError {
     let sig: ?EngineSignature = c.engine_scope(null).signature
     if sig == null {
         panic("expected function result")
@@ -2943,7 +2948,7 @@ fn (c: Engine).engine_failing_ret() ?String {
     if r.base().is_union() {
         return null
     }
-    return "${c.engine_tn(r)}!std::IoError"
+    return "${try c->engine_tn(r)}!std::IoError"
 }
 
 // zig: habits/io.zig:headerOfFn
@@ -3510,21 +3515,21 @@ pub fn (c: mut Engine)->engine_chain_passed(_: EngineChainKey) EnginePassedKey!B
 }
 
 // zig: habits/io.zig:mainWith
-fn (c: Engine).engine_main_with(ret: ?String) String {
+fn (c: mut Engine)->engine_main_with(ret: ?String) String!BodyError {
     let key: ?EngineSignature = c.engine_scope(null).signature
     if key == null {
         panic("expected main")
     }
-    let sig: Callee = c.table_callee(key)
+    let sig: Callee = c.table_callee(key).clone()
     var out = "fn main("
     for p in sig.types.params {
-        out->append("${p.name}: ${c.engine_tn(p.type)}, ")
+        out->append("${p.name}: ${try c->engine_tn(p.type)}, ")
     }
     out->append("io: std::Io)")
     if ret != null {
         out->append(" ${ret}")
     } else if sig.types.ret != null {
-        out->append(" ${c.engine_tn(sig.types.ret)}")
+        out->append(" ${try c->engine_tn(sig.types.ret)}")
     }
     return out
 }
@@ -3631,7 +3636,7 @@ pub fn (c: mut Engine)->engine_capability_call(e: ast::ExprRef, cap: EngineCapab
     }
     if is_io && (ascii::equal_ignore_case(name, "sleep") || ascii::equal_ignore_case(name, "now")) {
         let now: bool = ascii::equal_ignore_case(name, "now")
-        let clock: EngineClock = try c.engine_clock_wanted() ?? EngineClock.Monotonic
+        let clock: EngineClock = try c->engine_clock_wanted() ?? EngineClock.Monotonic
         var read = "monotonic"
         if clock == EngineClock.Calendar {
             read = "now"

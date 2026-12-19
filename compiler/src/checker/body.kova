@@ -110,6 +110,9 @@ pub struct BodyInput {
     pub alias_targets: Map<u32, checked::Type> = Map<u32, checked::Type>.new(),
     // The file's `c.h`, where it imports `c`.
     pub c: ?ForeignHeader = null,
+    // The same table in a file without `import c`. Signatures may still refer
+    // to its types, but the file cannot look up names in it.
+    unbound_c: ?ForeignHeader = null,
     pub source_ref: SourceRef = SourceRef.File{ index: 0 },
     // The package's `export fn`s that take `io`, by name: C's entry of one
     // is no `c::` name Kova code calls.
@@ -772,6 +775,7 @@ const STMT_BYTES: usize = 128
 const CHECK_KEEP_BYTES: usize = 16384
 
 pub struct BodyWorkspace {
+    defaults: EngineDefaultState = EngineDefaultState{ .. },
     recursive: bool = false,
     presence: PresenceFlow = PresenceFlow{ .. },
     variants: VariantNotes = VariantNotes{ .. },
@@ -806,6 +810,7 @@ pub struct BodyWorkspace {
     formats: List<checked::Type> = List<checked::Type>.new(),
     // The call allowed to name an iterator, while its header is checked.
     iterator_header: ?ast::ExprRef = null,
+    resolved_iterator: ?checked::ExprId = null,
     iterator_body: bool = false,
     test_body: bool = false,
     // Where a habit can insert `args` first on `main`.
@@ -919,6 +924,37 @@ pub fn (w: BodyWorkspace).typed_locals() List<diag::Piece> {
     return pieces
 }
 
+// A frame lends the recursive checker its actual type job and body stores.
+// Restore them before propagating a refusal as well as on success.
+fn (w: BodyWorkspace).borrow_engine(
+    out: mut checked::Bodies,
+    input: mut BodyInput,
+    diags: mut diag::DiagnosticList,
+) Engine {
+    return Engine{
+        src: diag::Source.empty(),
+        file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
+        decl: 0,
+        file_name: w.file,
+        input: mem::replace(mut input, BodyInput.new(TypeStore.new(null))),
+        out: mem::replace(mut out, checked::Bodies.new()),
+        diags: mem::replace(mut diags, diag::DiagnosticList{ .. }),
+        warnings: diag::DiagnosticList{ .. },
+        seal: SealWork.new(),
+        ..
+    }
+}
+
+fn (c: mut Engine)->restore_body(
+    out: mut checked::Bodies,
+    input: mut BodyInput,
+    diags: mut diag::DiagnosticList,
+) {
+    mem::swap(mut input, mut c.input)
+    mem::swap(mut out, mut c.out)
+    mem::swap(mut diags, mut c.diags)
+}
+
 pub fn BodyWorkspace.new() BodyWorkspace {
     return BodyWorkspace{
         frames: work::Work<CheckFrame>.new(),
@@ -952,6 +988,7 @@ pub fn (w: BodyWorkspace).peak_resume_rows() [4]usize {
 }
 
 fn (w: mut BodyWorkspace)->reset() {
+    w.defaults = EngineDefaultState{ .. }
     w.presence->clear()
     w.variants->clear()
     w.closures = ClosureBody{ .. }
@@ -1008,6 +1045,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.in_operator = false
     w.fixed_signature = false
     w.iterator_header = null
+    w.resolved_iterator = null
     w.iterator_body = false
     w.test_body = false
     w.main_args_at = null
@@ -2517,7 +2555,7 @@ fn (w: mut BodyWorkspace)->resume(
                 mut out,
                 source,
                 arena,
-                input,
+                mut input,
                 frame.record,
                 v,
                 mut diagnostics,
@@ -2825,7 +2863,15 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.Ret => {
             let result: ?checked::Type = input.result
             let ty: checked::Type = out.expr(v).type
-            if ty.is_union() {
+            // zig: statements.zig:checkReturn
+            // A result constructed here is not a whole result passed on
+            // from a call or local. Its success or failure is already known.
+            let constructed: bool
+            match out.expr(v).kind {
+                checked::ExprKind.Ok, checked::ExprKind.Fail => constructed = true
+                _ => constructed = false
+            }
+            if ty.is_union() && !constructed {
                 if result != null && result.is_union() {
                     w.refused = "zig:statements.zig:returnResult"
                     return BodyError.OutsideSlice
@@ -2838,6 +2884,7 @@ fn (w: mut BodyWorkspace)->resume(
                 result != null
                 && result.is_union()
                 && (input.scalar_result(result) || input.by_value(result))
+                && ty != result
                 && ty != checked::ERR
                 && ty != result.union_error()
                 && ty != result.union_value()

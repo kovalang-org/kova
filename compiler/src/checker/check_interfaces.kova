@@ -1,6 +1,7 @@
 // Interface declarations and the obligations they put on a record's methods.
 
 import std
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -270,12 +271,12 @@ fn check_package_interfaces(
         return out
     }
     var marks = InterfaceMarks{ .. }
-    let result: CheckedInterfaces = try package_conformance(
+    var result: CheckedInterfaces = try package_conformance(
         units,
         first,
         at,
         full,
-        declared,
+        mut declared,
         mut types,
         signatures.functions.jobs,
         signatures.operators,
@@ -284,6 +285,15 @@ fn check_package_interfaces(
         mut marks,
         own out,
     )
+    try types.prefix_status()
+    if declared.arguments.len() != 0 && declared.arguments[0].refused != "" {
+        let c: Engine = declared.arguments[0]
+        let gap: CheckGap = unported(c.refused.clone(), c.src, 0)
+        if inventory->stop(gap, "written type arguments and derived comparisons") {
+            result.gap = own gap
+            return result
+        }
+    }
     if marks.must_use.len() != 0 || marks.reader_read.len() != 0 {
         for k in 0..<signatures.functions.jobs.len() {
             var c: ?Callee = signatures.functions.jobs[k].callee.clone()
@@ -310,7 +320,7 @@ fn package_conformance(
     first: u32,
     at: []DeclAt,
     full: Map<u32, List<InterfaceMember>>,
-    declared: Declared,
+    declared: mut Declared,
     types: mut TypeStore,
     jobs: []PackageJob,
     operators: []DeclaredOperator,
@@ -463,6 +473,24 @@ fn package_conformance(
             mut out.fixed_by,
             mut diags,
         )
+    }
+    if declared.arguments.len() != 0 {
+        mem::swap(mut declared.arguments[0].input.types, mut types)
+        mem::swap(mut declared.arguments[0].diags, mut diags)
+        var pending: ?EngineDeferredArgs = mem::replace(
+            mut declared.arguments[0].deferred_args,
+            null,
+        )
+        let result: !BodyError = package_conformance_scoped(mut pending, mut declared.arguments[0])
+        mem::swap(mut declared.arguments[0].diags, mut diags)
+        mem::swap(mut declared.arguments[0].input.types, mut types)
+        if result.error != null {
+            match result.error {
+                BodyError.PrefixDamage => types.bad_bucket = true
+                _ => {}
+            }
+            return out
+        }
     }
     let derived: ?CheckGap = derived_fields(units, first, at, types, mut diags)
     if derived != null && inventory->stop(derived, "derived comparisons and dependent bodies") {
@@ -2755,4 +2783,16 @@ fn conditions_of_line(
         }
     }
     return out
+}
+
+fn package_conformance_scoped(pending: mut ?EngineDeferredArgs, c: mut Engine) !BodyError {
+    if pending == null {
+        return
+    }
+    c.refused = ""
+    try c->engine_check_std_later(mut pending.standard, HASH_TAG)
+    try c->engine_check_std_later(mut pending.standard, EQ_TAG)
+    try c->engine_check_std_later(mut pending.standard, THREAD_TAG)
+    try c->engine_check_std_later(mut pending.standard, CLONE_TAG)
+    try c->engine_check_pointer_args(pending.pointers)
 }

@@ -142,7 +142,7 @@ pub fn (c: mut Engine)->engine_drops_marked(
     } else {
         action = "this line drops it"
     }
-    let said = "`${name}` gives ${diag::an(c.engine_tn(value))}, which can't be dropped: it is bound, returned or passed, and ${action}"
+    let said = "`${name}` gives ${diag::an(try c->engine_tn(value))}, which can't be dropped: it is bound, returned or passed, and ${action}"
     let node: ast::Expr = c.file.arena.expr(e)
     let tried: bool
     match node.kind {
@@ -211,7 +211,7 @@ pub fn (c: mut Engine)->engine_dropped_held(
         }
     }
     let callee: String = try c->engine_callee_name(x, call)
-    let message = "`${callee}` gives ${diag::an(c.engine_tn(value))}, held until it is dropped, and this line drops it at once: its `cleanup` runs here"
+    let message = "`${callee}` gives ${diag::an(try c->engine_tn(value))}, held until it is dropped, and this line drops it at once: its `cleanup` runs here"
     let source: String = c.engine_source(e)
     let fix: EngineFix = try c->engine_hold_fix(node.start, node.end, source, held)
     c->engine_report_fix(node.start, "dropped-result", own message, own fix)
@@ -289,9 +289,9 @@ pub fn (c: mut Engine)->engine_keep_fix(
     }
     let gives: String
     if ret.is_union() || err != null {
-        gives = result_spelling(v, c.engine_tn(v), c.engine_tn(err ?? ret.union_error()))
+        gives = result_spelling(v, try c->engine_tn(v), try c->engine_tn(err ?? ret.union_error()))
     } else {
-        gives = c.engine_tn(v)
+        gives = try c->engine_tn(v)
     }
     let name: String = try c->engine_named(EngineSignature.Current)
     return "give it back to the caller: declare `${name}` to return `${gives}`, and `${returned}`"
@@ -338,7 +338,7 @@ pub fn (c: mut Engine)->engine_drops_result(e: ast::ExprRef, call: checked::Call
         return false
     }
     let node: ast::Expr = c.file.arena.expr(e)
-    let message: String = "`${name}` returns ${diag::an(c.engine_tn(ret))}, and its error can't be dropped unseen"
+    let message: String = "`${name}` returns ${diag::an(try c->engine_tn(ret))}, and its error can't be dropped unseen"
     let source: String = c.engine_source(e)
     let fix: EngineFix = try c->engine_drop_fix(source, ret, node.start, node.end)
     c->engine_report_fix(node.start, "dropped-error", own message, own fix)
@@ -549,7 +549,7 @@ pub fn (c: mut Engine)->engine_discard(l: ast::Local) !BodyError {
         let text: String = c.engine_source(source)
         let fix: EngineFix = try c->engine_hold_fix(l.start, end, text, t)
         var d: diag::Diagnostic = c.replacement_diagnostic(false, k)
-        d.message = "`${keyword} _` drops ${diag::an(c.engine_tn(t.union_value()))} at once: its `cleanup` runs here"
+        d.message = "`${keyword} _` drops ${diag::an(try c->engine_tn(t.union_value()))} at once: its `cleanup` runs here"
         d.fix = own fix.text
         d.edit = own fix.edit
         c->patch_diagnostic(false, k, own d)
@@ -848,12 +848,41 @@ pub fn (c: mut Engine)->engine_try_initializer_fix(
 
 // zig: statements.zig:callbackLocalFix
 pub fn (c: mut Engine)->engine_callback_local_fix(
-    _: ast::ExprRef,
-    _: String,
-    _: checked::Type,
-    _: checked::Type,
+    e: ast::ExprRef,
+    name: String,
+    from: checked::Type,
+    to: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:statements.zig:callbackLocalFix")
+    let vf: ?EngineFnTypeKey = try c->engine_c_function(from)
+    if vf == null {
+        return null
+    }
+    let wf: ?EngineFnTypeKey = try c->engine_c_function(to)
+    if wf == null {
+        return null
+    }
+    if try c->engine_distinct_exports(from, to) {
+        return "give `${name}` a callback of type `${try c->engine_tn(to)}`, or declare `${name}: ${try c->engine_tn(from)}` and update its uses to match"
+    }
+    let from_export: bool = (try c->engine_ours(from)) != null
+    let to_export: bool = (try c->engine_ours(to)) != null
+    let wanted: EngineAbiKey = c.engine_abi_key(wf.record)
+    let actual: EngineAbiKey = c.engine_abi_key(vf.record)
+    if try c->engine_one(wanted, actual) {
+        if to_export && from.is_optional() && !to.is_optional() {
+            let x: String = try c->engine_text(e)
+            let leave: String = try c->engine_guard_leave(x, EngineGuardLeave.NullValue)
+            return "`${x}` may be null, as C's pointer may: test it first, as in `if ${x} == null { ${leave} }`, or declare `${name}: ?${try c->engine_tn(to)}`"
+        }
+    } else if !from_export && to_export {
+        return "keep C's type: declare `${name}: ${try c->engine_tn(from)}` and keep that type where you pass or return it. With `ptr::call`, use C's arguments. A stored callback can change types only if the C signatures match"
+    } else if from_export && !to_export {
+        let ft: EngineAbiSignature = c.engine_abi_signature(wanted)
+        if !ft.variadic && !ft.convention {
+            return "use a `${try c->engine_tn(to)}` from C, or use the name of an `export fn` declared as C calls it. A stored callback can change types only if the C signatures match"
+        }
+    }
+    return null
 }
 
 // zig: statements.zig:writableLocal
@@ -1020,7 +1049,7 @@ pub fn (c: mut Engine)->engine_optional_operand(
         return null
     }
     if t.is_union() {
-        let message: String = "`${x}` is ${diag::an(c.engine_tn(t))}, a value or an error, and `??` takes an optional: a default would throw the error away"
+        let message: String = "`${x}` is ${diag::an(try c->engine_tn(t))}, a value or an error, and `??` takes an optional: a default would throw the error away"
         let guard: String = try c->engine_result_guard(value, t)
         c->engine_report(op, "result-default", own message, own guard)
         return null
@@ -1028,11 +1057,11 @@ pub fn (c: mut Engine)->engine_optional_operand(
     if !t.is_optional() {
         let n: ?EngineNote = try c->engine_narrowed_by(value)
         if n != null {
-            let message: String = "`${x}` is ${diag::an(c.engine_tn(t))} here: ${try c.engine_why_narrowed(n)}, so `??` has nothing to default"
+            let message: String = "`${x}` is ${diag::an(try c->engine_tn(t))} here: ${try c.engine_why_narrowed(n)}, so `??` has nothing to default"
             c->engine_report(op, "not-optional", own message, own fix)
             return null
         }
-        let message: String = "`${x}` is ${diag::an(c.engine_tn(t))}, which is never null, so `??` has nothing to default"
+        let message: String = "`${x}` is ${diag::an(try c->engine_tn(t))}, which is never null, so `??` has nothing to default"
         c->engine_report(op, "not-optional", own message, own fix)
         return null
     }
@@ -1058,11 +1087,11 @@ pub fn (c: mut Engine)->engine_catch_default(e: ast::ExprRef) checked::ExprId!Bo
                 return c->engine_err_expr()
             }
             if t.is_union() {
-                let message = "`${x}` is ${diag::an(c.engine_tn(t))}, a value or an error, and there is no `catch`: a default would throw the error away"
+                let message = "`${x}` is ${diag::an(try c->engine_tn(t))}, a value or an error, and there is no `catch`: a default would throw the error away"
                 let guard: String = try c->engine_result_guard(b.lhs, t)
                 c->engine_report(b.op_start, "result-default", own message, own guard)
             } else if t.is_optional() {
-                let message = "there is no `catch`: `${x}` is ${diag::an(c.engine_tn(t))}, and `??` gives what to use when it is null"
+                let message = "there is no `catch`: `${x}` is ${diag::an(try c->engine_tn(t))}, and `??` gives what to use when it is null"
                 let rhs: String = try c->engine_text(b.rhs)
                 let edit = EngineEdit{
                     start: node.start,
@@ -1072,7 +1101,7 @@ pub fn (c: mut Engine)->engine_catch_default(e: ast::ExprRef) checked::ExprId!Bo
                 }
                 try c->engine_report_edit(b.op_start, "catch", own message, own edit)
             } else {
-                let message = "there is no `catch`, and `${x}` is ${diag::an(c.engine_tn(t))}, which is never an error or null, so there is nothing to default"
+                let message = "there is no `catch`, and `${x}` is ${diag::an(try c->engine_tn(t))}, which is never an error or null, so there is nothing to default"
                 let edit = EngineEdit{
                     start: node.start,
                     end: node.end,
@@ -1168,7 +1197,7 @@ pub fn (c: mut Engine)->engine_coalesce(
                 base = "typed"
             }
             let name: String = try c.engine_fresh_named(base)
-            let bind = "let ${name}: ${c.engine_tn(to.optional())} = ptr::cast(${c.engine_source(lhs)})"
+            let bind = "let ${name}: ${try c->engine_tn(to.optional())} = ptr::cast(${c.engine_source(lhs)})"
             let message = "the `AnyPtr` on the left of `??` must be cast before defaulting to this pointer type"
             let left: ast::Expr = c.file.arena.expr(lhs)
             if init != null {
@@ -1295,24 +1324,24 @@ pub fn (c: mut Engine)->engine_default_value(
         c->engine_report(
             start,
             "optional-default",
-            "`${y}` is ${diag::an(c.engine_tn(t))}, but it is what `??` gives when `${x}` is null, so it must be ${diag::an(c.engine_tn(item))}",
+            "`${y}` is ${diag::an(try c->engine_tn(t))}, but it is what `??` gives when `${x}` is null, so it must be ${diag::an(try c->engine_tn(item))}",
             "give it a default too, as in `${x} ?? (${y} ?? ${example})`, or test `${y}` first",
         )
         return null
     }
     let fix: String
     if try c->engine_converts(t, item) {
-        let verb: String = try c->engine_convert_verb(v, "it")
+        let verb: String = c.engine_convert_verb(v, "it")
         let conversion_text: String = try c->engine_converted(item, v)
         fix = "${verb}, as in `${conversion_text}`"
     } else {
-        fix = "give ${diag::an(c.engine_tn(item))}; there is no conversion from `${c.engine_tn(t)}`"
+        fix = "give ${diag::an(try c->engine_tn(item))}; there is no conversion from `${try c->engine_tn(t)}`"
     }
     let x: String = try c->engine_text(value)
     c->engine_report(
         start,
         "type-mismatch",
-        "this is ${diag::an(c.engine_tn(t))}, but `${x}` holds ${diag::an(c.engine_tn(item))}, and the right side of `??` takes its place when it is null",
+        "this is ${diag::an(try c->engine_tn(t))}, but `${x}` holds ${diag::an(try c->engine_tn(item))}, and the right side of `??` takes its place when it is null",
         own fix,
     )
     return null
@@ -1649,7 +1678,7 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
             if it == null {
                 panic("slice without item")
             }
-            let item: String = c.engine_tn(it)
+            let item: String = try c->engine_tn(it)
             let other: String
             match c.file.arena.expr(parser::strip_parens(a.value, c.file.arena)).kind {
                 ast::ExprKind.ArrayLit => other = c.engine_source(a.value)
@@ -1755,7 +1784,7 @@ pub fn (c: mut Engine)->engine_assign_to(a: ast::Assign) ?checked::Stmt!BodyErro
             try c->engine_arg_alone(a.value)
             let func: String = try c->engine_named(EngineSignature.Current)
             let message = "`${name}` holds the items `${func}` takes with `own`, which a body reads and passes on, so they can't change"
-            let fix = "move them into a list and change that: `var ys = List<${c.engine_tn(item)}>.from(${name})`, then `ys${c.engine_source(written)[name.len()..]} ${symbol} …`"
+            let fix = "move them into a list and change that: `var ys = List<${try c->engine_tn(item)}>.from(${name})`, then `ys${c.engine_source(written)[name.len()..]} ${symbol} …`"
             c->engine_report(start, "own-items", own message, own fix)
             return null
         }
@@ -2111,11 +2140,11 @@ fn (c: mut Engine)->engine_assign_value(
             }
         }
         let copy: ?String = try c->engine_copy_of(name, l.type)
-        let t: String = c.engine_tn(l.type)
+        let t: String = try c->engine_tn(l.type)
         let take: String
         if receiver != null {
             let short: String = receiver.text(c.src).clone()
-            take = c.engine_mut_value(short, name, l.type)
+            take = try c->engine_mut_value(short, name, l.type)
         } else if l.type == checked::ERR {
             take = "take it as `mut`"
         } else {
@@ -2153,7 +2182,7 @@ fn (c: mut Engine)->engine_assign_value(
         if v != null {
             var_fix = own v
         } else {
-            let ty: String = (try c->engine_owner_type(l.type)) ?? c.engine_tn(l.type)
+            let ty: String = (try c->engine_owner_type(l.type)) ?? try c->engine_tn(l.type)
             var_fix = "declare it with `var` on line ${l.line}: `var ${engine_typed(name, l.type, ty)} = …`"
         }
         if try c.engine_local_decl_pulled(l) {
@@ -2251,7 +2280,11 @@ fn (c: mut Engine)->engine_assign_value(
         if try c->engine_time_scale_error(symbol, op, a.op_start, target, a.value, place_type, t) {
             return null
         }
-        if op == ast::BinOp.Sub && (try c.engine_is_point(place_type)) && try c.engine_is_point(t) {
+        if (
+            op == ast::BinOp.Sub
+            && (try c->engine_is_point(place_type))
+            && try c->engine_is_point(t)
+        ) {
             try c->engine_time_error(
                 symbol,
                 op,
@@ -2267,8 +2300,8 @@ fn (c: mut Engine)->engine_assign_value(
         }
         if (
             op == ast::BinOp.Div
-            && (try c.engine_is_std_type(place_type, "std::Duration"))
-            && try c.engine_is_std_type(t, "std::Duration")
+            && (try c->engine_is_std_type(place_type, "std::Duration"))
+            && try c->engine_is_std_type(t, "std::Duration")
         ) {
             c->engine_report(
                 a.op_start,
@@ -2291,17 +2324,17 @@ fn (c: mut Engine)->engine_assign_value(
                 }
             }
         }
-        let ps: EngineTimeSideKey = try c.engine_time_side(place_type)
+        let ps: EngineTimeSideKey = try c->engine_time_side(place_type)
         if ps == EngineTimeSideKey.Span || ps == EngineTimeSideKey.Point {
-            let vs: EngineTimeSideKey = try c.engine_time_side(t)
+            let vs: EngineTimeSideKey = try c->engine_time_side(t)
             try c->engine_time_error(symbol, op, a.op_start, target, a.value, ps, vs, place_type, t)
             return null
         }
         if place_type.is_lanes() {
             let src: String = c.engine_source(a.value)
             if t != place_type {
-                let ty: String = c.engine_tn(place_type)
-                let message = "`${symbol}` works lane by lane on two `${ty}`s, and `${src}` is ${diag::an(c.engine_tn(t))}"
+                let ty: String = try c->engine_tn(place_type)
+                let message = "`${symbol}` works lane by lane on two `${ty}`s, and `${src}` is ${diag::an(try c->engine_tn(t))}"
                 if place_type.is_vector() && t == place_type.lane() {
                     let edit = EngineEdit{
                         start: value_start,
@@ -2417,7 +2450,7 @@ fn (c: mut Engine)->engine_assign_value(
         ) {
             fix = "items are added at the end with `append`: `${place}->append(${c.engine_source(a.value)})`"
         } else {
-            fix = "arithmetic works on numbers only; assign a new `${c.engine_tn(place_type)}` with `=`"
+            fix = "arithmetic works on numbers only; assign a new `${try c->engine_tn(place_type)}` with `=`"
         }
         let need: String
         if op.is_integer_only() {
@@ -2425,7 +2458,7 @@ fn (c: mut Engine)->engine_assign_value(
         } else {
             need = "a number"
         }
-        let message = "`${symbol}` needs ${need}, but `${place}` is ${diag::an(c.engine_tn(place_type))}"
+        let message = "`${symbol}` needs ${need}, but `${place}` is ${diag::an(try c->engine_tn(place_type))}"
         c->engine_report(a.op_start, "operand-type", own message, own fix)
         return null
     }
@@ -2484,7 +2517,7 @@ fn (c: mut Engine)->engine_assign_value(
             let side: String = try c->engine_default_side(a.value)
             fix = "${guard}; or give a default: `${place} ${symbol} ${side} ?? …`"
         } else if try c->engine_converts(t, place_type) {
-            let verb: String = try c->engine_convert_verb(a.value, "the value")
+            let verb: String = c.engine_convert_verb(a.value, "the value")
             let conversion_text: String = try c->engine_converted(place_type, a.value)
             fix = "${verb}, as in `${place} ${symbol} ${conversion_text}`"
         } else if place_type == checked::BOOL && t.is_number() {
@@ -2509,9 +2542,9 @@ fn (c: mut Engine)->engine_assign_value(
                 fix = "assign an owner: `${place} ${symbol} ${owner}`"
             } else if list_item != null && array != null && array.item == list_item {
                 let text: String = try c->engine_text(a.value)
-                fix = "assign an owner: `${place} ${symbol} List<${c.engine_tn(list_item)}>.from(${text})`"
+                fix = "assign an owner: `${place} ${symbol} List<${try c->engine_tn(list_item)}>.from(${text})`"
             } else {
-                fix = "assign ${diag::an(c.engine_tn(place_type))}; there is no conversion from `${c.engine_tn(t)}`"
+                fix = "assign ${diag::an(try c->engine_tn(place_type))}; there is no conversion from `${try c->engine_tn(t)}`"
             }
         }
         c->engine_report(value_start, "type-mismatch", own message, own fix)
@@ -3046,8 +3079,8 @@ pub fn (c: mut Engine)->engine_run_copy(
     let src: String = c.engine_source(a.value)
     let got: checked::Type = c.out.expr(value).type
     if got != want {
-        let message = "`${run}` is a run of `${c.engine_tn(item)}`s, and `${src}` is ${diag::an(c.engine_tn(got))}"
-        let fix = "copy a list, an array or a slice of `${c.engine_tn(item)}`s"
+        let message = "`${run}` is a run of `${try c->engine_tn(item)}`s, and `${src}` is ${diag::an(try c->engine_tn(got))}"
+        let fix = "copy a list, an array or a slice of `${try c->engine_tn(item)}`s"
         c->engine_report(c.file.arena.expr(a.value).start, "type-mismatch", own message, own fix)
         return null
     }
@@ -3055,9 +3088,9 @@ pub fn (c: mut Engine)->engine_run_copy(
         let s: ?u32 = item.named_index()
         let why: String
         if s != null && (try c->engine_table_type_at(s)).param {
-            why = "`${c.engine_tn(item)}`, a type parameter, which may own what it holds"
+            why = "`${try c->engine_tn(item)}`, a type parameter, which may own what it holds"
         } else {
-            why = "`${c.engine_tn(item)}`s, which own what they hold"
+            why = "`${try c->engine_tn(item)}`s, which own what they hold"
         }
         let offset: String
         if first != null {
@@ -3219,7 +3252,7 @@ pub fn (c: mut Engine)->engine_assign_once(i: u32, a: ast::Assign) bool!BodyErro
         return true
     }
     let x: String = c.engine_local_name(l)
-    let t: String = c.engine_tn(l.type)
+    let t: String = try c->engine_tn(l.type)
     let target: u32 = c.file.arena.expr(a.target).start
     let item: ?checked::Type = try c->engine_slice_in(l.type)
     let as_var: String
@@ -3230,7 +3263,7 @@ pub fn (c: mut Engine)->engine_assign_once(i: u32, a: ast::Assign) bool!BodyErro
         } else {
             prefix = ""
         }
-        as_var = "keep its bounds in `var`s, as `var start: usize = 0`, and slice once they are known; or hold an owner of the items, `var ${x}: ${prefix}List<${c.engine_tn(item)}> = …`, given `.clone()` of each slice"
+        as_var = "keep its bounds in `var`s, as `var start: usize = 0`, and slice once they are known; or hold an owner of the items, `var ${x}: ${prefix}List<${try c->engine_tn(item)}> = …`, given `.clone()` of each slice"
     } else {
         as_var = "declare it with `var` and a starting value: `var ${engine_typed(x, l.type, t)} = …`"
     }
@@ -3777,7 +3810,7 @@ pub fn (c: mut Engine)->engine_check_return(ref: ast::Ref<ast::Stmt>) ?checked::
             return try c->engine_checked_return_edge(sig, loc, ok)
         }
         if ret != checked::ERR {
-            let ty: String = c.engine_tn(ret)
+            let ty: String = try c->engine_tn(ret)
             c->engine_report(
                 start,
                 "return-value",
@@ -3854,7 +3887,7 @@ pub fn (c: mut Engine)->engine_check_return(ref: ast::Ref<ast::Stmt>) ?checked::
         }
         let fix: String
         if c.ctx.anon {
-            fix = "return ${diag::an(c.engine_tn(ret))}: the function type it is passed for gives it its return type"
+            fix = "return ${diag::an(try c->engine_tn(ret))}: the function type it is passed for gives it its return type"
         } else if try c->engine_distinct_exports(t, ret) {
             let replacement: checked::Type
             if ret.is_optional() && !t.is_optional() {
@@ -3862,22 +3895,22 @@ pub fn (c: mut Engine)->engine_check_return(ref: ast::Ref<ast::Stmt>) ?checked::
             } else {
                 replacement = t
             }
-            fix = "${w.word} a callback of type `${c.engine_tn(ret)}`, or change ${w.type} to `${c.engine_tn(replacement)}` and make its uses match"
+            fix = "${w.word} a callback of type `${try c->engine_tn(ret)}`, or change ${w.type} to `${try c->engine_tn(replacement)}` and make its uses match"
         } else if t.is_optional() && t.item() == ret {
             let guard: String = try c->engine_guard_fix(v, ["write `${w.word} ", "`"])
             let side: String = try c->engine_default_side(v)
-            fix = "${guard}; or ${w.word} a default: `${w.word} ${side} ?? …`; or make ${w.type} `${c.engine_tn(t)}`"
+            fix = "${guard}; or ${w.word} a default: `${w.word} ${side} ?? …`; or make ${w.type} `${try c->engine_tn(t)}`"
         } else if try c->engine_converts(t, ret) {
-            let verb: String = try c->engine_convert_verb(v, "it")
+            let verb: String = c.engine_convert_verb(v, "it")
             let conversion_text: String = try c->engine_converted(ret, v)
-            fix = "${verb}, as in `${w.word} ${conversion_text}`, or make ${w.type} `${c.engine_tn(t)}`"
+            fix = "${verb}, as in `${w.word} ${conversion_text}`, or make ${w.type} `${try c->engine_tn(t)}`"
         } else if ret == checked::BOOL && (t.is_number() || t.is_optional()) {
             let comparison: String = try c->engine_bool_of(v, t)
-            fix = "compare it, as in `${w.word} ${comparison}`, or make ${w.type} `${c.engine_tn(t)}`"
+            fix = "compare it, as in `${w.word} ${comparison}`, or make ${w.type} `${try c->engine_tn(t)}`"
         } else if ret == checked::BOOL && t.is_mask() {
             let any: String = try c->engine_receiver_text(v)
             let all: String = try c->engine_receiver_text(v)
-            fix = "test its lanes, `${w.word} ${any}.any()` where any lane is true, `${w.word} ${all}.all()` where every one is; or make ${w.type} `${c.engine_tn(t)}`"
+            fix = "test its lanes, `${w.word} ${any}.any()` where any lane is true, `${w.word} ${all}.all()` where every one is; or make ${w.type} `${try c->engine_tn(t)}`"
         } else if try c->engine_slice_in(ret) != null && try c->engine_run_items_of(t) != null {
             let text: String = try c->engine_text(v)
             let prefix: String
@@ -3890,9 +3923,9 @@ pub fn (c: mut Engine)->engine_check_return(ref: ast::Ref<ast::Stmt>) ?checked::
             if item == null {
                 panic("missing run item type")
             }
-            fix = "make ${w.type} a slice of the items `${text}` holds, `${prefix}[]${c.engine_tn(item)}`"
+            fix = "make ${w.type} a slice of the items `${text}` holds, `${prefix}[]${try c->engine_tn(item)}`"
         } else {
-            fix = "make ${w.type} `${c.engine_tn(t)}`"
+            fix = "make ${w.type} `${try c->engine_tn(t)}`"
         }
         let expected: EngineTypeText = try c->engine_type_at(ret, sig, result.ret_at)
         let actual: EngineTypeText = try c->engine_value_type(value)
@@ -3964,9 +3997,9 @@ pub fn (c: mut Engine)->engine_return_result(
     if fits {
         made = ""
     } else if value == checked::VOID {
-        made = "    return …  // ${diag::an(c.engine_tn(want))}\n"
+        made = "    return …  // ${diag::an(try c->engine_tn(want))}\n"
     } else {
-        made = "    return …  // ${diag::an(c.engine_tn(want))} made of `${y}`, ${diag::an(c.engine_tn(value))}\n"
+        made = "    return …  // ${diag::an(try c->engine_tn(want))} made of `${y}`, ${diag::an(try c->engine_tn(value))}\n"
     }
     var at = EngineTryAt{ e: e, place: EngineTryPlace.Line, .. }
     if fits {
@@ -3976,7 +4009,7 @@ pub fn (c: mut Engine)->engine_return_result(
         if t.union_error() != ret.union_error() {
             let f: EngineWrapFix = try c->engine_wrap_fix(t, ret, y)
             let name: String = try c->engine_named(sig)
-            let message = "`${x}` is ${diag::an(c.engine_tn(t))}, but `${name}` returns errors of `${c.engine_tn(ret.union_error())}`, ${NEVER_WRAPS}"
+            let message = "`${x}` is ${diag::an(try c->engine_tn(t))}, but `${name}` returns errors of `${try c->engine_tn(ret.union_error())}`, ${NEVER_WRAPS}"
             let call: ?String
             if local == null {
                 call = x
@@ -3991,18 +4024,18 @@ pub fn (c: mut Engine)->engine_return_result(
             c->engine_report(
                 start,
                 "return-try",
-                "`${x}` is ${diag::an(c.engine_tn(t))}, and a call that may fail is passed up with `try`, so the line shows it",
+                "`${x}` is ${diag::an(try c->engine_tn(t))}, and a call that may fail is passed up with `try`, so the line shows it",
                 "write `return try ${x}`",
             )
             return
         }
-        let message = "`${x}` is a whole `${c.engine_tn(t)}`: a value or an error is passed up with `try`, where the call that gives it is made"
+        let message = "`${x}` is a whole `${try c->engine_tn(t)}`: a value or an error is passed up with `try`, where the call that gives it is made"
         if p.fields.count == 0 {
             let binding: ?String = try c->engine_try_at_binding(local)
             if binding != null {
                 let after_test: String
                 if !fits {
-                    after_test = "return ${diag::an(c.engine_tn(want))} made of `${x}`"
+                    after_test = "return ${diag::an(try c->engine_tn(want))} made of `${x}`"
                 } else if value == checked::VOID {
                     after_test = "`return`"
                 } else {
@@ -4031,7 +4064,7 @@ pub fn (c: mut Engine)->engine_return_result(
     if try c->engine_not_narrowed(e, t) {
         return
     }
-    let r: String = "${diag::an(c.engine_tn(ret))}"
+    let r: String = "${diag::an(try c->engine_tn(ret))}"
     let name: String = try c->engine_named(sig)
     let said: EngineSaid = try c.engine_said()
     if value == checked::VOID {
@@ -4039,14 +4072,14 @@ pub fn (c: mut Engine)->engine_return_result(
         c->engine_report(
             start,
             "return-result",
-            "`${x}` is ${diag::an(c.engine_tn(t))}, which holds no value, only an error or nothing, but `${name}` ${said.gives} ${r}",
+            "`${x}` is ${diag::an(try c->engine_tn(t))}, which holds no value, only an error or nothing, but `${name}` ${said.gives} ${r}",
             "test its error on a line of its own, as in `if ${x}.error != null { ${leave} }`, then ${said.word} ${r}",
         )
         return
     }
-    let message = "`${x}` is ${diag::an(c.engine_tn(t))}, which may hold an error, but `${name}` ${said.gives} ${r}"
+    let message = "`${x}` is ${diag::an(try c->engine_tn(t))}, which may hold an error, but `${name}` ${said.gives} ${r}"
     let leave: String = try c->engine_guard_leave(y, EngineGuardLeave.ErrorValue)
-    let fix = "test its error first, as in `if ${y}.error != null { ${leave} }`, after which `${y}` is the `${c.engine_tn(value)}`"
+    let fix = "test its error first, as in `if ${y}.error != null { ${leave} }`, after which `${y}` is the `${try c->engine_tn(value)}`"
     if local == null {
         c->engine_report(
             start,
@@ -4074,7 +4107,7 @@ pub fn (c: mut Engine)->engine_return_mismatch(
     let wanted: String = written.with_article()
     let err: checked::Type = ret.union_error()
     let value: checked::Type = ret.union_value()
-    let err_type: String = c.engine_tn(err)
+    let err_type: String = try c->engine_tn(err)
     var errors = "returns errors of `${err_type}`"
     if written.written != null {
         errors->append(" in ${wanted}")
@@ -4121,22 +4154,22 @@ pub fn (c: mut Engine)->engine_return_mismatch(
     }
     let fix: String
     if try c->engine_converts(t, value) {
-        let verb: String = try c->engine_convert_verb(e, "it")
+        let verb: String = c.engine_convert_verb(e, "it")
         let conversion_text: String = try c->engine_converted(value, e)
         fix = "${verb}, as in `return ${conversion_text}`"
     } else {
         let func: String = try c->engine_named(sig)
-        let special: ?String = try c.engine_http_shape_fix(value, t, e, func)
+        let special: ?String = try c->engine_http_shape_fix(value, t, e, func)
         fix = (
             own special
-            ?? "return ${diag::an(c.engine_tn(value))}, or an error, ${diag::an(err_type)}"
+            ?? "return ${diag::an(try c->engine_tn(value))}, or an error, ${diag::an(err_type)}"
         )
     }
     let name: String = try c->engine_named(sig)
     c->engine_report(
         start,
         "type-mismatch",
-        "`${name}` returns ${wanted}, ${diag::an(c.engine_tn(value))} or an error, but this is ${actual}",
+        "`${name}` returns ${wanted}, ${diag::an(try c->engine_tn(value))} or an error, but this is ${actual}",
         own fix,
     )
 }
@@ -4436,7 +4469,7 @@ pub fn (c: mut Engine)->engine_question_value(
             if !t.is_union() {
                 if !t.is_optional() {
                     let x: String = try c->engine_text(q.operand)
-                    let message: String = "there is no `?` after a value, and `${x}` is ${diag::an(c.engine_tn(t))}, never null or an error"
+                    let message: String = "there is no `?` after a value, and `${x}` is ${diag::an(try c->engine_tn(t))}, never null or an error"
                     let edit = EngineEdit{
                         start: node.start,
                         end: node.end,
@@ -4469,7 +4502,7 @@ pub fn (c: mut Engine)->engine_question_value(
                 return value
             }
             let x: String = try c->engine_text(q.operand)
-            let message: String = "there is no `?` after a value: `${x}` is ${diag::an(c.engine_tn(t))}, and `try` before a call passes its error up"
+            let message: String = "there is no `?` after a value: `${x}` is ${diag::an(try c->engine_tn(t))}, and `try` before a call passes its error up"
             let text: String
             if q.chained {
                 text = "(try ${x})"
@@ -4513,14 +4546,14 @@ pub fn (c: mut Engine)->engine_try_of(
             c->engine_report(
                 start,
                 "try-operand",
-                "`${x}` is ${diag::an(c.engine_tn(t))}, an optional result, which is tested for null before its error",
+                "`${x}` is ${diag::an(try c->engine_tn(t))}, an optional result, which is tested for null before its error",
                 "bind it, `let ${y} = ${x}`, and test it for null first, as in `if ${y} == null { ${leave} }`; then test its error",
             )
         } else {
             c->engine_report(
                 start,
                 "try-operand",
-                "`${x}` is ${diag::an(c.engine_tn(t))}, which holds no error, so there is nothing for `try` to pass up",
+                "`${x}` is ${diag::an(try c->engine_tn(t))}, which holds no error, so there is nothing for `try` to pass up",
                 "remove `try`: `${x}`",
             )
         }
@@ -4585,15 +4618,15 @@ pub fn (c: mut Engine)->engine_try_of(
                 call.through == null
                 && in_std
                 && (try c->signature_std_name(call.func)) == "json::deserialize"
-                && try c.engine_is_std_type(r.union_error(), "std::IoError")
+                && try c->engine_is_std_type(r.union_error(), "std::IoError")
             ) {
-                read = try c.engine_body_read(operand)
+                read = try c->engine_body_read(operand)
             } else {
                 read = null
             }
             if read != null {
                 let name: String = try c->engine_named(sig)
-                let message = "`${x}` may hold ${diag::an(c.engine_tn(t.union_error()))}, but `${name}` returns errors of `${c.engine_tn(r.union_error())}`, ${NEVER_WRAPS}"
+                let message = "`${x}` may hold ${diag::an(try c->engine_tn(t.union_error()))}, but `${name}` returns errors of `${try c->engine_tn(r.union_error())}`, ${NEVER_WRAPS}"
                 let fix: String = try c->engine_read_json_fix(
                     c.engine_source(operand),
                     read.req,
@@ -4605,7 +4638,7 @@ pub fn (c: mut Engine)->engine_try_of(
             let y: String = try c.engine_try_name(at)
             let f: EngineWrapFix = try c->engine_wrap_fix(t, r, y)
             let name: String = try c->engine_named(sig)
-            let message = "`${x}` may hold ${diag::an(c.engine_tn(t.union_error()))}, but `${name}` returns errors of `${c.engine_tn(r.union_error())}`, ${NEVER_WRAPS}"
+            let message = "`${x}` may hold ${diag::an(try c->engine_tn(t.union_error()))}, but `${name}` returns errors of `${try c->engine_tn(r.union_error())}`, ${NEVER_WRAPS}"
             let detail: String = try c->engine_written_out(at, y, x, t, f.leave)
             c.diags->add_detail(c.src, start, "try-wrap", own message, own f.lead, own detail)
             return c->engine_failed_try(e, v)
@@ -4629,7 +4662,7 @@ pub fn (c: mut Engine)->engine_try_of(
         c->engine_report(
             start,
             "try-void",
-            "`${name}` returns nothing or an error, ${diag::an(c.engine_tn(t))}, so `try ${x}` gives no value",
+            "`${name}` returns nothing or an error, ${diag::an(try c->engine_tn(t))}, so `try ${x}` gives no value",
             "write `try ${x}` on a line of its own${tail}",
         )
         return c->engine_err_expr()
@@ -4725,8 +4758,8 @@ pub fn (c: mut Engine)->engine_wrap_fix(
     ret: checked::Type,
     y: String,
 ) EngineWrapFix!BodyError {
-    if try c.engine_answers_client(ret) {
-        let a: EngineHandlerAnswer = try c.engine_handler_answer()
+    if try c->engine_answers_client(ret) {
+        let a: EngineHandlerAnswer = try c->engine_handler_answer()
         return EngineWrapFix{ lead: own a.lead, leave: own a.leave }
     }
     let from: checked::Type = t.union_error()
@@ -4747,9 +4780,9 @@ pub fn (c: mut Engine)->engine_wrap_how(from: checked::Type, to: checked::Type) 
     if i == null {
         panic("expected a named error type")
     }
-    let info: TypeRow = try c->engine_table_type_at(i)
-    let ours: String = c.engine_tn(to)
-    let theirs: String = c.engine_tn(from)
+    let info: TypeRow = (try c->engine_table_type_at(i)).clone()
+    let ours: String = try c->engine_tn(to)
+    let theirs: String = try c->engine_tn(from)
     let variants: ?List<Variant> = info.variants
     if variants == null {
         if engine_field_of_type(info.fields, from) != null {
@@ -4809,7 +4842,7 @@ pub fn (c: mut Engine)->engine_own_type_first(
             }
         }
     }
-    return "return an error type of your own, with a variant that holds ${diag::an(c.engine_tn(from))}, as `${c.engine_tn(to)}` can't have one added; or "
+    return "return an error type of your own, with a variant that holds ${diag::an(try c->engine_tn(from))}, as `${try c->engine_tn(to)}` can't have one added; or "
 }
 
 // zig: statements.zig:wrapExample
@@ -4840,7 +4873,7 @@ pub fn (c: mut Engine)->engine_wrap_example(
             return try c->engine_literal_example(to)
         }
         let field: String = own name ?? "cause"
-        return "${c.engine_tn(to)}.…{ ${field}: ${value} }"
+        return "${try c->engine_tn(to)}.…{ ${field}: ${value} }"
     }
     if try c->engine_hidden(i) {
         return try c->engine_literal_example(to)
@@ -4854,7 +4887,8 @@ pub fn (c: mut Engine)->engine_wrap_example(
             values->push("…")
         }
     }
-    return engine_write_fields(c.engine_named_type_info(row), row.fields, values)
+    let label: String = try c->engine_type_named_text(i)
+    return engine_write_fields(label, c.input.types.row(i).fields, values)
 }
 
 // zig: statements.zig:tryOutside
@@ -4869,7 +4903,7 @@ pub fn (c: mut Engine)->engine_try_outside(
     let name: String = try c->engine_named(sig)
     let message: String
     if result.ret != null {
-        message = "`${name}` returns ${diag::an(c.engine_tn(result.ret))}, which holds no error, so `try` can't pass one up from it"
+        message = "`${name}` returns ${diag::an(try c->engine_tn(result.ret))}, which holds no error, so `try` can't pass one up from it"
     } else {
         message = "`${name}` returns nothing, so `try` can't pass an error up from it"
     }
@@ -4879,7 +4913,7 @@ pub fn (c: mut Engine)->engine_try_outside(
         fix = "test the error here, as in:"
     } else {
         let head: String = try c->engine_head(sig)
-        fix = "make it return a value or an error, `${head}(…) ${c.engine_tn(r.error_union(t.union_error()))} {`; or test the error here, as in:"
+        fix = "make it return a value or an error, `${head}(…) ${try c->engine_tn(r.error_union(t.union_error()))} {`; or test the error here, as in:"
     }
     let y: String = try c.engine_try_name(at)
     let x: String = try c->engine_text(operand)
@@ -4909,7 +4943,7 @@ pub fn (c: mut Engine)->engine_place_try(
     if r.is_union() {
         value = r.union_value()
     }
-    var fixed: String = c.engine_tn(value.error_union(t.union_error()))
+    var fixed: String = try c->engine_tn(value.error_union(t.union_error()))
     let view: ?u32 = result.view
     if view != null {
         if result.place != checked::ResultPlace.None {
@@ -4934,13 +4968,13 @@ pub fn (c: mut Engine)->engine_place_try(
             }
         }
     }
-    let err: String = c.engine_tn(t.union_error())
+    let err: String = try c->engine_tn(t.union_error())
     let head: String = try c->engine_head(sig)
     let fix = "return errors of `${err}` from it, `${head}(…) ${fixed} {`: a place beside an error is changed only past it, with `try`, which passes the error up as it is"
     let start: u32 = c.file.arena.expr(e).start
     let name: String = try c->engine_named(sig)
     if r.is_union() {
-        let message = "`${x}` may hold ${diag::an(err)}, but `${name}` returns errors of `${c.engine_tn(r.union_error())}`, ${NEVER_WRAPS}"
+        let message = "`${x}` may hold ${diag::an(err)}, but `${name}` returns errors of `${try c->engine_tn(r.union_error())}`, ${NEVER_WRAPS}"
         c->engine_report(start, "try-wrap", own message, own fix)
         return
     }
@@ -4949,7 +4983,7 @@ pub fn (c: mut Engine)->engine_place_try(
         let text: String = try c->engine_result_text(sig)
         message = "`${name}` returns `${text}`, which holds no error, so `try` can't pass one up from it"
     } else if result.ret != null {
-        message = "`${name}` returns ${diag::an(c.engine_tn(r))}, which holds no error, so `try` can't pass one up from it"
+        message = "`${name}` returns ${diag::an(try c->engine_tn(r))}, which holds no error, so `try` can't pass one up from it"
     } else {
         message = "`${name}` returns nothing, so `try` can't pass an error up from it"
     }
@@ -4968,7 +5002,7 @@ pub fn (c: mut Engine)->engine_try_operand(
         c->engine_report(
             start,
             "try-operand",
-            "`try` takes a call that returns a value or an error, and `${x}` is ${diag::an(c.engine_tn(t))}",
+            "`try` takes a call that returns a value or an error, and `${x}` is ${diag::an(try c->engine_tn(t))}",
             "remove `try`: `${x}`",
         )
         return
@@ -4990,7 +5024,7 @@ pub fn (c: mut Engine)->engine_try_operand(
     }
     let after: String
     if t.union_value() != checked::VOID {
-        after = ", after which `${x}` is the `${c.engine_tn(t.union_value())}`"
+        after = ", after which `${x}` is the `${try c->engine_tn(t.union_value())}`"
     } else {
         after = ""
     }
@@ -5100,7 +5134,7 @@ pub fn (c: mut Engine)->engine_guard_try(
         }
         let ty: String
         if l.type_name != null {
-            ty = ": ${c.engine_tn(t.union_value())}"
+            ty = ": ${try c->engine_tn(t.union_value())}"
         } else {
             ty = ""
         }
@@ -5170,7 +5204,7 @@ pub fn (c: mut Engine)->engine_other_error(
             }
         }
     }
-    let wanted: String = c.engine_tn(err)
+    let wanted: String = try c->engine_tn(err)
     let literal: String = try c->engine_literal_example(err)
     return "return ${diag::an(wanted)}, as in `return ${literal}`; or ${wrap}"
 }
@@ -5554,7 +5588,7 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
                 prefix = ""
             }
             let message = "`${name}` is declared `var` of a slice's type, `${tn.text(c.src)}`, but a `var` can't hold a view: a slice is bound with `let`"
-            let fix = "bind it with `let` where the slice is known, as in `let ${name} = xs[a..<b]`; or, for a `var` that owns its items, `var ${name}: ${prefix}List<${c.engine_tn(item)}>`, given `.clone()` of the slice"
+            let fix = "bind it with `let` where the slice is known, as in `let ${name} = xs[a..<b]`; or, for a `var` that owns its items, `var ${name}: ${prefix}List<${try c->engine_tn(item)}>`, given `.clone()` of the slice"
             c->engine_report(tn.start, "view-var", own message, own fix)
             declared = checked::ERR
         }
@@ -5661,10 +5695,10 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
                 && !(t.is_optional() && t.item() == d && try c->engine_not_narrowed(lv, t))
             ) {
                 let side: String = try c->engine_default_side(lv)
-                let fallback = "${keyword} ${name}: ${c.engine_tn(d)} = ${side} ?? …"
+                let fallback = "${keyword} ${name}: ${try c->engine_tn(d)} = ${side} ?? …"
                 var fix: ?String = null
                 if t.is_optional() && t.item() == d && (try c->engine_path_of(lv)).local != null {
-                    let lead = "write `${keyword} ${name}: ${c.engine_tn(d)} = "
+                    let lead = "write `${keyword} ${name}: ${try c->engine_tn(d)} = "
                     let guard: String = try c->engine_guard_fix(lv, [lead, "`"])
                     fix = "${guard}; or give a default: `${fallback}`"
                 } else {
@@ -5680,20 +5714,20 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
                             name,
                             EngineGuardLeave.NullValue,
                         )
-                        fix = "declare it as the optional, `${keyword} ${name}: ${c.engine_tn(t)} = ${text}`, and leave when it is null, as in `if ${name} == null { ${leave} }`, after which it is ${diag::an(c.engine_tn(d))}; or give a default: `${fallback}`"
+                        fix = "declare it as the optional, `${keyword} ${name}: ${try c->engine_tn(t)} = ${text}`, and leave when it is null, as in `if ${name} == null { ${leave} }`, after which it is ${diag::an(try c->engine_tn(d))}; or give a default: `${fallback}`"
                     } else if try c->engine_converts(t, to) {
                         let en: ?String = c.engine_enum_result(inner)
-                        let verb: String = try c->engine_convert_verb(lv, "the value")
+                        let verb: String = c.engine_convert_verb(lv, "the value")
                         let conversion_text: String = try c->engine_converted(to, lv)
                         if en != null {
-                            fix = "declare `${name}: ${en}`, right on every target, or ${verb}, as in `${keyword} ${name}: ${c.engine_tn(d)} = ${conversion_text}`"
+                            fix = "declare `${name}: ${en}`, right on every target, or ${verb}, as in `${keyword} ${name}: ${try c->engine_tn(d)} = ${conversion_text}`"
                         } else {
-                            fix = "${verb}, as in `${keyword} ${name}: ${c.engine_tn(d)} = ${conversion_text}`, or declare `${name}: ${c.engine_tn(t)}`"
+                            fix = "${verb}, as in `${keyword} ${name}: ${try c->engine_tn(d)} = ${conversion_text}`, or declare `${name}: ${try c->engine_tn(t)}`"
                         }
                     } else if d == checked::BOOL && t.is_number() {
                         let text: String = try c->engine_text(lv)
-                        fix = "compare it, as in `${keyword} ${name}: bool = ${text} != 0`, or declare `${name}: ${c.engine_tn(t)}`"
-                    } else if try c.engine_body_for_text(d, t) {
+                        fix = "compare it, as in `${keyword} ${name}: bool = ${text} != 0`, or declare `${name}: ${try c->engine_tn(t)}`"
+                    } else if try c->engine_body_for_text(d, t) {
                         let text: String = try c->engine_text(lv)
                         fix = "the body is still on the wire: read it whole, `${keyword} ${name}: String = try ${text}->read_all(1024 * 1024, io_request)`, through an `io` with a time limit"
                     } else if (
@@ -5710,11 +5744,11 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
                         if item == null {
                             panic("missing run item type")
                         }
-                        fix = "declare it a slice of the items `${text}` holds, `${name}: ${prefix}[]${c.engine_tn(item)}`"
+                        fix = "declare it a slice of the items `${text}` holds, `${name}: ${prefix}[]${try c->engine_tn(item)}`"
                     } else if t.is_union() && t.union_value() == d {
                         let text: String = try c->engine_text(lv)
                         let leave: String = try c->engine_result_leave(name, t)
-                        fix = "declare it with its error, `${keyword} ${name}: ${c.engine_tn(t)} = ${text}`, and test it, as in `if ${name}.error != null { ${leave} }`, after which `${name}` is the `${c.engine_tn(d)}`"
+                        fix = "declare it with its error, `${keyword} ${name}: ${try c->engine_tn(t)} = ${text}`, and test it, as in `if ${name}.error != null { ${leave} }`, after which `${name}` is the `${try c->engine_tn(d)}`"
                     }
                 }
                 let expected: EngineTypeText = try c->engine_type_at(
@@ -5748,7 +5782,7 @@ pub fn (c: mut Engine)->engine_checked_local_inner(
                         }
                         try c->engine_report_edit(start, "type-mismatch", own message, own edit)
                     } else {
-                        let suggestion = "declare `${name}: ${c.engine_tn(t)}`"
+                        let suggestion = "declare `${name}: ${try c->engine_tn(t)}`"
                         c->engine_report(start, "type-mismatch", own message, own suggestion)
                     }
                 }

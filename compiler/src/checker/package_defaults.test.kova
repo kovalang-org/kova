@@ -5,10 +5,13 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
 
-test "package default folds in its declaration and replays an optional" (io: std::Io) {
-    var src = diag::Source.init("config.kova", "struct Config { limit: ?u32 = u32(42) }\n")
+fn default_input(text: own String, io: std::Io) BodyInput!RowError {
+    var src = diag::Source.init("config.kova", own text)
     var diags = diag::DiagnosticList{ .. }
-    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let file: ast::File!parser::Error = parser::parse(mut src, mut diags, io)
+    if file.error != null {
+        panic("default source did not parse")
+    }
     let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
     var declared: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
     var types = TypeStore.new(null)
@@ -26,13 +29,19 @@ test "package default folds in its declaration and replays an optional" (io: std
     input.record_sources = record_field_sources(units, input.types)
     input.units = List<Unit>.from(own units)
     input.file_scopes = own declared.files
-    var header: ?ForeignHeader = null
-    let gap: ?CheckGap = try input->check_package_defaults(mut header, mut diags, mut inventory)
+    let gap: ?CheckGap = try input->check_package_defaults(mut diags, mut inventory)
     testing::expect(gap == null && diags.items.len() == 0)
+    return input
+}
+
+test "package default folds in its declaration and replays an optional" (io: std::Io) {
+    var input: BodyInput = try default_input("struct Config { limit: ?u32 = u32(42) }\n", io)
+    var diags = diag::DiagnosticList{ .. }
     var body = checked::Bodies.new()
     var w = BodyWorkspace.new()
-    let row: TypeRow = input.types.row(0)
-    let value: checked::ExprId = try w->literal_default(mut body, input, row, row.fields[0])
+    let value: checked::ExprId = try w->literal_default(mut body, mut input, 0, 0, 0, mut diags)
+    let again: checked::ExprId = try w->literal_default(mut body, mut input, 0, 0, 0, mut diags)
+    testing::expect(again == value)
     let wrap: checked::ExprKind = body.expr(value).kind
     match wrap {
         checked::ExprKind.Wrap => {
@@ -44,4 +53,56 @@ test "package default folds in its declaration and replays an optional" (io: std
         }
         _ => panic("expected optional injection")
     }
+}
+
+test "interleaved generic defaults share one fold per owner and body" (io: std::Io) {
+    var input: BodyInput = try default_input("struct Slot<T> { value: ?T = null }\n", io)
+    let a: ?u32 = input.types->instance(0, [checked::TYPE_U8]).named_index()
+    let b: ?u32 = input.types->instance(0, [checked::BOOL]).named_index()
+    if a == null || b == null {
+        panic("expected generic instances")
+    }
+    var diags = diag::DiagnosticList{ .. }
+    var body = checked::Bodies.new()
+    var w = BodyWorkspace.new()
+    let first: checked::ExprId = try w->literal_default(mut body, mut input, a, 0, 0, mut diags)
+    let other: checked::ExprId = try w->literal_default(mut body, mut input, b, 0, 0, mut diags)
+    testing::expect(body.expr(first).type == checked::TYPE_U8.optional())
+    testing::expect(body.expr(other).type == checked::BOOL.optional())
+    testing::expect(try w->literal_default(mut body, mut input, a, 0, 0, mut diags) == first)
+    w->reset()
+    testing::expect(try w->literal_default(mut body, mut input, a, 0, 0, mut diags) != first)
+    testing::expect(diags.items.len() == 0)
+}
+
+test "a failed declaration default poisons the literal that uses it" (io: std::Io) {
+    var input: BodyInput = try default_input("struct Rec { enabled: bool = true }\n", io)
+    let site: u64 = input.types.row(0).fields[0].source_key(0)
+    input.field_defaults.erred->add(site)
+    let src = diag::Source.init("use.kova", "Rec{ .. }")
+    var arena = ast::Arena.new()
+    let lit = ast::StructLit{
+        type_name: ast::Name.span(0, 3),
+        fields: ast::Run<ast::FieldInit>{ .. },
+        rest: 5,
+        open: 3,
+        ..
+    }
+    let node: ast::ExprRef = arena->add_expr(
+        ast::Expr{ start: 0, end: 9, kind: ast::ExprKind.StructLit{ value: lit } },
+    )
+    var body = checked::Bodies.new()
+    var w = BodyWorkspace.new()
+    var diags = diag::DiagnosticList{ .. }
+    let record = PendingRecord{ row: 0, variant: null, node: node, base: 0, .. }
+    let result: ?checked::ExprId = try w->record_next(
+        mut body,
+        src,
+        arena,
+        mut input,
+        record,
+        mut diags,
+    )
+    testing::expect(result != null && body.expr(result).type == checked::ERR)
+    testing::expect(diags.items.len() == 0)
 }

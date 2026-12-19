@@ -333,15 +333,6 @@ fn (input: BodyInput).formal_name(
 }
 
 // What the callee returns; null for nothing.
-fn (input: BodyInput).result_of(
-    src: diag::Source,
-    arena: ast::Arena,
-    node: ast::ExprRef,
-    target: CallRef,
-) ?checked::Type {
-    return input.resolved_result(input.callee(src, arena, node, target), target)
-}
-
 fn (input: BodyInput).resolved_result(callee: ?Callee, target: CallRef) ?checked::Type {
     match target {
         CallRef.Applied => return target.result
@@ -1773,25 +1764,7 @@ fn (w: mut BodyWorkspace)->made_call(
             if callee == null {
                 panic("a checked call of no function")
             }
-            var result: ?checked::Type = null
-            if bindings.len != 0 {
-                let applied: ?checked::Type = input.generic_result(
-                    callee,
-                    target,
-                    out.type_run(types),
-                )
-                if applied != input.resolved_result(callee, target) {
-                    result = applied
-                }
-            }
-            return checked::Call{
-                func: callee.slot,
-                args: items,
-                type_args: types,
-                loc: loc,
-                facts_result: result,
-                ..
-            }
+            return checked::Call{ func: callee.slot, args: items, type_args: types, loc: loc, .. }
         }
     }
 }
@@ -1862,7 +1835,8 @@ fn (w: mut BodyWorkspace)->finish_call(
             call.line,
         )
     }
-    if drops_error && try w->drop_call_error(src, arena, input, call.node, call.target, mut diags) {
+    if drops_error && result != null {
+        try w->drop_call_error(src, arena, input, call.node, call.target, result, mut diags)
         w.args->cut(usize(call.base))
         w.type_bindings->cut(usize(call.bindings.start))
         return null
@@ -1915,10 +1889,10 @@ fn (w: mut BodyWorkspace)->call_value(
     diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
     let callee: ?Callee = input.callee(src, arena, node, target)
-    var result: ?checked::Type = call.facts_result
-    if result == null {
-        result = input.resolved_result(callee, target)
-    }
+    // zig: calls.zig:callRet
+    // Substitution gives the expression its type. Only a call whose result
+    // has no expression of its own needs a separate facts_result.
+    let result: ?checked::Type = input.generic_result(callee, target, out.type_run(call.type_args))
     if result == null && w.takes_task_result(node) {
         return out->add_expr(
             checked::Expr{ type: checked::VOID, kind: checked::ExprKind.Call{ call: call }, .. },
@@ -1939,18 +1913,11 @@ fn (w: mut BodyWorkspace)->call_value(
         w.seal->remember_borrowed_result(call, result_mode(callee.view, callee.place, result))
     }
     let value: checked::ExprId = out->add_expr(
-        checked::Expr{
-            type: result,
-            kind: checked::ExprKind.Call{
-                call: loop_header_call(
-                    call,
-                    callee != null && callee.iterator_ && w.iterator_header == node,
-                    result,
-                ),
-            },
-            ..
-        },
+        checked::Expr{ type: result, kind: checked::ExprKind.Call{ call: call }, .. },
     )
+    if w.iterator_header == node && callee != null && callee.iterator_ {
+        w.resolved_iterator = value
+    }
     w->note_view_result(out, src, arena, input, node, callee, value)
     if callee != null && input.fixed_place_call(callee) {
         let k: ?u32 = callee.view
@@ -2009,6 +1976,7 @@ fn (w: mut BodyWorkspace)->call_started(
                 )
             } else if line {
                 let kept: checked::Call = input.discarded_call(
+                    out,
                     src,
                     arena,
                     node,
@@ -2266,6 +2234,42 @@ fn call_operand_ok(diags: diag::DiagnosticList, before: usize) bool {
         }
     }
     return true
+}
+
+// After the ordinary argument checks, String.append writes an interpolation
+// straight into the receiver instead of passing a temporary String.
+fn append_interpolation(
+    out: mut checked::Bodies,
+    callee: ?Callee,
+    args: checked::ExprRun,
+) ?checked::Stmt {
+    // zig: calls.zig:methodCall
+    if (
+        callee == null
+        || !callee.on_value
+        || !callee.access.src.in_std()
+        || callee.short != "append"
+    ) {
+        return null
+    }
+    let actuals: []checked::ExprId = out.item_run(args)
+    if actuals.len() != 2 || out.expr(actuals[0]).type != checked::STRING {
+        return null
+    }
+    let arg: checked::ExprKind = out.expr(actuals[1]).kind
+    match arg {
+        checked::ExprKind.Interp => {
+            let text: checked::ExprId = out->add_expr(
+                checked::Expr{
+                    type: checked::VOID,
+                    kind: checked::ExprKind.Interp{ out: actuals[0], pieces: arg.pieces },
+                    ..
+                },
+            )
+            return checked::Stmt.Eval{ value: text }
+        }
+        _ => return null
+    }
 }
 
 // Take the value `v` of the call's argument `call.next`: compare it with
@@ -2568,7 +2572,19 @@ fn (w: mut BodyWorkspace)->call_argument(
         return
     }
     if rest.line {
-        let kept: checked::Call = input.discarded_call(src, arena, call.node, call.target, made)
+        let direct: ?checked::Stmt = append_interpolation(mut out, callee, made.args)
+        if direct != null {
+            w->append(base, direct)
+            return
+        }
+        let kept: checked::Call = input.discarded_call(
+            out,
+            src,
+            arena,
+            call.node,
+            call.target,
+            made,
+        )
         w->append(base, checked::Stmt.Call{ call: kept })
         return
     }

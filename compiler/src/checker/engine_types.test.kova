@@ -138,8 +138,9 @@ test "substitution checks optional depth before composing the result" {
     }
     let from: checked::Run<checked::Type> = c.out->add_types([param])
     let to: checked::Run<checked::Type> = c.out->add_types([nested])
-    let result: checked::Type!BodyError = c->engine_types_subst(param.optional(), from, to)
-    testing::expect(result.error != null && c.refused == "zig:types.zig:tooDeep")
+    let result: checked::Type = try c->engine_types_subst(param.optional(), from, to)
+    testing::expect(result == checked::ERR && c.refused == "")
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "optional-depth")
 }
 
 test "sealed capabilities require a concrete standard declaration" {
@@ -169,6 +170,7 @@ test "sealed capabilities require a concrete standard declaration" {
 
 test "a nullable C pointer takes the typedef spelling exactly once" {
     var c: Engine = trial_engine()
+    let type_reader: SourceRef = c.input.source_ref
     let target: checked::Type = c.input.types->append(
         TypeRow{ name: "c::File", src: c.input.source_ref, c_record: ObjectRef{ id: 0 }, .. },
     )
@@ -178,10 +180,10 @@ test "a nullable C pointer takes the typedef spelling exactly once" {
         List<Field>.new(),
     )
     let p: checked::Type = c.input.types->pointer(target)
-    testing::expect(c.engine_type_name_in(p, c.input.source_ref) == "Ptr<c::File>")
-    testing::expect(c.engine_type_name_in(p.optional(), c.input.source_ref) == "c::Handle")
+    testing::expect(try c->engine_type_name_in(p, type_reader) == "Ptr<c::File>")
+    testing::expect(try c->engine_type_name_in(p.optional(), type_reader) == "c::Handle")
     testing::expect(
-        c.engine_type_name_in(p.optional().optional(), c.input.source_ref) == "??Ptr<c::File>",
+        try c->engine_type_name_in(p.optional().optional(), type_reader) == "??Ptr<c::File>",
     )
 }
 
@@ -210,16 +212,17 @@ test "a deeply nested capability is held by containers but not function signatur
 }
 
 test "a function name overrides only the parts with written aliases" {
-    let c: Engine = trial_engine()
+    var c: Engine = trial_engine()
+    let type_reader: SourceRef = c.input.source_ref
     let f = FuncShape{ modes: List<ParamMode>.from([ParamMode.Mut, ParamMode.Own]), ret: true }
     let args: [_]checked::Type = [checked::TYPE_U32, checked::STRING, checked::BOOL]
     let names: [_]?String = ["Count", null, "Flag"]
     testing::expect(
-        c.engine_function_name(f, args, names, c.input.source_ref)
+        try c->engine_function_name(f, args, names, type_reader)
         == "fn(mut Count, own String) Flag",
     )
     testing::expect(
-        c.engine_function_name(f, args, null, c.input.source_ref) == "fn(mut u32, own String) bool",
+        try c->engine_function_name(f, args, null, type_reader) == "fn(mut u32, own String) bool",
     )
 }
 
@@ -374,14 +377,56 @@ test "instance fields substitute in order and optional overflow rolls back with 
     for _ in 0..<checked::MAX_DEPTH {
         nested = nested.optional()
     }
-    let failed: checked::Type!BodyError = c->engine_types_instance(g, [nested])
-    testing::expect(failed.error != null && c.refused == "zig:types.zig:tooDeep")
-    testing::expect(c.type_blame_name == null)
+    let made_deep: checked::Type = try c->engine_types_instance(g, [nested])
+    testing::expect(made_deep == made && c.refused == "")
+    testing::expect(c.input.types.row(g + 1).list(1)[0].type == checked::ERR)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].name == "optional-depth")
+    testing::expect(c.diags.items[0].message.starts_with("`Maybe<T>` makes a type with "))
+    testing::expect(c.input.types.engine_endless().len() == 1)
     testing::expect(c.input.types.filling.len() == 0 && c.input.types.refill.len() == 0)
     testing::expect(!c.input.types.unsure && c.input.types.blame == null)
     try c->rollback(second)
-    testing::expect(c.diags.items.len() == 0)
+    testing::expect(c.input.types.engine_endless().len() == 0 && c.diags.items.len() == 0)
     testing::expect(c.input.types.len() == g + 1 && c.input.types.interned().len() == 0)
+}
+
+test "a reached function promotes its growth error without reporting it twice" {
+    var c: Engine = trial_engine()
+    let blame = Blame{
+        src: c.input.source_ref,
+        at: 0,
+        name: "walk",
+        kind: BlameKind.Function,
+        reached: false,
+        via: BlameRoute.Index,
+        ..
+    }
+    try c->engine_report_growth(blame)
+    testing::expect(c.diags.items.len() == 1)
+    testing::expect(c.diags.items[0].message.contains("whose `[]` is compiled"))
+    testing::expect(c.diags.items[0].unreached == "walk")
+    c.input.types.blame = Blame{
+        src: c.input.source_ref,
+        at: 0,
+        name: "walk",
+        kind: BlameKind.Function,
+        ..
+    }
+    try c->engine_too_deep(u32(checked::MAX_DEPTH), 1)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].unreached == null)
+    testing::expect(c.input.types.endless[0].unreached == null)
+}
+
+test "optional overflow without blame follows the current location and deduplicates per file" {
+    var c: Engine = trial_engine()
+    c.input.types.origin = c.input.source_ref
+    try c->engine_too_deep(u32(checked::MAX_DEPTH), 1)
+    try c->engine_too_deep(u32(checked::MAX_DEPTH), 1)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].col == 1)
+    c.ctx.spot = 1
+    try c->engine_too_deep(u32(checked::MAX_DEPTH), 1)
+    testing::expect(c.diags.items.len() == 2 && c.diags.items[1].col == 2)
+    testing::expect(c.input.types.endless.len() == 0)
 }
 
 test "an unbound parameter must occur in the type and still be free" {
@@ -555,4 +600,20 @@ test "view classification follows deep primitive arrays and notes named rows" {
     c.read_scope = 0
     let view: bool!BodyError = c->engine_view_type(t)
     testing::expect(view.error != null && c.refused == "zig:checked.zig:Reads.record")
+}
+
+test "type spelling tracks named rows and the generic behind a displayed instance" {
+    var c: Engine = trial_engine()
+    let reader: SourceRef = c.input.source_ref
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "Wrap", src: reader, generic: 0, .. },
+    )
+    c.read_scope = 0
+    testing::expect(try c->engine_tn(checked::TYPE_U8) == "u8")
+    let named: String!BodyError = c->engine_tn(t)
+    testing::expect(named.error != null && c.refused == "zig:checked.zig:Reads.record")
+    c.refused = ""
+    testing::expect(try c->engine_named_in(0, null) == "Wrap")
+    let instance: String!BodyError = c->engine_named_in(0, reader)
+    testing::expect(instance.error != null && c.refused == "zig:checked.zig:Reads.record")
 }

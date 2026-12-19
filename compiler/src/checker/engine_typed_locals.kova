@@ -417,12 +417,12 @@ pub fn (c: mut Engine)->engine_repeat_alias(
         } else {
             let k: ?usize = r.text.last_index_of("::")
             if k != null {
-                let m: ?u32 = c.engine_file_scope_lookup(r.text[..<k])
+                let m: ?u32 = c.input.scope.engine_file_scope_lookup(c.input.modules, r.text[..<k])
                 if m == null || !c.input.scope.engine_imported(m) {
                     return null
                 }
             }
-            if try c->engine_table_find_type(r.text) != r.index {
+            if try c.engine_table_find_type(r.text) != r.index {
                 return null
             }
         }
@@ -819,6 +819,7 @@ fn (c: mut Engine)->engine_speller_named(
     t: checked::Type,
     i: u32,
 ) ?String!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     let info: TypeRow = try c->engine_info_at(i)
     let hole: bool = s.hole
     s.hole = false
@@ -827,9 +828,9 @@ fn (c: mut Engine)->engine_speller_named(
     }
     if info.c_record != null || try c->engine_speller_c_pointer(i) {
         if try c->engine_speller_c_pointer(i) {
-            return c.engine_type_name_in(t, c.input.source_ref)
+            return try c->engine_type_name_in(t, type_reader)
         }
-        return c.engine_type_name_in(checked::Type.of_named(i), c.input.source_ref)
+        return try c->engine_type_name_in(checked::Type.of_named(i), type_reader)
     }
     let g: ?u32 = c.input.types.row(i).generic
     if g == null {
@@ -964,7 +965,7 @@ fn (c: mut Engine)->engine_speller_function_part(
 // zig: typed_locals.zig:Speller.declared
 fn (c: mut Engine)->engine_speller_declared(s: mut EngineSpeller, i: u32) ?String!BodyError {
     let name: String = (try c->engine_table_type_at(i)).name.clone()
-    if try c->engine_is_builtin_name(name) || checked::Type.from_name(name) != null {
+    if engine_is_builtin_name(name) || checked::Type.from_name(name) != null {
         return name
     }
     if !try c->engine_sees_type(c.src.clone(), checked::Type.of_named(i)) {
@@ -1327,31 +1328,212 @@ fn (c: Engine).engine_changed_lets(sites: mut List<EngineSiteKey>, edit: []diag:
     }
 }
 
-// zig: typed_locals.zig:RepairSource.deinit
-pub fn (c: mut Engine)->engine_repair_source_deinit(_: EngineRepairSourceKey) !BodyError {
-    return c->unported("zig:typed_locals.zig:RepairSource.deinit")
-}
-
+// A repair owns its source buffers. Dropping the value releases both runs;
+// there is no shared scratch allocation to reset between attempts.
 // zig: typed_locals.zig:RepairSource.append
-pub fn (c: mut Engine)->engine_repair_source_append(
-    _: EngineRepairSourceKey,
-    _: diag::Source,
-    _: String,
-) diag::Source!BodyError {
-    return c->unported("zig:typed_locals.zig:RepairSource.append")
+fn engine_repair_source_append(src: diag::Source, suffix: String) diag::Source {
+    var out: diag::Source = src.clone()
+    out.text->append(suffix)
+    for i, b in suffix.bytes() {
+        if b == '\n' {
+            out.line_starts->push(u32(src.text.len() + i + 1))
+        }
+    }
+    return out
 }
 
 // zig: typed_locals.zig:canCheckRepair
-pub fn (c: mut Engine)->engine_can_check_repair() bool!BodyError {
-    return c->unported("zig:typed_locals.zig:canCheckRepair")
+pub fn (c: Engine).engine_can_check_repair() bool {
+    if (
+        c.input.types.jobs.len() == 0
+        || c.ctx.diagnostic_trial
+        || c.ctx.statement.enclosing != null
+        || c.src.text.len() > 256 * 1024
+        || c.out.text(c.ctx.statement.text).len() > 64 * 1024
+        || c.diags.items.len() + c.warnings.items.len() > 1024
+        || c.rows.locals.rows.len()
+                + c.rows.notes.rows.len()
+                + c.rows.pending_uses.rows.len()
+                + c.rows.loops.rows.len()
+            > 256
+    ) {
+        return false
+    }
+    // Native callback signatures live in the record journal. Endless types
+    // are not yet produced by the recursive type builder.
+    var count: usize = usize(c.input.types.len()) + c.fn_entries.len()
+    for entry in c.input.types.records.entries() {
+        if entry.value.signature != null {
+            count += 1
+        }
+    }
+    for job in c.input.types.jobs {
+        for entry in job.records.entries() {
+            if entry.value.signature != null {
+                count += 1
+            }
+        }
+    }
+    return count <= 8192
+}
+
+// zig: type_job.zig:discard
+fn (c: mut Engine)->engine_discard_job() JobMark {
+    return c.input.types->begin()
 }
 
 // zig: typed_locals.zig:checkRepair
 pub fn (c: mut Engine)->engine_check_repair(
-    _: String,
-    _: EngineEdit,
+    text: String,
+    edit: EngineEdit,
 ) ?EngineRepairFailure!BodyError {
-    return c->unported("zig:typed_locals.zig:checkRepair")
+    if !c.engine_can_check_repair() {
+        panic("repair trial outside its workspace bounds")
+    }
+    let code = "\n{\n${text}\n}"
+    let base = u32(c.src.text.len())
+    var lexed: lexer::Lexed = lexer::tokenize(code[1..])
+    for i in 0..<lexed.tokens.len() {
+        let tag: lexer::Tag = lexed.tokens[i].tag
+        if (
+            c.rows.loops.rows.len() != 0
+            && (tag == lexer::Tag.KwBreak || tag == lexer::Tag.KwContinue)
+        ) {
+            return EngineRepairFailure{ code: "unchecked", .. }
+        }
+        lexed.tokens[i].start += base + 1
+        lexed.tokens[i].end += base + 1
+    }
+    let open: lexer::Token = lexed.tokens[0]
+    var src: diag::Source = engine_repair_source_append(c.src, code)
+    var ds = diag::DiagnosticList{ .. }
+    var p = parser::Parser.new(mut src, own lexed.tokens, mut ds)
+    p.std_source = c.src.in_std
+    mem::swap(mut p.arena, mut c.file.arena)
+    let block: ast::Block!parser::Error = p->parse_block(open, "replacement", "replacement")
+    mem::swap(mut p.arena, mut c.file.arena)
+    if block.error != null || p.diags.items.len() != 0 {
+        return EngineRepairFailure{ code: "syntax", .. }
+    }
+    var binds = List<?String>.new()
+    var offsets = List<?u32>.new()
+    let imports: bool = edit.import_ != null || edit.import_also != null
+    if imports {
+        binds = c.input.scope.binds.clone()
+        offsets = c.input.scope.imports.clone()
+        for path in [edit.import_.clone(), edit.import_also.clone()] {
+            if path == null {
+                continue
+            }
+            let m: ?u32 = c.input.modules.engine_modules_find(path)
+            if m == null {
+                panic("repair imports an unknown module")
+            }
+            let fixed: FixModule = try c.engine_fix_module(m)
+            binds[usize(m)] = own fixed.name
+            offsets[usize(m)] = base
+        }
+        mem::swap(mut binds, mut c.input.scope.binds)
+        mem::swap(mut offsets, mut c.input.scope.imports)
+    }
+    let job: JobMark = c->engine_discard_job()
+    let before: EngineSnapshot = c->engine_snapshot_in(job)
+    mem::swap(mut c.src, mut p.src)
+    mem::swap(mut c.file.range_draws, mut p.found.range_draws)
+    mem::swap(mut c.file.drain_ranges, mut p.found.drain_ranges)
+    mem::swap(mut c.file.powers, mut p.found.powers)
+    mem::swap(mut c.file.counters, mut p.found.counters)
+    c.ctx.diagnostic_trial = true
+    c.ctx.met_err = false
+    let result: ?EngineRepairFailure!BodyError = c->engine_check_repair_scoped(
+        block.stmts,
+        before,
+        base,
+    )
+    mem::swap(mut c.src, mut p.src)
+    mem::swap(mut c.file.range_draws, mut p.found.range_draws)
+    mem::swap(mut c.file.drain_ranges, mut p.found.drain_ranges)
+    mem::swap(mut c.file.powers, mut p.found.powers)
+    mem::swap(mut c.file.counters, mut p.found.counters)
+    if imports {
+        mem::swap(mut binds, mut c.input.scope.binds)
+        mem::swap(mut offsets, mut c.input.scope.imports)
+    }
+    try c->rollback(before)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_check_repair_scoped(
+    stmts: ast::Stmts,
+    before: EngineSnapshot,
+    base: u32,
+) ?EngineRepairFailure!BodyError {
+    var failure: ?EngineRepairFailure = null
+    for i in 0..<stmts.count {
+        let ref = ast::Ref<ast::Stmt>{ index: stmts.start + i }
+        if i + 1 < stmts.count {
+            c.ctx.statement.after = ast::Stmts{ start: ref.index + 1, count: stmts.count - i - 1 }
+        } else {
+            c.ctx.statement.after = before.context.statement.after
+        }
+        try c->engine_stmt(ref)
+        for d in c.diags.items[before.errors..] {
+            if d.warning {
+                continue
+            }
+            var at: ?u32 = null
+            if c.src.name == d.file && usize(d.line) <= c.src.line_starts.len() {
+                let pos: u32 = c.src.line_starts[usize(d.line - 1)] + d.col - 1
+                if pos >= base + 3 {
+                    at = pos - (base + 3)
+                }
+            }
+            failure = EngineRepairFailure{ code: d.name.clone(), at: at }
+            break
+        }
+        if failure != null {
+            break
+        }
+        if c.ctx.met_err || c.warnings.items.len() > before.warnings {
+            return EngineRepairFailure{ code: "unchecked", .. }
+        }
+        if c.input.request_types {
+            let s: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+            match s {
+                ast::Stmt.Local => {
+                    let local: ast::Local = s.value
+                    match try c->engine_typed_locals_missing(local, null) {
+                        EngineMissing.Shown => {}
+                        _ => return EngineRepairFailure{ code: "untyped-local", .. }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if (
+        c.input.types.len() > before.job.start
+        || c.input.types.jobs[usize(before.job.depth - 1)].edited.len() != 0
+    ) {
+        var decls: Layouts = try c->engine_layout_decls()
+        // Reads are tracked by layoutDecls. Layouts owns its private rows
+        // and cannot record reads against the surrounding type job.
+        decls->engine_lay_out()
+        for i in before.job.start..<c.input.types.len() {
+            if decls.engine_too_big(checked::Type.of_named(i)) {
+                return EngineRepairFailure{ code: "type-too-big", .. }
+            }
+        }
+        for edit in c.input.types.jobs[usize(before.job.depth - 1)].edited {
+            if decls.engine_too_big(checked::Type.of_named(edit.at)) {
+                return EngineRepairFailure{ code: "type-too-big", .. }
+            }
+        }
+    }
+    return failure
 }
 
 // zig: typed_locals.zig:trial
@@ -1599,11 +1781,6 @@ pub fn (c: mut Engine)->engine_typed_locals_binding_type(
         return null
     }
     return try c->engine_spelling(ty, expr, at, null)
-}
-
-// RepairSource
-struct EngineRepairSourceKey {
-    index: u32,
 }
 
 // Site

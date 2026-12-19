@@ -96,7 +96,12 @@ struct ReceiptOrigin {
 }
 
 // zig: checker/body_receipt.zig:Origin.function
-fn ReceiptOrigin.function(src: diag::Source, f: ast::Fn, file: LogicalFile) ReceiptOrigin {
+fn ReceiptOrigin.function(
+    src: diag::Source,
+    f: ast::Fn,
+    file: LogicalFile,
+    sig: checker::Callee,
+) ReceiptOrigin {
     var role = "function"
     let local: ?ast::Hoisted = f.local
     if f.synthetic_twin {
@@ -118,7 +123,7 @@ fn ReceiptOrigin.function(src: diag::Source, f: ast::Fn, file: LogicalFile) Rece
         file: file.clone(),
         span: bounded(src, f.start, f.end),
         role: own role,
-        template: f.type_params.len() != 0,
+        template: sig.type_params.len() != 0,
     }
 }
 
@@ -198,6 +203,7 @@ struct ReceiptLane {
     rows: Map<String, ReceiptRow> = Map<String, ReceiptRow>.new(),
     events: List<String> = List<String>.new(),
     duplicates: usize = 0,
+    unkeyed: usize = 0,
 }
 
 // zig: checker/body_receipt.zig:Lane.expect
@@ -253,11 +259,12 @@ fn error_lines(diags: []diag::Diagnostic, src: diag::Source, start: u32, end: u3
 // zig: checker/body_receipt.zig:Lane.seed
 fn (l: mut ReceiptLane)->seed(
     units: []checker::Unit,
+    jobs: []checker::PackageJob,
     packages: package::Packages,
-    first: u32,
     before: []diag::Diagnostic,
 ) {
-    for unit in units {
+    var next: usize = 0
+    for i, unit in units {
         let src: diag::Source = unit.src
         let file: LogicalFile = LogicalFile.logical(src, packages)
         l.namespaces->push(receipt_namespace(src, packages))
@@ -265,19 +272,28 @@ fn (l: mut ReceiptLane)->seed(
         receipt_bytes(mut l.snapshot, file.package)
         receipt_bytes(mut l.snapshot, file.path)
         receipt_bytes(mut l.snapshot, src.text)
-        for d in unit.file.decls {
+        // Inventory can continue past a refused signature. Only admitted
+        // declarations occupy slots, in file order, just as in publication.
+        for next < jobs.len() && jobs[next].unit == i {
+            let job: checker::PackageJob = jobs[next]
+            next += 1
+            let d: ast::Decl = unit.file.decls[job.decl]
             match d {
                 ast::Decl.Func => {
                     let f: ast::Fn = d.value
-                    let slot: u32 = first + u32(l.functions.len())
+                    let sig: ?checker::Callee = job.callee
+                    if sig == null {
+                        panic("a function job has a signature")
+                    }
                     l.targets->put(
-                        slot,
+                        job.slot,
                         ReceiptTarget{
                             file: file.clone(),
                             start: f.name.start,
                             name: f.name.text(src).clone(),
                             twin: f.synthetic_twin,
                             attached: f.owner != null,
+                            receiver: job.owner_type,
                             ..
                         },
                     )
@@ -286,7 +302,7 @@ fn (l: mut ReceiptLane)->seed(
                         l.erred->add(l.keys.len())
                     }
                     l->expect(
-                        ReceiptOrigin.function(src, d.value, file),
+                        ReceiptOrigin.function(src, f, file, sig),
                         d.value.bodyless,
                         d.value.body_incomplete,
                     )
@@ -307,7 +323,7 @@ fn (l: mut ReceiptLane)->seed(
                         d.value.body_incomplete,
                     )
                 }
-                _ => {}
+                _ => panic("a body job must name a function or test")
             }
         }
         l.files->put(src.name.clone(), own file)
@@ -394,7 +410,7 @@ fn (l: ReceiptLane).write(rows: mut String, i: usize, mode: String, retry: bool)
     }
     let n: usize = l.keys.len()
     rows->append(
-        "lane\t${i}\t${mode}\t${receipt_digest(l.snapshot)}\t${n}\t${trees}\t${n - trees}\t${l.duplicates}\t0\t0\t${l.events.len()}\t0\n",
+        "lane\t${i}\t${mode}\t${receipt_digest(l.snapshot)}\t${n}\t${trees}\t${n - trees}\t${l.duplicates}\t${l.unkeyed}\t0\t${l.events.len()}\t0\n",
     )
     for key in keys {
         let row: ?ReceiptRow = l.rows.get(key)
@@ -461,6 +477,7 @@ pub struct CheckedDump {
     dest: ?String = null,
     before: usize = 0,
     declarations_erred: bool = false,
+    dispatch_slots: usize = 0,
     lane: ReceiptLane,
     mode: String = "",
     retry: String = "",
@@ -476,8 +493,6 @@ pub struct CheckedDump {
 // zig: checker/body_receipt.zig:Dump.begin
 pub fn begin_checked_bodies(
     stdlib: checker::Prefix,
-    units: []checker::Unit,
-    packages: package::Packages,
     before: []diag::Diagnostic,
     prior: ?usize,
     filtered: bool,
@@ -515,15 +530,25 @@ pub fn begin_checked_bodies(
     }
     d.mode = "linux-x86_64\tfast\t${emit}\t${roots}\t${every}"
     d.retry = "linux-x86_64\terrors\tfalse\t${roots}\t${every}"
-    d.lane->seed(units, packages, d.first_slot, before)
     return d
 }
 
 // zig: checker.zig:checkImpl
-pub fn (d: mut CheckedDump)->declarations(diags: []diag::Diagnostic) {
+pub fn (d: mut CheckedDump)->declarations(
+    units: []checker::Unit,
+    jobs: []checker::PackageJob,
+    input: checker::BodyInput,
+    diags: []diag::Diagnostic,
+) {
     if d.dest == null || d.gap != null {
         return
     }
+    for callee in input.attached {
+        if callee.kind == checker::SignatureKind.Dispatch {
+            d.dispatch_slots += 1
+        }
+    }
+    d.lane->seed(units, jobs, input.packages, diags[..<d.before])
     // Earlier errors suppress specialization payloads for every body, but
     // only new errors cause the fast lane to retry.
     d.declarations_erred = checker::has_error(diags)
@@ -592,16 +617,6 @@ pub fn (d: mut CheckedDump)->publish_body(
                 d.lane.targets->put(slot, own target)
             }
         }
-        for callee in input.attached {
-            let owner: ?u32 = callee.owner
-            var target: ?ReceiptTarget = d.lane.targets->remove(callee.slot)
-            if target != null {
-                if owner != null {
-                    target.receiver = checked::Type.of_named(owner)
-                }
-                d.lane.targets->put(callee.slot, own target)
-            }
-        }
     }
     let slot: u32 = input.fact_key.ordinal
     let i: usize
@@ -638,18 +653,6 @@ pub fn (d: mut CheckedDump)->publish_body(
     }
     if input.result != null && needs_instance(input.types, input.result) {
         d.held_instances->add(i)
-    }
-    // An attachment can inherit parameters not written on the function.
-    let declaration: ast::Decl = unit.file.decls[decl]
-    match declaration {
-        ast::Decl.Func => {
-            let owner: ?ast::Name = declaration.value.owner
-            if owner != null && owner.text(unit.src).contains("<") {
-                d->unported("zig:checker/body_receipt.zig:Origin.function")
-                return
-            }
-        }
-        _ => {}
     }
     var edges = List<u32>.from(calls)
     let key: String = d.lane.keys[i].clone()
@@ -865,6 +868,13 @@ fn (d: mut CheckedDump)->reached() Set<u32> {
 
 // zig: checker/generics.zig:instantiateMode
 fn (d: mut CheckedDump)->instantiate(specialized: bool) {
+    // Mono.visitBody resolves each dispatch slot, even if unreached, and
+    // admits publication when emitting. Neither admission has a body origin.
+    // A fast lane that stopped before instantiation counts neither.
+    d.lane.unkeyed = d.dispatch_slots
+    if specialized {
+        d.lane.unkeyed += d.dispatch_slots
+    }
     let reached: Set<u32> = d->reached()
     if d.gap != null {
         return

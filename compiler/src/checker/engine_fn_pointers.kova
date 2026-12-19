@@ -1,11 +1,11 @@
 import kova_selfhost::image
 import std::mem
+import kova_selfhost::host
 import kova_selfhost::target
 import kova_selfhost::ast
 import kova_selfhost::c_table
 import kova_selfhost::checked
 import c
-import kova_selfhost::host
 
 // zig: fn_pointers.zig:written
 fn (c: mut Engine)->engine_fn_pointers_written(
@@ -13,6 +13,7 @@ fn (c: mut Engine)->engine_fn_pointers_written(
     text: String,
     f: checked::Type,
 ) checked::Type!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     let ft: ?EngineTypesFuncOf = try c->engine_types_func_of(f)
     if ft == null {
         panic("a callback without a function row")
@@ -36,12 +37,13 @@ fn (c: mut Engine)->engine_fn_pointers_written(
                 ParamMode.Mut => word = "mut "
                 ParamMode.Own => word = "own "
             }
+            let spelling: String = try c->engine_type_name_in(t, type_reader)
             report(
                 mut c.diags,
                 c.src,
                 at,
                 "export-type",
-                "an `export fn` type takes what an `export fn` takes, and C can't pass `${word}${c.engine_type_name_in(t, c.input.source_ref)}`, in `${text}`",
+                "an `export fn` type takes what an `export fn` takes, and C can't pass `${word}${spelling}`, in `${text}`",
                 "take numbers, `bool`, `String`, slices of numbers, an `export struct`, or a struct or an enum of this package, which C holds as a handle; each but `String` may be borrowed with `mut` to change; or a raw pointer, as `?AnyPtr` for a context C hands back",
             )
             continue
@@ -59,12 +61,13 @@ fn (c: mut Engine)->engine_fn_pointers_written(
                 ret = kind
             } else {
                 ok = false
+                let spelling: String = try c->engine_type_name_in(r, type_reader)
                 report(
                     mut c.diags,
                     c.src,
                     at,
                     "export-type",
-                    "an `export fn` type returns what an `export fn` returns, and C can't be given `${c.engine_type_name_in(r, c.input.source_ref)}`, in `${text}`",
+                    "an `export fn` type returns what an `export fn` returns, and C can't be given `${spelling}`, in `${text}`",
                     "return a number, a `bool`, an `export struct`, a struct or an enum of this package, which C gets a handle to, or nothing",
                 )
             }
@@ -81,7 +84,7 @@ fn (c: mut Engine)->engine_fn_pointers_written(
     if found != null {
         return try c->engine_c_pointer(checked::Type.of_named(found))
     }
-    let shown: String = "export ${c.engine_type_name_in(f, null)}"
+    let shown: String = "export ${try c->engine_type_name_in(f, null)}"
     let signature: CallbackSignature = try c->engine_signature(ft, kinds, ret)
     let i: u32 = c.input.types.len()
     let row = TypeRow{
@@ -117,7 +120,7 @@ fn (c: mut Engine)->engine_fn_pointers_written(
     } else {
         c.input.types.records->put(i, own layout)
     }
-    c.input.types->engine_intern(own key, i)
+    c.input.types->intern(own key, i)
     return try c->engine_c_pointer(checked::Type.of_named(i))
 }
 
@@ -128,16 +131,18 @@ fn (c: mut Engine)->engine_allowed(
     t: checked::Type,
     open: mut bool,
 ) bool!BodyError {
+    let type_reader: SourceRef = c.input.source_ref
     if t == checked::ERR {
         return false
     }
     if try c->engine_types_capability_in(t) != null {
+        let spelling: String = try c->engine_type_name_in(t, type_reader)
         report(
             mut c.diags,
             c.src,
             at,
             "export-type",
-            "`${c.engine_type_name_in(t, c.input.source_ref)}` stands in no `export fn` type, `${text}`: C's call through a pointer gives no `io`, so a function C calls back does no I/O",
+            "`${spelling}` stands in no `export fn` type, `${text}`: C's call through a pointer gives no `io`, so a function C calls back does no I/O",
             "remove it; the callback records what it is given in its context, and its caller does the I/O after the `c::` call returns",
         )
         return false
@@ -152,12 +157,13 @@ fn (c: mut Engine)->engine_allowed(
     }
     if !open {
         open.* = true
+        let spelling: String = try c->engine_type_name_in(t, type_reader)
         report(
             mut c.diags,
             c.src,
             at,
             "export-type",
-            "an `export fn` type is the type of a C function pointer, whose types C fixes, and `${c.engine_type_name_in(t, c.input.source_ref)}` holds a type parameter, in `${text}`",
+            "an `export fn` type is the type of a C function pointer, whose types C fixes, and `${spelling}` holds a type parameter, in `${text}`",
             "name the type C passes, as `?AnyPtr` for a context it hands back",
         )
     }
@@ -584,60 +590,168 @@ fn engine_int_text(t: checked::Type) String {
 }
 
 // zig: fn_pointers.zig:one
-pub fn (c: mut Engine)->engine_one(_: EngineFnTypeKey, _: EngineFnTypeKey) bool!BodyError {
-    return c->unported("zig:fn_pointers.zig:one")
+fn (c: mut Engine)->engine_one(a: EngineAbiKey, b: EngineAbiKey) bool!BodyError {
+    return (try c->engine_signature_mismatch(a, b, false)) == null
 }
 
 // zig: fn_pointers.zig:signatureMismatch
-pub fn (c: mut Engine)->engine_signature_mismatch(
-    _: EngineFnTypeKey,
-    _: EngineFnTypeKey,
-    _: bool,
+fn (c: mut Engine)->engine_signature_mismatch(
+    a: EngineAbiKey,
+    b: EngineAbiKey,
+    adapt: bool,
 ) ?EngineSignatureMismatch!BodyError {
-    return c->unported("zig:fn_pointers.zig:signatureMismatch")
+    if a == b {
+        return null
+    }
+    let x: EngineAbiSignature = c.engine_abi_signature(a)
+    let y: EngineAbiSignature = c.engine_abi_signature(b)
+    if x.variadic != y.variadic || x.convention != y.convention || x.count != y.count {
+        return EngineSignatureMismatch.Signature
+    }
+    for i in 0..<x.count {
+        if !try c->engine_same_type(c.engine_abi_part(a, i), c.engine_abi_part(b, i), true, adapt) {
+            return EngineSignatureMismatch.Parameter{ index: i }
+        }
+    }
+    if try c->engine_same_type(
+        c.engine_abi_part(a, null),
+        c.engine_abi_part(b, null),
+        true,
+        adapt,
+    ) {
+        return null
+    }
+    return EngineSignatureMismatch.Result
 }
 
 // zig: fn_pointers.zig:exactAbi
-pub fn (c: mut Engine)->engine_exact_abi(_: EngineFnTypeKey, _: EngineFnTypeKey) bool!BodyError {
-    return c->unported("zig:fn_pointers.zig:exactAbi")
+fn (c: mut Engine)->engine_exact_abi(abi: EngineAbiKey, native: EngineAbiKey) bool!BodyError {
+    return (
+        c.engine_abi_signature(abi).primitive_abi
+        && c.engine_abi_signature(native).primitive_abi
+        && try c->engine_one(abi, native)
+    )
 }
 
 // zig: fn_pointers.zig:sameType
-pub fn (c: mut Engine)->engine_same_type(
-    _: c_table::TypeId,
-    _: c_table::TypeId,
-    _: bool,
-    _: bool,
+fn (c: mut Engine)->engine_same_type(
+    a: EngineAbiPart,
+    b: EngineAbiPart,
+    top: bool,
+    adapt: bool,
 ) bool!BodyError {
-    return c->unported("zig:fn_pointers.zig:sameType")
+    if host::stack_low() {
+        let turn = EngineTurn.SameType{ a: a, b: b, top: top, adapt: adapt }
+        let reply: EngineAnswer = try c->engine_fresh_stack(turn)
+        return reply.yes
+    }
+    let x: EngineAbiType = c.engine_abi_type(a)
+    let y: EngineAbiType = c.engine_abi_type(b)
+    match x {
+        EngineAbiType.Void => {
+            match y {
+                EngineAbiType.Void => return true
+                _ => return false
+            }
+        }
+        EngineAbiType.Bool => {
+            match y {
+                EngineAbiType.Bool => return true
+                _ => return false
+            }
+        }
+        EngineAbiType.Int => {
+            match y {
+                EngineAbiType.Int => return engine_same_int(x.value, y.value, top, adapt)
+                _ => return false
+            }
+        }
+        EngineAbiType.Float => {
+            match y {
+                EngineAbiType.Float => return x.bits == y.bits
+                _ => return false
+            }
+        }
+        EngineAbiType.Pointer => {
+            match y {
+                EngineAbiType.Pointer => {
+                    return x.const_ == y.const_ && try c->engine_same_type(x.to, y.to, false, adapt)
+                }
+                _ => return false
+            }
+        }
+        EngineAbiType.Record => {
+            match y {
+                EngineAbiType.Record => return x.name == y.name
+                _ => return false
+            }
+        }
+        EngineAbiType.Function => {
+            match y {
+                EngineAbiType.Function => return try c->engine_one(x.key, y.key)
+                _ => return false
+            }
+        }
+        EngineAbiType.Array => {
+            match y {
+                EngineAbiType.Array => {
+                    return x.len == y.len && try c->engine_same_type(x.item, y.item, false, adapt)
+                }
+                _ => return false
+            }
+        }
+        EngineAbiType.Unsupported => return false
+    }
 }
 
 // zig: fn_pointers.zig:sameInt
-pub fn (c: mut Engine)->engine_same_int(
-    _: c_table::IntType,
-    _: c_table::IntType,
-    _: bool,
-    _: bool,
-) bool!BodyError {
-    return c->unported("zig:fn_pointers.zig:sameInt")
+fn engine_same_int(a: c_table::IntType, b: c_table::IntType, top: bool, adapt: bool) bool {
+    if a.bits != b.bits {
+        return false
+    }
+    if adapt && !top && (a.char || b.char) {
+        return true
+    }
+    return (
+        a.signed == b.signed
+        && a.char == b.char
+        && (engine_abi_rank(a.rank) == engine_abi_rank(b.rank) || (adapt && top))
+    )
 }
 
 // zig: fn_pointers.zig:ours
-pub fn (c: mut Engine)->engine_ours(_: checked::Type) ?checked::Type!BodyError {
-    return c->unported("zig:fn_pointers.zig:ours")
+fn (c: mut Engine)->engine_ours(t: checked::Type) ?checked::Type!BodyError {
+    var p: checked::Type = t
+    if t.is_optional() && t.depth() == 1 {
+        p = t.item()
+    }
+    let i: ?u32 = p.named_index()
+    if i == null {
+        return null
+    }
+    if !(try c->engine_info_at(i)).pointer || (try c->engine_info_at(i)).generic == i {
+        return null
+    }
+    let record: checked::Type = (try c->engine_info_at(i)).args[0]
+    let k: ?u32 = record.named_index()
+    if k == null || (try c->engine_info_at(k)).c_record == null {
+        return null
+    }
+    let layout: ?ForeignLayout = c.input.types.record_layout(record)
+    if layout == null {
+        return c->unported("zig:fn_pointers.zig:ours")
+    }
+    if layout.callback == null {
+        return null
+    }
+    return record
 }
 
 // zig: fn_pointers.zig:distinctExports
 pub fn (c: mut Engine)->engine_distinct_exports(a: checked::Type, b: checked::Type) bool!BodyError {
-    if (
-        a.base() == b.base()
-        || c.input.types.c_function(a) == null
-        || c.input.types.c_function(b) == null
-    ) {
-        return false
-    }
-    // ForeignLayout retains the C signature but not the export declaration.
-    return c->unported("zig:fn_pointers.zig:ours")
+    return (
+        a.base() != b.base() && (try c->engine_ours(a)) != null && (try c->engine_ours(b)) != null
+    )
 }
 
 // zig: fn_pointers.zig:oursOf
@@ -704,13 +818,13 @@ fn (c: mut Engine)->engine_matches_named(
 }
 
 // zig: fn_pointers.zig:exportHeader
-fn (c: Engine).engine_fn_pointers_export_header(
+fn (c: mut Engine)->engine_fn_pointers_export_header(
     record: checked::Type,
     name: String,
     params: ?ast::Run<ast::Param>,
-) String {
+) String!BodyError {
     let f: EngineTypesFuncOf = c.engine_export_shape(record)
-    let row: TypeRow = c.input.types.row(f.index)
+    let row: TypeRow = c.input.types.row(f.index).clone()
     var out = "export fn ${name}("
     for k in 0..<f.count {
         if k > 0 {
@@ -739,11 +853,11 @@ fn (c: Engine).engine_fn_pointers_export_header(
             ParamMode.Mut => mode = "mut "
             ParamMode.Own => mode = "own "
         }
-        out->append("${pname}: ${mode}${c.engine_tn(row.args[k])}")
+        out->append("${pname}: ${mode}${try c->engine_tn(row.args[k])}")
     }
     out->append(")")
     if f.ret != null {
-        out->append(" ${c.engine_tn(f.ret)}")
+        out->append(" ${try c->engine_tn(f.ret)}")
     }
     return out
 }

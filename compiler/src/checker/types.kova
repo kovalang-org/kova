@@ -36,13 +36,34 @@ pub struct Spot implements std::Equality {
     pub at: u32,
 }
 
+pub enum BlameKind implements std::Equality {
+    Type,
+    Function,
+}
+
+pub enum BlameRoute implements std::Equality {
+    Constraint,
+    Eq,
+    Ord,
+    Hash,
+    Drop,
+    Clone,
+    Format,
+    Index,
+    Table,
+}
+
 // What a type made now is made for, when no spot is set: an instance's
 // declaration while its fields are given, or a generic function's
 // instance (`made_by`, its index in specialization).
 pub struct Blame implements std::Equality {
     pub src: SourceRef,
     pub at: u32,
+    pub name: String = "",
+    pub kind: BlameKind = BlameKind.Type,
     pub made_by: ?u32 = null,
+    pub reached: bool = true,
+    pub via: BlameRoute = BlameRoute.Constraint,
 }
 
 // The name of the struct of `std` every slice, `[]T`, is an instance of.
@@ -54,7 +75,14 @@ struct Edited {
     row: TypeRow,
 }
 
+struct EngineEndless {
+    src: SourceRef,
+    at: u32,
+    unreached: ?usize = null,
+}
+
 struct Job {
+    endless: List<EngineEndless>,
     start: u32,
     rows: List<TypeRow> = List<TypeRow>.new(),
     made: MadeIndex = MadeIndex{ .. },
@@ -121,6 +149,7 @@ pub struct TypeStore {
     // The source of the first row of `std`, for arrays and for function
     // types made before any package type.
     std_origin: ?SourceRef = null,
+    endless: List<EngineEndless> = List<EngineEndless>.new(),
     filling: List<u32> = List<u32>.new(),
     unsure: bool = false,
     refill: List<u32> = List<u32>.new(),
@@ -425,21 +454,37 @@ pub fn (s: TypeStore).at(t: checked::Type) ?TypeRow in s {
 // Adds a row in the innermost layer, or returns ERR without adding it if
 // it depends on a damaged prefix row.
 pub fn (s: mut TypeStore)->append(row: own TypeRow) checked::Type {
+    let standard: bool = row.src.in_std()
+    return s->append_type(own row, standard)
+}
+
+// The row list belongs to the current job's workspace, or to the store itself.
+// zig: types.zig:Types.listAllocator
+fn (s: TypeStore).list_job() ?usize {
+    if s.jobs.len() == 0 {
+        return null
+    }
+    return s.jobs.len() - 1
+}
+
+// zig: types.zig:appendType
+fn (s: mut TypeStore)->append_type(row: own TypeRow, standard: bool) checked::Type {
     if !s->demand_named(row) {
         return checked::ERR
     }
     let i: u32 = s.len()
-    if s.origin == null {
-        s.origin = row.src
-    }
-    if s.std_origin == null && row.src.in_std() {
-        s.std_origin = row.src
-    }
-    if s.jobs.len() > 0 {
-        let k: usize = s.jobs.len() - 1
-        s.jobs[k].rows->push(own row)
+    let src: SourceRef = row.src
+    let job: ?usize = s.list_job()
+    if job != null {
+        s.jobs[job].rows->push(own row)
     } else {
         s.rows->push(own row)
+    }
+    if s.origin == null {
+        s.origin = src
+    }
+    if s.std_origin == null && standard {
+        s.std_origin = src
     }
     return checked::Type.of_named(i)
 }
@@ -547,6 +592,7 @@ fn (s: mut TypeStore)->found(key: Made) ?u32 {
     return s->demand(hit)
 }
 
+// zig: type_job.zig:Overlay.put
 fn (s: mut TypeStore)->intern(key: own Made, row: u32) {
     let hash: u64 = key.bucket_hash()
     if s.jobs.len() > 0 {
@@ -574,7 +620,10 @@ pub fn (s: mut TypeStore)->begin() JobMark {
     if s.filling.len() > 0 {
         panic("a job begins while an instance is being given its fields")
     }
-    s.jobs->push(Job{ start: start, origin: s.origin, std_origin: s.std_origin, .. })
+    let endless: List<EngineEndless> = s.engine_endless().clone()
+    s.jobs->push(
+        Job{ endless: own endless, start: start, origin: s.origin, std_origin: s.std_origin, .. },
+    )
     return JobMark{ depth: u32(s.jobs.len()), start: start }
 }
 
@@ -610,6 +659,7 @@ pub fn (s: mut TypeStore)->publish(mark: JobMark) {
         for e in job.edited {
             s.rows[usize(e.at - frozen)] = e.row.clone()
         }
+        s.endless = own job.endless
         s.rows->append(own job.rows)
         (own job.made).move_into(mut s.made)
         (own job.c).publish_onto_headers(mut s.headers)
@@ -630,6 +680,7 @@ pub fn (s: mut TypeStore)->publish(mark: JobMark) {
             s.jobs[k]->journal_edit(e.at, e.row.clone())
         }
     }
+    s.jobs[k].endless = own job.endless
     s.jobs[k].rows->append(own job.rows)
     (own job.made).move_into(mut s.jobs[k].made)
     (own job.c).publish_onto(mut s.jobs[k].c)
@@ -1743,8 +1794,8 @@ fn (s: mut TypeStore)->give_fields(i: u32) {
     let g: u32 = generic
     let d: TypeRow = s.row(g).clone()
     let to: List<checked::Type> = s.row(i).args.clone()
-    let outer: ?Blame = s.blame
-    if outer == null {
+    let inherited: bool = s.blame != null
+    if !inherited {
         s.blame = Blame{ src: d.src, at: d.name_start, .. }
     }
     let fields: List<Field> = s->subst_fields(d.fields, d.args, to)
@@ -1765,7 +1816,9 @@ fn (s: mut TypeStore)->give_fields(i: u32) {
         r.variants = own variants
     }
     s->edit(i, own r)
-    s.blame = outer
+    if !inherited {
+        s.blame = null
+    }
 }
 
 // Gives every instance made before the declarations' fields were read,

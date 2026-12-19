@@ -1,7 +1,7 @@
 //! Packets exchanged by distinct checker walks. Private declarations live beside their functions.
 import std
-import kova_selfhost::ast
 import kova_selfhost::c_table
+import kova_selfhost::ast
 import kova_selfhost::checked
 
 // zig: checked.zig:facts.BodyKey.nested
@@ -471,6 +471,222 @@ fn (c: Engine).engine_export_shape(record: checked::Type) EngineTypesFuncOf {
 // c_header.FnType, projected through the pointee record in TypeStore.
 struct EngineFnTypeKey {
     record: checked::Type,
+}
+
+// A native signature keeps its header even when this file does not bind `c`.
+// An export signature lives on the pointee record, not in the C table.
+enum EngineAbiKey implements std::Equality {
+    Native {
+        header: u32,
+        signature: u32,
+    },
+    Written {
+        record: checked::Type,
+    },
+}
+
+struct EngineAbiSignature {
+    count: usize,
+    variadic: bool = false,
+    convention: bool = false,
+    primitive_abi: bool,
+}
+
+// storage: Header owning a type, independent of the current file's namespace.
+fn (c: Engine).engine_abi_header(number: u32) ForeignHeader in c {
+    let bound: ?ForeignHeader = c.input.c
+    if bound != null && bound.number == number {
+        return bound
+    }
+    let unbound: ?ForeignHeader = c.input.unbound_c
+    if unbound != null && unbound.number == number {
+        return unbound
+    }
+    panic("a native signature must belong to the package header")
+}
+
+// storage: Native signature slot or written callback on a function pointee.
+fn (c: Engine).engine_abi_key(record: checked::Type) EngineAbiKey {
+    let layout: ?ForeignLayout = c.input.types.record_layout(record)
+    if layout == null {
+        panic("a function pointee must have a layout")
+    }
+    let signature: ?u32 = layout.signature
+    if signature != null {
+        return EngineAbiKey.Native{ header: layout.header, signature: signature }
+    }
+    return EngineAbiKey.Written{ record: record }
+}
+
+// storage: Written callback signature, whose type and mode lists belong to the type store.
+fn (c: Engine).engine_written_abi(record: checked::Type) CallbackSignature in c {
+    let layout: ?ForeignLayout = c.input.types.record_layout(record)
+    if layout != null {
+        let callback: ?Callback = layout.callback
+        if callback != null {
+            return callback.signature
+        }
+    }
+    panic("expected a written callback signature")
+}
+
+// storage: C signature flags and parameter count. Written callbacks use the ordinary C convention.
+fn (c: Engine).engine_abi_signature(key: EngineAbiKey) EngineAbiSignature {
+    match key {
+        EngineAbiKey.Native => {
+            let table: c_table::Table = c.engine_abi_header(key.header).table
+            let ft: c_table::Signature = table.signature(key.signature)
+            return EngineAbiSignature{
+                count: ft.params.len,
+                variadic: ft.variadic,
+                convention: ft.convention,
+                primitive_abi: ft.primitive_abi,
+            }
+        }
+        EngineAbiKey.Written => {
+            let ft: CallbackSignature = c.engine_written_abi(key.record)
+            return EngineAbiSignature{ count: ft.params.len(), primitive_abi: ft.primitive_abi, .. }
+        }
+    }
+}
+
+enum EngineAbiPart {
+    Native {
+        header: u32,
+        id: c_table::TypeId,
+    },
+    Written {
+        record: checked::Type,
+        param: ?usize,
+    },
+    Pointee {
+        record: checked::Type,
+        index: usize,
+    },
+}
+
+// storage: Parameter by ordinal, or result when the ordinal is absent.
+fn (c: Engine).engine_abi_part(key: EngineAbiKey, param: ?usize) EngineAbiPart {
+    match key {
+        EngineAbiKey.Native => {
+            let table: c_table::Table = c.engine_abi_header(key.header).table
+            let ft: c_table::Signature = table.signature(key.signature)
+            if param == null {
+                return EngineAbiPart.Native{ header: key.header, id: ft.result }
+            }
+            return EngineAbiPart.Native{
+                header: key.header,
+                id: table.parameters(ft.params)[param],
+            }
+        }
+        EngineAbiKey.Written => return EngineAbiPart.Written{ record: key.record, param: param }
+    }
+}
+
+enum EngineAbiType {
+    Void,
+    Bool,
+    Int {
+        value: c_table::IntType,
+    },
+    Float {
+        bits: u16,
+    },
+    Pointer {
+        to: EngineAbiPart,
+        const_: bool,
+    },
+    Record {
+        name: String,
+    },
+    Function {
+        key: EngineAbiKey,
+    },
+    Array {
+        len: u64,
+        item: EngineAbiPart,
+    },
+    Unsupported,
+}
+
+// storage: Read one node of the C table or the callback's private pointee run.
+fn (c: Engine).engine_abi_type(part: EngineAbiPart) EngineAbiType {
+    let record: checked::Type
+    let ct: CallbackCtype
+    match part {
+        EngineAbiPart.Native => {
+            let table: c_table::Table = c.engine_abi_header(part.header).table
+            let t: c_table::Ctype = table.type_at(part.id)
+            match t {
+                c_table::Ctype.Void => return EngineAbiType.Void
+                c_table::Ctype.Bool => return EngineAbiType.Bool
+                c_table::Ctype.Int => return EngineAbiType.Int{ value: t.value }
+                c_table::Ctype.Float => return EngineAbiType.Float{ bits: t.bits }
+                c_table::Ctype.Pointer => {
+                    return EngineAbiType.Pointer{
+                        to: EngineAbiPart.Native{ header: part.header, id: t.to },
+                        const_: t.const_,
+                    }
+                }
+                c_table::Ctype.Record => {
+                    return EngineAbiType.Record{ name: String.over(table.bytes(t.name)).clone() }
+                }
+                c_table::Ctype.Function => {
+                    return EngineAbiType.Function{
+                        key: EngineAbiKey.Native{ header: part.header, signature: t.signature },
+                    }
+                }
+                c_table::Ctype.Array => {
+                    return EngineAbiType.Array{
+                        len: t.len,
+                        item: EngineAbiPart.Native{ header: part.header, id: t.item },
+                    }
+                }
+                c_table::Ctype.Unsupported => return EngineAbiType.Unsupported
+            }
+        }
+        EngineAbiPart.Written => {
+            record = part.record
+            let ft: CallbackSignature = c.engine_written_abi(record)
+            let param: ?usize = part.param
+            if param == null {
+                ct = ft.result.ct
+            } else {
+                ct = ft.params[param].ct
+            }
+        }
+        EngineAbiPart.Pointee => {
+            record = part.record
+            ct = c.engine_written_abi(record).pointees[part.index]
+        }
+    }
+    match ct {
+        CallbackCtype.Void => return EngineAbiType.Void
+        CallbackCtype.Bool => return EngineAbiType.Bool
+        CallbackCtype.Int => return EngineAbiType.Int{ value: ct.value }
+        CallbackCtype.Float => return EngineAbiType.Float{ bits: ct.bits }
+        CallbackCtype.Pointer => {
+            return EngineAbiType.Pointer{
+                to: EngineAbiPart.Pointee{ record: record, index: ct.to },
+                const_: ct.const_,
+            }
+        }
+        CallbackCtype.Record => return EngineAbiType.Record{ name: ct.name.clone() }
+        CallbackCtype.Function => {
+            return EngineAbiType.Function{ key: c.engine_abi_key(checked::Type.of_named(ct.row)) }
+        }
+    }
+}
+
+// storage: The C integer rank in the equality-capable checked representation.
+fn engine_abi_rank(r: c_table::Rank) checked::ForeignRank {
+    match r {
+        c_table::Rank.Byte => return checked::ForeignRank.Byte
+        c_table::Rank.Short => return checked::ForeignRank.Short
+        c_table::Rank.Int => return checked::ForeignRank.Int
+        c_table::Rank.Long => return checked::ForeignRank.Long
+        c_table::Rank.LongLong => return checked::ForeignRank.LongLong
+    }
 }
 
 // The visitor suspends at each return or expression. Keep only arena keys while
