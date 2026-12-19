@@ -1,4 +1,5 @@
 import kova_selfhost::ast
+import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::lexer
@@ -677,26 +678,116 @@ fn (c: Engine).engine_raw_pointer(t: checked::Type) ?checked::Type {
 }
 
 // zig: c_borrow.zig:pointerValue
-pub fn (c: mut Engine)->engine_pointer_value(
-    _: String,
-    _: String,
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: checked::Type,
-    _: EngineBorrowPointer,
+fn (c: mut Engine)->engine_pointer_value(
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    to: checked::Type,
+    ptr: EngineBorrowPointer,
 ) ?EngineCheckedKey!BodyError {
-    return c->unported("zig:c_borrow.zig:pointerValue")
+    let want: ?checked::Type = ptr.to
+    if want == null || to == want {
+        return try c->engine_changed(callee, what, a, v, ptr)
+    }
+    let x: String = c.engine_source(parser::strip_parens(a, c.file.arena)).clone()
+    let expected: checked::Type = try c->engine_c_pointer(want)
+    let pointer: String = c.engine_tn(expected.optional())
+    let actual: checked::Type = c.out.expr(v).type
+    let at: u32 = c.file.arena.expr(a).start
+    if (try c->engine_ours(actual)) != null {
+        let wf: ?EngineFnTypeKey = try c->engine_function(want)
+        if wf != null {
+            let vf: ?EngineFnTypeKey = try c->engine_function(to)
+            if vf == null {
+                panic("an export function pointer must have a signature")
+            }
+            if try c->engine_one(wf, vf) {
+                return try c->engine_changed(callee, what, a, v, ptr)
+            }
+            let target: ?ForeignLayout = c.input.types.record_layout(wf.record)
+            if target == null {
+                panic("missing C function layout")
+            }
+            let spelling: String = target.spelling.clone()
+            let native: ?u32 = target.signature
+            let restricted: bool
+            if native != null {
+                let table: ForeignHeader = ForeignHeader.bound(c.input.c)
+                let signature: c_table::Signature = table.table.signature(native)
+                restricted = signature.variadic || signature.convention
+            } else {
+                restricted = false
+            }
+            let fix: String
+            if restricted {
+                fix = "pass a `${pointer}`"
+            } else {
+                let wrap: ?String = try c->engine_pointee_rank_fix(wf, c.engine_model())
+                if wrap != null {
+                    fix = "pass a `${pointer}` from C, or ${wrap}"
+                } else {
+                    fix = "pass a `${pointer}`, or declare an `export fn` as C calls it and pass that function by name"
+                }
+            }
+            let signature: String
+            if ptr.c_type == spelling {
+                signature = ""
+            } else {
+                signature = " (`${spelling}`)"
+            }
+            let given: ?ForeignLayout = c.input.types.record_layout(vf.record)
+            if given == null {
+                panic("missing export function layout")
+            }
+            let message = "`${callee}` takes `${ptr.c_type}`${signature} for ${what}, but `${x}` has the C signature `${given.spelling}`"
+            c->engine_report(at, "type-mismatch", own message, own fix)
+            return null
+        }
+    }
+    if to == checked::VOID && (try c->engine_function(want)) == null {
+        let bare: checked::Type = try c->engine_c_pointer(want)
+        let message = "`${callee}` takes `${ptr.c_type}` for ${what}, a `${pointer}`, and `${x}` is ${diag::an(c.engine_tn(actual))}, which points to something the program can't name, and is never taken for a pointer to something else"
+        let named: checked::Type
+        if actual.is_optional() {
+            named = bare.optional()
+        } else {
+            named = bare
+        }
+        let fix: String = try c->engine_void_fix(a, named, false)
+        c->engine_report(at, "type-mismatch", own message, own fix)
+        return null
+    }
+    let message = "`${callee}` takes `${ptr.c_type}` for ${what}, a `${pointer}`, and `${x}` is ${diag::an(c.engine_tn(actual))}"
+    c->engine_report(at, "type-mismatch", own message, "pass a `${pointer}`")
+    return null
 }
 
 // zig: c_borrow.zig:changed
-pub fn (c: mut Engine)->engine_changed(
-    _: String,
-    _: String,
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: EngineBorrowPointer,
+fn (c: mut Engine)->engine_changed(
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    v: checked::ExprId,
+    ptr: EngineBorrowPointer,
 ) ?EngineCheckedKey!BodyError {
-    return c->unported("zig:c_borrow.zig:changed")
+    if !ptr.read_only {
+        let x: String = c.engine_source(parser::strip_parens(a, c.file.arena))
+        let how: String
+        if ptr.c_type == "..." {
+            how = "`${callee}` takes `${x}` among its variable arguments, where nothing says C only reads what it points to"
+        } else {
+            how = "`${callee}` takes `${ptr.c_type}` for ${what}, with no `const`: C may change what `${x}` points to"
+        }
+        if !try c->engine_changes(a, v, how) {
+            return null
+        }
+    }
+    return EngineCheckedKey{
+        arg: checked::ForeignArg.Pointer{ value: v },
+        type: c.out.expr(v).type,
+        ..
+    }
 }
 
 // zig: c_borrow.zig:writeOnly
@@ -1021,15 +1112,27 @@ fn (c: mut Engine)->engine_read_value(
 }
 
 // zig: c_borrow.zig:oneChar
-pub fn (c: mut Engine)->engine_one_char(
-    _: String,
-    _: String,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: String,
-    _: bool,
+fn (c: mut Engine)->engine_one_char(
+    callee: String,
+    what: String,
+    a: ast::ExprRef,
+    t: checked::Type,
+    c_type: String,
+    borrowed: bool,
 ) ?EngineCheckedKey!BodyError {
-    return c->unported("zig:c_borrow.zig:oneChar")
+    let pass: String
+    let takes: String
+    if borrowed {
+        pass = "pass a buffer, a list or an array of `u8`s, or a part of one, with `mut`"
+        takes = "a buffer of bytes"
+    } else {
+        pass = "pass a C string (literal, string constant or `ptr::CString`), or a list, an array or a slice of `u8`s"
+        takes = "a C string or a buffer of bytes"
+    }
+    let x: String = c.engine_source(parser::strip_parens(a, c.file.arena))
+    let message = "`${callee}` takes `${c_type}` for ${what}, ${takes}, and `${x}` is ${diag::an(c.engine_tn(t))}"
+    c->engine_report(c.file.arena.expr(a).start, "type-mismatch", own message, own pass)
+    return null
 }
 
 // zig: c_borrow.zig:isCString
