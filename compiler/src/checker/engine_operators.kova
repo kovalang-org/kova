@@ -335,22 +335,108 @@ pub fn (c: mut Engine)->engine_bytes_as_string(
 
 // zig: operators.zig:takeOver
 pub fn (c: mut Engine)->engine_take_over(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: EngineFix,
-    _: bool,
+    list: ast::ExprRef,
+    at: ast::ExprRef,
+    copy: EngineFix,
+    warning: bool,
 ) ?EngineFix!BodyError {
-    return c->unported("zig:operators.zig:takeOver")
+    let i: ?u32 = try c->engine_owned_list(list)
+    if i == null {
+        return null
+    }
+    c->engine_remember_take_over(i, copy, warning)
+    let node: ast::Expr = c.file.arena.expr(at)
+    let text = "String.from(own ${c.engine_source(parser::strip_parens(list, c.file.arena))})"
+    return try c->fix_of(
+        EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own text,
+            lead: "take the list over as a `String`, with no copy, as nothing uses it after: ",
+            ..
+        },
+    )
 }
 
 // zig: operators.zig:rememberTakeOver
-pub fn (c: mut Engine)->engine_remember_take_over(_: u32, _: EngineFix, _: bool) !BodyError {
-    return c->unported("zig:operators.zig:rememberTakeOver")
+pub fn (c: mut Engine)->engine_remember_take_over(i: u32, copy: EngineFix, warning: bool) {
+    let start = u32(c.rows.viewers.len())
+    for k, v in c.rows.locals.rows {
+        if v.hidden {
+            continue
+        }
+        for j in v.holds.start..<v.holds.end() {
+            let w: EnginePath = c.rows.paths[usize(j)]
+            if w.kind == EngineWithinKind.Place && w.local == i {
+                c.rows.viewers->push([u32(k), v.engine_local_decl_uses()])
+                break
+            }
+        }
+    }
+    var l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let n: usize
+    if warning {
+        n = c.warnings.items.len()
+    } else {
+        n = c.diags.items.len()
+    }
+    let edit = checked::Run<diag::Piece>{
+        start: u32(c.rows.pieces.len()),
+        count: u32(copy.edit.len()),
+    }
+    for p in copy.edit {
+        c.rows.pieces->push(
+            diag::Piece{
+                start: p.start,
+                end: p.end,
+                text: p.text.clone(),
+                file: diagnostic_text(p.file),
+            },
+        )
+    }
+    let first = u32(c.rows.taken_over.len())
+    for j in l.taken_over.start..<l.taken_over.end() {
+        let previous: EngineTakenOver = c.rows.taken_over[usize(j)]
+        c.rows.taken_over->push(previous)
+    }
+    c.rows.taken_over->push(
+        EngineTakenOver{
+            copy_text: c.out->intern(copy.text),
+            copy_edit: edit,
+            diagnostic: n,
+            warning: warning,
+            uses: l.engine_local_decl_uses(),
+            viewers: checked::Run<[2]u32>{ start: start, count: u32(c.rows.viewers.len()) - start },
+        },
+    )
+    l.taken_over = checked::Run<EngineTakenOver>{ start: first, count: l.taken_over.count + 1 }
+    c.rows.locals->put(i, l)
 }
 
 // zig: operators.zig:ownedList
-pub fn (c: mut Engine)->engine_owned_list(_: ast::ExprRef) ?u32!BodyError {
-    return c->unported("zig:operators.zig:ownedList")
+pub fn (c: mut Engine)->engine_owned_list(arg: ast::ExprRef) ?u32!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+    match k {
+        ast::ExprKind.Name => {}
+        _ => return null
+    }
+    if c.ctx.anon {
+        return null
+    }
+    let p: EnginePath = try c->engine_path_of(arg)
+    let i: ?u32 = p.local
+    if i == null || p.fields.count > 0 {
+        return null
+    }
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    if l.caller_param() || l.binding != null || l.item != null || l.within.count > 0 {
+        return null
+    }
+    let depth: usize = c.rows.loops.rows.len()
+    if depth > 0 && usize(i) < c.rows.loops.rows[depth - 1].locals {
+        return null
+    }
+    return i
 }
 
 // zig: operators.zig:takeOverFixes

@@ -432,24 +432,115 @@ pub fn (c: mut Engine)->engine_call_ret(call: checked::Call) ?checked::Type!Body
 
 // zig: calls.zig:stringBytesCall
 pub fn (c: mut Engine)->engine_string_bytes_call(
-    _: ast::ExprRef,
-    _: String,
-    _: u32,
-    _: ast::ExprRef,
-    _: String,
-    _: checked::Type,
+    e: ast::ExprRef,
+    name: String,
+    at: u32,
+    arg: ast::ExprRef,
+    x: String,
+    ty: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:calls.zig:stringBytesCall")
+    if ty == checked::STRING || c.engine_run_items_of(ty) != checked::TYPE_U8 {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let copy: EngineFix = try c->fix_of(
+        EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "String.over(${x}).clone()",
+            lead: "copy them into a `String` that owns them: ",
+            note: "; or, where a view does, as a `let` or a `String` parameter, `String.over(${x})`",
+            ..
+        },
+    )
+    let fix: EngineFix
+    if ty == try c->engine_byte_list() {
+        fix = (try c->engine_take_over(arg, e, copy, false)) ?? own copy
+    } else {
+        fix = own copy
+    }
+    c->engine_report_fix(
+        at,
+        "string-call",
+        "`${name}(x)` makes no string: bytes are read as a `String` with `String.over(${x})`, a view of them, with no copy",
+        own fix,
+    )
+    return true
 }
 
 // zig: calls.zig:unknownTypeCall
 pub fn (c: mut Engine)->engine_unknown_type_call(
-    _: ast::ExprRef,
-    _: String,
-    _: u32,
-    _: ast::Run<ast::ExprRef>,
+    e: ast::ExprRef,
+    name: String,
+    at: u32,
+    args: ast::Run<ast::ExprRef>,
 ) !BodyError {
-    return c->unported("zig:calls.zig:unknownTypeCall")
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    if name == "String" && args.len() == 1 {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+        let x = String.over(c.out.text(c.out.text_run(a.texts)[0])).clone()
+        let ty: checked::Type = c.out.type_run(a.types)[0]
+        if try c->engine_string_bytes_call(e, name, at, arg, x, ty) {
+            return
+        }
+        c->engine_report(
+            at,
+            "string-call",
+            "`String(x)` makes no string: text is made from a value by interpolation",
+            "write `\"\${${x}}\"`",
+        )
+        return
+    }
+    let written: String = name[..<(name.index_of("<") ?? name.len())]
+    let imported: bool = c.input.scope.imported(ROOT_MODULE)
+    if try c->engine_type_habit(at, written, imported) {
+        return
+    }
+    let ty: String = ast::to_type_name(name)
+    var decl = ""
+    var lit = ""
+    var named: bool = args.len() > 0
+    for i, arg in c.file.arena.operands.get(args) {
+        let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+        match k {
+            ast::ExprKind.Name => {}
+            _ => {
+                named = false
+                break
+            }
+        }
+        if c.out.type_run(a.types)[i] == checked::ERR {
+            named = false
+            break
+        }
+    }
+    if named {
+        for i, arg in c.file.arena.operands.get(args) {
+            let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+            match k {
+                ast::ExprKind.Name => {
+                    if i != 0 {
+                        decl->append(", ")
+                        lit->append(", ")
+                    }
+                    let field: String = c.src.spelling(k.text)
+                    let x = String.over(c.out.text(c.out.text_run(a.texts)[i]))
+                    decl->append("${field}: ${c.engine_tn(c.out.type_run(a.types)[i])}")
+                    lit->append("${field}: ${x}")
+                }
+                _ => panic("named arguments checked above")
+            }
+        }
+    } else {
+        decl = "…"
+        lit = "field: value, …"
+    }
+    c->engine_report(
+        at,
+        "unknown-type",
+        "there is no type `${name}`: a capitalised name is a type's, and a struct is made with a literal, not called",
+        "declare it, as in `struct ${ty} { ${decl} }`, and write `${ty}{ ${lit} }`",
+    )
 }
 
 // zig: calls.zig:checkArgs
@@ -717,32 +808,105 @@ pub fn (c: mut Engine)->engine_iterator_in_loop(
 
 // zig: calls.zig:jsonValueArg
 pub fn (c: mut Engine)->engine_json_value_arg(
-    _: EngineSignature,
-    _: ast::Run<ast::ExprRef>,
-    _: ast::ExprRef,
+    sig: EngineSignature,
+    args: ast::Run<ast::ExprRef>,
+    arg: ast::ExprRef,
 ) bool!BodyError {
-    return c->unported("zig:calls.zig:jsonValueArg")
+    let name: String = try c->signature_raw_name(sig)
+    let arity: usize
+    if name == "http::Response.json" {
+        arity = 2
+    } else if name == "http::ClientRequest.json" {
+        arity = 3
+    } else {
+        return false
+    }
+    let row: ?Callee = c.signature_callee(sig)
+    if row == null {
+        return c->missing_callee(sig)
+    }
+    return (
+        c.engine_source_in_std(row.access.src)
+        && args.len() == arity
+        && c.file.arena.operands.get(args)[arity - 1] == arg
+    )
 }
 
 // zig: calls.zig:jsonTextFix
 pub fn (c: mut Engine)->engine_json_text_fix(
-    _: ast::ExprRef,
-    _: ast::Run<ast::ExprRef>,
-    _: ast::ExprRef,
-    _: bool,
+    e: ast::ExprRef,
+    args: ast::Run<ast::ExprRef>,
+    arg: ast::ExprRef,
+    maybe: bool,
 ) String!BodyError {
-    return c->unported("zig:calls.zig:jsonTextFix")
+    let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let head: String = (
+        c.src.text[usize(c.file.arena.expr(e).start)..<usize(c.file.arena.expr(first).start)]
+    )
+    let owner: String = head[..<(head.last_index_of("json") ?? 0)].clone()
+    var before: String = c.engine_source(first).clone()
+    for i in 1..<(args.len() - 1) {
+        before->append(", ${c.engine_source(c.file.arena.operands.get(args)[i])}")
+    }
+    let k: ast::ExprKind = c.file.arena.expr(arg).kind
+    var bare: ast::ExprRef = arg
+    match k {
+        ast::ExprKind.Give => bare = k.value
+        _ => {}
+    }
+    let text: String = try c->engine_text(bare)
+    let bytes = "${owner}bytes(${before}, \"application/json\", ${text})"
+    let note: String
+    if maybe {
+        note = ", once tested for null"
+    } else {
+        note = ""
+    }
+    let example: String = c.engine_call_example(e, arg, "item")
+    return "pass the value itself, which `json` writes, as `${example}`; JSON text made elsewhere goes as it is${note}: `${bytes}`"
 }
 
 // zig: calls.zig:readJsonArg
 pub fn (c: mut Engine)->engine_read_json_arg(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Type,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    arg: ast::ExprRef,
+    t: checked::Type,
+    want: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:calls.zig:readJsonArg")
+    if (
+        !try c.engine_body_for_text(want, t)
+        || try c->signature_raw_name(sig) != "json::deserialize"
+    ) {
+        return null
+    }
+    let field: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+    match field {
+        ast::ExprKind.Field => {
+            let req: ?String = try c.engine_request_named(field.object)
+            if req != null {
+                return c.engine_read_json_fix(c.engine_source(e), req, null)
+            }
+            let response: ?String = try c.engine_habits_net_local_of(
+                field.object,
+                "http::ClientResponse",
+            )
+            if response == null {
+                return null
+            }
+            let call: String = c.engine_source(e)
+            let paren: usize = call.index_of("(") ?? call.len()
+            let lt: ?usize = call[..<paren].index_of("<")
+            let types: String
+            if lt != null {
+                types = call[lt..<paren]
+            } else {
+                types = "<T>"
+            }
+            return "read it with `try ${response}->read_json${types}(1024 * 1024, io_request)`, in place of `json::deserialize`, through an `io` with a time limit: `std::IoError.TooLarge` past the limit, `BadResponse` for a document `${types[1..<types.len() - 1]}` can't read"
+        }
+        _ => return null
+    }
 }
 
 // zig: calls.zig:checkArgsOf
@@ -5164,8 +5328,61 @@ pub fn (c: mut Engine)->engine_borrowed_receiver(
 }
 
 // zig: calls.zig:freedBy
-pub fn (c: mut Engine)->engine_freed_by(_: ast::ExprRef, _: checked::Type) EngineFreedBy!BodyError {
-    return c->unported("zig:calls.zig:freedBy")
+pub fn (c: mut Engine)->engine_freed_by(
+    object: ast::ExprRef,
+    t: checked::Type,
+) EngineFreedBy!BodyError {
+    let x: String = c.engine_source(object).clone()
+    let p: EnginePath = try c->engine_path_of(object)
+    let i: ?u32 = p.local
+    let root: ?EngineLocal
+    if i != null {
+        root = c.rows.locals.rows[usize(i)]
+    } else {
+        root = null
+    }
+    let owned: bool = root != null && p.fields.count == 0 && !root.caller_param()
+    let assignable: bool = root == null || root.mutable
+    let k: ?u32 = t.named_index()
+    let has_new: bool = k != null && (try c->engine_find_attached(k, "new")) != null
+    let sooner: String
+    if assignable && has_new {
+        sooner = "; to free it sooner, give it a new value, as in `${x} = ${c.engine_tn(t)}.new()`"
+    } else {
+        sooner = ""
+    }
+    var value: checked::Type = t
+    if t.is_union() {
+        value = t.union_value()
+    }
+    if try c->engine_held_only(value) {
+        if owned && i != null {
+            var l: EngineLocal = c.rows.locals.rows[usize(i)]
+            l.moves += 1
+            c.rows.locals->put(i, l)
+        }
+        let example: String = c.engine_hold_of(x, "hold try … { … }`")
+        return EngineFreedBy{
+            when: "",
+            fix: "remove the call, and hold it by a block around the lines that need it: `${example}",
+            held: true,
+        }
+    }
+    let fix: String
+    if owned {
+        fix = "remove the call, and let `${x}` go out of scope${sooner}"
+    } else if root != null && root.caller_param() && p.fields.count == 0 {
+        fix = "remove the call: `${x}` is borrowed from the caller, which frees it when it goes out of scope there${sooner}"
+    } else {
+        fix = "remove the call: `${x}` is freed when what holds it goes out of scope or is given a new value${sooner}"
+    }
+    let when: String
+    if assignable {
+        when = " or is given a new value"
+    } else {
+        when = ""
+    }
+    return EngineFreedBy{ when: own when, fix: own fix, .. }
 }
 
 // The installed call projection omits the receiver's type parameters.
@@ -7671,7 +7888,7 @@ pub fn (c: mut Engine)->engine_untyped(e: ast::ExprRef, fix: String) !BodyError 
     let at: u32 = c.file.arena.expr(e).start
     let k: ?ast::Ref<ast::FromC> = parser::from_c(e, c.file.arena)
     if k != null {
-        let message: String = c.engine_untyped_c_message(k)
+        let message: String = c.engine_untyped_c(k)
         let hint = "${fix} (C's type is `${c.file.arena.from_c.get(k).c_type}`)"
         c->engine_report(at, "untyped-literal", own message, own hint)
         return
@@ -7680,13 +7897,9 @@ pub fn (c: mut Engine)->engine_untyped(e: ast::ExprRef, fix: String) !BodyError 
 }
 
 // zig: calls.zig:untypedC
-pub fn (c: Engine).engine_untyped_c_message(k: ast::Ref<ast::FromC>) String {
+pub fn (c: Engine).engine_untyped_c(k: ast::Ref<ast::FromC>) String {
     let name: String = c.file.arena.from_c.get(k).name
     return "`c::${name}` is a number from `c.h` and takes its type from where it stands; nothing here gives one"
-}
-
-pub fn (c: mut Engine)->engine_untyped_c(_: ast::Ref<ast::FromC>) String!BodyError {
-    return c->unported("zig:calls.zig:untypedC")
 }
 
 // zig: calls.zig:calledFn

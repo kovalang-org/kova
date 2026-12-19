@@ -223,3 +223,61 @@ test "a named call counts as one use even deep inside an argument" {
     let twice: ast::Stmts = c.file.arena->add_stmts(List<ast::Stmt>.from([one.clone(), own one]))
     testing::expect(c->engine_sole_use(twice, "x") == null)
 }
+
+test "a later read of a viewer restores the copying String fix and rolls back with the trial" {
+    var c: Engine = trial_engine()
+    let name = diag::Spelling.span(0, 1)
+    let x: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: name } },
+    )
+    c.rows.paths->push(EnginePath{ local: 0, .. })
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: name,
+            type: checked::TYPE_U8,
+            start: 0,
+            line: 1,
+            param: ParamMode.Own,
+            ..
+        },
+    )
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(1),
+            name: null,
+            type: checked::STRING,
+            start: 0,
+            line: 1,
+            holds: checked::Run<EnginePath>{ start: 0, count: 1 },
+            ..
+        },
+    )
+    let before: EngineSnapshot = c->snapshot()
+    let copy: EngineFix = try c->fix_of(
+        EngineEdit{ start: 0, end: 1, text: "String.over(x).clone()", .. },
+    )
+    let fix: ?EngineFix = try c->engine_take_over(x, x, copy, false)
+    if fix == null {
+        panic("an owned parameter can be moved")
+    }
+    c->engine_report_fix(0, "string-call", "bytes", own fix)
+    try c->engine_take_over_fixes()
+    testing::expect(c.diags.items[0].edit[0].text == "String.from(own x)")
+    var viewer: EngineLocal = c.rows.locals.rows[1]
+    viewer.reads += 1
+    c.rows.locals->put(1, viewer)
+    try c->engine_take_over_fixes()
+    testing::expect(c.diags.items[0].edit[0].text == "String.over(x).clone()")
+    try c->rollback(before)
+    testing::expect(
+        c.rows.taken_over.len() == 0 && c.rows.viewers.len() == 0 && c.rows.pieces.len() == 0,
+    )
+    testing::expect(c.diags.items.len() == 0 && c.rows.locals.rows[0].taken_over.count == 0)
+    var borrowed: EngineLocal = c.rows.locals.rows[0]
+    borrowed.param = ParamMode.Mut
+    c.rows.locals->put(0, borrowed)
+    testing::expect(try c->engine_owned_list(x) == null)
+    let freed: EngineFreedBy = try c->engine_freed_by(x, checked::TYPE_U8)
+    testing::expect(freed.fix.contains("borrowed from the caller"))
+}
