@@ -4275,7 +4275,7 @@ pub fn (c: mut Engine)->engine_later_use_of(
                 } else {
                     arrow = "`mut`"
                 }
-                let named: String = try c->engine_borrowed_place_named(x)
+                let named: String = c.engine_borrowed_place_named(x)
                 let name = String.over(c.out.text(c.out.local_row(l.local).name))
                 let message = "`${name}` is a place in `${String.over(c.out.text(w.text))}`, found as it is passed, and `${String.over(c.out.text(x.callee))}`, in a later argument, borrows ${named} with ${arrow} and may replace what `${name}` lies in before the call borrows it with ${receiver}"
                 let fix: String
@@ -4321,7 +4321,7 @@ pub fn (c: mut Engine)->engine_later_use_of(
                 arrow = "`mut`"
             }
             if !holds {
-                let named: String = try c->engine_borrowed_place_named(x)
+                let named: String = c.engine_borrowed_place_named(x)
                 let v = String.over(c.out.text(via ?? checked::EMPTY_TEXT))
                 let message = "`${v}` is a place in `${String.over(c.out.text(p.text))}`, found as it is passed, and `${String.over(c.out.text(x.callee))}`, in a later argument, borrows ${named} with ${arrow} and may move what `${v}` lies in before the call borrows it with ${receiver}"
                 let fix = "make the change on a line before the call: bind what `${String.over(c.out.text(x.callee))}` gives with `let`, and pass that"
@@ -4353,7 +4353,7 @@ pub fn (c: mut Engine)->engine_later_use_of(
                 description = "the items of `${String.over(c.out.text(p.text))}` are found as `${c.engine_source(parser::strip_parens(g.expr, c.file.arena))}` is passed"
                 may = "may move them, as a push does, before the call borrows them"
             }
-            let named: String = try c->engine_borrowed_place_named(x)
+            let named: String = c.engine_borrowed_place_named(x)
             let message = "${description}, and `${String.over(c.out.text(x.callee))}`, in a later argument, borrows ${named} with ${arrow} and ${may} with ${receiver}"
             let fix = "make the change on a line before the call: bind what `${String.over(c.out.text(x.callee))}` gives with `let`, and pass that"
             c->engine_report(g.at, "same-value", own message, own fix)
@@ -5319,8 +5319,13 @@ pub fn (c: mut Engine)->engine_borrow_first(i: u32) String!BodyError {
 }
 
 // zig: views.zig:BorrowedPlace.named
-pub fn (c: mut Engine)->engine_borrowed_place_named(_: EngineBorrowedPlace) String!BodyError {
-    return c->unported("zig:views.zig:BorrowedPlace.named")
+pub fn (c: Engine).engine_borrowed_place_named(x: EngineBorrowedPlace) String {
+    let written = String.over(c.out.text(x.written.text))
+    let path = String.over(c.out.text(x.path.text))
+    if written == path {
+        return "`${written}`"
+    }
+    return "`${written}`, a place in `${path}`,"
 }
 
 // zig: views.zig:logBorrow
@@ -5754,7 +5759,7 @@ pub fn (c: mut Engine)->engine_borrowable(
             } else {
                 suffix = ""
             }
-            let borrow: String = try c->engine_borrow_at(inner, "${at.place}${suffix}", how)
+            let borrow: String = c.engine_borrow_at(inner, "${at.place}${suffix}", how)
             let writable: String
             if how.let_ == null && !of_get {
                 writable = "or name it writable on line ${l.line}, `let ${name} = mut ${at.place}`, and change it through `${name}`; "
@@ -5777,17 +5782,118 @@ pub fn (c: mut Engine)->engine_borrowable(
 }
 
 // zig: views.zig:letPlace
-pub fn (c: mut Engine)->engine_let_place(_: EngineLocal) ?EngineLetPlace!BodyError {
-    return c->unported("zig:views.zig:letPlace")
+pub fn (c: mut Engine)->engine_let_place(l: EngineLocal) ?EngineLetPlace!BodyError {
+    let named: ?ast::ExprRef = l.named
+    if named != null {
+        let path: EnginePath = try c->engine_path_of(named)
+        if path.local != null {
+            let holder: EngineLocal = c.rows.locals.rows[usize(path.local)]
+            if holder.mutable && !holder.hidden {
+                return EngineLetPlace{
+                    place: c.engine_source(named),
+                    list: c.engine_local_name(holder),
+                }
+            }
+        }
+    }
+    if l.bound == null || l.bound_decl == null || l.bound_decl.value == null {
+        return null
+    }
+    let ref: ast::ExprRef = parser::strip_parens(l.bound_decl.value, c.file.arena)
+    let value: ast::ExprKind = c.file.arena.expr(ref).kind
+    let object: ast::ExprRef
+    let key: ast::ExprRef
+    match value {
+        ast::ExprKind.MethodCall => {
+            let name: String = value.name.text(c.src)
+            if value.arrow || value.args.len() != 1 || (name != "get" && name != "at") {
+                return null
+            }
+            object = value.object
+            key = c.file.arena.operands.get(value.args)[0]
+        }
+        ast::ExprKind.Index => {
+            object = value.object
+            key = value.index
+        }
+        _ => return null
+    }
+    let p: EnginePath = try c->engine_path_of(object)
+    let i: ?u32 = p.local
+    if i == null || !c.rows.locals.rows[usize(i)].mutable || c.rows.locals.rows[usize(i)].hidden {
+        return null
+    }
+    let t: ?checked::Type = c.engine_views_path_type(p)
+    if t == null {
+        return null
+    }
+    if c.engine_types_list_of(t) != null {
+        if c.engine_types_is_slice(t) {
+            return null
+        }
+        match value {
+            ast::ExprKind.MethodCall => {
+                if value.name.text(c.src) != "get" {
+                    return null
+                }
+            }
+            _ => {}
+        }
+        let list: String = c.engine_source(object)
+        return EngineLetPlace{ place: "${list}[${c.engine_source(key)}]", list: own list }
+    }
+    let s: ?u32 = t.named_index()
+    if s == null {
+        return null
+    }
+    match value {
+        ast::ExprKind.Index => return null
+        _ => {}
+    }
+    if (try c->engine_find_attached(s, "at")) == null {
+        return null
+    }
+    let list: String = c.engine_source(object)
+    return EngineLetPlace{ place: "${list}->at(${c.engine_source(key)})", list: own list }
 }
 
 // zig: views.zig:borrowAt
-pub fn (c: mut Engine)->engine_borrow_at(
-    _: ast::ExprRef,
-    _: String,
-    _: EngineHow,
-) String!BodyError {
-    return c->unported("zig:views.zig:borrowAt")
+pub fn (c: Engine).engine_borrow_at(inner: ast::ExprRef, place: String, how: EngineHow) String {
+    let text: String = c.src.text
+    let node: ast::Expr = c.file.arena.expr(inner)
+    let start = usize(node.start)
+    let end = usize(node.end)
+    let newline: ?usize = text[..<start].last_index_of("\n")
+    let first: usize
+    if newline == null {
+        first = 0
+    } else {
+        first = newline + 1
+    }
+    var last: usize = end + (text[end..].index_of("\n") ?? (text.len() - end))
+    if how.arrow {
+        var i: usize = first
+        for i < start && (text[i] == ' ' || text[i] == '\t') {
+            i += 1
+        }
+        if i == start {
+            for last > end {
+                let b: u8 = text[last - 1]
+                if b != ' ' && b != '\t' && b != '\r' {
+                    break
+                }
+                last -= 1
+            }
+            return "${place}${text[end..<last]}"
+        }
+    }
+    if how.let_ != null {
+        return "let ${String.over(c.out.text(how.let_))} = mut ${place}"
+    }
+    if how.arrow {
+        return "${place}->${String.over(c.out.text(how.short))}(…)"
+    }
+    return "mut ${place}"
 }
 
 // zig: views.zig:borrowedRef
@@ -5860,7 +5966,7 @@ pub fn (c: mut Engine)->engine_borrowed_ref(
     let as_iface: ?EngineBorrowAs = try c->engine_borrow_kind(original, want)
     for as_iface == null && t != want && keep > 0 {
         keep -= 1
-        t = try c->engine_unnarrowed(steps, local, steps.len() - usize(trailing - keep))
+        t = c.engine_unnarrowed(steps, local, steps.len() - usize(trailing - keep))
     }
     let count: usize = steps.len() - usize(trailing - keep)
     if as_iface == null && t != want {
@@ -5940,32 +6046,120 @@ pub fn (c: Engine).engine_maybe_place(e: checked::ExprId) ?u32 {
 
 // zig: views.zig:maybeWhole
 pub fn (c: mut Engine)->engine_maybe_whole(
-    _: ast::ExprRef,
-    _: u32,
-    _: bool,
-    _: EngineHow,
+    inner: ast::ExprRef,
+    i: u32,
+    held: bool,
+    how: EngineHow,
 ) !BodyError {
-    return c->unported("zig:views.zig:maybeWhole")
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let item: String = c.engine_tn(l.type.item())
+    let name: String = c.engine_local_name(l)
+    let what = "`${name}` is a `?mut ${item}`, a place that may be absent, not a place that holds a `?${item}`"
+    let start: u32 = c.file.arena.expr(inner).start
+    if how.let_ != null {
+        let prefix = "write `let ${String.over(c.out.text(how.let_))} = mut "
+        let suffix = "`, which names the `mut ${item}` it holds"
+        let fix: String = try c->engine_guard_fix(inner, [prefix, suffix])
+        c->engine_report(
+            start,
+            "maybe-place",
+            "${what}, so a writable `let` names its place only where a test shows it isn't null",
+            own fix,
+        )
+        return
+    }
+    let message = "${what}, so it can't be borrowed as the `mut ?${item}` that `${String.over(c.out.text(how.callee))}` takes for ${String.over(c.out.text(how.param))}"
+    let fix: String
+    if held {
+        fix = "here `${name}` is its present place, a `mut ${item}`: pass `mut ${name}` to a `mut ${item}` parameter"
+    } else {
+        fix = try c->engine_guard_fix(inner, ["pass `mut ", "` to a `mut ${item}` parameter"])
+    }
+    c->engine_report(start, "maybe-place", own message, own fix)
 }
 
 // zig: views.zig:unnarrowed
-pub fn (c: mut Engine)->engine_unnarrowed(
-    _: []checked::PathStep,
-    _: u32,
-    _: usize,
-) checked::Type!BodyError {
-    return c->unported("zig:views.zig:unnarrowed")
+pub fn (c: Engine).engine_unnarrowed(steps: []checked::PathStep, i: u32, n: usize) checked::Type {
+    var t: checked::Type = c.rows.locals.rows[usize(i)].type
+    for step in steps[..<n] {
+        match step {
+            checked::PathStep.Field => {
+                let s: ?u32 = t.named_index()
+                if s == null {
+                    panic("expected a record field")
+                }
+                t = c.input.types.row(s).fields[usize(step.field)].type
+            }
+            checked::PathStep.VariantField => {
+                let s: ?u32 = t.named_index()
+                if s == null {
+                    panic("expected a variant field")
+                }
+                let arm: u32 = c.out.arm(step.arm).index
+                t = c.input.types.row(s).engine_variant_record(arm)[usize(step.index)].type
+            }
+            checked::PathStep.Payload => {
+                let value: ?checked::Type = engine_narrowed(t)
+                if value == null {
+                    panic("expected a narrowed payload")
+                }
+                t = value
+            }
+            checked::PathStep.Item => {
+                let item: ?checked::Type = c.engine_alignment_indexed(t)
+                if item == null {
+                    panic("expected an indexed place")
+                }
+                t = item
+            }
+            checked::PathStep.ErrorOf => panic("writable path through an error")
+        }
+    }
+    return t
 }
 
 // zig: views.zig:borrowMismatch
 pub fn (c: mut Engine)->engine_borrow_mismatch(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Type,
-    _: EngineHow,
-    _: EngineTypeText,
+    place: ast::ExprRef,
+    narrowest: checked::Type,
+    want: checked::Type,
+    how: EngineHow,
+    given: EngineTypeText,
 ) !BodyError {
-    return c->unported("zig:views.zig:borrowMismatch")
+    let inner: ast::ExprRef = parser::strip_parens(place, c.file.arena)
+    let x: String = c.engine_source(inner)
+    let src: SourceRef = how.type_src ?? c.input.source_ref
+    let wanted: EngineTypeText = try c->engine_type_at_source(want, src, how.type_at)
+    let at: u32 = c.file.arena.expr(inner).start
+    let callee = String.over(c.out.text(how.callee)).clone()
+    let param = String.over(c.out.text(how.param)).clone()
+    if narrowest.is_optional() && narrowest.item() == want {
+        if try c->engine_not_narrowed(inner, narrowest) {
+            return
+        }
+        let message = "`${x}` is ${diag::an(c.engine_tn(narrowest))}, which may be null, so it can't be borrowed as the `${c.engine_tn(want)}` that `${callee}` takes for ${param}"
+        let fix: String = try c->engine_guard_fix(inner, ["pass `mut ", "`"])
+        c->engine_report(at, "optional-value", own message, own fix)
+        return
+    }
+    if want.is_optional() && want.item() == narrowest {
+        let p: EnginePath = try c->engine_path_of(inner)
+        let fix: String
+        if p.fields.count == 0 {
+            fix = "declare `${x}` as the optional: `var ${x}: ${c.engine_tn(want)} = …`"
+        } else {
+            fix = "make the field `${x}` ${diag::an(c.engine_tn(want))}, or pass a `var` of that type"
+        }
+        let message = "`${callee}` takes ${wanted.with_article()} for ${param}, and `${x}` is ${given.with_article()}: a place borrowed with `mut` isn't wrapped, as the callee may store null in it"
+        c->engine_report(at, "type-mismatch", own message, own fix)
+        return
+    }
+    let fix: String = (
+        try c->engine_implement_fix(narrowest, want)
+        ?? "pass ${diag::an(c.engine_tn(want))}: a place borrowed with `mut` is never converted, as the callee writes it"
+    )
+    let message = "`${callee}` takes ${wanted.with_article()} for ${param}, but `${x}` is ${given.with_article()}"
+    c->engine_report(at, "type-mismatch", own message, own fix)
 }
 
 // zig: views.zig:borrowedChange

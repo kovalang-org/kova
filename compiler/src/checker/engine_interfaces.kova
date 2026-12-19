@@ -47,7 +47,7 @@ pub fn (c: mut Engine)->engine_std_unmet_fix(t: checked::Type, tag: u8) ?EngineS
             why = ": ${lack}"
         }
     } else if tag == THREAD_TAG {
-        let bound: ?ThreadBound = try c->engine_types_thread_bound(t)
+        let bound: ?ThreadBound = try c->thread_bound(t)
         if bound == null {
             panic("thread fix without a thread bound")
         }
@@ -62,11 +62,11 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
     match tag {
         FORMAT_TAG => return null
         THREAD_TAG => {
-            let bound: ?ThreadBound = try c->engine_types_thread_bound(t)
+            let bound: ?ThreadBound = try c->thread_bound(t)
             if bound == null {
                 return null
             }
-            return c->unported("zig:interfaces.zig:threadFix")
+            return c.input.types.transport_fix(bound, c.src, c.input.units, c.input.packages)
         }
         EQ_TAG => blocker = try c->engine_unequal(t)
         ORD_TAG => {
@@ -83,13 +83,13 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
         return null
     }
     let p: ?u32 = blocker.named_index()
-    let iface: String = STD_TAG_NAMES[usize(tag)]
+    let iface: String = engine_std_iface_name(tag)
     if p != null && c.input.types.row(p).param {
         let param: TypeRow = c.input.types.row(p)
         let name: String = param.name.clone()
         let numeric: u8 = param.numeric
         if tag == HASH_TAG && numeric != 0 {
-            return c->unported("zig:numeric.zig:hashFix")
+            return engine_hash_fix(numeric, name)
         }
         if tag != CLONE_TAG {
             return "constrain `${name}` by it, as in `${name}: ${iface}` where `${name}` is declared"
@@ -98,12 +98,7 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
         if lack == null {
             panic("clone fix without a blocker")
         }
-        let target: Target = lack.bound
-        let bound_name: String
-        match target {
-            Target.Std => bound_name = STD_TAG_NAMES[usize(target.tag)].clone()
-            Target.Iface => bound_name = c.spelled_in(c.input.types.row(target.index))
-        }
+        let bound_name: String = c.engine_target_name(lack.bound)
         return "write `${name}: ${bound_name}` where `${name}` is declared"
     }
     match tag {
@@ -129,12 +124,47 @@ fn (c: mut Engine)->engine_std_unmet_fix_only(t: checked::Type, tag: u8) ?String
     }
 }
 
+// zig: interfaces.zig:targetName
+fn (c: Engine).engine_target_name(target: Target) String {
+    match target {
+        Target.Std => return engine_std_iface_name(target.tag)
+        Target.Iface => return c.spelled_in(c.input.types.row(target.index))
+    }
+}
+
 // zig: interfaces.zig:threadWhy
 fn (c: mut Engine)->engine_interfaces_thread_why(
-    _: checked::Type,
-    _: ThreadBound,
+    t: checked::Type,
+    bound: ThreadBound,
 ) String!BodyError {
-    return c->unported("zig:interfaces.zig:threadWhy")
+    match bound {
+        ThreadBound.Param => {
+            return "`${c.type_name_in(bound.type)}` could be a type tied to its thread"
+        }
+        ThreadBound.Pointer => {
+            return "${diag::an(c.type_name_in(bound.type))} is a raw pointer, to memory a C library may tie to its thread"
+        }
+        ThreadBound.Iface => {
+            return "`${c.type_name_in(bound.type)}` is an interface, which a value tied to its thread may implement"
+        }
+        ThreadBound.Handle => {
+            let holder: String = c.type_name_in(bound.holder)
+            let holds: String
+            if bound.written != null {
+                holds = "`${holder}` holds `${bound.field}: ${bound.written}`, a type of `c.h`, which may hold a pointer on another target"
+            } else {
+                holds = "`${holder}` holds `${bound.field}: ${c.type_name_in(bound.field_type)}`"
+            }
+            if t.base() == bound.holder.base() {
+                return holds
+            }
+            let via: ?Field = try c->thread_via(t)
+            if via == null || via.type.base() == bound.holder.base() {
+                return holds
+            }
+            return "`${c.type_name_in(t.base())}.${via.name}` is ${diag::an(c.type_name_in(via.type))}, and ${holds}"
+        }
+    }
 }
 
 // zig: interfaces.zig:lackText
