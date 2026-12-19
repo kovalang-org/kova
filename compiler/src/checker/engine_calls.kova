@@ -1,3 +1,6 @@
+import std::mem
+import c
+import std::math
 import kova_selfhost::host
 import std::ascii
 import kova_selfhost::ast
@@ -2216,7 +2219,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
         pending.failed = failed
         let next = checked::Id<EngineArguments>.of(u32(c.rows.arguments.rows.len()))
         c.rows.arguments.rows->push(pending)
-        try c->engine_set_prepared_args(e, EnginePreparedArgs.Pending{ id: next })
+        c->engine_set_prepared_args(e, EnginePreparedArgs.Pending{ id: next })
         return null
     }
     for ll in inlines {
@@ -2783,7 +2786,7 @@ pub fn (c: mut Engine)->engine_borrowed_arg(
 ) checked::ExprId!BodyError {
     if c.ctx.spawn_call != call {
         let g: ?ast::ExprRef = own_mark(c.file.arena, arg)
-        if g != null && !try c->engine_is_default(parser::strip_parens(arg, c.file.arena)) {
+        if g != null && !c.engine_is_default(parser::strip_parens(arg, c.file.arena)) {
             let node: ast::Expr = c.file.arena.expr(g)
             let kind: ast::ExprKind = node.kind
             match kind {
@@ -5394,24 +5397,32 @@ pub fn (c: mut Engine)->engine_module_call(e: ast::ExprRef, m: u32) ?checked::Ca
             }
             // For literals alone, diagnose the bounds before the missing type.
             if clamp {
-                let x: ?EngineKnown = try c->engine_literal_known(
+                let x: ?EngineKnown = c.engine_literal_known(
                     c.file.arena.operands.get(call.args)[0],
                 )
                 if x != null {
-                    let lo: ?EngineKnown = try c->engine_literal_known(
+                    let lo: ?EngineKnown = c.engine_literal_known(
                         c.file.arena.operands.get(call.args)[1],
                     )
                     if lo != null {
-                        let hi: ?EngineKnown = try c->engine_literal_known(
+                        let hi: ?EngineKnown = c.engine_literal_known(
                             c.file.arena.operands.get(call.args)[2],
                         )
-                        if (
-                            hi != null
-                            && x.is_int() == lo.is_int()
-                            && lo.is_int() == hi.is_int()
-                            && !try c->engine_clamp_bounds(e, x, lo, hi)
-                        ) {
-                            return null
+                        if hi != null {
+                            var ints = [3]bool.filled(false)
+                            for j, value in [x, lo, hi] {
+                                match value {
+                                    EngineKnown.Int => ints[j] = true
+                                    EngineKnown.Float => {}
+                                }
+                            }
+                            if (
+                                ints[0] == ints[1]
+                                && ints[1] == ints[2]
+                                && !try c->engine_clamp_bounds(e, x, lo, hi)
+                            ) {
+                                return null
+                            }
                         }
                     }
                 }
@@ -5430,13 +5441,11 @@ pub fn (c: mut Engine)->engine_module_call(e: ast::ExprRef, m: u32) ?checked::Ca
                 return null
             }
             if clamp {
-                let lo: ?EngineKnown = try c->engine_known_value(c.out.item_run(result.args)[1])
+                let lo: ?EngineKnown = c.engine_known_value(c.out.item_run(result.args)[1])
                 if lo != null {
-                    let hi: ?EngineKnown = try c->engine_known_value(c.out.item_run(result.args)[2])
+                    let hi: ?EngineKnown = c.engine_known_value(c.out.item_run(result.args)[2])
                     if hi != null {
-                        let x: ?EngineKnown = try c->engine_known_value(
-                            c.out.item_run(result.args)[0],
-                        )
+                        let x: ?EngineKnown = c.engine_known_value(c.out.item_run(result.args)[0])
                         if !try c->engine_clamp_bounds(e, x, lo, hi) {
                             return null
                         }
@@ -5449,31 +5458,290 @@ pub fn (c: mut Engine)->engine_module_call(e: ast::ExprRef, m: u32) ?checked::Ca
     }
 }
 
-fn (value: EngineKnown).is_int() bool {
-    match value {
-        EngineKnown.Int => return true
-        EngineKnown.Float => return false
+enum EngineKnownInput {
+    Literal {
+        e: ast::ExprRef,
+    },
+    Checked {
+        v: checked::ExprId,
+    },
+}
+
+struct EngineKnownRequest {
+    input: ?EngineKnownInput,
+}
+
+struct EngineKnownAnswer {
+    value: ?EngineKnown = null,
+}
+
+export fn engine_known_continue(
+    request: mut EngineKnownRequest,
+    c: Engine,
+    answer: mut EngineKnownAnswer,
+) {
+    let input: ?EngineKnownInput = mem::replace(mut request.input, null)
+    if input == null {
+        panic("missing known argument")
+    }
+    match input {
+        EngineKnownInput.Literal => answer.value = c.engine_literal_known(input.e)
+        EngineKnownInput.Checked => answer.value = c.engine_known_value(input.v)
     }
 }
 
+#c(blocks)
 // zig: calls.zig:literalKnown
-pub fn (c: mut Engine)->engine_literal_known(_: ast::ExprRef) ?EngineKnown!BodyError {
-    return c->unported("zig:calls.zig:literalKnown")
+fn (c: Engine).engine_literal_known(e: ast::ExprRef) ?EngineKnown {
+    if host::stack_low() {
+        var input = EngineKnownRequest{ input: EngineKnownInput.Literal{ e: e } }
+        var answer = EngineKnownAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_known_continue, mut input, c, mut answer)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return answer.value
+    }
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(inner).kind
+    match k {
+        ast::ExprKind.Float => {
+            let x: ?f64 = f64.parse(c.src.spelling(k.digits))
+            if x == null {
+                return null
+            }
+            if k.negative {
+                return EngineKnown.Float{ value: -x }
+            }
+            return EngineKnown.Float{ value: x }
+        }
+        ast::ExprKind.Unary => {
+            if k.op != ast::UnaryOp.Neg {
+                return null
+            }
+            let x: ?EngineKnown = c.engine_literal_known(k.operand)
+            if x == null {
+                return null
+            }
+            match x {
+                EngineKnown.Int => {
+                    let low: u64 = ~x.value.low +% 1
+                    let high: u64 = ~x.value.high +% u64(low == 0)
+                    return EngineKnown.Int{ value: checked::Int128{ low: low, high: high } }
+                }
+                EngineKnown.Float => return EngineKnown.Float{ value: -x.value }
+            }
+        }
+        ast::ExprKind.Int => {
+            if k.negative && k.magnitude != 0 {
+                return EngineKnown.Int{
+                    value: checked::Int128{ low: ~k.magnitude +% 1, high: u64.MAX },
+                }
+            }
+            return EngineKnown.Int{ value: checked::Int128.of_u64(k.magnitude) }
+        }
+        _ => return null
+    }
 }
 
+#c(blocks)
 // zig: calls.zig:knownValue
-pub fn (c: mut Engine)->engine_known_value(_: checked::ExprId) ?EngineKnown!BodyError {
-    return c->unported("zig:calls.zig:knownValue")
+fn (c: Engine).engine_known_value(v: checked::ExprId) ?EngineKnown {
+    if host::stack_low() {
+        var input = EngineKnownRequest{ input: EngineKnownInput.Checked{ v: v } }
+        var answer = EngineKnownAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_known_continue, mut input, c, mut answer)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return answer.value
+    }
+    let k: checked::ExprKind = c.out.expr(v).kind
+    match k {
+        checked::ExprKind.Int => return EngineKnown.Int{ value: k.value }
+        checked::ExprKind.Float => return EngineKnown.Float{ value: f64.from_bits(k.bits) }
+        checked::ExprKind.Neg => {
+            let x: ?EngineKnown = c.engine_known_value(k.operand)
+            if x == null {
+                return null
+            }
+            match x {
+                EngineKnown.Int => {
+                    let low: u64 = ~x.value.low +% 1
+                    let high: u64 = ~x.value.high +% u64(low == 0)
+                    return EngineKnown.Int{ value: checked::Int128{ low: low, high: high } }
+                }
+                EngineKnown.Float => return EngineKnown.Float{ value: -x.value }
+            }
+        }
+        _ => return null
+    }
 }
 
 // zig: calls.zig:clampBounds
-pub fn (c: mut Engine)->engine_clamp_bounds(
-    _: ast::ExprRef,
-    _: ?EngineKnown,
-    _: EngineKnown,
-    _: EngineKnown,
+fn (c: mut Engine)->engine_clamp_bounds(
+    e: ast::ExprRef,
+    x_known: ?EngineKnown,
+    lo: EngineKnown,
+    hi: EngineKnown,
 ) bool!BodyError {
-    return c->unported("zig:calls.zig:clampBounds")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let call: ast::ExprKind = node.kind
+    let args: []ast::ExprRef
+    let name: ast::Name
+    match call {
+        ast::ExprKind.PathCall => {
+            args = c.file.arena.operands.get(call.args)
+            name = call.name
+        }
+        _ => panic("expected a path call")
+    }
+    let lo_text: String = c.engine_source(args[1])
+    let hi_text: String = c.engine_source(args[2])
+    let callee: String = (
+        c.src.text[usize(node.start)..<(usize(name.start) + name.text(c.src).len())]
+    )
+    // Flip the sign bit to compare signed high words as unsigned.
+    let sign: u64 = 1 << 63
+    let reversed: bool
+    match lo {
+        EngineKnown.Int => {
+            match hi {
+                EngineKnown.Int => {
+                    reversed = (
+                        (lo.value.high ^ sign) > (hi.value.high ^ sign)
+                        || (lo.value.high == hi.value.high && lo.value.low > hi.value.low)
+                    )
+                }
+                _ => panic("expected integer bounds")
+            }
+        }
+        EngineKnown.Float => {
+            match hi {
+                EngineKnown.Float => {
+                    let nan_lo: bool = math::is_nan(lo.value)
+                    let nan_hi: bool = math::is_nan(hi.value)
+                    if nan_lo || nan_hi {
+                        let which: String
+                        if nan_lo && nan_hi {
+                            which = "both are"
+                        } else if nan_lo {
+                            which = "`lo`, `${lo_text}`, is"
+                        } else {
+                            which = "`hi`, `${hi_text}`, is"
+                        }
+                        let message = "`${callee}` holds a value between two bounds, and ${which} a NaN, which nothing is ordered with: the call would panic every time it runs"
+                        if nan_lo && nan_hi {
+                            c->engine_report(
+                                node.start,
+                                "clamp-bounds",
+                                own message,
+                                "for no bound on a side, write `-f64.INF` for `lo` or `f64.INF` for `hi`",
+                            )
+                        } else {
+                            let arg: ast::Expr
+                            let text: String
+                            if nan_lo {
+                                arg = c.file.arena.expr(args[1])
+                                text = "-f64.INF"
+                            } else {
+                                arg = c.file.arena.expr(args[2])
+                                text = "f64.INF"
+                            }
+                            let edit = EngineEdit{
+                                start: arg.start,
+                                end: arg.end,
+                                text: own text,
+                                lead: "for no bound on that side, write ",
+                                ..
+                            }
+                            try c->engine_report_edit(
+                                arg.start,
+                                "clamp-bounds",
+                                own message,
+                                own edit,
+                            )
+                        }
+                        return false
+                    }
+                    reversed = lo.value > hi.value
+                }
+                _ => panic("expected float bounds")
+            }
+        }
+    }
+    if !reversed {
+        return true
+    }
+    let message = "`${callee}` holds `x` between `lo` and `hi`, and `hi`, `${hi_text}`, comes before `lo`, `${lo_text}`: the call would panic every time it runs"
+    if x_known != null {
+        let below: bool
+        let above: bool
+        match x_known {
+            EngineKnown.Int => {
+                match hi {
+                    EngineKnown.Int => {
+                        below = (
+                            (x_known.value.high ^ sign) < (hi.value.high ^ sign)
+                            || (
+                                x_known.value.high == hi.value.high
+                                && x_known.value.low < hi.value.low
+                            )
+                        )
+                    }
+                    _ => panic("expected integer bound")
+                }
+                match lo {
+                    EngineKnown.Int => {
+                        above = (
+                            (lo.value.high ^ sign) < (x_known.value.high ^ sign)
+                            || (
+                                lo.value.high == x_known.value.high
+                                && lo.value.low < x_known.value.low
+                            )
+                        )
+                    }
+                    _ => panic("expected integer bound")
+                }
+            }
+            EngineKnown.Float => {
+                match hi {
+                    EngineKnown.Float => below = x_known.value < hi.value
+                    _ => panic("expected float bound")
+                }
+                match lo {
+                    EngineKnown.Float => above = lo.value < x_known.value
+                    _ => panic("expected float bound")
+                }
+            }
+        }
+        let text: String
+        if below {
+            text = hi_text.clone()
+        } else if above {
+            text = lo_text.clone()
+        } else {
+            text = c.engine_source(args[0]).clone()
+        }
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: own text,
+            lead: "swap the bounds, and with every value known, write the call's value: ",
+            ..
+        }
+        try c->engine_report_edit(node.start, "clamp-bounds", own message, own edit)
+        return false
+    }
+    let edit = EngineEdit{
+        start: node.start,
+        end: node.end,
+        text: "${callee}(${c.engine_source(args[0])}, ${hi_text}, ${lo_text})",
+        lead: "swap the bounds: ",
+        ..
+    }
+    try c->engine_report_edit(node.start, "clamp-bounds", own message, own edit)
+    return false
 }
 
 // zig: calls.zig:moduleFunctions
@@ -6978,11 +7246,17 @@ pub fn (c: Engine).engine_prepared(e: ast::ExprRef) ?checked::Id<EnginePrepared>
 }
 
 // zig: calls.zig:setPreparedArgs
-pub fn (c: mut Engine)->engine_set_prepared_args(
-    _: ast::ExprRef,
-    _: EnginePreparedArgs,
-) !BodyError {
-    return c->unported("zig:calls.zig:setPreparedArgs")
+fn (c: mut Engine)->engine_set_prepared_args(e: ast::ExprRef, args: EnginePreparedArgs) {
+    for i in 0..<c.rows.prepared.rows.len() {
+        let p: EnginePrepared = c.rows.prepared.rows[i]
+        if p.expr == e {
+            var updated: EnginePrepared = p
+            updated.args = args
+            c.rows.prepared->put(u32(i), updated)
+            return
+        }
+    }
+    panic("expected a prepared call")
 }
 
 // zig: calls.zig:literalArgs
@@ -7054,23 +7328,100 @@ fn (c: mut Engine)->engine_literal_like_inner(e: ast::ExprRef) bool!BodyError {
 }
 
 // zig: calls.zig:typedCallFix
-pub fn (c: mut Engine)->engine_typed_call_fix(
-    _: ast::ExprRef,
-    _: ast::Run<ast::ExprRef>,
-    _: EngineSignature,
-    _: checked::Type,
+fn (c: mut Engine)->engine_typed_call_fix(
+    e: ast::ExprRef,
+    args: ast::Run<ast::ExprRef>,
+    sig: EngineSignature,
+    result: checked::Type,
 ) String!BodyError {
-    return c->unported("zig:calls.zig:typedCallFix")
+    let set: u8 = try c->engine_set_of(result)
+    let callee: ?Callee = c.signature_callee(sig)
+    if callee == null {
+        return c->missing_callee(sig)
+    }
+    let first: usize = callee.types.params.len() - args.len()
+    let node: ast::Expr = c.file.arena.expr(e)
+    for j, arg in c.file.arena.operands.get(args) {
+        if callee.types.params[first + j].type.base() != result {
+            continue
+        }
+        let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+        let a: ast::Expr = c.file.arena.expr(inner)
+        let kind: ast::ExprKind = a.kind
+        match kind {
+            ast::ExprKind.Int, ast::ExprKind.Float => {}
+            _ => continue
+        }
+        let example: ?checked::Type = checked::Type.from_name(try c.engine_example_type(inner))
+        if example == null {
+            continue
+        }
+        for t in [example, checked::TYPE_I64, checked::TYPE_U64, checked::TYPE_F64] {
+            if set != 0 && !c.engine_admits(set, t) {
+                continue
+            }
+            match kind {
+                ast::ExprKind.Float => {
+                    if !t.is_float() {
+                        continue
+                    }
+                }
+                ast::ExprKind.Int => {
+                    if t.is_int() {
+                        let v = checked::IntBound{
+                            negative: kind.negative && kind.magnitude != 0,
+                            magnitude: kind.magnitude,
+                        }
+                        if v < t.min() || v > t.max() {
+                            continue
+                        }
+                    }
+                }
+                _ => panic("expected a numeric literal")
+            }
+            let written: ast::Expr = c.file.arena.expr(arg)
+            let all: String = c.src.text
+            return "give one of its literals a type, as in `${all[usize(node.start)..<usize(written.start)]}${c.engine_tn(t)}(${all[usize(a.start)..<usize(a.end)]})${all[usize(written.end)..<usize(node.end)]}`"
+        }
+    }
+    let ty: String = c.engine_tn(result)
+    return "give an argument a concrete type that fixes `${ty}` in `${try c->engine_text(e)}`"
 }
 
 // zig: calls.zig:ownCall
-pub fn (c: mut Engine)->engine_own_call(_: ast::ExprRef, _: ast::ExprRef, _: String) !BodyError {
-    return c->unported("zig:calls.zig:ownCall")
+fn (c: mut Engine)->engine_own_call(
+    g: ast::ExprRef,
+    object: ast::ExprRef,
+    name: String,
+) !BodyError {
+    c.ctx.own_call_reported = true
+    try c->engine_judge(g)
+    let x: String = c.engine_source(object)
+    let node: ast::Expr = c.file.arena.expr(g)
+    let kind: ast::ExprKind = node.kind
+    let start: u32
+    match kind {
+        ast::ExprKind.Give => start = c.file.arena.expr(kind.value).start
+        _ => panic("expected own before a call")
+    }
+    let receiver: ast::Expr = c.file.arena.expr(object)
+    let written = "${c.src.text[usize(start)..<usize(receiver.start)]}(own ${x})${c.src.text[usize(receiver.end)..<usize(node.end)]}"
+    let message = "`own` before a call reads as taking its result; `${name}` takes `${x}`, the value it is called on, with `own`, so the word stands before that value, in parentheses"
+    try c->engine_report_edit(
+        node.start,
+        "own-call",
+        own message,
+        EngineEdit{ start: node.start, end: node.end, text: own written, .. },
+    )
 }
 
 // zig: calls.zig:isDefault
-pub fn (c: mut Engine)->engine_is_default(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:calls.zig:isDefault")
+fn (c: Engine).engine_is_default(e: ast::ExprRef) bool {
+    let kind: ast::ExprKind = c.file.arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Binary => return kind.op == ast::BinOp.Default
+        _ => return false
+    }
 }
 
 pub fn (c: mut Engine)->engine_scan_literal_scoped(e: ast::ExprRef) bool!BodyError {
@@ -7152,6 +7503,6 @@ pub fn (c: mut Engine)->engine_scan_literal_scoped(e: ast::ExprRef) bool!BodyErr
     if c.rows.prepared.rows[usize(key.index)].args != null {
         return true
     }
-    try c->engine_set_prepared_args(e, EnginePreparedArgs.Done{ call: done })
+    c->engine_set_prepared_args(e, EnginePreparedArgs.Done{ call: done })
     return false
 }
