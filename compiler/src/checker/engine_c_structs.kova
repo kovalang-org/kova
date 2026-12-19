@@ -378,17 +378,130 @@ pub fn (c: mut Engine)->engine_type_call(e: ast::ExprRef) ?EngineMethod!BodyErro
 
 // zig: c_structs.zig:field
 pub fn (c: mut Engine)->engine_field(
-    _: u32,
-    _: ObjectRef,
-    _: ast::ExprRef,
-    _: ast::Name,
-    _: bool,
+    s: u32,
+    record: ObjectRef,
+    object: ast::ExprRef,
+    name: ast::Name,
+    write: bool,
 ) ?u32!BodyError {
-    return c->unported("zig:c_structs.zig:field")
+    let x: String = c.engine_source(object)
+    let word: String = name.text(c.src).clone()
+    let r: ?ForeignLayout = c.input.types.record_layout(checked::Type.of_named(record.id))
+    if r == null {
+        return c->unported("zig:c_structs.zig:recordType")
+    }
+    let spelling: String = r.spelling.clone()
+    let h: ?ForeignHeader = c.input.c
+    if h != null && h.number == r.header {
+        let slot: ?u32 = h.macros.get(word)
+        if slot != null {
+            let mac: c_table::Macro = h.table.macros()[usize(slot)].value
+            if !mac.function_like {
+                if mac.path.len() > 0 {
+                    return try c->engine_macro_field(s, object, name, slot)
+                }
+                let text: String = engine_one_space(h.text(mac.at.text))
+                let fix: String = c.engine_accessor_fix(spelling, object, word, "T", write)
+                c->engine_report(
+                    name.start,
+                    "c-macro",
+                    "`${word}` is a macro of `c.h`, `${text}`, and after `.` a macro is a field's name only where its text is names joined by `.`",
+                    own fix,
+                )
+                return null
+            }
+        }
+    }
+    let info: TypeRow = try c->engine_table_type_at(s)
+    let count: usize = info.fields.len()
+    // The declaration collector stores direct fields inline. Anonymous and
+    // promoted fields carry a C place descriptor.
+    let field: ?u32 = c.engine_types_field(s, word)
+    if field != null {
+        let ref: ?ObjectRef = info.fields[usize(field)].c
+        if ref == null || !(try c->record_field_place(ref)).anonymous {
+            return field
+        }
+    }
+    let m: ?EngineHeldMember = try c->engine_held_member(s, word)
+    if m != null {
+        if m.no_form {
+            let what: String
+            let ct: String
+            if m.bits != null {
+                what = "a bit-field, `${m.c_type} ${m.name} : ${m.bits}`,"
+                ct = m.c_type.clone()
+            } else if m.why.contains("volatile") {
+                what = "a `volatile` field, `volatile ${m.c_type} ${m.name}`,"
+                ct = m.c_type.clone()
+            } else {
+                what = "a `${m.c_type}`,"
+                if m.c_type.starts_with("long double") {
+                    ct = "double"
+                } else {
+                    ct = "T"
+                }
+            }
+            let named: String = c.engine_named_type_info(c.input.types.row(s))
+            let fix: String = c.engine_accessor_fix(spelling, object, word, ct, write)
+            c->engine_report(
+                name.start,
+                "c-field",
+                "`${x}.${word}` is ${what} which has no form here: the rest of `${named}` is reached, and this field is read and assigned in C",
+                own fix,
+            )
+            return null
+        }
+        c->engine_report(
+            name.start,
+            "not-built",
+            "`${x}.${word}` is ${m.why} not built yet",
+            "until it is, read and assign it in C: a function of the package's C sources, declared in `c.h`, that takes the struct",
+        )
+        return null
+    }
+    var near: Nearest = Nearest{ name: word.clone(), .. }
+    var list = ""
+    var shown: usize = 0
+    for i in 0..<count {
+        let ref: ?ObjectRef = c.input.types.row(s).fields[i].c
+        if ref == null || !(try c->record_field_place(ref)).anonymous {
+            let n: String = c.input.types.row(s).fields[i].name
+            near->add(n, "${x}.${n}")
+            shown += 1
+        }
+    }
+    var k: usize = 0
+    for i in 0..<count {
+        let ref: ?ObjectRef = c.input.types.row(s).fields[i].c
+        if ref == null || !(try c->record_field_place(ref)).anonymous {
+            if k != 0 {
+                if k + 1 == shown {
+                    list->append(" and ")
+                } else {
+                    list->append(", ")
+                }
+            }
+            list->append("`${c.input.types.row(s).fields[i].name}`")
+            k += 1
+        }
+    }
+    let named: String = c.engine_named_type_info(c.input.types.row(s))
+    let fix: String = near.fix() ?? "the fields of `${named}` are ${list}"
+    c->engine_report(name.start, "unknown-field", "`${named}` has no field `${word}`", own fix)
+    return null
+}
+
+struct EngineHeldMember {
+    name: String,
+    why: String,
+    bits: ?u32,
+    c_type: String,
+    no_form: bool,
 }
 
 // zig: c_structs.zig:heldMember
-pub fn (c: mut Engine)->engine_held_member(_: u32, _: String) ?checked::Member!BodyError {
+pub fn (c: mut Engine)->engine_held_member(_: u32, _: String) ?EngineHeldMember!BodyError {
     return c->unported("zig:c_structs.zig:heldMember")
 }
 
@@ -432,8 +545,7 @@ pub fn (c: mut Engine)->engine_macro_field(
     _: u32,
     _: ast::ExprRef,
     _: ast::Name,
-    _: checked::HeaderUse,
-    _: c_table::Macro,
+    _: u32,
 ) ?u32!BodyError {
     return c->unported("zig:c_structs.zig:macroField")
 }
