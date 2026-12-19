@@ -423,43 +423,213 @@ pub fn (c: Engine).engine_const_visible(k: u32) bool!BodyError {
 }
 
 // zig: exprs.zig:constant
-pub fn (c: mut Engine)->engine_constant(_: ast::Const, _: checked::Type) checked::ExprId!BodyError {
-    return c->unported("zig:exprs.zig:constant")
+fn (c: mut Engine)->engine_constant(d: ast::Const, t: checked::Type) checked::ExprId!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.Constant{ decl: d, t: t })
+        if answer.expr == null {
+            panic("missing constant result")
+        }
+        return answer.expr
+    }
+    c.ctx.in_constant = true
+    let result: checked::ExprId!BodyError = c->engine_constant_inner(d, t)
+    c.ctx.in_constant = false
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_constant_inner(
+    d: ast::Const,
+    t: checked::Type,
+) checked::ExprId!BodyError {
+    if d.missing_type {
+        try c->engine_missing_type(d)
+        return c->engine_err_expr()
+    }
+    if t == checked::ERR {
+        return c->engine_err_expr()
+    }
+    let x: ast::ExprRef = parser::strip_parens(d.value, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(x).kind
+    let name: String = d.name.text(c.src).clone()
+    let at: u32 = c.file.arena.expr(d.value).start
+    let written: ?ast::Name = d.type_name
+    let passes: bool
+    match kind {
+        ast::ExprKind.Call => {
+            if engine_is_array_type(kind.callee.text(c.src)) && kind.args.count == 1 {
+                let arg: ast::ExprRef = c.file.arena.operands.get(kind.args)[0]
+                let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+                match c.file.arena.expr(inner).kind {
+                    ast::ExprKind.ArrayLit => {
+                        let ty: String = (written ?? kind.callee).text(c.src).clone()
+                        let text: String = try c->engine_text(d.value)
+                        let literal: String = try c->engine_text(arg)
+                        c->engine_report(
+                            at,
+                            "constant-value",
+                            "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${text}` converts an array: a constant's type is the one written on its name",
+                            "write the literal alone: `const ${name}: ${ty} = ${literal}`",
+                        )
+                        return c->engine_err_expr()
+                    }
+                    _ => {}
+                }
+            }
+            passes = false
+        }
+        ast::ExprKind.Name => passes = true
+        ast::ExprKind.PathCall => passes = kind.value
+        ast::ExprKind.ArrayLit => passes = kind.items.count == 0
+        _ => passes = c.engine_is_new(x) || c.engine_empty_from(x) != null
+    }
+    if try c->engine_is_container(t) && !passes {
+        let ty: String
+        if written != null {
+            ty = written.text(c.src).clone()
+        } else {
+            ty = c.engine_tn(t)
+        }
+        let text: String = try c->engine_text(d.value)
+        c->engine_report(
+            at,
+            "constant-value",
+            "a constant `List`, `Map` or `Set` is an empty one, `${ty}.new()`, which allocates nothing, and `${text}` is not",
+            c.engine_const_function_fix(d, ty),
+        )
+        return c->engine_err_expr()
+    }
+    if !(try c->engine_const_form(d.value, t, false)) {
+        return c->engine_err_expr()
+    }
+    let before: usize = c.diags.items.len()
+    let v: checked::ExprId = try c->engine_expr(d.value, t)
+    let actual: checked::Type = c.out.expr(v).type
+    if actual == checked::ERR || c.engine_erred_since(before) {
+        return c->engine_err_expr()
+    }
+    if actual != t {
+        let fix: String
+        if try c->engine_converts(actual, t) {
+            let verb: String = try c->engine_convert_verb(d.value, "the value")
+            let conversion_text: String = try c->engine_converted(t, d.value)
+            fix = "${verb}, as in `const ${name}: ${c.engine_tn(t)} = ${conversion_text}`, or declare `${name}: ${c.engine_tn(actual)}`"
+        } else {
+            fix = "declare `${name}: ${c.engine_tn(actual)}`"
+        }
+        let start: ?u32
+        if written != null {
+            start = written.start
+        } else {
+            start = null
+        }
+        let src: SourceRef = c.input.source_ref
+        let ty: EngineTypeText = try c->engine_type_at_source(t, src, start)
+        let value: EngineTypeText = try c->engine_value_type(v)
+        c->engine_report(
+            at,
+            "type-mismatch",
+            "`${name}` is declared ${ty.quoted()}, but its value is ${value.with_article()}",
+            own fix,
+        )
+        return c->engine_err_expr()
+    }
+    let saved: EngineConstParts = c.const_parts
+    c.const_parts = EngineConstParts{ outer_at: at, .. }
+    let result: !BodyError = c->engine_const_parts_expression(v)
+    let valid: bool = c.const_parts.valid
+    c.const_parts = saved
+    if result.error != null {
+        return result.error
+    }
+    if !valid {
+        return c->engine_err_expr()
+    }
+    let errors: usize = c.diags.items.len()
+    var needed: ?checked::Type = null
+    let folded: ?checked::ExprId = try c->engine_fold(v, EngineFoldTypes{ .. }, mut needed)
+    if folded != null {
+        return folded
+    }
+    if errors == c.diags.items.len() {
+        let text: String = try c->engine_text(d.value)
+        c->engine_report(
+            at,
+            "constant-value",
+            "a constant's value is a literal, or operators and number conversions applied to literals and other constants, and `${text}` is not one",
+            CONST_FIX,
+        )
+    }
+    return c->engine_err_expr()
 }
 
 // zig: exprs.zig:ConstParts.at
-pub fn (c: mut Engine)->engine_const_parts_at(
-    _: EngineConstParts,
-    _: ?checked::LocId,
-) u32!BodyError {
-    return c->unported("zig:exprs.zig:ConstParts.at")
+fn (c: Engine).engine_const_parts_at(loc: ?checked::Loc) u32!BodyError {
+    if loc != null && String.over(c.out.text(loc.file)) == c.src.name {
+        return try c.engine_loc_offset(loc)
+    }
+    return c.const_parts.outer_at
 }
 
 // zig: exprs.zig:ConstParts.expression
-pub fn (c: mut Engine)->engine_const_parts_expression(
-    _: mut EngineConstParts,
-    _: usize,
-    _: checked::ExprId,
-) !BodyError {
-    return c->unported("zig:exprs.zig:ConstParts.expression")
+fn (c: mut Engine)->engine_const_parts_expression(v: checked::ExprId) !BodyError {
+    if !c.const_parts.valid {
+        return
+    }
+    let row: checked::Expr = c.out.expr(v)
+    let outer: u32 = c.const_parts.outer_at
+    let at: u32 = try c.engine_const_parts_at(c.engine_expr_location(row))
+    match row.kind {
+        checked::ExprKind.StructLit,
+        checked::ExprKind.Variant,
+        checked::ExprKind.ArrayLit,
+        checked::ExprKind.Wrap,
+        checked::ExprKind.Null,
+        checked::ExprKind.Func => {
+            if try c->engine_not_const_type(at, null, row.type) {
+                c.const_parts.valid = false
+                return
+            }
+        }
+        checked::ExprKind.Call => {
+            if try c->engine_empty_container(row.kind.call, row.type) {
+                return
+            }
+        }
+        _ => {}
+    }
+    c.const_parts.outer_at = at
+    let result: !BodyError = c->engine_checked_expr(EngineCheckedWalk.ConstParts, v)
+    c.const_parts.outer_at = outer
+    if result.error != null {
+        return result.error
+    }
 }
 
 // zig: exprs.zig:ConstParts.funcValue
-pub fn (c: mut Engine)->engine_const_parts_func_value(
-    _: EngineConstParts,
-    _: checked::ExprId,
-    _: checked::Type,
-) !BodyError {
-    return c->unported("zig:exprs.zig:ConstParts.funcValue")
-}
+fn engine_const_parts_func_value(_: u32, _: checked::Type) {}
 
 // zig: exprs.zig:ConstParts.call
-pub fn (c: mut Engine)->engine_const_parts_call(
-    _: mut EngineConstParts,
-    _: usize,
-    _: checked::Call,
-) !BodyError {
-    return c->unported("zig:exprs.zig:ConstParts.call")
+fn (c: mut Engine)->engine_const_parts_call(call: checked::Call) !BodyError {
+    if !c.const_parts.valid {
+        return
+    }
+    let loc: ?checked::Loc
+    if call.loc != null {
+        loc = c.out.loc(call.loc)
+    } else {
+        loc = null
+    }
+    let at: u32 = try c.engine_const_parts_at(loc)
+    c->engine_report(
+        at,
+        "constant-value",
+        "this expression calls a function, and nothing runs at compile time",
+        CONST_CALL_FIX,
+    )
+    c.const_parts.valid = false
 }
 
 // zig: exprs.zig:fieldDefault
