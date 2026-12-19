@@ -76,6 +76,16 @@ class SharedBuildTest(unittest.TestCase):
     def key(self, root, args=('install',), env=None):
         return shared_build.baseline.digest(shared_build.inputs(root, list(args), env or self.env))
 
+    def test_hosted_reference_key_tracks_tool_bytes_not_inodes(self):
+        env = dict(self.env, GITHUB_ACTIONS='true', SHARD='bootstrap')
+        original = self.key(self.a, env=env)
+        std = self.tmp / 'ziglib/std.zig'
+        std.unlink()
+        std.write_text('std\n')
+        self.assertEqual(self.key(self.a, env=env), original)
+        std.write_text('new\n')
+        self.assertNotEqual(self.key(self.a, env=env), original)
+
     def test_thin_check_environment_does_not_change_the_key(self):
         base = self.key(self.a)
         thin = dict(self.env, KOVA_SELFHOST_STD_SOURCE='/some/std', KOVA_SELFHOST_STD_PREFIX='/some/image',

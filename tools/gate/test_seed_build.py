@@ -62,6 +62,26 @@ class NativeBuild(unittest.TestCase):
     def request(self, name, mode='fast'):
         return verify_switch.bootstrap(self.root, self.root / name, 'source', mode=mode)
 
+    def test_moving_the_install_rebinds_the_runtime_and_checks_the_commit_and_compiler(self):
+        producer, consumer = self.root / 'producer', self.root / 'consumer'
+        runtime = producer / 'reference/bin/kova-runtime'
+        runtime.mkdir(parents=True)
+        (runtime / 'std.inputs').write_bytes(b'x' * 64)
+        binary = producer / 'dev/bin/kova'
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'compiler')
+        binary.with_name('kova-runtime').symlink_to(runtime)
+        (producer / 'builder.txt').write_text('builder C=' + verify_switch.digest(binary))
+        verify_switch.export_install(producer, consumer, 'commit')
+        with self.assertRaisesRegex(ValueError, 'commit'):
+            verify_switch.import_install(self.root, consumer, 'older')
+        moved, env = verify_switch.import_install(self.root, consumer, 'commit')
+        self.assertEqual(moved.with_name('kova-runtime').resolve(strict=True), consumer / 'reference/bin/kova-runtime')
+        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_BIN'], str(consumer / 'reference/bin'))
+        moved.write_bytes(b'wrong')
+        with self.assertRaisesRegex(ValueError, 'compiler'):
+            verify_switch.import_install(self.root, consumer, 'commit')
+
     def test_one_build_then_main_compares_only_the_two_self_builds(self):
         binary, env = self.request('local')
         self.assertEqual(self.drivers, ['builder'])

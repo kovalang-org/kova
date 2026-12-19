@@ -4,7 +4,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import cache, partial
 import hashlib
 import heapq
@@ -654,6 +654,8 @@ def host_slots():
 
 def scope_line(cfg):
     tier = tier_title(cfg)
+    if cfg.get('shard'):
+        return f"Scope: {tier} --shard {cfg['shard']}."
     return f'Scope: {tier}' + (f' --only {cfg["only"]}.' if cfg.get('only') else '.')
 
 
@@ -814,6 +816,30 @@ def probe_plan(cfg, support):
     return flags, every and tier != 'fast'
 
 
+# Partition an already routed plan. Every case worker checks its own containment
+# and full inventory, then runs a disjoint slice of each selected mode.
+CASE_SHARDS = ('cases-1', 'cases-2', 'cases-3', 'cases-4')
+SHARDS = ('bootstrap', 'fixtures', 'package', 'checks', 'probes', 'suites', *CASE_SHARDS)
+
+
+def lane_shards(lane):
+    if lane in (*CASE_LANES, 'case-classes', 'case-containment'):
+        return CASE_SHARDS
+    if lane in ('release-build', 'zig-fmt'):
+        return ('fixtures',)
+    if lane == 'compiler-package':
+        return ('package',)
+    if lane in ('debug-units', 'python-tests', 'kova-check', 'test-slow'):
+        return ('checks',)
+    if lane in ('threaded-fixture', 'native-probes', 'difftest', 'c-table-parity'):
+        return ('probes',)
+    return ('suites',)
+
+
+def case_slice(names, shard):
+    return set(sorted(names)[CASE_SHARDS.index(shard)::len(CASE_SHARDS)])
+
+
 def plan(cfg, support):
     """Each lane of this gate: whether it runs, and why. `batch` follows it, `--dry-run` prints it.
     Without the trigger reasons, a row names everything its lane's commands and selection depend on
@@ -851,6 +877,9 @@ def plan(cfg, support):
     rows['sanitized-runtime'] = triggered('sanitized-runtime', f'deduplicated, cases matching {sanitized}' + (
         ', host-only, sanitizer-only and executable cases' if full else ' and executable cases')
         + ' changed since ' + cfg['base'][:12])
+    if cfg.get('all_cases'):
+        rows['checking-heap'] = (True, 'every executable case')
+        rows['sanitized-runtime'] = triggered('sanitized-runtime', 'every executable case')
     rows['written-static'] = triggered('written-static', 'program actions of executable cases')
     probes = probe_plan(cfg, support)
     rows['native-probes'] = (True, 'flags: ' + (' '.join(probes[0]) or 'none, every probe') + '; ' +
@@ -934,6 +963,9 @@ def plan(cfg, support):
         for lane in ('debug-units', 'release-build'):
             if rows[lane][0]:
                 rows[lane] = False, f'single lane with installed reference tools: {reference}'
+    if shard := cfg.get('shard'):
+        rows = {lane: (run, why) if shard in lane_shards(lane) else (False, 'other shard')
+                for lane, (run, why) in rows.items()}
     if taken := cfg.get('reuse'):
         rows.update(dict.fromkeys(taken['lanes'], (False, 'reused from main ' + Path(taken['directory']).name[:12])))
     return rows
@@ -1166,16 +1198,21 @@ def link(source, target):
 def configure(tier, only, changed, previous, *, branch=False):
     """The plan of a run."""
     full = tier == 'full' or branch
-    lanes = routing().gate_lanes(changed, full=full)
+    # Without a usable range, run every routed lane, not the full-only lanes.
+    wide = not changed.paths or not routing().matches(changed)
+    if wide and not full:
+        lanes = {lane: ['no routable changes'] for lane in routing().GATE_TRIGGERED}
+    else:
+        lanes = routing().gate_lanes(changed, full=full)
     # A target's own machine runs its lane alone (test.py's --only), as the whole tier's: with the TLS suites where the
     # tier has them.
     tls_suites = 'tls-suites' in lanes if not only or only == target_cases().IN_PLACE_LANE else only == 'tls-suites'
     if only:
         lanes.setdefault(only, ['--only ' + only])
     # A case mode's lane adds the routed cases of a route that leaves that mode to main; full, every such route's.
-    routed = routing().main_cases(changed, full=full)
+    routed = routing().main_cases(changed, full=full or wide)
     config = dict(base=changed.base, tier=tier, branch=branch, full=full, only=only, slowest=10,
-                  lanes=lanes, python=routing().python_suites(changed, full=full),
+                  lanes=lanes, all_cases=wide, python=routing().python_suites(changed, full=full or wide),
                   heap_filter=[*DEFAULT_SCOPE.split(','), *routed.get('checked-heap', ())],
                   sanitized_filter=[*DEFAULT_SCOPE.split(','), 'channels_crawler_runs',
                                     *routed.get('sanitized-runtime', ())],
@@ -1273,11 +1310,13 @@ def batch(g):
         missing = sorted(n for n in scope if n not in paths or not (paths[n] / 'expected.txt').is_file())
         if missing:
             raise ValueError('missing expected.txt: ' + ', '.join(missing))
-        changed = changed_cases(cfg['base'], scope)
+        changed = scope if cfg.get('all_cases') else changed_cases(cfg['base'], scope)
         diag = {n for n in scope if diagnostic_only(paths[n])}
 
     def zig(lane, *args, into=prefix, optimize='ReleaseSafe', install=(), clean_prefix=False, units=False):
         flags = [f'-Doptimize={optimize}']
+        if cfg.get('shard') == 'fixtures':
+            flags.append('-Dcpu=baseline')  # consumed on other x86-64 runners
         if optimize == 'ReleaseSafe':
             flags.append('-Dverify-lowered=true')
 
@@ -1346,7 +1385,10 @@ def batch(g):
                        size=24, route='checked-heap'),
                   Lane('written-static', executable, 48, 'written-static'),
                   Lane('release-compile', scope, 24, 'release-compile')]
-        return CaseLanes(g, [lane for lane in lanes if lane.name in runs], CASE_JOBS)
+        selected = [lane for lane in lanes if lane.name in runs]
+        if shard := cfg.get('shard'):
+            selected = [replace(lane, names=case_slice(lane.names, shard)) for lane in selected]
+        return CaseLanes(g, selected, CASE_JOBS)
 
     checks = {}
     if 'difftest' in runs:
@@ -1364,7 +1406,7 @@ def batch(g):
                 validate=lambda lines: [verdicts.build(lines), verdicts.require(lines, verdicts.CHECK_DOCS)])
         else:
             def docs():
-                if 'release-build' not in runs:
+                if 'release-build' not in runs and not cfg.get('shard'):
                     # Standalone check-docs also runs the integration tests in build.zig.
                     g.start('check-docs')
                     step = g.run('check-docs', 'integration', [sys.executable, ROOT / 'tools/check_docs_integration.py', kova])
@@ -1991,11 +2033,22 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
 
     handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        if config.get('compiler') == 'development':
+        shard = config.get('shard')
+        if shard:
+            installs = Path(os.environ['RUNNER_TEMP']) / 'installs'
+            installs.mkdir(exist_ok=True)
+        if config.get('compiler') == 'development' and shard != 'fixtures':
             bootstrap = g.tmp / 'bootstrap'
             try:
                 mode = 'reference' if config['builder'] == 'hosted-reference' else 'main'
-                binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode)
+                if shard and shard != 'bootstrap':
+                    bootstrap = installs / 'bootstrap'
+                    binary, env = verify_switch.import_install(ROOT, bootstrap, sha)
+                    (installs / 'fixtures').rename(g.prefix)
+                    if (g.prefix / 'source').read_text() != sha:
+                        raise ValueError('wrong fixture commit')
+                else:
+                    binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode, portable=bool(shard))
                 g.bootstrap = dict(builder=(bootstrap / 'builder.txt').read_text().strip(),
                                    runtime=env['KOVA_SELFHOST_RUNTIME_ID'], assets=verify_switch.assets(binary))
             except verify_switch.BootstrapFailure as exc:
@@ -2008,12 +2061,17 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
                 raise
             g.env.update(env)
             g.stage_compiler(binary)
-        elif config.get('compiler'):
+        elif shard != 'fixtures' and config.get('compiler'):
             g.stage_compiler(Path(config['compiler']))
         g.preflight()
         batch(g)
         g.check_interrupt()
         g.verify_compilers()
+        if g.state() == 'pass' and shard == 'bootstrap':
+            verify_switch.export_install(bootstrap, installs / shard, sha)
+        if g.state() == 'pass' and shard == 'fixtures':
+            (g.prefix / 'source').write_text(sha)
+            g.prefix.rename(installs / shard)
         if git('rev-parse', 'HEAD') != sha or git('status', '--porcelain'):
             raise ValueError('candidate changed during the run')
         error = None

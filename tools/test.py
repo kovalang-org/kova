@@ -1624,12 +1624,14 @@ def ancestor(sha, tip):
     return subprocess.run(['git', 'merge-base', '--is-ancestor', sha, tip], cwd=ROOT).returncode == 0
 
 
-def green_base(ref, tip):
+def green_base(ref, sha):
+    # An empty range selects everything. The first commit is not a known pass:
+    # comparing against it could omit a lane whose inputs never changed.
     try:
-        return commit(ref)
+        green = commit(ref)
     except subprocess.CalledProcessError:
-        # No green run yet: compare with the oldest commit, which is not marked green.
-        return git('rev-list', '--first-parent', '--max-parents=0', tip).splitlines()[0]
+        return sha
+    return green if ancestor(green, sha) else sha
 
 
 @contextmanager
@@ -1721,7 +1723,10 @@ def integrated(args):
             if not any(re.match(LANE_PATHS[only], path) for path in branch_diff.paths):
                 raise ValueError(f'{sha} is not an ancestor of main and does not change the tooling for {only}')
     root = receipt_root()
-    suffix = f'-{only}' if only else '-branch' if args.branch else ''
+    shard = getattr(args, 'shard', None)
+    if shard and (not X86_LINUX or only or args.branch or args.candidate or seed_build.main_builder() != 'hosted-reference'):
+        raise ValueError('--shard needs a whole hosted x86-64 main run')
+    suffix = f'-{shard}' if shard else f'-{only}' if only else '-branch' if args.branch else ''
     if args.candidate:
         # Even identical compiler bytes can be paired with different runtime files.
         # Never resume, borrow or publish a pass for an external install.
@@ -1747,10 +1752,12 @@ def integrated(args):
                 raise ValueError(f'{directory}: incompatible compiler in interrupted plan')
             changed = changes(config['base'], worktree=False, end=sha)
         else:
-            base = green_base(ref, tip)
+            base = green_base(ref, sha)
             previous = root / tier / base / 'ordinary-cases.jsonl'
             changed = changes(base, worktree=False, end=sha)
             config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
+            if shard:
+                config['shard'] = shard
             if development:
                 config['compiler'] = 'development'
                 config['builder'] = builder
@@ -1791,7 +1798,7 @@ def integrated(args):
         config, changed = prepare()
         with detached(sha) as checkout, batch.in_checkout(checkout):
             verdict = batch.execute(directory, config, changed, sha, lock.fileno(), verbose=args.verbose)
-        if verdict == 'pass' and not (only or args.branch or args.candidate):
+        if verdict == 'pass' and not (shard or only or args.branch or args.candidate):
             if left := batch.left_to_others(config, batch.Support.at(sha)):
                 print(f'{ref} not moved: this machine passed its share of {tier}, not {", ".join(left)}')
             else:
@@ -1831,6 +1838,7 @@ def main(argv=None):
                              help='regenerate snapshots for the explicit --filter with --only cases; with --only '
                                   'TARGET, record the cases that pass there')
     main_parser = sub.add_parser('main', help='whole-corpus and diff-routed checks on a commit of main')
+    main_parser.add_argument('--shard', choices=batch.SHARDS, help='one part of a hosted x86-64 run')
     full_parser = sub.add_parser('full', help='every lane on a commit of main')
     for tier, parser in [('main', main_parser), ('full', full_parser)]:
         source = parser.add_mutually_exclusive_group()

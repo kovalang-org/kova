@@ -1757,6 +1757,32 @@ class GatePlan(unittest.TestCase):
         self.assertIn('--tier=full', rows['native-probes'][1])
         self.assertIn('4 chunk(s)', rows['ownership-fuzz'][1])
 
+    def test_empty_or_unknown_range_runs_every_main_route(self):
+        for paths in ((), ('unknown-input',)):
+            cfg = configure('main', None, Diff(paths), Path('/missing.jsonl'))
+            self.assertEqual(set(cfg['lanes']), set(t.GATE_TRIGGERED))
+            self.assertTrue(cfg['tls_suites'])
+            self.assertEqual(cfg['python'], t.python_suites(Diff(()), full=True))
+            rows = plan(cfg, Support(True, True))
+            for lane in ('checking-heap', 'sanitized-runtime'):
+                self.assertTrue(rows[lane][0])
+                self.assertIn('every executable case', rows[lane][1])
+
+    def test_shards_cover_the_routed_plan_and_partition_each_mode(self):
+        support = Support(True, True)
+        for lanes in ({}, {key: ['changed'] for key in t.GATE_TRIGGERED}):
+            cfg = self.config(lanes=lanes, compiler='development')
+            def selected(options):
+                return {name for name, (run, _) in plan(options, support).items() if run}
+            parts = [selected(dict(cfg, shard=shard)) for shard in t.batch.SHARDS]
+            self.assertEqual(set.union(*parts), selected(cfg))
+            for lane in selected(cfg):
+                repeated = lane in (*t.batch.CASE_LANES, 'case-classes', 'case-containment')
+                self.assertEqual(sum(lane in part for part in parts), len(t.batch.CASE_SHARDS) if repeated else 1, lane)
+        for size in (0, 1, 21):
+            names = {f'case-{i}' for i in range(size)}
+            self.assertCountEqual([name for shard in t.batch.CASE_SHARDS for name in t.batch.case_slice(names, shard)], names)
+
     def test_only_selects_the_lane_and_its_prerequisites(self):
         for tier, only, wanted in (
                 ('main', 'check-docs', {'check-docs'}),
@@ -2361,7 +2387,7 @@ class EntryPoint(unittest.TestCase):
 
 
 class Checkout(unittest.TestCase):
-    def test_missing_green_ref_compares_with_the_root_unmarked(self):
+    def test_missing_or_newer_green_ref_gives_an_empty_range_without_moving_it(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
             root = Path(tmp)
             git = init_repo(root)
@@ -2369,6 +2395,10 @@ class Checkout(unittest.TestCase):
             with patch.object(t, 'ROOT', root), patch.object(t, 'git', git):
                 self.assertEqual(t.green_base(ref, tip), tip)
                 self.assertEqual(git('for-each-ref', ref), '')
+                git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'later')
+                git('update-ref', ref, 'HEAD')
+                self.assertEqual(t.green_base(ref, tip), tip)
+                self.assertEqual(git('rev-parse', ref), git('rev-parse', 'HEAD'))
 
     def test_detached_checkout_is_removed_on_failure_and_interrupt(self):
         with TemporaryDirectory(dir='/var/tmp') as tmp:
@@ -2458,6 +2488,15 @@ class IntegratedRun(unittest.TestCase):
             self.assertEqual(t.main(['full']), 0)
             self.assertNotIn('compiler', engine.call_args.args[1])
             self.assertNotIn('reuse', engine.call_args.args[1])
+
+    def test_a_shard_never_publishes_a_whole_pass(self):
+        self.outcomes = ['pass', 'FAIL']
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(['main', '--shard', 'cases-1']), 0)
+            self.assertEqual(t.main(['main', '--shard', 'cases-2']), 1)
+            self.assertEqual([c.args[0].name for c in engine.call_args_list], ['tip-cases-1', 'tip-cases-2'])
+            self.assertEqual(engine.call_args.args[1]['shard'], 'cases-2')
+            self.git.assert_not_called()
 
     def test_package_only_needs_the_development_bootstrap(self):
         lane = 'compiler-package'
@@ -2691,7 +2730,7 @@ class IntegratedRun(unittest.TestCase):
         with patch.object(t.batch.Support, 'at', return_value=Support(True, True)) as support:
             self.assertEqual(t.main(['main', '--at', 'old', '--dry-run']), 0)
             support.assert_called_once_with('sha')
-            self.base.assert_called_once_with('refs/kova-test/main-green', 'tip')
+            self.base.assert_called_once_with('refs/kova-test/main-green', 'sha')
             self.assertEqual(list(self.root.iterdir()), [])
         self.ancestor.return_value = False
         with self.assertRaisesRegex(ValueError, 'not an ancestor of main'):

@@ -70,6 +70,16 @@ class AsMain(unittest.TestCase):
         self.as_main({'GITHUB_ACTIONS': 'true', 'GITHUB_REF': 'refs/heads/fix'})
         self.assertEqual(self.git('rev-parse', 'main'), self.git('rev-parse', 'HEAD'))
 
+    def test_restore_only_an_ancestral_whole_green(self):
+        ref = 'refs/kova-test/main-green'
+        second = self.git('rev-parse', 'HEAD')
+        with patch.object(workflow, 'ROOT', self.root):
+            workflow.restore_green('main', second, self.first)
+            workflow.restore_green('main', 'HEAD', second)
+            self.assertEqual(self.git('for-each-ref', ref), '')
+            workflow.restore_green('main', self.first, second)
+            self.assertEqual(self.git('rev-parse', ref), self.first)
+
     def test_never_moves_a_main_nor_runs_outside_a_job(self):
         detached = ['switch', '--quiet', '--detach', 'main']
         for env, checkout in [({'GITHUB_ACTIONS': 'true', 'GITHUB_REF': 'refs/heads/fix'}, []),
@@ -119,6 +129,24 @@ class Matrix(unittest.TestCase):
         self.assertEqual({runner: workflow.JOBS[target] for runner, (target, _) in RUNNERS.items()}, JOB_NAMES)
         self.assertEqual(self.started(''), list(RUNNERS))  # no `only`, by dispatch or release.yml's call
         self.assertLessEqual({runner for _, runners in terms for runner in runners}, set(names))
+
+    def test_queue_and_shards(self):
+        text = (WORKFLOWS / 'tests.yml').read_text()
+        self.assertEqual(re.findall(r'^ *concurrency:', text, re.M), ['concurrency:'])
+        self.assertIn('group: tests-${{ inputs.tick && inputs.tier || github.run_id }}', text)
+        self.assertIn('cancel-in-progress: false', text)
+        parts = re.findall(r'^ +shard: \[([^\]]+)\]', text, re.M)
+        self.assertEqual(parts[0], 'bootstrap, fixtures')
+        self.assertCountEqual(', '.join(parts).split(', '), batch.SHARDS)
+        self.assertIn('needs: prepare', text)
+        for shard in batch.SHARDS:
+            with patch.dict('os.environ', SHARD=shard, SPLIT='true'):
+                rows = commit_statuses(True, tier='main', platform='linux-x86_64', result='pass')
+                self.assertEqual(rows[0][0], 'main / x86-64 Linux / ' + shard)
+                self.assertEqual(workflow.artifact_output('main', 'sha'), 'name=main-sha-' + shard)
+                started = commit_statuses(False, tier='main', platform='linux-x86_64')
+                self.assertEqual(len(started), len(batch.SHARDS) + 2)
+                self.assertEqual(started[-1][0], rows[0][0])
 
     def test_a_lane_starts_the_jobs_whose_machines_run_it(self):
         for lane in dict.fromkeys(batch.available_lanes('main') + batch.available_lanes('full')):
