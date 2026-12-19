@@ -81,9 +81,10 @@ pub fn (c: mut Engine)->engine_applied(
         return t
     }
     var args = List<checked::Type>.new()
-    for k, p in c.out.type_run(params) {
+    for k in 0..<usize(params.count) {
+        let p: checked::Type = c.out.type_run(params)[k]
         let b: ?checked::Type = c.rows.bounds.rows[usize(bound.start) + k]
-        if b == null && c.engine_mentions(t, p) {
+        if b == null && try c->engine_mentions(t, p) {
             return null
         }
         args->push(b ?? p)
@@ -160,14 +161,12 @@ pub fn (c: mut Engine)->engine_is_list_function(sig: EngineSignature, name: Stri
     if owner == null {
         return false
     }
-    if c.input.types->demand(owner) == null {
-        return BodyError.PrefixDamage
-    }
+    let list: bool = (try c->engine_info_at(owner)).name == "List"
     let current: ?Callee = c.signature_callee(sig)
     if current == null {
         return c->missing_callee(sig)
     }
-    return c.input.types.row(owner).name == "List" && current.short == name
+    return list && current.short == name
 }
 
 // zig: calls.zig:checkCall
@@ -885,7 +884,7 @@ pub fn (c: mut Engine)->engine_read_json_arg(
         ast::ExprKind.Field => {
             let req: ?String = try c.engine_request_named(field.object)
             if req != null {
-                return c.engine_read_json_fix(c.engine_source(e), req, null)
+                return try c->engine_read_json_fix(c.engine_source(e), req, null)
             }
             let response: ?String = try c.engine_habits_net_local_of(
                 field.object,
@@ -1052,19 +1051,22 @@ fn (c: mut Engine)->engine_start_args_inner(
             if current == null {
                 return c->missing_callee(sig)
             }
-            let p: ParamType = current.types.params[arity - 2]
+            let p: ParamType = current.types.params[arity - 2].clone()
             let given: []ast::ExprRef = c.file.arena.operands.get(args)
             var written = "${head}("
             for j in 0..<(args.len() - 1) {
                 written->append("${c.engine_source(given[j])}, ")
             }
-            let last: String = c.engine_source(given[args.len() - 1])
+            let last: String = c.engine_source(given[args.len() - 1]).clone()
             written->append("${p.name}, ${last})")
             var values = ""
             let k: ?u32 = p.type.named_index()
             if k != null {
-                let vs: ?List<Variant> = c.input.types.row(k).variants
-                if vs != null {
+                if (try c->engine_table_type_at(k)).variants != null {
+                    let vs: ?List<Variant> = (try c->engine_table_type_at(k)).variants
+                    if vs == null {
+                        panic("missing variants")
+                    }
                     for n, v in vs {
                         if v.fields.len() > 0 {
                             values = ""
@@ -1602,7 +1604,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                     if idx == null {
                         panic("expected named type parameter")
                     }
-                    let numeric: u8 = c.input.types.row(idx).numeric
+                    let numeric: u8 = (try c->engine_table_type_at(idx)).numeric
                     if w != checked::ERR && numeric != 0 && !try c->engine_meets_all(numeric, w) {
                         let param_name: String = c.engine_tn(r)
                         let actual: String = c.engine_tn(w)
@@ -1928,7 +1930,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 }
                 let base: checked::Type = p.type.base()
                 let idx: ?u32 = base.named_index()
-                let bare: bool = idx != null && c.input.types.row(idx).param
+                let bare: bool = idx != null && (try c->engine_table_type_at(idx)).param
                 let items: bool = (
                     c.engine_slice_item(base) != null || c.engine_run_items_of(base) != null
                 )
@@ -1951,11 +1953,11 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 if !fills {
                     let expected: EngineTypeText = try c->engine_type_at(p.type, sig, param_at)
                     let message = "`${name}` takes ${expected.with_article()} for ${param}, but `${x}` is ${what}"
-                    let fix: String = c.engine_shape_fix(p.type, null)
+                    let fix: String = try c->engine_shape_fix(p.type, null)
                     c->engine_report(arg_node.start, "type-mismatch", own message, own fix)
                     continue
                 }
-                let free: ?checked::Type = c.engine_first_unbound(tps, bound, p.type)
+                let free: ?checked::Type = try c->engine_first_unbound(tps, bound, p.type)
                 if free == null {
                     panic("expected unbound parameter")
                 }
@@ -1963,7 +1965,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                 if key == null {
                     panic("expected named parameter")
                 }
-                let of: String = c.input.types.row(key).name.clone()
+                let of: String = (try c->engine_table_type_at(key)).name.clone()
                 let numeric: u8 = c.input.types.row(key).numeric
                 let fix: String
                 if try c.engine_is_null(inner) {
@@ -2320,8 +2322,8 @@ fn (c: mut Engine)->engine_check_arguments_inner(
                         fix = "a list, an array or a slice is borrowed as a slice of its own items, and `${x}` holds `${c.engine_tn(from)}`s: pass a list, an array or a slice of `${c.engine_tn(item)}`s"
                     } else if (
                         key != null
-                        && c.input.types.row(key).iface == null
-                        && !c.input.types.row(key).param
+                        && (try c->engine_table_type_at(key)).iface == null
+                        && !(try c->engine_table_type_at(key)).param
                     ) {
                         let target: String = c.engine_tn(p.type)
                         let example: String = try c->engine_literal_example(p.type)
@@ -2490,7 +2492,7 @@ fn (c: mut Engine)->engine_check_arguments_inner(
     if !c.src.in_std && type_args.count > 0 && ret != null {
         let x: ?EnginePointerInstance = try c->engine_pointer_instance(ret)
         if x != null {
-            let text: EnginePointerArgText = c.engine_pointer_arg_text(
+            let text: EnginePointerArgText = try c->engine_pointer_arg_text(
                 x.decl,
                 x.param,
                 x.arg,
@@ -2708,7 +2710,7 @@ pub fn (c: mut Engine)->engine_names_generic_value(arg: ast::ExprRef) bool!BodyE
                 return BodyError.PrefixDamage
             }
             let s: u32
-            if c.input.types.row(decl).alias != null {
+            if (try c->engine_table_type_at(decl)).alias != null {
                 let target: ?checked::Type = c.input.alias_targets.get(decl)
                 if target == null {
                     return c->unported("zig:tables.zig:Table.findType")
@@ -2725,7 +2727,7 @@ pub fn (c: mut Engine)->engine_names_generic_value(arg: ast::ExprRef) bool!BodyE
                 return BodyError.PrefixDamage
             }
             let name: String = k.name.text(c.src).clone()
-            if c.input.types.row(s).record_variant(name) != null {
+            if (try c->engine_table_type_at(s)).record_variant(name) != null {
                 return false
             }
             let i: ?u32 = try c->engine_find_attached(s, name)
@@ -3222,6 +3224,7 @@ pub fn (c: mut Engine)->engine_let_borrow(i: u32, l: ast::Local, errors_at: usiz
             if type_id == null {
                 return
             }
+            try c->engine_table_type_at(type_id)
             let r: EngineRecordKey
             match v.kind {
                 checked::ExprKind.StructLit => r = EngineRecordKey{ index: type_id, .. }
@@ -3797,7 +3800,7 @@ pub fn (c: mut Engine)->engine_valueless_met(
         if idx == null {
             panic("expected named parameter")
         }
-        let param: String = c.input.types.row(idx).name.clone()
+        let param: String = (try c->engine_table_type_at(idx)).name.clone()
         let shown: String = c.engine_tn(a)
         let what = "`${shown}`, a C struct reached only through a pointer here, with no value of its own"
         let fix: String
@@ -3805,6 +3808,11 @@ pub fn (c: mut Engine)->engine_valueless_met(
             let t: checked::Type = try c->engine_types_subst(behind, params, args)
             fix = "declare a function that uses `${c.engine_tn(t)}` directly instead of a type parameter, and pass its name here"
         } else {
+            let arg: ?u32 = a.named_index()
+            if arg == null {
+                panic("expected C record")
+            }
+            try c->engine_table_type_at(arg)
             let pointer: String = own record.pointer_shown ?? "?Ptr<${shown}>"
             fix = "write a function that takes the pointer itself, `${pointer}`, and passes it back to C, not `${name}`"
         }
@@ -3825,13 +3833,19 @@ fn (c: mut Engine)->engine_pointer_to(
     if s == null {
         return c->missing_callee(sig)
     }
+    let count: usize = s.types.params.len()
     let r: ?checked::Type = s.types.ret
-    if r != null && c.engine_mentions_behind(r, p) {
+    if r != null && try c->engine_mentions_behind(r, p) {
         return r
     }
-    for x in s.types.params {
-        if c.engine_mentions_behind(x.type, p) {
-            return x.type
+    for j in 0..<count {
+        let current: ?Callee = c.signature_callee(sig)
+        if current == null {
+            return c->missing_callee(sig)
+        }
+        let t: checked::Type = current.types.params[j].type
+        if try c->engine_mentions_behind(t, p) {
+            return t
         }
     }
     return null
@@ -3863,6 +3877,7 @@ pub fn (c: mut Engine)->engine_constraints_met(
         if idx == null {
             panic("expected named parameter")
         }
+        try c->engine_table_type_at(idx)
         if !c.src.in_std {
             let cap: ?String = c.input.types.capability_in(a)
             if cap != null {
@@ -3880,6 +3895,7 @@ pub fn (c: mut Engine)->engine_constraints_met(
         }
         let i: ?u32 = c.input.types.iface_in(a)
         if i != null {
+            try c->engine_table_type_at(i)
             let iface: String = try c.engine_type_named_text(i)
             let param: String = try c.engine_type_named_text(idx)
             let what: String = use.engine_generic_use_text()
@@ -3909,7 +3925,7 @@ pub fn (c: mut Engine)->engine_constraints_met(
         let arg_key: ?u32 = a.named_index()
         let under: ?u8
         if arg_key != null {
-            under = c.input.types.row(arg_key).lanes
+            under = (try c->engine_table_type_at(arg_key)).lanes
         } else {
             under = null
         }
@@ -3922,7 +3938,7 @@ pub fn (c: mut Engine)->engine_constraints_met(
             ) {
                 let admitted: String = try c->engine_lanes_admitted(l)
                 let param: String = try c.engine_type_named_text(idx)
-                let actual: String = c.engine_type_arg_is(param, a, use)
+                let actual: String = try c->engine_type_arg_is(param, a, use)
                 let examples: String = try c->engine_admitted_list(l)
                 c->engine_report(
                     at,
@@ -3937,7 +3953,7 @@ pub fn (c: mut Engine)->engine_constraints_met(
         if numeric != 0 && !try c->engine_meets_all(numeric, a) {
             let param: String = try c.engine_type_named_text(idx)
             let actual: String = c.engine_tn(a)
-            let what: String = c.engine_type_arg_is(param, a, use)
+            let what: String = try c->engine_type_arg_is(param, a, use)
             let u: EngineNumericUnmet = try c->engine_numeric_unmet(
                 numeric,
                 name,
@@ -3946,7 +3962,7 @@ pub fn (c: mut Engine)->engine_constraints_met(
                 actual,
                 what,
             )
-            let is_param: bool = arg_key != null && c.input.types.row(arg_key).param
+            let is_param: bool = arg_key != null && (try c->engine_table_type_at(arg_key)).param
             let example: ?checked::Type = try c->engine_numeric_example_type(numeric)
             let fix: String
             if use == EngineCallUse.Value && !is_param && example != null {
@@ -3967,9 +3983,11 @@ pub fn (c: mut Engine)->engine_constraints_met(
         }
         if missing != null {
             let param: String = try c.engine_type_named_text(idx)
+            try c->engine_table_type_at(missing)
             let iface: String = try c.engine_type_named_text(missing)
-            let what: String = c.engine_type_arg_is(param, a, use)
+            let what: String = try c->engine_type_arg_is(param, a, use)
             let message = "`${name}` takes ${diag::an(param)} that implements `${iface}`, and ${what}, which doesn't"
+            try c->engine_table_type_at(missing)
             let header: ?String = try c->engine_header_fix(a, iface)
             let fix: String = own header ?? try c->engine_unmet_fix(a, missing)
             c->engine_report(at, "unmet-constraint", own message, own fix)
@@ -3990,7 +4008,7 @@ pub fn (c: mut Engine)->engine_constraints_met(
             } else {
                 meeting = std_meeting(tag)
             }
-            let what: String = c.engine_type_arg_is(param, a, use)
+            let what: String = try c->engine_type_arg_is(param, a, use)
             let message = "`${name}` takes ${diag::an(param)} that ${meeting}, and ${what}, which doesn't${u.why}"
             let clone_fix: ?EngineFix
             if tag == CLONE_TAG {
@@ -4027,10 +4045,10 @@ pub fn (c: mut Engine)->engine_constraints_met(
         }
         if (
             c.input.types.row(idx).is_error
-            && !(arg_key != null && c.input.types.row(arg_key).is_error)
+            && !(arg_key != null && (try c->engine_table_type_at(arg_key)).is_error)
         ) {
             let param: String = try c.engine_type_named_text(idx)
-            let what: String = c.engine_type_arg_is(param, a, use)
+            let what: String = try c->engine_type_arg_is(param, a, use)
             c->engine_report(
                 at,
                 "unmet-constraint",
@@ -4070,14 +4088,19 @@ pub fn (c: mut Engine)->engine_header_fix(a: checked::Type, iface: String) ?Stri
             head->append(": ${iface}")
         }
     }
+    try c->engine_table_type_at(owner)
     let of: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: owner })
     return "constrain `${c.engine_tn(a)}` by it on this function's header, `${of}${head}>`, as each function of a type states what its own body needs"
 }
 
 // zig: calls.zig:typeArgIs
-pub fn (c: Engine).engine_type_arg_is(param: String, a: checked::Type, use: EngineCallUse) String {
+pub fn (c: mut Engine)->engine_type_arg_is(
+    param: String,
+    a: checked::Type,
+    use: EngineCallUse,
+) String!BodyError {
     let k: ?u32 = a.named_index()
-    if k != null && c.input.types.row(k).param {
+    if k != null && (try c->engine_table_type_at(k)).param {
         return "this ${use.engine_generic_use_text()} gives `${param}` the caller's type parameter `${c.engine_tn(a)}`"
     }
     return "`${param}` is ${diag::an(c.engine_tn(a))} in this ${use.engine_generic_use_text()}"
@@ -4684,7 +4707,7 @@ pub fn (c: mut Engine)->engine_type_has_function(written: String, name: String) 
     if c.input.types.prefix_status().error != null {
         return BodyError.PrefixDamage
     }
-    if c.input.types.row(row).alias != null {
+    if (try c->engine_table_type_at(row)).alias != null {
         return false
     }
     let prefix: ?Prefix = c.input.types.installed()
@@ -4841,7 +4864,7 @@ pub fn (c: mut Engine)->engine_method_call_as(
                 )
                 return EngineResolvedMethod{ .. }
             }
-            let variants: ?List<Variant> = c.input.types.row(s).variants
+            let variants: ?List<Variant> = (try c->engine_table_type_at(s)).variants
             var variant: ?u32 = null
             if variants != null {
                 for j, v in variants {
@@ -4853,6 +4876,7 @@ pub fn (c: mut Engine)->engine_method_call_as(
             }
             if variant != null {
                 let label = "${on_type}.${name}"
+                try c->engine_table_type_at(s)
                 let record = EngineRecordKey{ index: s, variant: variant }
                 try c->engine_variant_called(e, method_word.start, label, label, record, args)
                 return EngineResolvedMethod{ .. }
@@ -5049,13 +5073,14 @@ pub fn (c: mut Engine)->engine_method_on_value(
     let has_member: bool
     if named != null {
         attached = try c->engine_find_attached(named, name)
-        for f in c.input.types.row(named).fields {
-            if f.name == name {
-                field_type = f.type
-                break
-            }
+        if attached != null {
+            has_member = true
+        } else {
+            try c->engine_table_type_at(named)
+            has_member = (
+                c.engine_types_field(named, name) != null || try c->engine_iface_function(t, name)
+            )
         }
-        has_member = attached != null || field_type != null || try c->engine_iface_function(t, name)
     } else {
         attached = null
         has_member = false
@@ -5072,6 +5097,13 @@ pub fn (c: mut Engine)->engine_method_on_value(
     }
     if try c->engine_habits_value(e, t, reaches) {
         return EngineResolvedMethod{ .. }
+    }
+    if named != null {
+        try c->engine_table_type_at(named)
+        let field: ?u32 = c.engine_types_field(named, name)
+        if field != null {
+            field_type = (try c->engine_table_type_at(named)).fields[usize(field)].type
+        }
     }
     if (
         named != null
@@ -5235,6 +5267,10 @@ pub fn (c: mut Engine)->engine_method_on_value(
         try c->engine_no_functions(e, x, t, own fix)
         return EngineResolvedMethod{ .. }
     }
+    try c->engine_table_type_at(named)
+    if field_type != null {
+        try c->engine_table_type_at(named)
+    }
     if (
         field_type != null
         && c.input.types.is_func(field_type.base())
@@ -5294,7 +5330,7 @@ pub fn (c: mut Engine)->engine_borrowed_receiver(
                 return false
             }
             let s: u32
-            if c.input.types.row(id).alias != null {
+            if (try c->engine_table_type_at(id)).alias != null {
                 let target: ?checked::Type = c.input.alias_targets.get(id)
                 if target == null {
                     return c->unported("zig:tables.zig:Table.findType")
@@ -7884,13 +7920,13 @@ pub fn (c: mut Engine)->engine_leave_value(t: checked::Type) ?String!BodyError {
     if s == null {
         return null
     }
-    c.input.types->demand(s)
-    let variants: ?List<Variant> = c.input.types.row(s).variants
+    let variants: ?List<Variant> = (try c->engine_table_type_at(s)).variants
     if variants == null {
         return null
     }
     for k in 0..<variants.len() {
         if variants[k].fields.len() == 0 {
+            try c->engine_table_type_at(s)
             return try c->engine_record_named(engine_types_variant_record(s, u32(k)))
         }
     }
@@ -8383,8 +8419,13 @@ fn (c: mut Engine)->engine_result_waiting(
     }
     let first: usize = sig.types.params.len() - f.args.len()
     for j in 0..<f.args.len() {
+        let current: ?Callee = c.signature_callee(f.sig)
+        if current == null {
+            return c->missing_callee(f.sig)
+        }
+        let t: checked::Type = current.types.params[first + j].type
         if (
-            c.engine_mentions(sig.types.params[first + j].type, f.result)
+            try c->engine_mentions(t, f.result)
             && !c.rows.deferred.rows[usize(state.deferred.start) + j]
         ) {
             return null
