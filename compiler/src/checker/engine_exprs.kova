@@ -1477,8 +1477,64 @@ pub fn (c: mut Engine)->engine_expr(
 }
 
 // zig: exprs.zig:untypedCall
-pub fn (c: mut Engine)->engine_untyped_call(_: ast::ExprRef, _: ?String) !BodyError {
-    return c->unported("zig:exprs.zig:untypedCall")
+pub fn (c: mut Engine)->engine_untyped_call(e: ast::ExprRef, decl: ?String) !BodyError {
+    let x: String = try c->engine_text(e)
+    let message = "`${x}` needs a type here: its type parameter takes the type of its literals, which take theirs from where the value goes, as a bare literal does"
+    let at: u32 = c.file.arena.expr(e).start
+    let lhs: String = decl.clone() ?? "let x"
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let pc: ast::ExprKind = c.file.arena.expr(inner).kind
+    match pc {
+        ast::ExprKind.PathCall => {
+            let m: ?u32 = c.engine_file_scope_lookup(pc.module.text(c.src))
+            if m != null && c.input.modules.engine_module_path(m) == "std::math" {
+                let max: bool = pc.name.text(c.src) == "max"
+                if (max || pc.name.text(c.src) == "min") && pc.args.len() == 2 {
+                    let args: []ast::ExprRef = c.file.arena.operands.get(pc.args)
+                    let a: ?checked::Int128 = c.engine_literal_value(args[0])
+                    if a != null {
+                        let b: ?checked::Int128 = c.engine_literal_value(args[1])
+                        if b != null {
+                            let pick: usize
+                            // Signed two-word comparison: only the high word carries the sign.
+                            let less: bool = (
+                                i64.wrap(a.high) < i64.wrap(b.high)
+                                || (a.high == b.high && a.low < b.low)
+                            )
+                            if less == max {
+                                pick = 1
+                            } else {
+                                pick = 0
+                            }
+                            let picked: String = c.engine_source(args[pick])
+                            let size: String
+                            if max {
+                                size = "larger"
+                            } else {
+                                size = "smaller"
+                            }
+                            let ty: String = try c.engine_example_type(e)
+                            c->engine_report(
+                                at,
+                                "untyped-literal",
+                                own message,
+                                "write the value, with its type, as in `${lhs}: ${ty} = ${picked}`: of two literals, the ${size} is known as the program compiles",
+                            )
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let ty: String = try c.engine_example_type(e)
+    c->engine_report(
+        at,
+        "untyped-literal",
+        own message,
+        "write the type, as in `${lhs}: ${ty} = ${x}`",
+    )
 }
 
 // zig: exprs.zig:literalDefault
@@ -1587,8 +1643,28 @@ pub fn (c: mut Engine)->engine_defaulted_fix(
 }
 
 // zig: exprs.zig:integerFor
-pub fn (c: mut Engine)->engine_integer_for(_: ast::ExprRef, _: u32) ?checked::Type!BodyError {
-    return c->unported("zig:exprs.zig:integerFor")
+pub fn (c: mut Engine)->engine_integer_for(e: ast::ExprRef, k: u32) ?checked::Type!BodyError {
+    if parser::from_c(e, c.file.arena) != null {
+        return null
+    }
+    let candidates: [_]checked::Type = [
+        checked::TYPE_U32,
+        checked::TYPE_U64,
+        checked::TYPE_I32,
+        checked::TYPE_I64,
+    ]
+    let first: usize
+    if c.engine_has_minus(e) {
+        first = 2
+    } else {
+        first = 0
+    }
+    for t in candidates[first..] {
+        if try c->engine_satisfies(t, k) && try c.engine_integer_fits(e, t) {
+            return t
+        }
+    }
+    return null
 }
 
 // zig: exprs.zig:exprOf
@@ -2766,31 +2842,142 @@ pub fn (c: mut Engine)->engine_spread_length(e: ast::ExprRef) bool!BodyError {
 
 // zig: exprs.zig:repeatArray
 pub fn (c: mut Engine)->engine_repeat_array(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    item: ast::ExprRef,
+    count: ast::ExprRef,
+    want: ?checked::Type,
 ) !BodyError {
-    return c->unported("zig:exprs.zig:repeatArray")
+    if want == checked::ERR {
+        return
+    }
+    let x: String = try c->engine_text(item)
+    let n: String = try c->engine_text(count)
+    let message = "there is no `[${x}; ${n}]`: an array of one value repeated is made by its type's `filled`"
+    let f: ?String = try c->engine_repeat_fill(item, count, want)
+    let node: ast::Expr = c.file.arena.expr(e)
+    if f != null {
+        return try c->engine_report_edit(
+            node.start,
+            "array-repeat",
+            own message,
+            EngineEdit{ start: node.start, end: node.end, text: own f, .. },
+        )
+    }
+    c->engine_report(
+        node.start,
+        "array-repeat",
+        own message,
+        "write `[${n}]T.filled(${x})`, `T` the type of an item, as in `[${n}]u32.filled(${x})`",
+    )
 }
 
 // zig: exprs.zig:repeatFill
-pub fn (c: mut Engine)->engine_repeat_fill(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: ?checked::Type,
+fn (c: mut Engine)->engine_repeat_fill(
+    item: ast::ExprRef,
+    count: ast::ExprRef,
+    want: ?checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:exprs.zig:repeatFill")
+    if host::stack_low() {
+        let turn = EngineTurn.RepeatFill{ item: item, count: count, want: want }
+        let answer: EngineAnswer = try c->engine_fresh_stack(turn)
+        let text: ?checked::Text = answer.example
+        if text == null {
+            return null
+        }
+        return String.over(c.out.text(text)).clone()
+    }
+    return try c->engine_repeat_fill_inner(item, count, want)
+}
+
+fn (c: mut Engine)->engine_repeat_fill_inner(
+    item: ast::ExprRef,
+    count: ast::ExprRef,
+    want: ?checked::Type,
+) ?String!BodyError {
+    let n: String = try c->engine_text(count)
+    let k: ast::ExprKind = c.file.arena.expr(item).kind
+    let w: checked::Type
+    if want != null {
+        if want.base().is_union() {
+            w = want.base().union_value().base()
+        } else {
+            w = want.base()
+        }
+    } else {
+        if parser::needs_context(item, c.file.arena) {
+            return null
+        }
+        match k {
+            ast::ExprKind.Repeat => return null
+            _ => {}
+        }
+        let v: checked::ExprId = try c->engine_expr_any(item, null)
+        let t: checked::Type = c.out.expr(v).type
+        if t == checked::ERR {
+            return null
+        }
+        let ty: String = c.engine_tn(t)
+        let value: String = try c->engine_text(item)
+        return "[${n}]${ty}.filled(${value})"
+    }
+    let slice: ?checked::Type = c.engine_slice_item(w)
+    let item_type: checked::Type
+    if slice != null {
+        item_type = slice
+    } else {
+        let list: ?EngineTypesListOf = c.engine_types_list_of(w)
+        if list != null {
+            item_type = list.item
+        } else {
+            let arr: ?EngineTypesArrayOf = c.engine_array_of(w)
+            if arr == null {
+                return null
+            }
+            item_type = arr.item
+        }
+    }
+    let nested: ?String
+    match k {
+        ast::ExprKind.Repeat => nested = try c->engine_repeat_fill(k.item, k.count, item_type)
+        _ => nested = null
+    }
+    let x: String
+    if nested == null {
+        x = try c->engine_text(item)
+    } else {
+        x = own nested
+    }
+    if c.engine_types_list_of(w) != null && c.engine_slice_item(w) == null {
+        return "${c.engine_tn(w)}.filled(${n}, ${x})"
+    }
+    return "[${n}]${c.engine_tn(item_type)}.filled(${x})"
 }
 
 // zig: exprs.zig:cFit
 pub fn (c: mut Engine)->engine_c_fit(
-    _: ast::ExprRef,
-    _: ast::Ref<ast::FromC>,
-    _: checked::Type,
-    _: checked::Int128,
+    e: ast::ExprRef,
+    k: ast::Ref<ast::FromC>,
+    t: checked::Type,
+    v: checked::Int128,
 ) ?String!BodyError {
-    return c->unported("zig:exprs.zig:cFit")
+    let h: ?String = c.file.arena.from_c.get(k).type
+    let holds: ?String
+    if h != null {
+        holds = "a type that holds it, `${h}`"
+    } else {
+        holds = null
+    }
+    let wrap: ?String = try c->engine_same_bits(e, t, v)
+    if wrap == null {
+        if holds != null {
+            return "use ${holds}"
+        }
+        return null
+    }
+    if holds != null {
+        return "${wrap}; or ${holds}"
+    }
+    return wrap
 }
 
 // zig: exprs.zig:sameBits
@@ -2890,23 +3077,160 @@ pub fn (c: mut Engine)->engine_float_literal(
 }
 
 // zig: exprs.zig:floatForInt
-pub fn (c: mut Engine)->engine_float_for_int(_: ast::ExprRef, _: checked::Type) !BodyError {
-    return c->unported("zig:exprs.zig:floatForInt")
+pub fn (c: mut Engine)->engine_float_for_int(e: ast::ExprRef, t: checked::Type) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let lit: ast::ExprKind = node.kind
+    let x: f64
+    let negative: bool
+    let origin: ?ast::Ref<ast::FromC>
+    match lit {
+        ast::ExprKind.Float => {
+            x = f64.parse(c.src.spelling(lit.digits)) ?? f64.INF
+            negative = lit.negative
+            origin = lit.c
+        }
+        _ => panic("expected a floating literal")
+    }
+    if origin != null {
+        let k: ast::FromC = c.file.arena.from_c.get(origin)
+        // Zig's decimal format expands the exponent of the shortest spelling.
+        let shortest = "${x}"
+        let exponent: ?usize = shortest.index_of("e")
+        let digits: String
+        if exponent == null {
+            digits = shortest.trim_suffix(".0").clone()
+        } else {
+            let power: ?i64 = i64.parse(shortest[(exponent + 1)..])
+            if power == null {
+                panic("invalid float exponent")
+            }
+            let mantissa: String = shortest[..<exponent].trim_suffix(".0").replace_all(".", "")
+            if power < 0 {
+                digits = "0.${"0".repeat(usize(-power-1))}${mantissa}"
+            } else {
+                let point: usize = usize(power) + 1
+                if point >= mantissa.len() {
+                    digits = "${mantissa}${"0".repeat(point-mantissa.len())}"
+                } else {
+                    digits = "${mantissa[..<point]}.${mantissa[point..]}"
+                }
+            }
+        }
+        let sign: String
+        if negative {
+            sign = "-"
+        } else {
+            sign = ""
+        }
+        let ty: String = c.engine_tn(t)
+        let message = "`c::${k.name}` is a float, ${sign}${digits} (C: `${k.c_type}`), but ${diag::an(ty)} is wanted here"
+        let from: String = k.type.clone() ?? "f64"
+        let value: String = try c->engine_text(e)
+        let edit = EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "${ty}(${from}(${value}))",
+            note: ", which drops the fraction and checks that it fits",
+            ..
+        }
+        return try c->engine_report_edit(node.start, "type-mismatch", own message, own edit)
+    }
+    let whole: f64
+    if negative {
+        whole = math::trunc(-x)
+    } else {
+        whole = math::trunc(x)
+    }
+    let example: String
+    if whole >= -f64(t.min().magnitude) && whole <= f64(t.max().magnitude) {
+        // The f64 conversion of the largest u64 rounds up to 2^64.
+        if whole == 18446744073709551616.0 {
+            example = "write an integer, as in `18446744073709551616`"
+        } else if whole < 0.0 {
+            example = "write an integer, as in `-${u64(-whole)}`"
+        } else {
+            example = "write an integer, as in `${u64(whole)}`"
+        }
+    } else {
+        example = "write an integer"
+    }
+    let value: String = try c->engine_text(e)
+    c->engine_report(
+        node.start,
+        "type-mismatch",
+        "`${value}` is a float, but ${diag::an(c.engine_tn(t))} is wanted here",
+        "${example}; a float value is converted with `${c.engine_tn(t)}(x)`, which drops the fraction",
+    )
 }
 
 // zig: exprs.zig:floatBits
 pub fn (c: mut Engine)->engine_float_bits(
-    _: u32,
-    _: EngineFloatBits,
-    _: String,
-    _: checked::Type,
+    at: u32,
+    op: EngineFloatBits,
+    x: String,
+    t: checked::Type,
 ) !BodyError {
-    return c->unported("zig:exprs.zig:floatBits")
+    let symbol: String
+    match op {
+        EngineFloatBits.Bin => {
+            symbol = op.op.symbol()
+            if !op.op.is_bitwise() {
+                let plain: String
+                match op.op {
+                    ast::BinOp.AddWrap => plain = "+"
+                    ast::BinOp.SubWrap => plain = "-"
+                    _ => plain = "*"
+                }
+                c->engine_report(
+                    at,
+                    "operand-type",
+                    "`${symbol}` wraps integers, and `${x}` is ${diag::an(c.engine_tn(t))}: float arithmetic has no overflow check to wrap around",
+                    "write `${plain}`, which gives an infinity where a float overflows",
+                )
+                return
+            }
+        }
+        EngineFloatBits.BitNot => symbol = "~"
+    }
+    let whole: String = c.engine_whole_of(x)
+    let tag: String
+    if t == checked::TYPE_F32 {
+        tag = "f32"
+    } else {
+        tag = "f64"
+    }
+    let bits = "${tag}.to_bits(${x})"
+    let example: String
+    let on_bits: String
+    var power = ""
+    match op {
+        EngineFloatBits.BitNot => {
+            example = "~${whole}"
+            on_bits = "~${bits}"
+        }
+        EngineFloatBits.Bin => {
+            example = "${whole} ${symbol} …"
+            on_bits = "${bits} ${symbol} …"
+            if op.op == ast::BinOp.BitXor {
+                power = "; for a power, `math::pow(base, exponent)`"
+            }
+        }
+    }
+    c->engine_report(
+        at,
+        "operand-type",
+        "`${symbol}` is for integers only, and `${x}` is ${diag::an(c.engine_tn(t))}",
+        "for its bits, write `${on_bits}`, and `${tag}.from_bits(n)` makes the float back; for whole numbers, compute in an integer type, as in `${example}`${power}",
+    )
 }
 
 // zig: exprs.zig:wholeOf
-pub fn (c: mut Engine)->engine_whole_of(_: String) String!BodyError {
-    return c->unported("zig:exprs.zig:wholeOf")
+fn (_: Engine).engine_whole_of(x: String) String {
+    let v: ?f64 = f64.parse(x)
+    if v == null || !math::is_finite(v) || math::abs(v) >= 9.2e18 {
+        return "i64(${x})"
+    }
+    return "i64(${i64(math::trunc(v))})"
 }
 
 // zig: exprs.zig:nullValue
@@ -3478,11 +3802,68 @@ pub fn (c: mut Engine)->engine_place_around(e: ast::ExprRef) ?ast::ExprRef!BodyE
 
 // zig: exprs.zig:noError
 pub fn (c: mut Engine)->engine_no_error(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: ast::Name,
+    object: ast::ExprRef,
+    t: checked::Type,
+    name: ast::Name,
 ) !BodyError {
-    return c->unported("zig:exprs.zig:noError")
+    let x: String = try c->engine_text(object)
+    if t.is_optional() && t.base().is_union() {
+        return try c->engine_optional_use(
+            object,
+            t,
+            "its error can't be read",
+            ["read `", ".error`"],
+            true,
+        )
+    }
+    let p: EnginePath = try c->engine_path_of(object)
+    let i: ?u32 = p.local
+    if i != null && p.fields.count == 0 && c.rows.locals.rows[usize(i)].type.base().is_union() {
+        let n: ?EngineNote = try c->engine_narrowed_by(object)
+        if n != null {
+            let at: u32 = c.file.arena.expr(object).start
+            let why = "`${x}` is ${diag::an(c.engine_tn(t))} here: ${try c.engine_why_narrowed(n)}, so `${x}.error` is always null"
+            let r: ?EngineErrorReader = c.ctx.error_reader
+            if r != null && c.engine_match_error_of(r.side) == object {
+                let k: ast::ExprKind = c.file.arena.expr(r.at).kind
+                match k {
+                    ast::ExprKind.Match => {
+                        let fix: EngineFix = c.engine_null_arm_in_place(r.at)
+                        c->engine_report_fix(
+                            at,
+                            "never-error",
+                            "${why}, and this `match` always takes its `null` arm",
+                            own fix,
+                        )
+                        return
+                    }
+                    ast::ExprKind.Binary => {
+                        let fix: EngineFix = try c->engine_never_null_fix(
+                            r.at,
+                            r.side,
+                            k.op == ast::BinOp.Eq,
+                        )
+                        c->engine_report_fix(at, "never-error", own why, own fix)
+                        return
+                    }
+                    _ => {}
+                }
+            }
+            c->engine_report(
+                at,
+                "never-error",
+                own why,
+                "remove the read of `${x}.error`, or move it where `${x}` may hold an error",
+            )
+            return
+        }
+    }
+    c->engine_report(
+        name.start,
+        "no-error",
+        "`${x}` is ${diag::an(c.engine_tn(t))}, and only a value or an error, `T!E`, has `.error`",
+        "remove `.error`",
+    )
 }
 
 // zig: exprs.zig:argAlone
@@ -3532,13 +3913,70 @@ fn (c: mut Engine)->engine_arg_alone_scoped(v: ast::ExprRef) checked::ExprId!Bod
 
 // zig: exprs.zig:optionalCall
 pub fn (c: mut Engine)->engine_optional_call(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: ast::Name,
-    _: ast::Run<ast::ExprRef>,
-    _: bool,
+    object: ast::ExprRef,
+    t: checked::Type,
+    name: ast::Name,
+    args: ast::Run<ast::ExprRef>,
+    arrow: bool,
 ) !BodyError {
-    return c->unported("zig:exprs.zig:optionalCall")
+    for i in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        try c->engine_arg_alone(a)
+    }
+    let x: String = try c->engine_text(object)
+    let word: String = name.text(c.src).clone()
+    if word == "unwrap" || word == "expect" {
+        let message = "`${x}` is ${diag::an(c.engine_tn(t))}, and there is no `.${word}()`: an optional is unwrapped by a test for null, in an `if` that leaves"
+        let guard: String = try c->engine_guard_fix(object, ["use `", "`"])
+        let side: String = try c->engine_default_side(object)
+        c->engine_report(
+            name.start,
+            "unwrap",
+            own message,
+            "${guard}; or give a default: `${side} ?? …`",
+        )
+    } else if word == "unwrap_or" && args.len() == 1 {
+        let inner: ast::ExprRef = parser::strip_parens(
+            c.file.arena.operands.get(args)[0],
+            c.file.arena,
+        )
+        let message = "`${x}` is ${diag::an(c.engine_tn(t))}, and there is no `.unwrap_or()`: `??` gives what to use when an optional is null"
+        let rhs: String = try c->engine_text(inner)
+        let fix: String
+        match c.file.arena.expr(inner).kind {
+            ast::ExprKind.Binary => fix = "write `${x} ?? (${rhs})`"
+            _ => fix = "write `${x} ?? ${rhs}`"
+        }
+        c->engine_report(name.start, "unwrap", own message, own fix)
+    } else if word == "is_some" || word == "is_none" {
+        let op: String
+        if word[3] == 's' {
+            op = "!="
+        } else {
+            op = "=="
+        }
+        c->engine_report(
+            name.start,
+            "unwrap",
+            "`${x}` is ${diag::an(c.engine_tn(t))}, and there is no `.${word}()`: an optional is compared with `null`",
+            "write `${x} ${op} null`",
+        )
+    } else {
+        let dot: String
+        if arrow {
+            dot = "->"
+        } else {
+            dot = "."
+        }
+        let call = "${dot}${word}(…)`"
+        try c->engine_optional_use(
+            object,
+            t,
+            "a function can't be called on it",
+            ["call `", call],
+            true,
+        )
+    }
 }
 
 // zig: exprs.zig:valueExample
