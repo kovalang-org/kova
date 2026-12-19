@@ -4,8 +4,8 @@ import std
 import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
-import kova_selfhost::host
 import kova_selfhost::diag
+import kova_selfhost::host
 
 enum EngineNameDiagnostics implements std::Equality {
     All,
@@ -110,11 +110,40 @@ fn (c: mut Engine)->engine_resolve_local_text(
 }
 
 // zig: written_types.zig:spelledIn
-fn (c: Engine).spelled_in(r: TypeRow) String {
-    if c.src.root || c.src.in_std || !c.input.sees_module(c.src, r.src) {
+fn (c: Engine).spelled_in(r: TypeRow, reader: ?SourceRef) String {
+    if reader == null {
         return r.name.clone()
     }
-    let prefix: String = "${last_name(c.src.module)}::"
+    let here: bool = reader == c.input.source_ref
+    if here && (c.src.root || c.src.in_std) {
+        return r.name.clone()
+    }
+    let src: SourceRef = r.src
+    let file: u32
+    match src {
+        SourceRef.Std, SourceRef.Object => return r.name.clone()
+        SourceRef.File => file = src.index
+    }
+    let decl: diag::Source = c.input.units[usize(file)].src
+    if decl.root || decl.in_std {
+        return r.name.clone()
+    }
+    if here {
+        if !same_module(c.src, decl) {
+            return r.name.clone()
+        }
+    } else {
+        let other: SourceRef = reader
+        match other {
+            SourceRef.File => {
+                if !same_module(c.input.units[usize(other.index)].src, decl) {
+                    return r.name.clone()
+                }
+            }
+            SourceRef.Std, SourceRef.Object => return r.name.clone()
+        }
+    }
+    let prefix: String = "${last_name(decl.module)}::"
     if r.name.len() > prefix.len() && r.name.starts_with(prefix) {
         return r.name[prefix.len()..].clone()
     }
@@ -122,13 +151,13 @@ fn (c: Engine).spelled_in(r: TypeRow) String {
 }
 
 // zig: types.zig:typeArgsText
-fn (c: Engine).engine_args_text(args: []checked::Type) String {
+fn (c: Engine).engine_args_text_in(args: []checked::Type, reader: ?SourceRef) String {
     var text: String = ""
     for i, arg in args {
         if i > 0 {
             text->append(", ")
         }
-        text->append(c.type_name_in(arg))
+        text->append(c.engine_type_name_in(arg, reader))
     }
     return text
 }
@@ -138,6 +167,7 @@ fn (c: Engine).engine_function_name(
     f: FuncShape,
     args: []checked::Type,
     spellings: ?[]?String,
+    reader: ?SourceRef,
 ) String {
     var name: String = "fn("
     for k, m in f.modes {
@@ -155,7 +185,7 @@ fn (c: Engine).engine_function_name(
         if n != null {
             name->append(n)
         } else {
-            name->append(c.type_name_in(args[k]))
+            name->append(c.engine_type_name_in(args[k], reader))
         }
     }
     name->append(")")
@@ -171,31 +201,31 @@ fn (c: Engine).engine_function_name(
         if n != null {
             name->append(n)
         } else {
-            name->append(c.type_name_in(args[k]))
+            name->append(c.engine_type_name_in(args[k], reader))
         }
     }
     return name
 }
 
 // zig: types.zig:instanceName
-fn (c: Engine).engine_instance_name(d: TypeRow, args: []checked::Type) String {
+fn (c: Engine).engine_instance_name(d: TypeRow, args: []checked::Type, reader: ?SourceRef) String {
     let shape: ?FuncShape = d.func
     if shape != null {
-        return c.engine_function_name(shape, args, null)
+        return c.engine_function_name(shape, args, null, reader)
     }
     if d.pointer {
         if args[0] == checked::VOID {
             return "AnyPtr"
         }
-        return "Ptr<${c.type_name_in(args[0])}>"
+        return "Ptr<${c.engine_type_name_in(args[0], reader)}>"
     }
     if d.name == SLICE_DECL {
-        return "[]${c.type_name_in(args[0])}"
+        return "[]${c.engine_type_name_in(args[0], reader)}"
     }
     if d.array != null {
-        return "[${d.array}]${c.type_name_in(args[0])}"
+        return "[${d.array}]${c.engine_type_name_in(args[0], reader)}"
     }
-    return "${c.spelled_in(d)}<${c.engine_args_text(args)}>"
+    return "${c.spelled_in(d, reader)}<${c.engine_args_text_in(args, reader)}>"
 }
 
 // zig: types.zig:Types.ownPlain
@@ -208,7 +238,7 @@ fn (c: mut Engine)->engine_own_plain(
     if !try c->engine_is_plain_in(t) {
         return true
     }
-    let name: String = c.type_name_in(t)
+    let name: String = c.engine_type_name_in(t, c.input.source_ref)
     c->engine_own_plain_at(
         at,
         "`own` means nothing on ${diag::an(name)}, which is plain data: a borrow of it can be copied for nothing",
@@ -236,10 +266,10 @@ fn (c: mut Engine)->engine_own_plain_at(at: u32, message: own String, fix: own S
 
 #c(blocks)
 // zig: types.zig:typeNameIn
-fn (c: Engine).type_name_in(t: checked::Type) String {
+fn (c: Engine).engine_type_name_in(t: checked::Type, reader: ?SourceRef) String {
     if host::stack_low() {
         var req = EngineTypeRequest{
-            turns: List<EngineTypeRead>.from([EngineTypeRead.Name{ t: t }]),
+            turns: List<EngineTypeRead>.from([EngineTypeRead.Name{ t: t, reader: reader }]),
         }
         var out = EngineTypeAnswer{ .. }
         let err: i32 = c::kova_host_fresh_stack(engine_type_read_continue, mut req, c, mut out)
@@ -248,10 +278,10 @@ fn (c: Engine).type_name_in(t: checked::Type) String {
         }
         return out.name
     }
-    return c.type_name_in_inner(t)
+    return c.engine_type_name_in_inner(t, reader)
 }
 
-fn (c: Engine).type_name_in_inner(t: checked::Type) String {
+fn (c: Engine).engine_type_name_in_inner(t: checked::Type, reader: ?SourceRef) String {
     let b: checked::Type = t.base()
     let i: ?u32 = b.named_index()
     let text: String
@@ -259,20 +289,20 @@ fn (c: Engine).type_name_in_inner(t: checked::Type) String {
         let r: TypeRow = c.input.types.row(i)
         let g: ?u32 = r.generic
         if g == i && r.name == SLICE_DECL {
-            text = "[]${c.engine_args_text(r.args)}"
+            text = "[]${c.engine_args_text_in(r.args, reader)}"
         } else if g == i && r.array != null {
-            text = "${r.name}${c.engine_args_text(r.args)}"
+            text = "${r.name}${c.engine_args_text_in(r.args, reader)}"
         } else if g == i {
-            text = "${c.spelled_in(r)}<${c.engine_args_text(r.args)}>"
+            text = "${c.spelled_in(r, reader)}<${c.engine_args_text_in(r.args, reader)}>"
         } else {
-            text = c.engine_named_in(r)
+            text = c.engine_named_in(r, reader)
         }
         if t.depth() <= 1 && r.pointer && g != i {
             let to: checked::Type = r.args[0]
             let record: ?ForeignLayout = c.input.types.record_layout(to)
             if record != null {
                 if record.callback != null {
-                    let func: String = c.type_name_in(record.callback.func)
+                    let func: String = c.engine_type_name_in(record.callback.func, reader)
                     if t.is_optional() {
                         return "?export ${func}"
                     }
@@ -289,8 +319,9 @@ fn (c: Engine).type_name_in_inner(t: checked::Type) String {
         }
     } else if b.is_union() {
         let v: checked::Type = b.union_value()
-        let value: String = c.type_name_in(v)
-        let err: String = c.spelled_in(c.input.types.row(b.union_error().named_index() ?? 0))
+        let value: String = c.engine_type_name_in(v, reader)
+        let e: TypeRow = c.input.types.row(b.union_error().named_index() ?? 0)
+        let err: String = c.spelled_in(e, reader)
         let result: String = result_spelling(v, value, err)
         if t.is_optional() {
             text = "(${result})"
@@ -555,8 +586,7 @@ pub fn (c: mut Engine)->engine_first_param(t: checked::Type) ?checked::Type!Body
 
 // zig: types.zig:moves
 fn (c: mut Engine)->engine_types_moves(t: checked::Type) bool!BodyError {
-    let plain: Plain = try c->engine_classify_plain(t)
-    if plain != Plain.Plain {
+    if !try c->engine_is_plain_in(t) {
         return true
     }
     let i: ?u32 = t.base().named_index()
@@ -686,6 +716,289 @@ pub fn (c: Engine).engine_types_func_of(t: checked::Type) ?EngineTypesFuncOf {
     return EngineTypesFuncOf{ index: i, count: n, ret: ret }
 }
 
+// zig: types.zig:Types.function
+pub fn (c: mut Engine)->engine_types_function(
+    given: own FuncShape,
+    args: []checked::Type,
+) checked::Type!BodyError {
+    var shape: FuncShape = own given
+    for k in 0..<shape.modes.len() {
+        if shape.modes[k] == ParamMode.Own && try c->engine_own_means_nothing(args[k]) {
+            shape.modes[k] = ParamMode.Borrow
+        }
+    }
+    let key: Made
+    if args.len() == 0 {
+        key = Made.BareFunc
+    } else {
+        key = Made.Func{ shape: shape.clone() }
+    }
+    let hit: ?u32!RowError = c.input.types.find(key)
+    if hit.error != null {
+        return BodyError.PrefixDamage
+    }
+    if hit != null {
+        if args.len() == 0 {
+            if c.input.types->demand(hit) == null {
+                return BodyError.PrefixDamage
+            }
+            return checked::Type.of_named(hit)
+        }
+        return try c->engine_types_instance(hit, args)
+    }
+    let g: u32 = c.input.types.len()
+    let origin: ?SourceRef = c.input.types.origin
+    if origin == null {
+        return BodyError.PrefixDamage
+    }
+    let standard: bool = c.engine_source_in_std(origin)
+    c.input.types->engine_intern(own key, g)
+    if args.len() == 0 {
+        let row = TypeRow{ name: "fn()", src: origin, func: own shape, .. }
+        if c.input.types->append_type(own row, standard) == checked::ERR {
+            return BodyError.PrefixDamage
+        }
+        return checked::Type.of_named(g)
+    }
+    var params = List<checked::Type>.new()
+    for k in 0..<args.len() {
+        params->push(checked::Type.of_named(g + 1 + u32(k)))
+    }
+    let decl = TypeRow{
+        name: "fn",
+        src: origin,
+        generic: g,
+        args: own params,
+        open: true,
+        func: own shape,
+        ..
+    }
+    if c.input.types->append_type(own decl, standard) == checked::ERR {
+        return BodyError.PrefixDamage
+    }
+    for _ in args {
+        let param = TypeRow{ name: "T", src: origin, param: true, open: true, .. }
+        if c.input.types->append_type(own param, standard) == checked::ERR {
+            return BodyError.PrefixDamage
+        }
+    }
+    return try c->engine_types_instance(g, args)
+}
+
+// zig: types.zig:ownMeansNothing
+pub fn (c: mut Engine)->engine_own_means_nothing(t: checked::Type) bool!BodyError {
+    if (
+        t == checked::ERR
+        || c.engine_types_is_open(t)
+        || c.engine_types_func_of(t) != null
+        || c.engine_types_is_slice(t)
+        || (try c->engine_iface_in(t)) != null
+    ) {
+        return false
+    }
+    if c.input.types.primitive(t) {
+        return true
+    }
+    if !c.input.types.ready {
+        return false
+    }
+    if c.input.types.filling.len() > 0 {
+        var walk = EngineFillWalk{ .. }
+        let filled: bool!BodyError = c->engine_fill_within(t, mut walk)
+        (own walk).engine_finish_fill_walk()
+        if filled.error != null {
+            return filled.error
+        }
+        if !filled {
+            c.input.types.unsure = true
+            return false
+        }
+    }
+    return try c->engine_is_plain_in(t)
+}
+
+struct EngineFillWalk {
+    visited: Set<u32> = Set<u32>.new(),
+    path: List<u32> = List<u32>.new(),
+    answer: bool = false,
+    failure: ?BodyError = null,
+}
+
+// Consuming the walk releases its visited set, also on a refused fill.
+// zig: helpers.zig:Visited.deinit
+fn (_: own EngineFillWalk).engine_finish_fill_walk() {}
+
+export fn engine_fill_continue(c: mut Engine, t: checked::Type, walk: mut EngineFillWalk) {
+    let result: bool!BodyError = c->engine_fill_within_inner(t, mut walk)
+    if result.error != null {
+        walk.failure = result.error
+    } else {
+        walk.answer = result
+    }
+}
+
+#c(blocks)
+// zig: types.zig:fillWithin
+fn (c: mut Engine)->engine_fill_within(t: checked::Type, walk: mut EngineFillWalk) bool!BodyError {
+    if host::stack_low() {
+        let err: i32 = c::kova_host_fresh_stack(engine_fill_continue, mut c, t, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer
+    }
+    return try c->engine_fill_within_inner(t, mut walk)
+}
+
+fn (c: mut Engine)->engine_fill_within_inner(
+    t: checked::Type,
+    walk: mut EngineFillWalk,
+) bool!BodyError {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return (
+            try c->engine_fill_within(b.union_value(), mut walk)
+            && try c->engine_fill_within(b.union_error(), mut walk)
+        )
+    }
+    let i: ?u32 = b.named_index()
+    if i == null || (try c->engine_held_of(i)) != null {
+        return true
+    }
+    if c.input.types.filling.contains(i) {
+        return false
+    }
+    if engine_type_visited(mut walk.visited, walk.path, i) {
+        return true
+    }
+    if (try c->engine_stored_type_at(i)).pending {
+        try c->engine_types_fill(i)
+    }
+    let lists: usize = (try c->engine_stored_type_at(i)).lists()
+    for k in 0..<lists {
+        let fields: usize = c.input.types.row(i).list(k).len()
+        for j in 0..<fields {
+            let f: Field = c.input.types.row(i).list(k)[j]
+            if f.is_indirect {
+                continue
+            }
+            let child: checked::Type = f.type
+            walk.path->push(i)
+            let ok: bool!BodyError = c->engine_fill_within(child, mut walk)
+            walk.path->pop()
+            if ok.error != null {
+                return ok.error
+            }
+            if !ok {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// zig: types.zig:fill
+fn (c: mut Engine)->engine_types_fill(i: u32) !BodyError {
+    var row: TypeRow = (try c->engine_stored_type_at(i)).clone()
+    row.pending = false
+    c.input.types->edit(i, own row)
+    let depth: usize = c.input.types.refill.len()
+    c.input.types.filling->push(i)
+    let outer: bool = c.input.types.unsure
+    c.input.types.unsure = false
+    let given: !BodyError = c->engine_give_fields(i)
+    c.input.types.filling->pop()
+    let unsure: bool = c.input.types.unsure
+    c.input.types.unsure = outer
+    if given.error != null {
+        c.input.types.refill->keep_first(depth)
+        return given.error
+    }
+    var done: TypeRow = (try c->engine_stored_type_at(i)).clone()
+    done.settled = true
+    c.input.types->edit(i, own done)
+    if unsure {
+        c.input.types.refill->push(i)
+    }
+    if c.input.types.filling.len() == 0 {
+        var next: ?u32 = c.input.types.refill->pop()
+        for next != null {
+            let again: !BodyError = c->engine_give_fields(next)
+            if again.error != null {
+                c.input.types.refill->clear()
+                return again.error
+            }
+            next = c.input.types.refill->pop()
+        }
+    }
+}
+
+// zig: types.zig:giveFields
+fn (c: mut Engine)->engine_give_fields(i: u32) !BodyError {
+    let g: ?u32 = (try c->engine_stored_type_at(i)).generic
+    if g == null {
+        panic("fields given to a type that is not an instance")
+    }
+    let lists: usize = (try c->engine_stored_type_at(g)).lists()
+    let inherited: bool = c.input.types.blame != null
+    if !inherited {
+        let name: String = try c->engine_own_name(EngineOwnNameArg0Key{ index: g })
+        let decl_row: TypeRow = c.input.types.row(g)
+        let args: String = c.engine_args_text_in(decl_row.args, decl_row.src)
+        c.type_blame_name = "${name}<${args}>"
+        c.input.types.blame = Blame{ src: decl_row.src, at: decl_row.name_start, .. }
+    }
+    // The substitution reads private argument runs. No extra body rows are published.
+    let before: checked::BodyMark = c.out.extent()
+    let from: checked::Run<checked::Type> = c.out->add_types(c.input.types.row(g).args)
+    let to: checked::Run<checked::Type> = c.out->add_types(c.input.types.row(i).args)
+    var failure: ?BodyError = null
+    for k in 0..<lists {
+        let fields: List<Field>!BodyError = c->engine_subst_fields(g, k, from, to)
+        if fields.error != null {
+            failure = fields.error
+            break
+        }
+        var changed: TypeRow = c.input.types.row(i).clone()
+        if k == 0 {
+            changed.fields = own fields
+        } else if changed.variants != null {
+            changed.variants[k - 1].fields = own fields
+        } else {
+            panic("an instance is missing its declaration's variants")
+        }
+        c.input.types->edit(i, own changed)
+    }
+    c.out->rewind_to(before)
+    if !inherited {
+        c.type_blame_name = null
+        c.input.types.blame = null
+    }
+    if failure != null {
+        return failure
+    }
+}
+
+// zig: types.zig:substFields
+fn (c: mut Engine)->engine_subst_fields(
+    g: u32,
+    k: usize,
+    from: checked::Run<checked::Type>,
+    to: checked::Run<checked::Type>,
+) List<Field>!BodyError {
+    var out = List<Field>.new()
+    let count: usize = c.input.types.row(g).list(k).len()
+    for j in 0..<count {
+        var field: Field = c.input.types.row(g).list(k)[j].clone()
+        field.type = try c->engine_types_subst(field.type, from, to)
+        out->push(own field)
+    }
+    return out
+}
+
 struct EngineSubstitution {
     from: checked::Run<checked::Type>,
     to: checked::Run<checked::Type>,
@@ -760,10 +1073,16 @@ fn (c: mut Engine)->engine_types_subst_inner(
                 let a: checked::Type = c.input.types.row(i).args[k]
                 args->push(try c->engine_types_subst(a, from, to))
             }
-            if c.input.types.row(i).func != null {
-                return c->unported("zig:types.zig:function")
+            let shape: ?FuncShape = c.input.types.row(i).func
+            if shape != null {
+                r = try c->engine_types_function(shape.clone(), args)
+            } else {
+                let g: ?u32 = c.input.types.row(i).generic
+                if g == null {
+                    panic("an open non-parameter without a declaration")
+                }
+                r = try c->engine_types_instance(g, args)
             }
-            return c->unported("zig:types.zig:instance")
         }
     }
     if r != checked::ERR && u32(r.depth()) + u32(t.depth()) > u32(checked::MAX_DEPTH) {
@@ -812,6 +1131,7 @@ enum EngineTypeQuery {
 enum EngineTypeRead {
     Name {
         t: checked::Type,
+        reader: ?SourceRef,
     },
 }
 
@@ -838,7 +1158,7 @@ export fn engine_type_read_continue(
         panic("missing type query")
     }
     match req {
-        EngineTypeRead.Name => out.name = c.type_name_in_inner(req.t)
+        EngineTypeRead.Name => out.name = c.engine_type_name_in_inner(req.t, req.reader)
     }
 }
 
@@ -1199,8 +1519,231 @@ pub fn (c: mut Engine)->engine_types_byte_list() checked::Type!BodyError {
 }
 
 // zig: types.zig:listOf_
-pub fn (c: mut Engine)->engine_types_list_of_item(_: checked::Type) checked::Type!BodyError {
-    return c->unported("zig:types.zig:instance")
+pub fn (c: mut Engine)->engine_types_list_of_item(item: checked::Type) checked::Type!BodyError {
+    let g: ?u32!RowError = c.input.types.std_decl("List")
+    if g.error != null || g == null {
+        return BodyError.PrefixDamage
+    }
+    return try c->engine_types_instance(g, [item])
+}
+
+// zig: types.zig:growing
+fn (c: mut Engine)->engine_growing(g: u32, args: []checked::Type) bool!BodyError {
+    for k in 0..<c.input.types.filling.len() {
+        let i: u32 = c.input.types.filling[k]
+        let ancestor: TypeRow = try c->engine_stored_type_at(i)
+        if ancestor.generic == g {
+            let first: List<checked::Type> = ancestor.args.clone()
+            return try c->engine_grew_too_far(args, first)
+        }
+    }
+    return false
+}
+
+// zig: types.zig:grewTooFar
+fn (c: mut Engine)->engine_grew_too_far(
+    args: []checked::Type,
+    first: []checked::Type,
+) bool!BodyError {
+    return (try c->engine_args_size(args)) >= (try c->engine_args_size(first)) + 64
+}
+
+// zig: types.zig:argsSize
+fn (c: mut Engine)->engine_args_size(args: []checked::Type) u32!BodyError {
+    var n: u32 = 0
+    for a in args {
+        n += try c->engine_types_size(a)
+    }
+    return n
+}
+
+struct EngineSizeRequest {
+    failure: ?BodyError = null,
+    result: u32 = 0,
+}
+
+export fn engine_size_continue(c: mut Engine, t: checked::Type, req: mut EngineSizeRequest) {
+    let result: u32!BodyError = c->engine_types_size_inner(t)
+    if result.error != null {
+        req.failure = result.error
+    } else {
+        req.result = result
+    }
+}
+
+#c(blocks)
+// zig: types.zig:Types.size
+fn (c: mut Engine)->engine_types_size(t: checked::Type) u32!BodyError {
+    if host::stack_low() {
+        var req = EngineSizeRequest{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_size_continue, mut c, t, mut req)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if req.failure != null {
+            return req.failure
+        }
+        return req.result
+    }
+    return try c->engine_types_size_inner(t)
+}
+
+fn (c: mut Engine)->engine_types_size_inner(t: checked::Type) u32!BodyError {
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return 1
+    }
+    let info: TypeRow = try c->engine_stored_type_at(i)
+    var n: u32 = 1
+    if info.generic != null && info.generic != i {
+        for k in 0..<info.args.len() {
+            let a: checked::Type = c.input.types.row(i).args[k]
+            n += try c->engine_types_size(a)
+        }
+    }
+    return n
+}
+
+// zig: types.zig:instance
+pub fn (c: mut Engine)->engine_types_instance(
+    g: u32,
+    args: []checked::Type,
+) checked::Type!BodyError {
+    for a in args {
+        if a == checked::ERR {
+            return checked::ERR
+        }
+    }
+    try c->engine_stored_type_at(g)
+    for a in args {
+        if c.input.types->demand_type(a) == checked::ERR {
+            return BodyError.PrefixDamage
+        }
+    }
+    let params: []checked::Type = c.input.types.row(g).args
+    var same: bool = args.len() == params.len()
+    if same {
+        for k, arg in args {
+            if arg != params[k] {
+                same = false
+                break
+            }
+        }
+    }
+    if same {
+        return checked::Type.of_named(g)
+    }
+    if c.input.types.blame != null && (try c->engine_growing(g, args)) {
+        return c->unported("zig:types.zig:reportGrowth")
+    }
+    let key = Made.Instance{ generic: g, args: List<checked::Type>.from(args) }
+    let hit: ?u32!RowError = c.input.types.find(key)
+    if hit.error != null {
+        return BodyError.PrefixDamage
+    }
+    if hit != null {
+        if c.input.types->demand(hit) == null {
+            return BodyError.PrefixDamage
+        }
+        return checked::Type.of_named(hit)
+    }
+    var open = false
+    for a in args {
+        open = open || c.engine_types_is_open(a)
+    }
+    let d: TypeRow = c.input.types.row(g)
+    let name: String = c.engine_instance_name(d, args, null)
+    let variants: ?List<Variant>
+    if d.variants != null {
+        var vs = List<Variant>.new()
+        for v in d.variants {
+            vs->push(Variant{ name: v.name.clone(), tuple: v.tuple, .. })
+        }
+        variants = own vs
+    } else {
+        variants = null
+    }
+    let i: u32 = c.input.types.len()
+    let made_by: ?u32
+    if c.input.types.blame != null {
+        made_by = c.input.types.blame.made_by
+    } else {
+        made_by = null
+    }
+    var row = TypeRow{
+        name: own name,
+        src: d.src,
+        public: d.public,
+        name_start: d.name_start,
+        line: d.line,
+        in_test_file: d.in_test_file,
+        variants: own variants,
+        is_error: d.is_error,
+        generic: g,
+        args: List<checked::Type>.from(args),
+        open: open,
+        pending: true,
+        pointer: d.pointer,
+        func: d.func.clone(),
+        array: d.array,
+        made_by: made_by,
+        drops: d.drops,
+        ..
+    }
+    // In a body the current expression or statement overrides the enclosing spot.
+    let outer: ?Spot = c.input.types.spot
+    if c.ctx.spot != null {
+        c.input.types.spot = Spot{ src: c.input.source_ref, at: c.ctx.spot }
+    }
+    row.seen = c.input.types.engine_spot_seen()
+    c.input.types.spot = outer
+    c.input.types->engine_intern(own key, i)
+    let standard: bool = c.engine_source_in_std(row.src)
+    if c.input.types->append_type(own row, standard) == checked::ERR {
+        return BodyError.PrefixDamage
+    }
+    if c.input.types.ready {
+        try c->engine_types_fill(i)
+    }
+    return checked::Type.of_named(i)
+}
+
+// zig: types.zig:Types.pointer
+pub fn (c: mut Engine)->engine_c_pointer(t: checked::Type) checked::Type!BodyError {
+    let hit: ?u32!RowError = c.input.types.find(Made.Pointer)
+    if hit.error != null {
+        return BodyError.PrefixDamage
+    }
+    let g: u32
+    if hit != null {
+        g = hit
+    } else {
+        g = c.input.types.len()
+        c.input.types->engine_intern(Made.Pointer, g)
+        let any: checked::Type = checked::Type.of_named(g + 1)
+        let origin: ?SourceRef = c.input.types.origin
+        if origin == null {
+            return BodyError.PrefixDamage
+        }
+        let standard: bool = c.engine_source_in_std(origin)
+        let decl = TypeRow{
+            name: "*",
+            src: origin,
+            generic: g,
+            args: List<checked::Type>.from([any]),
+            open: true,
+            pointer: true,
+            ..
+        }
+        if c.input.types->append_type(own decl, standard) == checked::ERR {
+            return BodyError.PrefixDamage
+        }
+        let param = TypeRow{ name: "T", src: origin, param: true, open: true, .. }
+        if c.input.types->append_type(own param, standard) == checked::ERR {
+            return BodyError.PrefixDamage
+        }
+    }
+    return try c->engine_types_instance(g, [t])
 }
 
 struct EngineTypesListOf {
@@ -1302,7 +1845,11 @@ pub fn (c: Engine).engine_slice_in(t: checked::Type) ?checked::Type {
 
 // zig: types.zig:slice
 pub fn (c: mut Engine)->engine_slice(item: checked::Type) checked::Type!BodyError {
-    return c.input.types->slice(item)
+    let g: ?u32!RowError = c.input.types.std_decl(SLICE_DECL)
+    if g.error != null || g == null {
+        return BodyError.PrefixDamage
+    }
+    return try c->engine_types_instance(g, [item])
 }
 
 // zig: types.zig:setOf
@@ -1319,17 +1866,17 @@ pub fn (c: Engine).engine_set_item(t: checked::Type) ?checked::Type {
 }
 
 // zig: types.zig:namedIn
-fn (c: Engine).engine_named_in(r: TypeRow) String {
+fn (c: Engine).engine_named_in(r: TypeRow, reader: ?SourceRef) String {
     let g: ?u32 = r.generic
-    if g != null && c.input.types.row(g).args != r.args {
-        return c.engine_instance_name(c.input.types.row(g), r.args)
+    if reader != null && g != null && c.input.types.row(g).args != r.args {
+        return c.engine_instance_name(c.input.types.row(g), r.args, reader)
     }
-    return c.spelled_in(r)
+    return c.spelled_in(r, reader)
 }
 
 // zig: checker.zig:named
 pub fn (c: Engine).engine_type_named_text(i: u32) String!BodyError {
-    return c.engine_named_in(c.input.types.row(i))
+    return c.engine_named_in(c.input.types.row(i), c.input.source_ref)
 }
 
 pub fn (c: Engine).engine_operator_slot(
@@ -1441,9 +1988,9 @@ fn (c: mut Engine)->engine_pointer_arg_text(
 ) EnginePointerArgText!BodyError {
     let d: TypeRow = try c->engine_info_at(decl)
     let arity: usize = d.args.len()
-    let d_name: String = c.spelled_in(d)
-    let a: String = c.type_name_in(arg)
-    let p: String = c.type_name_in(param)
+    let d_name: String = c.spelled_in(d, c.input.source_ref)
+    let a: String = c.engine_type_name_in(arg, c.input.source_ref)
+    let p: String = c.engine_type_name_in(param, c.input.source_ref)
     let k: ?u32 = arg.base().named_index()
     if k == null {
         panic("a pointer argument has a named base")
@@ -1458,7 +2005,7 @@ fn (c: mut Engine)->engine_pointer_arg_text(
         } else {
             what = "`${a}`, holds a raw pointer"
         }
-        lead = "`${call.name}` gives ${diag::an(c.type_name_in(call.gives))}, whose `${p}` ${what}"
+        lead = "`${call.name}` gives ${diag::an(c.engine_type_name_in(call.gives, c.input.source_ref))}, whose `${p}` ${what}"
     } else if bare {
         lead = "`${a}` is a raw pointer, given for `${p}` of `${d_name}`, a generic type of this package"
     } else {
@@ -1476,7 +2023,7 @@ fn (c: mut Engine)->engine_pointer_arg_text(
         fix = "write the pointer in the type of `${d_name}`'s field, `${opt}AnyPtr`, where its functions see one; or declare a struct of your own with ${diag::an(a)} field"
     } else if bare && arity == 1 {
         let item: checked::Type = (try c->engine_info_at(k)).args[0]
-        let to: String = c.type_name_in(item)
+        let to: String = c.engine_type_name_in(item, c.input.source_ref)
         fix = "write the pointer in the type of `${d_name}`'s field, `${opt}Ptr<${p}>`, where its functions see one, and give `${d_name}` what it points to, `${d_name}<${to}>`; or declare a struct of your own with ${diag::an(a)} field"
     } else {
         fix = "write the pointer in the type of `${d_name}`'s field, as `Ptr<${p}>`, where its functions see one; or declare a struct of your own with ${diag::an(a)} field"
@@ -1599,10 +2146,15 @@ fn (c: mut Engine)->engine_clone_walk_inner(
         }
         return EngineCloneBlocker{ type: b, .. }
     }
-    if info.iface != null || c.input.types.is_slice(b) {
+    if info.iface != null || c.engine_types_is_slice(b) {
         return EngineCloneBlocker{ type: b, .. }
     }
-    if info.pointer || info.func != null || walk->engine_clone_visited(i) {
+    if (
+        info.pointer
+        || info.func != null
+        || c.rows.clone_path.contains(i)
+        || engine_type_visited(mut walk.visited, walk.path, i)
+    ) {
         return null
     }
     walk.path->push(i)
@@ -1615,11 +2167,11 @@ fn (c: mut Engine)->engine_clone_walk_inner(
 }
 
 // zig: helpers.zig:Visited.met
-fn (walk: mut EngineCloneWalk)->engine_clone_visited(i: u32) bool {
-    if walk.visited.contains(i) || walk.path.contains(i) {
+fn engine_type_visited(visited: mut Set<u32>, path: []u32, i: u32) bool {
+    if visited.contains(i) || path.contains(i) {
         return true
     }
-    walk.visited->add(i)
+    visited->add(i)
     return false
 }
 
@@ -1651,12 +2203,19 @@ fn (c: mut Engine)->engine_clone_children(
                 }
             } else {
                 // Conditional interface trials inherit the active path, not this walk's seen set.
-                let blocker: ?checked::Type = try c->engine_types_lacking(
+                let depth: usize = c.rows.clone_path.len()
+                for parent in walk.path {
+                    c.rows.clone_path->push(parent)
+                }
+                let blocker: ?checked::Type!BodyError = c->engine_types_lacking(
                     arg,
                     cond.bound,
                     walk.met,
-                    walk.path,
                 )
+                c.rows.clone_path->keep_first(depth)
+                if blocker.error != null {
+                    return blocker.error
+                }
                 if blocker != null {
                     return EngineCloneBlocker{ type: blocker, bound: cond.bound }
                 }
@@ -1804,7 +2363,7 @@ pub fn (c: mut Engine)->engine_unmet_line(
     }
     for cond in conditions {
         if cond.on.engine_target_eql(on) {
-            let blocker: ?checked::Type = try c->engine_types_lacking(a, cond.bound, met, [])
+            let blocker: ?checked::Type = try c->engine_types_lacking(a, cond.bound, met)
             if blocker != null {
                 return EngineUnmet{
                     decl: 0,
@@ -1842,7 +2401,7 @@ pub fn (c: mut Engine)->engine_unmet_condition(
         if field && cond.bound.engine_target_eql(hash) {
             blocker = try c->engine_unhashed_field(arg, met)
         } else {
-            blocker = try c->engine_types_lacking(arg, cond.bound, met, [])
+            blocker = try c->engine_types_lacking(arg, cond.bound, met)
         }
         if blocker != null {
             return EngineUnmet{ decl: d, cond: cond, arg: arg, blocker: blocker, .. }
@@ -1856,7 +2415,6 @@ fn (c: mut Engine)->engine_types_lacking(
     t: checked::Type,
     bound: Target,
     met: []checked::Type,
-    _: []u32,
 ) ?checked::Type!BodyError {
     match bound {
         Target.Iface => {
@@ -2017,6 +2575,48 @@ pub fn (c: mut Engine)->engine_why_lacks(t: checked::Type, tag: u8) ?EngineUnmet
         return null
     }
     return try c->engine_unmet_condition(i, Target.Std{ tag: tag }, [])
+}
+
+// The row list belongs to the current job's workspace, or to the store itself.
+// zig: types.zig:Types.listAllocator
+fn (s: TypeStore).list_job() ?usize {
+    if s.jobs.len() == 0 {
+        return null
+    }
+    return s.jobs.len() - 1
+}
+
+// zig: types.zig:appendType
+fn (s: mut TypeStore)->append_type(row: own TypeRow, standard: bool) checked::Type {
+    if !s->demand_named(row) {
+        return checked::ERR
+    }
+    let i: u32 = s.len()
+    let src: SourceRef = row.src
+    let job: ?usize = s.list_job()
+    if job != null {
+        s.jobs[job].rows->push(own row)
+    } else {
+        s.rows->push(own row)
+    }
+    if s.origin == null {
+        s.origin = src
+    }
+    if s.std_origin == null && standard {
+        s.std_origin = src
+    }
+    return checked::Type.of_named(i)
+}
+
+// zig: type_job.zig:Overlay.put
+fn (s: mut TypeStore)->engine_intern(key: own Made, row: u32) {
+    let hash: u64 = key.bucket_hash()
+    if s.jobs.len() > 0 {
+        let k: usize = s.jobs.len() - 1
+        s.jobs[k].made->add(own key, hash, row)
+    } else {
+        s.made->add(own key, hash, row)
+    }
 }
 
 #c(blocks)

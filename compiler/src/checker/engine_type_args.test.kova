@@ -1,6 +1,55 @@
 import std::testing
 import kova_selfhost::ast
 import kova_selfhost::diag
+import kova_selfhost::checked
+
+test "anonymous annotations infer bounds without keeping header errors" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "x: u8, y: void) bool")
+    let src: SourceRef = c.input.source_ref
+    let t: checked::Type = c.input.types->append(TypeRow{ name: "T", src: src, param: true, .. })
+    let u: checked::Type = c.input.types->append(TypeRow{ name: "U", src: src, param: true, .. })
+    let generic: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "fn(T, T) U",
+            src: src,
+            args: List<checked::Type>.from([t, t, u]),
+            func: FuncShape{
+                modes: List<ParamMode>.from([ParamMode.Borrow, ParamMode.Borrow]),
+                ret: true,
+            },
+            ..
+        },
+    )
+    let params = List<ast::Param>.from([
+        ast::Param{ name: ast::Name.span(0, 1), mode: null, type_name: ast::Name.span(3, 5) },
+        ast::Param{ name: ast::Name.span(7, 8), mode: null, type_name: ast::Name.span(10, 14) },
+    ])
+    let a = ast::Anon{
+        params: c.file.arena.anon_params->add(own params),
+        ret: ast::Name.span(16, 20),
+        body: ast::Block{
+            stmts: c.file.arena->add_stmts(List<ast::Stmt>.new()),
+            start: 0,
+            end: 0,
+            ..
+        },
+        ..
+    }
+    let arg: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 20, kind: ast::ExprKind.Anon{ value: a } },
+    )
+    let variables: checked::Run<checked::Type> = c.out->add_types([t, u])
+    let bound: checked::Run<?checked::Type> = c->engine_empty_bounds(2)
+    let before: EngineSnapshot = c->snapshot()
+    try c->engine_anon_gives(variables, bound, generic, arg)
+    testing::expect(c.diags.items.len() == 0)
+    testing::expect(
+        c.rows.bounds.rows[0] == checked::TYPE_U8 && c.rows.bounds.rows[1] == checked::BOOL,
+    )
+    try c->rollback(before)
+    testing::expect(c.rows.bounds.rows[0] == null && c.rows.bounds.rows[1] == null)
+}
 
 test "a local call claims written type arguments before judging its callee" {
     for text in ["f<u8>()", "f<u8>(\n    x,\n)"] {
@@ -49,4 +98,187 @@ test "a local call claims written type arguments before judging its callee" {
             testing::expect(edit[0].start == 0 && edit[0].end == 7 && edit[0].text == "f()")
         }
     }
+}
+
+test "a wanted optional suggests an explicit type but does not bind the call" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "zero()")
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: c.input.source_ref, param: true, open: true, .. },
+    )
+    var row: SignatureRow = dispatch_row(0, 0, "zero", SignatureKind.Declared, 1)
+    row.callee.owner = null
+    row.callee.type_params->push(t)
+    row.callee.types.ret = t
+    c.input.callees->put("zero", row.callee.clone())
+    c.input.sigs->push(own row)
+    let sig: EngineSignature = try c->engine_signature_at(0)
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 0,
+            end: 6,
+            kind: ast::ExprKind.Call{
+                callee: ast::Name.span(0, 4),
+                args: ast::Run<ast::ExprRef>{ .. },
+                type_args: null,
+            },
+        },
+    )
+    let bound: checked::Run<?checked::Type> = c->engine_empty_bounds(1)
+    c.ctx.want = checked::TYPE_U32.optional()
+    testing::expect(!try c->engine_seed(e, sig, false, bound))
+    testing::expect(c.rows.bounds.rows[usize(bound.start)] == null)
+    testing::expect(c.diags.items.len() == 1)
+    let d: diag::Diagnostic = c.diags.items[0]
+    testing::expect(d.name == "inferred-type-arguments" && d.edit.len() == 1)
+    testing::expect(d.edit[0].text == "zero<u32>()")
+}
+
+test "removing unwanted type arguments keeps the first number typed" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "id<u8>(1)")
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: c.input.source_ref, param: true, open: true, .. },
+    )
+    var row: SignatureRow = dispatch_row(0, 0, "id", SignatureKind.Declared, 1)
+    row.callee.owner = null
+    row.callee.type_params->push(t)
+    row.callee.types.params->push(
+        ParamType{ name: "x", type: t, writable: false, owned: false, start: 0 },
+    )
+    c.input.callees->put("id", row.callee.clone())
+    c.input.sigs->push(own row)
+    let sig: EngineSignature = try c->engine_signature_at(0)
+    let written: ast::Ref<ast::TypeArgs> = c.file.arena.type_args->add(
+        ast::TypeArgs{
+            list: List<ast::Name>.from([ast::Name.span(3, 5)]),
+            text: diag::Spelling.span(2, 6),
+            start: 2,
+            end: 6,
+            ..
+        },
+    )
+    let arg: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 7,
+            end: 8,
+            kind: ast::ExprKind.Int{ magnitude: 1, negative: false, c: null },
+        },
+    )
+    let args: ast::Run<ast::ExprRef> = c.file.arena.operands->add([arg])
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 0,
+            end: 9,
+            kind: ast::ExprKind.Call{
+                callee: ast::Name.span(0, 2),
+                args: args,
+                type_args: written,
+            },
+        },
+    )
+    let bound: checked::Run<?checked::Type> = c->engine_empty_bounds(1)
+    let before: EngineSnapshot = c->snapshot()
+    testing::expect(try c->engine_seed(e, sig, false, bound))
+    testing::expect(c.rows.bounds.rows[usize(bound.start)] == checked::TYPE_U8)
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].edit[0].text == "id(u8(1))")
+    try c->rollback(before)
+    testing::expect(c.diags.items.len() == 0 && c.rows.bounds.rows[usize(bound.start)] == null)
+}
+
+test "a reader slot follows constraint order and skips dispatch methods" {
+    var c: Engine = trial_engine()
+    for name in ["Parse", "Decode"] {
+        let slot: u32 = c.input.types.len()
+        c.input.types->append(
+            TypeRow{
+                name: name.clone(),
+                src: c.input.source_ref,
+                iface: ObjectRef{ id: slot },
+                ..
+            },
+        )
+    }
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "T",
+            src: c.input.source_ref,
+            param: true,
+            constraints: List<u32>.from([1, 0]),
+            ..
+        },
+    )
+    c.input.sigs->push(dispatch_row(0, 0, "parse", SignatureKind.Required, 1))
+    c.input.sigs->push(dispatch_row(1, 1, "size", SignatureKind.Dispatch, 2))
+    c.input.sigs->push(dispatch_row(2, 1, "decode", SignatureKind.Required, 3))
+    let first: ?EngineRequiredSlot = try c->engine_reader_slot(t, null)
+    testing::expect(first != null && first.iface == 1 && first.slot == 2 && first.name == "decode")
+    let named: ?EngineRequiredSlot = try c->engine_reader_slot(t, "parse")
+    testing::expect(named != null && named.iface == 0 && named.slot == 0)
+    testing::expect(try c->engine_reader_slot(t, "size") == null)
+}
+
+test "a reader that matches the required shape but belongs to no type needs a wrapper" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "read(decode)")
+    let src: SourceRef = c.input.source_ref
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.types->append(TypeRow{ name: "Parse", src: src, iface: ObjectRef{ id: 0 }, .. })
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, constraints: List<u32>.from([0]), .. },
+    )
+    var row: SignatureRow = dispatch_row(0, 0, "read", SignatureKind.Declared, 1)
+    row.callee.owner = null
+    row.callee.type_params->push(t)
+    c.input.callees->put("read", row.callee.clone())
+    c.input.sigs->push(own row)
+    c.input.sigs->push(dispatch_row(1, 0, "parse", SignatureKind.Required, 2))
+    let sig: EngineSignature = try c->engine_signature_at(0)
+    let reader: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 5,
+            end: 11,
+            kind: ast::ExprKind.Name{ text: diag::Spelling.span(5, 11) },
+        },
+    )
+    let args: ast::Run<ast::ExprRef> = c.file.arena.operands->add([reader])
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{
+            start: 0,
+            end: 12,
+            kind: ast::ExprKind.Call{ callee: ast::Name.span(0, 4), args: args, type_args: null },
+        },
+    )
+    let shape = FuncShape{ modes: List<ParamMode>.new(), ret: true }
+    let f: checked::Type = try c->engine_types_function(own shape, [checked::TYPE_U32])
+    testing::expect(try c->engine_reader_given(e, sig, "read", t, args, f, null))
+    testing::expect(c.diags.items.len() == 1 && c.diags.items[0].edit.len() == 0)
+    let fix: ?String = c.diags.items[0].fix
+    testing::expect(fix != null && fix.contains("`struct Read implements Parse { value: u32 }`"))
+
+    // With the wrong parameter list, only an implementation on the result
+    // itself lets the diagnostic suggest a concrete type argument.
+    var indexes = EngineTypeIndexes{ .. }
+    indexes.lines->push(
+        EngineBuiltinLine{
+            of: checked::TYPE_U32,
+            src: src,
+            at: 0,
+            name: "u32",
+            implemented: List<u32>.from([0]),
+            implements_at: List<Path>.new(),
+            std_ifaces: 0,
+            ..
+        },
+    )
+    c.builtin_indexes = own indexes
+    let other = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true }
+    let g: checked::Type = try c->engine_types_function(
+        own other,
+        [checked::BOOL, checked::TYPE_U32],
+    )
+    testing::expect(try c->engine_reader_given(e, sig, "read", t, args, g, null))
+    testing::expect(c.diags.items.len() == 2)
+    let known: ?String = c.diags.items[1].fix
+    testing::expect(known != null && known.contains("`read<u32>()`"))
 }

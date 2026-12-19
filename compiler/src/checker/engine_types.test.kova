@@ -79,9 +79,13 @@ test "clone stack handoff restores the path and reports the unmet Order bound" {
             ..
         },
     )
+    c.rows.clone_path->push(100)
     var walk = EngineCloneWalk{ met: List<checked::Type>.new(), .. }
     c->engine_clone_fresh(EngineCloneRequest{ type: t }, mut walk)
     testing::expect(walk.path.len() == 0)
+    testing::expect(c.rows.clone_path.len() == 1 && c.rows.clone_path[0] == 100)
+    c.rows.clone_path->push(t.named_index() ?? 99)
+    testing::expect((try c->engine_types_clone_blocker(t, [])) == null)
     testing::expect(walk.failure == null && c.refused == "")
     let blocked: ?EngineCloneBlocker = walk.answer
     testing::expect(blocked != null && blocked.type == checked::BOOL && blocked.bound == bound)
@@ -151,9 +155,11 @@ test "a nullable C pointer takes the typedef spelling exactly once" {
         List<Field>.new(),
     )
     let p: checked::Type = c.input.types->pointer(target)
-    testing::expect(c.type_name_in(p) == "Ptr<c::File>")
-    testing::expect(c.type_name_in(p.optional()) == "c::Handle")
-    testing::expect(c.type_name_in(p.optional().optional()) == "??Ptr<c::File>")
+    testing::expect(c.engine_type_name_in(p, c.input.source_ref) == "Ptr<c::File>")
+    testing::expect(c.engine_type_name_in(p.optional(), c.input.source_ref) == "c::Handle")
+    testing::expect(
+        c.engine_type_name_in(p.optional().optional(), c.input.source_ref) == "??Ptr<c::File>",
+    )
 }
 
 test "a deeply nested capability is held by containers but not function signatures" {
@@ -185,8 +191,174 @@ test "a function name overrides only the parts with written aliases" {
     let f = FuncShape{ modes: List<ParamMode>.from([ParamMode.Mut, ParamMode.Own]), ret: true }
     let args: [_]checked::Type = [checked::TYPE_U32, checked::STRING, checked::BOOL]
     let names: [_]?String = ["Count", null, "Flag"]
-    testing::expect(c.engine_function_name(f, args, names) == "fn(mut Count, own String) Flag")
-    testing::expect(c.engine_function_name(f, args, null) == "fn(mut u32, own String) bool")
+    testing::expect(
+        c.engine_function_name(f, args, names, c.input.source_ref)
+        == "fn(mut Count, own String) Flag",
+    )
+    testing::expect(
+        c.engine_function_name(f, args, null, c.input.source_ref) == "fn(mut u32, own String) bool",
+    )
+}
+
+test "pointer declarations and instances publish and rewind with the type job" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.Std{ index: 0 }
+    let item: checked::Type = c.input.types->append(TypeRow{ name: "module::Word", src: src, .. })
+    let outer: EngineSnapshot = c->snapshot()
+    let g: u32 = c.input.types.len()
+    c.ctx.spot = 13
+    let p: checked::Type = try c->engine_c_pointer(item)
+    let seen: ?Seen = c.input.types.row(g + 2).seen
+    testing::expect(seen != null && seen.src == c.input.source_ref && seen.at == 13)
+    testing::expect(c.input.types.spot == null)
+    testing::expect(p == checked::Type.of_named(g + 2))
+    testing::expect(c.input.types.row(g + 2).name == "Ptr<module::Word>")
+    testing::expect(c.engine_types_pointee(p) == item)
+    testing::expect(try c->engine_c_pointer(item) == p)
+    let param: checked::Type = checked::Type.of_named(g + 1)
+    testing::expect(try c->engine_c_pointer(param) == checked::Type.of_named(g))
+    testing::expect(try c->engine_c_pointer(checked::ERR) == checked::ERR)
+    let inner: EngineSnapshot = c->snapshot()
+    let any: checked::Type = try c->engine_c_pointer(checked::VOID)
+    c->commit_trial(inner)
+    testing::expect(any == checked::Type.of_named(g + 3))
+    testing::expect(c.input.types.row(g + 3).name == "AnyPtr")
+    testing::expect(c.input.types.interned().len() == 3)
+    try c->rollback(outer)
+    testing::expect(c.input.types.len() == g && c.input.types.interned().len() == 0)
+    let replacement: checked::Type = try c->engine_c_pointer(checked::VOID)
+    testing::expect(replacement == checked::Type.of_named(g + 2))
+    testing::expect(c.engine_types_pointee(replacement) == checked::VOID)
+}
+
+test "growth counts nested instance arguments but not declaration parameters" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.Std{ index: 0 }
+    let g: u32 = c.input.types.len()
+    let decl: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Box",
+            src: src,
+            generic: g,
+            args: List<checked::Type>.from([checked::BOOL]),
+            ..
+        },
+    )
+    var t: checked::Type = decl
+    testing::expect(try c->engine_types_size(t) == 1)
+    for i in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{ name: "Box", src: src, generic: g, args: List<checked::Type>.from([t]), .. },
+        )
+        if i == 62 || i == 63 {
+            testing::expect(try c->engine_grew_too_far([t], [decl]) == (i == 63))
+        }
+    }
+    testing::expect(try c->engine_types_size(t.optional()) == 1501)
+}
+
+test "function ownership waits for recursive fields but not for primitives" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.File{ index: 0 }
+    let i: u32 = c.input.types.len()
+    var t: checked::Type = c.input.types->append(TypeRow{ name: "Node", src: src, .. })
+    testing::expect(try c->engine_own_means_nothing(checked::TYPE_U32))
+    testing::expect(!try c->engine_own_means_nothing(checked::ERR))
+    testing::expect(!try c->engine_own_means_nothing(t))
+    c.input.types.ready = true
+    c.input.types.filling->push(i)
+    for _ in 0..<1500 {
+        let f = Field{ name: "child", start: 0, type: t, .. }
+        t = c.input.types->append(
+            TypeRow{ name: "Link", src: src, fields: List<Field>.from([own f]), .. },
+        )
+    }
+    testing::expect(!try c->engine_own_means_nothing(t))
+    testing::expect(c.input.types.unsure && c.refused == "")
+}
+
+test "function types intern normalized modes and rewind declarations with their parameters" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.Std{ index: 0 }
+    c.input.types->append(TypeRow{ name: "Start", src: src, .. })
+    let before: EngineSnapshot = c->snapshot()
+    let g: u32 = c.input.types.len()
+    let bare = FuncShape{ modes: List<ParamMode>.new(), ret: false }
+    let empty: checked::Type = try c->engine_types_function(bare.clone(), [])
+    testing::expect(empty == checked::Type.of_named(g))
+    testing::expect(try c->engine_types_function(own bare, []) == empty)
+    let a = FuncShape{ modes: List<ParamMode>.from([ParamMode.Own]), ret: true }
+    let b = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true }
+    let args: [_]checked::Type = [checked::TYPE_U32, checked::BOOL]
+    let f: checked::Type = try c->engine_types_function(own a, args)
+    testing::expect(f == checked::Type.of_named(g + 4))
+    testing::expect(try c->engine_types_function(own b, args) == f)
+    testing::expect(c.input.types.row(g + 4).name == "fn(u32) bool")
+    testing::expect(c.input.types.interned().len() == 3)
+    try c->rollback(before)
+    testing::expect(c.input.types.len() == g && c.input.types.interned().len() == 0)
+}
+
+test "diagnostic names shorten only in the declaring module" {
+    var c: Engine = trial_engine()
+    c.src.root = false
+    c.src.module = "pkg::geo"
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let row = TypeRow{ name: "geo::Point", src: SourceRef.File{ index: 0 }, .. }
+    testing::expect(c.spelled_in(row, c.input.source_ref) == "Point")
+    c.src.module = "other::geo"
+    testing::expect(c.spelled_in(row, c.input.source_ref) == "geo::Point")
+    c.src.module = "pkg::geo"
+    c.input.units[0].src.in_std = true
+    testing::expect(c.spelled_in(row, c.input.source_ref) == "geo::Point")
+}
+
+test "instance fields substitute in order and optional overflow rolls back with its job" {
+    var c: Engine = trial_engine()
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let src: SourceRef = c.input.source_ref
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, .. },
+    )
+    let g: u32 = c.input.types.len()
+    let value = Field{ name: "value", start: 17, type: param.optional(), .. }
+    let some = Variant{
+        name: Name{ text: "Some", start: 9 },
+        fields: List<Field>.from([own value]),
+        tuple: true,
+    }
+    c.input.types->append(
+        TypeRow{
+            name: "Maybe",
+            src: src,
+            variants: List<Variant>.from([own some]),
+            generic: g,
+            args: List<checked::Type>.from([param]),
+            open: true,
+            ..
+        },
+    )
+    c.input.types.ready = true
+    let first: EngineSnapshot = c->snapshot()
+    let made: checked::Type = try c->engine_types_instance(g, [checked::BOOL])
+    testing::expect(made == checked::Type.of_named(g + 1))
+    let row: TypeRow = c.input.types.row(g + 1)
+    testing::expect(row.settled && !row.pending && row.list(1)[0].type == checked::BOOL.optional())
+    testing::expect(row.list(1)[0].start == 17 && c.input.types.blame == null)
+    try c->rollback(first)
+    let second: EngineSnapshot = c->snapshot()
+    var nested: checked::Type = checked::BOOL
+    for _ in 0..<checked::MAX_DEPTH {
+        nested = nested.optional()
+    }
+    let failed: checked::Type!BodyError = c->engine_types_instance(g, [nested])
+    testing::expect(failed.error != null && c.refused == "zig:types.zig:tooDeep")
+    testing::expect(c.type_blame_name == null)
+    testing::expect(c.input.types.filling.len() == 0 && c.input.types.refill.len() == 0)
+    testing::expect(!c.input.types.unsure && c.input.types.blame == null)
+    try c->rollback(second)
+    testing::expect(c.diags.items.len() == 0)
+    testing::expect(c.input.types.len() == g + 1 && c.input.types.interned().len() == 0)
 }
 
 test "an unbound parameter must occur in the type and still be free" {

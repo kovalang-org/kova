@@ -1,6 +1,7 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 
 // zig: type_args.zig:ofCall
 pub fn (c: Engine).engine_of_call(e: ast::ExprRef) ?ast::Ref<ast::TypeArgs>!BodyError {
@@ -15,25 +16,16 @@ pub fn (c: Engine).engine_of_call(e: ast::ExprRef) ?ast::Ref<ast::TypeArgs>!Body
 
 // zig: type_args.zig:unheld
 pub fn (c: mut Engine)->engine_unheld(sig: EngineSignature) ?checked::Type!BodyError {
-    let callee: ?Callee = c.signature_callee(sig)
-    if callee == null {
-        return c->missing_callee(sig)
-    }
-    for p in callee.types.params {
+    let decl: SignatureRow = try c->signature_declaration(sig)
+    for p in decl.callee.types.params {
         if p.type == checked::ERR {
             return null
         }
     }
-    let slot: u32 = callee.slot
-    let decl: EngineCallDeclaration = try c->engine_call_declaration(slot)
-    let current: ?Callee = c.signature_callee(sig)
-    if current == null {
-        return c->missing_callee(sig)
-    }
-    for tp in decl.params[decl.owner_params..] {
+    for tp in decl.callee.type_params[decl.owner_type_params..] {
         var held = false
-        for p in current.types.params {
-            if c.input.types.mentions_parameter(p.type, tp) {
+        for p in decl.callee.types.params {
+            if try c->engine_mentions(p.type, tp) {
                 held = true
                 break
             }
@@ -79,40 +71,41 @@ pub fn (c: Engine).engine_name_end(e: ast::ExprRef) u32!BodyError {
 
 // zig: type_args.zig:listOf
 pub fn (c: mut Engine)->engine_type_args_list_of(
-    _: EngineSignature,
-    _: []?checked::Type,
+    sig: EngineSignature,
+    args: []?checked::Type,
 ) String!BodyError {
-    return c->unported("zig:type_args.zig:listOf")
+    let decl: SignatureRow = try c->signature_declaration(sig)
+    var out: String = "<"
+    for k, tp in decl.callee.type_params[decl.owner_type_params..] {
+        if k > 0 {
+            out->append(", ")
+        }
+        out->append(c.engine_tn(args[decl.owner_type_params + k] ?? tp))
+    }
+    out->append(">")
+    return out
 }
 
 // zig: type_args.zig:paramNames
-pub fn (c: mut Engine)->engine_param_names(_: EngineSignature) String!BodyError {
-    return c->unported("zig:type_args.zig:paramNames")
+pub fn (c: mut Engine)->engine_param_names(sig: EngineSignature) String!BodyError {
+    let decl: SignatureRow = try c->signature_declaration(sig)
+    var out: String = ""
+    let params: []checked::Type = decl.callee.type_params[decl.owner_type_params..]
+    for k, tp in params {
+        if k > 0 {
+            if k + 1 == params.len() {
+                out->append(" and ")
+            } else {
+                out->append(", ")
+            }
+        }
+        out->append("`${c.engine_tn(tp)}`")
+    }
+    return out
 }
 
 // zig: type_args.zig:seed
 pub fn (c: mut Engine)->engine_seed(
-    e: ast::ExprRef,
-    sig: EngineSignature,
-    on_value: bool,
-    bound: checked::Run<?checked::Type>,
-) bool!BodyError {
-    if !try c->engine_seed_written(e, sig, on_value, bound) {
-        return false
-    }
-    let callee: ?Callee = c.signature_callee(sig)
-    if callee == null {
-        return c->missing_callee(sig)
-    }
-    // The receiver's bindings follow full declaration order. The argument
-    // walker cannot consume them against a projection with those slots omitted.
-    if usize(bound.count) != callee.type_params.len() {
-        return c->unported("zig:calls.zig:startArgs")
-    }
-    return true
-}
-
-fn (c: mut Engine)->engine_seed_written(
     e: ast::ExprRef,
     sig: EngineSignature,
     on_value: bool,
@@ -143,7 +136,7 @@ fn (c: mut Engine)->engine_seed_written(
     if try c->engine_fill(sig, callee, written, bound, EngineCallUse.Call) {
         return true
     }
-    let args: ast::Run<ast::ExprRef> = try c->engine_args_of(e)
+    let args: ast::Run<ast::ExprRef> = c.engine_args_of(e)
     for j in 0..<args.len() {
         let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
         try c->engine_arg_alone(a)
@@ -152,22 +145,63 @@ fn (c: mut Engine)->engine_seed_written(
 }
 
 // zig: type_args.zig:argsOf
-pub fn (c: mut Engine)->engine_args_of(_: ast::ExprRef) ast::Run<ast::ExprRef>!BodyError {
-    return c->unported("zig:type_args.zig:argsOf")
+pub fn (c: Engine).engine_args_of(e: ast::ExprRef) ast::Run<ast::ExprRef> {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Call => return k.args
+        ast::ExprKind.MethodCall => return k.args
+        ast::ExprKind.PathCall => return k.args
+        _ => return ast::Run<ast::ExprRef>{ .. }
+    }
 }
 
 // zig: type_args.zig:head
 pub fn (c: mut Engine)->engine_type_args_head(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: bool,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    on_value: bool,
 ) String!BodyError {
-    return c->unported("zig:type_args.zig:head")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => {}
+        _ => return try c->engine_named(sig)
+    }
+    let ref: ?ast::Ref<ast::TypeArgs> = try c.engine_of_call(e)
+    let written: String
+    if ref != null {
+        written = c.src.spelling(c.file.arena.type_args.get(ref).text).clone()
+    } else {
+        written = ""
+    }
+    if on_value {
+        match k {
+            ast::ExprKind.MethodCall => {
+                let object: String = c.engine_source(k.object).clone()
+                let name: String = k.name.text(c.src).clone()
+                let decl: SignatureRow = try c->signature_declaration(sig)
+                if decl.arrow() {
+                    return "${object}->${name}${written}"
+                }
+                return "${object}.${name}${written}"
+            }
+            _ => {}
+        }
+    }
+    let end: u32 = try c.engine_name_end(e)
+    return "${c.src.text[usize(node.start)..<usize(end)]}${written}"
 }
 
 // zig: type_args.zig:colons
-pub fn (c: mut Engine)->engine_colons(_: [2]u32, _: ast::Ref<ast::TypeArgs>) !BodyError {
-    return c->unported("zig:type_args.zig:colons")
+pub fn (c: mut Engine)->engine_colons(whole: [2]u32, ref: ast::Ref<ast::TypeArgs>) !BodyError {
+    let at: u32 = c.file.arena.type_args.get(ref).start
+    let fix: EngineFix = try c->engine_type_args_cut(whole, at, at + 2)
+    c->engine_report_fix(
+        at,
+        "type-argument-call",
+        "type arguments follow a function's name directly: `::<…>` is Rust's spelling",
+        own fix,
+    )
 }
 
 // zig: type_args.zig:claim
@@ -213,47 +247,32 @@ pub fn (c: mut Engine)->engine_seed_value(
         var guess: List<?checked::Type> = List<?checked::Type>.from(
             c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
         )
-        let projected: ?Callee = c.signature_callee(sig)
-        if projected == null {
-            return c->missing_callee(sig)
-        }
-        let slot: u32 = projected.slot
-        let declaration: EngineCallDeclaration = try c->engine_call_declaration(slot)
-        let s: ?Callee = c.signature_callee(sig)
-        if s == null {
-            return c->missing_callee(sig)
-        }
+        let decl: SignatureRow = try c->signature_declaration(sig)
+        let s: Callee = decl.callee
         let want: ?checked::Type = c.ctx.type_hint
-        let fi: ?u32
-        if want == null {
-            fi = null
-        } else {
-            fi = want.named_index()
-        }
-        if want != null && fi != null && c.input.types.is_func(want) {
-            let f: TypeRow = c.input.types.row(fi)
-            let shape: ?FuncShape = f.func
-            if shape != null && shape.modes.len() == s.types.params.len() {
+        if want != null {
+            let f: ?EngineTypesFuncOf = c.engine_types_func_of(want)
+            if f != null && f.count == s.types.params.len() {
                 for i, p in s.types.params {
-                    c.input.types.engine_unify(declaration.params, mut guess, p.type, f.args[i])
+                    c.input.types.engine_unify(
+                        s.type_params,
+                        mut guess,
+                        p.type,
+                        c.input.types.row(f.index).args[i],
+                    )
                 }
                 let ret: ?checked::Type = s.types.ret
-                if ret != null && shape.ret {
-                    c.input.types.engine_unify(
-                        declaration.params,
-                        mut guess,
-                        ret,
-                        f.args[shape.modes.len()],
-                    )
+                if ret != null && f.ret != null {
+                    c.input.types.engine_unify(s.type_params, mut guess, ret, f.ret)
                 }
             }
         }
         let name: String = c.engine_tn(free)
         let params: String = try c->engine_param_names(sig)
         let message = "no parameter of `${callee}` holds `${name}`, so it is named with its type arguments, ${params}, as a value too: a function type wanted here doesn't give them"
-        if !guess[declaration.owner_params..].contains(null) {
+        if !guess[decl.owner_type_params..].contains(null) {
             let args: String = try c->engine_type_args_list_of(sig, guess)
-            let edit = EngineEdit.of(node, "${callee}${args}")
+            let edit = EngineEdit{ start: node.start, end: node.end, text: "${callee}${args}", .. }
             try c->engine_report_edit(node.start, "type-arguments", own message, own edit)
         } else {
             let args: String = try c->engine_type_args_list_of(sig, guess)
@@ -341,93 +360,731 @@ pub fn (c: mut Engine)->engine_fill(
 
 // zig: type_args.zig:lengthFix
 pub fn (c: mut Engine)->engine_length_fix(
-    _: EngineSignature,
-    _: String,
-    _: ast::Ref<ast::TypeArgs>,
-    _: EngineCallUse,
+    sig: EngineSignature,
+    callee: String,
+    ref: ast::Ref<ast::TypeArgs>,
+    use: EngineCallUse,
 ) String!BodyError {
-    return c->unported("zig:type_args.zig:lengthFix")
+    let decl: SignatureRow = try c->signature_declaration(sig)
+    let params: []checked::Type = decl.callee.type_params[decl.owner_type_params..]
+    let ta: ast::TypeArgs = c.file.arena.type_args.get(ref)
+    var list: String = ""
+    var names: String = ""
+    for k, tp in params {
+        if k > 0 {
+            list->append(", ")
+        }
+        if k < ta.list.len() {
+            list->append(ta.list[k].text(c.src))
+            continue
+        }
+        let name: String = c.engine_tn(tp)
+        list->append(name)
+        if k != ta.list.len() {
+            if k + 1 == params.len() {
+                names->append(" and ")
+            } else {
+                names->append(", ")
+            }
+        }
+        names->append("`${name}`")
+    }
+    var call = "${callee}<${list}>"
+    if use == EngineCallUse.Call {
+        call->append("(…)")
+    }
+    if names.len() > 0 {
+        return "write `${call}`, with a type for ${names}"
+    }
+    var extra: String = ""
+    for k in params.len()..<ta.list.len() {
+        if k != params.len() {
+            if k + 1 == ta.list.len() {
+                extra->append(" and ")
+            } else {
+                extra->append(", ")
+            }
+        }
+        extra->append("`${ta.list[k].text(c.src)}`")
+    }
+    return "write `${call}`, without ${extra}"
 }
 
 // zig: type_args.zig:unwanted
 pub fn (c: mut Engine)->engine_unwanted(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: String,
-    _: ast::Ref<ast::TypeArgs>,
-    _: checked::Run<?checked::Type>,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    callee: String,
+    ref: ast::Ref<ast::TypeArgs>,
+    bound: checked::Run<?checked::Type>,
 ) !BodyError {
-    return c->unported("zig:type_args.zig:unwanted")
+    let args: ast::Run<ast::ExprRef> = c.engine_args_of(e)
+    let decl: SignatureRow = try c->signature_declaration(sig)
+    let ta: ast::TypeArgs = c.file.arena.type_args.get(ref)
+    let node: ast::Expr = c.file.arena.expr(e)
+    let end: u32 = try c.engine_name_end(e)
+    var fixed: String = c.src.text[usize(node.start)..<usize(end)].clone()
+    var from: u32 = ta.end
+    if ta.list.len() == 1 && checked::Type.from_name(ta.list[0].text(c.src)) != null {
+        for a in c.file.arena.operands.get(args) {
+            let arg: ast::Expr = c.file.arena.expr(a)
+            match arg.kind {
+                ast::ExprKind.Int, ast::ExprKind.Float => {}
+                _ => continue
+            }
+            fixed->append(
+                "${c.src.text[usize(from)..<usize(arg.start)]}${ta.list[0].text(c.src)}(${c.engine_source(a)})",
+            )
+            from = arg.end
+            break
+        }
+    }
+    fixed->append(c.src.text[usize(from)..<usize(node.end)])
+    let why: String
+    if decl.callee.type_params.len() == decl.owner_type_params {
+        why = "`${callee}` has no type parameters of its own"
+    } else {
+        why = "`${callee}` works out its type parameters from its arguments"
+    }
+    let written: String = c.src.text[usize(ta.start)..<usize(ta.end)]
+    let words: String
+    if !fixed.contains("\n") {
+        words = "write `${fixed}`"
+    } else {
+        words = "remove `${written}` after `${callee}`"
+    }
+    let piece = diag::Piece{ start: node.start, end: node.end, text: own fixed, .. }
+    let fix = EngineFix{ text: own words, edit: List<diag::Piece>.from([own piece]), .. }
+    let at: u32 = ta.start
+    let n: usize = ta.list.len()
+    let message = "${why}, so `${written}` is never written after it: a call writes type arguments only for a type parameter no parameter holds"
+    c->engine_report_fix(at, "type-argument-call", own message, own fix)
+    if n != decl.callee.type_params.len() - decl.owner_type_params {
+        return
+    }
+    let errors: usize = c.diags.items.len()
+    for j in 0..<n {
+        let w: ast::Name = c.file.arena.type_args.get(ref).list[j]
+        let t: checked::Type!BodyError = c->engine_resolve_type(w)
+        if t.error != null {
+            c.diags.items->keep_first(errors)
+            return t.error
+        }
+        if t != checked::ERR && t != checked::VOID {
+            c.rows.bounds->put(bound.start + u32(decl.owner_type_params + j), t)
+        }
+    }
+    c.diags.items->keep_first(errors)
 }
 
 // zig: type_args.zig:missing
 pub fn (c: mut Engine)->engine_missing(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: String,
-    _: checked::Type,
-    _: bool,
-    _: checked::Run<?checked::Type>,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    callee: String,
+    t: checked::Type,
+    on_value: bool,
+    bound: checked::Run<?checked::Type>,
 ) !BodyError {
-    return c->unported("zig:type_args.zig:missing")
+    let args: ast::Run<ast::ExprRef> = c.engine_args_of(e)
+    var guess = List<?checked::Type>.from(
+        c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
+    )
+    let decl: SignatureRow = try c->signature_declaration(sig)
+    let s: Callee = decl.callee
+    let skip: usize = usize(on_value)
+    var last: checked::Type = checked::ERR
+    for k in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[k]
+        let at: checked::Type = try c->engine_arg_alone_type(a)
+        if k + skip < s.types.params.len() {
+            c.input.types.engine_unify(s.type_params, mut guess, s.types.params[k + skip].type, at)
+        }
+        last = at
+    }
+    if (
+        args.len() + skip == s.types.params.len() + 1
+        && try c->engine_reader_given(e, sig, callee, t, args, last, null)
+    ) {
+        return
+    }
+    let name: String = c.engine_tn(t)
+    let params: String = try c->engine_param_names(sig)
+    let message = "no parameter of `${callee}` holds `${name}`, so a call names its type arguments, ${params}, after the function's name"
+    var want: ?checked::Type = c.ctx.want
+    if want == null && c.ctx.tried_call == e {
+        want = c.ctx.tried_want
+    }
+    let start: u32 = c.file.arena.expr(e).start
+    let ret: ?checked::Type = s.types.ret
+    if want != null && ret != null && want != checked::ERR {
+        let before: List<?checked::Type> = guess.clone()
+        let gives: checked::Type
+        if ret.is_union() && !want.is_union() {
+            gives = ret.union_value()
+        } else {
+            gives = ret
+        }
+        let actual: checked::Type
+        if want.is_optional() && !gives.is_optional() {
+            actual = want.item()
+        } else {
+            actual = want
+        }
+        c.input.types.engine_unify(s.type_params, mut guess, gives, actual)
+        if !guess[decl.owner_type_params..].contains(null) {
+            var gave = false
+            for j, b in before {
+                if b != guess[j] {
+                    gave = true
+                    break
+                }
+            }
+            let names: String = try c->engine_type_args_list_of(sig, guess)
+            let end: u32 = try c.engine_name_end(e)
+            let node: ast::Expr = c.file.arena.expr(e)
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "${callee}${names}${c.src.text[usize(end)..<usize(node.end)]}",
+                ..
+            }
+            if gave {
+                try c->engine_report_edit(
+                    start,
+                    "inferred-type-arguments",
+                    "${message}: they are never worked out from where its value goes, as a `let`'s type",
+                    own edit,
+                )
+            } else {
+                try c->engine_report_edit(start, "type-arguments", own message, own edit)
+            }
+            return
+        }
+    }
+    let list: String = try c->engine_type_args_list_of(sig, guess)
+    c->engine_report(
+        start,
+        "type-arguments",
+        own message,
+        "write them, in the order it declares them: `${callee}${list}(…)`, with a type for each",
+    )
 }
 
 // zig: type_args.zig:readerSlot
 pub fn (c: mut Engine)->engine_reader_slot(
-    _: checked::Type,
-    _: ?String,
-) ?EngineReaderSlotResultKey!BodyError {
-    return c->unported("zig:type_args.zig:readerSlot")
+    t: checked::Type,
+    name: ?String,
+) ?EngineRequiredSlot!BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        panic("a type parameter has no declaration")
+    }
+    let count: usize = c.input.types.row(i).constraints.len()
+    for j in 0..<count {
+        let iface: u32 = c.input.types.row(i).constraints[j]
+        let slot: ?EngineRequiredSlot = try c->engine_required_slot(iface, name)
+        if slot != null {
+            return slot
+        }
+    }
+    return null
 }
 
 // zig: type_args.zig:readerGiven
 pub fn (c: mut Engine)->engine_reader_given(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: String,
-    _: checked::Type,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Type,
-    _: ?checked::Type,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    callee: String,
+    t: checked::Type,
+    args: ast::Run<ast::ExprRef>,
+    reader_type: checked::Type,
+    named: ?checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:type_args.zig:readerGiven")
+    let decl: SignatureRow = try c->signature_declaration(sig)
+    if decl.callee.type_params.len() != decl.owner_type_params + 1 {
+        return false
+    }
+    let reader: ast::ExprRef = c.file.arena.operands.get(args)[args.len() - 1]
+    let f: ?EngineTypesFuncOf = c.engine_types_func_of(reader_type)
+    if f == null {
+        return false
+    }
+    let r: ?EngineRequiredSlot = try c->engine_reader_slot(t, null)
+    if r == null {
+        return false
+    }
+    let required: String = r.name
+    let iface_name: String = c.engine_named_type_info(c.input.types.row(r.iface))
+    var rest: String = ""
+    for k in 0..<(args.len() - 1) {
+        if k > 0 {
+            rest->append(", ")
+        }
+        rest->append(c.engine_source(c.file.arena.operands.get(args)[k]))
+    }
+    let written: String = c.engine_source(reader).clone()
+    var read_type: ?checked::Type = f.ret
+    if read_type != null && read_type.is_union() {
+        read_type = read_type.union_value()
+    }
+    let owner: ?checked::Type = try c->engine_owned_by(reader, required)
+    let key: EngineSignature = try c->engine_signature_at(r.slot)
+    let shape: ?Callee = c.signature_callee(key)
+    if shape == null {
+        return c->missing_callee(key)
+    }
+    var reads: bool = f.count == shape.types.params.len()
+    if reads {
+        let info: TypeRow = c.input.types.row(f.index)
+        let func: ?FuncShape = info.func
+        if func == null {
+            panic("a reader lost its function shape")
+        }
+        for k, q in shape.types.params {
+            if info.args[k] != q.type || (func.modes[k] == ParamMode.Mut) != q.writable {
+                reads = false
+                break
+            }
+        }
+    }
+    let around: ?String
+    if reads && read_type != null && owner != read_type {
+        around = "a function that isn't a type's own `${required}` is called by a struct around what it reads: `struct Read implements ${iface_name} { value: ${c.engine_tn(read_type)} }`, whose `${required}` calls `${written}`, and `${callee}<Read>(${rest})`"
+    } else {
+        around = null
+    }
+    let start: u32 = c.file.arena.expr(e).start
+    let end: u32 = c.file.arena.expr(e).end
+    if named != null {
+        let type_name: String = c.engine_tn(named)
+        let message = "`${callee}` takes no `${required}` function: it calls `${type_name}.${required}`, the `${required}` of the type named after its name, which `${iface_name}` requires"
+        if owner == named {
+            let from: u32
+            if args.len() > 1 {
+                from = c.file.arena.expr(c.file.arena.operands.get(args)[args.len() - 2]).end
+            } else {
+                from = c.file.arena.expr(reader).start
+            }
+            let last: u32 = c.file.arena.expr(reader).end
+            let fix: EngineFix = try c->engine_type_args_cut([start, end], from, last)
+            c->engine_report_fix(start, "argument-count", own message, own fix)
+        } else if around != null {
+            c->engine_report(start, "argument-count", own message, own around)
+        } else {
+            let head: String = try c->engine_type_args_head(e, sig, false)
+            c->engine_report(
+                start,
+                "argument-count",
+                own message,
+                "remove `${written}`: `${head}(${rest})` calls `${type_name}.${required}`",
+            )
+        }
+        return true
+    }
+    let message = "`${callee}` takes no `${required}` function: the call names the type after the function's name, and it calls that type's own `${required}`, which `${iface_name}` requires"
+    if owner != null && owner == read_type {
+        let kind: ast::ExprKind = c.file.arena.expr(reader).kind
+        let object: String
+        match kind {
+            ast::ExprKind.Field => object = c.engine_source(kind.object).clone()
+            _ => panic("a reader with a type is not a field")
+        }
+        let call = "${callee}<${object}>(${rest})"
+        if !try c->engine_satisfies(owner, r.iface) {
+            let fix = "add `${iface_name}` to what `${c.engine_tn(owner)}` implements, whose `${required}` it has, and write `${call}`"
+            c->engine_report(start, "type-arguments", own message, own fix)
+        } else {
+            let edit = EngineEdit{ start: start, end: end, text: own call, .. }
+            try c->engine_report_edit(start, "type-arguments", own message, own edit)
+        }
+        return true
+    }
+    let known: ?String
+    if read_type != null && (try c->engine_satisfies(read_type, r.iface)) {
+        known = c.engine_tn(read_type)
+    } else {
+        known = null
+    }
+    let fix: String
+    if around != null {
+        fix = own around
+    } else if known != null {
+        fix = "name the type after the function's name, as `${callee}<${known}>(${rest})`, which calls `${known}.${required}`"
+    } else {
+        fix = "name the type after the function's name, `${callee}<…>(${rest})`, one that implements `${iface_name}`"
+    }
+    c->engine_report(start, "type-arguments", own message, own fix)
+    return true
 }
 
 // zig: type_args.zig:readerWritten
 pub fn (c: mut Engine)->engine_reader_written(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: checked::Run<u32>,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Run<?checked::Type>,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    params: checked::Run<u32>,
+    args: ast::Run<ast::ExprRef>,
+    bound: checked::Run<?checked::Type>,
 ) bool!BodyError {
-    return c->unported("zig:type_args.zig:readerWritten")
+    if (try c.engine_of_call(e)) == null || args.len() != usize(params.count) + 1 {
+        return false
+    }
+    let decl: ?SignatureRow = try c->reader_signature(sig)
+    if decl == null {
+        return false
+    }
+    if decl.callee.type_params.len() != decl.owner_type_params + 1 {
+        return false
+    }
+    let t: ?checked::Type = try c->engine_unheld(sig)
+    if t == null {
+        return false
+    }
+    let named: ?checked::Type = c.rows.bounds.rows[usize(bound.start) + decl.owner_type_params]
+    if named == null {
+        return false
+    }
+    if (
+        params.count > 0
+        && c.engine_types_func_of(decl.callee.types.params[usize(params.end() - 1)].type) != null
+    ) {
+        return false
+    }
+    if (try c->engine_reader_slot(t, null)) == null {
+        return false
+    }
+    var last: checked::Type = checked::ERR
+    for j in 0..<args.len() {
+        let a: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        last = try c->engine_arg_alone_type(a)
+    }
+    let end: u32 = try c.engine_name_end(e)
+    let start: u32 = c.file.arena.expr(e).start
+    let name: String = c.src.text[usize(start)..<usize(end)].clone()
+    return try c->engine_reader_given(e, sig, name, t, args, last, named)
 }
 
 // zig: type_args.zig:readerBeside
 pub fn (c: mut Engine)->engine_reader_beside(
-    _: ast::ExprRef,
-    _: EngineSignature,
-    _: checked::Run<u32>,
-    _: ast::Run<ast::ExprRef>,
-    _: checked::Run<?checked::Type>,
+    e: ast::ExprRef,
+    sig: EngineSignature,
+    params: checked::Run<u32>,
+    args: ast::Run<ast::ExprRef>,
+    bound: checked::Run<?checked::Type>,
 ) bool!BodyError {
-    return c->unported("zig:type_args.zig:readerBeside")
+    if args.len() != usize(params.count) + 1 {
+        return false
+    }
+    for j in 0..<args.len() {
+        let reader: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        let field: ast::ExprRef = parser::strip_parens(reader, c.file.arena)
+        let kind: ast::ExprKind = c.file.arena.expr(field).kind
+        let required: String
+        match kind {
+            ast::ExprKind.Field => required = kind.name.text(c.src).clone()
+            _ => continue
+        }
+        let decl: ?SignatureRow = try c->reader_signature(sig)
+        if decl == null {
+            return false
+        }
+        let s: Callee = decl.callee
+        let formals: []ParamType = s.types.params[usize(params.start)..<usize(params.end())]
+        for n in decl.owner_type_params..<s.type_params.len() {
+            let tp: checked::Type = s.type_params[n]
+            let r: ?EngineRequiredSlot = try c->engine_reader_slot(tp, required)
+            if r == null {
+                continue
+            }
+            var held_by: ?usize = null
+            for k, p in formals {
+                if try c->engine_mentions(p.type, tp) {
+                    held_by = k
+                    break
+                }
+            }
+            if held_by == null {
+                continue
+            }
+            let holder: ParamType = formals[held_by]
+            let owner: ?checked::Type = try c->engine_owned_by(field, required)
+            if owner == null {
+                continue
+            }
+            if !try c->engine_satisfies(owner, r.iface) {
+                continue
+            }
+            var guess = List<?checked::Type>.from(
+                c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
+            )
+            var actual = List<checked::Type>.new()
+            let errors: usize = c.diags.items.len()
+            var rest: String = ""
+            for m in 0..<args.len() {
+                if m == j {
+                    continue
+                }
+                let a: ast::ExprRef = c.file.arena.operands.get(args)[m]
+                let k: usize = actual.len()
+                let at: checked::Type = try c->engine_arg_alone_type(a)
+                actual->push(at)
+                if at != checked::ERR {
+                    c.input.types.engine_unify(s.type_params, mut guess, formals[k].type, at)
+                }
+                if k > 0 {
+                    rest->append(", ")
+                }
+                rest->append(c.engine_source(a))
+            }
+            let held: ?checked::Type = guess[n]
+            let held_name: String = c.engine_tn(held ?? tp)
+            let start: u32 = c.file.arena.expr(e).start
+            let end: u32 = c.file.arena.expr(e).end
+            let name_end: u32 = try c.engine_name_end(e)
+            let callee: String = c.src.text[usize(start)..<usize(name_end)].clone()
+            let iface_name: String = c.engine_named_type_info(c.input.types.row(r.iface))
+            let of: String
+            if holder.type == tp {
+                of = "of `${holder.name}`'s type"
+            } else {
+                of = "of `${c.engine_tn(tp)}`, worked out from `${holder.name}`"
+            }
+            let wire_test: bool = (
+                c.engine_source_in_std(s.access.src) && decl.name == "testing::expect_wire"
+            )
+            let message: String
+            if wire_test {
+                message = "`${callee}` takes no `${required}` function: it calls `${held_name}.${required}`, the `${required}` ${of}, which `${iface_name}` requires"
+            } else {
+                message = "`${callee}` takes no `${required}` function: `${iface_name}` requires `${held_name}.${required}`, the `${required}` ${of}"
+            }
+            let same: bool = held != null && owner == held
+            var fits: bool = c.diags.items.len() == errors
+            let tps: checked::Run<checked::Type> = c.out->add_types(s.type_params)
+            if fits {
+                let bindings = checked::Run<?checked::Type>{
+                    start: u32(c.rows.bounds.rows.len()),
+                    count: u32(guess.len()),
+                }
+                for g in guess {
+                    c.rows.bounds.rows->push(g)
+                }
+                for i, p in formals {
+                    let a: checked::Type = actual[i]
+                    let pos: usize
+                    if i < j {
+                        pos = i
+                    } else {
+                        pos = i + 1
+                    }
+                    let arg: ast::ExprRef = c.file.arena.operands.get(args)[pos]
+                    let writable: bool
+                    match c.file.arena.expr(arg).kind {
+                        ast::ExprKind.BorrowMut => writable = true
+                        _ => writable = false
+                    }
+                    if (
+                        a == checked::ERR
+                        || p.writable != writable
+                        || (p.owned && !c.engine_is_plain(a))
+                    ) {
+                        fits = false
+                        break
+                    }
+                    if (try c->engine_applied(tps, bindings, p.type)) != a {
+                        fits = false
+                        break
+                    }
+                }
+            }
+            let complete: bool = fits && !guess.contains(null)
+            let valid: bool
+            if complete {
+                var types = List<checked::Type>.new()
+                for g in guess {
+                    if g == null {
+                        panic("a complete type argument list contains a hole")
+                    }
+                    types->push(g)
+                }
+                let given: checked::Run<checked::Type> = c.out->add_types(types)
+                let met: bool!BodyError = c->engine_constraints_met(
+                    start,
+                    callee,
+                    tps,
+                    given,
+                    EngineCallUse.Call,
+                )
+                c.diags.items->keep_first(errors)
+                if met.error != null {
+                    return met.error
+                }
+                valid = met
+            } else {
+                valid = false
+            }
+            if same && valid {
+                let cut: [2]u32
+                if j > 0 {
+                    let prev: ast::ExprRef = c.file.arena.operands.get(args)[j - 1]
+                    cut = [c.file.arena.expr(prev).end, c.file.arena.expr(reader).end]
+                } else {
+                    let next: ast::ExprRef = c.file.arena.operands.get(args)[1]
+                    cut = [c.file.arena.expr(reader).start, c.file.arena.expr(next).start]
+                }
+                let fix: EngineFix = try c->engine_type_args_cut([start, end], cut[0], cut[1])
+                c->engine_report_fix(start, "argument-count", own message, own fix)
+                return true
+            }
+            let written: String = c.engine_source(reader).clone()
+            if held != null && (try c->engine_satisfies(held, r.iface)) {
+                let fix: String
+                if valid {
+                    let head: String = try c->engine_type_args_head(e, sig, s.on_value)
+                    if wire_test {
+                        fix = "remove `${written}`: `${head}(${rest})` calls `${held_name}.${required}`"
+                    } else {
+                        fix = "remove `${written}`: write `${head}(${rest})`"
+                    }
+                } else {
+                    fix = "remove `${written}` and make the other arguments fit the call"
+                }
+                c->engine_report(start, "argument-count", own message, own fix)
+                return true
+            }
+            c->engine_report(
+                start,
+                "argument-count",
+                "`${callee}` takes no `${required}` function: `${iface_name}` requires one on the type worked out from `${holder.name}`",
+                "remove `${written}` and pass a value that implements `${iface_name}`",
+            )
+            return true
+        }
+    }
+    return false
 }
 
 // zig: type_args.zig:ownedBy
-pub fn (c: mut Engine)->engine_owned_by(_: ast::ExprRef, _: String) ?checked::Type!BodyError {
-    return c->unported("zig:type_args.zig:ownedBy")
+pub fn (c: mut Engine)->engine_owned_by(
+    reader: ast::ExprRef,
+    required: String,
+) ?checked::Type!BodyError {
+    let field: ast::ExprKind = c.file.arena.expr(reader).kind
+    let object: ast::ExprRef
+    match field {
+        ast::ExprKind.Field => {
+            if field.name.text(c.src) != required {
+                return null
+            }
+            object = parser::strip_parens(field.object, c.file.arena)
+        }
+        _ => return null
+    }
+    let errors: usize = c.diags.items.len()
+    let t: ?checked::Type!BodyError = c->engine_type_named(object)
+    c.diags.items->keep_first(errors)
+    if t.error != null {
+        return t.error
+    }
+    if t == checked::ERR {
+        return null
+    }
+    if t != null {
+        return t
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(object).kind
+    let name: String
+    match kind {
+        ast::ExprKind.Name => name = c.src.spelling(kind.text).clone()
+        _ => return null
+    }
+    if c.engine_find_local(name) != null {
+        return null
+    }
+    let builtin: ?checked::Type
+    if name == "String" {
+        builtin = checked::STRING
+    } else {
+        builtin = checked::Type.from_name(name)
+    }
+    if builtin == null {
+        return null
+    }
+    let slot: ?u32!BodyError = c->engine_std_on_builtin(builtin, required)
+    c.diags.items->keep_first(errors)
+    if slot.error != null {
+        return slot.error
+    }
+    if slot != null {
+        return builtin
+    }
+    return null
 }
 
 // zig: type_args.zig:anonGives
 pub fn (c: mut Engine)->engine_anon_gives(
-    _: checked::Run<checked::Type>,
-    _: checked::Run<?checked::Type>,
-    _: checked::Type,
-    _: ast::ExprRef,
+    params: checked::Run<checked::Type>,
+    bound: checked::Run<?checked::Type>,
+    generic: checked::Type,
+    arg: ast::ExprRef,
 ) !BodyError {
-    return c->unported("zig:type_args.zig:anonGives")
+    let f: ?EngineTypesFuncOf = c.engine_types_func_of(generic)
+    if f == null {
+        return
+    }
+    let inner: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let a: ast::Anon
+    match kind {
+        ast::ExprKind.Anon => a = kind.value
+        _ => panic("expected anonymous argument")
+    }
+    let errors: usize = c.diags.items.len()
+    let lines: usize = engine_lines(c.diags)
+    var inferred = List<?checked::Type>.from(
+        c.rows.bounds.rows[usize(bound.start)..<usize(bound.end())],
+    )
+    let options = EngineResolveOptions{ name_diagnostics: EngineNameDiagnostics.Speculative, .. }
+    // Read the return annotation last, after all the parameters that have a counterpart.
+    var failure: ?BodyError = null
+    for k in 0..<(a.params.len() + 1) {
+        let name: ast::Name
+        let want: checked::Type
+        if k < a.params.len() {
+            let q: ast::Param = c.file.arena.anon_params.get(a.params)[k]
+            if k >= f.count || q.type_name.text(c.src).len() == 0 {
+                continue
+            }
+            name = q.type_name
+            want = c.input.types.row(f.index).args[k]
+        } else {
+            if a.ret == null || f.ret == null {
+                break
+            }
+            name = a.ret
+            want = f.ret
+        }
+        let t: checked::Type!BodyError = c->resolve_local_type(name, options)
+        if t.error != null {
+            failure = t.error
+            break
+        }
+        if t != checked::ERR {
+            c.input.types.engine_unify(c.out.type_run(params), mut inferred, want, t)
+        }
+    }
+    c.diags.items->keep_first(errors)
+    if c.diags.captured_lines != null {
+        c.diags.captured_lines->keep_first(lines)
+    }
+    for k, t in inferred {
+        if c.rows.bounds.rows[usize(bound.start) + k] != t {
+            c.rows.bounds->put(bound.start + u32(k), t)
+        }
+    }
+    if failure != null {
+        return failure
+    }
 }
 
 // zig: type_args.zig:onLocal
@@ -479,7 +1136,7 @@ pub fn (c: mut Engine)->engine_type_args_value(
             let text: String = c.src.text[usize(ta.start)..<usize(ta.end)]
             let message = "`${x}` is no generic function, so `${text}` is never written after it"
             let at: u32 = ta.start
-            let edit = EngineEdit.of(node, own x)
+            let edit = EngineEdit{ start: node.start, end: node.end, text: own x, .. }
             try c->engine_report_edit(at, "type-argument-call", own message, own edit)
             return c->engine_err_expr()
         }
@@ -551,7 +1208,7 @@ pub fn (c: mut Engine)->engine_parse_habit(
             article = "an"
         }
         let message = "`parse` is a function on the number type, not one that takes it as a type argument: text becomes ${article} `${n}` through `${n}.parse(text)`"
-        let edit = EngineEdit.of(node, "${n}.parse(${x})")
+        let edit = EngineEdit{ start: node.start, end: node.end, text: "${n}.parse(${x})", .. }
         try c->engine_report_edit(start, "type-argument-call", own message, own edit)
     } else {
         return false
@@ -563,9 +1220,4 @@ pub fn (c: mut Engine)->engine_parse_habit(
         }
     }
     return true
-}
-
-// struct { iface: u32, slot: tables.Iface.Slot }
-struct EngineReaderSlotResultKey {
-    index: u32,
 }

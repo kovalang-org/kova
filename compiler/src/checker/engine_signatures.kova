@@ -852,6 +852,14 @@ fn (c: mut Engine)->signature_slot(sig: EngineSignature) u32!BodyError {
     return callee.slot
 }
 
+// storage: A projected function value has no declaration or type parameters.
+fn (c: mut Engine)->reader_signature(sig: EngineSignature) ?SignatureRow!BodyError {
+    match sig {
+        EngineSignature.ProjectedFunction => return null
+        _ => return try c->signature_declaration(sig)
+    }
+}
+
 // storage: Unbound declaration row for a signature key.
 fn (c: mut Engine)->signature_declaration(sig: EngineSignature) SignatureRow!BodyError {
     let slot: u32 = try c->signature_slot(sig)
@@ -988,6 +996,25 @@ fn (p: Prefix).installed_iface_ancestors(object: ObjectRef) List<u32>!RowError {
 
 // zig: tables.zig:Iface.statics
 pub fn (c: mut Engine)->engine_required_type_header(iface: u32, name: String) ?String!BodyError {
+    let entry: ?EngineRequiredSlot = try c->engine_required_slot(iface, name)
+    if entry == null {
+        return null
+    }
+    if entry.header == null {
+        return c->unported("zig:tables.zig:Iface.statics")
+    }
+    return entry.header
+}
+
+struct EngineRequiredSlot {
+    iface: u32,
+    slot: u32,
+    name: String,
+    header: ?String,
+}
+
+// zig: tables.zig:Iface.statics
+fn (c: mut Engine)->engine_required_slot(iface: u32, name: ?String) ?EngineRequiredSlot!BodyError {
     if c.input.types->demand(iface) == null {
         return BodyError.PrefixDamage
     }
@@ -1000,7 +1027,7 @@ pub fn (c: mut Engine)->engine_required_type_header(iface: u32, name: String) ?S
         if prefix == null {
             return BodyError.PrefixDamage
         }
-        let header: ?String!RowError = prefix.required_type_header(object, name)
+        let header: ?EngineRequiredSlot!RowError = prefix.required_slot(iface, object, name)
         if header.error != null {
             return BodyError.PrefixDamage
         }
@@ -1011,22 +1038,27 @@ pub fn (c: mut Engine)->engine_required_type_header(iface: u32, name: String) ?S
         if (
             decl.callee.owner == iface
             && decl.callee.kind == SignatureKind.Required
-            && decl.callee.short == name
+            && (name == null || decl.callee.short == name)
         ) {
-            let header: ?String = decl.callee.required_header
-            if header == null {
-                return c->unported("zig:tables.zig:Iface.statics")
+            return EngineRequiredSlot{
+                iface: iface,
+                slot: decl.callee.slot,
+                name: decl.callee.short.clone(),
+                header: decl.callee.required_header.clone(),
             }
-            return header.clone()
         }
     }
     return null
 }
 
-fn (p: Prefix).required_type_header(object: ObjectRef, name: String) ?String!RowError {
+fn (p: Prefix).required_slot(
+    iface: u32,
+    object: ObjectRef,
+    name: ?String,
+) ?EngineRequiredSlot!RowError {
     let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
     let row: []u8 = try object_at(objects, [], object.id, row_kind("checker.tables.Iface"))
-    return try frozen_required_type_header(row, name)
+    return try frozen_required_slot(iface, row, name)
 }
 
 // Leave the reader at the flattened dispatch slots for header lookups.
@@ -1047,17 +1079,23 @@ fn (reader: mut In)->frozen_iface_ancestors(row: []u8, src: mut diag::Source) Li
     return try reader->words(row)
 }
 
-fn frozen_required_type_header(row: []u8, name: String) ?String!RowError {
+fn frozen_required_slot(iface: u32, row: []u8, name: ?String) ?EngineRequiredSlot!RowError {
     var reader = In{ form: RefForm.Image, .. }
     var src: diag::Source = diag::Source.init("", "")
     try reader->frozen_iface_ancestors(row, mut src)
     try reader->skip_frozen_iface_slots(row, mut src)  // dispatch slots
     for _ in 0..<try reader->count(row) {
-        try reader->word(row)  // sig
+        let slot: u32 = try reader->word(row)
         let header: ast::FnHeader = try reader->frozen_iface_fn(row, mut src)
         try reader->flag(row)  // automatic format
-        if header.name == name {
-            return header.render(src)
+        if name == null || header.name == name {
+            let text: String = header.render(src)
+            return EngineRequiredSlot{
+                iface: iface,
+                slot: slot,
+                name: own header.name,
+                header: own text,
+            }
         }
     }
     try reader->flag(row)  // every

@@ -639,7 +639,7 @@ pub fn (c: mut Engine)->engine_start_call(
         c.ctx.probe = probing
         return null
     }
-    let seeded: bool!BodyError = c->engine_seed_written(e, i, receiver != null, bound)
+    let seeded: bool!BodyError = c->engine_seed(e, i, receiver != null, bound)
     if seeded.error != null {
         c.ctx.probe = probing
         return seeded.error
@@ -5426,14 +5426,20 @@ pub fn (c: mut Engine)->engine_freed_by(
 
 // The installed call projection omits the receiver's type parameters.
 // Inference needs the declaration's full parameter order, not a copy of
-// the signature. Local rows do not yet publish attachment shape errors.
+// the signature. Both sources keep the declaration’s attachment errors.
 struct EngineCallDeclaration {
     cleanup: bool,
-    any_shape: ?bool = null,
+    misdeclared: bool,
+    shape_error: bool,
     owner_params: usize,
     params: List<checked::Type>,
     owner_type: ?checked::Type = null,
     first_type: ?checked::Type = null,
+}
+
+// zig: tables.zig:Signature.anyShape
+fn (decl: EngineCallDeclaration).engine_any_shape() bool {
+    return decl.misdeclared || decl.shape_error
 }
 
 fn (c: mut Engine)->engine_call_declaration(i: u32) EngineCallDeclaration!BodyError {
@@ -5445,11 +5451,12 @@ fn (c: mut Engine)->engine_call_declaration(i: u32) EngineCallDeclaration!BodyEr
         let local: SignatureRow = c.input.sigs[j]
         return EngineCallDeclaration{
             cleanup: local.fixed_by == "std::Cleanup",
+            misdeclared: local.misdeclared,
+            shape_error: local.shape_error,
             owner_params: local.owner_type_params,
             params: local.callee.type_params.clone(),
             owner_type: local.owner_type,
             first_type: local.callee.engine_call_first_type(),
-            ..
         }
     }
     let row: SignatureRow!RowError = c.input.sig_at(i)
@@ -5459,7 +5466,8 @@ fn (c: mut Engine)->engine_call_declaration(i: u32) EngineCallDeclaration!BodyEr
     let first_type: ?checked::Type = row.callee.engine_call_first_type()
     return EngineCallDeclaration{
         cleanup: row.fixed_by == "std::Cleanup",
-        any_shape: row.misdeclared || row.shape_error,
+        misdeclared: row.misdeclared,
+        shape_error: row.shape_error,
         owner_params: row.owner_type_params,
         params: own row.callee.type_params,
         owner_type: row.owner_type,
@@ -5577,11 +5585,7 @@ pub fn (c: mut Engine)->engine_value_call(
         )
         return EngineResolvedMethod{ .. }
     }
-    let any_shape: ?bool = decl.any_shape
-    if arrow != writable && any_shape == null {
-        return c->unported("zig:tables.zig:Signature.anyShape")
-    }
-    if arrow != writable && any_shape == false {
+    if arrow != writable && !decl.engine_any_shape() {
         let x: String = c.engine_source(object)
         if writable || owned || !try c->engine_unmarked(e, sig) {
             if !writable && owned {
