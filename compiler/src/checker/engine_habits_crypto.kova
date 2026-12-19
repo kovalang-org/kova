@@ -1,3 +1,4 @@
+import std
 import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::diag
@@ -615,53 +616,193 @@ fn (c: mut Engine)->engine_go_verify_call(
 }
 
 // zig: habits/crypto.zig:Named.variant
-pub fn (c: mut Engine)->engine_named_variant(_: EngineNamedAlgorithm) ?String!BodyError {
-    return c->unported("zig:habits/crypto.zig:Named.variant")
+pub fn (_: mut Engine)->engine_named_variant(n: EngineNamedAlgorithm) ?String!BodyError {
+    if !parser::is_one_of(n.bits, ["256", "384", "512"]) {
+        return null
+    }
+    match n.family {
+        EngineSignatureFamily.Pkcs1 => return "RsaPkcs1Sha${n.bits}"
+        EngineSignatureFamily.Pss => return "RsaPssSha${n.bits}"
+        EngineSignatureFamily.Ecdsa => {
+            if n.form == null {
+                return null
+            }
+            if n.form == EngineSignatureForm.Der {
+                return "EcdsaSha${n.bits}Der"
+            }
+            return "EcdsaSha${n.bits}Raw"
+        }
+    }
 }
 
 // zig: habits/crypto.zig:namedAlgorithm
-pub fn (c: mut Engine)->engine_named_algorithm(_: String) ?EngineNamedAlgorithm!BodyError {
-    return c->unported("zig:habits/crypto.zig:namedAlgorithm")
+pub fn (_: mut Engine)->engine_named_algorithm(name: String) ?EngineNamedAlgorithm!BodyError {
+    let w: String = ascii::lower(name.replace_all("_", "").replace_all("-", ""))
+    if w.len() == 5 && parser::is_one_of(w[2..], ["256", "384", "512"]) {
+        if w.starts_with("rs") {
+            return EngineNamedAlgorithm{
+                family: EngineSignatureFamily.Pkcs1,
+                bits: w[2..].clone(),
+                form: null,
+            }
+        }
+        if w.starts_with("ps") {
+            return EngineNamedAlgorithm{
+                family: EngineSignatureFamily.Pss,
+                bits: w[2..].clone(),
+                form: null,
+            }
+        }
+        if w.starts_with("es") {
+            return EngineNamedAlgorithm{
+                family: EngineSignatureFamily.Ecdsa,
+                bits: w[2..].clone(),
+                form: EngineSignatureForm.Raw,
+            }
+        }
+    }
+    let family: EngineSignatureFamily
+    if w.contains("pss") {
+        family = EngineSignatureFamily.Pss
+    } else if w.contains("ecdsa") {
+        family = EngineSignatureFamily.Ecdsa
+    } else if w.contains("rsa") || w.contains("pkcs1") {
+        family = EngineSignatureFamily.Pkcs1
+    } else {
+        return null
+    }
+    let sha: ?usize = w.last_index_of("sha")
+    if sha == null {
+        return null
+    }
+    let at: usize = sha + 3
+    var end: usize = at
+    for end < w.len() && ascii::is_digit(w[end]) {
+        end += 1
+    }
+    if end == at {
+        return null
+    }
+    let form: ?EngineSignatureForm
+    if w.contains("fixed") || w.contains("p1363") || w.contains("raw") {
+        form = EngineSignatureForm.Raw
+    } else if w.contains("asn1") || w.contains("der") {
+        form = EngineSignatureForm.Der
+    } else {
+        form = null
+    }
+    return EngineNamedAlgorithm{ family: family, bits: w[at..<end].clone(), form: form }
 }
 
 // zig: habits/crypto.zig:reportNamed
 pub fn (c: mut Engine)->engine_report_named(
-    _: String,
-    _: EngineNamedAlgorithm,
-    _: u32,
-    _: [2]u32,
-    _: String,
-    _: String,
+    code: String,
+    named: EngineNamedAlgorithm,
+    at: u32,
+    span: [2]u32,
+    prefix: String,
+    what: String,
 ) !BodyError {
-    return c->unported("zig:habits/crypto.zig:reportNamed")
+    if !parser::is_one_of(named.bits, ["256", "384", "512"]) {
+        let fix: String
+        match named.family {
+            EngineSignatureFamily.Pkcs1 => {
+                fix = "`crypto::SignatureAlgorithm.RsaPkcs1Sha256`, `RsaPkcs1Sha384` or `RsaPkcs1Sha512`, as the signer's"
+            }
+            EngineSignatureFamily.Pss => {
+                fix = "`crypto::SignatureAlgorithm.RsaPssSha256`, `RsaPssSha384` or `RsaPssSha512`, as the signer's"
+            }
+            EngineSignatureFamily.Ecdsa => {
+                fix = "`crypto::SignatureAlgorithm.EcdsaSha256Der`, `EcdsaSha384Der` or `EcdsaSha512Der`, as the signer's, or the `Raw` one for r then s"
+            }
+        }
+        c->engine_report(
+            at,
+            code.clone(),
+            "${what}: a signature's hash is SHA-256, SHA-384 or SHA-512, and SHA-${named.bits} signs none",
+            "write ${fix}",
+        )
+        return
+    }
+    let variant: ?String = try c->engine_named_variant(named)
+    if variant == null {
+        c->engine_report(
+            at,
+            code.clone(),
+            "${what}: every ECDSA name states its signature's form, DER's ECDSA-Sig-Value, as X.509 and TLS send it, or r then s, as JOSE's `ES${named.bits}`",
+            "write `crypto::SignatureAlgorithm.EcdsaSha${named.bits}Der` for DER, or `crypto::SignatureAlgorithm.EcdsaSha${named.bits}Raw` for r then s",
+        )
+        return
+    }
+    let curve: String
+    if named.family == EngineSignatureFamily.Ecdsa {
+        curve = "; the curve is the key's"
+    } else {
+        curve = ""
+    }
+    try c->engine_report_edit(
+        at,
+        code.clone(),
+        "${what}: a signature's algorithm is named by its family, its hash and, for ECDSA, its form, as `${variant}`${curve}",
+        EngineEdit{ start: span[0], end: span[1], text: "${prefix}${variant}", .. },
+    )
 }
 
 // zig: habits/crypto.zig:signatureVariant
 pub fn (c: mut Engine)->engine_signature_variant(
-    _: EngineSignatureVariantArg1Key,
-    _: ast::Name,
+    s: EngineSignatureVariantArg1Key,
+    name: ast::Name,
 ) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:signatureVariant")
+    let info: TypeRow = c.input.types.row(s.index)
+    if !c.engine_source_in_std(info.src) || info.name != "crypto::SignatureAlgorithm" {
+        return false
+    }
+    let word: String = name.text(c.src).clone()
+    let named: ?EngineNamedAlgorithm = try c->engine_named_algorithm(word)
+    if named == null {
+        return false
+    }
+    try c->engine_report_named(
+        "unknown-variant",
+        named,
+        name.start,
+        [name.start, name.start + u32(word.len())],
+        "",
+        "`crypto::SignatureAlgorithm` has no variant `${word}`",
+    )
+    return true
 }
 
 // zig: habits/crypto.zig:signatureConstant
 pub fn (c: mut Engine)->engine_signature_constant(
-    _: u32,
-    _: u32,
-    _: u32,
-    _: String,
-    _: String,
+    start: u32,
+    end: u32,
+    at: u32,
+    module: String,
+    name: String,
 ) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:signatureConstant")
+    let named: ?EngineNamedAlgorithm = try c->engine_named_algorithm(name)
+    if named == null {
+        return false
+    }
+    try c->engine_report_named(
+        "unknown-name",
+        named,
+        at,
+        [start, end],
+        "${module}::SignatureAlgorithm.",
+        "`std::crypto` has no constant `${name}`",
+    )
+    return true
 }
 
-enum EngineSignatureFamily {
+enum EngineSignatureFamily implements std::Equality {
     Pkcs1,
     Pss,
     Ecdsa,
 }
 
-enum EngineSignatureForm {
+enum EngineSignatureForm implements std::Equality {
     Der,
     Raw,
 }
@@ -683,11 +824,6 @@ struct EngineTypeReplacement {
     why: String,
 }
 
-// anytype
-struct EngineSignatureVariantArg1Key {
-    index: u32,
-}
-
 // struct { encoded: bool }
 struct EngineTaggedSide {
     encoded: bool,
@@ -695,5 +831,9 @@ struct EngineTaggedSide {
 
 // anytype
 struct EngineVariantHabitArg1Key {
+    index: u32,
+}
+
+struct EngineSignatureVariantArg1Key {
     index: u32,
 }
