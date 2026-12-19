@@ -33,8 +33,28 @@ fn engine_numeric_of(text: String) ?EngineNumeric {
 }
 
 // zig: numeric.zig:Numeric.habit
-pub fn (c: mut Engine)->engine_numeric_habit(_: String) ?EngineNumeric!BodyError {
-    return c->unported("zig:numeric.zig:Numeric.habit")
+pub fn (_: mut Engine)->engine_numeric_habit(text: String) ?EngineNumeric!BodyError {
+    let k: ?usize = text.last_index_of("::")
+    let bare: String
+    if k != null {
+        bare = text[(k + 2)..].clone()
+    } else {
+        bare = text.clone()
+    }
+    let n: EngineNumeric
+    match bare {
+        "Number", "Num", "Numeric" => n = EngineNumeric.Number
+        "Integer", "Int", "PrimInt", "Integral", "BinaryInteger", "Unsigned" => {
+            n = EngineNumeric.Integer
+        }
+        "Float", "Real", "FloatingPoint" => n = EngineNumeric.Float
+        "Signed", "SignedNumeric" => n = EngineNumeric.Signed
+        _ => return null
+    }
+    if engine_numeric_of(text) == null {
+        return n
+    }
+    return null
 }
 
 // zig: numeric.zig:Numeric.meets
@@ -72,23 +92,43 @@ pub fn (c: mut Engine)->engine_set_of(t: checked::Type) u8!BodyError {
 }
 
 // zig: numeric.zig:reduced
-pub fn (c: mut Engine)->engine_reduced(_: u8) u8!BodyError {
-    return c->unported("zig:numeric.zig:reduced")
+pub fn (_: mut Engine)->engine_reduced(s: u8) u8!BodyError {
+    var r: u8 = s
+    if s != 0 && (s & (s - 1)) != 0 {
+        r &= ~u8(1)
+    }
+    if (s & FLOAT_BOUND) != 0 {
+        r &= ~SIGNED_BOUND
+    }
+    return r
 }
 
 // zig: numeric.zig:addFix
 pub fn (c: mut Engine)->engine_add_fix(
-    _: u8,
-    _: EngineNumeric,
-    _: String,
-    _: String,
+    s: u8,
+    n: EngineNumeric,
+    p: String,
+    why: String,
 ) String!BodyError {
-    return c->unported("zig:numeric.zig:addFix")
+    var to: u8 = s
+    for i, num in ENGINE_NUMERICS {
+        if num == n {
+            to |= 1 << u8(i)
+        }
+    }
+    to = try c->engine_reduced(to)
+    let text: String = try c->engine_spelled(to)
+    if (to & s) == s {
+        return "add `${n.engine_numeric_name()}`, as in `${p}: ${text}`: ${why}"
+    }
+    let old: String = try c->engine_spelled(s)
+    return "constrain `${p}` by `${text}` in place of `${old}`: ${why}"
 }
 
 // zig: numeric.zig:integerOf
-pub fn (c: mut Engine)->engine_integer_of(_: u8) String!BodyError {
-    return c->unported("zig:numeric.zig:integerOf")
+pub fn (c: mut Engine)->engine_integer_of(s: u8) String!BodyError {
+    let to: u8 = try c->engine_reduced(s | INTEGER_BOUND)
+    return try c->engine_spelled(to)
 }
 
 // zig: numeric.zig:spelled
@@ -387,8 +427,11 @@ pub fn (c: mut Engine)->engine_numeric_literal(
 }
 
 // zig: numeric.zig:convertFix
-pub fn (c: mut Engine)->engine_convert_fix(_: u8, _: String, _: String) String!BodyError {
-    return c->unported("zig:numeric.zig:convertFix")
+pub fn (_: mut Engine)->engine_convert_fix(s: u8, p: String, value: String) String!BodyError {
+    if engine_granted(s, EngineGrantKey.Convert) {
+        return "convert a value with a type, as in `${p}(${value})`, which fails its check for a type argument that can't hold it"
+    }
+    return "take the value as a parameter of type `${p}`; or constrain `${p}` by `std::Integer` or `std::Float`, which grant `${p}(${value})`"
 }
 
 // zig: numeric.zig:meetsAll
@@ -410,8 +453,23 @@ pub fn (c: mut Engine)->engine_meets_all(s: u8, a: checked::Type) bool!BodyError
 }
 
 // zig: numeric.zig:exampleType
-pub fn (c: mut Engine)->engine_numeric_example_type(_: u8) ?checked::Type!BodyError {
-    return c->unported("zig:numeric.zig:exampleType")
+pub fn (c: Engine).engine_numeric_example_type(s: u8) ?checked::Type!BodyError {
+    for t in [checked::TYPE_F64, checked::TYPE_I64, checked::TYPE_U64] {
+        if c.engine_admits(s, t) {
+            return t
+        }
+    }
+    for t in checked::INTEGERS {
+        if c.engine_admits(s, t) {
+            return t
+        }
+    }
+    for t in checked::FLOATS {
+        if c.engine_admits(s, t) {
+            return t
+        }
+    }
+    return null
 }
 
 // zig: numeric.zig:unmet
@@ -452,7 +510,7 @@ pub fn (c: mut Engine)->engine_numeric_unmet(
             }
         }
     }
-    let example: checked::Type = (try c->engine_numeric_example_type(s)) ?? checked::TYPE_F64
+    let example: checked::Type = (try c.engine_numeric_example_type(s)) ?? checked::TYPE_F64
     let name: String = checked::BUILTIN_NAMES[usize(example.word())]
     let now: String = engine_spelled_in(s)
     let i: ?u32 = a.named_index()
@@ -651,10 +709,104 @@ pub fn (c: mut Engine)->engine_conversion(
 
 // zig: numeric.zig:typeCall
 pub fn (c: mut Engine)->engine_numeric_type_call(
-    _: ast::ExprRef,
-    _: checked::Type,
+    e: ast::ExprRef,
+    t: checked::Type,
 ) ?EngineMethod!BodyError {
-    return c->unported("zig:numeric.zig:typeCall")
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let args: ast::Run<ast::ExprRef>
+    let at: u32
+    let p: String
+    let name: String
+    match call {
+        ast::ExprKind.MethodCall => {
+            args = call.args
+            at = call.name.start
+            p = c.engine_source(call.object)
+            name = call.name.text(c.src).clone()
+        }
+        _ => panic("expected numeric type call")
+    }
+    let wrap: bool = name == "wrap"
+    let callee = "${p}.${name}"
+    if (
+        !try c->engine_grant_ok(EngineGrantKey.Integer, "`${callee}(x)`", at, null, t)
+        || args.len() != 1
+    ) {
+        for i in 0..<args.len() {
+            let x: ast::ExprRef = c.file.arena.operands.get(args)[i]
+            try c->engine_arg_alone(x)
+        }
+        if args.len() != 1 && engine_granted(try c->engine_set_of(t), EngineGrantKey.Integer) {
+            c->engine_report(
+                at,
+                "argument-count",
+                "`${callee}` takes one value, but is given ${args.len()}",
+                "write `${callee}(x)`",
+            )
+        }
+        return null
+    }
+    let arg: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let start: u32 = c.file.arena.expr(arg).start
+    if parser::needs_context(arg, c.file.arena) {
+        try c->engine_arg_alone(arg)
+        let text: String = try c->engine_text(arg)
+        let value: String = try c->engine_text(arg)
+        let bounds: u8 = try c->engine_set_of(t)
+        let spelled: String = try c->engine_spelled(bounds)
+        c->engine_report(
+            start,
+            "checked-literal",
+            "`${text}` is a literal, whose value is known when the program compiles, so it needs no check when it runs",
+            "write `${p}(${value})`, which compiles where every type `${spelled}` admits holds it",
+        )
+        return null
+    }
+    let operand: checked::ExprId = try c->engine_expr(arg, null)
+    let from: checked::Type = c.out.expr(operand).type
+    if from == checked::ERR {
+        return null
+    }
+    if (
+        !wrap && (try c->engine_set_of(from)) != 0 && !try c->engine_converts_out(callee, arg, from)
+    ) {
+        return null
+    }
+    let ok: bool
+    if wrap {
+        ok = from.is_int() || engine_granted(try c->engine_set_of(from), EngineGrantKey.Integer)
+    } else {
+        ok = from.is_number() || (try c->engine_set_of(from)) != 0
+    }
+    if !ok {
+        let text: String = try c->engine_text(arg)
+        let ty: String = c.engine_tn(from)
+        let what: String
+        let fix: String
+        if wrap {
+            what = "an integer"
+            let value: String = try c->engine_text(arg)
+            fix = "convert it to an integer first, as in `${callee}(i64(${value}))`"
+        } else {
+            what = "a number"
+            fix = "pass a number"
+        }
+        c->engine_report(
+            start,
+            "type-mismatch",
+            "`${callee}` converts ${what}, and `${text}` is ${diag::an(ty)}",
+            own fix,
+        )
+        return null
+    }
+    if wrap {
+        return EngineMethod.Value{
+            expr: c->engine_new(t, checked::ExprKind.WrapConvert{ operand: operand }),
+        }
+    }
+    return EngineMethod.Value{
+        expr: c->engine_new(t.optional(), checked::ExprKind.CheckedConvert{ operand: operand }),
+    }
 }
 
 struct EngineConstantGrant {

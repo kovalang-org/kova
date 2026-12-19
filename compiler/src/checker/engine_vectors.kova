@@ -47,13 +47,40 @@ pub fn (_: mut Engine)->engine_lanes_implied(l: u8, have: u8) bool!BodyError {
 }
 
 // zig: vectors.zig:Lanes.admitted
-pub fn (c: mut Engine)->engine_lanes_admitted(_: u8) String!BodyError {
-    return c->unported("zig:vectors.zig:Lanes.admitted")
+pub fn (_: mut Engine)->engine_lanes_admitted(l: u8) String!BodyError {
+    match l {
+        0 => return "a vector"
+        1 => return "a float vector"
+        2 => return "a float vector or one of signed integers"
+        3 => return "an integer vector"
+        _ => panic("invalid vector constraint")
+    }
 }
 
 // zig: vectors.zig:admittedList
-pub fn (c: mut Engine)->engine_admitted_list(_: u8) String!BodyError {
-    return c->unported("zig:vectors.zig:admittedList")
+pub fn (c: mut Engine)->engine_admitted_list(l: u8) String!BodyError {
+    var out = ""
+    var n: usize = 0
+    for t in checked::VECTORS {
+        if try c->engine_lanes_meets(l, t) {
+            n += 1
+        }
+    }
+    var k: usize = 0
+    for t in checked::VECTORS {
+        if try c->engine_lanes_meets(l, t) {
+            k += 1
+            if k > 1 {
+                if k == n {
+                    out->append(" or ")
+                } else {
+                    out->append(", ")
+                }
+            }
+            out->append("`${checked::BUILTIN_NAMES[usize(t.word())]}`")
+        }
+    }
+    return out
 }
 
 // zig: vectors.zig:argsText
@@ -414,8 +441,129 @@ pub fn (c: mut Engine)->engine_vectors_method(
 }
 
 // zig: vectors.zig:select
-pub fn (c: mut Engine)->engine_select(_: ast::ExprRef, _: checked::ExprId) ?EngineMethod!BodyError {
-    return c->unported("zig:vectors.zig:select")
+pub fn (c: mut Engine)->engine_select(
+    e: ast::ExprRef,
+    mask: checked::ExprId,
+) ?EngineMethod!BodyError {
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let args: ast::Run<ast::ExprRef>
+    let at: u32
+    let object: ast::ExprRef
+    let arrow: bool
+    match call {
+        ast::ExprKind.MethodCall => {
+            args = call.args
+            at = call.name.start
+            object = call.object
+            arrow = call.arrow
+        }
+        _ => panic("expected mask method call")
+    }
+    let mt: checked::Type = c.out.expr(mask).type
+    let m: String = checked::BUILTIN_NAMES[usize(mt.word())]
+    let x: String = try c->engine_receiver_text(object)
+    if arrow || args.len() != 2 {
+        for i in 0..<args.len() {
+            let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+            try c->engine_arg_alone(arg)
+        }
+        let node: ast::Expr = c.file.arena.expr(e)
+        if arrow {
+            let edit: EngineEdit = EngineEdit.of(
+                node,
+                "${x}.select(${c.engine_vectors_args_text(args)})",
+            )
+            try c->engine_report_edit(
+                at,
+                "extra-arrow",
+                "`select` only reads the mask it is called on, so it is called with `.`: `->` marks a call that may change the value it is called on",
+                own edit,
+            )
+        } else {
+            c->engine_report(
+                node.start,
+                "argument-count",
+                "`select` takes two vectors, the lanes where `${x}` is true and those where it is false, but is given ${args.len()}",
+                "write `${x}.select(a, b)`",
+            )
+        }
+        return null
+    }
+    let left: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let right: ast::ExprRef = c.file.arena.operands.get(args)[1]
+    let a: checked::ExprId = try c->engine_expr(left, null)
+    let ta: checked::Type = c.out.expr(a).type
+    let want: ?checked::Type
+    if ta.is_vector() {
+        want = ta
+    } else {
+        want = null
+    }
+    let b: checked::ExprId = try c->engine_expr(right, want)
+    let tb: checked::Type = c.out.expr(b).type
+    if ta == checked::ERR || tb == checked::ERR {
+        return null
+    }
+    let lane: checked::Type = mt.lane()
+    let lanes = "${mt.lane_count()} lanes of ${lane.bits()} bits"
+    for i, t in [ta, tb] {
+        if t.is_vector() {
+            continue
+        }
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[i]
+        let message = "`select` picks the lanes of two vectors, and `${c.engine_source(arg)}` is ${diag::an(c.engine_tn(t))}"
+        let other: checked::Type
+        if i == 0 {
+            other = tb
+        } else {
+            other = ta
+        }
+        let node: ast::Expr = c.file.arena.expr(arg)
+        if other.is_vector() && t == other.lane() {
+            let ty: String = checked::BUILTIN_NAMES[usize(other.word())]
+            let edit = EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "${ty}.filled(${c.engine_source(arg)})",
+                lead: "a number in every lane is a vector: write ",
+                ..
+            }
+            try c->engine_report_edit(node.start, "type-mismatch", own message, own edit)
+        } else {
+            c->engine_report(
+                node.start,
+                "type-mismatch",
+                own message,
+                "pass two vectors whose comparison gives ${diag::an(m)}, ${lanes}",
+            )
+        }
+        return null
+    }
+    let ty: String = checked::BUILTIN_NAMES[usize(ta.word())]
+    if ta != tb {
+        let start: u32 = c.file.arena.expr(right).start
+        c->engine_report(
+            start,
+            "type-mismatch",
+            "`select` takes two vectors of one type, and they are `${ty}` and `${checked::BUILTIN_NAMES[usize(tb.word())]}`",
+            "give both one type; there is no conversion between vector types",
+        )
+        return null
+    }
+    if ta.mask_of() != mt {
+        let start: u32 = c.file.arena.expr(left).start
+        let other: String = checked::BUILTIN_NAMES[usize(ta.mask_of().word())]
+        c->engine_report(
+            start,
+            "type-mismatch",
+            "`${x}` is ${diag::an(m)}, ${lanes}, and `select` is given `${ty}`s, whose comparison gives ${diag::an(other)}",
+            "select with a mask of `${ty}`s, as `(a < b).select(a, b)` with `a` and `b` `${ty}`s",
+        )
+        return null
+    }
+    return EngineMethod.Value{
+        expr: c->engine_new(ta, checked::ExprKind.Select{ mask: mask, a: a, b: b }),
+    }
 }
 
 // zig: vectors.zig:binary
@@ -534,8 +682,8 @@ pub fn (c: mut Engine)->engine_vectors_binary(
 }
 
 // zig: vectors.zig:plural
-pub fn (c: mut Engine)->engine_vectors_plural(_: checked::Type) String!BodyError {
-    return c->unported("zig:vectors.zig:plural")
+pub fn (_: mut Engine)->engine_vectors_plural(t: checked::Type) String!BodyError {
+    return "`${checked::BUILTIN_NAMES[usize(t.word())]}`s"
 }
 
 // zig: vectors.zig:opOk
@@ -764,12 +912,21 @@ fn engine_op_ok_rewrite_of(
 
 // zig: vectors.zig:notBool
 pub fn (c: mut Engine)->engine_not_bool(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: String,
-    _: [2]String,
+    e: ast::ExprRef,
+    t: checked::Type,
+    so: String,
+    around: [2]String,
 ) !BodyError {
-    return c->unported("zig:vectors.zig:notBool")
+    let x: String = try c->engine_receiver_text(e)
+    let at: u32 = c.file.arena.expr(e).start
+    let text: String = try c->engine_text(e)
+    let ty: String = checked::BUILTIN_NAMES[usize(t.word())]
+    c->engine_report(
+        at,
+        "mask-condition",
+        "${so}, and `${text}` is ${diag::an(ty)}, one `bool` for each of its ${t.lane_count()} lanes",
+        "test its lanes: `${around[0]}${x}.any()${around[1]}` where any lane is true, `${around[0]}${x}.all()${around[1]}` where every one is",
+    )
 }
 
 // zig: vectors.zig:unary

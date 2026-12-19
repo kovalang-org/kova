@@ -7,8 +7,13 @@ import kova_selfhost::parser
 import kova_selfhost::lexer
 
 // zig: operators.zig:hashParamFix
-pub fn (c: mut Engine)->engine_hash_param_fix(_: checked::Type) String!BodyError {
-    return c->unported("zig:operators.zig:hashParamFix")
+pub fn (c: mut Engine)->engine_hash_param_fix(t: checked::Type) String!BodyError {
+    let p: String = c.engine_tn(t)
+    let s: u8 = try c->engine_set_of(t)
+    if s != 0 {
+        return engine_hash_fix(s, p)
+    }
+    return "constrain `${p}` by `std::Hash`, as in `${p}: std::Hash` where `${p}` is declared: it grants `.hash()`"
 }
 
 // zig: operators.zig:givesContext
@@ -194,8 +199,25 @@ pub fn (c: mut Engine)->engine_string_type_call(e: ast::ExprRef) ?EngineMethod!B
 }
 
 // zig: operators.zig:stringFromFix
-pub fn (c: mut Engine)->engine_string_from_fix(_: ast::ExprRef, _: checked::Type) String!BodyError {
-    return c->unported("zig:operators.zig:stringFromFix")
+pub fn (c: mut Engine)->engine_string_from_fix(
+    arg: ast::ExprRef,
+    ty: checked::Type,
+) String!BodyError {
+    let bytes: String = c.engine_source(parser::strip_parens(arg, c.file.arena))
+    if c.engine_run_items_of(ty) == checked::TYPE_U8 {
+        return engine_string_over_alternatives(bytes)
+    }
+    if ty.is_optional() && c.engine_run_items_of(ty.item()) == checked::TYPE_U8 {
+        return "test for null first; for the non-null value, ${engine_string_over_alternatives(bytes)}"
+    }
+    if ty == checked::STRING {
+        let copy: ?String = try c->engine_copy_of(bytes, checked::STRING)
+        if copy == null {
+            panic("expected String copy")
+        }
+        return "`${bytes}` is a string already; a copy of it is `${copy}`"
+    }
+    return "write `String.from(own list)` to take over a `List<u8>`"
 }
 
 // zig: operators.zig:stringOverAlternatives
@@ -706,7 +728,7 @@ pub fn (c: Engine).engine_math_import() String {
     if m == null {
         return ""
     }
-    return c.engine_import_it(m)
+    return c.input.scope.engine_import_it(c.input.modules, m)
 }
 
 // zig: operators.zig:mathOnType
@@ -3214,27 +3236,112 @@ pub fn (c: mut Engine)->engine_array_conversion(
 }
 
 // zig: operators.zig:editable
-pub fn (c: mut Engine)->engine_editable(_: u32) bool!BodyError {
-    return c->unported("zig:operators.zig:editable")
+pub fn (c: mut Engine)->engine_editable(s: u32) bool!BodyError {
+    let d: u32 = (try c->engine_info_at(s)).engine_types_decl(s)
+    let src: SourceRef = (try c->engine_info_at(d)).src
+    return c.engine_editable_source(src)
 }
 
 // zig: operators.zig:structFix
 pub fn (c: mut Engine)->engine_struct_fix(
-    _: ast::BinOp,
-    _: ast::ExprRef,
-    _: u32,
-    _: ?String,
+    op: ast::BinOp,
+    e: ast::ExprRef,
+    s: u32,
+    declaration: ?String,
 ) String!BodyError {
-    return c->unported("zig:operators.zig:structFix")
+    let count: usize = (try c->engine_table_type_at(s)).fields.len()
+    let x: String = try c->engine_text(e)
+    let compare: bool = op.is_comparison()
+    let verb: String
+    if compare {
+        verb = "compare"
+    } else {
+        verb = "compute with"
+    }
+    var field: ?String = null
+    for k in 0..<count {
+        if try c->engine_sees_field(s, u32(k)) {
+            let t: checked::Type = c.input.types.row(s).fields[k].type
+            if try c->engine_struct_fix_works_on(compare, t) {
+                field = c.input.types.row(s).fields[k].name.clone()
+                break
+            }
+        }
+    }
+    let owners: EngineOwners = try c->engine_owners_of(s, false)
+    var function: ?String = null
+    if field == null {
+        let end: u32 = try c->engine_sig_scan_end()
+        for i in 0..<end {
+            let key: EngineSignature = try c->engine_signature_at(i)
+            let sig: SignatureRow = try c->signature_declaration(key)
+            if (
+                !owners.engine_owners_has(sig.callee.owner)
+                || !sig.callee.on_value
+                || sig.callee.types.params.len() != 1
+                || sig.callee.types.params[0].writable
+                || sig.callee.types.params[0].owned
+                || sig.fixed_by != null
+            ) {
+                continue
+            }
+            let r: ?checked::Type = sig.callee.types.ret
+            if !try c->engine_reaches(key) || r == null {
+                continue
+            }
+            if (
+                r != checked::ERR
+                && !r.is_optional()
+                && !r.is_union()
+                && try c->engine_struct_fix_works_on(compare, r)
+            ) {
+                function = (try c->signature_declaration(key)).callee.short.clone()
+                break
+            }
+        }
+    }
+    let use: ?String
+    if field != null {
+        use = "${verb} a field, as in `${x}.${field} ${op.symbol()} …`"
+    } else if function != null {
+        use = "${verb} what a function of it gives, as in `${x}.${function}() ${op.symbol()} …`"
+    } else {
+        use = null
+    }
+    let alternative: ?String
+    if declaration != null {
+        alternative = declaration.clone()
+    } else if try c->engine_editable(s) {
+        if compare {
+            alternative = try c->engine_order_fix(s)
+        } else {
+            alternative = "give the operation a function name"
+        }
+    } else {
+        alternative = null
+    }
+    if alternative != null {
+        if use != null {
+            return "${use}; or ${alternative}"
+        }
+        return alternative
+    }
+    let eq: bool = compare && (try c->engine_unequal(checked::Type.of_named(s))) == null
+    if use != null {
+        if eq {
+            return "${use}; `==` and `!=` compare two `${c.engine_named_type_info(c.input.types.row(s))}`s"
+        }
+        return use
+    }
+    return try c->engine_attached_list(s, "", false)
 }
 
 // zig: operators.zig:structFix.Works.on
-pub fn (c: mut Engine)->engine_struct_fix_works_on(
-    _: TypeStore,
-    _: bool,
-    _: checked::Type,
-) bool!BodyError {
-    return c->unported("zig:operators.zig:structFix.Works.on")
+pub fn (c: mut Engine)->engine_struct_fix_works_on(ord: bool, t: checked::Type) bool!BodyError {
+    if ord {
+        return try c->engine_ordered(t)
+    }
+    return t.is_number()
 }
 
 // zig: operators.zig:missingArithmetic
@@ -3253,7 +3360,7 @@ pub fn (c: mut Engine)->engine_missing_arithmetic(
     if lt != null {
         left = lt
     } else if bin == ast::BinOp.Mul {
-        left = try c->engine_scalar_example(l)
+        left = try c.engine_scalar_example(l)
     } else {
         left = checked::ERR
     }
@@ -3261,7 +3368,7 @@ pub fn (c: mut Engine)->engine_missing_arithmetic(
     if rt != null {
         right = rt
     } else if bin == ast::BinOp.Mul || bin == ast::BinOp.Div {
-        right = try c->engine_scalar_example(r)
+        right = try c.engine_scalar_example(r)
     } else {
         right = checked::ERR
     }
@@ -3305,8 +3412,12 @@ pub fn (c: mut Engine)->engine_missing_arithmetic(
 }
 
 // zig: operators.zig:scalarExample
-pub fn (c: mut Engine)->engine_scalar_example(_: ast::ExprRef) checked::Type!BodyError {
-    return c->unported("zig:operators.zig:scalarExample")
+pub fn (c: Engine).engine_scalar_example(e: ast::ExprRef) checked::Type!BodyError {
+    match c.file.arena.expr(parser::strip_parens(e, c.file.arena)).kind {
+        ast::ExprKind.Int => return checked::TYPE_I64
+        ast::ExprKind.Float => return checked::TYPE_F64
+        _ => return checked::ERR
+    }
 }
 
 // zig: operators.zig:boolNumber
@@ -3330,8 +3441,9 @@ pub fn (c: mut Engine)->engine_bool_number(to: checked::Type, b: ast::ExprRef) S
 }
 
 // zig: operators.zig:enumNumberFix
-pub fn (c: mut Engine)->engine_enum_number_fix(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:operators.zig:enumNumberFix")
+pub fn (c: mut Engine)->engine_enum_number_fix(e: ast::ExprRef) String!BodyError {
+    let text: String = try c->engine_text(e)
+    return "write a `match` on `${text}` that gives a number for each variant"
 }
 
 // zig: operators.zig:operandOk
@@ -4919,12 +5031,39 @@ fn (c: Engine).engine_join_part(e: ast::ExprRef) String {
 
 // zig: operators.zig:quoteFix
 pub fn (c: mut Engine)->engine_quote_fix(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: checked::Type,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
+    lt: checked::Type,
+    rt: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:operators.zig:quoteFix")
+    for i, side in [l, r] {
+        let other: checked::Type
+        if i == 0 {
+            other = rt
+        } else {
+            other = lt
+        }
+        let inner: ast::ExprRef = parser::strip_parens(side, c.file.arena)
+        let x: String = c.engine_source(inner)
+        let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+        match kind {
+            ast::ExprKind.String => {
+                let bytes: String = c.src.spelling(kind.bytes)
+                if other == checked::TYPE_U8 && bytes.len() == 1 && bytes[0] < 128 {
+                    let b: u8 = bytes[0]
+                    let literal: String = try c->engine_byte_literal(b)
+                    return "a byte is written in single quotes: `${literal}`"
+                }
+            }
+            ast::ExprKind.Char => {
+                if other == checked::STRING {
+                    return "a string is written in double quotes: `\"${x[1..<(x.len()-1)]}\"`"
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
 }
 
 // zig: operators.zig:contextFor
@@ -5087,8 +5226,11 @@ pub fn (c: mut Engine)->engine_self_compare(
 }
 
 // zig: operators.zig:selfCompare.has.works
-pub fn (c: mut Engine)->engine_self_compare_has_works(_: bool, _: checked::Type) bool!BodyError {
-    return c->unported("zig:operators.zig:selfCompare.has.works")
+pub fn (c: mut Engine)->engine_self_compare_has_works(ord: bool, f: checked::Type) bool!BodyError {
+    if ord {
+        return try c->engine_ordered(f)
+    }
+    return (try c->engine_unequal(f)) == null
 }
 
 // zig: operators.zig:paramIn
