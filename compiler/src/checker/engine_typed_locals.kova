@@ -2,6 +2,7 @@ import c
 import kova_selfhost::host
 import std
 import std::ascii
+import std::mem
 import kova_selfhost::lexer
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -245,10 +246,12 @@ pub fn (c: mut Engine)->engine_written_type(l: ast::Local) ?EngineSpelling!BodyE
 }
 
 // zig: typed_locals.zig:localOf
-pub fn (c: Engine).engine_local_of(l: ast::Local) ?EngineLocal!BodyError {
-    for local in c.rows.locals.rows.reversed() {
-        if local.start == l.name.start {
-            return local
+pub fn (c: Engine).engine_local_of(l: ast::Local) ?u32!BodyError {
+    var i: usize = c.rows.locals.rows.len()
+    for i > 0 {
+        i -= 1
+        if c.rows.locals.rows[i].start == l.name.start {
+            return u32(i)
         }
     }
     return null
@@ -263,10 +266,11 @@ pub fn (c: mut Engine)->engine_typed_locals_missing(
     if l.type_name != null || l.pull || lv == null {
         return EngineMissing.Shown
     }
-    let local: ?EngineLocal = try c.engine_local_of(l)
-    if local == null {
+    let slot: ?u32 = try c.engine_local_of(l)
+    if slot == null {
         return EngineMissing.Shown
     }
+    let local: EngineLocal = c.rows.locals.rows[usize(slot)]
     let ty: checked::Type = as_type ?? local.type
     if ty == checked::ERR {
         return EngineMissing.Shown
@@ -1351,13 +1355,157 @@ pub fn (c: mut Engine)->engine_check_repair(
 }
 
 // zig: typed_locals.zig:trial
-pub fn (c: mut Engine)->engine_trial(_: []EngineSiteKey, _: bool) List<?EngineTypingKey>!BodyError {
-    return c->unported("zig:typed_locals.zig:trial")
+pub fn (c: mut Engine)->engine_trial(
+    sites: []EngineSiteKey,
+    body_end: bool,
+) List<?EngineTypingKey>!BodyError {
+    var text: String = c.src.text.clone()
+    var bases = List<u32>.new()
+    for s in sites {
+        text->append("\n")
+        bases->push(u32(text.len()))
+        text->append(s.text)
+    }
+    var lined = diag::Source.init(c.src.name.clone(), own text)
+    // The snapshot journals replacements of earlier diagnostics as well as new
+    // rows, and starts the discardable type job for the whole sequence of sites.
+    let before: EngineSnapshot = c->snapshot()
+    c.ctx.diagnostic_trial = true
+    mem::swap(mut lined.text, mut c.src.text)
+    mem::swap(mut lined.line_starts, mut c.src.line_starts)
+    let result: List<?EngineTypingKey>!BodyError = c->engine_trial_scoped(sites, bases, body_end)
+    mem::swap(mut lined.text, mut c.src.text)
+    mem::swap(mut lined.line_starts, mut c.src.line_starts)
+    try c->rollback(before)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_trial_scoped(
+    sites: []EngineSiteKey,
+    bases: []u32,
+    body_end: bool,
+) List<?EngineTypingKey>!BodyError {
+    var out = List<?EngineTypingKey>.new()
+    if body_end {
+        for i in 0..<c.rows.locals.rows.len() {
+            var l: EngineLocal = c.rows.locals.rows[i]
+            if !l.hidden {
+                continue
+            }
+            l.hidden = false
+            for j, other in c.rows.locals.rows {
+                if i != j && c.engine_local_name(l) == c.engine_local_name(other) {
+                    l.hidden = true
+                    break
+                }
+            }
+            c.rows.locals->put(u32(i), l)
+        }
+    }
+    for i, s in sites {
+        out->push(null)
+        let base: u32 = bases[i]
+        var lexed: lexer::Lexed = lexer::tokenize(s.text)
+        for j in 0..<lexed.tokens.len() {
+            lexed.tokens[j].start += base
+            lexed.tokens[j].end += base
+        }
+        let l: ?ast::Local = parser::parse_local_alone(
+            mut c.file.arena,
+            mut c.src,
+            own lexed.tokens,
+            mut c.diags,
+        )
+        if l == null {
+            continue
+        }
+        let run: ast::Stmts = c.file.arena->add_stmts(
+            List<ast::Stmt>.from([ast::Stmt.Local{ value: l }]),
+        )
+        try c->engine_stmt(ast::Ref<ast::Stmt>{ index: run.start })
+        let value: ?ast::ExprRef = l.value
+        if value == null {
+            panic("trial binding without an initializer")
+        }
+        if try c->engine_narrowing_ended(value) {
+            continue
+        }
+        // An unpropagatable `try` still binds its payload for subsequent fixes.
+        var as_type: ?checked::Type = null
+        let at: ?u32 = try c.engine_local_of(l)
+        if at != null {
+            var local: EngineLocal = c.rows.locals.rows[usize(at)]
+            let bound: ?checked::ExprId = local.bound
+            if bound != null && local.type == checked::ERR {
+                let k: checked::ExprKind = c.out.expr(bound).kind
+                match k {
+                    checked::ExprKind.Try => {
+                        let t: checked::Type = c.out.expr(k.operand).type
+                        if t.is_union() {
+                            local.type = t.union_value()
+                            c.rows.locals->put(at, local)
+                            as_type = local.type
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let missing: EngineMissing = try c->engine_typed_locals_missing(l, as_type)
+        match missing {
+            EngineMissing.Type => {
+                var bytes: ?diag::Piece = own missing.bytes
+                if bytes != null {
+                    bytes.start -= base
+                    bytes.end -= base
+                }
+                out[i] = EngineTypingKey{
+                    text: own missing.spelling.text,
+                    imports: own missing.spelling.imports,
+                    bytes: own bytes,
+                }
+            }
+            _ => {}
+        }
+    }
+    return out
 }
 
 // zig: typed_locals.zig:narrowingEnded
-pub fn (c: mut Engine)->engine_narrowing_ended(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:typed_locals.zig:narrowingEnded")
+pub fn (c: mut Engine)->engine_narrowing_ended(v: ast::ExprRef) bool!BodyError {
+    var e: ast::ExprRef = v.strip_parens(c.file.arena)
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(e).kind
+        match k {
+            ast::ExprKind.Give => e = k.value.strip_parens(c.file.arena)
+            ast::ExprKind.BorrowMut => e = k.value.strip_parens(c.file.arena)
+            ast::ExprKind.Try => e = k.value.strip_parens(c.file.arena)
+            ast::ExprKind.MethodCall => {
+                if (
+                    k.args.count != 0
+                    || (k.name.text(c.src) != "clone" && k.name.text(c.src) != "copy")
+                ) {
+                    break
+                }
+                e = k.object.strip_parens(c.file.arena)
+            }
+            _ => break
+        }
+    }
+    let path: EnginePath = try c->engine_path_of(e)
+    let p: EnginePath = try c.engine_path_narrowable(path)
+    if p.local == null {
+        return false
+    }
+    for n in c.rows.notes.rows {
+        if n.ended != null && c.engine_path_eql(n.path, p) {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: typed_locals.zig:typedName
