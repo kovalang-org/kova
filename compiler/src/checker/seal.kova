@@ -476,12 +476,24 @@ fn (w: SealWork).owns_value(out: checked::Bodies, types: TypeStore, value: check
     }
 }
 
-// The adjustment of a value handed to an owning destination.
+// A borrowed result can still forward an existing result or return an
+// owned error. As in Builder.resultAdjustment, only an injected success
+// borrows the payload; by-value destinations follow the value's ownership.
 fn (w: SealWork).handed(
     out: checked::Bodies,
     types: TypeStore,
+    result: checked::Mode,
     value: checked::ExprId,
 ) checked::Adjustment {
+    if result != checked::Mode.Value {
+        match out.expr(value).intent.output {
+            checked::OutputIntent.Borrow, checked::OutputIntent.BorrowSuccess => {
+                return checked::Adjustment.Borrow
+            }
+            checked::OutputIntent.Forward => return checked::Adjustment.Pass
+            checked::OutputIntent.ByValue => {}
+        }
+    }
     if w.owns_value(out, types, value) {
         return checked::Adjustment.Take
     }
@@ -2099,7 +2111,7 @@ fn (w: SealWork).bind_value(
         ..
     }
     if w.selections.contains(local) {
-        edge.adjustment = w.handed(out, types, value)
+        edge.adjustment = w.handed(out, types, checked::Mode.Value, value)
         if edge.adjustment == checked::Adjustment.Take {
             edge.select = checked::Select.Home
         } else {
@@ -2129,7 +2141,7 @@ fn (w: SealWork).store_end(
                 role: checked::BoundaryRole.Store,
                 input: from,
                 destination: checked::Destination.Place{ site: id },
-                adjustment: w.handed(out, types, a.value),
+                adjustment: w.handed(out, types, checked::Mode.Value, a.value),
                 ..
             },
         )
@@ -2225,14 +2237,7 @@ fn (w: SealWork).end_statement(
         }
         checked::Stmt.Ret => {
             if row.value != null {
-                // A view is handed back borrowed; any other value is the
-                // caller's to own.
-                let adjustment: checked::Adjustment
-                if s.result != checked::Mode.Value {
-                    adjustment = checked::Adjustment.Borrow
-                } else {
-                    adjustment = w.handed(out, types, row.value)
-                }
+                let adjustment: checked::Adjustment = w.handed(out, types, s.result, row.value)
                 out->fact_rows()->add_boundary(
                     checked::Boundary{
                         site: id,
@@ -2250,12 +2255,7 @@ fn (w: SealWork).end_statement(
             // A view is lent to the pass, which ends the borrow as it
             // resumes or stops the iterator, as a returned view is.
             let borrow: bool = s.result != checked::Mode.Value
-            let adjustment: checked::Adjustment
-            if borrow {
-                adjustment = checked::Adjustment.Borrow
-            } else {
-                adjustment = w.handed(out, types, row.value)
-            }
+            let adjustment: checked::Adjustment = w.handed(out, types, s.result, row.value)
             out->fact_rows()->add_boundary(
                 checked::Boundary{
                     site: id,
@@ -3145,14 +3145,21 @@ fn (w: mut SealWork)->expression(
         node.intent.output == checked::OutputIntent.Borrow
         || node.intent.output == checked::OutputIntent.BorrowSuccess
     )
-    let original_storage: bool = (original || returned) && s.writable_result()
-    if original_storage && node.type != s.result_type {
-        mode = s.original_place(node)
-    } else if (
-        original_storage
-        || (returned && (mode == checked::Mode.Value || mode == checked::Mode.Copy))
+    let output: bool = original || (returned && s.result != checked::Mode.Value)
+    let original_storage: bool = output && s.writable_result()
+    if (
+        output
+        && node.type == s.result_type
+        && (
+            mode == checked::Mode.Value
+            || mode == checked::Mode.Copy
+            || node.intent.output == checked::OutputIntent.BorrowSuccess
+        )
     ) {
         mode = s.result
+    }
+    if original_storage && node.type != s.result_type {
+        mode = s.original_place(node)
     }
     let id: checked::OccId = s->open(
         mut out,

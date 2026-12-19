@@ -13,11 +13,13 @@ import std
 // subtree without adding a second node or visiting its edges again.
 enum ResolutionStep {
     Substitute {
-        text: String,
+        type: checked::Type,
     },
     Direct {
         target: ReceiptTarget,
         receiver: ?String,
+        slot: u32,
+        args: List<checked::Type>,
     },
     Indirect,
     Replay {
@@ -131,6 +133,14 @@ fn (l: ReceiptLane).receipt_type(types: checker::TypeStore, t: checked::Type) ?S
                 let file: String = l.paths[usize(row.src.index)]
                 return "T${ns}${receipt_part(file)}${row.name_start}:${receipt_part(row.name)}"
             }
+            checker::SourceRef.Std => {
+                let prefix: ?checker::Prefix = types.installed()
+                if prefix == null {
+                    return null
+                }
+                let file: String = prefix.std_files().at(usize(row.src.index)).name
+                return "T${ns}${receipt_part(file)}${row.name_start}:${receipt_part(row.name)}"
+            }
             _ => return null
         }
     }
@@ -206,7 +216,7 @@ fn (e: mut ReceiptEncode)->type_ref(
         if !e.held_instance && needs_instance(types, t) {
             e.held_instance = true
         }
-        e.steps->push(ResolutionStep.Substitute{ text: own text })
+        e.steps->push(ResolutionStep.Substitute{ type: t })
     }
 }
 
@@ -691,10 +701,7 @@ fn (e: mut ReceiptEncode)->statements(
                 receipt_count(mut h, usize(a.type_args.count))
                 e->maybe_expr(l, types, b, mut h, a.bind)
                 if rhs_first {
-                    let text: ?String = l.receipt_type(types, a.type)
-                    if text != null {
-                        e.steps->push(ResolutionStep.Substitute{ text: own text })
-                    }
+                    e.steps->push(ResolutionStep.Substitute{ type: a.type })
                 }
             }
             checked::Stmt.Loop => {
@@ -814,14 +821,17 @@ struct BodyPayload {
     held_instance: bool,
     fields: String,
     resolution: String,
+    demands: List<ReceiptDemand>,
 }
 
 // zig: checker/body_receipt.zig:payload
 fn (l: ReceiptLane).payload(
-    types: checker::TypeStore,
+    types: mut checker::TypeStore,
     b: checked::Bodies,
     body: checked::Body,
     emit: bool,
+    from: []checked::Type,
+    to: []checked::Type,
 ) ?BodyPayload {
     var e = ReceiptEncode{ types: store::Blake3.new(), edges: store::Blake3.new(), .. }
     var nodes = store::Blake3.new()
@@ -853,6 +863,7 @@ fn (l: ReceiptLane).payload(
     if !e.complete {
         return null
     }
+    var demands = List<ReceiptDemand>.new()
     var resolution = store::Blake3.new()
     var pending = List<ResolutionRun>.new()
     pending->push(ResolutionRun{ start: 0, end: e.steps.len() })
@@ -860,10 +871,38 @@ fn (l: ReceiptLane).payload(
         for i in run.start..<run.end {
             let step: ResolutionStep = e.steps[i]
             match step {
-                ResolutionStep.Substitute => receipt_substitute(mut resolution, step.text)
+                ResolutionStep.Substitute => {
+                    let t: checked::Type = types->subst(step.type, from, to)
+                    let text: ?String = l.receipt_type(types, t)
+                    if text == null {
+                        return null
+                    }
+                    receipt_substitute(mut resolution, text)
+                }
                 ResolutionStep.Direct => {
+                    var args = List<checked::Type>.new()
+                    var names = List<String>.new()
+                    for arg in step.args {
+                        let t: checked::Type = types->subst(arg, from, to)
+                        let text: ?String = l.receipt_type(types, t)
+                        if text == null {
+                            return null
+                        }
+                        receipt_substitute(mut resolution, text)
+                        args->push(t)
+                        names->push(own text)
+                    }
                     receipt_bytes(mut resolution, "direct")
-                    step.target.encode(mut resolution, step.receiver, mut e.types, true)
+                    step.target.encode(mut resolution, step.receiver, mut e.types, true, names)
+                    if args.len() != 0 {
+                        demands->push(
+                            ReceiptDemand{
+                                slot: step.slot,
+                                args: own args,
+                                arguments: receipt_arguments(names),
+                            },
+                        )
+                    }
                 }
                 ResolutionStep.Indirect => receipt_bytes(mut resolution, "indirect")
                 ResolutionStep.Replay => {
@@ -903,6 +942,7 @@ fn (l: ReceiptLane).payload(
         held_instance: e.held_instance,
         fields: "${receipt_digest(e.types)}\t${receipt_digest(nodes)}\t${occ}\t${receipt_digest(e.edges)}\t${facts}",
         resolution: receipt_digest(resolution),
+        demands: own demands,
     }
 }
 
@@ -972,6 +1012,7 @@ fn (target: ReceiptTarget).encode(
     receiver: ?String,
     types: mut store::Blake3,
     resolving: bool,
+    args: []String,
 ) {
     receipt_bytes(mut h, target.file.package)
     receipt_bytes(mut h, target.file.path)
@@ -988,7 +1029,14 @@ fn (target: ReceiptTarget).encode(
             receipt_bytes(mut types, receiver)
         }
     }
-    receipt_flag(mut h, false)
+    receipt_flag(mut h, args.len() != 0)
+    if args.len() != 0 {
+        receipt_count(mut h, args.len())
+        for arg in args {
+            receipt_bytes(mut h, "type")
+            receipt_bytes(mut h, arg)
+        }
+    }
 }
 
 // zig: checker/body_receipt.zig:Encode.value
@@ -1001,7 +1049,7 @@ fn (e: mut ReceiptEncode)->call(
 ) {
     if c.through == null {
         let target: ?ReceiptTarget = l.target(types, c.func)
-        if target == null || c.type_args.count != 0 {
+        if target == null {
             e.complete = false
             return
         }
@@ -1031,8 +1079,15 @@ fn (e: mut ReceiptEncode)->call(
             e.complete = false
             return
         }
-        target.encode(mut h, receiver, mut e.types, false)
-        e.steps->push(ResolutionStep.Direct{ target: own target, receiver: own receiver })
+        target.encode(mut h, receiver, mut e.types, false, [])
+        e.steps->push(
+            ResolutionStep.Direct{
+                target: own target,
+                receiver: own receiver,
+                slot: c.func,
+                args: List<checked::Type>.from(b.type_run(c.type_args)),
+            },
+        )
     } else {
         e.steps->push(ResolutionStep.Indirect)
     }

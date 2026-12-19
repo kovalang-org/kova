@@ -46,6 +46,15 @@ pub interface NameScope {
         store: mut TypeStore,
         diags: mut diag::DiagnosticList,
     ) checked::Type
+    fn (n: mut Self)->function_type(
+        w: mut Written,
+        a: usize,
+        b: usize,
+        src: diag::Source,
+        scope: []Scoped,
+        store: mut TypeStore,
+        diags: mut diag::DiagnosticList,
+    ) checked::Type
     // Only the concrete scope can lend its handle to a C callback.
     fn (n: mut Self)->resolve_fresh(
         w: mut Written,
@@ -457,7 +466,7 @@ fn (w: mut Written)->resolve_inner(
     }
     var t: checked::Type = checked::ERR
     if starts(w.text, r, b, "fn(") {
-        t = w->func(r, b, src, scope, mut names, mut store, mut diags)
+        t = names->function_type(mut w, r, b, src, scope, mut store, mut diags)
     } else if starts(w.text, r, b, "export fn(") {
         t = w->export_fn(r, b, src, scope, mut names, mut store, mut diags)
     } else if starts(w.text, r, b, "[]") {
@@ -720,8 +729,26 @@ pub fn (names: mut Declared)->lookup_written(
             return checked::ERR
         }
     }
+    if found == null {
+        if text == "String" {
+            return checked::STRING
+        }
+        if (
+            !has_args
+            && w.plain_fn != null
+            && is_param_shaped(text)
+            && names.other_module_type(w.file, src, text, names.packages, mut store) == null
+        ) {
+            if !w.plain_fn.reported {
+                undeclared_param(src, start, text, w.plain_fn, mut diags)
+                w.plain_fn.reported = true
+            }
+            return checked::ERR
+        }
+        return unknown_type(src, start, a, b, args.len(), mut w, names, mut store, mut diags)
+    }
     let full: String
-    if found != null && store.row(found).src.in_std() {
+    if store.row(found).src.in_std() {
         full = store.row(found).name.clone()
     } else {
         full = text.clone()
@@ -743,11 +770,8 @@ pub fn (names: mut Declared)->lookup_written(
     }
     let split: ?usize = text.index_of("::")
     if split == null {
-        if is_builtin_name(text) && found != null && !store.row(found).src.in_std() {
+        if is_builtin_name(text) && !store.row(found).src.in_std() {
             return checked::ERR
-        }
-        if text == "String" && found == null {
-            return checked::STRING
         }
     } else {
         let head: String = text[..<split]
@@ -791,9 +815,6 @@ pub fn (names: mut Declared)->lookup_written(
             if bare == "String" {
                 return checked::STRING
             }
-            if found == null {
-                return checked::ERR
-            }
         } else if head == "std" {
             if !names.imported(w.file, "std") && !reported_std_import(src, diags) {
                 names.require_std(w.file, src, start, mut diags)
@@ -817,16 +838,13 @@ pub fn (names: mut Declared)->lookup_written(
                 return checked::ERR
             }
             if module != null && repair != null {
-                if found == null {
-                    return checked::ERR
-                }
                 let row: TypeRow = store.row(found)
                 if !names.modules.sees_type(src, row, store.installed_files()) {
                     return checked::ERR
                 }
             }
             if module != null && !imported {
-                if found == null || names.modules.internal[usize(module)] {
+                if names.modules.internal[usize(module)] {
                     return w->unported(src, start, "zig:written_types.zig:moduleType")
                 }
                 if dotted_import == null {
@@ -842,30 +860,6 @@ pub fn (names: mut Declared)->lookup_written(
                 }
             }
         }
-    }
-    if found == null {
-        if (
-            !has_args
-            && w.plain_fn != null
-            && is_param_shaped(text)
-            && names.other_module_type(w.file, src, text, names.packages, mut store) == null
-        ) {
-            if !w.plain_fn.reported {
-                undeclared_param(src, start, text, w.plain_fn, mut diags)
-                w.plain_fn.reported = true
-            }
-            return checked::ERR
-        }
-        unknown_type(
-            src,
-            start,
-            text,
-            args.len(),
-            mut store,
-            names.imported(w.file, "std"),
-            mut diags,
-        )
-        return checked::ERR
     }
     if (
         found != w.from
@@ -1217,13 +1211,53 @@ pub fn (n: mut Declared)->apply_args(
     return result
 }
 
+// A mode checks the parameter just resolved, before the next one. Once
+// the whole list has resolved, check the order and number of capabilities.
+fn (w: mut Written)->check_parameters(
+    c: mut Engine,
+    a: usize,
+    b: usize,
+    close: usize,
+    written: [][2]usize,
+    args: []checked::Type,
+    mode: ?ParamMode,
+    src: diag::Source,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) bool {
+    c->argument_source(SourceRef.File{ index: w.file })
+    mem::swap(mut c.input.types, mut store)
+    mem::swap(mut c.diags, mut diags)
+    c.refused = ""
+    let key = EngineWkey{ start: w.start, len: w.text.len(), .. }
+    let text: String = w.text[a..<b]
+    let result: bool!BodyError
+    if mode != null {
+        let last: usize = args.len() - 1
+        result = c->engine_written_func_inner(key, text, written[last], mode, args[last])
+    } else {
+        result = c->engine_written_func_scoped(key, text, close - a, written, args)
+    }
+    mem::swap(mut c.diags, mut diags)
+    mem::swap(mut c.input.types, mut store)
+    if result.error != null {
+        match result.error {
+            BodyError.PrefixDamage => store.bad_bucket = true
+            _ => {}
+        }
+        w->unported(src, w.start, c.refused.clone())
+        return false
+    }
+    return result
+}
+
 // `fn(T, mut U) R`, a function type.
-fn (w: mut Written)->func(
+pub fn (names: mut Declared)->function_type(
+    w: mut Written,
     a: usize,
     b: usize,
     src: diag::Source,
     scope: []Scoped,
-    names: mut NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -1243,6 +1277,7 @@ fn (w: mut Written)->func(
     }
     var modes = List<ParamMode>.new()
     var args = List<checked::Type>.new()
+    var written = List<[2]usize>.new()
     var ok = true
     depth = 0
     var from: usize = a + 3
@@ -1263,6 +1298,7 @@ fn (w: mut Written)->func(
         } else {
             end = k
         }
+        written->push([from - a, end - a])
         var arg_start: usize = from
         from = k + 2
         let mode: ParamMode
@@ -1290,7 +1326,25 @@ fn (w: mut Written)->func(
             ok = false
             continue
         }
-        if t.base().is_union() {
+        if names.arguments.len() != 0 {
+            if (
+                !w->check_parameters(
+                    mut names.arguments[0],
+                    a,
+                    b,
+                    close,
+                    written,
+                    args,
+                    mode,
+                    src,
+                    mut store,
+                    mut diags,
+                )
+            ) {
+                ok = false
+            }
+        } else if t.base().is_union() {
+            // Standalone slices read without a package checker.
             ok = false
             let v: checked::Type = t.base().union_value()
             let fix: String
@@ -1307,6 +1361,20 @@ fn (w: mut Written)->func(
                 own fix,
             )
         }
+    }
+    if ok && names.arguments.len() != 0 {
+        ok = w->check_parameters(
+            mut names.arguments[0],
+            a,
+            b,
+            close,
+            written,
+            args,
+            null,
+            src,
+            mut store,
+            mut diags,
+        )
     }
     let returns: bool = close + 1 < b
     if returns {
@@ -2082,113 +2150,60 @@ fn (w: mut Written)->result(
     return v.error_union(e)
 }
 
-// Reports `text`, written at `start`, which names no type: another
-// language's name for one, else with the nearest names of the language,
-// `std`'s root and, for a bare name, the file's module. `std_imported`: the
-// file imports `std`.
+// Bind the declaration tables only on a miss. A signature, alias or field
+// gets the same name suggestions and import edits as a local annotation.
 fn unknown_type(
     src: diag::Source,
     start: u32,
-    text: String,
+    a: usize,
+    b: usize,
     arity: usize,
+    w: mut Written,
+    names: Declared,
     store: mut TypeStore,
-    std_imported: bool,
     diags: mut diag::DiagnosticList,
-) {
-    if text.starts_with("std::") {
-        unknown_std_type(src, start, text, mut store, mut diags)
-        return
-    }
-    if type_habit(src, start, text, std_imported, mut diags) {
-        return
-    }
-    store->demand_all()
-    var near = Nearest{ name: text.clone(), .. }
-    near->add_std_types(store)
-    var own_names = List<String>.new()
-    for k in 0..<store.len() {
-        if !store.holds(k) {
-            continue
+) checked::Type {
+    let text: String = w.text[a..<b]
+    let parsed = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+    var engine: Engine = store->take_declaration_file(
+        src.clone(),
+        own parsed,
+        w.file,
+        names,
+        mut diags,
+    )
+    engine.input.units = names.module_units()
+    engine.input.nominal = names.nominal
+    let result: checked::Type!BodyError = engine->diagnose_missing_type(start, text, arity)
+    store.* = own engine.input.types
+    diags.* = own engine.diags
+    if result.error != null {
+        match result.error {
+            BodyError.PrefixDamage => store.bad_bucket = true
+            _ => return w->unported(src, start, own engine.refused)
         }
-        let h: TypeRow = store.row(k)
-        if !h.is_decl(k) {
-            continue
-        }
-        let name: String = h.name
-        if !h.src.in_std() && !name.contains("::") {
-            near->add(name, name)
-            if h.iface == null && !own_names.contains(name) {
-                own_names->push(name.clone())
-            }
-        }
+        return checked::ERR
     }
-    let message: String = "there is no type `${text}`"
-    let fix: ?String = near.fix()
-    if fix != null {
-        diags->add(src, start, "unknown-type", own message, own fix)
-        return
-    }
-    if own_names.len() > 0 {
-        var list = "this module's types: "
-        for i, n in own_names {
-            if i > 0 {
-                if i + 1 == own_names.len() {
-                    list->append(" and ")
-                } else {
-                    list->append(", ")
-                }
-            }
-            list->append("`${n}`")
-        }
-        diags->add(src, start, "unknown-type", own message, own list)
-        return
-    }
-    if text.len() > 0 && text[0] >= 'A' && text[0] <= 'Z' {
-        diags->add(
-            src,
-            start,
-            "unknown-type",
-            own message,
-            "declare it, as in `${struct_example(text, arity)}`",
-        )
-        return
-    }
-    diags->add(src, start, "unknown-type", own message, null)
+    return result
 }
 
-// Reports `text`, `std::` and a name `std`'s root lacks, written at `start`:
-// another language's name for a type, else with the nearest names of the
-// language and of `std`'s root. The file imports `std`, or has had that
-// error.
-fn unknown_std_type(
-    src: diag::Source,
-    start: u32,
+fn (c: mut Engine)->diagnose_missing_type(
+    at: u32,
     text: String,
-    store: mut TypeStore,
-    diags: mut diag::DiagnosticList,
-) {
-    if !src.in_std && text == "std::NarrowedIo" {
-        var edit = List<diag::Piece>.new()
-        edit->push(diag::Piece{ start: start, end: start + u32(text.len()), text: "std::Io", .. })
-        diags->add_edit(
-            src,
-            start,
-            "unknown-type",
-            "a narrowed capability has the same type as its source",
-            "write `std::Io`",
-            own edit,
-        )
-        return
+    arity: usize,
+) checked::Type!BodyError {
+    let mode: EngineNameDiagnostics
+    if text.starts_with("std::") && reported_std_import(c.src, c.diags) {
+        mode = EngineNameDiagnostics.ImportReported
+    } else {
+        mode = EngineNameDiagnostics.All
     }
-    let fix: ?TypeFix = TypeSite.StdRoot.find(text)
-    if fix != null {
-        report_type_habit(src, start, text, fix, true, mut diags)
-        return
+    let found: ?checked::Type = try c->engine_module_type(at, text, mode)
+    if found != null {
+        return found
     }
-    store->demand_all()
-    var near = Nearest{ name: text[5..].clone(), .. }
-    near->add_std_types(store)
-    diags->add(src, start, "unknown-type", "there is no type `${text}`", near.fix())
+    try c->engine_unknown_type(at, text, arity)
+    return checked::ERR
 }
 
 // Adds the types a file names without a module of its own: the language's,
@@ -2230,23 +2245,6 @@ fn (h: TypeRow).decl_keyword() String {
     return "struct"
 }
 
-fn struct_example(name: String, arity: usize) String {
-    if arity == 0 {
-        return "struct ${name} { … }"
-    }
-    if arity == 1 {
-        return "struct ${name}<T> { … }"
-    }
-    var params = ""
-    for k in 0..<math::min(arity, 26) {
-        if k > 0 {
-            params->append(", ")
-        }
-        params->push(u8('A' + u8(k)))
-    }
-    return "struct ${name}<${params}> { … }"
-}
-
 // zig: src/checker/written_types.zig:exportFn
 fn (w: mut Written)->export_fn(
     a: usize,
@@ -2257,7 +2255,7 @@ fn (w: mut Written)->export_fn(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
-    let f: checked::Type = w->func(a + 7, b, src, scope, mut names, mut store, mut diags)
+    let f: checked::Type = names->function_type(mut w, a + 7, b, src, scope, mut store, mut diags)
     if f == checked::ERR {
         return f
     }

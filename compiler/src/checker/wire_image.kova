@@ -1,0 +1,149 @@
+//! A generated method occupies its installed slot. Only its checked body
+//! comes from the virtual file; the symbol and location belong to the type.
+import std
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+fn (image: mut PackageImage)->publish_wire(
+    input: mut BodyInput,
+    src: diag::Source,
+    wires: []Wire,
+    slot: InterfaceSlot,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?CheckGap!RowError {
+    let callee: Callee = slot.callee
+    let sig: SignatureRow = try input.sig_at(callee.slot)
+    input.fact_key = checked::FactKey{ ordinal: callee.slot, .. }
+    input.is_main = false
+    input->template_scope(callee)
+    input.name = sig.name.clone()
+    input.fixed_by = sig.fixed_by.clone()
+    input.params->clear()
+    for p in callee.types.params {
+        input.params->push(p.type)
+    }
+    input.result = callee.types.ret
+    input.view = callee.view
+    input.place = callee.place
+    var c = Engine{
+        src: src.clone(),
+        file: ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. },
+        decl: 0,
+        input: mem::replace(mut input, BodyInput.new(TypeStore.new(null))),
+        out: checked::Bodies.new(),
+        diags: diag::DiagnosticList{ .. },
+        warnings: diag::DiagnosticList{ .. },
+        seal: SealWork.new(),
+        ..
+    }
+    let generated: bool!BodyError = c->engine_wire_file(wires)
+    input.* = own c.input
+    if generated.error != null {
+        match generated.error {
+            BodyError.PrefixDamage => return RowError.Malformed
+            BodyError.WrongDeclaration => {
+                return unported("zig:wire.zig:provenance", src, slot.name_start)
+            }
+            BodyError.OutsideSlice => {}
+        }
+        return CheckGap.of(src, slot.name_start, c.refused.clone())
+    }
+    if !generated {
+        // A mark error leaves no body. Discard the image rather than shifting
+        // later slots down or masking the diagnostic with a missing slot.
+        image.keep = false
+        return null
+    }
+    let before: usize = diags.items.len()
+    let parsed: ast::File!parser::Error = parser::parse(mut c.src, mut diags, io)
+    if parsed.error != null || diags.items.len() != before || parsed.decls.len() != 1 {
+        return unported("zig:wire.zig:provenance", src, slot.name_start)
+    }
+    var file: ast::File = own parsed
+    let decl: ast::Decl = file.decls[0]
+    match decl {
+        ast::Decl.Func => {
+            input.span = checked::Span{ start: decl.value.start, end: decl.value.end + 1 }
+        }
+        _ => return unported("zig:wire.zig:provenance", src, slot.name_start)
+    }
+    var w = BodyWorkspace.new()
+    w.recursive = true
+    let result: BodyOutcome!BodyError = w->check_deferred(
+        mut image.module.bodies,
+        mut c.src,
+        mut file,
+        0,
+        mut input,
+        mut diags,
+        io,
+    )
+    if result.error != null {
+        match result.error {
+            BodyError.PrefixDamage => return RowError.Malformed
+            BodyError.WrongDeclaration => {
+                return unported("zig:wire.zig:provenance", src, slot.name_start)
+            }
+            BodyError.OutsideSlice => {}
+        }
+        return CheckGap.of(src, slot.name_start, w.refused.clone())
+    }
+    if diags.items.len() != before || w.warnings.items.len() != 0 {
+        return unported("zig:wire.zig:provenance", src, slot.name_start)
+    }
+    if w.fact_gap != null {
+        return CheckGap.of(src, slot.name_start, w.fact_gap.clone())
+    }
+    match result {
+        BodyOutcome.Unparsed => return unported("zig:wire.zig:provenance", src, slot.name_start)
+        BodyOutcome.Published => image->wire_function(input, src, sig, result.body)
+    }
+    return null
+}
+
+fn (image: mut PackageImage)->wire_function(
+    input: BodyInput,
+    src: diag::Source,
+    sig: SignatureRow,
+    body: checked::BodyId,
+) {
+    let callee: Callee = sig.callee
+    let owner: TypeRow = input.types.row(callee.owner ?? 0)
+    let space: String = image_namespace(src, input.packages)
+    let nominal: String = "${space}${identity_part(owner.declared_name.clone() ?? owner.name.clone())}"
+    let identity: String = "G${space}M${nominal}${identity_part(callee.short)}"
+    let at: diag::LineCol = src.line_col(sig.name_start)
+    let file: checked::Text = image.module->intern(src.name)
+    let row = checked::Function{
+        identity: image.module->intern(identity),
+        owner: image.module->intern(owner.name),
+        name: image.module->intern(callee.short),
+        file: file,
+        params: u32(callee.types.params.len()),
+        loc: checked::Loc{
+            file: file,
+            line: at.line,
+            col: at.col,
+            in_std: src.in_std && !src.own_lines,
+        },
+        ret: callee.types.ret,
+        view: callee.view != null,
+        place: callee.place,
+        generic: callee.type_params.len() != 0,
+        body: body,
+        ..
+    }
+    var published: PublishedSignature = input.types.slot_signature(callee)
+    published.name = sig.name.clone()
+    published.public = owner.public
+    published.written = true
+    published.name_start = sig.name_start
+    published.type_params = callee.type_params.clone()
+    published.owner_type_params = u64(sig.owner_type_params)
+    image.sigs->push(own published)
+    image.functions->push(row)
+}

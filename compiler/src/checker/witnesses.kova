@@ -39,6 +39,7 @@ fn (site: DirectSite).key() u64 {
 enum WitnessDemand {
     Call {
         call: WitnessCall,
+        value_type: ?checked::Type,
         site: ?DirectSite,
     },
     Held {
@@ -547,6 +548,10 @@ fn resolve_direct_site(out: mut checked::Bodies, site: DirectSite, slot: u32) {
                     stmt.call.func = slot
                     stmt.call.type_args = no_types
                 }
+                checked::Stmt.Iterate => {
+                    stmt.iterate.call.func = slot
+                    stmt.iterate.call.type_args = no_types
+                }
                 _ => panic("a direct call statement without a checked call")
             }
             out->set_stmt(site.id, stmt)
@@ -885,7 +890,6 @@ fn (w: mut WitnessReplay)->visit_instances(
                 mut types,
                 mut out,
                 body,
-                sig,
                 w.instance_slot(next),
             )
             if instance.error != null {
@@ -1478,6 +1482,18 @@ fn (w: mut WitnessReplay)->target_edge(
     operands: u32,
     site: ?DirectSite,
 ) {
+    w->save_target(b, slot, args, loc, operands, site, null)
+}
+
+fn (w: mut WitnessReplay)->save_target(
+    b: checked::Bodies,
+    slot: u32,
+    args: checked::Run<checked::Type>,
+    loc: ?checked::LocId,
+    operands: u32,
+    site: ?DirectSite,
+    value_type: ?checked::Type,
+) {
     let enclosing: ?checked::LocId
     if loc != null {
         enclosing = loc
@@ -1489,6 +1505,7 @@ fn (w: mut WitnessReplay)->target_edge(
     w.demands->push(
         WitnessDemand.Call{
             call: WitnessCall{ slot: slot, type_args: types, loc: loc, operands: operands },
+            value_type: value_type,
             site: site,
         },
     )
@@ -1520,20 +1537,18 @@ fn (w: mut WitnessReplay)->path_edges(path: []checked::PathStep) {
 
 fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, id: checked::StmtId, local: bool) {
     let s: checked::Stmt = b.stmt(id)
+    let site: ?DirectSite
+    if local {
+        site = DirectSite.Statement{ id: id }
+    } else {
+        site = null
+    }
     match s {
         checked::Stmt.Local => w->expr_edge(s.value)
         checked::Stmt.Ret => w->expr_edge(s.value)
         checked::Stmt.Yield => w->expr_edge(s.value)
         checked::Stmt.Eval => w->expr_edge(s.value)
-        checked::Stmt.Call => {
-            let site: ?DirectSite
-            if local {
-                site = DirectSite.Statement{ id: id }
-            } else {
-                site = null
-            }
-            w->call_edges(b, s.call, site)
-        }
+        checked::Stmt.Call => w->call_edges(b, s.call, site)
         checked::Stmt.Assign => {
             let a: checked::Assign = s.assign
             let func: ?u32 = a.func
@@ -1579,7 +1594,7 @@ fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, id: checked::StmtId, l
         }
         checked::Stmt.Iterate => {
             w->stmts_edge(s.iterate.body)
-            w->call_edges(b, s.iterate.call, null)
+            w->call_edges(b, s.iterate.call, site)
         }
         checked::Stmt.Panic => w->expr_edge(s.message)
         checked::Stmt.DebugPrint => w->expr_edge(s.line)
@@ -1624,8 +1639,19 @@ fn (w: mut WitnessReplay)->held_edge(t: checked::Type) {
 
 fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId, local: bool) {
     let e: checked::Expr = b.expr(id)
-    w->held_edge(e.type)
     let k: checked::ExprKind = e.kind
+    // In the diagnostic walk, keep a function value and its type together:
+    // substitution can change the layout of its borrowed parameters.
+    if w.source_unit != null {
+        match k {
+            checked::ExprKind.Func => {
+                w->save_target(b, k.func, k.type_args, null, 0, null, e.type)
+                return
+            }
+            _ => {}
+        }
+    }
+    w->held_edge(e.type)
     match k {
         checked::ExprKind.Dyn => {
             let iface: ?u32 = e.type.named_index()

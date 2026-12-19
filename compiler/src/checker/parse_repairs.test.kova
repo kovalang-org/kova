@@ -1,0 +1,80 @@
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+test "checked fixes replace parser advice only at matching sites" {
+    let src = diag::Source.init("body.kova", "loop\npower\nif let\n")
+    var file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+    let e: ast::ExprRef = file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Bad },
+    )
+    file.range_draws->push(
+        ast::RangeDraw{ at: 0, lo: e, hi: e, inclusive: false, claimed: true, .. },
+    )
+    file.counters->push(
+        ast::Counter{
+            at: 0,
+            loop: 0,
+            bound: e,
+            start: e,
+            init: "i := 0",
+            written: "var i: u32 = 0",
+            fits: false,
+        },
+    )
+    let edit = List<diag::Piece>.from([diag::Piece{ start: 5, end: 10, text: "x * x", .. }])
+    file.powers->push(
+        ast::Power{
+            at: 5,
+            base: e,
+            exponent: e,
+            written: ast::Written{ message: "multiply", fix: "square it", edit: edit.clone() },
+        },
+    )
+    let r: ast::Ref<ast::IfLet> = file.arena.if_lets->add(
+        ast::IfLet{
+            at: 11,
+            indent: 0,
+            edit: List<diag::Piece>.from([diag::Piece{ start: 11, end: 17, text: "match", .. }]),
+        },
+    )
+    file.if_lets->push(r)
+    var diags = diag::DiagnosticList{ .. }
+    diags->add(src, 0, "range-value", "superseded", null)
+    diags->add_edit(src, 0, "range-loop", "loop", "use i := 0", own edit)
+    diags->add(src, 5, "power", "old", null)
+    diags->add(src, 11, "if-let", "old", null)
+    diags->add(src, 11, "if-let", "later", null)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    refine_parse_errors(units, 4, mut diags.items)
+    testing::expect(diags.items.len() == 4)
+    testing::expect(diags.items[0].fix == "use var i: u32 = 0" && diags.items[0].edit.len() == 0)
+    testing::expect(diags.items[1].message == "multiply" && diags.items[1].edit[0].text == "x * x")
+    testing::expect(diags.items[2].edit[0].text == "match" && diags.items[3].edit.len() == 0)
+}
+
+test "only matching parser diagnostics receive committed anonymous header fixes" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "xy\nx")
+    let ref: ast::Ref<ast::Reported> = c.file.arena.reported->add(
+        ast::Reported{ name: "anonymous", at: 0, .. },
+    )
+    c.file.anon_errors->push(ref)
+    c.diags->add(c.src, 0, "anonymous", "header", "parser")
+    c.diags->add(c.src, 1, "anonymous", "column", "parser")
+    c.diags->add(c.src, 3, "anonymous", "line", "parser")
+    c.diags->add(c.src, 0, "other", "name", "parser")
+    c.diags->add(diag::Source.init("other.kova", "x"), 0, "anonymous", "file", "parser")
+    let before: EngineSnapshot = c->snapshot()
+    c->patch_anon_fix(ref, "contextual")
+    let inner: EngineSnapshot = c->snapshot()
+    c->patch_anon_fix(ref, "discarded")
+    try c->rollback(inner)
+    c->commit_trial(before)
+    let units: [_]Unit = [Unit{ src: own c.src, file: own c.file, .. }]
+    refine_parse_errors(units, c.diags.items.len(), mut c.diags.items)
+    testing::expect(c.diags.items[0].fix == "contextual" && c.diags.items[0].message == "header")
+    for d in c.diags.items[1..] {
+        testing::expect(d.fix == "parser")
+    }
+}

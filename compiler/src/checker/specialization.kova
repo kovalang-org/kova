@@ -370,6 +370,28 @@ fn (m: CheckMono).maybe_of_optional(
         reader,
     )
     let message = "`${called}` hands out `?mut ${hands[1..]}`, and ${how} it is `?mut ${try c->engine_type_name_in(ret.item(), reader)}`: a place that may be absent and holds an optional is not built"
+    m.report_instance(
+        mut c,
+        at,
+        root,
+        name,
+        "not-built",
+        own message,
+        "keep values that aren't optional in the container, so the type argument isn't optional; or hand out the optional's place by a function that returns `mut V in m`, which the caller tests and sets",
+    )
+}
+
+// The reached walk can encounter a diagnostic already recorded for an unused
+// instance. Promote it at its original site rather than reporting it twice.
+fn (m: CheckMono).report_instance(
+    c: mut Engine,
+    at: InstanceSite,
+    root: ?InstanceRoot,
+    name: String,
+    code: String,
+    message: own String,
+    fix: own String,
+) {
     let src: diag::Source = c.input.units[at.unit].src
     for k in 0..<c.diags.items.len() {
         let d: diag::Diagnostic = c.diags.items[k]
@@ -383,9 +405,9 @@ fn (m: CheckMono).maybe_of_optional(
     c.diags->add(
         src,
         src.line_starts[usize(at.line - 1)] + at.col - 1,
-        "not-built",
+        code.clone(),
         own message,
-        "keep values that aren't optional in the container, so the type argument isn't optional; or hand out the optional's place by a function that returns `mut V in m`, which the caller tests and sets",
+        own fix,
     )
     if !m.reached {
         let caller: String
@@ -406,6 +428,96 @@ fn (m: CheckMono).maybe_of_optional(
     }
 }
 
+// Diagnostic specialization has no emission pass: it checks the borrowed
+// layout after following the same call edge, without creating a thunk.
+fn (m: mut CheckMono)->func_value(
+    c: mut Engine,
+    slot: u32,
+    args: []checked::Type,
+    site: ?InstanceSite,
+    t: checked::Type,
+) !BodyError {
+    try m->call_via(mut c, slot, args, site, null)
+    let ft: ?EngineTypesFuncOf = try c->engine_types_func_of(t)
+    if ft == null {
+        return BodyError.WrongDeclaration
+    }
+    let sig: EngineSignature = try c->engine_signature_at(slot)
+    let current: ?usize = m.current
+    if current != null {
+        try m.check_callback_value(mut c, current, sig, ft)
+    }
+}
+
+// A bare type parameter can be stored or passed to a blocking call. Only
+// substitution reveals when the function value would instead accept a closure.
+fn (m: CheckMono).check_callback_value(
+    c: mut Engine,
+    current: usize,
+    sig: EngineSignature,
+    ft: EngineTypesFuncOf,
+) !BodyError {
+    for i in 0..<ft.count {
+        let row: TypeRow = c.input.types.row(ft.index)
+        let shape: ?FuncShape = row.func
+        if shape == null {
+            return BodyError.WrongDeclaration
+        }
+        let mode: ParamMode = shape.modes[i]
+        let t: checked::Type = row.args[i]
+        if !try c->engine_callback_layout_changes(sig, u32(i), t, mode) {
+            continue
+        }
+        let instance: WitnessInstance = m.walk.instances[current]
+        let slot: u32 = m.walk.prefix + u32(instance.signature)
+        let enclosing: SignatureRow = try c->engine_signature_row(c.signature_scan_key(slot))
+        let root: ?InstanceRoot = m.paths[current].root
+        let at: InstanceSite
+        if root != null {
+            at = root.site
+        } else {
+            let src: SourceRef = enclosing.callee.access.src
+            match src {
+                SourceRef.File => {
+                    let unit = usize(src.index)
+                    let lc: diag::LineCol = c.input.units[unit].src.line_col(enclosing.name_start)
+                    at = InstanceSite{ unit: unit, line: lc.line, col: lc.col }
+                }
+                _ => return BodyError.WrongDeclaration
+            }
+        }
+        let reader = SourceRef.File{ index: u32(at.unit) }
+        let inside: String = try m.instance_name(mut c, slot, instance.type_args, reader)
+        let decl: SignatureRow = try c->signature_declaration(sig)
+        let name: String = c.spelled_in(
+            TypeRow{
+                name: ast::without_type_constraints(decl.name),
+                src: decl.callee.access.src,
+                ..
+            },
+            reader,
+        )
+        let callback: String = try c->engine_type_name_in(t, reader)
+        let param: String = decl.callee.types.params[i].name
+        let message: String
+        if decl.c_call_mark == ast::CcallMark.Blocks {
+            message = "`${inside}` uses `#c(blocks)` function `${name}` as a value whose parameter `${param}` borrows ${diag::an(callback)}, so an anonymous function could go to another thread"
+        } else {
+            message = "`${inside}` uses `${name}` as a value whose parameter `${param}` borrows ${diag::an(callback)} and may receive an anonymous function, but `${name}` takes only declared functions for that parameter"
+        }
+        m.report_instance(
+            mut c,
+            at,
+            root,
+            inside,
+            "callback-value",
+            own message,
+            "call `${name}` by name with a declared function for `${param}`, rather than using `${name}` as a function value",
+        )
+        return
+    }
+}
+
 fn (m: mut CheckMono)->visit_edges(
     c: mut Engine,
     run: checked::Range,
@@ -419,7 +531,13 @@ fn (m: mut CheckMono)->visit_edges(
             WitnessDemand.Call => {
                 let slot: u32 = d.call.slot
                 let args = List<checked::Type>.from(m.walk.arguments(d.call.type_args))
-                try m->call_via(mut c, slot, args, site, null)
+                let value: ?checked::Type = d.value_type
+                if value == null {
+                    try m->call_via(mut c, slot, args, site, null)
+                } else {
+                    let t: checked::Type = try m->ty(mut c, value)
+                    try m->func_value(mut c, slot, args, site, t)
+                }
             }
             WitnessDemand.Held => {
                 let held: checked::Type = d.type

@@ -100,11 +100,12 @@ fn ReceiptOrigin.function(
     src: diag::Source,
     f: ast::Fn,
     file: LogicalFile,
-    sig: checker::Callee,
+    template: bool,
+    twin: bool,
 ) ReceiptOrigin {
     var role = "function"
     let local: ?ast::Hoisted = f.local
-    if f.synthetic_twin {
+    if twin {
         role = "writable"
     } else if local != null {
         role = "hoisted"
@@ -123,12 +124,12 @@ fn ReceiptOrigin.function(
         file: file.clone(),
         span: bounded(src, f.start, f.end),
         role: own role,
-        template: sig.type_params.len() != 0,
+        template: template,
     }
 }
 
 // zig: checker/body_receipt.zig:Origin.key
-fn (o: ReceiptOrigin).key() String {
+fn (o: ReceiptOrigin).key(arguments: ?String) String {
     let s: checked::Span = o.span
     let pkg: String = o.file.package
     let name: String = o.file.path
@@ -141,7 +142,9 @@ fn (o: ReceiptOrigin).key() String {
         }
     }
     let tag: String
-    if o.template {
+    if arguments != null {
+        tag = "concrete${hex::encode(arguments)}"
+    } else if o.template {
         tag = "template"
     } else {
         tag = "ordinary"
@@ -208,7 +211,7 @@ struct ReceiptLane {
 
 // zig: checker/body_receipt.zig:Lane.expect
 fn (l: mut ReceiptLane)->expect(o: ReceiptOrigin, bodyless: bool, incomplete: bool) {
-    let key: String = o.key()
+    let key: String = o.key(null)
     if l.rows.contains(key) {
         l.duplicates += 1
         return
@@ -302,7 +305,13 @@ fn (l: mut ReceiptLane)->seed(
                         l.erred->add(l.keys.len())
                     }
                     l->expect(
-                        ReceiptOrigin.function(src, f, file, sig),
+                        ReceiptOrigin.function(
+                            src,
+                            f,
+                            file,
+                            sig.type_params.len() != 0,
+                            f.synthetic_twin,
+                        ),
                         d.value.bodyless,
                         d.value.body_incomplete,
                     )
@@ -488,6 +497,9 @@ pub struct CheckedDump {
     roots: List<u32> = List<u32>.new(),
     calls: Map<u32, List<u32>> = Map<u32, List<u32>>.new(),
     resolutions: Map<usize, String> = Map<usize, String>.new(),
+    demands: Map<usize, List<String>> = Map<usize, List<String>>.new(),
+    instances: Map<String, ReceiptInstance> = Map<String, ReceiptInstance>.new(),
+    origins: Map<u32, ReceiptOrigin> = Map<u32, ReceiptOrigin>.new(),
 }
 
 // zig: checker/body_receipt.zig:Dump.begin
@@ -592,7 +604,8 @@ fn (_: mut ReceiptRecovery)->loop(_: ast::For, _: ast::Arena) ast::Walked {
 
 // zig: checker/declarations.zig:checkAndPublishBody
 pub fn (d: mut CheckedDump)->publish_body(
-    input: checker::BodyInput,
+    input: mut checker::BodyInput,
+    templates: mut checker::StdTemplates,
     b: checked::Bodies,
     outcome: checker::BodyOutcome,
     edits: []diag::Diagnostic,
@@ -602,6 +615,7 @@ pub fn (d: mut CheckedDump)->publish_body(
     unit: checker::Unit,
     decl: usize,
     exported: bool,
+    io: std::Io,
 ) {
     if d.dest == null || d.gap != null {
         return
@@ -659,7 +673,7 @@ pub fn (d: mut CheckedDump)->publish_body(
     match outcome {
         checker::BodyOutcome.Published => {
             let body: checked::Body = b.body(outcome.body)
-            let data: ?BodyPayload = d.lane.payload(input.types, b, body, false)
+            let data: ?BodyPayload = d.lane.payload(mut input.types, b, body, false, [], [])
             if data == null {
                 d->unported("zig:checker/body_receipt.zig:payload")
                 return
@@ -690,7 +704,7 @@ pub fn (d: mut CheckedDump)->publish_body(
                         return
                     }
                 }
-                let full: ?BodyPayload = d.lane.payload(input.types, b, body, true)
+                let full: ?BodyPayload = d.lane.payload(mut input.types, b, body, true, [], [])
                 if full == null {
                     d->unported("zig:checker/body_receipt.zig:payload")
                     return
@@ -714,6 +728,11 @@ pub fn (d: mut CheckedDump)->publish_body(
             // zig: checker/generics.zig:Mono.visitDeclared
             // A template is checked, but only its concrete instances are visited.
             if input.type_parameters.len() == 0 {
+                if data.demands.len() != 0 {
+                    let mark: checker::JobMark = input.types->begin()
+                    d->prepare_instances(i, mut input.types, mut templates, own data.demands, io)
+                    input.types->abort(mark)
+                }
                 d.resolutions->put(i, own data.resolution)
             }
         }
@@ -768,6 +787,15 @@ fn (d: mut CheckedDump)->finish(i: usize, specialized: bool, reached: bool) {
         return
     }
     let key: String = d.lane.keys[i].clone()
+    var pending = List<String>.new()
+    let calls: ?List<String> = d.demands.get(i)
+    if calls != null {
+        if specialized && reached {
+            d->unported("zig:checker/generics.zig:Mono.walkBody")
+            return
+        }
+        d.lane->enqueue(d.instances, calls, mut pending)
+    }
     d.lane->observe(key, "resolve", "walked", hash)
     if specialized {
         var row: ?ReceiptRow = d.lane.rows->remove(key)
@@ -780,6 +808,7 @@ fn (d: mut CheckedDump)->finish(i: usize, specialized: bool, reached: bool) {
         }
         d.lane->observe(key, "publish", "published", null)
     }
+    d.lane->drain(d.instances, mut pending)
 }
 
 // zig: checker/generics.zig:Mono.holdAll
@@ -907,9 +936,7 @@ fn recovery_gap(diags: []diag::Diagnostic) ?String {
                 return "zig:checker/body_receipt.zig:Lane.origin"
             }
             // Recovery signatures can differ in result type or entry roots.
-            "unknown-type", "error-order", "main-place" => {
-                return "zig:checker/declarations.zig:collect"
-            }
+            "error-order", "main-place" => return "zig:checker/declarations.zig:collect"
             // An exit recovered as a value changes the substitution stream.
             "exit-value" => return "zig:checker/generics.zig:Mono.resolveBody"
             // Rejected calls and projections may lose operands, call edges

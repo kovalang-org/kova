@@ -48,9 +48,58 @@ test "a method inherits its template key from the receiver signature" (io: std::
     match d {
         ast::Decl.Func => {
             testing::expect(d.value.type_params.len() == 0)
-            let origin = ReceiptOrigin.function(src, d.value, LogicalFile.of(src), sig)
-            testing::expect(origin.key().ends_with("\tfunction\ttemplate"))
+            let origin = ReceiptOrigin.function(
+                src,
+                d.value,
+                LogicalFile.of(src),
+                sig.type_params.len() != 0,
+                false,
+            )
+            testing::expect(origin.key(null).ends_with("\tfunction\ttemplate"))
         }
         _ => panic("expected a method")
     }
+}
+
+test "installed templates publish once and their distinct instances drain after the caller" {
+    let origin = ReceiptOrigin{
+        file: LogicalFile{ package: "std", path: "slice.kova" },
+        span: checked::Span{ start: 12, end: 45 },
+        role: "function",
+        template: true,
+    }
+    var dump = CheckedDump{ lane: ReceiptLane{ snapshot: store::Blake3.new(), .. }, .. }
+    dump.lane.keys->push("caller")
+    dump.resolutions->put(0, "root")
+    var calls = List<String>.new()
+    for name in ["B6:string", "B3:u32", "B6:string"] {
+        let key: String = origin.key(receipt_arguments([name.clone()]))
+        calls->push(name.clone())
+        dump.instances->put(
+            name.clone(),
+            ReceiptInstance{
+                template: origin.key(null),
+                fields: "fields",
+                key: own key,
+                calls: List<String>.from([name.clone()]),
+                resolution: name.clone(),
+            },
+        )
+    }
+    let first: String = origin.key(receipt_arguments([calls[0].clone()]))
+    let second: String = origin.key(receipt_arguments([calls[1].clone()]))
+    testing::expect(first.ends_with("\tconcrete313a42363a737472696e67"))
+    dump.demands->put(0, own calls)
+    dump->finish(0, false, false)
+    testing::expect(dump.lane.keys.len() == 4)
+    let events: []String = dump.lane.events
+    testing::expect(events.len() == 6)
+    testing::expect(events[0] == "${origin.key(null)}\tpublish\tpublished\t-")
+    testing::expect(events[1] == "${first}\tdiscover\tdiscovered\t-")
+    testing::expect(events[2] == "${second}\tdiscover\tdiscovered\t-")
+    testing::expect(events[3] == "caller\tresolve\twalked\troot")
+    testing::expect(events[4] == "${second}\tresolve\twalked\tB3:u32")
+    testing::expect(events[5] == "${first}\tresolve\twalked\tB6:string")
+    let row: ?ReceiptRow = dump.lane.rows.get(first)
+    testing::expect(row != null && row.status == "validated" && row.data == null)
 }

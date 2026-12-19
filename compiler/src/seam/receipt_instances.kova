@@ -1,0 +1,216 @@
+//! Installed templates are checked once. Their resolutions belong to each
+//! concrete visit, with the visit's substitutions, not to the stored tree.
+
+import std
+import std::env
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::package
+import kova_selfhost::parser
+
+struct ReceiptDemand {
+    slot: u32,
+    args: List<checked::Type>,
+    arguments: String,
+}
+
+struct ReceiptInstance {
+    template: String,
+    fields: String,
+    key: String,
+    calls: List<String>,
+    resolution: String,
+}
+
+// zig: checker/body_receipt.zig:typeArguments
+fn receipt_arguments(names: []String) String {
+    var key = "${names.len()}:"
+    for name in names {
+        key->append(name)
+    }
+    return key
+}
+
+// zig: checker/body_receipt.zig:Lane.origin
+fn (target: ReceiptTarget).installed_origin(io: std::Io) ?ReceiptOrigin {
+    let dir: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
+    if dir == null || target.kind != "declared" {
+        return null
+    }
+    let text: String!std::IoError = package::read_file("${dir}/${target.file.path}", io)
+    if text.error != null {
+        return null
+    }
+    var src = diag::Source.init("std/${target.file.path}", own text)
+    src.in_std = true
+    var ignored = diag::DiagnosticList{ .. }
+    let decoded: ast::File!parser::Error = parser::parse_std(mut src, mut ignored, io)
+    if decoded.error != null {
+        return null
+    }
+    let file: ast::File = own decoded
+    for decl in file.decls {
+        match decl {
+            ast::Decl.Func => {
+                if decl.value.name.start == target.start {
+                    return ReceiptOrigin.function(src, decl.value, target.file, true, target.twin)
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+// Storage for the visit graph. Type indices may belong to a short-lived
+// checker job, so only the symbolic arguments survive the body callback.
+fn (demand: ReceiptDemand).id() String {
+    return "${demand.slot}:${demand.arguments}"
+}
+
+fn demand_ids(demands: []ReceiptDemand) List<String> {
+    var ids = List<String>.new()
+    for demand in demands {
+        ids->push(demand.id())
+    }
+    return ids
+}
+
+// zig: checker/generics.zig:Mono.callVia
+fn (d: mut CheckedDump)->prepare_instances(
+    i: usize,
+    types: mut checker::TypeStore,
+    templates: mut checker::StdTemplates,
+    demands: own List<ReceiptDemand>,
+    io: std::Io,
+) {
+    d.demands->put(i, demand_ids(demands))
+    var open: List<ReceiptDemand> = own demands
+    for let demand = open->pop() {
+        let id: String = demand.id()
+        if d.instances.contains(id) {
+            continue
+        }
+        let slot: u32 = demand.slot
+        let prefix: ?checker::Prefix = types.installed()
+        if prefix == null || slot >= d.first_slot {
+            d->unported("zig:checker/generics.zig:Mono.callVia")
+            return
+        }
+        if !d.origins.contains(slot) {
+            let target: ?ReceiptTarget = d.lane.target(types, slot)
+            if target == null {
+                d->unported("zig:checker/body_receipt.zig:Encode.target")
+                return
+            }
+            let source: ?ReceiptOrigin = target.installed_origin(io)
+            if source == null {
+                d->unported("zig:checker/body_receipt.zig:Lane.origin")
+                return
+            }
+            d.lane.files->put("std/${source.file.path}", source.file.clone())
+            d.origins->put(slot, own source)
+        }
+        let origin: ?ReceiptOrigin = d.origins.get(slot)
+        if origin == null {
+            panic("a loaded template has an origin")
+        }
+        let decoded: ?checker::PublishedSignature!checker::RowError = prefix.template_signature(
+            slot,
+        )
+        if decoded.error != null {
+            d->unported("zig:checker/generics.zig:Mono.callVia")
+            return
+        }
+        let sig: ?checker::PublishedSignature = own decoded
+        var module = checked::Module.new()
+        let f: ?checked::Function = templates->load(mut module, prefix, slot)
+        if f == null || sig == null || sig.type_params.len() != demand.args.len() {
+            d->unported("zig:checker.zig:Unchecked.check")
+            return
+        }
+        let body: checked::Body = module.bodies.body(f.body)
+        for v in module.bodies.local_run(body.locals) {
+            types->demand_type(v.type)
+        }
+        let data: ?BodyPayload = d.lane.payload(
+            mut types,
+            module.bodies,
+            body,
+            true,
+            sig.type_params,
+            demand.args,
+        )
+        if data == null {
+            d->unported("zig:checker/body_receipt.zig:payload")
+            return
+        }
+        if data.instance || data.indexed_store {
+            d->unported("zig:checker/generics.zig:Mono.walkBody")
+            return
+        }
+        d.instances->put(
+            own id,
+            ReceiptInstance{
+                template: origin.key(null),
+                fields: own data.fields,
+                key: origin.key(demand.arguments),
+                calls: demand_ids(data.demands),
+                resolution: own data.resolution,
+            },
+        )
+        open->append(own data.demands)
+    }
+}
+
+// zig: checker/generics.zig:Mono.enqueue
+fn (l: mut ReceiptLane)->enqueue(
+    instances: Map<String, ReceiptInstance>,
+    calls: []String,
+    pending: mut List<String>,
+) {
+    for id in calls {
+        let instance: ?ReceiptInstance = instances.get(id)
+        if instance == null {
+            panic("every generic call has a prepared instance")
+        }
+        if !l.rows.contains(instance.key) {
+            l->discover(instance)
+            pending->push(id.clone())
+        }
+    }
+}
+
+// zig: checker/generics.zig:Mono.drain
+fn (l: mut ReceiptLane)->drain(instances: Map<String, ReceiptInstance>, pending: mut List<String>) {
+    for let id = pending->pop() {
+        let instance: ?ReceiptInstance = instances.get(id)
+        if instance == null {
+            panic("every queued instance was discovered")
+        }
+        l->enqueue(instances, instance.calls, mut pending)
+        l->observe(instance.key, "resolve", "walked", instance.resolution)
+    }
+}
+
+// zig: checker/generics.zig:Mono.callVia
+fn (l: mut ReceiptLane)->discover(instance: ReceiptInstance) {
+    if !l.rows.contains(instance.template) {
+        l.keys->push(instance.template.clone())
+        l.rows->put(
+            instance.template.clone(),
+            ReceiptRow{
+                status: "checked",
+                data: instance.fields.clone(),
+                edits: l.edit_digest([], [], "", []),
+                ..
+            },
+        )
+        l->observe(instance.template, "publish", "published", null)
+    }
+    l.keys->push(instance.key.clone())
+    l.rows->put(instance.key.clone(), ReceiptRow{ status: "validated", .. })
+    l->observe(instance.key, "discover", "discovered", null)
+}

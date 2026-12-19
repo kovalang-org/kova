@@ -241,7 +241,7 @@ fn test_selected(
         CheckAttempt.ReadFailed => return attempt.cause
         CheckAttempt.Refused => return show_gap(attempt.gap, mut inv, io)
         CheckAttempt.Checked => {
-            let lead: String
+            var lead = ""
             // zig: driver/fixes.zig:checkFixes
             trial.prior_lanes = attempt.lanes
             trial.diagnostic_test = true
@@ -269,9 +269,14 @@ fn test_selected(
                 return print_refusal("checked test selection", input, io)
             }
             stderr::print(overrides, io)
+            let eligibility: Eligibility = select(m, Entry.Tests, opts.build_for, false)
+            if !eligibility.write_io_note(m, manifest, mut lead) {
+                return unported("zig:driver/c_build.zig:writeIoNote", io)
+            }
+            // No image to link, but the module still contributes notes and a summary.
             if m.test_rows().len() == 0 {
-                try stdout::print("${lead}0 tests: 0 passed, 0 failed\n", io)
-                return 0
+                let totals = TestTotals{ .. }
+                return try totals.finish(own lead, input, discovery, opts, io)
             }
             let absolute: ?String = try fs::realpath(chosen.dir, io)
             if absolute == null {
@@ -290,6 +295,7 @@ fn test_selected(
                 attempt.pack,
                 attempt.tables,
                 attempt.dependency_c,
+                eligibility.runtime_backend(),
                 input,
                 replay,
                 discovery,
@@ -307,6 +313,7 @@ fn execute_test_image(
     pack: ?std_assets::Pack,
     tables: []c_table::Table,
     dependency_c: bool,
+    backend: host::IoBackend,
     site: String,
     replay: TestReplay,
     discovery: ?TestDiscovery,
@@ -350,8 +357,6 @@ fn execute_test_image(
     if state == null {
         return unported("zig:driver/run_tests.zig:runWithCore", io)
     }
-    let eligibility: Eligibility = select(m, Entry.Tests, opts.build_for, false)
-    let backend: host::IoBackend = eligibility.runtime_backend()
     let in_memory: bool = hosted_here != null && !system && !reads_own_file(pipeline.plan, m)
     let machine: ?link::Machine
     if in_memory {
@@ -680,9 +685,7 @@ fn (pipeline: mut NativePipeline)->run_with_core(
     var notices = LongTests.of(workers, io)
     var results = List<?hosted::TestEvent>.filled(tests.len(), null)
     var report: String = replay.lead.clone()
-    var passes: usize = 0
-    var emitted: usize = 0
-    var cached: usize = 0
+    var totals = TestTotals{ count: tests.len(), .. }
     taskgroup (io) {
         for worker in 0..<workers {
             spawn test_worker(run, worker, queue.receiver, events.sender.clone(), io)
@@ -693,8 +696,8 @@ fn (pipeline: mut NativePipeline)->run_with_core(
             let source: String = String.over(m.text(row.file))
             if hits[i] {
                 report->append("cached  ${source} \"${name}\"\n")
-                cached += 1
-                passes += 1
+                totals.cached += 1
+                totals.passes += 1
                 continue
             }
             try notices->wait(i, events.receiver, mut results, m, io)
@@ -734,7 +737,7 @@ fn (pipeline: mut NativePipeline)->run_with_core(
                     return 1
                 }
                 hosted::TestOutcome.Ran => {
-                    emitted = outcome.fragments
+                    totals.emitted = outcome.fragments
                     result = outcome.result
                 }
             }
@@ -761,7 +764,7 @@ fn (pipeline: mut NativePipeline)->run_with_core(
                 (want != null && message == null)
                 || (want == null && result.term == host::Term.Exited{ code: 0 })
             ) {
-                passes += 1
+                totals.passes += 1
                 report->append("pass  ${source} \"${name}\"\n")
                 let before: usize = report.len()
                 test_output(mut report, result.stderr, TestOutput.DebugOnly)
@@ -811,16 +814,22 @@ fn (pipeline: mut NativePipeline)->run_with_core(
             try replay.write(mut report, source, name, kept, simulated, io)
         }
     }
+    return try totals.finish(own report, input, discovery, opts, io)
+}
+
+fn (totals: TestTotals).finish(
+    report: own String,
+    input: String,
+    discovery: ?TestDiscovery,
+    opts: TestOptions,
+    io: std::Io,
+) u8!std::IoError {
     if opts.fragments {
-        stderr::print("native selected test: ${emitted} emitted fragments\n", io)
+        stderr::print("native selected test: ${totals.emitted} emitted fragments\n", io)
     }
-    test_summary(mut report, tests.len(), passes, input, discovery)
-    if cached != 0 {
-        report->pop()
-        report->append(", ${cached} cached\n")
-    }
+    totals.summary(mut report, input, discovery)
     try stdout::print(report, io)
-    if passes != tests.len() {
+    if totals.passes != totals.count {
         return 1
     }
     return 0

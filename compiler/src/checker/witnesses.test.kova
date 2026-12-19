@@ -199,3 +199,94 @@ test "an unpublished concrete target withdraws its callers but not independent i
     }
     testing::expect(walk.instances[2].gap == InstanceGap.BodyForm)
 }
+
+test "a specialized iterator loop retargets its call and copies the pass body" {
+    var types = TypeStore.new(null)
+    let param: checked::Type = types->append(
+        TypeRow{ name: "T", src: SourceRef.File{ index: 0 }, param: true, open: true, .. },
+    )
+    var out = checked::Bodies.new()
+    let args: checked::Run<checked::Type> = out->add_types([param])
+    let arm: checked::ArmId = out->add_arm(checked::VariantArm{ index: 1 })
+    let item: checked::ExprId = out->add_expr(
+        checked::Expr{ type: param, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let field: checked::ExprId = out->add_expr(
+        checked::Expr{
+            type: checked::BOOL,
+            kind: checked::ExprKind.Field{ object: item, index: 0, arm: arm },
+            ..
+        },
+    )
+    let pass: checked::Run<checked::Stmt> = out->add_stmts([checked::Stmt.Eval{ value: field }])
+    let loop: checked::Run<checked::Stmt> = out->add_stmts([
+        checked::Stmt.Iterate{
+            iterate: checked::Iterate{
+                occurrence: 3,
+                call: checked::Call{
+                    func: 0,
+                    args: checked::ExprRun{ .. },
+                    type_args: args,
+                    facts_result: param,
+                    ..
+                },
+                item: 0,
+                index: null,
+                first: 0,
+                captures: checked::Run<checked::IterCapture>{ .. },
+                body: pass,
+                item_loc: checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. },
+                ..
+            },
+        },
+    ])
+    let locals: checked::Run<checked::Local> = out->add_locals([
+        checked::Local{ name: checked::EMPTY_TEXT, type: param, .. },
+    ])
+    var body = checked::Body{ locals: locals, stmts: loop, .. }
+    let source: checked::BodyId = out->add_body(body)
+    var walk = WitnessReplay.new(0, 1)
+    walk->add_body(0, out, source, true)
+    var targets = Map<u64, u32>.new()
+    for demand in walk.demands {
+        match demand {
+            WitnessDemand.Call => {
+                let site: ?DirectSite = demand.site
+                if site == null {
+                    panic("missing iterator call site")
+                }
+                targets->put(site.key(), 7)
+            }
+            _ => {}
+        }
+    }
+    let concrete: checked::Type = types->append(
+        TypeRow{ name: "Choice", src: SourceRef.File{ index: 0 }, .. },
+    )
+    var copy = InstanceCopy.new([param], [concrete], own targets, Map<u32, u32>.new())
+    testing::expect(copy->copy_tree(mut types, mut out, mut body))
+    let made: checked::Stmt = out.stmt_run(body.stmts)[0]
+    match made {
+        checked::Stmt.Iterate => {
+            let it: checked::Iterate = made.iterate
+            testing::expect(it.call.func == 7 && it.call.type_args.count == 0)
+            testing::expect(it.call.facts_result == concrete && it.occurrence == 3)
+            let read: checked::Stmt = out.stmt_run(it.body)[0]
+            match read {
+                checked::Stmt.Eval => {
+                    let value: checked::Expr = out.expr(read.value)
+                    match value.kind {
+                        checked::ExprKind.Field => {
+                            testing::expect(value.kind.arm == arm)
+                            testing::expect(out.expr(value.kind.object).type == concrete)
+                        }
+                        _ => panic("missing projection")
+                    }
+                }
+                _ => panic("missing pass body")
+            }
+        }
+        _ => panic("missing iterator")
+    }
+    testing::expect(out.expr(item).type == param)
+}

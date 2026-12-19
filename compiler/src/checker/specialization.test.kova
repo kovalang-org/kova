@@ -1,0 +1,71 @@
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+test "specialized callback values distinguish blocking and relay targets and promote the first report" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("factory.kova", "fn factory\n  use")
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: c.input.source_ref, param: true, open: true, .. },
+    )
+    let callback: checked::Type = c.input.types->function(
+        FuncShape{ modes: List<ParamMode>.new(), ret: true },
+        [checked::BOOL],
+    )
+    let open: checked::Type = c.input.types->function(
+        FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: false },
+        [param],
+    )
+    var m = CheckMono{ walk: WitnessReplay.new(0, 3), reached: false, every: true, .. }
+    m.walk.source_unit = 0
+    var factory: SignatureRow = dispatch_row(0, 0, "factory", SignatureKind.Declared, 3)
+    factory.callee.owner = null
+    factory.callee.type_params->push(param)
+    c.input.sigs->push(own factory)
+    for i, target in ["keep_value", "relay"] {
+        let slot = u32(i + 1)
+        var sig: SignatureRow = dispatch_row(slot, 0, target, SignatureKind.Declared, 0)
+        sig.callee.owner = null
+        sig.callee.types.params->push(
+            ParamType{ name: "value", type: param, writable: false, owned: false, start: 0 },
+        )
+        if i == 0 {
+            sig.c_call_mark = ast::CcallMark.Blocks
+        }
+        c.input.sigs->push(own sig)
+        let id: checked::ExprId = c->engine_new(
+            open,
+            checked::ExprKind.Func{ func: slot, type_args: checked::Run<checked::Type>{ .. } },
+        )
+        m.walk->expr_edges(c.out, id, true)
+    }
+    let run = checked::Range{ start: 0, len: u32(m.walk.demands.len()) }
+    try m->visit_edges(mut c, run, null)
+    testing::expect(c.diags.items.len() == 0)
+    let args: checked::Range = m.walk->save_arguments([callback])
+    m.walk.instances->push(WitnessInstance{ signature: 0, type_args: args, reached: false, .. })
+    let root = InstanceRoot{
+        site: InstanceSite{ unit: 0, line: 2, col: 3 },
+        slot: 0,
+        args: args,
+        caller: null,
+    }
+    m.paths->push(InstancePath{ parent: null, via: null, root: root })
+    m.current = 0
+    m.from = c.out->add_types([param])
+    m.to = c.out->add_types([callback])
+    try m->visit_edges(mut c, run, null)
+    testing::expect(c.diags.items.len() == 2)
+    testing::expect(c.diags.items[0].message.contains("`#c(blocks)` function `keep_value`"))
+    testing::expect(c.diags.items[1].message.contains("`relay` takes only declared functions"))
+    for d in c.diags.items {
+        testing::expect(d.name == "callback-value" && d.line == 2 && d.col == 3)
+        testing::expect(d.unreached == "factory<fn() bool>")
+    }
+    m.reached = true
+    try m->visit_edges(mut c, run, null)
+    testing::expect(c.diags.items.len() == 2)
+    testing::expect(c.diags.items[0].unreached == null && c.diags.items[1].unreached == null)
+}

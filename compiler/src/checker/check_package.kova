@@ -57,7 +57,8 @@ pub fn check_package<Observer>(
     declarations: fn(mut Observer, []Unit, []PackageJob, BodyInput, []diag::Diagnostic),
     publish: fn(
         mut Observer,
-        BodyInput,
+        mut BodyInput,
+        mut StdTemplates,
         checked::Bodies,
         BodyOutcome,
         []diag::Diagnostic,
@@ -67,6 +68,7 @@ pub fn check_package<Observer>(
         Unit,
         usize,
         bool,
+        std::Io,
     ),
     io: std::Io,
 ) ?CheckGap!RowError {
@@ -95,29 +97,6 @@ pub fn check_package<Observer>(
     var unbound: ?ForeignHeader = own header
     bind_check_c(mut units, declared.files, unbound, mut types)
     mem::swap(mut declared.header, mut unbound)
-    if units.len() != 0 {
-        var reader = BodyInput.new(TypeStore.new(null))
-        reader.units = units.clone()
-        reader.packages = request.packages.clone()
-        declared.arguments->push(
-            Engine{
-                deferred_args: EngineDeferredArgs{ .. },
-                src: units[0].src.clone(),
-                file: ast::File{
-                    imports: List<ast::Import>.new(),
-                    decls: List<ast::Decl>.new(),
-                    ..
-                },
-                decl: 0,
-                input: own reader,
-                out: checked::Bodies.new(),
-                diags: diag::DiagnosticList{ .. },
-                warnings: diag::DiagnosticList{ .. },
-                seal: SealWork.new(),
-                ..
-            },
-        )
-    }
     let types_gap: ?CheckGap = try check_declaration_types(
         units,
         mut declared,
@@ -208,8 +187,13 @@ pub fn check_package<Observer>(
     var workspace = BodyWorkspace.new()
     workspace.recursive = env::get("KOVA_SELFHOST_CHECKER", io) == "recursive"
     let defaults: bool = input.has_source_defaults()
-    // Constant initializers use the recursive engine even when bodies don't.
-    if workspace.recursive || defaults || has_constants {
+    // Constants and generated wire bodies use the recursive engine even when source bodies don't.
+    if (
+        workspace.recursive
+        || defaults
+        || has_constants
+        || (image.keep && interfaces.wires.len() != 0)
+    ) {
         if declared.arguments.len() != 0 {
             mem::swap(mut input.units, mut declared.arguments[0].input.units)
         }
@@ -384,7 +368,8 @@ pub fn check_package<Observer>(
         }
         publish(
             mut observer,
-            input,
+            mut input,
+            mut templates,
             image.module.bodies,
             outcome,
             diags.items[before..],
@@ -394,6 +379,7 @@ pub fn check_package<Observer>(
             units[k],
             job.decl,
             export_root,
+            io,
         )
         // The observer sees the original body diagnostics. Only the first
         // use of an unimported module goes into the file's error ranges.
@@ -530,13 +516,8 @@ pub fn check_package<Observer>(
             }
         }
         // Start-up calls `main` (only the root module's when testing), C
-        // this package's non-test exports, and a table or an instance
-        // each function that gives a type an interface's function.
-        let root: bool = (
-            (job.is_main && (!image.tests || src.root))
-            || export_root
-            || interfaces.fixed_by.contains(job.slot)
-        )
+        // this package's non-test exports.
+        let root: bool = (job.is_main && (!image.tests || src.root)) || export_root
         reach->note(
             job,
             input.name,
@@ -561,7 +542,7 @@ pub fn check_package<Observer>(
             mut input,
         )
     }
-    let reached: Set<u32> = reach.mark(mut diags.items)
+    let reached: Set<u32> = reach.mark(mut diags.items, mut image, interfaces)
     endless.endless_calls(mut input.types, units, reached, mut diags)
     var mark_gaps = List<CheckGap>.new()
     marks.validate(input, image.module.bodies, units, mut diags, mut mark_gaps, !inventory.enabled)
@@ -583,6 +564,7 @@ pub fn check_package<Observer>(
     }
     input.fix_callback_type_parameters(units, mut diags)
     authority.warn(units, mut diags)
+    refine_parse_errors(units, first_diag, mut diags.items)
     check_import_usage(units, declared.files, input.modules, mut diags)
     check_declaration_usage(units, declared.files, mut diags)
     once_each_import(mut diags.items)
@@ -619,7 +601,14 @@ pub fn check_package<Observer>(
             return export_gap
         }
     }
-    let slot_gap: ?CheckGap = try image->publish_interface_slots(input, units, interfaces)
+    let slot_gap: ?CheckGap = try image->publish_interface_slots(
+        mut input,
+        units,
+        interfaces,
+        functions,
+        mut diags,
+        io,
+    )
     if slot_gap != null {
         return slot_gap
     }
@@ -737,4 +726,121 @@ fn once_each_import(all: mut List<diag::Diagnostic>) {
         }
     }
     all->keep_first(kept)
+}
+
+// The parser reports these before a body is checked. Apply only the
+// replacements left by committed trials, after every body's error span
+// has been read. In particular a pattern can remove a parser error.
+fn refine_parse_errors(units: []Unit, first: usize, items: mut List<diag::Diagnostic>) {
+    // Apply edits to the initial prefix before range claims shorten it.
+    if first > 0 {
+        engine_apply_if_let_edits(units, mut items[..<first])
+    }
+    for u in units {
+        for r in u.file.range_draws {
+            let fix: ?String = r.fix
+            if fix != null {
+                refine_fix(u.src, r.at, "range-value", fix, mut items)
+            }
+        }
+    }
+    for u in units {
+        for r in u.file.range_draws {
+            if r.claimed {
+                let loc: diag::LineCol = u.src.line_col(r.at)
+                for i in 0..<items.len() {
+                    if items[i].name == "range-value" && same_site(items[i], u.src, loc) {
+                        items->remove_at(i)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    for u in units {
+        for r in u.file.drain_ranges {
+            let w: ?ast::Written = r.written
+            if w != null {
+                refine_written(u.src, r.at, "range-value", w, mut items)
+            }
+        }
+    }
+    for u in units {
+        for r in u.file.counters {
+            let w: ?String = r.written
+            if w == null {
+                continue
+            }
+            let loc: diag::LineCol = u.src.line_col(r.at)
+            for i in 0..<items.len() {
+                if !same_site(items[i], u.src, loc) {
+                    continue
+                }
+                let fix: ?String = items[i].fix
+                if fix == null || !fix.contains(r.init) {
+                    continue
+                }
+                items[i].fix = fix.replace_all(r.init, w)
+                if !r.fits {
+                    items[i].edit->clear()
+                }
+                for j in 0..<items[i].edit.len() {
+                    items[i].edit[j].text = items[i].edit[j].text.replace_all(r.init, w)
+                }
+            }
+        }
+    }
+    for u in units {
+        for r in u.file.powers {
+            let w: ?ast::Written = r.written
+            if w != null {
+                refine_written(u.src, r.at, "power", w, mut items)
+            }
+        }
+    }
+    for u in units {
+        for ref in u.file.anon_errors {
+            let r: ast::Reported = u.file.arena.reported.get(ref)
+            let fix: ?String = r.fix
+            if fix != null {
+                refine_fix(u.src, r.at, r.name, fix, mut items)
+            }
+        }
+    }
+}
+
+fn same_site(d: diag::Diagnostic, src: diag::Source, loc: diag::LineCol) bool {
+    return d.line == loc.line && d.col == loc.col && d.file == src.name
+}
+
+fn refine_fix(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    fix: String,
+    items: mut List<diag::Diagnostic>,
+) {
+    let loc: diag::LineCol = src.line_col(at)
+    for i in 0..<items.len() {
+        if same_site(items[i], src, loc) && items[i].name == name {
+            items[i].fix = fix.clone()
+        }
+    }
+}
+
+fn refine_written(
+    src: diag::Source,
+    at: u32,
+    name: String,
+    w: ast::Written,
+    items: mut List<diag::Diagnostic>,
+) {
+    let loc: diag::LineCol = src.line_col(at)
+    for i in 0..<items.len() {
+        if same_site(items[i], src, loc) && items[i].name == name {
+            items[i].message = w.message.clone()
+            items[i].fix = w.fix.clone()
+            items[i].edit = w.edit.clone()
+        }
+    }
 }

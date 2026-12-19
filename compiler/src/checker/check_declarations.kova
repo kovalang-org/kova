@@ -1306,7 +1306,7 @@ fn publish_record_lines(
     units: []Unit,
     first: u32,
     at: []DeclAt,
-    declared: Declared,
+    declared: mut Declared,
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
@@ -1324,7 +1324,7 @@ fn publish_record_lines(
             units,
             u32(a.unit),
             paths,
-            declared,
+            mut declared,
             mut types,
             mut row,
             mut diags,
@@ -1340,7 +1340,7 @@ fn publish_record_lines(
                 u32(a.unit),
                 paths,
                 parts,
-                declared,
+                mut declared,
                 mut types,
                 mut row,
                 mut diags,
@@ -1437,6 +1437,29 @@ fn check_declaration_types(
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
 ) ?CheckGap!RowError {
+    if units.len() != 0 {
+        var reader = BodyInput.new(TypeStore.new(null))
+        reader.units = units.clone()
+        reader.packages = declared.packages.clone()
+        declared.arguments->push(
+            Engine{
+                deferred_args: EngineDeferredArgs{ .. },
+                src: units[0].src.clone(),
+                file: ast::File{
+                    imports: List<ast::Import>.new(),
+                    decls: List<ast::Decl>.new(),
+                    ..
+                },
+                decl: 0,
+                input: own reader,
+                out: checked::Bodies.new(),
+                diags: diag::DiagnosticList{ .. },
+                warnings: diag::DiagnosticList{ .. },
+                seal: SealWork.new(),
+                ..
+            },
+        )
+    }
     let first_type: u32 = types.len()
     let before_types: usize = diags.items.len()
     try declared->collect_declarations(units, mut types, mut diags, mut inventory)
@@ -1454,6 +1477,26 @@ fn check_declaration_types(
     let cycle_gap: ?CheckGap = report_cycles(units, first_type, mut types, mut diags)
     if cycle_gap != null && inventory->stop(cycle_gap, "dependent declaration and body checks") {
         return cycle_gap
+    }
+    if declared.arguments.len() != 0 {
+        let c: mut Engine = mut declared.arguments[0]
+        if c.deferred_args != null {
+            let checks: List<EngineOwnCheck> = mem::replace(
+                mut c.deferred_args.ownership,
+                List<EngineOwnCheck>.new(),
+            )
+            mem::swap(mut c.input.types, mut types)
+            mem::swap(mut c.diags, mut diags)
+            let result: !BodyError = c->engine_check_own_plain(checks)
+            mem::swap(mut c.diags, mut diags)
+            mem::swap(mut c.input.types, mut types)
+            if result.error != null {
+                match result.error {
+                    BodyError.PrefixDamage => return RowError.Malformed
+                    _ => return CheckGap.of(c.src, 0, c.refused.clone())
+                }
+            }
+        }
     }
     report_extended_lines(units, first_type, at, types, mut diags)
     let resolved_gap: ?CheckGap = resolved_declaration_gap(units, first_type, at, types, mut diags)
