@@ -120,8 +120,14 @@ pub fn (c: Engine).engine_is_update_mode(args: ast::Run<ast::ExprRef>) bool {
 }
 
 // zig: habits/io.zig:randomOpenCall
-pub fn (c: mut Engine)->engine_random_open_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:randomOpenCall")
+pub fn (c: mut Engine)->engine_random_open_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if !c.engine_is_update_mode(args) {
+        return false
+    }
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    try c->engine_update_mode(s.at, a.texts, a.types)
+    return true
 }
 
 // zig: habits/io.zig:randomOpenArgs
@@ -138,16 +144,65 @@ pub fn (c: mut Engine)->engine_random_open_args(call: EngineHabitArgs) bool!Body
 
 // zig: habits/io.zig:updateMode
 pub fn (c: mut Engine)->engine_update_mode(
-    _: u32,
-    _: checked::Run<checked::Text>,
-    _: checked::Run<checked::Type>,
+    at: u32,
+    texts: checked::Run<checked::Text>,
+    types: checked::Run<checked::Type>,
 ) !BodyError {
-    return c->unported("zig:habits/io.zig:updateMode")
+    let values: []checked::Text = c.out.text_run(texts)
+    let given_io: bool = (
+        values.len() >= 3
+        && c.engine_types_capability(c.out.type_run(types)[2]) == EngineCapability.Io
+    )
+    let m: ?u32 = c.input.modules.engine_modules_find("std::fs")
+    if m == null {
+        panic("missing std::fs")
+    }
+    let fs: FixModule = try c.engine_fix_module(m)
+    let path = String.over(c.out.text(values[0])).clone()
+    let cap: String
+    if given_io {
+        cap = String.over(c.out.text(values[2])).clone()
+    } else {
+        cap = "io"
+    }
+    let hint: String = fs.engine_hint()
+    let end: String
+    if given_io {
+        end = ""
+    } else {
+        end = try c->engine_io_fix()
+    }
+    c->engine_report(
+        at,
+        "file-habit",
+        "a mode like `r+` shares a file position; a file read and written at offsets is an `fs::RandomAccessFile`",
+        "write `${fs.name}::RandomAccessFile.open(${path}, ${fs.name}::IfMissing.Fail, ${cap})`, which keeps the file or fails if it is missing; use `Create` to make a missing file${hint}${end}",
+    )
 }
 
 // zig: habits/io.zig:positionalCall
-pub fn (c: mut Engine)->engine_positional_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:positionalCall")
+pub fn (c: mut Engine)->engine_positional_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    let texts: []checked::Text = c.out.text_run(a.texts)
+    let head: String
+    if texts.len() > 0 {
+        head = String.over(c.out.text(texts[0])).clone()
+    } else {
+        head = "file"
+    }
+    let message: String
+    let fix: String
+    if parser::eql_loose(s.name, "pread") {
+        message = "a positional read fills the buffer or gives `UnexpectedEof`"
+        fix = "write `${head}.read_exact_at(offset, mut buf, io)` on an `fs::FileReader` or `fs::RandomAccessFile`"
+    } else {
+        message = "resizing a file acts on an open `fs::RandomAccessFile`, not its path"
+        fix = "open it with `fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io)`, then write `file->set_size(size, io)`"
+    }
+    let missing: String = try c->engine_shape_missing(s)
+    c->engine_report(s.engine_shape_missing_at(), "file-habit", "${missing}: ${message}", own fix)
+    return true
 }
 
 // zig: habits/io.zig:standardStreamCall
@@ -170,8 +225,17 @@ pub fn (c: mut Engine)->engine_standard_stream_call(s: HabitShape) bool!BodyErro
 }
 
 // zig: habits/io.zig:fsCall
-pub fn (c: mut Engine)->engine_fs_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:fsCall")
+pub fn (c: mut Engine)->engine_fs_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    try c->engine_calls_args_alone(args)
+    let missing: String = try c->engine_shape_missing(s)
+    c->engine_report(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        own missing,
+        "a file is opened with `fs::FileReader.open(path, io)` to read or `fs::FileWriter.open(path, if_exists, io)` to write, or `fs::Draft.open(path, io)` to replace it whole, or `fs::RandomAccessFile.open(path, if_missing, io)` for offsets, and its own functions read or write it; the functions on names are `fs::stat`, `lstat`, `readdir`, `readlink`, `realpath`, `same_file`, `cwd`, `mkdir`, `mkdtemp`, `remove`, `remove_tree`, `rename`, `sync_dir`, `symlink`, `chmod` and `set_mtime`, each taking `io`",
+    )
+    return true
 }
 
 // zig: habits/io.zig:isDraftHabit
@@ -180,8 +244,42 @@ pub fn engine_is_draft_habit(last: String) bool {
 }
 
 // zig: habits/io.zig:draftCall
-pub fn (c: mut Engine)->engine_draft_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/io.zig:draftCall")
+pub fn (c: mut Engine)->engine_draft_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(args)
+    var given: [2]String = ["path", "bytes"]
+    var n: usize = 0
+    var x: ?String = null
+    for i, text in c.out.text_run(a.texts) {
+        let t: checked::Type = c.out.type_run(a.types)[i]
+        if c.engine_types_capability(t) != null {
+            x = String.over(c.out.text(text)).clone()
+        } else if n < 2 {
+            given[n] = String.over(c.out.text(text)).clone()
+            n += 1
+        }
+    }
+    let end: String
+    if x == null {
+        end = try c->engine_io_fix()
+    } else {
+        end = ""
+    }
+    let draft: String = try c->engine_fresh_named("draft")
+    let missing: String = try c->engine_shape_missing(s)
+    let cap: String = own x ?? "io"
+    let module: ?u32 = c.input.modules.engine_modules_find("std::fs")
+    if module == null {
+        panic("missing std::fs")
+    }
+    let import_fs: String = c.engine_import_it(module)
+    c->engine_report(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        "${missing}: a file replaced whole, which a reader sees old or new and never a part of, after a crash too, is written through an `fs::Draft`",
+        "open one, `var ${draft} = try fs::Draft.open(${given[0]}, ${cap})`, write it, `try ${draft}->write(${given[1]}, ${cap})`, and put it in place, `try (own ${draft}).finish(${cap})`${import_fs}${end}",
+    )
+    return true
 }
 
 // zig: habits/io.zig:homeCall
@@ -1606,18 +1704,142 @@ pub fn (c: mut Engine)->engine_print_habit(
 
 // zig: habits/io.zig:fileHabit
 pub fn (c: mut Engine)->engine_file_habit(
-    _: u32,
-    _: String,
-    _: String,
-    _: checked::Run<checked::Text>,
-    _: checked::Run<checked::Type>,
+    at: u32,
+    what: String,
+    name: String,
+    texts: checked::Run<checked::Text>,
+    types: checked::Run<checked::Type>,
 ) bool!BodyError {
-    return c->unported("zig:habits/io.zig:fileHabit")
+    let kind: ?EngineFileHabit = engine_file_habit_of(name)
+    if kind == null {
+        return false
+    }
+    let count: usize = c.out.text_run(texts).len()
+    let path: String
+    if count > 0 {
+        path = String.over(c.out.text(c.out.text_run(texts)[0])).clone()
+    } else {
+        path = "path"
+    }
+    let module: ?u32 = c.input.modules.engine_modules_find("std::fs")
+    if module == null {
+        panic("missing std::fs")
+    }
+    let import_fs: String = c.engine_import_it(module)
+    let cap_hint: String = try c->engine_io_fix()
+    let mode: ?String
+    if count > 2 {
+        let third = String.over(c.out.text(c.out.text_run(texts)[2]))
+        mode = engine_octal_mode(third, 0o666)
+    } else {
+        mode = null
+    }
+    match kind {
+        EngineFileHabit.Read => {
+            let message = "there is no `${what}`: a whole file is read in two lines, its open and `read_all`, with no shorthand for the pair"
+            if try c->engine_passes_io_error() {
+                c->engine_report(
+                    at,
+                    "file-habit",
+                    own message,
+                    "write `var from = try fs::FileReader.open(${path}, io)`, then `let text = try from->read_all(1024 * 1024, io)`${import_fs}${cap_hint}",
+                )
+            } else {
+                try c->engine_file_helper(
+                    at,
+                    own message,
+                    "`read_all`",
+                    checked::STRING,
+                    "    fn read_file(path: String, io: std::Io) String!std::IoError {\n        var from = try fs::FileReader.open(path, io)\n        return try from->read_all(1024 * 1024, io)\n    }\n",
+                    import_fs,
+                    "read_file(${path}, io)",
+                    "text",
+                )
+            }
+        }
+        EngineFileHabit.Write => {
+            let bytes: String
+            if count > 1 {
+                bytes = String.over(c.out.text(c.out.text_run(texts)[1])).clone()
+            } else {
+                bytes = "text"
+            }
+            let message = "there is no `${what}`: a whole file is written in two lines, its open and `write`, with no shorthand for the pair"
+            if try c->engine_passes_io_error() {
+                let open: String = engine_writer_open(path, mode)
+                c->engine_report(
+                    at,
+                    "file-habit",
+                    own message,
+                    "write `var to = try ${open}`, then `try to->write(${bytes}, io)`${import_fs}${cap_hint}",
+                )
+            } else {
+                let open: String = engine_writer_open("path", mode)
+                try c->engine_file_helper(
+                    at,
+                    own message,
+                    "`write`",
+                    checked::VOID,
+                    "    fn write_file(path: String, bytes: []u8, io: std::Io) !std::IoError {\n        var to = try ${open}\n        try to->write(bytes, io)\n    }\n",
+                    import_fs,
+                    "write_file(${path}, ${bytes}, io)",
+                    "written",
+                )
+            }
+        }
+        EngineFileHabit.Open => {
+            let message = "there is no `${what}`: the file's type says how it is read or written"
+            if mode != null {
+                let open: String = engine_writer_open(path, mode)
+                c->engine_report(
+                    at,
+                    "file-habit",
+                    own message,
+                    "write `fs::FileReader.open(${path}, io)` to read, or `${open}` to write, making a missing file with the mode `${mode}` less the umask, with `fs::IfExists.Append` to keep a file that is there or `fs::IfExists.Fail` to refuse it; for both reading and writing at offsets, use `fs::RandomAccessFile.open_mode(${path}, fs::IfMissing.Create, ${mode}, io)`${import_fs}${cap_hint}",
+                )
+            } else {
+                c->engine_report(
+                    at,
+                    "file-habit",
+                    own message,
+                    "write `fs::FileReader.open(${path}, io)` to read, or `fs::FileWriter.open(${path}, fs::IfExists.Truncate, io)` to write, with `fs::IfExists.Append` to keep a file that is there or `fs::IfExists.Fail` to refuse it; for both reading and writing at offsets, use `fs::RandomAccessFile.open(${path}, fs::IfMissing.Fail, io)`${import_fs}${cap_hint}",
+                )
+            }
+        }
+        EngineFileHabit.Create => {
+            c->engine_report(
+                at,
+                "file-habit",
+                "there is no `${what}`: a file to write is an `fs::FileWriter`, opened with the `fs::IfExists` that says what happens to a file already there",
+                "write `fs::FileWriter.open(${path}, fs::IfExists.Truncate, io)`, which empties it, or `fs::IfExists.Fail`, which refuses it${import_fs}${cap_hint}",
+            )
+        }
+        EngineFileHabit.Close => {
+            let x: ?String
+            if count > 0 {
+                x = own path
+            } else {
+                x = null
+            }
+            let values: []checked::Type = c.out.type_run(types)
+            let t: checked::Type
+            if values.len() > 0 {
+                t = values[0]
+            } else {
+                t = checked::ERR
+            }
+            try c->engine_close_habit(at, what, x, t)
+        }
+    }
+    return true
 }
 
 // zig: habits/io.zig:writerOpen
-pub fn (c: mut Engine)->engine_writer_open(_: String, _: ?String) String!BodyError {
-    return c->unported("zig:habits/io.zig:writerOpen")
+fn engine_writer_open(path: String, mode: ?String) String {
+    if mode != null {
+        return "fs::FileWriter.open_mode(${path}, fs::IfExists.Truncate, ${mode}, io)"
+    }
+    return "fs::FileWriter.open(${path}, fs::IfExists.Truncate, io)"
 }
 
 // zig: habits/io.zig:streamFix
@@ -1662,36 +1884,228 @@ pub fn (c: mut Engine)->engine_passes_io_error() bool!BodyError {
 
 // zig: habits/io.zig:fileHelper
 pub fn (c: mut Engine)->engine_file_helper(
-    _: u32,
-    _: String,
-    _: String,
-    _: checked::Type,
-    _: String,
-    _: String,
-    _: String,
-    _: String,
+    at: u32,
+    message: own String,
+    pair: String,
+    value: checked::Type,
+    helper: String,
+    import_fs: String,
+    call: String,
+    y: String,
 ) !BodyError {
-    return c->unported("zig:habits/io.zig:fileHelper")
+    let sig: ?EngineSignature = c.engine_scope(null).signature
+    if sig == null {
+        panic("expected a function signature")
+    }
+    let r: checked::Type = (try c->signature_result(sig)).ret ?? checked::VOID
+    let err: ?u32 = try c->engine_std_type("std::IoError")
+    if err == null {
+        panic("missing std::IoError")
+    }
+    let t: checked::Type = value.error_union(checked::Type.of_named(err))
+    let lead: String
+    let exit: String
+    if r.is_union() {
+        let w: EngineWrapFix = try c->engine_wrap_fix(t, r, y)
+        lead = own w.lead
+        exit = own w.leave
+    } else {
+        lead = "test the error here, as in:"
+        exit = try c->engine_guard_leave(y, EngineGuardLeave.ErrorValue)
+    }
+    let cap_hint: String = try c->engine_io_fix()
+    let fix = "put the open and ${pair} in a function of their own that returns `std::IoError`, where `try` passes it up, as below${import_fs}${cap_hint}; then ${lead}"
+    let lines = "${helper}    let ${y} = ${call}\n    if ${y}.error != null {\n        ${exit}\n    }\n"
+    c.diags->add_detail(c.src, at, "file-habit", own message, own fix, own lines)
 }
 
 // zig: habits/io.zig:closeHabit
 pub fn (c: mut Engine)->engine_close_habit(
-    _: u32,
-    _: String,
-    _: ?String,
-    _: checked::Type,
+    at: u32,
+    what: String,
+    x: ?String,
+    t: checked::Type,
 ) !BodyError {
-    return c->unported("zig:habits/io.zig:closeHabit")
+    let name: String = x.clone() ?? "the file"
+    let named: String
+    if x != null {
+        named = "`${name}`"
+    } else {
+        named = name.clone()
+    }
+    let k: ?u32 = t.named_index()
+    let writer: bool = (
+        k != null
+        && parser::is_one_of(c.input.types.row(k).name, ["fs::FileWriter", "fs::RandomAccessFile"])
+        && c.engine_source_in_std(c.input.types.row(k).src)
+    )
+    let sync: String
+    if writer {
+        sync = "; to learn that the data reached the disk, call `try ${name}.sync(io)` first"
+    } else {
+        sync = ""
+    }
+    c->engine_report(
+        at,
+        "close",
+        "there is no `${what}`: a file closes when its owner goes out of scope, as memory is freed, and closing can't fail",
+        "remove the call, and let ${named} go out of scope${sync}",
+    )
 }
 
 // zig: habits/io.zig:positionalMethodHabit
-pub fn (c: mut Engine)->engine_positional_method_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/io.zig:positionalMethodHabit")
+pub fn (c: mut Engine)->engine_positional_method_habit(m: EngineHabitMethod) bool!BodyError {
+    if m.on_type {
+        return false
+    }
+    let info: TypeRow = c.input.types.row(m.s)
+    if !c.engine_source_in_std(info.src) {
+        return false
+    }
+    let random: bool = info.name == "fs::RandomAccessFile"
+    let reader: bool = info.name == "fs::FileReader"
+    let writer: bool = info.name == "fs::FileWriter"
+    if !random && !reader && !writer {
+        return false
+    }
+    let name: String = m.name.text(c.src)
+    let x: String = c.engine_source(m.object)
+    let read_at: bool = parser::eql_loose(name, "readat") || parser::eql_loose(name, "pread")
+    let resize: bool = (
+        parser::eql_loose(name, "setlen")
+        || parser::eql_loose(name, "truncate")
+        || parser::eql_loose(name, "setsize")
+    )
+    let stat: bool = parser::eql_loose(name, "metadata") || parser::eql_loose(name, "fstat")
+    let fix: String
+    let why: String
+    if parser::eql_loose(name, "seek") || parser::eql_loose(name, "lseek") {
+        if reader || random {
+            fix = "give the offset to each read: `${x}.read_exact_at(offset, mut buf, io)`"
+        } else {
+            fix = "open an `fs::RandomAccessFile` instead, and give each write its offset: `file->write_at(offset, bytes, io)`"
+        }
+        why = "random access takes an offset at each call, not a shared file position"
+    } else if read_at {
+        if reader || random {
+            fix = "write `${x}.read_exact_at(offset, mut buf, io)`; it fills the buffer or fails with `UnexpectedEof` at an early end"
+        } else {
+            fix = "open an `fs::FileReader` or an `fs::RandomAccessFile`, and call `file.read_exact_at(offset, mut buf, io)`"
+        }
+        why = "a positional read fills the buffer or returns an error"
+    } else if resize {
+        if random {
+            fix = "write `${x}->set_size(size, io)`"
+        } else {
+            fix = "open an `fs::RandomAccessFile` and write `file->set_size(size, io)`"
+        }
+        why = "resizing acts on an open `fs::RandomAccessFile`, cutting its tail or extending it with zeros"
+    } else if parser::eql_loose(name, "writeat") || parser::eql_loose(name, "pwrite") {
+        if random {
+            fix = "write `${x}->write_at(offset, bytes, io)`"
+        } else {
+            fix = "open an `fs::RandomAccessFile` and write `file->write_at(offset, bytes, io)`"
+        }
+        why = "writing at offsets is a job for an `fs::RandomAccessFile`"
+    } else if stat {
+        fix = "write `${x}.stat(io)`"
+        why = "the metadata comes from the open file, even if its name now leads elsewhere"
+    } else if random && engine_file_habit_of(name) == EngineFileHabit.Close {
+        let what = "${c.engine_named_type_info(info)}.${name}"
+        try c->engine_close_habit(m.name.start, what, x, checked::Type.of_named(m.s))
+        return true
+    } else {
+        return false
+    }
+    let message = "`${c.engine_named_type_info(info)}` has no function `${name}`: ${why}"
+    let args: []ast::ExprRef = c.file.arena.operands.get(m.args)
+    let edit: ?String
+    if read_at && !writer && args.len() == 3 {
+        match c.file.arena.expr(args[0]).kind {
+            ast::ExprKind.BorrowMut => {
+                edit = "${x}.read_exact_at(${c.engine_source(args[1])}, ${c.engine_source(args[0])}, ${c.engine_source(args[2])})"
+            }
+            _ => edit = null
+        }
+    } else if resize && random && args.len() == 2 {
+        edit = "${x}->set_size(${c.engine_source(args[0])}, ${c.engine_source(args[1])})"
+    } else if stat && args.len() == 1 {
+        edit = "${x}.stat(${c.engine_source(args[0])})"
+    } else {
+        edit = null
+    }
+    if edit != null {
+        let change: EngineEdit = c.engine_method_edit(m, edit)
+        try c->engine_report_edit(m.name.start, "unknown-function", own message, own change)
+    } else {
+        c->engine_report(m.name.start, "unknown-function", own message, own fix)
+    }
+    return true
 }
 
 // zig: habits/io.zig:fileMethodHabit
-pub fn (c: mut Engine)->engine_file_method_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/io.zig:fileMethodHabit")
+pub fn (c: mut Engine)->engine_file_method_habit(m: EngineHabitMethod) bool!BodyError {
+    if m.on_type {
+        return false
+    }
+    let at: u32 = m.name.start
+    let name: String = m.name.text(c.src)
+    let info: TypeRow = c.input.types.row(m.s)
+    if !c.engine_source_in_std(info.src) {
+        return false
+    }
+    let reader: bool = info.name == "fs::FileReader"
+    if !reader && info.name != "fs::FileWriter" {
+        return false
+    }
+    let kind: ?EngineFileHabit = engine_file_habit_of(name)
+    if kind == null {
+        return false
+    }
+    let x: String = c.engine_source(m.object)
+    match kind {
+        EngineFileHabit.Close => {
+            let what = "${c.engine_named_type_info(info)}.${name}"
+            try c->engine_close_habit(at, what, x, checked::Type.of_named(m.s))
+        }
+        EngineFileHabit.Read => {
+            if reader {
+                let node: ast::Expr = c.file.arena.expr(m.e)
+                let edit = EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${x}->read_all(1024 * 1024, io)",
+                    io: true,
+                    ..
+                }
+                let message = "`fs::FileReader` has no function `${name}`: it reads the rest of the file with `read_all`"
+                try c->engine_report_edit(at, "unknown-function", own message, own edit)
+            } else {
+                let message = "`fs::FileWriter` has no function `${name}`: an `fs::FileWriter` is a file opened to write, and one to read is an `fs::FileReader`"
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    own message,
+                    "open the file to read: `var from = try fs::FileReader.open(path, io)`, then `let text = try from->read_all(1024 * 1024, io)`",
+                )
+            }
+        }
+        EngineFileHabit.Write => {
+            if reader {
+                let message = "`fs::FileReader` has no function `${name}`: an `fs::FileReader` is a file opened to read, and one to write is an `fs::FileWriter`"
+                c->engine_report(
+                    at,
+                    "unknown-function",
+                    own message,
+                    "open the file to write: `var to = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)`, then `try to->write(bytes, io)`",
+                )
+            } else {
+                return false
+            }
+        }
+        EngineFileHabit.Open, EngineFileHabit.Create => return false
+    }
+    return true
 }
 
 // zig: habits/io.zig:writerIn
