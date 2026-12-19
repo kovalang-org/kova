@@ -5,6 +5,7 @@ import std
 import std::env
 import std::fs
 import std::mem
+import std::path
 import std::stderr
 import std::stdout
 import kova_selfhost::ast
@@ -1368,10 +1369,8 @@ fn diagnosed(items: []diag::Diagnostic, file: String) bool {
     return false
 }
 
-// The bootstrap install supplies the trusted Zig-built image and the exact
-// std source list it used to number files and header slots. Reading its own
-// stamp is not a substitute for computing the build identity once self-host
-// can produce the library. The usual sidecar location is the default.
+// The producer's build includes std. For external sources, prove that binding
+// before computing the expected stamps, never using the image as its own key.
 fn installed_std(io: std::Io) ?checker::Prefix {
     if env::get("KOVA_INTERNAL_NO_STD_PREFIX_IMAGE", io) != null {
         return null
@@ -1384,24 +1383,68 @@ fn installed_std(io: std::Io) ?checker::Prefix {
     if file == null {
         return null
     }
-    let file_bytes: String!std::IoError = package::read_file(file, io)
-    if file_bytes.error != null {
+    let inputs: ?StdInputs!std::IoError = std_inputs(path::dirname(file), dir, io)
+    if inputs.error != null {
         return null
     }
-    let bytes: String = own file_bytes
-    let stamp: ?store::Key = std_assets::recorded_stamp(bytes)
-    if stamp == null {
+    if inputs == null {
+        stderr::print(
+            "warning: installed std does not match `${dir}`; rebuild the install or restore its std sources\n",
+            io,
+        )
         return null
     }
-    let paths: List<String>!std::IoError = std_source_paths(dir, io)
-    if paths.error != null {
+    if (
+        env::get("KOVA_SELFHOST_RUNTIME_ID", io) != null
+        && bootstrap_runtime_digest(io) != inputs.build
+    ) {
         return null
     }
-    let opened: checker::Prefix!checker::RowError = checker::Prefix.read(own bytes, stamp, paths)
+    let machine: target::Target = COMMAND_HOST.target
+    let stamp: store::Key = std_assets::prefix_stamp(inputs.build, machine, machine, null, [])
+    let bytes: String!std::IoError = package::read_file(file, io)
+    if bytes.error != null {
+        return null
+    }
+    let opened: checker::Prefix!checker::RowError = checker::Prefix.read(
+        own bytes,
+        stamp,
+        inputs.paths,
+    )
     if opened.error != null {
         return null
     }
-    return opened
+    var library: checker::Prefix = own opened
+    library.pack_stamps = std_assets::PackStamps.of(inputs.build, machine)
+    return library
+}
+
+struct StdInputs {
+    build: store::Key,
+    paths: List<String>,
+}
+
+// std.inputs is written once with the install: build ID, then the key of
+// the sorted relative names and bytes (including C sources and headers).
+fn std_inputs(assets: String, dir: String, io: std::Io) ?StdInputs!std::IoError {
+    var input = try fs::FileReader.open("${assets}/std.inputs", io)
+    let record: String = try input->read_all(64, io)
+    if record.len() != 64 {
+        return null
+    }
+    var build = [32]u8.filled(0)
+    build[..] = record.bytes()[..<32]
+    let paths: List<String> = try std_source_paths(dir, io)
+    var key = store::KeyBuilder.new(build, "std inputs", "1")
+    for name in paths {
+        let text: String = try package::read_file("${dir}/${name}", io)
+        key->add(name)
+        key->add(text)
+    }
+    if key.finish() != record.bytes()[32..] {
+        return null
+    }
+    return StdInputs{ build: build, paths: own paths }
 }
 
 fn std_source_paths(dir: String, io: std::Io) List<String>!std::IoError {
@@ -1410,7 +1453,11 @@ fn std_source_paths(dir: String, io: std::Io) List<String>!std::IoError {
     for {
         let e: ?fs::WalkEntry = try walk->next(io)
         if e == null {
+            paths->sort()
             return paths
+        }
+        if e.kind == fs::Kind.Dir {
+            continue
         }
         paths->push(e.path.trim_prefix("${dir.trim_suffix("/")}/").clone())
     }

@@ -38,6 +38,37 @@ def run(root, *args, **kwargs):
     subprocess.run(args, cwd=root, check=True, **kwargs)
 
 
+def std_inputs(root):
+    std = root / 'lib/std'
+    return [(os.fsencode(p.relative_to(std)), p.read_bytes())
+            for p in sorted(std.rglob('*'), key=os.fsencode) if p.is_file()]
+
+
+def bind_std(assets, inputs):
+    """Bind the producer's build ID to the external sources once, at install time."""
+    builds = set()
+    for index in assets.glob('*/runtime-*.idx'):
+        with index.open('rb') as stream:
+            stream.seek(8)
+            builds.add(stream.read(32))
+    require(len(builds) == 1, 'missing or inconsistent runtime build identities')
+    build = builds.pop()
+    require(len(build) == 32, 'short runtime index')
+    # store::KeyBuilder followed by sorted, root-relative name/content pairs.
+    digest = hashlib.sha256()
+
+    def add(data):
+        digest.update(len(data).to_bytes(8, 'little'))
+        digest.update(data)
+
+    for field in (b'kova store/v2', build, b'std inputs', b'1'):
+        add(field)
+    for name, data in inputs:
+        add(name)
+        add(data)
+    (assets / 'std.inputs').write_bytes(build + digest.digest())
+
+
 def zig_environment(env):
     # Do not pass native link settings to Zig or include them in its shared install key.
     return {k: v for k, v in env.items() if k not in ('KOVA_TOOL_LINKER_DIR', 'KOVA_HOSTED_REFERENCE_BOOTSTRAP')}
@@ -50,10 +81,9 @@ def assets(binary):
 def runtime(root, prefix):
     bin_dir = prefix / 'bin'
     assets = bin_dir / 'kova-runtime'
-    with (assets / 'x86_64-linux-musl/runtime-dev.idx').open('rb') as f:
-        f.seek(8)
-        identity = f.read(32)
-    require(len(identity) == 32, 'short runtime index')
+    record = (assets / 'std.inputs').read_bytes()
+    require(len(record) == 64, 'invalid std input record')
+    identity = record[:32]
     return dict(KOVA_SELFHOST_RUNTIME_BIN=str(bin_dir), KOVA_SELFHOST_RUNTIME_ID=identity.hex(),
                 KOVA_SELFHOST_STD_PREFIX=str(assets / 'std-prefix.image'), KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
 
@@ -122,8 +152,11 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None):
         print(builder, flush=True)
 
     # The current tree still supplies the runtime, std, runner and reference fixtures.
+    snapshot = std_inputs(root)
     run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'), 'zig', 'build', 'install',
         'cases-runner', '-Doptimize=ReleaseFast', '--summary', 'line', env=zig_environment(environment))
+    require(snapshot == std_inputs(root), 'std changed during install')
+    bind_std(prefix / 'bin/kova-runtime', snapshot)
     zig = prefix / 'bin/kova'
     print('reference', digest(zig), flush=True)
     inputs = runtime(root, prefix)
@@ -152,6 +185,9 @@ def bootstrap(root, out, source, *, mode, compare=False, queue_log=None):
         if mode == 'reference':
             binary = last
     binary.with_name('kova-runtime').symlink_to(zig.with_name('kova-runtime'))
+    if compare:
+        run(root, *queue('test'), 'bash', 'compiler/tests/std_assets/stale.sh',
+            env=dict(env, KOVA=str(binary), TMPDIR=str(out)))
     identity = f'compiler: {binary} sha256={digest(binary)} source={source}'
     print(identity, flush=True)
     (out / 'compiler.txt').write_text(identity + '\n')

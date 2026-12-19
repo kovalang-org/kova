@@ -893,12 +893,13 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             prepare=partial(mirror, ROOT / 'compiler', package), env=tool_env, after=(compiler,),
             validate=lambda _: rewritten(ROOT / 'compiler', package))
         if auto_candidate:
+            assets = Path(dev).with_name('kova-runtime') if dev else prefix / 'bin/kova-runtime'
             add('command-ratchet', f'{command_count} equal checks and check crash coverage',
                 [*ratchet_argv, binary, dev or str(output / 'kova'), '--runner', str(prefix / 'bin/cases'),
                  '--candidate-commands=check', '--ratchet', '--no-crash', '--scratch', str(scratch)],
                 after=('compiler-build',), env={
                     'KOVA_SELFHOST_STD_SOURCE': str(ROOT / 'lib/std'),
-                    'KOVA_SELFHOST_STD_PREFIX': str(prefix / 'bin/kova-runtime/std-prefix.image'),
+                    'KOVA_SELFHOST_STD_PREFIX': str(assets / 'std-prefix.image'),
                 })
         if 'compiler-tests' in extra and only in (None, 'selfhost'):
             flags = ['--no-cache'] if cold else []

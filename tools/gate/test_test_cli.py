@@ -271,6 +271,9 @@ class Fast(unittest.TestCase):
                 self.assertIn('--no-crash', ratchet.argv)
                 self.assertEqual(ratchet.env['KOVA_SELFHOST_STD_PREFIX'],
                                  str(t.RELEASE_PREFIX / 'bin/kova-runtime/std-prefix.image'))
+            planned, _ = steps(diff, command_count=1, development=True)
+            self.assertEqual(planned['command-ratchet'].env['KOVA_SELFHOST_STD_PREFIX'],
+                             '<scratch>/bootstrap/dev/bin/kova-runtime/std-prefix.image')
         with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE='/other/kova'):
             planned, _ = steps(diff, only='command-ratchet', command_count=1)
             self.assertEqual(set(planned), {'build', 'command-ratchet'})
@@ -1447,6 +1450,7 @@ class FastCheckout(unittest.TestCase):
         self.write(out / 'compiler.txt', source)
         self.write(out / 'builder.txt', 'builder: seed')
         self.index = self.write(out / 'reference/bin/kova-runtime/x86_64-linux-musl/runtime-dev.idx', 'a' * 40)
+        t.verify_switch.bind_std(out / 'reference/bin/kova-runtime', t.verify_switch.std_inputs(root))
         self.dev.with_name('kova-runtime').symlink_to(out / 'reference/bin/kova-runtime')
         self.runtime = t.verify_switch.runtime(root, out / 'reference')
         return self.dev, self.runtime
@@ -1856,7 +1860,9 @@ class GateSummary(unittest.TestCase):
             if cwd == root:
                 step = 'setup'
                 prefix = args[args.index('--into') + 1]
-                (prefix / 'bin').mkdir(parents=True)
+                target = prefix / 'bin/kova-runtime/x86_64-linux-musl'
+                target.mkdir(parents=True)
+                (target / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + bytes(32))
                 (prefix / 'bin/kova').touch()
             elif 'build' in args:
                 product = Path(args[-2].removeprefix('--out-dir='))
@@ -1876,7 +1882,7 @@ class GateSummary(unittest.TestCase):
                                   ('seed', -signal.SIGTERM, False), ('self', 130, False)]:
             with (self.subTest(broken=broken, code=code), TemporaryDirectory() as tmp,
                   patch('batch.ROOT', root := Path(tmp)), patch('batch.verify_switch.run', run),
-                  patch('batch.verify_switch.runtime', return_value={}), patch.dict('os.environ', KOVA_SELFHOST_CHECKER=''),
+                  patch.dict('os.environ', KOVA_SELFHOST_CHECKER=''),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
                 (root / 'compiler').mkdir()
                 if broken != 'reader':

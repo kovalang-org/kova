@@ -35,6 +35,7 @@ class Seed(unittest.TestCase):
         for name in seed.runtime_files():
             write('reference' / seed.ASSETS / name)
         write('reference' / seed.ASSETS / 'commit', source.encode())
+        write('reference' / seed.ASSETS / 'std.inputs', bytes(64))
         write('reference' / seed.MUSL / 'runtime-dev.idx', b'KOVARIX\x03' + bytes(32))
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode='w') as tar:
@@ -64,6 +65,7 @@ class Seed(unittest.TestCase):
         self.assertEqual(env['KOVA_SELFHOST_RUNTIME_BIN'], str(self.root / 'bin'))
         self.assertEqual(env['KOVA_SELFHOST_STD_PREFIX'], str(self.root / seed.ASSETS / 'std-prefix.image'))
         self.assertEqual(env['KOVA_SELFHOST_STD_SOURCE'], str(self.root / 'lib/std'))
+        self.assertEqual((self.root / seed.ASSETS / 'std.inputs').read_bytes(), bytes(64))
         self.assertEqual(env['CPATH'], f'{self.root}/kit/include:{self.root}/kit/kstash')
         self.assertEqual(env['LIBRARY_PATH'], f'{self.root}/kit/lib:{self.root}/kit/kstash')
         self.assertEqual(env['CC'], f'cc -L{self.work}/kit/lib -L{self.work}/kit/kstash')

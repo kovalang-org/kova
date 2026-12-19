@@ -134,6 +134,10 @@ def capture(proof, root):
     pair = reader(source)
     copy(pair / 'kova_cread.h', 'kit/include/kova_cread.h')
     copy(pair / 'libkova_cread.a', 'kit/lib/libkova_cread.a')
+    # Older verified installs predate the external std source binding.
+    binding = ASSETS / 'std.inputs'
+    if (reference / binding).is_file():
+        copy(reference / binding, binding)
     for name in sorted(runtime_files(), key=lambda name: name.endswith('.idx')):
         copy(reference / ASSETS / name, ASSETS / name)
     for path in root.rglob('*'):
