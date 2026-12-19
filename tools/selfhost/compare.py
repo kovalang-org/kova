@@ -137,7 +137,7 @@ ASAN_ADDRESSES = re.compile(rb'(?m)^(?P<shadow>  |=>)0x[0-9a-f]+(?=: )'
                             rb'|(?<= region \[)0x[0-9a-f]+,0x[0-9a-f]+(?=\))'
                             rb'|^(?P<frame>    #\d+ )0x[0-9a-f]+(?= +\()')
 ASAN_PRODUCT = re.compile(rb'(?m)^(    #\d+ .*?\(|SUMMARY: AddressSanitizer: ' + ASAN_FAULT + rb' \()'
-                          rb'([^\n]*?/)kova-[0-9a-f]{16}(?=/products/)')
+                          rb'([^\n]*?/)kova-(?:[0-9a-f]{16}/products|run-[0-9a-f]{16})(?=/)')
 
 
 def asan_report(data, faults):
@@ -155,7 +155,7 @@ def asan_report(data, faults):
             header = re.sub(rb'0x[0-9a-f]+', b'<addr>', header)
             report = ASAN_ADDRESSES.sub(lambda m: (m['frame'] or m['shadow'] or b'') + b'<addr>',
                                         data[match.end():stop + 1])
-            report = ASAN_PRODUCT.sub(rb'\1\2kova-<temp>', report)
+            report = ASAN_PRODUCT.sub(rb'\1\2kova-<temp>/products', report)
             return data[:match.start()] + header + report + b'==<pid>==ABORTING\n' + data[stop + len(end):]
     return data
 

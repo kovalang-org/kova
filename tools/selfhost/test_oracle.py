@@ -99,6 +99,9 @@ class Compare(unittest.TestCase):
         self.assertEqual(asan_report(raw, (b'heap-use-after-free',)), raw)
         self.assertEqual(normalise(raw.replace(b'123', b'456').replace(b'0xff', b'0xaa')
                                    .replace(b'e' * 16, b'f' * 16)), expected)
+        run = raw.replace(b'kova-' + b'e' * 16 + b'/products', b'kova-run-' + b'f' * 16)
+        self.assertEqual(normalise(run), expected)
+        self.assertNotEqual(normalise(run.replace(b'main+', b'other+')), expected)
         for a, b in ((b'overflow', b'use-after-free'), (b'size 1', b'size 2'), (b'+0x1', b'+0x2'),
                      (b'products/main', b'products/other'), (b'BuildId: aa', b'BuildId: bb'),
                      (b'=>0xff:', b'  0xff:'), (b'after', b'changed')):

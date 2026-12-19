@@ -237,6 +237,7 @@ const FRAME_BYTES: usize = 40
 const KEEP_BYTES: usize = 16384
 
 struct SealBinding {
+    place: checked::PlaceId,
     mode: checked::Mode,
     read_mode: checked::Mode,
     drops: bool,
@@ -294,6 +295,8 @@ pub struct SealWork {
     argument_modes: List<checked::Mode> = List<checked::Mode>.new(),
     // How each binding holds its value, kept between bodies.
     bindings: List<SealBinding> = List<SealBinding>.new(),
+    // A branch-initialized name can read a borrowed place or its own storage.
+    selections: Set<u32> = Set<u32>.new(),
     // C item carriers whose address is writable; the wire stores this in facts.
     read_views: Set<u32> = Set<u32>.new(),
     writable_items: Set<u32> = Set<u32>.new(),
@@ -309,6 +312,7 @@ pub fn (w: SealWork).peak() usize {
 
 fn (w: mut SealWork)->reset() {
     w.frames->reset(FRAME_BYTES, KEEP_BYTES)
+    w.selections = Set<u32>.new()
     w.read_views = Set<u32>.new()
     w.writable_items = Set<u32>.new()
     if w.calls.len() > KEEP_BYTES / 32 {
@@ -726,15 +730,26 @@ fn (w: mut SealWork)->body(
         } else {
             mode = modes[usize(i)]
         }
-        let value = checked::ValueType{ source: local.type, mode: mode }
+        let binding = checked::PlaceId{ index: i }
+        var place: checked::PlaceId = binding
+        var value = checked::ValueType{ source: local.type, mode: mode }
+        if w.selections.contains(i) {
+            value.mode = checked::Mode.ReadView
+            place = engine_builder_add_place(
+                mut out,
+                s.mark,
+                locals.count,
+                checked::Place.Selection{ binding: checked::BindingId{ index: i } },
+            )
+        }
         let id: checked::OccId = s->open(mut out, checked::Role.Binding, value)
         let plain: bool = types.is_plain(local.type)
         let drops: bool = (
             ((i >= formals || local.own_) && mode == checked::Mode.Value && !plain)
             || mode == checked::Mode.ItemRun
         )
-        var read_mode: checked::Mode = mode
-        match mode {
+        var read_mode: checked::Mode = value.mode
+        match value.mode {
             checked::Mode.Value,
             checked::Mode.ItemRun,
             checked::Mode.WritePlace,
@@ -747,12 +762,13 @@ fn (w: mut SealWork)->body(
             }
             _ => {}
         }
-        s.bindings->push(SealBinding{ mode: mode, read_mode: read_mode, drops: drops })
+        s.bindings->push(
+            SealBinding{ place: place, mode: value.mode, read_mode: read_mode, drops: drops },
+        )
         if drops {
             out->fact_rows()->add_owner(checked::BindingOwner{ binding: i, mode: mode })
         }
-        let binding = checked::PlaceId{ index: i }
-        out->fact_rows()->set_place(s.mark, id, binding)
+        out->fact_rows()->set_place(s.mark, id, place)
         if local.parts.count != 0 {
             out->track_binding_parts(s.mark, binding, local.parts)
         }
@@ -1816,7 +1832,8 @@ fn (w: mut SealWork)->destination(
                 checked::Role.Destination,
                 checked::ValueType{ source: copy.type, mode: checked::Mode.WritePlace },
             )
-            w->place_path(mut out, mut s, id, checked::PlaceId{ index: copy.local }, copy.path)
+            let root: checked::PlaceId = s.bindings[usize(copy.local)].place
+            w->place_path(mut out, mut s, id, root, copy.path)
         }
         checked::Stmt.Assign => {
             let a: checked::Assign = row.assign
@@ -1849,10 +1866,43 @@ fn (w: mut SealWork)->destination(
                     consumes_owner: consumed,
                 },
             )
-            w->place_path(mut out, mut s, id, checked::PlaceId{ index: a.local }, a.path)
+            if a.path.count == 0 && a.bind == null && w.selections.contains(a.local) {
+                // This defines the selection, not a write through its previous place.
+                s->close(mut out, id)
+            } else {
+                let root: checked::PlaceId = s.bindings[usize(a.local)].place
+                w->place_path(mut out, mut s, id, root, a.path)
+            }
         }
         _ => panic("a destination of another statement")
     }
+}
+
+fn (w: SealWork).bind_value(
+    out: mut checked::Bodies,
+    types: TypeStore,
+    site: checked::OccId,
+    input: checked::OccId,
+    local: u32,
+    value: checked::ExprId,
+    role: checked::BoundaryRole,
+) {
+    var edge = checked::Boundary{
+        site: site,
+        role: role,
+        input: input,
+        destination: checked::Destination.Binding{ binding: checked::BindingId{ index: local } },
+        ..
+    }
+    if w.selections.contains(local) {
+        edge.adjustment = w.handed(out, types, value)
+        if edge.adjustment == checked::Adjustment.Take {
+            edge.select = checked::Select.Home
+        } else {
+            edge.select = checked::Select.Operand
+        }
+    }
+    out->fact_rows()->add_boundary(edge)
 }
 
 fn (w: SealWork).store_end(
@@ -1865,25 +1915,24 @@ fn (w: SealWork).store_end(
 ) {
     let site: checked::OccId = s.current
     let local: u32 = a.local
-    let base: checked::ProjectionBase = out.fact_rows().operand_base(s.mark, id)
-    let place: checked::PlaceId
-    match base {
-        checked::ProjectionBase.Place => place = base.place
-        _ => panic("an assignment with no destination place")
+    let whole: bool = a.path.count == 0 && a.bind == null
+    if whole && w.selections.contains(local) {
+        w.bind_value(mut out, types, site, from, local, a.value, checked::BoundaryRole.Store)
+    } else {
+        out->fact_rows()->add_boundary(
+            checked::Boundary{
+                site: site,
+                role: checked::BoundaryRole.Store,
+                input: from,
+                destination: checked::Destination.Place{ site: id },
+                adjustment: w.handed(out, types, a.value),
+                ..
+            },
+        )
     }
-    out->fact_rows()->add_boundary(
-        checked::Boundary{
-            site: site,
-            role: checked::BoundaryRole.Store,
-            input: from,
-            destination: checked::Destination.Place{ site: id },
-            adjustment: w.handed(out, types, a.value),
-            ..
-        },
-    )
     // The local's old value is dropped, where it still holds one,
     // before the new one is installed.
-    if a.path.count == 0 && a.bind == null && s.bindings[usize(local)].drops {
+    if whole && s.bindings[usize(local)].drops {
         let target = checked::Target.Binding{ binding: checked::BindingId{ index: local } }
         let drop = checked::Action{
             target: target,
@@ -1899,12 +1948,14 @@ fn (w: SealWork).store_end(
         )
         return
     }
-    if (
-        a.path.count == 0
-        && a.bind == null
-        && s.bindings[usize(local)].mode != checked::Mode.WritePlace
-    ) {
+    if whole && s.bindings[usize(local)].mode != checked::Mode.WritePlace {
         return
+    }
+    let base: checked::ProjectionBase = out.fact_rows().operand_base(s.mark, id)
+    let place: checked::PlaceId
+    match base {
+        checked::ProjectionBase.Place => place = base.place
+        _ => panic("an assignment with no destination place")
     }
     s.replace_part(mut out, site, place, a, types)
 }
@@ -1922,31 +1973,31 @@ fn (w: SealWork).end_statement(
     match row {
         checked::Stmt.Local => {
             let binding: u32 = row.local
-            if row.value != null {
-                out->fact_rows()->add_boundary(
-                    checked::Boundary{
-                        site: id,
-                        role: checked::BoundaryRole.Binding,
-                        input: input,
-                        destination: checked::Destination.Binding{
-                            binding: checked::BindingId{ index: binding },
-                        },
-                        ..
-                    },
+            let value: ?checked::ExprId = row.value
+            if value != null {
+                w.bind_value(
+                    mut out,
+                    types,
+                    id,
+                    input,
+                    binding,
+                    value,
+                    checked::BoundaryRole.Binding,
                 )
             }
             s.point(mut out, id, checked::PointRole.ExpressionEnd, 0, [], before)
             s.tail = before
-            s->begin_storage(
-                mut out,
-                id,
-                checked::PointRole.Install,
-                binding,
-                checked::Extent.Scope,
-            )
+            if s.bindings[usize(binding)].drops || !w.selections.contains(binding) {
+                s->begin_storage(
+                    mut out,
+                    id,
+                    checked::PointRole.Install,
+                    binding,
+                    checked::Extent.Scope,
+                )
+            }
             if s.bindings[usize(binding)].drops {
                 // Only a value-owning initializer sets the flag.
-                let value: ?checked::ExprId = row.value
                 s.install(
                     mut out,
                     checked::Point{ site: id, role: checked::PointRole.Install, ordinal: 0 },
@@ -2866,12 +2917,12 @@ fn (w: mut SealWork)->expression(
     let first: checked::OccId = out.fact_rows().next(s.mark)
     match node.kind {
         checked::ExprKind.Local => {
-            out->fact_rows()->set_place(s.mark, id, checked::PlaceId{ index: node.kind.local })
+            out->fact_rows()->set_place(s.mark, id, s.bindings[usize(node.kind.local)].place)
             s->close(mut out, id)
         }
         checked::ExprKind.Ref => {
             let local: u32 = node.kind.local
-            let root = checked::PlaceId{ index: local }
+            let root: checked::PlaceId = s.bindings[usize(local)].place
             if node.kind.path.count != 0 || node.kind.copied || !s.bindings[usize(local)].drops {
                 w->place_path(mut out, mut s, id, root, node.kind.path)
             } else {
