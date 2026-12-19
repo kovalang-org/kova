@@ -18,15 +18,25 @@ class CheckInventory(unittest.TestCase):
         reason = 'a name with a\nnewline'
         payload = record('gap', site, reason) + record('unreached', site, 'rest of body')
         fields = {'exit': b'3', 'stderr': payload + record('end', '', '3')}
-        rows, ended = refusal_records(fields)
+        rows, ended, reached = refusal_records(fields)
         self.assertTrue(ended)
+        self.assertIsNone(reached)
         self.assertEqual(rows, [('gap', site, reason), ('unreached', site, 'rest of body')])
-        partial, ended = refusal_records(fields | {'stderr': payload})
+        partial, ended, _ = refusal_records(fields | {'stderr': payload})
         self.assertFalse(ended)
         self.assertEqual(partial[:2], rows)
         self.assertEqual(partial[-1], ('unreached', 'check action', 'inventory did not finish'))
         with self.assertRaisesRegex(ValueError, 'invalid inventory record'):
             refusal_records(fields | {'exit': b'1'})
+
+    def test_body_entries_are_not_refusal_records(self):
+        end = record('end', '', '0')
+        for count in ('0', '24'):
+            self.assertEqual(refusal_records({'exit': b'0', 'stderr': record('bodies', '', count) + end}),
+                             ([], True, int(count)))
+        bodies = record('bodies', '', '24')
+        with self.assertRaisesRegex(ValueError, 'invalid inventory record'):
+            refusal_records({'exit': b'0', 'stderr': bodies + bodies + end})
 
     def test_observed_single_is_not_sole_when_another_pass_was_unreached(self):
         cases = {'both': {'generic function admission', 'C header checking'},

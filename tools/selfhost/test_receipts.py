@@ -20,6 +20,34 @@ class ReceiptWorkers(unittest.TestCase):
                 self.assertEqual(memory_jobs(info), jobs)
 
 
+class ReceiptBuildOnly(unittest.TestCase):
+    def test_build_only_caps_workers_without_raising_a_lower_memory_limit(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        argv = ['receipts.py', 'kova', str(root), str(root / 'out'), str(root / 'scratch'), '--build-only']
+        for options, budget, expected in [([], JOBS, 2), (['--fit-memory'], JOBS, 2), (['--fit-memory'], 1, 1)]:
+            with (self.subTest(options=options, budget=budget), patch.object(sys, 'argv', argv + options),
+                  patch.object(receipts, 'memory_jobs', return_value=budget),
+                  patch.object(receipts, 'ThreadPoolExecutor') as pool):
+                receipts.main()
+                pool.assert_called_once_with(expected)
+
+    def test_build_only_uses_all_applicable_drivers_without_fixtures(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        spec = 'generate = ["must-not-run"]\nrecord = "missing.toml"\nargv = ["receipt"]\n'
+        for name, extra in [('std_prefix', ''), ('body_slice', ''), ('other_host', 'host = "linux-arm64"\n')]:
+            declaration = root / 'tests' / name / 'receipt.toml'
+            declaration.parent.mkdir(parents=True)
+            declaration.write_text(spec + extra)
+        argv = ['receipts.py', 'kova', str(root), str(root / 'out'), str(root / 'scratch'), '--build-only']
+        with (patch.object(sys, 'argv', argv), patch.object(receipts, 'host_target', return_value='linux-x86_64'),
+              patch.object(receipts, 'run') as run, redirect_stdout(StringIO())):
+            receipts.main()
+        self.assertCountEqual([call.args for call in run.call_args_list], [
+            ([Path('kova').resolve(), 'build', f'--out-dir={root / "out" / name}', root / 'tests' / name],
+             f'building {name}') for name in ('std_prefix', 'body_slice')])
+        self.assertFalse((root / 'scratch').exists())
+
+
 class ReceiptHosts(unittest.TestCase):
     def test_explicit_selection_builds_only_on_the_declared_host(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

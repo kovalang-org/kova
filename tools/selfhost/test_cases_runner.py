@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cases_runner import (Action, actions, case_rows, check_health, classify, compare_cases, main, ratchet_failures, sweep,
-                          write_reports)
+from cases_runner import (Action, actions, case_rows, check_health, classify, compare_cases, inventory_reader, main,
+                          ratchet_failures, sweep, write_reports)
 import reference_cache
 from routing import command_ratchet
 
@@ -291,8 +291,11 @@ class CasesRunner(unittest.TestCase):
         self.assertIn('malformed', check_health(fields | {'exit': b'3'}))
         self.assertIn('malformed', check_health(fields | {'stderr': b'unported: bad at site\n'}))
         self.assertFalse(check_health({'exit': b'3', 'stdout': b'', 'stderr': b'unported: valid at site\n'}))
-        self.assertIn('did not finish', check_health(fields, lambda _: ([], False)))
-        self.assertFalse(check_health(fields, lambda _: ([], True)))
+        inventory = inventory_reader()
+        bodies = b'kova-inventory\tbodies\t\tMA==\n'
+        self.assertIn('did not finish', check_health(fields | {'stderr': bodies}, inventory))
+        end = b'kova-inventory\tend\t\tMQ==\n'
+        self.assertEqual(check_health(fields | {'stderr': bodies + end}, inventory), '')
 
     def test_case_list_selects_exact_paths(self):
         with tempfile.TemporaryDirectory() as tmp:

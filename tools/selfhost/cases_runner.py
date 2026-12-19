@@ -329,7 +329,7 @@ def check_health(fields, inventory=None):
         return f'unexpected check exit {status.decode()}'
     if inventory:
         try:
-            _, ended = inventory(fields)
+            ended = inventory(fields).ended
         except ValueError as error:
             return str(error)
         if not ended:

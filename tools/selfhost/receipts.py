@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the self-hosted compiler's slice receipts on small programs, recorded by the compiler they are compared with.
 
-  receipts.py KOVA PACKAGE OUT SCRATCH [--driver NAME ...]
+  receipts.py KOVA PACKAGE OUT SCRATCH [--driver NAME ...] [--build-only]
 
 KOVA is an installed compiler (`bin/kova`, its C reader archive in `lib/` and header in `include/`) built from this
 tree's Zig sources; PACKAGE is a copy of compiler/; drivers build into OUT and recordings go under SCRATCH. CC and
@@ -13,7 +13,7 @@ Every selected driver under PACKAGE/tests with a `receipt.toml` is built (all dr
 (`seam_fixtures.py`, about a tenth of a second each with an optimised compiler), and its receipt runs over them; a
 driver exits non-zero when a comparison differs or a row is unmatched. Recording with the compiler that runs here
 keeps the receipts in step with the Zig sources: a stored recording would go stale with each change to them or to
-std. The receipts run one after another, drivers in name order.
+std. The receipts run one after another, drivers in name order. --build-only skips fixture preparation and execution.
 
 A driver's `receipt.toml` holds, in its strings, `{root}` (the repository), `{dir}` (the driver's directory in
 PACKAGE), `{in}` (a directory of its own for generated programs), `{bin}` (KOVA's directory), `{python}` (this
@@ -136,6 +136,7 @@ def main():
     parser.add_argument('scratch', type=Path)
     parser.add_argument('--driver', action='append', help='select this receipt driver (repeatable)')
     parser.add_argument('--fit-memory', action='store_true', help='reduce concurrency when memory is scarce')
+    parser.add_argument('--build-only', action='store_true', help='build drivers without recording or comparing fixtures')
     args = parser.parse_args()
     kova, scratch = args.kova.resolve(), args.scratch.resolve()
     names = {'root': ROOT, 'bin': kova.parent, 'python': sys.executable, 'in': scratch / 'in',
@@ -155,8 +156,6 @@ def main():
             print(f'{name}: not applicable on {host or "this host"} (requires {required})')
             continue
         drivers.append(driver)
-    recorded = scratch / 'recorded'
-    recorded.mkdir(parents=True)
 
     def generate(driver):
         if 'generate' in driver.spec:
@@ -169,20 +168,29 @@ def main():
         source, flags = key
         run([sys.executable, '-B', SEAM_FIXTURES, *flags, kova, source, into], f'recording {source} {" ".join(flags)}')
 
-    with ThreadPoolExecutor(memory_jobs() if args.fit_memory else JOBS) as pool:
-        for future in [pool.submit(generate, d) for d in drivers]:
-            future.result()
-        # Each distinct program and flags once, linked into the fixtures of every driver that declares it.
+    jobs = memory_jobs() if args.fit_memory else JOBS
+    if args.build_only:
+        # Concurrent checks can all see the same free RAM before any driver starts.
+        jobs = min(jobs, 2)
+    with ThreadPoolExecutor(jobs) as pool:
         shared = {}
-        for driver in drivers:
-            driver.names['fixtures'].mkdir(parents=True)
-            for name, source, flags in driver.recordings():
-                key = (source.resolve(), flags)
-                shared.setdefault(key, recorded / str(len(shared)))
-                (driver.names['fixtures'] / name).symlink_to(shared[key])
+        if not args.build_only:
+            recorded = scratch / 'recorded'
+            recorded.mkdir(parents=True)
+            for future in [pool.submit(generate, d) for d in drivers]:
+                future.result()
+            # Each distinct program and flags once, linked into the fixtures of every driver that declares it.
+            for driver in drivers:
+                driver.names['fixtures'].mkdir(parents=True)
+                for name, source, flags in driver.recordings():
+                    key = (source.resolve(), flags)
+                    shared.setdefault(key, recorded / str(len(shared)))
+                    (driver.names['fixtures'] / name).symlink_to(shared[key])
         for future in [pool.submit(build, d) for d in drivers] + [pool.submit(record, *r) for r in shared.items()]:
             future.result()
 
+    if args.build_only:
+        return
     for driver in drivers:
         stack = driver.spec.get('stack_kib')
         print(run([args.out / driver.name / driver.name, *driver.argv()], f'{driver.name} receipt',

@@ -84,7 +84,7 @@ Pass `--cases-dir DIR` with a new or empty directory to write one `<slug>.txt` p
 
 This pass counts distinct reasons per case, not the number of actions stopped at the first refusal. It continues at declaration and body boundaries where possible. Unreached records count discarded body tails and other work the partial check could not do. The sole-blocker column excludes cases with unreached work; even without a refusal, the inventory does not establish parity. The scoreboard remains the parity check.
 
-To inspect individual records, set `KOVA_SELFHOST_INVENTORY` to a file when running a single thin `check`. It appends tab-separated `kova-inventory` rows: `gap`, `unreached`, or `end`, then the location and reason (or exit status), both encoded in base64. Leave the variable unset for ordinary checks.
+To inspect individual records, set `KOVA_SELFHOST_INVENTORY` to a file when running a single thin `check`. It appends tab-separated `kova-inventory` rows: `gap` and `unreached` give the location and reason. The final `bodies` and `end` rows have empty locations and give the number of bodies attempted and exit status, respectively. Both fields after the row kind are base64-encoded. Leave the variable unset for ordinary checks.
 
 ## Compare program launches
 

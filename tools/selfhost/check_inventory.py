@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 
 from cases_runner import BOOTSTRAP_STD, actions, case_paths
 import oracle
@@ -26,10 +27,17 @@ import oracle
 MARKER = b'kova-inventory\t'
 
 
+class Inventory(NamedTuple):
+    records: list[tuple[str, str, str]]
+    ended: bool
+    reached: int | None
+
+
 def refusal_records(fields):
-    """Return framed records and whether the invoked command completed the inventory."""
+    """Return refusal records, completion, and body entries (None on older compilers)."""
     records = []
     ended = False
+    reached = None
     for line in fields['stderr'].splitlines():
         if not line.startswith(MARKER):
             continue
@@ -39,7 +47,9 @@ def refusal_records(fields):
             raise ValueError('record after inventory end')
         if kind == b'end' and not site and text.encode() == fields['exit']:
             ended = True
-        elif kind in (b'gap', b'unreached') and site and text:
+        elif kind == b'bodies' and not site and reached is None and re.fullmatch(r'[0-9]+', text):
+            reached = int(text)
+        elif kind in (b'gap', b'unreached') and site and text and reached is None:
             records.append((kind.decode(), site, text))
         else:
             raise ValueError(f'invalid inventory record: {line!r}')
@@ -47,7 +57,7 @@ def refusal_records(fields):
         records.append(('unreached', 'check action', 'inventory did not finish'))
     elif fields['exit'] == b'3' and not any(kind == 'gap' for kind, _, _ in records):
         raise ValueError('status 3 without an inventory gap')
-    return records, ended
+    return Inventory(records, ended, reached)
 
 
 def suggested_lane(reason):
@@ -120,7 +130,7 @@ def sweep(args, paths, base):
             reasons = cases.setdefault(label, set())
             checks += 1
             try:
-                records, ended = refusal_records(action.fields)
+                records, ended, _ = refusal_records(action.fields)
             except ValueError as error:
                 raise ValueError(f'{label} {fixture} #{occurrence}: {error}') from error
             finished += ended
@@ -209,8 +219,8 @@ def inventory_target(args):
                                 env={**os.environ, 'KOVA_SELFHOST_INVENTORY': str(trace)})
         if result.returncode not in (0, 1, 3):
             raise ValueError(f'{args.target}: check exited {result.returncode}')
-        records, ended = refusal_records({'stderr': trace.read_bytes(),
-                                          'exit': str(result.returncode).encode()})
+        records, ended, reached = refusal_records({'stderr': trace.read_bytes(),
+                                                   'exit': str(result.returncode).encode()})
     if not ended:
         raise ValueError(f'{args.target}: incomplete check inventory')
     gaps = Counter()
@@ -234,6 +244,8 @@ def inventory_target(args):
     lines = [f'# Check inventory: `{args.target}`', '',
              f'{sum(bodies.values())} refused bodies ({len(bodies)} reasons), '
              f'{sum(gaps.values())} gaps ({len(gaps)} reasons), {sum(unreached.values())} unreached.']
+    if reached is not None:
+        lines.append(f'{reached} bodies reached.')
     for title, counts in [('Refused bodies', bodies), ('All gaps', gaps), ('Unreached', unreached)]:
         lines.extend(['', f'## {title}', ''])
         lines.extend(f'- {n}: {reason}' for reason, n in counts.most_common())
