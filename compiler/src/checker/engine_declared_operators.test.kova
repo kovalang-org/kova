@@ -110,3 +110,63 @@ test "operator checks report nested foreign calls in source order, not function 
     testing::expect(c.diags.items[0].name == "operator-foreign-call")
     testing::expect(c.diags.items[0].col == 1 && c.diags.items[1].col == 6)
 }
+
+test "operator parameters keep written offsets and qualified constraint paths" {
+    let src = diag::Source.init("body.kova", "Table<T: std::Clone & Bound, U>")
+    let o: ast::Name = ast::Name.span(0, u32(src.text.len()))
+    let names: List<ast::TypeParam> = engine_operand_type_params(src, o, 5)
+    testing::expect(names.len() == 2 && names[0].name.start == 6)
+    testing::expect(names[0].constraints.len() == 2)
+    testing::expect(names[0].constraints[0].start == 9 && names[0].constraints[0].segments == 2)
+    testing::expect(names[0].constraints[1].text == "Bound" && names[0].constraints[1].start == 22)
+    testing::expect(names[1].name.text(src) == "U" && names[1].name.start == 29)
+}
+
+test "operator operands share parameters and inherit both declarations' bounds" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "fn (a: Vec<T>) + (b: Mat<T>) Vec<T> {}")
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    var d = Declared.of(Modules.of([], c.input.units))
+    d.files->push(FileScope{ is_test_file: false, .. })
+    let src = SourceRef.File{ index: 0 }
+    for i, name in ["Vec", "Mat"] {
+        let param: checked::Type = c.input.types->append(
+            TypeRow{ name: "T", src: src, param: true, open: true, std_ifaces: 1 << u8(i), .. },
+        )
+        let slot: u32 = c.input.types.len()
+        c.input.types->append(
+            TypeRow{
+                name: name.clone(),
+                src: src,
+                generic: slot,
+                args: List<checked::Type>.from([param]),
+                open: true,
+                ..
+            },
+        )
+        try c.input.type_names->claim(null, name, slot)
+    }
+    let a = ast::Param{ name: ast::Name.span(4, 5), mode: null, type_name: ast::Name.span(7, 13) }
+    let b = ast::Param{
+        name: ast::Name.span(18, 19),
+        mode: null,
+        type_name: ast::Name.span(21, 27),
+    }
+    let f = ast::Fn{
+        start: 0,
+        operator: ast::Operator.Add,
+        name: ast::Name.span(15, 16),
+        params: List<ast::Param>.from([a, b]),
+        ret: ast::Name.span(29, 35),
+        body: ast::Stmts{ .. },
+        end: 37,
+        ..
+    }
+    var exposure = Exposer{ name: "+", part: "operand", .. }
+    let before: EngineSnapshot = c->snapshot()
+    let scope: List<Scoped> = try c->engine_scope_of(d, 0, f, mut exposure)
+    testing::expect(c.diags.items.len() == 0 && scope.len() == 1 && scope[0].name == "T")
+    testing::expect(c.input.types.row(generic_parameter_index(scope[0].type)).std_ifaces == 3)
+    try c->rollback(before)
+    testing::expect(c.input.types.len() == 4)
+}

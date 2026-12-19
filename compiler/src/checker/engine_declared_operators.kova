@@ -51,13 +51,164 @@ fn (c: mut Engine)->engine_declared_operators_plain(t: checked::Type) bool!BodyE
     )
 }
 
+struct EngineOperandOrigin {
+    declaration: u32,
+    base: String,
+    written: List<ast::TypeParam>,
+}
+
 // zig: declared_operators.zig:scopeOf
 pub fn (c: mut Engine)->engine_scope_of(
-    _: EngineDeclarationsResolverKey,
-    _: diag::Source,
-    _: ast::Fn,
+    d: Declared,
+    file: u32,
+    f: ast::Fn,
+    exposure: mut Exposer,
 ) List<Scoped>!BodyError {
-    return c->unported("zig:declared_operators.zig:scopeOf")
+    var origins = List<EngineOperandOrigin>.new()
+    var params = List<ast::TypeParam>.new()
+    for p in f.params {
+        let o: ast::Name = p.type_name
+        let text: String = o.text(c.src).clone()
+        let base: String = ast::attachment_base(text)
+        if base.len() == text.len() {
+            continue
+        }
+        let i: ?u32 = try c->engine_type_index(base)
+        let local: bool
+        if i != null {
+            let info: TypeRow = try c->engine_stored_type_at(i)
+            let src: SourceRef = info.src
+            local = info.generic == i && try c->engine_same_module(src)
+        } else {
+            local = false
+        }
+        if i == null || !local {
+            if text.contains(": ") {
+                report(
+                    mut c.diags,
+                    c.src,
+                    o.start,
+                    "operator-constraint",
+                    "an operator can add constraints only to a local generic operand's own parameters",
+                    "write `${ast::without_type_constraints(text)}` without constraints, using concrete type arguments for a type declared in another module",
+                )
+            }
+            continue
+        }
+        let args: List<checked::Type> = (try c->engine_stored_type_at(i)).args.clone()
+        let written: List<ast::TypeParam> = engine_operand_type_params(c.src, o, base.len())
+        var mismatch: bool = written.len() != args.len()
+        if !mismatch {
+            for j, w in written {
+                let slot: ?u32 = args[j].named_index()
+                if slot == null {
+                    panic("expected named operand parameter")
+                }
+                if (try c->engine_stored_type_at(slot)).name != w.name.text(c.src) {
+                    mismatch = true
+                    break
+                }
+            }
+        }
+        if mismatch {
+            let names: String = c.engine_args_text_in(args, c.input.source_ref)
+            report(
+                mut c.diags,
+                c.src,
+                o.start,
+                "operator-specialisation",
+                "an operator on its module's generic type is declared for the type's own parameters, not for one instance",
+                "write `${base}<${names}>`, or use a named function for a particular instance",
+            )
+            continue
+        }
+        for w in written {
+            var found = false
+            for j in 0..<params.len() {
+                let param: ast::TypeParam = params[j]
+                if param.name.text(c.src) != w.name.text(c.src) {
+                    continue
+                }
+                var combined: List<ast::Path> = param.constraints.clone()
+                for q in w.constraints {
+                    var seen = false
+                    for old in combined {
+                        if old.text == q.text {
+                            seen = true
+                            break
+                        }
+                    }
+                    if !seen {
+                        combined->push(q.clone())
+                    }
+                }
+                params[j].constraints = own combined
+                found = true
+                break
+            }
+            if !found {
+                params->push(w.clone())
+            }
+        }
+        origins->push(
+            EngineOperandOrigin{ declaration: i, base: base.clone(), written: own written },
+        )
+    }
+    if params.len() == 0 {
+        return List<Scoped>.new()
+    }
+    let scope: List<Scoped>!RowError = d.checked_params(
+        c.input.units,
+        file,
+        params,
+        [],
+        mut c.input.types,
+        mut c.diags,
+    )
+    if scope.error != null {
+        return BodyError.PrefixDamage
+    }
+    let gap: ?CheckGap!RowError = d.constrain(
+        c.input.units,
+        file,
+        params,
+        scope,
+        mut exposure,
+        mut c.input.types,
+        mut c.diags,
+    )
+    if gap.error != null {
+        return BodyError.PrefixDamage
+    }
+    if gap != null {
+        return c->unported(gap.reason)
+    }
+    for k, origin in origins {
+        var seen = false
+        for prev in origins[..<k] {
+            if prev.declaration == origin.declaration {
+                seen = true
+                break
+            }
+        }
+        if seen {
+            continue
+        }
+        let inherited: List<checked::Type> = (
+            try c->engine_stored_type_at(origin.declaration)
+        ).args.clone()
+        var matching = List<Scoped>.new()
+        for w in origin.written {
+            for q in scope {
+                if q.name == w.name.text(c.src) {
+                    matching->push(q.clone())
+                    break
+                }
+            }
+        }
+        try c->engine_inherit_constraints(origin.base, matching, inherited, null)
+    }
+    return scope
 }
 
 // zig: declared_operators.zig:label
@@ -1078,11 +1229,6 @@ fn (c: mut Engine)->engine_check_body_walker_expr(e: ast::ExprRef) bool {
 struct EngineCandidateKey {
     func: u32,
     reversed: bool = false,
-}
-
-// declarations.Resolver
-struct EngineDeclarationsResolverKey {
-    index: u32,
 }
 
 // The declaration index stores only keys and signature slots. Registration
