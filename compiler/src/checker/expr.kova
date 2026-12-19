@@ -1436,6 +1436,20 @@ fn (w: mut BodyWorkspace)->zero_divisor(
     return true
 }
 
+// zig: operators.zig:namesNan
+fn names_nan(out: checked::Bodies, v: checked::ExprId) bool {
+    let row: checked::Expr = out.expr(v)
+    match row.kind {
+        checked::ExprKind.Float => return (row.kind.bits & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
+        checked::ExprKind.TypeConstant => return row.kind.which == checked::TypeConst.Nan
+        checked::ExprKind.Convert => {
+            let t: checked::Type = row.type
+            return t.is_float() && names_nan(out, row.kind.operand)
+        }
+        _ => return false
+    }
+}
+
 enum OperandUse implements std::Equality {
     Constant,
     Binding,
@@ -1445,6 +1459,7 @@ enum OperandUse implements std::Equality {
 // What replacing an operand would drop: a literal nothing, a local's read
 // its use, anything else an evaluation. A conversion of a literal is read
 // through, however deeply nested.
+// zig: operators.zig:operandUse
 fn operand_use(
     out: checked::Bodies,
     src: diag::Source,
@@ -1458,47 +1473,60 @@ fn operand_use(
         checked::ExprKind.Int, checked::ExprKind.Float => literal = true
         _ => {}
     }
-    var x: ast::ExprRef = e
-    for {
-        let kind: ast::ExprKind = arena.expr(x.strip_parens(arena)).kind
-        match kind {
-            ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Char => return OperandUse.Constant
-            ast::ExprKind.Name => {
-                if literal {
-                    return OperandUse.Constant
-                }
-                match row.kind {
-                    checked::ExprKind.Local => return OperandUse.Binding
-                    _ => return OperandUse.Evaluation
-                }
+    let kind: ast::ExprKind = arena.expr(parser::strip_parens(e, arena)).kind
+    match kind {
+        ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Char => return OperandUse.Constant
+        ast::ExprKind.Name => {
+            if literal {
+                return OperandUse.Constant
             }
-            ast::ExprKind.Call => {
-                let args: []ast::ExprRef = arena.operands.get(kind.args)
-                if (
-                    literal
-                    && args.len() == 1
-                    && checked::Type.from_name(kind.callee.text(src)) != null
-                ) {
-                    x = args[0]
-                    continue
-                }
-                return OperandUse.Evaluation
+            match row.kind {
+                checked::ExprKind.Local => return OperandUse.Binding
+                _ => return OperandUse.Evaluation
             }
-            _ => return OperandUse.Evaluation
         }
+        ast::ExprKind.Field => {
+            match arena.expr(kind.object).kind {
+                ast::ExprKind.Name => {
+                    if literal {
+                        return OperandUse.Constant
+                    }
+                    match row.kind {
+                        checked::ExprKind.TypeConstant => return OperandUse.Constant
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return OperandUse.Evaluation
+        }
+        ast::ExprKind.PathCall => {
+            if kind.value && literal {
+                return OperandUse.Binding
+            }
+            return OperandUse.Evaluation
+        }
+        ast::ExprKind.Call => {
+            let args: []ast::ExprRef = arena.operands.get(kind.args)
+            if (
+                literal && args.len() == 1 && checked::Type.from_name(kind.callee.text(src)) != null
+            ) {
+                return operand_use(out, src, arena, args[0], v)
+            }
+            return OperandUse.Evaluation
+        }
+        _ => return OperandUse.Evaluation
     }
 }
 
-// An ordered comparison that an integer type's bound fixes, as `a >= 0` of
-// an unsigned `a`. Returns whether it reported one.
-fn (w: mut BodyWorkspace)->fixed_comparison(
-    out: checked::Bodies,
+// An ordered comparison fixed by an integer bound or a NaN operand.
+// zig: operators.zig:fixedComparison
+fn (c: mut Engine)->fixed_comparison(
     src: diag::Source,
     arena: ast::Arena,
     b: PendingBinary,
     left: checked::ExprId,
     right: checked::ExprId,
-    diags: mut diag::DiagnosticList,
 ) bool!BodyError {
     let op: ast::BinOp = b.op
     if op != ast::BinOp.Lt && op != ast::BinOp.Le && op != ast::BinOp.Gt && op != ast::BinOp.Ge {
@@ -1507,25 +1535,19 @@ fn (w: mut BodyWorkspace)->fixed_comparison(
     let inclusive: bool = op == ast::BinOp.Le || op == ast::BinOp.Ge
     let sides: [2]ast::ExprRef = [b.lhs, b.rhs]
     let values: [2]checked::ExprId = [left, right]
+    var answer = false
+    var endpoint: ?usize = null
+    var reason: ?String = null
     for i in 0..<2 {
-        let row: checked::Expr = out.expr(values[i])
-        let lower: bool
-        match row.kind {
-            checked::ExprKind.Int => {
-                if !row.type.is_int() {
-                    continue
-                }
-                let n: Exact = Exact.of_bits(row.kind.value)
-                if n == Exact.of_bound(row.type.min()) {
-                    lower = true
-                } else if n == Exact.of_bound(row.type.max()) {
-                    lower = false
-                } else {
-                    continue
-                }
-            }
-            _ => continue
+        if names_nan(c.out, values[i]) {
+            reason = "NaN is neither less than, equal to, nor greater than any value"
+            break
         }
+        let bound: ?EngineBoundKey = try c->engine_integer_bound(values[i])
+        if bound == null {
+            continue
+        }
+        let lower: bool = bound == EngineBoundKey.Lower
         // With the bound on the left, `MAX < x` and `MIN > x` are false and
         // `MIN <= x` and `MAX >= x` true; on the right, the other way.
         let lesser: bool
@@ -1537,39 +1559,49 @@ fn (w: mut BodyWorkspace)->fixed_comparison(
         if lower != (lesser == inclusive) {
             continue
         }
-        let which: String
+        answer = inclusive
+        endpoint = i
         if lower {
-            which = "least"
+            reason = "least"
         } else {
-            which = "greatest"
+            reason = "greatest"
         }
-        let result: String = "${inclusive}"
-        let message: String = "`${expr_text(src, arena, b.node)}` is always ${result}, since `${expr_text(src, arena, sides[i])}` is the ${which} value of `${number_name(row.type)}`"
-        let l: OperandUse = operand_use(out, src, arena, b.lhs, left)
-        let r: OperandUse = operand_use(out, src, arena, b.rhs, right)
-        if l == OperandUse.Evaluation || r == OperandUse.Evaluation {
-            diags->add(
-                src,
-                b.at,
-                "fixed-comparison",
-                own message,
-                "change what the test checks, or keep evaluating both operands in order and use `${result}` as the answer",
-            )
-        } else if l == OperandUse.Binding || r == OperandUse.Binding {
-            diags->add(
-                src,
-                b.at,
-                "fixed-comparison",
-                own message,
-                "change what the test checks, or write `${result}` in its place; if a name goes unused, keep any calls or checks that gave it its value",
-            )
-        } else {
-            w.refused = "a comparison of constants a bound fixes, whose edit isn't ported"
-            return BodyError.OutsideSlice
-        }
-        return true
+        break
     }
-    return false
+    if reason == null {
+        return false
+    }
+    c.src = src.clone()
+    c.file.arena = arena.clone()
+    if endpoint != null {
+        let side: String = try c->engine_text(sides[endpoint])
+        let name: String = c.engine_tn(c.out.expr(values[endpoint]).type)
+        reason = "`${side}` is the ${reason} value of `${name}`"
+    }
+    let result: String = "${answer}"
+    let text: String = try c->engine_text(b.node)
+    let message: String = "`${text}` is always ${result}, since ${reason}"
+    let l: OperandUse = operand_use(c.out, src, arena, b.lhs, left)
+    let r: OperandUse = operand_use(c.out, src, arena, b.rhs, right)
+    if l == OperandUse.Evaluation || r == OperandUse.Evaluation {
+        c->engine_report(
+            b.at,
+            "fixed-comparison",
+            own message,
+            "change what the test checks, or keep evaluating both operands in order and use `${result}` as the answer",
+        )
+    } else if l == OperandUse.Binding || r == OperandUse.Binding {
+        c->engine_report(
+            b.at,
+            "fixed-comparison",
+            own message,
+            "change what the test checks, or write `${result}` in its place; if a name goes unused, keep any calls or checks that gave it its value",
+        )
+    } else {
+        let edit = EngineEdit.of(arena.expr(b.node), own result)
+        try c->engine_report_edit(b.at, "fixed-comparison", own message, own edit)
+    }
+    return true
 }
 
 // The source of `e` as written.
