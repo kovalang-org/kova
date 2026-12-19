@@ -1450,12 +1450,14 @@ pub fn (c: mut Engine)->engine_within_of(e: ast::ExprRef) checked::Run<EnginePat
     if viewed != null {
         return viewed
     }
-    return c->single_within(EnginePath{
-        kind: EngineWithinKind.Temp,
-        text: p.text,
-        temp_start: c.file.arena.expr(inner).start,
-        ..
-    })
+    return c->single_within(
+        EnginePath{
+            kind: EngineWithinKind.Temp,
+            text: p.text,
+            temp_start: c.file.arena.expr(inner).start,
+            ..
+        },
+    )
 }
 
 fn (c: mut Engine)->single_within(p: EnginePath) checked::Run<EnginePath> {
@@ -2021,28 +2023,297 @@ pub fn (c: Engine).engine_declared_before_names_expr(x: ast::ExprRef, at: u32, b
 }
 
 // zig: views.zig:reportHeld
-pub fn (c: mut Engine)->engine_report_held(_: u32, _: u32, _: EngineChange, _: bool) !BodyError {
-    return c->unported("zig:views.zig:reportHeld")
+pub fn (c: mut Engine)->engine_report_held(
+    i: u32,
+    at: u32,
+    ch: EngineChange,
+    next_pass: bool,
+) !BodyError {
+    let root: ?u32 = ch.root
+    if root != null {
+        let r: EngineLocal = c.rows.locals.rows[usize(root)]
+        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+        if try c->engine_reported_at_naming(i, r) || try c->engine_reported_at_naming(root, l) {
+            return
+        }
+    }
+    let errors: usize = c.diags.items.len()
+    try c->engine_report_held_once(i, at, ch, next_pass)
+    if c.diags.items.len() > errors {
+        let key: u64 = try c->engine_move_key(i, ch.at)
+        c.rows.reported_views->push(key)
+    }
+    try c->engine_call_note_since(i, errors)
 }
 
 // zig: views.zig:namedAt
-pub fn (c: mut Engine)->engine_named_at(_: EngineLocal) ?u32!BodyError {
-    return c->unported("zig:views.zig:namedAt")
+pub fn (c: Engine).engine_named_at(x: EngineLocal) ?u32 {
+    if c.engine_writable(x) {
+        let b: ?EngineBinding = x.binding
+        if b == null {
+            panic("expected a place binding")
+        }
+        let subject = String.over(c.out.text(b.subject))
+        return b.match_at + u32(c.src.text[usize(b.match_at)..].index_of(subject) ?? 0)
+    }
+    let item: ?EngineEachItem = x.each
+    if item != null && item.writable {
+        return item.at
+    }
+    return null
 }
 
 // zig: views.zig:reportedAtNaming
-pub fn (c: mut Engine)->engine_reported_at_naming(_: u32, _: EngineLocal) bool!BodyError {
-    return c->unported("zig:views.zig:reportedAtNaming")
+pub fn (c: mut Engine)->engine_reported_at_naming(i: u32, x: EngineLocal) bool!BodyError {
+    let n: ?u32 = c.engine_named_at(x)
+    if n == null {
+        return false
+    }
+    var len: u32 = 1
+    if c.engine_writable(x) {
+        let b: ?EngineBinding = x.binding
+        if b == null {
+            panic("expected a place binding")
+        }
+        let size = u32(c.out.text(b.subject).len())
+        if size > 1 {
+            len = size
+        }
+    }
+    let first: u64 = try c->engine_move_key(i, n)
+    let end: u64 = try c->engine_move_key(i, n + len)
+    for k in c.rows.reported_views {
+        if k >= first && k < end {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: views.zig:reportHeldOnce
 pub fn (c: mut Engine)->engine_report_held_once(
-    _: u32,
-    _: u32,
-    _: EngineChange,
-    _: bool,
+    i: u32,
+    at: u32,
+    ch: EngineChange,
+    next_pass: bool,
 ) !BodyError {
-    return c->unported("zig:views.zig:reportHeldOnce")
+    let key: u64 = try c->engine_move_key(0xffffffff, ch.at)
+    if c.rows.reported_moves.contains(key) {
+        return
+    }
+    c.rows.reported_moves->push(key)
+    let l: EngineLocal = c.rows.locals.rows[usize(i)]
+    let line: u32 = c.engine_line_of(at)
+    let same_line: bool = !next_pass && line == c.engine_line_of(ch.at)
+    let place = String.over(c.out.text(ch.place)).clone()
+    let through: ?checked::Text = ch.through
+    let changed: String
+    if through != null {
+        changed = "`${place}`, a place in `${String.over(c.out.text(through))}`,"
+    } else {
+        changed = "`${place}`"
+    }
+    let read: String
+    if next_pass {
+        read = "is read on line ${line} in the next pass of the loop"
+    } else if same_line {
+        read = "is read after it on this line"
+    } else {
+        read = "is read on line ${line}"
+    }
+    let name: String = c.engine_local_name(l)
+    let how = String.over(c.out.text(ch.how)).clone()
+    let holder = String.over(c.out.text(ch.owner)).clone()
+    let lead = "${changed} is borrowed while `${name}` is in use, so it can't be ${how}: `${name}`, "
+    if c.engine_writable(l) {
+        let b: ?EngineBinding = l.binding
+        if b == null {
+            panic("expected a writable binding")
+        }
+        let what: String
+        if ch.read {
+            what = "read"
+        } else {
+            what = "change"
+        }
+        let fix: String
+        if next_pass {
+            fix = "make the ${what} after the loop"
+        } else if b.stands {
+            fix = "make the ${what} on a line before, bind what it gives with `let`, and use that here: the place is found before its indices and the arguments after it are worked out"
+        } else if same_line && through != null && !ch.read && b.call != null {
+            let binder: String = try c->engine_binding_binder_line(b)
+            fix = "make the change before ${binder} on line ${c.engine_line_of(b.match_at)}, bind what it gives with `let`, and use that here"
+        } else if same_line {
+            fix = "make the ${what} on a line after the last use of `${name}`"
+        } else {
+            fix = "move the ${what} below the last use of `${name}`, on line ${line} or later"
+        }
+        let root: ?u32 = ch.root
+        let read_local: ?u32
+        if (
+            ch.read && root != null && c.engine_local_name(c.rows.locals.rows[usize(root)]) == place
+        ) {
+            read_local = root
+        } else {
+            read_local = null
+        }
+        let plain: ?checked::Text = ch.plain
+        var before = ""
+        if ch.read && !b.stands {
+            if plain != null {
+                let binder: String = try c->engine_binding_binder_line(b)
+                let x = String.over(c.out.text(plain))
+                before = "; or read `${x}` into a `let` before ${binder} on line ${c.engine_line_of(b.match_at)}, and use that here"
+            } else if read_local == null || !c.out.word_run(b.missing).contains(read_local) {
+                let copy: ?String
+                if read_local != null {
+                    let local: EngineLocal = c.rows.locals.rows[usize(read_local)]
+                    copy = try c->engine_copy_of(place, local.type)
+                } else {
+                    copy = null
+                }
+                let binder: String = try c->engine_binding_binder_line(b)
+                let bound_line: u32 = c.engine_line_of(b.match_at)
+                if copy != null {
+                    before = "; or read a copy made before ${binder} on line ${bound_line}, `let ${place}_copy = ${copy}`, in its place"
+                } else {
+                    before = "; or read it before ${binder} on line ${bound_line}"
+                }
+            }
+        }
+        let list: ?String = engine_items_of(place, holder)
+        let use: String
+        if next_pass {
+            use = "is used on line ${line} in the next pass of the loop"
+        } else if same_line {
+            use = "is used after it on this line"
+        } else {
+            use = "is used on line ${line}"
+        }
+        let by: String = try c->engine_views_bound_by(l)
+        let message = "${lead}${by}, is a place in `${holder}` and ${use}"
+        if !ch.read && !next_pass && list != null && how == "named by a writable `let`" {
+            c->engine_report(
+                ch.at,
+                "borrowed",
+                "${message}; a list has one writable name into it at a time, as two indices may name one item",
+                "${fix}; or change both items where they lie, through their indices, `${holder}` and `${place}`; or exchange them, `${list}->swap(…)`",
+            )
+            return
+        }
+        c->engine_report(ch.at, "borrowed", own message, "${fix}${before}")
+        return
+    }
+    if l.narrowed {
+        let fix: String
+        if next_pass {
+            fix = "make the change after the loop"
+        } else if same_line {
+            fix = "make the change on a line after the last read of `${name}`"
+        } else {
+            fix = "move the change below the last read of `${name}`, on line ${line} or later"
+        }
+        let action: String
+        if l.var_start != null {
+            action = "declared"
+        } else {
+            action = "bound"
+        }
+        c->engine_report(
+            ch.at,
+            "borrowed",
+            "${lead}${action} on line ${l.line}, is narrowed from `${holder}`, whose world it runs on, and ${read}",
+            own fix,
+        )
+        return
+    }
+    var bound = ""
+    if ch.bound.count == 0 {
+        if l.once {
+            bound->append("declared on line ${l.line}")
+        } else {
+            bound->append("bound on line ${l.line}")
+        }
+    } else if ch.bound.count == 1 {
+        bound->append("bound on line ")
+    } else {
+        bound->append("bound on lines ")
+    }
+    for k in ch.bound.start..<ch.bound.end() {
+        if k != ch.bound.start {
+            if k + 1 == ch.bound.end() {
+                bound->append(" and ")
+            } else {
+                bound->append(", ")
+            }
+        }
+        bound->append("${c.rows.change_lines[usize(k)]}")
+    }
+    let message = "${lead}${bound}, is a view of `${holder}` and ${read}"
+    if ch.string_from {
+        let alternatives: String = try c->engine_string_over_alternatives(place)
+        c->engine_report(ch.at, "borrowed", own message, own alternatives)
+        return
+    }
+    let owner_fix = String.over(c.out.text(ch.owner_fix ?? l.owner_fix)).clone()
+    let owner: ?String
+    if l.binding != null {
+        let copy: ?String = try c->engine_copy_of(name, l.type)
+        if copy != null {
+            let when: String
+            if next_pass {
+                when = "loop"
+            } else {
+                when = "change"
+            }
+            owner = "read a copy made before the ${when}: `let ${name}_owned = ${copy}`"
+        } else {
+            owner = null
+        }
+    } else if owner_fix.len() == 0 {
+        owner = null
+    } else if l.tried && l.type.is_union() {
+        owner = "read a copy made once the error of `${name}` is tested: `${String.over(c.out.text(l.owner_fix))}`"
+    } else if l.tried {
+        owner = "read a copy made on the line after `${name}` is bound: `${String.over(c.out.text(l.owner_fix))}`"
+    } else {
+        let decl: ?String = try c->engine_owner_decl(l, owner_fix)
+        if decl != null {
+            owner = own decl
+        } else if ch.bound.count > 1 {
+            owner = "make `${name}` an owner where it is ${bound}, as `${owner_fix}`"
+        } else {
+            owner = "make `${name}` an owner where it is bound: `${owner_fix}`"
+        }
+    }
+    let or_owner: String
+    if owner != null {
+        or_owner = "; or ${owner}"
+    } else {
+        or_owner = ""
+    }
+    if !next_pass && !same_line {
+        let replace: ?String = try c->engine_views_replace_fix(l, ch)
+        if replace != null {
+            c->engine_report(
+                ch.at,
+                "borrowed",
+                own message,
+                "${replace}; or move the change below the last read of `${name}`, on line ${line} or later${or_owner}",
+            )
+            return
+        }
+    }
+    let fix: String
+    if next_pass {
+        fix = "make the change after the loop${or_owner}"
+    } else if same_line {
+        fix = own owner ?? "make the change on a line after the last read of `${name}`"
+    } else {
+        fix = "move the change below the last read of `${name}`, on line ${line} or later${or_owner}"
+    }
+    c->engine_report(ch.at, "borrowed", own message, own fix)
 }
 
 // zig: views.zig:itemsOf
@@ -2362,13 +2633,46 @@ pub fn (c: mut Engine)->engine_view_header(sig: EngineSignature, view: ?String) 
 }
 
 // zig: views.zig:exprOfText
-pub fn (c: mut Engine)->engine_expr_of_text(_: ast::ExprRef, _: String) ?ast::ExprRef!BodyError {
-    return c->unported("zig:views.zig:exprOfText")
+pub fn (c: Engine).engine_expr_of_text(e: ast::ExprRef, w: EnginePath) ?ast::ExprRef {
+    let at: ?u32 = w.temp_start
+    let n: usize = c.out.text(w.text).len()
+    if at == null || usize(at) + n > c.src.text.len() {
+        return null
+    }
+    var span = EngineFindSpan{ start: at, end: at + u32(n), .. }
+    ast::walk(e, c.file.arena, mut span)
+    return span.found
+}
+
+struct EngineFindSpan implements ast::Visitor {
+    start: u32,
+    end: u32,
+    found: ?ast::ExprRef = null,
 }
 
 // zig: views.zig:FindSpan.expr
-pub fn (c: mut Engine)->engine_find_span_expr(_: EngineFindSpanKey, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:views.zig:FindSpan.expr")
+fn (f: mut EngineFindSpan)->expr(x: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let node: ast::Expr = arena.expr(x)
+    if f.found != null || node.start > f.start || node.end < f.end {
+        return ast::Walked.Next
+    }
+    if node.start == f.start && node.end == f.end {
+        f.found = x
+        return ast::Walked.Stop
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineFindSpan)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineFindSpan)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineFindSpan)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: views.zig:arraySubject
@@ -2494,7 +2798,7 @@ pub fn (c: mut Engine)->engine_bind_view(
                     return
                 }
                 let y: String = try c->engine_fresh_name()
-                let root: ?ast::ExprRef = try c->engine_expr_of_text(e, t)
+                let root: ?ast::ExprRef = c.engine_expr_of_text(e, w)
                 let named: String
                 if root != null {
                     named = try c->engine_let_text(root)
@@ -6611,11 +6915,6 @@ pub fn (c: mut Engine)->engine_end_borrowed(l: EngineBorrow) !BodyError {
 struct EngineBorrowedPart {
     expr: ast::ExprRef,
     type: checked::Type,
-}
-
-// FindSpan
-struct EngineFindSpanKey {
-    index: u32,
 }
 
 // struct { place: []const u8, list: []const u8 }

@@ -9,6 +9,7 @@ test "a rebuilt default keeps its spelling but is not the original span" {
     var e: ast::ExprRef = c.file.arena->add_expr(
         ast::Expr{ start: 0, end: 4, kind: ast::ExprKind.Null },
     )
+    let left: ast::ExprRef = e
     let leaf: EngineCopiedSides = try c->engine_sides_copied(e, checked::BOOL)
     testing::expect(leaf.original && leaf.text == "null")
     for i in 0..<1500 {
@@ -32,6 +33,18 @@ test "a rebuilt default keeps its spelling but is not the original span" {
     }
     let rebuilt: EngineCopiedSides = try c->engine_sides_copied(e, checked::BOOL)
     testing::expect(!rebuilt.original && rebuilt.text == c.src.text)
+    var w = EnginePath{
+        kind: EngineWithinKind.Temp,
+        text: c.out->intern("null"),
+        temp_start: 0,
+        ..
+    }
+    testing::expect(c.engine_expr_of_text(e, w) == left)
+    w.temp_start = 8
+    let found: ?ast::ExprRef = c.engine_expr_of_text(e, w)
+    testing::expect(found != null && c.file.arena.expr(found).start == 8)
+    w.temp_start = null
+    testing::expect(c.engine_expr_of_text(e, w) == null)
 }
 
 test "a call repair quotes only the replacement across lines" {
@@ -219,4 +232,32 @@ test "a writable name replaces only temporaries and leaves the original run inta
     testing::expect(c.rows.paths[2].local == 2 && c.rows.paths[3].local == 1)
     testing::expect(engine_views_last_name("s.rows[0]") == "rows")
     testing::expect(engine_items_of("s.rows[0]", "s.rows[i].next") == "s.rows")
+}
+
+test "a held view reports once per change and rolls the report back with a trial" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "x\nitems\nx")
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: diag::Spelling.span(0, 1),
+            type: checked::STRING,
+            start: 0,
+            line: 1,
+            ..
+        },
+    )
+    let items: checked::Text = c.out->intern("items")
+    let ch = EngineChange{ at: 2, place: items, how: c.out->intern("assigned"), owner: items, .. }
+    let before: EngineSnapshot = c->snapshot()
+    try c->engine_report_held(0, 8, ch, false)
+    try c->engine_report_held(0, 8, ch, true)
+    testing::expect(c.diags.items.len() == 1 && c.rows.reported_views.len() == 1)
+    testing::expect(
+        c.diags.items[0].message.ends_with("is a view of `items` and is read on line 3"),
+    )
+    try c->rollback(before)
+    testing::expect(c.rows.reported_views.len() == 0 && c.rows.reported_moves.len() == 0)
+    try c->engine_report_held(0, 8, ch, true)
+    testing::expect(c.diags.items[0].fix == "make the change after the loop")
 }
