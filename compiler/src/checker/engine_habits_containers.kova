@@ -140,7 +140,7 @@ pub fn (c: mut Engine)->engine_report_copy(
     item: checked::Type,
 ) !BodyError {
     if !c.engine_is_plain(item) {
-        let fix: String = try c->engine_clone_loop(dst, src, item)
+        let fix: String = try c.engine_clone_loop(dst, src, item)
         c->engine_report(at, "unknown-function", message.clone(), own fix)
         return
     }
@@ -178,12 +178,24 @@ pub fn (c: Engine).engine_copy_over(dst: ast::ExprRef, src: String, len: String)
 }
 
 // zig: habits/containers.zig:cloneLoop
-pub fn (c: mut Engine)->engine_clone_loop(
-    _: ast::ExprRef,
-    _: String,
-    _: checked::Type,
+pub fn (c: Engine).engine_clone_loop(
+    dst: ast::ExprRef,
+    src: String,
+    item: checked::Type,
 ) String!BodyError {
-    return c->unported("zig:habits/containers.zig:cloneLoop")
+    let k: ast::ExprKind = c.file.arena.expr(dst).kind
+    var object: ast::ExprRef = dst
+    var at: String = ""
+    match k {
+        ast::ExprKind.Slice => {
+            object = k.object
+            if k.start != null {
+                at = "${c.engine_source(k.start)} + "
+            }
+        }
+        _ => {}
+    }
+    return "`${c.engine_tn(item)}`s own what they hold, and a copy of them over a run is not built yet: copy each in a loop, with `.clone()`: `for i, y in ${src} { ${c.engine_source(object)}[${at}i] = y.clone() }`"
 }
 
 // zig: habits/containers.zig:copyFrom
@@ -208,7 +220,7 @@ pub fn (c: mut Engine)->engine_copy_from(e: ast::ExprRef, t: checked::Type) bool
             let object: ast::ExprRef = call.object.strip_parens(c.file.arena)
             if !c.engine_is_plain(item) && call.args.len() == 1 {
                 let src: String = c.engine_source(c.file.arena.operands.get(call.args)[0])
-                let fix: String = try c->engine_clone_loop(object, src, item)
+                let fix: String = try c.engine_clone_loop(object, src, item)
                 c->engine_report(call.name.start, "unknown-function", own message, own fix)
                 return true
             }
@@ -243,24 +255,197 @@ pub fn (c: mut Engine)->engine_copy_from(e: ast::ExprRef, t: checked::Type) bool
 }
 
 // zig: habits/containers.zig:filledHabit
-pub fn (c: mut Engine)->engine_filled_habit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:filledHabit")
+pub fn (c: mut Engine)->engine_filled_habit(m: EngineHabitMethod) bool!BodyError {
+    let t: checked::Type = checked::Type.of_named(m.s)
+    let l: ?EngineTypesListOf = c.engine_types_list_of(t)
+    if l == null || c.engine_types_is_slice(t) {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    let on_type: bool = (
+        m.on_type
+        && parser::is_one_of(
+            name,
+            [
+                "with_len",
+                "with_length",
+                "with_size",
+                "of_len",
+                "of_length",
+                "zeroed",
+                "zeros",
+                "repeat",
+                "from_elem",
+                "n_copies",
+                "nCopies",
+            ],
+        )
+    )
+    let grown: bool = (
+        !m.on_type
+        && m.args.len() == 2
+        && parser::is_one_of(name, ["resize", "resize_with", "fill_to"])
+    )
+    if !on_type && !grown {
+        return false
+    }
+    try c->engine_calls_args_alone(m.args)
+    let row: TypeRow = try c->engine_table_type_at(m.s)
+    let list_type: String = c.engine_named_type_info(row)
+    let message = "`${list_type}` has no function `${name}`: a list of `n` copies of one value is made by `${list_type}.filled(n, x)`"
+    let x: String = c.engine_source(m.object)
+    let args: List<ast::ExprRef> = c.file.arena.operands.get(m.args).clone()
+    if grown {
+        let text = "make `${x}` with `${list_type}.filled(${c.engine_source(args[0])}, ${c.engine_source(args[1])})`; a list grows by `${x}->push(x)` and shortens by `${x}->keep_first(n)`"
+        c->engine_report(m.name.start, "unknown-function", own message, own text)
+        return true
+    }
+    let zero: ?String
+    if args.len() == 1 {
+        zero = try c->engine_leave_value(l.item)
+    } else {
+        zero = null
+    }
+    let fix: EngineFix
+    if zero != null {
+        let edit: EngineEdit = c.engine_method_edit(
+            m,
+            "${x}.filled(${c.engine_source(args[0])}, ${zero})",
+        )
+        fix = try c->fix_of(own edit)
+    } else {
+        fix = EngineFix{ text: "write `${x}.filled(n, x)`", .. }
+    }
+    c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+    return true
+}
+
+enum EngineListEdit {
+    Insert,
+    Remove,
+    Keep,
+    KeepReversed,
 }
 
 // zig: habits/containers.zig:listEdit
-pub fn (c: mut Engine)->engine_list_edit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:listEdit")
+pub fn (c: mut Engine)->engine_list_edit(m: EngineHabitMethod) bool!BodyError {
+    let t: checked::Type = checked::Type.of_named(m.s)
+    let l: ?EngineTypesListOf = c.engine_types_list_of(t)
+    if l == null || m.on_type || c.engine_types_is_slice(t) {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    let n: usize = m.args.len()
+    let kind: EngineListEdit
+    if (
+        parser::is_one_of(name, ["insert", "Insert"])
+        || (n == 2 && name == "add")
+        || (
+            n == 3
+            && name == "splice"
+            && c.engine_literal_value(c.file.arena.operands.get(m.args)[1])
+                == checked::Int128.of_u64(0)
+        )
+    ) {
+        kind = EngineListEdit.Insert
+    } else if parser::is_one_of(name, ["remove", "erase", "delete", "Delete", "removeAt"]) {
+        kind = EngineListEdit.Remove
+    } else if parser::is_one_of(name, ["retain", "filter"]) {
+        kind = EngineListEdit.Keep
+    } else if parser::is_one_of(
+        name,
+        ["DeleteFunc", "removeIf", "remove_if", "erase_if", "RemoveAll"],
+    ) {
+        kind = EngineListEdit.KeepReversed
+    } else {
+        return false
+    }
+    var types = List<checked::Type>.new()
+    for j in 0..<m.args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[j]
+        types->push(try c->engine_arg_alone_type(arg))
+    }
+    let x: String = c.engine_source(m.object)
+    let args: List<ast::ExprRef> = c.file.arena.operands.get(m.args).clone()
+    let alone: bool = c.ctx.statement.alone == m.e && !c.ctx.statement.alone_ret
+    let fix: EngineFix
+    match kind {
+        EngineListEdit.Insert => {
+            if n == 2 || n == 3 {
+                let at: String = (
+                    (try c.engine_position_text(args[0], types[0])) ?? c.engine_source(args[0])
+                )
+                let given: String = try c->engine_given_text(args[n - 1], types[n - 1])
+                var edit: EngineEdit = c.engine_method_edit(m, "${x}->insert_at(${at}, ${given})")
+                edit.note = ", which shifts the shorter side by one place"
+                fix = try c->fix_of(own edit)
+            } else {
+                fix = EngineFix{
+                    text: "an item is put at position `i` with `${x}->insert_at(i, x)`, which shifts the shorter side by one place, and at the end with `${x}->push(x)`",
+                    ..
+                }
+            }
+        }
+        EngineListEdit.Remove => fix = try c->engine_remove_fix(m, l.item, types)
+        EngineListEdit.Keep => {
+            if n == 1 && alone {
+                fix = try c->fix_of(
+                    EngineEdit{
+                        start: c.file.arena.expr(m.e).start,
+                        end: m.name.start + u32(name.len()),
+                        text: "${x}->keep_where",
+                        note: ", given the same test: it keeps the items the test passes, in place, and drops the rest",
+                        ..
+                    },
+                )
+            } else {
+                fix = EngineFix{
+                    text: "`${x}->keep_where(test)` keeps the items the test passes, in place, and drops the rest, and gives nothing back: a new list of them is `var kept = ${x}.clone()`, then `kept->keep_where(test)`",
+                    ..
+                }
+            }
+        }
+        EngineListEdit.KeepReversed => {
+            fix = EngineFix{
+                text: "`${x}->keep_where(test)` keeps the items the test passes and drops the rest, so its test is the reverse of the one `${name}` takes, true for the items to keep: `${x}->keep_where(fn(x: ${c.engine_tn(l.item)}) bool { return !(…) })`",
+                ..
+            }
+        }
+    }
+    let row: TypeRow = try c->engine_table_type_at(m.s)
+    let message = "`${c.engine_named_type_info(row)}` has no function `${name}`"
+    c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/containers.zig:setAlgebraFix
-pub fn (c: mut Engine)->engine_set_algebra_fix(
-    _: EngineSetAlgebraKey,
-    _: String,
-    _: String,
-    _: checked::Type,
-    _: bool,
+pub fn (c: Engine).engine_set_algebra_fix(
+    kind: EngineSetAlgebraKey,
+    x: String,
+    other: String,
+    item: checked::Type,
+    inplace: bool,
 ) String!BodyError {
-    return c->unported("zig:habits/containers.zig:setAlgebraFix")
+    match kind {
+        EngineSetAlgebraKey.UnionLoop => {
+            if inplace {
+                return "add the other set's items in a loop: `for x in ${other}.items() { ${x}->add(x.clone()) }`"
+            }
+            return "for a new set, start with `var joined = ${x}.clone()`, then `for x in ${other}.items() { joined->add(x.clone()) }`; to change `${x}` in place, add to it instead"
+        }
+        EngineSetAlgebraKey.Intersection, EngineSetAlgebraKey.Difference => {
+            let neg: String
+            if kind == EngineSetAlgebraKey.Difference {
+                neg = "!"
+            } else {
+                neg = ""
+            }
+            return "write `${x}->keep_where(fn(x: ${c.engine_tn(item)}) bool { return ${neg}${other}.contains(x) })`; to keep the original, apply it to a clone"
+        }
+        EngineSetAlgebraKey.Subset => {
+            return "loop over `${x}.items()` and return false if `!${other}.contains(x)` for any item, true after the loop otherwise"
+        }
+    }
 }
 
 // zig: habits/containers.zig:setOperator
@@ -306,24 +491,221 @@ pub fn (c: mut Engine)->engine_set_operator(
     let message = "`${symbol}` does not combine two `${c.engine_tn(lt)}`s"
     let left: String = try c->engine_receiver_text(l)
     let right: String = try c->engine_receiver_text(r)
-    let fix: String = try c->engine_set_algebra_fix(kind, left, right, item, assign)
+    let fix: String = try c.engine_set_algebra_fix(kind, left, right, item, assign)
     c->engine_report(at, "operand-type", own message, own fix)
     return true
 }
 
+enum EngineAssociativeEdit {
+    Keep,
+    Drop,
+    Algebra {
+        op: EngineSetAlgebraKey,
+    },
+    List,
+}
+
 // zig: habits/containers.zig:associativeEdit
-pub fn (c: mut Engine)->engine_associative_edit(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:associativeEdit")
+pub fn (c: mut Engine)->engine_associative_edit(m: EngineHabitMethod) bool!BodyError {
+    if m.on_type {
+        return false
+    }
+    let name: String = m.name.text(c.src).clone()
+    let kind: EngineAssociativeEdit
+    if parser::is_one_of(name, ["retain", "filter"]) {
+        kind = EngineAssociativeEdit.Keep
+    } else if parser::is_one_of(name, ["DeleteFunc", "removeIf", "remove_if", "erase_if"]) {
+        kind = EngineAssociativeEdit.Drop
+    } else if parser::is_one_of(name, ["union", "extend"]) {
+        kind = EngineAssociativeEdit.Algebra{ op: EngineSetAlgebraKey.UnionLoop }
+    } else if parser::is_one_of(name, ["intersection", "retainAll"]) {
+        kind = EngineAssociativeEdit.Algebra{ op: EngineSetAlgebraKey.Intersection }
+    } else if name == "difference" || (name == "removeAll" && m.args.len() == 1) {
+        kind = EngineAssociativeEdit.Algebra{ op: EngineSetAlgebraKey.Difference }
+    } else if name == "is_subset" {
+        kind = EngineAssociativeEdit.Algebra{ op: EngineSetAlgebraKey.Subset }
+    } else if parser::is_one_of(name, ["to_list", "as_list", "toList", "asList", "into_iter"]) {
+        kind = EngineAssociativeEdit.List
+    } else {
+        return false
+    }
+    let t: checked::Type = checked::Type.of_named(m.s)
+    let set: ?checked::Type = c.engine_set_item(t)
+    let map: ?EngineTypesMapOfKey = try c->engine_map_of(t)
+    let handle: ?checked::Type = c.input.types.engine_handle_map_item(t)
+    if set == null && map == null && handle == null {
+        return false
+    }
+    match kind {
+        EngineAssociativeEdit.Algebra => {
+            if set == null {
+                return false
+            }
+        }
+        EngineAssociativeEdit.List => {
+            if handle != null {
+                return false
+            }
+        }
+        _ => {}
+    }
+    var matching_keep: bool = false
+    for j in 0..<m.args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[j]
+        let arg_type: checked::Type = try c->engine_arg_alone_type(arg)
+        match kind {
+            EngineAssociativeEdit.Keep => {}
+            _ => continue
+        }
+        if m.args.len() != 1 {
+            continue
+        }
+        let sig: ?EngineTypesFuncOf = c.engine_types_func_of(arg_type)
+        if sig == null || sig.count != 1 || sig.ret != checked::BOOL {
+            continue
+        }
+        let function: TypeRow = c.input.types.row(sig.index)
+        let shape: ?FuncShape = function.func
+        if shape == null {
+            panic("expected a function type")
+        }
+        if shape.modes[0] != ParamMode.Borrow {
+            continue
+        }
+        let param: checked::Type = function.args[0]
+        if set != null {
+            matching_keep = param == set
+        } else {
+            let i: ?u32 = param.named_index()
+            if i == null {
+                continue
+            }
+            let info: TypeRow = try c->engine_info_at(i)
+            let decl: u32 = info.engine_types_decl(i)
+            if !c.engine_source_in_std(info.src) {
+                continue
+            }
+            let declared: TypeRow = try c->engine_info_at(decl)
+            let args: []checked::Type = c.input.types.row(i).args
+            if map != null {
+                matching_keep = (
+                    declared.name == "std::MapEntry"
+                    && args.len() == 2
+                    && args[0] == map.key
+                    && args[1] == map.value
+                )
+            } else {
+                matching_keep = (
+                    declared.name == "std::HandleEntry" && args.len() == 1 && args[0] == handle
+                )
+            }
+        }
+    }
+    let x: String = c.engine_source(m.object)
+    let other: String
+    if m.args.len() == 1 {
+        other = c.engine_source(c.file.arena.operands.get(m.args)[0])
+    } else {
+        other = "other"
+    }
+    let alone: bool = c.ctx.statement.alone == m.e && !c.ctx.statement.alone_ret
+    let item: String
+    if set != null {
+        item = c.engine_tn(set)
+    } else if map != null {
+        item = "std::MapEntry<${c.engine_tn(map.key)}, ${c.engine_tn(map.value)}>"
+    } else if handle != null {
+        item = "std::HandleEntry<${c.engine_tn(handle)}>"
+    } else {
+        panic("expected a container")
+    }
+    let fix: EngineFix
+    match kind {
+        EngineAssociativeEdit.Keep => {
+            if alone && matching_keep {
+                fix = try c->fix_of(
+                    EngineEdit{
+                        start: c.file.arena.expr(m.e).start,
+                        end: m.name.start + u32(name.len()),
+                        text: "${x}->keep_where",
+                        note: ", which keeps the items the test passes, in place, and drops the rest",
+                        ..
+                    },
+                )
+            } else if alone {
+                fix = EngineFix{
+                    text: "write `${x}->keep_where(keep)`, with one `${item}` parameter to `keep` and a `bool` result",
+                    ..
+                }
+            } else {
+                fix = EngineFix{
+                    text: "`${x}->keep_where(keep)` keeps the items the test passes in place and gives nothing back; to keep the original, `var kept = ${x}.clone()`, then `kept->keep_where(keep)`",
+                    ..
+                }
+            }
+        }
+        EngineAssociativeEdit.Drop => {
+            fix = EngineFix{
+                text: "`${x}->keep_where(fn(x: ${item}) bool { return !(…) })` keeps the items its test passes, so reverse the test from `${name}`",
+                ..
+            }
+        }
+        EngineAssociativeEdit.Algebra => {
+            if set == null {
+                panic("set operation without a set")
+            }
+            fix = EngineFix{
+                text: try c.engine_set_algebra_fix(kind.op, x, other, set, name == "extend"),
+                ..
+            }
+        }
+        EngineAssociativeEdit.List => {
+            let items: String
+            if set != null {
+                items = "items"
+            } else {
+                items = "entries"
+            }
+            fix = EngineFix{ text: try c->engine_into_list_fix(x, items), .. }
+        }
+    }
+    let row: TypeRow = try c->engine_table_type_at(m.s)
+    let message = "`${c.engine_named_type_info(row)}` has no function `${name}`"
+    c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/containers.zig:pushFront
-pub fn (c: mut Engine)->engine_push_front(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:pushFront")
+pub fn (c: mut Engine)->engine_push_front(m: EngineHabitMethod) bool!BodyError {
+    let t: checked::Type = checked::Type.of_named(m.s)
+    let name: String = m.name.text(c.src).clone()
+    if m.on_type || !parser::is_one_of(name, ["push_front", "appendleft", "unshift", "addFirst"]) {
+        return false
+    }
+    if c.engine_types_list_of(t) == null || c.engine_types_is_slice(t) {
+        return false
+    }
+    let x: String = c.engine_source(m.object)
+    let a: EngineArgsAlone = try c->engine_calls_args_alone(m.args)
+    let fix: EngineFix
+    if m.args.len() == 1 {
+        let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[0]
+        let given: String = try c->engine_given_text(arg, c.out.type_run(a.types)[0])
+        var edit: EngineEdit = c.engine_method_edit(m, "${x}->insert_at(0, ${given})")
+        edit.note = ", which puts the item at the front"
+        fix = try c->fix_of(own edit)
+    } else {
+        fix = EngineFix{ text: "`${x}->insert_at(0, x)` puts one item at the front", .. }
+    }
+    let row: TypeRow = try c->engine_table_type_at(m.s)
+    let message = "`${c.engine_named_type_info(row)}` has no function `${name}`"
+    c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/containers.zig:intoListFix
-pub fn (c: mut Engine)->engine_into_list_fix(_: String, _: String) String!BodyError {
-    return c->unported("zig:habits/containers.zig:intoListFix")
+pub fn (_: mut Engine)->engine_into_list_fix(x: String, items: String) String!BodyError {
+    return "`(own ${x}).into_list()` hands the ${items} over in order; `${x}.clone().into_list()` keeps the original by copying it first, and `${x}.${items}()` walks it without copying"
 }
 
 // zig: habits/containers.zig:collectChain
@@ -380,27 +762,111 @@ pub fn (c: mut Engine)->engine_collect_chain(e: ast::ExprRef) bool!BodyError {
 }
 
 // zig: habits/containers.zig:goMaps
-pub fn (c: mut Engine)->engine_go_maps(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:goMaps")
+pub fn (c: mut Engine)->engine_go_maps(s: HabitShape) bool!BodyError {
+    let deletes: bool = s.name == "DeleteFunc"
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if (deletes && args.len() != 2) || (!deletes && args.len() != 1) {
+        return false
+    }
+    let first: ast::ExprRef = c.file.arena.operands.get(args)[0]
+    let t: checked::Type = try c->engine_arg_alone_type(first)
+    let kv: ?EngineTypesMapOfKey = try c->engine_map_of(t)
+    for j in 1..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[j])
+    }
+    let x: String = c.engine_source(first)
+    let fix: String
+    if kv == null {
+        fix = "walk a `Map` in place with `m.entries()`, or take its entries with `(own m).into_list()`"
+    } else if deletes {
+        fix = "write `${x}->keep_where(fn(e: std::MapEntry<${c.engine_tn(kv.key)}, ${c.engine_tn(kv.value)}>) bool { return !(…) })`: reverse the delete test, reading its key and value as `e.key` and `e.value`"
+    } else if s.name == "Collect" {
+        fix = try c->engine_into_list_fix(x, "entries")
+    } else if s.name == "Values" {
+        fix = "read the values with `for v in ${x}.values()`; `(own ${x}).into_list()` hands over whole entries, each with a key and value"
+    } else {
+        fix = "read `e.key` in `for e in ${x}.entries()`; `(own ${x}).into_list()` hands over whole entries, each with a key and value"
+    }
+    let message: String = try c->engine_shape_missing(s)
+    c->engine_report(s.engine_shape_missing_at(), "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/containers.zig:removeFix
 pub fn (c: mut Engine)->engine_remove_fix(
-    _: EngineHabitMethod,
-    _: checked::Type,
-    _: checked::Run<checked::Type>,
+    m: EngineHabitMethod,
+    item: checked::Type,
+    types: []checked::Type,
 ) EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:removeFix")
+    let x: String = c.engine_source(m.object)
+    if m.args.len() != 1 {
+        return EngineFix{
+            text: "`${x}->remove_at(i)` takes out the item at position `i`, a `usize`, and gives it back; `${x}->drop_first(n)` drops the first `n` items, and `${x}->keep_first(n)` drops those from `n` on",
+            ..
+        }
+    }
+    let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[0]
+    let a: String = c.engine_source(arg)
+    let i: ?String = try c.engine_position_text(arg, types[0])
+    if i == null {
+        return EngineFix{
+            text: "`${x}->remove_at(i)` takes out the item at position `i`, a `usize`, and gives it back: the item equal to `${a}` is at `${x}.index_of(${a})`, null where there is none, then `remove_at` takes it out",
+            ..
+        }
+    }
+    if item.is_int() && m.name.text(c.src) != "removeAt" {
+        let literal: bool
+        match c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind {
+            ast::ExprKind.Int => literal = true
+            _ => literal = false
+        }
+        let v: String
+        if literal || types[0] == item {
+            v = a
+        } else {
+            v = "${c.engine_tn(item)}(${a})"
+        }
+        return EngineFix{
+            text: "on a list of integers, `${a}` reads two ways: the item at position `${a}` is taken out by `${x}->remove_at(${i})`, which gives it back; the item equal to `${a}` is at `${x}.index_of(${v})`, null where there is none, then `remove_at` takes it out",
+            ..
+        }
+    }
+    var edit: EngineEdit = c.engine_method_edit(m, "${x}->remove_at(${i})")
+    edit.note = ", which takes out the item at position `${a}` and gives it back"
+    return try c->fix_of(own edit)
 }
 
 // zig: habits/containers.zig:listSearch
-pub fn (c: mut Engine)->engine_list_search(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:listSearch")
+pub fn (c: mut Engine)->engine_list_search(m: EngineHabitMethod) bool!BodyError {
+    let l: ?EngineTypesListOf = c.engine_types_list_of(checked::Type.of_named(m.s))
+    let name: String = m.name.text(c.src).clone()
+    if l == null || m.on_type || !try c->engine_is_search(name) {
+        return false
+    }
+    var types = List<checked::Type>.new()
+    for j in 0..<m.args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[j]
+        types->push(try c->engine_arg_alone_type(arg))
+    }
+    let x: String = c.engine_source(m.object)
+    let args: List<ast::ExprRef> = c.file.arena.operands.get(m.args).clone()
+    let row: TypeRow = try c->engine_table_type_at(m.s)
+    let message = "`${c.engine_named_type_info(row)}` has no function `${name}`"
+    let fix: EngineFix = try c->engine_search_fix(x, name, m.e, args, types, l.item)
+    c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/containers.zig:isSearch
-pub fn (c: mut Engine)->engine_is_search(_: String) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:isSearch")
+pub fn (_: mut Engine)->engine_is_search(name: String) bool!BodyError {
+    return (
+        parser::is_one_of(
+            name,
+            ["find", "position", "Index", "IndexFunc", "findIndex", "indexOf", "index"],
+        )
+        || parser::is_one_of(name, ["includes", "Contains"])
+        || parser::is_one_of(name, ["any", "some", "ContainsFunc"])
+    )
 }
 
 // zig: habits/containers.zig:searchFix
@@ -569,80 +1035,513 @@ pub fn (c: mut Engine)->engine_search_fix(
 }
 
 // zig: habits/containers.zig:list
-pub fn (c: mut Engine)->engine_list(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:list")
+pub fn (c: mut Engine)->engine_list(m: EngineHabitMethod) bool!BodyError {
+    if try c->engine_drain_range(m) {
+        return true
+    }
+    let name: String = m.name.text(c.src).clone()
+    let call: ?ast::ExprRef
+    if m.on_type {
+        call = null
+    } else {
+        call = m.e
+    }
+    let fix: ?EngineFix = try c->engine_list_habit(m.s, m.object, name, call)
+    if fix == null {
+        return false
+    }
+    let row: TypeRow = try c->engine_table_type_at(m.s)
+    let message = "`${c.engine_named_type_info(row)}` has no function `${name}`"
+    c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/containers.zig:drainRange
-pub fn (c: mut Engine)->engine_drain_range(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:drainRange")
+pub fn (c: mut Engine)->engine_drain_range(m: EngineHabitMethod) bool!BodyError {
+    if m.on_type || m.args.len() != 1 {
+        return false
+    }
+    let arg: ast::Expr = c.file.arena.expr(c.file.arena.operands.get(m.args)[0])
+    match arg.kind {
+        ast::ExprKind.Bad => {}
+        _ => return false
+    }
+    if m.name.text(c.src) != "drain" {
+        return false
+    }
+    var slot: ?usize = null
+    for j, r in c.file.drain_ranges {
+        if r.at == arg.start {
+            slot = j
+            break
+        }
+    }
+    if slot == null {
+        return false
+    }
+    let t: checked::Type = checked::Type.of_named(m.s)
+    if c.engine_types_list_of(t) == null || c.engine_types_is_slice(t) {
+        return false
+    }
+    let x: String = c.engine_source(m.object)
+    let lo: ?ast::ExprRef = c.file.drain_ranges[slot].lo
+    let hi: ?ast::ExprRef = c.file.drain_ranges[slot].hi
+    let inclusive: bool = c.file.drain_ranges[slot].inclusive
+    let from: ?String
+    if lo != null && c.engine_literal_value(lo) != checked::Int128.of_u64(0) {
+        from = c.engine_source(lo)
+    } else {
+        from = null
+    }
+    let to: ?String
+    if hi == null {
+        to = null
+    } else if inclusive {
+        to = "${c.engine_source(hi)} + 1"
+    } else {
+        to = c.engine_source(hi)
+    }
+    let from_bound: String
+    if from != null && lo != null {
+        from_bound = c.engine_bound_spelling(lo)
+    } else {
+        from_bound = ""
+    }
+    let to_bound: String
+    if hi == null {
+        to_bound = ""
+    } else if inclusive {
+        to_bound = parser::binary_range_bound("${c.engine_bound_spelling(hi)} + 1")
+    } else {
+        to_bound = c.engine_bound_spelling(hi)
+    }
+    let drop: ?[3]String
+    if from == null && to == null {
+        drop = ["${x}->clear()", ", which drops every item and keeps the room", "${x}.clone()"]
+    } else if from == null && to != null {
+        drop = [
+            "${x}->drop_first(${to})",
+            ", which drops the items before `${to}` and advances the start without moving the rest",
+            "${x}[..<${to_bound}].clone()",
+        ]
+    } else if to == null && from != null {
+        drop = [
+            "${x}->keep_first(${from})",
+            ", which drops the items from `${from}` on and keeps the room",
+            "${x}[${from_bound}..].clone()",
+        ]
+    } else {
+        drop = null
+    }
+    let alone: bool = c.ctx.statement.alone == m.e && !c.ctx.statement.alone_ret
+    let fix: EngineFix
+    if drop != null {
+        if alone {
+            let node: ast::Expr = c.file.arena.expr(m.e)
+            fix = try c->fix_of(
+                EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: drop[0].clone(),
+                    note: drop[1].clone(),
+                    ..
+                },
+            )
+        } else {
+            fix = EngineFix{
+                text: "`${drop[0]}` drops them and gives none back: to use them, copy them out first, `${drop[2]}`, then drop them on a line of its own",
+                ..
+            }
+        }
+    } else if from != null && to != null {
+        fix = EngineFix{
+            text: "a list drops items only from its end, with `${x}->keep_first(n)`, or its front, with `${x}->drop_first(n)`; the items before `${from}` and from `${to}` on make a new list, `var rest = ${x}[..<${from_bound}].clone()`, then `rest->append(${x}[${to_bound}..].clone())`",
+            ..
+        }
+    } else {
+        panic("missing middle range")
+    }
+    c->patch_drain_range(
+        slot,
+        ast::Written{
+            message: "a range is not a value, and a list has no `drain`: it drops items in place, from its end or its front, and gives nothing back",
+            fix: own fix.text,
+            edit: own fix.edit,
+        },
+    )
+    return true
 }
 
 // zig: habits/containers.zig:habitFix
 pub fn (c: mut Engine)->engine_habit_fix(
-    _: []EngineHabit,
-    _: u32,
-    _: String,
-    _: String,
-    _: ?ast::ExprRef,
+    table: []EngineHabit,
+    s: u32,
+    x: String,
+    name: String,
+    call: ?ast::ExprRef,
 ) ?EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:habitFix")
+    for h in table {
+        for n in h.names {
+            if n != name {
+                continue
+            }
+            let code: ?String = h.code
+            if code != null && call != null {
+                let args: []ast::ExprRef = c.engine_method_operands(call)
+                let wants: usize
+                if code.contains("{a}") {
+                    wants = 1
+                } else {
+                    wants = 0
+                }
+                if args.len() == wants {
+                    let filled: String = code.replace_all("{s}", x)
+                    let written: String
+                    if wants == 1 {
+                        written = filled.replace_all("{a}", c.engine_source(args[0]))
+                    } else {
+                        written = own filled
+                    }
+                    let node: ast::Expr = c.file.arena.expr(call)
+                    let edit = EngineEdit{
+                        start: node.start,
+                        end: node.end,
+                        text: own written,
+                        note: h.note.clone(),
+                        ..
+                    }
+                    return try c->fix_of(own edit)
+                }
+            }
+            let row: TypeRow = try c->engine_table_type_at(s)
+            let named: String = h.fix.replace_all("{t}", c.engine_named_type_info(row))
+            return EngineFix{ text: named.replace_all("{s}", x), .. }
+        }
+    }
+    return null
 }
 
+const ENGINE_HEAPIFY_FIX: String = "move the items in with `heap->append(own items)` for an owned list, or `heap->append(items.clone())` for a borrowed slice"
+
 // zig: habits/containers.zig:heapCall
-pub fn (c: mut Engine)->engine_heap_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:heapCall")
+pub fn (c: mut Engine)->engine_heap_call(s: HabitShape) bool!BodyError {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for j in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[j])
+    }
+    let types = "write `std::MinHeap<T>` for smallest first, or `std::MaxHeap<T>` for largest first"
+    let fix: String
+    if parser::is_one_of(s.name, ["BinaryHeap", "priority_queue"]) {
+        fix = "write `std::MaxHeap<T>.new()`, for largest first"
+    } else if s.name == "heapify" {
+        fix = "${types}; make an empty heap with `.new()`, then ${ENGINE_HEAPIFY_FIX}"
+    } else if s.name == "heappush" {
+        fix = "put an item in with `h->push(x)` on a heap; ${types}"
+    } else if s.name == "heappop" {
+        fix = "take an item out with `h->pop()` on a heap; ${types}"
+    } else {
+        fix = types.clone()
+    }
+    let message: String = try c->engine_shape_missing(s)
+    c->engine_report(s.engine_shape_missing_at(), "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/containers.zig:heap
-pub fn (c: mut Engine)->engine_heap(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:heap")
+pub fn (c: mut Engine)->engine_heap(m: EngineHabitMethod) bool!BodyError {
+    let info: TypeRow = try c->engine_info_at(m.s)
+    if !c.engine_source_in_std(info.src) {
+        return false
+    }
+    let decl: u32 = info.engine_types_decl(m.s)
+    let name: String = (try c->engine_info_at(decl)).name
+    let min: bool = name == "std::MinHeap"
+    if !min && name != "std::MaxHeap" {
+        return false
+    }
+    let foreign: String = m.name.text(c.src)
+    let heapify: bool = foreign == "heapify"
+    if m.on_type && !heapify {
+        return false
+    }
+    let peek: bool = parser::is_one_of(foreign, ["top", "first"])
+    let push: bool = parser::is_one_of(foreign, ["offer", "add", "insert", "heappush"])
+    let pop_min: bool = parser::is_one_of(foreign, ["pop_min", "extract_min"])
+    let pop: bool = pop_min || parser::is_one_of(foreign, ["poll", "heappop"])
+    if !heapify && !peek && !push && !pop {
+        return false
+    }
+    let heap_name: String = c.engine_named_type_info(c.input.types.row(m.s))
+    let message = "`${heap_name}` has no function `${foreign}`"
+    let args: EngineArgsAlone = try c->engine_calls_args_alone(m.args)
+    let x: String = c.engine_source(m.object)
+    if heapify {
+        c->engine_report(
+            m.name.start,
+            "unknown-function",
+            own message,
+            "make an empty heap with `var heap = ${heap_name}.new()`, then ${ENGINE_HEAPIFY_FIX}",
+        )
+    } else if pop_min && !min {
+        c->engine_report(
+            m.name.start,
+            "unknown-function",
+            own message,
+            "use `std::MinHeap<T>` and `h->pop()` to take the smallest item; a `std::MaxHeap` pops the largest",
+        )
+    } else if (push && m.args.len() == 1) || (!push && m.args.len() == 0) {
+        let arg: String
+        let verb: String
+        if push {
+            arg = try c->engine_given_text(
+                c.file.arena.operands.get(m.args)[0],
+                c.out.type_run(args.types)[0],
+            )
+            verb = "->push"
+        } else {
+            arg = ""
+            if peek {
+                verb = ".peek"
+            } else {
+                verb = "->pop"
+            }
+        }
+        var edit: EngineEdit = c.engine_method_edit(m, "${x}${verb}(${arg})")
+        if !peek {
+            let i: ?u32 = (try c->engine_path_of(m.object)).local
+            if i != null {
+                let local: EngineLocal = c.rows.locals.rows[usize(i)]
+                if !local.mutable && !c.engine_place_in(local) {
+                    if local.caller_param() {
+                        edit.note = ", with the heap taken as `mut`"
+                    } else {
+                        edit.note = ", with the heap held in a `var`"
+                    }
+                }
+            }
+        }
+        if push && arg.starts_with("own ") {
+            let item: ast::ExprRef = c.engine_past_own(c.file.arena.operands.get(m.args)[0])
+            let i: ?u32 = (try c->engine_path_of(item)).local
+            if i != null {
+                let local: EngineLocal = c.rows.locals.rows[usize(i)]
+                if local.caller_param() {
+                    edit.note = "${edit.note}; take `${c.engine_local_name(local)}` with `own` in the signature, since `push` takes ownership"
+                }
+            }
+        }
+        let fix: EngineFix = try c->engine_fix_if(edit.note.len() == 0, own edit)
+        c->engine_report_fix(m.name.start, "unknown-function", own message, own fix)
+    } else {
+        let call: String
+        if peek {
+            call = ".peek()"
+        } else if pop {
+            call = "->pop()"
+        } else {
+            call = "->push(x)"
+        }
+        c->engine_report(m.name.start, "unknown-function", own message, "write `${x}${call}`")
+    }
+    return true
 }
 
 // zig: habits/containers.zig:listHabit
 pub fn (c: mut Engine)->engine_list_habit(
-    _: u32,
-    _: ast::ExprRef,
-    _: String,
-    _: ?ast::ExprRef,
+    s: u32,
+    object: ast::ExprRef,
+    name: String,
+    call: ?ast::ExprRef,
 ) ?EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:listHabit")
+    let t: checked::Type = checked::Type.of_named(s)
+    let on_type: bool = call == null
+    if try c->engine_map_of(t) != null {
+        let x: String
+        if on_type {
+            x = "m"
+        } else {
+            x = c.engine_source(object)
+        }
+        return try c->engine_habit_fix(engine_map_habits(), s, x, name, call)
+    }
+    if c.engine_set_item(t) != null {
+        let x: String
+        if on_type {
+            x = "s"
+        } else {
+            x = c.engine_source(object)
+        }
+        return try c->engine_habit_fix(engine_set_habits(), s, x, name, call)
+    }
+    if c.input.types.engine_handle_map_item(t) != null {
+        let x: String
+        if on_type {
+            x = "m"
+        } else {
+            x = c.engine_source(object)
+        }
+        return try c->engine_habit_fix(engine_handle_map_habits(), s, x, name, call)
+    }
+    if c.engine_types_list_of(t) == null {
+        return null
+    }
+    let x: String
+    if on_type {
+        x = "xs"
+    } else {
+        x = c.engine_source(object)
+    }
+    let slice: ?EngineFix = try c->engine_slice_habit(s, x, name, call, null)
+    if slice != null {
+        return slice
+    }
+    if c.engine_types_is_slice(t) {
+        return try c->engine_habit_fix(engine_slice_habits(), s, x, name, call)
+    }
+    for n in ["of", "list_of", "listOf"] {
+        if n == name {
+            let row: TypeRow = try c->engine_table_type_at(s)
+            return EngineFix{
+                text: "a list of items is made by `from`, which moves the items of an array in: `${c.engine_named_type_info(row)}.from([a, b])`",
+                ..
+            }
+        }
+    }
+    let shorten: ?EngineFix = try c->engine_shorten_habit(x, name, call)
+    if shorten != null {
+        return shorten
+    }
+    return try c->engine_habit_fix(engine_list_habits(), s, x, name, call)
 }
 
 // zig: habits/containers.zig:sliceHabit
 pub fn (c: mut Engine)->engine_slice_habit(
-    _: u32,
-    _: String,
-    _: String,
-    _: ?ast::ExprRef,
-    _: ?checked::Type,
+    s: u32,
+    x: String,
+    name: String,
+    call: ?ast::ExprRef,
+    array: ?checked::Type,
 ) ?EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:sliceHabit")
+    if (
+        call != null
+        && parser::is_one_of(
+            name,
+            [
+                "lower_bound",
+                "upper_bound",
+                "bisect",
+                "bisect_left",
+                "bisect_right",
+                "partition_point",
+                "BinarySearch",
+                "binarySearch",
+                "search_sorted",
+            ],
+        )
+    ) {
+        return EngineFix{ text: try c->engine_binary_search_fix(x, name), .. }
+    }
+    let end: ?EngineFix = try c->engine_end_habit(s, x, name, call)
+    if end != null {
+        return end
+    }
+    return try c->engine_copy_habit(x, name, call, array)
 }
 
 // zig: habits/containers.zig:binarySearchCall
-pub fn (c: mut Engine)->engine_binary_search_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:binarySearchCall")
+pub fn (c: mut Engine)->engine_binary_search_call(s: HabitShape) bool!BodyError {
+    var x: ?String = null
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for j in 0..<args.len() {
+        let arg: ast::ExprRef = c.file.arena.operands.get(args)[j]
+        let t: checked::Type = try c->engine_arg_alone_type(arg)
+        if j == 0 && c.engine_run_items_of(t) != null {
+            let e: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+            match c.file.arena.expr(e).kind {
+                ast::ExprKind.Name => x = c.engine_source(e)
+                _ => {}
+            }
+        }
+    }
+    let message: String = try c->engine_shape_missing(s)
+    let fix: String = try c->engine_binary_search_fix(x, s.name)
+    c->engine_report(s.engine_shape_missing_at(), "unknown-function", own message, own fix)
+    return true
 }
 
 // zig: habits/containers.zig:binarySearchFix
-pub fn (c: mut Engine)->engine_binary_search_fix(_: ?String, _: String) String!BodyError {
-    return c->unported("zig:habits/containers.zig:binarySearchFix")
+pub fn (_: mut Engine)->engine_binary_search_fix(receiver: ?String, name: String) String!BodyError {
+    let call: String
+    if receiver != null {
+        call = "`${receiver}.binary_search(passes)`"
+    } else {
+        call = "`binary_search` on the sorted run"
+    }
+    let lookup: bool = parser::is_one_of(name, ["BinarySearch", "binarySearch", "search_sorted"])
+    let hint: String
+    if lookup || parser::is_one_of(name, ["lower_bound", "bisect_left"]) {
+        hint = " For a lower bound, test `item >= key`."
+    } else if parser::is_one_of(name, ["upper_bound", "bisect", "bisect_right"]) {
+        hint = " For an upper bound, test `item > key`."
+    } else if name == "partition_point" {
+        hint = " If the old test passes the prefix (as in Rust), negate it."
+    } else {
+        hint = " Test the item, not its index, and don't pass the length."
+    }
+    let exact: String
+    if lookup {
+        exact = " For an exact lookup, check that the position is in range and the item matches."
+    } else {
+        exact = ""
+    }
+    return "use ${call}. Pass a test of one item: false before the bound, true from there onward.${hint} The result is the first passing position, or the run's length if none pass.${exact}"
 }
 
 // zig: habits/containers.zig:binarySearchArgFix
-pub fn (c: mut Engine)->engine_binary_search_arg_fix(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:habits/containers.zig:binarySearchArgFix")
+pub fn (c: Engine).engine_binary_search_arg_fix(e: ast::ExprRef) String!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            return "pass a function to `${c.engine_source(k.object)}.binary_search` that compares an item or a field to the key, returning false before the bound and true from there onward"
+        }
+        _ => panic("expected method call")
+    }
 }
 
 // zig: habits/containers.zig:copyHabit
 pub fn (c: mut Engine)->engine_copy_habit(
-    _: String,
-    _: String,
-    _: ?ast::ExprRef,
-    _: ?checked::Type,
+    x: String,
+    name: String,
+    call: ?ast::ExprRef,
+    array: ?checked::Type,
 ) ?EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:copyHabit")
+    if parser::is_one_of(name, ["reversed", "rev", "Reverse"]) {
+        if (
+            call != null
+            && c.ctx.statement.alone == call
+            && !c.ctx.statement.alone_ret
+            && c.engine_method_operands(call).len() == 0
+        ) {
+            let node: ast::Expr = c.file.arena.expr(call)
+            var edit = EngineEdit{ start: node.start, end: node.end, text: "${x}->reverse()", .. }
+            edit.note = ", which reverses the items in place"
+            return try c->fix_of(own edit)
+        }
+        let in_place = "`${x}->reverse()` reverses the items in place and gives nothing back"
+        let copy: ?String = try c->engine_changed_copy(x, array, EngineContainerChange.Reverse)
+        if copy != null {
+            return EngineFix{ text: "${in_place}: ${copy}", .. }
+        }
+        return EngineFix{ text: own in_place, .. }
+    }
+    if name == "filter" {
+        let copy: ?String = try c->engine_changed_copy(x, array, EngineContainerChange.Keep)
+        if copy == null {
+            panic("a filtered copy always makes a list")
+        }
+        return EngineFix{ text: "${copy}, which keeps them in place and drops the rest", .. }
+    }
+    return null
 }
 
 // zig: habits/containers.zig:redundantSortComparator
@@ -765,45 +1664,326 @@ pub fn (c: mut Engine)->engine_natural_sort_comparator(
 
 // zig: habits/containers.zig:changedCopy
 pub fn (c: mut Engine)->engine_changed_copy(
-    _: String,
-    _: ?checked::Type,
-    _: EngineContainerChange,
+    x: String,
+    array: ?checked::Type,
+    change: EngineContainerChange,
 ) ?String!BodyError {
-    return c->unported("zig:habits/containers.zig:changedCopy")
+    let copy: String
+    if change == EngineContainerChange.Keep {
+        if array != null {
+            copy = "${x}[0..].clone()"
+        } else {
+            copy = "${x}.clone()"
+        }
+    } else if array != null {
+        let written: ?String = try c->engine_copy_of(x, array)
+        if written == null {
+            return null
+        }
+        copy = own written
+    } else {
+        copy = "${x}.clone()"
+    }
+    match change {
+        EngineContainerChange.Reverse => {
+            return "a reversed copy is `var copy = ${copy}`, then `copy->reverse()`"
+        }
+        EngineContainerChange.Sort => {
+            return "a sorted copy is `var sorted = ${copy}`, then `sorted->sort()`"
+        }
+        EngineContainerChange.SortBy => {
+            return "a sorted copy is `var sorted = ${copy}`, then `sorted->sort_by(less)` with the same comparator"
+        }
+        EngineContainerChange.Keep => {
+            return "a list of the items a test passes is `var kept = ${copy}`, then `kept->keep_where(test)`"
+        }
+    }
 }
 
 // zig: habits/containers.zig:inPlaceValue
-pub fn (c: mut Engine)->engine_in_place_value(_: ast::ExprRef, _: checked::Call) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:inPlaceValue")
+pub fn (c: mut Engine)->engine_in_place_value(e: ast::ExprRef, call: checked::Call) bool!BodyError {
+    if call.through != null {
+        return false
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    let object: ast::ExprRef
+    match k {
+        ast::ExprKind.MethodCall => object = k.object
+        _ => return false
+    }
+    let sig: EngineSignature = try c->engine_signature_at(call.func)
+    let callee: Callee = c.table_callee(sig)
+    if !c.engine_source_in_std(callee.access.src) {
+        return false
+    }
+    let name: String
+    if call.func < c.input.written.start {
+        name = try c->signature_std_name(call.func)
+    } else {
+        name = c.input.sigs[usize(call.func - c.input.written.start)].name
+    }
+    let change: EngineContainerChange
+    match name {
+        "[]T.reverse" => change = EngineContainerChange.Reverse
+        "[]T.sort" => change = EngineContainerChange.Sort
+        "[]T.sort_by" => change = EngineContainerChange.SortBy
+        "List<T>.keep_where" => change = EngineContainerChange.Keep
+        _ => return false
+    }
+    let x: String = c.engine_source(object)
+    let first: checked::ExprId = c.out.item_run(call.args)[0]
+    let arg: checked::ExprKind = c.out.expr(first).kind
+    let receiver: checked::ExprId
+    match arg {
+        checked::ExprKind.BorrowedSlice => receiver = arg.operand
+        _ => receiver = first
+    }
+    let r: checked::ExprKind = c.out.expr(receiver).kind
+    let array: ?checked::Type
+    match r {
+        checked::ExprKind.ArraySlice => array = c.out.expr(r.operand).type
+        _ => array = null
+    }
+    let what: String
+    match change {
+        EngineContainerChange.Reverse => what = "`${x}->reverse()` reverses the items in place"
+        EngineContainerChange.Sort => what = "`${x}->sort()` sorts the items in place"
+        EngineContainerChange.SortBy => what = "`${x}->sort_by(less)` sorts the items in place"
+        EngineContainerChange.Keep => {
+            what = "`${x}->keep_where(test)` keeps the items the test passes, in place, drops the rest"
+        }
+    }
+    let repair: EngineContainerChange
+    if change == EngineContainerChange.SortBy && try c->engine_natural_sort_comparator(e, call) {
+        repair = EngineContainerChange.Sort
+    } else {
+        repair = change
+    }
+    let line: String
+    if repair != change {
+        line = "use `${x}->sort()` on a line of its own"
+    } else {
+        line = "call it on a line of its own"
+    }
+    let copy: ?String = try c->engine_changed_copy(x, array, repair)
+    let fix: String
+    if copy != null {
+        fix = "${line}; ${copy}"
+    } else {
+        fix = own line
+    }
+    c->engine_report(
+        node.start,
+        "no-value",
+        "${what} and gives nothing back, so its call has no value",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/containers.zig:endHabit
 pub fn (c: mut Engine)->engine_end_habit(
-    _: u32,
-    _: String,
-    _: String,
-    _: ?ast::ExprRef,
+    s: u32,
+    x: String,
+    name: String,
+    call: ?ast::ExprRef,
 ) ?EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:endHabit")
+    if parser::is_one_of(name, ["at", "item"]) {
+        if call == null {
+            return null
+        }
+        let args: []ast::ExprRef = c.engine_method_operands(call)
+        if (
+            args.len() != 1
+            || c.engine_literal_value(args[0]) != checked::Int128{ low: u64.MAX, high: u64.MAX }
+        ) {
+            return null
+        }
+        let node: ast::Expr = c.file.arena.expr(call)
+        var edit = EngineEdit{ start: node.start, end: node.end, text: "${x}.get_last()", .. }
+        edit.note = ", which gives the last item, or null where there is none"
+        return try c->fix_of(own edit)
+    }
+    return try c->engine_habit_fix(engine_end_habits(), s, x, name, call)
 }
 
 // zig: habits/containers.zig:shortenHabit
 pub fn (c: mut Engine)->engine_shorten_habit(
-    _: String,
-    _: String,
-    _: ?ast::ExprRef,
+    x: String,
+    name: String,
+    call: ?ast::ExprRef,
 ) ?EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:shortenHabit")
+    let both = "`${x}->keep_first(n)` keeps the first `n` items and drops the rest, and `${x}->drop_first(n)` drops the first `n` and advances the start without moving the rest; the run from `a` up to `b` is kept by two lines, `${x}->keep_first(b)`, then `${x}->drop_first(a)`"
+    for n in ["remove_first", "take", "splice", "RemoveRange", "removeRange"] {
+        if n == name {
+            return EngineFix{ text: own both, .. }
+        }
+    }
+    for n in ["truncate", "shorten_to", "resize", "set_len", "shrinkRetainingCapacity"] {
+        if n != name {
+            continue
+        }
+        if call == null {
+            return EngineFix{ text: own both, .. }
+        }
+        let args: []ast::ExprRef = c.engine_method_operands(call)
+        if args.len() != 1 {
+            if name == "resize" {
+                return null
+            }
+            return EngineFix{ text: own both, .. }
+        }
+        let node: ast::Expr = c.file.arena.expr(call)
+        if c.engine_literal_value(args[0]) == checked::Int128.of_u64(0) {
+            return try c->fix_of(
+                EngineEdit{
+                    start: node.start,
+                    end: node.end,
+                    text: "${x}->clear()",
+                    note: ", which drops every item and keeps the room",
+                    ..
+                },
+            )
+        }
+        let count: String = c.engine_source(args[0])
+        return try c->fix_of(
+            EngineEdit{
+                start: node.start,
+                end: node.end,
+                text: "${x}->keep_first(${count})",
+                note: ", which drops the items from `${count}` on and keeps the room; `keep_first` panics where `${count}` is past the length, so test `${x}.len() > ${count}` first if it may be",
+                ..
+            },
+        )
+    }
+    return null
 }
 
 // zig: habits/containers.zig:resliceFix
-pub fn (c: mut Engine)->engine_reslice_fix(_: ast::ExprRef, _: ast::ExprRef) ?EngineFix!BodyError {
-    return c->unported("zig:habits/containers.zig:resliceFix")
+pub fn (c: mut Engine)->engine_reslice_fix(
+    target: ast::ExprRef,
+    value: ast::ExprRef,
+) ?EngineFix!BodyError {
+    let v: ast::ExprRef = parser::strip_parens(value, c.file.arena)
+    let s: ast::ExprKind = c.file.arena.expr(v).kind
+    let lo: ?ast::ExprRef
+    let hi: ?ast::ExprRef
+    let inclusive: bool
+    let x: String
+    match s {
+        ast::ExprKind.Slice => {
+            if !try c.engine_is_place(target) {
+                return null
+            }
+            x = c.engine_source(parser::strip_parens(target, c.file.arena))
+            if x != c.engine_source(parser::strip_parens(s.object, c.file.arena)) {
+                return null
+            }
+            lo = s.start
+            hi = s.end
+            inclusive = s.inclusive
+        }
+        _ => return null
+    }
+    let from: ?String
+    if lo != null && c.engine_literal_value(lo) != checked::Int128.of_u64(0) {
+        from = c.engine_source(lo)
+    } else {
+        from = null
+    }
+    let to: ?String
+    if hi == null {
+        to = null
+    } else if inclusive {
+        to = "${c.engine_source(hi)} + 1"
+    } else {
+        to = c.engine_source(hi)
+    }
+    let lead = "a list is shortened in place, not by a slice of itself: write "
+    let start: u32 = c.file.arena.expr(target).start
+    let end: u32 = c.file.arena.expr(value).end
+    if (
+        hi != null
+        && from == null
+        && !inclusive
+        && c.engine_literal_value(hi) == checked::Int128.of_u64(0)
+    ) {
+        return try c->fix_of(
+            EngineEdit{
+                start: start,
+                end: end,
+                text: "${x}->clear()",
+                lead: own lead,
+                note: ", which drops every item and keeps the room",
+                ..
+            },
+        )
+    }
+    if to != null {
+        if from != null {
+            return EngineFix{
+                text: "${lead}two lines, `${x}->keep_first(${to})`, then `${x}->drop_first(${from})`, which keep the items from `${from}` up to `${to}`",
+                ..
+            }
+        }
+        return try c->fix_of(
+            EngineEdit{
+                start: start,
+                end: end,
+                text: "${x}->keep_first(${to})",
+                lead: own lead,
+                note: ", which drops the items from `${to}` on and keeps the room",
+                ..
+            },
+        )
+    }
+    if from == null {
+        return null
+    }
+    return try c->fix_of(
+        EngineEdit{
+            start: start,
+            end: end,
+            text: "${x}->drop_first(${from})",
+            lead: own lead,
+            note: ", which drops the items before `${from}` and advances the start without moving the rest",
+            ..
+        },
+    )
 }
 
 // zig: habits/containers.zig:binarySearchLiteral
-pub fn (c: mut Engine)->engine_binary_search_literal(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:binarySearchLiteral")
+pub fn (c: mut Engine)->engine_binary_search_literal(a: EngineHabitArgs) bool!BodyError {
+    match c.file.arena.expr(a.e).kind {
+        ast::ExprKind.MethodCall => {}
+        _ => return false
+    }
+    if a.args.len() != 1 {
+        return false
+    }
+    let arg: ast::ExprRef = parser::strip_parens(c.file.arena.operands.get(a.args)[0], c.file.arena)
+    let node: ast::Expr = c.file.arena.expr(arg)
+    let what: String
+    match node.kind {
+        ast::ExprKind.Null => what = "`null`"
+        ast::ExprKind.ArrayLit => what = "an array literal"
+        _ => {
+            if !parser::needs_context(arg, c.file.arena) {
+                return false
+            }
+            what = "a number"
+        }
+    }
+    try c->engine_expr(arg, checked::ERR)
+    let fix: String = try c.engine_binary_search_arg_fix(a.e)
+    c->engine_report(
+        node.start,
+        "type-mismatch",
+        "`[]T.binary_search` takes a test of one item, not ${what}",
+        own fix,
+    )
+    return true
 }
 
 // zig: habits/containers.zig:searchArg
@@ -895,7 +2075,7 @@ pub fn (c: mut Engine)->engine_search_arg_fix(
     let position: bool = callee.short == "index_of"
     let name: String = try c->signature_std_name(callee.slot)
     if name == "[]T.binary_search" && c.engine_types_func_of(t) == null {
-        return EngineFix{ text: try c->engine_binary_search_arg_fix(e), .. }
+        return EngineFix{ text: try c.engine_binary_search_arg_fix(e), .. }
     }
     if (
         parser::is_one_of(name, ["[]T.index_of", "[]T.contains"])
@@ -1005,13 +2185,91 @@ fn (c: mut Engine)->engine_empty_run(
 }
 
 // zig: habits/containers.zig:positionText
-pub fn (c: mut Engine)->engine_position_text(_: ast::ExprRef, _: checked::Type) ?String!BodyError {
-    return c->unported("zig:habits/containers.zig:positionText")
+pub fn (c: Engine).engine_position_text(arg: ast::ExprRef, t: checked::Type) ?String!BodyError {
+    let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind
+    match k {
+        ast::ExprKind.Int => {
+            if k.negative {
+                return null
+            }
+            return c.engine_source(arg).clone()
+        }
+        _ => {}
+    }
+    if t == checked::USIZE {
+        return c.engine_source(arg).clone()
+    }
+    if !t.is_int() {
+        return null
+    }
+    match k {
+        ast::ExprKind.Char => return null
+        _ => return "usize(${c.engine_source(arg)})"
+    }
 }
 
 // zig: habits/containers.zig:popAt
-pub fn (c: mut Engine)->engine_pop_at(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:popAt")
+pub fn (c: mut Engine)->engine_pop_at(a: EngineHabitArgs) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(a.e)
+    let k: ast::ExprKind = node.kind
+    let object: ast::ExprRef
+    match k {
+        ast::ExprKind.MethodCall => object = k.object
+        _ => return false
+    }
+    if a.args.len() != 1 {
+        return false
+    }
+    let arg: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
+    let args: EngineArgsAlone = try c->engine_calls_args_alone(a.args)
+    let t: checked::Type = c.out.type_run(args.types)[0]
+    let x: String = c.engine_source(object)
+    let i: String = c.engine_source(arg)
+    match c.file.arena.expr(parser::strip_parens(arg, c.file.arena)).kind {
+        ast::ExprKind.Int => {
+            if c.engine_literal_value(arg) == checked::Int128.of_u64(0) {
+                try c->engine_report_edit(
+                    node.start,
+                    "argument-count",
+                    "`${x}->pop()` takes no arguments and removes the last item",
+                    EngineEdit{
+                        start: node.start,
+                        end: node.end,
+                        text: "${x}->pop_first()",
+                        note: ", which gives back the first item, null when the list is empty",
+                        ..
+                    },
+                )
+                return true
+            }
+        }
+        _ => {}
+    }
+    let message = "`${x}->pop()` takes out the last item and is given nothing: the item at a position is taken out by `remove_at`"
+    let at: ?String = try c.engine_position_text(arg, t)
+    if at == null {
+        let fix: String
+        if c.engine_literal_value(arg) == checked::Int128{ low: u64.MAX, high: u64.MAX } {
+            fix = "the last item is `${x}->pop()`, an optional, null when the list is empty"
+        } else {
+            fix = "`${x}->remove_at(i)` takes out the item at position `i`, a `usize`, and gives it back"
+        }
+        c->engine_report(node.start, "argument-count", own message, own fix)
+        return true
+    }
+    try c->engine_report_edit(
+        node.start,
+        "argument-count",
+        own message,
+        EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "${x}->remove_at(${at})",
+            note: ", which gives back the item at position `${i}`, not an optional, and panics past the end",
+            ..
+        },
+    )
+    return true
 }
 
 // zig: habits/containers.zig:getItem
@@ -1138,13 +2396,127 @@ pub fn (c: mut Engine)->engine_get_last(
 }
 
 // zig: habits/containers.zig:keepNone
-pub fn (c: mut Engine)->engine_keep_none(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:keepNone")
+pub fn (c: mut Engine)->engine_keep_none(a: EngineHabitArgs) bool!BodyError {
+    let node: ast::Expr = c.file.arena.expr(a.e)
+    let k: ast::ExprKind = node.kind
+    let object: ast::ExprRef
+    match k {
+        ast::ExprKind.MethodCall => object = k.object
+        _ => return false
+    }
+    if a.args.len() != 1 {
+        return false
+    }
+    let arg: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
+    if c.engine_literal_value(arg) != checked::Int128.of_u64(0) {
+        return false
+    }
+    let x: String = c.engine_source(object)
+    try c->engine_report_edit(
+        node.start,
+        "keep-none",
+        "`${x}->keep_first(0)` keeps none of the items: a list is emptied by `clear`",
+        EngineEdit{
+            start: node.start,
+            end: node.end,
+            text: "${x}->clear()",
+            note: ", which drops every item and keeps the room",
+            ..
+        },
+    )
+    return true
 }
 
 // zig: habits/containers.zig:entryAssign
-pub fn (c: mut Engine)->engine_entry_assign(_: ast::Assign) bool!BodyError {
-    return c->unported("zig:habits/containers.zig:entryAssign")
+pub fn (c: mut Engine)->engine_entry_assign(a: ast::Assign) bool!BodyError {
+    var place: ast::ExprRef = parser::strip_parens(a.target, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(place).kind
+    match k {
+        ast::ExprKind.Unary => {
+            if k.op == ast::UnaryOp.Deref {
+                place = parser::strip_parens(k.operand, c.file.arena)
+            }
+        }
+        _ => {}
+    }
+    let insert: ast::ExprKind = c.file.arena.expr(place).kind
+    let inner: ast::ExprRef
+    let default_arg: ast::ExprRef
+    match insert {
+        ast::ExprKind.MethodCall => {
+            if insert.name.text(c.src) != "or_insert" || insert.args.len() != 1 {
+                return false
+            }
+            inner = parser::strip_parens(insert.object, c.file.arena)
+            default_arg = c.file.arena.operands.get(insert.args)[0]
+        }
+        _ => return false
+    }
+    let entry: ast::ExprKind = c.file.arena.expr(inner).kind
+    let object: ast::ExprRef
+    let arg: ast::ExprRef
+    match entry {
+        ast::ExprKind.MethodCall => {
+            if entry.name.text(c.src) != "entry" || entry.args.len() != 1 {
+                return false
+            }
+            object = entry.object
+            arg = c.file.arena.operands.get(entry.args)[0]
+        }
+        _ => return false
+    }
+    let t: checked::Type = try c->engine_arg_alone_type(object)
+    if t == checked::ERR {
+        return true
+    }
+    if try c->engine_map_of(t) == null {
+        return false
+    }
+    let key_type: checked::Type = try c->engine_arg_alone_type(arg)
+    try c->engine_arg_alone(default_arg)
+    let value_type: checked::Type = try c->engine_arg_alone_type(a.value)
+    let m: String = c.engine_source(object)
+    let written: String = c.engine_source(arg)
+    let key: String
+    if key_type == checked::ERR {
+        key = written
+    } else {
+        key = (try c->engine_copy_of(written, key_type)) ?? written.clone()
+    }
+    let d: String = c.engine_source(default_arg)
+    let x: String = c.engine_source(a.value)
+    let given: String = try c->engine_given_text(a.value, value_type)
+    let message = "a `Map` has no `entry`: a value changes in place by its key, `m->at(key)` or `m->get(key)`, and only `put` inserts one"
+    let op: ?ast::BinOp = a.op
+    let start: u32 = c.file.arena.expr(a.target).start
+    if op == null {
+        try c->engine_report_edit(
+            start,
+            "assign-target",
+            own message,
+            EngineEdit{
+                start: start,
+                end: c.file.arena.expr(a.value).end,
+                text: "${m}->put(${key}, ${given})",
+                note: ", which keeps a key that has an entry, with the new value",
+                ..
+            },
+        )
+        return true
+    }
+    let first: String
+    if op == ast::BinOp.Add && c.engine_literal_value(default_arg) == checked::Int128.of_u64(0) {
+        first = own given
+    } else {
+        first = "${d} ${op.symbol()} ${x}"
+    }
+    c->engine_report(
+        start,
+        "assign-target",
+        own message,
+        "look the key up once: `let n = mut ${m}->get(${written})`, then `${m}->put(${key}, ${first})` where `n == null`, and `n.* ${op.symbol()}= ${x}` where it isn't",
+    )
+    return true
 }
 
 // SetAlgebra
@@ -1153,10 +2525,9 @@ enum EngineSetAlgebraKey implements std::Equality {
     Intersection,
     Difference,
     Subset,
-    List,
 }
 
-enum EngineContainerChange {
+enum EngineContainerChange implements std::Equality {
     Reverse,
     Sort,
     SortBy,
