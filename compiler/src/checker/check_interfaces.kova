@@ -237,6 +237,12 @@ fn check_package_interfaces(
             }
         }
         let format: Callee = default_format_slot(next_slot, k, u32(a.unit), units[a.unit].src)
+        if (
+            all != null
+            && has_format_slot(all, mine.len(), format, types.row(k), units[a.unit].src, mut diags)
+        ) {
+            continue
+        }
         out->add_slot(mut signatures, own format, null, 0)
         next_slot += 1
     }
@@ -497,14 +503,16 @@ fn package_conformance(
         out.gap = derived.clone()
         return out
     }
-    for j, a in at {
-        let owner: u32 = first + u32(j)
-        let row: TypeRow = types.row(owner)
-        let src: diag::Source = units[a.unit].src
-        let bound: ?CheckGap = check_thread_line(src, owner, row, types, mut diags)
-        if bound != null && inventory->stop(bound, "thread-bound diagnostics") {
-            out.gap = bound.clone()
-            return out
+    if at.len() != 0 {
+        let checker: mut Engine = mut declared.arguments[0]
+        mem::swap(mut checker.input.types, mut types)
+        let result: !BodyError = checker->check_any_thread(units, first, at, mut diags)
+        mem::swap(mut checker.input.types, mut types)
+        if result.error != null {
+            match result.error {
+                BodyError.PrefixDamage => return RowError.Malformed
+                _ => out.gap = unported(checker.refused.clone(), checker.src, 0)
+            }
         }
     }
     return out
@@ -683,9 +691,8 @@ fn interface_members(
     var seen = Map<String, u32>.new()
     for f in it.fns {
         let short: String = f.name.text(src)
-        let gap: CheckGap = unported("zig:declarations.zig:signature", src, f.start)
-        if short == "format" || (!ast::is_snake_case(short) && f.operator == null) {
-            return gap
+        if f.operator == null {
+            engine_check_name(mut diags, src, f.name, "function")
         }
         let previous: ?u32 = seen.get(short)
         if previous != null {
@@ -831,6 +838,36 @@ fn (out: mut CheckedInterfaces)->add_slot(
 ) {
     signatures.attached->push(callee.clone())
     out.slots->push(InterfaceSlot{ callee: own callee, unit: unit, name_start: name_start, .. })
+}
+
+// The std::Format arm of interfaces.zig:nameClash. An inherited clash is
+// reported at its declaration, not on each interface that extends it.
+fn has_format_slot(
+    slots: []InterfaceMember,
+    own_count: usize,
+    format: Callee,
+    row: TypeRow,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) bool {
+    for i, p in slots {
+        if p.sig.short != "format" {
+            continue
+        }
+        if !p.sig.same_shape(format.conformance_shape(), null) && !p.sig.erred() && i < own_count {
+            let name: String = row.own_name()
+            let header: String = ast::FnHeader.of(p.decl, src).render(src)
+            diags->add(
+                src,
+                p.decl.name.start,
+                "interface-clash",
+                "`${name}` declares `format` as `${header}`, and every interface has `std::Format`'s, `fn (x: Self).format(out: mut String)`, which `\${…}` calls: a type that implements `${name}` has one `format`, with one signature",
+                "rename it; a value of any interface has `format` already",
+            )
+        }
+        return true
+    }
+    return false
 }
 
 fn default_format_slot(slot: u32, owner: u32, file: u32, src: diag::Source) Callee {
@@ -2493,69 +2530,160 @@ fn (row: mut TypeRow)->add_std_interface(
     }
 }
 
-// An explicit promise covers only the type's own pointers and C fields.
-// A nested thread-bound field needs the path and fix from the transport checker.
-fn check_thread_line(
-    src: diag::Source,
-    owner: u32,
-    row: TypeRow,
-    types: TypeStore,
-    diags: mut diag::DiagnosticList,
-) ?CheckGap {
-    if src.in_std || row.iface != null {
-        return null
-    }
-    for n, iface in row.implemented {
-        if (
-            (types.row(iface).std_ifaces & ANY_THREAD) != 0
-            && types.task_thread_bound(checked::Type.of_named(owner)) != null
-        ) {
-            return unported("zig:interfaces.zig:checkAnyThread", src, row.implements_at[n].start)
+// zig: interfaces.zig:conditionedThreads
+fn (c: mut Engine)->conditioned_threads(owner: u32, iface: u32) checked::Type!BodyError {
+    let row: TypeRow = (try c->engine_stored_type_at(owner)).clone()
+    var args: ?List<checked::Type> = null
+    for condition in row.conditions {
+        if condition.on != Target.Iface{ index: iface } {
+            continue
         }
-    }
-    if (row.std_ifaces & ANY_THREAD) == 0 {
-        return null
-    }
-    let at: u32 = row.std_at[4]
-    let name: String = row.own_name()
-    if !types.handle(owner) && !types.c_owner(owner) {
-        diags->add(
-            src,
-            at,
-            "any-thread-unneeded",
-            "`std::AnyThread` speaks for a type's own raw pointers and `c::` types, and `${name}` holds neither: a type with neither has it already, from its fields",
-            "remove `std::AnyThread` from `${name}`'s line",
-        )
-        return null
-    }
-    for a in row.args {
-        let t: TypeRow = types.row(generic_parameter_index(a))
-        if (t.std_ifaces & ANY_THREAD) == 0 {
-            diags->add(
-                src,
-                at,
-                "any-thread-field",
-                "`${name}` names `std::AnyThread`, which speaks for its own raw pointers and `c::` types only, and its `${t.name}` could be a type tied to its thread",
-                "constrain it where it is declared, `${t.name}: std::AnyThread`",
-            )
-        }
-    }
-    for k in 0..<row.lists() {
-        for f in row.list(k) {
-            var met = List<u32>.new()
-            if f.c_written != null || types.holds_pointer(f.type, mut met) {
-                continue
-            }
-            let b: ?ThreadBound = types.task_thread_bound(f.type)
-            if b != null {
-                match b {
-                    ThreadBound.Param => continue
-                    _ => return unported("zig:interfaces.zig:threadWhy", src, at)
+        let bound: Target = condition.bound
+        match bound {
+            Target.Std => continue
+            Target.Iface => {
+                if ((try c->engine_stored_type_at(bound.index)).std_ifaces & ANY_THREAD) == 0 {
+                    continue
                 }
             }
         }
+        if args == null {
+            args = row.args.clone()
+        }
+        let i = usize(condition.parameter)
+        if args[i] != row.args[i] {
+            continue
+        }
+        let parameter: ?u32 = row.args[i].named_index()
+        if parameter == null {
+            return BodyError.PrefixDamage
+        }
+        var fresh: TypeRow = (try c->engine_stored_type_at(parameter)).clone()
+        fresh.std_ifaces |= ANY_THREAD
+        let standard: bool = c.engine_source_in_std(fresh.src)
+        args[i] = c.input.types->append_type(own fresh, standard)
     }
-    return null
+    if args != null {
+        return try c->engine_types_instance(owner, args)
+    }
+    return checked::Type.of_named(owner)
+}
+
+// zig: interfaces.zig:checkAnyThread
+fn (c: mut Engine)->check_any_thread(
+    units: []Unit,
+    first: u32,
+    at: []DeclAt,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    for j, a in at {
+        let owner: u32 = first + u32(j)
+        let src: diag::Source = units[a.unit].src
+        let row: TypeRow = (try c->engine_stored_type_at(owner)).clone()
+        if src.in_std || row.iface != null {
+            continue
+        }
+        let name: String = own_spelling(src, row.name)
+        for n, iface in row.implemented {
+            if ((try c->engine_stored_type_at(iface)).std_ifaces & ANY_THREAD) == 0 {
+                continue
+            }
+            let held: checked::Type = try c->conditioned_threads(owner, iface)
+            let b: ?ThreadBound = try c->thread_bound(held)
+            if b == null {
+                break
+            }
+            let own_pointer: bool
+            match b {
+                ThreadBound.Handle => {
+                    own_pointer = b.holder.base().named_index() == held.named_index()
+                }
+                _ => own_pointer = false
+            }
+            let fix: String
+            if own_pointer {
+                let line: String = try c->engine_implements_line(owner, "std::AnyThread")
+                let origin: SourceRef = (try c->engine_info_at(iface)).src
+                let full: String = (try c->engine_info_at(iface)).name.clone()
+                let target: String = c.spelled_in(TypeRow{ name: full, src: origin, .. }, row.src)
+                fix = "if the C library allows one `${name}` on different threads, one at a time, say so on its line: `${line}`; if it doesn't, `${name}` can't implement `${target}`: keep ${diag::an(name)} in one task, and send it work on a `std::Channel`"
+            } else {
+                fix = c.input.types.transport_fix(b, src, units, c.input.packages)
+            }
+            let origin: SourceRef = (try c->engine_info_at(iface)).src
+            let full: String = (try c->engine_info_at(iface)).name.clone()
+            let target: String = c.spelled_in(TypeRow{ name: full, src: origin, .. }, row.src)
+            let why: String = try c->transport_why(held, b, src, units)
+            report(
+                mut diags,
+                src,
+                row.implements_at[n].start,
+                "thread-bound",
+                "`${name}` implements `${target}`, which extends `std::AnyThread`, so a value of it may go to another task, and ${why}",
+                own fix,
+            )
+            break
+        }
+        if (row.std_ifaces & ANY_THREAD) == 0 {
+            continue
+        }
+        let site: u32 = row.std_at[usize(THREAD_TAG)]
+        if try c->engine_handle_pointer(owner) == null && try c->engine_c_owner(owner) == null {
+            report(
+                mut diags,
+                src,
+                site,
+                "any-thread-unneeded",
+                "`std::AnyThread` speaks for a type's own raw pointers and `c::` types, and `${name}` holds neither: a type with neither has it already, from its fields",
+                "remove `std::AnyThread` from `${name}`'s line",
+            )
+            continue
+        }
+        if row.generic != null {
+            for arg in row.args {
+                let parameter: ?u32 = arg.named_index()
+                if parameter == null {
+                    return BodyError.PrefixDamage
+                }
+                let t: TypeRow = try c->engine_info_at(parameter)
+                if (t.std_ifaces & ANY_THREAD) == 0 {
+                    report(
+                        mut diags,
+                        src,
+                        site,
+                        "any-thread-field",
+                        "`${name}` names `std::AnyThread`, which speaks for its own raw pointers and `c::` types only, and its `${t.name}` could be a type tied to its thread",
+                        "constrain it where it is declared, `${t.name}: std::AnyThread`",
+                    )
+                }
+            }
+        }
+        for k in 0..<row.lists() {
+            for f in row.list(k) {
+                if try c->engine_holds_pointer(f.type) || f.c_written != null {
+                    continue
+                }
+                let b: ?ThreadBound = try c->thread_bound(f.type)
+                if b == null {
+                    continue
+                }
+                match b {
+                    ThreadBound.Param => continue
+                    _ => {}
+                }
+                let field: String = field_type_name(f.type, src, units, c.input.types)
+                let why: String = try c->transport_why(f.type, b, src, units)
+                report(
+                    mut diags,
+                    src,
+                    site,
+                    "any-thread-field",
+                    "`${name}` names `std::AnyThread`, which speaks for its own raw pointers and `c::` types only, and `${name}.${f.name}` is ${diag::an(field)}: ${why}",
+                    c.input.types.transport_fix(b, src, units, c.input.packages),
+                )
+            }
+        }
+    }
 }
 
 // zig: interfaces.zig:lineConditions

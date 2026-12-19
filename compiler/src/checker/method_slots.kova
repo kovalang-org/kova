@@ -1,9 +1,18 @@
 import kova_selfhost::std_assets
 
+struct OwnerMethods {
+    names: Map<String, u32> = Map<String, u32>.new(),
+}
+
+// zig: tables.zig:Table.attached
 // zig: tables.zig:Table.context_methods
 // zig: tables.zig:Table.first_paired
 // zig: tables.zig:Table.value_fns
 struct MethodSlots {
+    indexed: bool = false,
+    owners: Map<u32, usize> = Map<u32, usize>.new(),
+    by_owner: List<OwnerMethods> = List<OwnerMethods>.new(),
+    attached_by_slot: Map<u32, u32> = Map<u32, u32>.new(),
     context_methods: Map<String, List<u32>> = Map<String, List<u32>>.new(),
     candidates: Map<u32, Callee> = Map<u32, Callee>.new(),
     first_paired: Names = Names{ closed: std_assets::PrefixSection.FirstPaired, .. },
@@ -11,9 +20,19 @@ struct MethodSlots {
 }
 
 // zig: tables.zig:Table.indexAttached
-fn (input: mut BodyInput)->index_methods() !RowError {
-    var slots = MethodSlots{ .. }
-    for sig in input.sigs {
+fn (engine: mut Engine)->index_methods() !RowError {
+    var slots = MethodSlots{ indexed: true, .. }
+    for i, callee in engine.input.attached {
+        if !slots.attached_by_slot.contains(callee.slot) {
+            slots.attached_by_slot->put(callee.slot, u32(i))
+        }
+    }
+    let local: []SignatureRow!BodyError = engine->engine_local_sigs()
+    if local.error != null {
+        return RowError.Malformed
+    }
+    for i in 0..<local.len() {
+        let sig: SignatureRow = engine.input.sigs[i]
         let f: Callee = sig.callee
         let owner: ?u32 = f.owner
         if sig.pair != null && slots.first_paired.package.get(f.short) == null {
@@ -33,9 +52,36 @@ fn (input: mut BodyInput)->index_methods() !RowError {
         ) {
             slots.value_fns->put(owner, f.slot)
         }
+        if f.twin || f.kind == SignatureKind.Required {
+            continue
+        }
+        let receiver: ?u32 = sig.attached_to()
+        if receiver == null {
+            continue
+        }
+        // Indexing must not demand a prefix row. An incomplete input
+        // still needs the ordered scan, not a partial first-match map.
+        if receiver >= engine.input.types.len() || !engine.input.types.holds(receiver) {
+            slots.indexed = false
+            continue
+        }
+        let row: TypeRow!BodyError = engine->engine_table_type_at(receiver)
+        if row.error != null {
+            return RowError.Malformed
+        }
+        let decl: u32 = row.decl(receiver)
+        let written: Callee = engine.input.sigs[i].callee
+        let bucket: usize = slots.owners.get(decl) ?? slots.by_owner.len()
+        if bucket == slots.by_owner.len() {
+            slots.owners->put(decl, bucket)
+            slots.by_owner->push(OwnerMethods{ .. })
+        }
+        if !slots.by_owner[bucket].names.contains(written.short) {
+            slots.by_owner[bucket].names->put(written.short.clone(), written.slot)
+        }
     }
     // The local candidate run precedes the installed run for each name.
-    let prefix: ?Prefix = input.types.installed()
+    let prefix: ?Prefix = engine.input.types.installed()
     if prefix != null {
         for section in [
             std_assets::PrefixSection.ValueFns,
@@ -48,7 +94,7 @@ fn (input: mut BodyInput)->index_methods() !RowError {
                     if section == std_assets::PrefixSection.ValueFns {
                         let owner: u32 = try c->word(row)
                         let slot: u32 = try c->word(row)
-                        if owner >= prefix.type_count() || slot >= input.written.start {
+                        if owner >= prefix.type_count() || slot >= engine.input.written.start {
                             return RowError.Malformed
                         }
                         if slots.value_fns.get(owner) == null {
@@ -58,7 +104,7 @@ fn (input: mut BodyInput)->index_methods() !RowError {
                         let name: String = try c->text(row)
                         for _ in 0..<try c->count(row) {
                             let slot: u32 = try c->word(row)
-                            if slot >= input.written.start {
+                            if slot >= engine.input.written.start {
                                 return RowError.Malformed
                             }
                             let sig: SignatureRow = try prefix.signature_row(slot)
@@ -75,7 +121,7 @@ fn (input: mut BodyInput)->index_methods() !RowError {
             }
         }
     }
-    input.methods = own slots
+    engine.input.methods = own slots
 }
 
 fn (s: mut MethodSlots)->candidate(f: Callee) {

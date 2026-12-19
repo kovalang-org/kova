@@ -49,14 +49,21 @@ fn add_c_reach_type(t: checked::Type, pending: mut List<ForeignNode>, formatted:
 fn (e: mut ForeignEdges)->call(call: checked::Call) {
     if call.through != null {
         e.unknown = true
-    } else if call.type_args.count != 0 {
-        e.specialize = true
     } else {
-        e.calls->add(call.func)
+        e->target(call.func, call.type_args.count)
     }
 }
 
-struct ForeignReachBody {
+// An instance of an erroneous template reaches an unknown body. Keep its
+// declaration edge even when a concrete walk is still needed to rule out C.
+fn (e: mut ForeignEdges)->target(slot: u32, count: u32) {
+    e.calls->add(slot)
+    if count != 0 {
+        e.specialize = true
+    }
+}
+
+pub struct ForeignReachBody {
     edges: ?ForeignEdges,
     body: ?checked::BodyId,
     direct: bool,
@@ -124,15 +131,30 @@ fn declaration_c_mark(decl: ast::Decl, src: diag::Source) ?ast::CcallMark {
     return null
 }
 
+// Like the specialization visitor, the installed reader can publish a checked
+// body to the observer. Its edge summary is independent of that body's store.
+pub interface MarkVisitor {
+    fn (v: mut Self)->visit_mark_body(
+        templates: mut StdTemplates,
+        types: mut TypeStore,
+        slot: u32,
+        io: std::Io,
+    ) ?ForeignReachBody
+}
+
 // zig: c_reach.zig:Graph.validate
 fn (g: ForeignReachGraph).validate(
-    input: BodyInput,
+    visitor: mut MarkVisitor,
+    templates: mut StdTemplates,
+    input: mut BodyInput,
     bodies: checked::Bodies,
     units: []Unit,
     diags: mut diag::DiagnosticList,
     gaps: mut List<CheckGap>,
     fail_fast: bool,
+    io: std::Io,
 ) {
+    var installed = Map<u32, ForeignReachBody>.new()
     for root in g.roots {
         let u: Unit = units[root.job.unit]
         let id: ?checked::BodyId = root.info.body
@@ -144,11 +166,15 @@ fn (g: ForeignReachGraph).validate(
             continue
         }
         let status: ForeignMarkReach = g.reaches_c(
-            input,
+            mut installed,
+            mut visitor,
+            mut templates,
+            mut input,
             bodies,
             root.info,
             u.src,
             root.job.span.start,
+            io,
         )
         match status {
             ForeignMarkReach.Reaches => {}
@@ -187,13 +213,44 @@ enum ForeignMarkReach {
     },
 }
 
+// Standalone, non-emitting visit: retain only edges, never temporary row IDs.
+pub fn mark_body_edges(bodies: checked::Bodies, f: checked::Function) ForeignReachBody {
+    let b: checked::Body = bodies.body(f.body)
+    var walk = WitnessReplay.new(0, 1)
+    walk.c_edges = ForeignEdges{ .. }
+    if !f.generic && f.pack_flags == null {
+        walk->add_body(0, bodies, f.body, false)
+        if walk.c_edges == null {
+            panic("a mark walk lost its edges")
+        }
+        let result: ?checked::Type = f.ret
+        if !f.dispatch && result != null {
+            walk.c_edges.held->add(result.word())
+        }
+        for t in bodies.type_run(b.formats) {
+            walk.c_edges.formatted->push(t)
+        }
+    }
+    return ForeignReachBody{
+        edges: own walk.c_edges,
+        body: null,
+        direct: has_c_call(bodies, f.body) || f.dispatch,
+        erred: b.erred,
+        generic: f.generic,
+    }
+}
+
 // zig: c_reach.zig:Graph.reachesC
 fn (g: ForeignReachGraph).reaches_c(
-    input: BodyInput,
+    installed: mut Map<u32, ForeignReachBody>,
+    visitor: mut MarkVisitor,
+    templates: mut StdTemplates,
+    input: mut BodyInput,
     bodies: checked::Bodies,
     root: ForeignReachBody,
     src: diag::Source,
     start: u32,
+    io: std::Io,
 ) ForeignMarkReach {
     var pending = List<ForeignNode>.new()
     var seen = Set<ForeignNode>.new()
@@ -243,7 +300,22 @@ fn (g: ForeignReachGraph).reaches_c(
         let formatted: bool
         match node {
             ForeignNode.Function => {
-                body = g.functions.get(node.slot).clone()
+                if node.slot < input.written.start {
+                    if !installed.contains(node.slot) {
+                        let visited: ?ForeignReachBody = visitor->visit_mark_body(
+                            mut templates,
+                            mut input.types,
+                            node.slot,
+                            io,
+                        )
+                        if visited != null {
+                            installed->put(node.slot, own visited)
+                        }
+                    }
+                    body = installed.get(node.slot).clone()
+                } else {
+                    body = g.functions.get(node.slot).clone()
+                }
                 if body == null {
                     // A pending std body needs a visit before ruling out C.
                     gap = unported("zig:generics.zig:Instantiated.Mono.visitBody", src, start)

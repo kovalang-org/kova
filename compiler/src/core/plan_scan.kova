@@ -155,6 +155,7 @@ enum ScanCallee {
 
 // What one body's scan reads.
 struct Scanned {
+    origin: ?checked::LocId,
     function: u32,
     lexical: ?u32,
     anons: checked::Run<checked::Anon>,
@@ -163,6 +164,12 @@ struct Scanned {
     template: checked::Template,
     // The body's result as its signature gives it.
     result: checked::ValueType,
+}
+
+fn (s: Scanned).at_origin(origin: ?checked::LocId) Scanned {
+    var site: Scanned = s
+    site.origin = origin
+    return site
 }
 
 fn scan_context(
@@ -177,6 +184,7 @@ fn scan_context(
     let facts: checked::Facts = rows.facts(at)
     let template: checked::Template = rows.template(facts.template)
     return Scanned{
+        origin: null,
         function: function,
         lexical: lexical,
         anons: row.anons,
@@ -907,7 +915,13 @@ fn (p: mut Plan)->walk(
 
 fn (p: mut Plan)->gap(s: Scanned, id: checked::OccId, reason: GapReason) {
     p.gaps->push(
-        PlanGap{ function: s.function, occurrence: id, lexical: s.lexical, reason: reason },
+        PlanGap{
+            function: s.function,
+            occurrence: id,
+            lexical: s.lexical,
+            at: s.origin,
+            reason: reason,
+        },
     )
 }
 
@@ -1662,7 +1676,7 @@ fn (p: mut Plan)->expression(
     }
     let k: checked::ExprKind = x.kind
     match k {
-        checked::ExprKind.Prototype => return try p->c_address(m, s, id, k.name)
+        checked::ExprKind.Prototype => return try p->c_address(m, s.at_origin(x.origin), id, k.name)
         _ => try p->check_value(m, s, id)
     }
     match k {
@@ -1701,7 +1715,9 @@ fn (p: mut Plan)->expression(
             }
             p->push_pair(k.call, k.then)
         }
-        checked::ExprKind.PointerCall => try p->scan_pointer_call(m, s, c, id, k)
+        checked::ExprKind.PointerCall => {
+            try p->scan_pointer_call(m, s.at_origin(x.origin), c, id, k)
+        }
         checked::ExprKind.Select => {
             p.work->push(ScanFrame.Expr{ expr: k.b })
             p->push_pair(k.mask, k.a)
@@ -1732,7 +1748,9 @@ fn (p: mut Plan)->expression(
             )
         }
         checked::ExprKind.ForeignCall => {
-            let shape: u32 = try p->c_import(String.over(m.text(k.name)))
+            let index: u32 = try p->c_import(String.over(m.text(k.name)))
+            let typed: ForeignTypes = try call_types(m, s.facts, id, k.args)
+            let shape: ?u32 = try p->imported(m, s.at_origin(x.origin), id, index, typed)
             p.work->push(
                 ScanFrame.ForeignArgs{ site: id, args: k.args, shape: shape, next: 0, lane: 0 },
             )

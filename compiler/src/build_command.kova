@@ -6,6 +6,7 @@ import std::fs
 import std::hex
 import std::stderr
 import std::stdout
+import kova_selfhost::abi
 import kova_selfhost::ast
 import kova_selfhost::c_build
 import kova_selfhost::c_table
@@ -757,6 +758,9 @@ fn (p: ProgramProduct).build_image(
     settings.plan.system_link = system
     var probe: NativeProbe!NativeFault = pipeline->probe_with_c(m, settings, p.pack, null, p.tables)
     let site: String = "${name}.kova"
+    if pipeline.report_dispute(m, t, io) {
+        return 1
+    }
     if probe.error != null {
         return print_refusal("zig:core/build.zig:fragments", "${site}: ${probe.error}", io)
     }
@@ -988,4 +992,108 @@ fn write_temporary(file: String, bytes: []u8, io: std::Io) !std::IoError {
     var opened: fs::FileWriter = try fs::FileWriter.open(file, fs::IfExists.Fail, io)
     try opened->write(bytes, io)
     try fs::chmod(file, 0o700, io)
+}
+
+// zig: driver/route.zig:writeGap.Name.format
+fn gap_name(m: checked::Module, f: checked::Function, test_root: bool, anonymous: bool) String {
+    let lead: String
+    if anonymous {
+        lead = "an anonymous function in "
+    } else {
+        lead = ""
+    }
+    let name = String.over(m.text(f.name))
+    if test_root {
+        return "${lead}test \"${name}\""
+    }
+    let owner: ?checked::Text = f.owner
+    if owner != null {
+        return "${lead}`${String.over(m.text(owner))}.${name}`"
+    }
+    return "${lead}`${name}`"
+}
+
+// A disputed C record is a source error, not a missing lowering. Other gaps
+// continue to the native refusal with their original reason.
+fn (w: NativePipeline).report_dispute(m: checked::Module, t: target::Target, io: std::Io) bool {
+    let gaps: []core::PlanGap = w.plan.gap_rows()
+    if gaps.len() == 0 {
+        return false
+    }
+    let text: ?String!core::PlanFault = disputed_gap(w.plan, m, gaps[0], t)
+    if text.error != null || text == null {
+        return false
+    }
+    stderr::print(text, io)
+    return true
+}
+
+// zig: driver/route.zig:writeGap
+fn disputed_gap(
+    p: core::Plan,
+    m: checked::Module,
+    gap: core::PlanGap,
+    t: target::Target,
+) ?String!core::PlanFault {
+    let slot: ?u32 = gap.function
+    let reason: core::GapReason = gap.reason
+    match reason {
+        core::GapReason.Foreign => {
+            let record: ?checked::Type = reason.record
+            if record == null || slot == null {
+                return null
+            }
+            let decl: ?checked::TypeDecl = m.declaration(record)
+            if decl == null {
+                return null
+            }
+            let f: checked::Function = try p.function_row(m, slot)
+            let at: ?checked::LocId = gap.at
+            let loc: ?checked::Loc
+            if at != null {
+                loc = m.bodies.loc(at)
+            } else {
+                loc = f.loc
+            }
+            var out = ""
+            if loc != null {
+                out->append("${String.over(m.text(loc.file))}:${loc.line}:${loc.col}: ")
+            }
+            let name: String = gap_name(m, f, p.is_test_body(m, slot), gap.lexical != null)
+            let ty = String.over(m.text(decl.name))
+            let c: ?checked::ForeignRecordId = decl.c_record
+            let spelling: String
+            if c != null {
+                spelling = String.over(m.text(m.record(c).spelling))
+            } else {
+                spelling = ty.clone()
+            }
+            let passed: ?u32 = reason.passed
+            if passed != null {
+                let callback: String = gap_name(m, try p.function_row(m, passed), false, false)
+                let how: String
+                if reason.returned {
+                    how = "returns"
+                } else {
+                    how = "takes"
+                }
+                out->append(
+                    "error[c-by-value]: ${callback} ${how} `${ty}` by value, and ${name} passes ${callback} to C",
+                )
+            } else {
+                out->append("error[c-by-value]: ${name} passes `${ty}` by value between Kova and C")
+            }
+            let why: String
+            if p.convention == abi::Convention.Aapcs64 {
+                why = "GCC counts a union's zero-width bit-field in it as a member, so to GCC it is no homogeneous float aggregate; Clang ignores the bit-field"
+            } else {
+                why = "GCC counts an unnamed bit-field in it as an integer, Clang ignores it"
+            }
+            out->append(
+                ", but GCC and Clang pass C's `${spelling}` differently on ${t} (${why}), so no one way is right: pass it by its address instead, `mut` in Kova and `${spelling} *` in C, or change the C type\n",
+            )
+            return out
+        }
+        _ => return null
+    }
 }

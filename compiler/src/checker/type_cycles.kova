@@ -98,15 +98,11 @@ fn (e: CycleEdge).of(types: TypeStore) Field {
     return types.row(e.s).list(e.list)[e.field].clone()
 }
 
-// The record the edge's field is in, as a message names it: `Line`, or
-// `Expr.Neg` for a variant.
-fn (e: CycleEdge).owner(types: TypeStore) String {
-    let row: TypeRow = types.row(e.s)
-    let name: String = types.type_name(checked::Type.of_named(e.s))
-    if e.list == 0 || row.variants == null {
-        return name
+fn (e: CycleEdge).variant() ?usize {
+    if e.list == 0 {
+        return null
     }
-    return "${name}.${row.variants[e.list - 1].name.text}"
+    return e.list - 1
 }
 
 // Reports the cycle that ends at the last edge of the path and starts at `t`.
@@ -132,8 +128,8 @@ fn (w: mut CycleWalk)->cycle(
             return
         }
     }
-    // Names stay as this check spells them only within one module.
-    for e in edges {
+    var how = ""
+    for k, e in edges {
         let row: TypeRow = types.row(e.s)
         let from: SourceRef = row.src
         match from {
@@ -145,13 +141,13 @@ fn (w: mut CycleWalk)->cycle(
             }
             _ => {}
         }
-        if row.c_record != null || e.owner(types).contains("::") {
+        // zig: generics.zig:checkCycles.Edge.owner
+        // The owner is a record name, not the type of the field it holds.
+        let owner: String = row.named_in(reader, units, types, e.variant())
+        if row.c_record != null || owner.contains("::") {
             w.gap = recursion_gap(units, w.first, types)
             return
         }
-    }
-    var how = ""
-    for k, e in edges {
         let f: Field = e.of(types)
         let sep: String
         if k == 0 {
@@ -161,14 +157,14 @@ fn (w: mut CycleWalk)->cycle(
         } else {
             sep = ", "
         }
-        let held: String = types.type_name(f.type)
-        if types.row(e.s).array != null {
-            how->append("${sep}`${e.owner(types)}` holds `${held}`s in place")
+        let held: String = field_type_name(f.type, reader, units, types)
+        if row.array != null {
+            how->append("${sep}`${owner}` holds `${held}`s in place")
         } else {
-            how->append("${sep}`${e.owner(types)}.${f.name}` is ${diag::an(held)}")
+            how->append("${sep}`${owner}.${f.name}` is ${diag::an(held)}")
         }
     }
-    let name: String = head.declared_name ?? head.name
+    let name: String = head.spelled_in(reader, units)
     let message: String = "`${name}` holds itself, so it would have no end: ${how}"
     let at: u32 = edges[0].of(types).start
     let fix: ?String = cycle_fix(edges, reader, at, units, types)
@@ -288,10 +284,11 @@ fn cycle_fix(
         SourceRef.File => here = units[usize(from.index)].src.name == reader.name && at == f.start
         _ => {}
     }
-    let field_owner: String = chosen.owner(types)
+    // zig: generics.zig:checkCycles.Edge.owner
+    let field_owner: String = owner.named_in(reader, units, types, chosen.variant())
     match best {
         CycleRepair.List => {
-            let item: String = types.type_name(types.row(target).args[0])
+            let item: String = field_type_name(types.row(target).args[0], reader, units, types)
             let where_: String
             if here {
                 where_ = ""
@@ -307,17 +304,17 @@ fn cycle_fix(
             return "${where_}hold the items elsewhere with `${f.name}: List<${item}>`; a list has no fixed length${null_note}"
         }
         CycleRepair.Indirect => {
-            let type_name: String = types.type_name(f.type)
+            let type_name: String = field_type_name(f.type, reader, units, types)
             if here {
                 return "mark the field `indirect`, so it holds its value elsewhere and the cycle ends: `${f.name}: indirect ${type_name}`"
             }
             return "mark `${field_owner}.${f.name}` `indirect`, so it holds its value elsewhere and the cycle ends: `${f.name}: indirect ${type_name}`"
         }
         CycleRepair.Tail => {
-            let item: String = types.type_name(f.type.base())
+            let item: String = field_type_name(f.type.base(), reader, units, types)
             let tail: String
             if owner.generic == chosen.s {
-                tail = "Tail<${types.args_text(owner.args)}>"
+                tail = "Tail<${types.arguments_in(owner.args, reader, units)}>"
             } else {
                 tail = "Tail"
             }

@@ -134,6 +134,7 @@ pub struct Written {
     text: String = "",
     start: u32 = 0,
     file: u32 = 0,
+    at: TypeAt = TypeAt.Local,
     // A signature shares these across its parameters and result.
     in_interface: ?String = null,
     on_self: bool = false,
@@ -197,6 +198,7 @@ fn (r: mut Written)->resolve_over(
     r.text = w.text.clone()
     r.start = w.start
     r.file = w.file
+    r.at = w.at
     r.hole = hole
     r.given = hole != null
     r.alias = null
@@ -532,7 +534,7 @@ fn (w: mut Written)->resolve_inner(
         if to == checked::ERR {
             return checked::ERR
         }
-        t = store->pointer(to)
+        t = w->checked_pointer(a, r, b, to, src, names, mut store, mut diags)
     } else if w.text[r..<b] == "AnyPtr" {
         t = store->pointer(checked::VOID)
     } else if w.text[r..<b] == "Ptr" || starts(w.text, r, b, "AnyPtr<") {
@@ -614,6 +616,46 @@ fn (w: mut Written)->resolve_inner(
         t = t.optional()
     }
     return t
+}
+
+// The declaration reader has already resolved the pointee. Check it before
+// interning the pointer, with the same field and spelling context as in a body.
+fn (w: mut Written)->checked_pointer(
+    a: usize,
+    r: usize,
+    b: usize,
+    to: checked::Type,
+    src: diag::Source,
+    names: NameScope,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    let parsed = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+    var c: Engine = store->take_type_reader(src.clone(), own parsed, w.file, mut diags)
+    if !src.root && !src.in_std {
+        c.input.units = names.module_units()
+    }
+    let key = EngineWkey{ start: w.start, len: w.text.len(), at: w.at, .. }
+    let invalid: bool!BodyError = c->engine_written_value_meant(
+        key,
+        r,
+        w.text[a..<r],
+        w.text[r..<b],
+        to,
+    )
+    store.* = own c.input.types
+    diags.* = own c.diags
+    if invalid.error != null {
+        match invalid.error {
+            BodyError.PrefixDamage => store.bad_bucket = true
+            _ => return w->unported(src, w.inner_start(r), own c.refused)
+        }
+        return checked::ERR
+    }
+    if invalid {
+        return checked::ERR
+    }
+    return store->pointer(to)
 }
 
 // Use the same C type checks and edits in declarations and body annotations.
@@ -750,10 +792,44 @@ pub fn (names: mut Declared)->lookup_written(
         if usize(w.file) >= names.files.len() {
             return w->unported(src, start, "zig:c_names.zig:written")
         }
-        let file: FileScope = names.files[usize(w.file)]
-        let header: ?ForeignHeader = names.bound_header(w.file)
-        if file.c != null && header == null {
+        let number: ?u32 = names.files[usize(w.file)].c
+        if number != null && names.bound_header(w.file) == null {
             return w->unported(src, start, "zig:c_names.zig:written")
+        }
+        if names.arguments.len() != 0 {
+            // Declaration and body reads must intern the same C records, including
+            // their callback fields. Lend the declaring file's header to the reader.
+            let c: mut Engine = mut names.arguments[0]
+            c->argument_source(SourceRef.File{ index: w.file })
+            mem::swap(mut c.input.scope, mut names.files[usize(w.file)])
+            if number != null {
+                mem::swap(mut c.input.c, mut names.headers[usize(number)])
+            }
+            mem::swap(mut c.input.types, mut store)
+            mem::swap(mut c.diags, mut diags)
+            c.refused = ""
+            let result: checked::Type!BodyError = c->engine_written(text, start, w.exposed)
+            mem::swap(mut c.diags, mut diags)
+            mem::swap(mut c.input.types, mut store)
+            if number != null {
+                mem::swap(mut c.input.c, mut names.headers[usize(number)])
+            }
+            mem::swap(mut c.input.scope, mut names.files[usize(w.file)])
+            if result.error != null {
+                match result.error {
+                    BodyError.PrefixDamage => store.bad_bucket = true
+                    _ => return w->unported(src, start, c.refused.clone())
+                }
+                return checked::ERR
+            }
+            return result
+        }
+        let file: FileScope = names.files[usize(w.file)]
+        let header: ?ForeignHeader
+        if number != null {
+            header = names.headers[usize(number)]
+        } else {
+            header = null
         }
         var work = BodyWorkspace.new()
         let t: checked::Type!BodyError = work->c_written(

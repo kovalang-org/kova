@@ -214,3 +214,66 @@ fn (l: mut ReceiptLane)->discover(instance: ReceiptInstance) {
     l.rows->put(instance.key.clone(), ReceiptRow{ status: "validated", .. })
     l->observe(instance.key, "discover", "discovered", null)
 }
+
+struct ReceiptVisit {
+    key: String,
+    fields: String,
+    resolution: String,
+}
+
+// Only the mark graph can demand another installed body here. Neither the live
+// function set nor the emitted image grows during this visit.
+// zig: checker/generics.zig:Instantiated.Mono.visitBody
+fn (d: mut CheckedDump)->visit_mark_body(
+    templates: mut checker::StdTemplates,
+    types: mut checker::TypeStore,
+    slot: u32,
+    io: std::Io,
+) ?checker::ForeignReachBody {
+    let prefix: ?checker::Prefix = types.installed()
+    if prefix == null {
+        return null
+    }
+    var module = checked::Module.new()
+    let f: ?checked::Function = templates->load(mut module, prefix, slot)
+    if f == null {
+        return null
+    }
+    let edges: checker::ForeignReachBody = checker::mark_body_edges(module.bodies, f)
+    if d.dest == null || d.gap != null || f.generic || f.pack_flags != null {
+        return edges
+    }
+    let target: ?ReceiptTarget = d.lane.target(types, slot)
+    if target == null {
+        d->unported("zig:checker/body_receipt.zig:Encode.target")
+        return edges
+    }
+    var origin: ?ReceiptOrigin = target.installed_origin(io)
+    if origin == null {
+        d->unported("zig:checker/body_receipt.zig:Lane.origin")
+        return edges
+    }
+    origin.template = false
+    d.lane.files->put("std/${origin.file.path}", origin.file.clone())
+    let mark: checker::JobMark = types->begin()
+    let body: checked::Body = module.bodies.body(f.body)
+    for v in module.bodies.local_run(body.locals) {
+        types->demand_type(v.type)
+    }
+    let data: ?BodyPayload = d.lane.payload(mut types, module.bodies, body, true, [], [])
+    types->abort(mark)
+    if data == null {
+        d->unported("zig:checker/body_receipt.zig:payload")
+    } else if data.instance || data.indexed_store || data.demands.len() != 0 {
+        d->unported("zig:checker/generics.zig:Mono.walkBody")
+    } else {
+        d.marked->push(
+            ReceiptVisit{
+                key: origin.key(null),
+                fields: own data.fields,
+                resolution: own data.resolution,
+            },
+        )
+    }
+    return edges
+}
