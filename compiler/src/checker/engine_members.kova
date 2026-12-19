@@ -1051,9 +1051,9 @@ pub fn (c: mut Engine)->engine_key_index(
             let message = "${reason}: `${m}.at(${k})` reads the ${value} of one, and `${m}->at(${k})` changes it"
             if map != null {
                 if store != null {
-                    try c->engine_map_store(e, open, map, reason, store)
+                    try c->engine_map_store(e, open, map, own reason, store)
                 } else {
-                    try c->engine_map_access(e, open, map, reason, message, written)
+                    try c->engine_map_access(e, open, map, own reason, own message, written)
                 }
                 try c->engine_arg_alone(x.index)
                 return true
@@ -1136,69 +1136,358 @@ fn (c: mut Engine)->engine_map_binding(
 }
 
 // zig: members.zig:mapAccess
-pub fn (c: mut Engine)->engine_map_access(
-    _: ast::ExprRef,
-    _: u32,
-    _: EngineTypesMapOfKey,
-    _: String,
-    _: String,
-    _: bool,
+fn (c: mut Engine)->engine_map_access(
+    e: ast::ExprRef,
+    open: u32,
+    types: EngineTypesMapOfKey,
+    reason: own String,
+    message: own String,
+    written: bool,
 ) !BodyError {
-    return c->unported("zig:members.zig:mapAccess")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let x: ast::ExprKind = node.kind
+    let object: ast::ExprRef
+    let key: ast::ExprRef
+    match x {
+        ast::ExprKind.Index => {
+            object = x.object
+            key = x.index
+        }
+        _ => panic("expected an index expression")
+    }
+    let m: String = c.engine_source(object)
+    let k: String = c.engine_source(key)
+    let method_: String
+    if written {
+        method_ = "->at("
+    } else {
+        method_ = ".at("
+    }
+    let call = "${m}${method_}${k})"
+    var edit: EngineEdit = EngineEdit.of(node, call.clone())
+    let binding: ?EngineEdit = try c->engine_map_binding(e, types.value, edit, written)
+    if binding != null {
+        edit = own binding
+    }
+    let span: ?[2]u32 = try c.engine_map_statement(edit)
+    if span == null {
+        let advice: String
+        if written {
+            advice = "use `->at` with a writable map and a key of the map's key type"
+        } else {
+            advice = "use `.at` with a key of the map's key type to read a value in place"
+        }
+        c->engine_report(open, "key-index", own reason, own advice)
+        return
+    }
+    let src: String = c.src.text
+    let text = "${src[usize(span[0])..<usize(edit.start)]}${edit.text}${src[usize(edit.end)..<usize(span[1])]}"
+    let failure: ?EngineRepairFailure = try c->engine_check_repair(text, edit)
+    if failure != null {
+        // The annotated binding retains the bytes after the lookup.
+        let call_at: usize = (
+            usize(edit.start - span[0]) + edit.text.len() - usize(edit.end - node.end) - call.len()
+        )
+        let advice: String
+        if failure.code == "type-too-big" {
+            advice = "the lookup replacement would use a type that takes 2^50 bytes (1 PiB) or more; reduce the size of that type before using the map entry"
+        } else if written && failure.engine_not_writable() {
+            advice = "use a writable map (a `var` or a `mut` parameter) before taking a place with `->at`"
+        } else if failure.engine_at_key(
+            call_at + c.engine_source(object).len() + method_.len(),
+            c.engine_source(key),
+        ) {
+            let then_: String
+            if written {
+                then_ = "use `->at` to change the entry"
+            } else {
+                then_ = "use `.at` to read the entry"
+            }
+            advice = c.engine_map_key_advice(key, types.key, then_)
+        } else if parser::is_one_of(failure.code, ["move-item", "view-return", "view-var"]) {
+            advice = "`${call}` reads a value still held by the map; use a read-only view, or clone the value or remove the entry if you need to own it"
+        } else if failure.code == "untyped-local" {
+            advice = "use `${call}` and write the type of the local that holds the result"
+        } else if failure.code == "own-plain" {
+            advice = "read the plain value with `${call}`, without `own`"
+        } else if parser::is_one_of(failure.code, ["same-value", "same-place"]) {
+            advice = "use separate calls for places that would borrow the same map together"
+        } else {
+            let use_: String
+            if written {
+                use_ = "changed in place"
+            } else {
+                use_ = "read in place"
+            }
+            advice = "use `${call}` where the map's `${c.engine_tn(types.value)}` value can be ${use_}"
+        }
+        c->engine_report(open, "key-index", own reason, own advice)
+        return
+    }
+    let fix: EngineFix = try c->fix_of(own edit)
+    c->engine_report_repair(open, "key-index", own message, own fix)
 }
 
 // zig: members.zig:mapStatement
-pub fn (c: mut Engine)->engine_map_statement(_: EngineEdit) ?[2]u32!BodyError {
-    return c->unported("zig:members.zig:mapStatement")
+fn (c: Engine).engine_map_statement(edit: EngineEdit) ?[2]u32!BodyError {
+    let ref: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+    if ref == null {
+        return null
+    }
+    let start: u32 = try c.engine_stmt_start(ref)
+    let s: ast::Stmt = c.file.arena.all_statements()[usize(ref.index)]
+    let end: u32
+    match s {
+        ast::Stmt.Local => {
+            let v: ?ast::ExprRef = s.value.value
+            if v == null {
+                return null
+            }
+            end = c.file.arena.expr(v).end
+        }
+        ast::Stmt.Assign => end = c.file.arena.expr(s.value.value).end
+        ast::Stmt.Ret => {
+            let v: ?ast::ExprRef = s.value.value
+            if v == null {
+                return null
+            }
+            end = c.file.arena.expr(v).end
+        }
+        ast::Stmt.Yield => end = c.file.arena.expr(s.value.value).end
+        ast::Stmt.Expr => end = c.file.arena.expr(s.value).end
+        ast::Stmt.DebugPrint => end = s.value.end
+        _ => return null
+    }
+    if start <= edit.start && edit.end <= end {
+        return [start, end]
+    }
+    return null
 }
 
 // zig: members.zig:mapStore
-pub fn (c: mut Engine)->engine_map_store(
-    _: ast::ExprRef,
-    _: u32,
-    _: EngineTypesMapOfKey,
-    _: String,
-    _: ast::Assign,
+fn (c: mut Engine)->engine_map_store(
+    e: ast::ExprRef,
+    open: u32,
+    types: EngineTypesMapOfKey,
+    reason: own String,
+    a: ast::Assign,
 ) !BodyError {
-    return c->unported("zig:members.zig:mapStore")
+    let x: ast::ExprKind = c.file.arena.expr(e).kind
+    let object: ast::ExprRef
+    let key: ast::ExprRef
+    match x {
+        ast::ExprKind.Index => {
+            object = x.object
+            key = x.index
+        }
+        _ => panic("expected an index expression")
+    }
+    let m: String = c.engine_source(object).clone()
+    let k: String = c.engine_source(key).clone()
+    let v: String = c.engine_source(a.value).clone()
+    let path: EnginePath = try c->engine_path_of(key)
+    let owned: String
+    if path.local != null && c.engine_own_mark(key) == null && try c->engine_moves(types.key) {
+        owned = "${k}.clone()"
+    } else {
+        owned = k.clone()
+    }
+    let put = "${m}->put(${owned}, ${v})"
+    let start: u32 = c.file.arena.expr(a.target).start
+    var edit = EngineEdit{
+        start: start,
+        end: c.file.arena.expr(a.value).end,
+        text: put.clone(),
+        ..
+    }
+    let op: ?ast::BinOp = a.op
+    if op == null {
+        let failure: ?EngineRepairFailure = try c->engine_check_repair(put, edit)
+        if failure != null {
+            try c->engine_map_store_failure(
+                open,
+                types,
+                key,
+                own reason,
+                failure,
+                m.len() + "->put(".len(),
+                owned,
+                null,
+            )
+            return
+        }
+        edit.note = ", which adds the key where it has no entry; or, where it must have one already, `${m}->at(${k}).* = ${v}`"
+        try c->engine_report_edit(
+            open,
+            "key-index",
+            "${reason}: `${put}` gives the key its value",
+            own edit,
+        )
+        return
+    }
+    let line_start_: u32 = c.src.line_starts[usize(c.src.line_col(start).line - 1)]
+    let indent: String = c.src.text[usize(line_start_)..<usize(start)].clone()
+    var lone = true
+    for ch in indent.bytes() {
+        if ch != ' ' && ch != '\t' {
+            lone = false
+            break
+        }
+    }
+    let complete: bool
+    match op {
+        ast::BinOp.Add, ast::BinOp.BitOr, ast::BinOp.BitXor, ast::BinOp.AddWrap => {
+            complete = (
+                lone
+                && try c->engine_repeatable_lookup(key)
+                && try c->engine_repeatable_lookup(object)
+            )
+        }
+        _ => complete = false
+    }
+    let value_type: ?EngineSpelling = try c->engine_spelling(types.value, null, start, null)
+    if value_type == null {
+        c->engine_report(
+            open,
+            "key-index",
+            own reason,
+            "use `->get` to look up a writable entry, then insert a first value with `->put` if the key is absent or update the place if it is present",
+        )
+        return
+    }
+    let s: EngineSpelling = try c->engine_spelling_as_place(value_type, true)
+    let n: String = try c->engine_fresh_named("n")
+    let head = "let ${n}: ${s.text} = mut ${m}->get("
+    let binding = "${head}${k})"
+    let update = "${n}.* ${op.symbol()}= ${v}"
+    if complete {
+        edit.text = "${binding}\n${indent}if ${n} == null {\n${indent}    ${put}\n${indent}} else {\n${indent}    ${update}\n${indent}}"
+    } else {
+        edit.text = "${binding}\nif ${n} != null {\n    ${update}\n}"
+    }
+    edit = try c->engine_spelling_for_edit(s, edit)
+    let failure: ?EngineRepairFailure = try c->engine_check_repair(edit.text, edit)
+    if failure != null {
+        try c->engine_map_store_failure(open, types, key, own reason, failure, head.len(), k, op)
+        return
+    }
+    let message = "${reason}: a key that may have no entry yet is looked up once, with `${m}->get(${k})`, and `put` where it has none"
+    if !complete {
+        let text = "write `${binding}`, then `${m}->put(${owned}, …)` where `${n} == null`, with the key's first value, and `${update}` where it isn't${engine_import_advice(s.imports)}"
+        c->engine_report_repair(open, "key-index", own message, EngineFix{ text: own text, .. })
+        return
+    }
+    edit.lead = "count it in one lookup: write "
+    let fix: EngineFix = try c->fix_of(own edit)
+    c->engine_report_repair(open, "key-index", own message, own fix)
 }
 
 // zig: members.zig:mapStoreFailure
-pub fn (c: mut Engine)->engine_map_store_failure(
-    _: u32,
-    _: EngineTypesMapOfKey,
-    _: ast::ExprRef,
-    _: String,
-    _: EngineRepairFailure,
-    _: usize,
-    _: String,
-    _: ?ast::BinOp,
+fn (c: mut Engine)->engine_map_store_failure(
+    open: u32,
+    types: EngineTypesMapOfKey,
+    key: ast::ExprRef,
+    reason: own String,
+    failure: EngineRepairFailure,
+    key_at: usize,
+    key_text: String,
+    op: ?ast::BinOp,
 ) !BodyError {
-    return c->unported("zig:members.zig:mapStoreFailure")
+    let general: String
+    if op != null {
+        general = "look up the entry with `->get`, then update the place if present or insert the key's first value with `->put`"
+    } else {
+        general = "insert with `->put`, which needs a writable map and takes ownership of the key and value"
+    }
+    let advice: String
+    if failure.code == "type-too-big" {
+        advice = "reduce the size of the key or value types used by the replacement before updating the map"
+    } else if parser::is_one_of(failure.code, ["unchecked", "syntax"]) {
+        advice = own general
+    } else if failure.engine_not_writable() {
+        if op != null {
+            advice = "use a writable map (a `var` or a `mut` parameter), then use `->get` to update an entry or `->put` to add one"
+        } else {
+            advice = "use a writable map (a `var` or a `mut` parameter) before inserting with `->put`"
+        }
+    } else if failure.engine_at_key(key_at, key_text) && failure.code == "no-clone" {
+        advice = "give `->put` an owned key: the key used here can't be cloned"
+    } else if failure.engine_at_key(key_at, key_text) {
+        let then_: String
+        if op != null {
+            then_ = "use `->get` to update an entry or `->put` to add one"
+        } else {
+            then_ = "insert with `->put`"
+        }
+        advice = c.engine_map_key_advice(key, types.key, then_)
+    } else if parser::is_one_of(failure.code, ["same-value", "same-place"]) {
+        advice = "work out the key and value before borrowing the map with `->`"
+    } else if usize(failure.at ?? 0) < key_at {
+        advice = own general
+    } else if op != null {
+        let sym: String = op.symbol()
+        let value: String = c.engine_tn(types.value)
+        if failure.code == "operand-type" {
+            advice = "`${sym}=` can't update a `${value}` entry here; use an operation the value supports, or compute the new value and store it with `->put`"
+        } else if (
+            (op == ast::BinOp.Div || op == ast::BinOp.Rem) && failure.code == "constant-range"
+        ) {
+            advice = "give `${sym}=` a valid, nonzero divisor before updating the entry found by `->get`"
+        } else {
+            advice = "use a right-hand value that works with `${sym}=` on a `${value}` entry, or compute the new value and store it with `->put`"
+        }
+    } else if parser::is_one_of(failure.code, ["move-parameter", "move-item"]) {
+        advice = "`->put` takes ownership of the value; pass a new value or clone the borrowed one if it can be copied"
+    } else if try c->engine_moves(types.value) {
+        advice = "give `->put` an owned `${c.engine_tn(types.value)}` value; use `own` to move a local or pass a copy"
+    } else {
+        advice = "give `->put` a value of type `${c.engine_tn(types.value)}`"
+    }
+    c->engine_report(open, "key-index", own reason, own advice)
 }
 
 // zig: members.zig:mapKeyAdvice
-pub fn (c: mut Engine)->engine_map_key_advice(
-    _: ast::ExprRef,
-    _: checked::Type,
-    _: String,
-) String!BodyError {
-    return c->unported("zig:members.zig:mapKeyAdvice")
+fn (c: Engine).engine_map_key_advice(key: ast::ExprRef, ty: checked::Type, then_: String) String {
+    let need: String
+    match c.file.arena.expr(parser::strip_parens(key, c.file.arena)).kind {
+        ast::ExprKind.Int => {
+            if ty.is_int() {
+                need = "that fits in"
+            } else {
+                need = "of type"
+            }
+        }
+        _ => need = "of type"
+    }
+    return "first use a key ${need} `${c.engine_tn(ty)}`, then ${then_}"
 }
 
 // zig: members.zig:atKey
-pub fn (c: mut Engine)->engine_at_key(_: EngineRepairFailure, _: usize, _: String) bool!BodyError {
-    return c->unported("zig:members.zig:atKey")
+fn (failure: EngineRepairFailure).engine_at_key(start: usize, key: String) bool {
+    let at: ?u32 = failure.at
+    return at != null && usize(at) >= start && usize(at) < start + key.len()
 }
 
 // zig: members.zig:notWritable
-pub fn (c: mut Engine)->engine_not_writable(_: EngineRepairFailure) bool!BodyError {
-    return c->unported("zig:members.zig:notWritable")
+fn (failure: EngineRepairFailure).engine_not_writable() bool {
+    return failure.code.starts_with("borrow-") || failure.code == "lock-read"
 }
 
 // zig: members.zig:repeatableLookup
-pub fn (c: mut Engine)->engine_repeatable_lookup(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:members.zig:repeatableLookup")
+fn (c: mut Engine)->engine_repeatable_lookup(e: ast::ExprRef) bool!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.RepeatableLookup{ e: e })
+        return answer.yes
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.Name, ast::ExprKind.Int, ast::ExprKind.String, ast::ExprKind.Char => {
+            return true
+        }
+        ast::ExprKind.Field => return try c->engine_repeatable_lookup(k.object)
+        ast::ExprKind.Paren => return try c->engine_repeatable_lookup(k.value)
+        _ => return false
+    }
 }
 
 // zig: members.zig:indexStep
