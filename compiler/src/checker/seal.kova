@@ -1528,30 +1528,32 @@ fn (w: mut SealWork)->statement(
     }
 }
 
+// zig: facts.zig:Builder.next
+fn (s: Seal).engine_builder_next(rows: checked::FactRows) checked::OccId {
+    return rows.next(s.mark)
+}
+
+// zig: facts.zig:Builder.projection
 fn (s: Seal).path_step(
     out: mut checked::Bodies,
     base: checked::PlaceId,
     step: checked::Step,
     result: ?checked::OccId,
 ) checked::PlaceId {
-    return (
-        out
-        ->fact_rows()
-        ->add_place(
-            s.mark,
-            s.locals.count,
-            checked::Place.Projected{
-                projection: checked::Projection{
-                    base: checked::ProjectionBase.Place{ place: base },
-                    step: step,
-                    result: result,
-                },
+    return engine_builder_add_place(
+        mut out,
+        s.mark,
+        s.locals.count,
+        checked::Place.Projected{
+            projection: checked::Projection{
+                base: checked::ProjectionBase.Place{ place: base },
+                step: step,
+                result: result,
             },
-        )
+        },
     )
 }
 
-// A destination owns each subscript occurrence, once and in path order.
 fn (w: mut SealWork)->place_path(
     out: mut checked::Bodies,
     s: mut Seal,
@@ -1559,44 +1561,63 @@ fn (w: mut SealWork)->place_path(
     root: checked::PlaceId,
     rest: checked::Run<checked::PathStep>,
 ) {
+    let place: ?checked::PlaceId = w->project_path(mut out, s, site, root, rest)
+    if place != null {
+        out->fact_rows()->set_place(s.mark, site, place)
+        s->close(mut out, site)
+    }
+}
+
+// A destination owns each subscript once, in path order. Null suspends the
+// walk; PlacePath projects the subscript and resumes with the remaining steps.
+// zig: facts.zig:Builder.projectPath
+fn (w: mut SealWork)->project_path(
+    out: mut checked::Bodies,
+    s: Seal,
+    site: checked::OccId,
+    root: checked::PlaceId,
+    rest: checked::Run<checked::PathStep>,
+) ?checked::PlaceId {
     var base: checked::PlaceId = root
     for i in 0..<rest.count {
         let path: checked::PathStep = out.step_run(rest)[usize(i)]
+        let next: u32 = i + 1
+        let step: checked::Step
         match path {
-            checked::PathStep.Field => {
-                let result: ?checked::OccId
-                if u32(i + 1) == rest.count {
-                    result = site
-                } else {
-                    result = null
-                }
-                base = s.path_step(mut out, base, checked::Step.Field{ field: path.field }, result)
-            }
-            // A store through a narrowed optional or result.
-            checked::PathStep.Payload => {
-                base = s.path_step(mut out, base, checked::Step.Payload, null)
-            }
-            checked::PathStep.Item => {
-                let next: u32 = u32(i + 1)
-                w.frames->push(
-                    SealFrame.PlacePath{
-                        site: site,
-                        base: base,
-                        rest: checked::Run<checked::PathStep>{
-                            start: rest.start + next,
-                            count: rest.count - next,
-                        },
-                        index: out.fact_rows().next(s.mark),
+            checked::PathStep.Field => step = checked::Step.Field{ field: path.field }
+            checked::PathStep.VariantField => {
+                step = checked::Step.VariantField{
+                    at: checked::VariantField{
+                        variant: out.arm(path.arm).index,
+                        field: path.index,
                     },
-                )
-                w.frames->push(SealFrame.Expr{ expr: path.at.index })
-                return
+                }
             }
-            _ => panic("a step outside the assignment path")
+            checked::PathStep.Payload => step = checked::Step.Payload
+            checked::PathStep.ErrorOf => step = checked::Step.ErrorArm
+            checked::PathStep.Item => {
+                let resume = SealFrame.PlacePath{
+                    site: site,
+                    base: base,
+                    rest: checked::Run<checked::PathStep>{
+                        start: rest.start + next,
+                        count: rest.count - next,
+                    },
+                    index: s.engine_builder_next(out.fact_rows()),
+                }
+                w->engine_checked_of_index(path.at, resume)
+                return null
+            }
         }
+        let result: ?checked::OccId
+        if next == rest.count {
+            result = site
+        } else {
+            result = null
+        }
+        base = s.path_step(mut out, base, step, result)
     }
-    out->fact_rows()->set_place(s.mark, site, base)
-    s->close(mut out, site)
+    return base
 }
 
 fn (s: mut Seal)->item_projection(
