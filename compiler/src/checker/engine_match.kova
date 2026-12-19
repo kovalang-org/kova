@@ -1,3 +1,4 @@
+import c
 import std
 import std::ascii
 import std::math
@@ -1448,18 +1449,61 @@ pub fn (c: mut Engine)->engine_null_pattern(
 
 // zig: match.zig:missingNull
 pub fn (c: mut Engine)->engine_missing_null(
-    _: ast::ExprRef,
-    _: ?ast::Pattern,
-    _: ast::Arm,
-    _: String,
-    _: checked::Type,
+    e: ast::ExprRef,
+    wildcard: ?ast::Pattern,
+    arm: ast::Arm,
+    x: String,
+    t: checked::Type,
 ) !BodyError {
-    return c->unported("zig:match.zig:missingNull")
+    let ty: String = c.engine_tn(t)
+    let at: u32 = c.file.arena.expr(e).start
+    if wildcard == null {
+        c->engine_report(
+            at,
+            "incomplete-match",
+            "this `match` doesn't cover `null`: `${x}` is ${diag::an(ty)}, and a `match` on an optional has a `null` arm",
+            "add a `null =>` arm; write `null => {}` if null needs nothing",
+        )
+        return
+    }
+    let message = "this `match` doesn't cover `null`: `${x}` is ${diag::an(ty)}, and `_` takes every value but null"
+    let words = "add `null =>` before `_`, or write `null, _ =>` if both can run the same body"
+    // A falling-through wildcard can depend on the subject still being non-null.
+    if (
+        arm.patterns.count != 1
+        || arm.body.stmts.count != 1
+        || !c.engine_leaves_with_literal(c.file.arena.all_statements()[usize(arm.body.stmts.start)])
+        || c.src.line_col(c.engine_arm_body_end(arm.body)).col + 6 > parser::WIDTH
+    ) {
+        c->engine_report(at, "incomplete-match", own message, own words)
+        return
+    }
+    var fix = EngineFix{ text: own words, .. }
+    fix.edit->push(diag::Piece{ start: wildcard.start, end: wildcard.start, text: "null, ", .. })
+    c->engine_report_fix(at, "incomplete-match", own message, own fix)
 }
 
 // zig: match.zig:leavesWithLiteral
-pub fn (c: mut Engine)->engine_leaves_with_literal(_: ast::Ref<ast::Stmt>) bool!BodyError {
-    return c->unported("zig:match.zig:leavesWithLiteral")
+fn (c: Engine).engine_leaves_with_literal(st: ast::Stmt) bool {
+    match st {
+        ast::Stmt.Break, ast::Stmt.Continue => return true
+        ast::Stmt.Ret => {
+            let value: ?ast::ExprRef = st.value.value
+            if value == null {
+                return true
+            }
+            match c.file.arena.expr(value.strip_parens(c.file.arena)).kind {
+                ast::ExprKind.Int,
+                ast::ExprKind.Float,
+                ast::ExprKind.Bool,
+                ast::ExprKind.Char,
+                ast::ExprKind.Span,
+                ast::ExprKind.String => return true
+                _ => return false
+            }
+        }
+        _ => return false
+    }
 }
 
 // zig: match.zig:wildcardLast
@@ -1485,8 +1529,42 @@ pub fn (c: mut Engine)->engine_wildcard_last(run: ast::Run<ast::Arm>) !BodyError
 }
 
 // zig: match.zig:matchNull
-pub fn (c: mut Engine)->engine_match_null(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:match.zig:matchNull")
+pub fn (c: mut Engine)->engine_match_null(e: ast::ExprRef) !BodyError {
+    let node: ast::Expr = c.file.arena.expr(e)
+    let m: ast::Match
+    match node.kind {
+        ast::ExprKind.Match => m = node.kind.value
+        _ => panic("expected a match expression")
+    }
+    let at: u32 = node.start
+    let end: u32 = node.end
+    let yes: ast::Block = c.file.arena.arms.get(m.arms)[0].body
+    let raw: String = c.engine_source(m.subject)
+    var subject: String = raw.clone()
+    let k: ast::ExprKind = c.file.arena.expr(m.subject).kind
+    match k {
+        ast::ExprKind.Binary => {
+            if k.op == ast::BinOp.Default {
+                subject = "(${raw})"
+            }
+        }
+        _ => {}
+    }
+    let words: String
+    if c.src.text[usize(yes.start)..<usize(c.engine_arm_body_end(yes))] == "{}" {
+        words = "write `if ${subject} != null { … }`"
+    } else {
+        words = "write `if ${subject} == null { … } else { … }`"
+    }
+    let message = "a `match` with only `null` and `_` tests for null, not for any value"
+    let text: ?String = try c->engine_arms_as_if(e, "${subject} == null", "${subject} != null", [])
+    if text == null {
+        c->engine_report(at, "match-null", own message, own words)
+        return
+    }
+    var fix = EngineFix{ text: own words, .. }
+    fix.edit->push(diag::Piece{ start: at, end: end, text: own text, .. })
+    c->engine_report_fix(at, "match-null", own message, own fix)
 }
 
 // zig: match.zig:armsAsIf
@@ -2066,31 +2144,152 @@ pub fn (_: mut RemovedArmReferences)->loop(_: ast::For, _: ast::Arena) ast::Walk
 
 // zig: match.zig:applyIfLetEdits
 pub fn (c: mut Engine)->engine_apply_if_let_edits(
-    _: []Unit,
-    _: checked::Run<diag::Diagnostic>,
+    units: []Unit,
+    diags: checked::Run<diag::Diagnostic>,
 ) !BodyError {
-    return c->unported("zig:match.zig:applyIfLetEdits")
+    for unit in units {
+        for ref in unit.file.if_lets {
+            let r: ast::IfLet = unit.file.arena.if_lets.get(ref)
+            if r.edit.len() == 0 {
+                continue
+            }
+            let lc: diag::LineCol = unit.src.line_col(r.at)
+            for i in usize(diags.start)..<usize(diags.end()) {
+                let d: diag::Diagnostic = c.diags.items[i]
+                if (
+                    d.line == lc.line
+                    && d.col == lc.col
+                    && d.name == "if-let"
+                    && d.file == unit.src.name
+                ) {
+                    var row: diag::Diagnostic = c.replacement_diagnostic(false, i)
+                    row.edit->clear()
+                    for p in r.edit {
+                        row.edit->push(
+                            diag::Piece{
+                                start: p.start,
+                                end: p.end,
+                                text: p.text.clone(),
+                                file: diagnostic_text(p.file),
+                            },
+                        )
+                    }
+                    c->patch_diagnostic(false, i, own row)
+                }
+            }
+        }
+    }
 }
 
 // zig: match.zig:soleReturn
-pub fn (c: mut Engine)->engine_sole_return(_: ast::Block) ?ast::ExprRef!BodyError {
-    return c->unported("zig:match.zig:soleReturn")
+fn (c: Engine).engine_sole_return(body: ast::Block) ?ast::ExprRef {
+    if body.stmts.count != 1 {
+        return null
+    }
+    let st: ast::Stmt = c.file.arena.all_statements()[usize(body.stmts.start)]
+    match st {
+        ast::Stmt.Ret => return st.value.value
+        _ => return null
+    }
 }
 
+struct EngineScalarReads {
+    refs: EngineArmReferencesKey,
+    pieces: List<diag::Piece> = List<diag::Piece>.new(),
+    record: EngineRecordKey,
+    want: checked::Type,
+}
+
+struct EngineScalarVisit {
+    e: ast::ExprRef,
+    result: bool = false,
+}
+
+export fn engine_scalar_continue(
+    w: mut EngineScalarReads,
+    c: Engine,
+    visit: mut EngineScalarVisit,
+) {
+    visit.result = c.engine_scalar_reads(mut w, visit.e)
+}
+
+#c(blocks)
 // zig: match.zig:scalarReads
-pub fn (c: mut Engine)->engine_scalar_reads(
-    _: EngineArmReferencesKey,
-    _: mut List<diag::Piece>,
-    _: EngineRecordKey,
-    _: checked::Type,
-    _: ast::ExprRef,
-) bool!BodyError {
-    return c->unported("zig:match.zig:scalarReads")
+fn (c: Engine).engine_scalar_reads(w: mut EngineScalarReads, e: ast::ExprRef) bool {
+    if host::stack_low() {
+        var visit = EngineScalarVisit{ e: e, .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_scalar_continue, mut w, c, mut visit)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return visit.result
+    }
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Name => {
+            let part: ?String = c.engine_arm_references_field(w.refs, c.src.spelling(k.text))
+            if part == null {
+                return false
+            }
+            let fields: []Field = c.engine_record_fields(w.record)
+            let slot: ?u32 = engine_record_field(fields, part)
+            if slot == null {
+                panic("missing checked pattern field")
+            }
+            if fields[usize(slot)].type != w.want {
+                return false
+            }
+            c.engine_arm_references_expr(mut w.refs, x, mut w.pieces)
+            return true
+        }
+        ast::ExprKind.Binary => {
+            return (
+                w.want.is_number()
+                && (k.op == ast::BinOp.Add || k.op == ast::BinOp.Sub || k.op == ast::BinOp.Mul)
+                && c.engine_scalar_reads(mut w, k.lhs)
+                && c.engine_scalar_reads(mut w, k.rhs)
+            )
+        }
+        _ => return false
+    }
 }
 
 // zig: match.zig:scalarElse
-pub fn (c: mut Engine)->engine_scalar_else(_: ast::Block, _: checked::Type) bool!BodyError {
-    return c->unported("zig:match.zig:scalarElse")
+fn (c: Engine).engine_scalar_else(body: ast::Block, want: checked::Type) bool {
+    if body.stmts.count == 0 {
+        return true
+    }
+    let v: ?ast::ExprRef = c.engine_sole_return(body)
+    if v == null {
+        return false
+    }
+    let k: ast::ExprKind = c.file.arena.expr(parser::strip_parens(v, c.file.arena)).kind
+    match k {
+        ast::ExprKind.Bool => return want == checked::BOOL
+        ast::ExprKind.Int => {
+            if !want.is_int() || k.c != null {
+                return false
+            }
+            if k.negative {
+                return k.magnitude <= want.min().magnitude
+            }
+            return k.magnitude <= want.max().magnitude
+        }
+        ast::ExprKind.Name => {
+            let i: ?u32 = c.engine_find_local(c.src.spelling(k.text))
+            if i == null {
+                return false
+            }
+            let local: EngineLocal = c.rows.locals.rows[usize(i)]
+            return (
+                (local.param == ParamMode.Borrow || local.param == ParamMode.Mut)
+                && !c.engine_mut_param(local)
+                && local.type == want
+            )
+        }
+        _ => return false
+    }
 }
 
 // zig: match.zig:ifLetEdit
@@ -2208,19 +2407,24 @@ pub fn (c: mut Engine)->engine_if_let_edit(
         return out
     }
     let body: ast::Block = arm.body
-    let result: ?ast::ExprRef = try c->engine_sole_return(body)
+    let result: ?ast::ExprRef = c.engine_sole_return(body)
     if result == null {
         return out
     }
     let no: ast::Block = c.file.arena.arms.get(m.arms)[1].body
-    if !(try c->engine_scalar_else(no, want)) {
+    if !c.engine_scalar_else(no, want) {
         return out
     }
-    var pieces = List<diag::Piece>.new()
-    let refs = EngineArmReferencesKey{ subject: own name, fields: lit.fields, .. }
-    if !(try c->engine_scalar_reads(refs, mut pieces, record, want, result)) {
+    var reads = EngineScalarReads{
+        refs: EngineArmReferencesKey{ subject: own name, fields: lit.fields, .. },
+        record: record,
+        want: want,
+        ..
+    }
+    if !c.engine_scalar_reads(mut reads, result) {
         return out
     }
+    var pieces: List<diag::Piece> = own reads.pieces
     for i in 0..<pieces.len() {
         pieces[i].start -= body.start
         pieces[i].end -= body.start
