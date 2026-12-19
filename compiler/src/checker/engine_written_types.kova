@@ -624,10 +624,54 @@ pub fn (c: mut Engine)->engine_local_type(
 
 // zig: written_types.zig:signatureType
 pub fn (c: mut Engine)->engine_signature_type(
-    _: checked::Type,
-    _: EngineSignature,
+    t: checked::Type,
+    sig: EngineSignature,
 ) EngineTypeText!BodyError {
-    return c->unported("zig:written_types.zig:signatureType")
+    let src: SourceRef = c.input.source_ref
+    var text: EngineTypeText = try c->engine_type_at_source(t, src, null)
+    if !try c->engine_type_spellings_any() {
+        return text
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return text
+    }
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    let f: ?FuncShape = c.input.types.row(i).func
+    if f == null {
+        return text
+    }
+    let n: usize = f.modes.len()
+    let result: EngineResultType = try c->signature_result(sig)
+    let ret: ?String = try c->engine_written_types_spelling(result.src, result.ret_at)
+    var has_alias: bool = ret != null
+    for k in 0..<n {
+        let at: u32 = try c->signature_param_start(sig, k)
+        if try c->engine_written_types_spelling(result.src, at) != null {
+            has_alias = true
+            break
+        }
+    }
+    if !has_alias {
+        return text
+    }
+    var parts = List<?String>.new()
+    for k in 0..<n {
+        let at: u32 = try c->signature_param_start(sig, k)
+        parts->push(try c->engine_written_types_spelling(result.src, at))
+    }
+    let info: TypeRow = c.input.types.row(i)
+    let shape: ?FuncShape = info.func
+    if shape == null {
+        panic("a function type lost its shape")
+    }
+    if shape.ret {
+        parts->push(own ret)
+    }
+    text.written = c.engine_function_name(shape, info.args, parts)
+    return text
 }
 
 // zig: written_types.zig:valueSpelling
@@ -641,39 +685,36 @@ pub fn (c: mut Engine)->engine_value_spelling(v: checked::ExprId) ?EngineAliasSp
     }
     let value: checked::Expr = c.out.expr(v)
     let k: checked::ExprKind = value.kind
+    let slot: u32
     match k {
-        checked::ExprKind.Local => return try c->engine_value_local_spelling(value.type, k.local)
-        checked::ExprKind.Moved => return try c->engine_value_local_spelling(value.type, k.local)
+        checked::ExprKind.Local => slot = k.local
+        checked::ExprKind.Moved => slot = k.local
         checked::ExprKind.Call => {
-            if k.call.through == null {
-                let sig: EngineSignature = try c->engine_signature_at(k.call.func)
-                let decl: ?Callee = c.signature_callee(sig)
-                if decl == null {
-                    return c->missing_callee(sig)
-                }
-                let src: SourceRef = decl.access.src
-                let at: ?u32 = decl.types.ret_at
-                return try c->engine_alias_spelling(src, at)
+            if k.call.through != null {
+                return null
             }
+            let sig: EngineSignature = try c->engine_signature_at(k.call.func)
+            let result: EngineResultType = try c->signature_result(sig)
+            return try c->engine_alias_spelling(result.src, result.ret_at)
         }
         checked::ExprKind.Field => {
             let i: ?u32 = c.out.expr(k.object).type.base().named_index()
-            if i != null {
-                if c.input.types->demand(i) == null {
-                    return BodyError.PrefixDamage
-                }
-                let info: TypeRow = c.input.types.row(i)
-                let arm: ?checked::ArmId = k.arm
-                let fields: []Field
-                if arm != null {
-                    fields = info.list(usize(c.out.arm(arm).index) + 1)
-                } else {
-                    fields = info.fields
-                }
-                let src: SourceRef = info.src
-                let at: u32 = fields[usize(k.index)].start
-                return try c->engine_alias_spelling(src, at)
+            if i == null {
+                return null
             }
+            if c.input.types->demand(i) == null {
+                return BodyError.PrefixDamage
+            }
+            let arm: ?checked::ArmId = k.arm
+            let record: EngineRecordKey
+            if arm != null {
+                record = engine_types_variant_record(i, c.out.arm(arm).index)
+            } else {
+                record = engine_types_record(i)
+            }
+            let src: SourceRef = c.input.types.row(i).src
+            let at: u32 = c.engine_record_fields(record)[usize(k.index)].start
+            return try c->engine_alias_spelling(src, at)
         }
         checked::ExprKind.Taken => {
             let root: checked::Type = c.rows.locals.rows[usize(k.local)].type
@@ -683,24 +724,11 @@ pub fn (c: mut Engine)->engine_value_spelling(v: checked::ExprId) ?EngineAliasSp
             let root: checked::Type = c.out.expr(k.object).type
             return try c->engine_part_spelling(root, k.path)
         }
-        _ => {
-            // A folded read is a literal row. Until its declaration spelling
-            // is available, absence of an occurrence key isn't a negative answer.
-            if c.rows.consts.len() != 0 {
-                return c->unported("zig:written_types.zig:valueSpelling")
-            }
-        }
+        _ => return null
     }
-    return null
-}
-
-fn (c: mut Engine)->engine_value_local_spelling(
-    t: checked::Type,
-    slot: u32,
-) ?EngineAliasSpelling!BodyError {
     let local: EngineLocal = c.rows.locals.rows[usize(slot)]
     let at: ?u32
-    if t == local.type {
+    if value.type == local.type {
         at = local.start
     } else {
         at = null
@@ -826,27 +854,19 @@ pub fn (c: mut Engine)->engine_value_alias(v: checked::ExprId, ty: checked::Type
 pub fn (c: mut Engine)->engine_value_type(v: checked::ExprId) EngineTypeText!BodyError {
     let row: checked::Expr = c.out.expr(v)
     let t: checked::Type = row.type
-    if c.input.alias_targets.len() != 0 {
-        let recorded: ?u32 = recorded_alias(c.rows.expr_aliases, v.index)
-        if recorded != null {
-            return try c->engine_alias_text(t, recorded)
+    match row.kind {
+        checked::ExprKind.Func => {
+            let sig: EngineSignature = try c->engine_signature_at(row.kind.func)
+            return try c->engine_signature_type(t, sig)
         }
-        match row.kind {
-            checked::ExprKind.Local => {
-                let alias: ?u32 = c.rows.locals.rows[usize(row.kind.local)].alias
-                if alias != null {
-                    return try c->engine_alias_text(t, alias)
-                }
-            }
-            checked::ExprKind.Int,
-            checked::ExprKind.Float,
-            checked::ExprKind.Bool,
-            checked::ExprKind.String,
-            checked::ExprKind.Interp => {}
-            _ => return c->unported("zig:written_types.zig:valueSpelling")
-        }
+        _ => {}
     }
-    return EngineTypeText{ resolved: c.type_name_in(t), .. }
+    var text = EngineTypeText{ resolved: c.engine_tn(t), .. }
+    let spelling: ?EngineAliasSpelling = try c->engine_value_spelling(v)
+    if spelling != null {
+        text.written = own spelling.text
+    }
+    return text
 }
 
 // zig: written_types.zig:placeType
@@ -860,10 +880,33 @@ pub fn (c: mut Engine)->engine_place_type(
 
 // zig: written_types.zig:partSpelling
 pub fn (c: mut Engine)->engine_part_spelling(
-    _: checked::Type,
-    _: checked::Run<checked::Part>,
+    root: checked::Type,
+    path: checked::Run<checked::Part>,
 ) ?EngineAliasSpelling!BodyError {
-    return c->unported("zig:written_types.zig:partSpelling")
+    var parent: checked::Type = root
+    var site: ?EngineTypeSite = null
+    for p in c.out.part_run(path) {
+        let i: ?u32 = parent.base().named_index()
+        if i == null {
+            break
+        }
+        if c.input.types->demand(i) == null {
+            return BodyError.PrefixDamage
+        }
+        let record: EngineRecordKey
+        if p.variant != null {
+            record = engine_types_variant_record(i, p.variant)
+        } else {
+            record = engine_types_record(i)
+        }
+        let f: Field = c.engine_record_fields(record)[usize(p.field)]
+        site = EngineTypeSite{ src: c.input.types.row(i).src, start: f.start }
+        parent = f.type
+    }
+    if site == null {
+        return null
+    }
+    return try c->engine_alias_spelling(site.src, site.start)
 }
 
 // zig: written_types.zig:moves

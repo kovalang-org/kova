@@ -38,3 +38,134 @@ test "a field default uses its own scope instead of the enclosing signature" {
         default_scope.len() == 1 && default_scope[0].name == "A" && default_scope[0].type == a,
     )
 }
+
+test "value type follows the local declaration only while the type still matches" {
+    var c: Engine = trial_engine()
+    let id: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
+        EngineAliasSpelling{ text: "Flag", declaration: 1, .. },
+    )
+    let site = EngineTypeSite{ src: c.input.source_ref, start: 5 }
+    c->set_body_type_spelling(site, id)
+    c.rows.locals.rows->push(
+        EngineLocal{
+            local: checked::LocalId.of(0),
+            name: null,
+            type: checked::BOOL,
+            start: 5,
+            line: 1,
+            ..
+        },
+    )
+    let read: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Local{ local: 0 }, .. },
+    )
+    let shown: EngineTypeText = try c->engine_value_type(read)
+    testing::expect(shown.resolved == "bool" && shown.written == "Flag")
+    let moved: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Moved{ local: 0 }, .. },
+    )
+    let alias: ?EngineAliasSpelling = try c->engine_value_spelling(moved)
+    testing::expect(alias != null && alias.declaration == 1)
+    let changed: checked::ExprId = c.out->add_expr(
+        checked::Expr{
+            type: checked::BOOL.optional(),
+            kind: checked::ExprKind.Local{ local: 0 },
+            ..
+        },
+    )
+    testing::expect(try c->engine_value_spelling(changed) == null)
+    c.rows.consts->push(0)
+    let literal: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Bool{ value: true }, .. },
+    )
+    testing::expect(try c->engine_value_spelling(literal) == null)
+    testing::expect(c.refused == "")
+}
+
+test "a taken path uses the last field's declaring file and variant" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.File{ index: 2 }
+    let id: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
+        EngineAliasSpelling{ text: "Flag", declaration: 1, .. },
+    )
+    c->set_body_type_spelling(EngineTypeSite{ src: src, start: 7 }, id)
+    let field = Field{ name: "flag", start: 7, type: checked::BOOL, .. }
+    let arm = Variant{
+        name: Name{ text: "Some", start: 0 },
+        fields: List<Field>.from([own field]),
+        ..
+    }
+    let inner: checked::Type = c.input.types->append(
+        TypeRow{ name: "Choice", src: src, variants: List<Variant>.from([own arm]), .. },
+    )
+    let item = Field{ name: "item", start: 9, type: inner, .. }
+    let outer: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Wrapper",
+            src: c.input.source_ref,
+            fields: List<Field>.from([own item]),
+            ..
+        },
+    )
+    let root: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: outer, kind: checked::ExprKind.ZeroRecord, .. },
+    )
+    let path: checked::Run<checked::Part> = c.out->add_parts([
+        checked::Part{ field: 0, .. },
+        checked::Part{ variant: 0, field: 0 },
+    ])
+    let take: checked::ExprId = c.out->add_expr(
+        checked::Expr{
+            type: checked::BOOL,
+            kind: checked::ExprKind.TakenFrom{ object: root, path: path },
+            ..
+        },
+    )
+    let alias: ?EngineAliasSpelling = try c->engine_value_spelling(take)
+    testing::expect(alias != null && alias.text == "Flag")
+    testing::expect(try c->engine_part_spelling(outer, checked::Run<checked::Part>{ .. }) == null)
+}
+
+test "a direct call reads the result spelling and a function value also reads its parameters" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.File{ index: 3 }
+    let arg: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
+        EngineAliasSpelling{ text: "Flag", declaration: 1, .. },
+    )
+    let ret: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
+        EngineAliasSpelling{ text: "Count", declaration: 2, .. },
+    )
+    c->set_body_type_spelling(EngineTypeSite{ src: src, start: 4 }, arg)
+    c->set_body_type_spelling(EngineTypeSite{ src: src, start: 9 }, ret)
+    var sig = SignatureTypes{ ret: checked::TYPE_U32, ret_at: 9, .. }
+    sig.params->push(
+        ParamType{ name: "x", type: checked::BOOL, writable: false, owned: false, start: 4 },
+    )
+    c.input.callees->put(
+        "count",
+        Callee{ slot: 3, types: own sig, access: MemberAccess{ src: src, .. }, .. },
+    )
+    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Borrow]), ret: true }
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    let t: checked::Type = c.input.types->function(shape, [checked::BOOL, checked::TYPE_U32])
+    let f: checked::ExprId = c.out->add_expr(
+        checked::Expr{
+            type: t,
+            kind: checked::ExprKind.Func{ func: 3, type_args: checked::Run<checked::Type>{ .. } },
+            ..
+        },
+    )
+    let name: EngineTypeText = try c->engine_value_type(f)
+    testing::expect(name.written == "fn(Flag) Count")
+    var call = checked::Call{ func: 3, args: checked::ExprRun{ .. }, .. }
+    let direct: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::TYPE_U32, kind: checked::ExprKind.Call{ call: call }, .. },
+    )
+    let result: ?EngineAliasSpelling = try c->engine_value_spelling(direct)
+    testing::expect(result != null && result.text == "Count")
+    call.through = f
+    let via_value: checked::ExprId = c.out->add_expr(
+        checked::Expr{ type: checked::TYPE_U32, kind: checked::ExprKind.Call{ call: call }, .. },
+    )
+    testing::expect(try c->engine_value_spelling(via_value) == null)
+}
