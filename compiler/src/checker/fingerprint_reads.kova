@@ -1,0 +1,262 @@
+import kova_selfhost::ast
+import kova_selfhost::store
+
+// The common vertices are always covered, but only a direct or transitive
+// reference to one permits reading its dependencies.
+pub struct ReadSet {
+    pub roots: List<u32>,
+    pub closure: ?Set<u32> = null,
+    pub expanded: bool = false,
+}
+
+// zig: checker/fingerprints.zig:Body.readSet
+pub fn (body: mut ReadSet)->read_set(common: Set<u32>) {
+    if body.closure != null {
+        return
+    }
+    var covered: Set<u32> = common.clone()
+    for v in body.roots {
+        covered->add(v)
+    }
+    body.closure = own covered
+}
+
+// zig: checker/fingerprints.zig:Body.expand
+pub fn (body: mut ReadSet)->expand(common: Set<u32>, graph: FingerprintGraph) {
+    var covered = Set<u32>.new()
+    var pending = List<u32>.new()
+    var next: ?u32 = null
+    for {
+        let edges: []u32
+        if next != null {
+            edges = graph.deps(next)
+        } else {
+            edges = body.roots
+        }
+        for v in edges {
+            if !covered.contains(v) {
+                covered->add(v)
+                pending->push(v)
+            }
+        }
+        next = pending->pop()
+        if next == null {
+            break
+        }
+    }
+    for v in common.items() {
+        covered->add(v)
+    }
+    body.closure = own covered
+    body.expanded = true
+}
+
+// zig: result_hashes.zig:eagerSet
+pub fn eager_set(common: Set<u32>, roots: []u32, graph: FingerprintGraph) Set<u32> {
+    var covered = Set<u32>.new()
+    var pending: List<u32> = roots.clone()
+    for let v = pending->pop() {
+        if covered.contains(v) {
+            continue
+        }
+        covered->add(v)
+        pending->append(graph.deps(v))
+    }
+    for v in common.items() {
+        covered->add(v)
+    }
+    return covered
+}
+
+pub fn (keys: mut FingerprintKeys)->initialize_common(
+    input: mut BodyInput,
+    units: []Unit,
+) !BodyError {
+    var engine: Engine = input->take_table()
+    let result: !BodyError = keys->init_common(mut engine, units)
+    input.* = own engine.input
+    if result.error != null {
+        return result.error
+    }
+}
+
+// zig: checker/fingerprints.zig:Keys.initCommon
+fn (keys: mut FingerprintKeys)->init_common(engine: mut Engine, units: []Unit) !BodyError {
+    let g: FingerprintGraph = keys.graph
+    var start: u32 = 0
+    for run in g.runs() {
+        for i in start..<run.start {
+            keys.common->add(i)
+        }
+        start = run.end
+    }
+    for i in g.types.start..<g.types.end {
+        let t: TypeRow = try engine->engine_table_type_at(i)
+        if t.decl(i) != i {
+            continue
+        }
+        if (
+            t.src.fp_std(units)
+            || t.identity_header != null
+            || t.pointer
+            || t.func != null
+            || t.array != null
+            || (t.param && t.line == 0)
+        ) {
+            keys.common->add(i)
+        }
+    }
+    for k in 0..<(try engine->engine_local_sigs()).len() {
+        let sig: SignatureRow = engine.input.sigs[k].clone()
+        if try engine->std_signature(sig, units) {
+            keys.common->add(g.sig_vertex(engine.input.written.start + u32(k)))
+        }
+    }
+    for k, ct in engine.input.consts.rows {
+        if ct.access.src.fp_std(units) {
+            keys.common->add(g.const_vertex(engine.input.consts.frozen + u32(k)))
+        }
+    }
+}
+
+// zig: checker/fingerprints.zig:Keys.inside
+fn (job: PackageJob).inside(first: u32, count: usize, test_: bool) ?usize {
+    if job.test_ != test_ || job.slot < first || usize(job.slot - first) >= count {
+        return null
+    }
+    return usize(job.slot - first)
+}
+
+// zig: checker/fingerprints.zig:Keys.ensureRoots
+pub fn (keys: mut FingerprintKeys)->ensure_roots(
+    input: BodyInput,
+    units: []Unit,
+    files: []FileScope,
+    job: PackageJob,
+    tape: bool,
+) !RowError {
+    let written: ?usize = job.inside(
+        input.written.start,
+        usize(input.written.end - input.written.start),
+        false,
+    )
+    let test_: ?usize = job.inside(0, keys.tests.len(), true)
+    if written != null {
+        if !keys.bodies[written].pending {
+            return
+        }
+        keys.bodies[written].pending = false
+    } else if test_ != null {
+        if !keys.tests[test_].pending {
+            return
+        }
+        keys.tests[test_].pending = false
+    } else {
+        return
+    }
+    let unit: Unit = units[job.unit]
+    let file: FileScope = files[job.unit]
+    let decl: ast::Decl = unit.file.decls[job.decl]
+    let start: u32
+    let end: u32
+    match decl {
+        ast::Decl.Func => {
+            if decl.value.marks.len() != 0 && decl.value.marks[0].start < decl.value.start {
+                start = decl.value.marks[0].start
+            } else {
+                start = decl.value.start
+            }
+            end = decl.value.end
+        }
+        ast::Decl.Test => {
+            if decl.value.marks.len() != 0 && decl.value.marks[0].start < decl.value.start {
+                start = decl.value.marks[0].start
+            } else {
+                start = decl.value.start
+            }
+            end = decl.value.end
+        }
+        _ => return RowError.Malformed
+    }
+    var direct = List<u32>.new()
+    if written != null {
+        direct->push(keys.graph.sig_vertex(job.slot))
+    }
+    if test_ != null && job.test_param != null {
+        let i: ?u32 = job.test_param.named_index()
+        if i != null {
+            direct->push(i)
+        }
+    }
+    if file.c != null {
+        for x in input.entries.io {
+            if x.engine_belongs_to(unit.src) {
+                direct->push(keys.graph.sig_vertex(x.sig))
+            }
+        }
+    }
+    var visible = Set<u32>.new()
+    let home: u32 = input.modules.visible_from(mut visible, file, unit)
+    var scanned = List<[2]u32>.new()
+    let spans: [][2]u32
+    if tape {
+        spans = unit.file.identifiers
+    } else {
+        fingerprint_words(mut scanned, unit.src.text, start, end)
+        spans = scanned
+    }
+    var seen = Set<String>.new()
+    if keys.index == null {
+        return RowError.Malformed
+    }
+    for span in spans {
+        if span[0] < start {
+            continue
+        }
+        if span[0] > end {
+            break
+        }
+        let word: String = unit.src.text[usize(span[0])..<usize(span[1])]
+        if seen.contains(word) {
+            continue
+        }
+        seen->add(word.clone())
+        try keys.graph.candidates_of(
+            mut direct,
+            keys.index,
+            input.types.installed(),
+            word,
+            visible,
+            home,
+            unit.src.in_std,
+        )
+    }
+    if written != null {
+        keys.bodies[written].roots = own direct
+    } else if test_ != null {
+        keys.tests[test_].roots = own direct
+    }
+}
+
+// zig: checker/fingerprints.zig:Keys.diagnosticKey
+fn (keys: mut FingerprintKeys)->diagnostic_key(probe: store::Key, units: []Unit) store::Key {
+    if keys.diagnostic_context == null {
+        var b = store::BodyKeyBuilder.new(keys.base, "diagnostic context", "1")
+        var bytes = List<u8>.new()
+        for run in keys.graph.runs() {
+            bytes->clear()
+            for fp in keys.graph.fp[usize(run.start)..<usize(run.end)] {
+                bytes->append(fp)
+            }
+            b->add(bytes)
+        }
+        for unit in units {
+            b->add(unit.src.name)
+            b->add(unit.src.text)
+        }
+        keys.diagnostic_context = b.finish()
+    }
+    var result = store::BodyKeyBuilder.new(keys.diagnostic_context, "diagnostic", "1")
+    result->add(probe)
+    return result.finish()
+}

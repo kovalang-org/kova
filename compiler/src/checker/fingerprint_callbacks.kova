@@ -1,0 +1,136 @@
+//! An export function pointer owns its C signature; it has no imported header.
+
+import kova_selfhost::checked
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (g: mut FingerprintGraph)->walk_callback(
+    w: mut FingerprintWriter,
+    layout: ForeignLayout,
+    cb: Callback,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    w->text(layout.spelling)
+    w->text("")
+    w->number(0)
+    w->number(0)
+    w->number(0)
+    w->integer(0, 0)
+    w->optional_text(layout.unbuilt)
+    w->optional_text(layout.pointer_shown)
+    w.h->update([0, 1])
+    w->written_signature(cb.signature, engine)
+    w.h->update([1])
+    try g->type_ref(mut w, cb.func, units, mut engine)
+    let slot: ?u32 = cb.func.named_index()
+    if slot == null {
+        return BodyError.PrefixDamage
+    }
+    let row: TypeRow = engine.input.types.row(slot).clone()
+    let shape: FuncShape = row.shape()
+    w->integer(u64(shape.modes.len()), 0)
+    for i, mode in shape.modes {
+        try g->type_ref(mut w, row.args[i], units, mut engine)
+        w.h->update([checked::tag_of([ParamMode.Borrow, ParamMode.Mut, ParamMode.Own], mode)])
+    }
+    w.h->update([fp_bit(shape.ret)])
+    if shape.ret {
+        try g->type_ref(mut w, row.args[shape.modes.len()], units, mut engine)
+    }
+    w->integer(u64(cb.kinds.len()), 0)
+    for i, kind in cb.kinds {
+        let t: checked::Type = row.args[i]
+        var item: checked::Type = checked::TYPE_U8
+        var mode: ParamMode = ParamMode.Borrow
+        var optional = false
+        match kind {
+            checked::ExportKind.Handle => {
+                mode = shape.modes[i]
+                optional = t.is_optional()
+            }
+            checked::ExportKind.Raw => optional = t.is_optional()
+            checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
+                let slice: ?u32 = t.named_index()
+                if slice == null {
+                    return BodyError.PrefixDamage
+                }
+                item = engine.input.types.row(slice).args[0]
+            }
+            _ => {}
+        }
+        w.h->update([checked::tag_of(checked::EXPORT_KINDS, kind)])
+        try g->type_ref(mut w, item, units, mut engine)
+        w.h->update([
+            checked::tag_of([ParamMode.Borrow, ParamMode.Mut, ParamMode.Own], mode),
+            fp_bit(optional),
+        ])
+    }
+    w.h->update([checked::tag_of(checked::EXPORT_RETS, cb.ret_kind)])
+    w->text(cb.header)
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->written_signature(sig: CallbackSignature, engine: Engine) {
+    w->integer(u64(sig.params.len()), 0)
+    for param in sig.params {
+        w->written_ctype(param.ct, sig, engine)
+    }
+    w->written_ctype(sig.result.ct, sig, engine)
+    w->integer(u64(sig.params.len()), 0)
+    for param in sig.params {
+        w->text(param.text)
+    }
+    w->text(sig.result.text)
+    w->integer(u64(sig.params.len()), 0)
+    for _ in sig.params {
+        w->text("")
+    }
+    w.h->update([0])
+    w->text(sig.spelling)
+    w->text("")
+    w.h->update([0, fp_bit(sig.primitive_abi)])
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->written_ctype(
+    t: CallbackCtype,
+    sig: CallbackSignature,
+    engine: Engine,
+) {
+    match t {
+        CallbackCtype.Void => w.h->update([0])
+        CallbackCtype.Bool => w.h->update([1])
+        CallbackCtype.Int => {
+            w.h->update([2])
+            w->walk_int(t.value)
+        }
+        CallbackCtype.Float => {
+            w.h->update([3])
+            w->number(u64(t.bits))
+        }
+        CallbackCtype.Pointer => {
+            w.h->update([4])
+            w->written_ctype(sig.pointees[t.to], sig, engine)
+            w.h->update([fp_bit(t.const_)])
+            w->text(t.to_c)
+        }
+        CallbackCtype.Record => {
+            w.h->update([5])
+            w->text(t.name)
+        }
+        CallbackCtype.Function => {
+            w.h->update([6])
+            let layout: ?ForeignLayout = engine.input.types.records.get(t.row)
+            if layout == null {
+                panic("missing nested callback record")
+            }
+            if layout.callback != null {
+                w->written_signature(layout.callback.signature, engine)
+            } else if layout.signature != null {
+                w->signature(engine.engine_abi_header(layout.header).table, layout.signature)
+            } else {
+                panic("missing nested callback signature")
+            }
+        }
+    }
+}

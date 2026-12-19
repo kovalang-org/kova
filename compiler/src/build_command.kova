@@ -6,7 +6,6 @@ import std::fs
 import std::hex
 import std::stderr
 import std::stdout
-import kova_selfhost::abi
 import kova_selfhost::ast
 import kova_selfhost::c_build
 import kova_selfhost::c_table
@@ -22,14 +21,7 @@ import kova_selfhost::seam
 import kova_selfhost::std_assets
 import kova_selfhost::target
 
-// zig: main.zig:runCli
-pub fn build_command(command: String, args: []String, started: Started, io: std::Io) u8 {
-    var hashes = seam::FragmentHashes.begin(io)
-    let status: u8 = build_with_hashes(command, args, started, mut hashes, io)
-    return hashes->finish(status, io)
-}
-
-fn build_with_hashes(
+fn build_command(
     command: String,
     args: []String,
     started: Started,
@@ -48,11 +40,9 @@ fn build_with_hashes(
     if status != null {
         return status
     }
+    opts.configure_audit(mut hashes, io)
     if opts.symbols {
         return print_refusal("${command} option `--internal-symbols`", "command line", io)
-    }
-    if opts.spills != null {
-        return print_refusal("${command} option `--internal-spills`", "command line", io)
     }
     let input: String = opts.path.clone() ?? "."
     var pins = package::Pins.new()
@@ -107,8 +97,11 @@ fn build_selected(
         if (
             cut != null
             && !seam::receipt_control(cut.before)
+            && !seam::containment_control(cut.before)
             && cut.before != "KOVA_INTERNAL_TEST_NOTICE_SECONDS"
             && cut.before != "KOVA_INTERNAL_RUNNER"
+            && cut.before != "KOVA_INTERNAL_NO_STD_PACK"
+            && cut.before != EVERY_STD_C
             && cut.before != "KOVA_INTERNAL_OPT"
             && !(opts.release && sanitizer == core::Sanitizer.None && release_control(cut.before))
         ) {
@@ -198,6 +191,7 @@ fn run_programs(
             resolved,
             input,
             opts,
+            mut hashes,
             extra.len() != 0 || (package_wide && !build),
             mut pins,
             io,
@@ -245,8 +239,23 @@ fn run_programs(
         }
         return 1
     }
+    var receipt = BackendReceipt{ .. }
     if !build && primary != null {
-        return try primary.build_image(null, 0, mut hashes, started, opts, io)
+        let ran: u8!std::IoError = primary.build_image(
+            null,
+            0,
+            mut hashes,
+            started,
+            opts,
+            mut receipt,
+            resolved.dir,
+            io,
+        )
+        receipt->finish(primary.module, io)
+        if ran.error != null {
+            return ran.error
+        }
+        return ran
     }
     var names = List<String>.new()
     if primary != null && primary.library {
@@ -254,6 +263,10 @@ fn run_programs(
         names->append(["lib${primary.name}.a", "lib${primary.name}.${suffix}", "${primary.name}.h"])
     } else if primary != null {
         names->push(primary.name.clone())
+    }
+    if opts.spills != null && (extra.len() > 1 || (primary != null && extra.len() != 0)) {
+        stderr::print("error: select a single program for this compiler report\n", io)
+        return 2
     }
     for name in extra {
         names->push(name.clone())
@@ -275,6 +288,7 @@ fn run_programs(
         return 1
     }
     let result: u8!std::IoError = outputs->stage_programs(
+        mut receipt,
         root,
         resolved,
         extra,
@@ -286,6 +300,9 @@ fn run_programs(
         io,
     )
     (own outputs).finish()
+    if primary != null {
+        receipt->finish(primary.module, io)
+    }
     if result.error != null {
         return result.error
     }
@@ -294,6 +311,7 @@ fn run_programs(
 
 // Keep earlier products private until the last command also succeeds.
 fn (outputs: mut BuildOutputs)->stage_programs(
+    receipt: mut BackendReceipt,
     root: ProgramCheck,
     resolved: ResolvedTarget,
     extra: []String,
@@ -307,7 +325,16 @@ fn (outputs: mut BuildOutputs)->stage_programs(
     let first: usize
     if root.product != null {
         first = outputs.members.len() - extra.len()
-        let status: u8 = try root.product.build_image(outputs, 0, mut hashes, started, opts, io)
+        let status: u8 = try root.product.build_image(
+            outputs,
+            0,
+            mut hashes,
+            started,
+            opts,
+            mut receipt,
+            resolved.dir,
+            io,
+        )
         if status != 0 {
             return status
         }
@@ -330,6 +357,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             target,
             "cmd/${name}",
             opts,
+            mut hashes,
             false,
             mut pins,
             io,
@@ -342,25 +370,35 @@ fn (outputs: mut BuildOutputs)->stage_programs(
         if next.product == null {
             return unported("zig:driver/programs.zig:Build.check", io)
         }
-        let status: u8 = try next.product.build_image(
+        var child = BackendReceipt{ .. }
+        let status: u8!std::IoError = next.product.build_image(
             outputs,
             first + i,
             mut hashes,
             started,
             opts,
+            mut child,
+            resolved.dir,
             io,
         )
+        child->finish(next.product.module, io)
+        if status.error != null {
+            return status.error
+        }
         if status != 0 {
             return status
         }
     }
-    if seam::result_hashes_only(io) {
+    if hashes.only {
         return 0
     }
     var report = ""
     let published: !host::FileFailure = outputs->publish(mut report, stop, io)
     stderr::print(report, io)
     if published.error != null {
+        if receipt.pending.report != null {
+            receipt.pending.report.built = false
+        }
         stderr::print(published.error.message("build"), io)
         return 1
     }
@@ -374,6 +412,7 @@ fn (out: mut ProgramCheck)->check_program(
     resolved: ResolvedTarget,
     input: String,
     opts: BuildOptions,
+    hashes: mut seam::FragmentHashes,
     allow_empty: bool,
     pins: mut package::Pins,
     io: std::Io,
@@ -445,6 +484,7 @@ fn (out: mut ProgramCheck)->check_program(
         return try diagnosed_target(no_files(chosen.dir, mut selection), false, io)
     }
     var trial = CheckInput{
+        audit: hashes.audit,
         dir: chosen.dir.clone(),
         local: own local,
         roots: own roots,
@@ -454,6 +494,7 @@ fn (out: mut ProgramCheck)->check_program(
         report_format: release,
         inputs: SourceInputs.new(),
         program: true,
+        written_only: command == "build",
         prior_lanes: out.lanes,
         summaries: !release && (command == "run" || resolved.layout_scope != null),
         internals: opts.internals.clone(),
@@ -480,10 +521,11 @@ fn (out: mut ProgramCheck)->check_program(
             trial.prior_lanes = attempt.lanes
             out.lanes = attempt.lanes
             let shown: TestCheck = (own trial).test_check(
+                attempt.observed,
+                mut hashes,
                 own attempt.snapshot,
                 attempt.rewrites,
-                false,
-                input,
+                null,
                 io,
             )
             let warnings: String
@@ -699,6 +741,8 @@ fn (p: ProgramProduct).build_image(
     hashes: mut seam::FragmentHashes,
     started: Started,
     opts: BuildOptions,
+    receipt: mut BackendReceipt,
+    dir: String,
     io: std::Io,
 ) u8!std::IoError {
     let command: String
@@ -739,6 +783,16 @@ fn (p: ProgramProduct).build_image(
         || uses_program_c(m, p.origins.c)
         || (outputs != null && has_program_exports(m))
     )
+    if opts.spills != null {
+        if opts.spills.len() == 0 || opts.checked_heap || system {
+            stderr::print(
+                "error: `--internal-spills=FILE` requires a path and a pure `build` program\n",
+                io,
+            )
+            return 2
+        }
+        pipeline.native.emitter.reporting = true
+    }
     let machine: ?link::Machine
     if system {
         machine = system_machine(t, here, sanitized, p.library)
@@ -756,10 +810,38 @@ fn (p: ProgramProduct).build_image(
         return print_refusal("zig:driver/route.zig:writeGap", name, io)
     }
     settings.plan.system_link = system
-    var probe: NativeProbe!NativeFault = pipeline->probe_with_c(m, settings, p.pack, null, p.tables)
+    settings.build_for = t
+    var probe: NativeProbe!NativeFault = pipeline->probe_command(
+        m,
+        settings,
+        p.pack,
+        p.tables,
+        is_test_image(m),
+    )
     let site: String = "${name}.kova"
-    if pipeline.report_dispute(m, t, io) {
-        return 1
+    // Hosted startup replaces C main. Observe that packet, not its written input.
+    let hosted: ?link::Machine
+    if command == "run" && !system && !reads_own_file(pipeline.plan, m) {
+        hosted = hosted_machine(t, here)
+    } else {
+        hosted = null
+    }
+    if pipeline.plan.gap_rows().len() != 0 {
+        let gap_written: bool = pipeline.report_gap(m, t, io)
+        receipt->observe(
+            m,
+            own pipeline.plan,
+            dir,
+            command,
+            settings,
+            hosted ?? machine,
+            hosted != null,
+            io,
+        )
+        if gap_written {
+            return 1
+        }
+        return unported("zig:driver/route.zig:writeGap", io)
     }
     if probe.error != null {
         return print_refusal("zig:core/build.zig:fragments", "${site}: ${probe.error}", io)
@@ -770,13 +852,6 @@ fn (p: ProgramProduct).build_image(
             "${site}: ${hole.key}: ${hole.fault}",
             io,
         )
-    }
-    // Hosted startup replaces C main. Observe that packet, not its written input.
-    let hosted: ?link::Machine
-    if command == "run" && !system && !reads_own_file(pipeline.plan, m) {
-        hosted = hosted_machine(t, here)
-    } else {
-        hosted = null
     }
     let result: ?core::Lane
     if hosted != null {
@@ -809,12 +884,28 @@ fn (p: ProgramProduct).build_image(
     if gap != null {
         return unported(gap, io)
     }
-    if seam::result_hashes_only(io) {
+    if hashes.only {
         return 0
     }
+    let args: bool = pipeline.plan.root_args != null
+    let root_error: bool = pipeline.plan.root_error
+    receipt->observe(
+        m,
+        own pipeline.plan,
+        dir,
+        command,
+        settings,
+        hosted ?? machine,
+        hosted != null,
+        io,
+    )
     if p.library && outputs != null {
         stderr::print(p.warnings, io)
-        return try outputs.build_library(p, opts, machine.target, probe.emitted, io)
+        let status: u8 = try outputs.build_library(p, opts, machine.target, probe.emitted, io)
+        if receipt.pending.report != null {
+            receipt.pending.report.built = status == 0
+        }
+        return status
     }
     let eligibility: Eligibility = select(m, Entry.Program, machine.target, false)
     let backend: host::IoBackend = eligibility.runtime_backend()
@@ -856,9 +947,15 @@ fn (p: ProgramProduct).build_image(
             )
         }
         match product {
-            SanitizedProduct.Stopped => return product.status
+            SanitizedProduct.Stopped => {
+                if receipt.pending.report != null {
+                    receipt.pending.report.built = false
+                }
+                return product.status
+            }
             SanitizedProduct.Made => {
                 return try finish_executable(
+                    m,
                     warnings,
                     outputs,
                     index,
@@ -866,6 +963,7 @@ fn (p: ProgramProduct).build_image(
                     product.contents,
                     started,
                     opts,
+                    mut receipt,
                     io,
                 )
             }
@@ -877,7 +975,10 @@ fn (p: ProgramProduct).build_image(
     }
     if hosted != null {
         stderr::print(warnings, io)
-        return pipeline.run_hosted(
+        return run_hosted(
+            m,
+            args,
+            root_error,
             result,
             own probe.emitted,
             hosted,
@@ -885,10 +986,12 @@ fn (p: ProgramProduct).build_image(
             opts,
             backend,
             started,
+            mut receipt,
             io,
         )
     }
-    return try link_written(
+    let status: u8 = try link_written(
+        m,
         warnings,
         command,
         own probe,
@@ -899,12 +1002,37 @@ fn (p: ProgramProduct).build_image(
         name,
         started,
         opts,
+        mut receipt,
         io,
     )
+    if status == 0 && opts.spills != null {
+        if !try write_spill_report(opts.spills, mut pipeline.native.emitter.spills, io) {
+            return 1
+        }
+    }
+    return status
+}
+
+// zig: driver/native_build.zig:writeSpillReport
+fn write_spill_report(path: String, spills: mut List<String>, io: std::Io) bool!std::IoError {
+    spills->push("null\n")
+    var file: fs::FileWriter!std::IoError = fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    if file.error != null {
+        stderr::print(
+            "error: cannot create spill report `${path}` (${host::Cause.of(file.error).name()})\n",
+            io,
+        )
+        return false
+    }
+    for row in spills {
+        try file->write(row, io)
+    }
+    return true
 }
 
 // zig: driver/route.zig:link
 fn link_written(
+    m: checked::Module,
     warnings: String,
     command: String,
     probe: own NativeProbe,
@@ -915,6 +1043,7 @@ fn link_written(
     name: String,
     started: Started,
     opts: BuildOptions,
+    receipt: mut BackendReceipt,
     io: std::Io,
 ) u8!std::IoError {
     let site = "${name}.kova"
@@ -933,19 +1062,41 @@ fn link_written(
     var placement = link::Placement.off()
     let product: List<u8>!NativeLinkFault = (own probe).link_native(
         machine,
+        name,
         bin,
         backend,
         digest,
+        outputs != null && (!opts.release || opts.symbols),
         mut placement,
         io,
     )
     if product.error != null {
+        if receipt.pending.report != null {
+            match product.error {
+                NativeLinkFault.MissingBundle => {
+                    receipt.pending.report.decline = "the installed static runtime bundle is missing"
+                }
+                _ => receipt.pending.report.built = false
+            }
+        }
         return report_native_link(command, product.error, io)
     }
-    return try finish_executable(warnings, outputs, index, name, product, started, opts, io)
+    return try finish_executable(
+        m,
+        warnings,
+        outputs,
+        index,
+        name,
+        product,
+        started,
+        opts,
+        mut receipt,
+        io,
+    )
 }
 
 fn finish_executable(
+    m: checked::Module,
     warnings: String,
     outputs: ?BuildOutputs,
     index: usize,
@@ -953,12 +1104,16 @@ fn finish_executable(
     product: []u8,
     started: Started,
     opts: BuildOptions,
+    receipt: mut BackendReceipt,
     io: std::Io,
 ) u8!std::IoError {
     let site = "${name}.kova"
     stderr::print(warnings, io)
+    if receipt.pending.report != null {
+        receipt.pending.report.built = true
+    }
     if outputs == null {
-        let ran: u8!std::IoError = run_written(name, product, started, opts, io)
+        let ran: u8!std::IoError = run_written(m, name, product, started, opts, mut receipt, io)
         if ran.error != null {
             return print_refusal("written program launch: ${ran.error}", site, io)
         }
@@ -966,6 +1121,9 @@ fn finish_executable(
     }
     let written: !host::FileFailure = outputs.write_product(index, product, 0o777, io)
     if written.error != null {
+        if receipt.pending.report != null {
+            receipt.pending.report.built = false
+        }
         stderr::print(written.error.message("build"), io)
         return 1
     }
@@ -992,108 +1150,4 @@ fn write_temporary(file: String, bytes: []u8, io: std::Io) !std::IoError {
     var opened: fs::FileWriter = try fs::FileWriter.open(file, fs::IfExists.Fail, io)
     try opened->write(bytes, io)
     try fs::chmod(file, 0o700, io)
-}
-
-// zig: driver/route.zig:writeGap.Name.format
-fn gap_name(m: checked::Module, f: checked::Function, test_root: bool, anonymous: bool) String {
-    let lead: String
-    if anonymous {
-        lead = "an anonymous function in "
-    } else {
-        lead = ""
-    }
-    let name = String.over(m.text(f.name))
-    if test_root {
-        return "${lead}test \"${name}\""
-    }
-    let owner: ?checked::Text = f.owner
-    if owner != null {
-        return "${lead}`${String.over(m.text(owner))}.${name}`"
-    }
-    return "${lead}`${name}`"
-}
-
-// A disputed C record is a source error, not a missing lowering. Other gaps
-// continue to the native refusal with their original reason.
-fn (w: NativePipeline).report_dispute(m: checked::Module, t: target::Target, io: std::Io) bool {
-    let gaps: []core::PlanGap = w.plan.gap_rows()
-    if gaps.len() == 0 {
-        return false
-    }
-    let text: ?String!core::PlanFault = disputed_gap(w.plan, m, gaps[0], t)
-    if text.error != null || text == null {
-        return false
-    }
-    stderr::print(text, io)
-    return true
-}
-
-// zig: driver/route.zig:writeGap
-fn disputed_gap(
-    p: core::Plan,
-    m: checked::Module,
-    gap: core::PlanGap,
-    t: target::Target,
-) ?String!core::PlanFault {
-    let slot: ?u32 = gap.function
-    let reason: core::GapReason = gap.reason
-    match reason {
-        core::GapReason.Foreign => {
-            let record: ?checked::Type = reason.record
-            if record == null || slot == null {
-                return null
-            }
-            let decl: ?checked::TypeDecl = m.declaration(record)
-            if decl == null {
-                return null
-            }
-            let f: checked::Function = try p.function_row(m, slot)
-            let at: ?checked::LocId = gap.at
-            let loc: ?checked::Loc
-            if at != null {
-                loc = m.bodies.loc(at)
-            } else {
-                loc = f.loc
-            }
-            var out = ""
-            if loc != null {
-                out->append("${String.over(m.text(loc.file))}:${loc.line}:${loc.col}: ")
-            }
-            let name: String = gap_name(m, f, p.is_test_body(m, slot), gap.lexical != null)
-            let ty = String.over(m.text(decl.name))
-            let c: ?checked::ForeignRecordId = decl.c_record
-            let spelling: String
-            if c != null {
-                spelling = String.over(m.text(m.record(c).spelling))
-            } else {
-                spelling = ty.clone()
-            }
-            let passed: ?u32 = reason.passed
-            if passed != null {
-                let callback: String = gap_name(m, try p.function_row(m, passed), false, false)
-                let how: String
-                if reason.returned {
-                    how = "returns"
-                } else {
-                    how = "takes"
-                }
-                out->append(
-                    "error[c-by-value]: ${callback} ${how} `${ty}` by value, and ${name} passes ${callback} to C",
-                )
-            } else {
-                out->append("error[c-by-value]: ${name} passes `${ty}` by value between Kova and C")
-            }
-            let why: String
-            if p.convention == abi::Convention.Aapcs64 {
-                why = "GCC counts a union's zero-width bit-field in it as a member, so to GCC it is no homogeneous float aggregate; Clang ignores the bit-field"
-            } else {
-                why = "GCC counts an unnamed bit-field in it as an integer, Clang ignores it"
-            }
-            out->append(
-                ", but GCC and Clang pass C's `${spelling}` differently on ${t} (${why}), so no one way is right: pass it by its address instead, `mut` in Kova and `${spelling} *` in C, or change the C type\n",
-            )
-            return out
-        }
-        _ => return null
-    }
 }

@@ -1,0 +1,219 @@
+//! Instance diagnostics for optional values crossing the wire.
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// zig: generics.zig:Mono.builtinImplementation
+fn (c: mut Engine)->builtin_implementation(t: checked::Type, missing: u32) ?u32!BodyError {
+    let want: SignatureRow = try c->engine_signature_row(c.signature_scan_key(missing))
+    try c->load_builtin_indexes()
+    if c.builtin_indexes == null {
+        return BodyError.PrefixDamage
+    }
+    let count: usize = c.builtin_indexes.builtins.len()
+    for i in 0..<count {
+        if c.builtin_indexes == null {
+            return BodyError.PrefixDamage
+        }
+        let k: u32 = c.builtin_indexes.builtins[i]
+        let sig: SignatureRow = try c->engine_signature_row(c.signature_scan_key(k))
+        if sig.callee.short != want.callee.short {
+            continue
+        }
+        let owner: ?checked::Type = sig.builtin()
+        if owner == null {
+            return BodyError.PrefixDamage
+        }
+        if t.is_optional() {
+            if !owner.is_optional() || sig.owner_type_params != 1 {
+                continue
+            }
+        } else if owner != t {
+            continue
+        }
+        if want.callee.kind == SignatureKind.Declared {
+            return k
+        }
+        return (try c->engine_signature_row(c.signature_scan_key(k))).engine_for_mark(
+            k,
+            want.arrow(),
+        )
+    }
+    return null
+}
+
+struct WireSpot {
+    at: InstanceSite,
+    root: ?InstanceRoot = null,
+    field: ?Field = null,
+}
+
+// zig: generics.zig:Mono.wireSpot
+fn (m: CheckMono).wire_spot(
+    c: mut Engine,
+    site: ?InstanceSite,
+    root: ?InstanceRoot,
+) ?WireSpot!BodyError {
+    if root != null {
+        let from: ?u32 = root.caller
+        if from == null || !m.generated.contains(from) {
+            return WireSpot{ at: root.site, root: root, .. }
+        }
+        let k: ?u32 = (try c->engine_signature_row(c.signature_scan_key(from))).callee.owner
+        if k != null {
+            let info: TypeRow = (try c->engine_table_type_at(k)).clone()
+            let sig: SignatureRow = try c->engine_signature_row(c.signature_scan_key(root.slot))
+            let o: ?checked::Type = sig.owner_type
+            let args: []checked::Type = m.walk.arguments(root.args)
+            var held = List<checked::Type>.new()
+            if o != null {
+                let params: checked::Run<checked::Type> = c.out->add_types(sig.callee.type_params)
+                let actual: checked::Run<checked::Type> = c.out->add_types(args)
+                held->push(try c->engine_types_subst(o, params, actual))
+            }
+            for a in args {
+                held->push(a)
+            }
+            for i in 0..<info.lists() {
+                for f in info.list(i) {
+                    for h in held {
+                        if try c->engine_holds_type(f.type, h) {
+                            let at: ?InstanceSite = c.instance_site(info.src, f.start)
+                            if at == null {
+                                return null
+                            }
+                            return WireSpot{ at: at, root: root, field: f.clone() }
+                        }
+                    }
+                }
+            }
+            let at: ?InstanceSite = c.instance_site(info.src, info.name_start)
+            if at == null {
+                return null
+            }
+            return WireSpot{ at: at, root: root, .. }
+        }
+    }
+    let current: ?usize = m.current
+    if site != null && (m.caller == null || !m.generated.contains(m.caller)) {
+        return WireSpot{ at: site, .. }
+    }
+    if current == null {
+        return null
+    }
+    let slot: u32 = m.paths[current].slot
+    let sig: SignatureRow = try c->engine_signature_row(c.signature_scan_key(slot))
+    let at: ?InstanceSite = c.instance_site(sig.callee.access.src, sig.name_start)
+    if at == null {
+        return null
+    }
+    return WireSpot{ at: at, .. }
+}
+
+struct WireReport {
+    at: InstanceSite,
+    name: String,
+    message: String,
+    fix: String,
+}
+
+// zig: generics.zig:Mono.optionalOnWire
+fn (m: CheckMono).optional_on_wire(
+    c: mut Engine,
+    slot: u32,
+    run: checked::Range,
+    site: ?InstanceSite,
+    root: ?InstanceRoot,
+) ?WireReport!BodyError {
+    let sig: SignatureRow = try c->engine_signature_row(c.signature_scan_key(slot))
+    if sig.callee.kind != SignatureKind.Declared || !c.engine_source_in_std(sig.callee.access.src) {
+        return null
+    }
+    let file: String = try c->engine_source_file(sig.callee.access.src)
+    let helper: bool = file == "std/serde/serde.kova"
+    let short: String = sig.callee.short
+    let write_presence: bool = helper && short == "write_presence"
+    let presence: bool = write_presence || (helper && short == "presence")
+    let writes: bool = (
+        write_presence
+        || (
+            file == "std/builtin.kova"
+            && short == "serialize"
+            && (sig.owner_type ?? checked::ERR).is_optional()
+        )
+    )
+    if !presence && !writes && !(helper && short == "optional") {
+        return null
+    }
+    let args: []checked::Type = m.walk.arguments(run)
+    if args.len() != 1 || args[0] == checked::ERR || !args[0].is_optional() {
+        return null
+    }
+    let spot: ?WireSpot = try m.wire_spot(mut c, site, root)
+    if spot == null {
+        return null
+    }
+    let reader = SourceRef.File{ index: u32(spot.at.unit) }
+    let arg: checked::Type = args[0]
+    let inner: String = try c->engine_type_name_in(arg, reader)
+    let shown: String
+    if presence {
+        shown = "serde::Presence<${inner}>"
+    } else {
+        shown = "?${inner}"
+    }
+    let verb: String
+    if writes {
+        verb = "writes"
+    } else {
+        verb = "reads"
+    }
+    let name: String = try m.instance_name(mut c, slot, run, reader)
+    let r: ?InstanceRoot = spot.root
+    let current: ?usize = m.current
+    var through = ""
+    if current != null {
+        let x: WitnessInstance = m.walk.instances[current]
+        let f: u32 = m.paths[current].slot
+        if (
+            (f != slot || m.walk.arguments(x.type_args) != args)
+            && (
+                r == null
+                || f != r.slot
+                || m.walk.arguments(x.type_args) != m.walk.arguments(r.args)
+            )
+        ) {
+            through = " in `${try m.instance_name(mut c, f, x.type_args, reader)}`"
+        }
+    }
+    let how: String
+    let field: ?Field = spot.field
+    if field != null {
+        let by: String
+        if r != null {
+            by = "`${try m.instance_name(mut c, r.slot, r.args, reader)}`"
+        } else {
+            by = "code"
+        }
+        how = "`${field.name}` is ${diag::an(try c->engine_type_name_in(field.type, reader))}, whose ${by} ${verb}"
+    } else if r != null && (r.slot != slot || m.walk.arguments(r.args) != args) {
+        how = "`${try m.instance_name(mut c, r.slot, r.args, reader)}`, made by this call, ${verb}"
+    } else {
+        how = "`${name}` ${verb}"
+    }
+    let message: String
+    let fix: String
+    let item: String = try c->engine_type_name_in(args[0].base(), reader)
+    if presence {
+        message = "${how} ${diag::an(shown)}${through}: a `serde::Presence` has a null of its own, `Null`, and on the wire a null is one null, so a value that is null would read back as `Null`"
+        fix = "make it `serde::Presence<${item}>`, whose `Absent`, `Null` and value are told apart; for a state more, an enum of its own with a variant for each"
+    } else {
+        message = "${how} ${diag::an(shown)}${through}, an optional of an optional, which has no form on the wire: a null is one null there, so the inner optional's null would read back as the outer's"
+        if arg.depth() == 1 {
+            fix = "tell the two nulls apart in a type of its own: a struct holding the inner optional as a field (`value: ${inner}`), or an enum with a variant for each state; for a field whose key may be left out, `serde::Presence<${item}>` (absent, null or a value)"
+        } else {
+            fix = "tell the nulls apart in a type of its own: an enum with a variant for each state"
+        }
+    }
+    try c->engine_note_diagnostic()
+    return WireReport{ at: spot.at, name: own name, message: own message, fix: own fix }
+}

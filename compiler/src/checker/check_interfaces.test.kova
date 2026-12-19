@@ -352,3 +352,60 @@ test "only the conditioned instance gains the thread promise" (io: std::Io) {
     testing::expect(held != batch && try c->thread_bound(held) == null)
     testing::expect(try c->thread_bound(batch) != null)
 }
+
+test "a cleanup clone declared in another file adds its condition at the type" (io: std::Io) {
+    var src = diag::Source.init(
+        "lease.kova",
+        "import std\nstruct Lease<T> implements std::Cleanup { item: T }\n",
+    )
+    var hooks = diag::Source.init(
+        "hooks.kova",
+        "import std\nfn (_: mut Lease<T>)->cleanup() {}\nfn (l: Lease<T: std::Clone>).clone() Lease<T> { return l }\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let methods: ast::File = try parser::parse(mut hooks, mut diags, io)
+    let units: [_]Unit = [
+        Unit{ src: own src, file: own file, .. },
+        Unit{ src: own hooks, file: own methods, .. },
+    ]
+    let request = Request{ .. }
+    var names: Declared = try collect_scopes(units, request, null, mut diags)
+    var types = TypeStore.new(null)
+    var inventory = CheckInventory{ .. }
+    var signatures = PackageSignatures{
+        function_names: Names.over(std_assets::PrefixSection.ByName),
+        ..
+    }
+    testing::expect(
+        try check_declaration_types(units, mut names, mut types, mut diags, mut inventory) == null,
+    )
+    testing::expect(
+        try collect_package_signatures(
+            units,
+            0,
+            request.packages,
+            mut names,
+            mut types,
+            mut diags,
+            mut inventory,
+            mut signatures,
+            io,
+        )
+        == null,
+    )
+    let result: CheckedInterfaces = try check_package_interfaces(
+        units,
+        0,
+        mut names,
+        mut types,
+        mut signatures,
+        mut diags,
+        mut inventory,
+    )
+    testing::expect(result.gap == null && result.fixed_by.get(0) == "std::Cleanup")
+    testing::expect(diags.items.len() == 1)
+    let d: diag::Diagnostic = diags.items[0]
+    testing::expect(d.name == "unnamed-interface" && d.file == "lease.kova" && d.col == 8)
+    testing::expect(d.edit.len() == 1 && d.edit[0].text == ", std::Clone if T: std::Clone")
+}

@@ -42,6 +42,7 @@ receipt argv into `compiler/tests/<driver>/receipt.toml` and drop the other thre
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import glob
+import os
 from pathlib import Path
 import re
 import resource
@@ -68,11 +69,20 @@ def memory_jobs(meminfo=Path('/proc/meminfo')):
     return max(1, min(JOBS, int(match[1]) // (4 * 512 * 1024))) if match else JOBS
 
 
-def run(argv, label, *, stack=None):
+def tool_linker_env():
+    """PATH with KOVA_TOOL_LINKER_DIR first (an `ld` to use), for links of tools we only execute, or None."""
+    tool = os.environ.get('KOVA_TOOL_LINKER_DIR')
+    if not tool or not os.access(os.path.join(tool, 'ld'), os.X_OK):
+        return None
+    return dict(os.environ, PATH=f'{tool}{os.pathsep}{os.environ.get("PATH", "")}')
+
+
+def run(argv, label, *, stack=None, env=None):
     def small_stack():
         resource.setrlimit(resource.RLIMIT_STACK, (stack, resource.getrlimit(resource.RLIMIT_STACK)[1]))
 
-    result = subprocess.run([str(a) for a in argv], capture_output=True, preexec_fn=small_stack if stack else None)
+    result = subprocess.run([str(a) for a in argv], capture_output=True, preexec_fn=small_stack if stack else None,
+                            env=env)
     if result.returncode:
         raise Failure(f'{label}: exit {result.returncode}\n' + (result.stdout + result.stderr).decode(errors='replace'))
     return result.stdout.decode(errors='replace')
@@ -162,7 +172,10 @@ def main():
             run([driver.fill(a) for a in driver.spec['generate']], f'{driver.name} inputs')
 
     def build(driver):
-        run([kova, 'build', f'--out-dir={args.out / driver.name}', driver.names['dir']], f'building {driver.name}')
+        # The driver executable is only run, never compared: its link may use the tool linker.
+        # Recordings and receipts keep the caller's environment.
+        run([kova, 'build', f'--out-dir={args.out / driver.name}', driver.names['dir']], f'building {driver.name}',
+            env=tool_linker_env())
 
     def record(key, into):
         source, flags = key

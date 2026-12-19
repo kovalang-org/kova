@@ -4,14 +4,15 @@ import std
 import std::ascii
 import std::fs
 import std::path
-import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::package
+import kova_selfhost::target
 
 struct TestReplay {
     exe: String,
     dir: String,
     release: bool,
+    build_for: target::Target,
     sanitizer: core::Sanitizer = core::Sanitizer.None,
     // `--seed=N`, which a replay passes on, and the runtime choices.
     run: TestRun,
@@ -22,6 +23,7 @@ struct TestReplay {
 // `seed`: the one the replay passes as `--seed`; `show_seed` prints it on a
 // line of its own too, as for a simulated test, whose seed is otherwise
 // derived from its name unseen.
+// zig: driver/test_replay.zig:write
 fn (r: TestReplay).write(
     out: mut String,
     file: String,
@@ -56,6 +58,9 @@ fn (r: TestReplay).write(
         core::Sanitizer.None => {}
         core::Sanitizer.Address => out->append(" --sanitize")
         core::Sanitizer.Thread => out->append(" --sanitize=thread")
+    }
+    if r.build_for != COMMAND_HOST.target {
+        out->append(" --target=${r.build_for.name()}")
     }
     out->append(" --name=${test_shell_word(name, true)}")
     if seed != null {
@@ -121,50 +126,4 @@ fn test_output(out: mut String, bytes: []u8, stream: TestOutput) {
             out->append("      ${line}\n")
         }
     }
-}
-
-// A comparison can have a richer report than the boolean entry supplies.
-// Render the plain failure only when its diagnostic identifies a checked
-// call whose argument is itself a direct function call, not a comparison.
-fn plain_expect_panic(m: checked::Module, stderr_bytes: []u8) bool {
-    let output: String = String.over(stderr_bytes)
-    for row in m.prefix_function_rows() {
-        if m.text(row.function.name) != "expect".bytes() {
-            continue
-        }
-        let b: checked::Bodies = m.bodies
-        for i in 0..<b.stmt_count() {
-            let s: checked::Stmt = b.stmt(checked::StmtId{ index: i })
-            match s {
-                checked::Stmt.Call => {
-                    let call: checked::Call = s.call
-                    let where: ?checked::LocId = call.loc
-                    if (
-                        call.func != row.slot
-                        || call.through != null
-                        || where == null
-                        || call.args.count != 1
-                    ) {
-                        continue
-                    }
-                    let at: checked::Loc = b.loc(where)
-                    let file: String = String.over(b.text(at.file))
-                    if (
-                        !output.starts_with(
-                            "panic: expect failed at ${file}:${at.line}:${at.col}\n",
-                        )
-                    ) {
-                        continue
-                    }
-                    let cond: checked::Expr = b.expr(b.item_run(call.args)[0])
-                    match cond.kind {
-                        checked::ExprKind.Call => return cond.kind.call.args.count != 2
-                        _ => return false
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    return false
 }

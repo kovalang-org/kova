@@ -25,7 +25,9 @@
 //! library gives, and its caller runs it again with the library produced
 //! from source, as for an image it refused.
 
+import c
 import std
+import kova_selfhost::host
 import kova_selfhost::checked
 import kova_selfhost::std_assets
 import kova_selfhost::target
@@ -111,7 +113,10 @@ pub struct JobMark implements std::Equality {
 const UNREAD: u32 = u32.MAX
 
 pub struct TypeStore {
-    // The installed prefix currently admits only the command host.
+    used_up_marks: List<UsedUp> = List<UsedUp>.new(),
+    source_indexes: EngineTypeIndexes = EngineTypeIndexes{ .. },
+    // File ordinals name std units until freeze changes them to Std.
+    producing: bool = false,
     pub build_for: target::Target = target::LINUX_X86_64,
     prefix: ?Prefix = null,
     // Package declarations use File ordinals. Installed sites live in the prefix.
@@ -1207,7 +1212,7 @@ fn (r: TypeRow).list(k: usize) []Field in r {
 // has one owner, as the C object the pointer reaches has.
 fn (s: TypeStore).handle(i: u32) bool {
     let r: TypeRow = s.row(i)
-    if r.src.in_std() || r.exported || r.param || r.c_record != null {
+    if s.producing || r.src.in_std() || r.exported || r.param || r.c_record != null {
         return false
     }
     for k in 0..<r.lists() {
@@ -1253,7 +1258,8 @@ fn (s: TypeStore).holds_pointer(t: checked::Type, met: mut List<u32>) bool {
 fn (s: TypeStore).c_owner(i: u32) bool {
     let r: TypeRow = s.row(i)
     if (
-        r.src.in_std()
+        s.producing
+        || r.src.in_std()
         || r.exported
         || r.param
         || r.c_record != null
@@ -1646,6 +1652,10 @@ fn (s: TypeStore).std_decl(name: String) ?u32!RowError {
         }
         return try s.prefix.name(std_assets::PrefixSection.TypeByName, name)
     }
+    let source: ?u32 = s.source_indexes.std_decls.get(name)
+    if source != null {
+        return source
+    }
     for i in 0..<s.published_len() {
         let r: TypeRow = s.row(i)
         if r.is_decl(i) && r.src.in_std() && r.name == name {
@@ -1858,6 +1868,17 @@ fn (s: mut TypeStore)->subst_fields(
     return out
 }
 
+struct StoreSubstitution {
+    from: List<checked::Type>,
+    to: List<checked::Type>,
+    result: checked::Type = checked::ERR,
+}
+
+export fn store_subst_continue(s: mut TypeStore, t: checked::Type, job: mut StoreSubstitution) {
+    job.result = s->subst(t, job.from, job.to)
+}
+
+#c(blocks)
 // `t` with each type parameter of `from` replaced by the type of `to` in
 // its place; `err` past the optional depth a type may have.
 pub fn (s: mut TypeStore)->subst(
@@ -1865,6 +1886,20 @@ pub fn (s: mut TypeStore)->subst(
     from: []checked::Type,
     to: []checked::Type,
 ) checked::Type {
+    // Filling an instance can substitute another instance at every field
+    // before the type argument reaches the optional depth limit.
+    if host::stack_low() {
+        var job = StoreSubstitution{
+            from: List<checked::Type>.from(from),
+            to: List<checked::Type>.from(to),
+            ..
+        }
+        let err: i32 = c::kova_host_fresh_stack(store_subst_continue, mut s, given, mut job)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return job.result
+    }
     let t: checked::Type = s->demand_type(given)
     if t == checked::ERR {
         return checked::ERR

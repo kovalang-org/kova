@@ -1,3 +1,4 @@
+import kova_selfhost::ast
 import std::testing
 import kova_selfhost::checked
 
@@ -127,6 +128,14 @@ test "a local method over a named argument shares its template facts and concret
     var walk = WitnessReplay.new(0, 1)
     walk.namespaces->push("P3:app3:app")
     walk->add_body(0, out, body, true)
+    // The comparison or hook of a held type can create the instance before
+    // any written call. Both routes must name the same concrete slot.
+    let concrete: checked::Type = types->instance(2, [item])
+    let receiver_index: ?u32 = concrete.named_index()
+    if receiver_index == null {
+        panic("missing receiver")
+    }
+    testing::expect(try image.implement(mut walk, types, receiver_index, 0) == 1)
     let args: checked::Range = walk->save_arguments([item])
     testing::expect(walk->admit_call(image.sigs, 0, args, true) == 1)
     walk->drain(mut out, mut types, image.sigs)
@@ -443,6 +452,46 @@ test "a generic function value retains its site for concrete publication" {
     }
 }
 
+test "the buffered reader time hook specializes on the source of each buffer" {
+    var c: Engine = trial_engine()
+    c.src.in_std = true
+    c.input.units->push(Unit{ src: c.src.clone(), file: c.file.clone(), .. })
+    c.input.source_files->push("std/streams.kova")
+    let src = SourceRef.File{ index: 0 }
+    let body: checked::Type = c.input.types->append(TypeRow{ name: "http::Body", src: src, .. })
+    c.input.types->append(
+        TypeRow{ name: "std::BufferedReader", src: src, generic: 1, open: true, .. },
+    )
+    let buffered: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "std::BufferedReader<http::Body>",
+            src: src,
+            generic: 1,
+            args: List<checked::Type>.from([body]),
+            ..
+        },
+    )
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "R", src: src, param: true, .. },
+    )
+    c.input.sigs->push(dispatch_row(0, 1, "check_reader_time", SignatureKind.Declared, 0))
+    var reader: SignatureRow = dispatch_row(1, 1, "check_read_time", SignatureKind.Declared, 1)
+    reader.callee.type_params->push(param)
+    c.input.sigs->push(own reader)
+    c.input.sigs->push(dispatch_row(2, 0, "check_read_time", SignatureKind.Declared, 2))
+    var args = List<checked::Type>.from([buffered])
+    c.input.units[0].src.in_std = false
+    testing::expect(try c->reader_check_target(0, mut args) == 0 && args[0] == buffered)
+    c.input.units[0].src.in_std = true
+    testing::expect(try c->reader_check_target(0, mut args) == 1)
+    testing::expect(args.len() == 1 && args[0] == body)
+    testing::expect(try c->reader_check_target(0, mut args) == 2)
+    testing::expect(args.len() == 0)
+    args->push(checked::STRING)
+    testing::expect(try c->reader_check_target(0, mut args) == 0)
+    testing::expect(args.len() == 1 && args[0] == checked::STRING)
+}
+
 test "a private heap check disappears with its statement facts only for non-float locals" {
     var types = TypeStore.new(null)
     let t: checked::Type = types->append(
@@ -524,4 +573,50 @@ test "a private heap check disappears with its statement facts only for non-floa
     )
     call.args = out->add_items([other])
     testing::expect(!try resolver->omit_call(out, [t], [checked::BOOL], call))
+}
+
+test "an assignment operator resolves its generic target in direct and copied statements" {
+    var out = checked::Bodies.new()
+    let args: checked::Run<checked::Type> = out->add_types([checked::TYPE_U32])
+    let value: checked::ExprId = out->add_expr(
+        checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Bool{ value: true }, .. },
+    )
+    let assign = checked::Assign{
+        local: 0,
+        type: checked::BOOL,
+        op: ast::BinOp.Mul,
+        value: value,
+        loc: checked::Loc{ file: out->intern("op.kova"), line: 1, col: 1, .. },
+        func: 2,
+        type_args: args,
+        ..
+    }
+    let id: checked::StmtId = out->add_stmt(checked::Stmt.Assign{ assign: assign })
+    var walk = WitnessReplay.new(0, 3)
+    walk->stmt_edges(out, id, true)
+    let d: WitnessDemand = walk.demands[0]
+    let site: ?DirectSite
+    match d {
+        WitnessDemand.Call => site = d.site
+        _ => panic("expected an operator call")
+    }
+    if site == null {
+        panic("lost operator site")
+    }
+    var types = TypeStore.new(null)
+    var copy = InstanceCopy.new([], [], Map<u64, u32>.new(), Map<u32, u32>.new())
+    copy.targets->put(site.key(), 3)
+    let copied: ?checked::Stmt = copy->stmt(mut types, mut out, id)
+    resolve_direct_site(mut out, site, 3)
+    if copied == null {
+        panic("lost operator copy")
+    }
+    for s in [copied, out.stmt(id)] {
+        match s {
+            checked::Stmt.Assign => {
+                testing::expect(s.assign.func == 3 && s.assign.type_args.count == 0)
+            }
+            _ => panic("lost assignment")
+        }
+    }
 }

@@ -42,6 +42,58 @@ struct UsedUp {
     fix_stream: ?String = null,
 }
 
+// zig: tables.zig:UsedUp.of
+fn UsedUp.of(src: diag::Source, marks: []ast::Mark, diags: mut diag::DiagnosticList) ?UsedUp {
+    for m in marks {
+        if m.name.text(src) != "used_up" {
+            continue
+        }
+        var u = UsedUp{ ends: List<String>.new(), what: "", lost: "", fix: "", .. }
+        for a in m.args {
+            let name: String = a.name.text(src)
+            let text: ?String = a.text
+            if text == null {
+                u.ends->push(name.clone())
+                continue
+            }
+            match name {
+                "what" => u.what = text.clone()
+                "lost" => u.lost = text.clone()
+                "fix" => u.fix = text.clone()
+                "fix_without_try" => u.fix_without_try = text.clone()
+                "again" => u.again = text.clone()
+                "partial" => u.partial = text.clone()
+                "partial_note" => u.partial_note = text.clone()
+                "renew" => u.renew = text.clone()
+                "fix_stream" => u.fix_stream = text.clone()
+                _ => {
+                    report(
+                        mut diags,
+                        src,
+                        a.name.start,
+                        "syntax",
+                        "`#used_up` has no text `${name}`",
+                        "remove it",
+                    )
+                }
+            }
+        }
+        if u.ends.len() == 0 || u.what.len() == 0 || u.lost.len() == 0 || u.fix.len() == 0 {
+            report(
+                mut diags,
+                src,
+                m.start,
+                "syntax",
+                "`#used_up` names the functions that end the value, and has the texts `what`, `lost` and `fix`",
+                null,
+            )
+            return null
+        }
+        return u
+    }
+    return null
+}
+
 // How a path leaves a local holding a value that must be ended.
 enum WriterExit implements std::Equality {
     End,
@@ -105,6 +157,9 @@ fn writer_core(t: checked::Type) checked::Type {
 }
 
 fn (p: Prefix).used_up_mark(ref: ObjectRef) UsedUp!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].marks[usize(ref.id)].clone()
+    }
     let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
     let row: []u8 = try object_at(objects, [], ref.id, row_kind(USED_UP_OBJECT))
     var c = In{ .. }
@@ -148,17 +203,12 @@ fn (input: BodyInput).used_up_ref(t: checked::Type) ?ObjectRef {
 }
 
 // The mark of `t`'s type, read (see `used_up_ref`).
-fn (w: mut BodyWorkspace)->used_up(input: BodyInput, t: checked::Type) ?UsedUp!BodyError {
+fn (input: BodyInput).used_up(t: checked::Type) ?UsedUp!BodyError {
     let ref: ?ObjectRef = input.used_up_ref(t)
     if ref == null {
         return null
     }
-    let prefix: ?Prefix = input.types.prefix
-    if prefix == null {
-        w.refused = "a `#used_up` mark outside the installed prefix"
-        return BodyError.OutsideSlice
-    }
-    let read: UsedUp!RowError = prefix.used_up_mark(ref)
+    let read: UsedUp!RowError = input.types.used_up_mark(ref)
     if read.error != null {
         return BodyError.PrefixDamage
     }
@@ -211,7 +261,7 @@ fn (w: mut BodyWorkspace)->dropped_used_up(
     t: checked::Type,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
-    let u: ?UsedUp = try w->used_up(input, t)
+    let u: ?UsedUp = try input.used_up(t)
     if u == null {
         return
     }
@@ -281,7 +331,7 @@ fn (w: mut BodyWorkspace)->writer_assigned(
     diags: mut diag::DiagnosticList,
 ) !BodyError {
     let t: checked::Type = w.decls[i].type
-    if w.moves.dead || (try w->used_up(input, t)) == null {
+    if w.moves.dead || (try input.used_up(t)) == null {
         return
     }
     if w.moves.loops.len() > 0 && i < usize(w.moves.loops.top().n) {
@@ -327,7 +377,7 @@ fn (w: mut BodyWorkspace)->unfinished_at(
     if flow.gone {
         return
     }
-    let u: ?UsedUp = try w->used_up(input, l.type)
+    let u: ?UsedUp = try input.used_up(l.type)
     if u == null {
         return
     }
@@ -429,7 +479,7 @@ fn (w: mut BodyWorkspace)->unfinished_at(
     let fix_stream: ?String = u.fix_stream
     let without_try: ?String = u.fix_without_try
     if tries && fix_stream != null && stream != null {
-        let mark: ?UsedUp = try w->used_up(input, stream)
+        let mark: ?UsedUp = try input.used_up(stream)
         if mark == null {
             panic("a marked stream without its mark")
         }
@@ -524,7 +574,7 @@ fn (w: mut BodyWorkspace)->discarded_used_up(
     if t == checked::ERR || writer_core(t) != t || written == null {
         return false
     }
-    let u: ?UsedUp = try w->used_up(input, t)
+    let u: ?UsedUp = try input.used_up(t)
     if u == null {
         return false
     }
@@ -570,11 +620,10 @@ fn (w: BodyWorkspace).report_ended(
         _ => return false
     }
     let ref: ?ObjectRef = input.used_up_ref(l.type)
-    let prefix: ?Prefix = input.types.prefix
-    if ref == null || prefix == null || writer_core(l.type) != l.type {
+    if ref == null || writer_core(l.type) != l.type {
         return false
     }
-    let read: UsedUp!RowError = prefix.used_up_mark(ref)
+    let read: UsedUp!RowError = input.types.used_up_mark(ref)
     if read.error != null {
         return false
     }

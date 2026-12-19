@@ -1,0 +1,211 @@
+//! Source lookup for declared and compiler-written serde methods.
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+pub struct WrittenMethod {
+    pub module: String,
+    pub type_name: String,
+    pub method: String,
+    pub src: diag::Source,
+    pub line: u32,
+    pub public: bool,
+    pub written: bool,
+    pub erred: bool,
+    pub source: String,
+    pub decl_start: u32,
+    pub decl_end: u32,
+    pub decl_marks: List<ast::Mark>,
+}
+
+// zig: checker.zig:WrittenMethod.declarationError
+pub fn (wm: WrittenMethod).declaration_error(d: diag::Diagnostic) bool {
+    if d.warning || d.file != wm.src.name {
+        return false
+    }
+    var first: u32 = wm.decl_start
+    if wm.decl_marks.len() > 0 && wm.decl_marks[0].start < first {
+        first = wm.decl_marks[0].start
+    }
+    return d.line >= wm.src.line_col(first).line && d.line <= wm.src.line_col(wm.decl_end).line
+}
+
+// zig: checker.zig:writtenMethods
+pub fn written_methods(
+    units: mut List<Unit>,
+    request: Request,
+    headers: own List<?ForeignHeader>,
+    prefix: own Prefix,
+    diags: mut diag::DiagnosticList,
+    type_name: String,
+    wanted: String,
+    out: mut List<WrittenMethod>,
+    io: std::Io,
+) ?String!RowError {
+    if units.len() == 0 {
+        return null
+    }
+    var inventory = CheckInventory{ .. }
+    let pass: Pass = try pass_one(
+        mut units,
+        request,
+        own headers,
+        own prefix,
+        mut diags,
+        mut inventory,
+        true,
+        false,
+        io,
+    )
+    let table: Collected
+    match pass {
+        Pass.Diagnosed => return null
+        Pass.Refused => return pass.gap.reason
+        Pass.Ready => table = own pass.table
+    }
+    // Each nonempty declaration pass owns an engine for its type arguments.
+    var arguments: List<Engine> = own table.arguments
+    let c: mut Engine = mut arguments[0]
+    c.input = own table.input
+    let local: []SignatureRow!BodyError = c->engine_local_sigs()
+    if local.error != null {
+        return RowError.Malformed
+    }
+    let count: usize = local.len()
+    for idx in 0..<count {
+        let access: MemberAccess = c.input.sigs[idx].callee.access
+        let file: usize
+        match access.src {
+            SourceRef.File => file = usize(access.src.index)
+            _ => continue
+        }
+        if units[file].src.in_std || c.input.sigs[idx].callee.twin {
+            continue
+        }
+        if c.input.sigs[idx].callee.short != wanted {
+            continue
+        }
+        let sig: SignatureRow = c.input.sigs[idx].clone()
+        let owner: ?u32 = sig.callee.owner
+        if owner == null {
+            continue
+        }
+        let row: TypeRow!BodyError = c->engine_table_type_at(owner)
+        if row.error != null {
+            return RowError.Malformed
+        }
+        let info: TypeRow = row.clone()
+        let declared: ?String = info.declared_name
+        if declared == null || declared != type_name {
+            continue
+        }
+        let home: usize
+        match info.src {
+            SourceRef.File => home = usize(info.src.index)
+            _ => continue
+        }
+        let src: diag::Source = units[home].src
+        if sig.written {
+            let ref: ?ObjectRef = info.wire
+            if ref == null {
+                panic("missing wire declaration")
+            }
+            let wire: Wire = table.interfaces.wires[usize(ref.id)]
+            let decl: ast::Decl = units[wire.decl.unit].file.decls[wire.decl.index]
+            let start: u32
+            let end: u32
+            match decl {
+                ast::Decl.Struct => {
+                    if decl.value.marks.len() == 0 {
+                        start = decl.value.start
+                    } else {
+                        start = decl.value.marks[0].start
+                    }
+                    end = decl.value.end
+                }
+                ast::Decl.Enum => {
+                    if decl.value.key != null {
+                        start = decl.value.key.start
+                    } else {
+                        start = decl.value.start
+                    }
+                    end = decl.value.end
+                }
+                _ => panic("missing wire type")
+            }
+            var found = WrittenMethod{
+                module: src.module.clone(),
+                type_name: declared.clone(),
+                method: sig.callee.short.clone(),
+                src: src.clone(),
+                line: info.line,
+                public: info.public,
+                written: true,
+                erred: wire.erred,
+                source: "",
+                decl_start: start,
+                decl_end: end,
+                decl_marks: List<ast::Mark>.new(),
+            }
+            for d in diags.items {
+                if found.declaration_error(d) {
+                    found.erred = true
+                    break
+                }
+            }
+            if !found.erred {
+                c.input.scope = table.files[home].clone()
+                c.input.source_ref = info.src
+                c.src = src.clone()
+                c.input.fact_key = checked::FactKey{ ordinal: c.input.written.start + u32(idx), .. }
+                let generated: bool!BodyError = c->engine_wire_file(table.interfaces.wires)
+                if generated.error != null {
+                    if c.refused != "" {
+                        return c.refused.clone()
+                    }
+                    return RowError.Malformed
+                }
+                if !generated {
+                    panic("missing written method")
+                }
+                found.source = c.src.text.clone()
+            }
+            out->push(own found)
+        } else if sig.callee.kind == SignatureKind.Declared {
+            var start: u32 = sig.name_start
+            var end: u32 = sig.name_start
+            var marks = List<ast::Mark>.new()
+            for d in units[file].file.decls {
+                match d {
+                    ast::Decl.Func => {
+                        if d.value.name.start == sig.name_start {
+                            start = d.value.start
+                            end = d.value.end
+                            marks = d.value.marks.clone()
+                            break
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out->push(
+                WrittenMethod{
+                    module: src.module.clone(),
+                    type_name: declared.clone(),
+                    method: sig.callee.short.clone(),
+                    src: units[file].src.clone(),
+                    line: sig.line,
+                    public: ast::function_is_public(access.public, info.public),
+                    written: false,
+                    erred: false,
+                    source: "",
+                    decl_start: start,
+                    decl_end: end,
+                    decl_marks: own marks,
+                },
+            )
+        }
+    }
+    return null
+}

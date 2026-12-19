@@ -15,6 +15,7 @@ import kova_selfhost::std_assets
 import kova_selfhost::target
 
 pub struct NativeSettings {
+    pub build_for: target::Target = target::LINUX_X86_64,
     pub plan: core::PlanSettings,
     pub checked_heap: bool,
     pub literal_switches: bool,
@@ -52,6 +53,10 @@ pub enum NativeFault implements std::Error {
     Verify {
         row: u32,
         fault: core::Fault,
+    },
+    FrameLimit {
+        scope: String,
+        spelling: String,
     },
     Emit {
         row: u32,
@@ -100,9 +105,11 @@ struct NativeBackend {
     selected: mir::Func = mir::Func{ .. },
     allocator: mir::Allocator,
     emitter: mir::Emitter,
+    arm: mir::ArmEmitter,
 }
 
 struct ImageBuild {
+    isa: mir::Isa,
     out: image::Packet<image::Image>,
     pool: mir::Constants,
     pack_link: std_assets::PackLink,
@@ -134,6 +141,7 @@ pub fn NativePipeline.new() NativePipeline {
             selector: mir::Selector.new(),
             allocator: mir::Allocator.new(),
             emitter: mir::Emitter.new(),
+            arm: mir::ArmEmitter.new(),
             ..
         },
     }
@@ -186,7 +194,7 @@ pub fn (w: mut NativePipeline)->written_startup(
     w.native->bind_private(w.plan, m.text(name), shape, 0)
     w.native.inputs.entry_count = 1
     w.native.inputs->bind_runtime_abis()
-    var out: ImageBuild = new_image(settings.plan)
+    var out: ImageBuild = settings.new_image()
     try w.native->emit_startup(w.plan, m, settings, true, mut out)
     return out.out
 }
@@ -208,7 +216,7 @@ pub fn (w: mut NativePipeline)->written_cleanup(
     w.native->bind_cleanups(w.plan)
     let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     w.native->name_cleanups(w.plan)
-    var out: ImageBuild = new_image(settings.plan)
+    var out: ImageBuild = settings.new_image()
     try w.native->emit_cleanups(w.plan, m, targets, step, null, mut out)
     return out.out
 }
@@ -267,7 +275,7 @@ pub fn (w: mut NativePipeline)->written(
         let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
         if job.dev_operator {
             let f: checked::Function = planned_function(w.plan, m, job.function)
-            try w->compile_private(m, settings, targets, row, job, f, mut result)
+            try w->compile_private(m, settings, targets, row, job, f, pack, mut result)
         }
     }
     result->finish_operators(m, w.plan)
@@ -287,7 +295,7 @@ pub fn (w: mut NativePipeline)->written(
         try w->compile_closure(m, settings, targets, i, mut result)
     }
     for k in 0..<w.plan.pass_count() {
-        try w->compile_pass(m, settings, targets, k, mut result)
+        try w->compile_pass(m, settings, targets, pack, k, mut result)
     }
     for i in 0..<w.plan.task_count() {
         let fault: ?NativeFault = w->compile_tasks(m, settings, targets, i, mut result)
@@ -332,7 +340,7 @@ pub fn (w: mut NativePipeline)->written(
                 continue
             }
         }
-        try w->compile_private(m, settings, targets, row, job, f, mut result)
+        try w->compile_private(m, settings, targets, row, job, f, pack, mut result)
     }
     try w.native->emit_cleanups(w.plan, m, targets, null, pack, mut result)
     try result->finish(pack)
@@ -392,6 +400,7 @@ fn (w: mut NativePipeline)->compile_private(
     row: u32,
     job: core::PlanEntry,
     f: checked::Function,
+    pack: ?std_assets::Pack,
     out: mut ImageBuild,
 ) !NativeFault {
     if job.display_word != null {
@@ -483,6 +492,7 @@ fn (w: mut NativePipeline)->compile_private(
         core::BindingSpace.Private,
         row,
         text,
+        pack,
         mut out,
     )
     if rewritten {
@@ -552,6 +562,7 @@ fn (settings: NativeSettings).body_settings() core::BodyPlan {
         sanitizer: settings.plan.sanitizer,
         trace: settings.plan.trace,
         tagged_return_home: settings.tagged_return_home,
+        optional_result_home: optimise != null && optimise.optional_result_home,
         owner_result_home: settings.owner_result_home,
         narrow_result_place: optimise != null && optimise.narrow_result_place,
         raw_access_lines: settings.checked_heap && settings.raw_access_lines,
@@ -571,21 +582,29 @@ fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Funct
 }
 
 fn (settings: NativeSettings).image_build() ImageBuild {
-    var out: ImageBuild = new_image(settings.plan)
+    var out: ImageBuild = settings.new_image()
     let config: ?core::Config = settings.optimise
     out.optimise = config
     out.direct_code = out.release && config != null && config.passes.has(core::Pass.Specialise)
     return out
 }
 
-fn new_image(plan: core::PlanSettings) ImageBuild {
-    let machine: link::Machine
-    if plan.system_link {
-        machine = link::Machine{ target: target::LINUX_X86_64, libc: target::Libc.Gnu }
-    } else {
-        machine = link::X86_64_LINUX_MUSL
+// zig: core/build.zig:Native.fragment
+fn (settings: NativeSettings).isa() mir::Isa {
+    if settings.build_for.arch == target::Arch.X8664 {
+        return mir::Isa.X8664
     }
+    if settings.build_for.os == target::Os.Macos {
+        return mir::Isa.AppleArm64
+    }
+    return mir::Isa.Arm64
+}
+
+fn (settings: NativeSettings).new_image() ImageBuild {
+    let plan: core::PlanSettings = settings.plan
+    let machine = link::Machine{ target: settings.build_for, libc: COMMAND_HOST.libc }
     return ImageBuild{
+        isa: settings.isa(),
         out: image::Packet<image::Image>.new(image::Image.new()),
         pool: mir::Constants.new(machine.pointer_fixup()),
         pack_link: std_assets::PackLink.new(),
@@ -669,6 +688,7 @@ fn (b: mut NativeBackend)->bind_private(p: core::Plan, name: []u8, shape: u32, r
 
 // A hit queues the definition and lets the pack supply its relocation
 // closure. Record the same qualified name whether it is a body or a recipe.
+// zig: core/build.zig:reuse
 fn (b: mut NativeBackend)->request_pack(
     pack: std_assets::Pack,
     space: core::BindingSpace,
@@ -755,6 +775,7 @@ fn (b: mut NativeBackend)->emit_startup(
         core::BindingSpace.Private,
         STARTUP,
         null,
+        null,
         mut out,
     )
 }
@@ -784,6 +805,7 @@ fn (b: mut NativeBackend)->compile(
     space: core::BindingSpace,
     row: u32,
     key: ?[]u8,
+    pack: ?std_assets::Pack,
     out: mut ImageBuild,
 ) !NativeFault {
     let shape: core::Shape = b.inputs.shapes.shape(id)
@@ -820,6 +842,11 @@ fn (b: mut NativeBackend)->compile(
             )
             if kept != null {
                 out.operators->put(row, kept)
+            }
+            // Callers still need the verified leaf for inlining, even when
+            // the pack supplies the out-of-line definition.
+            if pack != null && b->request_pack(pack, space, row, mut out.pack_link) {
+                return
             }
         } else if (
             opt::has_operator_candidate(g, payloads, shape.foreign, out.operators)
@@ -913,6 +940,7 @@ fn (b: mut NativeBackend)->inline_operators(
     return true
 }
 
+// zig: core/build.zig:Native.fragment
 fn (b: mut NativeBackend)->emit_verified_core(
     g: core::Graph,
     payloads: core::Payloads,
@@ -944,7 +972,6 @@ fn (b: mut NativeBackend)->emit_verified_core(
         let parts: core::VerifiedParts = g.native_verified_parts(payloads, b.inputs, id, b.index)
         b.events->push(NativeEvent.Verified{ key: own body, parts: own parts })
     }
-    // zig: core/build.zig:Native.fragment (selector options)
     // Cold path: selection consumes the very graph just verified above.
     let options: mir::Options = mir::Options.of(
         out.release,
@@ -982,7 +1009,7 @@ fn (b: mut NativeBackend)->emit_verified_core(
         selection,
         entry,
         emitted_shapes,
-        mir::Isa.X8664,
+        out.isa,
         options,
         mut b.selected,
     )
@@ -992,22 +1019,46 @@ fn (b: mut NativeBackend)->emit_verified_core(
     } else {
         mode = mir::Mode.Fast
     }
-    let emitted: u32!mir::EmitError = b.emitter->x86_fragment(
-        g,
-        payloads,
-        b.selected,
-        mut b.allocator,
-        mode,
-        scope,
-        name,
-        space == core::BindingSpace.Callbacks && row >= b.inputs.callbacks,
-        b.bindings,
-        mut out.pool,
-        mut out.out,
-    )
-    b.emitter->end_body()
+    let emitted: u32!mir::EmitError
+    if out.isa == mir::Isa.X8664 {
+        emitted = b.emitter->x86_fragment(
+            g,
+            payloads,
+            b.selected,
+            mut b.allocator,
+            mode,
+            scope,
+            name,
+            space == core::BindingSpace.Callbacks && row >= b.inputs.callbacks,
+            b.bindings,
+            mut out.pool,
+            mut out.out,
+        )
+        b.emitter->end_body()
+    } else {
+        emitted = b.arm->arm64_fragment(
+            g,
+            payloads,
+            b.selected,
+            mut b.allocator,
+            mode,
+            scope,
+            name,
+            space == core::BindingSpace.Callbacks && row >= b.inputs.callbacks,
+            b.bindings,
+            mut out.pool,
+            mut out.out,
+        )
+        b.arm->end_body()
+    }
     b.allocator->end_body()
     if emitted.error != null {
+        if emitted.error == mir::EmitError.FrameLimit {
+            return NativeFault.FrameLimit{
+                scope: String.over(scope).clone(),
+                spelling: String.over(name).clone(),
+            }
+        }
         return NativeFault.Emit{ row: row, fault: emitted.error }
     }
 }

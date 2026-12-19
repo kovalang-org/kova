@@ -10,6 +10,11 @@ struct DeclarationRuns {
     end: u32 = 0,
 }
 
+// zig: tables.zig:Runs.contains
+fn (r: DeclarationRuns).includes_slot(i: u32) bool {
+    return i < r.prefix_end || (r.start <= i && i < r.end)
+}
+
 // zig: tables.zig:Runs.idAt
 pub fn (r: DeclarationRuns).id_at(k: u32) u32 {
     let n: u32 = r.end - r.start
@@ -29,10 +34,12 @@ struct SingleTypeParam {
 }
 
 // zig: tables.zig:Signature
-struct SignatureRow {
-    callee: Callee,
+pub struct SignatureRow {
+    pub callee: Callee,
     name: String,
-    name_start: u32,
+    // Installed and generated rows already use the declaration spelling.
+    declaration_name: ?String = null,
+    pub name_start: u32,
     line: u32,
     exported: bool = false,
     is_main: bool = false,
@@ -45,7 +52,7 @@ struct SignatureRow {
     owner_type_params: usize = 0,
     single_type_params: List<SingleTypeParam> = List<SingleTypeParam>.new(),
     scope: List<Scoped> = List<Scoped>.new(),
-    owner_type: ?checked::Type = null,
+    pub owner_type: ?checked::Type = null,
     fixed_by: ?String = null,
     written: bool = false,
     pair: ?u32 = null,
@@ -74,7 +81,11 @@ fn (types: TypeStore).nominal_runs(count: u32) DeclarationRuns!RowError {
     let prefix: ?Prefix = types.installed()
     let nominal: u32
     if prefix != null {
-        nominal = u32(try le(try prefix.index_bytes(), 20))
+        if prefix.live.len() != 0 {
+            nominal = prefix.live[0].nominal
+        } else {
+            nominal = u32(try le(try prefix.index_bytes(), 20))
+        }
         if nominal > base {
             return RowError.Malformed
         }
@@ -94,7 +105,11 @@ fn (input: mut BodyInput)->index_signatures(
     let prefix: ?Prefix = input.types.installed()
     let written: u32
     if prefix != null {
-        written = u32(try le(try prefix.index_bytes(), 8))
+        if prefix.live.len() != 0 {
+            written = prefix.live[0].written
+        } else {
+            written = u32(try le(try prefix.index_bytes(), 8))
+        }
         if written > first {
             return RowError.Malformed
         }
@@ -115,6 +130,7 @@ fn (input: mut BodyInput)->index_signatures(
                 var row = SignatureRow{
                     callee: callee.clone(),
                     name: key_of(src.prefix(), callee.short),
+                    declaration_name: job.declaration_name.clone(),
                     name_start: f.name.start,
                     line: src.line_col(f.name.start).line,
                     exported: f.exported != null,
@@ -132,10 +148,12 @@ fn (input: mut BodyInput)->index_signatures(
                     pair: job.pair,
                     ..
                 }
-                if job.misdeclared {
-                    row.callee.on_value = true
-                }
-                if f.operator != null {
+                if src.in_std {
+                    row.name = signature_label(f, src, callee)
+                    if owner != null {
+                        row.owner_text = engine_declared_name(src, owner.text(src))
+                    }
+                } else if f.operator != null {
                     row.name = callee.short.clone()
                 } else if owner != null {
                     row.owner_text = owner.text(src).clone()
@@ -200,7 +218,13 @@ fn (input: mut BodyInput)->index_signatures(
     }
 }
 
-fn (p: Prefix).signature_row(slot: u32) SignatureRow!RowError {
+pub fn (p: Prefix).signature_row(slot: u32) SignatureRow!RowError {
+    if p.live.len() != 0 {
+        if usize(slot) >= p.live[0].sigs.len() {
+            return RowError.Malformed
+        }
+        return p.live[0].sigs[usize(slot)].clone()
+    }
     let row: []u8 = try p.signature_bytes(slot)
     var c = In{ form: RefForm.Image, .. }
     let full: String = try c->text(row)

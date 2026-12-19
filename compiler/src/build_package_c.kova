@@ -4,10 +4,12 @@
 import std
 import std::env
 import std::fs
+import std::path
 import std::stderr
 import kova_selfhost::c_build
 import kova_selfhost::c_table
 import kova_selfhost::checked
+import kova_selfhost::checker
 import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::link
@@ -80,7 +82,30 @@ fn build_package_c(
     io: std::Io,
 ) SanitizedProduct!std::IoError {
     let entries: List<String> = host::environment()
-    let cc: ?PackageCompiler = try PackageCompiler.startable(entries, runtime.release, io)
+    let cc: ?PackageCompiler
+    if machine.target == COMMAND_HOST.target {
+        cc = try PackageCompiler.startable(entries, runtime.release, io)
+    } else {
+        let other: ?PackageCompiler!c_build::SystemLinkError = cross_compiler(
+            entries,
+            machine.target,
+            selected,
+            runtime,
+            bin,
+            io,
+        )
+        if other.error != null {
+            match other.error {
+                c_build::SystemLinkError.Diagnostic => {
+                    stderr::print(other.error.text, io)
+                    return SanitizedProduct.Stopped{ status: 1 }
+                }
+                c_build::SystemLinkError.File => return other.error.why
+                _ => return std::IoError.Other
+            }
+        }
+        cc = own other
+    }
     if cc == null {
         return SanitizedProduct.Stopped{ status: 1 }
     }
@@ -133,6 +158,29 @@ fn read_product(path: String, io: std::Io) String!std::IoError {
     return try file->read_all(256 << 20, io)
 }
 
+const EVERY_STD_C: String = "KOVA_INTERNAL_EVERY_STD_C"
+
+// The case runner warms every std C slot even for an empty program.
+fn compile_std_c(
+    batch: mut c_build::Objects,
+    root: String,
+    fragments: image::Packet<image::Image>,
+    flags: c_build::Flags,
+    io: std::Io,
+) c_build::StdBuild!c_build::CompileError {
+    let called: List<String>
+    if env::get(EVERY_STD_C, io) != null {
+        let paths: List<String>!std::IoError = std_source_paths(root, io)
+        if paths.error != null {
+            return c_build::CompileError.File{ why: paths.error }
+        }
+        called = checker::header_slots(paths).names().clone()
+    } else {
+        called = c_build::std_c_imports(fragments)
+    }
+    return try batch->std_c(root, called, flags, io)
+}
+
 // zig: driver/native_build.zig:compileWith
 fn compile_with(
     selected: c_build::LinkOrigins,
@@ -160,10 +208,20 @@ fn compile_with(
         mut paths,
         io,
     )
-    let runtime_object: String = try gnu_runtime(bin, machine.target, runtime, io)
-    let called: List<String> = c_build::std_c_imports(fragments)
     let std_root: String = env::get("KOVA_SELFHOST_STD_SOURCE", io) ?? ""
-    let built: c_build::StdBuild!c_build::CompileError = batch->std_c(std_root, called, flags, io)
+    let runtime_object: String
+    if flags.cross != null {
+        runtime_object = try compile_runtime(mut batch, dir, std_root, runtime, flags, io)
+    } else {
+        runtime_object = try gnu_runtime(bin, machine.target, runtime, io)
+    }
+    let built: c_build::StdBuild!c_build::CompileError = compile_std_c(
+        mut batch,
+        std_root,
+        fragments,
+        flags,
+        io,
+    )
     if built.error == c_build::CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
         return c_build::SystemLinkError.Diagnostic{
             text: "error: there is no C compiler `${flags.cc[0]}`, to build `std`'s C: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
@@ -292,5 +350,107 @@ fn report_c_compiler(driver: String, from_env: bool, reason: String, io: std::Io
             "error: kova can't start the C compiler `${driver}`: ${reason}: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
             io,
         )
+    }
+}
+
+// zig: driver/native_build.zig:Darwin.of
+// zig: driver/native_build.zig:systemCompiler
+fn cross_compiler(
+    entries: []String,
+    t: target::Target,
+    selected: c_build::LinkOrigins,
+    runtime: SystemRuntime,
+    bin: String,
+    io: std::Io,
+) ?PackageCompiler!c_build::SystemLinkError {
+    if t.os == target::Os.Macos {
+        return c_build::SystemLinkError.Diagnostic{
+            text: "error[not-supported]: a program with C for ${t} links with Apple's linker, on a Mac: build it there; kova here builds programs of pure Kova for ${t}\n",
+        }
+    }
+    let words: List<String>!std::IoError = host::c_command(
+        entries,
+        runtime.release,
+        false,
+        true,
+        io,
+    )
+    if words.error != null {
+        return c_build::SystemLinkError.File{ why: words.error }
+    }
+    let other: c_build::Cross = try c_build::Cross.of(
+        entries,
+        t,
+        words[0],
+        selected.c,
+        runtime.checked_heap,
+        bin,
+        io,
+    )
+    let driver: String = words[0].clone()
+    let machine: List<String> = other.flags.clone()
+    return PackageCompiler{
+        driver: own driver,
+        from_env: env::get("CC", io) != null,
+        flags: c_build::Flags{
+            cc: own words,
+            machine: own machine,
+            cross: own other,
+            release: runtime.release,
+            ..
+        },
+    }
+}
+
+// zig: driver/native_build.zig:ccSupportObject
+fn compile_runtime(
+    batch: mut c_build::Objects,
+    dir: String,
+    std_root: String,
+    runtime: SystemRuntime,
+    flags: c_build::Flags,
+    io: std::Io,
+) String!c_build::SystemLinkError {
+    var source = ""
+    let read: !std::IoError = runtime_include(
+        "${path::dirname(std_root)}/runtime",
+        "object.c",
+        mut source,
+        io,
+    )
+    if read.error != null {
+        return c_build::SystemLinkError.File{ why: read.error }
+    }
+    let name = "native-runtime.c"
+    let write: !std::IoError = c_build::write_link_input("${dir}/${name}", source, io)
+    if write.error != null {
+        return c_build::SystemLinkError.File{ why: write.error }
+    }
+    let options = RuntimeFlags{
+        checked_heap: runtime.checked_heap,
+        bundled_heap: !runtime.checked_heap,
+        traced: traces(runtime.release, flags.library),
+        io_auto: runtime.backend == host::IoBackend.Auto,
+    }
+    let made: c_build::CompileResult!c_build::CompileError = batch->one(
+        options.words(flags),
+        c_build::SourceJob{ dir: dir.clone(), path: name, generated: true, .. },
+        io,
+    )
+    if made.error == c_build::CompileError.Tool{ why: host::RunError.System{ errno: 2 } } {
+        return c_build::SystemLinkError.Diagnostic{
+            text: "error: there is no C compiler `${flags.cc[0]}`, to build the native runtime support: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
+        }
+    }
+    if made.error != null {
+        return made.error.link_error()
+    }
+    match made {
+        c_build::CompileResult.Made => return made.object.path.clone()
+        c_build::CompileResult.Rejected => {
+            return c_build::SystemLinkError.Diagnostic{
+                text: "error[c-link]: cannot compile native runtime support with `${flags.cc[0]}`\n${made.text}",
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@
 //! entries). The emitter's columns are reused from body to body.
 
 import std
+import std::mem
 import kova_selfhost::abi
 import kova_selfhost::core
 import kova_selfhost::image
@@ -197,6 +198,9 @@ struct SavedReg {
 pub struct Emitter {
     // Check each body's allocation (`Allocator.check`) before emitting it.
     pub check: bool,
+    pub reporting: bool,
+    pub spills: List<String>,
+    report: SpillBody,
     e: abi::X86Encoder,
     s: Sections,
     frame: Frame,
@@ -221,6 +225,9 @@ pub struct Emitter {
 pub fn Emitter.new() Emitter {
     return Emitter{
         check: false,
+        reporting: false,
+        spills: List<String>.new(),
+        report: SpillBody{ .. },
         e: abi::X86Encoder.new(),
         s: Sections.new(),
         frame: Frame.new(),
@@ -267,7 +274,11 @@ pub fn (w: mut Emitter)->end_body() {
     keep_pushed(mut w.saves, 8, 0, mut w.retain)
     if w.retain.bytes > WORKSPACE_BYTES {
         let check: bool = w.check
+        let reporting: bool = w.reporting
+        let spills: List<String> = mem::replace(mut w.spills, List<String>.new())
         w.* = Emitter.new()
+        w.reporting = reporting
+        w.spills = own spills
         w.check = check
     }
 }
@@ -289,6 +300,7 @@ fn trace_none(t: core::Trace) bool {
 // Allocate `m`'s registers in `mode` with `x`, lay out its frame and
 // append its fragment to `out`, naming the constants it reads in `pool`.
 // Returns the fragment's index in `out`.
+// zig: mir/emit.zig:fragment
 pub fn (w: mut Emitter)->x86_fragment(
     g: core::Graph,
     p: core::Payloads,
@@ -438,10 +450,32 @@ pub fn (w: mut Emitter)->x86_fragment(
         w.e->mov(x86_reg(X86_R15), x86_reg(X86_RAX))
         w->save_inputs(true, sse_save_base, m.sse_inputs)
     }
+    var depths = List<u8>.new()
+    var start: usize = w.e.code.len()
+    var block: u32 = m.insts[0].block.index
+    if w.reporting {
+        w.report = SpillBody{ .. }
+        match outcome {
+            Outcome.Fast => w.report.mode = "fast"
+            Outcome.Full => w.report.mode = "full"
+            Outcome.Budget => w.report.mode = "budget"
+            Outcome.Retreat => w.report.mode = "retreat"
+        }
+        if outcome == Outcome.Full {
+            depths->append(x.scan.depth[0..<x.body.nb])
+        } else {
+            depths = m.loop_depths()
+        }
+    }
     let ni: usize = m.insts.len()
     fit(mut w.addresses, ni, 0)
     for n in 0..<ni {
         let i: Inst = m.insts[n]
+        if w.reporting && block != i.block.index {
+            w.report->block(block, start, w.e.code.len(), spill_weight(depths[usize(block)]))
+            start = w.e.code.len()
+            block = i.block.index
+        }
         let point: Point = x.scan.points[n]
         w.addresses[n] = w.e.code.len()
         if i.dst != null && point.def == NO_PREG {
@@ -488,6 +522,9 @@ pub fn (w: mut Emitter)->x86_fragment(
             w->edits(m, x, point.after)
         }
     }
+    if w.reporting {
+        w.report->block(block, start, w.e.code.len(), spill_weight(depths[usize(block)]))
+    }
     let loops: []LoopAlign = x.inner_loops()
     w->shorten(m, loops)
     let body_alignment: u64 = w->pad_loops(loops)
@@ -508,6 +545,19 @@ pub fn (w: mut Emitter)->x86_fragment(
         } else if abi::x86_patch_relative(mut w.e.code, j.at, u64(dest)).error != null {
             panic("core: branch displacement")
         }
+    }
+    if w.reporting {
+        for slot in 0..<w.frame.spill_count {
+            let offset: i32 = w.spill_offset(u32(slot))
+            w.report->spill(offset, 8)
+        }
+        // Witness tables have fragment slots but no allocator traffic.
+        for w.spills.len() < out.rows.fragments().len() {
+            w.spills->push("")
+        }
+        var row = ""
+        w.report->write(mut row, scope, spelling, w.e.code)
+        w.spills->push(own row)
     }
     let name: image::Name = named(mut out, scope, spelling)
     let pc: ?[16]u8
@@ -675,7 +725,18 @@ fn (w: mut Emitter)->edits(m: Func, x: Allocator, run: Span) {
 
 // One allocation edit. Edits can fall between a compare and its flags'
 // readers: every encoding preserves the flags.
+// zig: mir/emit.zig:Emit.edit
 fn (w: mut Emitter)->edit(m: Func, e: Edit) {
+    if w.reporting && e.kind != EditKind.Remat && (e.kind != EditKind.Move || u8(e.data) != e.a) {
+        let kind: String
+        match e.kind {
+            EditKind.Move, EditKind.Swap => kind = "move"
+            EditKind.Reload => kind = "reload"
+            EditKind.Spill, EditKind.Save, EditKind.Argument => kind = "spill"
+            EditKind.Remat => panic("rematerialization is not traffic")
+        }
+        w.report.edits->push(SpillEdit{ offset: w.e.code.len(), kind: own kind })
+    }
     match e.kind {
         EditKind.Move => {
             let to: u8 = e.a
@@ -2242,6 +2303,7 @@ fn moved_by(rels: []Rel, cut: []usize, k: mut usize, off: usize) usize {
 // and its target may take, so it stays in reach. A jump to its own end
 // goes, as blocks that write no code put it there, and a branch's
 // `jcc L; jmp M; L:` is `j!cc M`. Moves every code offset taken so far.
+// zig: mir/emit.zig:Emit.shorten
 fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
     let n: usize = w.jumps.len()
     if n == 0 {
@@ -2458,6 +2520,32 @@ fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
         let off = usize(w.s.calls.accesses[k].offset)
         w.s.calls.accesses[k].offset = u32(moved_by(w.rels, w.saved, mut cursor, off))
     }
+    if w.reporting {
+        cursor = 0
+        for index in 0..<w.report.blocks.len() {
+            w.report.blocks[index].start = moved_by(
+                w.rels,
+                w.saved,
+                mut cursor,
+                w.report.blocks[index].start,
+            )
+            w.report.blocks[index].end = moved_by(
+                w.rels,
+                w.saved,
+                mut cursor,
+                w.report.blocks[index].end,
+            )
+        }
+        cursor = 0
+        for index in 0..<w.report.edits.len() {
+            w.report.edits[index].offset = moved_by(
+                w.rels,
+                w.saved,
+                mut cursor,
+                w.report.edits[index].offset,
+            )
+        }
+    }
 }
 
 // An offset at a loop top is past the padding when it starts something
@@ -2479,6 +2567,7 @@ fn padded(pads: []Pad, off: usize, starts: bool) usize {
 // Moves every code offset taken so far past the padding before it, and
 // returns the body's alignment: a fetch line if it holds such a run, so
 // that the lines it counts are the machine's.
+// zig: mir/emit.zig:Emit.padLoops
 fn (w: mut Emitter)->pad_loops(loops: []LoopAlign) u64 {
     let line = usize(FETCH_LINE)
     w.pads->clear()
@@ -2570,6 +2659,15 @@ fn (w: mut Emitter)->pad_loops(loops: []LoopAlign) u64 {
         w.s.calls.accesses[c].offset = u32(
             padded(w.pads, usize(w.s.calls.accesses[c].offset), true)
         )
+    }
+    if w.reporting {
+        for index in 0..<w.report.blocks.len() {
+            w.report.blocks[index].start = padded(w.pads, w.report.blocks[index].start, true)
+            w.report.blocks[index].end = padded(w.pads, w.report.blocks[index].end, false)
+        }
+        for index in 0..<w.report.edits.len() {
+            w.report.edits[index].offset = padded(w.pads, w.report.edits[index].offset, true)
+        }
     }
     if fits {
         return FETCH_LINE

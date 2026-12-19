@@ -1,0 +1,238 @@
+//! Fingerprint resolved C declarations, not wire offsets or source locations.
+
+import kova_selfhost::c_table
+import kova_selfhost::store
+
+struct FingerprintWriter {
+    h: store::BodyHash,
+    edges: List<u32> = List<u32>.new(),
+}
+
+fn fp_bit(v: bool) u8 {
+    if v {
+        return 1
+    }
+    return 0
+}
+
+// zig: checker/fingerprints.zig:Walker.int
+fn (w: mut FingerprintWriter)->integer(low: u64, high: i64) {
+    if high == 0 && low < 255 {
+        w.h->update([u8(low)])
+    } else {
+        w.h->update([255])
+        w.h->update(u64.to_little_endian(low))
+        w.h->update(i64.to_little_endian(high))
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.valueOne
+fn (w: mut FingerprintWriter)->number(n: u64) {
+    w->integer(n, 0)
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->text(bytes: []u8) {
+    w->integer(u64(bytes.len()), 0)
+    w.h->update(bytes)
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->optional_span(t: c_table::Table, span: ?c_table::Span) {
+    w.h->update([fp_bit(span != null)])
+    if span != null {
+        w->text(t.bytes(span))
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->strings(t: c_table::Table, list: []c_table::Span) {
+    w->integer(u64(list.len()), 0)
+    for s in list {
+        w->text(t.bytes(s))
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.derefOne
+fn (w: mut FingerprintWriter)->signature(t: c_table::Table, slot: u32) {
+    let s: c_table::Signature = t.signature(slot)
+    w->params(t, s.params, s.result, s.c_params, s.c_result)
+    w->strings(t, s.names)
+    w.h->update([fp_bit(s.variadic)])
+    w->text(t.bytes(s.spelling))
+    w->text(t.bytes(s.declarator))
+    w.h->update([fp_bit(s.convention), fp_bit(s.primitive_abi)])
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->params(
+    t: c_table::Table,
+    run: c_table::TypeRun,
+    result: c_table::TypeId,
+    names: []c_table::Span,
+    spelling: c_table::Span,
+) {
+    w->integer(u64(run.len), 0)
+    for id in t.parameters(run) {
+        w->c_type(t, id)
+    }
+    w->c_type(t, result)
+    w->strings(t, names)
+    w->text(t.bytes(spelling))
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->c_type(t: c_table::Table, id: c_table::TypeId) {
+    let v: c_table::Ctype = t.type_at(id)
+    match v {
+        c_table::Ctype.Void => w.h->update([0])
+        c_table::Ctype.Bool => w.h->update([1])
+        c_table::Ctype.Int => {
+            w.h->update([2])
+            w->walk_int(v.value)
+        }
+        c_table::Ctype.Float => {
+            w.h->update([3])
+            w->number(u64(v.bits))
+        }
+        c_table::Ctype.Pointer => {
+            w.h->update([4])
+            w->c_type(t, v.to)
+            w.h->update([fp_bit(v.const_)])
+            w->text(t.bytes(v.to_c))
+        }
+        c_table::Ctype.Record => {
+            w.h->update([5])
+            w->text(t.bytes(v.name))
+        }
+        c_table::Ctype.Function => {
+            w.h->update([6])
+            w->signature(t, v.signature)
+        }
+        c_table::Ctype.Array => {
+            w.h->update([7])
+            w->number(v.len)
+            w->c_type(t, v.item)
+        }
+        c_table::Ctype.Unsupported => {
+            w.h->update([8])
+            w->text(t.bytes(v.spelling))
+        }
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->function(t: c_table::Table, f: c_table::Function) {
+    w->params(t, f.params, f.result, f.c_params, f.c_result)
+    w.h->update([fp_bit(f.variadic), fp_bit(f.old_style), fp_bit(f.defined)])
+    w->text(t.bytes(f.symbol))
+    w->text(t.bytes(f.c_type))
+    w->signature(t, f.signature)
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->record(t: c_table::Table, r: c_table::Record) {
+    w.h->update([fp_bit(r.union_)])
+    w->number(r.size)
+    w->number(r.alignment)
+    w->number(r.natural_alignment)
+    w->integer(u64(r.fields.len()), 0)
+    for f in r.fields {
+        w->text(t.bytes(f.name))
+        w->c_type(t, f.type_)
+        w->number(f.offset_bits)
+        w.h->update([fp_bit(f.bits != null)])
+        if f.bits != null {
+            w->number(u64(f.bits))
+        }
+        w->number(f.size)
+        w->number(f.alignment)
+        w.h->update([fp_bit(f.volatile_)])
+        w->text(t.bytes(f.c_type))
+        w->optional_span(t, f.plain)
+    }
+    w->optional_span(t, r.c_type)
+}
+
+// zig: checker/fingerprints.zig:headerFingerprint
+pub fn header_fingerprint(t: c_table::Table) [16]u8 {
+    var w = FingerprintWriter{ h: store::BodyHash.new(), .. }
+    w->integer(u64(t.functions().len()), 0)
+    for row in t.functions() {
+        w->text(t.bytes(row.name))
+        w->function(t, row.value)
+    }
+    w->integer(u64(t.typedefs().len()), 0)
+    for row in t.typedefs() {
+        w->text(t.bytes(row.name))
+        w->c_type(t, row.value.type_)
+        w->text(t.bytes(row.value.c_type))
+    }
+    w->integer(u64(t.records().len()), 0)
+    for row in t.records() {
+        w->text(t.bytes(row.name))
+        w->record(t, row.value)
+    }
+    w->integer(u64(t.enums().len()), 0)
+    for row in t.enums() {
+        w->text(t.bytes(row.name))
+        w->c_type(t, row.value.type_)
+    }
+    w->integer(u64(t.constants().len()), 0)
+    for row in t.constants() {
+        w->text(t.bytes(row.name))
+        let v: c_table::Value = row.value.value
+        match v {
+            c_table::Value.Int => {
+                w.h->update([0])
+                w->integer(v.low, v.high)
+            }
+            c_table::Value.Float => {
+                w.h->update([1])
+                w.h->update(u64.to_little_endian(v.bits))
+            }
+            c_table::Value.String => {
+                w.h->update([2])
+                w->text(t.bytes(v.bytes))
+            }
+        }
+        match row.value.kind {
+            c_table::ConstantKind.Enumerator => w.h->update([0])
+            c_table::ConstantKind.Define => w.h->update([1])
+        }
+        w->c_type(t, row.value.type_)
+        w->text(t.bytes(row.value.c_type))
+    }
+    w->integer(u64(t.macros().len()), 0)
+    for row in t.macros() {
+        w->text(t.bytes(row.name))
+        w.h->update([fp_bit(row.value.function_like)])
+        w->strings(t, row.value.params)
+        w->optional_span(t, row.value.why)
+        w->optional_span(t, row.value.c_type)
+        w->strings(t, row.value.path)
+    }
+    w->integer(u64(t.globals().len()), 0)
+    for row in t.globals() {
+        w->text(t.bytes(row.name))
+        w->text(t.bytes(row.value.c_type))
+        w->optional_span(t, row.value.fixed)
+        w->optional_span(t, row.value.symbol)
+    }
+    w->strings(t, t.symbols())
+    return w.h.digest()
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->walk_int(v: c_table::IntType) {
+    w->number(u64(v.bits))
+    let rank: u8
+    match v.rank {
+        c_table::Rank.Byte => rank = 0
+        c_table::Rank.Short => rank = 1
+        c_table::Rank.Int => rank = 2
+        c_table::Rank.Long => rank = 3
+        c_table::Rank.LongLong => rank = 4
+    }
+    w.h->update([fp_bit(v.signed), rank, fp_bit(v.char), fp_bit(v.size)])
+}

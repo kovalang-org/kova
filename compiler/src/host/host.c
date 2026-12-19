@@ -1035,10 +1035,34 @@ bool kova_host_subreaper(void) {
 #endif
 }
 
+// zig: host/clock.zig:read
+uint64_t kova_host_cpu_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) != 0) return 0;
+    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+}
+
 int64_t kova_host_now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+bool kova_host_usage(bool children, int64_t *times, size_t times_len) {
+#ifdef __linux__
+    struct rusage usage;
+    if (times_len != 4 || getrusage(children ? RUSAGE_CHILDREN : RUSAGE_SELF, &usage) != 0) return false;
+    times[0] = usage.ru_utime.tv_sec;
+    times[1] = usage.ru_utime.tv_usec;
+    times[2] = usage.ru_stime.tv_sec;
+    times[3] = usage.ru_stime.tv_usec;
+    return true;
+#else
+    (void)children;
+    (void)times;
+    (void)times_len;
+    return false;
+#endif
 }
 
 // ---- the signal scope ----

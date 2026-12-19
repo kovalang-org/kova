@@ -628,6 +628,9 @@ struct ConstantRow {
 }
 
 fn (p: Prefix).constant_row(slot: u32) ConstantRow!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].constants.rows[usize(slot)].clone()
+    }
     let row: []u8 = try p.row(
         std_assets::PrefixSection.Constants,
         usize(slot),
@@ -910,6 +913,28 @@ fn (w: mut BodyWorkspace)->module_call(
     }
     let callee: ?Callee = input.qualified.get(key)
     if callee == null || !input.reaches_member(src, callee.access) {
+        if callee != null && slot < input.written.start && callee.access.visible_from(src) {
+            // Hold the library's private-function advice until the argument
+            // worklist has reported the arguments' own errors.
+            var held = diag::DiagnosticList{ .. }
+            var c: Engine = w.borrow_engine(mut out, mut input, mut held)
+            c.src = src.clone()
+            let sig = EngineSignature.Installed{ slot: slot }
+            let result: !BodyError = c->engine_private_fn(qualifier.start, sig)
+            c->restore_body(mut out, mut input, mut held)
+            if result.error != null {
+                w.refused = own c.refused
+                return result.error
+            }
+            return try w->habit_after_args(
+                arena,
+                node,
+                args,
+                line,
+                held.items[0].clone(),
+                mut diags,
+            )
+        }
         let def_line: ?u32 = input.private_function_lines.get(slot)
         if (
             callee != null
@@ -1203,6 +1228,15 @@ fn (w: mut BodyWorkspace)->inherited_run_target(
 // Built-in receivers have no nominal owner in the attached index. The
 // prefix's built-in signature run is the lookup table for those receivers.
 fn (p: Prefix).builtin_slot(owner: String, name: String) ?u32!RowError {
+    if p.live.len() != 0 {
+        for k in p.live[0].indexes.builtins {
+            let sig: SignatureRow = p.live[0].sigs[usize(k)]
+            if sig.callee.short == name && sig.owner_text == owner {
+                return k
+            }
+        }
+        return null
+    }
     let indexes: []u8 = try p.index_bytes()
     var c = In{ form: RefForm.Image, .. }
     for _ in 0..<6 {

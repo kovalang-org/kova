@@ -66,7 +66,6 @@ pub fn (w: mut BodyLowering)->lower_closure(
     }
     if lexical != null {
         settings.result_home = proto.result_home()
-        try image.lexical_formals(m, lexical, proto)
         settings.function = lexical.site.function
         w.lexical = entry
         settings.trace_name = null
@@ -84,32 +83,6 @@ pub fn (w: mut BodyLowering)->lower_closure(
     if lowered.error != null {
         w->drop_graph()
         return lowered.error
-    }
-}
-
-fn (p: Plan).lexical_formals(
-    m: checked::Module,
-    lexical: LexicalClosure,
-    proto: CallablePlan,
-) !LowerFault {
-    let at: ?checked::FactsId = m.bodies.body(lexical.anon.body).facts
-    if at == null {
-        return LowerFault.BadFacts
-    }
-    let rows: checked::FactRows = m.bodies.fact_rows()
-    let facts: checked::Facts = rows.facts(at)
-    let formals: checked::Range = rows.template(facts.template).signature.formals
-    for k in 0..<formals.len {
-        let actual: checked::ValueType = binding_type(
-            rows,
-            facts,
-            checked::BindingId{ index: formals.start + k },
-        )
-        let input: checked::ValueType = p.closures.formals[usize(proto.formals.start + k)]
-        let adaptation: ?OfferedFormal!PlanFault = p.offered_formal(m, actual, input)
-        if adaptation.error != null || adaptation != OfferedFormal.Identity {
-            return Form.CallOperand.unsupported()
-        }
     }
 }
 
@@ -175,7 +148,13 @@ fn (w: mut BodyLowering)->lower_adapter(
                 }
                 OfferedFormal.ReadHome => {
                     let formal = checked::ValueType{ source: offered.source, mode: adaptation.mode }
-                    let address: ValueId = try w->read_offered_home(m, formal, offered, input)
+                    let address: ValueId = try w->read_offered_home(
+                        m,
+                        settings,
+                        formal,
+                        offered,
+                        input,
+                    )
                     w.operands->push(address)
                 }
                 OfferedFormal.Callback => {
@@ -184,7 +163,13 @@ fn (w: mut BodyLowering)->lower_adapter(
                 }
                 OfferedFormal.BorrowOwner => {
                     let formal = checked::ValueType{ source: offered.source, mode: adaptation.mode }
-                    let address: ValueId = try w->borrow_offered_owner(m, settings, formal, input)
+                    let address: ValueId = try w->borrow_offered_owner(
+                        m,
+                        settings,
+                        formal,
+                        offered,
+                        input,
+                    )
                     w.operands->push(address)
                     owners->push(AdapterOwner{ type: offered, address: input })
                 }
@@ -229,44 +214,29 @@ struct AdapterOwner {
     address: ValueId,
 }
 
-// A nullable view points into the offered home, which lives until return.
-// For tagged storage the payload starts at the home and the tag follows it.
+// Read the prototype's home using the same representation change as a
+// stored value. A nested optional can need both a tag and a nullable view.
+// zig: values.zig:readOfferedHome
 fn (w: mut BodyLowering)->read_offered_home(
     m: checked::Module,
+    plan: BodyPlan,
     formal: checked::ValueType,
     offered: checked::ValueType,
     input: ValueId,
 ) ValueId!LowerFault {
-    let p: Plan = w.types.plan
-    let dest: ?ValueLayout!PlanFault = p.value_layout(m, formal)
-    if dest.error != null || dest != ValueLayout.NullableAddress || !offered.source.is_optional() {
-        return Form.CallOperand.unsupported()
+    let view: Repr = try w->read_stored(m, plan, formal, offered, input)
+    let address: ?ValueId = view.address()
+    if address == null {
+        return LowerFault.BadFacts
     }
-    let payload = checked::ValueType{ source: offered.source.item(), mode: offered.mode }
-    let view = checked::ValueType{ source: formal.source.item(), mode: formal.mode }
-    let held: ?ValueLayout!PlanFault = p.value_layout(m, payload)
-    let niche: Niche!PlanFault = p.niche(m, payload)
-    let same: bool!PlanFault = p.same_repr(m, value_mode(view), payload)
-    if (
-        held.error != null
-        || held == null
-        || niche.error != null
-        || niche != Niche.None
-        || same.error != null
-        || !same
-    ) {
-        return Form.CallOperand.unsupported()
-    }
-    let absent: ValueId = w.graph->emit(Lane.Ptr, Op.Pnull)
-    let at: ValueId = w->item_address(input, u32(held.extent().size))
-    let present: ValueId = w->read(Lane.Bool, at)
-    return w.graph->emit(Lane.Ptr, Op.Select{ cond: present, yes: input, no: absent })
+    return address
 }
 
 fn (w: mut BodyLowering)->borrow_offered_owner(
     m: checked::Module,
     settings: BodyPlan,
     formal: checked::ValueType,
+    offered: checked::ValueType,
     input: ValueId,
 ) ValueId!LowerFault {
     let layout: ?Layout = w->value_layout(m, settings, formal.source, formal.mode)
@@ -277,14 +247,10 @@ fn (w: mut BodyLowering)->borrow_offered_owner(
         Layout.Address => return input
         _ => {}
     }
-    if !copy_view_operand(m, formal) {
-        return Form.CallOperand.unsupported()
-    }
-    // Only the offered home is dropped after the call. The formal gets a
-    // detached home whose fields borrow from it.
-    let view: ValueId = w->reserve(formal, layout)
-    try w->install(m, settings, formal, layout, view, Repr.Place{ address: input })
-    return view
+    // The adapter drops the owner after the call. Transfer the formal
+    // from its stored representation, including any optional wrapper.
+    let owner: Repr = held_object(input, offered.mode)
+    return try w->call_operand(m, settings, formal, offered, layout, owner)
 }
 
 fn (w: mut BodyLowering)->emit_callable_call(
@@ -296,7 +262,7 @@ fn (w: mut BodyLowering)->emit_callable_call(
     result: ?Lane,
     home: ?Repr,
 ) ?Repr {
-    let id: CallId = w.payloads->add_call(
+    let id: CallId = w->body_call(
         CallRow{ callee: callee, args: args, prototype: prototype, site: site },
     )
     let op: Op
@@ -324,15 +290,11 @@ fn (w: mut BodyLowering)->write_callable(address: ValueId, code: ValueId, contex
     w->write(context_at, context)
 }
 
-fn (w: mut BodyLowering)->push_callback(
-    source: checked::Type,
-    adjust: checked::Adjustment,
-    v: Repr,
-) !LowerFault {
+fn (w: mut BodyLowering)->push_callback(source: checked::Type, v: Repr) !LowerFault {
     match v {
         Repr.Callable => w.operands->append([v.code, v.context])
         Repr.Lane => {
-            if !w.image_planned || adjust != checked::Adjustment.AdaptCallback {
+            if !w.image_planned {
                 return Form.CallOperand.unsupported()
             }
             let entry: ?u32 = w.types.plan.closures.dynamic.get(source.word())
@@ -661,4 +623,19 @@ fn (g: Graph).call_lanes_fit(params: []Lane, args: []ValueId) bool {
         }
     }
     return true
+}
+
+// Call rows are stored separately from graph instructions. Remember the
+// latest traced site as each direct, indirect or foreign call is emitted,
+// including generated calls. Cleanup itself never supplies the next site.
+// zig: graph.zig:Graph.noteSite
+fn (w: mut BodyLowering)->body_call(row: CallRow) CallId {
+    let id: ?SiteId = row.site
+    if id != null {
+        let site: Site = w.payloads.site(id)
+        if !site.inherited && !site.relayed && !site.untraced && site.line != 0 {
+            w.latest_call_site = id
+        }
+    }
+    return w.payloads->add_call(row)
 }

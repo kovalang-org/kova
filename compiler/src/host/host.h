@@ -114,6 +114,9 @@ int32_t kova_host_exit_watch(int32_t pid);
 bool kova_host_subreaper(void);
 // Milliseconds on the monotonic clock.
 int64_t kova_host_now_ms(void);
+// User and system time (seconds, microseconds each) for self or waited-for children.
+bool kova_host_usage(bool children, int64_t *times, size_t times_len);
+uint64_t kova_host_cpu_ns(void);
 
 // The signal scope: INT, QUIT, TERM and HUP, where not ignored, caught and forwarded to the
 // children tracked; `scope_end` restores them and gives the first caught (0 for none).

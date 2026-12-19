@@ -77,6 +77,9 @@ fn (w: mut BodyWorkspace)->recursive_block(
         seal: mem::replace(mut w.seal, SealWork.new()),
         ..
     }
+    if c.input.audit != null && c.input.audit.current != null {
+        c.read_scope = c.input.fact_key.ordinal
+    }
     c.ctx.export_facts = c.input.export_facts || c.input.facts_census != null
     c.ctx.header = decl_slot
     let header: ast::Decl = c.file.decls[decl_slot]
@@ -183,18 +186,21 @@ fn (c: mut Engine)->engine_top_level(
         if !c.input.fact_key.test_ {
             c.rows.locals.rows[i].alias = try c.input.written_alias(c.src, p.type_name.text(c.src))
         }
-        if try c->engine_types_capability(ty) == EngineCapability.Io {
-            if c.input.is_main {
+    }
+    if c.input.is_main {
+        for i in 0..<c.rows.locals.rows.len() {
+            let ty: checked::Type = c.rows.locals.rows[i].type
+            if try c->engine_types_capability(ty) == EngineCapability.Io {
                 c.rows.locals.rows[i].unlimited = EngineUnlimited{
                     from: EngineLimitSource.Main,
                     ..
                 }
-            } else if c.input.fact_key.test_ && i == 0 {
-                c.rows.locals.rows[i].unlimited = EngineUnlimited{
-                    from: EngineLimitSource.TestIo,
-                    ..
-                }
             }
+        }
+    } else if c.input.fact_key.test_ && c.input.params.len() != 0 {
+        let first: checked::Type = c.input.params[0]
+        if try c->engine_types_is_io(first) {
+            c.rows.locals.rows[0].unlimited = EngineUnlimited{ from: EngineLimitSource.TestIo, .. }
         }
     }
     let errors: usize = c.diags.items.len()
@@ -460,14 +466,21 @@ pub fn (c: mut Engine)->engine_required_method(t: checked::Type, name: ast::Name
     }
     if found == null {
         let label: String = "${try c->engine_tn(t)}.${text}"
-        c->engine_missing_builtin(name.start, label)
+        engine_missing_builtin(mut c.diags, c.src, name.start, label)
     }
     return found
 }
 
 // zig: checker.zig:missingBuiltin
-fn (c: mut Engine)->engine_missing_builtin(at: u32, name: String) {
-    c->engine_report(
+fn engine_missing_builtin(
+    diags: mut diag::DiagnosticList,
+    src: diag::Source,
+    at: u32,
+    name: String,
+) {
+    report(
+        mut diags,
+        src,
         at,
         "missing-builtin",
         "`std` is missing `${name}`, which this compiler requires",
@@ -590,7 +603,7 @@ pub fn (c: mut Engine)->engine_declare_param(
     c.rows.locals.rows[i].callback = callback
     c.rows.locals.rows[i].anon_param = c.ctx.anon
     if mode == ParamMode.Own {
-        let wraps: ?u32 = c.engine_writer_in(ty)
+        let wraps: ?u32 = try c->engine_writer_in(ty)
         if wraps != null {
             c.rows.locals.rows[i].writer = true
             c.rows.locals.rows[i].wraps = wraps
@@ -605,8 +618,8 @@ pub fn (c: mut Engine)->engine_body_end(
     end: u32,
     out: mut List<checked::Stmt>,
 ) !BodyError {
-    let type_reader: SourceRef = c.input.source_ref
     let result: EngineResultType = try c->signature_result(sig)
+    let result_name: String = try c->engine_tn(result.ret ?? checked::ERR)
     let ret: ?checked::Type = result.ret
     if ret == null || ret == checked::ERR {
         return
@@ -619,7 +632,6 @@ pub fn (c: mut Engine)->engine_body_end(
     let fall: ?FallOff = c.engine_fall_off(stmts, end)
     if fall != null {
         let name: String = try c->engine_named(sig)
-        let result_name: String = try c->engine_type_name_in(ret, type_reader)
         missing_return(c.src, name, result_name, fall, end, mut c.diags)
     }
 }
@@ -1390,8 +1402,18 @@ pub fn (c: mut Engine)->engine_require_c_mark() !BodyError {
 
 // zig: checker.zig:loc
 pub fn (c: Engine).engine_loc(at: u32) checked::Loc {
-    let lc: diag::LineCol = c.src.line_col(at)
-    return checked::Loc{ file: c.file_name, line: lc.line, col: lc.col, .. }
+    var location: checked::Loc = source_loc(c.src, c.file_name, at)
+    if location.in_std && !c.ctx.anon && !c.input.fact_key.test_ {
+        let slot: u32 = c.input.fact_key.ordinal
+        if (
+            slot >= c.input.written.start
+            && usize(slot - c.input.written.start) < c.input.sigs.len()
+            && c.input.sigs[usize(slot - c.input.written.start)].operator != null
+        ) {
+            location.in_std = false
+        }
+    }
+    return location
 }
 
 // zig: checker.zig:text
@@ -2269,7 +2291,7 @@ pub fn (c: mut Engine)->engine_declare(
             )
             t = checked::ERR
         }
-        if !c.src.in_std && t != checked::ERR && cap == null {
+        if !c.src.in_std && t != checked::ERR && try c->engine_types_capability(ty) == null {
             let inner: ?EngineCapability = try c->engine_types_capability_in(ty)
             if inner != null {
                 let word: String = inner.engine_word()
@@ -2303,7 +2325,7 @@ pub fn (c: mut Engine)->engine_declare(
         },
     )
     if !parameter {
-        let wraps: ?u32 = c.engine_writer_in(t)
+        let wraps: ?u32 = try c->engine_writer_in(t)
         if wraps != null {
             c.rows.locals.rows[usize(slot)].writer = true
             c.rows.locals.rows[usize(slot)].wraps = wraps

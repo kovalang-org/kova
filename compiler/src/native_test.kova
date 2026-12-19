@@ -1,6 +1,5 @@
 //! Written test adapters and the two runtime table slots per root.
 
-import kova_selfhost::abi
 import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::image
@@ -21,7 +20,7 @@ fn (b: mut NativeBackend)->emit_test_startup(
 ) !NativeFault {
     let tests: []checked::Test = m.test_rows()
     try b->emit_written_test_roots(m, plan, settings, mut out)
-    let table: !image::WireError = test_table(mut out.out, m, plan, out.system_link)
+    let table: !image::WireError = test_table(mut out.out, out.pool.pointer, m, plan)
     if table.error != null {
         return NativeFault.PackWire{ fault: table.error }
     }
@@ -37,7 +36,17 @@ fn (b: mut NativeBackend)->emit_test_startup(
         mut g,
         mut p,
     )
-    try b->compile(g, p, core::NoLayouts{}, id, core::BindingSpace.Private, STARTUP, null, mut out)
+    try b->compile(
+        g,
+        p,
+        core::NoLayouts{},
+        id,
+        core::BindingSpace.Private,
+        STARTUP,
+        null,
+        null,
+        mut out,
+    )
 }
 
 fn (b: mut NativeBackend)->emit_written_test_roots(
@@ -47,19 +56,11 @@ fn (b: mut NativeBackend)->emit_written_test_roots(
     out: mut ImageBuild,
 ) !NativeFault {
     b.bindings->open(core::BindingSpace.Copies)
-    var ordinal: u32 = 0
     for i, row in m.test_rows() {
-        if !has_entry(row, out.system_link) {
-            continue
-        }
         let loc: checked::Loc = row.loc ?? checked::Loc{ file: row.file, line: 1, col: 1, .. }
         let input: core::TestInput = plan.test_input_at(i)
         let id: u32 = b.inputs->bind_written_test(input)
-        b.bindings->add(
-            core::BindingSpace.Copies,
-            entry_scope(out.system_link),
-            "kova_native_test_${i}",
-        )
+        b.bindings->add(core::BindingSpace.Copies, "runtime", "kova_native_test_${i}")
         var g = core::Graph.new()
         var p = core::Payloads.new()
         core::lower_written_test(
@@ -78,36 +79,21 @@ fn (b: mut NativeBackend)->emit_written_test_roots(
             core::NoLayouts{},
             id,
             core::BindingSpace.Copies,
-            ordinal,
+            u32(i),
+            null,
             null,
             mut out,
         )
-        ordinal += 1
     }
-}
-
-// A plain image's runtime index serves only images that define `main`
-// alone, so its entries keep a Kova scope the static link binds itself.
-fn entry_scope(system_link: bool) String {
-    if system_link {
-        return "runtime"
-    }
-    return TEST_SCOPE
-}
-
-// A system-linked image calls every test through an entry of its own; a
-// plain one calls a test without a world directly.
-fn has_entry(row: checked::Test, system_link: bool) bool {
-    return system_link || row.io != checked::TestIo.None
 }
 
 // The runtime's table has a plain and a simulated function pointer per root.
 // A simulated test's entry fills the second word; any other the first.
 fn test_table(
     packet: mut image::Packet<image::Image>,
+    pointer: u16,
     m: checked::Module,
     plan: core::Plan,
-    system_link: bool,
 ) !image::WireError {
     let tests: []checked::Test = m.test_rows()
     if tests.len() > usize(u32.MAX) / 16 {
@@ -129,19 +115,8 @@ fn test_table(
         },
     )
     var fixups = List<image::Fixup>.new()
-    for i, row in tests {
-        let target: image::Name
-        if system_link {
-            target = try packet->written_test(i)
-        } else if has_entry(row, false) {
-            target = try packet->name(TEST_SCOPE, "kova_native_test_${i}")
-        } else {
-            let id: ?checked::Text = row.identity
-            if id == null {
-                return image::WireError.BadWire
-            }
-            target = try packet->name("kova", m.text(id))
-        }
+    for i in 0..<tests.len() {
+        let target: image::Name = try packet->written_test(i)
         let word: u64
         match plan.test_input_at(i) {
             core::TestInput.Simulated => word = 1
@@ -152,7 +127,7 @@ fn test_table(
                 section: 0,
                 offset: u64(i) * 16 + 8 * word,
                 symbol: u32(symbols.len()),
-                kind: abi::X86Fixup.Abs64.tag(),
+                kind: pointer,
                 ..
             },
         )

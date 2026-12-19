@@ -21,27 +21,33 @@ fn installed_prefix_path(io: std::Io) ?String {
     return std_assets::installed_path(std_assets::PREFIX_IMAGE, io)
 }
 
+// zig: main.zig:runCli
 fn (input: CheckInput).executable_std_pack(
-    units: []checker::Unit,
     library: checker::Prefix,
     io: std::Io,
 ) ?std_assets::Pack {
-    // Instrumented images never link plain written std bodies.
-    if !input.program || input.release || input.sanitized {
+    let route = PackRoute{
+        check: !input.program,
+        written: input.written_only,
+        release: input.release,
+        inspect: env::get("KOVA_INTERNAL_OPT", io) != null
+        || env::get("KOVA_INTERNAL_OPT_REPORT", io) != null
+        || env::get("KOVA_INTERNAL_BACKEND_REPORT", io) != null
+        || env::get("KOVA_INTERNAL_INSTANCE_CENSUS", io) != null,
+        plain_runtime: !input.sanitized && !input.checked_heap,
+        replaced: false,  // Only check accepts --std.
+        internals: input.internals.len() != 0,
+        target: input.build_for,
+        host: COMMAND_HOST.target,
+    }
+    if !route.allows_packs(io) {
         return null
     }
-    for unit in units {
-        for imp in unit.file.imports {
-            if imp.path == "std" || imp.path.starts_with("std::") {
-                let path: ?String = installed_prefix_path(io)
-                if path != null {
-                    return library.bootstrap_written(path, io)
-                }
-                return null
-            }
-        }
+    let packs: std_assets::InstalledPacks = library.installed_packs(route.written, io)
+    if !packs.usable(route.written) {
+        return null
     }
-    return null
+    return packs.written
 }
 
 fn publish_executable_library(
@@ -77,7 +83,10 @@ fn publish_executable_library(
         }
         image.module->add_prefix_type(checked::PrefixType{ slot: slot, row: row })
     }
-    return try publish_std_bodies(mut image, library, objects, demands, pack, mut templates)
+    try publish_std_bodies(mut image, library, objects, demands, pack, mut templates)
+    if templates.callbacks.len() != 0 {
+        try image->publish_prefix_entries(templates)
+    }
 }
 
 fn read_library_layout(
@@ -86,6 +95,9 @@ fn read_library_layout(
     objects: seam::Fixture,
     slot: u32,
 ) checked::TypeDecl!checker::RowError {
+    if library.from_source() {
+        return library.source_layout(slot)
+    }
     let bytes: []u8 = try library.row(
         std_assets::PrefixSection.Layouts,
         usize(slot),

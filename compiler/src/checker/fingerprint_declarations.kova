@@ -1,0 +1,138 @@
+//! Fields whose resolved payloads live beside the type table.
+
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (g: mut FingerprintGraph)->walk_iface(
+    w: mut FingerprintWriter,
+    t: TypeRow,
+    owner: u32,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    // Breadth-first flattening keeps the direct parents at the front.
+    for count in [usize(t.direct_parents), t.implemented.len()] {
+        w->integer(u64(count), 0)
+        for parent in t.implemented[..<count] {
+            try g->type_ref_one(mut w, parent, units, mut engine)
+        }
+    }
+    for kind in [SignatureKind.Dispatch, SignatureKind.Required] {
+        var slots = List<u32>.new()
+        for sig in engine.input.sigs {
+            if sig.callee.owner == owner && sig.callee.kind == kind {
+                slots->push(sig.callee.slot)
+            }
+        }
+        w->integer(u64(slots.len()), 0)
+        for slot in slots {
+            try g->sig_ref_one(mut w, slot, units, mut engine)
+            let sig: SignatureRow = engine.input.sigs[usize(slot - engine.input.written.start)]
+            w.h->update([fp_bit(sig.line == 0 && sig.callee.short == "format")])
+        }
+    }
+    let standard: bool = t.src.fp_std(units)
+    w.h->update([
+        fp_bit(standard && t.name == "std::Format"),
+        fp_bit(standard && t.name == "std::Error"),
+        fp_bit(standard && t.name == "std::AnyThread"),
+    ])
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->wire_mark(mark: ?ast::WireMark) {
+    w.h->update([fp_bit(mark != null)])
+    if mark != null {
+        w->text(mark.text)
+        w->text(mark.literal)
+        w.h->update([fp_bit(mark.omit_null)])
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->walk_mark(mark: ast::Mark, unit: Unit) {
+    w->text(mark.name.text(unit.src))
+    w->integer(u64(mark.args.len()), 0)
+    for arg in mark.args {
+        w->text(arg.name.text(unit.src))
+        w->optional_text(arg.text)
+    }
+    w.h->update([fp_bit(mark.parens)])
+    w->wire_mark(mark.wire)
+    w.h->update([fp_bit(mark.wire_error)])
+}
+
+// zig: checker/fingerprints.zig:Walker.declTextOne
+fn (w: mut FingerprintWriter)->decl_text_one(unit: Unit, at: usize) {
+    let decl: ast::Decl = unit.file.decls[at]
+    let start: u32
+    let end: u32
+    match decl {
+        ast::Decl.Struct => {
+            for mark in decl.value.marks {
+                w->walk_mark(mark, unit)
+            }
+            start = decl.value.start
+            end = decl.value.end
+        }
+        ast::Decl.Enum => {
+            w->wire_mark(decl.value.key)
+            start = decl.value.start
+            end = decl.value.end
+        }
+        _ => {
+            w.h->update("?")
+            return
+        }
+    }
+    var limit: usize = usize(end) + 1
+    if limit > unit.src.text.len() {
+        limit = unit.src.text.len()
+    }
+    w->text(unit.src.text[usize(start)..<limit])
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (g: mut FingerprintGraph)->walk_default(
+    w: mut FingerprintWriter,
+    f: Field,
+    src: SourceRef,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    let ref: ?ObjectRef = f.default
+    if ref == null {
+        return BodyError.PrefixDamage
+    }
+    let key: u64
+    match src {
+        SourceRef.File => key = (u64(src.index) << 32) | u64(f.start)
+        _ => key = (u64(u32.MAX) << 32) | u64(ref.id)
+    }
+    let d: ?DefaultLiteral = engine.input.declaration_values.defaults.get(key).clone()
+    if d == null {
+        return BodyError.PrefixDamage
+    }
+    if d.text != null {
+        w->text(d.text)
+    }
+    let scope: []Scoped = d.scope
+    w->integer(u64(scope.len()), 0)
+    for param in scope {
+        w->text(param.name)
+        try g->type_ref(mut w, param.type, units, mut engine)
+    }
+    let out: ?checked::Bodies = mem::replace(mut engine.input.declaration_values.out, null)
+    if out == null {
+        return BodyError.PrefixDamage
+    }
+    w.h->update([1])
+    let valid: !BodyError = g->literal(mut w, out, d.value, units, mut engine)
+    engine.input.declaration_values.out = own out
+    if valid.error != null {
+        return valid.error
+    }
+    w.h->update([fp_bit(d.text != null)])
+}

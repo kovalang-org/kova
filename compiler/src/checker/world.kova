@@ -1,0 +1,367 @@
+//! Package inputs at the boundary between declarations and body checking.
+
+import kova_selfhost::diag
+import kova_selfhost::ast
+import kova_selfhost::package
+import kova_selfhost::store
+
+pub struct WorldFile {
+    pub origin: [16]u8,
+    pub scope: [16]u8,
+}
+
+pub struct WorldScan {
+    pub hint: store::Key,
+    pub environment: store::Key,
+    pub root: store::Key,
+    pub files: List<WorldFile>,
+    pub written: List<[16]u8>,
+    pub tests: List<[16]u8>,
+}
+
+// zig: checker/world.zig:Scan.key
+pub fn (s: WorldScan).key(local: [16]u8) store::Key {
+    return world_body_key(s.root, local)
+}
+
+// zig: checker/world.zig:bodyKey
+fn world_body_key(root: store::Key, local: [16]u8) store::Key {
+    var h = store::BodyHash.new()
+    h->update("package body")
+    h->update(root)
+    h->update(local)
+    return h.final_result()
+}
+
+// zig: checker/world.zig:strings
+fn world_strings(b: mut store::BodyKeyBuilder, list: []String) {
+    b->add(u64.to_little_endian(u64(list.len())))
+    for s in list {
+        b->add(s)
+    }
+}
+
+// zig: checker/world.zig:package
+fn world_package(b: mut store::BodyKeyBuilder, p: package::Package) {
+    b->add(p.name)
+    b->add(p.version)
+    b->add([fp_bit(p.dep)])
+    world_strings(mut b, p.public)
+    world_strings(mut b, p.deps)
+    b->add(p.line)
+    if p.local != null {
+        b->add(p.local)
+    } else {
+        b->add("")
+    }
+    b->add(u64.to_little_endian(u64(p.c.libs.len())))
+    for item in p.c.libs {
+        b->add(item.value)
+    }
+    b->add(u64.to_little_endian(u64(p.c.sources.len())))
+    for item in p.c.sources {
+        b->add(item.value)
+    }
+}
+
+// zig: checker/world.zig:bodyStart
+pub fn body_start(start: u32, marks: []ast::Mark) u32 {
+    if marks.len() != 0 && marks[0].start < start {
+        return marks[0].start
+    }
+    return start
+}
+
+struct WorldSpan {
+    start: u32,
+    open: u32,
+    end: u32,
+    function: bool,
+    twin: bool = false,
+    incomplete: bool,
+}
+
+// zig: checker/world.zig:fileDigests
+pub fn file_digests(text: []u8, decls: []ast::Decl) ast::Digests {
+    var exterior = store::BodyKeyBuilder{ hash: store::BodyHash.new() }
+    var bodies = List<[16]u8>.new()
+    var pos: usize = 0
+    for decl in decls {
+        let start: u32
+        let marks: []ast::Mark
+        let open: u32
+        let end: u32
+        let function: bool
+        match decl {
+            ast::Decl.Func => {
+                if decl.value.synthetic_twin {
+                    continue
+                }
+                start = decl.value.start
+                marks = decl.value.marks
+                open = decl.value.open
+                end = decl.value.end
+                function = true
+            }
+            ast::Decl.Test => {
+                start = decl.value.start
+                marks = decl.value.marks
+                open = decl.value.open
+                end = decl.value.end
+                function = false
+            }
+            _ => continue
+        }
+        let first: u32 = body_start(start, marks)
+        if usize(first) < pos || first > open || open >= end || usize(end) >= text.len() {
+            bodies->push([16]u8.filled(0))
+            continue
+        }
+        exterior->add(store::bytes_digest(text[pos..<(usize(open) + 1)]))
+        if function {
+            exterior->add("function gap")
+        } else {
+            exterior->add("test gap")
+        }
+        pos = usize(end)
+        bodies->push(store::bytes_digest(text[usize(first)..<(pos + 1)]))
+    }
+    exterior->add(store::bytes_digest(text[pos..]))
+    exterior->add("end file")
+    return ast::Digests{ exterior: exterior.hash.digest(), bodies: own bodies }
+}
+
+pub struct WorldOptions {
+    pub compiler: store::Key,
+    pub target: String,
+    pub std_key: ?store::Key = null,
+    pub stale_exterior: bool = false,
+    pub facts_census: bool = false,
+}
+
+// zig: checker/world.zig:scan
+pub fn (options: WorldOptions).scan_world(
+    request: Request,
+    units: []Unit,
+    files: []FileScope,
+    jobs: []PackageJob,
+    input: BodyInput,
+) ?WorldScan {
+    if request.purpose != Purpose.Fast || options.facts_census || input.types.prefix == null {
+        return null
+    }
+    let lib: List<?[16]u8> = input.types.prefix.header_fingerprints
+    let roots: u8
+    match request.main_roots {
+        MainRoots.All => roots = 0
+        MainRoots.Root => roots = 1
+        MainRoots.Commands => roots = 2
+        MainRoots.None => roots = 3
+    }
+    var fence = store::BodyKeyBuilder.new(options.compiler, "package compatibility", "2")
+    fence->add(options.target)
+    fence->add([
+        roots,
+        fp_bit(request.emit),
+        fp_bit(request.every),
+        fp_bit(request.require_std),
+        fp_bit(request.export_facts),
+    ])
+    if options.std_key != null {
+        fence->add(options.std_key)
+    } else {
+        fence->add("")
+    }
+    for digest in lib {
+        if digest != null {
+            fence->add(digest)
+        } else {
+            fence->add("")
+        }
+    }
+    var hint = store::BodyKeyBuilder.new(options.compiler, "package lookup", "1")
+    hint->add(options.target)
+    hint->add([roots, fp_bit(request.emit)])
+    var exterior = store::BodyKeyBuilder.new(options.compiler, "package exterior", "1")
+    var scopes = List<WorldFile>.new()
+    var written = List<[16]u8>.new()
+    var tests = List<[16]u8>.new()
+    var headers = Map<u32, [16]u8>.new()
+    let modules: Modules = input.modules
+    var qualified = Set<u32>.new()
+    for k, unit in units {
+        let file: FileScope = files[k]
+        if unit.src.in_std || unit.src.cast_at != null || file.bad_imports.len() != 0 {
+            return null
+        }
+        var scope = store::BodyKeyBuilder{ hash: store::BodyHash.new() }
+        scope->add(unit.src.module)
+        scope->add(unit.src.name)
+        scope->add([fp_bit(unit.src.root), fp_bit(file.is_test_file), fp_bit(unit.src.own_lines)])
+        let origin: [16]u8 = scope.hash.digest()
+        scope->add([
+            fp_bit(unit.src.partial_module),
+            fp_bit(unit.src.partial_package),
+            fp_bit(unit.typed),
+            fp_bit(unit.src.package != null),
+        ])
+        let p: ?package::Package = input.packages.get(unit.src.package)
+        if p != null {
+            world_package(mut scope, p)
+        }
+        world_strings(mut scope, unit.src.internals)
+        qualified->clear()
+        for q in unit.file.qualified {
+            let m: ?u32 = modules.find(q.module)
+            if m != null {
+                qualified->add(m)
+            }
+        }
+        for i, path in modules.paths {
+            let binder: ?String = file.binds[i]
+            let imported: bool = file.imports[i] != null
+            if !imported && binder == null && !qualified.contains(u32(i)) {
+                continue
+            }
+            scope->add(path)
+            if binder == null {
+                scope->add("")
+            } else {
+                scope->add(binder)
+            }
+            scope->add([fp_bit(imported)])
+        }
+        if file.c != null {
+            let header: ?ForeignHeader = input.headers[usize(file.c)]
+            if header == null || header.table.errors().len() != 0 {
+                return null
+            }
+            var header_hash: ?[16]u8 = headers.get(file.c)
+            if header_hash == null {
+                header_hash = header_fingerprint(header.table)
+                headers->put(file.c, header_hash)
+            }
+            fence->add(header.prefix)
+            fence->add(header_hash)
+            scope->add("C")
+            scope->add(header.prefix)
+            scope->add(header_hash)
+        }
+        let digest: [16]u8 = scope.hash.digest()
+        scopes->push(WorldFile{ origin: origin, scope: digest })
+        exterior->add(digest)
+        let text: []u8 = unit.src.text
+        let digests: ast::Digests
+        if unit.world_digests && unit.file.digests != null {
+            digests = unit.file.digests
+        } else {
+            digests = file_digests(text, unit.file.decls)
+        }
+        if !options.stale_exterior {
+            exterior->add(digests.exterior)
+        }
+        var pos: u32 = 0
+        var at: usize = 0
+        var body = [16]u8.filled(0)
+        for decl in unit.file.decls {
+            let marks: []ast::Mark
+            let d: WorldSpan
+            match decl {
+                ast::Decl.Func => {
+                    marks = decl.value.marks
+                    d = WorldSpan{
+                        start: decl.value.start,
+                        open: decl.value.open,
+                        end: decl.value.end,
+                        function: true,
+                        twin: decl.value.synthetic_twin,
+                        incomplete: decl.value.body_incomplete
+                        || decl.value.bodyless
+                        || decl.value.local != null,
+                    }
+                }
+                ast::Decl.Test => {
+                    marks = decl.value.marks
+                    d = WorldSpan{
+                        start: decl.value.start,
+                        open: decl.value.open,
+                        end: decl.value.end,
+                        function: false,
+                        incomplete: decl.value.body_incomplete,
+                        ..
+                    }
+                }
+                _ => continue
+            }
+            let first: u32 = body_start(d.start, marks)
+            if (
+                d.incomplete
+                || first > d.open
+                || d.open >= d.end
+                || usize(d.end) >= text.len()
+                || text[usize(d.open)] != '{'
+                || text[usize(d.end)] != '}'
+            ) {
+                return null
+            }
+            if d.twin {
+                if pos != d.end || written.len() == 0 {
+                    return null
+                }
+            } else {
+                if first < pos || at == digests.bodies.len() {
+                    return null
+                }
+                pos = d.end
+                body = digests.bodies[at]
+                at += 1
+            }
+            let loc: diag::LineCol = unit.src.line_col(first)
+            var h = store::BodyHash.new()
+            h->update(origin)
+            h->update([fp_bit(d.function), fp_bit(d.twin)])
+            h->update(u32.to_little_endian(loc.line))
+            h->update(u32.to_little_endian(loc.col))
+            h->update(body)
+            if d.function {
+                written->push(h.digest())
+            } else {
+                tests->push(h.digest())
+            }
+        }
+        if at != digests.bodies.len() {
+            return null
+        }
+    }
+    var nt: usize = 0
+    for job in jobs {
+        if job.test_ {
+            nt += 1
+        }
+    }
+    if written.len() != jobs.len() - nt || tests.len() != nt {
+        return null
+    }
+    if units.len() != 0 {
+        if usize(modules.user) == modules.paths.len() {
+            hint->add(units[0].src.name)
+        }
+        for i in usize(modules.user)..<modules.paths.len() {
+            hint->add(modules.paths[i])
+            let p: ?package::Package = input.packages.get(modules.packages[i])
+            if p != null {
+                hint->add(p.version)
+            }
+        }
+    }
+    let compatibility: store::Key = fence.finish()
+    exterior->add(compatibility)
+    return WorldScan{
+        hint: hint.finish(),
+        environment: compatibility,
+        root: exterior.finish(),
+        files: own scopes,
+        written: own written,
+        tests: own tests,
+    }
+}

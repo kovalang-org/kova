@@ -10,6 +10,7 @@ import kova_selfhost::package
 import kova_selfhost::std_assets
 
 pub struct PackageImage {
+    pub read_outcomes: List<ReadOutcome> = List<ReadOutcome>.new(),
     pub module: checked::Module,
     // Take before finish(). HeaderUse.table indexes these in publication order.
     pub c_tables: List<c_table::Table> = List<c_table::Table>.new(),
@@ -127,7 +128,10 @@ pub fn (image: mut PackageImage)->publish(
             let loc: checked::Loc = source_loc(src, file, f.name.start)
             row.loc = loc
             if callee != null && callee.reader_read {
-                row.reader_read = checked::ReaderRead{ name: spelling, loc: loc }
+                row.reader_read = checked::ReaderRead{
+                    name: image.module->intern(declared_name(src, name)),
+                    loc: loc,
+                }
             }
             row.c_call_mark = checked_mark(mark)
             if mark == ast::CcallMark.ThreadBound {
@@ -137,6 +141,17 @@ pub fn (image: mut PackageImage)->publish(
                     f.name.start,
                     shown_name(f, src),
                 )
+            }
+            if src.in_std && callee != null {
+                let source_sig: SignatureRow = input.sigs[usize(callee.slot)]
+                row.in_std = true
+                row.own_lines = src.own_lines
+                row.runtime = source_sig.std_runtime_body(src.module, true)
+                row.name = image.module->intern(callee.short)
+                row.on_value = callee.on_value
+                if callee.owner == null && source_sig.builtin() == null && !src.root {
+                    row.module = image.module->intern(last_name(src.module))
+                }
             }
             let gap: ?String = attach_function(
                 mut image.module,
@@ -241,7 +256,7 @@ fn (image: mut PackageImage)->mark_source(src: diag::Source, file_slot: u32) che
 // The package suffix is dense, while inherited layouts retain their
 // checker slots and only the rows the checker demanded are published.
 fn (image: mut PackageImage)->publish_types(
-    defaults: mut DefaultReplay,
+    checked_walk: mut WitnessReplay,
     types: mut TypeStore,
     signatures: []SignatureRow,
     units: []Unit,
@@ -265,7 +280,7 @@ fn (image: mut PackageImage)->publish_types(
     }
     // Instances may make types, so they are made before the layouts.
     let walk: WitnessReplay = image->instantiate(
-        mut defaults,
+        mut checked_walk,
         mut types,
         signatures,
         mut templates,
@@ -274,7 +289,7 @@ fn (image: mut PackageImage)->publish_types(
         operators,
         headers,
     )
-    if defaults.failure != null {
+    if checked_walk.defaults.failure != null {
         return null
     }
     for i, instance in walk.instance_rows() {
@@ -377,7 +392,6 @@ fn (image: mut PackageImage)->publish_types(
         image.module->add_type(decl)
     }
     image.walk = own walk
-    image.library = mem::replace(mut types.prefix, null)
     return null
 }
 
@@ -415,11 +429,11 @@ fn local_image_type(
     }
 }
 
-// What the tests, or `main`, reach. With a generic function, the instances
+// What the tests and `main` reach. With a generic function, the instances
 // they call are made too, as the existing compiler's `instantiate` makes
 // them, and each call names its instance.
 fn (image: mut PackageImage)->instantiate(
-    defaults: mut DefaultReplay,
+    checked_walk: mut WitnessReplay,
     types: mut TypeStore,
     signatures: []SignatureRow,
     templates: mut StdTemplates,
@@ -429,7 +443,7 @@ fn (image: mut PackageImage)->instantiate(
     headers: []?ForeignHeader,
 ) WitnessReplay {
     var reach = WitnessReplay.new(image.prefix, image.functions.len())
-    mem::swap(mut reach.defaults, mut defaults)
+    mem::swap(mut reach.defaults, mut checked_walk.defaults)
     for header in headers {
         if header != null {
             reach->note_foreign_types(types, header)
@@ -446,11 +460,12 @@ fn (image: mut PackageImage)->instantiate(
     }
     var roots = List<usize>.new()
     let main: ?u32 = image.main
-    if image.tests {
-        for row in image.module.test_rows() {
-            reach->add_test(image.module.bodies, row.body)
-        }
-    } else if main != null {
+    // Every checked test contributes to specialization, including implicit
+    // calls such as cleanup. Only selection of the executable entry differs.
+    for row in image.module.test_rows() {
+        reach->add_test(image.module.bodies, row.body)
+    }
+    if !image.tests && main != null {
         roots->push(usize(main - image.prefix))
     }
     for root in image.export_roots {
@@ -460,7 +475,7 @@ fn (image: mut PackageImage)->instantiate(
     let first_template: usize = image.sigs.len()
     let library: ?Prefix = types.installed()
     if library != null {
-        image->load_std_templates(mut reach, library, mut templates)
+        image->load_std_templates(mut reach, library, mut templates, checked_walk)
         image->load_std_declared(types, mut reach, library, mut templates, roots[0..])
     }
     image.demand_template_types(mut types, first_template)
@@ -472,7 +487,7 @@ fn (image: mut PackageImage)->instantiate(
     image->drain_std(mut reach, mut types, mut templates)
     image->type_functions(mut reach, mut types, mut templates, operators)
     reach->resolve_rest(mut image.module.bodies, mut types, image.sigs)
-    mem::swap(mut reach.defaults, mut defaults)
+    mem::swap(mut reach.defaults, mut checked_walk.defaults)
     image.pack = mem::replace(mut reach.std_pack, null)
     return reach
 }

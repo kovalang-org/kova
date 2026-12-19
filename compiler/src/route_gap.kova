@@ -1,0 +1,233 @@
+//! Render native plan and emission limits at the function that reached them.
+import std
+import std::stderr
+import kova_selfhost::abi
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::core
+import kova_selfhost::target
+
+fn (w: NativePipeline).report_gap(m: checked::Module, t: target::Target, io: std::Io) bool {
+    let gaps: []core::PlanGap = w.plan.gap_rows()
+    if gaps.len() == 0 {
+        return false
+    }
+    let text: ?String!core::PlanFault = write_gap(w.plan, m, gaps[0], t)
+    if text.error != null || text == null {
+        return false
+    }
+    stderr::print(text, io)
+    return true
+}
+
+// zig: driver/route.zig:writeGap.Name.format
+fn gap_name(m: checked::Module, f: checked::Function, test_root: bool, anonymous: bool) String {
+    let lead: String
+    if anonymous {
+        lead = "an anonymous function in "
+    } else {
+        lead = ""
+    }
+    let name = String.over(m.text(f.name))
+    if test_root {
+        return "${lead}test \"${name}\""
+    }
+    let owner: ?checked::Text = f.owner
+    if owner != null {
+        return "${lead}`${String.over(m.text(owner))}.${name}`"
+    }
+    return "${lead}`${name}`"
+}
+
+// zig: driver/route.zig:writeGap
+fn write_gap(
+    p: core::Plan,
+    m: checked::Module,
+    gap: core::PlanGap,
+    t: target::Target,
+) ?String!core::PlanFault {
+    let reason: core::GapReason = gap.reason
+    let entry: String = try p.gap_entry_name(m, gap)
+    let whole: bool = entry == "image" || entry == "tests"
+    var slot: ?u32 = gap.function
+    if slot == null && !whole {
+        if m.image == null {
+            return null
+        }
+        let first: u32 = m.image.prefix_functions
+        for i, fun in m.function_rows() {
+            if !fun.generic && String.over(m.text(fun.name)) == entry {
+                if slot != null {
+                    slot = null
+                    break
+                }
+                slot = first + u32(i)
+            }
+        }
+    }
+    let f: ?checked::Function
+    if slot != null {
+        f = try p.function_row(m, slot)
+    } else {
+        f = null
+    }
+    let loc: ?checked::Loc
+    if gap.at != null {
+        loc = m.bodies.loc(gap.at)
+    } else if f != null {
+        loc = f.loc
+    } else {
+        loc = null
+    }
+    var out = ""
+    if loc != null {
+        out->append("${String.over(m.text(loc.file))}:${loc.line}:${loc.col}: ")
+    }
+    let name: String
+    if f != null {
+        name = gap_name(m, f, p.is_test_body(m, slot), gap.lexical != null)
+    } else if whole {
+        name = "this build"
+    } else {
+        name = "`${entry}`"
+    }
+    match reason {
+        core::GapReason.Foreign => {
+            if reason.record != null {
+                let decl: ?checked::TypeDecl = m.declaration(reason.record)
+                if decl == null {
+                    return null
+                }
+                let ty = String.over(m.text(decl.name))
+                let c: ?checked::ForeignRecordId = decl.c_record
+                let spelling: String
+                if c != null {
+                    spelling = String.over(m.text(m.record(c).spelling))
+                } else {
+                    spelling = ty.clone()
+                }
+                let passed: ?u32 = reason.passed
+                if passed != null {
+                    let callback: String = gap_name(m, try p.function_row(m, passed), false, false)
+                    let how: String
+                    if reason.returned {
+                        how = "returns"
+                    } else {
+                        how = "takes"
+                    }
+                    out->append(
+                        "error[c-by-value]: ${callback} ${how} `${ty}` by value, and ${name} passes ${callback} to C",
+                    )
+                } else {
+                    out->append(
+                        "error[c-by-value]: ${name} passes `${ty}` by value between Kova and C",
+                    )
+                }
+                let why: String
+                if p.convention == abi::Convention.Aapcs64 {
+                    why = "GCC counts a union's zero-width bit-field in it as a member, so to GCC it is no homogeneous float aggregate; Clang ignores the bit-field"
+                } else {
+                    why = "GCC counts an unnamed bit-field in it as an integer, Clang ignores it"
+                }
+                out->append(
+                    ", but GCC and Clang pass C's `${spelling}` differently on ${t} (${why}), so no one way is right: pass it by its address instead, `mut` in Kova and `${spelling} *` in C, or change the C type\n",
+                )
+                return out
+            }
+        }
+        _ => {}
+    }
+    let why: String = reason.text()
+    let target_gap = "not built for the target: "
+    if why.starts_with(target_gap) {
+        out->append(
+            "error[not-supported]: ${name} uses ${why[target_gap.len()..]}, which the compiler doesn't build for ${t} yet; the program is valid, and the limit is the compiler's\n",
+        )
+        return out
+    }
+    if reason == core::GapReason.FrameLimit {
+        out->append(
+            "error[target-limit]: ${name} needs a stack frame of more than 2 GiB, past what ${t.arch.text()} code addresses in one frame: keep its large values off the stack, as in a `List`\n",
+        )
+        return out
+    }
+    if (
+        reason == core::GapReason.ValueLimit
+        || (
+            f != null
+            && checker::image_layouts(m).too_large(
+                f,
+                m.bodies.local_run(m.bodies.body(f.body).locals),
+                core::MAX_EXTENT,
+            )
+        )
+    ) {
+        out->append(
+            "error[target-limit]: ${name} has a value of more than 2 GiB, past what ${t.arch.text()} code addresses in one value: keep large data in a `List`\n",
+        )
+        return out
+    }
+    var construct = "a move, borrow or drop of a value"
+    for row in CONSTRUCTS {
+        if why.contains(row[0]) {
+            construct = row[1].clone()
+            break
+        }
+    }
+    out->append(
+        "error[not-supported]: ${name} uses ${construct} in a form the compiler doesn't build yet: write it another way; the program is valid, and the limit is the compiler's\n",
+    )
+    return out
+}
+
+// zig: driver/route.zig:constructs
+const CONSTRUCTS: [40][2]String = [
+    ["task", "a task (`spawn`), what it captures or what it returns"],
+    ["C ", "a call between Kova and C"],
+    ["foreign", "a call between Kova and C"],
+    ["c_pointer_call", "a call between Kova and C"],
+    ["OS binding", "a call between Kova and C"],
+    ["ptr_read", "a read of C memory through a pointer"],
+    ["callback", "a function value"],
+    ["function address", "a function value"],
+    ["indirect call", "a call through a function value"],
+    ["dyn ", "an interface value"],
+    ["witness", "an interface value"],
+    ["interface", "an interface value"],
+    ["equality", "`==` on these values"],
+    ["ordering", "an ordering of these values"],
+    ["hash", "a hash of these values, as a `Map` key or a `Set` item"],
+    ["clone", "`.clone()` of these values"],
+    ["decimal parse", "a number parsed from text"],
+    ["format", "a value formatted as text"],
+    ["run copy", "a copy from one slice into another"],
+    ["iterat", "a `for` loop or an iterator"],
+    ["item-run", "a `for` loop or an iterator"],
+    ["run ", "a `for` loop or an iterator"],
+    ["match subject", "a `match`"],
+    ["lock", "a `lock`"],
+    ["numeric conversion", "a numeric conversion"],
+    ["opcode", "an operator on these operands"],
+    ["binary", "an operator on these operands"],
+    ["startup", "this form of `main`"],
+    ["root entry", "this form of `main`"],
+    ["test", "this form of test"],
+    ["array fill", "`[N]T.filled(…)`"],
+    ["array", "an array"],
+    ["borrow", "a borrow"],
+    ["error projection", "an error union"],
+    ["value layout", "a value of this type"],
+    ["library", "a C library"],
+    ["image", "this kind of build on this machine"],
+    ["std", "a function of `std`"],
+    ["signature", "this function's signature"],
+    ["entry", "this function's signature"],
+]
+
+// zig: driver/route.zig:image
+fn (w: mut NativePipeline)->note_frame_limit(m: checked::Module, fault: NativeFault) {
+    match fault {
+        NativeFault.FrameLimit => w.plan->frame_limit(m, fault.scope, fault.spelling)
+        _ => {}
+    }
+}

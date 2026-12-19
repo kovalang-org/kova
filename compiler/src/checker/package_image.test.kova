@@ -1,6 +1,10 @@
+import std
 import std::testing
+import kova_selfhost::ast
+import kova_selfhost::parser
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::package
 
 test "fallback trace locations point to the declaration name" {
     var src = diag::Source.init("m.kova", "\nfn run() {}")
@@ -9,6 +13,36 @@ test "fallback trace locations point to the declaration name" {
     testing::expect(loc.line == 2 && loc.col == 4 && loc.in_std)
     src.own_lines = true
     testing::expect(!source_loc(src, checked::EMPTY_TEXT, 4).in_std)
+}
+
+test "reader contracts retain the declaring module after method publication" (io: std::Io) {
+    var src = diag::Source.init("input.kova", "fn (s: mut Stream)->read() {}\n")
+    src.module = "files::input"
+    src.root = false
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    var input = BodyInput.new(TypeStore.new(null))
+    input.name = "Stream.read"
+    input.source_modules->push(src.module.clone())
+    input.types->append(TypeRow{ name: "input::Stream", src: SourceRef.File{ index: 0 }, .. })
+    let callee = Callee{
+        slot: 0,
+        types: SignatureTypes{ .. },
+        short: "read",
+        owner: 0,
+        on_value: true,
+        reader_read: true,
+        ..
+    }
+    let job = PackageJob{ unit: 0, decl: 0, span: checked::Span{ start: 0, end: 0 }, slot: 0, .. }
+    var image = PackageImage.new(true, false)
+    image->publish(src, input, checked::BodyId{ index: 0 }, file.decls[0], callee, job)
+    let row: checked::Function = image.functions[0]
+    let reader: ?checked::ReaderRead = row.reader_read
+    testing::expect(image.gap == null && String.over(image.module.text(row.name)) == "read")
+    testing::expect(
+        reader != null && String.over(image.module.text(reader.name)) == "input::Stream.read",
+    )
 }
 
 test "installed method specialization reads the open receiver rather than its declaration" {
@@ -57,4 +91,49 @@ test "installed method specialization reads the open receiver rather than its de
         instance != null && instance.owner == null && instance.template_owner == receiver,
     )
     testing::expect(slot != null && slot.owner == 3 && slot.template_owner == receiver)
+}
+
+struct NoTemplates implements StdTemplates {
+    callbacks: List<PrefixEntry> = List<PrefixEntry>.new(),
+}
+
+fn (t: NoTemplates).callback_entries(_: u32) []PrefixEntry in t {
+    return t.callbacks[0..]
+}
+
+fn (_: NoTemplates).expression(_: u32) ?checked::ExprId {
+    return null
+}
+
+fn (_: mut NoTemplates)->load(_: mut checked::Module, _: Prefix, _: u32) ?checked::Function {
+    panic("no installed library")
+}
+
+test "a program keeps types held only in checked tests for implicit calls" {
+    var image = PackageImage.new(true, false)
+    var types = TypeStore.new(null)
+    let t: checked::Type = types->append(
+        TypeRow{ name: "Line", src: SourceRef.File{ index: 0 }, .. },
+    )
+    let text: checked::Text = image.module->intern("line")
+    let locals: checked::Run<checked::Local> = image.module.bodies->add_locals([
+        checked::Local{ name: text, type: t, .. },
+    ])
+    let body: checked::BodyId = image.module.bodies->add_body(
+        checked::Body{ locals: locals, stmts: checked::Run<checked::Stmt>{ .. }, .. },
+    )
+    image.module->add_test(checked::Test{ name: text, file: text, body: body, .. })
+    var checked_walk = WitnessReplay.new(image.prefix, image.functions.len())
+    var templates = NoTemplates{ .. }
+    let walk: WitnessReplay = image->instantiate(
+        mut checked_walk,
+        mut types,
+        [],
+        mut templates,
+        [],
+        package::Packages{ .. },
+        [],
+        [],
+    )
+    testing::expect(walk.held.contains(t.named_index() ?? u32.MAX))
 }

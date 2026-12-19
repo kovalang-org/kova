@@ -267,6 +267,9 @@ class Gate:
     def stage_compiler(self, source):
         # Probes and C table parity locate their fixtures relative to the real
         # executable. Keep the supplied install intact and pin its bytes once.
+        if reference := self.config.get('reference_prefix'):
+            self.prefix.symlink_to(reference, target_is_directory=True)
+            self.compiler_roles[self.prefix / 'bin/kova'] = 'zig-reference'
         target = compiler(self, self.prefix)
         target.parent.mkdir(parents=True)
         shutil.copy2(source, target)
@@ -372,8 +375,13 @@ class Gate:
         with self.admitted(lane, kind, cpus):
             if prepare:
                 prepare()
-            for arg in argv:
+            for index, arg in enumerate(argv):
                 if arg in self.compiler_roles:
+                    if lane == 'core' and index and argv[index - 1] == '--llvm-oracle':
+                        if arg != self.prefix / 'bin/kova':
+                            raise ValueError('core: expected the Zig LLVM oracle')
+                        self.record_compiler(lane, arg)
+                        continue
                     if self.config.get('compiler') and group(lane) in CANDIDATE_LANES and self.compiler_roles[arg] != 'candidate':
                         raise ValueError(f'{lane}: expected the candidate, got {arg}')
                     self.record_compiler(lane, arg)
@@ -903,6 +911,10 @@ def plan(cfg, support):
     if not rows['release-build'][0] and any(run and 'release-build' in prerequisites(lane, full=full)
                                             for lane, (run, _) in rows.items()):
         rows['release-build'] = release_build
+    if reference := cfg.get('reference_prefix'):
+        for lane in ('debug-units', 'release-build'):
+            if rows[lane][0]:
+                rows[lane] = False, f'single lane with installed reference tools: {reference}'
     if taken := cfg.get('reuse'):
         rows.update(dict.fromkeys(taken['lanes'], (False, 'reused from main ' + Path(taken['directory']).name[:12])))
     return rows
@@ -919,9 +931,11 @@ def conformance_targets():
 THREADED = ('native-probes', 'facts-probes')
 CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap', 'written-static',
               'release-compile')
+# Single-lane diagnostics can consume installed fixtures instead of building them.
+INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'c-table-parity', 'cases', 'cases-diagnostics', 'checking-heap'}
 CANDIDATE_LANES = {
-    'kova-check', 'difftest', 'check-docs', 'native-probes', 'native-accept', 'bench', 'tls-suites',
-    'c-table-parity', 'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
+    *INSTALLED_LANES, 'check-docs', 'native-probes', 'native-accept', 'bench', 'tls-suites',
+    'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
     'value-fuzz', 'matrix', *CASE_LANES, *STD_CASES,
 }
 
@@ -1159,6 +1173,8 @@ def headline(cfg, changed, head, *, dry=False):
     line = routing().headline(title, changed, routing().matches(changed), head[:12])
     if cfg.get('compiler'):
         line += f" · compiler {cfg['compiler']}"
+    if reference := cfg.get('reference_prefix'):
+        line += f' · reference tools {reference}'
     return line + (f' · only {cfg["only"]}' if cfg.get('only') else '')
 
 
@@ -1264,7 +1280,7 @@ def batch(g):
         'std-pack-build': partial(zig, 'std-pack-build', 'install', 'cases-runner',
                                   into=packed, optimize='ReleaseFast', install=('kova', 'cases'), clean_prefix=True),
         'python-tests': partial(python_tests, g),
-        'kova-check': partial(kova_check, g, debug, scope),
+        'kova-check': partial(kova_check, g, prefix if cfg.get('reference_prefix') else debug, scope),
         'check-cache': partial(kova_check, g, prefix, scope, 'check-cache'),
         'fragment-cache': partial(kova_check, g, prefix, scope, 'fragment-cache'),
         # The builds share the install folder, emptied before they start.
@@ -1632,9 +1648,12 @@ def route_checks(g, kova, checks, runs):
 
     if 'core' in runs:
         # Like native probes, the LLVM scale check needs a slot per worker to meet its wall limit.
+        args = [compiler(g, g.prefix), g.tmp / 'core']
+        if g.config.get('compiler'):
+            args.extend(['--llvm-oracle', kova])
         checks['core'] = partial(scripts, 'core', [
             ('lint', 'core_lint.py', [], 'test', 1),
-            ('check', 'core_check.py', [kova, g.tmp / 'core'], 'cases', CASE_JOBS)])
+            ('check', 'core_check.py', args, 'cases', CASE_JOBS)])
     for lane, script, args in (
             ('core-acceptance', 'core_acceptance.py', ['--kova', kova, '--out', g.artifacts / 'core-acceptance' / 'receipts']),
             ('core-lox', 'core_lox.py', [kova, g.tmp / 'core-lox'])):

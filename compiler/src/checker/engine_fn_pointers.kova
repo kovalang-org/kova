@@ -768,28 +768,179 @@ fn (c: mut Engine)->engine_ours_of(ft: EngineFnTypeKey) ?checked::Type!BodyError
     return null
 }
 
+struct WrittenCallback {
+    signature: u32,
+    model: target::CdataModel,
+    written: bool = false,
+}
+
+struct WrittenCallbackResult {
+    text: String = "",
+}
+
+export fn engine_callback_text_continue(
+    job: mut WrittenCallback,
+    h: ForeignHeader,
+    out: mut WrittenCallbackResult,
+) {
+    let text: ?String = h.engine_written_for(job.signature, job.model)
+    if text != null {
+        job.written = true
+        out.text = own text
+    }
+}
+
+#c(blocks)
 // zig: fn_pointers.zig:writtenFor
-pub fn (c: mut Engine)->engine_written_for(
-    _: EngineFnTypeKey,
-    _: target::CdataModel,
-) ?String!BodyError {
-    return c->unported("zig:fn_pointers.zig:writtenFor")
+fn (h: ForeignHeader).engine_written_for(signature: u32, model: target::CdataModel) ?String {
+    if host::stack_low() {
+        var job = WrittenCallback{ signature: signature, model: model, .. }
+        var answer = WrittenCallbackResult{ .. }
+        let err: i32 = c::kova_host_fresh_stack(
+            engine_callback_text_continue,
+            mut job,
+            h,
+            mut answer,
+        )
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if !job.written {
+            return null
+        }
+        return answer.text
+    }
+    let ft: c_table::Signature = h.table.signature(signature)
+    if ft.variadic || ft.convention {
+        return null
+    }
+    let params: []c_table::TypeId = h.table.parameters(ft.params)
+    var out = "?export fn("
+    var k: usize = 0
+    for k < params.len() {
+        let p: c_table::Ctype = h.table.type_at(params[k])
+        if k > 0 {
+            out->append(", ")
+        }
+        var counted = false
+        if k + 1 < params.len() {
+            let next: c_table::Ctype = h.table.type_at(params[k + 1])
+            match next {
+                c_table::Ctype.Int => {
+                    counted = (
+                        next.value.size
+                        && engine_same_int(
+                            next.value,
+                            engine_abi_int(checked::USIZE, model),
+                            true,
+                            false,
+                        )
+                    )
+                }
+                _ => {}
+            }
+        }
+        match p {
+            c_table::Ctype.Pointer => {
+                let to: c_table::Ctype = h.table.type_at(p.to)
+                match to {
+                    c_table::Ctype.Void => counted = false
+                    _ => {}
+                }
+                if counted {
+                    let string: bool
+                    match to {
+                        c_table::Ctype.Int => string = to.value.char && p.const_
+                        _ => string = false
+                    }
+                    if string {
+                        out->append("String")
+                    } else {
+                        let item: ?String = h.engine_number_text(p.to, model)
+                        if item == null {
+                            return null
+                        }
+                        if !p.const_ {
+                            out->append("mut ")
+                        }
+                        out->append("[]${item}")
+                    }
+                    k += 2
+                    continue
+                }
+            }
+            _ => {}
+        }
+        let param: ?String = h.engine_param_text(params[k], model)
+        if param == null {
+            return null
+        }
+        out->append(param)
+        k += 1
+    }
+    out->append(")")
+    match h.table.type_at(ft.result) {
+        c_table::Ctype.Void => {}
+        _ => {
+            let result: ?String = h.engine_number_text(ft.result, model)
+            if result == null {
+                return null
+            }
+            out->append(" ${result}")
+        }
+    }
+    return out
 }
 
 // zig: fn_pointers.zig:paramText
-pub fn (c: mut Engine)->engine_param_text(
-    _: c_table::TypeId,
-    _: target::CdataModel,
-) ?String!BodyError {
-    return c->unported("zig:fn_pointers.zig:paramText")
+fn (h: ForeignHeader).engine_param_text(id: c_table::TypeId, model: target::CdataModel) ?String {
+    let number: ?String = h.engine_number_text(id, model)
+    if number != null {
+        return number
+    }
+    let p: c_table::Ctype = h.table.type_at(id)
+    match p {
+        c_table::Ctype.Pointer => {
+            if p.const_ {
+                return null
+            }
+            let to: c_table::Ctype = h.table.type_at(p.to)
+            match to {
+                c_table::Ctype.Void => return "?AnyPtr"
+                c_table::Ctype.Function => return h.engine_written_for(to.signature, model)
+                _ => {
+                    let item: ?String = h.engine_number_text(p.to, model)
+                    if item == null {
+                        return null
+                    }
+                    return "?Ptr<${item}>"
+                }
+            }
+        }
+        _ => return null
+    }
 }
 
 // zig: fn_pointers.zig:numberText
-pub fn (c: mut Engine)->engine_number_text(
-    _: c_table::TypeId,
-    _: target::CdataModel,
-) ?String!BodyError {
-    return c->unported("zig:fn_pointers.zig:numberText")
+fn (h: ForeignHeader).engine_number_text(id: c_table::TypeId, model: target::CdataModel) ?String {
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Bool => return "bool"
+        c_table::Ctype.Float => {
+            if ct.bits == 32 {
+                return "f32"
+            }
+            return "f64"
+        }
+        c_table::Ctype.Int => {
+            let t: ?checked::Type = h.type_of(id)
+            if t != null && engine_same_int(ct.value, engine_abi_int(t, model), true, false) {
+                return SPELLINGS[usize(t.word())].clone()
+            }
+            return null
+        }
+        _ => return null
+    }
 }
 
 // zig: fn_pointers.zig:matchesNamed
@@ -1161,6 +1312,26 @@ fn (c: mut Engine)->engine_adapter_suffix_inner(t: checked::Type) String!BodyErr
         return rest
     }
     return "o${t.depth()}_${rest}"
+}
+
+fn (x: EngineFnEntry).checked_target(m: mut checked::Module) checked::FnEntryTarget {
+    let target: checked::FnEntryTarget
+    match x.target {
+        EngineFnEntryTarget.Kova => target = checked::FnEntryTarget.Kova{ func: x.target.func }
+        EngineFnEntryTarget.Imported => {
+            target = checked::FnEntryTarget.Imported{
+                name: m->intern(x.target.name),
+                bridge: m->intern(x.target.bridge),
+            }
+        }
+        EngineFnEntryTarget.ExternAlias => {
+            target = checked::FnEntryTarget.ExternAlias{
+                name: m->intern(x.target.name),
+                symbol: m->intern(x.target.symbol),
+            }
+        }
+    }
+    return target
 }
 
 // zig: fn_pointers.zig:entries

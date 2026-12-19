@@ -1,7 +1,554 @@
+//! Read observations follow the body input into the checker and back. Only
+//! construction proofs from this particular observation may be reused.
+
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::store
+
+pub struct ReadSampling {
+    pub sample: u32 = 0,
+    pub seed: u64 = 0,
+}
+
+// zig: result_hashes.zig:State.sampling
+fn (s: ReadSampling).sampling() bool {
+    return s.sample != 0
+}
+
+// zig: result_hashes.zig:State.sampled
+pub fn (s: ReadSampling).sampled(n: u64) bool {
+    if !s.sampling() {
+        return true
+    }
+    // std.hash.int(u64)
+    var x: u64 = n ^ s.seed
+    let c: u64 = 0xbea225f9eb34556d
+    x = (x ^ (x >> 32)) *% c
+    x = (x ^ (x >> 29)) *% c
+    x = (x ^ (x >> 32)) *% c
+    x ^= x >> 29
+    return x % u64(s.sample) == 0
+}
+
+struct DeclarationAudit {
+    keys: FingerprintKeys,
+    sampling: ReadSampling,
+    previous: List<?ReadScope> = List<?ReadScope>.new(),
+    later: List<ReadOutcome> = List<ReadOutcome>.new(),
+    no_roots: bool,
+    diagnostic_dump: bool,
+    current: ?ReadScope = null,
+    finished: ?ReadOutcome = null,
+}
+
+struct ReadScope {
+    phase: String,
+    body: ReadSet,
+    n_types: usize,
+    n_sigs: usize,
+    test_: bool,
+    slot: u32,
+    proofs: [3]Set<usize> = [Set<usize>.new(), Set<usize>.new(), Set<usize>.new()],
+    eager: ?Set<u32> = null,
+    reference: bool = false,
+    diagnoses: List<u64> = List<u64>.new(),
+    diagnostic_probe: ?store::Key = null,
+    decisions: List<String> = List<String>.new(),
+    count: u64 = 0,
+    diagnostic_only: u64 = 0,
+    diagnosed_body: bool = false,
+    missed: u64 = 0,
+    first_kind: EngineReadKind = EngineReadKind.Info,
+    first_index: ?usize = null,
+}
+
+pub struct ReadOutcome {
+    pub phase: String,
+    pub test_: bool,
+    pub count: u64,
+    pub missed: u64,
+    pub diagnosed: bool,
+    pub label: ?String = null,
+    pub diagnostic: ?store::Key = null,
+    pub probe: store::Key,
+    pub diagnoses: List<u64>,
+    pub decisions: List<String>,
+    pub first_kind: String,
+    pub first_index: ?usize,
+}
+
+pub fn (job: PackageJob).read_subject() u64 {
+    if job.test_ {
+        return u64(job.slot) | (u64(1) << 32)
+    }
+    return u64(job.slot)
+}
+
+pub fn (input: mut BodyInput)->install_audit(
+    keys: own FingerprintKeys,
+    sampling: ReadSampling,
+    no_roots: bool,
+    dump: bool,
+) {
+    input.audit = DeclarationAudit{
+        keys: own keys,
+        sampling: sampling,
+        no_roots: no_roots,
+        diagnostic_dump: dump,
+        ..
+    }
+}
+
+pub fn (input: mut BodyInput)->take_read_outcome() ?ReadOutcome {
+    if input.audit == null {
+        return null
+    }
+    var finished: ?ReadOutcome = mem::replace(mut input.audit.finished, null)
+    if finished != null && finished.diagnosed && input.audit.diagnostic_dump {
+        finished.diagnostic = input.audit.keys->diagnostic_key(finished.probe, input.units)
+    }
+    return finished
+}
+
+// zig: result_hashes.zig:Subject.get
+fn (keys: mut FingerprintKeys)->subject_probe(test_: bool, slot: u32) mut BodyProbe in keys {
+    if test_ {
+        return keys.tests[usize(slot)]
+    }
+    return keys->body(slot)
+}
+
+// All pending roots and common rows have been resolved while the package
+// still has its declaration scopes. The body job lends only its own root set.
+// zig: result_hashes.zig:watchReads
+fn (a: mut DeclarationAudit)->watch_reads(test_: bool, slot: u32, phase: String) {
+    a.previous->push(mem::replace(mut a.current, null))
+    var id = u64(slot)
+    if test_ {
+        id |= u64(1) << 32
+    }
+    let probe: BodyProbe = a.keys->subject_probe(test_, slot)
+    if (a.keys.lazy && !probe.publishable) || !a.sampling.sampled(id) {
+        var skipped: ReadOutcome = ReadOutcome{
+            phase: phase.clone(),
+            test_: test_,
+            count: 0,
+            missed: 0,
+            diagnosed: false,
+            probe: probe.key,
+            diagnoses: List<u64>.new(),
+            decisions: List<String>.new(),
+            first_kind: "",
+            first_index: null,
+            ..
+        }
+        if a.sampling.sampled(id) {
+            skipped->note_containment("unneeded")
+        } else {
+            skipped->note_containment("not-sampled")
+        }
+        a.finished = own skipped
+        return
+    }
+    var body = ReadSet{ roots: List<u32>.new(), .. }
+    if !a.no_roots {
+        body.roots = probe.roots.clone()
+    }
+    body->read_set(a.keys.common)
+    let eager: ?Set<u32>
+    if a.diagnostic_dump {
+        eager = eager_set(a.keys.common, body.roots, a.keys.graph)
+    } else {
+        eager = null
+    }
+    body.roots->clear()
+    a.current = ReadScope{
+        phase: phase.clone(),
+        body: own body,
+        n_types: usize(a.keys.graph.types.end),
+        n_sigs: usize(a.keys.graph.signatures.end - a.keys.graph.types.end),
+        test_: test_,
+        slot: slot,
+        eager: own eager,
+        ..
+    }
+}
+
+// zig: checked.zig:Reads.record
+fn (c: mut Engine)->engine_reads_record(current: u32, kind: EngineReadKind, idx: usize) !BodyError {
+    if c.input.audit == null || c.input.audit.current == null {
+        return c->unported("zig:checked.zig:Reads.record")
+    }
+    c.input.audit.current.count += 1
+    if idx != usize.MAX && c.input.audit.current.covers(kind, idx) {
+        if (
+            c.input.audit.current.eager != null
+            && !c.input.audit.current.covered_by(c.input.audit.current.eager, kind, idx)
+        ) {
+            panic("direct read absent from eager closure")
+        }
+        return
+    }
+    if c.input.audit.current.eager != null || !c.input.audit.current.proved(kind, idx) {
+        c.read_scope = null
+        var scope: ?ReadScope = mem::replace(mut c.input.audit.current, null)
+        if scope == null {
+            panic("missing declaration read scope")
+        }
+        let result: !BodyError = scope->fallback(mut c, kind, idx)
+        if c.input.audit == null {
+            panic("lost declaration audit")
+        }
+        c.input.audit.current = own scope
+        c.read_scope = current
+        if result.error != null {
+            return result.error
+        }
+    }
+}
+
+// zig: checked.zig:Reads.proved
+fn (r: ReadScope).proved(kind: EngineReadKind, idx: usize) bool {
+    match kind {
+        EngineReadKind.Info => return r.proofs[0].contains(idx)
+        EngineReadKind.Decl => return r.proofs[1].contains(idx)
+        EngineReadKind.Function => return r.proofs[2].contains(idx)
+        EngineReadKind.Sig, EngineReadKind.Constant => return false
+    }
+}
+
+// zig: checked.zig:Reads.covers
+fn (r: ReadScope).covers(kind: EngineReadKind, idx: usize) bool {
+    if r.body.closure == null {
+        return false
+    }
+    return r.covered_by(r.body.closure, kind, idx)
+}
+
+// zig: checked.zig:Reads.coveredBy
+fn (r: ReadScope).covered_by(set: Set<u32>, kind: EngineReadKind, idx: usize) bool {
+    match kind {
+        EngineReadKind.Info, EngineReadKind.Decl => return idx < r.n_types && set.contains(u32(idx))
+        EngineReadKind.Sig => return set.contains(u32(r.n_types + idx))
+        EngineReadKind.Function => return idx < r.n_sigs && set.contains(u32(r.n_types + idx))
+        EngineReadKind.Constant => return set.contains(u32(r.n_types + r.n_sigs + idx))
+    }
+}
+
+// zig: result_hashes.zig:Scope.fallback
+fn (r: mut ReadScope)->fallback(c: mut Engine, kind: EngineReadKind, idx: usize) !BodyError {
+    let accepted: bool = (
+        idx != usize.MAX
+        && ((r.eager != null && r.proved(kind, idx)) || try r->accepts(mut c, kind, idx))
+    )
+    if accepted {
+        return
+    }
+    if r.missed + r.diagnostic_only == 0 {
+        r.first_kind = kind
+        if idx != usize.MAX {
+            r.first_index = idx
+        }
+    }
+    match kind {
+        EngineReadKind.Info, EngineReadKind.Sig, EngineReadKind.Constant => r.diagnostic_only += 1
+        EngineReadKind.Function, EngineReadKind.Decl => r.missed += 1
+    }
+}
+
+// zig: result_hashes.zig:Scope.accepts
+fn (r: mut ReadScope)->accepts(c: mut Engine, kind: EngineReadKind, idx: usize) bool!BodyError {
+    if try r->constructed(mut c, kind, idx) {
+        return true
+    }
+    if c.input.audit == null || c.input.audit.no_roots || r.body.expanded {
+        return false
+    }
+    let probe: BodyProbe = c.input.audit.keys->subject_probe(r.test_, r.slot)
+    r.body.roots = probe.roots.clone()
+    r.body->expand(c.input.audit.keys.common, c.input.audit.keys.graph)
+    return r.covers(kind, idx) || try r->constructed(mut c, kind, idx)
+}
+
+// zig: result_hashes.zig:Scope.constructed
+fn (r: mut ReadScope)->constructed(c: mut Engine, kind: EngineReadKind, idx: usize) bool!BodyError {
+    if r.reference && r.scope_proved(kind, idx) {
+        return true
+    }
+    match kind {
+        EngineReadKind.Sig, EngineReadKind.Constant => return false
+        EngineReadKind.Function => {
+            if idx < r.n_sigs {
+                return false
+            }
+            if !r.test_ && idx == usize(r.slot) {
+                return true
+            }
+            if c.input.audit == null {
+                panic("lost declaration audit")
+            }
+            let b: BodyProbe = c.input.audit.keys->body(u32(idx))
+            if (
+                b.instance_of == null
+                || r.body.closure == null
+                || !r.body.closure.contains(u32(r.n_types) + b.instance_of)
+                || !r.contains_roots(b.roots[b.arguments_start..])
+            ) {
+                return false
+            }
+            r->remember(kind, idx)
+            return true
+        }
+        EngineReadKind.Decl => {
+            var audit: ?DeclarationAudit = mem::replace(mut c.input.audit, null)
+            if audit == null {
+                panic("lost declaration audit")
+            }
+            let roots: List<u32>!BodyError = audit.keys->type_roots(mut c, u32(idx))
+            c.input.audit = own audit
+            if roots.error != null || !r.contains_roots(roots) {
+                return false
+            }
+            r->remember(kind, idx)
+            return true
+        }
+        EngineReadKind.Info => return try r->info(mut c, idx)
+    }
+}
+
+// zig: result_hashes.zig:Scope.contains
+fn (r: ReadScope).contains_roots(roots: []u32) bool {
+    for v in roots {
+        if r.body.closure == null || !r.body.closure.contains(v) {
+            return false
+        }
+    }
+    return true
+}
+
+// Each scope owns its proof sets, including a separate set for the reference walk.
+// zig: result_hashes.zig:Scope.proved
+fn (r: ReadScope).scope_proved(kind: EngineReadKind, idx: usize) bool {
+    return r.proved(kind, idx)
+}
+
+// zig: result_hashes.zig:Scope.remember
+fn (r: mut ReadScope)->remember(kind: EngineReadKind, idx: usize) {
+    match kind {
+        EngineReadKind.Info => r.proofs[0]->add(idx)
+        EngineReadKind.Decl => r.proofs[1]->add(idx)
+        EngineReadKind.Function => r.proofs[2]->add(idx)
+        EngineReadKind.Sig, EngineReadKind.Constant => {}
+    }
+}
+
+// zig: result_hashes.zig:Scope.info
+fn (r: mut ReadScope)->info(c: mut Engine, idx: usize) bool!BodyError {
+    if idx < r.n_types && r.body.closure != null && r.body.closure.contains(u32(idx)) {
+        return true
+    }
+    if r.scope_proved(EngineReadKind.Info, idx) {
+        return true
+    }
+    // The graph table excludes the body job. Private indices may be reused.
+    if idx >= usize(c.input.types.published_len()) {
+        return true
+    }
+    let t: TypeRow = (try c->engine_info_at(u32(idx))).clone()
+    if !try r->valid_construction(mut c, t, u32(idx)) {
+        return false
+    }
+    r->remember(EngineReadKind.Info, idx)
+    return true
+}
+
+// zig: result_hashes.zig:Scope.validConstruction
+fn (r: mut ReadScope)->valid_construction(c: mut Engine, t: TypeRow, idx: u32) bool!BodyError {
+    if t.c_record != null {
+        let layout: ?ForeignLayout = c.input.types.records.get(idx)
+        if layout != null && layout.callback != null {
+            let func: checked::Type = layout.callback.func
+            return try r->argument(mut c, func)
+        }
+    }
+    let d: u32 = t.decl(idx)
+    if d == idx {
+        return (
+            usize(idx) >= r.n_types
+            && (
+                t.pointer
+                || t.array != null
+                || t.func != null
+                || (t.param && t.line == 0)
+                || t.identity_header != null
+            )
+        )
+    }
+    if !try r->info(mut c, usize(d)) {
+        return false
+    }
+    for arg in t.args {
+        if !try r->argument(mut c, arg) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: result_hashes.zig:Scope.argument
+fn (r: mut ReadScope)->argument(c: mut Engine, t: checked::Type) bool!BodyError {
+    if t.is_optional() {
+        return try r->argument(mut c, t.item())
+    }
+    if t.is_union() {
+        return try r->argument(mut c, t.union_value()) && try r->argument(mut c, t.union_error())
+    }
+    let i: ?u32 = t.named_index()
+    return i == null || try r->info(mut c, usize(i))
+}
+
 // zig: result_hashes.zig:noteDiagnostic
 fn (c: mut Engine)->engine_note_diagnostic() !BodyError {
     if c.read_scope == null {
         return
     }
-    return c->unported("zig:result_hashes.zig:Scope.diagnosed")
+    if c.input.audit == null || c.input.audit.current == null {
+        return c->unported("zig:result_hashes.zig:Scope.diagnosed")
+    }
+    c.input.audit->diagnosed()
+}
+
+// zig: result_hashes.zig:Scope.reject
+fn (a: mut DeclarationAudit)->reject() {
+    if a.current == null {
+        return
+    }
+    a.keys->subject_probe(a.current.test_, a.current.slot).publishable = false
+}
+
+// Keep events in order until the receipt lane receives this body's result.
+// zig: result_hashes.zig:noteContainment
+fn (r: mut ReadScope)->note_containment(outcome: String) {
+    r.decisions->push(outcome.clone())
+}
+
+// zig: result_hashes.zig:noteContainment
+fn (r: mut ReadOutcome)->note_containment(outcome: String) {
+    r.decisions->push(outcome.clone())
+}
+
+// zig: result_hashes.zig:Scope.diagnosed
+fn (a: mut DeclarationAudit)->diagnosed() {
+    a->reject()
+    if a.current == null {
+        return
+    }
+    if !a.current.diagnosed_body {
+        a.current->note_containment("diagnosed")
+    }
+    a.current.diagnosed_body = true
+    if a.diagnostic_dump {
+        a.current.diagnostic_probe = a.keys->subject_probe(a.current.test_, a.current.slot).key
+        a.current.diagnoses->push(a.current.diagnostic_only)
+    }
+}
+
+// zig: result_hashes.zig:Scope.end
+fn (a: mut DeclarationAudit)->end_scope(changed: bool) {
+    let previous: ?ReadScope = a.previous->pop() ?? null
+    if a.current == null {
+        a.current = own previous
+        return
+    }
+    if changed {
+        a->reject()
+    }
+    if a.current == null {
+        return
+    }
+    if !a.current.diagnosed_body {
+        a.current.missed += a.current.diagnostic_only
+    }
+    if a.current.missed != 0 {
+        a.current->note_containment("outside")
+        a->reject()
+    } else {
+        a.current->note_containment("inside")
+    }
+    let r: ?ReadScope = mem::replace(mut a.current, null)
+    if r == null {
+        return
+    }
+    let probe: BodyProbe = a.keys->subject_probe(r.test_, r.slot)
+    let name: String
+    match r.first_kind {
+        EngineReadKind.Info => name = "info"
+        EngineReadKind.Sig => name = "sig"
+        EngineReadKind.Constant => name = "constant"
+        EngineReadKind.Function => name = "function"
+        EngineReadKind.Decl => name = "decl"
+    }
+    a.current = own previous
+    a.finished = ReadOutcome{
+        phase: own r.phase,
+        test_: r.test_,
+        count: r.count,
+        missed: r.missed,
+        diagnosed: r.diagnosed_body,
+        label: probe.label.clone(),
+        probe: r.diagnostic_probe ?? probe.key,
+        diagnoses: own r.diagnoses,
+        decisions: own r.decisions,
+        first_kind: own name,
+        first_index: r.first_index,
+        ..
+    }
+}
+
+// zig: result_hashes.zig:watch
+fn (c: mut Engine)->watch_phase(test_: bool, slot: u32, phase: String) {
+    if c.input.audit == null {
+        return
+    }
+    c.input.audit->watch_reads(test_, slot, phase)
+    c.read_scope = null
+    if c.input.audit.current != null {
+        c.read_scope = slot
+    }
+}
+
+fn (c: mut Engine)->end_phase(diagnosed: bool) {
+    if c.input.audit == null {
+        return
+    }
+    if diagnosed {
+        c.input.audit->diagnosed()
+    }
+    c.input.audit->end_scope(false)
+    c.read_scope = null
+    let outcome: ?ReadOutcome = c.input->take_read_outcome()
+    if c.input.audit == null {
+        panic("lost declaration audit")
+    }
+    if outcome != null {
+        c.input.audit.later->push(own outcome)
+    }
+    if c.input.audit.current != null {
+        c.read_scope = c.input.audit.current.slot
+    }
+}
+
+fn (c: mut Engine)->audit_instance(generic: u32, args: []checked::Type) !BodyError {
+    var audit: ?DeclarationAudit = mem::replace(mut c.input.audit, null)
+    if audit == null {
+        return
+    }
+    let previous: ?u32 = c.read_scope
+    c.read_scope = null
+    let result: !BodyError = audit.keys->instance_probe(mut c, generic, args)
+    c.read_scope = previous
+    c.input.audit = own audit
+    if result.error != null {
+        return result.error
+    }
 }

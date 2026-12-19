@@ -5,6 +5,7 @@
 //! admitting a table must not visit its methods inline.
 
 import std
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -580,6 +581,10 @@ fn resolve_direct_site(out: mut checked::Bodies, site: DirectSite, slot: u32) {
                     stmt.call.func = slot
                     stmt.call.type_args = no_types
                 }
+                checked::Stmt.Assign => {
+                    stmt.assign.func = slot
+                    stmt.assign.type_args = no_types
+                }
                 checked::Stmt.Iterate => {
                     stmt.iterate.call.func = slot
                     stmt.iterate.call.type_args = no_types
@@ -742,10 +747,6 @@ fn (w: mut WitnessReplay)->save_arguments(args: []checked::Type) checked::Range 
     return checked::Range{ start: start, len: u32(args.len()) }
 }
 
-pub fn (w: WitnessReplay).arguments(run: checked::Range) []checked::Type in w {
-    return w.type_words[usize(run.start)..<usize(run.start + run.len)]
-}
-
 // Replay has slots, not source locations. Project both kinds of growth
 // report after diagnostic specialization has promoted any reached errors.
 fn (w: mut WitnessReplay)->note_endless(types: TypeStore, signatures: []SignatureRow) {
@@ -885,12 +886,16 @@ fn (w: mut WitnessReplay)->visit_instances(
                             continue
                         }
                     }
-                    let target: ResolvedWitnessCall = w->resolve_instance_call(
+                    let target: ResolvedWitnessCall!BodyError = w->resolve_instance_call(
                         mut types,
                         sigs,
                         f,
                         d.call,
                     )
+                    if target.error != null {
+                        w.defaults.failure = target.error
+                        return
+                    }
                     if f.reached {
                         let slot: ?u32 = target.slot
                         // Reach follows the concrete call even when it has no source location.
@@ -1072,12 +1077,13 @@ fn (w: mut WitnessReplay)->resolve_instance_call(
     sigs: []PublishedSignature,
     f: WitnessInstance,
     call: WitnessCall,
-) ResolvedWitnessCall {
+) ResolvedWitnessCall!BodyError {
     let local: ?usize = w.local_slot(call.slot)
     let params: []checked::Type = sigs[f.signature].type_params
     if local != null && sigs[local].kind == SignatureKind.Constraint {
         return w->resolve_constraint(mut types, sigs, f, call, sigs[local])
     }
+    let reader_hook: bool
     let library: ?Prefix = types.installed()
     if call.slot < w.prefix && library != null {
         let want: PublishedSignature!RowError = library.table_signature(call.slot)
@@ -1092,16 +1098,36 @@ fn (w: mut WitnessReplay)->resolve_instance_call(
         if want.kind == SignatureKind.Constraint {
             return w->resolve_constraint(mut types, sigs, f, call, want)
         }
+        reader_hook = want.short == "check_reader_time"
+    } else {
+        reader_hook = false
     }
     var args: checked::Range = call.type_args
+    let callee: u32
     if args.len != 0 {
         var concrete = List<checked::Type>.new()
         for arg in w.arguments(args) {
             concrete->push(types->subst(arg, params, w.arguments(f.type_args)))
         }
+        // zig: generics.zig:Mono.callVia
+        // Resolve the private hook after substitution, before interning the instance.
+        if reader_hook && concrete.len() == 1 {
+            let c: mut Engine = mut w.defaults.checker[0]
+            mem::swap(mut c.input.types, mut types)
+            let target: u32!BodyError = c->reader_check_target(call.slot, mut concrete)
+            mem::swap(mut c.input.types, mut types)
+            if target.error != null {
+                return target.error
+            }
+            callee = target
+        } else {
+            callee = call.slot
+        }
         args = w->save_arguments(concrete)
+    } else {
+        callee = call.slot
     }
-    let slot: ?u32 = w->admit_call(sigs, call.slot, args, f.reached)
+    let slot: ?u32 = w->admit_call(sigs, callee, args, f.reached)
     return ResolvedWitnessCall{
         slot: slot,
         loc: call.loc,
@@ -1477,6 +1503,10 @@ fn (w: mut WitnessReplay)->body_edges(bodies: checked::Bodies, id: checked::Body
         w->held_edge(l.type)
     }
     for t in bodies.type_run(body.formats) {
+        // zig: c_reach.zig:Template.bodyFormats
+        if w.c_edges != null {
+            w.c_edges.formatted->push(t)
+        }
         w.demands->push(WitnessDemand.Format{ type: t })
     }
     w->lexical_edges(bodies, body, true)
@@ -1493,6 +1523,10 @@ fn (w: mut WitnessReplay)->lexical_edges(
     for i > 0 {
         i -= 1
         let anon: checked::Anon = anons[i]
+        let ret: ?checked::Type = anon.ret
+        if w.c_edges != null && w.c_edges.template && ret != null {
+            w.c_edges.held->add(ret.word())
+        }
         let captures: []checked::AnonCapture = bodies.anon_capture_run(anon.captures)
         var j: usize = captures.len()
         for j > 0 {
@@ -1555,17 +1589,24 @@ fn (w: mut WitnessReplay)->save_target(
 }
 
 fn (w: mut WitnessReplay)->call_edges(b: checked::Bodies, call: checked::Call, site: ?DirectSite) {
-    if w.c_edges != null {
-        let result: ?checked::Type = call.facts_result
-        if result != null {
-            w.c_edges.held->add(result.word())
+    if w.c_edges != null && w.c_edges.template {
+        // zig: c_reach.zig:Template.call
+        // Record the declared target, then visit the operands below. No
+        // specialization demand or concrete result is part of this walk.
+        w.c_edges->call(call)
+    } else {
+        if w.c_edges != null {
+            let result: ?checked::Type = call.facts_result
+            if result != null {
+                w.c_edges.held->add(result.word())
+            }
+            if call.through != null {
+                w.c_edges.unknown = true
+            }
         }
-        if call.through != null {
-            w.c_edges.unknown = true
+        if call.through == null {
+            w->target_edge(b, call.func, call.type_args, call.loc, call.args.count, site)
         }
-    }
-    if call.through == null {
-        w->target_edge(b, call.func, call.type_args, call.loc, call.args.count, site)
     }
     if w.source_unit != null {
         w.frames->push(WitnessFrame.RestoreArgs{ loc: w.args_of })
@@ -1612,8 +1653,9 @@ fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, id: checked::StmtId, l
         checked::Stmt.Assign => {
             let a: checked::Assign = s.assign
             let func: ?u32 = a.func
+            // zig: c_reach.zig:Template.assignmentTarget
             if func != null {
-                w->target_edge(b, func, a.type_args, null, 0, null)
+                w->target_edge(b, func, a.type_args, null, 0, site)
             }
             let rhs_first: bool = a.op == null || a.bind != null
             if !rhs_first {
@@ -1736,6 +1778,7 @@ fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId, l
             w->expr_edge(k.operand)
         }
         checked::ExprKind.Call => w->call_edges(b, k.call, site)
+        // zig: c_reach.zig:Template.funcValue
         checked::ExprKind.Func => w->target_edge(b, k.func, k.type_args, null, 0, site)
         checked::ExprKind.Prototype => {
             let slot: ?u32 = w.c_targets.get(String.over(b.text(k.name)))

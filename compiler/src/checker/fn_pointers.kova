@@ -130,69 +130,17 @@ fn (h: ForeignHeader).scalar_signature(ft: c_table::Signature) bool {
     return true
 }
 
-// Top-level C type identity: integer rank and `char` are significant;
-// a typedef such as `size_t` does not change its underlying identity.
-fn (h: ForeignHeader).scalar_key(id: c_table::TypeId) String {
-    let t: c_table::Ctype = h.table.type_at(id)
-    match t {
-        c_table::Ctype.Void => return "void"
-        c_table::Ctype.Bool => return "bool"
-        c_table::Ctype.Float => return "float:${t.bits}"
-        c_table::Ctype.Int => {
-            for k, rank in checked::FOREIGN_RANKS {
-                if rank == rank_of(t.value.rank) {
-                    return "int:${t.value.bits}:${t.value.signed}:${t.value.char}:${k}"
-                }
-            }
-            panic("an unknown C integer rank")
-        }
-        _ => panic("a non-scalar C type in a scalar signature")
-    }
-}
-
-fn (h: ForeignHeader).signature_key(ft: c_table::Signature) String {
-    var key: String = "(${ft.variadic}:${ft.convention}:${h.scalar_key(ft.result)}"
-    for p in h.table.parameters(ft.params) {
-        key->append(",${h.scalar_key(p)}")
-    }
-    key->append(")")
-    return key
-}
-
-fn (h: ForeignHeader).pointer_spelling(ft: c_table::Signature) String {
-    for row in h.table.typedefs() {
-        let name: []u8 = h.table.bytes(row.name)
-        if name.len() > 0 && name[0] != '_' {
-            let candidate: ?u32 = h.typedef_signature(row.value)
-            if (
-                candidate != null
-                && h.table.bytes(h.table.signature(candidate).spelling)
-                    == h.table.bytes(ft.spelling)
-            ) {
-                return "c::${String.over(name)}"
-            }
-        }
-    }
-    return h.text(ft.spelling)
-}
-
-fn (h: ForeignHeader).typedef_signature(td: c_table::Typedef) ?u32 {
-    let ct: c_table::Ctype = h.table.type_at(td.type_)
-    match ct {
-        c_table::Ctype.Pointer => {
-            let item: c_table::Ctype = h.table.type_at(ct.to)
-            match item {
-                c_table::Ctype.Function => return item.signature
-                _ => {}
-            }
-        }
-        _ => {}
-    }
-    return null
+// The argument reader revisits the exact table slot after callable has
+// checked it. This is an index into the result, not C type identity.
+fn (h: ForeignHeader).callback_slot(signature: u32) Made {
+    return Made.ForeignRecord{ header: h.path.clone(), spelling: "fn:${signature}" }
 }
 
 // A pointer typedef in a local annotation carries nullability itself.
-fn (input: mut BodyInput)->local_c_function(spelling: String) ?checked::Type!BodyError {
+fn (input: mut BodyInput)->local_c_function(
+    spelling: String,
+    standard: bool,
+) ?checked::Type!BodyError {
     let h: ?ForeignHeader = input.c
     if h == null || !spelling.starts_with("c::") {
         return null
@@ -202,12 +150,12 @@ fn (input: mut BodyInput)->local_c_function(spelling: String) ?checked::Type!Bod
     if td == null {
         return null
     }
-    let signature: ?u32 = h.typedef_signature(h.table.typedefs()[usize(td)].value)
-    if signature == null || !h.scalar_signature(h.table.signature(signature)) {
+    let signature: ?u32 = h.engine_typedef_signature(h.table.typedefs()[usize(td)].value)
+    if signature == null {
         return null
     }
     input.types->use_c_name(h.number, name, true)
-    return try input.types->c_function_pointer(h, input.source_ref, signature)
+    return try input.types->c_function_pointer(h, input.source_ref, standard, signature)
 }
 
 // A function's pointee is an opaque C type, never a Kova function value.
@@ -215,42 +163,35 @@ fn (input: mut BodyInput)->local_c_function(spelling: String) ?checked::Type!Bod
 fn (s: mut TypeStore)->c_function_pointer(
     h: ForeignHeader,
     source: SourceRef,
+    standard: bool,
     signature: u32,
 ) checked::Type!BodyError {
-    let ft: c_table::Signature = h.table.signature(signature)
-    let key = Made.ForeignRecord{ header: h.path.clone(), spelling: h.signature_key(ft) }
+    let key: Made = h.callback_slot(signature)
     let found: ?u32 = s->found(key)
     if s.prefix_status().error != null {
         return BodyError.PrefixDamage
     }
-    let i: u32 = found ?? s.len()
-    if found == null {
-        let shown: String = h.pointer_spelling(ft)
-        s->append(
-            TypeRow{
-                name: shown.clone(),
-                src: source,
-                public: true,
-                c_record: ObjectRef{ id: i },
-                identity_header: h.logical_header(),
-                ..
-            },
-        )
-        s->intern(own key, i)
-        s->finish_record(
-            i,
-            ForeignLayout{
-                header: h.number,
-                spelling: h.text(ft.spelling),
-                record: null,
-                signature: signature,
-                unbuilt: "`${shown}` is a pointer to a C function, which no value of the program is, and reading through one is",
-                ..
-            },
-            List<Field>.new(),
-        )
+    if found != null {
+        return try s->c_pointer(checked::Type.of_named(found))
     }
-    return try s->c_pointer(checked::Type.of_named(i))
+    var src = diag::Source.empty()
+    src.in_std = standard
+    let parsed = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+    var diags = diag::DiagnosticList{ .. }
+    var c: Engine = s->take_type_reader(own src, own parsed, 0, mut diags)
+    c.input.source_ref = source
+    c.input.c = h.clone()
+    let t: checked::Type!BodyError = c->engine_fn_type(EngineHeaderFnType.of(h, signature), source)
+    s.* = own c.input.types
+    if t.error != null {
+        return t.error
+    }
+    let slot: ?u32 = t.named_index()
+    if slot == null {
+        panic("a C function pointee must be named")
+    }
+    s->intern(own key, slot)
+    return try s->c_pointer(t)
 }
 
 fn (w: mut BodyWorkspace)->c_function_address(
@@ -276,7 +217,12 @@ fn (w: mut BodyWorkspace)->c_function_address(
         w.refused = "a C function address other than a fixed scalar prototype"
         return BodyError.OutsideSlice
     }
-    var t: checked::Type = try input.types->c_function_pointer(h, input.source_ref, f.signature)
+    var t: checked::Type = try input.types->c_function_pointer(
+        h,
+        input.source_ref,
+        src.in_std,
+        f.signature,
+    )
     if want != null && input.types.c_function(want) != null {
         let expected: ?ForeignLayout = input.types.c_function(want)
         if expected != null && expected.callback != null {

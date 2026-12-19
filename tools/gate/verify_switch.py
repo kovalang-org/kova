@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Collect development compiler evidence. Never change source, baselines or the default compiler."""
+import argparse
+from collections import Counter
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+PY = [sys.executable, '-B']
+sys.path.insert(0, str(ROOT / 'tools'))
+from shared_host import SHARED_HOST  # noqa: E402
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def run(root, *args, **kwargs):
+    print('+', shlex.join(map(str, args)), flush=True)
+    subprocess.run(args, cwd=root, check=True, **kwargs)
+
+
+def runtime(root, prefix):
+    bin_dir = prefix / 'bin'
+    assets = bin_dir / 'kova-runtime'
+    with (assets / 'x86_64-linux-musl/runtime-dev.idx').open('rb') as f:
+        f.seek(8)
+        identity = f.read(32)
+    require(len(identity) == 32, 'short runtime index')
+    return dict(KOVA_SELFHOST_RUNTIME_BIN=str(bin_dir), KOVA_SELFHOST_RUNTIME_ID=identity.hex(),
+                KOVA_SELFHOST_STD_PREFIX=str(assets / 'std-prefix.image'), KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
+
+
+def bootstrap(root, out, source, *, compare=False):
+    """Keep all inputs fixed across the system-linked development builds."""
+    require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
+    out.mkdir()
+    prefix = out / 'reference'
+
+    def queue(kind):
+        return [root / 'tools/heavy.sh', kind, '--'] if SHARED_HOST else []
+
+    run(root, *PY, 'tools/shared_build.py', '--into', prefix, *queue('build'), 'zig', 'build', 'install',
+        'cases-runner', '-Doptimize=ReleaseFast', '--summary', 'line')
+    zig = prefix / 'bin/kova'
+    print('reference', digest(zig), flush=True)
+    stash = root / 'vendor/kstash/linux-x86_64'
+    env = dict(os.environ, **runtime(root, prefix), CC='cc', CPATH=f'{prefix}/include:{stash}',
+               LIBRARY_PATH=f'{prefix}/lib:{stash}')
+    linker = Path.home() / '.cache/kova-candidate-bin'
+    if (linker / 'ld').is_file():
+        env['PATH'] = f'{linker}:{env["PATH"]}'
+    shutil.copytree(root / 'compiler', out / 'input', ignore=shutil.ignore_patterns('kova-out'))
+    shutil.copytree(out / 'input', out / 'compiler')
+
+    def build(driver, name, command='kova', **options):
+        dest = out / name / 'bin'
+        dest.mkdir(parents=True)
+        with (out / (name + '.log')).open('w') as log:
+            run(out, *queue('candidate'), driver, 'build', f'--out-dir={dest}', f'compiler/cmd/{command}',
+                env=env | options, stdout=log, stderr=subprocess.STDOUT)
+        run(out, 'diff', '-qr', 'input', 'compiler')
+        binary = dest / command
+        require(binary.is_file() and binary.stat().st_size, f'missing product: {binary}')
+        print(name, digest(binary), flush=True)
+        return binary
+
+    seed = build(zig, 'seed')
+    if compare:
+        fmt = build(seed, 'formatter', 'kova_format')
+        ref = build(zig, 'reference-formatter', 'kova_format', KOVA_INTERNAL_NO_STD_PACK='1')
+        run(out, 'cmp', fmt, ref)
+    first = build(seed, 'self')
+    if compare:
+        ref = build(zig, 'reference-compiler', KOVA_INTERNAL_NO_STD_PACK='1')
+        run(out, 'cmp', first, ref)
+    binary = build(first, 'dev')
+    run(out, 'cmp', first, binary)
+    binary.with_name('kova-runtime').symlink_to(zig.with_name('kova-runtime'))
+    identity = f'compiler: {binary} sha256={digest(binary)} source={source}'
+    print(identity, flush=True)
+    (out / 'compiler.txt').write_text(identity + '\n')
+    return binary, runtime(root, prefix)
+
+
+def actions(rows):
+    result = {}
+    for unit, name in [('action', 'commands.tsv'), ('evidence', 'cases.tsv')]:
+        path = rows / name
+        print(path, digest(path))
+        counts = Counter()
+        with path.open(newline='') as f:
+            for r in csv.DictReader(f, delimiter='\t', strict=True):
+                key = (unit, r['case'], r['command'], r['fixture'], r['occurrence'])
+                verdict = r['verdict']
+                require(key not in result and r['sidecars'] == 'absent' and verdict in
+                        ('equal', 'unported', 'differs', 'reference-only skip'), f'invalid row {key}')
+                result[key] = verdict
+                counts[verdict] += 1
+                if verdict == 'reference-only skip':
+                    require(r['command'] == 'case' and r['detail'], f'unexplained skip {key}')
+                    print('review skip:', r['case'], r['detail'])
+        print(unit, dict(counts))
+        require(counts['equal'], f'no equal rows in {path}')
+    return result
+
+
+def train(rows, before):
+    current = actions(rows)
+    with (rows / 'verdicts.tsv').open(newline='') as f:
+        recorded = {tuple(r[:5]): r[5] for r in csv.reader(f, delimiter='\t') if r[0] in ('action', 'evidence')}
+    require(current == recorded, f'{rows}: comparison and recorded verdict sets disagree')
+    inventory = {str(p.parent.relative_to(ROOT / 'tests/cases')) for p in (ROOT / 'tests/cases').glob('*/*/expected.txt')}
+    require({k[1] for k in current if k[0] == 'action'} == inventory, 'incomplete case inventory')
+    failures = [k for k, v in current.items() if k[0] == 'action' and v in ('differs', 'unported')]
+    require(not failures, f'{len(failures)} ordinary failures: {failures[:5]}')
+    old, new = actions(before), actions(before / 'recursive')
+    gaps = [k for k, v in old.items() if v == 'equal' and new.get(k) != 'equal']
+    require(not gaps and 'differs' not in new.values(), f'engine: lost keys {gaps[:5]} or recursive differs')
+
+
+def whole(sha, binary, env, out):
+    expected = digest(binary)
+    log = out / 'main.log'
+    with log.open('w') as f:
+        run(ROOT, *PY, 'tools/test.py', 'main', '--at', sha, '--candidate', binary, '-v',
+            env=os.environ | env, stdout=f, stderr=subprocess.STDOUT)
+    paths = re.findall(r'^Test receipts: (.+)$', log.read_text(errors='replace'), re.M)
+    require(len(paths) == 1, 'no unique fresh receipt')
+    directory = Path(paths[0])
+    check_report(directory, sha, expected, str(binary))
+    require(digest(binary) == expected, 'compiler changed during main')
+    for name in ('plan.json', 'verdicts.json', 'REPORT.md'):
+        shutil.copyfile(directory / name, out / name)
+
+
+def check_report(directory, sha, expected, compiler):
+    print(directory / 'REPORT.md')
+    plan = json.loads((directory / 'plan.json').read_text())
+    require(plan['candidate'] == sha and plan['options']['compiler'] == compiler and
+            not any(plan['options'].get(k) for k in ('only', 'branch', 'full', 'reuse', 'reference_prefix')) and
+            (directory / 'result').read_text().strip() == 'pass', 'wrong run or verdict')
+    data = json.loads((directory / 'verdicts.json').read_text())
+    required = {'core', 'kova-check', 'cases', 'cases-diagnostics', 'checking-heap', 'check-docs', 'c-table-parity', 'difftest'}
+    for lane, lines in data['compilers'].items():
+        for line in lines:
+            if line.startswith('compiler: candidate '):
+                require(f' sha256={expected} ' in line, f'{lane}: wrong compiler')
+                if compiler == 'development':
+                    require(line.endswith(f' source={sha}'), f'{lane}: wrong compiler source')
+                if data['lanes'][lane][0] == 'pass':
+                    required.discard(lane)
+    require(not required, f'missing candidate passes: {sorted(required)}')
+    require(any(line.startswith('compiler: zig-') for line in data['compilers']['core']), 'missing LLVM oracle')
+
+
+def defaults(sha, fast):
+    common = subprocess.check_output(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                     cwd=ROOT, text=True).strip()
+    lines = fast.read_text().splitlines()
+    require(lines and lines[-1].startswith('note: compiler: ') and any(
+        line.startswith('PASS ') and ' · cases ' in line and ' · saved' not in line for line in lines),
+        'need a fresh fast cases pass with provenance')
+    match = re.search(r' sha256=([0-9a-f]{64}) source=' + sha + '$', lines[-1])
+    require(match, 'wrong fast compiler source')
+    check_report(Path(common) / 'kova-test/main' / sha, sha, match[1], 'development')
+    print('Default fast and main:', sha, match[1])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('sha')
+    p.add_argument('--published', type=Path, help='published comparison store, keyed by 12 hex digits')
+    p.add_argument('--before', type=Path, help='complete pre-dispatch comparison directory with recursive/ sibling results')
+    p.add_argument('--out', type=Path, help='new directory outside the checkout')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--plan', action='store_true')
+    mode.add_argument('--rows-only', action='store_true')
+    mode.add_argument('--defaults', type=Path, metavar='FAST_LOG', help='check default fast and main receipts only')
+    a = p.parse_args()
+    require(re.fullmatch('[0-9a-f]{9,40}', a.sha), 'give a main commit ID')
+    sha = subprocess.check_output(['git', 'rev-parse', '--verify', a.sha + '^{commit}'], cwd=ROOT, text=True).strip()
+    run(ROOT, 'git', 'merge-base', '--is-ancestor', sha, 'refs/heads/main')
+    print(sha, 'published ordinary rows; pre-switch exact keys; formatter, compiler and rebuild cmp; main --candidate')
+    print('Manual review required: dispatch removal, four witnesses, direct spellings, skips, semantic differences, defaults.')
+    if a.plan:
+        print('No execution. Full run requires --published STORE --before ROWS --out NEW_DIR')
+        print('zig build install cases-runner -Doptimize=ReleaseFast; dev seed; formatter vs unpacked Zig;')
+        print('self vs unpacked Zig; dev vs self; tools/test.py main --at', sha, '--candidate NEW_DIR/dev/bin/kova -v')
+        return
+    if a.defaults:
+        defaults(sha, a.defaults)
+        return
+    require(a.published and a.before, 'need --published and --before')
+    require(platform.system() == 'Linux' and platform.machine() == 'x86_64', 'needs x86-64 Linux')
+
+    def clean():
+        require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip() == sha and
+                not subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT), 'need clean checkout at requested SHA')
+        ignored = subprocess.check_output(['git', 'ls-files', '-oi', '--exclude-standard', 'compiler'], cwd=ROOT)
+        require(not any(b'/kova-out/' not in p for p in ignored.splitlines()), 'ignored compiler inputs')
+
+    clean()
+    rows = a.published.resolve() / sha[:12] / 'rows'
+    require(not rows.parent.is_symlink(), 'need published SHA directory, not a link')
+    for path in (ROOT / 'compiler').rglob('*.kova'):
+        for n, line in enumerate(path.read_text().splitlines(), 1):
+            if '// stage0:' in line or 'KOVA_SELFHOST_CHECKER' in line:
+                print('review dispatch/spelling:', path, n, line.strip())
+    train(rows, a.before.resolve())
+    if a.rows_only:
+        print('Rows only; no builds or suite run.')
+        return
+    require(a.out and not a.out.resolve().is_relative_to(ROOT), 'need new --out outside checkout')
+    require(not any(k.startswith(('KOVA_SELFHOST_', 'KOVA_INTERNAL_')) for k in os.environ), 'remove compiler overrides')
+    out = a.out.resolve()
+    binary, env = bootstrap(ROOT, out, sha, compare=True)
+    clean()
+    whole(sha, binary, env, out)
+    clean()
+    print('Automated comparisons complete; manual review still required.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as e:
+        sys.exit(str(e))

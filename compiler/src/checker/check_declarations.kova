@@ -196,16 +196,6 @@ fn declaration_form_gap(
     diags: mut diag::DiagnosticList,
 ) ?CheckGap!RowError {
     match d {
-        ast::Decl.Struct => {
-            let s: ast::Struct = d.value
-            if s.marks.len() != 0 {
-                return CheckGap.of(
-                    u.src,
-                    s.marks[0].start,
-                    "struct declaration marks other than field keys",
-                )
-            }
-        }
         ast::Decl.Enum => {
             for v in d.value.variants {
                 for f in v.fields {
@@ -248,7 +238,6 @@ fn declaration_form_gap(
                 return CheckGap.of(u.src, c.name.start, missing.clone())
             }
         }
-        ast::Decl.Builtin => return CheckGap.of(u.src, d.value.start, "builtin declarations")
         _ => {}
     }
     return null
@@ -355,9 +344,6 @@ fn sibling_constant_reads(
                 }
                 if c.type_name == null {
                     return "zig:exprs.zig:missingType"
-                }
-                if is_test_file(src.name) && !is_test_file(u.src.name) {
-                    return "zig:exprs.zig:seesConst"
                 }
                 if in_value {
                     initializer = true
@@ -554,22 +540,6 @@ fn resolved_declaration_gap(
     }
     if at.len() != 0 {
         let layouts: Layouts = store.layouts()
-        for i in first..<store.len() {
-            let row: TypeRow = store.row(i)
-            let origin: SourceRef = row.src
-            match origin {
-                SourceRef.File => {
-                    if layouts.named(i).size >= MAX_SIZE {
-                        return CheckGap.of(
-                            units[usize(origin.index)].src,
-                            row.name_start,
-                            "type size validation",
-                        )
-                    }
-                }
-                _ => {}
-            }
-        }
         // A cycle the field walk reported reads as empty here, as an array
         // lays out its type argument and not the field the walk cut.
         let cycle: ?u32 = layouts.cycle
@@ -1256,12 +1226,13 @@ fn publish_record_lines(
         let d: ast::Decl = u.file.decls[a.index]
         let i: u32 = first + u32(j)
         let paths: []ast::Path = implements_of(d)
-        if paths.len() == 0 {
+        if paths.len() == 0 && !u.src.in_std {
             continue
         }
         var row: TypeRow = types.row(i).clone()
         let gap: ?CheckGap = try check_implements(
             units,
+            false,
             u32(a.unit),
             paths,
             mut declared,
@@ -1288,6 +1259,18 @@ fn publish_record_lines(
             if failed != null {
                 return failed
             }
+        }
+        match d {
+            ast::Decl.Struct => {
+                if u.src.in_std {
+                    let mark: ?UsedUp = UsedUp.of(u.src, d.value.marks, mut diags)
+                    if mark != null {
+                        row.used_up = ObjectRef{ id: u32(types.used_up_marks.len()) }
+                        types.used_up_marks->push(own mark)
+                    }
+                }
+            }
+            _ => {}
         }
         types->edit(i, own row)
     }
@@ -1403,7 +1386,7 @@ fn check_declaration_types(
     let first_type: u32 = types.len()
     let before_types: usize = diags.items.len()
     try declared->collect_declarations(units, mut types, mut diags, mut inventory)
-    if declared.collection_gap != null {
+    if declared.std_names == StdNames.Missing || declared.collection_gap != null {
         return declared.collection_gap.clone()
     }
     let at: List<DeclAt> = declared_at(units)
@@ -1452,9 +1435,6 @@ fn check_declaration_types(
 // tables.Consts: frozen slots first, then declarations in source order, not
 // evaluation order. Never include copies seeded for sibling reads.
 struct PackageConsts {
-    // Early length checking has only its declaring file's AST in the
-    // expression checker. These known names are not unknown constants.
-    waiting: Set<ConstantName> = Set<ConstantName>.new(),
     values: Constants = Constants{ .. },
     stack: List<u32> = List<u32>.new(),
     resolving: bool = false,
@@ -1780,7 +1760,9 @@ fn seed_constants(
             return read
         }
         let src: diag::Source = units[read.read_in].src
-        if read.qualified {
+        // Preserve the declaring file for visibility checks. A plain copied
+        // value would inherit the reader's test flag and source location.
+        if read.qualified || is_test_file(units[read.declared_in].src.name) {
             let slot: ?u32 = source.find(read.name.text(src))
             if slot == null {
                 return read

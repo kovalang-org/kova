@@ -1,0 +1,387 @@
+//! Resolved declaration payloads, in TypeInfo field order. A missing payload
+//! stops key construction rather than making different inputs indistinguishable.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+struct DerivedFingerprint {
+    held: ?Held,
+    plain: Plain,
+    thread: ?ThreadBound,
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->optional_text(value: ?String) {
+    w.h->update([fp_bit(value != null)])
+    if value != null {
+        w->text(value)
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (g: mut FingerprintGraph)->walk_plain(
+    w: mut FingerprintWriter,
+    row: TypeRow,
+    p: Plain,
+    units: []Unit,
+    engine: mut Engine,
+) bool!BodyError {
+    let witness: FieldSite
+    let field: Field
+    match p {
+        Plain.Plain => {
+            w.h->update([0])
+            return true
+        }
+        Plain.Unknown => {
+            w.h->update([1])
+            return true
+        }
+        Plain.Str => {
+            w.h->update([2])
+            return true
+        }
+        Plain.Parameter => {
+            w.h->update([3])
+            return true
+        }
+        Plain.Cleanup => {
+            w.h->update([4])
+            return true
+        }
+        Plain.Slice => {
+            w.h->update([5])
+            return true
+        }
+        Plain.Result => {
+            w.h->update([6])
+            try g->type_ref(mut w, p.type, units, mut engine)
+            return true
+        }
+        Plain.Items => {
+            w.h->update([7])
+            try g->type_ref(mut w, p.type, units, mut engine)
+            return true
+        }
+        Plain.Indirect => {
+            w.h->update([8])
+            w->number(u64(p.site.list))
+            w->number(u64(p.site.index))
+            return true
+        }
+        Plain.Field => {
+            w.h->update([11])
+            w->number(u64(p.site.list))
+            w->number(u64(p.site.index))
+            return true
+        }
+        Plain.Cycle => {
+            w.h->update([12])
+            return true
+        }
+        Plain.LocalHandle => {
+            w.h->update([9])
+            witness = p.site
+            field = row.list(usize(witness.list))[usize(witness.index)].clone()
+        }
+        Plain.ForeignOwned => {
+            w.h->update([10])
+            let owner: ForeignOwner = p.owner
+            match owner {
+                ForeignOwner.Arg => {
+                    w.h->update([1])
+                    w->number(u64(owner.index))
+                    return true
+                }
+                ForeignOwner.LocalField => {
+                    w.h->update([0])
+                    witness = owner.site
+                    field = row.list(usize(witness.list))[usize(witness.index)].clone()
+                }
+                ForeignOwner.Field => {
+                    w.h->update([0])
+                    field = try engine.engine_held_field(owner.field)
+                }
+            }
+        }
+        Plain.Handle => {
+            w.h->update([9])
+            field = try engine.engine_held_field(p.field)
+        }
+    }
+    // No slice length or written-type site for a single dereferenced witness:
+    // Walker.src has already been restored after walking TypeInfo.
+    return try g->walk_field(mut w, field, null, row.src, false, units, mut engine)
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (g: mut FingerprintGraph)->walk_derived(
+    w: mut FingerprintWriter,
+    row: TypeRow,
+    d: DerivedFingerprint,
+    units: []Unit,
+    engine: mut Engine,
+) bool!BodyError {
+    w.h->update([fp_bit(d.held != null)])
+    if d.held != null {
+        if !try g->walk_plain(mut w, row, d.held.plain, units, mut engine) {
+            return false
+        }
+        w.h->update([fp_bit(d.held.copies)])
+        w->number(u64(d.held.copies_depth))
+    }
+    if !try g->walk_plain(mut w, row, d.plain, units, mut engine) {
+        return false
+    }
+    let t: ?ThreadBound = d.thread
+    w.h->update([fp_bit(t != null)])
+    if t != null {
+        match t {
+            ThreadBound.Param => {
+                w.h->update([0])
+                try g->type_ref(mut w, t.type, units, mut engine)
+            }
+            ThreadBound.Pointer => {
+                w.h->update([1])
+                try g->type_ref(mut w, t.type, units, mut engine)
+            }
+            ThreadBound.Iface => {
+                w.h->update([2])
+                try g->type_ref(mut w, t.type, units, mut engine)
+            }
+            ThreadBound.Handle => {
+                w.h->update([3])
+                try g->type_ref(mut w, t.holder, units, mut engine)
+                w->text(t.field)
+                try g->type_ref(mut w, t.field_type, units, mut engine)
+                w->optional_text(t.written)
+            }
+        }
+    }
+    return true
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (g: mut FingerprintGraph)->walk_fields(
+    w: mut FingerprintWriter,
+    fields: []Field,
+    places: []EngineCfieldKey,
+    src: SourceRef,
+    units: []Unit,
+    engine: mut Engine,
+) bool!BodyError {
+    w->integer(u64(fields.len()), 0)
+    for j, f in fields {
+        let place: ?EngineCfieldKey
+        if places.len() == 0 {
+            place = null
+        } else {
+            place = places[j].clone()
+        }
+        if !try g->walk_field(mut w, f, place, src, true, units, mut engine) {
+            return false
+        }
+    }
+    return true
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (g: mut FingerprintGraph)->walk_field(
+    w: mut FingerprintWriter,
+    f: Field,
+    place: ?EngineCfieldKey,
+    src: SourceRef,
+    site: bool,
+    units: []Unit,
+    engine: mut Engine,
+) bool!BodyError {
+    w->text(f.name)
+    if site {
+        try g->type_site(mut w, src, f.start, units, mut engine)
+    }
+    try g->type_ref(mut w, f.type, units, mut engine)
+    w.h->update([fp_bit(f.default != null)])
+    if f.default != null {
+        try g->walk_default(mut w, f, src, units, mut engine)
+    }
+    w.h->update([fp_bit(f.public), fp_bit(f.is_indirect), fp_bit(f.c_name != null)])
+    if f.c_name != null {
+        w->text(f.c_name.text)
+    }
+    w->optional_text(f.c_written)
+    w.h->update([fp_bit(place != null)])
+    if place != null {
+        w->walk_place(place)
+    }
+    return true
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (g: mut FingerprintGraph)->walk_target(
+    w: mut FingerprintWriter,
+    t: Target,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    match t {
+        Target.Iface => {
+            w.h->update([0])
+            try g->type_ref_one(mut w, t.index, units, mut engine)
+        }
+        Target.Std => w.h->update([1, t.tag])
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (g: mut FingerprintGraph)->walk_type(
+    t: TypeRow,
+    w: mut FingerprintWriter,
+    i: u32,
+    units: []Unit,
+    engine: mut Engine,
+) bool!BodyError {
+    let src: SourceRef = t.src
+    let written: ?String
+    if t.alias != null {
+        match src {
+            SourceRef.File => {
+                let unit: Unit = units[usize(src.index)]
+                let decl: ast::Decl = unit.file.decls[usize(t.alias.id)]
+                match decl {
+                    ast::Decl.Alias => {
+                        try g->type_site(mut w, src, decl.value.target.start, units, mut engine)
+                        written = decl.value.target.text(unit.src).clone()
+                    }
+                    _ => return BodyError.PrefixDamage
+                }
+            }
+            _ => return false
+        }
+    } else {
+        written = null
+    }
+    w->text(t.name)
+    w->optional_text(t.declared_name)
+    w->source(src, units, engine.input)
+    w.h->update([fp_bit(t.public), fp_bit(t.exported), fp_bit(t.c_record != null)])
+    var places = List<EngineCfieldKey>.new()
+    if t.c_record != null {
+        let layout: ?ForeignLayout = engine.input.types.records.get(i).clone()
+        if layout == null {
+            return false
+        }
+        if layout.callback != null {
+            try g->walk_callback(mut w, layout, layout.callback, units, mut engine)
+        } else {
+            let header: ?ForeignHeader = engine.input.headers[usize(layout.header)]
+            if header == null || !w->walk_foreign(layout, header, t.fields) {
+                return false
+            }
+            for j in 0..<t.fields.len() {
+                let place: ?EngineCfieldKey = try engine->record_field_place(i, j)
+                if place == null {
+                    return BodyError.PrefixDamage
+                }
+                places->push(own place)
+            }
+        }
+    }
+    w.h->update([fp_bit(t.identity_header != null)])
+    if t.identity_header != null {
+        w->text(t.identity_header.package)
+        w->text(t.identity_header.name)
+    }
+    w->optional_text(written)
+    if written != null {
+        try g->type_ref(mut w, engine.input.alias_targets.get(i) ?? checked::ERR, units, mut engine)
+    }
+    w.h->update([fp_bit(t.in_test_file)])
+    if !try g->walk_fields(mut w, t.fields, places, src, units, mut engine) {
+        return false
+    }
+    w.h->update([fp_bit(t.variants != null)])
+    if t.variants != null {
+        w->integer(u64(t.variants.len()), 0)
+        for v in t.variants {
+            w->text(v.name.text)
+            if !try g->walk_fields(mut w, v.fields, [], src, units, mut engine) {
+                return false
+            }
+            w.h->update([fp_bit(v.tuple)])
+        }
+    }
+    w.h->update([fp_bit(t.is_error), fp_bit(t.param), fp_bit(t.generic != null)])
+    if t.generic != null {
+        try g->type_ref_one(mut w, t.generic, units, mut engine)
+    }
+    w->integer(u64(t.args.len()), 0)
+    for arg in t.args {
+        try g->type_ref(mut w, arg, units, mut engine)
+    }
+    w.h->update([fp_bit(t.open), fp_bit(t.settled), fp_bit(t.iface != null)])
+    if t.iface != null {
+        try g->walk_iface(mut w, t, i, units, mut engine)
+    }
+    w->integer(u64(t.constraints.len()), 0)
+    for slot in t.constraints {
+        try g->type_ref_one(mut w, slot, units, mut engine)
+    }
+    w->number(u64(t.inherited_constraints))
+    w.h->update([fp_bit(t.constraint_error)])
+    w->integer(u64(t.implemented.len()), 0)
+    for slot in t.implemented {
+        try g->type_ref_one(mut w, slot, units, mut engine)
+    }
+    w.h->update([t.std_ifaces, t.numeric, fp_bit(t.lanes != null)])
+    if t.lanes != null {
+        w->number(u64(t.lanes))
+    }
+    w.h->update([fp_bit(t.pointer), fp_bit(t.func != null)])
+    if t.func != null {
+        w->integer(u64(t.func.modes.len()), 0)
+        for mode in t.func.modes {
+            w.h->update([mode.tag()])
+        }
+        w.h->update([fp_bit(t.func.ret)])
+    }
+    w.h->update([fp_bit(t.array != null)])
+    if t.array != null {
+        w->number(t.array)
+    }
+    w.h->update([fp_bit(t.drops), fp_bit(t.used_up != null)])
+    if t.used_up != null {
+        let mark: UsedUp = try engine.engine_used_up_mark(t.used_up)
+        w->integer(u64(mark.ends.len()), 0)
+        for name in mark.ends {
+            w->text(name)
+        }
+        w->text(mark.what)
+        w->text(mark.lost)
+        w->text(mark.fix)
+        w->optional_text(mark.fix_without_try)
+        w->optional_text(mark.again)
+        w->optional_text(mark.partial)
+        w->optional_text(mark.partial_note)
+        w->optional_text(mark.renew)
+        w->optional_text(mark.fix_stream)
+    }
+    w.h->update([fp_bit(t.wire != null)])
+    if t.wire != null {
+        let wire: Wire = engine.input.declaration_values.wires[usize(t.wire.id)]
+        w.h->update([fp_bit(wire.serialize), fp_bit(wire.deserialize)])
+        w->decl_text_one(units[usize(wire.decl.unit)], usize(wire.decl.index))
+        w.h->update([fp_bit(wire.erred)])
+    }
+    w.h->update([fp_bit(t.marks_whole), fp_bit(t.own_eq), fp_bit(t.own_hash)])
+    w->integer(u64(t.conditions.len()), 0)
+    for condition in t.conditions {
+        try g->walk_target(mut w, condition.on, units, mut engine)
+        w->number(u64(condition.parameter))
+        try g->walk_target(mut w, condition.bound, units, mut engine)
+    }
+    w->integer(u64(t.condition_errors.len()), 0)
+    for failed in t.condition_errors {
+        try g->walk_target(mut w, failed, units, mut engine)
+    }
+    return true
+}

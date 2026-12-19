@@ -72,7 +72,7 @@ test "an array field demands a forward constant in its declaring file" (io: std:
     var src = diag::Source.init("record.kova", "struct Record { bytes: [COUNT]u8 }\n")
     var sizes = diag::Source.init(
         "sizes.kova",
-        "const COUNT: usize = BASE + 2\nconst BASE: usize = 6\n",
+        "type Width = usize\nconst COUNT: Width = BASE + Width(2)\nconst BASE: Width = 6\n",
     )
     var diags = diag::DiagnosticList{ .. }
     let record: ast::File = try parser::parse(mut src, mut diags, io)
@@ -234,4 +234,77 @@ test "a private constant-shaped struct can be renamed at known type references" 
     testing::expect(diags.items.len() == 1 && diags.items[0].name == "naming")
     testing::expect(diags.items[0].edit.len() == 2 && diags.items[0].edit[1].text == "PointId")
     testing::expect(diags.items[0].verify_edit == diag::VerifyEdit.Compile)
+}
+
+test "oversized generic fields report only the first written instance" (io: std::Io) {
+    var src = diag::Source.init(
+        "huge.kova",
+        "struct Many<T> { items: [100000000000000]T }\nstruct Holder { m: Many<[64]u8> }\nstruct Other { n: Many<[64]u8> }\n",
+    )
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    var units = List<Unit>.new()
+    units->push(Unit{ src: own src, file: own file, .. })
+    var declared: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    var types = TypeStore.new(null)
+    types.std_origin = SourceRef.Std{ index: 0 }
+    var inventory = CheckInventory{ .. }
+    let gap: ?CheckGap = try check_declaration_types(
+        units,
+        mut declared,
+        mut types,
+        mut diags,
+        mut inventory,
+    )
+    testing::expect(gap == null)
+    var c: Engine = trial_engine()
+    c.input.types = own types
+    c.diags = own diags
+    var sizes = Sizes{
+        layouts: c.input.types.layouts(),
+        declared: declared.nominal,
+        units: own units,
+        ..
+    }
+    try c->report_sizes(mut sizes)
+    diags = own c.diags
+    testing::expect(diags.items.len() == 1)
+    testing::expect(diags.items[0].name == "type-too-big" && diags.items[0].line == 2)
+    testing::expect(diags.items[0].message.contains("`Many<[64]u8>`"))
+}
+
+test "array lengths follow qualified constants in the declaring scope" (io: std::Io) {
+    var reader = diag::Source.init(
+        "reader.kova",
+        "import app::sizes\nconst WIDTH: usize = 2\nconst TOTAL: usize = sizes::WIDTH + WIDTH\nstruct Row { data: [TOTAL]u8 }\n",
+    )
+    reader.module = "app"
+    reader.root = true
+    var home = diag::Source.init(
+        "sizes.kova",
+        "pub const WIDTH: usize = BASE + 1\nconst BASE: usize = 4\n",
+    )
+    home.module = "app::sizes"
+    home.root = false
+    var diags = diag::DiagnosticList{ .. }
+    let a: ast::File = try parser::parse(mut reader, mut diags, io)
+    let b: ast::File = try parser::parse(mut home, mut diags, io)
+    let units: [_]Unit = [
+        Unit{ src: own reader, file: own a, .. },
+        Unit{ src: own home, file: own b, .. },
+    ]
+    var declared: Declared = try collect_scopes(units, Request{ .. }, null, mut diags)
+    var types = TypeStore.new(null)
+    types.std_origin = SourceRef.Std{ index: 0 }
+    var inventory = CheckInventory{ .. }
+    let gap: ?CheckGap = try check_declaration_types(
+        units,
+        mut declared,
+        mut types,
+        mut diags,
+        mut inventory,
+    )
+    testing::expect(gap == null && diags.items.len() == 0)
+    let field: Field = types.row(0).fields[0]
+    testing::expect(types.row(field.type.named_index() ?? 0).array == 7)
 }

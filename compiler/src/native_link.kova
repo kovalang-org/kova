@@ -7,6 +7,7 @@ import std::stderr
 import kova_selfhost::image
 import kova_selfhost::host
 import kova_selfhost::link
+import kova_selfhost::target
 
 pub enum NativeLinkFault implements std::Error {
     Incomplete {
@@ -46,15 +47,27 @@ pub fn (p: own NativeProbe).elf(
     rows: mut link::Placement,
     io: std::Io,
 ) List<u8>!NativeLinkFault {
-    return try (own p).link_native(link::X86_64_LINUX_MUSL, bin, backend, compiler, mut rows, io)
+    let symbols: bool = !p.release
+    return try (own p).link_native(
+        link::X86_64_LINUX_MUSL,
+        "",
+        bin,
+        backend,
+        compiler,
+        symbols,
+        mut rows,
+        io,
+    )
 }
 
 // zig: driver/native_build.zig:linkNative
 fn (p: own NativeProbe).link_native(
     machine: link::Machine,
+    name: String,
     bin: String,
     backend: host::IoBackend,
     compiler: [32]u8,
+    symbols: bool,
     rows: mut link::Placement,
     io: std::Io,
 ) List<u8>!NativeLinkFault {
@@ -83,11 +96,12 @@ fn (p: own NativeProbe).link_native(
     if runtime != null {
         return try link_with(
             machine,
+            name,
             own p.emitted,
             own runtime,
             List<List<u8>>.new(),
             mut rows,
-            !p.release,
+            symbols,
         )
     }
     var archives = List<List<u8>>.new()
@@ -98,7 +112,7 @@ fn (p: own NativeProbe).link_native(
     }
     let data: ?List<u8> = machine.derive(own encoded, archives.clone(), face, mut rows)
     if data == null {
-        return try link_with(machine, own p.emitted, own crt, own archives, mut rows, !p.release)
+        return try link_with(machine, name, own p.emitted, own crt, own archives, mut rows, symbols)
     }
     let bound: link::Source!link::LinkError = link::decode(own data)
     if bound.error != null {
@@ -108,11 +122,12 @@ fn (p: own NativeProbe).link_native(
     }
     return try link_with(
         machine,
+        name,
         own p.emitted,
         own bound,
         List<List<u8>>.new(),
         mut rows,
-        !p.release,
+        symbols,
     )
 }
 
@@ -124,6 +139,12 @@ fn load_bundle(
     archives: mut List<List<u8>>,
     io: std::Io,
 ) link::Source!NativeLinkFault {
+    if machine.target.os == target::Os.Macos {
+        for path in inputs {
+            archives->push(try bundle_bytes(bin, path, io))
+        }
+        return link::Source.of(image::Packet<image::Image>.new(image::Image.new()))
+    }
     let first: List<u8> = try bundle_bytes(bin, inputs[0], io)
     let n: usize = first.len()
     var packet: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
@@ -172,8 +193,10 @@ fn bundle_bytes(bin: String, path: String, io: std::Io) List<u8>!NativeLinkFault
 }
 
 // zig: driver/native_build.zig:linkWith
+// zig: driver/native_build.zig:linkWith
 fn link_with(
     machine: link::Machine,
+    name: String,
     fragments: own image::Packet<image::Image>,
     runtime: own link::Source,
     archives: own List<List<u8>>,
@@ -195,7 +218,12 @@ fn link_with(
         return bundle_error("InvalidObject")
     }
     var program: link::Link = own opened
-    let bytes: List<u8>!link::LinkError = program->write_elf(mut rows, symbols)
+    let bytes: List<u8>!link::LinkError
+    if machine.target.os == target::Os.Macos {
+        bytes = program->write_macho(mut rows, name, symbols)
+    } else {
+        bytes = program->write_elf(mut rows, symbols)
+    }
     if bytes.error != null {
         return NativeLinkFault.Link{ cause: own bytes.error }
     }

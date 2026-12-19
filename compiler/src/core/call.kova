@@ -123,16 +123,15 @@ fn (w: mut BodyLowering)->call_result_home(
         && extent.size >= BOUNDED_COPY_BYTES
         && pending_result(m, body, site)
     )
+    let slot = SlotId{ index: u32(w.graph.slots.len()) }
     let address: ValueId = forwarded ?? w->call_home(ty, extent, site, bounded)
     let reusable: bool = forwarded == null && try w->adoptable(m, plan, ty, layout, address, false)
     w.operands->push(address)
-    return Repr.Object{
-        address: address,
-        mode: ty.mode,
-        reusable: reusable
-        || (direct && forwarded == null && !bounded && adopts_owner_home(m, plan, ty, layout)),
-        snapshot: false,
+    var reuse: Reuse = binding_reuse(reusable)
+    if direct && forwarded == null && try w.can_adopt_call_result(m, plan, ty, layout) {
+        reuse = Reuse.CallResult{ slot: slot }
     }
+    return Repr.Object{ address: address, mode: ty.mode, reuse: reuse }
 }
 
 // The next turn of a call: lower operand `next`, or, with every operand on
@@ -208,9 +207,6 @@ fn (w: mut BodyLowering)->call_turn(
         if loc != null {
             let at: checked::Loc = b.loc(loc)
             site = w->site(b, at)
-            if !at.in_std && at.line != 0 {
-                w.latest_call_site = site
-            }
         } else {
             site = null
         }
@@ -342,7 +338,9 @@ fn (w: mut BodyLowering)->push_call_operand(
         return
     }
     if ty.mode == checked::Mode.Callback {
-        try w->push_callback(ty.source, row.adjustment, v)
+        // zig: translate.zig:callArgument
+        // Substitution can turn a borrowed T into a callback formal.
+        try w->push_callback(ty.source, v)
         return
     }
     if interface_pair(m, ty.source) {

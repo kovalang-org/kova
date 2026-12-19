@@ -1,0 +1,65 @@
+import std
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::c_table
+import kova_selfhost::diag
+import kova_selfhost::parser
+import kova_selfhost::store
+
+fn parsed_digests(text: own String, io: std::Io) ast::Digests!parser::Error {
+    var src = diag::Source.init("part.test.kova", own text)
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    testing::expect(diags.items.len() == 0)
+    return file_digests(src.text, file.decls)
+}
+
+test "body interiors change only the local digest, headers bind the exterior too" (io: std::Io) {
+    let a: ast::Digests = try parsed_digests(
+        "pub fn value() u32 { return 1 }\ntest \"one\" {}\n",
+        io,
+    )
+    let b: ast::Digests = try parsed_digests(
+        "pub fn value() u32 { return 123 }\ntest \"one\" {}\n",
+        io,
+    )
+    let c: ast::Digests = try parsed_digests(
+        "pub fn value() u64 { return 1 }\ntest \"one\" {}\n",
+        io,
+    )
+    testing::expect(a.bodies.len() == 2 && a.exterior == b.exterior && a.exterior != c.exterior)
+    testing::expect(a.bodies[0] == store::bytes_digest("fn value() u32 { return 1 }"))
+    testing::expect(a.bodies[0] != b.bodies[0] && a.bodies[1] == b.bodies[1])
+    testing::expect(a.bodies[1] == store::bytes_digest("test \"one\" {}"))
+}
+
+fn fingerprint_text(text: String) [16]u8!c_table::ReadError {
+    let request = c_table::Request{
+        target: c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux },
+        path: "c.h",
+        text: List<u8>.from(text),
+        names: List<String>.from(["struct_item", "fetch"]),
+        ..
+    }
+    let table: c_table::Table = try request.read()
+    testing::expect(
+        table.errors().len() == 0 && table.records().len() == 1 && table.functions().len() == 1,
+    )
+    return header_fingerprint(table)
+}
+
+test "C declaration fingerprints ignore source locations but bind field extents and prototypes" {
+    let a: [16]u8 = try fingerprint_text(
+        "struct item { char bytes[256]; }; int fetch(const struct item *p);",
+    )
+    let b: [16]u8 = try fingerprint_text(
+        "\nstruct item { char bytes[256]; };\nint fetch(const struct item *p);",
+    )
+    let c: [16]u8 = try fingerprint_text(
+        "struct item { char bytes[257]; }; int fetch(const struct item *p);",
+    )
+    let d: [16]u8 = try fingerprint_text(
+        "struct item { char bytes[256]; }; int fetch(struct item *p);",
+    )
+    testing::expect(a == b && a != c && a != d)
+}

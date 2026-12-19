@@ -25,10 +25,10 @@ import kova_selfhost::target
 // Distinct from a diagnostic (1) and a usage error (2).
 const UNPORTED: u8 = 3
 
-pub fn check_command(args: []String, io: std::Io) u8 {
+fn check_command(args: []String, hashes: mut seam::FragmentHashes, io: std::Io) u8 {
     let file: ?String = env::get("KOVA_SELFHOST_INVENTORY", io)
     var inv = checker::CheckInventory{ enabled: file != null, .. }
-    let status: u8 = run_check_command(args, mut inv, io)
+    let status: u8 = run_check_command(args, mut inv, mut hashes, io)
     return finish_inventory(file, mut inv, status, io)
 }
 
@@ -52,11 +52,16 @@ fn append_inventory(
     try out->write(inv.records, io)
 }
 
-fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::Io) u8 {
+fn run_check_command(
+    args: []String,
+    inv: mut checker::CheckInventory,
+    hashes: mut seam::FragmentHashes,
+    io: std::Io,
+) u8 {
     var target = CheckTarget{ .. }
     if args.len() == 2 && args[0] == "--internal-format-probe" {
         target.probe = true
-        return target.run(args[1], mut inv, io)
+        return target.run(args[1], mut inv, mut hashes, io)
     }
     let line: CommandLine = parse_command_line("check", args, io)
     let opts: BuildOptions
@@ -65,22 +70,43 @@ fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::
         CommandLine.Refused => return refuse(line.reason, "command line", mut inv, io)
         CommandLine.Parsed => opts = own line.options
     }
-    let status: ?u8 = opts.check_status(mut inv, io)
-    if status != null {
-        return status
+    let directory: ?String = opts.std_dir
+    if directory != null {
+        let texts: List<String>!host::FileFailure = read_std(directory, io)
+        if texts.error != null {
+            return probe_output(texts.error.message("check"), 1, io)
+        }
+        let input: String = opts.path.clone() ?? "."
+        let source: ?String!std::IoError = fs::realpath(directory, io)
+        let checked: ?String!std::IoError = fs::realpath(input, io)
+        if source.error == null && source != null && checked.error == null && checked == source {
+            if opts.test_run.fixes {
+                stderr::print("error: `--fixes` cannot check std's own sources\n", io)
+                return 2
+            }
+            return opts.check_std(input, mut inv, io)
+        }
+        target.std_texts = own texts
     }
+    opts.configure_audit(mut hashes, io)
+    target.audit = hashes.audit
     target.build_for = opts.build_target()
+    target.fixes = opts.fix_reports()
     target.codes = own opts.codes
     target.internals = own opts.internals
     target.release = opts.release
     target.fresh = opts.fresh
-    target.fixes = opts.test_run.fixes
     let given: ?String = own opts.path
-    return target.run(own given ?? ".", mut inv, io)
+    return target.run(own given ?? ".", mut inv, mut hashes, io)
 }
 
-fn (target: CheckTarget).run(input: String, inv: mut checker::CheckInventory, io: std::Io) u8 {
-    let status: u8!std::IoError = target.resolve_and_check(input, mut inv, io)
+fn (target: CheckTarget).run(
+    input: String,
+    inv: mut checker::CheckInventory,
+    hashes: mut seam::FragmentHashes,
+    io: std::Io,
+) u8 {
+    let status: u8!std::IoError = target.resolve_and_check(input, mut inv, mut hashes, io)
     if status.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
             host::Doing.ReadPackage{ path: input.clone() },
@@ -96,13 +122,15 @@ fn (target: CheckTarget).run(input: String, inv: mut checker::CheckInventory, io
 }
 
 struct CheckTarget {
+    audit: seam::Containment = seam::NO_AUDIT,
     build_for: target::Target = target::LINUX_X86_64,
     codes: List<String> = List<String>.new(),
     internals: List<String> = List<String>.new(),
+    std_texts: ?List<String> = null,
     probe: bool = false,
     fresh: bool = false,
     release: bool = false,
-    fixes: bool = false,
+    fixes: ?FixReports = null,
 }
 
 fn refuse(reason: String, site: String, inv: mut checker::CheckInventory, io: std::Io) u8 {
@@ -121,6 +149,7 @@ fn print_refusal(reason: String, site: String, io: std::Io) u8 {
 fn (t: CheckTarget).resolve_and_check(
     input: String,
     inv: mut checker::CheckInventory,
+    hashes: mut seam::FragmentHashes,
     io: std::Io,
 ) u8!std::IoError {
     let resolved: ?ResolvedTarget = try resolve_target(input, "check", io)
@@ -131,9 +160,11 @@ fn (t: CheckTarget).resolve_and_check(
     if t.codes.len() != 0 {
         try announce_package(resolved.root, io)
         var p = ApplyTarget{
+            audit: t.audit,
             resolved: resolved.clone(),
             build_for: t.build_for,
             internals: t.internals.clone(),
+            std_texts: t.std_texts.clone(),
             pins: package::Pins.new(),
             ..
         }
@@ -160,7 +191,7 @@ fn (t: CheckTarget).resolve_and_check(
         return status
     }
     var pins = package::Pins.new()
-    let result: u8!std::IoError = t.check(input, resolved, mut pins, mut inv, io)
+    let result: u8!std::IoError = t.check(input, resolved, mut pins, mut inv, mut hashes, io)
     (own pins).finish(io)
     if result.error != null {
         return result.error
@@ -274,6 +305,7 @@ fn (t: CheckTarget).discover(
     // compiles the listed sources or links the listed libraries.
     let trial = CheckTrial{
         input: CheckInput{
+            audit: t.audit,
             dir: dir.clone(),
             local: own local,
             roots: own roots,
@@ -284,6 +316,7 @@ fn (t: CheckTarget).discover(
             inputs: SourceInputs.new(),
             summaries: !t.release && !t.fresh,
             internals: t.internals.clone(),
+            std_texts: t.std_texts.clone(),
             build_for: t.build_for,
             ..
         },
@@ -293,9 +326,11 @@ fn (t: CheckTarget).discover(
 }
 
 struct ApplyTarget implements ApplyPackage {
+    audit: seam::Containment,
     resolved: ResolvedTarget,
     build_for: target::Target,
     internals: List<String>,
+    std_texts: ?List<String> = null,
     pins: package::Pins,
     trial: ?CheckTrial = null,
     gap: ?checker::CheckGap = null,
@@ -306,8 +341,10 @@ fn (p: mut ApplyTarget)->new_found(as_release: bool, io: std::Io) CheckTarget {
     (mem::replace(mut p.pins, package::Pins.new())).finish(io)
     p.trial = null
     return CheckTarget{
+        audit: p.audit,
         build_for: p.build_for,
         internals: p.internals.clone(),
+        std_texts: p.std_texts.clone(),
         fresh: true,
         release: as_release,
         ..
@@ -402,6 +439,7 @@ fn (t: CheckTarget).check(
     resolved: ResolvedTarget,
     pins: mut package::Pins,
     inv: mut checker::CheckInventory,
+    hashes: mut seam::FragmentHashes,
     io: std::Io,
 ) u8!std::IoError {
     let dir: String = resolved.dir
@@ -445,17 +483,26 @@ fn (t: CheckTarget).check(
             }
             trial.input.prior_lanes = checked_.lanes
             var snapshot: FixSnapshot = own checked_.snapshot
-            let settled: Settled = trial->settle(
+            let result: TestCheck = trial->compile(
                 mut snapshot,
+                checked_.observed,
+                mut hashes,
                 checked_.rewrites,
-                FixOptions{ report: t.fixes, release: t.release },
-                input,
+                t.fixes,
                 io,
             )
-            let replay: String
-            match settled {
-                Settled.Refused => return refuse(settled.reason, settled.site, mut inv, io)
-                Settled.Ready => replay = own settled.replay
+            let output: String
+            let status: u8
+            match result {
+                TestCheck.Refused => return refuse(result.reason, result.site, mut inv, io)
+                TestCheck.Done => {
+                    output = own result.output
+                    status = result.status
+                }
+                TestCheck.Run => {
+                    output = own result.lead
+                    status = 0
+                }
             }
             // A refusal has just one line, so publish the banner only with a result.
             try announce_package(resolved.root, io)
@@ -466,8 +513,8 @@ fn (t: CheckTarget).check(
                 stderr::print("${written.error.message("check")}\n", io)
                 return 1
             }
-            try stdout::print(checked_output(rewrites, mut snapshot, replay), io)
-            return u8(checker::has_error(snapshot.diags))
+            try stdout::print(output, io)
+            return status
         }
     }
 }
@@ -486,6 +533,7 @@ fn (trial: mut CheckTrial)->recheck(
     inputs: SourceInputs,
     io: std::Io,
 ) ?FixSnapshot!host::FileFailure {
+    trial.input.audit = seam::NO_AUDIT
     trial.input.skip_format = false
     trial.input.report_format = true
     trial.input.inputs.replaced = inputs.replaced.clone()
@@ -510,6 +558,7 @@ fn (trial: mut CheckTrial)->recheck(
 }
 
 struct CheckInput {
+    audit: seam::Containment = seam::NO_AUDIT,
     dir: String,
     local: package::Local,
     roots: ?SelectedRoots = null,
@@ -520,11 +569,13 @@ struct CheckInput {
     skip_format: bool = false,
     inputs: SourceInputs,
     program: bool = false,
+    written_only: bool = false,
     tests: bool = false,
     diagnostic_test: bool = false,
     prior_lanes: ?usize = 0,
     summaries: bool = false,
     internals: List<String> = List<String>.new(),
+    std_texts: ?List<String> = null,
     collect_types: bool = false,
     sanitized: bool = false,
     build_for: target::Target = target::LINUX_X86_64,
@@ -534,6 +585,7 @@ struct CheckInput {
 enum CheckAttempt {
     Checked {
         lanes: ?usize,
+        observed: seam::CheckerHashes,
         snapshot: FixSnapshot,
         unparsed: List<String>,
         rewrites: List<SourceRewrite>,
@@ -635,25 +687,11 @@ fn (input: CheckInput).normal_attempt(
 
 // zig: driver/diagnose.zig:diagnoseWith
 fn (input: CheckInput).attempt(
-    stdlib: own ?checker::Prefix,
+    installed: own ?checker::Prefix,
     prepared: own ?Read,
     inv: mut checker::CheckInventory,
     io: std::Io,
 ) CheckAttempt!checker::RowError {
-    // The installed prefix contains the host C model. A foreign build
-    // needs a prefix produced from source for its own target.
-    if (
-        input.build_for != COMMAND_HOST.target
-        || (input.program && !input.tests && input.internals.len() != 0)
-    ) {
-        return check_refusal(input.dir, "zig:driver/std_units.zig:produce")
-    }
-    if stdlib == null {
-        return check_refusal(
-            input.dir,
-            "source std library; supply a matching installed std prefix and KOVA_SELFHOST_STD_SOURCE",
-        )
-    }
     let read: Read!std::IoError
     if prepared != null {
         read = own prepared
@@ -699,7 +737,7 @@ fn (input: CheckInput).attempt(
     var declared = parser::Habits.new()
     let parsed: List<checker::Unit>!parser::Error = checker::read_units_declared(
         mut sources,
-        checker::Reading{ .. },
+        checker::Reading{ identifiers: input.audit.explicit, .. },
         mut declared,
         mut reports,
         io,
@@ -719,28 +757,11 @@ fn (input: CheckInput).attempt(
     for d in input.selection {
         reports.items->push(d.clone())
     }
+    var observed = seam::CheckerHashes.new()
     var rewrites = List<SourceRewrite>.new()
     var formatter = parser::FormatWorkspace.new()
+    formatter.identifiers = input.audit.explicit
     for u in mut units {
-        // Dependency entry points require the declaration checker's library diagnostic.
-        if u.src.in_dependency() {
-            let dep: ?package::Package = read.packages.get(u.src.package)
-            if dep != null && u.src.module == dep.name {
-                for decl in u.file.decls {
-                    match decl {
-                        ast::Decl.Func => {
-                            if decl.value.owner == null && decl.value.name.text(u.src) == "main" {
-                                return check_refusal(
-                                    u.src.name,
-                                    "zig:checker/declarations.zig:collect",
-                                )
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
         if (
             input.skip_format
             || !declared.is_empty()
@@ -774,8 +795,14 @@ fn (input: CheckInput).attempt(
                     updated.package = u.src.package
                     updated.partial_module = u.src.partial_module
                     updated.partial_package = u.src.partial_package
-                    u.src = own updated
-                    u.file = own formatted.file
+                    let old = checker::Unit{
+                        src: mem::replace(mut u.src, own updated),
+                        file: mem::replace(mut u.file, own formatted.file),
+                        ..
+                    }
+                    if input.audit.dumping {
+                        observed->note_formatted(old, u)
+                    }
                 }
             }
             parser::Outcome.Bug => return check_refusal(u.src.name, "formatter guard")
@@ -820,6 +847,7 @@ fn (input: CheckInput).attempt(
                 mut selected,
                 mut reports,
                 declared,
+                input.audit.explicit,
                 io,
             )
             if file.error != null {
@@ -853,20 +881,46 @@ fn (input: CheckInput).attempt(
         }
     }
     if read.packages.root == null {
+        var imports_c = false
         for u in units {
             for imp in u.file.imports {
                 if imp.path == "c" {
-                    return CheckAttempt.Refused{
-                        gap: checker::CheckGap.of(u.src, imp.start, "standalone C import"),
-                    }
+                    imports_c = true
+                    reports->add(
+                        u.src,
+                        imp.start,
+                        "standalone-c",
+                        "a standalone file cannot import `c`",
+                        "move it into the package's `cmd/<name>/` to use its `c.h`, or run `kova init` to make a package with its own `c.h`",
+                    )
                 }
+            }
+        }
+        if imports_c {
+            diag::sort(mut reports.items)
+            diag::drop_hidden(mut reports.items)
+            for k in 0..<units.len() {
+                sources[k] = mem::replace(mut units[k].src, diag::Source.empty())
+            }
+            return CheckAttempt.Checked{
+                lanes: null,
+                observed: seam::CheckerHashes.new(),
+                snapshot: FixSnapshot{ diags: own reports.items, sources: own sources, .. },
+                unparsed: own unparsed,
+                rewrites: own rewrites,
+                module: null,
+                has_main: false,
+                origins: c_build::LinkOrigins{
+                    packages: own read.packages,
+                    c: package::Cbuild{ .. },
+                    ..
+                },
+                tables: List<c_table::Table>.new(),
+                pack: null,
             }
         }
     }
     var image: checker::PackageImage = checker::PackageImage.new(input.program, input.tests)
-    if input.tests {
-        try bind_test_library(stdlib, units, mut image.module)
-    }
     // Selection may discover dependencies in a different order from the
     // final unit list. cBuild takes the first occurrence in that list.
     var reached = List<package::Package>.new()
@@ -892,11 +946,15 @@ fn (input: CheckInput).attempt(
             asked.owner = usize(rows[asked.owner])
         }
     }
+    let emit: bool = input.program || (input.diagnostic_test && input.inputs.replaced.len() == 0)
     var request = checker::Request{
-        purpose: checker::Purpose.Errors,
+        build_for: input.build_for,
+        purpose: checker::Purpose.Fast,
         main_roots: input.main_roots(),
-        export_facts: input.program || (input.diagnostic_test && input.inputs.replaced.len() == 0),
-        std_modules: stdlib.std_files().modules().clone(),
+        require_std: true,
+        export_facts: emit,
+        every: input.release,
+        emit: emit,
         packages: own read.packages,
         ..
     }
@@ -907,63 +965,117 @@ fn (input: CheckInput).attempt(
             macos_sdk: c_build::MacosSdk.new(),
             ..
         },
-        c_build::host_target(),
+        c_target(input.build_for),
         input.dir,
         mut units,
         request.packages,
-        false,
+        !input.program,
         io,
     )
     if headers.error != null {
         return check_refusal(input.dir, "zig:driver/c_build.zig:readHeaders")
+    }
+    if headers.skipped.len() != 0 {
+        let left: List<LeftOutModule> = headerless(mut units, headers.skipped)
+        var note = ""
+        write_left_out(mut note, c_target(input.build_for), left)
+        let written: !std::IoError = stdout::print(note, io)
+        if written.error != null {
+            return CheckAttempt.ReadFailed{ cause: written.error }
+        }
     }
     for d in headers.diagnostics {
         var item: diag::Diagnostic = d.diagnostic.clone()
         item.external_line = d.line.clone()
         reports.items->push(own item)
     }
-    // Header numbers are assigned in import order, including missing files.
-    var c_headers = List<?checker::ForeignHeader>.new()
-    for i in 0..<headers.headers.len() {
-        let h: Header = mem::replace(mut headers.headers[i], Header{ prefix: "", .. })
-        request.c_tables->push(h.table != null)
-        if h.table == null {
-            c_headers->push(null)
-        } else {
-            c_headers->push(
-                checker::ForeignHeader.of(
-                    u32(i),
-                    own h.prefix,
-                    own h.path,
-                    own h.shown,
-                    h.dep,
-                    own h.table,
-                ),
-            )
+    // zig: driver/std_units.zig:checkingInput
+    let stdlib: ?checker::Prefix
+    if (
+        input.std_texts != null
+        || installed == null
+        || input.build_for != COMMAND_HOST.target
+        || input.internals.len() != 0
+    ) {
+        let library: StdProduction!std::IoError = prepare_library(
+            input.std_texts,
+            input.build_for,
+            input.internals,
+            mut reports,
+            io,
+        )
+        if library.error != null {
+            return CheckAttempt.ReadFailed{ cause: library.error }
+        }
+        if library.gap != null {
+            return CheckAttempt.Refused{ gap: own library.gap }
+        }
+        var made: StdProduction = own library
+        let arena: ?checked::Module = mem::replace(mut made.arena, null)
+        if arena != null {
+            image.module = own arena
+        }
+        stdlib = own made.prefix
+    } else {
+        stdlib = own installed
+    }
+    if stdlib == null {
+        diag::sort(mut reports.items)
+        diag::drop_hidden(mut reports.items)
+        for k in 0..<units.len() {
+            sources[k] = mem::replace(mut units[k].src, diag::Source.empty())
+        }
+        return CheckAttempt.Checked{
+            lanes: null,
+            observed: seam::CheckerHashes.new(),
+            snapshot: FixSnapshot{ diags: own reports.items, sources: own sources, .. },
+            unparsed: own unparsed,
+            rewrites: own rewrites,
+            module: null,
+            has_main: false,
+            origins: c_build::LinkOrigins{ packages: own request.packages, c: own c, .. },
+            tables: List<c_table::Table>.new(),
+            pack: null,
         }
     }
+    request.std_modules = stdlib.std_files().modules().clone()
+    if input.tests {
+        try bind_test_library(stdlib, units, mut image.module)
+    }
+    let c_headers: List<?checker::ForeignHeader> = headers->checker_headers(mut request)
     var templates = PrefixTemplates{ .. }
     if (
         input.program
         && c.sources.len() == 0
         && c.libs.len() == 0
+        && !own_marks(units)
         && !request.c_tables.contains(true)
-        && !input.checked_heap
-        && env::get("KOVA_INTERNAL_OPT", io) == null
     ) {
         // Instances link from the written pack as they are made (std_instances).
-        image.pack = input.executable_std_pack(units, stdlib, io)
+        image.pack = input.executable_std_pack(stdlib, io)
     }
     var receipt: seam::CheckedDump = seam::begin_checked_bodies(
         stdlib,
         reports.items,
         input.prior_lanes,
-        request.main_roots,
-        request.export_facts,
-        input.release,
+        request,
         input.collect_types,
         io,
     )
+    if input.audit.required() || input.audit.dumping {
+        let build: ?store::Key = bootstrap_runtime_digest(io)
+        if build == null {
+            return check_refusal(input.dir, "bootstrap runtime; set KOVA_SELFHOST_RUNTIME_ID")
+        }
+        receipt.world = checker::WorldOptions{
+            compiler: build,
+            target: input.build_for.name(),
+            stale_exterior: input.audit.store && env::get("KOVA_INTERNAL_STALE_WORLD", io) != null,
+            ..
+        }
+        receipt.audit = input.audit
+        receipt.observed = own observed
+    }
     var typed = checker::Typed.new()
     for r in input.inputs.replaced {
         if r.edit.len() != 0 {
@@ -972,6 +1084,14 @@ fn (input: CheckInput).attempt(
         }
     }
     let before: usize = reports.items.len()
+    // The ordinary checker combines both lanes. A dump needs the errors
+    // lane's own declaration table, before any body-created types or twins.
+    var retry_units = List<checker::Unit>.new()
+    var retry_headers = List<?checker::ForeignHeader>.new()
+    if input.audit.dumping {
+        retry_units = units.clone()
+        retry_headers = c_headers.clone()
+    }
     let gap: ?checker::CheckGap = try checker::check_package(
         mut units,
         request,
@@ -988,7 +1108,7 @@ fn (input: CheckInput).attempt(
         seam::CheckedDump.publish_body,
         io,
     )
-    if gap != null && !(input.collect_types && usage_warning(gap.reason)) {
+    if gap != null {
         if input.program && input.tests && !inv.enabled && input.selected_tests() == null {
             let shown: ?CheckAttempt = input.errors_before_image(io)
             if shown != null {
@@ -996,6 +1116,60 @@ fn (input: CheckInput).attempt(
             }
         }
         return CheckAttempt.Refused{ gap: gap.clone() }
+    }
+    for reads in image.read_outcomes {
+        receipt->observe_reads(reads, io)
+    }
+    if input.audit.dumping && needs_error_check(reports.items[before..]) {
+        let library: ?checker::Prefix = installed_std(io)
+        if library == null {
+            return checker::RowError.Malformed
+        }
+        request.purpose = checker::Purpose.Errors
+        request.emit = false
+        request.export_facts = false
+        request.std_link->clear()
+        for unit in mut retry_units {
+            unit.typed = false
+        }
+        var prior = diag::DiagnosticList{ items: reports.items[..<before].clone(), .. }
+        var retry_image = checker::PackageImage.new(false, false)
+        var retry_templates = PrefixTemplates{ .. }
+        var retry_types = checker::Typed.new()
+        var retry: seam::CheckedDump = seam::begin_checked_bodies(
+            library,
+            prior.items,
+            null,
+            request,
+            false,
+            io,
+        )
+        retry.audit = input.audit
+        retry.world = receipt.world.clone()
+        mem::swap(mut retry.observed, mut receipt.observed)
+        let failure: ?checker::CheckGap = try checker::check_package(
+            mut retry_units,
+            request,
+            own retry_headers,
+            input.release,
+            own library,
+            mut prior,
+            mut inv,
+            mut retry_image,
+            mut retry_templates,
+            mut retry_types,
+            mut retry,
+            seam::CheckedDump.declarations,
+            seam::CheckedDump.publish_body,
+            io,
+        )
+        if failure != null {
+            return CheckAttempt.Refused{ gap: failure.clone() }
+        }
+        for reads in retry_image.read_outcomes {
+            retry->observe_reads(reads, io)
+        }
+        mem::swap(mut retry.observed, mut receipt.observed)
     }
     // Keep emission refusals separate from errors that need no image.
     let emission_gap: ?checker::CheckGap
@@ -1022,6 +1196,11 @@ fn (input: CheckInput).attempt(
         cast_checked = cast_checked || units[i].src.cast_checked
         sources[i] = mem::replace(mut units[i].src, diag::Source.empty())
     }
+    if input.audit.dumping {
+        for change in typed.edits(sources) {
+            receipt.observed->note_typed(sources[change.file], change.pieces)
+        }
+    }
     if input.collect_types {
         for change in typed.edits(sources) {
             sources[change.file].inferred_types = change.pieces.clone()
@@ -1035,7 +1214,7 @@ fn (input: CheckInput).attempt(
             }
         } else if input.inputs.replaced.len() == 0 && can_type(reports.items, before) {
             if !input.release && !input.report_format {
-                let again: ?CheckAttempt = input.write_types(
+                var again: ?CheckAttempt = input.write_types(
                     typed.edits(sources),
                     sources,
                     mut reports,
@@ -1044,6 +1223,10 @@ fn (input: CheckInput).attempt(
                     io,
                 )
                 if again != null {
+                    match again {
+                        CheckAttempt.Checked => again.observed->prepend(mut receipt.observed)
+                        _ => {}
+                    }
                     return again
                 }
             } else {
@@ -1091,7 +1274,7 @@ fn (input: CheckInput).attempt(
         if library != null {
             pack = mem::replace(mut image.pack, null)
             try publish_executable_library(mut image, library, pack, mut templates)
-            try templates.publish_headers(mut image, library, io)
+            try templates.publish_headers(mut image, library, c_target(input.build_for), io)
         }
         tables = mem::replace(mut image.c_tables, List<c_table::Table>.new())
         module = (own image).finish()
@@ -1101,6 +1284,7 @@ fn (input: CheckInput).attempt(
     }
     return CheckAttempt.Checked{
         lanes: lanes,
+        observed: own receipt.observed,
         snapshot: FixSnapshot{
             diags: own reports.items,
             sources: own sources,
@@ -1116,6 +1300,16 @@ fn (input: CheckInput).attempt(
     }
 }
 
+// zig: driver/diagnose.zig:diagnoseWith
+fn needs_error_check(diags: []diag::Diagnostic) bool {
+    for d in diags {
+        if !d.warning && !(d.name == "c-call-mark" && d.edit.len() != 0) {
+            return true
+        }
+    }
+    return false
+}
+
 // zig: driver/diagnose.zig:unusedAcrossTests
 fn unused_across_tests(code: String) bool {
     return (
@@ -1123,16 +1317,6 @@ fn unused_across_tests(code: String) bool {
         || code == "unused-type"
         || code == "unused-constant"
         || code == "unused-import"
-    )
-}
-
-// Package usage runs after all bodies are checked. A development probe
-// needs neither these warnings nor their fixes to decide on type writes.
-fn usage_warning(reason: String) bool {
-    return (
-        reason == "unused C import analysis"
-        || reason == "unused type analysis"
-        || reason == "unused constant analysis"
     )
 }
 
@@ -1209,27 +1393,27 @@ fn installed_std(io: std::Io) ?checker::Prefix {
     if stamp == null {
         return null
     }
-    let entries: fs::Walk!std::IoError = fs::Walk.open(dir, io)
-    if entries.error != null {
+    let paths: List<String>!std::IoError = std_source_paths(dir, io)
+    if paths.error != null {
         return null
-    }
-    var walk: fs::Walk = own entries
-    var paths = List<String>.new()
-    for {
-        let e: ?fs::WalkEntry!std::IoError = walk->next(io)
-        if e.error != null {
-            return null
-        }
-        if e == null {
-            break
-        }
-        paths->push(e.path.trim_prefix("${dir.trim_suffix("/")}/").clone())
     }
     let opened: checker::Prefix!checker::RowError = checker::Prefix.read(own bytes, stamp, paths)
     if opened.error != null {
         return null
     }
     return opened
+}
+
+fn std_source_paths(dir: String, io: std::Io) List<String>!std::IoError {
+    var walk = try fs::Walk.open(dir, io)
+    var paths = List<String>.new()
+    for {
+        let e: ?fs::WalkEntry = try walk->next(io)
+        if e == null {
+            return paths
+        }
+        paths->push(e.path.trim_prefix("${dir.trim_suffix("/")}/").clone())
+    }
 }
 
 // zig: driver/diagnose.zig:diagnoseWith
@@ -1309,4 +1493,30 @@ fn (input: CheckInput).write_types(
         )
     }
     return null
+}
+
+fn (headers: mut Headers)->checker_headers(
+    request: mut checker::Request,
+) List<?checker::ForeignHeader> {
+    // Header numbers are assigned in import order, including missing files.
+    var c_headers = List<?checker::ForeignHeader>.new()
+    for i in 0..<headers.headers.len() {
+        let h: Header = mem::replace(mut headers.headers[i], Header{ prefix: "", .. })
+        request.c_tables->push(h.table != null)
+        if h.table == null {
+            c_headers->push(null)
+        } else {
+            c_headers->push(
+                checker::ForeignHeader.of(
+                    u32(i),
+                    own h.prefix,
+                    own h.path,
+                    own h.shown,
+                    h.dep,
+                    own h.table,
+                ),
+            )
+        }
+    }
+    return c_headers
 }

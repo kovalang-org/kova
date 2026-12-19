@@ -57,7 +57,7 @@ The private-reference check scans the changed files of the working-tree snapshot
 
 `main` and `full` default to the tip of `main`. `--at` selects a commit on that branch. For `--only LANE`, a commit outside `main` is also accepted if the diff from its merge base with `main` changes the lane's tooling (for example, `tools/core_check.py` for `core`). `--only` runs the selected lane and its prerequisites. `--branch REF` instead checks every lane on `REF`'s commit, cannot be combined with `--at` or `--only`, and does not advance a green ref. A lane `--only` names that this machine doesn't run ([Checks](#checks): a target lane off its own machine without a route to the Mac, or a lane of x86-64 Linux elsewhere) fails at once with `test.py: LANE: not run here: …: nothing to run` (exit 1, with or without `--dry-run`), writing no report, receipt or `result`, so that its exit code never reads as a pass; [CI](#on-a-github-hosted-runner) starts such a lane only on the machine that runs it.
 
-`main` and `full` run only from the main checkout; from a linked worktree they refuse with a pointer to `fast` and `kova test <case dir>` (`--dry-run` works anywhere). Check a branch's commits from the main checkout with `--branch REF`; the working tree is never part of the run.
+`main` and `full` run only from the main checkout except for a single `main` compiler candidate lane (below); from a linked worktree they refuse with a pointer to `fast` and `kova test <case dir>` (`--dry-run` works anywhere). Check a branch's commits from the main checkout with `--branch REF`; the working tree is never part of the run.
 
 Each run creates a fresh, detached checkout in system scratch space and removes it afterward. Both tiers share one lock, `kova-test/run.lock` in the Git common directory. If it is held, the command prints the active run's tier, commit and report path, then waits for it; with `--no-wait` it exits 75 instead. Check commands run at nice 19. See [Scheduling](#scheduling) for how lanes share the host.
 
@@ -71,12 +71,16 @@ On x86-64 Linux, `--candidate KOVA` takes the path to the native compiler binary
 
 | Role with `--candidate` | Lanes and tools |
 |---|---|
-| Candidate | `kova-check`, `cases`, `cases-diagnostics`, `checking-heap`, `sanitized-runtime`, `written-static`, `difftest`, `check-docs`, `native-probes`, `c-table-parity`, `ownership-fuzz`, `value-fuzz`, `tls-suites`, `bench` |
+| Candidate | `core` (native actions), `kova-check`, `cases`, `cases-diagnostics`, `checking-heap`, `sanitized-runtime`, `written-static`, `difftest`, `check-docs`, `native-probes`, `c-table-parity`, `ownership-fuzz`, `value-fuzz`, `tls-suites`, `bench` |
 | Candidate in `full` | `release-compile`, `std-pack`, `std-pack-diff`, `std-prefix-diff`, `incremental`, `check-cache`, `fragment-cache`, `native-accept`, `hand-probes`, `matrix` |
 | Reference tooling | `release-build`, `std-pack-build`, `threaded-fixture`, `case-containment`, `case-classes`. The Zig installs use their own compiler to generate std packs and the prefix image. Zig supplies the case runners (including Debug for `kova-check`), the C table fixture, headers and library, and `kova-threads` for threaded probe variants only. |
-| Zig-only checks | `zig-fmt`, `debug-units`, `release-units`, `test-slow`, the LLVM oracle (`core`, `core-acceptance`, `core-lox`) and facts checks (`facts`, `facts-probes`, `facts-matrix`, `facts-value`) |
+| Zig-only checks | `zig-fmt`, `debug-units`, `release-units`, `test-slow`, the LLVM probe commands in `core`, `core-acceptance`, `core-lox` and facts checks (`facts`, `facts-probes`, `facts-matrix`, `facts-value`) |
 | Other machines, reference only | `linux-arm64`, `linux-arm64-16k`, `macos-arm64` build and identify their own Zig compilers on the target. |
 | No Kova compiler under test | `python-tests`, `runtime-conformance` |
+
+`core` compares the candidate's native actions and reports with the reference compiler's `--internal-llvm` and `--internal-llvm-tests` products. A candidate missing a required flag or report fails the check. The reference compiler never substitutes for the native compiler.
+
+For single-lane diagnostics, `main --candidate KOVA --only LANE` also works from a linked checkout and accepts `--at` on a topic commit. The lane must test the candidate. The shared lock and detached checkout still apply. To use existing Zig fixtures, add `--reference-prefix DIR` for `kova-check`, `cases`, `cases-diagnostics`, `checking-heap`, `core`, `difftest` or `c-table-parity`. Supply the matching install (`bin/cases` for the case lanes, `bin/kova` for the LLVM oracle, `bin/c-table-fixture`, `include/` and `lib/` for table parity). The run reports the install instead of building it; build and unit lanes get no credit. Case containment, inventory and verdict checks are unchanged. The option is unavailable for a whole tier.
 
 `verdicts.json` maps each lane to its compiler lines under `compilers` (empty if none). The lane's section in `REPORT.md` shows the same SHA-256 and `--version` output, including on failure or reuse. A lane with two compilers lists both. The driver checks the digests again before accepting a run. Zig-only checks must be replaced or retired when the Zig compiler goes away; their passes say nothing about the candidate. The table distinguishes candidate passes from reference-only passes; the terminal summary names the lanes that used the candidate. Run the driver tests with `python3 tools/test.py fast --only py-gate`.
 

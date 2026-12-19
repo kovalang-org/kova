@@ -128,7 +128,11 @@ def run_command(argv, *, cwd, timeout, **kwargs):
     cpus = len(os.sched_getaffinity(0))
     deadline = min(300, timeout * max(1, load / cpus))
     try:
-        return subprocess.run(argv, cwd=cwd, timeout=deadline, **kwargs)
+        result = subprocess.run(argv, cwd=cwd, timeout=deadline, **kwargs)
+        if isinstance(argv[0], Compilers) and (result.stderr or b'').startswith(b'unported:'):
+            # Report the refusal before an assertion tries to read a missing artifact.
+            raise AssertionError(result.stderr.decode(errors='replace').strip())
+        return result
     except subprocess.TimeoutExpired as exc:
         exc.add_note(f'cwd: {cwd}; base timeout: {timeout}s; 1-min load: {load:.2f}; allowed CPUs: {cpus}')
         raise
@@ -456,6 +460,18 @@ def task_panic_sites(kova, out, env, report):
         print(f'core: {source.name}: {len(runs)} runs name the line outside std')
 
 
+@dataclass(frozen=True)
+class Compilers(os.PathLike):
+    """A native executable everywhere except the two explicit LLVM probes."""
+    native: Path
+    llvm: Path
+
+    def __fspath__(self):
+        return str(self.native)
+
+    __str__ = __fspath__
+
+
 def oracle(kova, path, source, env, *, tests=False, flags=(), timeout=60):
     """Only the compiler's probe command can produce/use the LLVM module."""
     path.mkdir(exist_ok=True)
@@ -463,6 +479,8 @@ def oracle(kova, path, source, env, *, tests=False, flags=(), timeout=60):
     options = dict(env, KOVA_INTERNAL_LLVM_IR=ir.name)
     options.pop('KOVA_INTERNAL_BACKEND_REPORT', None)
     command = '--internal-llvm-tests' if tests else '--internal-llvm'
+    if isinstance(kova, Compilers):
+        kova = kova.llvm
     made = run_kova([kova, command, *flags, str(source)], cwd=path, env=options,
                        capture_output=True, timeout=timeout)
     assert ir.is_file() and ir.stat().st_size, (source, made)
@@ -2392,6 +2410,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova', type=Path)
     parser.add_argument('out', type=Path)
+    parser.add_argument('--llvm-oracle', type=Path, help='reference compiler for the two LLVM probe commands')
     parser.add_argument('--sections', help='comma-separated section names (default: all)')
     parser.add_argument('--jobs', type=int, default=1, help='maximum concurrent sections (default: 1)')
     args = parser.parse_args(argv)
@@ -2400,7 +2419,10 @@ def main(argv=None):
     names = set(args.sections.split(',')) if args.sections is not None else SECTIONS.keys()
     if unknown := names - SECTIONS.keys():
         parser.error(f'unknown section(s): {", ".join(sorted(map(repr, unknown)))}; choose from: {", ".join(SECTIONS)}')
-    return run_sections(args.kova.resolve(), args.out.resolve(), tuple(name for name in SECTIONS if name in names), args.jobs)
+    kova = args.kova.resolve()
+    if args.llvm_oracle:
+        kova = Compilers(kova, args.llvm_oracle.resolve())
+    return run_sections(kova, args.out.resolve(), tuple(name for name in SECTIONS if name in names), args.jobs)
 
 
 if __name__ == '__main__':

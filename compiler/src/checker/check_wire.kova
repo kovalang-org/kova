@@ -47,6 +47,7 @@ fn validate_wire(
 ) ?CheckGap!RowError {
     let methods: Map<String, usize> = interface_method_index(signatures.functions.jobs, units)
     let start: usize = out.slots.len()
+    var indexes: ?EngineTypeIndexes = null
     for j, a in at {
         let k: u32 = first + u32(j)
         let d: ast::Decl = units[a.unit].file.decls[a.index]
@@ -97,11 +98,28 @@ fn validate_wire(
         if !wire.deserialize {
             de = null
         }
+        if indexes == null {
+            let prefix: ?Prefix = types.installed()
+            if prefix != null {
+                indexes = try prefix.engine_type_indexes()
+            } else {
+                indexes = EngineTypeIndexes{ .. }
+            }
+        }
         var v = WireValidator{ wire: wire, owner: k, name: info.own_name(), ifaces: [ser, de], .. }
         let before: usize = diags.items.len()
         match d {
             ast::Decl.Struct => {
-                v->wire_fields(units, d.value.fields, info.fields, false, null, types, mut diags)
+                v->wire_fields(
+                    units,
+                    d.value.fields,
+                    info.fields,
+                    false,
+                    null,
+                    indexes,
+                    types,
+                    mut diags,
+                )
                 if wire.deserialize && d.value.fields.len() > 64 {
                     diags->add(
                         u.src,
@@ -112,7 +130,7 @@ fn validate_wire(
                     )
                 }
             }
-            ast::Decl.Enum => v->wire_variants(units, d.value, types, mut diags)
+            ast::Decl.Enum => v->wire_variants(units, d.value, indexes, types, mut diags)
             _ => return RowError.Malformed
         }
         if v.gap != null {
@@ -319,6 +337,7 @@ fn wire_edit(start: u32, end: u32, text: own String) List<diag::Piece> {
 fn (v: mut WireValidator)->wire_variants(
     units: []Unit,
     en: ast::Enum,
+    indexes: EngineTypeIndexes,
     types: TypeStore,
     diags: mut diag::DiagnosticList,
 ) {
@@ -385,7 +404,16 @@ fn (v: mut WireValidator)->wire_variants(
                 )
             }
         }
-        v->wire_fields(units, x.fields, types.row(v.owner).list(i + 1), true, key, types, mut diags)
+        v->wire_fields(
+            units,
+            x.fields,
+            types.row(v.owner).list(i + 1),
+            true,
+            key,
+            indexes,
+            types,
+            mut diags,
+        )
         if v.wire.deserialize && x.fields.len() > 63 {
             diags->add(
                 src,
@@ -405,6 +433,7 @@ fn (v: mut WireValidator)->wire_fields(
     resolved: []Field,
     variant: bool,
     tag: ?ast::WireMark,
+    indexes: EngineTypeIndexes,
     types: TypeStore,
     diags: mut diag::DiagnosticList,
 ) {
@@ -464,7 +493,7 @@ fn (v: mut WireValidator)->wire_fields(
                 wire_edit(f.mark_at, f.mark_at, own mark),
             )
         }
-        v->wire_field_type(units, f, t, types, mut diags)
+        v->wire_field_type(units, f, t, indexes, types, mut diags)
     }
 }
 
@@ -600,6 +629,7 @@ fn (v: mut WireValidator)->route(
     i: u32,
     n: usize,
     strict: bool,
+    indexes: EngineTypeIndexes,
     types: TypeStore,
 ) ?WireProblem {
     if t == checked::ERR {
@@ -608,12 +638,24 @@ fn (v: mut WireValidator)->route(
     if t.depth() > 1 {
         return WireProblem.Nested{ type: t }
     }
-    // The installed built-in lines aren't decoded by TypeStore yet.
-    if strict && (t.is_optional() || t.named_index() == null) {
-        return WireProblem.Refused{ reason: "zig:types.zig:lineOf" }
+    if strict {
+        let found: ?EngineLineOf = indexes.line_of(t)
+        if found != null {
+            let line: EngineBuiltinLine = indexes.lines[usize(found.line)]
+            for j in line.implemented {
+                if j == i || types.wire_extends(j, i) {
+                    let a: ?checked::Type = found.arg
+                    if a != null {
+                        return v->conditions_route(line.conditions, [a], j, n, indexes, types)
+                    }
+                    return v->conditions_route(line.conditions, [], j, n, indexes, types)
+                }
+            }
+            return WireProblem.Missing{ type: t }
+        }
     }
     if t.is_optional() {
-        return v->route(t.item(), i, n, strict, types)
+        return v->route(t.item(), i, n, strict, indexes, types)
     }
     if t == checked::STRING || t == checked::BOOL || t.is_int() || t.is_float() {
         return null
@@ -661,13 +703,13 @@ fn (v: mut WireValidator)->route(
             if info.args[0] == checked::TYPE_U8 {
                 return null
             }
-            return v->route(info.args[0], i, n, false, types)
+            return v->route(info.args[0], i, n, false, indexes, types)
         }
         if d.name == "Map" {
             if info.args[0] != checked::STRING {
                 return WireProblem.MapKey{ type: info.args[0] }
             }
-            return v->route(info.args[1], i, n, false, types)
+            return v->route(info.args[1], i, n, false, indexes, types)
         }
         if d.name == "serde::Presence" {
             return WireProblem.InnerPresence
@@ -675,7 +717,7 @@ fn (v: mut WireValidator)->route(
     }
     for j in d.implemented {
         if j == i || types.wire_extends(j, i) {
-            return v->conditions_route(d.conditions, info.args, j, n, types)
+            return v->conditions_route(d.conditions, info.args, j, n, indexes, types)
         }
     }
     return WireProblem.Missing{ type: t }
@@ -687,6 +729,7 @@ fn (v: mut WireValidator)->conditions_route(
     args: []checked::Type,
     j: u32,
     n: usize,
+    indexes: EngineTypeIndexes,
     types: TypeStore,
 ) ?WireProblem {
     for c in conditions {
@@ -697,7 +740,7 @@ fn (v: mut WireValidator)->conditions_route(
         let bound: Target = c.bound
         match bound {
             Target.Iface => {
-                let r: ?WireProblem = v->route(a, bound.index, n, true, types)
+                let r: ?WireProblem = v->route(a, bound.index, n, true, indexes, types)
                 if r != null {
                     return r
                 }
@@ -732,6 +775,7 @@ fn (v: mut WireValidator)->wire_field_type(
     units: []Unit,
     f: ast::Field,
     t: checked::Type,
+    indexes: EngineTypeIndexes,
     types: TypeStore,
     diags: mut diag::DiagnosticList,
 ) {
@@ -763,7 +807,7 @@ fn (v: mut WireValidator)->wire_field_type(
         if iface == null {
             continue
         }
-        let r: ?WireProblem = v->route(inner, iface, n, false, types)
+        let r: ?WireProblem = v->route(inner, iface, n, false, indexes, types)
         if r == null {
             continue
         }

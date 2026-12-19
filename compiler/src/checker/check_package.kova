@@ -39,50 +39,49 @@ pub fn CheckGap.of(src: diag::Source, offset: u32, reason: own String) CheckGap 
     return CheckGap{ reason: own reason, file: src.name.clone(), at: src.line_col(offset) }
 }
 
-// Checks every admitted body, including bodies not reached by `main`. The
-// library and type store have one owner throughout. A caller publishes no
-// diagnostics if the attempt encounters an unported form or damaged image.
-pub fn check_package<Observer: MarkVisitor>(
+struct DeclarationTable {
+    files: List<FileScope>,
+    arguments: List<Engine>,
+    length_sources: ?LengthSources,
+    functions: PackageFunctions,
+    interfaces: CheckedInterfaces,
+    engine: Engine,
+    cross_constants: List<CrossConstant>,
+    hashing: ?checked::Hashing,
+}
+
+enum Collection {
+    Diagnosed,
+    Refused {
+        gap: CheckGap,
+    },
+    Ready {
+        table: DeclarationTable,
+    },
+}
+
+// Finish the declaration table, including attachment and conformance, before
+// checking cast targets and defaults against it.
+// zig: declarations.zig:collect
+fn collect_declarations(
     units: mut List<Unit>,
-    request: Request,
+    declared: own Declared,
     headers: own List<?ForeignHeader>,
-    release: bool,
-    prefix: own Prefix,
+    prefix: own ?Prefix,
+    request: Request,
+    first_slot: u32,
+    rechecked: bool,
+    workspace: BodyWorkspace,
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
-    image: mut PackageImage,
-    templates: mut StdTemplates,
-    annotations: mut Typed,
-    observer: mut Observer,
-    declarations: fn(mut Observer, []Unit, []PackageJob, BodyInput, []diag::Diagnostic),
-    publish: fn(
-        mut Observer,
-        mut BodyInput,
-        mut StdTemplates,
-        checked::Bodies,
-        BodyOutcome,
-        []diag::Diagnostic,
-        []diag::Diagnostic,
-        []u32,
-        []TypedEntry,
-        Unit,
-        usize,
-        bool,
-        std::Io,
-    ),
     io: std::Io,
-) ?CheckGap!RowError {
-    let first_diag: usize = diags.items.len()
-    var declared: Declared = try collect_scopes(units, request, prefix, mut diags)
-    expand_twins(mut units, mut diags)
-    let first_slot = u32(try prefix.count(std_assets::PrefixSection.Signatures))
-    image.prefix = first_slot
-    if image.keep {
-        image.hashing = try prefix.hashing_slots()
-    }
+) Collection!RowError {
+    let producing: bool = prefix == null
     var types = TypeStore.new(own prefix)
+    types.build_for = request.build_for
+    types.producing = producing
     types.collecting_declarations = true
-    types.rechecked = annotations.rechecked
+    types.rechecked = rechecked
     var cross_constants = List<CrossConstant>.new()
     let decl_gap: ?CheckGap = try declaration_gap(
         mut units,
@@ -91,10 +90,13 @@ pub fn check_package<Observer: MarkVisitor>(
         mut inventory,
     )
     if decl_gap != null {
-        return decl_gap
+        return Collection.Refused{ gap: own decl_gap }
     }
     bind_check_c(mut units, declared.files, headers, mut types)
     declared.headers = own headers
+    if request.require_std && producing {
+        declared.std_names = StdNames.Required
+    }
     let types_gap: ?CheckGap = try check_declaration_types(
         units,
         mut declared,
@@ -102,8 +104,11 @@ pub fn check_package<Observer: MarkVisitor>(
         mut diags,
         mut inventory,
     )
+    if declared.std_names == StdNames.Missing {
+        return Collection.Diagnosed
+    }
     if types_gap != null {
-        return types_gap
+        return Collection.Refused{ gap: own types_gap }
     }
     var signatures = PackageSignatures{
         function_names: Names.over(std_assets::PrefixSection.ByName),
@@ -121,9 +126,9 @@ pub fn check_package<Observer: MarkVisitor>(
         io,
     )
     if function_refusal != null {
-        return function_refusal
+        return Collection.Refused{ gap: own function_refusal }
     }
-    let interfaces: CheckedInterfaces = try check_package_interfaces(
+    var interfaces: CheckedInterfaces = try check_package_interfaces(
         units,
         first_slot,
         mut declared,
@@ -133,7 +138,7 @@ pub fn check_package<Observer: MarkVisitor>(
         mut inventory,
     )
     if interfaces.gap != null {
-        return interfaces.gap.clone()
+        return Collection.Refused{ gap: interfaces.gap.clone() }
     }
     if signatures.functions.jobs.len() != 0 {
         let transport_gap: ?CheckGap = try declared.arguments[0]->check_c_transports(
@@ -145,7 +150,7 @@ pub fn check_package<Observer: MarkVisitor>(
             mut diags,
         )
         if transport_gap != null {
-            return transport_gap
+            return Collection.Refused{ gap: own transport_gap }
         }
     }
     types.collecting_declarations = false
@@ -172,8 +177,142 @@ pub fn check_package<Observer: MarkVisitor>(
         headers: own declared.headers,
         ..
     }
+    try input->index_signatures(first_slot, functions.jobs, units, interfaces)
+    var method_out = checked::Bodies.new()
+    var method_engine: Engine = workspace.borrow_engine(mut method_out, mut input, mut diags)
+    var hashing: ?checked::Hashing = null
+    if producing {
+        for k, sig in method_engine.input.sigs {
+            if sig.builtin() != null {
+                method_engine.input.types.source_indexes.builtins->push(u32(k))
+            }
+        }
+        let conformance: !BodyError = method_engine->builtin_conformance(units, mut interfaces)
+        if conformance.error != null {
+            return RowError.Malformed
+        }
+        var fns = List<u32>.new()
+        for key in [
+            "std::hash_u64",
+            "std::hash_string",
+            "std::hash_mix",
+            "std::os::hash_seed",
+            "std::os::hash_bytes",
+        ] {
+            let slot: ?u32 = try method_engine.input.function_names.get(null, key)
+            if slot == null {
+                break
+            }
+            let sig: SignatureRow = method_engine.input.sigs[usize(slot)]
+            let file: u32
+            match sig.callee.access.src {
+                SourceRef.File => file = sig.callee.access.src.index
+                _ => panic("not source")
+            }
+            if !units[usize(file)].src.in_std {
+                break
+            }
+            fns->push(slot)
+        }
+        if fns.len() == 5 {
+            hashing = checked::Hashing{
+                int: fns[0],
+                string: fns[1],
+                mix: fns[2],
+                seed: fns[3],
+                bytes: fns[4],
+            }
+        }
+    }
+    return Collection.Ready{
+        table: DeclarationTable{
+            files: own declared.files,
+            arguments: own declared.arguments,
+            length_sources: own declared.length_sources,
+            functions: own functions,
+            interfaces: own interfaces,
+            engine: own method_engine,
+            cross_constants: own cross_constants,
+            hashing: hashing,
+        },
+    }
+}
+
+enum Pass {
+    Diagnosed,
+    Refused {
+        gap: CheckGap,
+    },
+    Ready {
+        table: Collected,
+    },
+}
+
+struct Collected {
+    files: List<FileScope>,
+    arguments: List<Engine>,
+    functions: PackageFunctions,
+    interfaces: CheckedInterfaces,
+    input: BodyInput,
+    workspace: BodyWorkspace,
+    constants: Map<usize, Constants>,
+    hashing: ?checked::Hashing,
+}
+
+// Stop before body checking so documentation can inspect even unreached methods.
+// zig: checker.zig:passOne
+fn pass_one(
+    units: mut List<Unit>,
+    request: Request,
+    headers: own List<?ForeignHeader>,
+    prefix: own ?Prefix,
+    diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
+    keep: bool,
+    rechecked: bool,
+    io: std::Io,
+) Pass!RowError {
+    let first_diag: usize = diags.items.len()
+    let scopes: Declared = try collect_scopes(units, request, prefix, mut diags)
+    let shared_arena: bool = prefix != null && prefix.live.len() != 0
+    expand_twins(mut units, mut diags)
+    let first_slot: u32
+    if prefix != null {
+        first_slot = u32(try prefix.count(std_assets::PrefixSection.Signatures))
+    } else {
+        first_slot = 0
+    }
     var workspace = BodyWorkspace.new()
-    workspace.recursive = env::get("KOVA_SELFHOST_CHECKER", io) == "recursive"
+    // A live prefix shares checked bodies with its consumer. Only the recursive
+    // reader understands those rows; the frame reader decodes installed bytes.
+    workspace.recursive = (
+        prefix == null || shared_arena || env::get("KOVA_SELFHOST_CHECKER", io) == "recursive"
+    )
+    let collection: Collection = try collect_declarations(
+        mut units,
+        own scopes,
+        own headers,
+        own prefix,
+        request,
+        first_slot,
+        rechecked,
+        workspace,
+        mut diags,
+        mut inventory,
+        io,
+    )
+    let declared: DeclarationTable
+    match collection {
+        Collection.Diagnosed => return Pass.Diagnosed
+        Collection.Refused => return Pass.Refused{ gap: own collection.gap }
+        Collection.Ready => declared = own collection.table
+    }
+    let functions: PackageFunctions = own declared.functions
+    let interfaces: CheckedInterfaces = own declared.interfaces
+    var engine: Engine = own declared.engine
+    var files: List<FileScope> = own declared.files
+    var arguments: List<Engine> = own declared.arguments
+    let cross_constants: List<CrossConstant> = own declared.cross_constants
     for k in 0..<units.len() {
         // A trial needs conversion range checks even on the default path.
         if units[k].src.cast_at != null {
@@ -182,28 +321,20 @@ pub fn check_package<Observer: MarkVisitor>(
         if units[k].file.cast_targets.len() == 0 {
             continue
         }
-        var out = checked::Bodies.new()
-        var engine: Engine = workspace.borrow_engine(mut out, mut input, mut diags)
         mem::swap(mut engine.src, mut units[k].src)
         mem::swap(mut engine.file, mut units[k].file)
-        mem::swap(mut engine.input.scope, mut declared.files[k])
+        mem::swap(mut engine.input.scope, mut files[k])
         let result: !BodyError = engine->engine_check_cast_targets(first_diag)
-        mem::swap(mut engine.input.scope, mut declared.files[k])
+        mem::swap(mut engine.input.scope, mut files[k])
         mem::swap(mut engine.file, mut units[k].file)
         mem::swap(mut engine.src, mut units[k].src)
-        engine->restore_body(mut out, mut input, mut diags)
         if result.error != null {
             return RowError.Malformed
         }
     }
-    try input->index_signatures(first_slot, functions.jobs, units, interfaces)
-    var method_out = checked::Bodies.new()
-    var method_engine: Engine = workspace.borrow_engine(mut method_out, mut input, mut diags)
-    let indexed: !RowError = method_engine->index_methods()
-    method_engine->restore_body(mut method_out, mut input, mut diags)
-    if indexed.error != null {
-        return RowError.Malformed
-    }
+    try engine->index_methods()
+    var input: BodyInput = own engine.input
+    diags.* = own engine.diags
     input->index_exports(functions.jobs, units)
     input->package_call_signatures(functions.jobs, units)
     var has_constants = false
@@ -214,21 +345,16 @@ pub fn check_package<Observer: MarkVisitor>(
     }
     let defaults: bool = input.has_source_defaults()
     // Constants and generated wire bodies use the recursive engine even when source bodies don't.
-    if (
-        workspace.recursive
-        || defaults
-        || has_constants
-        || (image.keep && interfaces.wires.len() != 0)
-    ) {
-        if declared.arguments.len() != 0 {
-            mem::swap(mut input.units, mut declared.arguments[0].input.units)
+    if workspace.recursive || defaults || has_constants || (keep && interfaces.wires.len() != 0) {
+        if arguments.len() != 0 {
+            mem::swap(mut input.units, mut arguments[0].input.units)
         }
-        input.file_scopes = declared.files.clone()
+        input.file_scopes = files.clone()
     }
     var constants = Map<usize, Constants>.new()
     let constant_gap: ?CheckGap = try check_package_constants(
         units,
-        declared.files,
+        files,
         functions,
         mut input,
         mut workspace,
@@ -238,7 +364,7 @@ pub fn check_package<Observer: MarkVisitor>(
         cross_constants,
     )
     if constant_gap != null {
-        return constant_gap
+        return Pass.Refused{ gap: own constant_gap }
     }
     try input->index_constants(units, constants)
     if declared.length_sources != null {
@@ -247,24 +373,174 @@ pub fn check_package<Observer: MarkVisitor>(
                 input.consts.rows[usize(slot - input.consts.frozen)].used = true
             }
         }
-        declared.length_sources = null
     }
     if defaults {
         let gap: ?CheckGap = try input->check_package_defaults(mut diags, mut inventory)
         if gap != null {
-            return gap
+            return Pass.Refused{ gap: own gap }
         }
     }
+    return Pass.Ready{
+        table: Collected{
+            files: own files,
+            arguments: own arguments,
+            functions: own functions,
+            interfaces: own interfaces,
+            input: own input,
+            workspace: own workspace,
+            constants: own constants,
+            hashing: declared.hashing,
+        },
+    }
+}
+
+// Checks every admitted body, including bodies not reached by `main`. The
+// library and type store have one owner throughout. A caller publishes no
+// diagnostics if the attempt encounters an unported form or damaged image.
+pub fn check_package<Observer: MarkVisitor>(
+    units: mut List<Unit>,
+    request: Request,
+    headers: own List<?ForeignHeader>,
+    release: bool,
+    prefix: own ?Prefix,
+    diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
+    image: mut PackageImage,
+    templates: mut StdTemplates,
+    annotations: mut Typed,
+    observer: mut Observer,
+    declarations: fn(
+        mut Observer,
+        Request,
+        []Unit,
+        []FileScope,
+        []PackageJob,
+        mut BodyInput,
+        []diag::Diagnostic,
+        std::Io,
+    ) ?String,
+    publish: fn(
+        mut Observer,
+        mut BodyInput,
+        mut StdTemplates,
+        checked::Bodies,
+        BodyOutcome,
+        []diag::Diagnostic,
+        []diag::Diagnostic,
+        []u32,
+        []TypedEntry,
+        Unit,
+        usize,
+        bool,
+        std::Io,
+    ),
+    io: std::Io,
+) ?CheckGap!RowError {
+    let first_diag: usize = diags.items.len()
+    let producing: bool = prefix == null && request.purpose == Purpose.Fast
+    let shared_arena: bool = prefix != null && prefix.live.len() != 0
+    var library = LivePrefix{ .. }
+    let originals: List<Unit>
+    if producing {
+        // The span index names declarations before compiler-only functions
+        // are stripped and before writable twins are inserted.
+        originals = units.clone()
+    } else {
+        originals = List<Unit>.new()
+    }
+    if prefix != null && image.keep {
+        image.hashing = try prefix.hashing_slots()
+    }
+    let pass: Pass = try pass_one(
+        mut units,
+        request,
+        own headers,
+        own prefix,
+        mut diags,
+        mut inventory,
+        image.keep,
+        annotations.rechecked,
+        io,
+    )
+    let declared: Collected
+    match pass {
+        Pass.Diagnosed => return null
+        Pass.Refused => return pass.gap
+        Pass.Ready => declared = own pass.table
+    }
+    if producing {
+        image.hashing = declared.hashing
+    }
+    let files: List<FileScope> = own declared.files
+    var arguments: List<Engine> = own declared.arguments
+    let first_slot: u32 = declared.input.written.start
+    image.prefix = first_slot
+    let functions: PackageFunctions = own declared.functions
+    let interfaces: CheckedInterfaces = own declared.interfaces
+    var input: BodyInput = own declared.input
+    var workspace: BodyWorkspace = own declared.workspace
+    var constants: Map<usize, Constants> = own declared.constants
     // zig: checker.zig:checkImpl
     let exports_gap: ?CheckGap = image->export_constants(units, input, request.library, mut diags)
     if exports_gap != null {
         return exports_gap
     }
     // Only the errors pass continues into bodies after declaration errors.
-    declarations(mut observer, units, functions.jobs, input, diags.items)
+    if producing {
+        if has_error(diags.items[first_diag..]) || input.types.fn_entries.len() != 0 {
+            return null
+        }
+        for i, u in units {
+            let h: ?u32 = u.header
+            if h != null {
+                library.c_files->put(i, u32(library.c_files.len()))
+                if input.types.c_names(h).len() != 0 {
+                    return null
+                }
+            }
+        }
+        workspace.recursive = true
+    }
+    // Constants and defaults can leave a file bound. Package-wide readers
+    // need every header in its numbered slot, including the last file’s.
+    input->bind_header(null)
+    input.declaration_values.wires = interfaces.wires.clone()
+    let observation_gap: ?String = declarations(
+        mut observer,
+        request,
+        units,
+        files,
+        functions.jobs,
+        mut input,
+        diags.items,
+        io,
+    )
+    input.declaration_values = DeclarationValues{ .. }
+    if observation_gap != null {
+        if units.len() != 0 {
+            return unported(own observation_gap, units[0].src, 0)
+        }
+        return CheckGap{
+            reason: own observation_gap,
+            file: request.library.clone(),
+            at: diag::LineCol{ line: 1, col: 1 },
+        }
+    }
     // The fast walk ends at its first error. Only a fix trial asks the
     // errors walk for further local types (diagnoseWith's reparsed units).
     var fast: bool = !has_error(diags.items[first_diag..])
+    // zig: checker.zig:checkImpl
+    // Only a fast emitting pass without public C header entries can link std.
+    if !fast || !image.keep {
+        image.pack = null
+    } else {
+        for ex in input.entries.roots {
+            if ex.info.header {
+                image.pack = null
+                break
+            }
+        }
+    }
     let partial_scope: bool = inventory.incomplete
     var called: Set<u32> = interface_uses(interfaces.fixed_by)
     var calls_itself = Set<u32>.new()
@@ -298,7 +574,7 @@ pub fn check_package<Observer: MarkVisitor>(
             if reported_std_import(u.src, diags) {
                 reported_missing->add("`std` is not imported in this file")
             }
-            declared.files[k].file_context(u, u32(k), mut input)
+            files[k].file_context(u, u32(k), mut input)
             if function_scope == null || !same_function_scope(u.src, units[function_scope].src) {
                 module_functions(
                     u.src,
@@ -324,7 +600,11 @@ pub fn check_package<Observer: MarkVisitor>(
         input.place = checked::ResultPlace.None
         input.name = ""
         let callee: ?Callee = job.callee
-        input->template_scope(callee)
+        // A recovered name such as Self can bind ERR, which has no type row.
+        input.type_parameters->clear()
+        for param in job.scope {
+            input.type_parameters->put(param.name.clone(), param.type)
+        }
         if callee != null {
             let d: ast::Decl = units[k].file.decls[job.decl]
             match d {
@@ -350,7 +630,7 @@ pub fn check_package<Observer: MarkVisitor>(
         }
         let before: usize = diags.items.len()
         var errors_end: usize = before
-        if !image.keep {
+        if !image.keep && !shared_arena {
             image.module.bodies = checked::Bodies.new()
         }
         let first_expr: u32 = image.module.bodies.expr_count()
@@ -361,15 +641,51 @@ pub fn check_package<Observer: MarkVisitor>(
         if inventory.enabled {
             inventory.bodies_reached += 1
         }
-        let r: BodyOutcome!BodyError = workspace->check_deferred(
-            mut image.module.bodies,
-            mut units[k].src,
-            mut units[k].file,
-            job.decl,
-            mut input,
-            mut diags,
-            io,
-        )
+        if input.audit != null {
+            input.audit->watch_reads(job.test_subject(), job.slot, "check")
+            if input.audit.current != null && !workspace.recursive {
+                return unported("zig:checked.zig:Reads.note", units[k].src, job.span.start)
+            }
+        }
+        let r: BodyOutcome!BodyError
+        if producing {
+            var later = Unchecked{ .. }
+            var storage = checked::Bodies.new()
+            var producer: Engine = workspace.borrow_engine(mut storage, mut input, mut diags)
+            let gap: ?CheckGap = try library->freeze(
+                mut image,
+                mut producer,
+                mut units,
+                endless,
+                originals,
+                request,
+                mut later,
+                mut workspace,
+                job,
+                io,
+            )
+            producer->restore_body(mut storage, mut input, mut diags)
+            if gap != null || later.erred {
+                return gap
+            }
+            r = later.outcome
+        } else {
+            r = workspace->check_deferred(
+                mut image.module.bodies,
+                mut units[k].src,
+                mut units[k].file,
+                job.decl,
+                mut input,
+                mut diags,
+                io,
+            )
+        }
+        if input.audit != null {
+            if diags.items.len() != before || workspace.warnings.items.len() != 0 {
+                input.audit->diagnosed()
+            }
+            input.audit->end_scope(workspace.typed.len() != 0)
+        }
         let src: diag::Source = units[k].src
         if r.error != null {
             match r.error {
@@ -485,10 +801,24 @@ pub fn check_package<Observer: MarkVisitor>(
                 if c_marked {
                     let body: checked::Body = image.module.bodies.body(outcome.body)
                     let edges: ?ForeignEdges
-                    if body.facts != null && workspace.seal.c_edges != null {
+                    if job.scope.len() != 0 && callee != null && !body.erred {
+                        if callee.kind == SignatureKind.Declared {
+                            edges = mark_edges(
+                                image.module.bodies,
+                                outcome.body,
+                                true,
+                                callee.on_value,
+                            )
+                        } else {
+                            edges = ForeignEdges{ unknown: true, .. }
+                        }
+                    } else if body.facts != null && workspace.seal.c_edges != null {
                         var sealed: ForeignEdges = workspace.seal.c_edges.clone()
-                        for t in image.module.bodies.type_run(body.formats) {
-                            sealed.formatted->push(t)
+                        // Without an exported packet, the kept walk precedes format publication.
+                        if workspace.sealed == null {
+                            for t in image.module.bodies.type_run(body.formats) {
+                                sealed.formatted->push(t)
+                            }
                         }
                         edges = own sealed
                     } else {
@@ -512,7 +842,6 @@ pub fn check_package<Observer: MarkVisitor>(
                             body: kept,
                             direct: kept == null && has_c_call(image.module.bodies, outcome.body),
                             erred: declarations_erred || body.erred,
-                            generic: job.scope.len() != 0,
                         },
                     )
                 }
@@ -545,6 +874,11 @@ pub fn check_package<Observer: MarkVisitor>(
                 }
             }
             BodyOutcome.Unparsed => {
+                // As in checkImpl, an incomplete test still occupies its ordinal.
+                // Specialization watches each test's key by its declaration index.
+                if workspace.recursive && job.test_ {
+                    mono.walk.tests->push(VisitRow{ reached: true, .. })
+                }
                 // A syntax error may leave an eager body incomplete. A
                 // deferred read must have reported its error on this read.
                 if diags.items.len() == before && !has_file_error(diags.items, src.name) {
@@ -600,7 +934,7 @@ pub fn check_package<Observer: MarkVisitor>(
                     ..
                 },
             )
-            if !image.keep {
+            if !image.keep && !shared_arena {
                 mono.retained->put(
                     signature,
                     mem::replace(mut image.module.bodies, checked::Bodies.new()),
@@ -633,6 +967,54 @@ pub fn check_package<Observer: MarkVisitor>(
             )
         }
     }
+    if producing {
+        let slots: ?CheckGap = try image->publish_interface_slots(
+            mut input,
+            units,
+            interfaces,
+            functions,
+            mut mono,
+            true,
+            mut diags,
+            io,
+        )
+        if slots != null {
+            return slots
+        }
+        input->bind_header(null)
+        for u in units {
+            mono.walk.namespaces->push(image_namespace(u.src, input.packages))
+        }
+        for h in input.headers {
+            if h != null {
+                mono.walk->note_foreign_types(input.types, h)
+            }
+        }
+        let rows: ?CheckGap = library->layout_rows(mut image, mut input, units, mono.walk)
+        if rows != null {
+            return rows
+        }
+        var storage = checked::Bodies.new()
+        var producer: Engine = workspace.borrow_engine(mut storage, mut input, mut diags)
+        var later = Unchecked{ .. }
+        let frozen: ?CheckGap = try library->freeze(
+            mut image,
+            mut producer,
+            mut units,
+            endless,
+            originals,
+            request,
+            mut later,
+            mut workspace,
+            null,
+            io,
+        )
+        producer->restore_body(mut storage, mut input, mut diags)
+        if frozen == null && library.leaves != null {
+            library->publish_table(mut image, mut input, mut units, request.std_modules)
+        }
+        return frozen
+    }
     let reached: Set<u32> = reach.mark(mut diags.items, mut image, interfaces)
     endless.endless_calls(mut input.types, units, reached, mut diags)
     var mark_gaps = List<CheckGap>.new()
@@ -664,8 +1046,8 @@ pub fn check_package<Observer: MarkVisitor>(
         return null
     }
     // Body warning ranges still refer to the unfiltered diagnostic list.
-    if workspace.recursive && declared.arguments.len() != 0 {
-        let checker: mut Engine = mut declared.arguments[0]
+    if workspace.recursive && arguments.len() != 0 {
+        let checker: mut Engine = mut arguments[0]
         mem::swap(mut checker.input, mut input)
         mem::swap(mut checker.diags, mut diags)
         let filtered: !BodyError = checker->engine_unused_for_lack(warned)
@@ -681,25 +1063,33 @@ pub fn check_package<Observer: MarkVisitor>(
     input.fix_callback_type_parameters(units, mut diags)
     authority.warn(units, mut diags)
     refine_parse_errors(units, first_diag, mut diags.items)
-    check_import_usage(units, declared.files, input.modules, mut diags)
+    check_import_usage(units, files, input.modules, mut diags)
     if !has_check_error(diags.items) {
-        for gap in signatures.usage {
-            if inventory->stop(gap, "") {
-                return gap.clone()
-            }
-        }
         warn_unused_functions(units, functions.jobs, called, calls_itself, mut diags)
     }
-    check_declaration_usage(units, declared.files, mut diags)
+    check_declaration_usage(units, files, mut diags)
     once_each_import(mut diags.items)
-    if workspace.recursive && declared.arguments.len() != 0 {
-        let checker: mut Engine = mut declared.arguments[0]
+    let slot_gap: ?CheckGap = try image->publish_interface_slots(
+        mut input,
+        units,
+        interfaces,
+        functions,
+        mut mono,
+        workspace.recursive,
+        mut diags,
+        io,
+    )
+    if slot_gap != null {
+        return slot_gap
+    }
+    if workspace.recursive && arguments.len() != 0 {
+        let checker: mut Engine = mut arguments[0]
         mem::swap(mut checker.input, mut input)
         mem::swap(mut checker.diags, mut diags)
         checker.src = checker.input.units[0].src.clone()
         checker.input.source_ref = SourceRef.File{ index: 0 }
         mem::swap(mut checker.out, mut image.module.bodies)
-        var result: !BodyError = mono->specialize(mut checker, reached)
+        var result: !BodyError = mono->specialize(mut checker, reached, mut templates)
         mem::swap(mut checker.out, mut image.module.bodies)
         if result.error == null && image.keep {
             let entries: checked::Run<checked::FnEntry>!BodyError = checker->engine_entries(
@@ -726,17 +1116,6 @@ pub fn check_package<Observer: MarkVisitor>(
             return export_gap
         }
     }
-    let slot_gap: ?CheckGap = try image->publish_interface_slots(
-        mut input,
-        units,
-        interfaces,
-        functions,
-        mut diags,
-        io,
-    )
-    if slot_gap != null {
-        return slot_gap
-    }
     input->bind_header(null)
     if image.keep {
         var env = BodyInput.new(TypeStore.new(null))
@@ -747,7 +1126,7 @@ pub fn check_package<Observer: MarkVisitor>(
         mono.walk.defaults.checker->push(workspace.borrow_engine(mut scratch, mut env, mut diags))
     }
     let image_gap: ?CheckGap = image->publish_types(
-        mut mono.walk.defaults,
+        mut mono.walk,
         mut input.types,
         input.sigs,
         units,
@@ -767,21 +1146,31 @@ pub fn check_package<Observer: MarkVisitor>(
             }
         }
     }
-    // Report in type order after instantiation, even with earlier header errors.
-    for i in input.types.oversized_c_records() {
-        let row: TypeRow = input.types.row(i)
-        let seen: Seen = row.seen ?? Seen{ src: row.src, at: 0, written: false }
-        let src: ?diag::Source = record_source(units, seen.src)
-        if src != null {
-            input.types.report_c_size(i, src, seen.at, mut diags)
+    var sizes = Sizes{ layouts: input.types.layouts(), declared: input.nominal, .. }
+    var size_input = BodyInput.new(mem::replace(mut input.types, TypeStore.new(null)))
+    var size_out = checked::Bodies.new()
+    var reader: Engine = workspace.borrow_engine(mut size_out, mut size_input, mut diags)
+    mem::swap(mut sizes.units, mut units)
+    let size_result: !BodyError = reader->report_sizes(mut sizes)
+    mem::swap(mut sizes.units, mut units)
+    input.types = own reader.input.types
+    diags.* = own reader.diags
+    if size_result.error != null {
+        match size_result.error {
+            BodyError.PrefixDamage => return RowError.Malformed
+            _ => return CheckGap.of(units[0].src, 0, reader.refused.clone())
         }
+    }
+    // Keep the installed slot space intact until the final layout walk.
+    if image.walk != null {
+        image.library = mem::replace(mut input.types.prefix, null)
     }
     if image_gap == null && image.keep {
         let header_gap: ?CheckGap = image->publish_headers(
             mut input.headers,
             input.types,
             units,
-            declared.files,
+            files,
         )
         if header_gap != null {
             return header_gap
@@ -789,6 +1178,9 @@ pub fn check_package<Observer: MarkVisitor>(
     }
     if !release {
         warn_unreached(mut diags.items)
+    }
+    if input.audit != null {
+        image.read_outcomes = mem::replace(mut input.audit.later, List<ReadOutcome>.new())
     }
     return image_gap
 }

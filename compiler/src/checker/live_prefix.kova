@@ -1,0 +1,509 @@
+//! Source library rows keep their checker IDs. The checked module is moved
+//! into the consumer with them: text, expression and body IDs stay private
+//! to this check, and loading a template needs no image codec.
+import std
+import std::mem
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct LivePrefix {
+    leaves: ?LibraryLeaves = null,
+    types: List<TypeRow> = List<TypeRow>.new(),
+    made: MadeIndex = MadeIndex{ .. },
+    marks: List<UsedUp> = List<UsedUp>.new(),
+    indexes: EngineTypeIndexes = EngineTypeIndexes{ .. },
+    sigs: List<SignatureRow> = List<SignatureRow>.new(),
+    published: List<PublishedSignature> = List<PublishedSignature>.new(),
+    functions: List<checked::Function> = List<checked::Function>.new(),
+    layouts: List<checked::TypeDecl> = List<checked::TypeDecl>.new(),
+    templates: Map<u32, LiveTemplate> = Map<u32, LiveTemplate>.new(),
+    c_files: Map<usize, u32> = Map<usize, u32>.new(),
+    nominal: u32 = 0,
+    written: u32 = 0,
+    methods: MethodSlots = MethodSlots{ .. },
+    type_names: Map<String, u32> = Map<String, u32>.new(),
+    function_names: Map<String, u32> = Map<String, u32>.new(),
+    constants: PackageConsts = PackageConsts{ .. },
+    operators: List<LiveOperator> = List<LiveOperator>.new(),
+    hashing: ?checked::Hashing = null,
+    scopes: List<BoundFile> = List<BoundFile>.new(),
+    link: List<Parts> = List<Parts>.new(),
+    imports: List<ImportMember> = List<ImportMember>.new(),
+    sources: Map<String, u32> = Map<String, u32>.new(),
+}
+
+struct LiveOperator {
+    op: u8,
+    left: checked::Type,
+    right: checked::Type,
+    slot: u32,
+}
+
+pub struct LiveTemplate {
+    pub names: List<LiveName> = List<LiveName>.new(),
+    pub header: ?u32 = null,
+    entries: List<EngineFnEntry> = List<EngineFnEntry>.new(),
+    calls: List<u32>,
+}
+
+pub struct LiveName {
+    pub kind: u8,
+    pub position: u32,
+    pub declares: bool,
+}
+
+// zig: checker/std_prefix.zig:Name.of
+fn LiveName.of(h: ForeignHeader, use: UsedName) LiveName {
+    let f: ?u32 = h.functions.get(use.name)
+    if f != null {
+        return LiveName{ kind: 0, position: f, declares: use.declares }
+    }
+    let k: ?u32 = h.constants.get(use.name)
+    if k != null {
+        return LiveName{ kind: 1, position: k, declares: use.declares }
+    }
+    let t: ?u32 = h.typedefs.get(use.name)
+    if t != null {
+        return LiveName{ kind: 2, position: t, declares: use.declares }
+    }
+    panic("unknown name in checked C header")
+}
+
+// zig: declarations.zig:importMembers
+fn import_members(units: []Unit) List<ImportMember> {
+    var items = List<ImportMember>.new()
+    for file, u in units {
+        for decl in u.file.decls {
+            let named: ast::Name
+            let public: bool
+            let kind: String
+            match decl {
+                ast::Decl.Func => {
+                    if decl.value.owner != null {
+                        continue
+                    }
+                    named = decl.value.name
+                    public = decl.value.public
+                    kind = "function"
+                }
+                ast::Decl.Struct => {
+                    named = decl.value.name
+                    public = decl.value.public
+                    kind = "type"
+                }
+                ast::Decl.Enum => {
+                    named = decl.value.name
+                    public = decl.value.public
+                    kind = "type"
+                }
+                ast::Decl.Alias => {
+                    named = decl.value.name
+                    public = decl.value.public
+                    kind = "type"
+                }
+                ast::Decl.Interface => {
+                    named = decl.value.name
+                    public = decl.value.public
+                    kind = "interface"
+                }
+                ast::Decl.Const => {
+                    named = decl.value.name
+                    public = decl.value.public
+                    kind = "constant"
+                }
+                ast::Decl.Test, ast::Decl.Builtin => continue
+            }
+            items->push(
+                ImportMember{
+                    file: u32(file),
+                    name: Name{ text: named.text(u.src).clone(), start: named.start },
+                    public: public,
+                    kind: own kind,
+                },
+            )
+        }
+    }
+    return items
+}
+
+// translate a source ordinal at the boundary between the two tables.
+fn (src: SourceRef).frozen_source() SourceRef {
+    match src {
+        SourceRef.File => return SourceRef.Std{ index: src.index }
+        _ => return src
+    }
+}
+
+// The package walk lends one pending declaration at a time, then returns
+// after publishing the interface slots to finish the prefix. Detach each
+// body's uses before giving its workspace back to the walk.
+// zig: checker/std_prefix.zig:freeze
+fn (p: mut LivePrefix)->freeze(
+    image: mut PackageImage,
+    c: mut Engine,
+    units: mut List<Unit>,
+    endless: EndlessGraph,
+    originals: []Unit,
+    request: Request,
+    later: mut Unchecked,
+    w: mut BodyWorkspace,
+    job: ?PackageJob,
+    io: std::Io,
+) ?CheckGap!RowError {
+    if job != null {
+        let file: usize = job.unit
+        let slot: u32 = job.slot
+        let header: ?u32 = units[file].header
+        mem::swap(mut c.src, mut units[file].src)
+        mem::swap(mut c.file, mut units[file].file)
+        c.decl = job.decl
+        let done: !BodyError = later->check(mut c, mut w, mut image.module.bodies, p, null, io)
+        mem::swap(mut c.file, mut units[file].file)
+        mem::swap(mut c.src, mut units[file].src)
+        if done.error != null {
+            match done.error {
+                BodyError.PrefixDamage => return RowError.Malformed
+                _ => return unported(w.refused.clone(), units[file].src, job.span.start)
+            }
+        }
+        if later.erred {
+            return null
+        }
+        var t = LiveTemplate{
+            entries: mem::replace(mut c.input.types.fn_entries, List<EngineFnEntry>.new()),
+            calls: w.called.clone(),
+            ..
+        }
+        if header != null && usize(header) < c.input.types.headers.len() {
+            let uses: HeaderUse = mem::replace(
+                mut c.input.types.headers[usize(header)],
+                HeaderUse{ .. },
+            )
+            for list in uses.lists {
+                if list.len() != 0 {
+                    later.erred = true
+                    return null
+                }
+            }
+            for name in uses.used.names {
+                let h = ForeignHeader.bound(c.input.c)
+                t.names->push(LiveName.of(h, name))
+            }
+            if t.names.len() != 0 {
+                t.header = p.c_files.get(file)
+            }
+        }
+        p.templates->put(slot, own t)
+        return null
+    }
+    var reached = Set<u32>.new()
+    for k in 0..<c.input.written.end {
+        if !p.templates.contains(k) {
+            continue
+        }
+        reached->add(k)
+    }
+    endless.endless_calls(mut c.input.types, units, reached, mut c.diags)
+    if c.diags.items.len() != 0 {
+        return null
+    }
+    if image.gap != null {
+        return image.gap.clone()
+    }
+    for i in 0..<c.input.types.len() {
+        let held: ?Held!BodyError = c->engine_held_of(i)
+        if held.error != null {
+            return RowError.Malformed
+        }
+        let bound: ?ThreadBound!BodyError = c->thread_bound(checked::Type.of_named(i))
+        if bound.error != null {
+            return RowError.Malformed
+        }
+    }
+    var layouts: Layouts!BodyError = c->engine_layout_decls()
+    if layouts.error != null {
+        return RowError.Malformed
+    }
+    layouts->engine_lay_out()
+    p.imports = import_members(units)
+    for i, u in units {
+        p.sources->put(u.src.name.clone(), u32(i))
+    }
+    var sizes = Sizes{ layouts: own layouts, declared: c.input.nominal, .. }
+    mem::swap(mut sizes.units, mut units)
+    let result: !BodyError = c->report_sizes(mut sizes)
+    mem::swap(mut sizes.units, mut units)
+    if result.error != null {
+        return RowError.Malformed
+    }
+    if c.diags.items.len() != 0 {
+        return null
+    }
+    let properties: !BodyError = c->layout_properties(mut image.module, mut p.layouts, true)
+    if properties.error != null {
+        return RowError.Malformed
+    }
+    for stub in image.functions {
+        if stub.dispatch {
+            lower_params(
+                mut image.module.bodies,
+                p.layouts,
+                sizes.layouts,
+                stub.body,
+                0,
+                stub.params,
+            )
+        }
+    }
+    let leaves: ?LibraryLeaves!BodyError = c->library(units, request.std_headers)
+    if leaves.error != null {
+        return RowError.Malformed
+    }
+    if leaves == null {
+        return null
+    }
+    p.leaves = own leaves
+    p.link = index(originals, request.std_modules)
+    return null
+}
+
+// Transfer the arena-backed table to the consumer. All source ordinals
+// change domains together; expression and type ordinals do not change.
+fn (p: mut LivePrefix)->publish_table(
+    image: mut PackageImage,
+    input: mut BodyInput,
+    units: mut List<Unit>,
+    modules: []String,
+) {
+    p.nominal = input.nominal.end
+    p.written = input.written.end
+    p.hashing = image.hashing
+    p.sigs = mem::replace(mut input.sigs, List<SignatureRow>.new())
+    for k in 0..<p.sigs.len() {
+        p.sigs[k].callee.access.src = p.sigs[k].callee.access.src.frozen_source()
+    }
+    p.functions = mem::replace(mut image.functions, List<checked::Function>.new())
+    for k in 0..<p.functions.len() {
+        p.functions[k].reached = false
+    }
+    p.published = mem::replace(mut image.sigs, List<PublishedSignature>.new())
+    p.methods = mem::replace(mut input.methods, MethodSlots{ .. })
+    p.function_names = mem::replace(mut input.function_names.package, Map<String, u32>.new())
+    p.type_names = mem::replace(mut input.type_names.package, Map<String, u32>.new())
+    p.constants = mem::replace(mut input.consts, PackageConsts{ .. })
+    for k in 0..<p.constants.rows.len() {
+        let decl: ?ast::Const = p.constants.rows[k].decl
+        let src: SourceRef = p.constants.rows[k].access.src
+        let file: ?u32 = src.declaration_unit()
+        if decl != null && file != null {
+            p.constants.rows[k].installed_name = decl.name.text(units[usize(file)].src).clone()
+        }
+        p.constants.rows[k].access.src = src.frozen_source()
+    }
+    for op in input.operators {
+        let params: List<ParamType> = op.callee.types.params
+        p.operators->push(
+            LiveOperator{
+                op: operator_key_tag(op.op),
+                left: input.types.operator_bare(params[0].type),
+                right: input.types.operator_right_key(right_operand(params)),
+                slot: op.callee.slot,
+            },
+        )
+    }
+    p.made = mem::replace(mut input.types.made, MadeIndex{ .. })
+    p.types = mem::replace(mut input.types.rows, List<TypeRow>.new())
+    for k in 0..<p.types.len() {
+        p.types[k].src = p.types[k].src.frozen_source()
+        let seen: ?Seen = p.types[k].seen
+        if seen != null {
+            p.types[k].seen = Seen{
+                src: seen.src.frozen_source(),
+                at: seen.at,
+                written: seen.written,
+            }
+        }
+    }
+    p.marks = mem::replace(mut input.types.used_up_marks, List<UsedUp>.new())
+    p.indexes = mem::replace(mut input.types.source_indexes, EngineTypeIndexes{ .. })
+    for k in 0..<p.indexes.lines.len() {
+        p.indexes.lines[k].src = p.indexes.lines[k].src.frozen_source()
+    }
+    var files = StdFiles{ paths: modules.clone(), .. }
+    for i in 0..<units.len() {
+        let src: diag::Source = mem::replace(mut units[i].src, diag::Source.empty())
+        files.files->push(StdFile{ name: src.name.clone(), module: src.module.clone() })
+        p.scopes->push(
+            BoundFile{ line_starts: src.line_starts.clone(), scope: input.file_scopes[i].clone() },
+        )
+    }
+    var library = Prefix{ files: own files, n_types: u32(p.types.len()), .. }
+    if p.leaves != null {
+        library.header_fingerprints = p.leaves.headers.clone()
+    }
+    library.live->push(mem::replace(mut p, LivePrefix{ .. }))
+    image.library = own library
+}
+
+// Materialize the module rows (field names, C signatures and methods)
+// before filling in the semantic properties of the laid-out types.
+fn (p: mut LivePrefix)->layout_rows(
+    image: mut PackageImage,
+    input: mut BodyInput,
+    units: []Unit,
+    walk: WitnessReplay,
+) ?CheckGap {
+    for i in 0..<input.types.len() {
+        let row: TypeRow = input.types.row(i).clone()
+        let t = checked::Type.of_named(i)
+        var layout: ?checked::TypeDecl = local_image_type(mut image.module, input.types, row, t)
+        if row.c_record != null {
+            let data: ?ForeignLayout = input.types.record_layout(t)
+            if data != null && data.callback != null {
+                layout = data.callback.image_row(
+                    mut image.module,
+                    input.types,
+                    row.name,
+                    input.headers,
+                )
+            } else if data != null {
+                let h = ForeignHeader.bound(input.headers[usize(data.header)])
+                layout = input.types.c_layout_row(h, i, mut image.module)
+            }
+        }
+        if layout == null {
+            layout = local_record_type(mut image.module, units, input.packages, input.types, i)
+        }
+        if layout == null {
+            layout = local_interface_type(
+                mut image.module,
+                units,
+                input.packages,
+                input.types,
+                image.sigs,
+                0,
+                i,
+            )
+        }
+        if layout == null {
+            layout = walk.instance_image_type(mut image.module, mut input.types, i)
+        }
+        if layout == null {
+            return unported("zig:checker.zig:layoutProperties", units[0].src, 0)
+        }
+        p.layouts->push(layout)
+    }
+    return null
+}
+
+// zig: checker.zig:layoutProperties
+fn (c: mut Engine)->layout_properties(
+    m: mut checked::Module,
+    rows: mut List<checked::TypeDecl>,
+    hashes: bool,
+) !BodyError {
+    let end: u32 = try c->engine_table_all_types()
+    for i in 0..<end {
+        let s: TypeRow = c.input.types.row(i).clone()
+        let t = checked::Type.of_named(i)
+        var out: checked::TypeDecl = rows[usize(i)]
+        if !s.open {
+            let identity: ?String = try c->engine_concrete_type(t)
+            if identity != null {
+                out.identity = m->intern(identity)
+            }
+        }
+        out.exported = s.exported
+        // The source library has no package dependencies. The declaration
+        // projection already carries the export signature of a C callback.
+        out.header = s.exported
+        out.mutex = try c->engine_mutex_of(t) != null
+        if !s.open && c.engine_source_in_std(s.src) && s.drops {
+            let base: String = (try c->engine_table_type_at(s.engine_types_decl(i))).name
+            match base {
+                "Map", "Set" => out.drop_storage = checked::DropStorage.TableEntries
+                "std::HandleMap" => out.drop_storage = checked::DropStorage.HandleSlots
+                "std::Mutex" => out.drop_storage = checked::DropStorage.Mutex
+                "std::ReadWriteMutex" => out.drop_storage = checked::DropStorage.RwMutex
+                "std::Sender" => out.drop_storage = checked::DropStorage.Sender
+                "std::Receiver" => out.drop_storage = checked::DropStorage.Receiver
+                _ => {}
+            }
+        }
+        out.drops = s.drops
+        out.handle = !s.open && try c->engine_handle_pointer(i) != null
+        out.needs_drop = (
+            !s.open && !try c->engine_is_plain_in(t) && !try c->engine_types_is_slice(t)
+        )
+        out.primitive = try c->engine_types_primitive(t)
+        let aggregate: bool = (
+            !s.open
+            && !s.param
+            && !s.pointer
+            && s.iface == null
+            && !out.primitive
+            && !try c->engine_types_is_slice(t)
+        )
+        out.copies_view = aggregate && try c->engine_view_copies_in(t)
+        out.slice = null
+        out.list = null
+        if !s.open {
+            out.slice = try c->engine_slice_item(t)
+            let list: ?EngineTypesListOf = try c->engine_types_list_of(t)
+            if list != null {
+                out.list = checked::ListFields{ items: list.items, count: list.count }
+            }
+        }
+        out.equality = !s.open && !s.param && try c->engine_unequal(t) == null
+        out.derived_hash = (
+            hashes
+            && !s.open
+            && !s.param
+            && s.iface == null
+            && (
+                s.array != null
+                || (
+                    (
+                            (try c->engine_table_type_at(s.engine_types_decl(i))).std_ifaces
+                            & (u8(1) << HASH_TAG)
+                        )
+                        != 0
+                    && !(try c->engine_table_type_at(s.engine_types_decl(i))).own_hash
+                )
+            )
+            && try c->engine_hashed(t)
+        )
+        rows[usize(i)] = out
+    }
+}
+
+pub fn (p: Prefix).from_source() bool {
+    return p.live.len() != 0
+}
+
+pub fn (p: Prefix).source_layout(slot: u32) checked::TypeDecl {
+    return p.live[0].layouts[usize(slot)]
+}
+
+pub fn (p: Prefix).source_function(slot: u32) checked::Function {
+    return p.live[0].functions[usize(slot)]
+}
+
+pub fn (p: Prefix).source_template(slot: u32) ?LiveTemplate in p {
+    return p.live[0].templates.get(slot)
+}
+
+pub fn (t: LiveTemplate).callbacks(m: mut checked::Module) List<PrefixEntry> {
+    var rows = List<PrefixEntry>.new()
+    for x in t.entries {
+        rows->push(
+            PrefixEntry{
+                target: x.checked_target(mut m),
+                type: x.type,
+                symbol: m->intern(x.symbol),
+            },
+        )
+    }
+    return rows
+}

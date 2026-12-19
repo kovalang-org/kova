@@ -1,0 +1,323 @@
+//! Report the first oversized written type, not every enclosing value or
+//! the implementation types created while instantiating a generic field.
+import c
+import std
+import kova_selfhost::host
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+const SIZE_LIMIT: String = "2^50 bytes (1 PiB) or more, past any machine's memory, and no value may"
+
+enum SizeState implements std::Equality {
+    Unknown,
+    Walking,
+    Fits,
+    Covered,
+    Uncovered,
+}
+
+struct SizeWalk {
+    index: u32,
+    variant: usize = 0,
+    field: usize = 0,
+    error_side: bool = false,
+}
+
+// zig: type_sizes.zig:Sizes.held
+fn size_held(i: u32) SizeWalk {
+    return SizeWalk{ index: i, .. }
+}
+
+// zig: type_sizes.zig:Sizes.Held.next
+fn (h: mut SizeWalk)->next_part(store: TypeStore) ?u32 {
+    let row: TypeRow = store.row(h.index)
+    for h.variant < row.lists() {
+        let fields: []Field = row.list(h.variant)
+        if h.field == fields.len() {
+            h.variant += 1
+            h.field = 0
+            continue
+        }
+        let f: Field = fields[h.field]
+        let b: checked::Type = f.type.base()
+        var t: checked::Type = b
+        if b.is_union() && !h.error_side {
+            t = b.union_value().base()
+            h.error_side = true
+        } else {
+            if b.is_union() {
+                t = b.union_error()
+            }
+            h.error_side = false
+            h.field += 1
+        }
+        if !f.is_indirect && t.named_index() != null {
+            return t.named_index()
+        }
+    }
+    return null
+}
+
+// zig: tables.zig:Runs.contains
+fn (r: DeclarationRuns).contains_declaration(i: u32) bool {
+    return i < r.prefix_end || (r.start <= i && i < r.end)
+}
+
+// zig: checked.zig:sizeOf
+fn (layouts: Layouts).size_of(t: checked::Type) u64 {
+    return layouts.of(t).size
+}
+
+struct Sizes {
+    layouts: Layouts,
+    declared: DeclarationRuns,
+    states: List<SizeState> = List<SizeState>.new(),
+    units: List<Unit> = List<Unit>.new(),
+    answer: SizeState = SizeState.Unknown,
+    failure: ?BodyError = null,
+}
+
+struct SizeIndex {
+    slot: u32,
+}
+
+// zig: type_sizes.zig:report
+fn (c: mut Engine)->report_sizes(s: mut Sizes) !BodyError {
+    let declared: DeclarationRuns = s.declared
+    let end: u32 = c.input.types.len()
+    var big = false
+    for i in declared.start..<end {
+        if s.layouts.engine_too_big(checked::Type.of_named(i)) {
+            big = true
+            break
+        }
+    }
+    if !big {
+        return
+    }
+    s.states = List<SizeState>.filled(usize(end), SizeState.Unknown)
+    for i in 0..<end {
+        try c->size_state(i, mut s)
+    }
+    var inner = List<bool>.filled(s.states.len(), false)
+    for i, state in s.states {
+        if state == SizeState.Uncovered {
+            var parts: SizeWalk = size_held(u32(i))
+            for let k = parts->next_part(c.input.types) {
+                inner[usize(k)] = true
+            }
+        }
+    }
+    for i in 0..<end {
+        if s.states[usize(i)] == SizeState.Uncovered && !inner[usize(i)] {
+            var seen: ?Seen = (try c->engine_info_at(i)).seen
+            if seen == null {
+                let fallback: u32
+                if declared.start < end {
+                    fallback = declared.start
+                } else {
+                    fallback = 0
+                }
+                seen = Seen{ src: (try c->engine_info_at(fallback)).src, at: 0, written: false }
+            }
+            try c->too_big_error(i, s.layouts, s.units, seen.src, seen.at)
+            c->cover_size(i, mut s)
+        }
+    }
+}
+
+export fn size_state_continue(c: mut Engine, at: SizeIndex, s: mut Sizes) {
+    let result: SizeState!BodyError = c->size_state(at.slot, mut s)
+    s.failure = result.error
+    if result.error == null {
+        s.answer = result
+    }
+}
+
+#c(blocks)
+// zig: type_sizes.zig:Sizes.state
+fn (c: mut Engine)->size_state(i: u32, s: mut Sizes) SizeState!BodyError {
+    if host::stack_low() {
+        let at = SizeIndex{ slot: i }
+        let err: i32 = c::kova_host_fresh_stack(size_state_continue, mut c, at, mut s)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if s.failure != null {
+            return s.failure
+        }
+        return s.answer
+    }
+    let state: SizeState = s.states[usize(i)]
+    if state == SizeState.Walking {
+        return SizeState.Fits
+    }
+    if state != SizeState.Unknown {
+        return state
+    }
+    if !s.layouts.engine_too_big(checked::Type.of_named(i)) {
+        s.states[usize(i)] = SizeState.Fits
+        return SizeState.Fits
+    }
+    s.states[usize(i)] = SizeState.Walking
+    var covered = false
+    var parts: SizeWalk = size_held(i)
+    for let k = parts->next_part(c.input.types) {
+        if try c->size_state(k, mut s) == SizeState.Covered {
+            covered = true
+        }
+    }
+    let row: TypeRow = try c->engine_info_at(i)
+    let seen: ?Seen = row.seen
+    s.states[usize(i)] = SizeState.Uncovered
+    if covered {
+        s.states[usize(i)] = SizeState.Covered
+    } else if s.declared.contains_declaration(i) {
+        let origin: SourceRef = row.src
+        let at: u32 = row.name_start
+        try c->too_big_error(i, s.layouts, s.units, origin, at)
+        c->cover_size(i, mut s)
+    } else if seen != null && seen.written {
+        try c->too_big_error(i, s.layouts, s.units, seen.src, seen.at)
+        c->cover_size(i, mut s)
+    }
+    return s.states[usize(i)]
+}
+
+export fn size_cover_continue(c: mut Engine, at: SizeIndex, s: mut Sizes) {
+    c->cover_size(at.slot, mut s)
+}
+
+#c(blocks)
+// zig: type_sizes.zig:Sizes.cover
+fn (c: mut Engine)->cover_size(i: u32, s: mut Sizes) {
+    if host::stack_low() {
+        let at = SizeIndex{ slot: i }
+        let err: i32 = c::kova_host_fresh_stack(size_cover_continue, mut c, at, mut s)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return
+    }
+    s.states[usize(i)] = SizeState.Covered
+    var parts: SizeWalk = size_held(i)
+    for let k = parts->next_part(c.input.types) {
+        if s.states[usize(k)] == SizeState.Uncovered {
+            c->cover_size(k, mut s)
+        }
+    }
+}
+
+// zig: type_sizes.zig:Sizes.sizeText
+fn (layouts: Layouts).size_text(t: checked::Type) String {
+    if layouts.engine_too_big(t) {
+        return "2^50 bytes or more"
+    }
+    let size: u64 = layouts.size_of(t)
+    if size == 1 {
+        return "1 byte"
+    }
+    return "${size} bytes"
+}
+
+// zig: type_sizes.zig:Sizes.tooBigError
+fn (c: mut Engine)->too_big_error(
+    i: u32,
+    layouts: Layouts,
+    units: []Unit,
+    origin: SourceRef,
+    at: u32,
+) !BodyError {
+    let src: diag::Source
+    match origin {
+        SourceRef.File => src = units[usize(origin.index)].src
+        _ => panic("oversized type without a package source")
+    }
+    let row: TypeRow = c.input.types.row(i)
+    let t: checked::Type = checked::Type.of_named(i)
+    let name: String = field_type_name(t, src, units, c.input.types)
+    let record: ?ForeignLayout = c.input.types.record_layout(t)
+    if record != null && record.layout != null {
+        c.diags->add(
+            src,
+            at,
+            "type-too-big",
+            "`${name}` takes ${record.layout.size} bytes, ${SIZE_LIMIT}",
+            "hold the pointer C hands over, `?Ptr<${name}>`",
+        )
+        return
+    }
+    let count: ?u64 = row.array
+    if count != null {
+        let item: checked::Type = row.fields[0].type
+        let item_name: String = field_type_name(item, src, units, c.input.types)
+        c.diags->add(
+            src,
+            at,
+            "type-too-big",
+            "`${name}` is ${count} items of ${layouts.size_text(item)}, ${SIZE_LIMIT}",
+            "hold so many items in a `List<${item_name}>`, which grows as the program runs",
+        )
+        return
+    }
+    var variant: usize = 0
+    var big_index: ?usize = null
+    var largest: u64 = 0
+    for v in 0..<row.lists() {
+        for j, f in row.list(v) {
+            let size: u64
+            if !f.is_indirect {
+                size = layouts.size_of(f.type)
+            } else {
+                size = 8
+            }
+            if big_index == null || size > largest {
+                variant = v
+                big_index = j
+                largest = size
+            }
+        }
+    }
+    if big_index == null {
+        c.diags->add(src, at, "type-too-big", "`${name}` takes ${SIZE_LIMIT}", null)
+        return
+    }
+    let fields: []Field = row.list(variant)
+    let f: Field = fields[big_index]
+    var field: String = "`${f.name}`"
+    if variant != 0 && row.variants != null {
+        field->append(" of `${row.variants[variant - 1].name.text}`")
+    }
+    let message = "`${name}` takes ${SIZE_LIMIT}: its biggest field, ${field}, ${diag::an(field_type_name(f.type, src, units, c.input.types))}, takes ${layouts.size_text(f.type)}"
+    var same: usize = 0
+    for other in fields {
+        if !other.is_indirect && other.type == f.type {
+            same += 1
+        }
+    }
+    let is_indirect: bool = f.is_indirect
+    let g: u32 = (try c->engine_info_at(i)).generic ?? i
+    let decl: TypeRow = try c->engine_info_at(g)
+    let written: checked::Type = decl.list(variant)[big_index].type
+    if g != i {
+        field->append(
+            ", where `${field_type_name(checked::Type.of_named(g), src, units, c.input.types)}` declares it,",
+        )
+    }
+    var item: ?checked::Type = null
+    if !is_indirect {
+        let k: ?u32 = written.base().named_index()
+        if k != null && (try c->engine_info_at(k)).array != null {
+            item = (try c->engine_info_at(k)).fields[0].type
+        }
+    }
+    let fix: String
+    if item != null {
+        fix = "make ${field} a `List<${field_type_name(item, src, units, c.input.types)}>`, which grows as the program runs"
+    } else if same > 1 {
+        fix = "hold ${field} `indirect`, on the heap; a tree is one type that holds its branches through `indirect` fields, not a type for each level"
+    } else {
+        fix = "hold ${field} `indirect`, on the heap"
+    }
+    c.diags->add(src, at, "type-too-big", own message, own fix)
+}

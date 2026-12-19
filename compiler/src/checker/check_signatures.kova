@@ -7,12 +7,12 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::package
 import kova_selfhost::std_assets
-import kova_selfhost::target
 
 struct FunctionAdmission {
     scope: List<Scoped> = List<Scoped>.new(),
     owner_type: ?checked::Type = null,
     owner_count: usize = 0,
+    declaration_name: ?String = null,
     shape_error: bool = false,
     view_error: bool = false,
     misdeclared: bool = false,
@@ -27,11 +27,23 @@ fn unported_signature(reason: own String) FunctionAdmission {
     return FunctionAdmission{ reason: own reason, .. }
 }
 
+// Header diagnostics need the declaration tables but no body syntax.
+fn (types: mut TypeStore)->take_signature_reader(
+    src: diag::Source,
+    file: u32,
+    names: Declared,
+    diags: mut diag::DiagnosticList,
+) Engine {
+    let parsed = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+    return types->take_declaration_file(src.clone(), own parsed, file, names, mut diags)
+}
+
 fn check_function_signature(
     units: []Unit,
     src: diag::Source,
     file: u32,
     f: ast::Fn,
+    outer: []Scoped,
     is_main: bool,
     slot: u32,
     partial: bool,
@@ -41,7 +53,7 @@ fn check_function_signature(
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) FunctionAdmission!RowError {
-    if f.bodyless || f.local != null {
+    if f.bodyless {
         return unported_signature("zig:declarations.zig:collect")
     }
     let written_owner: ?ast::Name = f.owner
@@ -100,36 +112,6 @@ fn check_function_signature(
         attached = Attachment{ .. }
     }
     let owner: ?u32 = attached.decl
-    if owner != null {
-        let short: String = f.name.text(src)
-        let row: TypeRow = types.row(owner)
-        // The conformance pass handles clone hooks on cleanup types.
-        if short == "copy" || (short == "clone" && !row.drops && row.name != SLICE_DECL) {
-            reserved_copy_method(src, f, row, mut diags)
-        } else {
-            for field in row.fields {
-                if field.name == short {
-                    let origin: SourceRef = row.src
-                    match origin {
-                        SourceRef.File => {
-                            let other: diag::Source = units[usize(origin.index)].src
-                            let line: u32 = other.line_col(field.start).line
-                            let name: String = row.declared_name ?? row.name
-                            diags->add(
-                                src,
-                                f.name.start,
-                                "field-function",
-                                "`${name}` has a field `${short}`, so a function attached to it can't take that name",
-                                "rename the function or the field `${short}`, on ${other.name}:${line}, so that `${short}` and `${short}()` don't both exist",
-                            )
-                        }
-                        _ => return unported_signature("zig:declarations.zig:collect")
-                    }
-                    break
-                }
-            }
-        }
-    }
     if f.on_value && written_owner == null {
         return unported_signature("zig:generics.zig:attachTo")
     }
@@ -138,12 +120,29 @@ fn check_function_signature(
         scope = types->operator_parameters(operands, file, src)
     }
     let receiver_type: ?checked::Type
-    let owner_count: usize = attached.scope.len()
+    let owner_count: usize
+    if attached.rejected {
+        owner_count = 0
+    } else {
+        owner_count = attached.scope.len()
+    }
     if written_owner != null {
         scope = own attached.scope
         receiver_type = attached.receiver
     } else {
         receiver_type = null
+    }
+    for x in outer {
+        var shadowed = false
+        for t in f.type_params {
+            if t.name.text(src) == x.name {
+                shadowed = true
+                break
+            }
+        }
+        if !shadowed {
+            scope->push(x.clone())
+        }
     }
     let public: bool = f.public && !attached.rejected && (owner == null || types.row(owner).public)
     var e = Exposer{ name: shown_name(f, src), part: "its signature", public: public, .. }
@@ -218,6 +217,19 @@ fn check_function_signature(
         return unported_signature(reader.gap.reason.clone())
     }
     let sig: SignatureTypes = resolved.types
+    let local: ?ast::Hoisted = f.local
+    if local != null {
+        var c: Engine = types->take_signature_reader(src, file, names, mut diags)
+        let result: !BodyError = c->local_function_fix(f, local, sig, scope)
+        types.* = own c.input.types
+        diags.* = own c.diags
+        if result.error != null {
+            match result.error {
+                BodyError.PrefixDamage => return RowError.Malformed
+                _ => return unported_signature(own c.refused)
+            }
+        }
+    }
     var poison = false
     for j in before_types..<diags.items.len() {
         let name: String = diags.items[j].name.clone()
@@ -286,16 +298,12 @@ fn check_function_signature(
     } else {
         import_std = ", with `import std` at the top of the file"
     }
-    let hints: List<SingleTypeParam> = try used_once(
-        units,
-        types,
-        src,
-        f,
-        sig,
-        scope,
-        import_std,
-        mut diags,
-    )
+    let hints: List<SingleTypeParam>
+    if local == null && f.type_params.len() != 0 {
+        hints = try used_once(units, types, src, f, sig, scope, import_std, mut diags)
+    } else {
+        hints = List<SingleTypeParam>.new()
+    }
     if public {
         try e->signature(f, file, units, names, types, mut diags)
     }
@@ -303,6 +311,7 @@ fn check_function_signature(
         scope: scope.clone(),
         owner_type: receiver_type,
         owner_count: owner_count,
+        declaration_name: own resolved.declaration_name,
         shape_error: resolved.shape_error,
         view_error: resolved.view_error,
         misdeclared: misdeclared,
@@ -313,7 +322,9 @@ fn check_function_signature(
             type_params: generic_scope_types(scope),
             short: own resolved.short,
             owner: owner,
-            on_value: f.on_value,
+            // Apply mustAttach to the callee shared by every lookup, not only
+            // the dense signature table. Collision checks use the written form.
+            on_value: f.on_value || misdeclared,
             iterator_: f.iterator_,
             view: resolved.view,
             place: resolved.place,
@@ -597,7 +608,18 @@ fn signature_label(f: ast::Fn, src: diag::Source, c: Callee) String {
     if f.operator != null {
         return c.short.clone()
     }
-    let name: String = shown_name(f, src)
+    let name: String
+    if src.in_std {
+        let owner: ?ast::Name = f.owner
+        if owner != null {
+            let type_name: String = engine_declared_name(src, owner.text(src))
+            name = "${ast::without_type_constraints(type_name)}.${c.short}"
+        } else {
+            name = engine_declared_name(src, c.short)
+        }
+    } else {
+        name = shown_name(f, src)
+    }
     if c.twin {
         let owner: String = name[..<(name.len() - c.short.len() - 1)]
         return "${owner}->${c.short}"
@@ -631,6 +653,7 @@ pub struct PackageJob {
     scope: List<Scoped> = List<Scoped>.new(),
     pub owner_type: ?checked::Type = null,
     owner_count: usize = 0,
+    declaration_name: ?String = null,
     shape_error: bool = false,
     view_error: bool = false,
     misdeclared: bool = false,
@@ -670,7 +693,6 @@ struct PackageSignatures {
     rejected: List<RejectedAttachment> = List<RejectedAttachment>.new(),
     value_fns: Map<u32, String> = Map<u32, String>.new(),
     operators: List<DeclaredOperator> = List<DeclaredOperator>.new(),
-    usage: List<CheckGap> = List<CheckGap>.new(),
 }
 
 fn collect_package_signatures(
@@ -684,7 +706,6 @@ fn collect_package_signatures(
     admitted: mut PackageSignatures,
     io: std::Io,
 ) ?CheckGap!RowError {
-    let first_type: u32 = types.published_len()
     var jobs = List<PackageJob>.new()
     var function_names = Names.over(std_assets::PrefixSection.ByName)
     var module_id = Map<String, usize>.new()
@@ -695,17 +716,13 @@ fn collect_package_signatures(
     var rejected = List<RejectedAttachment>.new()
     var value_fns = Map<u32, String>.new()
     var operators = List<DeclaredOperator>.new()
-    var methods = Set<String>.new()
+    var methods = Map<String, u32>.new()
     var exports = Map<String, ExportSite>.new()
     check_export_structs(units, types, packages, mut exports, mut diags)
-    var usage = List<CheckGap>.new()
     var test_names = Map<String, TestSite>.new()
     // Collect every signature before checking constants or bodies.
     for k, u in units {
-        let c_at: ?u32 = declared.files[k].c_import
-        if (usage.len() == 0 || inventory.enabled) && c_at != null && !u.file.uses_c {
-            usage->push(CheckGap.of(u.src, c_at, "unused C import analysis"))
-        }
+        var fn_scopes = Map<u32, usize>.new()
         for i, d in u.file.decls {
             match d {
                 ast::Decl.Func => {
@@ -772,11 +789,24 @@ fn collect_package_signatures(
                         }
                     }
                     let before: usize = diags.items.len()
+                    let local: ?ast::Hoisted = f.local
+                    let outer: []Scoped
+                    if local != null && local.around != null {
+                        let at: ?usize = fn_scopes.get(local.around)
+                        if at != null {
+                            outer = jobs[at].scope
+                        } else {
+                            outer = []
+                        }
+                    } else {
+                        outer = []
+                    }
                     let admission: FunctionAdmission = try check_function_signature(
                         units,
                         u.src,
                         u32(k),
                         f,
+                        outer,
                         main_,
                         next_fn,
                         inventory.incomplete,
@@ -839,7 +869,7 @@ fn collect_package_signatures(
                     let operator: ?ast::Operator = f.operator
                     let owner: ?u32 = callee.owner
                     if operator != null {
-                        let operator_before: usize = diags.items.len()
+                        // Registration rejects invalid entries, not their body jobs.
                         register_operator(
                             mut operators,
                             types,
@@ -856,17 +886,6 @@ fn collect_package_signatures(
                             mut diags,
                         )
                         try types.prefix_status()
-                        if diags.items.len() != operator_before {
-                            let gap: CheckGap = diagnostic_gap(
-                                diags.items[operator_before],
-                                "operator declaration diagnostics",
-                            )
-                            if inventory->stop(gap, "function body") {
-                                return gap
-                            }
-                            diags.items->keep_first(operator_before)
-                            continue
-                        }
                     } else if admission.rejected {
                         let receiver: ?ast::Name = f.owner
                         if receiver == null {
@@ -881,23 +900,57 @@ fn collect_package_signatures(
                     } else if owner != null {
                         diagnose_operator_method(u.src, f, callee.types, types, mut diags)
                         let key: String = "${owner}:${short}"
-                        if methods.contains(key) {
-                            let gap: CheckGap = CheckGap.of(
-                                u.src,
-                                f.name.start,
-                                "duplicate attached functions",
-                            )
-                            if inventory->stop(gap, "function body") {
-                                return gap
+                        let first: ?u32 = declared_method(methods, key)
+                        let row: TypeRow = types.row(owner)
+                        let field: ?u32 = engine_record_field(row.fields, short)
+                        if (
+                            engine_is_copy_word(short)
+                            && !((row.drops || row.name == SLICE_DECL) && short == "clone")
+                        ) {
+                            reserved_copy_method(u.src, f, row, mut diags)
+                        } else if field != null {
+                            let origin: SourceRef = row.src
+                            match origin {
+                                SourceRef.File => {
+                                    let other: diag::Source = units[usize(origin.index)].src
+                                    let line: u32 = (
+                                        other.line_col(row.fields[usize(field)].start).line
+                                    )
+                                    let name: String = row.spelled_in(u.src, units)
+                                    diags->add(
+                                        u.src,
+                                        f.name.start,
+                                        "field-function",
+                                        "`${name}` has a field `${short}`, so a function attached to it can't take that name",
+                                        "rename the function or the field `${short}`, on ${other.name}:${line}, so that `${short}` and `${short}()` don't both exist",
+                                    )
+                                }
+                                _ => {
+                                    return CheckGap.of(
+                                        u.src,
+                                        f.name.start,
+                                        "zig:declarations.zig:collect",
+                                    )
+                                }
                             }
-                            continue
+                        } else if first != null {
+                            let other: DeclarationSite = try declared_signature(
+                                types.installed(),
+                                first_slot,
+                                units,
+                                jobs,
+                                first,
+                            )
+                            duplicate_method(units, other, u.src, f, callee, mut diags)
                         }
-                        methods->add(own key)
-                        attached->push(callee.clone())
-                        if f.on_value && value_fns.get(owner) == null {
-                            value_fns->put(owner, short.clone())
+                        if first == null {
+                            methods->put(own key, next_fn)
+                            attached->push(callee.clone())
+                            if f.on_value && value_fns.get(owner) == null {
+                                value_fns->put(owner, short.clone())
+                            }
                         }
-                    } else {
+                    } else if f.owner == null {
                         let previous: ?u32 = try function_names->claim(
                             types.installed(),
                             key_of(u.src.prefix(), short),
@@ -906,17 +959,25 @@ fn collect_package_signatures(
                         if previous != null {
                             // Calls keep naming the first; the second's body is
                             // still checked.
-                            if !duplicate_function(units, jobs, previous, u.src, f, mut diags) {
-                                let gap: CheckGap = CheckGap.of(
-                                    u.src,
-                                    f.name.start,
-                                    "duplicate function declarations",
-                                )
-                                if inventory->stop(gap, "function body") {
-                                    return gap
-                                }
-                                continue
-                            }
+                            let other: DeclarationSite = try declared_signature(
+                                types.installed(),
+                                first_slot,
+                                units,
+                                jobs,
+                                previous,
+                            )
+                            let file: String = try other.file_name(units, types.installed())
+                            diags->add(
+                                u.src,
+                                f.name.start,
+                                "duplicate-function",
+                                "a function named `${short}` already exists, at ${file}:${other.line}",
+                                duplicate_fix(
+                                    file,
+                                    u.src.name,
+                                    "rename one of them, or remove one",
+                                ),
+                            )
                         } else {
                             let known: ?usize = module_id.get(u.src.module)
                             let m: usize = known ?? by_module.len()
@@ -927,11 +988,15 @@ fn collect_package_signatures(
                             by_module[m]->push(jobs.len())
                         }
                     }
+                    if local == null && admission.scope.len() > 0 {
+                        fn_scopes->put(f.start, jobs.len())
+                    }
                     jobs->push(
                         PackageJob{
                             scope: own admission.scope,
                             owner_type: admission.owner_type,
                             owner_count: admission.owner_count,
+                            declaration_name: own admission.declaration_name,
                             shape_error: admission.shape_error,
                             view_error: admission.view_error,
                             misdeclared: admission.misdeclared,
@@ -1013,12 +1078,45 @@ fn collect_package_signatures(
             }
         }
     }
-    // Signature type resolution can intern arrays after the declaration
-    // layout pass. Do not hand an oversized transport to a body or a call.
-    let layout_gap: ?CheckGap = signature_layout_gap(units, jobs, first_type, types)
     try types.prefix_status()
-    if layout_gap != null {
-        return layout_gap.clone()
+    // zig: declarations.zig:collect
+    // A function wins a shared name. index_constants leaves it out of the
+    // name table; report the collision once, at the first declaration.
+    var collisions = Set<String>.new()
+    for u in units {
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Const => {
+                    let name: String = d.value.name.text(u.src)
+                    let key: String = key_of(u.src.prefix(), name)
+                    let slot: ?u32 = try function_names.get(types.installed(), key)
+                    if slot == null || collisions.contains(key) {
+                        continue
+                    }
+                    collisions->add(own key)
+                    let site: DeclarationSite = try declared_signature(
+                        types.installed(),
+                        first_slot,
+                        units,
+                        jobs,
+                        slot,
+                    )
+                    let file: String = try site.file_name(units, types.installed())
+                    diags->add(
+                        u.src,
+                        d.value.name.start,
+                        "duplicate-name",
+                        "`${name}` is the name of a function, at ${file}:${site.line}",
+                        duplicate_fix(
+                            file,
+                            u.src.name,
+                            "rename one of them: a name means one thing throughout a module",
+                        ),
+                    )
+                }
+                _ => {}
+            }
+        }
     }
     admitted.* = PackageSignatures{
         functions: PackageFunctions{
@@ -1031,94 +1129,142 @@ fn collect_package_signatures(
         rejected: own rejected,
         value_fns: own value_fns,
         operators: own operators,
-        usage: own usage,
     }
     return null
 }
 
-fn signature_layout_gap(units: []Unit, jobs: []PackageJob, first: u32, types: TypeStore) ?CheckGap {
-    // In this slice the only new type that can reach the size cap is an
-    // array or an instance that contains one; nominal types were laid out
-    // before these headers. Function and pointer rows hold no payload.
-    var has_layout = false
-    for i in first..<types.published_len() {
-        let row: TypeRow = types.row(i)
-        if !row.open && !row.pointer && row.func == null && row.is_instance(i) {
-            has_layout = true
-            break
+// Only the first signature is indexed, even when a writable twin follows.
+// zig: tables.zig:Signatures.method
+fn declared_method(methods: Map<String, u32>, key: String) ?u32 {
+    return methods.get(key)
+}
+
+// zig: tables.zig:Signature.arrow
+fn (sig: Callee).declaration_arrow(on_value: bool) bool {
+    return on_value && sig.types.params[0].writable
+}
+
+// The columns read when two declarations have the same name.
+struct DeclarationSite {
+    on_value: bool,
+    callee: Callee,
+    name_start: u32,
+    line: u32,
+    pair: ?u32,
+}
+
+fn (site: DeclarationSite).file_name(units: []Unit, prefix: ?Prefix) String!RowError {
+    let origin: SourceRef = site.callee.access.src
+    match origin {
+        SourceRef.File => return units[usize(origin.index)].src.name.clone()
+        SourceRef.Std => {
+            if prefix != null && usize(origin.index) < prefix.std_files().len() {
+                return prefix.std_files().at(usize(origin.index)).name.clone()
+            }
+        }
+        SourceRef.Object => {}
+    }
+    return RowError.Malformed
+}
+
+// zig: tables.zig:Signatures.get
+fn declared_signature(
+    prefix: ?Prefix,
+    base: u32,
+    units: []Unit,
+    jobs: []PackageJob,
+    slot: u32,
+) DeclarationSite!RowError {
+    if slot < base {
+        if prefix == null {
+            return RowError.Malformed
+        }
+        let row: SignatureRow!BodyError = prefix.engine_frozen_signature(slot)
+        if row.error != null {
+            return RowError.Malformed
+        }
+        return DeclarationSite{
+            on_value: row.callee.on_value,
+            callee: own row.callee,
+            name_start: row.name_start,
+            line: row.line,
+            pair: row.pair,
         }
     }
-    if !has_layout {
-        return null
-    }
-    let layouts: Layouts = types.layouts()
+    // Test jobs have their own numbering and take no signature slot.
     for job in jobs {
         let callee: ?Callee = job.callee
-        if callee == null {
+        if callee == null || job.slot != slot {
             continue
         }
         let u: Unit = units[job.unit]
         let d: ast::Decl = u.file.decls[job.decl]
         match d {
             ast::Decl.Func => {
-                for k, p in callee.types.params {
-                    if layouts.of(p.type).size >= MAX_SIZE {
-                        return CheckGap.of(
-                            u.src,
-                            d.value.params[k].type_name.start,
-                            "size diagnostic for a parameter type",
-                        )
-                    }
-                }
-                let ret: ?checked::Type = callee.types.ret
-                if ret != null && layouts.of(ret).size >= MAX_SIZE {
-                    return CheckGap.of(
-                        u.src,
-                        callee.types.ret_at ?? job.span.start,
-                        "size diagnostic for a result type",
-                    )
+                return DeclarationSite{
+                    on_value: d.value.on_value,
+                    callee: callee.clone(),
+                    name_start: d.value.name.start,
+                    line: u.src.line_col(d.value.name.start).line,
+                    pair: job.pair,
                 }
             }
-            _ => panic("a function job has a function declaration")
+            _ => break
         }
     }
-    return null
+    return RowError.Malformed
 }
 
-// Reports a second free function of a name in a module, when the first is a
-// function of the package checked here.
-fn duplicate_function(
+// Attached name collision in declarations.zig:collect.
+fn duplicate_method(
     units: []Unit,
-    jobs: []PackageJob,
-    first: u32,
+    other: DeclarationSite,
     src: diag::Source,
     f: ast::Fn,
+    callee: Callee,
     diags: mut diag::DiagnosticList,
-) bool {
-    for job in jobs {
-        if job.slot != first {
-            continue
-        }
-        let other: diag::Source = units[job.unit].src
-        let d: ast::Decl = units[job.unit].file.decls[job.decl]
-        match d {
-            ast::Decl.Func => {
-                let line: u32 = other.line_col(d.value.name.start).line
-                let name: String = f.name.text(src)
-                diags->add(
-                    src,
-                    f.name.start,
-                    "duplicate-function",
-                    "a function named `${name}` already exists, at ${other.name}:${line}",
-                    target::duplicate_fix(other.name, src.name)
-                    ?? "rename one of them, or remove one",
-                )
-                return true
-            }
-            _ => return false
-        }
+) {
+    let name: String = callee.short
+    if callee.declaration_arrow(f.on_value) && other.pair != null {
+        separate_arrow(src, f.name.start, name, mut diags)
+        return
     }
-    return false
+    let origin: SourceRef = other.callee.access.src
+    let prior: diag::Source
+    match origin {
+        SourceRef.File => prior = units[usize(origin.index)].src
+        _ => panic("only a local declaration can supply a method")
+    }
+    if (
+        other.callee.declaration_arrow(other.on_value)
+        && f.writable_header(src) != null
+        && f.also_mut(src) != null
+    ) {
+        separate_arrow(prior, other.name_start, name, mut diags)
+    } else {
+        let shown: String = spelled_name(
+            src,
+            src,
+            declared_name(src, signature_label(f, src, callee)),
+        )
+        diags->add(
+            src,
+            f.name.start,
+            "duplicate-function",
+            "a function named `${shown}` already exists, at ${prior.name}:${other.line}",
+            duplicate_fix(prior.name, src.name, "rename one of them, or remove one"),
+        )
+    }
+}
+
+fn separate_arrow(src: diag::Source, at: u32, name: String, diags: mut diag::DiagnosticList) {
+    diags->add(
+        src,
+        at,
+        "also-mut",
+        "`#also_mut` on `.${name}` already declares `->${name}`",
+        "remove the separate `->${name}` declaration, or give it its own name",
+    )
 }
 
 fn same_function_scope(a: diag::Source, b: diag::Source) bool {
@@ -1470,4 +1616,92 @@ fn entry_signature(
         }
     }
     return true
+}
+
+// zig: declarations.zig:localFunction
+fn (c: mut Engine)->local_function_fix(
+    f: ast::Fn,
+    local: ast::Hoisted,
+    sig: SignatureTypes,
+    scope: []Scoped,
+) !BodyError {
+    let count: usize = f.type_params.len() - usize(local.inherited)
+    var rendering: diag::Source = c.src.clone()
+    var named = List<ast::TypeParam>.new()
+    for k, x in scope {
+        var used = false
+        for p in sig.params {
+            if try c->engine_mentions(p.type, x.type) {
+                used = true
+                break
+            }
+        }
+        let ret: ?checked::Type = sig.ret
+        if !used && ret != null {
+            used = try c->engine_mentions(ret, x.type)
+        }
+        if k < scope.len() - count && !used {
+            continue
+        }
+        let id: ?u32 = x.type.named_index()
+        if id == null {
+            continue
+        }
+        let info: TypeRow = try c->engine_stored_type_at(id)
+        var bounds = List<String>.new()
+        for tag in 0..<NUMERIC_NAMES.len() {
+            if (info.numeric & (1 << u8(tag))) != 0 {
+                bounds->push(NUMERIC_NAMES[tag].clone())
+            }
+        }
+        for tag in 0..<STD_IFACES {
+            let bit: u8 = 1 << u8(tag)
+            if (info.std_ifaces & bit) != 0 && (info.numeric == 0 || bit == ANY_THREAD) {
+                bounds->push(std_bound_name(tag))
+            }
+        }
+        if info.is_error {
+            bounds->push("std::Error")
+        }
+        let constraints: List<u32> = info.constraints.clone()
+        for constraint in constraints {
+            let from: SourceRef = (try c->engine_stored_type_at(constraint)).src
+            let row: TypeRow = try c->engine_stored_type_at(constraint)
+            bounds->push(
+                c.spelled_in(TypeRow{ name: row.name.clone(), src: from, .. }, c.input.source_ref),
+            )
+        }
+        var spelled: String = x.name.clone()
+        for j, bound in bounds {
+            if j == 0 {
+                spelled->append(": ")
+            } else {
+                spelled->append(" & ")
+            }
+            spelled->append(bound)
+        }
+        let name = ast::Name{ start: 0, spelling: rendering->synthesize_spelling(spelled) }
+        named->push(ast::TypeParam{ name: name, .. })
+    }
+    if named.len() == count {
+        return
+    }
+    var header = ast::FnHeader.of(f, c.src)
+    header.type_params = own named
+    let top: String = header.render(rendering)
+    header.name = ""
+    header.type_params = f.type_params[usize(local.inherited)..].clone()
+    let anon: String = header.render(c.src).replace_all("fn (", "fn(")
+    let lc: diag::LineCol = c.src.line_col(f.start)
+    for i in 0..<c.diags.items.len() {
+        let d: diag::Diagnostic = c.diags.items[i]
+        if (
+            d.line == lc.line
+            && d.col == lc.col
+            && d.file == c.src.name
+            && d.name == "local-function"
+        ) {
+            c.diags.items[i].fix = "move it to the top level, as `${top} { … }`, where it reads only its parameters; or where `${f.name.text(c.src)}` is passed, write the function there without its name: `${anon} { … }`"
+        }
+    }
 }

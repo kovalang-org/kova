@@ -36,63 +36,97 @@ fn (w: mut BodyLowering)->borrowed_argument_type(
         return input
     }
     let parent: LowerFrame = w.frames.top()
-    let wrap: ?checked::OccId
-    let next: LowerFrame
     match parent {
+        LowerFrame.Deliver => {
+            let output: Output = parent.output
+            match output {
+                Output.Return => return output.read ?? input
+                _ => return input
+            }
+        }
         LowerFrame.OptionalSome => {
-            if depth < 2 {
+            if !parent.requested {
                 return input
             }
-            wrap = parent.occurrence
-            next = w.frames.items()[depth - 2]
-        }
-        _ => {
-            if !input.source.is_optional() {
-                return input
+            let payload = checked::ValueType{
+                source: parent.ty.source.item(),
+                mode: parent.ty.mode,
             }
-            wrap = null
-            next = parent
+            return try w.types.plan.requested_read(m, input, payload)
         }
+        LowerFrame.Payload => {
+            if parent.origin {
+                return try w.types.plan.requested_read(m, input, parent.wrapper)
+            }
+            return input
+        }
+        _ => {}
     }
-    match next {
+    if !input.source.is_optional() {
+        return input
+    }
+    // spawn uses callOperand for value, forward and receiver transports;
+    // retained owners and their views are evaluated in their own layout.
+    let call: CallTurn
+    let ordinal: u32
+    match parent {
         LowerFrame.Call => {
-            let rows: []checked::Boundary = (
-                m.bodies
-                .fact_rows()
-                .boundaries_at(body.facts, next.call.site)
-            )
-            let row: checked::Boundary = rows[usize(next.next - 1)]
-            if row.adjustment != checked::Adjustment.Borrow || row.write_back || row.items != null {
+            call = parent.call
+            ordinal = parent.next - 1
+        }
+        LowerFrame.Spawn => {
+            let task: PlannedTask = w.types.plan.tasks.records[usize(parent.turn.task)]
+            ordinal = parent.next - 1
+            if w.types.plan.tasks.arguments[usize(task.arguments.start + ordinal)].stores_owner() {
                 return input
             }
-            let operand: checked::ValueRow = try value_of(m.bodies, body, row.input)
-            let dest: checked::ValueType = try w.call_formal(m, next.call, row, operand.source)
-            if (
-                dest.source != operand.source
-                || (dest.mode != checked::Mode.ReadPlaceLeaf && dest.mode != checked::Mode.ReadView)
-                || !w->nullable_value(m, plan, dest)
-                || try w.copied_argument_type(m, row, dest) != null
-            ) {
-                return input
-            }
-            if wrap != null {
-                // A nullable injection forwards the borrowed payload itself.
-                // As for a direct place request, no tagged home is built.
-                let child = checked::OccId{ index: wrap.index + 1 }
-                if wrap != row.input || !try w.argument_place(m, body, child) {
-                    return input
-                }
-                w.frames->cut(depth - 1)
-                w.frames->push(LowerFrame.Forward{ site: wrap })
-                return checked::ValueType{ source: dest.source.item(), mode: dest.mode }
-            }
-            if !try w.argument_place(m, body, row.input) {
-                return input
-            }
-            return dest
+            call = parent.turn.call
         }
         _ => return input
     }
+    let rows: []checked::Boundary = m.bodies.fact_rows().boundaries_at(body.facts, call.site)
+    let row: checked::Boundary = rows[usize(ordinal)]
+    if row.adjustment != checked::Adjustment.Borrow || row.write_back || row.items != null {
+        return input
+    }
+    let operand: checked::ValueRow = try value_of(m.bodies, body, row.input)
+    let dest: checked::ValueType = try w.call_formal(m, call, row, operand.source)
+    if (
+        dest.source != operand.source
+        || (
+            dest.mode != checked::Mode.ReadPlaceLeaf
+            && !(dest.mode == checked::Mode.ReadView && w->nullable_value(m, plan, dest))
+        )
+        || try w.copied_argument_type(m, row, dest) != null
+    ) {
+        return input
+    }
+    let covered: bool!PlanFault = w.types.plan.backing_output(
+        m,
+        body.facts,
+        row.input,
+        dest,
+        true,
+        ReadRoute.Argument,
+    )
+    if covered.error != null {
+        return LowerFault.BadPlan
+    }
+    if !covered {
+        return input
+    }
+    return try w.types.plan.requested_read(m, input, dest)
+}
+
+fn (p: Plan).requested_read(
+    m: checked::Module,
+    input: checked::ValueType,
+    dest: checked::ValueType,
+) checked::ValueType!LowerFault {
+    if try p.result_output_mode(m, input, dest) != null {
+        return dest
+    }
+    return input
 }
 
 // zig: translate.zig:argument
@@ -105,7 +139,11 @@ fn (w: mut BodyLowering)->argument(
     ty: checked::ValueType,
     v: Repr,
 ) ValueId!LowerFault {
-    let from = checked::ValueType{ source: input.source, mode: input.mode }
+    var from = checked::ValueType{ source: input.source, mode: input.mode }
+    match v {
+        Repr.Object => from.mode = v.mode
+        _ => {}
+    }
     let copied: ?checked::ValueType = try w.copied_argument_type(m, row, ty)
     if copied != null {
         return try w->copied_argument(m, plan, copied, ty, from, v)
@@ -159,7 +197,7 @@ fn (w: mut BodyLowering)->call_operand(
     match v {
         Repr.Object => {
             if (
-                v.snapshot
+                v.reuse == Reuse.Snapshot
                 && ty.source == from.source
                 && plain_object(m, plan, value_mode(ty), layout)
                 && !try w.converts_wrapper(m, ty, from)
@@ -205,6 +243,24 @@ fn (w: mut BodyLowering)->transfer(
         Layout.Lane => return try w->lane_of(layout.lane, v)
         Layout.Object => {
             let home: ValueId = w->reserve(ty, layout)
+            // An address of the whole optional carries its tag in storage.
+            // Only a nullable payload address encodes absence as null.
+            match v {
+                Repr.Place => {
+                    if ty.source.is_optional() && !w->nullable_value(m, plan, from) {
+                        try w->copy_object_with_padding(
+                            m,
+                            home,
+                            v.address,
+                            ty,
+                            layout.extent(),
+                            Padding.Preserve,
+                        )
+                        return home
+                    }
+                }
+                _ => {}
+            }
             try w->install(m, plan, ty, layout, home, v)
             return home
         }
@@ -243,7 +299,7 @@ fn (w: mut BodyLowering)->materialize_argument(
     match v {
         Repr.Object => {
             if (
-                v.snapshot
+                v.reuse == Reuse.Snapshot
                 && from.source == stored.source
                 && from.mode == stored.mode
                 && !needs_drop(m, plan, stored)

@@ -44,7 +44,10 @@ fn main_status(result: ?core::Lane, root_error: bool) image::ExitStatus {
 }
 
 // zig: driver/route.zig:image
-fn (w: NativePipeline).run_hosted(
+fn run_hosted(
+    m: checked::Module,
+    args: bool,
+    root_error: bool,
     result: ?core::Lane,
     code: own image::Packet<image::Image>,
     machine: link::Machine,
@@ -52,6 +55,7 @@ fn (w: NativePipeline).run_hosted(
     opts: BuildOptions,
     backend: host::IoBackend,
     started: Started,
+    receipt: mut BackendReceipt,
     io: std::Io,
 ) u8 {
     let state: ?host::LaunchState = started.launch
@@ -62,8 +66,8 @@ fn (w: NativePipeline).run_hosted(
         own code,
         name,
         opts,
-        w.plan.root_args != null,
-        main_status(result, w.plan.root_error),
+        args,
+        main_status(result, root_error),
         backend,
     )
     if packet.error != null {
@@ -79,7 +83,7 @@ fn (w: NativePipeline).run_hosted(
         if term.error != null {
             return unported("zig:host/hosted.zig:launchProgram", io)
         }
-        return program_status(term, opts.report_run_fault, io)
+        return receipt->program_finished(m, term, opts.report_run_fault, io)
     }
 }
 
@@ -160,19 +164,23 @@ fn program_status(term: host::Term, faults: bool, io: std::Io) u8 {
 }
 
 fn run_written(
+    m: checked::Module,
     name: String,
     bytes: []u8,
     started: Started,
     opts: BuildOptions,
+    receipt: mut BackendReceipt,
     io: std::Io,
 ) u8!std::IoError {
     let temp: host::Temp = try host::Temp.make(started.program_env, "kova-run", io)
     let result: u8!std::IoError = run_executable(
+        m,
         "${temp.path}/${name}",
         name,
         bytes,
         started,
         opts,
+        mut receipt,
         io,
     )
     (own temp).finish(io)
@@ -184,14 +192,16 @@ fn run_written(
 
 // zig: driver/native_build.zig:runExecutable
 fn run_executable(
+    m: checked::Module,
     file: String,
     name: String,
     bytes: []u8,
     started: Started,
     opts: BuildOptions,
+    receipt: mut BackendReceipt,
     io: std::Io,
 ) u8!std::IoError {
-    if opts.runner.len() == 0 && !opts.report_run_fault {
+    if opts.runner.len() == 0 && !opts.report_run_fault && receipt.pending.report == null {
         return try run_std_temporary(file, name, bytes, started, opts.program_args, io)
     }
     try write_temporary(file, bytes, io)
@@ -221,7 +231,7 @@ fn run_executable(
     if term.error != null {
         return unported("zig:driver/native_build.zig:runExecutable", io)
     }
-    return program_status(term, opts.report_run_fault, io)
+    return receipt->program_finished(m, term, opts.report_run_fault, io)
 }
 
 // zig: core/build.zig:startup
@@ -336,7 +346,7 @@ fn (b: mut NativeBackend)->hosted_startup(
     if r.g.transport_homes(mut p, plan, null, mut physical) {
         r.g = own physical
     }
-    var out: ImageBuild = new_image(settings.plan)
+    var out: ImageBuild = settings.new_image()
     out.optimise = settings.optimise
     let pool: image::Span!image::WireError = out.out->append_bytes(code.pool())
     if pool.error != null {
@@ -345,7 +355,7 @@ fn (b: mut NativeBackend)->hosted_startup(
     b.bindings.hosted = true
     b.bindings->open(core::BindingSpace.Copies)
     b.bindings->add(core::BindingSpace.Copies, "core entry", "main")
-    try b->compile(r.g, p, core::NoLayouts{}, id, core::BindingSpace.Copies, 0, null, mut out)
+    try b->compile(r.g, p, core::NoLayouts{}, id, core::BindingSpace.Copies, 0, null, null, mut out)
     let copied: !image::WireError = append_hosted(mut out.out, code, 1)
     if copied.error != null {
         return NativeFault.PackWire{ fault: copied.error }

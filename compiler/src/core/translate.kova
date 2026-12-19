@@ -43,6 +43,7 @@ pub struct BodyPlan {
     pub entry_loc: ?checked::Loc = null,
     pub own_lines: bool = true,
     pub tagged_return_home: bool = false,
+    pub optional_result_home: bool = false,
     pub owner_result_home: bool = false,
     // A narrowed wide result or optional is read in its wrapper's storage.
     pub narrow_result_place: bool = false,
@@ -261,6 +262,7 @@ enum Output {
     },
     Return {
         injection: ?checked::Mode,
+        read: ?checked::ValueType,
     },
     Install {
         binding: u32,
@@ -362,6 +364,7 @@ enum LowerFrame {
     Result {
         turn: ResultTurn,
     },
+    ForeignOperand,
     PointerFree,
     // A `lock` block waiting for its mutex's place.
     LockMutex {
@@ -414,6 +417,9 @@ enum LowerFrame {
     },
     OptionalSome {
         occurrence: checked::OccId,
+        ty: checked::ValueType,
+        requested: bool,
+        home: ?ValueId,
     },
     TakeError {
         occurrence: checked::OccId,
@@ -428,12 +434,10 @@ enum LowerFrame {
     },
     Payload {
         occurrence: checked::OccId,
+        ty: checked::ValueType,
         wrapper: checked::ValueType,
         origin: bool,
         place: bool,
-    },
-    OptionalTest {
-        turn: OptionalTest,
     },
     OptionalDefault {
         occurrence: checked::OccId,
@@ -1129,6 +1133,7 @@ fn (w: mut BodyLowering)->resume(
 ) ?Repr!LowerFault {
     let b: checked::Bodies = m.bodies
     match frame {
+        LowerFrame.ForeignOperand => return v
         LowerFrame.Select => {
             let site: checked::OccId = frame.site
             let result: checked::ValueRow = try value_of(b, body, site)
@@ -1296,9 +1301,14 @@ fn (w: mut BodyLowering)->resume(
             return try w->finish_expression(m, body, mut cursor, frame.view.site, plan, view)
         }
         LowerFrame.OptionalSome => {
-            let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
-            let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-            let some: Repr = try w->optional_some(m, plan, ty, v)
+            let some: Repr
+            let home: ?ValueId = frame.home
+            if home != null {
+                try w->optional_some_at(m, plan, frame.ty, home, v)
+                some = Repr.Object{ address: home, mode: frame.ty.mode, reuse: Reuse.Binding }
+            } else {
+                some = try w->optional_some(m, plan, frame.ty, v)
+            }
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, some)
         }
         LowerFrame.OptionalConvert => {
@@ -1308,30 +1318,15 @@ fn (w: mut BodyLowering)->resume(
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, opt)
         }
         LowerFrame.Payload => {
-            let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
-            var ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-            var wrapper: checked::ValueType = frame.wrapper
-            let source: Repr
-            if frame.origin {
-                let base: ?ValueId = v.address()
-                if base == null {
-                    return Form.Layout.unsupported()
-                }
-                let want = checked::ValueType{
-                    source: wrapper.source,
-                    mode: checked::Mode.ReadPlaceLeaf,
-                }
-                source = try w->read_stored(m, plan, want, wrapper, base)
-                wrapper = want
-                ty.mode = checked::Mode.ReadPlaceLeaf
-            } else {
-                source = v
-            }
-            let value: Repr = try w->project_payload(m, plan, ty, wrapper, source, frame.place)
+            let value: Repr = try w->project_payload(
+                m,
+                plan,
+                frame.ty,
+                frame.wrapper,
+                v,
+                frame.place,
+            )
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, value)
-        }
-        LowerFrame.OptionalTest => {
-            return try w->optional_test(m, body, mut cursor, plan, frame.turn, v)
         }
         LowerFrame.OptionalDefault => {
             try w->optional_default(
@@ -1812,18 +1807,29 @@ fn (w: mut BodyLowering)->expression(
             // A nullable injection already has the requested mode, but its
             // operand may still be a detached read. Request the payload's
             // backing before evaluating it, not after making a copy.
-            var backing: bool = place
             if place {
                 w.frames->push(LowerFrame.Forward{ site: at })
             } else {
-                let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-                if nullable_layout(ty, layout) {
-                    let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
-                    backing = try w.output_backing(m, body, cursor.next, payload)
+                let input = checked::ValueType{ source: fact.source, mode: fact.mode }
+                let ty: checked::ValueType = try w->borrowed_argument_type(m, body, plan, input)
+                let requested: bool = ty.mode != input.mode || w->nullable_value(m, plan, ty)
+                var home: ?ValueId = null
+                if plan.optional_result_home && try w.wide_record_optional(m, plan, ty, layout) {
+                    let slot: ValueId = w->reserve(ty, layout)
+                    if try w->adoptable(m, plan, ty, layout, slot, false) {
+                        home = slot
+                    }
                 }
-                w.frames->push(LowerFrame.OptionalSome{ occurrence: at })
+                w.frames->push(
+                    LowerFrame.OptionalSome{
+                        occurrence: at,
+                        ty: ty,
+                        requested: requested,
+                        home: home,
+                    },
+                )
             }
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: backing })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: place })
             return null
         }
         checked::ExprKind.Select => {
@@ -1902,20 +1908,41 @@ fn (w: mut BodyLowering)->expression(
             // A payload already read as its address requests no place of
             // its base (Zig `outputType`). Otherwise read the optional in
             // read-origin mode before projecting its payload.
+            let input = checked::ValueType{ source: fact.source, mode: fact.mode }
+            let ty: checked::ValueType = try w->borrowed_argument_type(m, body, plan, input)
             let requested: bool = (
-                place
+                (place || ty.mode != input.mode)
                 && layout != Layout.Address{ stored: fact.source }
                 && child.backing == checked::Backing.Place
             )
+            let origin: bool = !result && requested && !narrowed
+            var payload: checked::ValueType = ty
+            if origin && place {
+                payload.mode = checked::Mode.ReadPlaceLeaf
+            }
+            var wrapper = checked::ValueType{ source: child.source, mode: child.mode }
+            if origin {
+                wrapper = try w.types.plan.requested_read(
+                    m,
+                    wrapper,
+                    checked::ValueType{ source: child.source, mode: checked::Mode.ReadPlaceLeaf },
+                )
+            }
             w.frames->push(
                 LowerFrame.Payload{
                     occurrence: at,
-                    wrapper: checked::ValueType{ source: child.source, mode: child.mode },
-                    origin: !result && requested && !narrowed,
+                    ty: payload,
+                    wrapper: wrapper,
+                    origin: origin,
                     place: place,
                 },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: narrowed || requested })
+            w.frames->push(
+                LowerFrame.Expr{
+                    expr: node.kind.operand,
+                    place: narrowed || (requested && !origin),
+                },
+            )
             return null
         }
         checked::ExprKind.Default => {
@@ -2036,18 +2063,18 @@ fn (w: mut BodyLowering)->expression(
             } else {
                 arm = b.arm(key).index
             }
-            w.frames->push(
-                LowerFrame.Field{ occurrence: at, index: node.kind.index, arm: arm, place: place },
-            )
             let in_place: bool = try w->projection_base(
                 m,
                 body,
                 plan,
-                at,
+                fact,
                 cursor.next,
                 layout,
                 place,
                 null,
+            )
+            w.frames->push(
+                LowerFrame.Field{ occurrence: at, index: node.kind.index, arm: arm, place: place },
             )
             w.frames->push(LowerFrame.Expr{ expr: node.kind.object, place: in_place })
             return null
@@ -2170,7 +2197,7 @@ fn (w: mut BodyLowering)->expression(
                 m,
                 body,
                 plan,
-                at,
+                fact,
                 cursor.next,
                 layout,
                 place,
@@ -2295,19 +2322,6 @@ fn (w: mut BodyLowering)->expression(
                 if order.error != null {
                     return LowerFault.BadPlan
                 }
-                if equal && child.source.is_optional() && scalar_lane(child.source.item()) != null {
-                    let key = OptionalTest{
-                        at: at,
-                        type: checked::ValueType{ source: child.source, mode: child.mode },
-                        equal: kind == Comparison.Eq,
-                        right: node.kind.rhs,
-                        loc: node.kind.loc,
-                        ..
-                    }
-                    w.frames->push(LowerFrame.OptionalTest{ turn: key })
-                    w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
-                    return null
-                }
                 if order != null || (equal && scalar_lane(child.source) == null) {
                     let turn = KeyTurn{
                         at: at,
@@ -2431,6 +2445,26 @@ fn (w: mut BodyLowering)->finish_expression(
     try w->actions(m, body, at, checked::PointRole.Acquisition, plan, null)
     try w->actions(m, body, at, checked::PointRole.ExpressionEnd, plan, null)
     try cursor->finish(m.bodies, body, at)
+    // zig: translate.zig:operandLane
+    // Read a primitive through its place before evaluating the next operand.
+    match value {
+        Repr.Place => {}
+        _ => return value
+    }
+    if w.frames.len() != 0 {
+        match w.frames.top() {
+            LowerFrame.Binary,
+            LowerFrame.Logic,
+            LowerFrame.Unary,
+            LowerFrame.IfTest,
+            LowerFrame.LoopTest,
+            LowerFrame.RangeBounds => {
+                let input: KeyInput = try key_input(m, body, at, value)
+                return (try w->key_at_turn(m, plan, input, false)).value
+            }
+            _ => {}
+        }
+    }
     return value
 }
 

@@ -40,8 +40,20 @@ class Sections(unittest.TestCase):
 
     def test_cli_without_a_filter_selects_every_section(self):
         with patch.object(core_check, 'run_sections', return_value=0) as run:
-            self.assertEqual(core_check.main(['kova', 'out', '--jobs', '3']), 0)
-            run.assert_called_once_with(Path('kova').resolve(), Path('out').resolve(), tuple(core_check.SECTIONS), 3)
+            self.assertEqual(core_check.main(['kova', 'out', '--jobs', '3', '--llvm-oracle', 'zig-kova']), 0)
+            pair = core_check.Compilers(Path('kova').resolve(), Path('zig-kova').resolve())
+            run.assert_called_once_with(pair, Path('out').resolve(), tuple(core_check.SECTIONS), 3)
+
+    def test_reference_only_builds_llvm_images(self):
+        with TemporaryDirectory() as tmp, patch.object(core_check, 'run_kova') as run:
+            root = Path(tmp)
+            pair = core_check.Compilers(Path('native'), Path('reference'))
+            self.assertEqual(os.fspath(pair), 'native')
+            (root / core_check.IR_NAME).write_text('module')
+            for tests, command in ((False, '--internal-llvm'), (True, '--internal-llvm-tests')):
+                core_check.oracle(pair, root, 'program', {'KOVA_INTERNAL_BACKEND_REPORT': 'out'}, tests=tests)
+                self.assertEqual(run.call_args.args[0][:2], [Path('reference'), command])
+                self.assertNotIn('KOVA_INTERNAL_BACKEND_REPORT', run.call_args.kwargs['env'])
 
     def test_cli_rejects_unknown_sections_before_starting(self):
         stderr = io.StringIO()

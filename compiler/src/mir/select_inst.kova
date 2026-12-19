@@ -48,13 +48,7 @@ pub fn (a: mut ArgCursor)->next(env: abi::RegEnv, ty: Lane) Arg {
 
 // `from` as a value of type `to`. On a three-address target a conversion
 // that keeps the bits selects nothing: its uses read `from`.
-fn (s: mut Selector)->convert_copy(
-    m: mut Func,
-    g: core::Graph,
-    to: Lane,
-    from: ValueId,
-    dst: ?Operand,
-) {
+fn (s: mut Selector)->convert_copy(m: mut Func, to: Lane, from: ValueId, dst: ?Operand) {
     let d: ?Operand = dst
     if d == null {
         panic("a conversion has a result")
@@ -79,7 +73,6 @@ fn (s: mut Selector)->convert_copy(
 
 fn (s: mut Selector)->select_power_of_two(
     m: mut Func,
-    g: core::Graph,
     ty: Lane,
     dividend: ValueId,
     dst: Operand,
@@ -89,7 +82,7 @@ fn (s: mut Selector)->select_power_of_two(
     let src: Operand = in_reg(dividend)
     if !remainder {
         if divisor == 1 {
-            s->convert_copy(mut m, g, ty, dividend, dst)
+            s->convert_copy(mut m, ty, dividend, dst)
             return
         }
         s.add1(mut m, Op.ShiftImm{ kind: Shift.Right, count: ctz64(divisor) }, src, dst, 0)
@@ -104,7 +97,7 @@ fn (s: mut Selector)->select_power_of_two(
         s.add1(mut m, Op.AluImm{ kind: Alu.BitAnd, value: i64(mask) }, src, dst, 0)
         return
     }
-    let wide: Operand = in_reg(s.temp(mut m, ty))
+    let wide: Operand = in_reg(Selector.temp(mut m, ty))
     s.add0(mut m, Op.Imm{ bits: mask }, wide)
     s.add2(mut m, Op.Alu{ kind: Alu.BitAnd }, src, wide, dst, 0)
 }
@@ -467,7 +460,7 @@ fn (s: Selector).note_access(m: mut Func, g: core::Graph, inst: usize) {
     }
 }
 
-fn (s: Selector).float_compare_literal(m: mut Func, bits: u64) u32 {
+fn Selector.float_compare_literal(m: mut Func, bits: u64) u32 {
     let k = u32(m.compare_literals.len())
     m.compare_literals->push(bits)
     return k
@@ -514,7 +507,7 @@ fn (s: mut Selector)->select_inst(
         core::Op.Fconst => {
             // Bits into a GPR, then across to the vector bank.
             let ty: Lane = g.lane(result)
-            let raw: ValueId = s.temp(mut m, float_bits(ty))
+            let raw: ValueId = Selector.temp(mut m, float_bits(ty))
             s.add0(mut m, Op.Imm{ bits: i.op.bits }, in_reg(raw))
             s.add1(mut m, Op.Canonical{ lane: ty }, in_reg(raw), dst, 0)
         }
@@ -535,13 +528,12 @@ fn (s: mut Selector)->select_inst(
             }
         }
         core::Op.Load => {
-            s->select_memory(mut m, g, p, g.lane(result), i.op.pointer, null, null, dst, mut frame)
+            s->select_memory(mut m, g, g.lane(result), i.op.pointer, null, null, dst, mut frame)
         }
         core::Op.Store => {
             s->select_memory(
                 mut m,
                 g,
-                p,
                 g.lane(i.op.value),
                 i.op.pointer,
                 null,
@@ -568,18 +560,18 @@ fn (s: mut Selector)->select_inst(
                     && bytes % 8 == 0
                 )
             ) {
-                s->copy_words(mut m, g, p, i.op.dest, i.op.source, bytes, mut frame)
+                s->copy_words(mut m, g, i.op.dest, i.op.source, bytes, mut frame)
             } else {
                 frame->clear()
-                s->bulk(mut m, g, core::RUNTIME_MEMMOVE, i.op.dest, i.op.source, bytes)
+                s.bulk(mut m, g, core::RUNTIME_MEMMOVE, i.op.dest, i.op.source, bytes)
             }
         }
         core::Op.MemFill => {
-            if !s->fill_inline(mut m, g, i.op.dest, i.op.byte, i.op.bytes, mut frame) {
-                s->bulk(mut m, g, core::RUNTIME_MEMSET, i.op.dest, i.op.byte, i.op.bytes)
+            if !s.fill_inline(mut m, g, i.op.dest, i.op.byte, i.op.bytes, mut frame) {
+                s.bulk(mut m, g, core::RUNTIME_MEMSET, i.op.dest, i.op.byte, i.op.bytes)
             }
         }
-        core::Op.Arithmetic => s->select_arithmetic(mut m, g, i, mut frame)
+        core::Op.Arithmetic => s->select_arithmetic(mut m, g, i)
         core::Op.FloatSqrt => {
             s.add1(
                 mut m,
@@ -642,11 +634,11 @@ fn (s: mut Selector)->select_inst(
                     s.clobbers_of(form),
                 )
             } else {
-                s->convert_copy(mut m, g, to, i.op.value, dst)
+                s->convert_copy(mut m, to, i.op.value, dst)
             }
         }
-        core::Op.Bitcast => s->convert_copy(mut m, g, g.lane(result), i.op.value, dst)
-        core::Op.Convert => s->convert_copy(mut m, g, g.lane(result), i.op.value, dst)
+        core::Op.Bitcast => s->convert_copy(mut m, g.lane(result), i.op.value, dst)
+        core::Op.Convert => s->convert_copy(mut m, g.lane(result), i.op.value, dst)
         core::Op.Compare => {
             let ty: Lane = g.lane(i.op.pair[0])
             if lane_float(ty) {
@@ -662,7 +654,7 @@ fn (s: mut Selector)->select_inst(
                     // Positive zero is cheaper to synthesize than to pool.
                     let bits: u64 = s.fconst(g, i.op.pair[1 - lhs]) ?? 0
                     if bits != 0 {
-                        fc.literal = s.float_compare_literal(mut m, bits)
+                        fc.literal = Selector.float_compare_literal(mut m, bits)
                         s.add1(
                             mut m,
                             Op.FloatCompare{ cmp: fc },
@@ -706,7 +698,7 @@ fn (s: mut Selector)->select_inst(
                 let bytes: ?u64 = s.integer_literal(g, args[2])
                 if bytes != null && bytes <= u64(INLINE_COPY_BYTES) {
                     if bytes != 0 {
-                        s->copy_inline(mut m, args[0], args[1], u32(bytes))
+                        s.copy_inline(mut m, args[0], args[1], u32(bytes))
                     }
                     return
                 }
@@ -743,7 +735,6 @@ fn (s: mut Selector)->select_inst(
                 mut m,
                 g,
                 x,
-                p,
                 Op.ForeignCall{ callee: call.callee, record: null, quads: 0 },
                 p.values(call.args),
                 null,
@@ -760,7 +751,6 @@ fn (s: mut Selector)->select_inst(
                     mut m,
                     g,
                     x,
-                    p,
                     Op.CallIndirect{ record: null, quads: 0 },
                     p.values(call.args),
                     i.op.code,
@@ -860,12 +850,7 @@ fn (s: mut Selector)->select_inst(
     }
 }
 
-fn (s: mut Selector)->select_arithmetic(
-    m: mut Func,
-    g: core::Graph,
-    i: core::Inst,
-    frame: mut FrameValues,
-) {
+fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::Inst) {
     let result: ValueId = i.result ?? NO_RESULT
     // Written in place by the store that reads it.
     if s.sunk(result) == Sink.Rmw {
@@ -937,7 +922,7 @@ fn (s: mut Selector)->select_arithmetic(
                 divisor = 0
             }
             if divisor != 0 && is_pow2(divisor) {
-                s->select_power_of_two(mut m, g, ty, pair[0], dst, divisor, remainder)
+                s->select_power_of_two(mut m, ty, pair[0], dst, divisor, remainder)
             } else {
                 s.add2(
                     mut m,
@@ -1037,7 +1022,7 @@ fn (s: mut Selector)->select_arithmetic(
         }
         _ => {
             let alu: Alu = alu_kind(kind)
-            if s.rules.shifted_operands && s->select_shifted(mut m, g, alu, pair, dst) {
+            if s.rules.shifted_operands && s.select_shifted(mut m, g, alu, pair, dst) {
                 return
             }
             if s.sunk(pair[0]) == Sink.Memory || s.sunk(pair[1]) == Sink.Memory {
@@ -1103,9 +1088,9 @@ fn (s: mut Selector)->select_select(m: mut Func, g: core::Graph, i: core::Inst, 
     if lane_float(ty) {
         // Select the exact bits; the bank moves are flag-neutral.
         let bits: Lane = float_bits(ty)
-        no = s.temp(mut m, bits)
-        yes = s.temp(mut m, bits)
-        out = in_reg(s.temp(mut m, bits))
+        no = Selector.temp(mut m, bits)
+        yes = Selector.temp(mut m, bits)
+        out = in_reg(Selector.temp(mut m, bits))
         s.add1(mut m, Op.Canonical{ lane: bits }, in_reg(vno), in_reg(no), 0)
         s.add1(mut m, Op.Canonical{ lane: bits }, in_reg(vyes), in_reg(yes), 0)
     }
@@ -1182,7 +1167,6 @@ fn (s: mut Selector)->select_select(m: mut Func, g: core::Graph, i: core::Inst, 
 fn (s: mut Selector)->copy_words(
     m: mut Func,
     g: core::Graph,
-    p: core::Payloads,
     dest: ValueId,
     source: ValueId,
     bytes: u32,
@@ -1191,11 +1175,10 @@ fn (s: mut Selector)->copy_words(
     let n = usize(bytes / 8)
     var words: [8]ValueId = [source, source, source, source, source, source, source, source]
     for i in 0..<n {
-        words[i] = s.temp(mut m, word_lane())
+        words[i] = Selector.temp(mut m, word_lane())
         s->select_memory(
             mut m,
             g,
-            p,
             word_lane(),
             source,
             i32(i * 8),
@@ -1205,11 +1188,11 @@ fn (s: mut Selector)->copy_words(
         )
     }
     for i in 0..<n {
-        s->select_memory(mut m, g, p, word_lane(), dest, i32(i * 8), words[i], null, mut frame)
+        s->select_memory(mut m, g, word_lane(), dest, i32(i * 8), words[i], null, mut frame)
     }
 }
 
-fn (s: mut Selector)->bulk(
+fn (s: Selector).bulk(
     m: mut Func,
     g: core::Graph,
     callee: u32,
@@ -1225,7 +1208,7 @@ fn (s: mut Selector)->bulk(
     )
     var count: ValueId = dest
     if !inline_copy || g.sanitizer != core::Sanitizer.None {
-        count = s.temp(mut m, word_lane())
+        count = Selector.temp(mut m, word_lane())
         s.add0(mut m, Op.Imm{ bits: u64(bytes) }, in_reg(count))
     }
     if g.sanitizer != core::Sanitizer.None {
@@ -1235,7 +1218,7 @@ fn (s: mut Selector)->bulk(
         s.access(mut m, g, true, dest, 0, count)
     }
     if inline_copy {
-        s->copy_inline(mut m, dest, src_or_byte, bytes)
+        s.copy_inline(mut m, dest, src_or_byte, bytes)
         return
     }
     let uses: [3]Operand = [s.c_arg(0, dest), s.c_arg(1, src_or_byte), s.c_arg(2, count)]
@@ -1244,7 +1227,7 @@ fn (s: mut Selector)->bulk(
 
 // A fill of zeros, at least a word and no longer than the target's
 // `fill_inline`, as one `zero`.
-fn (s: mut Selector)->fill_inline(
+fn (s: Selector).fill_inline(
     m: mut Func,
     g: core::Graph,
     dest: ValueId,
@@ -1270,7 +1253,7 @@ fn (s: mut Selector)->fill_inline(
     return true
 }
 
-fn (s: mut Selector)->copy_inline(m: mut Func, dest: ValueId, src: ValueId, bytes: u32) {
+fn (s: Selector).copy_inline(m: mut Func, dest: ValueId, src: ValueId, bytes: u32) {
     let chunks: u32 = bytes / 16
     let prefix: u32 = chunks * 16
     let clobbers: u64 = s.env().lowest(abi::Class.Vec, u8(chunks))
@@ -1293,7 +1276,7 @@ fn (s: mut Selector)->copy_inline(m: mut Func, dest: ValueId, src: ValueId, byte
             offset: i32(offset),
             ..
         }
-        let value: ValueId = s.temp(mut m, lane.ty)
+        let value: ValueId = Selector.temp(mut m, lane.ty)
         s.add1(mut m, Op.Load{ mem: lane }, in_reg(src), in_reg(value), 0)
         lanes[n] = lane
         values[n] = value

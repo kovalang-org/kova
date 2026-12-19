@@ -12,12 +12,27 @@ class Skip:
     reason: str
 
 
-def difference(a, b, archive_windows=None):
+# result_hashes writes process time followed by the number of functions.
+CPU_ROW = re.compile(rb'(?m)^cpu\t(0|[1-9][0-9]{0,19})\t(0|[1-9][0-9]*)\n')
+
+
+def result_dump(data):
+    def stable(row):
+        if int(row[1]) >= 1 << 64:
+            return row[0]
+        return b'cpu\t0' + b"\t" + row[2] + b"\n"
+    return CPU_ROW.sub(stable, data)
+
+
+def difference(a, b, archive_windows=None, *, key=None):
     """First changed row (or byte window for a file), bounded even for a large artifact."""
     if isinstance(a, Path) and isinstance(b, Path):
         mode_a, mode_b = (stat.S_IMODE(p.stat().st_mode) for p in (a, b))
         if mode_a != mode_b:
             return f'mode\n- {mode_a:04o}\n+ {mode_b:04o}'
+        if key == 'workspace/.result-hashes':
+            x, y = (result_dump(p.read_bytes()) for p in (a, b))
+            return byte_difference(x, y, 0) if x != y else None
         if archive_windows and a.suffix == b.suffix == '.a':
             left, right = a.read_bytes(), b.read_bytes()
             if left == right:
@@ -82,7 +97,7 @@ def first_difference(left, right, archive_windows=None):
         if a is MISSING or b is MISSING:
             delta = 'row missing on left' if a is MISSING else 'row missing on right'
         else:
-            delta = difference(a, b, archive_windows)
+            delta = difference(a, b, archive_windows, key=key)
         if delta:
             return key, delta
     return '', ''

@@ -188,7 +188,10 @@ fn (d: mut Declared)->collect_declarations(
             }
             _ => {}
         }
-        store->append(
+        if src.in_std && !store.source_indexes.std_decls.contains(h.name) {
+            store.source_indexes.std_decls->put(h.name.clone(), i)
+        }
+        store->append_type(
             TypeRow{
                 name: h.name.clone(),
                 declared_name: h.declared_name.clone(),
@@ -208,6 +211,7 @@ fn (d: mut Declared)->collect_declarations(
                 drops: line_names(implements_of(decl), "std::Cleanup"),
                 ..
             },
+            src.in_std,
         )
     }
 
@@ -215,6 +219,36 @@ fn (d: mut Declared)->collect_declarations(
     // when the package declares no types of its own.
     if store.origin == null {
         store.origin = store.std_origin
+    }
+    // zig: declarations.zig:collect
+    // Even resolving a signature can construct a slice. Stop before type
+    // resolution if the replacement library lacks a required declaration.
+    if d.std_names == StdNames.Required {
+        let required: [_][2]String = [
+            [SLICE_DECL, "std/slice.kova"],
+            ["List", "std/list.kova"],
+            ["std::Duration", "std/duration.kova"],
+            ["std::Capability", "std/io.kova"],
+            ["std::IoError", "std/io.kova"],
+        ]
+        for r in required {
+            if !store.source_indexes.std_decls.contains(r[0]) {
+                var file: usize = 0
+                let origin: ?SourceRef = store.std_origin
+                if origin != null {
+                    file = usize(origin.declaration_unit() ?? 0)
+                }
+                for k, u in units {
+                    if u.src.in_std && u.src.name == r[1] {
+                        file = k
+                        break
+                    }
+                }
+                engine_missing_builtin(mut diags, units[file].src, 0, r[0])
+                d.std_names = StdNames.Missing
+                return
+            }
+        }
     }
     d.collection_gap = try resolve_extends(
         units,
@@ -296,7 +330,12 @@ fn (d: mut Declared)->collect_declarations(
         return
     }
 
-    d.length_sources = try LengthSources.of(units, store.installed())
+    d.collection_gap = try builtin_lines(units, first, mut d, mut store, mut diags, mut inventory)
+    if d.collection_gap != null {
+        return
+    }
+
+    d.length_sources = try LengthSources.of(units, store.installed(), d.module_units())
 
     // The constants' written types, before the fields, whose arrays may
     // take their length from one. Their values are the constant checker's.
@@ -402,6 +441,9 @@ fn (d: mut Declared)->collect_declarations(
                 row.fields = own out
             }
         }
+        // A recursive field may have marked the first spelling of this type
+        // in the store after we cloned its row.
+        row.seen = store.row(i).seen
         store->edit(i, own row)
     }
     store->fill_pending(first)

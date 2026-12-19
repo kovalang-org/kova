@@ -225,7 +225,7 @@ def streams(action):
 
 def changed_files(reference, candidate, windows):
     return [k for k in dict.fromkeys((*reference, *candidate))
-            if k not in reference or k not in candidate or difference(reference[k], candidate[k], windows)]
+            if k not in reference or k not in candidate or difference(reference[k], candidate[k], windows, key=k)]
 
 
 def case_rows(prefix, a, b, windows):

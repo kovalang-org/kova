@@ -1,5 +1,6 @@
 //! Project the live declaration or its cached callee; no parameter lists
 //! are copied across recursive calls.
+import std
 import std::math
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -268,7 +269,7 @@ fn engine_fn_word(iterator_: bool) String {
 // The cold checker has no containment scope. An audited scan depends on
 // absent candidates too, even if the scope already covers every row.
 // zig: checked.zig:Reads.Kind
-enum EngineReadKind {
+enum EngineReadKind implements std::Equality {
     Info,
     Sig,
     Constant,
@@ -336,10 +337,6 @@ fn (c: mut Engine)->engine_reads_note(kind: EngineReadKind, i: ?usize) !BodyErro
     if current != null {
         try c->engine_reads_record(current, kind, i ?? usize.MAX)
     }
-}
-
-fn (c: mut Engine)->engine_reads_record(_: u32, _: EngineReadKind, _: usize) !BodyError {
-    return c->unported("zig:checked.zig:Reads.record")
 }
 
 // Rows stay valid while the diagnostic search re-enters the checker.
@@ -516,6 +513,9 @@ pub fn (c: mut Engine)->signature_std_name(slot: u32) String!BodyError {
     if prefix == null {
         return c->unported("zig:tables.zig:Table.sigAt")
     }
+    if prefix.live.len() != 0 {
+        return prefix.live[0].sigs[usize(slot)].name.clone()
+    }
     let row: []u8!RowError = prefix.signature_bytes(slot)
     if row.error != null {
         return BodyError.PrefixDamage
@@ -542,7 +542,19 @@ pub fn (c: mut Engine)->signature_single_type_params(sig: EngineSignature) usize
 // storage: Standard-library bit on the declaring source, including package units built as std.
 fn (c: Engine).engine_source_in_std(src: SourceRef) bool {
     match src {
-        SourceRef.File => return c.input.units[usize(src.index)].src.in_std
+        SourceRef.File => {
+            // A standalone body has no package source table.
+            let file: usize = usize(src.index)
+            return file < c.input.units.len() && c.input.units[file].src.in_std
+        }
+        SourceRef.Std, SourceRef.Object => return true
+    }
+}
+
+// storage: The same declaring-source bit when units are held by the package driver.
+fn (src: SourceRef).fp_std(units: []Unit) bool {
+    match src {
+        SourceRef.File => return units[usize(src.index)].src.in_std
         SourceRef.Std, SourceRef.Object => return true
     }
 }
@@ -582,7 +594,13 @@ fn (m: Modules).type_module(origin: SourceRef, files: ?StdFiles) ?u32 {
 // storage: Module spelling on the source unit or installed file. Standalone fixture objects lack a reader.
 pub fn (c: Engine).engine_source_module(src: SourceRef) ?String in c {
     match src {
-        SourceRef.File => return c.input.units[usize(src.index)].src.module
+        SourceRef.File => {
+            let file_no: usize = usize(src.index)
+            if file_no < c.input.units.len() {
+                return c.input.units[file_no].src.module
+            }
+            return c.input.source_modules[file_no]
+        }
         SourceRef.Std => return installed_module(c.input.types.installed_files(), src.index)
         SourceRef.Object => return null
     }
@@ -771,11 +789,6 @@ pub fn (sig: SignatureRow).builtin() ?checked::Type {
 
 // zig: tables.zig:Table.findBuiltin
 pub fn (c: mut Engine)->engine_find_builtin(t: checked::Type, name: String) ?u32!BodyError {
-    let prefix: ?Prefix = c.input.types.installed()
-    if prefix == null {
-        // The source-std collector has not produced its ordered builtin run.
-        return c->unported("zig:declarations.zig:collect")
-    }
     try c->load_builtin_indexes()
     if c.builtin_indexes == null {
         return BodyError.PrefixDamage
@@ -976,7 +989,7 @@ pub fn (c: mut Engine)->signature_runtime_body(sig: EngineSignature) ?checked::R
 
 fn (row: SignatureRow).std_runtime_body(module: String, installed: bool) ?checked::Runtime {
     if module == "std" {
-        if installed && row.name == "[]T.sum" {
+        if row.name == "[]T.sum" {
             return checked::Runtime.Sum
         }
         // The source row keeps the receiver's spelling, before declaredName
@@ -1423,6 +1436,11 @@ pub fn (c: mut Engine)->record_call_contract(
     call: checked::Call,
     ret: ?checked::Type,
 ) !BodyError {
+    // The recursive facts builder reads the formals at the call. Only the
+    // check-only seal adapter needs the modes journaled in advance.
+    if c.ctx.export_facts {
+        return
+    }
     if call.args.count == 0 {
         return
     }
@@ -1570,6 +1588,11 @@ fn engine_signatures_append(
         attached->push(sig.clone())
     }
     jobs->push(own job)
+}
+
+// storage: Type arguments of a call or instance in the demand tape.
+pub fn (w: WitnessReplay).arguments(run: checked::Range) []checked::Type in w {
+    return w.type_words[usize(run.start)..<usize(run.start + run.len)]
 }
 
 // storage: A cached ownership witness points at the prefix's field object.

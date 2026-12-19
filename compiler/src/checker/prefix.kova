@@ -24,7 +24,9 @@ const NAME_BUCKET: u64 = 0xeab47c2083fd35f6
 // decoded where it is read, its check with it; the type store keeps the
 // type rows it decodes. Nothing writes to it after it is opened.
 pub struct Prefix {
-    image: std_assets::PrefixImage,
+    header_fingerprints: List<?[16]u8> = List<?[16]u8>.new(),
+    image: ?std_assets::PrefixImage = null,
+    live: List<LivePrefix> = List<LivePrefix>.new(),
     files: StdFiles,
     n_types: u32 = 0,
 }
@@ -63,11 +65,16 @@ fn row_section(data: []u8) usize!RowError {
 // per file, one layout per type, and one stub and one template per
 // signature.
 pub fn Prefix.open(image: own std_assets::PrefixImage, files: own StdFiles) Prefix!RowError {
-    var p = Prefix{ image: own image, files: own files, .. }
+    var p = Prefix{
+        header_fingerprints: image.header_fingerprints(),
+        image: own image,
+        files: own files,
+        ..
+    }
     // Every section but the objects is a counted row section.
     for s in std_assets::PREFIX_SECTIONS {
         if s != std_assets::PrefixSection.Objects {
-            try row_section(p.image.section(s))
+            try row_section(p.section(s))
         }
     }
     let n_files: usize = p.files.len()
@@ -113,6 +120,9 @@ pub fn header_slots(paths: []String) std_assets::HeaderSlots {
 }
 
 pub fn (p: Prefix).section(s: std_assets::PrefixSection) []u8 in p {
+    if p.image == null {
+        return []
+    }
     return p.image.section(s)
 }
 
@@ -122,6 +132,23 @@ pub fn (p: Prefix).std_files() StdFiles in p {
 }
 
 pub fn (p: Prefix).count(s: std_assets::PrefixSection) usize!RowError {
+    if p.live.len() != 0 {
+        let l: LivePrefix = p.live[0]
+        match s {
+            std_assets::PrefixSection.Scopes => return l.scopes.len()
+            std_assets::PrefixSection.Link => return l.link.len()
+            std_assets::PrefixSection.Signatures => return l.sigs.len()
+            std_assets::PrefixSection.Constants => return l.constants.rows.len()
+            std_assets::PrefixSection.Types => return l.types.len()
+            std_assets::PrefixSection.Stubs, std_assets::PrefixSection.Templates => {
+                return l.functions.len()
+            }
+            std_assets::PrefixSection.Layouts => return l.layouts.len()
+            std_assets::PrefixSection.ImportMembers => return l.imports.len()
+            std_assets::PrefixSection.TypeByName => return 1
+            _ => return RowError.Malformed
+        }
+    }
     return try le(p.section(s), 0)
 }
 
@@ -159,12 +186,18 @@ pub fn (p: Prefix).type_count() u32 {
 
 // Type row `i`, decoded from the image.
 pub fn (p: Prefix).type_row(i: u32) TypeRow!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].types[usize(i)].clone()
+    }
     let row: []u8 = try p.row(std_assets::PrefixSection.Types, usize(i), row_kind(TYPE_INFO))
     return try decode_type_row(row, RefForm.Image)
 }
 
 // The row a key was interned at in the prefix: its bucket, decoded, compared in full.
 pub fn (p: Prefix).made(key: Made, hash: u64) ?u32!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].made.get(key, hash)
+    }
     let n: usize = try p.count(std_assets::PrefixSection.Made)
     if n == 0 {
         return null
@@ -191,6 +224,17 @@ pub fn (p: Prefix).made(key: Made, hash: u64) ?u32!RowError {
 
 // The value a closed name index gives `key`.
 pub fn (p: Prefix).name(s: std_assets::PrefixSection, key: []u8) ?u32!RowError {
+    if p.live.len() != 0 {
+        let l: LivePrefix = p.live[0]
+        let text = String.over(key)
+        match s {
+            std_assets::PrefixSection.TypeByName => return l.type_names.get(text)
+            std_assets::PrefixSection.ByName => return l.function_names.get(text)
+            std_assets::PrefixSection.FirstPaired => return l.methods.first_paired.package.get(text)
+            std_assets::PrefixSection.ConstantsIndex => return l.constants.by_name.package.get(text)
+            _ => return RowError.Malformed
+        }
+    }
     let values: std_assets::PrefixSection
     match s {
         std_assets::PrefixSection.TypeByName => values = std_assets::PrefixSection.Types
@@ -225,6 +269,14 @@ pub fn (p: Prefix).name(s: std_assets::PrefixSection, key: []u8) ?u32!RowError {
 
 // The template function slot in the closed index, keyed by declaration ID.
 fn (p: Prefix).attached_slot(owner: u32, name: String) ?u32!RowError {
+    if p.live.len() != 0 {
+        let methods: MethodSlots = p.live[0].methods
+        let k: ?usize = methods.owners.get(owner)
+        if k == null {
+            return null
+        }
+        return methods.by_owner[k].names.get(name)
+    }
     let section: std_assets::PrefixSection = std_assets::PrefixSection.Attached
     let n: usize = try p.count(section)
     if n == 0 {
@@ -266,6 +318,9 @@ fn (p: Prefix).signature_bytes(slot: u32) []u8!RowError in p {
 // its `in` names it; null when the result is not a view. The fields before
 // it are read in the order `installed_signature` reads them.
 pub fn (p: Prefix).view_formal(slot: u32) ?u32!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].sigs[usize(slot)].callee.view
+    }
     let row: []u8 = try p.signature_bytes(slot)
     var c = In{ form: RefForm.Image, .. }
     try c->bytes(row)  // name
@@ -339,6 +394,12 @@ fn (p: Prefix).attached_access(owner: u32, name: String) ?MemberAccess!RowError 
     if slot == null {
         return null
     }
+    if p.live.len() != 0 {
+        var access: MemberAccess = p.live[0].sigs[usize(slot)].callee.access
+        let typ: TypeRow = p.live[0].types[usize(owner)]
+        access.public = access.public || typ.iface != null || typ.param
+        return access
+    }
     let bytes: []u8 = try p.signature_bytes(slot)
     var cursor = In{ form: RefForm.Image, .. }
     let header: AttachedHeader = try cursor->attached_header(bytes, owner, name)
@@ -350,8 +411,11 @@ fn (p: Prefix).attached_access(owner: u32, name: String) ?MemberAccess!RowError 
     return access
 }
 
-pub fn (p: Prefix).bootstrap_written(path: String, io: std::Io) ?std_assets::Pack {
-    return std_assets::Pack.bootstrap_written(p.image, path, io)
+pub fn (p: Prefix).installed_packs(written_only: bool, io: std::Io) std_assets::InstalledPacks {
+    if p.image == null {
+        return std_assets::InstalledPacks{ .. }
+    }
+    return std_assets::InstalledPacks.bootstrap(p.image, written_only, io)
 }
 
 fn (p: Prefix).index_bytes() []u8!RowError in p {

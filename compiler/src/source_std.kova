@@ -1,0 +1,656 @@
+//! Source declarations for a library the installed prefix does not describe.
+//! The bootstrap compiler reads its carried text from the source tree. Build
+//! its span index from that same snapshot instead of embedding a second copy.
+
+import std
+import std::env
+import std::mem
+import std::fs
+import std::stdout
+import kova_selfhost::host
+import kova_selfhost::ast
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::package
+import kova_selfhost::parser
+import kova_selfhost::seam
+import kova_selfhost::target
+
+// storage: the C reader and the checker spell the two target tags separately.
+fn c_target(t: target::Target) c_table::Target {
+    let arch: c_table::Arch
+    match t.arch {
+        target::Arch.X8664 => arch = c_table::Arch.X8664
+        target::Arch.Arm64 => arch = c_table::Arch.Arm64
+    }
+    let os: c_table::Os
+    match t.os {
+        target::Os.Linux => os = c_table::Os.Linux
+        target::Os.Macos => os = c_table::Os.Macos
+        target::Os.Windows => os = c_table::Os.Windows
+    }
+    return c_table::Target{ arch: arch, os: os }
+}
+
+// zig: checker/std_prefix_rows.zig:ownLines
+fn own_lines(internals: []String, module: String) bool {
+    for m in internals {
+        if m == module {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: driver/std_units.zig:stdSource
+fn std_source(f: checker::StdFile, text: own String, internals: []String) diag::Source {
+    var src = diag::Source.init(f.name.clone(), own text)
+    src.in_std = true
+    src.root = false
+    src.module = f.module.clone()
+    src.own_lines = own_lines(internals, f.module)
+    return src
+}
+
+// zig: std_index.zig:parseStdFile
+fn parse_std_file(src: mut diag::Source, io: std::Io) ?ast::File!std::IoError {
+    var reports = diag::DiagnosticList{ .. }
+    var lexed: lexer::Lexed = lexer::tokenize(src.text)
+    let file: ast::File!parser::Error = parser::parse_std_tokens(
+        mut src,
+        mut lexed.tokens,
+        mut reports,
+        true,
+        io,
+    )
+    if file.error != null {
+        return std::IoError.Other
+    }
+    if reports.items.len() != 0 || !parser::can_index(file, true) {
+        return null
+    }
+    return file
+}
+
+// zig: driver/std_units.zig:makeIndex
+fn make_std_index(
+    files: checker::StdFiles,
+    texts: []String,
+    io: std::Io,
+) List<?parser::Entry>!std::IoError {
+    var sources = List<diag::Source>.new()
+    var trees = List<?ast::File>.new()
+    var entries = List<?parser::Entry>.new()
+    for k, f in files.all() {
+        var src = diag::Source.init(f.name.clone(), texts[k].clone())
+        trees->push(try parse_std_file(mut src, io))
+        sources->push(own src)
+        entries->push(null)
+    }
+    var waiting = Set<String>.new()
+    for k, tree in trees {
+        if tree == null {
+            return entries
+        }
+        let home: ?u32 = files.module_index(files.at(k).module)
+        if home == null {
+            panic("a file of std outside its modules")
+        }
+        let parts: checker::Parts = checker::parts_of(tree, sources[k], files.modules(), home)
+        for p in parts.parts {
+            if p.entry == null {
+                waiting->add(p.name.clone())
+            }
+        }
+    }
+    for k, tree in trees {
+        if tree != null {
+            entries[k] = parser::index_file(tree, waiting, sources[k])
+        }
+    }
+    return entries
+}
+
+struct StdProducer {
+    root: String,
+    files: checker::StdFiles,
+    texts: List<String>,
+    build_for: target::Target,
+    headers: List<?checker::ForeignHeader> = List<?checker::ForeignHeader>.new(),
+    modules: Map<String, u32> = Map<String, u32>.new(),
+}
+
+// zig: driver/std_units.zig:table
+fn (s: StdProducer).table(module: String, path: String, io: std::Io) c_table::Table!std::IoError {
+    let text: String = try package::read_file(path, io)
+    // No embedded tables in the source distribution. Read for the target
+    // alone, without the host include path or SDK.
+    var names = List<String>.new()
+    for k, f in s.files.all() {
+        if f.module == module {
+            var spans = List<[2]u32>.new()
+            lexer::c_names(s.texts[k], mut spans)
+            for span in spans {
+                names->push(s.texts[k][usize(span[0])..<usize(span[1])].clone())
+            }
+        }
+    }
+    let request = c_table::Request{
+        target: c_target(s.build_for),
+        path: path.clone(),
+        text: List<u8>.from(text),
+        names: own names,
+        ..
+    }
+    let table: c_table::Table!c_table::ReadError = request.read()
+    if table.error != null {
+        return std::IoError.Other
+    }
+    return table
+}
+
+// zig: driver/std_units.zig:read
+fn (s: StdProducer).read(
+    module: String,
+    slot: u32,
+    io: std::Io,
+) checker::ForeignHeader!std::IoError {
+    let rel: String = module.trim_prefix("std::").replace_all("::", "/")
+    let path: String = "${s.root}/${rel}/c.h"
+    let table: c_table::Table = try s.table(module, path, io)
+    return checker::ForeignHeader.of(slot, "std", own path, "std/${rel}/c.h", null, own table)
+}
+
+// zig: driver/std_units.zig:header
+fn (s: mut StdProducer)->header(module: String, io: std::Io) u32!std::IoError {
+    let known: ?u32 = s.modules.get(module)
+    if known != null {
+        return known
+    }
+    let slot = u32(s.headers.len())
+    let h: checker::ForeignHeader = try s.read(module, slot, io)
+    s.headers->push(own h)
+    s.modules->put(module.clone(), slot)
+    return slot
+}
+
+// zig: driver/std_units.zig:unit
+fn (s: mut StdProducer)->unit(
+    k: usize,
+    entry: own ?parser::Entry,
+    internals: []String,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) checker::Unit!std::IoError {
+    var src: diag::Source = std_source(s.files.at(k), s.texts[k].clone(), internals)
+    src.source_index = k
+    let file: ast::File!parser::Error
+    if entry != null {
+        file = parser::parse_std_skipping(mut src, own entry, mut diags, io)
+    } else {
+        file = parser::parse_std(mut src, mut diags, io)
+    }
+    if file.error != null {
+        return std::IoError.Other
+    }
+    let header: ?u32
+    if checker::imports_c(file) {
+        header = try s->header(src.module, io)
+    } else {
+        header = null
+    }
+    return checker::Unit{ src: own src, file: own file, header: header, .. }
+}
+
+struct StdProduction {
+    arena: ?checked::Module = null,
+    prefix: ?checker::Prefix = null,
+    gap: ?checker::CheckGap = null,
+}
+
+// zig: checker.zig:prepareStd
+fn (s: mut StdProducer)->prepare_std(
+    units: mut List<checker::Unit>,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) StdProduction!std::IoError {
+    var typed = checker::Typed.new()
+    return try s->check_std_units(mut units, checker::Purpose.Fast, false, mut typed, mut diags, io)
+}
+
+fn (s: mut StdProducer)->check_std_units(
+    units: mut List<checker::Unit>,
+    purpose: checker::Purpose,
+    release: bool,
+    typed: mut checker::Typed,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) StdProduction!std::IoError {
+    let producing: bool = purpose == checker::Purpose.Fast
+    var request = checker::Request{
+        build_for: s.build_for,
+        purpose: purpose,
+        require_std: true,
+        export_facts: producing,
+        every: release,
+        emit: producing,
+        std_modules: s.files.modules().clone(),
+        std_headers: s.files.slots.clone(),
+        ..
+    }
+    for h in s.headers {
+        request.c_tables->push(h != null)
+    }
+    var inventory = checker::CheckInventory{ .. }
+    var image = checker::PackageImage.new(producing, false)
+    var templates = PrefixTemplates{ .. }
+    var observer = seam::CheckedDump.disabled()
+    let headers: List<?checker::ForeignHeader> = mem::replace(
+        mut s.headers,
+        List<?checker::ForeignHeader>.new(),
+    )
+    let gap: ?checker::CheckGap!checker::RowError = checker::check_package(
+        mut units,
+        request,
+        own headers,
+        release,
+        null,
+        mut diags,
+        mut inventory,
+        mut image,
+        mut templates,
+        mut typed,
+        mut observer,
+        seam::CheckedDump.declarations,
+        seam::CheckedDump.publish_body,
+        io,
+    )
+    if gap.error != null {
+        return std::IoError.Other
+    }
+    let frozen: ?checker::Prefix = mem::replace(mut image.library, null)
+    return StdProduction{ arena: own image.module, prefix: own frozen, gap: own gap }
+}
+
+// zig: driver/std_units.zig:produce
+fn (s: mut StdProducer)->produce(
+    internals: []String,
+    replaced: bool,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) StdProduction!std::IoError {
+    var index: List<?parser::Entry> = try make_std_index(s.files, s.texts, io)
+    var indexed = false
+    var units = List<checker::Unit>.new()
+    for k in 0..<s.files.len() {
+        let entry: ?parser::Entry = mem::replace(mut index[k], null)
+        indexed = indexed || entry != null
+        units->push(try s->unit(k, own entry, internals, mut diags, io))
+    }
+    if checker::has_error(diags.items) {
+        return StdProduction{ .. }
+    }
+    if replaced && !indexed {
+        for u in units {
+            if !parser::can_index(u.file, false) {
+                diags->add(
+                    u.src,
+                    0,
+                    "std-not-closed",
+                    "a package can't be checked against this `std`: this file has code a check of `std` itself reports",
+                    "check `std` itself, `kova check --std=<dir> <dir>`, and fix what it reports",
+                )
+                return StdProduction{ .. }
+            }
+        }
+    }
+    let result: StdProduction = try s->prepare_std(mut units, mut diags, io)
+    if result.gap == null && result.prefix == null && !checker::has_error(diags.items) {
+        return std::IoError.Other
+    }
+    return result
+}
+
+// zig: driver/std_units.zig:prepare
+fn prepare_library(
+    override: ?List<String>,
+    build_for: target::Target,
+    internals: []String,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) StdProduction!std::IoError {
+    let root: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
+    let files: ?checker::StdFiles = cli_std_files(io)
+    if root == null || files == null || files.len() == 0 {
+        return std::IoError.NotFound
+    }
+    var texts = List<String>.new()
+    if override != null {
+        texts = override.clone()
+    } else {
+        for f in files.all() {
+            texts->push(try package::read_file("${root}/${f.name.trim_prefix("std/")}", io))
+        }
+    }
+    var producer = StdProducer{
+        root: own root,
+        files: own files,
+        texts: own texts,
+        build_for: build_for,
+        ..
+    }
+    var found = diag::DiagnosticList{ .. }
+    let result: StdProduction = try producer->produce(internals, override != null, mut found, io)
+    if result.prefix == null {
+        for d in found.items {
+            if !d.warning {
+                var err: diag::Diagnostic = d.clone()
+                let src = diag::Source.init(d.file.clone(), producer.texts[d.source_index].clone())
+                err.external_line = src.line_text(d.line).clone()
+                diags.items->push(own err)
+            }
+        }
+    }
+    return result
+}
+
+// zig: driver/std_units.zig:readStd
+fn read_std(dir: String, io: std::Io) List<String>!host::FileFailure {
+    let doing = host::Doing.ReadStd{ file: "", dir: dir.clone() }
+    let st: ?fs::Stat!std::IoError = fs::stat(dir, io)
+    if st.error != null {
+        return host::FileFailure.at(doing, st.error)
+    }
+    if st == null {
+        return host::FileFailure.at(doing, std::IoError.NotFound)
+    }
+    if st.kind != fs::Kind.Dir {
+        return host::FileFailure.at(doing, std::IoError.NotDir)
+    }
+    let files: ?checker::StdFiles = cli_std_files(io)
+    if files == null {
+        return host::FileFailure.at(doing, std::IoError.NotFound)
+    }
+    var texts = List<String>.new()
+    for f in files.all() {
+        let name: String = f.name.trim_prefix("std/")
+        let text: String!std::IoError = package::read_file(package::join(dir, name), io)
+        if text.error != null {
+            return host::FileFailure.at(
+                host::Doing.ReadStd{ file: name.clone(), dir: dir.clone() },
+                text.error,
+            )
+        }
+        texts->push(own text)
+    }
+    return texts
+}
+
+struct StdCheck implements ApplyPackage {
+    dir: String,
+    build_for: target::Target,
+    gap: ?checker::CheckGap = null,
+}
+
+fn (p: mut StdCheck)->verify_apply(_: mut FixSnapshot, _: std::Io) bool!host::FileFailure {
+    panic("${p.dir}: std edits are checked by diagnosing the library again")
+}
+
+fn (p: mut StdCheck)->diagnose_apply(
+    formatting: ApplyFormatting,
+    as_release: bool,
+    said: mut String,
+    io: std::Io,
+) ?ApplySnapshot!host::FileFailure {
+    let texts: List<String> = try read_std(p.dir, io)
+    return try p->diagnose_std(own texts, formatting, as_release, mut said, io)
+}
+
+// zig: driver/diagnose.zig:diagnoseStd
+fn (p: mut StdCheck)->diagnose_std(
+    texts: own List<String>,
+    formatting: ApplyFormatting,
+    release: bool,
+    said: mut String,
+    io: std::Io,
+) ?ApplySnapshot!host::FileFailure {
+    let root: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
+    let files: ?checker::StdFiles = cli_std_files(io)
+    let doing = host::Doing.ReadStd{ file: "", dir: p.dir.clone() }
+    if root == null || files == null {
+        return host::FileFailure.at(doing, std::IoError.NotFound)
+    }
+    var producer = StdProducer{
+        root: own root,
+        files: own files,
+        texts: own texts,
+        build_for: p.build_for,
+        ..
+    }
+    var reports = diag::DiagnosticList{ .. }
+    var units = List<checker::Unit>.new()
+    var unparsed = List<String>.new()
+    var formatter = parser::FormatWorkspace.new()
+    var writes = List<SourceRewrite>.new()
+    for k in 0..<producer.files.len() {
+        let before: usize = reports.items.len()
+        let parsed: checker::Unit!std::IoError = producer->unit(k, null, [], mut reports, io)
+        if parsed.error != null {
+            return host::FileFailure.at(doing, parsed.error)
+        }
+        var u: checker::Unit = own parsed
+        if reports.items.len() != before {
+            unparsed->push(u.src.name.clone())
+        } else if formatting != ApplyFormatting.Off {
+            var lexed: lexer::Lexed = lexer::tokenize(u.src.text)
+            let formatted: parser::Outcome = formatter->checked(mut u.src, u.file, mut lexed, io)
+            match formatted {
+                parser::Outcome.Unchanged => {}
+                parser::Outcome.Changed => {
+                    if formatting == ApplyFormatting.Report {
+                        report_unformatted(u.src, formatted.src.text, mut reports)
+                    } else {
+                        writes->push(
+                            SourceRewrite{
+                                sub_path: u.src.name.trim_prefix("std/").clone(),
+                                name: u.src.name.clone(),
+                                text: formatted.src.text.clone(),
+                                ..
+                            },
+                        )
+                        u.src = own formatted.src
+                        u.src.in_std = true
+                        u.src.root = false
+                        u.src.module = producer.files.at(k).module.clone()
+                        u.src.source_index = k
+                        u.file = own formatted.file
+                    }
+                }
+                parser::Outcome.Bug => return host::FileFailure.at(doing, std::IoError.Other)
+            }
+            u.typed = true
+        }
+        units->push(own u)
+    }
+    try write_sources(p.dir, writes, std::Stop.new(), io)
+    for change in writes {
+        said->append("formatted  ${change.name}\n")
+    }
+    var typed = checker::Typed.new()
+    let result: StdProduction!std::IoError = producer->check_std_units(
+        mut units,
+        checker::Purpose.Complete,
+        release,
+        mut typed,
+        mut reports,
+        io,
+    )
+    if result.error != null {
+        return host::FileFailure.at(doing, result.error)
+    }
+    if result.gap != null {
+        p.gap = own result.gap
+        return null
+    }
+    var sources = List<diag::Source>.new()
+    for u in mut units {
+        sources->push(mem::replace(mut u.src, diag::Source.empty()))
+    }
+    if !typed.empty() && !checker::has_error(reports.items) {
+        if formatting != ApplyFormatting.Write || release {
+            typed.diagnostics(sources, mut reports)
+        } else {
+            let again: ?ApplySnapshot = try p->write_std_types(
+                typed,
+                sources,
+                mut reports,
+                mut said,
+                io,
+            )
+            if again != null || p.gap != null {
+                return again
+            }
+        }
+    }
+    diag::sort(mut reports.items)
+    diag::drop_hidden(mut reports.items)
+    return ApplySnapshot{
+        checked: FixSnapshot{ diags: own reports.items, sources: own sources, .. },
+        unparsed: own unparsed,
+    }
+}
+
+// zig: driver/diagnose.zig:writeTypes
+fn (p: mut StdCheck)->write_std_types(
+    typed: checker::Typed,
+    sources: []diag::Source,
+    reports: mut diag::DiagnosticList,
+    said: mut String,
+    io: std::Io,
+) ?ApplySnapshot!host::FileFailure {
+    let edits: List<checker::TypedFile> = typed.edits(sources)
+    var revised = List<String>.new()
+    for src in sources {
+        revised->push(src.text.clone())
+    }
+    var formatter = parser::FormatWorkspace.new()
+    var failed = false
+    for e in edits {
+        let original: diag::Source = sources[e.file]
+        var src = diag::Source.init(
+            original.name.clone(),
+            diag::apply_edit(original.text, e.pieces),
+        )
+        src.in_std = true
+        src.root = false
+        src.module = original.module.clone()
+        var found = diag::DiagnosticList{ .. }
+        let file: ast::File!parser::Error = parser::parse_std(mut src, mut found, io)
+        if file.error != null || found.items.len() != 0 {
+            failed = true
+            break
+        }
+        var lexed: lexer::Lexed = lexer::tokenize(src.text)
+        let formatted: parser::Outcome = formatter->checked(mut src, file, mut lexed, io)
+        match formatted {
+            parser::Outcome.Unchanged => revised[e.file] = own src.text
+            parser::Outcome.Changed => revised[e.file] = own formatted.src.text
+            parser::Outcome.Bug => {
+                failed = true
+                break
+            }
+        }
+    }
+    if !failed {
+        var discard = ""
+        let again: ?ApplySnapshot = try p->diagnose_std(
+            own revised,
+            ApplyFormatting.Off,
+            false,
+            mut discard,
+            io,
+        )
+        if again != null && !checker::unreached_or_error(again.checked.diags) {
+            var writes = List<SourceRewrite>.new()
+            for e in edits {
+                let src: diag::Source = again.checked.sources[e.file]
+                writes->push(
+                    SourceRewrite{
+                        sub_path: src.name.trim_prefix("std/").clone(),
+                        name: src.name.clone(),
+                        text: src.text.clone(),
+                        typed: true,
+                    },
+                )
+            }
+            try write_sources(p.dir, writes, std::Stop.new(), io)
+            for change in writes {
+                said->append("typed  ${change.name}\n")
+            }
+            return again
+        }
+    }
+    for e in edits {
+        reports->add(
+            sources[e.file],
+            0,
+            "typed-locals-bug",
+            "writing the types of this file's `let`s and `var`s gave a file that failed its own check, so it was left as it is",
+            "${host::BUG_REPORT}; the file is checked as it is",
+        )
+    }
+    return null
+}
+
+fn (opts: BuildOptions).check_std(input: String, inv: mut checker::CheckInventory, io: std::Io) u8 {
+    var p = StdCheck{ dir: input.clone(), build_for: opts.build_target(), .. }
+    var out = ""
+    var status: u8 = 0
+    if opts.codes.len() != 0 {
+        let applied: u8!host::FileFailure = apply_fixes(
+            mut p,
+            input,
+            opts.codes.clone(),
+            opts.release,
+            true,
+            mut out,
+            io,
+        )
+        if applied.error != null {
+            return probe_output(applied.error.message("check"), 1, io)
+        }
+        status = applied
+    } else {
+        let formatting: ApplyFormatting
+        if opts.release {
+            formatting = ApplyFormatting.Report
+        } else {
+            formatting = ApplyFormatting.Write
+        }
+        var d: ?ApplySnapshot!host::FileFailure = p->diagnose_apply(
+            formatting,
+            opts.release,
+            mut out,
+            io,
+        )
+        if d.error != null {
+            return probe_output(d.error.message("check"), 1, io)
+        }
+        if d != null && d.checked.diags.len() != 0 {
+            diag::render(mut out, mut d.checked.diags, d.checked.sources)
+            if opts.release || checker::has_error(d.checked.diags) {
+                status = 1
+            }
+        }
+    }
+    if p.gap != null {
+        return show_gap(p.gap, mut inv, io)
+    }
+    if stdout::print(out, io).error != null {
+        return 1
+    }
+    return status
+}

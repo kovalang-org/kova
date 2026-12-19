@@ -850,13 +850,19 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                             shlex.quote(f'-L{stash}'))),
             'CPATH': os.pathsep.join(filter(None, includes)),
         }
+        # KOVA_TOOL_LINKER_DIR (an `ld`, e.g. a link to ld.lld) links what these steps only execute: the development
+        # compiler and its test programs. Receipt drivers use it for their own builds only (receipts.py).
+        tool_linker = os.environ.get('KOVA_TOOL_LINKER_DIR')
+        tool_env = dict(compiler_env)
+        if tool_linker and os.access(os.path.join(tool_linker, 'ld'), os.X_OK):
+            tool_env['PATH'] = f'{tool_linker}{os.pathsep}{os.environ.get("PATH", "")}'
         # A development build may rewrite its inputs, so it and the tests check a copy, in the same place each run:
         # the compiler's caches reuse what they compiled of unchanged modules and the passes of unchanged tests. A
         # rewrite of the copy fails the step: compiler/ stays a fixed point of its own development build.
         # Seconds-long Kova steps take no token (heavy.sh's test class).
         add('compiler-build', 'development build of compiler/',
             [*heavy, binary, 'build', f'--out-dir={output}', str(package)],
-            prepare=partial(mirror, ROOT / 'compiler', package), env=compiler_env, after=(compiler,),
+            prepare=partial(mirror, ROOT / 'compiler', package), env=tool_env, after=(compiler,),
             validate=lambda _: rewritten(ROOT / 'compiler', package))
         if auto_candidate:
             add('command-ratchet', f'{command_count} equal checks and check crash coverage',
@@ -871,7 +877,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             modules = test_modules(ROOT, changed.paths) if only is None else None
             argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), binary, str(package),
                      *modules, *flags] if modules else [binary, 'test', *flags, str(package)])
-            add('compiler-tests', extra['compiler-tests'], [*heavy, *argv], after=('compiler-build',), env=compiler_env)
+            add('compiler-tests', extra['compiler-tests'], [*heavy, *argv], after=('compiler-build',), env=tool_env)
         if 'selfhost' in extra or only == 'selfhost':
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
                 [sys.executable, '-B', str(ROOT / 'tools/selfhost/oracle.py'), binary, binary, '--smoke',
@@ -1466,7 +1472,7 @@ def detached(sha):
 
 
 # A run checks a commit, never a working tree, and one lock serialises every run in the repository:
-# started from a linked worktree, it checks nothing of that tree's own and only queues.
+# Only an explicit candidate lane has an input from a linked working tree.
 REFUSED = ('main and full run only from the main checkout, not from a linked worktree (--dry-run works anywhere).\n'
            'Check your own work with `python3 tools/test.py fast` (narrow it with --filter CASE or --only STEP) '
            'and `kova test <case dir>`;\n'
@@ -1504,7 +1510,10 @@ def run_lock(root, holder, *, wait):
 
 def integrated(args):
     tier, only = args.command, args.only
-    if not (args.dry_run or main_checkout()):
+    candidate_lane = tier == 'main' and args.candidate and only in batch.CANDIDATE_LANES
+    if args.reference_prefix and not (candidate_lane and only in batch.INSTALLED_LANES):
+        raise ValueError('--reference-prefix needs main --candidate KOVA --only ' + '|'.join(sorted(batch.INSTALLED_LANES)))
+    if not (args.dry_run or candidate_lane or main_checkout()):
         raise ValueError(REFUSED)
     # A machine runs what it can (batch.not_here): x86-64 Linux every lane but the target lanes it has no route to;
     # a target's own machine its lane, as the whole tier's, with the lanes every machine runs (batch.EVERY_MACHINE). A
@@ -1527,7 +1536,7 @@ def integrated(args):
             sha = commit(args.at) if args.at else tip
         except subprocess.CalledProcessError:
             raise ValueError(f'not a commit: {args.at}') from None
-        if not ancestor(sha, tip):
+        if not candidate_lane and not ancestor(sha, tip):
             if not only:
                 raise ValueError(f'{sha} is not an ancestor of main; use --branch {args.at} for a whole branch check')
             merge_base = git('merge-base', tip, sha).strip()
@@ -1561,6 +1570,8 @@ def integrated(args):
             config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
             if args.candidate:
                 config['compiler'] = str(candidate)
+                if args.reference_prefix:
+                    config['reference_prefix'] = str(args.reference_prefix.resolve(strict=True))
             if config['full'] and not only:
                 config['lane_order'] = batch.timed_lane_order(batch.green_full_receipts(root))
             main = root / 'main' / sha
@@ -1637,6 +1648,7 @@ def main(argv=None):
         source.add_argument('--at', metavar='SHA', help='commit to check (default: tip of main)')
         source.add_argument('--branch', metavar='REF', help='run every lane on this commit, which need not be on main')
         parser.add_argument('--only', choices=batch.available_lanes(tier), help='run this lane and its prerequisites')
+        parser.add_argument('--reference-prefix', type=Path, help='use installed reference tools for a single candidate lane')
         parser.add_argument('--candidate', type=Path, metavar='KOVA', help='test this installed kova on x86-64 Linux')
         parser.add_argument('--no-wait', action='store_true', help='exit 75 instead of waiting while another run holds the lock')
     for parser in (fast_parser, main_parser, full_parser):

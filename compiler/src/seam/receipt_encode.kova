@@ -5,7 +5,6 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::store
-import kova_selfhost::std_assets
 import std
 
 // The payload is a graph, but the resolution walk visits every occurrence.
@@ -948,44 +947,38 @@ fn (l: ReceiptLane).payload(
 
 // zig: checker/body_receipt.zig:Encode.target
 fn ReceiptTarget.installed(prefix: checker::Prefix, slot: u32) ReceiptTarget!WireError {
-    let bytes: []u8!checker::RowError = prefix.row(
-        std_assets::PrefixSection.Signatures,
-        usize(slot),
-        checker::row_kind(SIGNATURE_KIND),
-    )
-    if bytes.error != null {
+    // Source prefixes have signatures but no image bytes.
+    let result: checker::SignatureRow!checker::RowError = prefix.signature_row(slot)
+    if result.error != null {
         return WireError.BadFixture
     }
-    let row: []u8 = bytes
-    var fields: List<FieldShape> = signature_fields()
-    // The installed image numbers std sources directly, without a fixture tag.
-    let source: usize = index(fields, "src")
-    fields[source].shape = "4"
-    let offsets: List<[2]usize> = try spans(fields, row)
-    let file = usize(try field_int(row, offsets[source], 4))
-    let kind = usize(try field_int(row, offsets[index(fields, "kind")], 1))
-    let kinds: [4]String = ["declared", "dispatch", "constraint", "required"]
-    if file >= prefix.std_files().len() || kind >= kinds.len() {
+    let row: checker::SignatureRow = own result
+    let src: checker::SourceRef = row.callee.access.src
+    let file: usize
+    match src {
+        checker::SourceRef.Std => file = usize(src.index)
+        _ => return WireError.BadFixture
+    }
+    if file >= prefix.std_files().len() {
         return WireError.BadFixture
+    }
+    let kind: String
+    match row.callee.kind {
+        checker::SignatureKind.Declared => kind = "declared"
+        checker::SignatureKind.Dispatch => kind = "dispatch"
+        checker::SignatureKind.Constraint => kind = "constraint"
+        checker::SignatureKind.Required => kind = "required"
     }
     let path: String = prefix.std_files().at(file).name
-    var short = Cursor{ at: offsets[index(fields, "short")][0] }
-    var receiver = Cursor{ at: offsets[index(fields, "owner_type")][0] }
-    let ty: ?checked::Type
-    if try receiver->flag(row) {
-        ty = checked::Type.of_word(try receiver->wide(row))
-    } else {
-        ty = null
-    }
     return ReceiptTarget{
         file: LogicalFile{ package: "std", path: path.trim_prefix("std/").clone() },
-        start: u32(try field_int(row, offsets[index(fields, "name_start")], 4)),
-        name: String.over(try short->text(row)).clone(),
-        twin: try field_int(row, offsets[index(fields, "twin")], 1) != 0,
-        attached: ty != null,
-        kind: kinds[kind].clone(),
+        start: row.name_start,
+        name: own row.callee.short,
+        twin: row.callee.twin,
+        attached: row.owner_type != null,
+        kind: own kind,
         std_testing: prefix.std_files().at(file).module == "std::testing",
-        receiver: ty,
+        receiver: row.owner_type,
     }
 }
 

@@ -5,64 +5,8 @@
 
 import std
 import std::stderr
-import kova_selfhost::checker
-import kova_selfhost::diag
 import kova_selfhost::host
-
-enum Settled {
-    Ready {
-        replay: String,
-    },
-    Refused {
-        reason: String,
-        site: String,
-    },
-}
-
-// Records the rewrites as the trials' starting text and checks the snapshot's
-// edits. `input` names an unfinished replay's site.
-// zig: driver/fixes.zig:compile
-fn (trial: mut CheckTrial)->settle(
-    snapshot: mut FixSnapshot,
-    rewrites: []SourceRewrite,
-    options: FixOptions,
-    input: String,
-    io: std::Io,
-) Settled {
-    for change in rewrites {
-        if trial.input.inputs->record_rewrite(change.name, change.text.clone()).error != null {
-            panic("initial rewrites recorded on a second check")
-        }
-    }
-    let replay: String!FixError = snapshot->check_fixes(mut trial, options, io)
-    let gap: ?checker::CheckGap = trial.gap
-    if gap != null {
-        return Settled.Refused{ reason: gap.reason.clone(), site: gap.site() }
-    }
-    if replay.error != null {
-        return Settled.Refused{ reason: "isolated fix replay", site: input.clone() }
-    }
-    if options.release {
-        for d in mut snapshot.diags {
-            d.warning = false
-        }
-    }
-    return Settled.Ready{ replay: own replay }
-}
-
-fn checked_output(rewrites: []SourceRewrite, snapshot: mut FixSnapshot, replay: String) String {
-    var output = ""
-    for change in rewrites {
-        if change.typed {
-            output->append("typed  ${change.name}\n")
-        } else {
-            output->append("formatted  ${change.name}\n")
-        }
-    }
-    diag::render(mut output, mut snapshot.diags, snapshot.sources)
-    output->append(replay)
-    return output
-}
+import kova_selfhost::seam
 
 // What a test run does after its check.
 enum TestCheck {
@@ -86,43 +30,31 @@ enum TestCheck {
 // an error. Rewrites are written before any test runs; the formatted text is
 // what the tests are built from.
 fn (input: own CheckInput).test_check(
+    observed: seam::CheckerHashes,
+    hashes: mut seam::FragmentHashes,
     snapshot: own FixSnapshot,
     rewrites: []SourceRewrite,
-    fixes: bool,
-    site: String,
+    fixes: ?FixReports,
     io: std::Io,
 ) TestCheck {
     if snapshot.diags.len() == 0 && rewrites.len() == 0 {
+        hashes->record_checked(observed, snapshot.diags, snapshot.sources, unused_across_tests)
         return TestCheck.Run{ lead: "" }
     }
-    let release: bool = input.release
     // Trials check edits as `kova check` does, apart from any program or test image.
     var trial = CheckTrial{ input: own input, .. }
     trial.input.program = false
     trial.input.tests = false
     var shown: FixSnapshot = own snapshot
-    let settled: Settled = trial->settle(
-        mut shown,
-        rewrites,
-        FixOptions{ report: fixes, release: release },
-        site,
-        io,
-    )
-    let replay: String
-    match settled {
-        Settled.Refused => {
-            return TestCheck.Refused{ reason: settled.reason.clone(), site: settled.site.clone() }
-        }
-        Settled.Ready => replay = own settled.replay
+    let result: TestCheck = trial->compile(mut shown, observed, mut hashes, rewrites, fixes, io)
+    match result {
+        TestCheck.Refused => return result
+        TestCheck.Run, TestCheck.Done => {}
     }
     let written: !host::FileFailure = write_sources(trial.input.dir, rewrites, std::Stop.new(), io)
     if written.error != null {
         stderr::print("${written.error.message("test")}\n", io)
         return TestCheck.Done{ output: "", status: 1 }
     }
-    let output: String = checked_output(rewrites, mut shown, replay)
-    if checker::has_error(shown.diags) {
-        return TestCheck.Done{ output: own output, status: 1 }
-    }
-    return TestCheck.Run{ lead: own output }
+    return result
 }

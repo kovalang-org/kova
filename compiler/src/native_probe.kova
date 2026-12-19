@@ -36,6 +36,30 @@ pub fn (w: mut NativePipeline)->probe_fragments(
     return try w->probe_with_c(m, settings, pack, cleanup, [])
 }
 
+// The command stops at the first failure. The fragment probe also retains
+// later holes for inspection, but they cannot change the command diagnostic.
+// zig: driver/route.zig:image
+fn (w: mut NativePipeline)->probe_command(
+    m: checked::Module,
+    settings: NativeSettings,
+    pack: ?std_assets::Pack,
+    tables: []c_table::Table,
+    tests: bool,
+) NativeProbe!NativeFault {
+    let probe: NativeProbe!NativeFault = w->probe_image(m, settings, pack, null, tables, tests)
+    if w.plan.gap_rows().len() == 0 {
+        if probe.error != null {
+            w->note_frame_limit(m, probe.error)
+        } else if probe.holes.len() != 0 {
+            w->note_frame_limit(m, probe.holes[0].fault)
+        }
+    }
+    if probe.error != null {
+        return probe.error.clone()
+    }
+    return probe
+}
+
 // zig: core/build.zig:fragments
 pub fn (w: mut NativePipeline)->probe_with_c(
     m: checked::Module,
@@ -56,6 +80,7 @@ fn (w: mut NativePipeline)->probe_image(
     tables: []c_table::Table,
     tests: bool,
 ) NativeProbe!NativeFault {
+    w.plan.convention = settings.isa().rules_of().convention
     let plan: core::PlanSettings = settings.plan
     if plan.sanitizer != 0 && !plan.system_link {
         return native_unported("zig:core/build.zig:fragments: sanitizer without a system link")
@@ -182,7 +207,7 @@ fn (w: mut NativePipeline)->probe_image(
         }
     }
     for k in 0..<w.plan.pass_count() {
-        let compiled: !NativeFault = w->compile_pass(m, settings, targets, k, mut out)
+        let compiled: !NativeFault = w->compile_pass(m, settings, targets, pack, k, mut out)
         if compiled.error != null {
             let key = "${core::PASS_SCOPE}\t${w.plan.pass_name(m, k)}"
             note_hole(mut holes, out, own key, compiled.error.clone())
@@ -239,7 +264,7 @@ fn (w: mut NativePipeline)->probe_image(
     if out.optimise == null || holes.len() == 0 {
         try w.native->finish_release(w.plan, mut out)
         try w.native->emit_cleanups(w.plan, m, targets, cleanup, pack, mut out)
-        out->drop_spliced()
+        out->drop_spliced(mut w.native.emitter.spills)
         try out->finish(pack)
     }
     let link_gap: ?String
@@ -320,6 +345,7 @@ fn (w: mut NativePipeline)->probe_entries(
                 row,
                 job,
                 f,
+                pack,
                 mut out,
             )
             failure = compiled.error.clone()

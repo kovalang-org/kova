@@ -175,3 +175,122 @@ test "operator short names keep both operands in declaration spelling" (io: std:
         _ => panic("expected operator")
     }
 }
+
+test "an invalid operator keeps its diagnostic and body but no lookup entry" (io: std::Io) {
+    var src = diag::Source.init("ops.kova", "fn (x: i32) + (y: i32) i32 { return x + y }\n")
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    let request = Request{ .. }
+    var names: Declared = try collect_scopes(units, request, null, mut diags)
+    var types = TypeStore.new(null)
+    var inventory = CheckInventory{ .. }
+    var signatures = PackageSignatures{
+        function_names: Names.over(std_assets::PrefixSection.ByName),
+        ..
+    }
+    let gap: ?CheckGap = try collect_package_signatures(
+        units,
+        0,
+        request.packages,
+        mut names,
+        mut types,
+        mut diags,
+        mut inventory,
+        mut signatures,
+        io,
+    )
+    testing::expect(
+        gap == null && diags.items.len() == 1 && diags.items[0].name == "operator-scalar",
+    )
+    testing::expect(signatures.functions.jobs.len() == 1 && signatures.operators.len() == 0)
+}
+
+test "duplicate methods retain both bodies and cite the first signature" (io: std::Io) {
+    var src = diag::Source.init(
+        "point.kova",
+        "struct Point { x: u32 }\nfn Point.len() u32 { return 1 }\nfn (p: Point).len() u32 { return p.x }\nfn Point.len() u32 { return 2 }\n",
+    )
+    src.root = true
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    let request = Request{ .. }
+    var names: Declared = try collect_scopes(units, request, null, mut diags)
+    var types = TypeStore.new(null)
+    var inventory = CheckInventory{ .. }
+    var signatures = PackageSignatures{
+        function_names: Names.over(std_assets::PrefixSection.ByName),
+        ..
+    }
+    testing::expect(
+        try check_declaration_types(units, mut names, mut types, mut diags, mut inventory) == null,
+    )
+    let gap: ?CheckGap = try collect_package_signatures(
+        units,
+        0,
+        request.packages,
+        mut names,
+        mut types,
+        mut diags,
+        mut inventory,
+        mut signatures,
+        io,
+    )
+    testing::expect(gap == null && signatures.functions.jobs.len() == 3)
+    testing::expect(diags.items.len() == 2)
+    for d in diags.items {
+        testing::expect(d.name == "duplicate-function")
+        testing::expect(d.message == "a function named `Point.len` already exists, at point.kova:2")
+    }
+}
+
+test "rejected headers keep Self and inherited parameters in scope" (io: std::Io) {
+    var src = diag::Source.init(
+        "rank.kova",
+        "import std\nstruct Rank<T: std::Order> { key: T }\nfn Self.empty() Rank<U> { panic(\"empty\") }\nfn (r: Rank<K>).before(x: K) bool {\n    fn less(a: K, b: K) bool { return a < b }\n    return less(r.key, x)\n}\n",
+    )
+    src.root = true
+    var diags = diag::DiagnosticList{ .. }
+    let file: ast::File = try parser::parse(mut src, mut diags, io)
+    let units: [_]Unit = [Unit{ src: own src, file: own file, .. }]
+    let request = Request{ .. }
+    var names: Declared = try collect_scopes(units, request, null, mut diags)
+    var types = TypeStore.new(null)
+    var inventory = CheckInventory{ .. }
+    var signatures = PackageSignatures{
+        function_names: Names.over(std_assets::PrefixSection.ByName),
+        ..
+    }
+    testing::expect(
+        try check_declaration_types(units, mut names, mut types, mut diags, mut inventory) == null,
+    )
+    testing::expect(
+        try collect_package_signatures(
+            units,
+            0,
+            request.packages,
+            mut names,
+            mut types,
+            mut diags,
+            mut inventory,
+            mut signatures,
+            io,
+        )
+        == null,
+    )
+    let scope: []Scoped = signatures.functions.jobs[0].scope
+    testing::expect(scope.len() == 1 && scope[0].name == "Self" && scope[0].type == checked::ERR)
+    var local = false
+    var owner = false
+    for d in diags.items {
+        let fix: ?String = d.fix
+        if d.name == "local-function" {
+            local = fix != null && fix.contains("fn less<K: std::Order>(a: K, b: K) bool")
+        }
+        if d.name == "self-type" {
+            owner = d.edit.len() == 1 && d.edit[0].text == "Rank<U>"
+        }
+    }
+    testing::expect(local && owner)
+}

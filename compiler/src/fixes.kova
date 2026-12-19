@@ -3,8 +3,99 @@
 //! as the package being built.
 
 import std
+import std::stderr
+import kova_selfhost::checker
 import kova_selfhost::diag
 import kova_selfhost::host
+import kova_selfhost::seam
+
+// The command's error stream is stderr, separate from the diagnostic snapshot.
+struct FixReports {
+    time_path: ?String,
+}
+
+fn (opts: BuildOptions).fix_reports() ?FixReports {
+    if !opts.test_run.fixes {
+        return null
+    }
+    return FixReports{ time_path: opts.fix_times.clone() }
+}
+
+// The caller has diagnosed the package and kept its module. Only this snapshot's
+// edits are tried; the trial's check cannot replace the module being compiled.
+// zig: driver/fixes.zig:compile
+fn (trial: mut CheckTrial)->compile(
+    snapshot: mut FixSnapshot,
+    observed: seam::CheckerHashes,
+    hashes: mut seam::FragmentHashes,
+    rewrites: []SourceRewrite,
+    fixes: ?FixReports,
+    io: std::Io,
+) TestCheck {
+    var output = ""
+    for change in rewrites {
+        if change.typed {
+            output->append("typed  ${change.name}\n")
+        } else {
+            output->append("formatted  ${change.name}\n")
+        }
+        if trial.input.inputs->record_rewrite(change.name, change.text.clone()).error != null {
+            panic("initial rewrites recorded on a second check")
+        }
+    }
+    if snapshot.diags.len() == 0 {
+        hashes->record_checked(observed, snapshot.diags, snapshot.sources, unused_across_tests)
+        return TestCheck.Run{ lead: own output }
+    }
+    let options = FixOptions{ report: fixes != null, release: trial.input.release }
+    let path: ?String
+    if fixes != null {
+        path = fixes.time_path
+    } else {
+        path = null
+    }
+    let sample: ?FixSample
+    if path != null {
+        sample = FixSample.start(true, io)
+    } else {
+        sample = null
+    }
+    let replay: String!FixError = snapshot->check_fixes(mut trial, options, io)
+    if sample != null && path != null {
+        sample.elapsed(io).emit(path, io)
+    }
+    let gap: ?checker::CheckGap = trial.gap
+    if gap != null {
+        return TestCheck.Refused{ reason: gap.reason.clone(), site: gap.site() }
+    }
+    hashes->record_checked(observed, snapshot.diags, snapshot.sources, unused_across_tests)
+    if options.release {
+        for d in mut snapshot.diags {
+            d.warning = false
+        }
+    }
+    diag::render(mut output, mut snapshot.diags, snapshot.sources)
+    if replay.error != null {
+        let message: String
+        match replay.error {
+            FixError.CheckFailed => message = replay.error.cause.message(null)
+            FixError.Uncheckable => message = "error: FixUncheckable\n"
+        }
+        // Without --fixes the command reports the failure on its usual stream.
+        // With it, an unfinished trial must not enter the diagnostic snapshot.
+        if fixes == null {
+            output->append(message)
+        } else {
+            stderr::print(message, io)
+        }
+        return TestCheck.Done{ output: own output, status: 1 }
+    }
+    output->append(replay)
+    if checker::has_error(snapshot.diags) {
+        return TestCheck.Done{ output: own output, status: 1 }
+    }
+    return TestCheck.Run{ lead: own output }
+}
 
 pub struct FixSnapshot {
     // Printed order, with development warning flags even for a release check.

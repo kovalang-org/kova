@@ -964,7 +964,7 @@ pub fn (s: TypeStore).c_layout_row(
         if h.is_flexible(f, j + 1 == r.fields.len()) {
             continue
         }
-        let text: checked::Text = m->intern(h.table.bytes(f.name))
+        let text: checked::Text
         let offset: u64 = f.offset_bits / 8
         let field: ?u32
         let form: MemberForm = h.member_form(f)
@@ -973,15 +973,44 @@ pub fn (s: TypeStore).c_layout_row(
         if held == null {
             why = m->intern("")
             field = u32(fields.len())
+            let direct: Field = row.fields[usize(field)]
+            text = m->intern(direct.name)
             fields->push(
                 checked::Field{
                     name: text,
-                    type: row.fields[usize(field)].type,
+                    type: direct.type,
                     c_at: checked::FieldOffset{ offset: offset, alignment: f.alignment },
                     ..
                 },
             )
+            // zig: c_structs.zig:restated
+            // An anonymous member also contributes its visible fields, in order.
+            if f.name.len == 0 {
+                for inner in row.fields[fields.len()..] {
+                    if inner.c != engine_placed(j, false) {
+                        break
+                    }
+                    let at: ?checked::FieldOffset = s.promoted_offset(
+                        h,
+                        direct.type,
+                        inner.name,
+                        offset,
+                    )
+                    if at == null {
+                        return null
+                    }
+                    fields->push(
+                        checked::Field{
+                            name: m->intern(inner.name),
+                            type: inner.type,
+                            c_at: at,
+                            ..
+                        },
+                    )
+                }
+            }
         } else {
+            text = m->intern(h.table.bytes(f.name))
             field = null
             why = m->intern(held)
         }
@@ -1021,6 +1050,30 @@ pub fn (s: TypeStore).c_layout_row(
             },
         )
     }
+    // zig: tables.zig:checkedFields
+    // Field macros extend the checked field list, not the physical ABI members.
+    for f in row.fields[fields.len()..] {
+        let ref: ?ObjectRef = f.c
+        if ref == null || (ref.id & MACRO_FIELD) == 0 {
+            return null
+        }
+        let entry: HeaderItem = s.c_entry(h.number, HeaderList.MacroFields, ref.id & ~MACRO_FIELD)
+        let macro: ?EngineMacroField = entry.field
+        if macro == null {
+            return null
+        }
+        fields->push(
+            checked::Field{
+                name: m->intern(f.name),
+                type: f.type,
+                c_at: checked::FieldOffset{
+                    offset: macro.field.offset,
+                    alignment: macro.field.alignment,
+                },
+                ..
+            },
+        )
+    }
     let shown: ?String = data.pointer_shown
     let pointer_shown: ?checked::Text
     if shown != null {
@@ -1045,5 +1098,50 @@ pub fn (s: TypeStore).c_layout_row(
         variants: null,
         c_record: m->add_record(record),
         ..
+    }
+}
+
+// Project the checked field through each enclosing anonymous member. Each
+// level contributes its offset; alignment is that of the final member.
+fn (s: TypeStore).promoted_offset(
+    h: ForeignHeader,
+    owner: checked::Type,
+    name: String,
+    outer: u64,
+) ?checked::FieldOffset {
+    var offset: u64 = outer
+    var t: checked::Type = owner
+    for {
+        let i: ?u32 = t.named_index()
+        let layout: ?ForeignLayout = s.record_layout(t)
+        if i == null || layout == null || layout.record == null {
+            return null
+        }
+        let fields: []Field = s.row(i).fields[0..]
+        let k: ?u32 = engine_record_field(fields, name)
+        if k == null {
+            return null
+        }
+        let ref: ?ObjectRef = fields[usize(k)].c
+        if ref == null || (ref.id & MACRO_FIELD) != 0 {
+            return null
+        }
+        let member: usize = usize(ref.id >> 1)
+        let f: c_table::Field = h.table.records()[usize(layout.record)].value.fields[member]
+        offset += f.offset_bits / 8
+        if f.name.len != 0 {
+            return checked::FieldOffset{ offset: offset, alignment: f.alignment }
+        }
+        var enclosing: ?checked::Type = null
+        for item in fields[..<usize(k)] {
+            if item.c == engine_placed(member, true) {
+                enclosing = item.type
+                break
+            }
+        }
+        if enclosing == null {
+            return null
+        }
+        t = enclosing
     }
 }

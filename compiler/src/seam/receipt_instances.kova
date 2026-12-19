@@ -82,6 +82,7 @@ fn demand_ids(demands: []ReceiptDemand) List<String> {
 fn (d: mut CheckedDump)->prepare_instances(
     i: usize,
     types: mut checker::TypeStore,
+    bodies: checked::Bodies,
     templates: mut checker::StdTemplates,
     demands: own List<ReceiptDemand>,
     io: std::Io,
@@ -125,24 +126,31 @@ fn (d: mut CheckedDump)->prepare_instances(
             return
         }
         let sig: ?checker::PublishedSignature = own decoded
-        var module = checked::Module.new()
-        let f: ?checked::Function = templates->load(mut module, prefix, slot)
-        if f == null || sig == null || sig.type_params.len() != demand.args.len() {
+        if sig == null || sig.type_params.len() != demand.args.len() {
             d->unported("zig:checker.zig:Unchecked.check")
             return
         }
-        let body: checked::Body = module.bodies.body(f.body)
-        for v in module.bodies.local_run(body.locals) {
-            types->demand_type(v.type)
+        // Source functions already index the package's bodies. Only an image
+        // template is decoded into a private module for this visit.
+        let data: ?BodyPayload
+        if prefix.from_source() {
+            let f: checked::Function = prefix.source_function(slot)
+            data = d.lane.instance_payload(mut types, bodies, f, sig.type_params, demand.args)
+        } else {
+            var module = checked::Module.new()
+            let f: ?checked::Function = templates->load(mut module, prefix, slot)
+            if f == null {
+                d->unported("zig:checker.zig:Unchecked.check")
+                return
+            }
+            data = d.lane.instance_payload(
+                mut types,
+                module.bodies,
+                f,
+                sig.type_params,
+                demand.args,
+            )
         }
-        let data: ?BodyPayload = d.lane.payload(
-            mut types,
-            module.bodies,
-            body,
-            true,
-            sig.type_params,
-            demand.args,
-        )
         if data == null {
             d->unported("zig:checker/body_receipt.zig:payload")
             return
@@ -163,6 +171,20 @@ fn (d: mut CheckedDump)->prepare_instances(
         )
         open->append(own data.demands)
     }
+}
+
+fn (l: ReceiptLane).instance_payload(
+    types: mut checker::TypeStore,
+    bodies: checked::Bodies,
+    f: checked::Function,
+    from: []checked::Type,
+    to: []checked::Type,
+) ?BodyPayload {
+    let body: checked::Body = bodies.body(f.body)
+    for v in bodies.local_run(body.locals) {
+        types->demand_type(v.type)
+    }
+    return l.payload(mut types, bodies, body, true, from, to)
 }
 
 // zig: checker/generics.zig:Mono.enqueue
@@ -225,6 +247,7 @@ struct ReceiptVisit {
 // function set nor the emitted image grows during this visit.
 // zig: checker/generics.zig:Instantiated.Mono.visitBody
 fn (d: mut CheckedDump)->visit_mark_body(
+    bodies: checked::Bodies,
     templates: mut checker::StdTemplates,
     types: mut checker::TypeStore,
     slot: u32,
@@ -234,12 +257,25 @@ fn (d: mut CheckedDump)->visit_mark_body(
     if prefix == null {
         return null
     }
+    if prefix.from_source() {
+        return d->visit_edges(bodies, mut types, prefix.source_function(slot), slot, io)
+    }
     var module = checked::Module.new()
     let f: ?checked::Function = templates->load(mut module, prefix, slot)
     if f == null {
         return null
     }
-    let edges: checker::ForeignReachBody = checker::mark_body_edges(module.bodies, f)
+    return d->visit_edges(module.bodies, mut types, f, slot, io)
+}
+
+fn (d: mut CheckedDump)->visit_edges(
+    bodies: checked::Bodies,
+    types: mut checker::TypeStore,
+    f: checked::Function,
+    slot: u32,
+    io: std::Io,
+) ?checker::ForeignReachBody {
+    let edges: checker::ForeignReachBody = checker::mark_body_edges(bodies, f)
     if d.dest == null || d.gap != null || f.generic || f.pack_flags != null {
         return edges
     }
@@ -256,11 +292,11 @@ fn (d: mut CheckedDump)->visit_mark_body(
     origin.template = false
     d.lane.files->put("std/${origin.file.path}", origin.file.clone())
     let mark: checker::JobMark = types->begin()
-    let body: checked::Body = module.bodies.body(f.body)
-    for v in module.bodies.local_run(body.locals) {
+    let body: checked::Body = bodies.body(f.body)
+    for v in bodies.local_run(body.locals) {
         types->demand_type(v.type)
     }
-    let data: ?BodyPayload = d.lane.payload(mut types, module.bodies, body, true, [], [])
+    let data: ?BodyPayload = d.lane.payload(mut types, bodies, body, true, [], [])
     types->abort(mark)
     if data == null {
         d->unported("zig:checker/body_receipt.zig:payload")

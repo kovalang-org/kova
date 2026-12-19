@@ -95,7 +95,7 @@ fn (c: mut Engine)->load_builtin_indexes() !BodyError {
     }
     let prefix: ?Prefix = c.input.types.installed()
     if prefix == null {
-        c.builtin_indexes = EngineTypeIndexes{ .. }
+        c.builtin_indexes = c.input.types.source_indexes.clone()
         return
     }
     let indexes: EngineTypeIndexes!RowError = prefix.engine_type_indexes()
@@ -108,6 +108,9 @@ fn (c: mut Engine)->load_builtin_indexes() !BodyError {
 // Read the two runs from std_prefix_rows.Indexes in wire order. A source
 // in the installed image is a std file ordinal, not a package file index.
 pub fn (p: Prefix).engine_type_indexes() EngineTypeIndexes!RowError {
+    if p.live.len() != 0 {
+        return p.live[0].indexes.clone()
+    }
     let row: []u8 = try p.index_bytes()
     var r = In{ form: RefForm.Image, .. }
     for _ in 0..<6 {
@@ -624,7 +627,7 @@ fn (c: mut Engine)->engine_plain_named(s: u32) Plain!BodyError {
 // zig: helpers.zig:handlePointer
 fn (c: mut Engine)->engine_handle_pointer(s: u32) ?FieldSite!BodyError {
     let r: TypeRow = c.input.types.row(s)
-    if r.src.in_std() || r.exported || r.param || r.c_record != null {
+    if c.engine_source_in_std(r.src) || r.exported || r.param || r.c_record != null {
         return null
     }
     let lists: usize = r.lists()
@@ -644,7 +647,7 @@ fn (c: mut Engine)->engine_handle_pointer(s: u32) ?FieldSite!BodyError {
 fn (c: mut Engine)->engine_c_owner(s: u32) ?ForeignOwner!BodyError {
     let r: TypeRow = c.input.types.row(s)
     if (
-        r.src.in_std()
+        c.engine_source_in_std(r.src)
         || r.exported
         || r.param
         || r.c_record != null
@@ -1356,6 +1359,9 @@ fn (c: Engine).engine_current_header() ?EngineHeader {
     if pos == null {
         return null
     }
+    if pos == c.decl && c.input.deferred_header != null {
+        return c.input.deferred_header.clone()
+    }
     let d: ast::Decl = c.file.decls[pos]
     match d {
         ast::Decl.Func => return engine_header_of_fn(c.src, c.file.arena, d.value)
@@ -1462,13 +1468,20 @@ fn (c: mut Engine)->engine_type_location(src: SourceRef) diag::Source!BodyError 
     }
 }
 
-// storage: Decode a used-up mark from the installed type prefix.
-fn (c: Engine).engine_used_up_mark(mark: ObjectRef) UsedUp!BodyError {
-    let prefix: ?Prefix = c.input.types.prefix
-    if prefix == null {
-        return BodyError.PrefixDamage
+// storage: a used-up reference indexes the producing check's marks or the frozen object table.
+fn (types: TypeStore).used_up_mark(ref: ObjectRef) UsedUp!RowError {
+    if types.prefix != null {
+        return try types.prefix.used_up_mark(ref)
     }
-    let read: UsedUp!RowError = prefix.used_up_mark(mark)
+    if usize(ref.id) >= types.used_up_marks.len() {
+        return RowError.Malformed
+    }
+    return types.used_up_marks[usize(ref.id)].clone()
+}
+
+// storage: read the used-up mark of a declaration.
+fn (c: Engine).engine_used_up_mark(mark: ObjectRef) UsedUp!BodyError {
+    let read: UsedUp!RowError = c.input.types.used_up_mark(mark)
     if read.error != null {
         return BodyError.PrefixDamage
     }

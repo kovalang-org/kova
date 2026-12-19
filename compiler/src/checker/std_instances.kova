@@ -11,11 +11,19 @@ import kova_selfhost::checked
 import kova_selfhost::image
 import kova_selfhost::std_assets
 
+// A template stores the pointer type, not the final image's export signature.
+pub struct PrefixEntry {
+    pub target: checked::FnEntryTarget,
+    pub type: checked::Type,
+    pub symbol: checked::Text,
+}
+
 // Reads an installed std function's checked template into the image's
 // module: its stub row, with the template's body. The checker can't decode
 // the prefix's checked wire form itself (the reader is the seam's), so the
 // command supplies it. Null when the function has no template body.
 pub interface StdTemplates {
+    fn (t: Self).callback_entries(slot: u32) []PrefixEntry in t
     fn (t: Self).expression(offset: u32) ?checked::ExprId
     fn (t: mut Self)->load(m: mut checked::Module, library: Prefix, slot: u32) ?checked::Function
 }
@@ -50,6 +58,13 @@ pub fn (p: Prefix).template_signature(slot: u32) ?PublishedSignature!RowError {
 // The signature of std function `slot`, generic or not, as the walk reads
 // it. Null for an entry point or a misdeclared one.
 fn (p: Prefix).std_signature(slot: u32) ?PublishedSignature!RowError {
+    if p.live.len() != 0 {
+        let row: SignatureRow = p.live[0].sigs[usize(slot)]
+        if row.is_main || row.any_shape() {
+            return null
+        }
+        return p.live[0].published[usize(slot)].clone()
+    }
     return try installed_signature(try p.signature_bytes(slot), false)
 }
 
@@ -197,6 +212,7 @@ fn (image: mut PackageImage)->load_std_templates(
     reach: mut WitnessReplay,
     library: Prefix,
     templates: mut StdTemplates,
+    checked_walk: WitnessReplay,
 ) {
     var calls = List<u32>.new()
     for row in reach.rows {
@@ -204,6 +220,12 @@ fn (image: mut PackageImage)->load_std_templates(
     }
     for row in reach.tests {
         reach.std_template_calls(row.demands, mut calls)
+    }
+    // A constraint names a symbolic signature, not the method selected for
+    // its concrete receiver. Load the templates found during specialization
+    // too. Their row indices belong to that walk; only slots cross over.
+    for entry in checked_walk.std_rows.entries() {
+        calls->push(entry.key)
     }
     image->load_templates(mut reach, library, mut templates, own calls)
 }
@@ -255,6 +277,7 @@ fn (image: mut PackageImage)->load_templates(
         image.std_templates->push(StdTemplate{ slot: slot, function: f })
         reach.rows->push(VisitRow{ .. })
         reach.std_rows->put(slot, signature)
+        reach->note_prefix_entries(image.module, templates.callback_entries(slot))
         reach->add_body(signature, image.module.bodies, f.body, true)
         reach.std_template_calls(reach.rows[signature].demands, mut calls)
     }
@@ -537,6 +560,11 @@ fn (w: mut WitnessReplay)->link_std_instance(
         return false
     }
     let link: StdLink = w.std_links[f.signature - w.declared]
+    // zig: generics.zig:Instantiated.Mono.callVia
+    // Development inlining needs the checked operator body, not a pack boundary.
+    if link.function.declared_operator {
+        return false
+    }
     let parent: ?String = link.parent
     let key: ?String = w.instance_argument_key(mut types, w.arguments(f.type_args))
     if parent == null || key == null {
@@ -667,4 +695,59 @@ pub fn packed_boundary(
         ->seal(mark, f.params, signature, checked::FactKey{ ordinal: slot, .. })
     )
     return bodies->add_body(body)
+}
+
+// Record the target before collecting the body's Prototype edges. As with
+// local adapters, the type is resolved only when emitting the entry table.
+fn (w: mut WitnessReplay)->note_prefix_entries(m: checked::Module, entries: []PrefixEntry) {
+    for entry in entries {
+        match entry.target {
+            checked::FnEntryTarget.Kova => {
+                w.c_targets->put(String.over(m.text(entry.symbol)).clone(), entry.target.func)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn prefix_export(m: checked::Module, t: checked::Type) checked::ExportFnId!RowError {
+    let pointer: ?u32 = t.base().named_index()
+    for row in m.prefix_type_rows() {
+        let pointee: ?checked::Type = row.row.pointee
+        if row.slot == pointer && pointee != null {
+            let record: ?u32 = pointee.named_index()
+            for decl in m.prefix_type_rows() {
+                let sig: ?checked::ExportFnId = decl.row.export_fn
+                if decl.slot == record && sig != null {
+                    return sig
+                }
+            }
+        }
+    }
+    return RowError.Malformed
+}
+
+// Only lowered templates contribute entries. Pack hits can have been read
+// speculatively, and their adapters belong to the pack itself.
+pub fn (image: mut PackageImage)->publish_prefix_entries(templates: StdTemplates) !RowError {
+    let slots: Set<u32> = image.lowered_std_slots()
+    var rows = List<checked::FnEntry>.from(image.module.fn_entry_run(image.fn_entries))
+    for slot in slots.items() {
+        for entry in templates.callback_entries(slot) {
+            var seen: bool = false
+            for row in rows {
+                if image.module.text(row.symbol) == image.module.text(entry.symbol) {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                let sig: checked::ExportFnId = try prefix_export(image.module, entry.type)
+                rows->push(
+                    checked::FnEntry{ target: entry.target, symbol: entry.symbol, type: sig },
+                )
+            }
+        }
+    }
+    image.fn_entries = image.module->add_fn_entries(rows)
 }

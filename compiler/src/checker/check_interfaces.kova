@@ -8,6 +8,7 @@ import kova_selfhost::diag
 import kova_selfhost::std_assets
 
 struct CheckedInterfaces {
+    members: Map<u32, List<InterfaceMember>> = Map<u32, List<InterfaceMember>>.new(),
     wires: List<Wire> = List<Wire>.new(),
     gap: ?CheckGap = null,
     fixed_by: Map<u32, String> = Map<u32, String>.new(),
@@ -46,10 +47,14 @@ fn interface_method_index(jobs: []PackageJob, units: []Unit) Map<String, usize> 
         match d {
             ast::Decl.Func => {
                 if d.value.operator == null {
+                    let key: String
                     if c.twin {
-                        out->put("${c.owner}->${c.short}", j)
+                        key = "${c.owner}->${c.short}"
                     } else {
-                        out->put("${c.owner}:${c.short}", j)
+                        key = "${c.owner}:${c.short}"
+                    }
+                    if !out.contains(key) {
+                        out->put(own key, j)
                     }
                 }
             }
@@ -154,6 +159,12 @@ fn check_package_interfaces(
     let first: u32 = types.frozen_len()
     let at: List<DeclAt> = declared_at(units)
     var members = Map<u32, List<InterfaceMember>>.new()
+    // A replacement library need not supply the usual automatic slot.
+    // When building it, look at Format's own members, not just the type name.
+    var inherit_format: bool = !types.producing
+    if types.installed() != null {
+        inherit_format = try types.std_decl("std::Format") != null
+    }
     var next_slot: u32 = first_slot
     for job in signatures.functions.jobs {
         if !job.test_ && job.slot >= next_slot {
@@ -187,6 +198,13 @@ fn check_package_interfaces(
                     diags.items->keep_first(before)
                 } else {
                     for slot in list {
+                        if (
+                            u.src.in_std
+                            && types.row(owner).name == "std::Format"
+                            && slot.sig.short == "format"
+                        ) {
+                            inherit_format = true
+                        }
                         let callee: Callee = slot.dispatch(
                             next_slot,
                             owner,
@@ -235,6 +253,9 @@ fn check_package_interfaces(
                 out->add_slot(mut signatures, own callee, slot.unit, slot.decl.name.start)
                 next_slot += 1
             }
+        }
+        if !inherit_format {
+            continue
         }
         let format: Callee = default_format_slot(next_slot, k, u32(a.unit), units[a.unit].src)
         if (
@@ -311,6 +332,9 @@ fn check_package_interfaces(
         for k in 0..<signatures.attached.len() {
             signatures.attached[k]->inherit_marks(marks)
         }
+    }
+    if types.installed() == null {
+        result.members = own full
     }
     return result
 }
@@ -706,6 +730,15 @@ fn interface_members(
             continue
         }
         if f.operator != null {
+            if (
+                src.in_std
+                && (
+                    (f.operator == ast::Operator.Eq && types.row(owner).name == "std::Equality")
+                    || (f.operator != ast::Operator.Eq && types.row(owner).name == "std::Order")
+                )
+            ) {
+                continue
+            }
             diags->add(
                 src,
                 f.name.start,
@@ -1387,7 +1420,8 @@ fn check_std_functions(
     }
 }
 
-fn check_compiler_requirements(
+// The cleanup hook is fixed by the compiler, independently of the clone line.
+fn check_cleanups(
     units: []Unit,
     src: diag::Source,
     owner: u32,
@@ -1397,71 +1431,43 @@ fn check_compiler_requirements(
     types: TypeStore,
     fixed_by: mut Map<u32, String>,
     diags: mut diag::DiagnosticList,
-) ?CheckGap {
-    let name: String = row.declared_name.clone() ?? row.name.clone()
-    let self_type: checked::Type = checked::Type.of_named(owner)
-    let written: String = row.line_type(types)
-    for path in row.written_implements {
-        let iface: String = path.text
-        let short: String
-        match iface {
-            "std::Cleanup" => short = "cleanup"
-            "std::Clone" => {
-                if !row.drops {
-                    continue
-                }
-                short = "clone"
-            }
-            _ => continue
-        }
-        let at: ?usize = methods.get("${owner}:${short}")
+) {
+    let name: String = row.own_name()
+    let at: ?usize = methods.get("${owner}:cleanup")
+    if row.drops {
+        let written: String = row.line_type(types)
         if at == null {
-            match short {
-                "cleanup" => {
-                    let old: ?usize = methods.get("${owner}:drop")
-                    if old != null {
-                        let job: PackageJob = jobs[old]
-                        let u: Unit = units[job.unit]
-                        let d: ast::Decl = u.file.decls[job.decl]
-                        match d {
-                            ast::Decl.Func => {
-                                let mark: u32 = d.value.name.start
-                                diags->add_edit(
-                                    u.src,
-                                    mark,
-                                    "missing-function",
-                                    "`${name}` implements `std::Cleanup`, whose one function is `cleanup`, not `drop`: the compiler calls it as a value goes out of scope",
-                                    "rename it `cleanup`",
-                                    List<diag::Piece>.from([
-                                        diag::Piece{
-                                            start: mark,
-                                            end: mark + 4,
-                                            text: "cleanup",
-                                            ..
-                                        },
-                                    ]),
-                                )
-                            }
-                            _ => panic("a method job has a declaration")
-                        }
-                        continue
+            let old: ?usize = methods.get("${owner}:drop")
+            if old != null {
+                let job: PackageJob = jobs[old]
+                let u: Unit = units[job.unit]
+                let d: ast::Decl = u.file.decls[job.decl]
+                match d {
+                    ast::Decl.Func => {
+                        let mark: u32 = d.value.name.start
+                        diags->add_edit(
+                            u.src,
+                            mark,
+                            "missing-function",
+                            "`${name}` implements `std::Cleanup`, whose one function is `cleanup`, not `drop`: the compiler calls it as a value goes out of scope",
+                            "rename it `cleanup`",
+                            List<diag::Piece>.from([
+                                diag::Piece{ start: mark, end: mark + 4, text: "cleanup", .. },
+                            ]),
+                        )
                     }
-                    diags->add(
-                        src,
-                        row.name_start,
-                        "missing-function",
-                        "`${name}` implements `std::Cleanup`, and has no `cleanup`",
-                        "write `fn (x: mut ${written})->cleanup() { … }`, which frees what it holds; or remove `std::Cleanup`: without it a value is freed with its fields",
-                    )
+                    _ => panic("a method job has a declaration")
                 }
-                _ => {
-                    let message: String = "`${name}` names `std::Clone` but writes no `clone`: the compiler can't copy a cleanup type from its fields"
-                    if !remove_clone_line(src, row, path, "missing-function", message, mut diags) {
-                        return unported("zig:interfaces.zig:checkCloneLine", src, path.start)
-                    }
-                }
+                return
             }
-            continue
+            diags->add(
+                src,
+                row.name_start,
+                "missing-function",
+                "`${name}` implements `std::Cleanup`, and has no `cleanup`",
+                "write `fn (x: mut ${written})->cleanup() { … }`, which frees what it holds; or remove `std::Cleanup`: without it a value is freed with its fields",
+            )
+            return
         }
         let job: PackageJob = jobs[at]
         let c: ?Callee = job.callee
@@ -1473,147 +1479,173 @@ fn check_compiler_requirements(
         match decl {
             ast::Decl.Func => {
                 let f: ast::Fn = decl.value
-                if short == "clone" {
-                    var needed = List<LineNeed>.new()
-                    added_needs(
-                        u.src,
-                        f.name.start,
-                        types,
-                        row,
-                        c,
-                        short,
-                        iface,
-                        mut needed,
-                        mut diags,
-                    )
-                    line_exact(
-                        src,
-                        types,
-                        row,
-                        Target.Std{ tag: CLONE_TAG },
-                        needed,
-                        null,
-                        mut diags,
-                    )
-                } else {
-                    added_constraint(u.src, f.name.start, types, row, c, iface, mut diags)
-                }
-                let g: PublishedSignature = c.conformance_shape()
-                let receiver_mut: bool = short == "cleanup"
-                let mut_self = ParamType{
-                    name: "x",
-                    type: self_type,
-                    writable: receiver_mut,
-                    owned: false,
-                    start: 0,
-                }
-                let params: List<ParamType> = List<ParamType>.from([own mut_self])
-                let required = PublishedSignature{
-                    name: "",
-                    short: short.clone(),
-                    on_value: true,
-                    params: own params,
-                    ..
-                }
-                let result: ?checked::Type
-                if short == "clone" {
-                    result = job.owner_type ?? self_type
-                } else {
-                    result = null
-                }
-                if (
-                    !g.erred()
-                    && (!g.same_shape(required, result) || c.type_params.len() != row.args.len())
-                ) {
-                    if short == "cleanup" {
-                        let gap: ?CheckGap = report_cleanup_shape(
-                            u.src,
-                            f,
-                            c,
-                            name,
-                            written,
-                            types,
-                            mut diags,
-                        )
-                        if gap != null {
-                            return gap.clone()
-                        }
-                    } else {
-                        let who: String = c.hook_value_name()
-                        diags->add(
-                            u.src,
-                            f.name.start,
-                            "signature-mismatch",
-                            "`${name}.clone` is the copy of `${name}`, which implements `std::Cleanup`, and the compiler calls it to clone a value that holds one, so it is `fn (x: Self).clone() Self`: on a read-only value, with no other parameter, returning the copy",
-                            "declare it `fn (${who}: ${written}).clone() ${written}`",
-                        )
-                    }
-                }
-                fixed_by->put(c.slot, iface.clone())
+                report_cleanup_shape(u.src, f, c, name, written, types, mut diags)
+                fixed_by->put(c.slot, "std::Cleanup")
             }
             _ => panic("a method job has a declaration")
         }
+        return
     }
-    let cleanup: ?usize = methods.get("${owner}:cleanup")
-    if cleanup != null && !fixed_by.contains(jobs[cleanup].slot) {
-        return unported("zig:interfaces.zig:checkCleanups", src, row.name_start)
+    if at == null || fixed_by.contains(jobs[at].slot) {
+        return
+    }
+    let job: PackageJob = jobs[at]
+    let u: Unit = units[job.unit]
+    let d: ast::Decl = u.file.decls[job.decl]
+    match d {
+        ast::Decl.Func => {
+            let line: String = types.implements_line(owner, "std::Cleanup")
+            diags->add(
+                u.src,
+                d.value.name.start,
+                "unnamed-interface",
+                "`cleanup` is the function of `std::Cleanup`, which the compiler calls as a value goes out of scope, and `${name}` doesn't name `std::Cleanup`",
+                "name it: `${line}`; or rename the function",
+            )
+        }
+        _ => panic("a method job has a declaration")
+    }
+}
+
+fn check_compiler_requirements(
+    units: []Unit,
+    src: diag::Source,
+    owner: u32,
+    row: TypeRow,
+    jobs: []PackageJob,
+    methods: Map<String, usize>,
+    types: TypeStore,
+    fixed_by: mut Map<u32, String>,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap {
+    if row.iface != null || row.param || row.func != null {
+        return null
+    }
+    check_cleanups(units, src, owner, row, jobs, methods, types, mut fixed_by, mut diags)
+    if !row.drops || row.alias != null {
+        return null
+    }
+    let name: String = row.own_name()
+    let on = Target.Std{ tag: CLONE_TAG }
+    let path: ?Path
+    if (row.std_ifaces & CLONE_BOUND) != 0 {
+        path = row.target_path(on)
+    } else {
+        path = null
     }
     let clone_at: ?usize = methods.get("${owner}:clone")
-    if row.drops && clone_at != null && (row.std_ifaces & CLONE_BOUND) == 0 {
-        let job: PackageJob = jobs[clone_at]
-        let c: ?Callee = job.callee
-        let d: ast::Decl = units[job.unit].file.decls[job.decl]
-        match d {
-            ast::Decl.Func => {
-                // An unnamed Clone hook may still require a repair to its
-                // signature or to generic bounds; do not suggest a bad edit.
-                if (
-                    c == null
-                    || !c.on_value
-                    || c.types.params.len() != 1
-                    || c.types.params[0].writable
-                    || c.types.params[0].owned
-                    || c.types.ret != self_type
-                    || c.view != null
-                    || c.type_params.len() != 0
-                    || row.args.len() != 0
-                ) {
-                    return unported("zig:interfaces.zig:checkCloneLine", src, row.name_start)
-                }
-                let path: Path = row.written_implements[row.written_implements.len() - 1]
-                let end: usize = usize(path.start) + path.text.len()
-                if end >= src.text.len() || src.text[usize(path.start)..<end] != path.text {
-                    return unported("zig:interfaces.zig:checkCloneLine", src, row.name_start)
-                }
-                let comma: bool = src.text[end] == ','
-                let pos: u32 = u32(end) + u32(comma)
-                let patch: String
-                if comma {
-                    patch = "\n    std::Clone,"
-                } else {
-                    patch = ", std::Clone"
-                }
-                let site: u32
-                if units[job.unit].src.name == src.name {
-                    site = d.value.name.start
-                } else {
-                    site = row.name_start
-                }
-                diags->add_edit(
-                    src,
-                    site,
-                    "unnamed-interface",
-                    "`${name}` writes `clone` but doesn't state `std::Clone`: its line says which instances the hook can copy",
-                    "write `std::Clone` on `${name}`'s line",
-                    List<diag::Piece>.from([
-                        diag::Piece{ start: pos, end: pos, text: own patch, .. },
-                    ]),
-                )
+    if clone_at == null {
+        if path != null {
+            let message = "`${name}` names `std::Clone` but writes no `clone`: the compiler can't copy a cleanup type from its fields"
+            if !remove_clone_line(src, row, path, "missing-function", message, mut diags) {
+                return unported("zig:interfaces.zig:removeCloneLine", src, path.start)
             }
-            _ => panic("a method job has a declaration")
+        }
+        return null
+    }
+    let job: PackageJob = jobs[clone_at]
+    let c: ?Callee = job.callee
+    if c == null {
+        panic("a method job has a signature")
+    }
+    let u: Unit = units[job.unit]
+    let decl: ast::Decl = u.file.decls[job.decl]
+    let at: u32
+    match decl {
+        ast::Decl.Func => at = decl.value.name.start
+        _ => panic("a method job has a declaration")
+    }
+    let params: []ParamType = c.types.params
+    let ret: ?checked::Type = c.types.ret
+    let receiver: bool = c.on_value && params.len() == 1 && !params[0].writable && !params[0].owned
+    let returns_self: bool = (
+        ret == checked::ERR
+        || (
+            ret != null
+            && params.len() > 0
+            && (params[0].type == checked::ERR || ret == params[0].type)
+        )
+    )
+    if !receiver || !returns_self || c.view != null || c.type_params.len() != job.owner_count {
+        let written: String = row.line_type(types)
+        let who: String
+        if c.on_value {
+            who = params[0].name.clone()
+        } else {
+            who = engine_helpers_value_name("x", name)
+        }
+        diags->add(
+            u.src,
+            at,
+            "signature-mismatch",
+            "`${name}.clone` is the copy of `${name}`, which implements `std::Cleanup`, and the compiler calls it to clone a value that holds one, so it is `fn (x: Self).clone() Self`: on a read-only value, with no other parameter, returning the copy",
+            "declare it `fn (${who}: ${written}).clone() ${written}`",
+        )
+        return null
+    }
+    var needed = List<LineNeed>.new()
+    added_needs(u.src, at, types, row, c, "clone", "std::Clone", mut needed, mut diags)
+    if path != null {
+        fixed_by->put(c.slot, "std::Clone")
+        line_exact(src, types, row, on, needed, null, mut diags)
+        return null
+    }
+    var clause = "std::Clone"
+    for j, p in row.args {
+        var first = true
+        for n in needed {
+            if n.parameter != u32(j) || types.given_by(p, n.bound) {
+                continue
+            }
+            if first {
+                if clause.len() == "std::Clone".len() {
+                    clause->append(" if ")
+                } else {
+                    clause->append(" && ")
+                }
+                clause->append("${types.type_name(p)}:")
+                first = false
+            } else {
+                clause->append(" &")
+            }
+            clause->append(" ${types.line_name(n.bound, row)}")
         }
     }
+    let end: usize = row.clause_end(row.written_implements.len() - 1)
+    let comma: bool = end < src.text.len() && src.text[end] == ','
+    let pos: u32 = u32(end) + u32(comma)
+    let patch: String
+    if comma {
+        patch = "\n    ${clause},"
+    } else {
+        patch = ", ${clause}"
+    }
+    let site: u32 = row.at_or_name(job.unit, at)
+    diags->add_edit(
+        src,
+        site,
+        "unnamed-interface",
+        "`${name}` writes `clone` but doesn't state `std::Clone`: its line says which instances the hook can copy",
+        "write `${clause}` on `${name}`'s line",
+        List<diag::Piece>.from([diag::Piece{ start: pos, end: pos, text: own patch, .. }]),
+    )
     return null
+}
+
+// zig: interfaces.zig:atOrName
+fn (row: TypeRow).at_or_name(unit: usize, at: u32) u32 {
+    if row.src == SourceRef.File{ index: u32(unit) } {
+        return at
+    }
+    return row.name_start
+}
+
+// zig: interfaces.zig:andIt
+fn and_it(wrong: String) String {
+    if wrong.len() > 0 {
+        return "; and it "
+    }
+    return ""
 }
 
 fn report_cleanup_shape(
@@ -1624,7 +1656,7 @@ fn report_cleanup_shape(
     written: String,
     types: TypeStore,
     diags: mut diag::DiagnosticList,
-) ?CheckGap {
+) {
     var wrong = List<String>.new()
     let who: String = c.hook_value_name()
     if !c.on_value {
@@ -1659,13 +1691,12 @@ fn report_cleanup_shape(
         wrong->push("returns nothing, as `cleanup` can't fail and nothing reads a result")
     }
     if wrong.len() == 0 {
-        return unported("zig:interfaces.zig:checkCleanups", src, f.start)
+        return
     }
     var reason = ""
-    for i, why in wrong {
-        if i != 0 {
-            reason->append("; and it ")
-        }
+    for why in wrong {
+        let join: String = and_it(reason)
+        reason->append(join)
         reason->append(why)
     }
     diags->add(
@@ -1675,7 +1706,6 @@ fn report_cleanup_shape(
         "`${name}.cleanup` is the `cleanup` of `std::Cleanup`, `fn (x: mut Self)->cleanup()`, which ${reason}",
         "declare it `fn (${who}: mut ${written})->cleanup()`",
     )
-    return null
 }
 
 fn (c: Callee).hook_value_name() String {
@@ -1788,7 +1818,12 @@ fn capability_source(name: String) ?String {
 }
 
 // zig: interfaces.zig:stdStream
-fn (d: Declared).std_stream(file: u32, text: String, types: mut TypeStore) bool!RowError {
+fn (d: Declared).std_stream(
+    units: []Unit,
+    file: u32,
+    text: String,
+    types: mut TypeStore,
+) bool!RowError {
     if !text.starts_with("std::") || capability_source(text) != null {
         return false
     }
@@ -1799,7 +1834,13 @@ fn (d: Declared).std_stream(file: u32, text: String, types: mut TypeStore) bool!
     if types->demand(i) == null {
         return RowError.Malformed
     }
-    return types.row(i).src.in_std() && types.row(i).iface != null
+    let source: SourceRef = types.row(i).src
+    let standard: bool
+    match source {
+        SourceRef.File => standard = units[usize(source.index)].src.in_std
+        _ => standard = true
+    }
+    return standard && types.row(i).iface != null
 }
 
 // zig: interfaces.zig:namesCopy
@@ -1975,6 +2016,7 @@ enum LineKind implements std::Equality {
 // zig: interfaces.zig:checkImplements
 fn check_implements(
     units: []Unit,
+    builtin: bool,
     file: u32,
     paths: []ast::Path,
     d: mut Declared,
@@ -1986,7 +2028,9 @@ fn check_implements(
     let src: diag::Source = units[usize(file)].src
     let name: String = row.own_name()
     let keyword: String
-    if row.variants == null {
+    if builtin {
+        keyword = "builtin"
+    } else if row.variants == null {
         keyword = "struct"
     } else {
         keyword = "enum"
@@ -2027,7 +2071,7 @@ fn check_implements(
             && !is_std_iface(p.text)
             && interface_habit(p.text) == null
             && !(src.in_std && capability_source(p.text) != null)
-            && !try d.std_stream(file, p.text, mut types)
+            && !try d.std_stream(units, file, p.text, mut types)
         ) {
             kind = LineKind.StdOther
         } else {
@@ -2341,7 +2385,7 @@ fn (d: mut Declared)->interface_named(
     if (
         p.text.starts_with("std::")
         && !(src.in_std && cap != null)
-        && !try d.std_stream(file, p.text, mut types)
+        && !try d.std_stream(units, file, p.text, mut types)
     ) {
         diags->add(
             src,

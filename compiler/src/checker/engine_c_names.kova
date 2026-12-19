@@ -312,7 +312,6 @@ pub fn (c: mut Engine)->engine_function_value(
         EngineHeaderFnType{ header: h, signature: signature },
         src,
     )
-    let native = EngineFnTypeKey{ record: record }
     let bare: checked::Type = try c->engine_c_pointer(record)
     let ty: checked::Type
     if want != null && !want.is_optional() && (try c->engine_c_function(want)) != null {
@@ -326,14 +325,14 @@ pub fn (c: mut Engine)->engine_function_value(
         if ft != null {
             let adapted: bool = (try c->engine_ours(want)) != null
             let wanted: EngineAbiKey = c.engine_abi_key(ft.record)
-            let actual: EngineAbiKey = c.engine_abi_key(native.record)
+            let actual = EngineAbiKey.Native{ header: h, signature: signature }
             let mismatch: ?EngineSignatureMismatch = try c->engine_signature_mismatch(
                 wanted,
                 actual,
                 adapted,
             )
             if mismatch != null {
-                if try c->engine_callback_mismatch(e, name, native, ft, mismatch, adapted) {
+                if try c->engine_callback_mismatch(e, name, actual, wanted, mismatch, adapted) {
                     return c->engine_err_expr()
                 }
                 let fix: String
@@ -380,15 +379,70 @@ pub fn (c: mut Engine)->engine_function_value(
 }
 
 // zig: c_names.zig:callbackMismatch
-pub fn (c: mut Engine)->engine_callback_mismatch(
-    _: ast::ExprRef,
-    _: String,
-    _: EngineFnTypeKey,
-    _: EngineFnTypeKey,
-    _: EngineSignatureMismatch,
-    _: bool,
+fn (c: mut Engine)->engine_callback_mismatch(
+    e: ast::ExprRef,
+    name: String,
+    native: EngineAbiKey,
+    want: EngineAbiKey,
+    mismatch: EngineSignatureMismatch,
+    adapted: bool,
 ) bool!BodyError {
-    return c->unported("zig:c_names.zig:callbackMismatch")
+    let k: ?usize
+    match mismatch {
+        EngineSignatureMismatch.Signature => return false
+        EngineSignatureMismatch.Parameter => k = mismatch.index
+        EngineSignatureMismatch.Result => k = null
+    }
+    let actual: EngineAbiPart = c.engine_abi_part(native, k)
+    let expected: EngineAbiPart = c.engine_abi_part(want, k)
+    let a: ?EngineAbiKey = c.engine_callback_signature(actual)
+    if a == null {
+        return false
+    }
+    let b: ?EngineAbiKey = c.engine_callback_signature(expected)
+    if b == null || try c->engine_one(a, b) {
+        return false
+    }
+    let place: String
+    if k == null {
+        place = "the result"
+    } else {
+        let param: String = c.engine_native_param_name(native, k)
+        if param.len() > 0 {
+            place = "parameter `${param}`"
+        } else {
+            place = "C parameter ${k + 1}"
+        }
+    }
+    let callback_type: ?String
+    if (
+        adapted
+        && k != null
+        && c.engine_direct_callback(actual)
+        && c.engine_direct_callback(expected)
+    ) {
+        match a {
+            EngineAbiKey.Native => {
+                callback_type = (
+                    c
+                    .engine_abi_header(a.header)
+                    .engine_written_for(a.signature, c.engine_model())
+                )
+            }
+            EngineAbiKey.Written => panic("an imported parameter has a native signature")
+        }
+    } else {
+        callback_type = null
+    }
+    let fix: String
+    if callback_type != null {
+        fix = "use `${callback_type[1..]}` for that callback parameter (`${callback_type}` if it may be null)"
+    } else {
+        fix = engine_keep_native_signature(name)
+    }
+    let message = "`c::${name}` uses C callback type `${c.engine_abi_spelling(a)}` for ${place}, not `${c.engine_abi_spelling(b)}`: callback signatures must match exactly"
+    c->engine_report(c.file.arena.expr(e).start, "type-mismatch", own message, own fix)
+    return true
 }
 
 // zig: c_names.zig:keepNativeSignature
@@ -397,10 +451,15 @@ fn engine_keep_native_signature(name: String) String {
 }
 
 // zig: c_names.zig:callbackSignature
-pub fn (c: mut Engine)->engine_callback_signature(
-    _: c_table::TypeId,
-) ?c_table::Signature!BodyError {
-    return c->unported("zig:c_names.zig:callbackSignature")
+fn (c: Engine).engine_callback_signature(t: EngineAbiPart) ?EngineAbiKey {
+    var inner: EngineAbiType = c.engine_abi_type(t)
+    for {
+        match inner {
+            EngineAbiType.Pointer => inner = c.engine_abi_type(inner.to)
+            EngineAbiType.Function => return inner.key
+            _ => return null
+        }
+    }
 }
 
 // zig: c_names.zig:enumResult
@@ -1696,7 +1755,12 @@ pub fn (c: mut Engine)->engine_in_export(
                 return
             }
             let model: target::CdataModel = c.input.types.build_for.c_data_model()
-            let written: ?String = try c->engine_written_for(ft, model)
+            let native: EngineHeaderFnType = c.engine_native_callback(ft)
+            let written: ?String = (
+                c
+                .engine_abi_header(native.header)
+                .engine_written_for(native.signature, model)
+            )
             let layout: ?ForeignLayout = c.input.types.record_layout(ft.record)
             if layout == null {
                 panic("missing callback record")

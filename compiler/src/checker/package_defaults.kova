@@ -3,8 +3,24 @@
 //! never IDs into an earlier body's store.
 
 import std::mem
+import kova_selfhost::ast
+import kova_selfhost::std_assets
 import kova_selfhost::checked
 import kova_selfhost::diag
+
+// Only the declaration observer needs the original expression trees, including
+// operations deferred to specialization. Discard these before checking bodies.
+struct DeclarationValues {
+    out: ?checked::Bodies = null,
+    defaults: Map<u64, DefaultLiteral> = Map<u64, DefaultLiteral>.new(),
+    wires: List<Wire> = List<Wire>.new(),
+}
+
+struct DefaultLiteral {
+    scope: List<Scoped> = List<Scoped>.new(),
+    value: checked::ExprId,
+    text: ?String = null,
+}
 
 struct PackageDefaults {
     values: Constants = Constants{ .. },
@@ -64,6 +80,16 @@ fn (input: mut BodyInput)->check_package_defaults(
             continue
         }
         let storage: u64 = record_field_key(file, row.fields[key.field].start)
+        var literal = DefaultLiteral{ value: entry.value, .. }
+        for arg in row.args {
+            literal.scope->push(Scoped{ name: input.types.type_name(arg), type: arg })
+        }
+        if engine.default_specialize(key) {
+            let u: Unit = input.units[usize(file)]
+            let e: ast::Expr = u.file.arena.expr(ast::ExprRef{ index: key.expr.id })
+            literal.text = u.src.text[usize(e.start)..<usize(e.end)].clone()
+        }
+        input.declaration_values.defaults->put(storage, own literal)
         let t: checked::Type = engine.out.expr(entry.value).type
         if t == checked::ERR {
             input.field_defaults.erred->add(storage)
@@ -72,6 +98,30 @@ fn (input: mut BodyInput)->check_package_defaults(
             input.field_defaults.roots->put(storage, part)
         }
     }
+    // Indexed leaves do not enter the declaration cache. Reconstitute them
+    // in its arena so the observer sees the same checked tree for both forms.
+    for i in input.nominal.start..<input.nominal.end {
+        let row: TypeRow = input.types.row(i)
+        let file: ?u32 = row.src.declaration_unit()
+        if file == null {
+            continue
+        }
+        for field in row.fields {
+            if field.default == null {
+                continue
+            }
+            let prior: ?RecordFieldSource = input.record_sources.get(field.source_key(file))
+            if prior != null && prior.leaf != null {
+                let id: checked::ExprId = prior.leaf.make(mut engine.out, field.type)
+                var literal = DefaultLiteral{ value: id, .. }
+                for arg in row.args {
+                    literal.scope->push(Scoped{ name: input.types.type_name(arg), type: arg })
+                }
+                input.declaration_values.defaults->put(field.source_key(file), own literal)
+            }
+        }
+    }
+    input.declaration_values.out = own engine.out
     for k in engine.rows.consts {
         if k >= input.consts.frozen {
             input.consts.rows[usize(k - input.consts.frozen)].used = true
@@ -129,6 +179,44 @@ fn (engine: mut Engine)->source_default_declarations(gaps: mut List<CheckGap>, f
                     return
                 }
             }
+        }
+    }
+}
+
+// Local instances of installed generic records keep the prefix's default references.
+fn (input: mut BodyInput)->bind_installed_defaults() !RowError {
+    let prefix: ?Prefix = input.types.installed()
+    if prefix == null {
+        return
+    }
+    let objects: []u8 = prefix.section(std_assets::PrefixSection.Objects)
+    for i in input.nominal.start..<input.types.len() {
+        let t: TypeRow = input.types.row(i)
+        if t.src.declaration_unit() != null {
+            continue
+        }
+        for f in t.fields {
+            let ref: ?ObjectRef = f.default
+            if ref == null {
+                continue
+            }
+            let key: u64 = record_field_key(u32.MAX, ref.id)
+            if input.declaration_values.defaults.contains(key) {
+                continue
+            }
+            let d: EngineImageDefault = try engine_image_default(objects, ref.id)
+            if input.declaration_values.out == null {
+                input.declaration_values.out = checked::Bodies.new()
+            }
+            let id: ?checked::ExprId = try engine_folded_image(
+                mut input.declaration_values.out,
+                objects,
+                d.value,
+            )
+            if id == null {
+                return RowError.Malformed
+            }
+            input.declaration_values.defaults->put(key, DefaultLiteral{ value: id, .. })
         }
     }
 }

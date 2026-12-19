@@ -1555,23 +1555,9 @@ fn (ws: DocWorkspace).should_check_written(q: DocTarget, matches: []DocMatch) bo
     return true
 }
 
-struct WrittenMethod {
-    module: String,
-    type_name: String,
-    method: String,
-    src: diag::Source,
-    line: u32,
-    public: bool,
-    written: bool,
-    erred: bool,
-    source: String,
-    decl_start: u32,
-    decl_end: u32,
-    decl_marks: List<ast::Mark>,
-}
-
 struct WrittenLookup {
-    methods: List<WrittenMethod> = List<WrittenMethod>.new(),
+    refusal: ?String = null,
+    methods: List<checker::WrittenMethod> = List<checker::WrittenMethod>.new(),
     diags: diag::DiagnosticList = diag::DiagnosticList{ .. },
 }
 
@@ -1595,9 +1581,9 @@ fn (ws: DocWorkspace).run_written_src_lookup(
     err: mut String,
     io: std::Io,
 ) u8!std::IoError {
-    let lookup: ?WrittenLookup = try ws.find_written_methods(dir, q, io)
-    if lookup == null {
-        return unported("zig:checker.zig:writtenMethods", io)
+    let lookup: WrittenLookup = try ws.find_written_methods(dir, q, io)
+    if lookup.refusal != null {
+        return unported(lookup.refusal, io)
     }
     var candidates = List<SrcCandidate>.new()
     for i in 0..<matches.len() {
@@ -1669,7 +1655,7 @@ fn (ws: DocWorkspace).find_written_methods(
     dir: String,
     q: DocTarget,
     io: std::Io,
-) ?WrittenLookup!std::IoError {
+) WrittenLookup!std::IoError {
     var load_diags = diag::DiagnosticList{ .. }
     var layout = package::Layout.new()
     var local: package::Local = try package::local_files(
@@ -1722,7 +1708,7 @@ fn (ws: DocWorkspace).find_written_methods(
         macos_sdk: c_build::MacosSdk.new(),
         ..
     }
-    let headers: Headers!c_table::ReadError = read_headers(
+    var headers: Headers!c_table::ReadError = read_headers(
         reader,
         c_build::host_target(),
         dir,
@@ -1737,21 +1723,41 @@ fn (ws: DocWorkspace).find_written_methods(
     for h in headers.diagnostics {
         diags.items->push(h.diagnostic.clone())
     }
-    let methods: ?List<WrittenMethod> = doc_written_methods(
-        units,
-        read.packages,
+    // As for a package check, the prefix supplies the standard declarations.
+    let stdlib: ?checker::Prefix = installed_std(io)
+    if stdlib == null {
+        return WrittenLookup{ refusal: "zig:driver/std_units.zig:produce", .. }
+    }
+    var request = checker::Request{
+        purpose: checker::Purpose.Complete,
+        require_std: true,
+        std_modules: stdlib.std_files().modules().clone(),
+        packages: own read.packages,
+        ..
+    }
+    let foreign: List<?checker::ForeignHeader> = headers->checker_headers(mut request)
+    var methods = List<checker::WrittenMethod>.new()
+    let refusal: ?String!checker::RowError = checker::written_methods(
+        mut units,
+        request,
+        own foreign,
+        own stdlib,
         mut diags,
         q.symbol.name,
         q.symbol.member.clone() ?? "",
+        mut methods,
         io,
     )
-    if methods == null {
-        return null
+    if refusal.error != null {
+        return WrittenLookup{ refusal: "zig:driver/std_units.zig:produce", .. }
     }
-    var filtered = List<WrittenMethod>.new()
+    if refusal != null {
+        return WrittenLookup{ refusal: own refusal, .. }
+    }
+    var filtered = List<checker::WrittenMethod>.new()
     for wm in methods {
         if wm.src.in_dependency() {
-            let dep: ?package::Package = read.packages.get(wm.src.package)
+            let dep: ?package::Package = request.packages.get(wm.src.package)
             if dep == null || dep.via != null || !wm.public || !dep.exports(wm.module) {
                 continue
             }
@@ -1763,19 +1769,7 @@ fn (ws: DocWorkspace).find_written_methods(
         }
         filtered->push(wm.clone())
     }
-    return WrittenLookup{ methods: own filtered, diags: own diags }
-}
-
-// The declaration checker must include reached std units before collecting methods.
-fn doc_written_methods(
-    _: []checker::Unit,
-    _: package::Packages,
-    _: mut diag::DiagnosticList,
-    _: String,
-    _: String,
-    _: std::Io,
-) ?List<WrittenMethod> {
-    return null
+    return WrittenLookup{ methods: own filtered, diags: own diags, .. }
 }
 
 // zig: src/driver/doc.zig:hasTypeDecl
@@ -1805,7 +1799,7 @@ fn has_type_decl(units: []checker::Unit, packages: package::Packages, name: Stri
 }
 
 // zig: src/driver/doc.zig:effectiveWrittenModule
-fn (ws: DocWorkspace).effective_written_module(wm: WrittenMethod) String {
+fn (ws: DocWorkspace).effective_written_module(wm: checker::WrittenMethod) String {
     if wm.module.len() > 0 {
         return wm.module.clone()
     }
@@ -1814,7 +1808,7 @@ fn (ws: DocWorkspace).effective_written_module(wm: WrittenMethod) String {
 
 // zig: src/driver/doc.zig:writtenModuleMatches
 fn (ws: DocWorkspace).written_module_matches(
-    wm: WrittenMethod,
+    wm: checker::WrittenMethod,
     effective: String,
     mp: String,
 ) bool {
@@ -1846,7 +1840,7 @@ fn (ws: DocWorkspace).report_ambiguous_src_candidates(
     raw: String,
     candidates: []SrcCandidate,
     matches: []DocMatch,
-    methods: []WrittenMethod,
+    methods: []checker::WrittenMethod,
 ) {
     err->append("error: `${raw}` is ambiguous; use one of:\n")
     var cmds = List<String>.new()
@@ -1855,7 +1849,7 @@ fn (ws: DocWorkspace).report_ambiguous_src_candidates(
         match c {
             SrcCandidate.Syntax => cmd = ws.disambiguated_command(matches[c.index], true)
             SrcCandidate.Written => {
-                let wm: WrittenMethod = methods[c.index]
+                let wm: checker::WrittenMethod = methods[c.index]
                 let mp: String = ws.canonical_pkg_module_path(ws.effective_written_module(wm))
                 cmd = "kova doc --src ${mp}::${wm.type_name}.${wm.method}"
             }
@@ -1869,23 +1863,11 @@ fn (ws: DocWorkspace).report_ambiguous_src_candidates(
     }
 }
 
-// zig: src/checker.zig:declarationError
-fn (wm: WrittenMethod).declaration_error(d: diag::Diagnostic) bool {
-    if d.warning || d.file != wm.src.name {
-        return false
-    }
-    var first: u32 = wm.decl_start
-    if wm.decl_marks.len() > 0 && wm.decl_marks[0].start < first {
-        first = wm.decl_marks[0].start
-    }
-    return d.line >= wm.src.line_col(first).line && d.line <= wm.src.line_col(wm.decl_end).line
-}
-
 // zig: src/driver/doc.zig:renderWrittenMethod
 fn render_written_method(
     out: mut String,
     err: mut String,
-    wm: WrittenMethod,
+    wm: checker::WrittenMethod,
     diags: diag::DiagnosticList,
     missing_deps: []package::Missing,
     io: std::Io,

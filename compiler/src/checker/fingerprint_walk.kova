@@ -1,0 +1,438 @@
+//! A type reference contributes both its stable identity and a graph edge.
+//! Offsets in signatures contribute only the written type at that site.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::package
+import kova_selfhost::store
+
+// Source identifiers use either the package or the installed table.
+fn (src: SourceRef).fp_module(units: []Unit, input: BodyInput) String {
+    match src {
+        SourceRef.File => return units[usize(src.index)].src.module.clone()
+        SourceRef.Std => {
+            let files: ?StdFiles = input.types.installed_files()
+            if files != null {
+                return files.at(usize(src.index)).module.clone()
+            }
+        }
+        SourceRef.Object => {}
+    }
+    panic("unbound source in declaration table")
+}
+
+// Source identifiers use either the package or the installed table.
+fn (src: SourceRef).fp_name(units: []Unit, input: BodyInput) String {
+    match src {
+        SourceRef.File => return units[usize(src.index)].src.name.clone()
+        SourceRef.Std => {
+            let files: ?StdFiles = input.types.installed_files()
+            if files != null {
+                return files.at(usize(src.index)).name.clone()
+            }
+        }
+        SourceRef.Object => {}
+    }
+    panic("unbound source in declaration table")
+}
+
+// Installed source files have no package row.
+fn (src: SourceRef).fp_package(units: []Unit) ?u32 {
+    match src {
+        SourceRef.File => return units[usize(src.index)].src.package
+        _ => return null
+    }
+}
+
+// zig: checker/fingerprints.zig:Graph.ident
+fn (g: mut FingerprintGraph)->ident(i: u32, units: []Unit, engine: mut Engine) [16]u8!BodyError {
+    if i >= g.types.end {
+        var late = store::BodyHash.new()
+        late->update("late")
+        late->update((try engine->engine_table_type_at(i)).name)
+        return late.digest()
+    }
+    let leaf: ?u32 = g.leaf(i)
+    if leaf != null {
+        return library_fingerprint(leaf)
+    }
+    let cached: ?[16]u8 = g.identities[usize(i)]
+    if cached != null {
+        return cached
+    }
+    let info: TypeRow = (try engine->engine_table_type_at(i)).clone()
+    var h = store::BodyHash.new()
+    if info.param {
+        h->update("P")
+        h->update(info.src.fp_module(units, engine.input))
+        h->update([0])
+        h->update(info.name)
+    } else if (
+        (info.generic != null && info.generic != i)
+        || info.array != null
+        || info.func != null
+        || info.pointer
+    ) {
+        h->update("I")
+        if info.generic != null && info.generic != i {
+            h->update(try g->ident(info.generic, units, mut engine))
+        }
+        for arg in info.args {
+            try g->ident_of_type(mut h, arg, units, mut engine)
+        }
+        if info.array != null {
+            h->update(u64.to_little_endian(info.array))
+        }
+        if info.func != null {
+            for mode in info.func.modes {
+                h->update([mode.tag()])
+            }
+            h->update([fp_bit(info.func.ret)])
+        }
+        h->update([fp_bit(info.pointer)])
+    } else if info.identity_header != null {
+        h->update("C")
+        h->update(info.identity_header.package)
+        h->update([0])
+        h->update(info.identity_header.name)
+    } else {
+        h->update("D")
+        if info.src.fp_std(units) {
+            h->update("std:")
+        } else {
+            h->update("pkg:")
+        }
+        let p: ?package::Package = engine.input.packages.get(info.src.fp_package(units))
+        if p != null {
+            h->update(p.name)
+            h->update("@")
+            h->update(p.version)
+        }
+        h->update([0])
+        h->update(info.src.fp_module(units, engine.input))
+        h->update([0])
+        h->update(own info.declared_name ?? info.name.clone())
+        h->update([0])
+        h->update(info.name)
+    }
+    let result: [16]u8 = h.digest()
+    g.identities[usize(i)] = result
+    return result
+}
+
+// zig: checker/fingerprints.zig:Graph.identOfType
+fn (g: mut FingerprintGraph)->ident_of_type(
+    h: mut store::BodyHash,
+    t: checked::Type,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    if t.is_optional() {
+        h->update("?")
+        try g->ident_of_type(mut h, t.item(), units, mut engine)
+    } else if t.is_union() {
+        h->update("!")
+        try g->ident_of_type(mut h, t.union_value(), units, mut engine)
+        try g->ident_of_type(mut h, t.union_error(), units, mut engine)
+    } else {
+        let i: ?u32 = t.named_index()
+        if i != null {
+            h->update("N")
+            h->update(try g->ident(i, units, mut engine))
+        } else {
+            h->update("B")
+            h->update(u64.to_little_endian(t.word()))
+        }
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.edge
+fn (w: mut FingerprintWriter)->edge(v: u32) {
+    w.edges->push(v)
+}
+
+// zig: checker/fingerprints.zig:Walker.typeRef
+fn (g: mut FingerprintGraph)->type_ref(
+    w: mut FingerprintWriter,
+    t: checked::Type,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    try g->ident_of_type(mut w.h, t, units, mut engine)
+    var x: checked::Type = t
+    for {
+        if x.is_optional() {
+            x = x.item()
+            continue
+        }
+        if x.is_union() {
+            let e: ?u32 = x.union_error().named_index()
+            if e != null && e < g.types.end {
+                w->edge(e)
+            }
+            x = x.union_value()
+            continue
+        }
+        break
+    }
+    let i: ?u32 = x.named_index()
+    if i != null && i < g.types.end {
+        w->edge(i)
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.typeRefOne
+fn (g: mut FingerprintGraph)->type_ref_one(
+    w: mut FingerprintWriter,
+    i: u32,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    w.h->update(try g->ident(i, units, mut engine))
+    if i < g.types.end {
+        w->edge(i)
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->source(src: SourceRef, units: []Unit, input: BodyInput) {
+    let module: String = src.fp_module(units, input)
+    w->text(module)
+    w->text(src.fp_name(units, input))
+    let id: ?u32 = src.fp_package(units)
+    w.h->update([fp_bit(id != null)])
+    if id != null {
+        let p: ?package::Package = input.packages.get(id)
+        if p == null {
+            panic("unbound package in declaration table")
+        }
+        w->text(p.name)
+        w->text(p.version)
+        w.h->update([fp_bit(p.exports(module))])
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.typeSite
+fn (g: mut FingerprintGraph)->type_site(
+    w: mut FingerprintWriter,
+    src: SourceRef,
+    start: u32,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    let site = EngineTypeSite{ src: src, start: start }
+    let spelling: ?EngineAliasSpelling = engine.input.types.type_spellings.get(site).clone()
+    if spelling == null {
+        w.h->update([0])
+        return
+    }
+    w.h->update([1])
+    w->text(spelling.text)
+    w.h->update([fp_bit(spelling.repeatable), fp_bit(spelling.declaration != null)])
+    if spelling.declaration != null {
+        try g->type_ref_one(mut w, spelling.declaration, units, mut engine)
+    }
+    w->integer(u64(spelling.references.len()), 0)
+    for r in spelling.references {
+        w.h->update([fp_bit(r.constant)])
+        w->text(r.text)
+        if r.constant {
+            let v: u32 = g.const_vertex(r.index)
+            w.h->update(try g->logical(v, units, mut engine))
+            w->edge(v)
+        } else {
+            try g->type_ref_one(mut w, r.index, units, mut engine)
+        }
+    }
+}
+
+const FP_OPERATORS: [7]ast::Operator = [
+    ast::Operator.Neg,
+    ast::Operator.Add,
+    ast::Operator.Sub,
+    ast::Operator.Mul,
+    ast::Operator.Div,
+    ast::Operator.Eq,
+    ast::Operator.Lt,
+]
+const FP_KINDS: [4]SignatureKind = [
+    SignatureKind.Declared,
+    SignatureKind.Dispatch,
+    SignatureKind.Constraint,
+    SignatureKind.Required,
+]
+const FP_MARKS: [3]ast::CcallMark = [
+    ast::CcallMark.NeverBlocks,
+    ast::CcallMark.Blocks,
+    ast::CcallMark.ThreadBound,
+]
+
+// zig: checker/fingerprints.zig:Graph.sigIdent
+fn (g: mut FingerprintGraph)->sig_ident(
+    h: mut store::BodyHash,
+    slot: u32,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    let s: SignatureRow = try engine->engine_signature_row(engine.signature_scan_key(slot))
+    h->update(s.callee.access.src.fp_module(units, engine.input))
+    h->update([0])
+    let name: String = s.declaration_name.clone() ?? s.name.clone()
+    h->update(name)
+    h->update([fp_bit(s.callee.twin), fp_bit(s.callee.access.in_test_file)])
+    if s.operator != null {
+        let tags: [7]String = ["neg", "add", "sub", "mul", "div", "eq", "lt"]
+        h->update(tags[usize(checked::tag_of(FP_OPERATORS, s.operator))])
+    }
+    for p in s.callee.types.params {
+        try g->ident_of_type(mut h, p.type, units, mut engine)
+    }
+}
+
+// zig: checker/fingerprints.zig:Graph.logical
+fn (g: mut FingerprintGraph)->logical(v: u32, units: []Unit, engine: mut Engine) [16]u8!BodyError {
+    if v < g.types.end {
+        return try g->ident(v, units, mut engine)
+    }
+    var h = store::BodyHash.new()
+    if v < g.signatures.end {
+        let s: SignatureRow = try engine->engine_signature_row(
+            engine.signature_scan_key(v - g.types.end),
+        )
+        h->update("signature")
+        h->update(s.callee.access.src.fp_name(units, engine.input))
+        h->update([
+            0,
+            checked::tag_of(FP_KINDS, s.callee.kind),
+            fp_bit(s.written),
+            fp_bit(s.callee.access.public),
+        ])
+        if s.owner_type != null {
+            try g->ident_of_type(mut h, s.owner_type, units, mut engine)
+        }
+        if s.callee.owner != null {
+            h->update(try g->ident(s.callee.owner, units, mut engine))
+        }
+        try g->sig_ident(mut h, v - g.types.end, units, mut engine)
+    } else {
+        let result: ConstantRow!BodyError = engine.input.constant_at(v - g.signatures.end)
+        if result.error != null {
+            return BodyError.PrefixDamage
+        }
+        let c: ConstantRow = own result
+        h->update("constant")
+        h->update(c.access.src.fp_module(units, engine.input))
+        h->update([0])
+        h->update(c.access.src.fp_name(units, engine.input))
+        h->update([0, fp_bit(c.access.public), fp_bit(c.access.in_test_file)])
+        if c.installed_name != null {
+            h->update(c.installed_name)
+        } else {
+            let src: SourceRef = c.access.src
+            match src {
+                SourceRef.File => {
+                    if c.decl == null {
+                        return BodyError.PrefixDamage
+                    }
+                    h->update(c.decl.name.text(units[usize(src.index)].src))
+                }
+                _ => return BodyError.PrefixDamage
+            }
+        }
+    }
+    return h.digest()
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (g: mut FingerprintGraph)->walk_signature(
+    w: mut FingerprintWriter,
+    s: SignatureRow,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    let c: Callee = s.callee
+    let src: SourceRef = c.access.src
+    let name: String = s.declaration_name.clone() ?? s.name.clone()
+    w->text(name)
+    w.h->update([fp_bit(c.access.public), fp_bit(s.exported)])
+    w->text(c.short)
+    w.h->update([fp_bit(s.is_main), fp_bit(s.operator != null)])
+    if s.operator != null {
+        w.h->update([checked::tag_of(FP_OPERATORS, s.operator)])
+    }
+    w.h->update([fp_bit(c.owner != null)])
+    if c.owner != null {
+        try g->type_ref_one(mut w, c.owner, units, mut engine)
+    }
+    w.h->update([fp_bit(s.owner_text != null)])
+    if s.owner_text != null {
+        w->text(s.owner_text)
+    }
+    w.h->update([fp_bit(c.on_value), fp_bit(s.misdeclared), fp_bit(s.shape_error)])
+    w->source(src, units, engine.input)
+    w.h->update([fp_bit(c.access.in_test_file)])
+    w->integer(u64(c.types.params.len()), 0)
+    for p in c.types.params {
+        w->text(p.name)
+        try g->type_ref(mut w, p.type, units, mut engine)
+        w.h->update([fp_bit(p.writable), fp_bit(p.owned), fp_bit(p.start != 0)])
+        if p.start != 0 {
+            try g->type_site(mut w, src, p.start, units, mut engine)
+        }
+    }
+    w.h->update([fp_bit(c.types.ret != null)])
+    if c.types.ret != null {
+        try g->type_ref(mut w, c.types.ret, units, mut engine)
+    }
+    w.h->update([fp_bit(c.types.ret_at != null)])
+    if c.types.ret_at != null {
+        try g->type_site(mut w, src, c.types.ret_at, units, mut engine)
+    }
+    w.h->update([fp_bit(c.iterator_), fp_bit(c.view != null)])
+    if c.view != null {
+        w->number(u64(c.view))
+    }
+    w.h->update([
+        fp_bit(s.view_error),
+        checked::tag_of(checked::RESULT_PLACES, c.place),
+        fp_bit(c.must_use),
+        fp_bit(s.c_call_mark != null),
+    ])
+    if s.c_call_mark != null {
+        w.h->update([checked::tag_of(FP_MARKS, s.c_call_mark)])
+    }
+    w.h->update([fp_bit(c.reader_read)])
+    w->integer(u64(c.type_params.len()), 0)
+    for t in c.type_params {
+        try g->type_ref(mut w, t, units, mut engine)
+    }
+    w->number(u64(s.owner_type_params))
+    w->integer(u64(s.scope.len()), 0)
+    for param in s.scope {
+        w->text(param.name)
+        try g->type_ref(mut w, param.type, units, mut engine)
+    }
+    w.h->update([fp_bit(s.owner_type != null)])
+    if s.owner_type != null {
+        try g->type_ref(mut w, s.owner_type, units, mut engine)
+    }
+    w.h->update([checked::tag_of(FP_KINDS, c.kind), fp_bit(s.fixed_by != null)])
+    if s.fixed_by != null {
+        w->text(s.fixed_by)
+    }
+    w.h->update([fp_bit(c.twin), fp_bit(s.written), fp_bit(s.pair != null)])
+    if s.pair != null {
+        try g->sig_ref_one(mut w, s.pair, units, mut engine)
+    }
+}
+
+// zig: checker/fingerprints.zig:Walker.sigRefOne
+fn (g: mut FingerprintGraph)->sig_ref_one(
+    w: mut FingerprintWriter,
+    slot: u32,
+    units: []Unit,
+    engine: mut Engine,
+) !BodyError {
+    try g->sig_ident(mut w.h, slot, units, mut engine)
+    w->edge(g.sig_vertex(slot))
+}

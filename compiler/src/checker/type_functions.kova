@@ -5,7 +5,6 @@
 import std
 import kova_selfhost::ast
 import kova_selfhost::checked
-import kova_selfhost::std_assets
 
 // By index in the image's functions: an instance for a generic type's.
 pub struct TypeFunctions {
@@ -40,12 +39,10 @@ const LT_OPERATOR: u8 = 6
 // `<`, `hash`, `cleanup` and `clone` its values need, each drained before
 // the next: every held type of the installed `std` (the prefix lays its
 // types out before any program holds them, so their rows name no
-// functions until a program does), each type the package made from a
-// generic declaration of `std`, and each declaration of the package. One
-// made may format or hold more types, so they are read again until none
-// is left. A type
-// whose functions this port can't find is recorded in `type_gaps` and
-// refused by its layout. An instance only these functions reach is `lazy`:
+// functions until a program does), and each package type, including
+// concrete instances. Making these functions can hold more types, so the
+// walk repeats until none is left. A missing function goes in `type_gaps`,
+// read by layout. An instance only these functions reach is `lazy`:
 // one that can't be copied stays a template, which core refuses to call,
 // so only a body that compares, hashes, drops or clones such a value is
 // refused, not every image that holds one.
@@ -244,13 +241,6 @@ fn (image: mut PackageImage)->make_type_functions(
         return
     }
     let decl: TypeRow = types.row(row.decl(k)).clone()
-    if k >= types.frozen_len() && row.is_instance(k) != decl.src.in_std() {
-        // Neither an instance of `std`'s nor a declaration of the
-        // package's: an array, a pointer or a function type, whose
-        // functions core derives, or an instance of a generic declaration
-        // of the package's, which an executable refuses.
-        return
-    }
     let t: checked::Type = checked::Type.of_named(k)
     var fns: TypeFunctions = image.type_fns.get(k) ?? TypeFunctions{ .. }
     if (decl.std_ifaces & std_bit(EQ_TAG)) != 0 {
@@ -390,12 +380,8 @@ enum Wanted {
     },
 }
 
-// The function of `k` that `wanted` names, reached and drained, as Zig's
-// `implementation`: for a declaration of the package, the operator it
-// declares or the function it writes; for an instance of a generic
-// declaration of `std`, the instance of what `std` declares with `k`'s
-// type arguments. Null where there is none. The error says what this
-// port can't find or make.
+// Look up on the declaration, then specialize with the receiver's arguments.
+// Installed methods need their templates loaded; local ones already have rows.
 fn (image: mut PackageImage)->implementation(
     reach: mut WitnessReplay,
     types: mut TypeStore,
@@ -404,90 +390,86 @@ fn (image: mut PackageImage)->implementation(
     k: u32,
     wanted: Wanted,
 ) ?u32!FunctionGap {
-    if types.row(types.row(k).decl(k)).src.in_std() {
-        return try image->implement(mut reach, mut types, mut templates, k, wanted)
-    }
-    let local: ?usize
-    match wanted {
-        Wanted.Operator => {
-            let t: checked::Type = checked::Type.of_named(k)
-            let op: ast::Operator
-            if wanted.tag == EQ_OPERATOR {
-                op = ast::Operator.Eq
-            } else {
-                op = ast::Operator.Lt
+    let owner: u32 = types.row(k).decl(k)
+    let slot: u32
+    if types.row(owner).src.in_std() {
+        let library: ?Prefix = types.installed()
+        if library == null {
+            return FunctionGap.NoStd
+        }
+        let found: ?u32!RowError
+        match wanted {
+            Wanted.Operator => found = library.comparison_slot(wanted.tag, owner)
+            Wanted.Attached => found = library.attached_slot(owner, wanted.name)
+        }
+        if found.error != null {
+            return FunctionGap.Unreadable
+        }
+        let f: ?u32 = found
+        if f == null {
+            return null
+        }
+        if types.row(k).args.len() != 0 {
+            let first: usize = image.sigs.len()
+            image->load_templates(mut reach, library, mut templates, List<u32>.from([f]))
+            image.demand_template_types(mut types, first)
+            if reach.local_slot(f) == null {
+                return FunctionGap.NoTemplate
             }
-            let at: ?usize = types.find_operator(operators, op, t, t)
-            if at == null {
-                local = null
-            } else {
-                local = reach.local_slot(operators[at].callee.slot)
-                if local == null {
+        }
+        slot = f
+    } else {
+        match wanted {
+            Wanted.Operator => {
+                let t: checked::Type = checked::Type.of_named(k)
+                let op: ast::Operator
+                if wanted.tag == EQ_OPERATOR {
+                    op = ast::Operator.Eq
+                } else {
+                    op = ast::Operator.Lt
+                }
+                let at: ?usize = types.find_operator(operators, op, t, t)
+                if at == null {
+                    return null
+                }
+                slot = operators[at].callee.slot
+                if reach.local_slot(slot) == null {
                     return FunctionGap.NoInstance
                 }
             }
-        }
-        Wanted.Attached => {
-            let found: ?u32 = method(image.sigs[0..], k, wanted.name)
-            if found == null {
-                local = null
-            } else {
-                local = usize(found)
+            Wanted.Attached => {
+                let found: ?u32 = method(image.sigs[0..], owner, wanted.name)
+                if found == null {
+                    return null
+                }
+                slot = image.prefix + found
             }
         }
     }
-    if local == null {
-        return null
-    }
-    reach->reach(local)
+    let target: ?u32 = try image.implement(mut reach, types, k, slot)
     image->drain_std(mut reach, mut types, mut templates)
-    return image.prefix + u32(local)
+    return target
 }
 
-// The instance of what std declares for instance `k`'s declaration, made
-// with `k`'s type arguments and drained; null where std declares none.
-// The error says what this port can't find or make.
-fn (image: mut PackageImage)->implement(
+// Admit a held type's implementation with the same arguments as a direct
+// call. Mono.instantiateImplementation keeps a malformed method symbolic.
+fn (image: PackageImage).implement(
     reach: mut WitnessReplay,
-    types: mut TypeStore,
-    templates: mut StdTemplates,
+    types: TypeStore,
     k: u32,
-    wanted: Wanted,
+    f: u32,
 ) ?u32!FunctionGap {
-    let owner: u32 = types.row(k).decl(k)
-    let library: ?Prefix = types.installed()
-    if library == null {
-        return FunctionGap.NoStd
-    }
-    let found: ?u32!RowError
-    match wanted {
-        Wanted.Operator => found = library.comparison_slot(wanted.tag, owner)
-        Wanted.Attached => found = library.attached_slot(owner, wanted.name)
-    }
-    if found.error != null {
-        return FunctionGap.Unreadable
-    }
-    let f: ?u32 = found
-    if f == null {
-        return null
-    }
-    let args: List<checked::Type> = types.row(k).args.clone()
-    // Zig `instantiateImplementation`: a type with no arguments is
-    // compared, hashed, dropped and cloned by the function itself.
-    if args.len() == 0 {
-        reach->admit_call(image.sigs[0..], f, checked::Range{ .. }, true)
+    let signature: ?usize = reach.local_slot(f)
+    if signature == null || image.sigs[signature].type_params.len() == 0 {
+        reach->reach_call(f, true)
         return f
     }
-    let first: usize = image.sigs.len()
-    image->load_templates(mut reach, library, mut templates, List<u32>.from([f]))
-    image.demand_template_types(mut types, first)
-    let signature: ?usize = reach.local_slot(f)
-    if signature == null || image.sigs[signature].type_params.len() != args.len() {
-        return FunctionGap.NoTemplate
+    let args: []checked::Type = types.row(k).args
+    if image.sigs[signature].type_params.len() != args.len() {
+        return f
     }
     let run: checked::Range = reach->save_arguments(args)
     let slot: ?u32 = reach->admit_call(image.sigs[0..], f, run, true)
-    image->drain_std(mut reach, mut types, mut templates)
     if slot == null {
         return FunctionGap.NoInstance
     }

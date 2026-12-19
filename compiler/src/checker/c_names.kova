@@ -243,20 +243,7 @@ fn (w: mut BodyWorkspace)->c_written(
     let shown: ?String = exposed.header
     if shown != null {
         let what: String = "`${exposed.name}` is an `export fn` of a public module, which ${shown} declares, and ${exposed.part} names `${text}`"
-        let gap: ?String = types.c_in_export(
-            src,
-            name.start,
-            text,
-            t,
-            what,
-            shown,
-            false,
-            mut diags,
-        )
-        if gap != null {
-            w.refused = gap.clone()
-            return BodyError.OutsideSlice
-        }
+        types.c_in_export(h, [], src, name.start, text, t, what, shown, false, mut diags)
     } else if exposed.public && exposed.exported_module {
         let fix: String
         if t.is_number() {
@@ -331,7 +318,7 @@ fn (w: mut BodyWorkspace)->c_type_here(
     let ct: c_table::Ctype = h.table.type_at(id)
     match ct {
         c_table::Ctype.Pointer => {
-            let t: ?checked::Type = try w->pointer_here(h, origin, at, ct.to, mut types)
+            let t: ?checked::Type = try w->pointer_here(h, origin, src.in_std, at, ct.to, mut types)
             if t != null {
                 return t
             }
@@ -348,6 +335,7 @@ fn (w: mut BodyWorkspace)->c_type_here(
 fn (w: mut BodyWorkspace)->pointer_here(
     h: ForeignHeader,
     origin: SourceRef,
+    standard: bool,
     at: u32,
     id: c_table::TypeId,
     types: mut TypeStore,
@@ -357,17 +345,14 @@ fn (w: mut BodyWorkspace)->pointer_here(
     match ct {
         c_table::Ctype.Void => to = checked::VOID
         c_table::Ctype.Function => {
-            // The existing interner builds the pointer as well as its pointee.
-            if !h.scalar_signature(h.table.signature(ct.signature)) {
-                w.refused = unported_c("zig:c_callbacks.zig:fnType")
-                return BodyError.OutsideSlice
-            }
-            return try types->c_function_pointer(h, origin, ct.signature)
+            return try types->c_function_pointer(h, origin, standard, ct.signature)
         }
         c_table::Ctype.Record => {
             to = try w->c_record_with_header(mut types, h, origin, h.text(ct.name), at)
         }
-        c_table::Ctype.Pointer => to = try w->pointer_here(h, origin, at, ct.to, mut types)
+        c_table::Ctype.Pointer => {
+            to = try w->pointer_here(h, origin, standard, at, ct.to, mut types)
+        }
         _ => to = h.type_of(id)
     }
     if to == null {
@@ -378,6 +363,8 @@ fn (w: mut BodyWorkspace)->pointer_here(
 
 // zig: src/checker/c_names.zig:inExport
 fn (types: TypeStore).c_in_export(
+    h: ?ForeignHeader,
+    headers: []?ForeignHeader,
     src: diag::Source,
     at: u32,
     text: String,
@@ -386,7 +373,7 @@ fn (types: TypeStore).c_in_export(
     header: String,
     field: bool,
     diags: mut diag::DiagnosticList,
-) ?String {
+) {
     let message: String = "${what}, a name of this package's `c.h`, which ${header} can't include: the header is one file for every target"
     if t.named_index() != null {
         diags->add(
@@ -397,7 +384,8 @@ fn (types: TypeStore).c_in_export(
             "declare an `export struct` of the fields C's callers need, and copy them from the `${text}`",
         )
     } else if !t.is_number() {
-        if types.c_function(t) != null {
+        let ft: ?ForeignLayout = types.c_function(t)
+        if ft != null {
             if field {
                 diags->add(
                     src,
@@ -406,9 +394,51 @@ fn (types: TypeStore).c_in_export(
                     own message,
                     "an `export struct` holds no function pointer yet: keep the struct C reads to numbers, and take the callback as a parameter of an `export fn`, of an `export fn` type",
                 )
-                return null
+                return
             }
-            return unported_c("zig:fn_pointers.zig:writtenFor")
+            let signature: ?u32 = ft.signature
+            if signature == null {
+                panic("a C typedef must have a native signature")
+            }
+            let owner: ?ForeignHeader
+            if h != null && h.number == ft.header {
+                owner = h
+            } else {
+                owner = headers[usize(ft.header)]
+            }
+            if owner == null {
+                panic("missing callback header")
+            }
+            let written: ?String = owner.engine_written_for(
+                signature,
+                types.build_for.c_data_model(),
+            )
+            if written == null {
+                diags->add(
+                    src,
+                    at,
+                    "c-in-export",
+                    own message,
+                    "an `export fn` type has no form yet for `${text}`, `${ft.spelling}`: keep the pointer inside the package, set by an `export fn` C passes it to in a form it has",
+                )
+            } else {
+                diags->add_edit(
+                    src,
+                    at,
+                    "c-in-export",
+                    own message,
+                    "`${text}` is `${ft.spelling}`: write the `export fn` type of that signature, `${written}`, which the header writes out",
+                    List<diag::Piece>.from([
+                        diag::Piece{
+                            start: at,
+                            end: at + u32(text.len()),
+                            text: written.clone(),
+                            ..
+                        },
+                    ]),
+                )
+            }
+            return
         }
         diags->add(
             src,
@@ -428,7 +458,6 @@ fn (types: TypeStore).c_in_export(
             c_type_edit(at, text, here),
         )
     }
-    return null
 }
 
 // The name a type of `type_of` has, as a literal's C type records it.
@@ -1754,12 +1783,13 @@ fn (w: mut BodyWorkspace)->c_callable(
                         )
                     }
                     c_table::Ctype.Function => {
-                        try w->pointer_here(h, source_ref, at, ct.to, mut types)
+                        try w->pointer_here(h, source_ref, src.in_std, at, ct.to, mut types)
                     }
                     c_table::Ctype.Pointer => {
                         let to: ?checked::Type = try w->pointer_here(
                             h,
                             source_ref,
+                            src.in_std,
                             at,
                             pointee.to,
                             mut types,

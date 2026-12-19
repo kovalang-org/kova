@@ -1,5 +1,4 @@
 import std
-import std::crypto
 import std::math
 import std::random
 
@@ -31,18 +30,31 @@ fn (kind: RecordKind).tag() u8 {
     }
 }
 
-pub fn Package.new(build: Key, hint: Key, form: Form) Package {
-    var key = KeyBuilder.new(build, "package directory", "1")
-    key->add(hint)
-    match form {
-        Form.Check => key->add("check")
-        Form.Image => key->add("image")
-    }
-    return Package{ head: key.finish(), .. }
+// zig: store.zig:Builder.add
+fn (h: mut Blake3)->directory_field(field: []u8) {
+    h->update(u64.to_little_endian(u64(field.len())))
+    h->update(field)
 }
 
+// zig: package_store.zig:Package.init
+pub fn Package.new(build: Key, hint: Key, form: Form) Package {
+    // Only the directory uses the full store/v1 digest. Blocks are body keys.
+    var h = Blake3.new()
+    h->directory_field("kova store/v1")
+    h->directory_field(build)
+    h->directory_field("package directory")
+    h->directory_field("1")
+    h->directory_field(hint)
+    match form {
+        Form.Check => h->directory_field("check")
+        Form.Image => h->directory_field("image")
+    }
+    return Package{ head: h.digest(), .. }
+}
+
+// zig: package_store.zig:Package.blockKey
 fn (p: Package).block_key(root: Key, dictionary: [16]u8, size: u32, block: BlockRef) Key {
-    var key = KeyBuilder.new(p.head, "package block", "1")
+    var key = BodyKeyBuilder.new(p.head, "package block", "1")
     key->add(root)
     key->add(dictionary)
     key->add(u32.to_little_endian(size))
@@ -66,6 +78,7 @@ fn (h: WorldHeader).manifest_part(part: u8, len: usize) BlockRef {
 
 // Null root asks for the latest candidate. The caller interprets and validates
 // the manifest before using any record. Missing manifest parts veto the world.
+// zig: package_store.zig:Package.open
 pub fn (p: Package).open(heads: Blobs, db: mut Bodies, root: ?Key, io: std::Io) ?Snapshot {
     if !db.enabled() {
         return null
@@ -267,15 +280,17 @@ fn (p: Package).writer(header: WorldHeader, db: Bodies, io: std::Io) Writer {
     return Writer{ package: p, header: header, generation: generation, lost: db.lost(), .. }
 }
 
+// zig: package_store.zig:Package.begin
 pub fn (p: Package).begin(db: mut Bodies, root: Key, manifest: []u8, io: std::Io) ?Writer {
     if manifest.len() > MAX_MANIFEST || !db.enabled() {
         return null
     }
-    let dictionary: [32]u8 = crypto::sha256(manifest)
+    var hash = BodyHash.new()
+    hash->update(manifest)
     var w: Writer = p.writer(
         WorldHeader{
             root: root,
-            dictionary: take16(dictionary),
+            dictionary: hash.digest(),
             generation: [16]u8.filled(0),
             size: u32(manifest.len()),
         },

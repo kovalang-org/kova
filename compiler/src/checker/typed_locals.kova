@@ -159,7 +159,7 @@ fn (w: mut BodyWorkspace)->local_c_type(
     written: ast::Name,
 ) ?checked::Type!BodyError {
     let text: String = written.text(src)
-    let callback: ?checked::Type = try input->local_c_function(text)
+    let callback: ?checked::Type = try input->local_c_function(text, src.in_std)
     if callback != null {
         return callback
     }
@@ -746,7 +746,7 @@ fn (w: mut BodyWorkspace)->remember_operator_alias(
         }
         var alias: ?u32 = w.operator_aliases.get(operand.index)
         if alias == null {
-            let local: ?usize = w.read_of(out, operand)
+            let local: ?usize = read_of(out, operand)
             if local != null {
                 alias = w.decls[local].alias
             }
@@ -759,4 +759,49 @@ fn (w: mut BodyWorkspace)->remember_operator_alias(
     if shared != null {
         w.operator_aliases->put(result.index, shared)
     }
+}
+
+// A function value can name modules that the call site never imported.
+// Use the signature speller for the annotation and its imports together.
+fn (w: mut BodyWorkspace)->type_library_function(
+    source: diag::Source,
+    input: mut BodyInput,
+    l: ast::Local,
+    ty: checked::Type,
+    out: mut checked::Bodies,
+    v: checked::ExprId,
+) bool!BodyError {
+    let expression: checked::ExprKind = out.expr(v).kind
+    match expression {
+        checked::ExprKind.Func => {
+            if expression.func >= input.written.start {
+                return false
+            }
+        }
+        _ => return false
+    }
+    var reports = diag::DiagnosticList{ .. }
+    var c: Engine = w.borrow_engine(mut out, mut input, mut reports)
+    c.src = source.clone()
+    let spelling: ?EngineSpelling!BodyError = c->engine_spelling(ty, v, l.name.start, null)
+    c->restore_body(mut out, mut input, mut reports)
+    if spelling.error != null {
+        w.refused = own c.refused
+        return spelling.error
+    }
+    if spelling != null {
+        let end: u32 = local_name_end(source, l)
+        w.typed->push(
+            TypedEntry{
+                file: source.source_index,
+                start: l.name.start,
+                mutable: l.mutable,
+                insertion: diag::Piece{ start: end, end: end, text: ": ${spelling.text}", .. },
+                imports: own spelling.imports,
+                last_import: input.scope.last_import,
+                ..
+            },
+        )
+    }
+    return true
 }

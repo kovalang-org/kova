@@ -1,0 +1,403 @@
+//! A receipt owns its plan until publication or program exit. The checked
+//! module stays with the caller and is borrowed only while writing the report.
+import std
+import std::env
+import std::fs
+import std::mem
+import std::random
+import std::json
+import std::serde
+import kova_selfhost::checked
+import kova_selfhost::image
+
+pub struct BackendReceipt {
+    pub plan: ?Plan = null,
+    pub report: ?BackendReport = null,
+}
+
+struct BackendLoc implements serde::Serialize {
+    file: String #key("file"),
+    line: u32 #key("line"),
+    col: u32 #key("col"),
+    in_std: bool #key("in_std"),
+}
+
+struct BackendGap implements serde::Serialize {
+    entry: String #key("entry"),
+    occurrence: ?u32 = null #key("occurrence"),
+    reason: String #key("reason"),
+    function: ?u32 = null #key("function"),
+    anonymous: bool = false #key("anonymous"),
+    record: ?u64 = null #key("record"),
+    at: ?BackendLoc = null #key("at"),
+    passed: ?u32 = null #key("passed"),
+    returned: bool = false #key("returned"),
+}
+
+struct ReachedBody implements serde::Serialize {
+    key: String #key("key"),
+    covered: bool #key("covered"),
+}
+
+pub struct BackendReport implements serde::Serialize {
+    version: u32 = 3 #key("version"),
+    pub input: String #key("input"),
+    pub action: String #key("action"),
+    pub tier: String #key("tier"),
+    pub target: ?String #key("target"),
+    pub link: String #key("link"),
+    pub runtime: Map<String, json::Value> = Map<String, json::Value>.new() #key("runtime"),
+    requested_roots: List<String> = List<String>.new() #key("requested_roots"),
+    root_keys: List<String> = List<String>.new() #key("root_keys"),
+    nonempty_roots: List<bool> = List<bool>.new() #key("nonempty_roots"),
+    admitted_roots: List<String> = List<String>.new() #key("admitted_roots"),
+    checked_entries: usize = 0 #key("checked_entries"),
+    covered_checked_entries: usize = 0 #key("covered_checked_entries"),
+    reached: List<ReachedBody> = List<ReachedBody>.new() #key("reached"),
+    recipes: List<String> = List<String>.new() #key("recipes"),
+    closure_complete: bool = true #key("closure_complete"),
+    unresolved: List<BackendGap> = List<BackendGap>.new() #key("unresolved"),
+    generated_entries: usize = 0 #key("generated_entries"),
+    gaps: List<BackendGap> = List<BackendGap>.new() #key("gaps"),
+    pub built: ?bool = null #key("built"),
+    pub exit_status: ?u8 = null #key("exit_status"),
+    pub decline: ?String = null #key("decline"),
+    test_executions: ?List<?bool> = null #key("test_executions"),
+    pub root_results: ?List<String> = null #key("root_results"),
+}
+
+// storage: request fields retained until the executor has supplied its outcomes.
+pub fn BackendReport.new(
+    input: String,
+    action: String,
+    tier: own String,
+    target: own ?String,
+    link: own String,
+) BackendReport {
+    return BackendReport{
+        input: input.clone(),
+        action: action.clone(),
+        tier: own tier,
+        target: own target,
+        link: own link,
+        ..
+    }
+}
+
+// zig: driver/route.zig:bodyKey
+fn backend_key(m: checked::Module, f: checked::Function) String {
+    if f.identity != null {
+        return String.over(m.text(f.identity)).clone()
+    }
+    let owner: String
+    if f.owner != null {
+        owner = String.over(m.text(f.owner)).clone()
+    } else {
+        owner = ""
+    }
+    return "unknown:${String.over(m.text(f.file))}:${owner}:${String.over(m.text(f.name))}"
+}
+
+// zig: driver/route.zig:lexicalKey
+fn (p: Plan).lexical_key(
+    m: checked::Module,
+    kind: String,
+    function: u32,
+    site: u32,
+) String!PlanFault {
+    let f: checked::Function = try p.function_row(m, function)
+    return "${kind}:${backend_key(m, f)}:${site}"
+}
+
+// zig: core/plan.zig:Plan.walkCount
+fn (p: Plan).walk_count() usize {
+    var n: usize = p.visits.len()
+    for present in p.runners {
+        if present {
+            n += 1
+        }
+    }
+    return n
+}
+
+// storage: expand the plan's function and location indices into the report's gap fields.
+fn (p: Plan).backend_gap(m: checked::Module, g: PlanGap, unresolved: bool) BackendGap!PlanFault {
+    var out = BackendGap{ entry: try p.gap_entry_name(m, g), reason: g.reason.text(), .. }
+    if g.occurrence != null {
+        out.occurrence = g.occurrence.index
+    }
+    if unresolved {
+        if g.lexical != null {
+            let row: PlannedClosure = p.closures.rows[usize(g.lexical)]
+            if row.lexical != null {
+                out.entry = row.lexical.path.clone()
+            }
+        } else if g.function != null {
+            let f: checked::Function = try p.function_row(m, g.function)
+            if f.identity != null {
+                out.entry = String.over(m.text(f.identity)).clone()
+            }
+        }
+        return out
+    }
+    if g.occurrence != null || g.reason == GapReason.FrameLimit {
+        out.function = g.function
+    }
+    if g.reason == GapReason.FrameLimit {
+        out.anonymous = g.lexical != null
+    }
+    match g.reason {
+        GapReason.Foreign => {
+            out.function = g.function
+            out.passed = g.reason.passed
+            out.returned = g.reason.returned
+            if g.reason.record != null {
+                out.record = g.reason.record.word()
+            }
+            if g.at != null {
+                let loc: checked::Loc = m.bodies.loc(g.at)
+                out.at = BackendLoc{
+                    file: String.over(m.text(loc.file)).clone(),
+                    line: loc.line,
+                    col: loc.col,
+                    in_std: loc.in_std,
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+// zig: driver/route.zig:Receipt.finish
+pub fn (receipt: mut BackendReceipt)->finish(m: checked::Module, io: std::Io) !PlanFault {
+    var r: ?BackendReport = mem::replace(mut receipt.report, null)
+    if r == null {
+        return
+    }
+    let p: ?Plan = mem::replace(mut receipt.plan, null)
+    if p == null {
+        panic("backend report without its plan")
+    }
+    for root in p.roots {
+        let f: checked::Function = try p.function_row(m, root)
+        r.requested_roots->push(String.over(m.text(f.name)).clone())
+        r.root_keys->push(backend_key(m, f))
+        r.nonempty_roots->push(m.bodies.body(f.body).stmts.count != 0)
+    }
+    for gap in p.gaps {
+        r.gaps->push(try p.backend_gap(m, gap, false))
+    }
+    for gap in p.foreign.unresolved {
+        r.unresolved->push(try p.backend_gap(m, gap, true))
+    }
+    for gap in p.keys.known.unresolved {
+        r.unresolved->push(BackendGap{ entry: gap.entry.clone(), reason: gap.reason.clone(), .. })
+    }
+    for gap in p.clones.known.unresolved {
+        r.unresolved->push(BackendGap{ entry: gap.entry.clone(), reason: gap.reason.clone(), .. })
+    }
+    r.checked_entries = p.checked_entries().len()
+    for entry in p.checked_entries() {
+        if entry.covered {
+            r.covered_checked_entries += 1
+        }
+        let f: checked::Function = try p.function_row(m, entry.function)
+        let key: String = backend_key(m, f)
+        if f.identity == null {
+            r.unresolved->push(
+                BackendGap{
+                    entry: key.clone(),
+                    reason: "checked body has no symbolic identity",
+                    ..
+                },
+            )
+        }
+        if endian_recipe(m, f, m.text(f.name)) != null {
+            if f.owner == null {
+                return p.bad()
+            }
+            r.recipes->push("endian:${String.over(m.text(f.owner))}:${String.over(m.text(f.name))}")
+        } else if f.runtime != null {
+            r.recipes->push("runtime:${key}")
+        } else if !f.generic && !f.dispatch {
+            r.reached->push(ReachedBody{ key: own key, covered: entry.covered })
+        }
+    }
+    for pass in p.outlines {
+        let site: u32 = pass.pass.site.index
+        if pass.lexical != null {
+            let row: PlannedClosure = p.closures.rows[usize(pass.lexical)]
+            if row.lexical == null {
+                return p.bad()
+            }
+            r.recipes->push("pass:${row.lexical.path}:${site}")
+        } else {
+            r.recipes->push(try p.lexical_key(m, "pass", pass.function, site))
+        }
+    }
+    var tasks: usize = 0
+    for i, task in p.tasks.records {
+        for role in task_roles() {
+            if !try p.task_callback(m, u32(i), role) {
+                continue
+            }
+            let key: String = try p.lexical_key(m, "task", task.function, task.site.index)
+            r.recipes->push("${key}:${TASK_CALLBACKS[usize(role.index())]}")
+            tasks += 1
+        }
+    }
+    for slot in p.foreign.exports {
+        let f: checked::Function = try p.function_row(m, slot)
+        r.recipes->push("export:${backend_key(m, f)}")
+    }
+    for entry in p.foreign.callbacks {
+        r.recipes->push("callback:${String.over(m.text(entry.symbol))}")
+    }
+    for entry in p.keys.recipes {
+        if !p.recipe_walk.nodes[usize(entry.node)].valid {
+            continue
+        }
+        var key = "key:equal:"
+        if entry.op == KeyOp.Hash {
+            key = "key:hash:"
+        }
+        try p.key_type(m, mut key, entry.type)
+        let index: ?u32 = entry.type.named_index()
+        if index != null {
+            let decl: checked::TypeDecl = try p.type_row(m, index)
+            if decl.identity == null {
+                r.unresolved->push(
+                    BackendGap{
+                        entry: key.clone(),
+                        reason: "key type has no symbolic identity",
+                        ..
+                    },
+                )
+            }
+        }
+        r.recipes->push(own key)
+    }
+    for entry in p.clones.recipes {
+        if !p.recipe_walk.nodes[usize(entry.node)].valid {
+            continue
+        }
+        var key = "clone:"
+        try p.key_type(m, mut key, entry.type)
+        r.recipes->push(own key)
+    }
+    if p.cleanup.entry_count() != 0 {
+        r.recipes->append(["cleanup:run", "cleanup:push"])
+    }
+    var seen = Set<String>.new()
+    for key in p.discovery {
+        if !seen.contains(key) {
+            seen->add(key.clone())
+            r.recipes->push(key.clone())
+        }
+    }
+    let adapters: usize
+    if r.action == "tests" {
+        adapters = p.roots.len()
+        for key in r.root_keys {
+            r.recipes->push("test:${key}")
+        }
+    } else if !p.settings.library && p.roots.len() != 0 {
+        adapters = 2
+        r.recipes->append(["startup", "main wrapper"])
+    } else {
+        adapters = 0
+    }
+    r.closure_complete = r.unresolved.len() == 0
+    let handoff: usize = p.entries.len() - r.checked_entries
+    r.generated_entries = (
+        adapters
+        + tasks
+        + handoff
+        + p.display.entry_rows().len()
+        + p.walk_count()
+        + p.keys.recipes.len()
+        + p.clones.recipes.len()
+        + p.cleanup.entry_count()
+        + p.outlines.len()
+        + p.closures.rows.len()
+        + p.foreign.exports.len()
+        + p.foreign.callbacks.len()
+    )
+    if r.root_results != null {
+        var executed = List<?bool>.new()
+        for i, result in r.root_results {
+            match result {
+                "pass", "expected_panic" => executed->push(true)
+                "fail" => executed->push(false)
+                _ => executed->push(null)
+            }
+            if result != "not_started" {
+                r.admitted_roots->push(r.requested_roots[i].clone())
+            }
+        }
+        r.test_executions = own executed
+    } else if r.built == true {
+        r.admitted_roots = r.requested_roots.clone()
+    }
+    let absolute: ?String!std::IoError = fs::realpath(r.input, io)
+    if absolute.error == null && absolute != null {
+        r.input = own absolute
+    }
+    let dir: ?String = env::get("KOVA_INTERNAL_BACKEND_REPORT", io)
+    if dir == null || write_backend_report(dir, r, io).error != null {
+        panic("cannot write backend route report")
+    }
+}
+
+// zig: driver/route.zig:writeReport
+fn write_backend_report(dir: String, report: BackendReport, io: std::Io) !std::IoError {
+    let nonce: String = random::token(io)
+    var file = try fs::FileWriter.open("${dir}/${nonce[0..<16]}.jsonl", fs::IfExists.Fail, io)
+    let text: String!serde::SerializeError = json::serialize(report)
+    if text.error != null {
+        panic("cannot write backend route report")
+    }
+    try file->write(text, io)
+    try file->write("\n", io)
+}
+
+// zig: driver/route.zig:image
+pub fn (p: mut Plan)->frame_limit(m: checked::Module, scope: String, spelling: String) {
+    let label: List<u8> = image::display_name(scope, spelling, image::spelling_hash(spelling))
+    p.frame_entry = String.over(label).clone()
+    var gap = PlanGap{ function: null, occurrence: null, reason: GapReason.FrameLimit, .. }
+    for e in p.entries {
+        let identity: []u8 = p.identity(m, e.function)
+        let blocking: ?String = e.blocking_name(identity)
+        if blocking != null {
+            if scope == BLOCKING_SCOPE && spelling == blocking {
+                gap.function = e.function
+            }
+        } else if scope == "kova" && spelling == String.over(identity) {
+            gap.function = e.function
+        }
+    }
+    for i, c in p.closures.rows {
+        if scope == CLOSURE_SCOPE && spelling == c.name && c.lexical != null {
+            gap.function = c.lexical.site.function
+            gap.lexical = u32(i)
+        }
+    }
+    p.gaps->push(gap)
+}
+
+// storage: name of the entry recorded for a plan or emission gap.
+pub fn (p: Plan).gap_entry_name(m: checked::Module, g: PlanGap) String!PlanFault {
+    if g.reason == GapReason.FrameLimit {
+        return p.frame_entry.clone()
+    }
+    if g.lexical != null {
+        return p.closures.rows[usize(g.lexical)].name.clone()
+    }
+    if g.function != null {
+        let f: checked::Function = try p.function_row(m, g.function)
+        return String.over(m.text(f.name)).clone()
+    }
+    return "image"
+}

@@ -1,0 +1,91 @@
+//! Zero-seed XXH3 for a body fingerprint block (at most 240 bytes).
+//! The short forms read the first 135 bytes of the default XXH3 secret.
+
+import std::math
+
+const XX_SECRET: [17]u64 = [
+    0xbe4ba423396cfeb8,
+    0x1cad21f72c81017c,
+    0xdb979083e96dd4de,
+    0x1f67b3b7a4a44072,
+    0x78e5c0cc4ee679cb,
+    0x2172ffcc7dd05a82,
+    0x8e2443f7744608b8,
+    0x4c263a81e69035e0,
+    0xcb00c391bb52283c,
+    0xa32e531b8b65d088,
+    0x4ef90da297486471,
+    0xd8acdea946ef1938,
+    0x3f349ce33f76faa8,
+    0x1d4f0bc7c7bbdcf9,
+    0x3159b4cd4be0518a,
+    0x647378d9c97e9fc8,
+    0xc3ebd33483acc5ea,
+]
+
+fn secret(at: usize) u64 {
+    let i: usize = at / 8
+    let shift: u64 = u64(at % 8) * 8
+    if shift == 0 {
+        return XX_SECRET[i]
+    }
+    return (XX_SECRET[i] >> shift) | (XX_SECRET[i + 1] << (64 - shift))
+}
+
+fn avalanche(x: u64) u64 {
+    let y: u64 = (x ^ (x >> 37)) *% 0x165667919e3779f9
+    return y ^ (y >> 32)
+}
+
+fn mix16(input: []u8, at: usize, offset: usize) u64 {
+    return mix(wide_at(input, at) ^ secret(offset), wide_at(input, at + 8) ^ secret(offset + 8))
+}
+
+pub fn xxh3_short(input: []u8) u64 {
+    let n: usize = input.len()
+    if n > 240 {
+        panic("expected a short XXH3 block")
+    }
+    if n <= 3 {
+        var x: u64 = secret(56) ^ secret(64)
+        if n != 0 {
+            let block: [_]u8 = [input[n - 1], u8(n), input[0], input[n / 2]]
+            x = u64(u32.wrap(secret(0))) ^ (secret(0) >> 32) ^ word_at(block, 0)
+        }
+        x = (x ^ (x >> 33)) *% 0xc2b2ae3d27d4eb4f
+        x = (x ^ (x >> 29)) *% 0x165667b19e3779f9
+        return x ^ (x >> 32)
+    }
+    if n <= 8 {
+        let block: u64 = (word_at(input, 0) << 32) | word_at(input, n - 4)
+        let x: u64 = block ^ secret(8) ^ secret(16)
+        let y: u64 = (x ^ math::rotate_left(x, 49) ^ math::rotate_left(x, 24)) *% 0x9fb21c651e98df25
+        let z: u64 = (y ^ ((y >> 35) +% u64(n))) *% 0x9fb21c651e98df25
+        return z ^ (z >> 28)
+    }
+    if n <= 16 {
+        let lo: u64 = wide_at(input, 0) ^ secret(24) ^ secret(32)
+        let hi: u64 = wide_at(input, n - 8) ^ secret(40) ^ secret(48)
+        let swapped = u64.from_big_endian(u64.to_little_endian(lo))
+        return avalanche(u64(n) +% swapped +% hi +% mix(lo, hi))
+    }
+    var acc: u64 = u64(n) *% 0x9e3779b185ebca87
+    if n <= 128 {
+        for i in 0..<4 {
+            let offset: usize = 96 - i * 32
+            let at: usize = 48 - i * 16
+            if n > offset {
+                acc = acc +% mix16(input, at, offset) +% mix16(input, n - at - 16, offset + 16)
+            }
+        }
+        return avalanche(acc)
+    }
+    for i in 0..<8 {
+        acc = acc +% mix16(input, i * 16, i * 16)
+    }
+    var last: u64 = mix16(input, n - 16, 119)
+    for i in 8..<(n / 16) {
+        last = last +% mix16(input, i * 16, (i - 8) * 16 + 3)
+    }
+    return avalanche(avalanche(acc) +% last)
+}

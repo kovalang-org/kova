@@ -24,6 +24,7 @@ import kova_selfhost::store
 import kova_selfhost::target
 
 struct TestOptions {
+    fixes: ?FixReports = null,
     build_for: target::Target,
     runner: List<String>,
     release: bool = false,
@@ -36,14 +37,7 @@ struct TestOptions {
     sanitizer: core::Sanitizer = core::Sanitizer.None,
 }
 
-// zig: main.zig:runCli
-pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) u8 {
-    var hashes = seam::FragmentHashes.begin(io)
-    let status: u8 = test_with_hashes(exe, args, started, mut hashes, io)
-    return hashes->finish(status, io)
-}
-
-fn test_with_hashes(
+fn test_command(
     exe: String,
     args: []String,
     started: Started,
@@ -58,12 +52,14 @@ fn test_with_hashes(
         CommandLine.Parsed => initial = own line.options
     }
     var parsed: BuildOptions = own initial
-    let status: ?u8 = parsed->test_status(io)
+    let status: ?u8 = parsed->target_status("test", io)
     if status != null {
         return status
     }
+    parsed.configure_audit(mut hashes, io)
     let run: TestRun = parsed.test_run
     let opts = TestOptions{
+        fixes: parsed.fix_reports(),
         build_for: parsed.build_target(),
         runner: own parsed.runner,
         release: parsed.release,
@@ -181,8 +177,10 @@ fn test_selected(
             if (
                 cut != null
                 && !seam::receipt_control(cut.before)
+                && !seam::containment_control(cut.before)
                 && cut.before != "KOVA_INTERNAL_TEST_NOTICE_SECONDS"
                 && cut.before != "KOVA_INTERNAL_RUNNER"
+                && cut.before != "KOVA_INTERNAL_NO_STD_PACK"
                 && cut.before != "KOVA_INTERNAL_OPT"
                 && !(
                     opts.release
@@ -234,12 +232,8 @@ fn test_selected(
         }
     }
     let overrides: String = package::override_notes(local.found)
-    // The installed declaration rows can grant access without changing layout.
-    // Never use the ordinary installed body of a module that needs own-line traces.
-    if opts.internals[0..].contains("std::testing") {
-        return print_refusal("source std test bodies with own-line traces", input, io)
-    }
     var trial = CheckInput{
+        audit: hashes.audit,
         dir: chosen.dir.clone(),
         local: own local,
         roots: own roots,
@@ -268,10 +262,11 @@ fn test_selected(
             trial.prior_lanes = attempt.lanes
             trial.diagnostic_test = true
             let shown: TestCheck = (own trial).test_check(
+                attempt.observed,
+                mut hashes,
                 own attempt.snapshot,
                 attempt.rewrites,
-                run.fixes,
-                input,
+                opts.fixes,
                 io,
             )
             match shown {
@@ -303,11 +298,13 @@ fn test_selected(
                 exe: exe.clone(),
                 dir: absolute.clone(),
                 release: opts.release,
+                build_for: opts.build_for,
                 sanitizer: opts.sanitizer,
                 run: run,
                 lead: own lead,
             }
-            return try execute_test_image(
+            var receipt = BackendReceipt{ .. }
+            let status: u8!std::IoError = receipt->execute_test_image(
                 m,
                 attempt.pack,
                 attempt.tables,
@@ -322,12 +319,17 @@ fn test_selected(
                 opts,
                 io,
             )
+            receipt->finish(m, io)
+            if status.error != null {
+                return status.error
+            }
+            return status
         }
     }
 }
 
 // zig: driver/route.zig:image
-fn execute_test_image(
+fn (receipt: mut BackendReceipt)->execute_test_image(
     m: checked::Module,
     pack: ?std_assets::Pack,
     tables: []c_table::Table,
@@ -356,23 +358,14 @@ fn execute_test_image(
     }
     let system: bool = replay.sanitizer != core::Sanitizer.None || uses_program_c(m, origins.c)
     settings.plan.system_link = system
-    var probe: NativeProbe!NativeFault = pipeline->probe_image(
+    settings.build_for = opts.build_for
+    var probe: NativeProbe!NativeFault = pipeline->probe_command(
         m,
         settings,
         replay.run.image_pack(pack),
-        null,
         tables,
         true,
     )
-    if pipeline.report_dispute(m, opts.build_for, io) {
-        return 1
-    }
-    if probe.error != null {
-        return print_refusal("native test image: ${probe.error}", site, io)
-    }
-    for hole in probe.holes {
-        return print_refusal("native test body ${hole.key}: ${hole.fault}", site, io)
-    }
     let here: link::Machine = COMMAND_HOST
     let hosted_here: ?link::Machine = hosted_machine(opts.build_for, here)
     let in_memory: bool = hosted_here != null && !system && !reads_own_file(pipeline.plan, m)
@@ -388,6 +381,29 @@ fn execute_test_image(
         )
     } else {
         machine = written_machine(opts.build_for, host_writes(here, opts.build_for))
+    }
+    if pipeline.plan.gap_rows().len() != 0 {
+        let gap_written: bool = pipeline.report_gap(m, opts.build_for, io)
+        receipt->observe(
+            m,
+            own pipeline.plan,
+            replay.dir,
+            "tests",
+            settings,
+            machine,
+            in_memory,
+            io,
+        )
+        if gap_written {
+            return 1
+        }
+        return unported("zig:driver/route.zig:writeGap", io)
+    }
+    if probe.error != null {
+        return print_refusal("native test image: ${probe.error}", site, io)
+    }
+    for hole in probe.holes {
+        return print_refusal("native test body ${hole.key}: ${hole.fault}", site, io)
     }
     if machine == null {
         return unported("zig:driver/route.zig:writeGap", io)
@@ -409,12 +425,20 @@ fn execute_test_image(
     if gap != null {
         return unported(gap, io)
     }
-    if seam::result_hashes_only(io) {
+    if hashes.only {
         return 0
+    }
+    receipt->observe(m, own pipeline.plan, replay.dir, "tests", settings, machine, in_memory, io)
+    if receipt.pending.report != null {
+        receipt.pending.report.built = false
     }
     if m.test_rows().len() == 0 {
         let totals = TestTotals{ .. }
-        return try totals.finish(replay.lead.clone(), site, discovery, opts, io)
+        let status: u8 = try totals.finish(replay.lead.clone(), site, discovery, opts, io)
+        if receipt.pending.report != null {
+            receipt.pending.report.exit_status = status
+        }
+        return status
     }
     let state: ?host::LaunchState = started.launch
     if state == null {
@@ -423,7 +447,7 @@ fn execute_test_image(
     let temp: host::Temp = try host::Temp.make(started.program_env, "kova-test", io)
     // Close after the worker group has ended, including on a failed launch or report.
     var cache: ?TestCache = null
-    let result: u8!std::IoError = run_with_core(
+    let result: u8!std::IoError = receipt->run_with_core(
         mut cache,
         m,
         settings,
@@ -450,6 +474,9 @@ fn execute_test_image(
     if result.error != null {
         return result.error
     }
+    if receipt.pending.report != null {
+        receipt.pending.report.exit_status = result
+    }
     return result
 }
 
@@ -462,7 +489,7 @@ fn (b: mut NativeBackend)->hosted_tests(
     settings: NativeSettings,
     code: image::Packet<image::Image>,
 ) image::Packet<image::Image>!NativeFault {
-    var out: ImageBuild = new_image(settings.plan)
+    var out: ImageBuild = settings.new_image()
     out.optimise = settings.optimise
     let pool: image::Span!image::WireError = out.out->append_bytes(code.pool())
     if pool.error != null {
@@ -470,11 +497,8 @@ fn (b: mut NativeBackend)->hosted_tests(
     }
     b.bindings.hosted = true
     b.bindings->open(core::BindingSpace.Copies)
-    var first: usize = 2
+    let first: usize = 2 + m.test_rows().len()
     for i, row in m.test_rows() {
-        if has_entry(row, false) {
-            first += 1
-        }
         let identity: ?checked::Text = row.identity
         if identity == null {
             return native_unported("zig:core/plan.zig:testName")
@@ -503,6 +527,7 @@ fn (b: mut NativeBackend)->hosted_tests(
             core::BindingSpace.Copies,
             u32(i),
             null,
+            null,
             mut out,
         )
     }
@@ -514,7 +539,7 @@ fn (b: mut NativeBackend)->hosted_tests(
 }
 
 // zig: driver/run_tests.zig:runWithCore
-fn run_with_core(
+fn (receipt: mut BackendReceipt)->run_with_core(
     cache: mut ?TestCache,
     m: checked::Module,
     settings: NativeSettings,
@@ -597,14 +622,16 @@ fn run_with_core(
             var placement = link::Placement.off()
             let bytes: List<u8>!NativeLinkFault = (own probe).link_native(
                 machine,
+                "tests",
                 bin,
                 backend,
                 digest,
+                false,
                 mut placement,
                 io,
             )
             if bytes.error != null {
-                return unported("zig:driver/native_build.zig:linkNative", io)
+                return report_native_link("test", bytes.error, io)
             }
             try write_temporary(file, bytes, io)
         }
@@ -613,6 +640,9 @@ fn run_with_core(
             runner: opts.runner.clone(),
             fragments: fragments,
         }
+    }
+    if receipt.pending.report != null {
+        receipt.pending.report.built = true
     }
     let tests: []checked::Test = m.test_rows()
     let graph: ?hosted::TestGraph = run.graph
@@ -625,6 +655,7 @@ fn run_with_core(
         && !replay.release
         && timeout == null
         && !opts.fragments
+        && receipt.pending.report == null
     ) {
         let build: ?store::Key = bootstrap_runtime_digest(io)
         if build != null {
@@ -758,6 +789,12 @@ fn run_with_core(
             let result: host::RunResult
             match outcome {
                 hosted::TestOutcome.TimedOut => {
+                    if (
+                        receipt.pending.report != null
+                        && receipt.pending.report.root_results != null
+                    ) {
+                        receipt.pending.report.root_results[i] = "timed_out"
+                    }
                     report->append("FAIL  ${source} \"${name}\"\n      test timed out\n")
                     try replay.write(mut report, source, name, kept, simulated, io)
                     continue
@@ -799,6 +836,13 @@ fn run_with_core(
                 (want != null && message == null)
                 || (want == null && result.term == host::Term.Exited{ code: 0 })
             ) {
+                if receipt.pending.report != null && receipt.pending.report.root_results != null {
+                    if want != null {
+                        receipt.pending.report.root_results[i] = "expected_panic"
+                    } else {
+                        receipt.pending.report.root_results[i] = "pass"
+                    }
+                }
                 totals.passes += 1
                 report->append("pass  ${source} \"${name}\"\n")
                 let before: usize = report.len()
@@ -814,18 +858,8 @@ fn run_with_core(
                 }
                 continue
             }
-            // Debug lines and other stderr can precede the panic. Match its
-            // location from the start of that line, not the start of stderr.
-            let output = String.over(result.stderr)
-            var offset: usize = 0
-            for line in output.split("\n") {
-                if (
-                    line.starts_with("panic: expect failed at ")
-                    && !plain_expect_panic(m, result.stderr[offset..])
-                ) {
-                    return unported("zig:checker/expect.zig:check", io)
-                }
-                offset += line.len() + 1
+            if receipt.pending.report != null && receipt.pending.report.root_results != null {
+                receipt.pending.report.root_results[i] = "fail"
             }
             report->append("FAIL  ${source} \"${name}\"\n")
             if want != null && message != null {

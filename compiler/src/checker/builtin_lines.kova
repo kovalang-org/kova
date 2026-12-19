@@ -1,0 +1,460 @@
+//! Interfaces of the language's built-in types, declared in source std.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// zig: generics.zig:builtinType
+fn builtin_type(name: String) ?checked::Type {
+    if name == "String" {
+        return checked::STRING
+    }
+    let t: ?checked::Type = checked::Type.from_name(name)
+    if t != null && (t.is_number() || t.is_lanes() || t == checked::BOOL) {
+        return t
+    }
+    return null
+}
+
+// zig: interfaces.zig:lineType
+fn builtin_line_type(text: String) ?checked::Type {
+    let t: ?checked::Type = builtin_type(text)
+    if t == null || t.is_lanes() {
+        return null
+    }
+    return t
+}
+
+// zig: interfaces.zig:builtinLines
+fn builtin_lines(
+    units: []Unit,
+    first: u32,
+    declared: mut Declared,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
+) ?CheckGap!RowError {
+    var lines = List<EngineBuiltinLine>.new()
+    for k, u in units {
+        for decl in u.file.decls {
+            let b: ast::Builtin
+            match decl {
+                ast::Decl.Builtin => b = decl.value
+                _ => continue
+            }
+            let text: String = b.name.text(u.src)
+            if !u.src.in_std {
+                let iface: String
+                if b.implements_.len() == 0 {
+                    iface = "I"
+                } else {
+                    iface = b.implements_[0].text
+                }
+                report(
+                    mut diags,
+                    u.src,
+                    b.start,
+                    "builtin-line",
+                    "only `std` writes the line of a built-in type, and `${text}` is one: what it implements is the language's, listed in `std/builtin.kova`",
+                    "remove the line; to give a `${text}` an interface of yours, hold it in a struct that implements it, as in `struct Held implements ${iface} { value: ${text} }`",
+                )
+                continue
+            }
+            let file = u32(k)
+            let param: ?checked::Type
+            let of: checked::Type
+            if text[0] == '?' {
+                let name = ast::Name.span(b.name.start + 1, b.name.start + u32(text.len()))
+                let scope: List<Scoped> = try declared.checked_params(
+                    units,
+                    file,
+                    [ast::TypeParam{ name: name, .. }],
+                    [],
+                    mut types,
+                    mut diags,
+                )
+                param = scope[0].type
+                of = scope[0].type.optional()
+            } else {
+                let t: ?checked::Type = builtin_line_type(text)
+                if t == null {
+                    report(
+                        mut diags,
+                        u.src,
+                        b.name.start,
+                        "builtin-line",
+                        "`${text}` is no built-in type a line is written for: `String`, a number type, `bool` or `?T`",
+                        "write one of those, or remove the line",
+                    )
+                    continue
+                }
+                param = null
+                of = t
+            }
+            var twice = false
+            for l in lines {
+                if (l.param != null) == (param != null) && (param != null || l.of == of) {
+                    let source: u32
+                    match l.src {
+                        SourceRef.File => source = l.src.index
+                        _ => return RowError.Malformed
+                    }
+                    let prev: diag::Source = units[usize(source)].src
+                    report(
+                        mut diags,
+                        u.src,
+                        b.start,
+                        "builtin-line",
+                        "`${text}` has a line already, at ${prev.name}:${prev.line_col(l.at).line}: a type's interfaces are on one line",
+                        "join the two lines into one",
+                    )
+                    twice = true
+                    break
+                }
+            }
+            if twice {
+                continue
+            }
+            var row = TypeRow{ name: text.clone(), src: SourceRef.File{ index: file }, .. }
+            let gap: ?CheckGap = try check_implements(
+                units,
+                true,
+                file,
+                b.implements_,
+                mut declared,
+                mut types,
+                mut row,
+                mut diags,
+                mut inventory,
+            )
+            if gap != null {
+                return gap
+            }
+            if param != null {
+                row.generic = param.named_index()
+                row.args->push(param)
+            }
+            let read: LineConditions = try conditions_of_line(
+                units,
+                file,
+                row,
+                b.implements_,
+                b.conditions,
+                mut declared,
+                mut types,
+                mut diags,
+            )
+            if read.gap != null {
+                return read.gap
+            }
+            lines->push(
+                EngineBuiltinLine{
+                    of: of,
+                    param: param,
+                    src: row.src,
+                    at: b.start,
+                    name: own row.name,
+                    implemented: own row.implemented,
+                    implements_at: own row.implements_at,
+                    std_ifaces: row.std_ifaces,
+                    std_at: row.std_at,
+                    conditions: own read.conditions,
+                },
+            )
+        }
+    }
+    if first != 0 {
+        return null
+    }
+    types.source_indexes.lines = own lines
+    for u in units {
+        if !u.src.in_std || u.src.name != "std/builtin.kova" {
+            continue
+        }
+        var required = List<checked::Type>.from([checked::STRING, checked::BOOL])
+        for t in checked::INTEGERS {
+            required->push(t)
+        }
+        for t in checked::FLOATS {
+            required->push(t)
+        }
+        required->push(checked::ERR)
+        for t in required {
+            var has = false
+            for l in types.source_indexes.lines {
+                if (t == checked::ERR && l.param != null) || (l.param == null && l.of == t) {
+                    has = true
+                    break
+                }
+            }
+            if has {
+                continue
+            }
+            let name: String
+            if t == checked::ERR {
+                name = "?T"
+            } else {
+                name = SPELLINGS[usize(t.word())]
+            }
+            report(
+                mut diags,
+                u.src,
+                0,
+                "builtin-line",
+                "`${name}` has no line: every built-in type's line is in `std/builtin.kova`, and a type without one implements nothing, its functions of `std::serde` included",
+                "write `pub builtin ${name} implements …`, naming what it implements",
+            )
+        }
+        break
+    }
+    return null
+}
+
+// zig: interfaces.zig:containsTarget
+fn contains_target(list: []Target, t: Target) bool {
+    for x in list {
+        if x == t {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: interfaces.zig:builtinConformance
+fn (c: mut Engine)->builtin_conformance(
+    units: []Unit,
+    interfaces: mut CheckedInterfaces,
+) !BodyError {
+    let lines: List<EngineBuiltinLine> = c.input.types.source_indexes.lines.clone()
+    for line in lines {
+        let file: u32
+        match line.src {
+            SourceRef.File => file = line.src.index
+            _ => panic("builtin outside source")
+        }
+        let src: diag::Source = units[usize(file)].src
+        for n, ii in line.implemented {
+            let at: u32 = line.implements_at[n].start
+            let iface: TypeRow = (try c->engine_stored_type_at(ii)).clone()
+            let iface_name: String = iface.spelled_in(src, units)
+            let members: ?List<InterfaceMember> = interfaces.members.get(ii)
+            if members == null {
+                panic("missing interface")
+            }
+            for value in [true, false] {
+                for x in members {
+                    if x.sig.on_value != value {
+                        continue
+                    }
+                    var want: PublishedSignature = x.sig.clone()
+                    var found: ?u32 = null
+                    for k in c.input.types.source_indexes.builtins {
+                        let g: SignatureRow = c.input.sigs[usize(k)]
+                        if g.callee.short != want.short {
+                            continue
+                        }
+                        let o: ?checked::Type = g.builtin()
+                        if o == null {
+                            panic("not a builtin")
+                        }
+                        if line.param != null {
+                            if !o.is_optional() || g.owner_type_params != 1 {
+                                continue
+                            }
+                        } else if o != line.of {
+                            continue
+                        }
+                        found = k
+                        break
+                    }
+                    let origin: diag::Source = units[usize(x.unit)].src
+                    if found == null {
+                        let header: String = ast::FnHeader.of(x.decl, origin).render(origin)
+                        report(
+                            mut c.diags,
+                            src,
+                            at,
+                            "missing-function",
+                            "`${line.name}`'s line names `${iface_name}`, which has a function `${want.short}`, and `std` attaches none to `${line.name}`",
+                            "declare `${want.short}` beside the line, as `${header}`, or remove `${iface_name}` from it",
+                        )
+                        continue
+                    }
+                    c.input.sigs[usize(found)].fixed_by = iface_name.clone()
+                    interfaces.fixed_by->put(found, iface_name.clone())
+                    let g: SignatureRow = c.input.sigs[usize(found)].clone()
+                    let place: u8
+                    match g.callee.place {
+                        checked::ResultPlace.None => place = 0
+                        checked::ResultPlace.Whole => place = 1
+                        checked::ResultPlace.Maybe => place = 2
+                    }
+                    let got = PublishedSignature{
+                        name: g.name.clone(),
+                        short: g.callee.short.clone(),
+                        on_value: g.callee.on_value,
+                        params: g.callee.types.params.clone(),
+                        ret: g.callee.types.ret,
+                        view: g.callee.view,
+                        iterator_: g.callee.iterator_,
+                        place: place,
+                        misdeclared: g.misdeclared,
+                        ..
+                    }
+                    if !want.on_value {
+                        want.ret = c.input.types->bind_self(want.ret, g.owner_type ?? checked::ERR)
+                    }
+                    if (
+                        !got.erred()
+                        && !want.erred()
+                        && !(
+                            got.same_shape(want, want.ret)
+                            && g.callee.type_params.len() == g.owner_type_params
+                        )
+                    ) {
+                        let header: String = ast::FnHeader.of(x.decl, origin).render(origin)
+                        let home: u32
+                        match g.callee.access.src {
+                            SourceRef.File => home = g.callee.access.src.index
+                            _ => panic("builtin outside source")
+                        }
+                        report(
+                            mut c.diags,
+                            units[usize(home)].src,
+                            g.name_start,
+                            "mismatched-function",
+                            "`${line.name}.${got.short}` gives `${line.name}` the function of `${iface_name}`, its line says, and isn't declared `${header}`",
+                            "declare it as the interface does",
+                        )
+                        continue
+                    }
+                    let p: ?checked::Type = line.param
+                    if p == null {
+                        continue
+                    }
+                    let id: ?u32 = g.callee.type_params[0].named_index()
+                    if id == null {
+                        panic("unnamed parameter")
+                    }
+                    let mine: TypeRow = (try c->engine_stored_type_at(id)).clone()
+                    var said = List<Target>.new()
+                    for condition in line.conditions {
+                        if condition.on == Target.Iface{ index: ii } {
+                            said->push(condition.bound)
+                        }
+                    }
+                    var wrote = List<Target>.new()
+                    for k in mine.constraints {
+                        wrote->push(Target.Iface{ index: k })
+                    }
+                    for tag in [EQ_TAG, ORD_TAG, HASH_TAG, CLONE_TAG] {
+                        if (mine.std_ifaces & (u8(1) << tag)) != 0 {
+                            wrote->push(Target.Std{ tag: tag })
+                        }
+                    }
+                    let param_id: ?u32 = p.named_index()
+                    if param_id == null {
+                        panic("unnamed parameter")
+                    }
+                    let param: TypeRow = (try c->engine_stored_type_at(param_id)).clone()
+                    let t_name: String = param.name
+                    let reader = TypeRow{ name: line.name.clone(), src: line.src, .. }
+                    for w in wrote {
+                        if !contains_target(said, w) {
+                            let bound: String = c.input.types.line_name(w, reader)
+                            report(
+                                mut c.diags,
+                                src,
+                                at,
+                                "unstated-condition",
+                                "`${line.name}.${got.short}` needs `${t_name}: ${bound}`, which `${line.name}`'s line doesn't say of `${iface_name}`: a reader of the line sees every instance implement it",
+                                "write `${iface_name} if ${t_name}: ${bound}` on the line",
+                            )
+                        }
+                    }
+                    for w in said {
+                        if !contains_target(wrote, w) {
+                            let bound: String = c.input.types.line_name(w, reader)
+                            report(
+                                mut c.diags,
+                                src,
+                                at,
+                                "unneeded-condition",
+                                "`${line.name}`'s line says `${iface_name}` needs `${t_name}: ${bound}`, and `${line.name}.${got.short}` doesn't constrain `${t_name}` by it: the line says what the header needs",
+                                "constrain it on the header, `?(${t_name}: ${bound})`, or remove it from the line",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        for tag in [EQ_TAG, ORD_TAG, HASH_TAG] {
+            let named: bool = (line.std_ifaces & (u8(1) << tag)) != 0
+            let gives: bool
+            if line.param != null {
+                gives = tag == EQ_TAG
+            } else if tag == EQ_TAG {
+                gives = try c->engine_unequal(line.of) == null
+            } else if tag == ORD_TAG {
+                gives = try c->engine_ordered(line.of)
+            } else {
+                gives = try c->engine_unhashed(line.of) == null
+            }
+            let at: u32
+            if named {
+                at = line.std_at[usize(tag)]
+            } else {
+                at = line.at
+            }
+            let si: String = STD_TAG_NAMES[usize(tag)]
+            if gives && !named {
+                report(
+                    mut c.diags,
+                    src,
+                    at,
+                    "builtin-line",
+                    "the compiler gives `${line.name}` `${si}`, and its line doesn't name it: the line states every interface the type has",
+                    "add `${si}` to the line",
+                )
+            } else if !gives && named {
+                report(
+                    mut c.diags,
+                    src,
+                    at,
+                    "builtin-line",
+                    "`${line.name}`'s line names `${si}`, and the compiler gives `${line.name}` none: the line states what the compiler gives, it doesn't decide it",
+                    "remove `${si}` from the line",
+                )
+            } else if named && line.param != null {
+                var exact = false
+                var others = false
+                let goal = Target.Std{ tag: tag }
+                for condition in line.conditions {
+                    if condition.on == goal {
+                        if condition.bound == goal {
+                            exact = true
+                        } else {
+                            others = true
+                        }
+                    }
+                }
+                if !exact || others {
+                    let id: ?u32 = line.param.named_index()
+                    if id == null {
+                        panic("unnamed parameter")
+                    }
+                    let param: TypeRow = (try c->engine_stored_type_at(id)).clone()
+                    let name: String = param.name
+                    report(
+                        mut c.diags,
+                        src,
+                        at,
+                        "builtin-line",
+                        "the compiler gives `${line.name}` `${si}` when its item has it, and its line says otherwise",
+                        "write `${si} if ${name}: ${si}`",
+                    )
+                }
+            }
+        }
+    }
+}

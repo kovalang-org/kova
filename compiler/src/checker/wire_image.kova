@@ -7,10 +7,98 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
 
+// A local declaration, or a compiler-written method in the type's file
+// scope. The caller publishes the function only after checking the body.
+struct Unchecked {
+    outcome: BodyOutcome = BodyOutcome.Unparsed,
+    erred: bool = false,
+    skipped: bool = false,
+}
+
+// zig: checker.zig:Unchecked.pending
+fn (later: Unchecked).pending(slot: u32, input: BodyInput, prefix: ?LivePrefix) bool {
+    if slot < input.written.start || slot - input.written.start >= u32(input.sigs.len()) {
+        return false
+    }
+    match later.outcome {
+        BodyOutcome.Published => return false
+        BodyOutcome.Unparsed => {
+            return !later.erred && (prefix == null || !prefix.templates.contains(slot))
+        }
+    }
+}
+
+// zig: checker.zig:Unchecked.check
+fn (later: mut Unchecked)->check(
+    c: mut Engine,
+    w: mut BodyWorkspace,
+    out: mut checked::Bodies,
+    prefix: ?LivePrefix,
+    wires: ?[]Wire,
+    io: std::Io,
+) !BodyError {
+    let slot: u32 = c.input.fact_key.ordinal
+    if !later.pending(slot, c.input, prefix) {
+        return
+    }
+    let first: usize = c.diags.items.len()
+    later.erred = true
+    let sig: SignatureRow = try c->engine_signature_row(EngineSignature.Current)
+    if wires != null {
+        if !try c->engine_wire_file(wires) {
+            later.skipped = true
+            return
+        }
+        let parsed: ast::File!parser::Error = parser::parse(mut c.src, mut c.diags, io)
+        if parsed.error != null || c.diags.items.len() != first {
+            return
+        }
+        if parsed.decls.len() != 1 {
+            return BodyError.WrongDeclaration
+        }
+        c.file = own parsed
+        c.decl = 0
+    }
+    let decl: ast::Decl = c.file.decls[c.decl]
+    match decl {
+        ast::Decl.Func => {
+            if decl.value.body_incomplete {
+                return
+            }
+            c.input.span = checked::Span{ start: decl.value.start, end: decl.value.end + 1 }
+            c.input.deferred_header = engine_header_of_fn(c.src, c.file.arena, decl.value)
+        }
+        _ => return BodyError.WrongDeclaration
+    }
+    c.input.twin = sig.callee.twin
+    let result: BodyOutcome!BodyError = w->check_deferred(
+        mut out,
+        mut c.src,
+        mut c.file,
+        c.decl,
+        mut c.input,
+        mut c.diags,
+        io,
+    )
+    c.input.deferred_header = null
+    if result.error != null {
+        return result.error
+    }
+    match result {
+        BodyOutcome.Unparsed => return
+        BodyOutcome.Published => {
+            later.erred = out.body(result.body).erred || has_check_error(c.diags.items[first..])
+        }
+    }
+    later.outcome = result
+}
+
 fn (image: mut PackageImage)->publish_wire(
     input: mut BodyInput,
     src: diag::Source,
     wires: []Wire,
+    mono: mut CheckMono,
+    emit: bool,
     slot: InterfaceSlot,
     diags: mut diag::DiagnosticList,
     io: std::Io,
@@ -40,58 +128,32 @@ fn (image: mut PackageImage)->publish_wire(
         seal: SealWork.new(),
         ..
     }
-    let generated: bool!BodyError = c->engine_wire_file(wires)
-    input.* = own c.input
-    if generated.error != null {
-        match generated.error {
-            BodyError.PrefixDamage => return RowError.Malformed
-            BodyError.WrongDeclaration => {
-                return unported("zig:wire.zig:provenance", src, slot.name_start)
-            }
-            BodyError.OutsideSlice => {}
-        }
-        return CheckGap.of(src, slot.name_start, c.refused.clone())
-    }
-    if !generated {
-        // A mark error leaves no body. Discard the image rather than shifting
-        // later slots down or masking the diagnostic with a missing slot.
-        image.keep = false
-        return null
-    }
     let before: usize = diags.items.len()
-    let parsed: ast::File!parser::Error = parser::parse(mut c.src, mut diags, io)
-    if parsed.error != null || diags.items.len() != before || parsed.decls.len() != 1 {
-        return unported("zig:wire.zig:provenance", src, slot.name_start)
-    }
-    var file: ast::File = own parsed
-    let decl: ast::Decl = file.decls[0]
-    match decl {
-        ast::Decl.Func => {
-            input.span = checked::Span{ start: decl.value.start, end: decl.value.end + 1 }
-        }
-        _ => return unported("zig:wire.zig:provenance", src, slot.name_start)
-    }
+    mem::swap(mut c.diags, mut diags)
     var w = BodyWorkspace.new()
     w.recursive = true
-    let result: BodyOutcome!BodyError = w->check_deferred(
-        mut image.module.bodies,
-        mut c.src,
-        mut file,
-        0,
-        mut input,
-        mut diags,
-        io,
-    )
-    if result.error != null {
-        match result.error {
+    var later = Unchecked{ .. }
+    let status: !BodyError = later->check(mut c, mut w, mut image.module.bodies, null, wires, io)
+    input.* = own c.input
+    diags.* = own c.diags
+    if status.error != null {
+        match status.error {
             BodyError.PrefixDamage => return RowError.Malformed
             BodyError.WrongDeclaration => {
                 return unported("zig:wire.zig:provenance", src, slot.name_start)
             }
             BodyError.OutsideSlice => {}
+        }
+        if c.refused != "" {
+            return CheckGap.of(src, slot.name_start, c.refused.clone())
         }
         return CheckGap.of(src, slot.name_start, w.refused.clone())
     }
+    if later.skipped {
+        image.keep = false
+        return null
+    }
+    let result: BodyOutcome = later.outcome
     if diags.items.len() != before || w.warnings.items.len() != 0 {
         return unported("zig:wire.zig:provenance", src, slot.name_start)
     }
@@ -100,7 +162,19 @@ fn (image: mut PackageImage)->publish_wire(
     }
     match result {
         BodyOutcome.Unparsed => return unported("zig:wire.zig:provenance", src, slot.name_start)
-        BodyOutcome.Published => image->wire_function(input, src, sig, result.body)
+        BodyOutcome.Published => {
+            mono.walk.source_unit = usize(slot.unit ?? 0)
+            mono.generated->add(callee.slot)
+            mono.walk->add_body(
+                usize(callee.slot - mono.walk.prefix),
+                image.module.bodies,
+                result.body,
+                false,
+            )
+            if emit {
+                image->wire_function(input, src, sig, result.body)
+            }
+        }
     }
     return null
 }
@@ -144,6 +218,7 @@ fn (image: mut PackageImage)->wire_function(
     published.name_start = sig.name_start
     published.type_params = callee.type_params.clone()
     published.owner_type_params = u64(sig.owner_type_params)
+    published.template_owner = sig.owner_type
     image.sigs->push(own published)
     image.functions->push(row)
 }

@@ -9,9 +9,25 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from compare import Report, Skip, archive_bytes, asan_report, difference, fragments
+from compare import Report, Skip, archive_bytes, asan_report, difference, first_difference, fragments
 from frontend import COMPANION_REFUSAL, diagnostics, untidy
 from oracle import against_main, pairs, placement_rows, read_trace, require_local_links
+
+
+class ResultDump(unittest.TestCase):
+    def test_only_workspace_cpu_nanoseconds_vary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / 'left', Path(tmp) / 'right'
+            key = 'workspace/.result-hashes'
+            a.write_bytes(b'check\tx\ncpu\t52551\t1\ncpu\t64600\t1\n')
+            b.write_bytes(b'check\tx\ncpu\t8\t1\ncpu\t73541\t1\n')
+            self.assertEqual(first_difference({key: a}, {key: b}), ('', ''))
+            self.assertTrue(difference(a, b, key='scratch/.result-hashes'))
+            for data in (b'check\ty\ncpu\t8\t1\ncpu\t9\t1\n', b'check\tx\ncpu\t8\t1\n',
+                         b'check\tx\ncpu\t8\t2\ncpu\t9\t1\n', b'check\tx\ncpu\tNS\t1\ncpu\t9\t1\n',
+                         b'check\tx\ncpu\t8\t1\ncpu\t9\t1\r\n', b'check\tx\ncpu\t08\t1\ncpu\t9\t1\n'):
+                b.write_bytes(data)
+                self.assertTrue(difference(a, b, key=key), data)
 
 
 class MainTiming(unittest.TestCase):

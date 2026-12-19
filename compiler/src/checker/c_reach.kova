@@ -24,6 +24,7 @@ struct ForeignEdges {
     held: Set<u64> = Set<u64>.new(),
     formatted: List<checked::Type> = List<checked::Type>.new(),
     unknown: bool = false,
+    template: bool = false,
     specialize: bool = false,
     witness: bool = false,
 }
@@ -46,11 +47,15 @@ fn add_c_reach_type(t: checked::Type, pending: mut List<ForeignNode>, formatted:
     }
 }
 
+// zig: c_reach.zig:Template.assignmentTarget
 fn (e: mut ForeignEdges)->call(call: checked::Call) {
     if call.through != null {
         e.unknown = true
     } else {
-        e->target(call.func, call.type_args.count)
+        e.calls->add(call.func)
+        if !e.template && call.type_args.count != 0 {
+            e.specialize = true
+        }
     }
 }
 
@@ -68,7 +73,6 @@ pub struct ForeignReachBody {
     body: ?checked::BodyId,
     direct: bool,
     erred: bool,
-    generic: bool,
 }
 
 struct ForeignReachRoot {
@@ -135,6 +139,7 @@ fn declaration_c_mark(decl: ast::Decl, src: diag::Source) ?ast::CcallMark {
 // body to the observer. Its edge summary is independent of that body's store.
 pub interface MarkVisitor {
     fn (v: mut Self)->visit_mark_body(
+        bodies: checked::Bodies,
         templates: mut StdTemplates,
         types: mut TypeStore,
         slot: u32,
@@ -213,30 +218,45 @@ enum ForeignMarkReach {
     },
 }
 
+// Walk before a check-only job reuses the store. Open declarations need
+// their checked tree, not the facts of an arbitrary concrete instance.
+fn mark_edges(
+    bodies: checked::Bodies,
+    id: checked::BodyId,
+    generic: bool,
+    on_value: bool,
+) ForeignEdges {
+    var walk = WitnessReplay.new(0, 1)
+    walk.c_edges = ForeignEdges{ template: generic, .. }
+    walk->add_body(0, bodies, id, false)
+    if walk.c_edges == null {
+        panic("a mark walk lost its edges")
+    }
+    // zig: c_reach.zig:Template.ty
+    // The held instance already accounts for the template's receiver.
+    if generic && on_value {
+        let receiver: checked::Type = bodies.local_run(bodies.body(id).locals)[0].type
+        walk.c_edges.held->remove(receiver.word())
+    }
+    return walk.c_edges
+}
+
 // Standalone, non-emitting visit: retain only edges, never temporary row IDs.
 pub fn mark_body_edges(bodies: checked::Bodies, f: checked::Function) ForeignReachBody {
     let b: checked::Body = bodies.body(f.body)
-    var walk = WitnessReplay.new(0, 1)
-    walk.c_edges = ForeignEdges{ .. }
-    if !f.generic && f.pack_flags == null {
-        walk->add_body(0, bodies, f.body, false)
-        if walk.c_edges == null {
-            panic("a mark walk lost its edges")
-        }
+    var edges = ForeignEdges{ .. }
+    if f.pack_flags == null && !b.erred && !f.dispatch {
+        edges = mark_edges(bodies, f.body, f.generic, f.on_value)
         let result: ?checked::Type = f.ret
-        if !f.dispatch && result != null {
-            walk.c_edges.held->add(result.word())
-        }
-        for t in bodies.type_run(b.formats) {
-            walk.c_edges.formatted->push(t)
+        if !f.generic && result != null {
+            edges.held->add(result.word())
         }
     }
     return ForeignReachBody{
-        edges: own walk.c_edges,
+        edges: own edges,
         body: null,
         direct: has_c_call(bodies, f.body) || f.dispatch,
         erred: b.erred,
-        generic: f.generic,
     }
 }
 
@@ -264,15 +284,13 @@ fn (g: ForeignReachGraph).reaches_c(
                 return ForeignMarkReach.Reaches
             }
             let edges: ?ForeignEdges = body.edges
-            if body.generic {
-                gap = unported("zig:checked.zig:walk.Walk", src, start)
-            } else if edges == null {
+            if edges == null {
                 gap = unported("zig:generics.zig:declaredBody", src, start)
             } else {
                 if edges.unknown {
                     return ForeignMarkReach.Reaches
                 }
-                if edges.specialize || edges.witness {
+                if !edges.template && (edges.specialize || edges.witness) {
                     gap = unported("zig:generics.zig:declaredBody", src, start)
                 }
                 for slot in edges.calls.items() {
@@ -303,6 +321,7 @@ fn (g: ForeignReachGraph).reaches_c(
                 if node.slot < input.written.start {
                     if !installed.contains(node.slot) {
                         let visited: ?ForeignReachBody = visitor->visit_mark_body(
+                            bodies,
                             mut templates,
                             mut input.types,
                             node.slot,

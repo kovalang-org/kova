@@ -242,3 +242,128 @@ test "interface erasure exposes the stored optional, not its nullable payload" {
     testing::expect(!w.graph.slot_rows()[0].exposed)
     testing::expect(w.graph.slot_rows()[1].exposed)
 }
+
+test "a function value adapts an outer optional tag around a nullable array view" {
+    var m: checked::Module = callable_image()
+    let item: checked::Type = add_callable_array(mut m, checked::TYPE_U8)
+    let source: checked::Type = item.optional().optional()
+    let formal = checked::ValueType{ source: source, mode: checked::Mode.ReadView }
+    let offered = checked::ValueType{ source: source, mode: checked::Mode.Copy }
+    var w = BodyLowering.new()
+    w.graph->start([])
+    let input: ValueId = w.graph->storage(4, 1)
+    let address: ValueId = try w->read_offered_home(m, recipe_plan(), formal, offered, input)
+    testing::expect(address != input)
+}
+
+test "a copied optional place preserves the stored presence bit" {
+    var w = BodyLowering.new()
+    let m = checked::Module.new()
+    let plan: BodyPlan = recipe_plan()
+    let place = checked::ValueType{
+        source: checked::USIZE.optional(),
+        mode: checked::Mode.WritePlace,
+    }
+    let stored: checked::ValueType = value_mode(place)
+    let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+    if layout == null {
+        panic("missing optional layout")
+    }
+    w.graph->start([])
+    let slot: ValueId = w->reserve(stored, layout)
+    let copy: ValueId = try w->transfer(m, plan, stored, place, layout, Repr.Place{ address: slot })
+    testing::expect(copy != slot)
+    // The address is non-null even when the optional is absent.
+    testing::expect(w.graph.block_rows().len() == 1)
+}
+
+test "a borrowed injection requests its payload from the original optional" {
+    var w = BodyLowering.new()
+    var m: checked::Module = callable_image()
+    let array: checked::Type = add_callable_array(mut m, checked::STRING)
+    let inner: checked::Type = array.optional()
+    let outer: checked::Type = inner.optional()
+    let body: Lowered = try projected_wrapper(
+        mut m,
+        outer,
+        inner,
+        checked::Mode.Value,
+        checked::Mode.Value,
+    )
+    let view = checked::ValueType{ source: outer, mode: checked::Mode.ReadPlaceLeaf }
+    w.frames->push(
+        LowerFrame.OptionalSome{
+            occurrence: checked::OccId{ index: 1 },
+            ty: view,
+            requested: true,
+            home: null,
+        },
+    )
+    let read: checked::ValueType = try w->borrowed_argument_type(
+        m,
+        body,
+        recipe_plan(),
+        checked::ValueType{ source: inner, .. },
+    )
+    testing::expect(read.source == inner && read.mode == view.mode)
+}
+
+test "a wide tagged call result can become the binding instead of an expression temporary" {
+    var m: checked::Module = callable_image()
+    let pair: checked::Type = add_callable_array(mut m, checked::STRING)
+    let wide: checked::Type = add_callable_array(mut m, pair)
+    let ty = checked::ValueType{ source: wide.error_union(pair), .. }
+    var plan: BodyPlan = recipe_plan()
+    var w = BodyLowering.new()
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        panic("missing result layout")
+    }
+    plan.narrow_result_place = false
+    testing::expect(!try w.can_adopt_call_result(m, plan, ty, layout))
+    plan.narrow_result_place = true
+    testing::expect(try w.can_adopt_call_result(m, plan, ty, layout))
+    w.graph->start([])
+    w->call_home(ty, layout.extent(), checked::OccId{ index: 1 }, true)
+    let slot = SlotId{ index: 0 }
+    testing::expect(w.graph.slot_rows()[0].bounded && w.call_homes.len() == 1)
+    w->adopt_call_slot(slot)
+    testing::expect(!w.graph.slot_rows()[0].bounded && w.call_homes.len() == 0)
+}
+
+test "borrowing a narrowed optional field keeps its narrowed record in place" {
+    var m: checked::Module = callable_image()
+    let leaf: checked::Type = add_callable_array(mut m, checked::STRING)
+    let field: checked::Type = leaf.optional()
+    let record: checked::Type = checked::Type.of_named(u32(m.type_rows().len()))
+    let fields: checked::Run<checked::Field> = m->add_fields([
+        checked::Field{ name: checked::EMPTY_TEXT, type: field, .. },
+    ])
+    m->add_type(checked::TypeDecl{ name: checked::EMPTY_TEXT, fields: fields, variants: null, .. })
+    let body: Lowered = try projected_wrapper(
+        mut m,
+        record.optional(),
+        record,
+        checked::Mode.Value,
+        checked::Mode.Value,
+    )
+    var w = BodyLowering.new()
+    let plan: BodyPlan = recipe_plan()
+    let layout: ?Layout = w->value_layout(m, plan, field, checked::Mode.Value)
+    if layout == null {
+        panic("missing optional field layout")
+    }
+    let fact = checked::ValueRow{ source: field, backing: checked::Backing.Place, .. }
+    testing::expect(!try w->projection_base(m, body, plan, fact, 1, layout, false, null))
+    // The payload asks for a nullable view, not the address of the field's tag.
+    w.frames->push(
+        LowerFrame.Payload{
+            occurrence: checked::OccId{ index: 0 },
+            ty: checked::ValueType{ source: leaf, mode: checked::Mode.ReadPlaceLeaf },
+            wrapper: checked::ValueType{ source: field, mode: checked::Mode.ReadPlaceLeaf },
+            origin: true,
+            place: true,
+        },
+    )
+    testing::expect(try w->projection_base(m, body, plan, fact, 1, layout, false, null))
+}

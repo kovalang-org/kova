@@ -2143,6 +2143,28 @@ class IntegratedRun(unittest.TestCase):
             self.assertEqual(len({call.args[0] for call in engine.call_args_list}), 3)
             self.git.assert_not_called()
 
+    def test_single_candidate_lane_can_check_a_topic_commit_under_the_shared_lock(self):
+        self.main_checkout.return_value = False
+        self.ancestor.return_value = False
+        self.outcomes = ['FAIL']
+        args = ['main', '--at', 'feature', '--candidate', sys.executable, '--only', 'cases']
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main([*args, '--reference-prefix', str(self.root)]), 1)
+            directory, cfg, _, sha, _ = engine.call_args.args
+            self.assertEqual(sha, 'sha')
+            self.assertEqual(cfg['reference_prefix'], str(self.root.resolve()))
+            self.assertEqual({lane for lane, (run, _) in plan(cfg, Support(True, True)).items() if run},
+                             {'cases', 'case-containment', 'case-classes'})
+            self.assertIn('release-build', {lane for lane, (run, _) in plan(
+                {k: v for k, v in cfg.items() if k != 'reference_prefix'}, Support(True, True)).items() if run})
+            self.assertIn('-cases-candidate-', directory.name)
+        self.git.assert_not_called()
+
+    def test_reference_install_is_not_a_tier_or_a_reference_lane_pass(self):
+        for args in (['main'], ['main', '--only', 'debug-units'], ['full', '--only', 'cases']):
+            with self.assertRaisesRegex(ValueError, '--reference-prefix needs'):
+                t.main([*args, '--candidate', sys.executable, '--reference-prefix', '.'])
+
     def test_resumes_the_same_commit_and_saves_a_verdict(self):
         self.outcomes = ['incomplete', 'pass']
         args = ['main', '--at', 'old', '--only', 'check-docs']
@@ -2253,7 +2275,9 @@ class IntegratedRun(unittest.TestCase):
         self.main_checkout.return_value = False
         with patch.object(t.batch, 'execute') as engine:
             for argv in (['main'], ['full'], ['main', '--only', 'core'], ['main', '--at', 'old'],
-                         ['full', '--branch', 'feature'], ['full', '--no-wait']):
+                         ['full', '--branch', 'feature'], ['full', '--no-wait'], ['main', '--candidate', sys.executable],
+                         ['main', '--candidate', sys.executable, '--only', 'debug-units'],
+                         ['full', '--candidate', sys.executable, '--only', 'cases']):
                 with self.subTest(argv=argv), self.assertRaises(ValueError) as refused:
                     t.main(argv)
                 self.assertIn('only from the main checkout', str(refused.exception))

@@ -283,6 +283,23 @@ test "an indirect prototype reads its parameter spans without a named function" 
     }
 }
 
+test "a declaration and a body share the callback with a pointer parameter" {
+    var c: Engine = try counted_callback(false, 4)
+    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let src = SourceRef.File{ index: 3 }
+    var types = TypeStore.new(null)
+    let ft: EngineHeaderFnType = EngineHeaderFnType.of(h, 0)
+    let t: checked::Type = try types->c_function_pointer(h, src, false, 0)
+    let to: ?checked::Type = types.pointee(t.base())
+    if to == null {
+        panic("missing callback pointee")
+    }
+    testing::expect(t.is_optional())
+    testing::expect(types.c_parameter_row(h.callback_slot(0)) == to.named_index())
+    c.input.types = own types
+    testing::expect(try c->engine_fn_type(ft, src) == to)
+}
+
 test "a named callback shares its C entry across nullable uses and rolls back with the trial" (
     io: std::Io,
 ) {
@@ -339,4 +356,31 @@ test "a named callback shares its C entry across nullable uses and rolls back wi
     )
     try c->rollback(before)
     testing::expect(c.rows.calls.len() == 0 && c.input.types.c_count(0, HeaderList.Callbacks) == 0)
+}
+
+test "nested C callback parameters keep each nullable function boundary" {
+    // KCR1: a pointer typedef with 140 nested callback signatures, near
+    // the C table depth limit. The innermost takes a bool; all return void.
+    var wire = List<u8>.from(['K', 'C', 'R', 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 'f'])
+    var expected = ""
+    for _ in 0..<140 {
+        wire->append([4, 6, 1, 0, 0, 0])
+        expected->append("?export fn(")
+    }
+    wire->push(1)
+    expected->append("bool")
+    for _ in 0..<140 {
+        wire->append([0, 1, 0, 0, 0])
+        wire->append([8]u8.filled(0))
+        wire->append([1, 0, 0, 0])
+        wire->append([20]u8.filled(0))
+        expected->append(")")
+    }
+    wire->append([53]u8.filled(0))
+    let size: usize = wire.len()
+    let target = c_table::Target{ arch: c_table::Arch.X8664, os: c_table::Os.Linux }
+    let table: c_table::Table = try c_table::decode(".", target, own wire, size)
+    let h: ForeignHeader = ForeignHeader.of(0, "pkg", "c.h", "c.h", null, own table)
+    let c: Engine = trial_engine()
+    testing::expect(h.engine_written_for(139, c.engine_model()) == expected)
 }

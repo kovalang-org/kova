@@ -14,7 +14,7 @@ import batch
 
 
 CANDIDATE = batch.CANDIDATE_LANES
-REFERENCE = {'core', 'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value'}
+REFERENCE = {'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value'}
 
 
 def executable(path, name, rc):
@@ -66,13 +66,19 @@ class Candidate(unittest.TestCase):
         def capture(lane, label, argv, **kwargs):
             binaries = [arg for arg in argv if isinstance(arg, Path) and arg.name == 'kova']
             if binaries:
+                if lane == 'core' and g.config.get('compiler'):
+                    self.assertEqual(binaries, [batch.compiler(g, g.prefix), g.prefix / 'bin/kova'])
+                    self.assertEqual(argv[argv.index('--llvm-oracle') + 1], binaries.pop())
                 binary, = binaries
                 self.assertEqual(commands.setdefault(lane, binary), binary)
                 if lane == 'native-probes':
                     self.assertEqual(kwargs['env']['KOVA_PROBE_RELEASE'], str(binary))
                 if g.config.get('compiler') and batch.group(lane) in CANDIDATE:
                     # Feed the real refusal back through each suite's own verdict logic.
-                    step = run(lane, label, [binary, 'check'])
+                    probe = [binary, 'check']
+                    if lane == 'core':
+                        probe.extend(['--llvm-oracle', g.prefix / 'bin/kova'])
+                    step = run(lane, label, probe)
                     self.assertEqual(step.rc, 1, lane)
                     return step
             return batch.Step(lane, label, 1 if binaries else 0, 1, 1, ['cases: cgroup v2 containment ready'])
@@ -139,4 +145,6 @@ class Candidate(unittest.TestCase):
                         self.assertTrue(line.startswith(f'compiler: candidate kova sha256={digest} version='), line)
                     else:
                         self.assertIn('compiler: zig-', line)
+                if external:
+                    self.assertIn('zig-release kova ', saved['compilers']['core'][1])
                 self.assertIn('zig-release kova-threads', saved['compilers']['native-probes'][1])

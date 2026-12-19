@@ -1,0 +1,156 @@
+//! Reconstruct the checked C record from its header and resolved field run.
+//! Members that can't be read as Kova fields still participate in the ABI.
+
+import kova_selfhost::c_table
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->walk_place(place: EngineCfieldKey) {
+    w->integer(u64(place.place.len()), 0)
+    for step in place.place {
+        w->text(step)
+    }
+    w->number(place.offset)
+    w->number(place.size)
+    w->number(place.alignment)
+    w.h->update([fp_bit(place.anonymous)])
+    w->optional_text(place.macro)
+}
+
+// zig: checker/fingerprints.zig:Walker.walk
+fn (w: mut FingerprintWriter)->walk_foreign(
+    layout: ForeignLayout,
+    header: ForeignHeader,
+    fields: []Field,
+) bool {
+    w->text(layout.spelling)
+    w->text(header.path)
+    let t: c_table::Table = header.table
+    let list: []c_table::Field
+    let size: u64
+    let alignment: u64
+    let natural: u64
+    if layout.layout != null && layout.record != null {
+        let r: c_table::Record = t.records()[usize(layout.record)].value
+        size = r.size
+        alignment = r.alignment
+        natural = r.natural_alignment
+        list = r.fields
+    } else {
+        size = 0
+        alignment = 0
+        natural = 0
+        list = []
+    }
+    w->number(size)
+    w->number(alignment)
+    w->number(natural)
+    var count: usize = list.len()
+    if count != 0 && list[count - 1].size == 0 {
+        match t.type_at(list[count - 1].type_) {
+            c_table::Ctype.Unsupported => count -= 1
+            _ => {}
+        }
+    }
+    w->integer(u64(count), 0)
+    var anon: u32 = 0
+    var slot: usize = 0
+    for j, f in list[..<count] {
+        let anonymous: bool = f.name.len == 0 && f.bits == null
+        let name: String
+        if anonymous {
+            anon += 1
+            name = "kova_anon${anon}"
+        } else {
+            name = String.over(t.bytes(f.name)).clone()
+        }
+        w->text(name)
+        w->number(f.offset_bits / 8)
+        let accessible: bool = slot < fields.len() && fields[slot].name == name
+        w.h->update([fp_bit(accessible)])
+        var why: String = ""
+        var no_form = false
+        var long_double = false
+        if accessible {
+            w->number(u64(slot))
+            slot += 1
+            if anonymous {
+                // The visible projections follow their anonymous holder. They
+                // have field places but are not additional physical members.
+                for slot < fields.len() {
+                    let ref: ?ObjectRef = fields[slot].c
+                    if ref == null || ref.id != (u32(j) << 1) {
+                        break
+                    }
+                    slot += 1
+                }
+            }
+        } else if f.bits != null {
+            why = "a bit-field"
+            no_form = true
+        } else {
+            var item: c_table::TypeId = f.type_
+            for {
+                let v: c_table::Ctype = t.type_at(item)
+                match v {
+                    c_table::Ctype.Array => {
+                        item = v.item
+                        continue
+                    }
+                    c_table::Ctype.Unsupported => {
+                        let spelling = String.over(t.bytes(v.spelling))
+                        long_double = spelling == "`long double`"
+                        why = "a field of ${spelling}"
+                        no_form = true
+                    }
+                    c_table::Ctype.Bool => {
+                        why = "an array of C `bool`s, and reading or assigning one is"
+                    }
+                    c_table::Ctype.Pointer => {
+                        why = "a C pointer to a type with no form here, which is held, and reading or assigning one is"
+                    }
+                    _ => {}
+                }
+                break
+            }
+            if f.volatile_ {
+                no_form = true
+                why = "a `volatile` field"
+            }
+            if why == "" {
+                return false
+            }
+        }
+        w->text(why)
+        w.h->update([fp_bit(f.bits != null)])
+        let shift: u64
+        if f.bits != null {
+            w->number(u64(f.bits))
+            shift = f.offset_bits % 8
+        } else {
+            shift = 0
+        }
+        w->number(shift)
+        w.h->update([fp_bit(long_double)])
+        if long_double {
+            let target: c_table::Target = t.target()
+            let bytes: u64
+            if target.arch == c_table::Arch.Arm64 && target.os != c_table::Os.Linux {
+                bytes = 8
+            } else {
+                bytes = 16
+            }
+            w->number(f.size)
+            w->number(bytes)
+        }
+        w->text(t.bytes(f.c_type))
+        w.h->update([fp_bit(no_form)])
+    }
+    w->optional_text(layout.unbuilt)
+    w->optional_text(layout.pointer_shown)
+    w.h->update([fp_bit(layout.union_), fp_bit(layout.signature != null)])
+    if layout.signature != null {
+        w->signature(t, layout.signature)
+    }
+    w.h->update([0])
+    return true
+}

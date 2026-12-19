@@ -17,28 +17,41 @@ fn (image: mut PackageImage)->publish_interface_slots(
     units: []Unit,
     interfaces: CheckedInterfaces,
     functions: PackageFunctions,
+    mono: mut CheckMono,
+    recursive: bool,
     diags: mut diag::DiagnosticList,
     io: std::Io,
 ) ?CheckGap!RowError {
-    if (
-        !image.keep
-        || (
-            image.main == null
-            && image.module.test_rows().len() == 0
-            && image.export_roots.len() == 0
+    let emit: bool = (
+        image.keep
+        && (
+            input.types.installed() == null
+            || image.main != null
+            || image.module.test_rows().len() != 0
+            || image.export_roots.len() != 0
         )
-    ) {
-        return null
-    }
-    if interfaces.slots.len() == 0 {
+    )
+    if interfaces.slots.len() == 0 || (!emit && (!recursive || interfaces.wires.len() == 0)) {
         return null
     }
     let layouts: Layouts = input.types.layouts()
-    let format: ?StdFile = try input.types.std_format_source()
+    var format: ?StdFile = try input.types.std_format_source()
+    if input.types.installed() == null {
+        let k: ?u32 = try input.types.std_decl("std::Format")
+        if k != null {
+            let src: ?diag::Source = record_source(units, input.types.row(k).src)
+            if src != null {
+                format = StdFile{ name: src.name.clone(), module: src.module.clone() }
+            }
+        }
+    }
     for s in interfaces.slots {
         let c: Callee = s.callee
         let unit: usize = usize(s.unit ?? 0)
-        if c.slot != image.prefix + u32(image.functions.len()) {
+        if !emit && s.wire_owner == null {
+            continue
+        }
+        if emit && image.keep && c.slot != image.prefix + u32(image.functions.len()) {
             return CheckGap.of(
                 units[unit].src,
                 s.name_start,
@@ -60,13 +73,18 @@ fn (image: mut PackageImage)->publish_interface_slots(
                 mut input,
                 units[unit].src,
                 interfaces.wires,
+                mut mono,
+                emit && image.keep,
                 s,
                 mut diags,
                 io,
             )
-            if gap != null || !image.keep {
+            if gap != null {
                 return gap
             }
+            continue
+        }
+        if !image.keep {
             continue
         }
         // The namespace and file of the declaration a slot's signature is
@@ -121,6 +139,9 @@ fn (image: mut PackageImage)->publish_interface_slots(
             loc,
             false,
         )
+        if input.types.installed() == null {
+            row.in_std = true
+        }
         if s.unit == null {
             // Installed signatures retain the file but not its source text.
             row.loc = null

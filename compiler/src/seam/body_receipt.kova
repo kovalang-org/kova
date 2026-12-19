@@ -5,6 +5,7 @@ import std::env
 import std::fs
 import std::hex
 import std::path
+import std::stderr
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::checker
@@ -42,6 +43,12 @@ fn write_dump(dest: String, rows: String, mode: fs::IfExists, io: std::Io) !std:
 pub fn receipt_control(name: String) bool {
     return (
         name == CHECKED_BODIES
+        || name == "KOVA_INTERNAL_BACKEND_REPORT"
+        // Only explicit oracle commands read LLVM controls. Their presence
+        // must not change native program or test compilation.
+        || name == "KOVA_INTERNAL_LLVM_IR"
+        || name == "KOVA_INTERNAL_LLVM_CLANG"
+        || name == "KOVA_INTERNAL_LLVM_LINK_MAP"
         || name == "KOVA_INTERNAL_RESULT_HASHES"
         || name == "KOVA_INTERNAL_RESULT_HASHES_ALL"
         || name == "KOVA_INTERNAL_RESULT_HASHES_ONLY"
@@ -205,6 +212,7 @@ struct ReceiptLane {
     keys: List<String> = List<String>.new(),
     rows: Map<String, ReceiptRow> = Map<String, ReceiptRow>.new(),
     events: List<String> = List<String>.new(),
+    cache_events: List<String> = List<String>.new(),
     duplicates: usize = 0,
     unkeyed: usize = 0,
 }
@@ -442,6 +450,9 @@ fn (l: ReceiptLane).write(rows: mut String, i: usize, mode: String, retry: bool)
     for seq, event in l.events {
         rows->append("event\t${i}\t${seq}\t${event}\n")
     }
+    for seq, event in l.cache_events {
+        rows->append("cache\t${i}\t${seq}\t${event}\n")
+    }
 }
 
 // zig: checker/body_receipt.zig:Lane.recordTree
@@ -478,6 +489,9 @@ fn (l: mut ReceiptLane)->record_tree(
 }
 
 pub struct CheckedDump implements checker::MarkVisitor {
+    pub observed: CheckerHashes = CheckerHashes{ .. },
+    pub world: ?checker::WorldOptions = null,
+    pub audit: Containment = NO_AUDIT,
     gap: ?String = null,
     held_instances: Set<usize> = Set<usize>.new(),
     rejected: Set<u32> = Set<u32>.new(),
@@ -513,18 +527,20 @@ fn (d: CheckedDump).reaches_main(src: diag::Source) bool {
     }
 }
 
+pub fn CheckedDump.disabled() CheckedDump {
+    return CheckedDump{ lane: ReceiptLane{ snapshot: store::Blake3.new(), .. }, .. }
+}
+
 // zig: checker/body_receipt.zig:Dump.begin
 pub fn begin_checked_bodies(
     stdlib: checker::Prefix,
     before: []diag::Diagnostic,
     prior: ?usize,
-    mains: checker::MainRoots,
-    emit: bool,
-    every: bool,
+    request: checker::Request,
     types_only: bool,
     io: std::Io,
 ) CheckedDump {
-    var d = CheckedDump{ lane: ReceiptLane{ snapshot: store::Blake3.new(), .. }, .. }
+    var d = CheckedDump.disabled()
     if prior == null || types_only || !checking_bodies(io) {
         return d
     }
@@ -538,30 +554,53 @@ pub fn begin_checked_bodies(
     // empty projected files. Seed from precisely those units, in catalog order.
     d.before = before.len()
     d.prior = prior
-    d.emit = emit
-    d.main_roots = mains
-    d.every = every
+    d->set_modes(request)
+    return d
+}
+
+fn (d: mut CheckedDump)->set_modes(request: checker::Request) {
+    d.emit = request.emit
+    d.main_roots = request.main_roots
+    d.every = request.every
+    let target: String = request.build_for.name()
     let roots: String
-    match mains {
+    match request.main_roots {
         checker::MainRoots.All => roots = "all"
         checker::MainRoots.Root => roots = "root"
         checker::MainRoots.Commands => roots = "commands"
         checker::MainRoots.None => roots = "none"
     }
-    d.mode = "linux-x86_64\tfast\t${emit}\t${roots}\t${every}"
-    d.retry = "linux-x86_64\terrors\tfalse\t${roots}\t${every}"
-    return d
+    d.mode = "${target}\tfast\t${d.emit}\t${roots}\t${d.every}"
+    d.retry = "${target}\terrors\tfalse\t${roots}\t${d.every}"
 }
 
 // zig: checker.zig:checkImpl
 pub fn (d: mut CheckedDump)->declarations(
+    request: checker::Request,
     units: []checker::Unit,
+    files: []checker::FileScope,
     jobs: []checker::PackageJob,
-    input: checker::BodyInput,
+    input: mut checker::BodyInput,
     diags: []diag::Diagnostic,
-) {
+    io: std::Io,
+) ?String {
+    if d.world != null {
+        let reason: ?String = d.audit.begin(
+            d.world,
+            request,
+            units,
+            files,
+            jobs,
+            mut input,
+            mut d.observed,
+            io,
+        )
+        if reason != null {
+            return reason
+        }
+    }
     if d.dest == null || d.gap != null {
-        return
+        return null
     }
     for callee in input.attached {
         if callee.kind == checker::SignatureKind.Dispatch {
@@ -575,6 +614,7 @@ pub fn (d: mut CheckedDump)->declarations(
     if checker::has_error(diags[d.before..]) {
         d.lane.write(mut d.rows, d.prior, d.mode, false)
     }
+    return null
 }
 
 // Recovery may discard expressions before they reach the checked tree. Only
@@ -610,6 +650,16 @@ fn (_: mut ReceiptRecovery)->loop(_: ast::For, _: ast::Arena) ast::Walked {
     return ast::Walked.Descend
 }
 
+// zig: checker/body_receipt.zig:Lane.cache
+fn (lane: mut ReceiptLane)->cache(key: String, step: String, phase: String, outcome: String) {
+    lane.cache_events->push("${key}\t${step}:${phase}\t${outcome}")
+}
+
+fn (d: mut CheckedDump)->note_containment(i: usize, outcome: String) {
+    let key: String = d.lane.keys[i].clone()
+    d.lane->cache(key, "contain", "check", outcome)
+}
+
 // zig: checker/declarations.zig:checkAndPublishBody
 pub fn (d: mut CheckedDump)->publish_body(
     input: mut checker::BodyInput,
@@ -625,6 +675,10 @@ pub fn (d: mut CheckedDump)->publish_body(
     exported: bool,
     io: std::Io,
 ) {
+    let reads: ?checker::ReadOutcome = input->take_read_outcome()
+    if reads != null {
+        d->observe_reads(reads, io)
+    }
     if d.dest == null || d.gap != null {
         return
     }
@@ -663,6 +717,13 @@ pub fn (d: mut CheckedDump)->publish_body(
                 }
             }
         }
+    }
+    if reads != null {
+        for decision in reads.decisions {
+            d->note_containment(i, decision)
+        }
+    } else if d.observed.contain {
+        d->note_containment(i, "not-sampled")
     }
     // Start-up formats an error returned by main. The resulting formatter
     // and its library calls are not ordinary edges in the checked body.
@@ -735,7 +796,7 @@ pub fn (d: mut CheckedDump)->publish_body(
             if input.type_parameters.len() == 0 {
                 if data.demands.len() != 0 {
                     let mark: checker::JobMark = input.types->begin()
-                    d->prepare_instances(i, mut input.types, mut templates, own data.demands, io)
+                    d->prepare_instances(i, mut input.types, b, mut templates, own data.demands, io)
                     input.types->abort(mark)
                 }
                 d.resolutions->put(i, own data.resolution)
@@ -1037,4 +1098,39 @@ pub fn (d: mut CheckedDump)->write_checked_bodies(
 pub fn checking_bodies(io: std::Io) bool {
     let dest: ?String = env::get(CHECKED_BODIES, io)
     return dest != null && path::is_absolute(dest)
+}
+
+pub fn (d: mut CheckedDump)->observe_reads(reads: checker::ReadOutcome, io: std::Io) {
+    d.observed.reads += reads.count
+    if reads.diagnostic != null {
+        for count in reads.diagnoses {
+            d.observed.timing->push(
+                "diagnostic\t${hex::encode(reads.probe)}\t${hex::encode(reads.diagnostic)}\t${count}",
+            )
+        }
+    }
+    if reads.missed != 0 {
+        if d.audit.explicit && d.observed.outside < 100 {
+            let subject: String
+            if reads.test_ {
+                subject = "test_body"
+            } else {
+                subject = "function"
+            }
+            let first: String
+            if reads.first_index != null {
+                first = "${reads.first_index}"
+            } else {
+                first = "null"
+            }
+            stderr::print(
+                "outside ${reads.phase} ${subject}: ${reads.first_kind} ${first} (${reads.missed} reads)\n",
+                io,
+            )
+        }
+        d.observed.outside += reads.missed
+        if reads.label != null {
+            d.observed.by_label->remove(reads.label)
+        }
+    }
 }
