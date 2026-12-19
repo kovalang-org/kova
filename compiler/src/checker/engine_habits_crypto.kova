@@ -1,3 +1,4 @@
+import kova_selfhost::host
 import std
 import std::ascii
 import kova_selfhost::ast
@@ -86,18 +87,69 @@ pub fn (c: mut Engine)->engine_password_call(
 }
 
 // zig: habits/crypto.zig:constantTimeCall
-pub fn (c: mut Engine)->engine_constant_time_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:constantTimeCall")
+fn (c: mut Engine)->engine_constant_time_call(s: HabitShape) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let message = "${try c->engine_shape_missing(s)}: two secrets are compared in a time that depends on their lengths alone by `crypto::constant_time_equal(a, b)`; an HMAC tag received is checked by its key, `key.verify_hmac(alg, message, tag)`"
+    if args.len() != 2 {
+        c->engine_report(
+            s.engine_shape_missing_at(),
+            "unknown-function",
+            own message,
+            "write `crypto::constant_time_equal(a, b)`, with `import std::crypto` at the top of the file if it isn't",
+        )
+        return true
+    }
+    let a: String = c.engine_source(c.file.arena.operands.get(args)[0])
+    let b: String = c.engine_source(c.file.arena.operands.get(args)[1])
+    let edit = EngineEdit{
+        start: c.file.arena.expr(s.node).start,
+        end: c.file.arena.expr(s.node).end,
+        text: "crypto::constant_time_equal(${a}, ${b})",
+        import_: "std::crypto",
+        ..
+    }
+    try c->engine_report_edit(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        own message,
+        own edit,
+    )
+    return true
 }
 
 // zig: habits/crypto.zig:constructorFix
-pub fn (c: mut Engine)->engine_constructor_fix(
-    _: ast::ExprRef,
-    _: ?String,
-    _: bool,
+fn (c: mut Engine)->engine_constructor_fix(
+    e: ast::ExprRef,
+    stream: ?String,
+    exact: bool,
 ) EngineFix!BodyError {
-    return c->unported("zig:habits/crypto.zig:constructorFix")
+    var edit: EngineEdit = EngineEdit.of(c.file.arena.expr(e), "")
+    edit.import_ = "std::crypto"
+    let m: ?u32 = c.input.modules.engine_modules_find("std::crypto")
+    if m == null {
+        panic("missing std::crypto")
+    }
+    let bind: FixModule = try c.engine_fix_module(m)
+    let name: String = stream.clone() ?? "Sha256"
+    edit.text = "${bind.name}::${name}.new()"
+    if !exact {
+        if stream == null {
+            edit.note = ", choosing the type that names the algorithm you need"
+        } else {
+            edit.note = ", binding its result as the running state"
+        }
+    }
+    return try c->engine_fix_if(exact, own edit)
 }
+
+const ENGINE_UPDATE_DIGEST: String = "a streaming digest takes another piece with `->update`"
+const ENGINE_READ_DIGEST: String = "a streaming digest is read with `.digest()` without ending the stream"
 
 // zig: habits/crypto.zig:streamConstructor
 fn (c: mut Engine)->engine_stream_constructor(
@@ -220,18 +272,180 @@ fn (c: mut Engine)->engine_stream_of(i: u32) ?String!BodyError {
 }
 
 // zig: habits/crypto.zig:opensslStreamCall
-pub fn (c: mut Engine)->engine_openssl_stream_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:opensslStreamCall")
+fn (c: mut Engine)->engine_openssl_stream_call(s: HabitShape) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let update: bool = s.name == "SHA256_Update"
+    let missing: String = try c->engine_shape_missing(s)
+    let msg: String
+    if update {
+        msg = "${missing}: ${ENGINE_UPDATE_DIGEST}"
+    } else {
+        msg = "${missing}: ${ENGINE_READ_DIGEST}"
+    }
+    let fix: String
+    if update && args.len() == 3 {
+        let state: String = try c->engine_receiver_text(c.file.arena.operands.get(args)[0])
+        let bytes: String = try c->engine_receiver_text(c.file.arena.operands.get(args)[1])
+        let end: String = c.engine_bound_spelling(c.file.arena.operands.get(args)[2])
+        fix = "write `${state}->update(${bytes}[..<${end}])`, with the state made by `crypto::Sha256.new()`"
+    } else if update {
+        fix = "write `h->update(bytes)` with `h` made by `crypto::Sha256.new()`"
+    } else {
+        fix = "write `h.digest()` with `h` made by `crypto::Sha256.new()`, and use the returned bytes as the digest"
+    }
+    c->engine_report(s.engine_shape_missing_at(), "digest-method", own msg, own fix)
+    return true
 }
 
 // zig: habits/crypto.zig:streamMethod
-pub fn (c: mut Engine)->engine_stream_method(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:streamMethod")
+fn (c: mut Engine)->engine_stream_method(m: EngineHabitMethod) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let info: TypeRow = try c->engine_table_type_at(m.s)
+    let name: String = m.name.text(c.src).clone()
+    if (
+        c.engine_source_in_std(info.src)
+        && info.name == "crypto::HashAlgorithm"
+        && !m.on_type
+        && name == "new"
+    ) {
+        let stream: ?String = try c->engine_literal_stream(m)
+        for i in 0..<m.args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(m.args)[i])
+        }
+        let fix: EngineFix = try c->engine_constructor_fix(
+            m.e,
+            stream,
+            stream != null && m.args.len() == 0,
+        )
+        c->engine_report_fix(
+            m.name.start,
+            "digest-constructor",
+            "a `crypto::HashAlgorithm` names a hash at run time; a streaming digest starts with `new()` on its hash type",
+            own fix,
+        )
+        return true
+    }
+    let stream: ?String = try c->engine_stream_of(m.s)
+    if stream == null {
+        return false
+    }
+    if m.on_type {
+        if name != "init" {
+            return false
+        }
+        for i in 0..<m.args.len() {
+            try c->engine_arg_alone(c.file.arena.operands.get(m.args)[i])
+        }
+        let fix: EngineFix = try c->engine_constructor_fix(m.e, stream, m.args.len() == 0)
+        c->engine_report_fix(
+            m.name.start,
+            "digest-constructor",
+            "a streaming digest starts with `new()` on its hash type",
+            own fix,
+        )
+        return true
+    }
+    let update: bool = parser::is_one_of(name, ["Write", "write", "add"])
+    let sum: bool = name == "Sum"
+    if !update && !sum && !parser::is_one_of(name, ["finalize", "final", "finish", "sum"]) {
+        return false
+    }
+    let nil: bool = (
+        sum && m.args.len() == 1 && c.engine_source(c.file.arena.operands.get(m.args)[0]) == "nil"
+    )
+    var bytes: bool = update && m.args.len() == 1
+    if !nil {
+        for i in 0..<m.args.len() {
+            let a: ast::ExprRef = c.file.arena.operands.get(m.args)[i]
+            let t: checked::Type = try c->engine_arg_alone_type(a)
+            match c.file.arena.expr(a.strip_parens(c.file.arena)).kind {
+                ast::ExprKind.BorrowMut, ast::ExprKind.Give => bytes = false
+                _ => {
+                    bytes = (
+                        bytes
+                        && (
+                            t == checked::STRING
+                            || (
+                                    c.engine_slice_item(t)
+                                    ?? (c.engine_run_items_of(t) ?? checked::ERR)
+                                )
+                                == checked::TYPE_U8
+                        )
+                    )
+                }
+            }
+        }
+    }
+    let receiver: String = try c->engine_receiver_text(m.object)
+    let text: String
+    let why: String
+    if update {
+        let arg: String
+        if bytes {
+            arg = c.engine_source(c.file.arena.operands.get(m.args)[0])
+        } else {
+            arg = "bytes"
+        }
+        text = "${receiver}->update(${arg})"
+        why = ENGINE_UPDATE_DIGEST
+    } else {
+        text = "${receiver}.digest()"
+        why = ENGINE_READ_DIGEST
+    }
+    try c->engine_table_type_at(m.s)
+    let msg = "`${try c.engine_type_named_text(m.s)}` has no `${name}`: ${why}"
+    var edit: EngineEdit = c.engine_method_edit(m, text)
+    let exact: bool
+    if update {
+        let i: ?u32 = (try c->engine_path_of(m.object)).local
+        let mutable: bool = i != null && c.rows.locals.rows[usize(i)].mutable
+        if !mutable {
+            edit.note = ", with the stream held in a `var` or borrowed with `mut`"
+        }
+        if !bytes {
+            edit.note->append(", passing the piece as `[]u8`")
+        }
+        exact = mutable && bytes
+    } else {
+        exact = m.args.len() == 0 || nil
+    }
+    let fix: EngineFix = try c->engine_fix_if(exact, own edit)
+    c->engine_report_fix(m.name.start, "digest-method", own msg, own fix)
+    return true
 }
 
 // zig: habits/crypto.zig:literalStream
-pub fn (c: mut Engine)->engine_literal_stream(_: EngineHabitMethod) ?String!BodyError {
-    return c->unported("zig:habits/crypto.zig:literalStream")
+fn (c: mut Engine)->engine_literal_stream(m: EngineHabitMethod) ?String!BodyError {
+    let object: ast::ExprKind = c.file.arena.expr(m.object.strip_parens(c.file.arena)).kind
+    let base: ast::ExprKind
+    let variant: ast::Name
+    match object {
+        ast::ExprKind.Field => {
+            base = c.file.arena.expr(object.object.strip_parens(c.file.arena)).kind
+            variant = object.name
+        }
+        _ => return null
+    }
+    let name: String
+    match base {
+        ast::ExprKind.Name => name = c.src.spelling(base.text).clone()
+        _ => return null
+    }
+    if c.engine_find_local(name) != null || try c.engine_find_const(name) != null {
+        return null
+    }
+    if try c->engine_table_find_type(name) != m.s {
+        return null
+    }
+    return engine_stream_name(variant.text(c.src))
 }
 
 // zig: habits/crypto.zig:namedHashCall
@@ -333,26 +547,199 @@ fn (c: mut Engine)->engine_named_hash_call(
 }
 
 // zig: habits/crypto.zig:variantHabit
-pub fn (c: mut Engine)->engine_variant_habit(
-    _: EngineVariantHabitArg1Key,
-    _: ast::Name,
-) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:variantHabit")
+fn (c: mut Engine)->engine_variant_habit(s: u32, name: ast::Name) bool!BodyError {
+    let info: TypeRow = c.input.types.row(s)
+    let word: String = name.text(c.src)
+    if (
+        !c.engine_source_in_std(info.src)
+        || info.name != "crypto::HashAlgorithm"
+        || !parser::eql_loose(word, "md5")
+    ) {
+        return false
+    }
+    c->engine_report(
+        name.start,
+        "unknown-variant",
+        "`crypto::HashAlgorithm` has no variant `${word}`: MD5 is broken against collisions, and no keyed job of `std::crypto` takes it",
+        "write `crypto::HashAlgorithm.Sha256`, or `crypto::HashAlgorithm.Sha1` where a protocol names it, as TOTP does; the MD5 of bytes, for a format that names it, is `crypto::md5(bytes)`, a `[16]u8`",
+    )
+    return true
 }
 
 // zig: habits/crypto.zig:isSecret
-pub fn (c: mut Engine)->engine_is_secret(_: checked::Type) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:isSecret")
+fn (c: mut Engine)->engine_is_secret(t: checked::Type) bool!BodyError {
+    let s: ?u32 = t.named_index()
+    if s == null {
+        return false
+    }
+    let info: TypeRow = try c->engine_table_type_at(s)
+    return c.engine_source_in_std(info.src) && info.name == "crypto::Secret"
+}
+
+struct EngineKeyedJob {
+    name: String,
+    count: usize,
+    key: usize = 0,
+    rest: String,
+}
+
+// zig: habits/crypto.zig:keyed
+fn engine_keyed_jobs() [5]EngineKeyedJob {
+    return [
+        EngineKeyedJob{ name: "hmac", count: 2, rest: "message", .. },
+        EngineKeyedJob{ name: "verify_hmac", count: 3, rest: "message, tag", .. },
+        EngineKeyedJob{ name: "hkdf", count: 4, rest: "salt, info, n", .. },
+        EngineKeyedJob{ name: "hkdf_extract", count: 2, key: 1, rest: "salt" },
+        EngineKeyedJob{ name: "hkdf_expand", count: 3, rest: "info, n", .. },
+    ]
 }
 
 // zig: habits/crypto.zig:keyedOnAlgorithm
-pub fn (c: mut Engine)->engine_keyed_on_algorithm(_: EngineHabitMethod) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:keyedOnAlgorithm")
+fn (c: mut Engine)->engine_keyed_on_algorithm(m: EngineHabitMethod) bool!BodyError {
+    let info: TypeRow = try c->engine_table_type_at(m.s)
+    if !c.engine_source_in_std(info.src) || info.name != "crypto::HashAlgorithm" {
+        return false
+    }
+    var job: ?EngineKeyedJob = null
+    for k in engine_keyed_jobs() {
+        if k.name == m.name.text(c.src) {
+            job = k.clone()
+            break
+        }
+    }
+    if job == null {
+        return false
+    }
+    let given: EngineArgsAlone = try c->engine_calls_args_alone(m.args)
+    let key: usize = job.key
+    let alg: String
+    if m.on_type {
+        alg = "alg"
+    } else {
+        alg = try c->engine_receiver_text(m.object)
+    }
+    let message = "`crypto::HashAlgorithm` has no function `${job.name}`: a keyed job is a function of its key, a `crypto::Secret`, and the algorithm its first argument, as in `key.${job.name}(alg, ${job.rest})`"
+    let t: checked::Type
+    if m.args.len() == job.count {
+        t = c.out.type_run(given.types)[key]
+    } else {
+        t = checked::ERR
+    }
+    let bytes: bool = t == checked::STRING || c.engine_run_items_of(t) == checked::TYPE_U8
+    if m.on_type || (!try c->engine_is_secret(t) && !bytes) {
+        c->engine_report(
+            m.name.start,
+            "unknown-function",
+            own message,
+            "write `key.${job.name}(${alg}, ${job.rest})`, `key` a `crypto::Secret`: `crypto::Secret.from(bytes)` makes one of bytes",
+        )
+        return true
+    }
+    var text = ""
+    let arg: ast::ExprRef = c.file.arena.operands.get(m.args)[key]
+    let written: String = c.engine_source(arg)
+    if bytes {
+        text->append("crypto::Secret.from(${written})")
+    } else {
+        text->append(try c->engine_receiver_text(arg))
+    }
+    text->append(".${job.name}(${alg}")
+    for i in 0..<m.args.len() {
+        if i != key {
+            text->append(", ${c.engine_source(c.file.arena.operands.get(m.args)[i])}")
+        }
+    }
+    text->append(")")
+    let edit = EngineEdit{
+        start: c.file.arena.expr(m.e).start,
+        end: c.file.arena.expr(m.e).end,
+        text: own text,
+        import_: "std::crypto",
+        ..
+    }
+    try c->engine_report_edit(m.name.start, "unknown-function", own message, own edit)
+    return true
 }
 
 // zig: habits/crypto.zig:literalDigest
-pub fn (c: mut Engine)->engine_literal_digest(_: EngineHabitArgs) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:literalDigest")
+fn (c: mut Engine)->engine_literal_digest(a: EngineHabitArgs) bool!BodyError {
+    let r: ?checked::ExprId = a.receiver
+    if r == null {
+        return false
+    }
+    let kind: checked::ExprKind = c.out.expr(r).kind
+    let k: usize
+    match kind {
+        checked::ExprKind.Variant => k = usize(kind.index)
+        _ => return false
+    }
+    if a.args.len() != 1 {
+        return false
+    }
+    let call: ast::ExprKind = c.file.arena.expr(a.e).kind
+    let receiver: ast::ExprRef
+    match call {
+        ast::ExprKind.MethodCall => receiver = call.object
+        _ => return false
+    }
+    let s: ?u32 = c.out.expr(r).type.named_index()
+    if s == null {
+        return false
+    }
+    let variants: ?List<Variant> = (try c->engine_table_type_at(s)).variants
+    if variants == null {
+        panic("variant value without enum")
+    }
+    let variant: String = variants[k].name.text
+    let object: ast::ExprRef = parser::strip_parens(receiver, c.file.arena)
+    let written: String = c.engine_source(object).clone()
+    let at: ?usize = written.index_of("HashAlgorithm")
+    let qualifier: String
+    if at != null {
+        qualifier = written[..<at]
+    } else {
+        qualifier = "crypto::"
+    }
+    let name: String
+    let size: String
+    match variant {
+        "Sha1" => {
+            name = "sha1"
+            size = "20"
+        }
+        "Sha256" => {
+            name = "sha256"
+            size = "32"
+        }
+        "Sha384" => {
+            name = "sha384"
+            size = "48"
+        }
+        "Sha512" => {
+            name = "sha512"
+            size = "64"
+        }
+        _ => return false
+    }
+    let arg: ast::ExprRef = c.file.arena.operands.get(a.args)[0]
+    try c->engine_arg_alone(arg)
+    let text = "${qualifier}${name}(${c.engine_source(arg)})"
+    let message = "`${written}` names its hash where it is written: the hash of bytes is `${text}`, a `[${size}]u8`; a `crypto::HashAlgorithm` names a hash chosen at run time, as a TLS suite's"
+    let edit = EngineEdit{
+        start: c.file.arena.expr(a.e).start,
+        end: c.file.arena.expr(a.e).end,
+        text: own text,
+        import_: "std::crypto",
+        note: ", a `[${size}]u8`, which `List<u8>.from(…)` makes a list where one is needed",
+        ..
+    }
+    try c->engine_report_edit(
+        c.file.arena.expr(object).start,
+        "named-digest",
+        own message,
+        own edit,
+    )
+    return true
 }
 
 // zig: habits/crypto.zig:pastViews
@@ -426,8 +813,36 @@ pub fn (c: mut Engine)->engine_tagged_side(v: checked::ExprId) ?EngineTaggedSide
 }
 
 // zig: habits/crypto.zig:hmacWritten
-pub fn (c: mut Engine)->engine_hmac_written(_: ast::ExprRef) ?ast::ExprRef!BodyError {
-    return c->unported("zig:habits/crypto.zig:hmacWritten")
+fn (c: mut Engine)->engine_hmac_written(e: ast::ExprRef) ?ast::ExprRef!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.HmacWritten{ e: e })
+        return answer.hmac
+    }
+    return try c->engine_hmac_written_inner(e)
+}
+
+fn (c: mut Engine)->engine_hmac_written_inner(e: ast::ExprRef) ?ast::ExprRef!BodyError {
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(x).kind
+    let args: ast::Run<ast::ExprRef>
+    match kind {
+        ast::ExprKind.MethodCall => {
+            if kind.name.text(c.src) == "hmac" {
+                return x
+            }
+            args = kind.args
+        }
+        ast::ExprKind.Call => args = kind.args
+        ast::ExprKind.PathCall => args = kind.args
+        _ => return null
+    }
+    for i in 0..<args.len() {
+        let h: ?ast::ExprRef = try c->engine_hmac_written(c.file.arena.operands.get(args)[i])
+        if h != null {
+            return h
+        }
+    }
+    return null
 }
 
 // zig: habits/crypto.zig:tagCompare
@@ -501,8 +916,17 @@ pub fn (c: mut Engine)->engine_tag_compare(
 }
 
 // zig: habits/crypto.zig:hashBits
-pub fn (c: mut Engine)->engine_hash_bits(_: String) ?String!BodyError {
-    return c->unported("zig:habits/crypto.zig:hashBits")
+fn engine_hash_bits(text: String) ?String {
+    for bits in ["256", "384", "512"] {
+        if text.len() < 6 {
+            return null
+        }
+        let tail: String = text[(text.len() - 6)..]
+        if ascii::equal_ignore_case(tail[..<3], "sha") && tail[3..] == bits {
+            return bits.clone()
+        }
+    }
+    return null
 }
 
 // zig: habits/crypto.zig:algorithmText
@@ -520,13 +944,89 @@ fn engine_algorithm_text(family: String, hash: ?String, form: String) EngineAlgo
 }
 
 // zig: habits/crypto.zig:argText
-pub fn (c: mut Engine)->engine_arg_text(_: HabitShape, _: usize, _: String) String!BodyError {
-    return c->unported("zig:habits/crypto.zig:argText")
+fn (c: Engine).engine_arg_text(s: HabitShape, k: usize, fallback: String) String {
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    if k < args.len() {
+        return c.engine_source(c.file.arena.operands.get(args)[k]).clone()
+    }
+    return fallback.clone()
 }
 
 // zig: habits/crypto.zig:partsVerifyCall
-pub fn (c: mut Engine)->engine_parts_verify_call(_: HabitShape) bool!BodyError {
-    return c->unported("zig:habits/crypto.zig:partsVerifyCall")
+fn (c: mut Engine)->engine_parts_verify_call(s: HabitShape) bool!BodyError {
+    if c.src.in_std {
+        return false
+    }
+    let args: ast::Run<ast::ExprRef> = s.engine_habit_operands(c.file.arena)
+    for i in 0..<args.len() {
+        try c->engine_arg_alone(c.file.arena.operands.get(args)[i])
+    }
+    let name: String = s.name
+    let message = "${try c->engine_shape_missing(s)}: a signature is checked by its key, a `crypto::PublicKey` made once by a constructor that checks it, then `key.verify(alg, message, signature)`, whose algorithm names the hash and the signature's form"
+    let ecdsa: bool = name.starts_with("verify_ecdsa_")
+    let make: String
+    let hash_at: usize
+    let rest: usize
+    if ecdsa {
+        let point: String = c.engine_arg_text(s, 0, "point")
+        let half: String
+        let curve: String
+        if name.ends_with("p384") {
+            half = "49"
+            curve = "p384"
+        } else {
+            half = "33"
+            curve = "p256"
+        }
+        make = "crypto::PublicKey.${curve}(${point}[1..<${half}], ${point}[${half}..])"
+        hash_at = 1
+        rest = 2
+    } else {
+        let modulus: String = c.engine_arg_text(s, 0, "modulus")
+        let exponent: String = c.engine_arg_text(s, 1, "exponent")
+        make = "crypto::PublicKey.rsa(${modulus}, ${exponent})"
+        hash_at = 2
+        if name == "verify_rsa_pss" {
+            rest = 4
+        } else {
+            rest = 3
+        }
+    }
+    let hash: ?String
+    if hash_at < args.len() {
+        hash = engine_hash_bits(c.engine_source(c.file.arena.operands.get(args)[hash_at]))
+    } else {
+        hash = null
+    }
+    let alg: EngineAlgorithmKey
+    if ecdsa {
+        alg = engine_algorithm_text("Ecdsa", hash, "Der")
+    } else if name == "verify_rsa_pss" {
+        alg = engine_algorithm_text("RsaPss", hash, "")
+    } else {
+        alg = engine_algorithm_text("RsaPkcs1", hash, "")
+    }
+    let why: String
+    if ecdsa {
+        why = ", x then y after the point's `0x04`"
+    } else {
+        why = ""
+    }
+    let salt: String
+    if name == "verify_rsa_pss" {
+        salt = ", RSA-PSS's salt the hash's length"
+    } else {
+        salt = ""
+    }
+    let msg: String = c.engine_arg_text(s, rest, "message")
+    let sig: String = c.engine_arg_text(s, rest + 1, "signature")
+    c->engine_report(
+        s.engine_shape_missing_at(),
+        "unknown-function",
+        own message,
+        "make the key, `let key = try ${make}`${why}, then write `try key.verify(${alg.code}, ${msg}, ${sig})`${alg.note}${salt}",
+    )
+    return true
 }
 
 // zig: habits/crypto.zig:goVerifyCall
@@ -575,12 +1075,12 @@ fn (c: mut Engine)->engine_go_verify_call(
             scheme = "RsaPkcs1"
         }
         let hash: String = c.engine_source(c.file.arena.operands.get(args)[1])
-        let bits: ?String = try c->engine_hash_bits(hash)
+        let bits: ?String = engine_hash_bits(hash)
         alg = engine_algorithm_text(scheme, bits, "")
     }
     let digest: String
     if rsa {
-        digest = try c->engine_arg_text(s, 2, "digest")
+        digest = c.engine_arg_text(s, 2, "digest")
     } else {
         digest = c.engine_source(c.file.arena.operands.get(args)[1])
     }
@@ -588,7 +1088,7 @@ fn (c: mut Engine)->engine_go_verify_call(
     if raw {
         sig = "rs"
     } else if rsa {
-        sig = try c->engine_arg_text(s, 3, "signature")
+        sig = c.engine_arg_text(s, 3, "signature")
     } else {
         sig = c.engine_source(c.file.arena.operands.get(args)[2])
     }
@@ -827,11 +1327,6 @@ struct EngineTypeReplacement {
 // struct { encoded: bool }
 struct EngineTaggedSide {
     encoded: bool,
-}
-
-// anytype
-struct EngineVariantHabitArg1Key {
-    index: u32,
 }
 
 struct EngineSignatureVariantArg1Key {

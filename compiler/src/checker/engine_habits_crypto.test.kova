@@ -1,3 +1,4 @@
+import kova_selfhost::ast
 import std::testing
 import kova_selfhost::diag
 
@@ -13,4 +14,53 @@ test "signature name repairs keep the qualifier and do not guess a missing form"
     testing::expect(d.edit[0].text == "sig::SignatureAlgorithm.EcdsaSha256Der")
     let bare: ?EngineNamedAlgorithm = try c->engine_named_algorithm("EcdsaSha384")
     testing::expect(bare != null && try c->engine_named_variant(bare) == null)
+}
+
+test "the written HMAC search follows arguments left to right through deep wrappers" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "key.hmac()")
+    let receiver: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 3, kind: ast::ExprKind.Name{ text: diag::Spelling.span(0, 3) } },
+    )
+    let call = ast::ExprKind.MethodCall{
+        object: receiver,
+        name: ast::Name.span(4, 8),
+        args: ast::Run<ast::ExprRef>{ .. },
+        arrow: false,
+        type_args: null,
+    }
+    let first: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 10, kind: call })
+    let second: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 10, kind: call })
+    var wrapped: ast::ExprRef = first
+    for _ in 0..<1500 {
+        let args: ast::Run<ast::ExprRef> = c.file.arena.operands->add([receiver, wrapped, second])
+        let kind = ast::ExprKind.Call{ callee: ast::Name.span(0, 3), args: args, type_args: null }
+        wrapped = c.file.arena->add_expr(ast::Expr{ start: 0, end: 10, kind: kind })
+    }
+    testing::expect(try c->engine_hmac_written(wrapped) == first)
+}
+
+test "a missing verification argument gets a placeholder, not a guessed digest" {
+    var c: Engine = trial_engine()
+    c.src = diag::Source.init("body.kova", "verify_ecdsa_p384()")
+    let call = ast::ExprKind.Call{
+        callee: ast::Name.span(0, 17),
+        args: ast::Run<ast::ExprRef>{ .. },
+        type_args: null,
+    }
+    let node: ast::ExprRef = c.file.arena->add_expr(ast::Expr{ start: 0, end: 19, kind: call })
+    let shape = HabitShape{
+        form: HabitForm.Bare,
+        name: "verify_ecdsa_p384",
+        node: node,
+        at: 0,
+        name_at: 0,
+        ..
+    }
+    testing::expect(try c->engine_parts_verify_call(shape))
+    let fix: ?String = c.diags.items[0].fix
+    testing::expect(fix != null && fix.contains("p384(point[1..<49], point[49..])"))
+    testing::expect(fix != null && fix.contains("key.verify(alg, message, signature)"))
+    testing::expect(engine_hash_bits("alg.sHa384") == "384")
+    testing::expect(engine_hash_bits("SHA384x") == null)
 }
