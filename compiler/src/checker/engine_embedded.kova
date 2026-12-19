@@ -1,3 +1,5 @@
+import std::mem
+import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::checked
 
@@ -58,26 +60,257 @@ pub fn (c: mut Engine)->engine_try_fix(
 }
 
 // zig: embedded.zig:replacement
-pub fn (c: mut Engine)->engine_replacement(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::Call,
-    _: String,
+fn (c: mut Engine)->engine_replacement(
+    e: ast::ExprRef,
+    operand: ast::ExprRef,
+    call: checked::Call,
+    alias: String,
 ) ?EngineEdit!BodyError {
-    return c->unported("zig:embedded.zig:replacement")
+    if call.args.count != 1 {
+        return null
+    }
+    let value: checked::ExprId = c.out.item_run(call.args)[0]
+    if c.out.expr(value).type != checked::STRING {
+        return null
+    }
+    let through: ?checked::ExprId = call.through
+    if through != null {
+        match c.file.arena.expr(operand).kind {
+            ast::ExprKind.Call => {}
+            _ => return null
+        }
+        match c.out.expr(through).kind {
+            checked::ExprKind.Local => {}
+            _ => return null
+        }
+        let f: ?EngineTypesFuncOf = c.engine_types_func_of(c.out.expr(through).type)
+        if f == null {
+            panic("call through a non-function")
+        }
+        let shape: ?FuncShape = c.input.types.row(f.index).func
+        if shape == null {
+            panic("function type without modes")
+        }
+        if shape.modes[0] != ParamMode.Own {
+            return null
+        }
+    } else {
+        let key: EngineSignature = try c->engine_signature_at(call.func)
+        let row: SignatureRow = try c->signature_declaration(key)
+        let sig: Callee = row.callee
+        if (
+            sig.on_value
+            || sig.types.params.len() != 1
+            || !sig.types.params[0].owned
+            || sig.view != null
+        ) {
+            return null
+        }
+    }
+    let name: ast::Name
+    let types: ?ast::Ref<ast::TypeArgs>
+    let args: ast::Run<ast::ExprRef>
+    let op: ast::ExprKind = c.file.arena.expr(operand).kind
+    match op {
+        ast::ExprKind.Call => {
+            name = op.callee
+            types = op.type_args
+            args = op.args
+        }
+        ast::ExprKind.PathCall => {
+            name = op.name
+            types = op.type_args
+            args = op.args
+        }
+        ast::ExprKind.MethodCall => {
+            name = op.name
+            types = op.type_args
+            args = op.args
+        }
+        _ => return null
+    }
+    if args.len() != 1 || (types == null && call.type_args.count != 0) {
+        return null
+    }
+    if c.engine_source(e).contains("//") {
+        return null
+    }
+    let end: u32
+    if types != null {
+        end = c.file.arena.type_args.get(types).end
+    } else {
+        end = name.start + u32(name.text(c.src).len())
+    }
+    let decode: String = c.src.text[usize(c.file.arena.expr(operand).start)..<usize(end)].clone()
+    let arg: ast::ExprRef = (
+        c
+        .engine_past_own(c.file.arena.operands.get(args)[0])
+        .strip_parens(c.file.arena)
+    )
+    var also = List<diag::Piece>.new()
+    var note = ""
+    let reader: String
+    let inline_read: ?String = try c->engine_text_reader(value)
+    if inline_read != null {
+        reader = own inline_read
+    } else {
+        let spelling: diag::Spelling
+        let k: ast::ExprKind = c.file.arena.expr(arg).kind
+        match k {
+            ast::ExprKind.Name => spelling = k.text
+            _ => return null
+        }
+        let whole: ?ast::ExprRef = c.ctx.statement.value
+        if whole == null || whole.strip_parens(c.file.arena) != e {
+            return null
+        }
+        let before: ?ast::Ref<ast::Stmt> = c.ctx.statement.before
+        let current: ?ast::Ref<ast::Stmt> = c.ctx.statement.current
+        if before == null || current == null {
+            return null
+        }
+        let stmts: []ast::Stmt = c.file.arena.all_statements()
+        match stmts[usize(current.index)] {
+            ast::Stmt.Local, ast::Stmt.Ret => {}
+            _ => return null
+        }
+        let prev: ast::Stmt = stmts[usize(before.index)]
+        let decl: ast::Local
+        match prev {
+            ast::Stmt.Local => decl = prev.value
+            _ => return null
+        }
+        if decl.mutable || decl.name.text(c.src) != c.src.spelling(spelling) {
+            return null
+        }
+        let ty: ?ast::Name = decl.type_name
+        if ty != null && ty.text(c.src) != "String" {
+            return null
+        }
+        let i: ?u32 = c.engine_find_local(c.src.spelling(spelling))
+        if i == null {
+            return null
+        }
+        let local: EngineLocal = c.rows.locals.rows[usize(i)]
+        let bound: ?checked::ExprId = local.bound
+        let origin: ?ast::Local = local.bound_decl
+        if bound == null || origin == null || origin.start != decl.start {
+            return null
+        }
+        let d: ?String = try c->engine_text_reader(bound)
+        if d == null {
+            return null
+        }
+        let start: u32 = decl.start
+        let stop: u32 = try c.engine_stmt_start(current)
+        let text: String = c.engine_local_name(c.rows.locals.rows[usize(i)])
+        var uses = EngineOtherUse{
+            name: own text,
+            arg: arg,
+            src: mem::replace(mut c.src, diag::Source.empty()),
+            ..
+        }
+        ast::walk(c.ctx.statement.body, c.file.arena, mut uses)
+        c.src = mem::replace(mut uses.src, diag::Source.empty())
+        if uses.found || c.src.text[usize(start)..<usize(stop)].contains("//") {
+            return null
+        }
+        also->push(diag::Piece{ start: start, end: stop, text: "", .. })
+        note = ", and remove the preceding `let` that reads the text"
+        reader = own d
+    }
+    return EngineEdit{
+        start: c.file.arena.expr(e).start,
+        end: c.file.arena.expr(e).end,
+        text: "try ${alias}::read_embedded(mut ${reader}, ${decode})",
+        note: own note,
+        also: own also,
+        ..
+    }
+}
+
+struct EngineOtherUse implements ast::Visitor {
+    name: String,
+    arg: ast::ExprRef,
+    src: diag::Source,
+    found: bool = false,
 }
 
 // zig: embedded.zig:OtherUse.expr
-pub fn (c: mut Engine)->engine_other_use_expr(_: EngineOtherUseKey, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:embedded.zig:OtherUse.expr")
+fn (u: mut EngineOtherUse)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.Name => {
+            if e != u.arg && u.src.spelling(k.text) == u.name {
+                u.found = true
+            }
+        }
+        _ => {}
+    }
+    if u.found {
+        return ast::Walked.Next
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineOtherUse)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineOtherUse)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineOtherUse)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: embedded.zig:textReader
-pub fn (c: mut Engine)->engine_text_reader(_: checked::ExprId) ?String!BodyError {
-    return c->unported("zig:embedded.zig:textReader")
-}
-
-// OtherUse
-struct EngineOtherUseKey {
-    index: u32,
+fn (c: mut Engine)->engine_text_reader(value: checked::ExprId) ?String!BodyError {
+    let k: checked::ExprKind = c.out.expr(value).kind
+    let operand: checked::ExprId
+    match k {
+        checked::ExprKind.Try => operand = k.operand
+        _ => return null
+    }
+    let x: checked::ExprKind = c.out.expr(operand).kind
+    let call: checked::Call
+    match x {
+        checked::ExprKind.Call => call = x.call
+        _ => panic("expected a call under try")
+    }
+    if call.through != null || call.args.count != 1 {
+        return null
+    }
+    let arg: checked::ExprId = c.out.item_run(call.args)[0]
+    let r: checked::ExprKind = c.out.expr(arg).kind
+    let i: u32
+    let count: u32
+    match r {
+        checked::ExprKind.Ref => {
+            i = r.local
+            count = r.path.count
+        }
+        _ => return null
+    }
+    let key: EngineSignature = try c->engine_signature_at(call.func)
+    let sig: SignatureRow = try c->signature_declaration(key)
+    let src: SourceRef = sig.callee.access.src
+    if !c.engine_source_in_std(src) {
+        return null
+    }
+    let format_read: bool = (
+        sig.callee.on_value
+        && c.engine_source_module(src) == "std::serde"
+        && sig.callee.short == "read_text"
+    )
+    let typed_read: bool = sig.builtin() == checked::STRING && sig.callee.short == "deserialize"
+    if !format_read && !typed_read {
+        return null
+    }
+    let local: EngineLocal = c.rows.locals.rows[usize(i)]
+    if count != 0 || !c.engine_mut_param(local) {
+        return null
+    }
+    return c.engine_local_name(local)
 }
