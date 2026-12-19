@@ -131,23 +131,55 @@ fn (c: Engine).engine_args_text(args: []checked::Type) String {
     return text
 }
 
+// zig: types.zig:functionName
+fn (c: Engine).engine_function_name(
+    f: FuncShape,
+    args: []checked::Type,
+    spellings: ?[]?String,
+) String {
+    var name: String = "fn("
+    for k, m in f.modes {
+        let mode: ParamMode = m
+        if k > 0 {
+            name->append(", ")
+        }
+        name->append(mode.word())
+        let n: ?String
+        if spellings != null {
+            n = spellings[k]
+        } else {
+            n = null
+        }
+        if n != null {
+            name->append(n)
+        } else {
+            name->append(c.type_name_in(args[k]))
+        }
+    }
+    name->append(")")
+    if f.ret {
+        let k: usize = f.modes.len()
+        name->append(" ")
+        let n: ?String
+        if spellings != null {
+            n = spellings[k]
+        } else {
+            n = null
+        }
+        if n != null {
+            name->append(n)
+        } else {
+            name->append(c.type_name_in(args[k]))
+        }
+    }
+    return name
+}
+
 // zig: types.zig:instanceName
 fn (c: Engine).engine_instance_name(d: TypeRow, args: []checked::Type) String {
     let shape: ?FuncShape = d.func
     if shape != null {
-        var name: String = "fn("
-        for i, mode in shape.modes {
-            if i > 0 {
-                name->append(", ")
-            }
-            name->append(mode.word())
-            name->append(c.type_name_in(args[i]))
-        }
-        name->append(")")
-        if shape.ret {
-            name->append(" ${c.type_name_in(args[shape.modes.len()])}")
-        }
-        return name
+        return c.engine_function_name(shape, args, null)
     }
     if d.pointer {
         if args[0] == checked::VOID {
@@ -164,8 +196,24 @@ fn (c: Engine).engine_instance_name(d: TypeRow, args: []checked::Type) String {
     return "${c.spelled_in(d)}<${c.engine_args_text(args)}>"
 }
 
+#c(blocks)
 // zig: types.zig:typeNameIn
 fn (c: Engine).type_name_in(t: checked::Type) String {
+    if host::stack_low() {
+        var req = EngineTypeRequest{
+            turns: List<EngineTypeRead>.from([EngineTypeRead.Name{ t: t }]),
+        }
+        var out = EngineTypeAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_type_read_continue, mut req, c, mut out)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        return out.name
+    }
+    return c.type_name_in_inner(t)
+}
+
+fn (c: Engine).type_name_in_inner(t: checked::Type) String {
     let b: checked::Type = t.base()
     let i: ?u32 = b.named_index()
     let text: String
@@ -573,6 +621,9 @@ pub fn (c: Engine).engine_types_is_open(t: checked::Type) bool {
 }
 
 enum EngineTypeRead {
+    Name {
+        t: checked::Type,
+    },
     Interface {
         t: checked::Type,
     },
@@ -590,6 +641,7 @@ struct EngineTypeRequest {
 }
 
 struct EngineTypeAnswer {
+    name: String = "",
     iface: ?u32 = null,
     capability: ?EngineCapability = null,
     mentions: bool = false,
@@ -605,6 +657,7 @@ export fn engine_type_read_continue(
         panic("missing type query")
     }
     match req {
+        EngineTypeRead.Name => out.name = c.type_name_in_inner(req.t)
         EngineTypeRead.Interface => out.iface = c.engine_iface_in_inner(req.t)
         EngineTypeRead.Capability => out.capability = c.engine_types_capability_in_inner(req.t)
         EngineTypeRead.Mentions => out.mentions = c.engine_mentions_inner(req.t, req.param)
@@ -999,7 +1052,7 @@ pub fn (c: Engine).engine_set_item(t: checked::Type) ?checked::Type {
 // zig: types.zig:namedIn
 fn (c: Engine).engine_named_in(r: TypeRow) String {
     let g: ?u32 = r.generic
-    if g != null && !same_types(c.input.types.row(g).args, r.args) {
+    if g != null && c.input.types.row(g).args != r.args {
         return c.engine_instance_name(c.input.types.row(g), r.args)
     }
     return c.spelled_in(r)

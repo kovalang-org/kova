@@ -1,4 +1,5 @@
 import std::testing
+import kova_selfhost::checked
 
 test "a type spelling supplies both imports without changing the original edit" {
     var c: Engine = trial_engine()
@@ -8,4 +9,64 @@ test "a type spelling supplies both imports without changing the original edit" 
     testing::expect(edit.import_ == "a" && edit.import_also == "b")
     testing::expect(edit.typed && edit.start == 1 && edit.end == 3 && edit.text == "x")
     testing::expect(initial.import_ == null && initial.import_also == null)
+}
+
+test "a type spelling names back the same optional primitive" {
+    var c: Engine = trial_engine()
+    let site = EngineTypeSite{ src: c.input.source_ref, start: 1 }
+    let alias: checked::Id<EngineAliasSpelling> = c->add_alias_spelling(
+        EngineAliasSpelling{ text: "Flag", declaration: 0, .. },
+    )
+    c->set_body_type_spelling(site, alias)
+    let t: checked::Type = checked::BOOL.optional()
+    let shown: ?EngineSpelling = try c->engine_spelling(t, null, 0, null)
+    testing::expect(shown != null && shown.text == "?bool" && shown.imports.len() == 0)
+    let place: ?EngineSpelling = try c->engine_place_spelling(t, null, 0, true)
+    testing::expect(place != null && place.text == "?mut bool")
+    testing::expect(c.diags.items.len() == 0 && c.rows.types.len() == 0)
+}
+
+test "a speller consumes the length hole only on the outermost array" {
+    var c: Engine = trial_engine()
+    c.input.types->append(TypeRow{ name: "Origin", src: SourceRef.Std{ index: 0 }, .. })
+    let inner: checked::Type = c.input.types->array(4, checked::TYPE_U32)
+    let outer: checked::Type = c.input.types->array(2, inner)
+    var s = EngineSpeller{ hole: true, .. }
+    testing::expect(try c->engine_speller_spell(mut s, outer) == "[_][4]u32")
+    testing::expect(!s.hole)
+    let shape = FuncShape{ modes: List<ParamMode>.from([ParamMode.Mut]), ret: true }
+    let f: checked::Type = c.input.types->function(shape, [inner, checked::BOOL])
+    testing::expect(try c->engine_speller_spell(mut s, f) == "fn(mut [4]u32) bool")
+}
+
+test "a speller carries the same state through deep nested pointers" {
+    var c: Engine = trial_engine()
+    let src = SourceRef.Std{ index: 0 }
+    c.input.types->append(TypeRow{ name: "*", src: src, generic: 0, pointer: true, .. })
+    var t: checked::Type = checked::BOOL
+    for _ in 0..<1500 {
+        t = c.input.types->append(
+            TypeRow{
+                name: "Ptr",
+                src: src,
+                generic: 0,
+                args: List<checked::Type>.from([t]),
+                pointer: true,
+                ..
+            },
+        )
+    }
+    var s = EngineSpeller{ hole: true, .. }
+    let text: ?String = try c->engine_speller_spell(mut s, t)
+    testing::expect(text != null && text.len() == 7504 && text.contains("Ptr<bool>"))
+    testing::expect(!s.hole && s.imports.len() == 0)
+    testing::expect(c.type_name_in(t) == text)
+}
+
+test "an alias spelling only repeats references visible in this file" {
+    var c: Engine = trial_engine()
+    var w = EngineAliasSpelling{ text: "[]words::Item", declaration: null, .. }
+    w.references->push(EngineAliasReference{ text: "words::Item", index: 1, constant: false })
+    testing::expect(try c->engine_repeat_alias(w, checked::BOOL) == null)
+    testing::expect(c.refused == "")
 }

@@ -1,3 +1,5 @@
+import c
+import kova_selfhost::host
 import std
 import std::ascii
 import kova_selfhost::lexer
@@ -243,25 +245,107 @@ pub fn (c: mut Engine)->engine_typed_locals_missing(
 
 // zig: typed_locals.zig:aliasOf
 pub fn (c: mut Engine)->engine_alias_of(
-    _: checked::ExprId,
-    _: u32,
-    _: EngineResolveOptions,
-    _: checked::Type,
+    v: checked::ExprId,
+    at: u32,
+    options: EngineResolveOptions,
+    ty: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:typed_locals.zig:aliasOf")
+    let declared: ?EngineAliasSpelling = try c->engine_value_spelling(v)
+    var i: ?u32 = null
+    for entry in c.rows.expr_aliases.reversed() {
+        if entry.key == v.index {
+            i = entry.value
+            break
+        }
+    }
+    let text: ?String
+    if i != null {
+        text = try c->engine_alias_name(i, ty)
+    } else if declared != null {
+        text = try c->engine_repeat_alias(declared, ty)
+    } else {
+        return null
+    }
+    if text != null && try c->engine_names_back(text, at, options, ty) {
+        return text
+    }
+    return null
 }
 
 // zig: typed_locals.zig:repeatAlias
 pub fn (c: mut Engine)->engine_repeat_alias(
-    _: EngineAliasSpelling,
-    _: checked::Type,
+    w: EngineAliasSpelling,
+    ty: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:typed_locals.zig:repeatAlias")
+    if w.declaration != null {
+        return try c->engine_alias_name(w.declaration, ty)
+    }
+    if !w.repeatable {
+        return null
+    }
+    for r in w.references {
+        if r.constant {
+            if try c.engine_find_const(r.text) != r.index {
+                return null
+            }
+        } else {
+            let k: ?usize = r.text.last_index_of("::")
+            if k != null {
+                let m: ?u32 = c.engine_file_scope_lookup(r.text[..<k])
+                if m == null || !c.engine_imported(m) {
+                    return null
+                }
+            }
+            if try c->engine_table_find_type(r.text) != r.index {
+                return null
+            }
+        }
+    }
+    return w.text.clone()
 }
 
 // zig: typed_locals.zig:aliasName
-pub fn (c: mut Engine)->engine_alias_name(_: u32, _: checked::Type) ?String!BodyError {
-    return c->unported("zig:typed_locals.zig:aliasName")
+pub fn (c: mut Engine)->engine_alias_name(i: u32, ty: checked::Type) ?String!BodyError {
+    if c.input.types->demand(i) == null {
+        return BodyError.PrefixDamage
+    }
+    if (
+        c.input.alias_targets.get(i) != ty
+        || !try c->engine_sees_type(c.src.clone(), checked::Type.of_named(i))
+        || (c.input.types.row(i).in_test_file && !c.input.scope.is_test_file)
+    ) {
+        return null
+    }
+    let name: String = last_name(c.input.types.row(i).name).clone()
+    let src: SourceRef = c.input.types.row(i).src
+    if try c->engine_same_module(src) {
+        return name
+    }
+    let module: ?u32 = try c->engine_type_module_of_file(src)
+    if module == null {
+        return null
+    }
+    let bind: ?String = c.input.scope.binds[usize(module)]
+    if bind == null {
+        return null
+    }
+    return "${bind}::${name}"
+}
+
+// zig: tables.zig:Modules.ofFile
+fn (c: mut Engine)->engine_type_module_of_file(src: SourceRef) ?u32!BodyError {
+    let path: ?String = c.engine_source_module(src)
+    if path == null {
+        return c->unported("zig:tables.zig:Modules.ofFile")
+    }
+    let std_file: bool = c.engine_source_in_std(src)
+    let modules: Modules = c.input.modules
+    for k, x in modules.paths {
+        if (u32(k) < modules.user) == std_file && x == path {
+            return u32(k)
+        }
+    }
+    return null
 }
 
 // zig: typed_locals.zig:shows
@@ -398,11 +482,14 @@ pub fn (c: mut Engine)->engine_spelling_for_local(
 }
 
 // zig: typed_locals.zig:Spelling.asPlace
-pub fn (c: mut Engine)->engine_spelling_as_place(
-    _: EngineSpelling,
-    _: bool,
+pub fn (_: mut Engine)->engine_spelling_as_place(
+    s: EngineSpelling,
+    maybe: bool,
 ) EngineSpelling!BodyError {
-    return c->unported("zig:typed_locals.zig:Spelling.asPlace")
+    if maybe {
+        return EngineSpelling{ text: "?mut ${s.text}", imports: s.imports.clone() }
+    }
+    return EngineSpelling{ text: "mut ${s.text}", imports: s.imports.clone() }
 }
 
 // zig: typed_locals.zig:importAdvice
@@ -410,61 +497,392 @@ pub fn (c: mut Engine)->engine_import_advice(_: checked::Run<checked::Text>) Str
     return c->unported("zig:typed_locals.zig:importAdvice")
 }
 
+// zig: type_job.zig:Overlay.any
+fn (c: mut Engine)->engine_type_spellings_any() bool!BodyError {
+    if c.has_body_type_spellings() {
+        return true
+    }
+    // A miss in this job still needs the package and installed overlays.
+    return c->unported("zig:type_job.zig:Overlay.any")
+}
+
 // zig: typed_locals.zig:spelling
 pub fn (c: mut Engine)->engine_spelling(
-    _: checked::Type,
-    _: ?checked::ExprId,
-    _: u32,
-    _: ?u64,
+    ty: checked::Type,
+    v: ?checked::ExprId,
+    at: u32,
+    hole: ?u64,
 ) ?EngineSpelling!BodyError {
-    return c->unported("zig:typed_locals.zig:spelling")
+    let options = EngineResolveOptions{ hole: hole, .. }
+    if try c->engine_type_spellings_any() && v != null {
+        let alias: ?String = try c->engine_alias_of(v, at, options, ty)
+        if alias != null {
+            return EngineSpelling{ text: own alias, .. }
+        }
+    }
+    if try c->engine_type_spellings_any() && v != null {
+        let k: checked::ExprKind = c.out.expr(v).kind
+        match k {
+            checked::ExprKind.Func => {
+                if c.out.expr(v).type == ty {
+                    let slot: u32 = k.func
+                    let sig: EngineSignature = try c->engine_signature_at(slot)
+                    var named = EngineSpeller{ signature: sig, .. }
+                    let text: ?String = try c->engine_speller_spell(mut named, ty)
+                    if (
+                        text != null
+                        && named.used_alias
+                        && named.imports.len() == 0
+                        && try c->engine_names_back(text, at, options, ty)
+                    ) {
+                        return EngineSpelling{ text: own text, .. }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    var s = EngineSpeller{ hole: hole != null, .. }
+    let text: ?String = try c->engine_speller_spell(mut s, ty)
+    if text == null || s.imports.len() > 2 {
+        return null
+    }
+    if s.imports.len() == 0 && !try c->engine_names_back(text, at, options, ty) {
+        return null
+    }
+    return EngineSpelling{ text: own text, imports: own s.imports }
 }
 
 // zig: typed_locals.zig:placeSpelling
 pub fn (c: mut Engine)->engine_place_spelling(
-    _: checked::Type,
-    _: ?checked::ExprId,
-    _: u32,
-    _: bool,
+    ty: checked::Type,
+    value: ?checked::ExprId,
+    at: u32,
+    maybe: bool,
 ) ?EngineSpelling!BodyError {
-    return c->unported("zig:typed_locals.zig:placeSpelling")
+    let s: ?EngineSpelling
+    if maybe {
+        s = try c->engine_spelling(ty.item(), null, at, null)
+    } else {
+        s = try c->engine_spelling(ty, value, at, null)
+    }
+    if s == null {
+        return null
+    }
+    return try c->engine_spelling_as_place(s, maybe)
 }
 
+struct EngineSpeller {
+    hole: bool = false,
+    signature: ?EngineSignature = null,
+    used_alias: bool = false,
+    imports: List<String> = List<String>.new(),
+    result: ?String = null,
+    failure: ?BodyError = null,
+}
+
+export fn engine_spell_continue(c: mut Engine, t: checked::Type, s: mut EngineSpeller) {
+    let result: ?String!BodyError = c->engine_speller_spell_inner(mut s, t)
+    if result.error != null {
+        s.failure = result.error
+    } else {
+        s.result = own result
+    }
+}
+
+#c(blocks)
 // zig: typed_locals.zig:Speller.spell
-pub fn (c: mut Engine)->engine_speller_spell(
-    _: EngineSpellerKey,
-    _: checked::Type,
+fn (c: mut Engine)->engine_speller_spell(s: mut EngineSpeller, t: checked::Type) ?String!BodyError {
+    if host::stack_low() {
+        let err: i32 = c::kova_host_fresh_stack(engine_spell_continue, mut c, t, mut s)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if s.failure != null {
+            return s.failure
+        }
+        return s.result.clone()
+    }
+    return try c->engine_speller_spell_inner(mut s, t)
+}
+
+fn (c: mut Engine)->engine_speller_spell_inner(
+    s: mut EngineSpeller,
+    t: checked::Type,
 ) ?String!BodyError {
-    return c->unported("zig:typed_locals.zig:Speller.spell")
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    let i: ?u32 = b.named_index()
+    let name: String
+    if b.is_union() {
+        let v: checked::Type = b.union_value()
+        let value: ?String = try c->engine_speller_spell(mut s, v)
+        if value == null {
+            return null
+        }
+        let e: ?u32 = b.union_error().named_index()
+        if e == null {
+            return null
+        }
+        let err: ?String = try c->engine_speller_declared(mut s, e)
+        if err == null {
+            return null
+        }
+        let result: String = result_spelling(v, value, err)
+        if t.is_optional() {
+            name = "(${result})"
+        } else {
+            name = own result
+        }
+    } else if i != null {
+        let text: ?String = try c->engine_speller_named(mut s, t, i)
+        if text == null {
+            return null
+        }
+        name = own text
+    } else if b == checked::VOID {
+        name = "void"
+    } else {
+        name = SPELLINGS[usize(b.word())].clone()
+    }
+    if !t.is_optional() || (i != null && c.engine_speller_c_pointer(i)) {
+        return name
+    }
+    var out: String = ""
+    for _ in 0..<t.depth() {
+        out->append("?")
+    }
+    out->append(name)
+    return out
 }
 
 // zig: typed_locals.zig:Speller.cPointer
-pub fn (c: mut Engine)->engine_speller_c_pointer(_: EngineSpellerKey, _: u32) bool!BodyError {
-    return c->unported("zig:typed_locals.zig:Speller.cPointer")
+fn (c: Engine).engine_speller_c_pointer(i: u32) bool {
+    let info: TypeRow = c.input.types.row(i)
+    if !info.pointer || info.generic == i {
+        return false
+    }
+    let k: ?u32 = info.args[0].named_index()
+    return k != null && c.input.types.row(k).c_record != null
 }
 
 // zig: typed_locals.zig:Speller.named
-pub fn (c: mut Engine)->engine_speller_named(
-    _: EngineSpellerKey,
-    _: checked::Type,
-    _: u32,
+fn (c: mut Engine)->engine_speller_named(
+    s: mut EngineSpeller,
+    t: checked::Type,
+    i: u32,
 ) ?String!BodyError {
-    return c->unported("zig:typed_locals.zig:Speller.named")
+    let info: TypeRow = c.input.types.row(i)
+    let hole: bool = s.hole
+    s.hole = false
+    if info.param {
+        return info.name.clone()
+    }
+    if info.c_record != null || c.engine_speller_c_pointer(i) {
+        if c.engine_speller_c_pointer(i) {
+            return c.type_name_in(t)
+        }
+        return c.type_name_in(checked::Type.of_named(i))
+    }
+    let g: ?u32 = info.generic
+    if g == null {
+        return try c->engine_speller_declared(mut s, i)
+    }
+    let f: ?FuncShape = info.func
+    if f != null {
+        var out = "fn("
+        let sig: ?EngineSignature = s.signature
+        s.signature = null
+        let n: usize = f.modes.len()
+        let ret: bool = f.ret
+        for k in 0..<n {
+            let at: ?u32
+            if sig != null {
+                let d: ?Callee = c.signature_callee(sig)
+                if d == null {
+                    return c->missing_callee(sig)
+                }
+                at = d.types.params[k].start
+            } else {
+                at = null
+            }
+            let a: checked::Type = c.input.types.row(i).args[k]
+            let part: ?String = try c->engine_speller_function_part(mut s, a, sig, at)
+            if part == null {
+                return null
+            }
+            if k > 0 {
+                out->append(", ")
+            }
+            let shape: ?FuncShape = c.input.types.row(i).func
+            if shape == null {
+                panic("a function type lost its shape")
+            }
+            let mode: ParamMode = shape.modes[k]
+            out->append(mode.word())
+            out->append(part)
+        }
+        out->append(")")
+        if ret {
+            let at: ?u32
+            if sig != null {
+                let d: ?Callee = c.signature_callee(sig)
+                if d == null {
+                    return c->missing_callee(sig)
+                }
+                at = d.types.ret_at
+            } else {
+                at = null
+            }
+            let a: checked::Type = c.input.types.row(i).args[n]
+            let part: ?String = try c->engine_speller_function_part(mut s, a, sig, at)
+            if part == null {
+                return null
+            }
+            out->append(" ${part}")
+        }
+        return out
+    }
+    if g == i && (info.pointer || info.array != null) {
+        return null
+    }
+    if info.pointer {
+        let to: checked::Type = info.args[0]
+        if to == checked::VOID {
+            return "AnyPtr"
+        }
+        let part: ?String = try c->engine_speller_spell(mut s, to)
+        if part == null {
+            return null
+        }
+        return "Ptr<${part}>"
+    }
+    if c.input.types.row(g).name == SLICE_DECL {
+        let a: checked::Type = info.args[0]
+        let part: ?String = try c->engine_speller_spell(mut s, a)
+        if part == null {
+            return null
+        }
+        return "[]${part}"
+    }
+    let n: ?u64 = info.array
+    if n != null {
+        let a: checked::Type = info.args[0]
+        let item: ?String = try c->engine_speller_spell(mut s, a)
+        if item == null {
+            return null
+        }
+        if hole {
+            return "[_]${item}"
+        }
+        return "[${n}]${item}"
+    }
+    let count: usize = info.args.len()
+    let decl: ?String = try c->engine_speller_declared(mut s, g)
+    if decl == null {
+        return null
+    }
+    var out = "${decl}<"
+    for k in 0..<count {
+        let a: checked::Type = c.input.types.row(i).args[k]
+        let part: ?String = try c->engine_speller_spell(mut s, a)
+        if part == null {
+            return null
+        }
+        if k > 0 {
+            out->append(", ")
+        }
+        out->append(part)
+    }
+    out->append(">")
+    return out
 }
 
 // zig: typed_locals.zig:Speller.functionPart
-pub fn (c: mut Engine)->engine_speller_function_part(
-    _: EngineSpellerKey,
-    _: checked::Type,
-    _: ?EngineSignature,
-    _: ?u32,
+fn (c: mut Engine)->engine_speller_function_part(
+    s: mut EngineSpeller,
+    ty: checked::Type,
+    sig: ?EngineSignature,
+    at: ?u32,
 ) ?String!BodyError {
-    return c->unported("zig:typed_locals.zig:Speller.functionPart")
+    if sig != null {
+        let d: ?Callee = c.signature_callee(sig)
+        if d == null {
+            return c->missing_callee(sig)
+        }
+        let src: SourceRef = d.access.src
+        let w: ?EngineAliasSpelling = try c->engine_alias_spelling(src, at)
+        if w != null {
+            let text: ?String = try c->engine_repeat_alias(w, ty)
+            if text != null {
+                s.used_alias = true
+                return text
+            }
+        }
+    }
+    return try c->engine_speller_spell(mut s, ty)
 }
 
 // zig: typed_locals.zig:Speller.declared
-pub fn (c: mut Engine)->engine_speller_declared(_: EngineSpellerKey, _: u32) ?String!BodyError {
-    return c->unported("zig:typed_locals.zig:Speller.declared")
+fn (c: mut Engine)->engine_speller_declared(s: mut EngineSpeller, i: u32) ?String!BodyError {
+    let name: String = c.input.types.row(i).name.clone()
+    if try c->engine_is_builtin_name(name) || checked::Type.from_name(name) != null {
+        return name
+    }
+    if !try c->engine_sees_type(c.src.clone(), checked::Type.of_named(i)) {
+        return null
+    }
+    if c.input.types.row(i).in_test_file && !c.input.scope.is_test_file {
+        return null
+    }
+    let short: String = last_name(name)
+    let src: SourceRef = c.input.types.row(i).src
+    if try c->engine_same_module(src) {
+        return short.clone()
+    }
+    match src {
+        SourceRef.File => {
+            let file: diag::Source = c.input.units[usize(src.index)].src
+            if file.root && !file.in_std {
+                return null
+            }
+        }
+        _ => {}
+    }
+    let path: ?String = c.engine_source_module(src)
+    if path == null {
+        return c->unported("zig:typed_locals.zig:Speller.declared")
+    }
+    var m: ?u32 = null
+    for k, p in c.input.modules.paths {
+        if p == path {
+            m = u32(k)
+            break
+        }
+    }
+    if m == null {
+        return null
+    }
+    let bind: ?String = c.input.scope.binds[usize(m)]
+    if bind != null && c.engine_imported(m) {
+        return "${bind}::${short}"
+    }
+    if !try c->engine_lookup_can_import(m) || (c.input.modules.std_only(m) && !c.src.in_std) {
+        return null
+    }
+    let last: String = c.input.modules.engine_module_last(m)
+    for k, b in c.input.scope.binds {
+        if b == last && c.engine_imported(u32(k)) {
+            return null
+        }
+    }
+    let import_path: String = c.input.modules.engine_module_path(m)
+    if !s.imports.contains(import_path) {
+        s.imports->push(import_path.clone())
+    }
+    return "${last}::${short}"
 }
 
 // zig: typed_locals.zig:reportRepair
@@ -900,11 +1318,6 @@ struct EngineSiteKey {
     name_end: usize,
     text: String,
     file_name_end: ?u32 = null,
-}
-
-// Speller
-struct EngineSpellerKey {
-    index: u32,
 }
 
 // struct { name: []const u8, edit: []const diag.Piece }
