@@ -1,3 +1,6 @@
+import std
+import c
+import kova_selfhost::host
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -2519,10 +2522,33 @@ pub fn (c: mut Engine)->engine_report_closed(_: u32, _: String, _: EngineMove, _
 
 // zig: concurrency.zig:EndField.withTail
 pub fn (c: mut Engine)->engine_end_field_with_tail(
-    _: ?checked::Id<EngineEndField>,
-    _: checked::Run<checked::Text>,
+    field: ?checked::Id<EngineEndField>,
+    tail: checked::Run<checked::Text>,
 ) checked::Run<checked::Text>!BodyError {
-    return c->unported("zig:concurrency.zig:EndField.withTail")
+    if field == null {
+        return tail
+    }
+    var count: usize = 0
+    var p: ?checked::Id<EngineEndField> = field
+    for p != null {
+        count += 1
+        p = c.rows.end_fields[usize(p.index)].parent
+    }
+    var path = List<checked::Text>.new()
+    for _ in 0..<count {
+        path->push(checked::EMPTY_TEXT)
+    }
+    for name in c.out.text_run(tail) {
+        path->push(name)
+    }
+    p = field
+    for p != null {
+        let f: EngineEndField = c.rows.end_fields[usize(p.index)]
+        count -= 1
+        path[count] = f.name
+        p = f.parent
+    }
+    return c.out->add_text_run(path)
 }
 
 // zig: concurrency.zig:unchanged
@@ -2701,12 +2727,12 @@ pub fn (c: mut Engine)->engine_collect_from_place(
         if last == "sender" || last == "receiver" {
             var parent: EnginePath = from
             parent.fields.count -= 1
-            if try c->engine_paired_at(parent) {
+            if c.engine_paired_at(parent) {
                 let fields: checked::Run<checked::Text> = try c->engine_end_field_with_tail(
                     into,
                     checked::Run<checked::Text>{ .. },
                 )
-                try c->engine_add_end_hold(
+                c.engine_add_end_hold(
                     mut out,
                     EngineEndHold{
                         origin: from,
@@ -2729,7 +2755,7 @@ pub fn (c: mut Engine)->engine_collect_from_place(
             tail.count = held.fields.count - from.fields.count
         }
         let dest: checked::Run<checked::Text> = try c->engine_end_field_with_tail(into, tail)
-        try c->engine_add_end_hold(
+        c.engine_add_end_hold(
             mut out,
             EngineEndHold{
                 origin: held.origin,
@@ -2742,113 +2768,538 @@ pub fn (c: mut Engine)->engine_collect_from_place(
 }
 
 // zig: concurrency.zig:addEndHold
-pub fn (c: mut Engine)->engine_add_end_hold(
-    _: mut List<EngineEndHold>,
-    _: EngineEndHold,
-) !BodyError {
-    return c->unported("zig:concurrency.zig:addEndHold")
+pub fn (c: Engine).engine_add_end_hold(out: mut List<EngineEndHold>, held: EngineEndHold) {
+    if held.collection {
+        for h in out {
+            if (
+                h.collection
+                && c.engine_path_eql(h.origin, held.origin)
+                && h.fields.count == held.fields.count
+                && c.engine_starts_with(h.fields, held.fields)
+            ) {
+                return
+            }
+        }
+    }
+    out->push(held)
 }
 
 // zig: concurrency.zig:channelEndType
-pub fn (c: mut Engine)->engine_channel_end_type(_: EnginePath) checked::Type!BodyError {
-    return c->unported("zig:concurrency.zig:channelEndType")
+pub fn (c: Engine).engine_channel_end_type(end: EnginePath) checked::Type {
+    let i: u32 = end.channel_local()
+    var t: checked::Type = c.rows.locals.rows[usize(i)].type.base()
+    for f in c.out.text_run(end.fields) {
+        let s: ?u32 = t.named_index()
+        if s == null {
+            panic("channel end in an unnamed type")
+        }
+        let k: ?u32 = c.engine_types_field(s, String.over(c.out.text(f)))
+        if k == null {
+            panic("missing channel end field")
+        }
+        t = c.input.types.row(s).fields[usize(k)].type.base()
+    }
+    return t
 }
 
 // zig: concurrency.zig:channelAt
-pub fn (c: mut Engine)->engine_channel_at(_: EnginePath) ?u32!BodyError {
-    return c->unported("zig:concurrency.zig:channelAt")
+pub fn (c: Engine).engine_channel_at(p: EnginePath) ?u32 {
+    let i: u32 = p.channel_local()
+    var t: checked::Type = c.rows.locals.rows[usize(i)].type.base()
+    for f in c.out.text_run(p.fields) {
+        let s: ?u32 = t.named_index()
+        if s == null {
+            return null
+        }
+        let k: ?u32 = c.engine_types_field(s, String.over(c.out.text(f)))
+        if k == null {
+            return null
+        }
+        t = c.input.types.row(s).fields[usize(k)].type.base()
+    }
+    let s: ?u32 = t.named_index()
+    if s != null && c.engine_channel_kind(s) == EngineChannelKind.Channel {
+        return s
+    }
+    return null
 }
 
 // zig: concurrency.zig:pairedAt
-pub fn (c: mut Engine)->engine_paired_at(_: EnginePath) bool!BodyError {
-    return c->unported("zig:concurrency.zig:pairedAt")
+pub fn (c: Engine).engine_paired_at(p: EnginePath) bool {
+    if c.engine_channel_at(p) == null {
+        return false
+    }
+    var v: ?checked::ExprId = c.rows.locals.rows[usize(p.channel_local())].bound
+    if v == null {
+        return false
+    }
+    for name in c.out.text_run(p.fields) {
+        let row: checked::Expr = c.out.expr(v)
+        let k: checked::ExprKind = row.kind
+        match k {
+            checked::ExprKind.StructLit => {
+                let s: ?u32 = row.type.named_index()
+                if s == null {
+                    return false
+                }
+                let field: ?u32 = c.engine_types_field(s, String.over(c.out.text(name)))
+                if field == null {
+                    return false
+                }
+                v = c.out.item_run(k.fields)[usize(field)]
+            }
+            _ => break
+        }
+    }
+    match c.out.expr(v).kind {
+        checked::ExprKind.Call => return true
+        _ => return false
+    }
 }
 
 // zig: concurrency.zig:channelOf
-pub fn (c: mut Engine)->engine_channel_of(_: EnginePath) EnginePath!BodyError {
-    return c->unported("zig:concurrency.zig:channelOf")
+pub fn (c: mut Engine)->engine_channel_of(rec: EnginePath) EnginePath {
+    let l: EngineLocal = c.rows.locals.rows[usize(rec.channel_local())]
+    if l.bound == null || !c.engine_unchanged(l) || c.engine_paired_at(rec) {
+        return rec
+    }
+    for j in l.ends.start..<l.ends.end() {
+        let h: EngineEndHold = c.rows.end_holds[usize(j)]
+        var fields: checked::Run<checked::Text> = h.origin.fields
+        if (
+            h.collection
+            || h.fields.count != rec.fields.count + 1
+            || !c.engine_starts_with(h.fields, rec.fields)
+        ) {
+            continue
+        }
+        if (
+            String.over(c.out.text(c.out.text_run(h.fields)[usize(rec.fields.count)])) != "receiver"
+            || String.over(c.out.text(c.out.text_run(fields)[usize(fields.count - 1)]))
+                != "receiver"
+        ) {
+            continue
+        }
+        fields.count -= 1
+        let text: String = c.engine_place_text(h.origin.channel_local(), fields)
+        return EnginePath{ local: h.origin.local, fields: fields, text: c.out->intern(text), .. }
+    }
+    return rec
 }
 
 // zig: concurrency.zig:placeText
-pub fn (c: mut Engine)->engine_place_text(_: u32, _: checked::Run<checked::Text>) String!BodyError {
-    return c->unported("zig:concurrency.zig:placeText")
+pub fn (c: Engine).engine_place_text(i: u32, fields: checked::Run<checked::Text>) String {
+    var name: String = c.engine_local_name(c.rows.locals.rows[usize(i)])
+    for field in c.out.text_run(fields) {
+        name->append(".")
+        name->append(String.over(c.out.text(field)))
+    }
+    return name
 }
 
 // zig: concurrency.zig:stillHeld
-pub fn (c: mut Engine)->engine_still_held(
-    _: usize,
-    _: checked::Run<checked::Text>,
-    _: ?checked::Run<EngineFlow>,
-) bool!BodyError {
-    return c->unported("zig:concurrency.zig:stillHeld")
+pub fn (c: Engine).engine_still_held(
+    i: usize,
+    fields: checked::Run<checked::Text>,
+    flows: ?checked::Run<checked::Id<EngineFlow>>,
+) bool {
+    var f: checked::Id<EngineFlow> = c.rows.locals.rows[i].flow
+    if flows != null && i < usize(flows.count) {
+        f = c.rows.flow_refs[usize(flows.start) + i]
+    }
+    return !c.engine_flow_moved_out(c.rows.flows[usize(f.index)], fields)
 }
 
 // zig: concurrency.zig:Pass.emptied
-pub fn (c: mut Engine)->engine_pass_emptied(_: EngineDrainPass, _: usize) bool!BodyError {
-    return c->unported("zig:concurrency.zig:Pass.emptied")
+pub fn (c: Engine).engine_pass_emptied(p: EngineDrainPass, i: usize) bool {
+    let l: EngineLocal = c.rows.locals.rows[i]
+    if i >= usize(p.flows.count) {
+        return false
+    }
+    let f: checked::Id<EngineFlow> = c.rows.flow_refs[usize(p.flows.start) + i]
+    let at: ?u32 = c.rows.flows[usize(f.index)].cleared
+    return at != null && at == l.writes + l.indirect_writes && !l.capture && !c.engine_place_in(l)
 }
 
 // zig: concurrency.zig:Pass.gained
-pub fn (c: mut Engine)->engine_pass_gained(
-    _: EngineDrainPass,
-    _: usize,
-    _: checked::Type,
+fn (c: mut Engine)->engine_pass_gained(
+    p: EngineDrainPass,
+    i: usize,
+    sender: checked::Type,
 ) bool!BodyError {
-    return c->unported("zig:concurrency.zig:Pass.gained")
+    let l: EngineLocal = c.rows.locals.rows[i]
+    if i >= usize(p.uses.count) || l.hidden {
+        return false
+    }
+    let now: EngineDrainUses = l.engine_uses_of()
+    let before: EngineDrainUses = c.rows.drain_uses[usize(p.uses.start) + i]
+    let written: bool = now.writes != before.writes
+    if !written && now.reads == before.reads {
+        return false
+    }
+    if (
+        c.engine_pass_emptied(p, i)
+        || !c.engine_still_held(i, checked::Run<checked::Text>{ .. }, p.flows)
+    ) {
+        return false
+    }
+    var walk = EngineSenderWalk{ .. }
+    for _ in 0..<c.input.types.len() {
+        walk.seen->push(false)
+    }
+    return try c->engine_may_hold(l.type, sender, !written, mut walk)
 }
 
 // zig: concurrency.zig:Uses.of
-pub fn (c: mut Engine)->engine_uses_of(_: EngineLocal) EngineDrainUses!BodyError {
-    return c->unported("zig:concurrency.zig:Uses.of")
+fn (l: EngineLocal).engine_uses_of() EngineDrainUses {
+    return EngineDrainUses{ reads: l.reads, writes: l.writes + l.indirect_writes }
 }
 
+struct EngineSenderRequest {
+    type: checked::Type,
+    held: checked::Type,
+    sent: bool,
+}
+
+struct EngineSenderWalk {
+    seen: List<bool> = List<bool>.new(),
+    failure: ?BodyError = null,
+    answer: bool = false,
+}
+
+export fn engine_sender_continue(
+    c: mut Engine,
+    req: EngineSenderRequest,
+    walk: mut EngineSenderWalk,
+) {
+    let result: bool!BodyError = c->engine_may_hold(req.type, req.held, req.sent, mut walk)
+    if result.error != null {
+        walk.failure = result.error
+    } else {
+        walk.answer = result
+    }
+}
+
+#c(blocks)
 // zig: concurrency.zig:mayHold
-pub fn (c: mut Engine)->engine_may_hold(
-    _: checked::Type,
-    _: checked::Type,
-    _: bool,
-    _: mut List<bool>,
+fn (c: mut Engine)->engine_may_hold(
+    t: checked::Type,
+    h: checked::Type,
+    sent: bool,
+    walk: mut EngineSenderWalk,
 ) bool!BodyError {
-    return c->unported("zig:concurrency.zig:mayHold")
+    if host::stack_low() {
+        let req = EngineSenderRequest{ type: t, held: h, sent: sent }
+        let err: i32 = c::kova_host_fresh_stack(engine_sender_continue, mut c, req, mut walk)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if walk.failure != null {
+            return walk.failure
+        }
+        return walk.answer
+    }
+    if t == checked::ERR {
+        return false
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return (
+            try c->engine_may_hold(b.union_value(), h, sent, mut walk)
+            || try c->engine_may_hold(b.union_error(), h, sent, mut walk)
+        )
+    }
+    if !sent && b == h.base() {
+        return true
+    }
+    let i: ?u32 = b.named_index()
+    if i == null || walk.seen[usize(i)] {
+        return false
+    }
+    walk.seen[usize(i)] = true
+    let info: TypeRow = c.input.types.row(i)
+    if info.iface != null {
+        let slots: List<EngineDispatchSlot> = try c->engine_dispatch_slots(i)
+        for slot in slots {
+            let sig: EngineSignature = try c->engine_signature_at(slot.sig)
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee == null {
+                return c->missing_callee(sig)
+            }
+            for j in 0..<callee.types.params.len() {
+                let row: ?Callee = c.signature_callee(sig)
+                if row == null {
+                    return c->missing_callee(sig)
+                }
+                let param: checked::Type = row.types.params[j].type
+                var taken = EngineSenderWalk{ .. }
+                for k in 0..<c.input.types.len() {
+                    taken.seen->push(k == i)
+                }
+                if try c->engine_may_hold(param, h, false, mut taken) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if c.input.types.row(info.engine_types_decl(i)).name == SLICE_DECL {
+        return false
+    }
+    let count: usize = info.args.len()
+    if sent && c.engine_channel_kind(i) != null {
+        for j in 0..<count {
+            let a: checked::Type = c.input.types.row(i).args[j]
+            var carried = EngineSenderWalk{ .. }
+            for _ in 0..<c.input.types.len() {
+                carried.seen->push(false)
+            }
+            if try c->engine_may_hold(a, h, false, mut carried) {
+                return true
+            }
+        }
+    }
+    for j in 0..<count {
+        let a: checked::Type = c.input.types.row(i).args[j]
+        if try c->engine_may_hold(a, h, sent, mut walk) {
+            return true
+        }
+    }
+    for k in 0..<c.input.types.row(i).lists() {
+        for j in 0..<c.input.types.row(i).list(k).len() {
+            let field: checked::Type = c.input.types.row(i).list(k)[j].type
+            if try c->engine_may_hold(field, h, sent, mut walk) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 // zig: concurrency.zig:originalHolder
-pub fn (c: mut Engine)->engine_original_holder(_: EnginePath) ?EnginePath!BodyError {
-    return c->unported("zig:concurrency.zig:originalHolder")
+fn (c: mut Engine)->engine_original_holder(original: EnginePath) ?EnginePath {
+    if c.engine_still_held(usize(original.channel_local()), original.fields, null) {
+        return original
+    }
+    for i, l in c.rows.locals.rows {
+        if l.hidden || !c.engine_unchanged(l) {
+            continue
+        }
+        for j in l.ends.start..<l.ends.end() {
+            let held: EngineEndHold = c.rows.end_holds[usize(j)]
+            if (
+                held.clone
+                || held.collection
+                || !c.engine_path_eql(held.origin, original)
+                || !c.engine_still_held(i, held.fields, null)
+            ) {
+                continue
+            }
+            let f: checked::Run<checked::Text> = held.fields
+            if (
+                f.count == 0
+                || String.over(c.out.text(c.out.text_run(f)[usize(f.count - 1)])) != "sender"
+            ) {
+                continue
+            }
+            var path = EnginePath{ local: u32(i), fields: f, .. }
+            path.fields.count -= 1
+            if c.engine_channel_at(path) == null {
+                continue
+            }
+            let name: String = c.engine_place_text(u32(i), f)
+            return EnginePath{ local: u32(i), fields: f, text: c.out->intern(name), .. }
+        }
+    }
+    return null
 }
 
 // zig: concurrency.zig:senderBorrower
-pub fn (c: mut Engine)->engine_sender_borrower(
-    _: EnginePath,
-    _: bool,
-) ?EngineSenderBorrowerKey!BodyError {
-    return c->unported("zig:concurrency.zig:senderBorrower")
+fn (c: Engine).engine_sender_borrower(place: EnginePath) ?EngineSenderBorrowerKey!BodyError {
+    var borrower: ?EngineSenderBorrowerKey = null
+    for k, g in c.rows.locals.rows {
+        if g.group == null || g.hidden {
+            continue
+        }
+        let borrows: checked::Run<EngineTaskBorrow> = c.rows.flows[usize(g.flow.index)].borrows
+        for j in borrows.start..<borrows.end() {
+            let ln: EngineTaskBorrow = c.rows.task_borrows[usize(j)]
+            if (
+                !try c.engine_path_holds(ln.path, place) && !try c.engine_path_holds(place, ln.path)
+            ) {
+                continue
+            }
+            if borrower != null {
+                borrower.several = true
+            } else {
+                borrower = EngineSenderBorrowerKey{ borrow: ln, group: u32(k), .. }
+            }
+        }
+    }
+    return borrower
 }
 
 // zig: concurrency.zig:HeldEnds.add
-pub fn (c: mut Engine)->engine_held_ends_add(
-    _: EngineHeldEndsKey,
-    _: EnginePath,
-    _: EngineHeldEndsAddArg3Key,
-    _: bool,
+fn (c: Engine).engine_held_ends_add(
+    ends: mut EngineHeldEnds,
+    place: EnginePath,
+    how: EngineSenderHow,
+    caller_owns: bool,
 ) !BodyError {
-    return c->unported("zig:concurrency.zig:HeldEnds.add")
+    let text = String.over(c.out.text(place.text))
+    if ends.names.len() != 0 {
+        ends.names->append(", ")
+    }
+    ends.names->append("`${text}`")
+    if caller_owns {
+        return
+    }
+    if ends.closes.len() != 0 {
+        ends.closes->append("; ")
+    }
+    match how {
+        EngineSenderHow.End => ends.closes->append("`(own ${text}).close()`")
+        EngineSenderHow.Collection => {
+            ends.closes->append("let the collection in `${text}` go out of scope")
+        }
+        EngineSenderHow.Value => {
+            ends.closes->append("keep no sender in `${text}` past a pass of the loop")
+        }
+    }
+    if ends.task_sender == null {
+        let b: ?EngineSenderBorrowerKey = try c.engine_sender_borrower(place)
+        if b != null {
+            if (
+                how == EngineSenderHow.End
+                && b.borrow.arg_site != null
+                && c.engine_path_eql(b.borrow.path, place)
+                && String.over(c.out.text(b.borrow.arg)) == text
+            ) {
+                ends.task_sender = text.clone()
+            } else {
+                ends.task_sender = ""
+            }
+        }
+    }
 }
 
 // zig: concurrency.zig:reportOtherSenders
-pub fn (c: mut Engine)->engine_report_other_senders(
-    _: u32,
-    _: String,
-    _: EnginePath,
-    _: ?EnginePath,
-    _: ?EngineDrainPass,
+fn (c: mut Engine)->engine_report_other_senders(
+    at: u32,
+    ch: String,
+    original: EnginePath,
+    holder: ?EnginePath,
+    pass: ?EngineDrainPass,
 ) bool!BodyError {
-    return c->unported("zig:concurrency.zig:reportOtherSenders")
+    if !c.engine_followed(usize(original.channel_local()), pass) {
+        return false
+    }
+    let caller_owns: bool
+    if holder != null {
+        caller_owns = c.rows.locals.rows[usize(holder.channel_local())].caller_param()
+    } else {
+        caller_owns = false
+    }
+    var ends = EngineHeldEnds{ .. }
+    let sender: checked::Type = c.engine_channel_end_type(original)
+    let flows: ?checked::Run<checked::Id<EngineFlow>>
+    if pass != null {
+        flows = pass.flows
+    } else {
+        flows = null
+    }
+    for i in 0..<c.rows.locals.rows.len() {
+        let l: EngineLocal = c.rows.locals.rows[i]
+        let before: usize = ends.names.len()
+        if c.engine_followed(i, pass) {
+            for j in l.ends.start..<l.ends.end() {
+                let held: EngineEndHold = c.rows.end_holds[usize(j)]
+                if (
+                    !c.engine_path_eql(held.origin, original)
+                    || !c.engine_still_held(i, held.fields, flows)
+                ) {
+                    continue
+                }
+                if (
+                    pass != null
+                    && held.collection
+                    && held.fields.count == 0
+                    && c.engine_pass_emptied(pass, i)
+                ) {
+                    continue
+                }
+                if (
+                    holder != null
+                    && holder.local == u32(i)
+                    && holder.fields.count == held.fields.count
+                    && c.engine_starts_with(holder.fields, held.fields)
+                ) {
+                    continue
+                }
+                if ends.names.len() == 0 && holder != null {
+                    try c.engine_held_ends_add(mut ends, holder, EngineSenderHow.End, caller_owns)
+                }
+                let name: String = c.engine_place_text(u32(i), held.fields)
+                let place = EnginePath{
+                    local: u32(i),
+                    fields: held.fields,
+                    text: c.out->intern(name),
+                    ..
+                }
+                let how: EngineSenderHow
+                if held.collection {
+                    how = EngineSenderHow.Collection
+                } else {
+                    how = EngineSenderHow.End
+                }
+                try c.engine_held_ends_add(mut ends, place, how, false)
+            }
+        }
+        if (
+            pass != null && ends.names.len() == before && try c->engine_pass_gained(pass, i, sender)
+        ) {
+            let name: String = c.engine_local_name(l)
+            let place = EnginePath{ local: u32(i), text: c.out->intern(name), .. }
+            try c.engine_held_ends_add(mut ends, place, EngineSenderHow.Value, false)
+        }
+    }
+    if ends.names.len() == 0 {
+        return false
+    }
+    let message = "this receive could never see `${ch}` close: this function can still hold a sender of it in ${ends.names}"
+    let caller: String
+    if caller_owns {
+        caller = "take the receiver alone once the caller has closed its sender; "
+    } else {
+        caller = ""
+    }
+    let tasks: String
+    let end: ?String = ends.task_sender
+    if end != null {
+        if end.len() > 0 {
+            tasks = "give each task that borrows a sender its own end, for example `own ${end}.clone()`; "
+        } else {
+            tasks = "give tasks that borrow these ends a sender of their own first; "
+        }
+    } else {
+        tasks = ""
+    }
+    c->engine_report(
+        at,
+        "receive-holds-sender",
+        own message,
+        "${caller}${tasks}close every locally held sender before receiving, after its last use on each path: ${ends.closes}",
+    )
+    return true
 }
 
 // zig: concurrency.zig:followed
-pub fn (c: mut Engine)->engine_followed(_: usize, _: ?EngineDrainPass) bool!BodyError {
-    return c->unported("zig:concurrency.zig:followed")
+fn (c: Engine).engine_followed(i: usize, pass: ?EngineDrainPass) bool {
+    if pass != null {
+        return i < usize(pass.tracked.count) && c.rows.drain_tracked[usize(pass.tracked.start) + i]
+    }
+    let l: EngineLocal = c.rows.locals.rows[i]
+    return !l.hidden && c.engine_unchanged(l)
 }
 
 // zig: concurrency.zig:ReceiveDrain.of
@@ -2902,55 +3353,506 @@ pub fn (c: Engine).engine_receive_drain_of(f: ast::For) ?EngineReceiveDrainKey!B
 }
 
 // zig: concurrency.zig:mayReturn
-pub fn (c: mut Engine)->engine_may_return(_: ast::Stmts) bool!BodyError {
-    return c->unported("zig:concurrency.zig:mayReturn")
+fn (c: mut Engine)->engine_may_return(body: ast::Stmts) bool!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.MayReturn{ body: body })
+        return answer.yes
+    }
+    return try c->engine_may_return_inner(body)
+}
+
+fn (c: mut Engine)->engine_may_return_inner(body: ast::Stmts) bool!BodyError {
+    for j in 0..<usize(body.count) {
+        let arena: ast::Arena = c.file.arena
+        let s: ast::Stmt = arena.stmts(body)[j]
+        let nested: ast::Stmts
+        match s {
+            ast::Stmt.Ret => return true
+            ast::Stmt.For => nested = s.value.body.stmts
+            ast::Stmt.Taskgroup => nested = s.value.body.stmts
+            ast::Stmt.Hold => nested = s.value.body.stmts
+            ast::Stmt.Lock => nested = s.value.body.stmts
+            ast::Stmt.Expr => {
+                let choice: ?ast::Choice = ast::Choice.of(
+                    parser::strip_parens(s.value, arena),
+                    arena,
+                )
+                if choice != null {
+                    for i in 0..<choice.len(arena) {
+                        if try c->engine_may_return(choice.block(i, c.file.arena).stmts) {
+                            return true
+                        }
+                    }
+                }
+                continue
+            }
+            _ => continue
+        }
+        if try c->engine_may_return(nested) {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: concurrency.zig:drainWaitsForClose
-pub fn (c: mut Engine)->engine_drain_waits_for_close(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:concurrency.zig:drainWaitsForClose")
+fn (c: mut Engine)->engine_drain_waits_for_close(e: ast::ExprRef) bool!BodyError {
+    let n: usize = c.rows.loops.rows.len()
+    if n == 0 {
+        return false
+    }
+    let drain: ?EngineReceiveDrainKey = c.rows.loops.rows[n - 1].receive_drain
+    if drain == null || drain.head.index != e.index {
+        return false
+    }
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    let cap: ast::ExprRef
+    match k {
+        ast::ExprKind.MethodCall => {
+            cap = parser::strip_parens(c.file.arena.operands.get(k.args)[0], c.file.arena)
+        }
+        _ => panic("receive without a method call")
+    }
+    for entry in c.rows.narrowed_capability.reversed() {
+        if entry.key == cap.index {
+            return false
+        }
+    }
+    let narrowed: checked::Run<EnginePath> = try c.engine_narrowed_of(cap)
+    return narrowed.count == 0 && !try c->engine_may_return(drain.body)
 }
 
 // zig: concurrency.zig:heldSender
-pub fn (c: mut Engine)->engine_held_sender(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:concurrency.zig:heldSender")
+pub fn (c: mut Engine)->engine_held_sender(e: ast::ExprRef) !BodyError {
+    if c.ctx.dead {
+        return
+    }
+    let at: u32 = c.file.arena.expr(e).start
+    let call: ast::ExprKind = c.file.arena.expr(e).kind
+    let o: ast::ExprRef
+    match call {
+        ast::ExprKind.MethodCall => {
+            if (
+                call.args.len() == 1
+                && try c->engine_time_limited(c.file.arena.operands.get(call.args)[0])
+            ) {
+                return
+            }
+            o = parser::strip_parens(call.object, c.file.arena)
+        }
+        _ => panic("receive without a method call")
+    }
+    let k: ast::ExprKind = c.file.arena.expr(o).kind
+    let object: ast::ExprRef
+    match k {
+        ast::ExprKind.Field => {
+            if k.name.text(c.src) != "receiver" {
+                return
+            }
+            object = k.object
+        }
+        _ => return
+    }
+    let p: EnginePath = try c->engine_path_of(o)
+    let i: ?u32 = p.local
+    if i == null {
+        return
+    }
+    let source: String = c.engine_source(object)
+    var rec = EnginePath{ local: i, fields: p.fields, text: c.out->intern(source), .. }
+    rec.fields.count -= 1
+    let s: ?u32 = c.engine_channel_at(rec)
+    if s == null || c.rows.flows[usize(c.rows.locals.rows[usize(i)].flow.index)].moved != null {
+        return
+    }
+    let channel: EnginePath = c->engine_channel_of(rec)
+    let ch = String.over(c.out.text(channel.text)).clone()
+    var fields = List<checked::Text>.from(c.out.text_run(channel.fields))
+    fields->push(c.out->intern("sender"))
+    let original = EnginePath{
+        local: channel.local,
+        fields: c.out->add_text_run(fields),
+        text: c.out->intern("${ch}.sender"),
+        ..
+    }
+    let holder: ?EnginePath = c->engine_original_holder(original)
+    if try c->engine_drain_waits_for_close(e) {
+        if holder == null {
+            let n = u32(c.rows.locals.rows.len())
+            let entry = EngineDrainPass{
+                flows: checked::Run<checked::Id<EngineFlow>>{
+                    start: u32(c.rows.flow_refs.len()),
+                    count: n,
+                },
+                tracked: checked::Run<bool>{ start: u32(c.rows.drain_tracked.len()), count: n },
+                uses: checked::Run<EngineDrainUses>{
+                    start: u32(c.rows.drain_uses.len()),
+                    count: n,
+                },
+            }
+            for j, x in c.rows.locals.rows {
+                c.rows.flow_refs->push(x.flow)
+                let tracked: bool = c.engine_followed(j, null)
+                c.rows.drain_tracked->push(tracked)
+                c.rows.drain_uses->push(x.engine_uses_of())
+            }
+            let last: usize = c.rows.loops.rows.len() - 1
+            var loop_: EngineLoop = c.rows.loops.rows[last]
+            if loop_.receive_drain == null {
+                panic("receive without a drain")
+            }
+            loop_.receive_drain.end = EngineDrainEnd{
+                channel: channel.text,
+                original: original,
+                entry: entry,
+            }
+            c.rows.loops->put(u32(last), loop_)
+            return
+        }
+        if try c->engine_report_other_senders(at, ch, original, holder, null) {
+            return
+        }
+    }
+    if holder == null {
+        return
+    }
+    let l: EngineLocal = c.rows.locals.rows[usize(holder.channel_local())]
+    let text = String.over(c.out.text(holder.text)).clone()
+    let b: ?EngineSenderBorrowerKey = try c.engine_sender_borrower(holder)
+    if b != null {
+        let ln: EngineTaskBorrow = b.borrow
+        let task = String.over(c.out.text(ln.task))
+        let message = "this receive could never see `${ch}` close: the task `${task}`, spawned on line ${c.engine_line_of(ln.at)}, borrows `${text}` until the `}` of ${c.engine_block_name(b.group)}, so this function still holds a sender of it"
+        let arg = String.over(c.out.text(ln.arg)).clone()
+        let direct: bool = c.engine_path_eql(ln.path, holder) && arg == text
+        let site: ?u32 = ln.arg_site
+        if site != null && ln.repeated && direct {
+            let clone = "own ${text}.clone()"
+            let close = "(own ${text}).close()"
+            let words = "give each task a sender of its own, `${clone}`, then close the original after the spawn loop and before receiving: `${close}`"
+            let g: ?EngineGroup = c.rows.locals.rows[usize(b.group)].group
+            if g == null {
+                panic("task borrow without a group")
+            }
+            let insertion: ?diag::Piece
+            if !b.several && holder.fields.count == 1 && try c->engine_fresh_channel(l, g) {
+                insertion = c.engine_close_after_loop(
+                    g,
+                    at,
+                    ln.at,
+                    site,
+                    c.engine_local_name(l),
+                    close,
+                )
+            } else {
+                insertion = null
+            }
+            if insertion != null {
+                var fix = EngineFix{ text: own words, .. }
+                fix.edit->push(
+                    diag::Piece{ start: site, end: site + u32(arg.len()), text: own clone, .. },
+                )
+                fix.edit->push(own insertion)
+                c->engine_report_fix(at, "receive-holds-sender", own message, own fix)
+                return
+            }
+            c->engine_report(
+                at,
+                "receive-holds-sender",
+                own message,
+                "give each task its own sender, `${clone}`. Close the original, `${close}`, after its last use and before receiving; if it must stay open, use a separate channel for these tasks",
+            )
+            return
+        }
+        let fix: String
+        if b.several || !direct || site == null {
+            fix = "have the tasks take only a sender of their own, then close the original before receiving: `(own ${text}).close()`"
+        } else {
+            fix = "give the task the sender, `own ${arg}`, which it drops as it ends"
+        }
+        c->engine_report(at, "receive-holds-sender", own message, own fix)
+        return
+    }
+    if l.caller_param() {
+        let field: ?u32 = c.engine_types_field(s, "receiver")
+        if field == null {
+            panic("channel without a receiver")
+        }
+        let rx: String = c.engine_tn(c.input.types.row(s).fields[usize(field)].type)
+        let name: String = c.engine_local_name(l)
+        c->engine_report(
+            at,
+            "receive-holds-sender",
+            "this receive could never see `${ch}` close: `${name}` is borrowed, so the caller holds its sender, `${text}`, until this call ends",
+            "take the receiver alone, a `${rx}` parameter, and pass the channel's `receiver` once the caller has closed its sender",
+        )
+        return
+    }
+    let flow: EngineFlow = c.rows.flows[usize(l.flow.index)]
+    var moved_some: bool = flow.moved != null
+    if !moved_some {
+        for j in flow.parts.start..<flow.parts.end() {
+            if c.engine_starts_with(holder.fields, c.rows.part_moves[usize(j)].names) {
+                moved_some = true
+                break
+            }
+        }
+    }
+    let suffix: String
+    if moved_some {
+        suffix = ", on a path that reaches this line"
+    } else {
+        suffix = ""
+    }
+    let message = "this receive could never see `${ch}` close: this function still holds its sender, `${text}`${suffix}"
+    c->engine_report(
+        at,
+        "receive-holds-sender",
+        own message,
+        "close the sender before the receive, `(own ${text}).close()`, once its clones are given to the tasks that send; or give the sender itself to one of them, in place of a clone",
+    )
 }
 
 // zig: concurrency.zig:drainEnd
-pub fn (c: mut Engine)->engine_drain_end(_: EngineReceiveDrainKey, _: EngineState) !BodyError {
-    return c->unported("zig:concurrency.zig:drainEnd")
+pub fn (c: mut Engine)->engine_drain_end(d: EngineReceiveDrainKey, back: EngineState) !BodyError {
+    let end: ?EngineDrainEnd = d.end
+    if end == null {
+        return
+    }
+    var pass: EngineDrainPass = end.entry
+    if back.dead {
+        pass.uses = checked::Run<EngineDrainUses>{ .. }
+    } else {
+        pass.flows = back.flows
+    }
+    let ch = String.over(c.out.text(end.channel)).clone()
+    let at: u32 = c.file.arena.expr(d.head).start
+    try c->engine_report_other_senders(at, ch, end.original, null, pass)
 }
 
 // zig: concurrency.zig:channelNew
-pub fn (c: mut Engine)->engine_channel_new(_: checked::ExprId) bool!BodyError {
-    return c->unported("zig:concurrency.zig:channelNew")
+fn (c: mut Engine)->engine_channel_new(v: checked::ExprId) bool!BodyError {
+    let k: checked::ExprKind = c.out.expr(v).kind
+    match k {
+        checked::ExprKind.Call => {
+            if k.call.through != null {
+                return false
+            }
+            let sig: EngineSignature = try c->engine_signature_at(k.call.func)
+            let callee: ?Callee = c.signature_callee(sig)
+            if callee == null {
+                return c->missing_callee(sig)
+            }
+            return (
+                c.engine_source_in_std(callee.access.src)
+                && try c->signature_std_name(k.call.func) == "std::Channel<T>.new"
+            )
+        }
+        _ => return false
+    }
 }
 
 // zig: concurrency.zig:freshChannel
-pub fn (c: mut Engine)->engine_fresh_channel(_: EngineLocal, _: EngineGroup) bool!BodyError {
-    return c->unported("zig:concurrency.zig:freshChannel")
+fn (c: mut Engine)->engine_fresh_channel(l: EngineLocal, g: EngineGroup) bool!BodyError {
+    if (
+        l.block_start != g.enclosing
+        || l.mutable
+        || c.rows.flows[usize(l.flow.index)].parts.count != 0
+    ) {
+        return false
+    }
+    let bound: ?checked::ExprId = l.bound
+    return bound != null && try c->engine_channel_new(bound)
 }
 
 // zig: concurrency.zig:closeAfterLoop
-pub fn (c: mut Engine)->engine_close_after_loop(
-    _: EngineGroup,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: String,
-    _: String,
-) ?diag::Piece!BodyError {
-    return c->unported("zig:concurrency.zig:closeAfterLoop")
+fn (c: Engine).engine_close_after_loop(
+    g: EngineGroup,
+    receive_at: u32,
+    spawn_at: u32,
+    arg_at: u32,
+    channel: String,
+    close: String,
+) ?diag::Piece {
+    let arena: ast::Arena = c.file.arena
+    let body: []ast::Stmt = arena.stmts(g.body)
+    for i, stmt in body {
+        let loop_: ast::For
+        match stmt {
+            ast::Stmt.For => loop_ = stmt.value
+            _ => continue
+        }
+        if spawn_at < loop_.start || spawn_at >= loop_.body.end {
+            continue
+        }
+        if loop_.has_break {
+            return null
+        }
+        match loop_.header {
+            ast::ForHeader.Range, ast::ForHeader.Each => {}
+            _ => return null
+        }
+        if loop_.body.stmts.count != 1 {
+            return null
+        }
+        let only: ast::Stmt = arena.stmts(loop_.body.stmts)[0]
+        let expr: ast::ExprRef
+        match only {
+            ast::Stmt.Expr => expr = parser::strip_parens(only.value, arena)
+            _ => return null
+        }
+        let kind: ast::ExprKind = arena.expr(expr).kind
+        let spawned: ast::ExprRef
+        match kind {
+            ast::ExprKind.Try => spawned = parser::strip_parens(kind.value, arena)
+            _ => spawned = expr
+        }
+        match arena.expr(spawned).kind {
+            ast::ExprKind.Spawn => {
+                if arena.expr(spawned).start != spawn_at {
+                    return null
+                }
+            }
+            _ => return null
+        }
+        if i + 1 == body.len() {
+            return null
+        }
+        let after: ast::Stmt = body[i + 1]
+        let next: ast::For
+        match after {
+            ast::Stmt.For => next = after.value
+            _ => return null
+        }
+        let pull: ?ast::Local = next.pull(arena)
+        let binding: ast::Local
+        if pull != null {
+            binding = pull
+        } else {
+            if next.has_break {
+                return null
+            }
+            let sent: ast::Range
+            let read: ast::Range
+            match loop_.header {
+                ast::ForHeader.Range => sent = loop_.header.value
+                _ => return null
+            }
+            match next.header {
+                ast::ForHeader.Range => read = next.header.value
+                _ => return null
+            }
+            if (
+                sent.inclusive != read.inclusive
+                || !c.engine_same_literal_bound(sent.start, read.start)
+                || !c.engine_same_literal_bound(sent.end, read.end)
+            ) {
+                return null
+            }
+            if next.body.stmts.count == 0 {
+                return null
+            }
+            let first: ast::Stmt = arena.stmts(next.body.stmts)[0]
+            match first {
+                ast::Stmt.Local => binding = first.value
+                _ => return null
+            }
+        }
+        if binding.value == null {
+            return null
+        }
+        let receive: ast::ExprRef = parser::strip_parens(binding.value, arena)
+        match arena.expr(receive).kind {
+            ast::ExprKind.MethodCall => {
+                if arena.expr(receive).start != receive_at {
+                    return null
+                }
+            }
+            _ => return null
+        }
+        var uses = EngineSenderUse{ receive: receive, arg_at: arg_at, .. }
+        var walk: ast::Walker = ast::Walker.new()
+        walk->stmts(c.ctx.statement.body)
+        for walk->visit(arena, mut uses) == ast::Walked.Stop {
+            let e: ?ast::ExprRef = uses.current
+            if e == null {
+                panic("sender visitor stopped without an expression")
+            }
+            c.engine_sender_use_expr(mut uses, e, channel, mut walk)
+        }
+        if uses.found {
+            return null
+        }
+        let line: u32 = c.src.line_starts[usize(c.engine_line_of(next.start) - 1)]
+        let indent: String = c.src.text[usize(line)..<usize(next.start)]
+        for b in indent.bytes() {
+            if b != ' ' && b != '\t' {
+                return null
+            }
+        }
+        return diag::Piece{ start: next.start, end: next.start, text: "${close}\n${indent}", .. }
+    }
+    return null
 }
 
 // zig: concurrency.zig:sameLiteralBound
-pub fn (c: mut Engine)->engine_same_literal_bound(_: ast::ExprRef, _: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:concurrency.zig:sameLiteralBound")
+fn (c: Engine).engine_same_literal_bound(a: ast::ExprRef, b: ast::ExprRef) bool {
+    let arena: ast::Arena = c.file.arena
+    let x: ast::ExprKind = arena.expr(parser::strip_parens(a, arena)).kind
+    let y: ast::ExprKind = arena.expr(parser::strip_parens(b, arena)).kind
+    match x {
+        ast::ExprKind.Int => {
+            match y {
+                ast::ExprKind.Int => {
+                    return (
+                        x.c == null
+                        && y.c == null
+                        && x.magnitude == y.magnitude
+                        && x.negative == y.negative
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
 }
 
 // zig: concurrency.zig:SenderUse.expr
-pub fn (c: mut Engine)->engine_sender_use_expr(_: EngineSenderUseKey, _: ast::ExprRef) !BodyError {
-    return c->unported("zig:concurrency.zig:SenderUse.expr")
+fn (c: Engine).engine_sender_use_expr(
+    u: mut EngineSenderUse,
+    e: ast::ExprRef,
+    channel: String,
+    walk: mut ast::Walker,
+) {
+    if u.found {
+        return
+    }
+    let node: ast::Expr = c.file.arena.expr(e)
+    let k: ast::ExprKind = node.kind
+    match k {
+        ast::ExprKind.Field => {
+            if node.start == u.arg_at && k.name.text(c.src) == "sender" {
+                return
+            }
+        }
+        _ => {}
+    }
+    if e.index == u.receive.index {
+        match k {
+            ast::ExprKind.MethodCall => {
+                for arg in c.file.arena.operands.get(k.args).reversed() {
+                    walk->expr(arg)
+                }
+            }
+            _ => panic("receive without a method call")
+        }
+        return
+    }
+    u.found = c.engine_names_use(e, channel)
+    if !u.found {
+        node.parts(mut walk, c.file.arena, mut u)
+    }
 }
 
 // zig: concurrency.zig:reportBorrow
@@ -3057,13 +3959,17 @@ pub fn (c: mut Engine)->engine_task_args_alone(_: ast::ExprRef) !BodyError {
 }
 
 // enum { end, collection, value }
-struct EngineHeldEndsAddArg3Key {
-    index: u32,
+enum EngineSenderHow implements std::Equality {
+    End,
+    Collection,
+    Value,
 }
 
 // HeldEnds
-struct EngineHeldEndsKey {
-    index: u32,
+struct EngineHeldEnds {
+    names: String = "",
+    closes: String = "",
+    task_sender: ?String = null,
 }
 
 // struct { call: *const ast.Expr, index: *const ast.Expr }
@@ -3080,12 +3986,34 @@ struct EngineReceiverKey {
 
 // SenderBorrower
 struct EngineSenderBorrowerKey {
-    index: u32,
+    borrow: EngineTaskBorrow,
+    group: u32,
+    several: bool = false,
 }
 
 // SenderUse
-struct EngineSenderUseKey {
-    index: u32,
+struct EngineSenderUse implements ast::Visitor {
+    receive: ast::ExprRef,
+    arg_at: u32,
+    current: ?ast::ExprRef = null,
+    found: bool = false,
+}
+
+fn (u: mut EngineSenderUse)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+    u.current = e
+    return ast::Walked.Stop
+}
+
+fn (_: mut EngineSenderUse)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineSenderUse)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineSenderUse)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // SpawnLine

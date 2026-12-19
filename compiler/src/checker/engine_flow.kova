@@ -1,3 +1,4 @@
+import kova_selfhost::host
 import std::mem
 import kova_selfhost::diag
 import kova_selfhost::ast
@@ -2075,8 +2076,51 @@ pub fn (c: mut Engine)->engine_unlimited_io(e: ast::ExprRef) ?EngineUnlimited!Bo
 }
 
 // zig: flow.zig:timeLimited
-pub fn (c: mut Engine)->engine_time_limited(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:flow.zig:timeLimited")
+fn (c: mut Engine)->engine_time_limited(e: ast::ExprRef) bool!BodyError {
+    if host::stack_low() {
+        let answer: EngineAnswer = try c->engine_fresh_stack(EngineTurn.TimeLimited{ e: e })
+        return answer.yes
+    }
+    return try c->engine_time_limited_inner(e)
+}
+
+fn (c: mut Engine)->engine_time_limited_inner(e: ast::ExprRef) bool!BodyError {
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(inner).kind
+    match k {
+        ast::ExprKind.Name => {
+            let i: ?u32 = c.engine_find_local(c.src.spelling(k.text))
+            if i == null {
+                return false
+            }
+            let l: EngineLocal = c.rows.locals.rows[usize(i)]
+            let decl: ?ast::Local = l.bound_decl
+            if l.mutable || decl == null || decl.value == null {
+                return false
+            }
+            return try c->engine_time_limited(decl.value)
+        }
+        ast::ExprKind.MethodCall => {
+            if k.arrow {
+                return false
+            }
+            var narrowed = false
+            for entry in c.rows.narrowed_capability.reversed() {
+                if entry.key == inner.index {
+                    narrowed = true
+                    break
+                }
+            }
+            if !narrowed {
+                return false
+            }
+            if k.name.text(c.src) == "within" {
+                return true
+            }
+            return try c->engine_time_limited(k.object)
+        }
+        _ => return false
+    }
 }
 
 // zig: flow.zig:bindUnlimited
