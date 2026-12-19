@@ -112,3 +112,38 @@ test "anonymous bodies publish reads in the parent and roll back as a unit" {
     testing::expect(c.rows.anons.len() == 0 && c.rows.locals.rows[0].reads == 0)
     testing::expect(c.rows.function_signatures.len() == 0 && c.out.next_local().index == 1)
 }
+
+test "anonymous parameter suggestions avoid later names and trial edits rewind" {
+    var c: Engine = trial_engine()
+    c.ctx.statement.text = c.out->intern("fn f() { let b = 1 }")
+    let t: checked::Type = c.input.types->append(
+        TypeRow{ name: "pkg::UserID<T>", src: SourceRef.File{ index: 0 }, .. },
+    )
+    var taken = List<String>.from(["a"])
+    testing::expect(try c->engine_param_name(t, mut taken) == "user_i_d")
+    testing::expect(try c->engine_param_name(t, mut taken) == "c")
+    let ref: ast::Ref<ast::Reported> = c.file.arena.reported->add(
+        ast::Reported{ name: "anonymous", at: 0, .. },
+    )
+    let x: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Name{ text: diag::Spelling.span(0, 1) } },
+    )
+    let stmts: ast::Stmts = c.file.arena->add_stmts(
+        List<ast::Stmt>.from([ast::Stmt.Ret{ value: ast::Return{ start: 0, value: x, .. } }]),
+    )
+    let a = ast::Anon{
+        params: ast::Run<ast::Param>{ .. },
+        body: ast::Block{ stmts: stmts, start: 0, end: 1, .. },
+        reported: ref,
+        ..
+    }
+    let before: EngineSnapshot = c->snapshot()
+    c->engine_amend_anon_fix(a, ref, "fn() bool")
+    testing::expect(c.file.arena.reported.get(ref).fix == "write `fn() bool { return x }`")
+    let inner: EngineSnapshot = c->snapshot()
+    c->engine_amend_anon_fix(a, ref, "fn() u8")
+    try c->rollback(inner)
+    testing::expect(c.file.arena.reported.get(ref).fix == "write `fn() bool { return x }`")
+    try c->rollback(before)
+    testing::expect(c.file.arena.reported.get(ref).fix == null)
+}

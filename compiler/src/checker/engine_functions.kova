@@ -650,13 +650,65 @@ pub fn (c: mut Engine)->engine_match_type(
 }
 
 // zig: functions.zig:callbackUse
-pub fn (c: mut Engine)->engine_callback_use(_: ast::ExprRef, _: u32) !BodyError {
-    return c->unported("zig:functions.zig:callbackUse")
+pub fn (c: mut Engine)->engine_callback_use(e: ast::ExprRef, i: u32) !BodyError {
+    var l: EngineLocal = c.rows.locals.rows[usize(i)]
+    l.reads += 1
+    c.rows.locals->put(i, l)
+    let name: String = c.engine_local_name(l)
+    let t: String = c.engine_tn(l.type)
+    let keep: String
+    if l.anon_param {
+        keep = "to store a function, store a declared function by its name"
+    } else {
+        keep = "to keep the function it is given, take it with `own`, `${name}: own ${t}`, which holds a declared function only"
+    }
+    let at: u32 = c.file.arena.expr(e).start
+    c->engine_report(
+        at,
+        "callback-escape",
+        "`${name}` is a parameter of the function type `${t}`, which may hold an anonymous function that borrows its caller's locals for the call, so it is only called or passed on: never bound to a local, stored or returned",
+        "call it, as `${name}(…)`, or pass it where `${t}` is taken; ${keep}",
+    )
 }
 
 // zig: functions.zig:callbackKept
-pub fn (c: mut Engine)->engine_callback_kept(_: ast::ExprRef, _: String, _: String) bool!BodyError {
-    return c->unported("zig:functions.zig:callbackKept")
+pub fn (c: mut Engine)->engine_callback_kept(
+    arg: ast::ExprRef,
+    callee: String,
+    param: String,
+) bool!BodyError {
+    let x: ast::ExprRef = parser::strip_parens(arg, c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    let i: ?u32
+    match k {
+        ast::ExprKind.Name => i = c.engine_find_local(c.src.spelling(k.text))
+        _ => return false
+    }
+    if i == null {
+        return false
+    }
+    var l: EngineLocal = c.rows.locals.rows[usize(i)]
+    if !l.callback {
+        return false
+    }
+    l.reads += 1
+    c.rows.locals->put(i, l)
+    let name: String = c.engine_local_name(l)
+    let t: String = c.engine_tn(l.type)
+    let fix: String
+    if l.anon_param {
+        fix = "`${name}` is a parameter of this anonymous function, whose header is the one the function type it is passed for asks for: write `own ${t}` in both, in place of `${t}`, so a declared function is passed for it"
+    } else {
+        fix = "take `${name}` with `own` too, `${name}: own ${t}`, so its callers pass a declared function"
+    }
+    let at: u32 = c.file.arena.expr(x).start
+    c->engine_report(
+        at,
+        "callback-escape",
+        "`${name}` is a parameter of the function type `${t}`, which may hold an anonymous function that borrows the locals it reads for the call, and `${callee}` takes ${param} with `own`, so it may keep it",
+        own fix,
+    )
+    return true
 }
 
 // zig: functions.zig:ownRead
@@ -678,8 +730,35 @@ pub fn (c: mut Engine)->engine_own_kept(i: u32) !BodyError {
 }
 
 // zig: functions.zig:anonPlace
-pub fn (c: mut Engine)->engine_anon_place(_: ast::ExprRef) !BodyError {
-    return c->unported("zig:functions.zig:anonPlace")
+pub fn (c: mut Engine)->engine_anon_place(e: ast::ExprRef) !BodyError {
+    let kind: ast::ExprKind = c.file.arena.expr(e).kind
+    let a: ast::Anon
+    match kind {
+        ast::ExprKind.Anon => a = kind.value
+        _ => panic("expected anonymous function")
+    }
+    if a.reported != null {
+        return
+    }
+    let at: u32 = c.file.arena.expr(e).start
+    let message = "an anonymous function is only an argument for a parameter of a function type: it borrows the locals it reads for that call, so it can't be bound to a local, stored or returned"
+    let name: ?String = c.engine_anon_reads(a)
+    if name != null {
+        c->engine_report(
+            at,
+            "anonymous-place",
+            own message,
+            "it reads `${name}` of the body around it, which only an argument may: write it as the argument itself, where the function is passed; a declared function, a value that can be stored, reads only its parameters",
+        )
+        return
+    }
+    let header: String = c->engine_named_header(a)
+    c->engine_report(
+        at,
+        "anonymous-place",
+        own message,
+        "declare it at the top level, as `${header} { … }`, and use its name, a value that can be stored",
+    )
 }
 
 // zig: functions.zig:namedHeader
@@ -706,30 +785,76 @@ pub fn (c: mut Engine)->engine_named_header(a: ast::Anon) String {
     return out
 }
 
+// Suspend each expression to resolve its name against the enclosing checker.
+struct EngineAnonReadsWalk implements ast::Visitor {
+    current: ast::ExprRef,
+}
+
 // zig: functions.zig:anonReads
-pub fn (c: mut Engine)->engine_anon_reads(_: ast::Anon) ?String!BodyError {
-    return c->unported("zig:functions.zig:anonReads")
+fn (c: Engine).engine_anon_reads(a: ast::Anon) ?String {
+    var v = EngineAnonReadsWalk{ current: ast::ExprRef{ index: 0 } }
+    var w = ast::Walker.new()
+    a.body.parts(mut w, c.file.arena, mut v)
+    for w->visit(c.file.arena, mut v) == ast::Walked.Stop {
+        let found: ?String = c.engine_anon_reads_walk_expr(a.params, v.current)
+        if found != null {
+            return found
+        }
+        c.file.arena.expr(v.current).parts(mut w, c.file.arena, mut v)
+    }
+    return null
 }
 
 // zig: functions.zig:anonReads.Walk.name
-pub fn (c: mut Engine)->engine_anon_reads_walk_name(
-    _: EngineAnonReadsWalkNameArg0Key,
-    _: String,
-) !BodyError {
-    return c->unported("zig:functions.zig:anonReads.Walk.name")
+fn (c: Engine).engine_anon_reads_walk_name(params: ast::Run<ast::Param>, name: String) bool {
+    for q in c.file.arena.anon_params.get(params) {
+        if q.name.text(c.src) == name {
+            return false
+        }
+    }
+    return c.engine_find_local(name) != null
 }
 
 // zig: functions.zig:anonReads.Walk.expr
-pub fn (c: mut Engine)->engine_anon_reads_walk_expr(
-    _: EngineAnonReadsWalkExprArg0Key,
-    _: ast::ExprRef,
-) !BodyError {
-    return c->unported("zig:functions.zig:anonReads.Walk.expr")
+fn (c: Engine).engine_anon_reads_walk_expr(params: ast::Run<ast::Param>, e: ast::ExprRef) ?String {
+    let kind: ast::ExprKind = c.file.arena.expr(e).kind
+    let name: String
+    match kind {
+        ast::ExprKind.Name => name = c.src.spelling(kind.text)
+        ast::ExprKind.Call => name = kind.callee.text(c.src)
+        _ => return null
+    }
+    if c.engine_anon_reads_walk_name(params, name) {
+        return name.clone()
+    }
+    return null
+}
+
+fn (v: mut EngineAnonReadsWalk)->expr(e: ast::ExprRef, _: ast::Arena) ast::Walked {
+    v.current = e
+    return ast::Walked.Stop
+}
+
+fn (_: mut EngineAnonReadsWalk)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineAnonReadsWalk)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EngineAnonReadsWalk)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // zig: functions.zig:captureChange
-pub fn (c: mut Engine)->engine_capture_change(_: u32, _: String, _: String) !BodyError {
-    return c->unported("zig:functions.zig:captureChange")
+pub fn (c: mut Engine)->engine_capture_change(at: u32, name: String, what: String) !BodyError {
+    c->engine_report(
+        at,
+        "capture-change",
+        "`${name}` is a local of the body this anonymous function is written in, which it borrows read-only for the call, so it can't ${what}",
+        "change it outside the anonymous function, before or after the call: an anonymous function changes only its own locals and the `mut` parameters its function type gives it",
+    )
 }
 
 // The declared mode and type, before substituting inferred arguments.
@@ -834,7 +959,7 @@ pub fn (c: mut Engine)->engine_anon_arg(
     let header: String = try c->engine_anon_header(a, f)
     let issue: ?ast::Ref<ast::Reported> = a.reported
     if issue != null {
-        try c->engine_amend_anon_fix(a, issue, header)
+        c->engine_amend_anon_fix(a, issue, header)
         if a.params.len() != f.count {
             return null
         }
@@ -900,22 +1025,92 @@ pub fn (c: mut Engine)->engine_anon_header(a: ast::Anon, f: EngineTypesFuncOf) S
 }
 
 // zig: functions.zig:paramName
-pub fn (c: mut Engine)->engine_param_name(_: checked::Type, _: mut List<String>) String!BodyError {
-    return c->unported("zig:functions.zig:paramName")
+pub fn (c: mut Engine)->engine_param_name(
+    t: checked::Type,
+    taken: mut List<String>,
+) String!BodyError {
+    var of_type: ?String = null
+    let i: ?u32 = t.base().named_index()
+    if i != null {
+        let info: TypeRow = c.input.types.row(i)
+        if !info.param && info.func == null && info.array == null && info.name != SLICE_DECL {
+            let sep: ?usize = info.name.last_index_of("::")
+            let start: usize
+            if sep != null {
+                start = sep + 2
+            } else {
+                start = 0
+            }
+            let tail: String = info.name[start..]
+            let bare: String = tail[..<(tail.index_of("<") ?? tail.len())]
+            if bare.len() > 0 && bare[0] >= 'A' && bare[0] <= 'Z' {
+                var snake = ""
+                for k, ch in bare.bytes() {
+                    if ch >= 'A' && ch <= 'Z' {
+                        if k > 0 {
+                            snake->append("_")
+                        }
+                        snake->push(ch + 32)
+                    } else {
+                        snake->push(ch)
+                    }
+                }
+                of_type = own snake
+            }
+        }
+    }
+    var chosen: ?String = null
+    if of_type != null && try c.engine_name_free(of_type, taken) {
+        chosen = own of_type
+    } else {
+        let letters = "abcdefghijklmnopqrstuvwxyz"
+        for k in 0..<letters.len() {
+            let letter: String = letters[k..<(k + 1)]
+            if try c.engine_name_free(letter, taken) {
+                chosen = letter.clone()
+                break
+            }
+        }
+    }
+    if chosen == null {
+        var names = List<checked::Text>.new()
+        for written in taken {
+            names->push(c.out->intern(written))
+        }
+        let avoid: checked::Run<checked::Text> = c.out->add_text_run(names)
+        let fresh: String = try c->engine_fresh_avoiding("arg", avoid)
+        taken->push(fresh.clone())
+        return fresh
+    }
+    taken->push(chosen.clone())
+    return chosen
 }
 
 // zig: functions.zig:anonWritten
-pub fn (c: mut Engine)->engine_anon_written(_: ast::Anon, _: String) String!BodyError {
-    return c->unported("zig:functions.zig:anonWritten")
+pub fn (c: Engine).engine_anon_written(a: ast::Anon, header: String) String {
+    if a.body.stmts.count == 1 {
+        let s: ast::Stmt = c.file.arena.all_statements()[usize(a.body.stmts.start)]
+        match s {
+            ast::Stmt.Ret => {
+                let value: ?ast::ExprRef = s.value.value
+                if value != null && s.value.start == a.body.start {
+                    return "${header} { return ${c.engine_source(value)} }"
+                }
+            }
+            _ => {}
+        }
+    }
+    return "${header} { … }"
 }
 
 // zig: functions.zig:amendAnonFix
 pub fn (c: mut Engine)->engine_amend_anon_fix(
-    _: ast::Anon,
-    _: ast::Ref<ast::Reported>,
-    _: String,
-) !BodyError {
-    return c->unported("zig:functions.zig:amendAnonFix")
+    a: ast::Anon,
+    r: ast::Ref<ast::Reported>,
+    header: String,
+) {
+    let written: String = c.engine_anon_written(a, header)
+    c->patch_anon_fix(r, "write `${written}`")
 }
 
 // zig: functions.zig:headerDiffers
@@ -983,8 +1178,8 @@ pub fn (c: mut Engine)->engine_header_differs(
             return true
         }
         if mode != m {
-            let expected: String = try c->engine_header_mode_said(m)
-            let actual: String = try c->engine_header_mode_said(mode)
+            let expected: String = m.engine_mode_said()
+            let actual: String = mode.engine_mode_said()
             c->engine_report(
                 at,
                 "anonymous-header",
@@ -1028,10 +1223,6 @@ pub fn (c: mut Engine)->engine_header_differs(
         return true
     }
     return false
-}
-
-fn (c: mut Engine)->engine_header_mode_said(_: ParamMode) String!BodyError {
-    return c->unported("zig:tables.zig:modeSaid")
 }
 
 // zig: functions.zig:passesOn
@@ -1977,14 +2168,4 @@ pub fn (c: mut Engine)->engine_captured_later(
 struct EngineHeldCapture {
     capture: u32,
     path: EnginePath,
-}
-
-// @This()
-struct EngineAnonReadsWalkExprArg0Key {
-    index: u32,
-}
-
-// @This()
-struct EngineAnonReadsWalkNameArg0Key {
-    index: u32,
 }
