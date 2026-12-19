@@ -6,8 +6,20 @@ import kova_selfhost::parser
 import kova_selfhost::diag
 
 // zig: views.zig:lastName
-pub fn (c: mut Engine)->engine_views_last_name(_: String) String!BodyError {
-    return c->unported("zig:views.zig:lastName")
+pub fn engine_views_last_name(text: String) String {
+    let dot: ?usize = text.last_index_of(".")
+    let k: usize
+    if dot != null {
+        k = dot + 1
+    } else {
+        k = 0
+    }
+    let tail: String = text[k..]
+    let n: usize = tail.index_of("[") ?? tail.len()
+    if n == 0 {
+        return "copy"
+    }
+    return tail[..<n].clone()
 }
 
 // zig: views.zig:sameWithin
@@ -48,10 +60,19 @@ pub fn (c: Engine).engine_copy_origin_text(ws: checked::Run<EnginePath>) ?String
 
 // zig: views.zig:withoutTemps
 pub fn (c: mut Engine)->engine_without_temps(
-    _: checked::Run<EnginePath>,
-    _: EnginePath,
+    ws: checked::Run<EnginePath>,
+    with: EnginePath,
 ) checked::Run<EnginePath>!BodyError {
-    return c->unported("zig:views.zig:withoutTemps")
+    let start = u32(c.rows.paths.len())
+    for i in ws.start..<ws.end() {
+        let w: EnginePath = c.rows.paths[usize(i)]
+        if w.kind == EngineWithinKind.Temp {
+            c.rows.paths->push(with)
+        } else {
+            c.rows.paths->push(w)
+        }
+    }
+    return checked::Run<EnginePath>{ start: start, count: ws.count }
 }
 
 // zig: views.zig:viewMeets
@@ -115,11 +136,34 @@ fn (c: Engine).engine_changes_through(root: u32, name: u32) bool {
 }
 
 // zig: views.zig:parenAround
-pub fn (c: mut Engine)->engine_paren_around(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-) ast::ExprRef!BodyError {
-    return c->unported("zig:views.zig:parenAround")
+pub fn (c: Engine).engine_paren_around(e: ast::ExprRef, inner: ast::ExprRef) ast::ExprRef {
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    let args: ast::Run<ast::ExprRef>
+    match k {
+        ast::ExprKind.Binary => {
+            if parser::strip_parens(k.lhs, c.file.arena) == inner {
+                return k.lhs
+            }
+            if parser::strip_parens(k.rhs, c.file.arena) == inner {
+                return k.rhs
+            }
+            return inner
+        }
+        ast::ExprKind.Call => args = k.args
+        ast::ExprKind.MethodCall => {
+            if parser::strip_parens(k.object, c.file.arena) == inner {
+                return k.object
+            }
+            args = k.args
+        }
+        _ => return inner
+    }
+    for arg in c.file.arena.operands.get(args) {
+        if parser::strip_parens(arg, c.file.arena) == inner {
+            return arg
+        }
+    }
+    return inner
 }
 
 // zig: views.zig:Given.forText
@@ -1929,7 +1973,7 @@ pub fn (c: mut Engine)->engine_held_read_value(e: ast::ExprRef, t: checked::Type
                 binder = local.binding.match_at
             }
             let plain: ?checked::Text
-            if value != null && try c->engine_declared_before(e, binder) {
+            if value != null && c.engine_declared_before(e, binder) {
                 plain = value
             } else {
                 plain = null
@@ -1952,16 +1996,28 @@ pub fn (c: mut Engine)->engine_held_read_value(e: ast::ExprRef, t: checked::Type
 }
 
 // zig: views.zig:declaredBefore
-pub fn (c: mut Engine)->engine_declared_before(_: ast::ExprRef, _: u32) bool!BodyError {
-    return c->unported("zig:views.zig:declaredBefore")
+pub fn (c: Engine).engine_declared_before(e: ast::ExprRef, at: u32) bool {
+    var names = EngineExpressions{ .. }
+    ast::walk(e, c.file.arena, mut names)
+    var before = true
+    for x in names.refs {
+        c.engine_declared_before_names_expr(x, at, mut before)
+    }
+    return before
 }
 
 // zig: views.zig:declaredBefore.Names.expr
-pub fn (c: mut Engine)->engine_declared_before_names_expr(
-    _: EngineDeclaredBeforeNamesExprArg0Key,
-    _: ast::ExprRef,
-) !BodyError {
-    return c->unported("zig:views.zig:declaredBefore.Names.expr")
+pub fn (c: Engine).engine_declared_before_names_expr(x: ast::ExprRef, at: u32, before: mut bool) {
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Name => {
+            let i: ?u32 = c.engine_find_local(c.src.spelling(k.text))
+            if i != null && c.rows.locals.rows[usize(i)].start >= at {
+                before.* = false
+            }
+        }
+        _ => {}
+    }
 }
 
 // zig: views.zig:reportHeld
@@ -1990,26 +2046,87 @@ pub fn (c: mut Engine)->engine_report_held_once(
 }
 
 // zig: views.zig:itemsOf
-pub fn (c: mut Engine)->engine_items_of(_: String, _: String) ?String!BodyError {
-    return c->unported("zig:views.zig:itemsOf")
+pub fn engine_items_of(a: String, b: String) ?String {
+    let i: ?usize = a.index_of("[")
+    let j: ?usize = b.index_of("[")
+    if i == null || j == null || i == 0 || a[..<i] != b[..<j] {
+        return null
+    }
+    return a[..<i].clone()
 }
 
 // zig: views.zig:replaceFix
 pub fn (c: mut Engine)->engine_views_replace_fix(
-    _: EngineLocal,
-    _: EngineChange,
+    l: EngineLocal,
+    ch: EngineChange,
 ) ?String!BodyError {
-    return c->unported("zig:views.zig:replaceFix")
+    let place: ?ast::ExprRef = l.named
+    if place == null || !ch.replaceable || !c.engine_literal_items(place) {
+        return null
+    }
+    let path: EnginePath = try c->engine_path_of(place)
+    let t: ?checked::Type = c.engine_views_path_type(path)
+    if t != null && t != l.type {
+        return null
+    }
+    let x = String.over(c.out.text(ch.place))
+    if String.over(c.out.text(ch.how)) != "assigned" || c.engine_source(place) != x {
+        return null
+    }
+    let tail: String = c.src.text[usize(ch.at)..]
+    let rest: String = tail[..<(tail.index_of("\n") ?? tail.len())]
+    if !rest.starts_with(x) {
+        return null
+    }
+    var i: usize = x.len()
+    for i < rest.len() && rest[i] == ' ' {
+        i += 1
+    }
+    if !rest[i..].starts_with("= ") {
+        return null
+    }
+    i += 2
+    var end: usize = rest.len()
+    for i < end && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\r') {
+        i += 1
+    }
+    for end > i && (rest[end - 1] == ' ' || rest[end - 1] == '\t' || rest[end - 1] == '\r') {
+        end -= 1
+    }
+    if i == end {
+        return null
+    }
+    return "to keep the value it replaces, write `let ${c.engine_local_name(l)} = mem::replace(mut ${x}, ${rest[i..<end]})` here, in place of the `let` on line ${l.line}"
 }
 
 // zig: views.zig:literalItems
-pub fn (c: mut Engine)->engine_literal_items(_: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:views.zig:literalItems")
+pub fn (c: Engine).engine_literal_items(e: ast::ExprRef) bool {
+    var at: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    for {
+        let k: ast::ExprKind = c.file.arena.expr(at).kind
+        match k {
+            ast::ExprKind.Field => at = parser::strip_parens(k.object, c.file.arena)
+            ast::ExprKind.Index => {
+                let subscript: ast::ExprRef = parser::strip_parens(k.index, c.file.arena)
+                match c.file.arena.expr(subscript).kind {
+                    ast::ExprKind.Int, ast::ExprKind.String => {
+                        at = parser::strip_parens(k.object, c.file.arena)
+                    }
+                    _ => return false
+                }
+            }
+            _ => return true
+        }
+    }
 }
 
 // zig: views.zig:ownedVar
-pub fn (c: mut Engine)->engine_owned_var(_: EngineLocal) ?String!BodyError {
-    return c->unported("zig:views.zig:ownedVar")
+pub fn (c: Engine).engine_owned_var(l: EngineLocal) ?String {
+    let fix = String.over(c.out.text(l.owner_fix))
+    if l.within.count == 0 || l.tried || l.once || !fix.starts_with("let ") {
+        return null
+    }
+    return "declare it with `var` and make it an owner, on line ${l.line}: `var ${fix[4..]}`"
 }
 
 // zig: views.zig:ownerType
@@ -2024,8 +2141,16 @@ pub fn (c: mut Engine)->engine_owner_type(t: checked::Type) ?String!BodyError {
 }
 
 // zig: views.zig:ownerDecl
-pub fn (c: mut Engine)->engine_owner_decl(_: EngineLocal, _: String) ?String!BodyError {
-    return c->unported("zig:views.zig:ownerDecl")
+pub fn (c: mut Engine)->engine_owner_decl(l: EngineLocal, assign: String) ?String!BodyError {
+    if !l.once {
+        return null
+    }
+    let t: ?String = try c->engine_owner_type(l.type)
+    if t == null {
+        return null
+    }
+    let name: String = c.engine_local_name(l)
+    return "make `${name}` an owner: declare it `let ${name}: ${t}` on line ${l.line}, and assign it owners, as `${assign}`"
 }
 
 // zig: views.zig:viewMoved
@@ -2247,8 +2372,27 @@ pub fn (c: mut Engine)->engine_find_span_expr(_: EngineFindSpanKey, _: ast::Expr
 }
 
 // zig: views.zig:arraySubject
-pub fn (c: mut Engine)->engine_array_subject(_: ast::ExprRef) String!BodyError {
-    return c->unported("zig:views.zig:arraySubject")
+pub fn (c: Engine).engine_array_subject(e: ast::ExprRef) String {
+    let text: String = c.engine_source(e)
+    if text.len() <= 40 && !text.contains("\n") {
+        return text
+    }
+    var preview = "["
+    let k: ast::ExprKind = c.file.arena.expr(e).kind
+    match k {
+        ast::ExprKind.ArrayLit => {
+            for item in c.file.arena.operands.get(k.items) {
+                let written: String = c.engine_source(item)
+                if preview.len() + written.len() + ", …]".len() > 40 || written.contains("\n") {
+                    break
+                }
+                preview->append("${written}, ")
+            }
+        }
+        _ => panic("expected an array literal")
+    }
+    preview->append("…]")
+    return preview
 }
 
 // zig: views.zig:bindView
@@ -2279,7 +2423,7 @@ pub fn (c: mut Engine)->engine_bind_view(
                     let subject: String
                     let message: String
                     if array {
-                        subject = try c->engine_array_subject(inner)
+                        subject = c.engine_array_subject(inner)
                         message = "`${subject}` is borrowed as a slice, but the array is dropped at the end of this statement, so `${name}` can't hold a view of it"
                     } else {
                         subject = x.clone()
@@ -2403,7 +2547,7 @@ pub fn (c: mut Engine)->engine_bind_view(
             }
             EngineWithinKind.Copy => {
                 let t = String.over(c.out.text(w.text)).clone()
-                let last: String = try c->engine_views_last_name(t)
+                let last: String = engine_views_last_name(t)
                 let y: String = try c->engine_fresh_named(last)
                 let where: String
                 if assigned && c.ctx.block_start > l.block_start {
@@ -3550,7 +3694,7 @@ pub fn (c: mut Engine)->engine_report_twice(
         operand = part.expr
         source = part.expr
     } else {
-        operand = try c->engine_paren_around(e, copied.expr)
+        operand = c.engine_paren_around(e, copied.expr)
         source = copied.expr
     }
     let copy: ?String = try c->engine_copy_of(c.engine_source(source), ty)
@@ -4416,7 +4560,7 @@ pub fn (c: mut Engine)->engine_later_use_of(
         if borrowed_part != null {
             outer = borrowed_part.expr
         } else {
-            outer = try c->engine_paren_around(e, g.expr)
+            outer = c.engine_paren_around(e, g.expr)
         }
         let copy: ?String = try c->engine_copy_of(c.engine_source(held_from), copied_type)
         let fixed: String
@@ -4755,15 +4899,81 @@ pub fn (c: Engine).engine_call_example(e: ast::ExprRef, arg: ast::ExprRef, with:
 
 // zig: views.zig:shapeMismatch
 pub fn (c: mut Engine)->engine_shape_mismatch(
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-    _: checked::ExprId,
-    _: checked::Type,
-    _: EngineTypeText,
-    _: String,
-    _: String,
+    e: ast::ExprRef,
+    arg: ast::ExprRef,
+    v: checked::ExprId,
+    want: checked::Type,
+    wanted: EngineTypeText,
+    callee: String,
+    param: String,
 ) !BodyError {
-    return c->unported("zig:views.zig:shapeMismatch")
+    let x: String = try c->engine_text(arg)
+    let t: checked::Type = c.out.expr(v).type
+    if try c->engine_returns_other(arg, t, want, wanted, callee, param) {
+        return
+    }
+    let given: String = (try c->engine_value_type(v)).with_article()
+    let at: u32 = c.file.arena.expr(arg).start
+    if !want.is_union() {
+        let fix: String
+        if t == checked::STRING && c.engine_slice_item(want) != null {
+            let bytes = "${x}.bytes()"
+            fix = "pass its bytes: `${c.engine_call_example(e, arg, bytes)}`"
+        } else {
+            let from: checked::Type
+            let prefix: String
+            if t.is_optional() {
+                from = t.item()
+                prefix = "?"
+            } else {
+                from = t
+                prefix = ""
+            }
+            let to: checked::Type
+            if want.is_optional() {
+                to = want.item()
+            } else {
+                to = want
+            }
+            if c.engine_types_pointee(from) == checked::VOID && c.engine_types_pointee(to) != null {
+                fix = "cast it to the pointer it is on a typed binding first, as `let typed: ${prefix}Ptr<u8> = ptr::cast(${x})`, and pass that"
+            } else {
+                fix = c.engine_shape_fix(want, t)
+            }
+        }
+        c->engine_report(
+            at,
+            "type-mismatch",
+            "`${callee}` takes ${wanted.with_article()} for ${param}, but this is ${given}",
+            own fix,
+        )
+        return
+    }
+    let p: EnginePath = try c->engine_path_of(arg)
+    if (
+        p.local != null
+        && p.fields.count == 0
+        && c.rows.locals.rows[usize(p.local)].type.base().is_union()
+    ) {
+        let note: ?EngineNote = try c->engine_narrowed_by(arg)
+        if note != null {
+            let why: String = try c.engine_why_narrowed(note)
+            c->engine_report(
+                at,
+                "type-mismatch",
+                "`${callee}` takes a value or an error, ${wanted.quoted()}, for ${param}, and `${x}` is ${given} here: ${why}, so it holds no error",
+                "move this call before that test, while `${x}` may hold an error",
+            )
+            return
+        }
+    }
+    let fix: String = c.engine_may_fail(e, arg)
+    c->engine_report(
+        at,
+        "type-mismatch",
+        "`${callee}` takes a value or an error, ${wanted.quoted()}, for ${param}, and `${x}` is ${given}",
+        own fix,
+    )
 }
 
 // zig: views.zig:shapeFix
@@ -5900,7 +6110,7 @@ pub fn (c: mut Engine)->engine_borrowable(
     }
     if !l.mutable {
         let var_type: String = (try c->engine_owner_type(l.type)) ?? t.clone()
-        let owned: ?String = try c->engine_owned_var(l)
+        let owned: ?String = c.engine_owned_var(l)
         let fix: String
         if owned != null {
             fix = own owned
@@ -6401,11 +6611,6 @@ pub fn (c: mut Engine)->engine_end_borrowed(l: EngineBorrow) !BodyError {
 struct EngineBorrowedPart {
     expr: ast::ExprRef,
     type: checked::Type,
-}
-
-// @This()
-struct EngineDeclaredBeforeNamesExprArg0Key {
-    index: u32,
 }
 
 // FindSpan

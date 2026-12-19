@@ -421,3 +421,196 @@ pub fn (c: mut Engine)->engine_interfaces_hash_fix(t: checked::Type) String!Body
     }
     return "add `${add}` to `${name}`'s line: `${types.implements_line(d, add)}`; the compiler then writes its `${what}` from the fields"
 }
+
+// zig: interfaces.zig:lineSaid
+fn (c: mut Engine)->engine_line_said(line: EngineBuiltinLine, on: Target) String!BodyError {
+    var text = ""
+    for cond in line.conditions {
+        if !cond.on.engine_target_eql(on) {
+            continue
+        }
+        if text == "" {
+            let param: ?checked::Type = line.param
+            if param == null {
+                panic("condition on a built-in line without a parameter")
+            }
+            let i: ?u32 = param.named_index()
+            if i == null || c.input.types->demand(i) == null {
+                return BodyError.PrefixDamage
+            }
+            text->append("${c.input.types.row(i).name}:")
+        } else {
+            text->append(" &")
+        }
+        // Built-in lines are declared in std, where names stay qualified.
+        let bound: Target = cond.bound
+        match bound {
+            Target.Iface => {
+                if c.input.types->demand(bound.index) == null {
+                    return BodyError.PrefixDamage
+                }
+            }
+            Target.Std => {}
+        }
+        text->append(" ${c.engine_target_name(bound)}")
+    }
+    return text
+}
+
+// zig: interfaces.zig:unmetFixIn
+fn (c: mut Engine)->engine_unmet_fix_in(
+    t: checked::Type,
+    i: u32,
+    indexes: EngineTypeIndexes,
+) String!BodyError {
+    let first: ?EngineUnmet = try c->engine_unmet_for(t, i, indexes)
+    if first != null {
+        var u: EngineUnmet = first
+        for !u.nested {
+            let target: Target = u.cond.bound
+            match target {
+                Target.Std => break
+                Target.Iface => {
+                    let next: ?EngineUnmet = try c->engine_unmet_for(u.arg, target.index, indexes)
+                    if next == null {
+                        break
+                    }
+                    u = next
+                }
+            }
+        }
+        if u.nested {
+            let inner: String = c.type_name_in(u.arg)
+            let states: String
+            if u.arg.depth() == 1 {
+                states = "tell the two nulls apart in a type of its own, a struct holding the inner optional as a field (`value: ${inner}`) or an enum with a variant for each state, or, for a field whose key may be left out, `serde::Presence<${c.type_name_in(u.arg.item())}>` (absent, null or a value)"
+            } else {
+                states = "tell the nulls apart in a type of its own, an enum with a variant for each state"
+            }
+            return "`?${inner}` is an optional of an optional, which has no form on the wire: a null is one null there, so the inner optional's null would read back as the outer's; ${states}"
+        }
+        let target: Target = u.cond.bound
+        let bound: String = c.engine_target_name(target)
+        let arg: String = c.type_name_in(u.arg)
+        let fix: String
+        match target {
+            // The loop already followed every conditional interface. This
+            // recursive call only renders the final, unconditional failure.
+            Target.Iface => fix = try c->engine_unmet_fix_in(u.arg, target.index, indexes)
+            Target.Std => fix = try c->engine_std_unmet_fix_only(u.arg, target.tag) ?? ""
+        }
+        let on: String = c.engine_target_name(u.cond.on)
+        let who: String
+        let said: String
+        if u.line != null {
+            let line: EngineBuiltinLine = indexes.lines[usize(u.line)]
+            who = line.name.clone()
+            said = try c->engine_line_said(line, u.cond.on)
+        } else {
+            let d: TypeRow = c.input.types.row(u.decl)
+            who = c.spelled_in(d)
+            said = d.said_text(c.input.types, u.cond.on)
+        }
+        return "`${who}` implements `${on}` if `${said}`, and `${arg}` doesn't implement `${bound}`: ${fix}"
+    }
+    let iface: TypeRow = c.input.types.row(i)
+    let standard: bool = c.engine_source_in_std(iface.src)
+    if t.named_index() == null && standard && iface.name == "serde::MapKey" {
+        return "a map's keys are text on the wire, and `String` is the one built-in `${c.spelled_in(iface)}`: make its keys `String`s, written from each key with `\${k}` and read back with its type's `parse`"
+    }
+    if t == checked::TYPE_U8 && standard && iface.name.starts_with("serde::") {
+        let where: String
+        let l: ?EngineLineOf = indexes.line_of(checked::TYPE_U8)
+        if l != null {
+            let line: EngineBuiltinLine = indexes.lines[usize(l.line)]
+            let origin: SourceRef = line.src
+            match origin {
+                SourceRef.Std => {
+                    let p: ?Prefix = c.input.types.installed()
+                    if p == null {
+                        return BodyError.PrefixDamage
+                    }
+                    let file: BoundFile!RowError = p.scope(usize(origin.index))
+                    if file.error != null {
+                        return BodyError.PrefixDamage
+                    }
+                    var src: diag::Source = diag::Source.init("", "")
+                    src.line_starts = own file.line_starts
+                    where = " (${p.std_files().at(usize(origin.index)).name}:${src.line_col(line.at).line})"
+                }
+                SourceRef.File => {
+                    let src: diag::Source = c.input.units[usize(origin.index)].src
+                    where = " (${src.name}:${src.line_col(line.at).line})"
+                }
+                SourceRef.Object => return BodyError.PrefixDamage
+            }
+        } else {
+            where = ""
+        }
+        return "`u8` is bytes${where}: it implements no `${c.spelled_in(iface)}`, so that a struct's `List<u8>` field is written as bytes, not as numbers; hold `u16`s for numbers, or the bytes in a field of a struct of your own"
+    }
+    let name: String = c.spelled_in(iface)
+    if standard {
+        let cap: ?EngineCapability = engine_capability_named(name)
+        if cap != null {
+            return cap.engine_pass_fix()
+        }
+    }
+    let errors: bool = standard && iface.name == "std::Error"
+    let k: ?u32 = t.named_index()
+    if k != null {
+        let info: TypeRow = c.input.types.row(k)
+        if info.param {
+            return "constrain `${info.name}` by it, as in `${info.name}: ${name}` where `${info.name}` is declared"
+        }
+        if info.iface == null {
+            let decl_id: u32 = info.engine_types_decl(k)
+            let d: TypeRow = c.input.types.row(decl_id)
+            if c.engine_source_in_std(d.src) {
+                if standard && iface.name == "std::Writer" && d.name == "http::ClientStream" {
+                    return "write directly to the client stream and check each result for `http::Upload.Refused`, then use `finish` to get the response; a `Writer` would hide the refusal"
+                }
+                let held: String = c.type_name_in(t)
+                if errors {
+                    return "hold it in an error type of your own, as in `struct Failure implements std::Error { held: ${held} }`"
+                }
+                return "hold it in a struct of your own that implements `${name}`, as in `struct Held implements ${name} { inner: ${held} }`, and give it `${name}`'s functions"
+            }
+            let source: SourceRef = d.src
+            let there: String
+            match source {
+                SourceRef.File => {
+                    there = iface.spelled_in(c.input.units[usize(source.index)].src, c.input.units)
+                }
+                _ => return BodyError.PrefixDamage
+            }
+            let line: String = c.input.types.implements_line(decl_id, there)
+            let who: String = c.spelled_in(d)
+            if errors {
+                return "declare `${who}` an error type, `${line}`"
+            }
+            if (
+                standard && (iface.name == "serde::Serialize" || iface.name == "serde::Deserialize")
+            ) {
+                let verb: String
+                if iface.name == "serde::Serialize" {
+                    verb = "serialize"
+                } else {
+                    verb = "deserialize"
+                }
+                let marks: String
+                if d.marks_whole {
+                    marks = "its marks"
+                } else {
+                    marks = "them"
+                }
+                return "add `${name}` to what `${who}` implements, `${line}`${d.wire_marks_of()}: the compiler writes its `${verb}` from ${marks}"
+            }
+            return "add `${name}` to what `${who}` implements, `${line}`, and give it `${name}`'s functions"
+        }
+    }
+    if errors {
+        return "give an error type, an enum or a struct that declares `implements std::Error`"
+    }
+    return "give a struct or an enum that implements `${name}`"
+}
