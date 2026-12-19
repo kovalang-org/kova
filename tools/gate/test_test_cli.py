@@ -290,20 +290,20 @@ class Fast(unittest.TestCase):
         self.assertEqual(t.python_suites(changed), {})
         self.assertIn('selfhost-units', steps(Diff(('tools/selfhost/oracle.py',)))[0])
         # A ReleaseFast compiler of this tree's Zig sources, from the shared store, on heavy.sh's build token on a miss;
-        # the Kova steps run with it on the test class, which takes no token.
+        # the compiler build and tests each take a candidate slot.
         release, build, tests = planned['release-build'], planned['compiler-build'], planned['compiler-tests']
         self.assertEqual(release.argv[:5], [sys.executable, '-B', t.SHARED_BUILD, '--into', str(t.RELEASE_PREFIX)])
         self.assertEqual(release.argv[5:12], [t.HEAVY, 'build', '--', 'zig', 'build', 'install', '-Doptimize=ReleaseFast'])
         self.assertNotIn(t.VERIFY, release.argv)
         self.assertEqual((build.after, tests.after), (('release-build',), ('compiler-build',)))
-        self.assertEqual(build.argv[:4], [t.HEAVY, 'test', '--', str(t.RELEASE_PREFIX / 'bin/kova')])
+        self.assertEqual(build.argv[:4], [t.HEAVY, 'candidate', '--', str(t.RELEASE_PREFIX / 'bin/kova')])
         for step in (build, tests):
             self.assert_reader(step)
         # The same copy of compiler/ each run, so the build and pass caches hit; the pass cache unless cold.
         package = str(t.COMPILER_SCRATCH / 'compiler')
         self.assertEqual(build.argv[-1], package)
         self.assertEqual(steps(changed, scratch=Path('/elsewhere'))[0]['compiler-build'].argv, build.argv)
-        self.assertEqual(tests.argv[:6], [t.HEAVY, 'test', '--', sys.executable, '-B',
+        self.assertEqual(tests.argv[:6], [t.HEAVY, 'candidate', '--', sys.executable, '-B',
                                           str(t.ROOT / 'tools/selfhost/routing.py')])
         self.assertEqual(tests.argv[6:8], [str(t.RELEASE_PREFIX / 'bin/kova'), package])
         self.assertIn('src/mir', tests.argv[8:])
@@ -333,9 +333,9 @@ class Fast(unittest.TestCase):
             with self.subTest(path=path):
                 receipts = steps(Diff((path,)))[0]['compiler-receipts']
                 self.assertEqual(receipts.after, ('compiler-build',))
-                # Recorded and built by the shared ReleaseFast compiler, on heavy.sh's test class, from the copy of
+                # Recorded and built by the shared ReleaseFast compiler, reserving the pool's slots together, from the copy of
                 # compiler/ that compiler-build built.
-                self.assertEqual(receipts.argv[:6], [t.HEAVY, 'test', '--', sys.executable, '-B',
+                self.assertEqual(receipts.argv[:6], [t.HEAVY, 'receipts', '--', sys.executable, '-B',
                                                      str(t.ROOT / 'tools/selfhost/receipts.py')])
                 self.assertEqual(receipts.argv[6:8], [str(t.RELEASE_PREFIX / 'bin/kova'), package])
                 self.assert_reader(receipts)

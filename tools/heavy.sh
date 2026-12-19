@@ -12,8 +12,9 @@
 #   cases         whole-tree case sweeps (including dev check), case chunks, census and soundness
 #                 (3 FIFO tokens shared with the legacy corpus class; up to 3 case workers per token)
 #   build         optimised kova builds (2 FIFO tokens, separate from cases)
-#   candidate     development builds of the compiler and its drivers (5 independent FIFO tokens)
-#                 Budget 1.5 GiB each including the linker, leaving 16.5 GiB below the slice limit.
+#   candidate     development builds of the compiler and its drivers (5 FIFO tokens)
+#                 Budget for the linker too: a driver build alone can reach 1.8 GiB.
+#   receipts      reserve four candidate slots together for receipts.py's four workers
 #   test          Debug builds, unit tests and scoped runs (unlimited unless held by --hold-tests)
 #   measure       short benchmark timing on CPU 5 alongside cases/build/candidate (1 token, 10 min wall cap)
 #   measure-quiet exclusive timing session on CPU 5 (2 h wall cap after admission)
@@ -33,15 +34,19 @@
 set -eu
 
 usage() {
-    echo 'usage: heavy.sh {cases|build|candidate|test|measure} -- command [args...] | heavy.sh measure-quiet [--hold-tests] -- command [args...] | heavy.sh status' >&2
+    echo 'usage: heavy.sh {cases|build|candidate|receipts|test|measure} -- command [args...] | heavy.sh measure-quiet [--hold-tests] -- command [args...] | heavy.sh status' >&2
     exit 2
 }
 
 class=${1-}
+slots=1
+receipt_slots=4
 case $class in
     cases|corpus) class=cases; limit=3 ;;
     build) limit=2 ;;
-    candidate) limit=5 ;;
+    candidate|receipts)
+        if [[ $class == receipts ]]; then slots=$receipt_slots; fi
+        class=candidate; limit=5 ;;
     measure|measure-quiet) limit=1 ;;
     test|status) ;;
     *) usage ;;
@@ -144,7 +149,11 @@ queue() {
             if [[ $class == status ]]; then
                 listing+="$state $kind pid=$pid"$'\n'
             elif [[ $state == holding && $kind == "$class" ]]; then
-                held=$((held + 1))
+                if [[ $kind == candidate && -s $file ]]; then
+                    held=$((held + receipt_slots))
+                else
+                    held=$((held + 1))
+                fi
             elif [[ $state == waiting && $class == measure-quiet && $kind == measure ]]; then
                 # A quiet admission can overtake an older shared waiter only once.
                 if [[ -z $mine || $ticket < $mine ]]; then
@@ -166,7 +175,7 @@ queue() {
             printf '%s' "$listing"
             exit 0
         fi
-        if (( held >= limit )); then blocked=1; fi
+        if (( held + slots > limit )); then blocked=1; fi
         if (( hold_tests && !blocked )); then
             read -r uptime _ </proc/uptime
             (( ${uptime%.*} < deadline )) || drain_timeout
@@ -178,6 +187,9 @@ queue() {
             printf -v mine '%016d' "$((10#$last + 1))"
             exec 8>"$dir/$mine.$ticket_kind.$$.waiting"
             flock 8
+            # One FIFO position and one lifetime for the pool. Keep the candidate
+            # ticket name so older checkouts still see the holder and waiter.
+            if (( slots > 1 )); then echo receipts >&8; fi
         fi
         if (( !blocked )); then
             # Record the yield on each ticket inode before admission, under the mutex.

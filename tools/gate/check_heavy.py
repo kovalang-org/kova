@@ -131,6 +131,27 @@ def check(root, children):
     for proc in candidates:
         assert proc.wait(timeout=10) == 0
     see('holding', 'candidate', sixth)
+    # A four-worker receipt pool fits beside one candidate, not two,
+    # regardless of which arrived first.
+    other = start('candidate', WAIT, 'drain-other')
+    see('holding', 'candidate', other)
+    pool = start('receipts', 'exec sleep 30')
+    see('waiting', 'candidate', pool)
+    # A smaller request must not jump a waiting pool even when it fits.
+    cancelled = start('candidate', 'true')
+    see('waiting', 'candidate', cancelled)
+    stop(cancelled)
+    (root / 'drain-other').touch()
+    see('holding', 'candidate', pool)
+    later_build = start('candidate', 'true')
+    see('waiting', 'candidate', later_build)
+    # Interrupting the holder releases all four slots, including for the next pool.
+    replacement = start('receipts', 'true')
+    see('waiting', 'candidate', replacement)
+    pool.kill()
+    assert pool.wait(timeout=10) == -9
+    for proc in (other, later_build, replacement):
+        assert proc.wait(timeout=10) == 0
     earlier = start('measure', MARK, 'earlier-measure')
     see('waiting', 'measure', earlier)
     another = start('measure', MARK, 'another-measure')

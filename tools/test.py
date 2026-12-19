@@ -885,9 +885,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         # A development build may rewrite its inputs, so it and the tests check a copy, in the same place each run:
         # the compiler's caches reuse what they compiled of unchanged modules and the passes of unchanged tests. A
         # rewrite of the copy fails the step: compiler/ stays a fixed point of its own development build.
-        # Seconds-long Kova steps take no token (heavy.sh's test class).
+        # Share bootstrap's candidate budget. The ratchet takes its own cases token.
+        candidate = queued('candidate')
         add('compiler-build', 'development build of compiler/',
-            [*heavy, dev or binary, 'build', f'--out-dir={output}', str(package)],
+            [*candidate, dev or binary, 'build', f'--out-dir={output}', str(package)],
             prepare=partial(mirror, ROOT / 'compiler', package), env=tool_env, after=(compiler,),
             validate=lambda _: rewritten(ROOT / 'compiler', package))
         if auto_candidate:
@@ -903,7 +904,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             modules = test_modules(ROOT, changed.paths) if only is None else None
             argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), dev or binary, str(package),
                      *modules, *flags] if modules else [dev or binary, 'test', *flags, str(package)])
-            add('compiler-tests', extra['compiler-tests'], [*heavy, *argv], after=('compiler-build',), env=tool_env)
+            add('compiler-tests', extra['compiler-tests'], [*candidate, *argv], after=('compiler-build',), env=tool_env)
         if 'selfhost' in extra or only == 'selfhost':
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
                 [sys.executable, '-B', str(ROOT / 'tools/selfhost/oracle.py'), binary, binary, '--smoke',
@@ -917,7 +918,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                 drivers = [f'--driver={name}' for name in selected]
             if selection is None or drivers:
                 add('compiler-receipts', extra.get('compiler-receipts', '--only=compiler-receipts'),
-                    [*heavy, sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'), binary, str(package),
+                    [*queued('receipts'), sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'), binary, str(package),
                      str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts'), '--fit-memory', *drivers],
                     after=('compiler-build',),
                     # Use the recording compiler's verifier policy, independently of the recorded bytes.
