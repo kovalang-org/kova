@@ -1,0 +1,95 @@
+import std::testing
+import kova_selfhost::checked
+
+test "sealing skips captures at entry and installs owned formals with their parts" {
+    var c: Engine = trial_engine()
+    c.ctx.anon = true
+    c.ctx.statement.first_param = 1
+    let path: checked::Run<checked::Part> = c.out->add_parts([checked::Part{ field: 0, .. }])
+    let paths: checked::Run<checked::Run<checked::Part>> = c.out->add_part_paths([path])
+    var local = EngineLocal{
+        local: c.out.next_local(),
+        name: null,
+        type: checked::STRING,
+        start: 0,
+        line: 1,
+        capture: true,
+        ..
+    }
+    try c->engine_append_local(local)
+    local.capture = false
+    local.local = c.out.next_local()
+    local.param = ParamMode.Borrow
+    try c->engine_append_local(local)
+    local.local = c.out.next_local()
+    local.param = ParamMode.Own
+    local.parts = paths
+    try c->engine_append_local(local)
+    let locals: checked::Run<checked::Local> = try c->engine_checked_locals()
+    let body: checked::BodyId = c.out->add_body(
+        checked::Body{ locals: locals, stmts: checked::Run<checked::Stmt>{ .. }, .. },
+    )
+    let mark: checked::FactMark = c.out.fact_rows().mark()
+    let result: !BodyError = c->engine_seal(body, 2, mark)
+    testing::expect(result.error != null && c.refused == "zig:facts.zig:Builder.finishBody")
+    // Inspect the prefix before the caller discards the failed packet.
+    c.out->fact_rows()->close(mark, checked::ROOT)
+    let id: checked::FactsId = (
+        c.out
+        ->fact_rows()
+        ->seal(
+            mark,
+            3,
+            checked::Signature{
+                formals: checked::Range{ start: 1, len: 2 },
+                result: checked::ValueType{ source: checked::VOID, .. },
+                ..
+            },
+            c.input.fact_key,
+        )
+    )
+    let rows: checked::FactRows = c.out.fact_rows()
+    let packet: checked::Facts = rows.facts(id)
+    let t: checked::Template = rows.template(packet.template)
+    try rows.check_template(t)
+    testing::expect(t.occurrences.count == 4 && t.values.count == 3)
+    testing::expect(rows.value_rows(t)[0].mode == checked::Mode.ReadView)
+    testing::expect(rows.value_rows(t)[2].place.index == 2)
+    testing::expect(t.owners.count == 1 && rows.owner_rows(t)[0].binding == 2)
+    testing::expect(t.storage.count == 2 && rows.storage_rows(t)[0].place.index == 1)
+    testing::expect(rows.storage_rows(t)[0].extent == checked::Extent.Caller)
+    testing::expect(rows.storage_rows(t)[1].extent == checked::Extent.Scope)
+    testing::expect(t.tracked_parts.count == 1 && rows.tracked_parts_rows(t)[0].root.index == 2)
+    let entry: checked::Cleanup = rows.point_rows(t)[0]
+    testing::expect(entry.point.ordinal == 2 && entry.actions.len == 2)
+    let actions: []checked::Action = rows.action_rows(t)
+    testing::expect(actions[0].kind == checked::ActionKind.EndStorage)
+    testing::expect(actions[1].kind == checked::ActionKind.SetLive)
+    testing::expect(actions[2].kind == checked::ActionKind.SetLive)
+    testing::expect(
+        actions[3].kind == checked::ActionKind.Drop && actions[3].guard == checked::Guard.Live,
+    )
+    testing::expect(
+        t.tails.count == 2 && rows.tail_rows(t)[1].parent == checked::TailId{ index: 0 },
+    )
+}
+
+test "selection changes the occurrence mode without losing the binding's drop" {
+    var c: Engine = trial_engine()
+    c.rows.paths->push(EnginePath{ kind: EngineWithinKind.Static, .. })
+    let local = EngineLocal{
+        local: c.out.next_local(),
+        name: null,
+        type: checked::STRING,
+        start: 0,
+        line: 1,
+        once: true,
+        within: checked::Run<EnginePath>{ start: 0, count: 1 },
+        owned_at: 0,
+        ..
+    }
+    let mode: checked::Mode = c.engine_local_mode(local, 0)
+    testing::expect(c.engine_selects_place(local) && mode == checked::Mode.Value)
+    testing::expect(c.engine_binding_drops(local.type, mode))
+    testing::expect(!c.engine_binding_drops(local.type, checked::Mode.ReadView))
+}

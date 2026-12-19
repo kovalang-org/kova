@@ -47,9 +47,102 @@ pub fn (c: mut Engine)->engine_note_writable_items(expr: checked::ExprId) !BodyE
     c.rows.writable_items->push(expr.index)
 }
 
+struct EngineFactBinding {
+    place: checked::PlaceId,
+    mode: checked::Mode,
+    drops: bool,
+}
+
+// Occurrence and place IDs are relative to this body's mark. A failed walk
+// discards just these rows; already sealed children precede the mark.
+struct EngineFactBuilder {
+    mark: checked::FactMark,
+    signature: checked::Signature,
+    anons: checked::Run<checked::Anon>,
+    bindings: List<EngineFactBinding> = List<EngineFactBinding>.new(),
+    current: checked::OccId = checked::ROOT,
+    tail: ?checked::TailId = null,
+}
+
 // zig: facts.zig:seal
-pub fn (c: mut Engine)->engine_seal(_: checked::BodyId, _: u32) !BodyError {
-    return c->unported("zig:facts.zig:seal")
+pub fn (c: mut Engine)->engine_seal(
+    body: checked::BodyId,
+    params: u32,
+    mark: checked::FactMark,
+) !BodyError {
+    let first: u32
+    if c.ctx.anon {
+        first = c.ctx.statement.first_param
+    } else {
+        first = 0
+    }
+    var sig: ?EngineSignature = c.ctx.iter_sig
+    var signature = checked::Signature{
+        formals: checked::Range{ start: first, len: params },
+        result: checked::ValueType{ source: checked::VOID, .. },
+        ..
+    }
+    if sig != null {
+        signature.result_role = checked::ResultRole.Yielded
+    } else {
+        sig = c.engine_scope(null).signature
+    }
+    if sig != null {
+        var result: EngineResultType = try c->signature_result(sig)
+        // Current normally projects the iterator's body return, not its yield.
+        match sig {
+            EngineSignature.Current => result.ret = c.input.result
+            _ => {}
+        }
+        signature.result = result.engine_result_type()
+        signature.in_formal = result.view
+    }
+    var b = EngineFactBuilder{ mark: mark, signature: signature, anons: c.out.body(body).anons, .. }
+    let root: checked::OccId = b->engine_builder_open(mut c.out, checked::Role.Root, null)
+    for i in 0..<c.rows.locals.rows.len() {
+        let local = u32(i)
+        let d: EngineLocal = c.rows.locals.rows[i]
+        let mode: checked::Mode = c.engine_local_mode(d, local)
+        let selected: bool = c.engine_selects_place(d)
+        var value = checked::ValueType{ source: d.type, mode: mode }
+        if selected {
+            value.mode = checked::Mode.ReadView
+        }
+        let id: checked::OccId = b->engine_builder_open(mut c.out, checked::Role.Binding, value)
+        let drops: bool = c.engine_binding_drops(d.type, mode)
+        if drops {
+            c.out->fact_rows()->add_owner(checked::BindingOwner{ binding: local, mode: mode })
+        }
+        if selected {
+            // A selection needs its own place above the implicit binding places.
+            return c->unported("zig:facts.zig:Builder.addPlace")
+        }
+        let place = checked::PlaceId{ index: local }
+        b.bindings->push(EngineFactBinding{ place: place, mode: mode, drops: drops })
+        let row: EngineFactValue = b.engine_builder_value_row(id)
+        row.engine_set_place(mut c.out, place)
+        if d.parts.count != 0 {
+            c.out->track_binding_parts(b.mark, checked::PlaceId{ index: local }, d.parts)
+        }
+        b->engine_builder_close(mut c.out->fact_rows(), id)
+    }
+    let formals: checked::Range = b.signature.formals
+    for local in formals.start..<(formals.start + formals.len) {
+        let owned: bool = c.rows.locals.rows[usize(local)].param == ParamMode.Own
+        let extent: checked::Extent
+        if owned {
+            extent = checked::Extent.Scope
+        } else {
+            extent = checked::Extent.Caller
+        }
+        b->engine_builder_begin_storage(mut c.out, root, checked::PointRole.Entry, local, extent)
+        if !owned || !b.engine_builder_drops(local) {
+            continue
+        }
+        try c->engine_builder_install(b, root, checked::PointRole.Entry, local, local, true)
+        try c->engine_builder_own(mut b, local)
+    }
+    try c->engine_builder_finish_body(mut b, body)
 }
 
 // zig: facts.zig:dispatchSignature
@@ -84,16 +177,13 @@ fn (sig: EngineResultType).engine_result_type() checked::ValueType {
 
 // zig: facts.zig:localMode
 pub fn (c: Engine).engine_local_mode(d: EngineLocal, id: u32) checked::Mode {
-    if c.engine_selects_place(d) {
-        return checked::Mode.ReadView
-    }
     if d.group != null {
         return checked::Mode.GroupHandle
     }
     if d.callback {
         return checked::Mode.Callback
     }
-    if d.param == ParamMode.Own && c.input.types.is_slice(d.type) {
+    if d.param == ParamMode.Own && c.engine_types_is_slice(d.type) {
         return checked::Mode.ItemRun
     }
     if d.capture {
@@ -102,23 +192,17 @@ pub fn (c: Engine).engine_local_mode(d: EngineLocal, id: u32) checked::Mode {
         }
         return checked::Mode.ReadView
     }
-    if (
-        d.param == ParamMode.Mut
-        || c.engine_mut_item(d)
-        || d.locked != null
-        || d.locked_data != null
-    ) {
-        if c.engine_is_run(d) || (d.caller_param() && c.input.types.is_slice(d.type)) {
+    if c.engine_mut_param(d) {
+        if c.engine_is_run(d) || (d.caller_param() && c.engine_types_is_slice(d.type)) {
             return checked::Mode.WriteView
         }
         return checked::Mode.WritePlace
     }
-    if c.engine_writable(d) {
-        if c.input.types.is_slice(d.type) {
+    if d.binding != null {
+        if c.engine_types_is_slice(d.type) {
             return checked::Mode.WriteView
         }
-        let binding: ?EngineBinding = d.binding
-        if binding != null && binding.maybe {
+        if d.binding.maybe {
             return checked::Mode.WritePlaceLeaf
         }
         return checked::Mode.WritePlace
@@ -141,8 +225,16 @@ pub fn (c: Engine).engine_local_mode(d: EngineLocal, id: u32) checked::Mode {
 }
 
 // zig: facts.zig:heldAsCopy
-pub fn (c: mut Engine)->engine_held_as_copy(_: u32) bool!BodyError {
-    return c->unported("zig:facts.zig:heldAsCopy")
+pub fn (c: mut Engine)->engine_held_as_copy(id: u32) bool!BodyError {
+    let d: EngineLocal = c.rows.locals.rows[usize(id)]
+    if !c.engine_selects_place(d) && c.engine_local_mode(d, id) != checked::Mode.ReadView {
+        return false
+    }
+    var t: checked::Type = d.type.base()
+    if t.is_union() {
+        t = t.union_value().base()
+    }
+    return try c->engine_view_copies_in(t)
 }
 
 // zig: facts.zig:selectsPlace
@@ -151,8 +243,15 @@ pub fn (_: Engine).engine_selects_place(d: EngineLocal) bool {
 }
 
 // zig: facts.zig:bindingDrops
-pub fn (c: mut Engine)->engine_binding_drops(_: checked::Type, _: checked::Mode) bool!BodyError {
-    return c->unported("zig:facts.zig:bindingDrops")
+fn (c: Engine).engine_binding_drops(t: checked::Type, mode: checked::Mode) bool {
+    match mode {
+        checked::Mode.ItemRun => return true
+        checked::Mode.Value => return !c.engine_is_plain(t) && !c.engine_types_is_slice(t)
+        checked::Mode.ReadView, checked::Mode.WriteView, checked::Mode.WritePlaceSuccess => {
+            return t.is_union() && !c.engine_is_plain(t.union_error())
+        }
+        _ => return false
+    }
 }
 
 // zig: facts.zig:Rows.deinit
@@ -176,7 +275,10 @@ pub fn (c: mut Engine)->engine_builder_deinit() !BodyError {
 }
 
 // zig: facts.zig:Builder.finishBody
-pub fn (c: mut Engine)->engine_builder_finish_body(_: checked::BodyId) !BodyError {
+pub fn (c: mut Engine)->engine_builder_finish_body(
+    _: mut EngineFactBuilder,
+    _: checked::BodyId,
+) !BodyError {
     return c->unported("zig:facts.zig:Builder.finishBody")
 }
 
@@ -210,21 +312,42 @@ pub fn (c: mut Engine)->engine_builder_next(_: EngineFactBuilderKey) checked::Oc
 }
 
 // zig: facts.zig:Builder.open
-pub fn (c: mut Engine)->engine_builder_open(
-    _: checked::Role,
-    _: ?checked::ValueType,
-) checked::OccId!BodyError {
-    return c->unported("zig:facts.zig:Builder.open")
+fn (b: mut EngineFactBuilder)->engine_builder_open(
+    out: mut checked::Bodies,
+    role: checked::Role,
+    value: ?checked::ValueType,
+) checked::OccId {
+    let id: checked::OccId = out->fact_rows()->open(b.mark, b.current, role, value)
+    b.current = id
+    return id
 }
 
 // zig: facts.zig:Builder.close
-pub fn (c: mut Engine)->engine_builder_close(_: checked::OccId) !BodyError {
-    return c->unported("zig:facts.zig:Builder.close")
+fn (b: mut EngineFactBuilder)->engine_builder_close(
+    rows: mut checked::FactRows,
+    id: checked::OccId,
+) {
+    if b.current != id {
+        panic("fact occurrences closed out of order")
+    }
+    rows->close(b.mark, id)
+    b.current = rows.open_parent(b.mark, id)
+}
+
+// The occurrence is a stable handle to the reserved value across row growth.
+struct EngineFactValue {
+    mark: checked::FactMark,
+    id: checked::OccId,
 }
 
 // zig: facts.zig:Builder.valueRow
-pub fn (c: mut Engine)->engine_builder_value_row(_: checked::OccId) checked::ValueRow!BodyError {
-    return c->unported("zig:facts.zig:Builder.valueRow")
+fn (b: EngineFactBuilder).engine_builder_value_row(id: checked::OccId) EngineFactValue {
+    return EngineFactValue{ mark: b.mark, id: id }
+}
+
+// zig: checked.zig:facts.ValueRow.setPlace
+fn (row: EngineFactValue).engine_set_place(out: mut checked::Bodies, place: checked::PlaceId) {
+    out->fact_rows()->set_place(row.mark, row.id, place)
 }
 
 // zig: facts.zig:Builder.operandBase
@@ -258,8 +381,10 @@ pub fn (c: mut Engine)->engine_builder_temporary(
 }
 
 // zig: facts.zig:Builder.acquireDuty
-pub fn (c: mut Engine)->engine_builder_acquire_duty(_: EngineOdutyKey) !BodyError {
-    return c->unported("zig:facts.zig:Builder.acquireDuty")
+fn (c: mut Engine)->engine_builder_acquire_duty(_: EngineOdutyKey) !BodyError {
+    if c.input.facts_census != null {
+        return c->unported("zig:facts_obligations.zig:Inventory.acquire")
+    }
 }
 
 // zig: facts.zig:Builder.expectAt
@@ -278,7 +403,9 @@ pub fn (c: mut Engine)->engine_builder_expect_ordinal(
     _: u32,
     _: checked::Action,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.expectOrdinal")
+    if c.input.facts_census != null {
+        return c->unported("zig:facts_obligations.zig:Inventory.require")
+    }
 }
 
 // zig: facts.zig:Builder.pendingOwner
@@ -567,8 +694,8 @@ pub fn (c: mut Engine)->engine_builder_replace(
 }
 
 // zig: facts.zig:Builder.drops
-pub fn (c: mut Engine)->engine_builder_drops(_: EngineFactBuilderKey, _: u32) bool!BodyError {
-    return c->unported("zig:facts.zig:Builder.drops")
+fn (b: EngineFactBuilder).engine_builder_drops(id: u32) bool {
+    return b.bindings[usize(id)].drops
 }
 
 // zig: facts.zig:Builder.point
@@ -583,31 +710,68 @@ pub fn (c: mut Engine)->engine_builder_point(
 }
 
 // zig: facts.zig:Builder.install
-pub fn (c: mut Engine)->engine_builder_install(
-    _: checked::OccId,
-    _: checked::PointRole,
-    _: u32,
-    _: u32,
-    _: bool,
+fn (c: mut Engine)->engine_builder_install(
+    b: EngineFactBuilder,
+    site: checked::OccId,
+    role: checked::PointRole,
+    ordinal: u32,
+    local: u32,
+    live: bool,
 ) !BodyError {
-    return c->unported("zig:facts.zig:Builder.install")
+    var action = checked::Action{
+        target: checked::Target.Binding{ binding: checked::BindingId{ index: local } },
+        kind: checked::ActionKind.ClearLive,
+        ..
+    }
+    if live {
+        action.kind = checked::ActionKind.SetLive
+    }
+    try c->engine_builder_expect_ordinal(site, role, ordinal, action)
+    let first: checked::Range = c.out->fact_rows()->add_actions(b.mark, [action])
+    let count: u32 = c.rows.locals.rows[usize(local)].parts.count
+    for i in 0..<count {
+        let part = checked::Action{
+            target: checked::Target.Part{
+                part: checked::PartId{ root: checked::PlaceId{ index: local }, ordinal: i },
+            },
+            kind: checked::ActionKind.SetLive,
+            ..
+        }
+        try c->engine_builder_expect_ordinal(site, role, ordinal, part)
+        c.out->fact_rows()->push_action(part)
+    }
+    c.out->fact_rows()->add_point(
+        checked::Cleanup{
+            point: checked::Point{ site: site, role: role, ordinal: ordinal },
+            actions: engine_span(first.start, first.start + 1 + count),
+            ..
+        },
+    )
 }
 
 // zig: facts.zig:Builder.appendActions
-pub fn (c: mut Engine)->engine_builder_append_actions(
-    _: checked::Run<checked::Action>,
-) checked::Range!BodyError {
-    return c->unported("zig:facts.zig:Builder.appendActions")
+fn (b: EngineFactBuilder).engine_builder_append_actions(
+    out: mut checked::Bodies,
+    actions: []checked::Action,
+) checked::Range {
+    return out->fact_rows()->add_actions(b.mark, actions)
 }
 
 // zig: facts.zig:Builder.keepActions
-pub fn (c: mut Engine)->engine_builder_keep_actions(_: checked::Run<checked::Action>) !BodyError {
-    return c->unported("zig:facts.zig:Builder.keepActions")
+fn (b: mut EngineFactBuilder)->engine_builder_keep_actions(
+    out: mut checked::Bodies,
+    actions: []checked::Action,
+) {
+    let rows: checked::Range = b.engine_builder_append_actions(mut out, actions)
+    b.tail = out->fact_rows()->add_tail(b.mark, b.tail, rows)
 }
 
 // zig: facts.zig:Builder.keep
-pub fn (c: mut Engine)->engine_builder_keep(_: checked::Action) !BodyError {
-    return c->unported("zig:facts.zig:Builder.keep")
+fn (b: mut EngineFactBuilder)->engine_builder_keep(
+    out: mut checked::Bodies,
+    action: checked::Action,
+) {
+    b->engine_builder_keep_actions(mut out, [action])
 }
 
 // zig: facts.zig:Builder.keepExpressionOwner
@@ -621,18 +785,48 @@ pub fn (c: mut Engine)->engine_builder_keep_only_expression_tails(_: EnginePath)
 }
 
 // zig: facts.zig:Builder.beginStorage
-pub fn (c: mut Engine)->engine_builder_begin_storage(
-    _: checked::OccId,
-    _: checked::PointRole,
-    _: u32,
-    _: checked::Extent,
-) !BodyError {
-    return c->unported("zig:facts.zig:Builder.beginStorage")
+fn (b: mut EngineFactBuilder)->engine_builder_begin_storage(
+    out: mut checked::Bodies,
+    site: checked::OccId,
+    role: checked::PointRole,
+    local: u32,
+    extent: checked::Extent,
+) {
+    out->fact_rows()->add_storage(
+        checked::Storage{
+            place: checked::PlaceId{ index: local },
+            begin: checked::Point{ site: site, role: role, ordinal: local },
+            extent: extent,
+            ..
+        },
+    )
+    if extent != checked::Extent.Caller {
+        b->engine_builder_keep(
+            mut out,
+            checked::Action{
+                target: checked::Target.Binding{ binding: checked::BindingId{ index: local } },
+                kind: checked::ActionKind.EndStorage,
+                ..
+            },
+        )
+    }
 }
 
 // zig: facts.zig:Builder.own
-pub fn (c: mut Engine)->engine_builder_own(_: u32) !BodyError {
-    return c->unported("zig:facts.zig:Builder.own")
+fn (c: mut Engine)->engine_builder_own(b: mut EngineFactBuilder, local: u32) !BodyError {
+    let run: bool = b.bindings[usize(local)].mode == checked::Mode.ItemRun
+    let root = checked::Target.Binding{ binding: checked::BindingId{ index: local } }
+    try c->engine_builder_acquire_duty(EngineOdutyKey{ target: root, run: run, conditional: true })
+    let kind: checked::ActionKind
+    if run {
+        kind = checked::ActionKind.DropRemainder
+    } else {
+        kind = checked::ActionKind.Drop
+    }
+    b->engine_builder_keep(
+        mut c.out,
+        checked::Action{ target: root, kind: kind, guard: checked::Guard.Live },
+    )
 }
 
 // zig: facts.zig:Builder.taskArgumentAction
@@ -696,8 +890,8 @@ pub fn (c: mut Engine)->engine_raw_run_write_violation(_: checked::Assign) ?Stri
 }
 
 // zig: facts.zig:span
-pub fn (c: mut Engine)->engine_span(_: usize, _: usize) checked::Range!BodyError {
-    return c->unported("zig:facts.zig:span")
+fn engine_span(start: u32, end: u32) checked::Range {
+    return checked::Range{ start: start, len: end - start }
 }
 
 // zig: facts.zig:checkFactSource
@@ -784,7 +978,9 @@ struct EngineNoreturnKey {
 
 // O.Duty
 struct EngineOdutyKey {
-    index: u32,
+    target: checked::Target,
+    run: bool,
+    conditional: bool,
 }
 
 // Pending
