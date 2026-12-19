@@ -1635,6 +1635,44 @@ class GatePlan(unittest.TestCase):
 
 
 class GateSummary(unittest.TestCase):
+    def test_bootstrap_build_and_comparison_failures_have_a_red_lane(self):
+        from workflow import red_lanes
+
+        def run(cwd, *args, **kwargs):
+            step = args[0]
+            if cwd == root:
+                step = 'setup'
+                prefix = args[args.index('--into') + 1]
+                (prefix / 'bin').mkdir(parents=True)
+                (prefix / 'bin/kova').touch()
+            elif 'build' in args:
+                product = Path(args[-2].removeprefix('--out-dir='))
+                step = product.parent.name
+                if broken != 'missing':
+                    (product / 'kova').write_bytes(b'' if broken == 'empty' else b'compiler')
+            if step == broken:
+                raise subprocess.CalledProcessError(code, args)
+
+        diff = Diff(('compiler/cmd/kova/main.kova',))
+        config = configure('main', None, diff, Path('/missing.jsonl')) | {'compiler': 'development'}
+        for broken, code, red in [('self', 73, True), ('dev', -signal.SIGSEGV, True), ('missing', 0, True),
+                                  ('empty', 0, True), ('seed', 128 + signal.SIGABRT, True),
+                                  ('diff', 1, True), ('cmp', 1, True), ('self', 127, False),
+                                  ('cmp', 2, False), ('setup', 1, False), ('dev', -signal.SIGKILL, False),
+                                  ('seed', -signal.SIGTERM, False), ('self', 130, False)]:
+            with (self.subTest(broken=broken, code=code), TemporaryDirectory() as tmp,
+                  patch('batch.ROOT', root := Path(tmp)), patch('batch.verify_switch.run', run),
+                  patch('batch.verify_switch.runtime', return_value={}), patch.dict('os.environ', KOVA_SELFHOST_CHECKER=''),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                (root / 'compiler').mkdir()
+                status = execute(root, config, diff, 'c' * 40)
+                verdicts = json.loads((root / 'verdicts.json').read_text())
+                self.assertEqual(status, 'FAIL' if red else 'incomplete', (root / 'REPORT.md').read_text())
+                self.assertEqual(red_lanes(verdicts), ['bootstrap'] if red else [])
+                if red:
+                    self.assertIn('### bootstrap: FAIL', (root / 'REPORT.md').read_text())
+                    self.assertTrue((root / verdicts['receipts'] / 'bootstrap/seed.log').is_file())
+
     def finish(self, failures):
         """batch.py's stdout for a gate whose `cases` lane ends with `failures`."""
         def gate(g):

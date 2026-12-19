@@ -1868,7 +1868,17 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
     handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         if config.get('compiler') == 'development':
-            binary, env = verify_switch.bootstrap(ROOT, g.tmp / 'bootstrap', sha)
+            bootstrap = g.tmp / 'bootstrap'
+            try:
+                binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha)
+            except verify_switch.BootstrapFailure as exc:
+                g.check_interrupt()
+                g.finish('bootstrap', [str(exc)])
+                logs = g.artifacts / 'bootstrap'
+                logs.mkdir()
+                for log in bootstrap.glob('*.log'):
+                    log.rename(logs / log.name)
+                raise
             g.env.update(env)
             g.stage_compiler(binary)
         elif config.get('compiler'):

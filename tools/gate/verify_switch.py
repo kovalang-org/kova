@@ -11,6 +11,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -46,6 +47,10 @@ def runtime(root, prefix):
                 KOVA_SELFHOST_STD_PREFIX=str(assets / 'std-prefix.image'), KOVA_SELFHOST_STD_SOURCE=str(root / 'lib/std'))
 
 
+class BootstrapFailure(ValueError):
+    """A compiler build or product check failed, not the setup of its tools."""
+
+
 def bootstrap(root, out, source, *, compare=False):
     """Keep all inputs fixed across the system-linked development builds."""
     require(not os.environ.get('KOVA_SELFHOST_CHECKER'), 'remove checker override; test the default dispatch')
@@ -68,15 +73,32 @@ def bootstrap(root, out, source, *, compare=False):
     shutil.copytree(root / 'compiler', out / 'input', ignore=shutil.ignore_patterns('kova-out'))
     shutil.copytree(out / 'input', out / 'compiler')
 
+    def check(name, *args, **kwargs):
+        try:
+            run(out, *args, **kwargs)
+        except subprocess.CalledProcessError as exc:
+            # diff and cmp reserve 1 for a difference; higher codes mean trouble running the check.
+            code = exc.returncode
+            if args[0] in ('diff', 'cmp'):
+                if code != 1:
+                    raise
+            elif not 0 < code <= 125:
+                # A direct child reports -signal; a shell wrapper can report 128 + signal.
+                crash = -code if code < 0 else code - 128
+                if crash not in (signal.SIGABRT, signal.SIGSEGV, signal.SIGILL, signal.SIGBUS, signal.SIGFPE, signal.SIGTRAP):
+                    raise
+            raise BootstrapFailure(f'{name}: {exc}') from exc
+
     def build(driver, name, command='kova', **options):
         dest = out / name / 'bin'
         dest.mkdir(parents=True)
         with (out / (name + '.log')).open('w') as log:
-            run(out, *queue('candidate'), driver, 'build', f'--out-dir={dest}', f'compiler/cmd/{command}',
-                env=env | options, stdout=log, stderr=subprocess.STDOUT)
-        run(out, 'diff', '-qr', 'input', 'compiler')
+            check(name, *queue('candidate'), driver, 'build', f'--out-dir={dest}', f'compiler/cmd/{command}',
+                  env=env | options, stdout=log, stderr=subprocess.STDOUT)
+        check(name, 'diff', '-qr', 'input', 'compiler')
         binary = dest / command
-        require(binary.is_file() and binary.stat().st_size, f'missing product: {binary}')
+        if not binary.is_file() or not binary.stat().st_size:
+            raise BootstrapFailure(f'missing product: {binary}')
         print(name, digest(binary), flush=True)
         return binary
 
@@ -90,7 +112,7 @@ def bootstrap(root, out, source, *, compare=False):
         ref = build(zig, 'reference-compiler', KOVA_INTERNAL_NO_STD_PACK='1')
         run(out, 'cmp', first, ref)
     binary = build(first, 'dev')
-    run(out, 'cmp', first, binary)
+    check('self vs dev', 'cmp', first, binary)
     binary.with_name('kova-runtime').symlink_to(zig.with_name('kova-runtime'))
     identity = f'compiler: {binary} sha256={digest(binary)} source={source}'
     print(identity, flush=True)
