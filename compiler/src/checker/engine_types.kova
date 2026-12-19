@@ -717,7 +717,7 @@ pub fn (c: mut Engine)->engine_own_means_nothing(t: checked::Type) bool!BodyErro
     ) {
         return false
     }
-    if c.input.types.primitive(t) {
+    if try c->engine_types_primitive(t) {
         return true
     }
     if !c.input.types.ready {
@@ -1043,7 +1043,52 @@ pub fn (c: mut Engine)->engine_types_is_open(t: checked::Type) bool!BodyError {
     return i != null && (try c->engine_stored_type_at(i)).open
 }
 
+#c(blocks)
+// zig: types.zig:Types.primitive
+fn (c: mut Engine)->engine_types_primitive(t: checked::Type) bool!BodyError {
+    if host::stack_low() {
+        let req = EngineTypeQuery.Primitive{ t: t }
+        var out = EngineTypeAnswer{ .. }
+        let err: i32 = c::kova_host_fresh_stack(engine_type_query_continue, mut c, req, mut out)
+        if err != 0 {
+            panic("could not start a thread for a deeply nested check: ${err}")
+        }
+        if out.failure != null {
+            return out.failure
+        }
+        return out.primitive
+    }
+    return try c->engine_types_primitive_inner(t)
+}
+
+fn (c: mut Engine)->engine_types_primitive_inner(t: checked::Type) bool!BodyError {
+    let b: checked::Type = t.base()
+    if b.is_union() || b == checked::STRING {
+        return false
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return true
+    }
+    let info: TypeRow = try c->engine_stored_type_at(i)
+    if info.param {
+        return info.numeric != 0 || info.lanes != null
+    }
+    if info.array != null && info.generic != i {
+        let item: checked::Type = info.args[0]
+        return try c->engine_types_primitive(item)
+    }
+    if info.pointer && info.generic != i {
+        let item: checked::Type = info.args[0]
+        return try c->engine_function(item) != null
+    }
+    return info.func != null
+}
+
 enum EngineTypeQuery {
+    Primitive {
+        t: checked::Type,
+    },
     Params {
         t: checked::Type,
     },
@@ -1081,6 +1126,7 @@ struct EngineTypeAnswer {
     name: String = "",
     iface: ?u32 = null,
     capability: ?EngineCapability = null,
+    primitive: bool = false,
     mentions: bool = false,
 }
 
@@ -1110,6 +1156,7 @@ export fn engine_type_query_continue(
 fn (c: mut Engine)->engine_type_query(req: EngineTypeQuery, out: mut EngineTypeAnswer) !BodyError {
     match req {
         EngineTypeQuery.Params => try c->engine_params_in_inner(req.t, mut out.params)
+        EngineTypeQuery.Primitive => out.primitive = try c->engine_types_primitive_inner(req.t)
         EngineTypeQuery.Interface => out.iface = try c->engine_iface_in_inner(req.t)
         EngineTypeQuery.Capability => {
             out.capability = try c->engine_types_capability_in_inner(req.t)
