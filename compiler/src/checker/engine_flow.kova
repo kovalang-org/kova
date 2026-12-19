@@ -5,19 +5,25 @@ import kova_selfhost::parser
 import kova_selfhost::checked
 
 // zig: flow.zig:samePath
-pub fn (c: mut Engine)->engine_same_path(
-    _: checked::Run<checked::Text>,
-    _: checked::Run<checked::Text>,
-) bool!BodyError {
-    return c->unported("zig:flow.zig:samePath")
+pub fn (c: Engine).engine_same_path(
+    a: checked::Run<checked::Text>,
+    b: checked::Run<checked::Text>,
+) bool {
+    return a.count == b.count && c.engine_starts_with(a, b)
 }
 
 // zig: flow.zig:Flow.movedOut
-pub fn (c: mut Engine)->engine_flow_moved_out(
-    _: EngineFlow,
-    _: checked::Run<checked::Text>,
-) bool!BodyError {
-    return c->unported("zig:flow.zig:Flow.movedOut")
+pub fn (c: Engine).engine_flow_moved_out(f: EngineFlow, names: checked::Run<checked::Text>) bool {
+    if f.gone {
+        return true
+    }
+    for i in f.parts.start..<f.parts.end() {
+        let q: EnginePartMove = c.rows.part_moves[usize(i)]
+        if q.every && c.engine_starts_with(names, q.names) {
+            return true
+        }
+    }
+    return false
 }
 
 // zig: flow.zig:Flow.join
@@ -26,7 +32,7 @@ pub fn (c: mut Engine)->engine_flow_join(a: EngineFlow, b: EngineFlow) EngineFlo
     let parts = u32(c.rows.part_moves.len())
     for i in a.parts.start..<a.parts.end() {
         var x: EnginePartMove = c.rows.part_moves[usize(i)]
-        x.every = x.every && try c->engine_flow_moved_out(b, x.names)
+        x.every = x.every && c.engine_flow_moved_out(b, x.names)
         c.rows.part_moves->push(x)
     }
     for i in b.parts.start..<b.parts.end() {
@@ -34,13 +40,13 @@ pub fn (c: mut Engine)->engine_flow_join(a: EngineFlow, b: EngineFlow) EngineFlo
         var found: bool = false
         for j in a.parts.start..<a.parts.end() {
             let q: EnginePartMove = c.rows.part_moves[usize(j)]
-            if try c->engine_same_path(x.names, q.names) {
+            if c.engine_same_path(x.names, q.names) {
                 found = true
                 break
             }
         }
         if !found {
-            x.every = x.every && try c->engine_flow_moved_out(a, x.names)
+            x.every = x.every && c.engine_flow_moved_out(a, x.names)
             c.rows.part_moves->push(x)
         }
     }
@@ -53,7 +59,7 @@ pub fn (c: mut Engine)->engine_flow_join(a: EngineFlow, b: EngineFlow) EngineFlo
         let x: EngineFresh = c.rows.fresh[usize(i)]
         for j in b.fresh.start..<b.fresh.end() {
             let y: EngineFresh = c.rows.fresh[usize(j)]
-            if try c->engine_same_path(x.names, y.names) {
+            if c.engine_same_path(x.names, y.names) {
                 let depth: u32
                 if x.depth < y.depth {
                     depth = x.depth
@@ -355,11 +361,16 @@ pub fn (c: mut Engine)->engine_last_narrowing(
 }
 
 // zig: flow.zig:lastVariant
-pub fn (c: mut Engine)->engine_last_variant(
-    _: checked::Run<EngineNote>,
-    _: EnginePath,
-) ?EngineNote!BodyError {
-    return c->unported("zig:flow.zig:lastVariant")
+pub fn (c: Engine).engine_last_variant(notes: []EngineNote, p: EnginePath) ?EngineNote {
+    var i: usize = notes.len()
+    for i > 0 {
+        i -= 1
+        let note: EngineNote = notes[i]
+        if note.kind == EngineNoteKind.Variant && c.engine_path_eql(note.path, p) {
+            return note
+        }
+    }
+    return null
 }
 
 // zig: flow.zig:passEnd
@@ -1320,18 +1331,61 @@ pub fn (c: mut Engine)->engine_copied_place(e: ast::ExprRef, t: checked::Type) ?
 }
 
 // zig: flow.zig:viewPlace
-pub fn (c: mut Engine)->engine_view_place(_: ast::ExprRef, _: checked::ExprId) ?String!BodyError {
-    return c->unported("zig:flow.zig:viewPlace")
+pub fn (c: Engine).engine_view_place(e: ast::ExprRef, v: checked::ExprId) ?String {
+    let inner: ast::ExprRef = parser::strip_parens(e, c.file.arena)
+    let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+    let value: checked::Expr = c.out.expr(v)
+    match kind {
+        ast::ExprKind.Try => return null
+        ast::ExprKind.MethodCall => {
+            match value.kind {
+                checked::ExprKind.Call => {
+                    let args: checked::ExprRun = value.kind.call.args
+                    if (
+                        kind.name.text(c.src) == "get"
+                        && kind.args.len() == 1
+                        && !kind.arrow
+                        && args.count == 2
+                    ) {
+                        let first: checked::ExprId = c.out.item_run(args)[0]
+                        let item: ?checked::Type = c.engine_alignment_indexed(
+                            c.out.expr(first).type,
+                        )
+                        if item != null {
+                            if item.is_optional() || item.is_union() {
+                                return null
+                            }
+                            let at: ast::ExprRef = c.file.arena.operands.get(kind.args)[0]
+                            return "${c.engine_source(kind.object)}[${c.engine_source(at)}]"
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if value.type.is_optional() || value.type.is_union() {
+        return null
+    }
+    return c.engine_source(inner)
 }
 
 // zig: flow.zig:inPlace
-pub fn (c: mut Engine)->engine_in_place(
-    _: String,
-    _: String,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
-) String!BodyError {
-    return c->unported("zig:flow.zig:inPlace")
+pub fn (c: Engine).engine_in_place(
+    from: String,
+    name: String,
+    target: ast::ExprRef,
+    value: ast::ExprRef,
+) String {
+    let t: String = c.src.text
+    let lhs: ast::Expr = c.file.arena.expr(target)
+    let start: usize = usize(lhs.start) + name.len()
+    let out = "${from}${t[start..<usize(c.file.arena.expr(value).end)]}"
+    if !out.contains("\n") {
+        return out
+    }
+    return "${from}${t[start..<usize(lhs.end)]} = …"
 }
 
 // zig: flow.zig:bindText

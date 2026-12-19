@@ -1228,26 +1228,79 @@ pub fn (c: mut Engine)->engine_match_null(_: ast::ExprRef) !BodyError {
 
 // zig: match.zig:armsAsIf
 pub fn (c: mut Engine)->engine_arms_as_if(
-    _: ast::ExprRef,
-    _: String,
-    _: String,
-    _: checked::Run<diag::Piece>,
+    e: ast::ExprRef,
+    test_: String,
+    negated: String,
+    pieces: []diag::Piece,
 ) ?String!BodyError {
-    return c->unported("zig:match.zig:armsAsIf")
+    let node: ast::Expr = c.file.arena.expr(e)
+    let m: ast::Match
+    match node.kind {
+        ast::ExprKind.Match => m = node.kind.value
+        _ => panic("expected a match expression")
+    }
+    let yes: ast::Block = c.file.arena.arms.get(m.arms)[0].body
+    let no: ast::Block = c.file.arena.arms.get(m.arms)[1].body
+    let file: String = c.src.text
+    let yes_end: u32 = c.engine_arm_body_end(yes)
+    let no_end: u32 = c.engine_arm_body_end(no)
+    let yes_empty: bool = file[usize(yes.start)..<usize(yes_end)] == "{}"
+    let subject: ast::Expr = c.file.arena.expr(m.subject)
+    let yes_notes: String = engine_arm_notes([
+        file[usize(node.start)..<usize(subject.start)].clone(),
+        file[usize(subject.end)..<usize(yes.start)].clone(),
+    ])
+    let no_notes: String = engine_arm_notes([file[usize(yes_end)..<usize(no.start)].clone()])
+    let end_notes: String = engine_arm_notes([file[usize(no_end)..<usize(node.end)].clone()])
+    let yes_body: String
+    if engine_braced_arm(file, yes) {
+        yes_body = c.engine_edited_span(yes.start + 1, yes.end, pieces)
+    } else {
+        yes_body = c.engine_edited_span(yes.start, yes_end, pieces)
+    }
+    let no_body: String
+    if engine_braced_arm(file, no) {
+        no_body = c.engine_edited_span(no.start + 1, no.end, pieces)
+    } else {
+        no_body = c.engine_edited_span(no.start, no_end, pieces)
+    }
+    let replacement: String
+    if yes_empty {
+        replacement = "if ${negated} {\n${yes_notes}${no_notes}${no_body}\n${end_notes}}"
+    } else {
+        replacement = "if ${test_} {\n${yes_notes}${yes_body}\n} else {\n${no_notes}${no_body}\n${end_notes}}"
+    }
+    let indent: usize = c.engine_indent_of(engine_line_start(file, node.start))
+    let in_std: bool = c.src.in_std
+    return try c->engine_replacement_stmt(replacement, u32(indent), in_std)
 }
 
 // zig: match.zig:editedSpan
-pub fn (c: mut Engine)->engine_edited_span(
-    _: u32,
-    _: u32,
-    _: checked::Run<diag::Piece>,
-) String!BodyError {
-    return c->unported("zig:match.zig:editedSpan")
+fn (c: Engine).engine_edited_span(start: u32, end: u32, pieces: []diag::Piece) String {
+    var inside = List<diag::Piece>.new()
+    for p in pieces {
+        if p.start >= start && p.end <= end {
+            inside->push(
+                diag::Piece{ start: p.start - start, end: p.end - start, text: p.text.clone(), .. },
+            )
+        }
+    }
+    return diag::apply_edit(c.src.text[usize(start)..<usize(end)], inside)
 }
 
 // zig: match.zig:armNotes
-pub fn (c: mut Engine)->engine_arm_notes(_: checked::Run<checked::Text>) String!BodyError {
-    return c->unported("zig:match.zig:armNotes")
+fn engine_arm_notes(gaps: []String) String {
+    var out: String = ""
+    for gap in gaps {
+        for line in gap.split("\n") {
+            let at: ?usize = line.index_of("//")
+            if at != null {
+                out->append(line[at..])
+                out->append("\n")
+            }
+        }
+    }
+    return out
 }
 
 // zig: match.zig:variantBindings
@@ -3024,7 +3077,7 @@ pub fn (c: Engine).engine_binding(e: ast::ExprRef) ?String!BodyError {
 
 // zig: match.zig:okErr
 pub fn (c: mut Engine)->engine_ok_err(e: ast::ExprRef) ?EngineOkErrKey!BodyError {
-    let x: ast::ExprRef = e.strip_parens(c.file.arena)
+    let x: ast::ExprRef = parser::strip_parens(e, c.file.arena)
     let kind: ast::ExprKind = c.file.arena.expr(x).kind
     match kind {
         ast::ExprKind.Call => {
@@ -3068,31 +3121,414 @@ pub fn (c: mut Engine)->engine_ok_err_arms(m: ast::Match) bool!BodyError {
 }
 
 // zig: match.zig:pairSide
-pub fn (c: mut Engine)->engine_pair_side(_: ast::Match, _: usize) ?EngineOkErrKey!BodyError {
-    return c->unported("zig:match.zig:pairSide")
+pub fn (c: mut Engine)->engine_pair_side(m: ast::Match, k: usize) ?EngineOkErrKey!BodyError {
+    let arms: []ast::Arm = c.file.arena.arms.get(m.arms)
+    if arms.len() != 2 || arms[0].patterns.len() != 1 || arms[1].patterns.len() != 1 {
+        return null
+    }
+    let p: ast::Pattern = c.file.arena.patterns.get(arms[k].patterns)[0]
+    let x: ast::ExprRef
+    match p.kind {
+        ast::PatternKind.Value => x = parser::strip_parens(p.kind.value, c.file.arena)
+        ast::PatternKind.Range => return null
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(x).kind
+    match kind {
+        ast::ExprKind.Name => {
+            if k == 1 && c.src.spelling(kind.text) == "_" {
+                let other: ?EngineOkErrKey = try c->engine_pair_side(m, 0)
+                if other == null {
+                    return null
+                }
+                if other == EngineOkErrKey.Ok {
+                    return EngineOkErrKey.Err
+                }
+                return EngineOkErrKey.Ok
+            }
+        }
+        _ => {}
+    }
+    let side: ?EngineOkErrKey = try c->engine_ok_err(x)
+    if side == null {
+        return null
+    }
+    match kind {
+        ast::ExprKind.Call => {
+            let arg: ast::ExprRef = c.file.arena.operands.get(kind.args)[0]
+            if try c.engine_binding(arg) != null {
+                return side
+            }
+            return null
+        }
+        _ => panic("expected Ok or Err call")
+    }
 }
 
 // zig: match.zig:resultArms
 pub fn (c: mut Engine)->engine_result_arms(
-    _: ast::ExprRef,
-    _: ast::Match,
-    _: checked::Type,
+    e: ast::ExprRef,
+    m: ast::Match,
+    t: checked::Type,
 ) !BodyError {
-    return c->unported("zig:match.zig:resultArms")
+    let subject: ast::ExprRef = m.subject
+    let path: EnginePath = try c->engine_path_of(subject)
+    let local: bool = (try c.engine_path_narrowable(path)).local != null
+    let y: String
+    let first: String
+    if local {
+        y = c.engine_source(parser::strip_parens(subject, c.file.arena))
+        first = "write "
+    } else {
+        y = try c->engine_fresh_named("matched")
+        first = "name the subject first, `let ${y} = ${c.engine_source(subject)}`, then write "
+    }
+    var pieces = List<diag::Piece>.new()
+    let node: ast::Expr = c.file.arena.expr(e)
+    let s: ast::Expr = c.file.arena.expr(subject)
+    let line: u32 = engine_line_start(c.src.text, node.start)
+    let indent: String = c.src.text[usize(line)..<usize(node.start)].clone()
+    var sure: bool = try c->engine_bound_reads(m, y, mut pieces)
+    if sure && !local {
+        for byte in indent.bytes() {
+            if byte != ' ' && byte != '\t' {
+                sure = false
+                break
+            }
+        }
+    }
+    let bind: String
+    if local {
+        bind = ""
+    } else {
+        let source: String = c.engine_source(subject)
+        let written: String = try c->engine_typed_name(y, t, source, node.start)
+        bind = "let ${written} = ${c.engine_source(subject)}\n${indent}"
+    }
+    let message = "there is no `Ok` or `Err`: a `match` on ${diag::an(c.engine_tn(t))} is on its error, which is null where it holds a value"
+    var reads: String = ""
+    var oks: usize = 0
+    var compares = false
+    var named: usize = 0
+    for i in 0..<m.arms.len() {
+        let arm: ast::Arm = c.file.arena.arms.get(m.arms)[i]
+        for j in 0..<arm.patterns.len() {
+            let p: ast::Pattern = c.file.arena.patterns.get(arm.patterns)[j]
+            let value: ast::ExprRef
+            match p.kind {
+                ast::PatternKind.Value => value = p.kind.value
+                ast::PatternKind.Range => continue
+            }
+            let side: ?EngineOkErrKey = try c->engine_ok_err(value)
+            if side == null {
+                continue
+            }
+            if side == EngineOkErrKey.Ok {
+                oks += 1
+            }
+            let x: ast::ExprRef = parser::strip_parens(value, c.file.arena)
+            let kind: ast::ExprKind = c.file.arena.expr(x).kind
+            let arg: ast::ExprRef
+            match kind {
+                ast::ExprKind.Call => arg = c.file.arena.operands.get(kind.args)[0]
+                _ => panic("expected Ok or Err call")
+            }
+            let n: ?String = try c.engine_binding(arg)
+            if n == null {
+                if side == EngineOkErrKey.Ok {
+                    compares = true
+                } else {
+                    named += 1
+                }
+                continue
+            }
+            if n == "_" {
+                continue
+            }
+            let read: String
+            let ty: checked::Type
+            if side == EngineOkErrKey.Ok {
+                read = y.clone()
+                ty = t.union_value()
+            } else {
+                read = "${y}.error"
+                ty = t.union_error()
+            }
+            if reads.len() == 0 {
+                reads->append("; read ")
+            } else {
+                reads->append(", and ")
+            }
+            reads->append("`${read}` for `${n}`, where it is ${diag::an(c.engine_tn(ty))}")
+        }
+    }
+    let side: ?EngineOkErrKey = try c->engine_pair_side(m, 0)
+    if side != null && try c->engine_pair_side(m, 1) != null {
+        let yes: ast::Arm = c.file.arena.arms.get(m.arms)[0]
+        let no: ast::Arm = c.file.arena.arms.get(m.arms)[1]
+        let left: String = try c->engine_arm_word(yes)
+        let right: String = try c->engine_arm_word(no)
+        let op: String
+        let negated: String
+        if side == EngineOkErrKey.Ok {
+            op = "=="
+            negated = "!="
+        } else {
+            op = "!="
+            negated = "=="
+        }
+        let form = "`if ${y}.error ${op} null { … } else { … }` in place of the `match`, with the ${left} arm's body in the `if` and the ${right} arm's in the `else`"
+        let words = "${first}${form}${reads}"
+        let whole: ?String
+        if sure {
+            whole = try c->engine_arms_as_if(
+                e,
+                "${y}.error ${op} null",
+                "${y}.error ${negated} null",
+                pieces,
+            )
+        } else {
+            whole = null
+        }
+        if whole == null {
+            c->engine_report(s.start, "ok-err", own message, own words)
+            return
+        }
+        let edit = diag::Piece{ start: node.start, end: node.end, text: "${bind}${whole}", .. }
+        c->engine_report_fix(
+            s.start,
+            "ok-err",
+            own message,
+            EngineFix{ text: own words, edit: List<diag::Piece>.from([own edit]), .. },
+        )
+        return
+    }
+    if compares || oks > 1 {
+        let form: String
+        if named == 0 {
+            form = "`if ${y}.error == null { … } else { … }` in place of the `match`, with the `Ok` arms in the `if`, as an `if` on `${y}` for each value they compare, and the other arm's body in the `else`"
+        } else {
+            form = "`match ${y}.error {`, with the `Ok` arms in its `null` arm, as an `if` on `${y}` for each value they compare, and for each `Err` arm the error it names, or `_`"
+        }
+        c->engine_report(s.start, "ok-err", own message, "${first}${form}${reads}")
+        return
+    }
+    let err: ?u32 = t.union_error().named_index()
+    let listed: bool
+    if err != null {
+        let vs: ?List<Variant> = c.input.types.row(err).variants
+        listed = vs != null && named >= vs.len()
+    } else {
+        listed = false
+    }
+    var with: String = ""
+    var count: usize = 0
+    for k in 0..<m.arms.len() {
+        let arm: ast::Arm = c.file.arena.arms.get(m.arms)[k]
+        for j in 0..<arm.patterns.len() {
+            let p: ast::Pattern = c.file.arena.patterns.get(arm.patterns)[j]
+            let x: ast::ExprRef
+            match p.kind {
+                ast::PatternKind.Value => x = parser::strip_parens(p.kind.value, c.file.arena)
+                ast::PatternKind.Range => continue
+            }
+            let part: ?EngineOkErrKey = try c->engine_ok_err(x)
+            let kind: ast::ExprKind = c.file.arena.expr(x).kind
+            let as_: String
+            let last: String
+            if part != null {
+                let inner: ast::ExprRef
+                match kind {
+                    ast::ExprKind.Call => inner = c.file.arena.operands.get(kind.args)[0]
+                    _ => panic("expected Ok or Err call")
+                }
+                let every: bool = try c.engine_binding(inner) != null
+                if part == EngineOkErrKey.Ok {
+                    as_ = "null"
+                    last = ""
+                } else {
+                    if every {
+                        as_ = "_"
+                    } else {
+                        as_ = c.engine_source(parser::strip_parens(inner, c.file.arena))
+                    }
+                    if every && k + 1 < m.arms.len() {
+                        last = ", in the last arm"
+                    } else {
+                        last = ""
+                    }
+                }
+            } else {
+                match kind {
+                    ast::ExprKind.Name => {
+                        if oks != 0 || c.src.spelling(kind.text) != "_" {
+                            continue
+                        }
+                    }
+                    _ => continue
+                }
+                if listed {
+                    as_ = "null"
+                } else {
+                    as_ = "null, _"
+                }
+                last = ""
+            }
+            count += 1
+            if count == 1 {
+                with->append(", with ")
+            } else {
+                with->append(", ")
+            }
+            with->append("`${as_}` for `${c.engine_source(x)}`${last}")
+            if last.len() > 0 {
+                sure = false
+            }
+            pieces->push(diag::Piece{ start: p.start, end: p.end, text: own as_, .. })
+        }
+    }
+    let words = "${first}`match ${y}.error {`${with}${reads}"
+    if !sure {
+        c->engine_report(s.start, "ok-err", own message, own words)
+        return
+    }
+    if local {
+        pieces->push(diag::Piece{ start: s.end, end: s.end, text: ".error", .. })
+    } else {
+        pieces->push(
+            diag::Piece{ start: node.start, end: s.end, text: "${bind}match ${y}.error", .. },
+        )
+    }
+    c->engine_report_fix(
+        s.start,
+        "ok-err",
+        own message,
+        EngineFix{ text: own words, edit: own pieces, .. },
+    )
 }
 
 // zig: match.zig:boundReads
 pub fn (c: mut Engine)->engine_bound_reads(
-    _: ast::Match,
-    _: String,
-    _: List<diag::Piece>,
+    m: ast::Match,
+    y: String,
+    pieces: mut List<diag::Piece>,
 ) bool!BodyError {
-    return c->unported("zig:match.zig:boundReads")
+    for i in 0..<m.arms.len() {
+        let arm: ast::Arm = c.file.arena.arms.get(m.arms)[i]
+        for j in 0..<arm.patterns.len() {
+            let p: ast::Pattern = c.file.arena.patterns.get(arm.patterns)[j]
+            let value: ast::ExprRef
+            match p.kind {
+                ast::PatternKind.Value => value = p.kind.value
+                ast::PatternKind.Range => continue
+            }
+            let side: ?EngineOkErrKey = try c->engine_ok_err(value)
+            if side == null {
+                continue
+            }
+            let x: ast::ExprRef = parser::strip_parens(value, c.file.arena)
+            let kind: ast::ExprKind = c.file.arena.expr(x).kind
+            let arg: ast::ExprRef
+            match kind {
+                ast::ExprKind.Call => arg = c.file.arena.operands.get(kind.args)[0]
+                _ => panic("expected Ok or Err call")
+            }
+            let n: ?String = try c.engine_binding(arg)
+            if n == null || n == "_" {
+                continue
+            }
+            if arm.patterns.len() != 1 {
+                return false
+            }
+            let as_: String
+            if side == EngineOkErrKey.Ok {
+                as_ = y.clone()
+            } else {
+                as_ = "${y}.error"
+            }
+            let before: usize = pieces.len()
+            var refs = EngineArmReferencesKey{
+                subject: y.clone(),
+                fields: ast::Run<ast::FieldInit>{ .. },
+                bound: EngineArmBound{ name: n.clone(), as_: own as_ },
+                ..
+            }
+            var visit = RemovedArmReferences{ .. }
+            ast::walk(arm.body.stmts, c.file.arena, mut visit)
+            visit.pending->reverse()
+            for {
+                let action: ?EngineArmVisit = visit.pending->pop()
+                if action == null {
+                    break
+                }
+                let base: usize = visit.pending.len()
+                match action {
+                    EngineArmVisit.Assign => {
+                        let assign: fn(
+                            Engine,
+                            mut EngineArmReferencesKey,
+                            ast::Assign,
+                            mut RemovedArmReferences,
+                        ) = action.hook
+                        assign(c, mut refs, action.a, mut visit)
+                    }
+                    EngineArmVisit.Expr => {
+                        let expr: fn(
+                            Engine,
+                            mut EngineArmReferencesKey,
+                            ast::ExprRef,
+                            mut List<diag::Piece>,
+                        ) ast::Walked = action.hook
+                        if expr(c, mut refs, action.e, mut pieces) == ast::Walked.Descend {
+                            c.file.arena.expr(action.e).children(c.file.arena, mut visit)
+                        }
+                    }
+                }
+                // Process this node's children before its next sibling.
+                visit.pending[base..]->reverse()
+            }
+            if !refs.sure || refs.changed {
+                return false
+            }
+            let end: u32 = c.engine_arm_body_end(arm.body)
+            let text: String = c.src.text[usize(arm.body.start)..<usize(end)]
+            let separators = " \t\n()[]{}<>,.:;!?=+-*/%&|^~\"'@"
+            var delimiter = [256]bool.filled(false)
+            for byte in separators.bytes() {
+                delimiter[usize(byte)] = true
+            }
+            var named: usize = 0
+            var start: usize = 0
+            for pos in 0..=text.len() {
+                if pos == text.len() || delimiter[usize(text[pos])] {
+                    if text[start..<pos] == n {
+                        named += 1
+                    }
+                    start = pos + 1
+                }
+            }
+            if named != pieces.len() - before {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 // zig: match.zig:armWord
-pub fn (c: mut Engine)->engine_arm_word(_: ast::Arm) String!BodyError {
-    return c->unported("zig:match.zig:armWord")
+fn (c: mut Engine)->engine_arm_word(arm: ast::Arm) String!BodyError {
+    let p: ast::Pattern = c.file.arena.patterns.get(arm.patterns)[0]
+    let side: ?EngineOkErrKey
+    match p.kind {
+        ast::PatternKind.Value => side = try c->engine_ok_err(p.kind.value)
+        _ => panic("expected a value pattern")
+    }
+    if side == null {
+        return "`_`"
+    }
+    match side {
+        EngineOkErrKey.Ok => return "`Ok`"
+        EngineOkErrKey.Err => return "`Err`"
+    }
 }
 
 // zig: match.zig:stringPattern
@@ -4415,7 +4851,7 @@ struct EngineMatchStringKey {
 }
 
 // OkErr
-enum EngineOkErrKey {
+enum EngineOkErrKey implements std::Equality {
     Ok,
     Err,
 }
