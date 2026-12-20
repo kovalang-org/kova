@@ -821,7 +821,8 @@ def probe_plan(cfg, support):
 # Partition an already routed plan. Every case worker checks its own containment
 # and full inventory, then runs a disjoint slice of each selected mode.
 CASE_SHARDS = ('cases-1', 'cases-2', 'cases-3', 'cases-4')
-SHARDS = ('bootstrap', 'fixtures', 'package', 'checks', 'probes', 'suites', *CASE_SHARDS)
+PREPARE_SHARDS = ('bootstrap', 'zig-reference', 'fixtures')
+SHARDS = (*PREPARE_SHARDS, 'package', 'checks', 'probes', 'suites', *CASE_SHARDS)
 
 
 def lane_shards(lane):
@@ -2070,10 +2071,13 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
         if shard:
             installs = Path(os.environ['RUNNER_TEMP']) / 'installs'
             installs.mkdir(exist_ok=True)
-        if config.get('compiler') == 'development' and shard != 'fixtures':
+        if shard == 'zig-reference':
+            reference = installs / shard
+            verify_switch.install_reference(ROOT, reference, portable=True)
+            (reference / 'source').write_text(sha)
+        elif config.get('compiler') == 'development' and shard != 'fixtures':
             bootstrap = g.tmp / 'bootstrap'
             try:
-                mode = 'reference' if config['builder'] == 'hosted-reference' else 'main'
                 if shard and shard != 'bootstrap':
                     bootstrap = installs / 'bootstrap'
                     binary, env = verify_switch.import_install(ROOT, bootstrap, sha)
@@ -2081,7 +2085,15 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
                     if (g.prefix / 'source').read_text() != sha:
                         raise ValueError('wrong fixture commit')
                 else:
-                    binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode, portable=bool(shard))
+                    mode = 'hosted' if 'archive' in config['builder'] else 'main'
+                    binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode)
+                    if mode == 'hosted' and not shard:
+                        # Single-job runs also need the independent recorder and cross-target assets.
+                        reference = g.tmp / 'zig-reference'
+                        verify_switch.install_reference(ROOT, reference)
+                        binary.with_name('kova-runtime').unlink()
+                        binary.with_name('kova-runtime').symlink_to(reference / 'bin/kova-runtime')
+                        env = verify_switch.runtime(ROOT, reference)
                 g.bootstrap = dict(builder=(bootstrap / 'builder.txt').read_text().strip(),
                                    runtime=env['KOVA_SELFHOST_RUNTIME_ID'], assets=verify_switch.assets(binary))
             except verify_switch.BootstrapFailure as exc:
@@ -2096,7 +2108,8 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
             g.stage_compiler(binary)
         elif shard != 'fixtures' and config.get('compiler'):
             g.stage_compiler(Path(config['compiler']))
-        g.preflight()
+        if shard != 'bootstrap':
+            g.preflight()
         batch(g)
         g.check_interrupt()
         g.verify_compilers()

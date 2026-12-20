@@ -222,10 +222,10 @@ class NativeBuild(unittest.TestCase):
 
     def test_moving_the_install_rebinds_the_runtime_and_checks_the_commit_and_compiler(self):
         producer, consumer = self.root / 'producer', self.root / 'consumer'
-        runtime = producer / 'reference/bin/kova-runtime'
+        runtime = self.root / 'zig-reference/bin/kova-runtime'
         runtime.mkdir(parents=True)
         (runtime / 'std.inputs').write_bytes(b'x' * 64)
-        binary = producer / 'dev/bin/kova'
+        binary = producer / 'rebuild/bin/kova'
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b'compiler')
         binary.with_name('kova-runtime').symlink_to(runtime)
@@ -233,12 +233,27 @@ class NativeBuild(unittest.TestCase):
         verify_switch.export_install(producer, consumer, 'commit')
         with self.assertRaisesRegex(ValueError, 'commit'):
             verify_switch.import_install(self.root, consumer, 'older')
+        source = self.root / 'zig-reference/source'
+        source.write_text('older')
+        with self.assertRaisesRegex(ValueError, 'reference commit'):
+            verify_switch.import_install(self.root, consumer, 'commit')
+        source.write_text('commit')
         moved, env = verify_switch.import_install(self.root, consumer, 'commit')
-        self.assertEqual(moved.with_name('kova-runtime').resolve(strict=True), consumer / 'reference/bin/kova-runtime')
-        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_BIN'], str(consumer / 'reference/bin'))
+        self.assertEqual(moved.with_name('kova-runtime').resolve(strict=True), runtime)
+        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_BIN'], str(runtime.parent))
         moved.write_bytes(b'wrong')
         with self.assertRaisesRegex(ValueError, 'compiler'):
             verify_switch.import_install(self.root, consumer, 'commit')
+
+    def test_hosted_uses_the_public_seed_and_native_assets_and_shares_c(self):
+        with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN), patch.object(seed_build, 'PIN', 'local'):
+            binary, env = self.request('hosted', 'hosted')
+        self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '79' * 32)
+        self.assertEqual(self.drivers, ['builder', 'A', 'B'])
+        self.assertEqual(binary.read_text(), 'B')
+        self.assertFalse((self.root / 'hosted/reference/bin/kova').exists())
+        verify_switch.export_install(self.root / 'hosted', self.root / 'share', 'source')
+        self.assertEqual((self.root / 'share/dev/bin/kova').read_text(), 'B')
 
     def test_one_build_then_main_compares_only_the_two_self_builds(self):
         binary, env = self.request('local')
@@ -370,10 +385,11 @@ class Selection(unittest.TestCase):
 
     def test_local_missing_seed_never_selects_reference(self):
         self.enterContext(patch.object(seed_build, 'toolchain', return_value={}))
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, GITHUB_ACTIONS='',
-                                                               KOVA_HOSTED_REFERENCE_BOOTSTRAP='1'):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, GITHUB_ACTIONS=''):
             self.assertEqual(seed_build.main_builder()['manifest'], seed_build.PIN)
             with self.assertRaisesRegex(ValueError, f'seeds/{seed_build.PIN}'):
                 seed_build.location()
             os.environ['GITHUB_ACTIONS'] = 'true'
-            self.assertEqual(seed_build.main_builder(), 'hosted-reference')
+            self.assertEqual(seed_build.main_builder(), dict(manifest=seed_build.PUBLIC_PIN, archive=seed_build.PUBLIC_ARCHIVE))
+            with self.assertRaisesRegex(ValueError, seed_build.PUBLIC_PIN):
+                seed_build.location(seed_build.PUBLIC_PIN)

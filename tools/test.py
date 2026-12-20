@@ -1921,7 +1921,7 @@ def integrated(args):
                 raise ValueError(f'{sha} is not an ancestor of main and does not change the tooling for {only}')
     root = receipt_root()
     shard = getattr(args, 'shard', None)
-    if shard and (not X86_LINUX or only or args.branch or args.candidate or seed_build.main_builder() != 'hosted-reference'):
+    if shard and (not X86_LINUX or only or args.branch or args.candidate or os.environ.get('GITHUB_ACTIONS') != 'true'):
         raise ValueError('--shard needs a whole hosted x86-64 main run')
     suffix = f'-{shard}' if shard else f'-{only}' if only else '-branch' if args.branch else ''
     if args.candidate:
@@ -1984,8 +1984,8 @@ def integrated(args):
         if saved.is_file():
             if (batch.compatible_verdicts(directory) is not None
                     and batch.read_plan(directory, sha).get('builder') == builder):
-                if development and builder != 'hosted-reference':
-                    seed_build.seed.verify(seed_build.location(), builder['manifest'])
+                if development and not shard:
+                    seed_build.seed.verify(seed_build.location(builder['manifest']), builder['manifest'])
                 verdict = saved.read_text().strip()
                 print(f'{verdict.upper()} · saved; report: {report}')
                 return int(verdict != 'pass')

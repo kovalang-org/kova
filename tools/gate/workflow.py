@@ -4,6 +4,7 @@ around tools/test.py, which plans, runs and judges it.
 
   tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR;
                                         on another branch, its commit as main (in a GitHub Actions job only)
+  tools/gate/workflow.py seed FILE      verify and install a previously downloaded Linux x86-64 bootstrap seed
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
   tools/gate/workflow.py status start|end   the job's commit status, on a whole run only
@@ -141,6 +142,22 @@ def restore_green(tier, green, sha):
         subprocess.run(['git', 'update-ref', f'refs/kova-test/{tier}-green', green], cwd=ROOT, check=True)
 
 
+def install_seed(archive=None):
+    import seed_build as builder
+    url = Path(archive).resolve().as_uri() if archive else builder.PUBLIC_URL
+    dest = Path.home() / '.local/share/kova/seeds' / builder.PUBLIC_PIN
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        staged = Path(temp) / 'seed'
+        if not fetch(url, builder.PUBLIC_ARCHIVE, staged):
+            raise SystemExit(f'could not verify bootstrap seed: {url}')
+        manifest = builder.seed.verify(staged, builder.PUBLIC_PIN)
+        if manifest['source'] != builder.PUBLIC_SOURCE:
+            raise SystemExit('wrong bootstrap seed source')
+        staged.rename(dest)
+    print(f'bootstrap seed: {dest}')
+
+
 def setup(directory):
     if (only := os.environ.get('ONLY')) in NO_JOB:
         raise SystemExit(f'workflow.py: no job of this workflow runs {only} (no hosted runner has its kernel): it '
@@ -169,6 +186,13 @@ def setup(directory):
         output('GITHUB_ENV', f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus')
 
     directory = Path(directory)
+    shard = os.environ.get('SHARD')
+    if host_target() == 'linux-x86_64' and os.environ.get('TIER') == 'main' and (not shard or shard == 'bootstrap'):
+        from batch import DEVELOPMENT_LANES
+        if not only or only in DEVELOPMENT_LANES:
+            install_seed()
+    if shard == 'bootstrap':
+        return 0  # Only native tools are needed for the compiler fixpoint.
     zig(directory)
     _, _, go_platform, go_sha256 = PLATFORMS[host_target()]
     go = directory / f'go-{GO}'
@@ -369,8 +393,8 @@ def status(phase):
 
 
 def main(argv):
-    if argv[:1] in (['setup'], ['zig'], ['report'], ['status']) and len(argv) == 2:
-        return {'setup': setup, 'zig': zig, 'report': report, 'status': status}[argv[0]](argv[1])
+    if argv[:1] in (['setup'], ['seed'], ['zig'], ['report'], ['status']) and len(argv) == 2:
+        return {'setup': setup, 'seed': install_seed, 'zig': zig, 'report': report, 'status': status}[argv[0]](argv[1])
     raise SystemExit(__doc__)
 
 

@@ -79,7 +79,7 @@ class SharedBuildTest(unittest.TestCase):
         return shared_build.baseline.digest(shared_build.inputs(root, list(args), env or self.env))
 
     def test_hosted_reference_key_tracks_tool_bytes_not_inodes(self):
-        env = dict(self.env, GITHUB_ACTIONS='true', SHARD='bootstrap')
+        env = dict(self.env, GITHUB_ACTIONS='true', SHARD='zig-reference')
         original = self.key(self.a, env=env)
         std = self.tmp / 'ziglib/std.zig'
         std.unlink()

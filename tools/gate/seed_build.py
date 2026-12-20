@@ -12,11 +12,16 @@ import shared_build
 from shared_build import baseline
 
 PIN = '7a8e70f805996fac15dbaece2c15d4f792f9dc803a1a6636695a7afa66ba5d75'
+PUBLIC_SOURCE = 'b448fdc29cb090ea7f1c90633049e7f186fb8fd4'
+PUBLIC_PIN = '7870d69a540aee2963beeb4f423d9a122d64df8f658e34952c09a82555a3722e'
+PUBLIC_ARCHIVE = '0f32cc312ebc3cb923e2a795c236fa668f9e075c5aac1444290b264df583819b'
+PUBLIC_URL = (f'https://github.com/kovalang-org/kova/releases/download/bootstrap-seed-linux-x86_64-{PUBLIC_SOURCE[:9]}/'
+              'kova-bootstrap-linux-x86_64.tar.gz')
 STORE = shared_build.STORE.with_name(f'kova-native-{os.geteuid()}')
 
 
-def location():
-    path = Path.home() / '.local/share/kova/seeds' / PIN
+def location(pin=None):
+    path = Path.home() / '.local/share/kova/seeds' / (pin or PIN)
     if not (path / 'manifest.json').is_file():
         raise ValueError(f'missing verified seed; install the pinned seed at {path} '
                          '(see tools/gate/README.md)')
@@ -24,8 +29,8 @@ def location():
 
 
 def main_builder():
-    if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('KOVA_HOSTED_REFERENCE_BOOTSTRAP') == '1':
-        return 'hosted-reference'
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        return dict(manifest=PUBLIC_PIN, archive=PUBLIC_ARCHIVE)
     return dict(manifest=PIN, toolchain=toolchain())
 
 
@@ -55,10 +60,10 @@ def toolchain():
     return dict(linker=ld, tools=baseline.tool_files(tools), system=list(os.uname()), cpu=baseline.cpu_identity())
 
 
-def inputs(root, builder, compiler_mode='development'):
+def inputs(root, builder, compiler_mode='development', pin=None):
     recipe = [Path(__file__), Path(seed.__file__), Path(__file__).with_name('verify_switch.py'),
               Path(__file__).parents[1] / 'cread.py']
-    return dict(seed=PIN, mode=compiler_mode, path=str(builder), compiler=sources(root / 'compiler'), toolchain=toolchain(),
+    return dict(seed=pin or PIN, mode=compiler_mode, path=str(builder), compiler=sources(root / 'compiler'), toolchain=toolchain(),
                 reader=sources(root / 'vendor/cread/linux-x86_64'), stash=sources(root / seed.STASH),
                 recipe=[baseline.file_digest(path) for path in recipe])
 
@@ -68,16 +73,16 @@ def compiler_digest(key, binary):
     return baseline.digest([key, seed.digest(binary)])
 
 
-def candidate(root, out, build, deps, compiler_mode):
+def candidate(root, out, build, deps, compiler_mode, pin):
     start = time.monotonic()
-    builder = location()
+    builder = location(pin)
     work = out / 'work'
     work.mkdir()
-    env = seed.environment(builder, PIN, work)
+    env = seed.environment(builder, pin, work)
     # Link the current C dependencies, not the historical kit used for seed reproduction.
     env.pop('LIBRARY_PATH')
     env.update(deps)
-    metadata = inputs(root, builder, compiler_mode)
+    metadata = inputs(root, builder, compiler_mode, pin)
     seed.require(sources(out / 'compiler') == metadata['compiler'], 'compiler inputs changed while copying')
     key = baseline.digest(metadata)
     binary = out / 'dev/bin/kova'
@@ -96,8 +101,8 @@ def candidate(root, out, build, deps, compiler_mode):
                 os.utime(entry)
         if not hit:
             build(Path(env['KOVA']), 'dev', env)
-        seed.verify(builder, PIN)
-        seed.require(inputs(root, builder, compiler_mode) == metadata, 'compiler build inputs changed')
+        seed.verify(builder, pin)
+        seed.require(inputs(root, builder, compiler_mode, pin) == metadata, 'compiler build inputs changed')
         if not hit:
             if stage.exists():
                 shutil.rmtree(stage)
@@ -108,6 +113,6 @@ def candidate(root, out, build, deps, compiler_mode):
             with shared_build.flock(STORE / '.lock', fcntl.LOCK_SH, wait='waiting for compiler store'):
                 baseline.publish(stage, entry, metadata)
     shared_build.prune(STORE, key)
-    identity = (f'builder: seed sha256={seed.digest(builder / "bin/kova")} manifest={PIN} '
+    identity = (f'builder: seed sha256={seed.digest(builder / "bin/kova")} manifest={pin} '
                 f'key={key} {"hit" if hit else "miss"} {time.monotonic() - start:.1f}s')
     return binary, identity, metadata, env

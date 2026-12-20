@@ -32,14 +32,14 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def host():
+def host(*, minimum=(2, 38)):
     system = platform.system(), platform.machine()
     if system == ('Darwin', 'arm64'):
         return {'os': system[0], 'arch': system[1], 'macos': platform.mac_ver()[0]}
     require(system in (('Linux', 'x86_64'), ('Linux', 'aarch64')), f'unsupported seed host: {system}')
     libc = os.confstr('CS_GNU_LIBC_VERSION')
-    require(libc and libc.startswith('glibc ') and tuple(map(int, libc.split()[1].split('.'))) >= (2, 38),
-            f'seed requires glibc >= 2.38, found {libc}')
+    require(libc and libc.startswith('glibc ') and tuple(map(int, libc.split()[1].split('.'))) >= minimum,
+            f'seed requires glibc >= {minimum[0]}.{minimum[1]}, found {libc}')
     return {'os': system[0], 'arch': system[1], 'libc': libc}
 
 
@@ -195,12 +195,17 @@ def verify(root, pin):
     path = root / 'manifest.json'
     require(not path.is_symlink() and digest(path) == pin, 'seed manifest digest mismatch')
     manifest = json.loads(path.read_text())
-    require(host() == manifest['host'], f"wrong seed host: expected {manifest['host']}")
-    expected_tools = manifest['tools'].copy()
-    installed = tools(system_ld='ld' in expected_tools)
-    if 'ld.lld' not in installed:
-        expected_tools.pop('ld.lld', None)
-    require(installed == expected_tools, f"wrong system tools: expected {manifest['tools']}")
+    if manifest['host'] == {'os': 'Linux', 'arch': 'x86_64', 'minimum_glibc': '2.34'}:
+        # The portable builder pins an ABI, not the exact SDK used to produce it.
+        current = host(minimum=(2, 34))
+        require((current['os'], current['arch']) == ('Linux', 'x86_64'), 'wrong seed host: expected Linux x86-64')
+    else:
+        require(host() == manifest['host'], f"wrong seed host: expected {manifest['host']}")
+        expected_tools = manifest['tools'].copy()
+        installed = tools(system_ld='ld' in expected_tools)
+        if 'ld.lld' not in installed:
+            expected_tools.pop('ld.lld', None)
+        require(installed == expected_tools, f"wrong system tools: expected {manifest['tools']}")
     files = inventory(root)
     expected = manifest['files']
     for name in files.keys() | expected.keys():

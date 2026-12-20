@@ -2185,16 +2185,19 @@ class GateSummary(unittest.TestCase):
     def test_bootstrap_build_and_comparison_failures_have_a_red_lane(self):
         from workflow import red_lanes
 
+        def candidate(root, out, build, deps, compiler_mode, pin):
+            return build(Path('driver'), 'dev', {}), 'builder', {}, {}
+
+        def install(root, prefix, *_):
+            if broken == 'setup':
+                raise subprocess.CalledProcessError(code, ['install'])
+            target = prefix / 'bin/kova-runtime/x86_64-linux-musl'
+            target.mkdir(parents=True)
+            (target / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + bytes(32))
+
         def run(cwd, *args, **kwargs):
             step = args[0]
-            if cwd == root:
-                step = 'setup'
-                prefix = args[args.index('--into') + 1]
-                target = prefix / 'bin/kova-runtime/x86_64-linux-musl'
-                target.mkdir(parents=True)
-                (target / 'runtime-dev.idx').write_bytes(b'KOVARIX\x03' + bytes(32))
-                (prefix / 'bin/kova').touch()
-            elif 'build' in args:
+            if 'build' in args:
                 product = Path(args[-2].removeprefix('--out-dir='))
                 step = product.parent.name
                 if broken != 'missing':
@@ -2203,15 +2206,17 @@ class GateSummary(unittest.TestCase):
                 raise subprocess.CalledProcessError(code, args)
 
         diff = Diff(('compiler/cmd/kova/main.kova',))
-        config = configure('main', None, diff, Path('/missing.jsonl')) | {'compiler': 'development', 'builder': 'hosted-reference'}
+        config = configure('main', None, diff, Path('/missing.jsonl')) | {'compiler': 'development', 'builder': {'archive': 'digest'}}
         for broken, code, red in [('self', 73, True), ('dev', -signal.SIGSEGV, True), ('missing', 0, True),
-                                  ('empty', 0, True), ('seed', 128 + signal.SIGABRT, True),
+                                  ('empty', 0, True), ('rebuild', 128 + signal.SIGABRT, True),
                                   ('diff', 1, True), ('cmp', 1, True), ('self', 127, False),
                                   ('reader', 0, True),
                                   ('cmp', 2, False), ('setup', 1, False), ('dev', -signal.SIGKILL, False),
-                                  ('seed', -signal.SIGTERM, False), ('self', 130, False)]:
+                                  ('rebuild', -signal.SIGTERM, False), ('self', 130, False)]:
             with (self.subTest(broken=broken, code=code), TemporaryDirectory() as tmp,
                   patch('batch.ROOT', root := Path(tmp)), patch('batch.verify_switch.run', run),
+                  patch('batch.verify_switch.seed_build.candidate', candidate),
+                  patch('batch.verify_switch.native_assets.install', install),
                   patch.dict('os.environ', KOVA_SELFHOST_CHECKER=''),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
                 (root / 'compiler').mkdir()
@@ -2225,7 +2230,7 @@ class GateSummary(unittest.TestCase):
                     self.assertIn('wrong SHA-256', (root / 'REPORT.md').read_text())
                 elif red:
                     self.assertIn('### bootstrap: FAIL', (root / 'REPORT.md').read_text())
-                    self.assertTrue((root / verdicts['receipts'] / 'bootstrap/seed.log').is_file())
+                    self.assertTrue((root / verdicts['receipts'] / 'bootstrap/dev.log').is_file())
 
     def finish(self, failures):
         """batch.py's stdout for a gate whose `cases` lane ends with `failures`."""
@@ -2688,7 +2693,9 @@ class IntegratedRun(unittest.TestCase):
         self.enterContext(patch.dict('os.environ', KOVA_REMOTE_HOST='mac'))
         self.root = Path(self.enterContext(TemporaryDirectory(dir='/var/tmp')))
         self.enterContext(patch.object(t, 'receipt_root', return_value=self.root))
-        self.enterContext(patch.object(t.seed_build, 'main_builder', return_value='hosted-reference'))
+        self.enterContext(patch.dict('os.environ', GITHUB_ACTIONS='true'))
+        self.enterContext(patch.object(t.seed_build, 'location'))
+        self.enterContext(patch.object(t.seed_build.seed, 'verify'))
         commits = {'refs/heads/main': 'tip', 'old': 'sha', 'feature': 'sha'}
 
         def commit(name):

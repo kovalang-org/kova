@@ -139,6 +139,21 @@ class Seed(unittest.TestCase):
                 self.assertEqual(env['ZERO_AR_DATE'], '1')
                 self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '00' * 32)
 
+    def test_portable_abi_does_not_relax_local_tool_pins(self):
+        path = self.root / 'manifest.json'
+        manifest = json.loads(path.read_text())
+        manifest['host']['minimum_glibc'] = '2.34'
+        manifest['tools'] = {'cc': 'original SDK'}
+        path.unlink()
+        path.write_text(json.dumps(manifest))
+        self.pin = seed.digest(path)
+        with patch.object(seed, 'host', return_value={'os': 'Linux', 'arch': 'x86_64'}) as host:
+            self.launch()
+            host.assert_called_once_with(minimum=(2, 34))
+        with patch.object(seed, 'host', return_value={'os': 'Linux', 'arch': 'aarch64'}):
+            with self.assertRaisesRegex(ValueError, 'wrong seed host'):
+                seed.verify(self.root, self.pin)
+
     def test_wrong_host(self):
         with patch.object(seed, 'host', return_value={'arch': 'aarch64'}), self.assertRaisesRegex(ValueError, 'host'):
             self.launch()
