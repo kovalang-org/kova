@@ -1,0 +1,142 @@
+//! The checked part of a std image uses the same field encoding as a
+//! checked module, but references point backwards into a shared object run.
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::checker
+
+struct PendingObject {
+    bytes: List<u8>,
+    references: List<usize>,
+    at: usize = 0,
+    ordinal: ?usize,
+}
+
+fn (w: mut Writer)->pending_object(ordinal: ?usize) PendingObject {
+    return PendingObject{
+        bytes: mem::replace(mut w.out, List<u8>.new()),
+        references: mem::replace(mut w.references, List<usize>.new()),
+        ordinal: ordinal,
+        ..
+    }
+}
+
+// Close a row, writing its children before their parent. In particular,
+// folded constants can be deep; do not recurse on their expression trees.
+fn (w: mut Writer)->close_row(m: checked::Module) List<u8> {
+    var stack = List<PendingObject>.new()
+    stack->push(w->pending_object(null))
+    for stack.len() != 0 {
+        let k: usize = stack.len() - 1
+        let i: usize = stack[k].at
+        if i < stack[k].references.len() {
+            let start: usize = stack[k].references[i]
+            let id = usize(u32.from_little_endian(stack[k].bytes[start..<(start + 4)]))
+            let offset: u32 = w.offsets[id]
+            if offset == u32.MAX {
+                let next: Owed = w.queue[id]
+                w->write_object(m, next)
+                stack->push(w->pending_object(id))
+                continue
+            }
+            stack[k].bytes[start..<(start + 4)] = u32.to_little_endian(offset)
+            stack[k].at += 1
+            continue
+        }
+        let done: ?PendingObject = stack->pop()
+        if done == null {
+            panic("missing object")
+        }
+        let ordinal: ?usize = done.ordinal
+        if ordinal == null {
+            return done.bytes
+        }
+        w.out = own done.bytes
+        w.offsets[ordinal] = u32(w.objects.len())
+        let kind: ObjectKind = w.queue[ordinal].kind
+        w->append_object(kind)
+        w.out->clear()
+    }
+    panic("missing row")
+}
+
+fn (w: mut Writer)->template_row(
+    m: mut checked::Module,
+    t: ?checker::LiveTemplate,
+    body: checked::BodyId,
+) {
+    w->flag(t != null)
+    if t == null {
+        return
+    }
+    w->body(m, body)
+    w->word(u32(t.calls.len()))
+    for slot in t.calls {
+        w->word(slot)
+    }
+    // Specialization reads generic calls from the checked body itself.
+    w->word(0)
+    w->flag(false)
+    let entries: List<checker::PrefixEntry> = t.callbacks(mut m)
+    w->word(u32(entries.len()))
+    for entry in entries {
+        w->entry_target(m, entry.target)
+        w->ty(entry.type)
+        w->text(m, entry.symbol)
+    }
+    w->maybe_word(t.header)
+    w->word(u32(t.names.len()))
+    for name in t.names {
+        w->byte(name.kind)
+        w->word(name.position)
+        w->flag(name.declares)
+    }
+}
+
+fn (w: mut Writer)->value_offsets(m: checked::Module, roots: []checked::ExprId) List<u32> {
+    var offsets = List<u32>.new()
+    for root in roots {
+        w->expr_ref(root)
+        let row: List<u8> = w->close_row(m)
+        offsets->push(u32.from_little_endian(row))
+    }
+    return offsets
+}
+
+pub fn write_prefix_rows(
+    library: mut checker::Prefix,
+    m: mut checked::Module,
+) List<String>!checker::RowError {
+    var declarations = checked::Module.new()
+    let values: checker::PrefixValues = try library->prepare_prefix(mut declarations)
+    var folded = Writer{ prefix: true, .. }
+    let offsets: List<u32> = folded->value_offsets(declarations, values.roots)
+    var objects = checker::Out{ bytes: own folded.objects, .. }
+    let types: usize = usize(library.type_count())
+    let count: usize = library.source_function_count()
+    var layouts = checker::PrefixRows.new(types, checker::row_kind("checked.TypeDecl"))
+    var stubs = checker::PrefixRows.new(count, checker::row_kind("checked.Function"))
+    var templates = checker::PrefixRows.new(
+        count,
+        checker::row_kind("?checker.std_prefix.Template"),
+    )
+    var sections: List<String> = try library.declaration_sections(mut objects, values, offsets)
+    var w = Writer{ prefix: true, objects: own objects.bytes, .. }
+    for i in 0..<types {
+        w->type_decl(m, library.source_layout(u32(i)))
+        layouts->add(w->close_row(m))
+    }
+    for i in 0..<count {
+        let stub: checked::Function = try library.source_stub(u32(i), mut m)
+        let body: checked::BodyId = library.source_function(u32(i)).body
+        let t: ?checker::LiveTemplate = library.source_template(u32(i))
+        w->function(m, stub)
+        stubs->add(w->close_row(m))
+        w->template_row(mut m, t, body)
+        templates->add(w->close_row(m))
+    }
+    sections->push((own layouts).finish())
+    sections->push((own stubs).finish())
+    sections->push(String.from(own w.objects))
+    sections->push((own templates).finish())
+    return sections
+}

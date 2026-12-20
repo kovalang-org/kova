@@ -1,0 +1,110 @@
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::std_assets
+
+test "missing live rows and unbound dispatch slots refuse prefix production" {
+    var library = Prefix{ files: StdFiles.of(["example.kova"]), .. }
+    var m = checked::Module.new()
+    testing::expect(library->prepare_prefix(mut m).error != null)
+    library.live->push(LivePrefix{ .. })
+    testing::expect(library->prepare_prefix(mut m).error != null)
+    var p = LivePrefix{ .. }
+    p.sigs->push(dispatch_row(0, 0, "read", SignatureKind.Dispatch, 12))
+    testing::expect(p->close_signatures().error != null)
+}
+
+test "a closed prefix keeps source ordinals, lookups and signature slots" {
+    var p = LivePrefix{ written: 1, .. }
+    var scope = FileScope{ is_test_file: false, .. }
+    scope.imports->push(null)
+    scope.binds->push(null)
+    p.scopes->push(BoundFile{ line_starts: List<u32>.from([0, 10]), scope: own scope })
+    p.link->push(Parts{ .. })
+    p.leaves = LibraryLeaves{ headers: List<?[16]u8>.new(), types: 0, n_sigs: 1, count: 1, .. }
+    p.function_names->put("std::example", 0)
+    p.sigs->push(
+        SignatureRow{
+            callee: Callee{
+                slot: 0,
+                types: SignatureTypes{ .. },
+                short: "example",
+                access: MemberAccess{ src: SourceRef.Std{ index: 0 }, public: true, .. },
+                ..
+            },
+            name: "std::example",
+            name_start: 7,
+            line: 1,
+            ..
+        },
+    )
+    var m = checked::Module.new()
+    let text: checked::Text = m->intern("example")
+    let locals: checked::Run<checked::Local> = m.bodies->add_locals([
+        checked::Local{ name: text, type: checked::TYPE_U8, mutable: true, .. },
+    ])
+    let body: checked::BodyId = m.bodies->add_body(
+        checked::Body{ locals: locals, stmts: checked::Run<checked::Stmt>{ .. }, .. },
+    )
+    var formal = PublishedSignature{ name: "std::example", short: "example", .. }
+    formal.params->push(
+        ParamType{ name: "x", type: checked::TYPE_U8, writable: true, owned: false, start: 0 },
+    )
+    p.sigs[0].callee.types.params = formal.params.clone()
+    p.published->push(own formal)
+    p.functions->push(
+        checked::Function{ name: text, file: text, params: 1, ret: null, body: body, .. },
+    )
+    p.templates->put(0, LiveTemplate{ calls: List<u32>.new(), .. })
+    let paths: [_]String = ["example.kova"]
+    var library = Prefix{ files: StdFiles.of(paths), .. }
+    library.live->push(own p)
+    let stub: checked::Function = try library.source_stub(0, mut m)
+    let param: checked::Local = m.bodies.local(m.bodies.body(stub.body), 0)
+    testing::expect(
+        param.by_ref && !param.mutable && m.bodies.local(m.bodies.body(body), 0).mutable,
+    )
+    var objects = Out{ .. }
+    var sections: List<String> = try library.declaration_sections(
+        mut objects,
+        PrefixValues{ .. },
+        [],
+    )
+    // The checker does not read the checked body rows. Supply an opaque
+    // stub and mark the template present, as in the slot directory.
+    let layouts = PrefixRows.new(0, 0)
+    sections->push((own layouts).finish())
+    var stubs = PrefixRows.new(1, row_kind("checked.Function"))
+    stubs->add([])
+    sections->push((own stubs).finish())
+    sections->push(String.from(own objects.bytes))
+    var templates = PrefixRows.new(1, row_kind("?checker.std_prefix.Template"))
+    templates->add([1])
+    sections->push((own templates).finish())
+    let stamp = [32]u8.filled(7)
+    let bytes: ?List<u8> = std_assets::encode_prefix(stamp, [], sections)
+    if bytes == null {
+        panic("missing prefix")
+    }
+    let read: Prefix = try Prefix.read(String.from(own bytes), stamp, paths)
+    let bound: BoundFile = try read.scope(0)
+    testing::expect(bound.line_starts.len() == 2 && bound.line_starts[1] == 10)
+    testing::expect(try read.name(std_assets::PrefixSection.ByName, "std::example") == 0)
+    testing::expect(try read.name(std_assets::PrefixSection.ByName, "std::absent") == null)
+    let sig: SignatureRow = try read.signature_row(0)
+    testing::expect(sig.callee.short == "example" && sig.callee.access.public)
+    testing::expect(sig.callee.access.src == SourceRef.Std{ index: 0 })
+}
+
+test "closed interface slots name their receiver and retain the automatic format site" {
+    var p = LivePrefix{ .. }
+    for name in ["std::Format", "std::Reader"] {
+        p.types->push(TypeRow{ name: name.clone(), src: SourceRef.Std{ index: 0 }, .. })
+    }
+    p.sigs->push(dispatch_row(0, 0, "format", SignatureKind.Dispatch, 8))
+    p.sigs->push(dispatch_row(1, 1, "read", SignatureKind.Dispatch, 12))
+    p.sigs->push(dispatch_row(2, 1, "format", SignatureKind.Dispatch, 0))
+    try p->close_signatures()
+    testing::expect(p.sigs[1].name == "std::Reader.read")
+    testing::expect(p.sigs[2].name == "std::Reader.format")
+    testing::expect(p.sigs[2].name_start == 8 && p.sigs[2].line == 8)
+}

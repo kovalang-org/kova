@@ -1,0 +1,65 @@
+//! Produce the host declarations from the source tree alone. The caller
+//! supplies the same build identity it uses when assembling the runtime.
+import std
+import std::fs
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::checker
+import kova_selfhost::seam
+import kova_selfhost::std_assets
+import kova_selfhost::store
+import kova_selfhost::target
+
+fn write_std_prefix(args: []String, io: std::Io) u8 {
+    if args.len() != 1 {
+        return probe_output("expected --internal-std-prefix-image OUTPUT\n", 2, io)
+    }
+    let build: ?store::Key = bootstrap_runtime_digest(io)
+    if build == null {
+        return probe_output("expected a runtime build identity\n", 1, io)
+    }
+    var reports = diag::DiagnosticList{ .. }
+    let machine: target::Target = host::running_target()
+    var source: StdProduction!std::IoError = prepare_library(
+        true,
+        null,
+        machine,
+        [],
+        mut reports,
+        io,
+    )
+    if source.error != null {
+        return probe_output("could not prepare std sources\n", 1, io)
+    }
+    if source.gap != null {
+        return probe_output("could not check std: ${source.gap.reason}\n", 1, io)
+    }
+    if source.prefix == null || source.arena == null {
+        var out = ""
+        diag::render(mut out, mut reports.items, [])
+        return probe_output(out, 1, io)
+    }
+    let rows: List<String>!checker::RowError = seam::write_prefix_rows(
+        mut source.prefix,
+        mut source.arena,
+    )
+    if rows.error != null {
+        return probe_output("could not encode std declaration rows\n", 1, io)
+    }
+    let stamp: store::Key = std_assets::prefix_stamp(build, machine, machine, null, [])
+    let bytes: ?List<u8> = std_assets::encode_prefix(stamp, source.prefix.source_headers(), rows)
+    if bytes == null {
+        return probe_output("std declarations exceed the image size limit\n", 1, io)
+    }
+    let result: !std::IoError = publish_std_prefix(args[0], bytes, io)
+    if result.error != null {
+        return probe_output("could not install std declarations at `${args[0]}`\n", 1, io)
+    }
+    return 0
+}
+
+fn publish_std_prefix(path: String, bytes: []u8, io: std::Io) !std::IoError {
+    var draft = try fs::Draft.open(path, io)
+    try draft->write(bytes, io)
+    try (own draft).finish(io)
+}

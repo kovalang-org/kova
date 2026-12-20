@@ -1,0 +1,421 @@
+//! Encode the closed library, not the workspaces used to check it. Row
+//! positions are declaration slots; object references are byte offsets.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::image
+
+pub struct PrefixRows {
+    out: Out = Out{ form: RefForm.Image, .. },
+    at: usize = 0,
+    count: usize,
+    key: u64,
+}
+
+pub fn PrefixRows.new(n: usize, key: u64) PrefixRows {
+    var rows = PrefixRows{ count: n, key: key, .. }
+    rows.out->word(u32(n))
+    for _ in 0..<n {
+        rows.out->word(0)
+    }
+    return rows
+}
+
+pub fn (s: mut PrefixRows)->add(bytes: []u8) {
+    s.out->wide(image::wyhash(s.key ^ u64(s.at), bytes))
+    s.out.bytes->append(bytes)
+    s.at += 1
+    let start: usize = s.at * 4
+    let end = u32(s.out.bytes.len())
+    s.out.bytes[start..<(start + 4)] = u32.to_little_endian(end)
+}
+
+pub fn (s: own PrefixRows).finish() String {
+    if s.at != s.count {
+        panic("incomplete prefix section")
+    }
+    return String.from(own s.out.bytes)
+}
+
+fn (o: mut Out)->object(key: String, row: Out) u32 {
+    let offset = u32(o.bytes.len())
+    o->word(u32(row.bytes.len()))
+    o->wide(image::wyhash(row_kind(key) ^ u64(offset), row.bytes))
+    o.bytes->append(row.bytes[0..])
+    return offset
+}
+
+fn (p: LivePrefix).scope_rows() String {
+    var rows = PrefixRows.new(p.scopes.len(), row_kind(SCOPE))
+    for f in p.scopes {
+        var r = Out{ .. }
+        r->words(f.line_starts)
+        r->word(u32(f.scope.imports.len()))
+        for item in f.scope.imports {
+            r->maybe_word(item)
+        }
+        r->word(u32(f.scope.binds.len()))
+        for bind in f.scope.binds {
+            r->maybe_text(bind)
+        }
+        r->maybe_word(f.scope.c_import)
+        r->maybe_word(f.scope.last_import)
+        rows->add(r.bytes)
+    }
+    return (own rows).finish()
+}
+
+fn (p: LivePrefix).link_rows() String {
+    var rows = PrefixRows.new(p.link.len(), row_kind(PARTS))
+    for file in p.link {
+        var r = Out{ .. }
+        r->words(file.always)
+        r->word(u32(file.parts.len()))
+        for part in file.parts {
+            r->word(part.decl)
+            r->maybe_word(part.entry)
+            r->word(u32(part.needs.len()))
+            for need in part.needs {
+                r->word(need.module)
+                r->text(need.name)
+            }
+            r->words(part.header)
+            r->text(part.name)
+            r->flag(part.attached)
+            r->words(part.names)
+            r->flag(part.live)
+            r->flag(part.writers != null)
+            if part.writers != null {
+                r->word(u32(part.writers.len()))
+                for w in part.writers {
+                    r->word(w.file)
+                    r->maybe_word(w.part)
+                }
+            }
+        }
+        r->words(file.order)
+        r->words(file.first)
+        rows->add(r.bytes)
+    }
+    return (own rows).finish()
+}
+
+fn (p: LivePrefix).import_rows() String {
+    var rows = PrefixRows.new(p.imports.len(), row_kind(IMPORT_MEMBER))
+    for member in p.imports {
+        var r = Out{ .. }
+        r->word(member.file)
+        r->name(member.name)
+        r->flag(member.public)
+        r->text(member.kind)
+        rows->add(r.bytes)
+    }
+    return (own rows).finish()
+}
+
+fn (r: mut Out)->optional_type(t: ?checked::Type) {
+    r->flag(t != null)
+    if t != null {
+        r->type(t)
+    }
+}
+
+// A source check knows the interface at a call site. Installed signatures
+// stand alone: diagnostics need the qualified name and automatic format
+// slots are recognized by their shared declaration position.
+fn (p: mut LivePrefix)->close_signatures() !RowError {
+    var format: ?SignatureRow = null
+    for sig in mut p.sigs {
+        let fixed: ?String = sig.fixed_by
+        if fixed != null && !fixed.contains("::") && p.type_names.contains("std::${fixed}") {
+            sig.fixed_by = "std::${fixed}"
+        }
+        let owner: ?u32 = sig.callee.owner
+        if owner == null || sig.callee.kind == SignatureKind.Declared {
+            continue
+        }
+        if usize(owner) >= p.types.len() {
+            return RowError.Malformed
+        }
+        sig.name = "${p.types[usize(owner)].name}.${sig.callee.short}"
+        sig.owner_type = checked::Type.of_named(owner)
+        sig.callee.access.public = false
+        if sig.name == "std::Format.format" {
+            format = sig.clone()
+        } else if format != null && sig.callee.short == "format" && sig.line == 0 {
+            if sig.callee.types.params.len() != format.callee.types.params.len() {
+                return RowError.Malformed
+            }
+            sig.name_start = format.name_start
+            sig.line = format.line
+            sig.callee.access.src = format.callee.access.src
+            for i, param in mut sig.callee.types.params {
+                param.start = format.callee.types.params[i].start
+            }
+        }
+    }
+}
+
+fn (p: LivePrefix).signature_rows() String {
+    var rows = PrefixRows.new(p.sigs.len(), row_kind("checker.tables.Signature"))
+    for sig in p.sigs {
+        let f: Callee = sig.callee
+        var r = Out{ form: RefForm.Image, .. }
+        r->text(sig.name)
+        r->flag(f.access.public)
+        r->flag(sig.exported)
+        r->text(f.short)
+        r->flag(sig.is_main)
+        r->flag(sig.operator != null)
+        if sig.operator != null {
+            r->int(u64(operator_key_tag(sig.operator)), 1)
+        }
+        r->maybe_word(f.owner)
+        r->maybe_text(sig.owner_text)
+        r->flag(f.on_value)
+        r->flag(sig.misdeclared)
+        r->flag(sig.shape_error)
+        r->source(f.access.src)
+        r->word(sig.name_start)
+        r->word(sig.line)
+        r->flag(f.access.in_test_file)
+        r->word(u32(f.types.params.len()))
+        for param in f.types.params {
+            r->text(param.name)
+            r->type(param.type)
+            r->flag(param.writable)
+            r->flag(param.owned)
+            r->maybe_word(param.start)
+        }
+        r->optional_type(f.types.ret)
+        r->maybe_word(f.types.ret_at)
+        r->flag(f.iterator_)
+        r->maybe_word(f.view)
+        r->flag(sig.view_error)
+        r->int(u64(checked::tag_of(checked::RESULT_PLACES, f.place)), 1)
+        r->flag(f.must_use)
+        r->flag(sig.c_call_mark != null)
+        if sig.c_call_mark != null {
+            match sig.c_call_mark {
+                ast::CcallMark.NeverBlocks => r->int(0, 1)
+                ast::CcallMark.Blocks => r->int(1, 1)
+                ast::CcallMark.ThreadBound => r->int(2, 1)
+            }
+        }
+        r->flag(f.reader_read)
+        r->word(u32(f.type_params.len()))
+        for t in f.type_params {
+            r->type(t)
+        }
+        r->wide(u64(sig.owner_type_params))
+        r->word(u32(sig.single_type_params.len()))
+        for single in sig.single_type_params {
+            r->wide(u64(single.diagnostic))
+            r->wide(u64(single.parameter))
+            r->wide(u64(single.argument))
+            r->flag(single.has_callback)
+            r->optional_type(single.concrete)
+        }
+        r->word(u32(sig.scope.len()))
+        for binding in sig.scope {
+            r->text(binding.name)
+            r->type(binding.type)
+        }
+        r->optional_type(sig.owner_type)
+        match f.kind {
+            SignatureKind.Declared => r->int(0, 1)
+            SignatureKind.Dispatch => r->int(1, 1)
+            SignatureKind.Constraint => r->int(2, 1)
+            SignatureKind.Required => r->int(3, 1)
+        }
+        r->maybe_text(sig.fixed_by)
+        r->flag(f.twin)
+        r->flag(sig.written)
+        r->maybe_word(sig.pair)
+        rows->add(r.bytes)
+    }
+    return (own rows).finish()
+}
+
+fn (p: LivePrefix).index_rows(leaves: LibraryLeaves) String {
+    var rows = PrefixRows.new(1, row_kind("checker.std_prefix_rows.Indexes"))
+    var r = Out{ form: RefForm.Image, .. }
+    for end in [p.written, p.nominal] {
+        r->word(0)
+        r->word(0)
+        r->word(end)
+    }
+    r->words(p.indexes.builtins)
+    r->flag(p.hashing != null)
+    if p.hashing != null {
+        r->word(p.hashing.int)
+        r->word(p.hashing.string)
+        r->word(p.hashing.mix)
+        r->word(p.hashing.seed)
+        r->word(p.hashing.bytes)
+    }
+    r->maybe_word(p.type_names.get("std::Format"))
+    var self_type: ?checked::Type = null
+    for i, t in p.types {
+        if t.param && t.name == "Self" {
+            self_type = checked::Type.of_named(u32(i))
+            break
+        }
+    }
+    r->optional_type(self_type)
+    r->word(u32(p.indexes.lines.len()))
+    for line in p.indexes.lines {
+        r->type(line.of)
+        r->optional_type(line.param)
+        r->source(line.src)
+        r->word(line.at)
+        r->text(line.name)
+        r->words(line.implemented)
+        r->paths(line.implements_at)
+        r->int(u64(line.std_ifaces), 1)
+        for at in line.std_at {
+            r->word(at)
+        }
+        r->word(u32(line.conditions.len()))
+        for c in line.conditions {
+            r->target(c.on)
+            r->word(c.parameter)
+            r->target(c.bound)
+            r->word(c.at)
+            r->word(c.part.id)
+        }
+    }
+    r->maybe_word(p.durable.std_origin)
+    r->word(u32(p.indexes.std_decls.len()))
+    for e in p.indexes.std_decls.entries() {
+        r->text(e.key)
+        r->word(e.value)
+    }
+    r->word(u32(p.indexes.type_spellings.len()))
+    for e in p.indexes.type_spellings.entries() {
+        r->word(u32(e.key >> 32))
+        r->word(u32(e.key & 0xffff_ffff))
+        r->text(e.value.text)
+        r->maybe_word(e.value.declaration)
+        r->word(u32(e.value.references.len()))
+        for ref in e.value.references {
+            r->text(ref.text)
+            r->word(ref.index)
+            r->flag(ref.constant)
+        }
+        r->flag(e.value.repeatable)
+    }
+    // Constant spellings and specialized defaults are local to a check.
+    r->word(0)
+    r->word(0)
+    r->word(0)
+    r->word(0)
+    for hash in leaves.headers {
+        r->flag(hash != null)
+        if hash != null {
+            r.bytes->append(hash)
+        }
+    }
+    r->word(leaves.types)
+    r->word(leaves.count)
+    r->word(u32(p.functions.len()))
+    for i in 0..<p.functions.len() {
+        r->flag(p.templates.contains(u32(i)))
+    }
+    rows->add(r.bytes)
+    return (own rows).finish()
+}
+
+pub fn (library: Prefix).source_function_count() usize {
+    return library.live[0].functions.len()
+}
+
+// A pack hit reads the formal boundary, not the template's body locals
+// (which also carry mutability, partial moves and other body facts).
+pub fn (library: Prefix).source_stub(slot: u32, m: mut checked::Module) checked::Function!RowError {
+    let p: LivePrefix = library.live[0]
+    let i = usize(slot)
+    let sig: SignatureRow = p.sigs[i]
+    let src: SourceRef = sig.callee.access.src
+    var stub: checked::Function = p.functions[i]
+    if stub.body.index >= m.bodies.body_count() {
+        return RowError.Malformed
+    }
+    if p.templates.contains(slot) {
+        let mark: checked::BodyMark = m.bodies->mark()
+        param_locals(mut m, p.published[i])
+        let locals: checked::Run<checked::Local> = m.bodies.locals_since(mark)
+        if locals.count != stub.params || m.bodies.body(stub.body).locals.count < stub.params {
+            m.bodies->rollback(mark)
+            return RowError.Malformed
+        }
+        stub.body = m.bodies->publish(
+            checked::Body{ locals: locals, stmts: checked::Run<checked::Stmt>{ .. }, .. },
+        )
+    }
+    match src {
+        SourceRef.Std => {
+            if usize(src.index) >= p.scopes.len() {
+                return RowError.Malformed
+            }
+            if stub.c_mark_site != null {
+                stub.c_mark_site.src = checked::SourceRef.File{ file: src.index }
+            }
+            if sig.callee.kind != SignatureKind.Declared {
+                // A bodyless slot has a std declaration site, not a std body.
+                let line_offsets: List<u32> = p.scopes[usize(src.index)].line_starts
+                if (
+                    sig.line == 0
+                    || usize(sig.line) > line_offsets.len()
+                    || sig.name_start < line_offsets[usize(sig.line - 1)]
+                ) {
+                    return RowError.Malformed
+                }
+                stub.in_std = false
+                stub.loc = checked::Loc{
+                    file: stub.file,
+                    line: sig.line,
+                    col: sig.name_start - line_offsets[usize(sig.line - 1)] + 1,
+                    in_std: true,
+                }
+            }
+        }
+        _ => return RowError.Malformed
+    }
+    return stub
+}
+
+pub fn (library: Prefix).source_headers() []?[16]u8 in library {
+    return library.header_fingerprints
+}
+
+pub fn (library: Prefix).declaration_sections(
+    objects: mut Out,
+    values: PrefixValues,
+    offsets: []u32,
+) List<String>!RowError {
+    let p: LivePrefix = library.live[0]
+    let leaves: ?LibraryLeaves = p.leaves
+    if leaves == null || offsets.len() != p.constants.rows.len() + values.defaults.len() {
+        return RowError.Malformed
+    }
+    var sections = List<String>.new()
+    sections->push(p.scope_rows())
+    sections->push(p.link_rows())
+    sections->push(p.index_rows(leaves))
+    sections->push(p.import_rows())
+    sections->push(name_rows(p.function_names))
+    sections->push(name_rows(p.type_names))
+    sections->push(name_rows(p.constants.by_name.package))
+    sections->push(name_rows(p.methods.first_paired.package))
+    sections->push(p.methods.attached_rows())
+    sections->push(p.methods.value_rows())
+    sections->push(p.operator_rows())
+    sections->push(slot_rows(p.methods.context_methods))
+    sections->push(p.made_rows(mut objects))
+    sections->push(leaves.candidates.top_rows())
+    sections->push(slot_rows(leaves.candidates.attached))
+    sections->push(try p.type_rows(mut objects, values, offsets))
+    sections->push(p.signature_rows())
+    sections->push(try p.constant_rows(offsets))
+    return sections
+}

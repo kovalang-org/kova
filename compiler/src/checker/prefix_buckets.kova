@@ -1,0 +1,152 @@
+//! Only the bucket hash and the order within each candidate run matter to
+//! lookup. Do not serialize the mutable maps' capacity or probing order.
+import kova_selfhost::image
+
+const ATTACHED_BUCKET: String = "[]const hash_map.Custom(checker.tables.Table.AttachedKey,u32,checker.tables.Table.AttachedKey.Context,80).KV"
+const TOP_BUCKET: String = "[]const hash_map.Custom([]const u8,array_list.Aligned(checker.fingerprints.Entry,null),hash_map.StringContext,80).KV"
+const SLOTS_BUCKET: String = "[]const hash_map.Custom([]const u8,array_list.Aligned(u32,null),hash_map.StringContext,80).KV"
+
+struct ClosedBucket {
+    count: u32 = 0,
+    row: Out = Out{ .. },
+}
+
+struct ClosedIndex {
+    buckets: List<ClosedBucket>,
+}
+
+fn ClosedIndex.new(n: usize) ClosedIndex {
+    var buckets = List<ClosedBucket>.new()
+    for _ in 0..<((n + 1) / 2) {
+        var b = ClosedBucket{ .. }
+        b.row->word(0)
+        buckets->push(own b)
+    }
+    return ClosedIndex{ buckets: own buckets }
+}
+
+fn (bins: mut ClosedIndex)->insert(hash: u64, entry: Out) {
+    let i = usize(hash % u64(bins.buckets.len()))
+    bins.buckets[i].count += 1
+    bins.buckets[i].row.bytes->append(entry.bytes[0..])
+}
+
+fn (bins: mut ClosedIndex)->finish(key: u64) String {
+    var rows = PrefixRows.new(bins.buckets.len(), key)
+    for i in 0..<bins.buckets.len() {
+        let n: u32 = bins.buckets[i].count
+        bins.buckets[i].row.bytes[..<4] = u32.to_little_endian(n)
+        rows->add(bins.buckets[i].row.bytes)
+    }
+    return (own rows).finish()
+}
+
+fn name_rows(names: Map<String, u32>) String {
+    var bins = ClosedIndex.new(names.len())
+    for e in names.entries() {
+        var r = Out{ .. }
+        r->text(e.key)
+        r->word(e.value)
+        bins->insert(image::wyhash(0, e.key), r)
+    }
+    return bins->finish(NAME_BUCKET)
+}
+
+fn slot_rows(slots: Map<String, List<u32>>) String {
+    var bins = ClosedIndex.new(slots.len())
+    for e in slots.entries() {
+        var r = Out{ .. }
+        r->text(e.key)
+        r->words(e.value)
+        bins->insert(image::wyhash(0, e.key), r)
+    }
+    return bins->finish(row_kind(SLOTS_BUCKET))
+}
+
+fn (c: CandidateIndex).top_rows() String {
+    var bins = ClosedIndex.new(c.top.len())
+    for e in c.top.entries() {
+        var r = Out{ .. }
+        r->text(e.key)
+        r->word(u32(e.value.len()))
+        for item in e.value {
+            r->word(item.vertex)
+            r->word(item.module)
+            r->flag(item.in_std)
+            r->flag(item.public)
+            r->flag(item.test_file)
+        }
+        bins->insert(image::wyhash(0, e.key), r)
+    }
+    return bins->finish(row_kind(TOP_BUCKET))
+}
+
+fn (m: MethodSlots).attached_rows() String {
+    var count: usize = 0
+    for group in m.by_owner {
+        count += group.names.len()
+    }
+    var bins = ClosedIndex.new(count)
+    for group in m.owners.entries() {
+        for item in m.by_owner[group.value].names.entries() {
+            var r = Out{ .. }
+            r->word(group.key)
+            r->text(item.key)
+            r->word(item.value)
+            bins->insert(image::wyhash(u64(group.key), item.key), r)
+        }
+    }
+    return bins->finish(row_kind(ATTACHED_BUCKET))
+}
+
+fn (m: MethodSlots).value_rows() String {
+    var bins = ClosedIndex.new(m.value_fns.len())
+    for e in m.value_fns.entries() {
+        var r = Out{ .. }
+        r->word(e.key)
+        r->word(e.value)
+        bins->insert(image::wyhash(0, u32.to_little_endian(e.key)), r)
+    }
+    return bins->finish(
+        row_kind("[]const hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).KV"),
+    )
+}
+
+fn (p: LivePrefix).operator_rows() String {
+    var bins = ClosedIndex.new(p.operators.len())
+    for op in p.operators {
+        var r = Out{ .. }
+        r->int(u64(op.op), 1)
+        r->type(op.left)
+        r->type(op.right)
+        let hash: u64 = image::wyhash(0, r.bytes)
+        r->word(op.slot)
+        bins->insert(hash, r)
+    }
+    return bins->finish(
+        row_kind(
+            "[]const hash_map.Custom(checker.declared_operators.Key,u32,hash_map.AutoContext(checker.declared_operators.Key),80).KV",
+        ),
+    )
+}
+
+fn (p: LivePrefix).made_rows(objects: mut Out) String {
+    var bins = ClosedIndex.new(p.made.len())
+    for e in p.made.each() {
+        var r = Out{ .. }
+        var spelling: u32 = 0
+        match e.key {
+            Made.ForeignRecord => {
+                var s = Out{ .. }
+                s->text(e.key.header)
+                s->text(e.key.spelling)
+                spelling = objects->object("checker.types.Types.Made.CSpelling", s)
+            }
+            _ => {}
+        }
+        r->made(e.key, spelling)
+        r->word(e.value)
+        bins->insert(e.key.bucket_hash(), r)
+    }
+    return bins->finish(MADE_BUCKET)
+}
