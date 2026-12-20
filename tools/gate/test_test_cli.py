@@ -430,10 +430,28 @@ class Fast(unittest.TestCase):
         self.assertEqual(receipts.argv[7:], ['--queue', '--fit-memory', '--driver=symbols'])
         self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '1')
 
+    def test_receipt_builder_is_independent_of_selection_and_recorder(self):
+        for debug in (False, True):
+            paths = ('src/format.zig',) if debug else ()
+            for explicit in (False, True):
+                with self.subTest(debug=debug, explicit=explicit):
+                    planned, _ = steps(Diff((*paths, 'compiler/tests/symbols/src/main.kova')), development=True,
+                                       only='compiler-receipts' if explicit else None,
+                                       receipt_drivers=('symbols',) if explicit else ())
+                    step = planned['compiler-receipts']
+                    prefix = t.ROOT / 'zig-out' if debug else t.RELEASE_PREFIX
+                    self.assertEqual(step.argv[3], str(prefix / 'bin/kova'))
+                    self.assertEqual(step.argv[7:], ['--builder', '<scratch>/bootstrap/dev/bin/kova',
+                                                     '--completed', '<scratch>/completed.txt',
+                                                     '--queue', '--fit-memory', '--driver=symbols'])
+                    self.assertEqual(step.env['KOVA_SLICE_TRACE_LINES'], '1' if debug else '0')
+                    self.assertIn('<scratch>/bootstrap/dev/bin/kova', planned['compiler-build'].argv)
+                    self.assertNotIn(step.name, t.NATIVE_STEPS)
+
     def test_harness_change_runs_all_even_with_an_edited_driver(self):
         changed = Diff(('tools/selfhost/receipts.py', 'compiler/tests/symbols/receipt.toml'))
         planned, notes = steps(changed, development=True)
-        self.assertEqual(planned['compiler-receipts'].argv[7:], ['--queue', '--fit-memory'])
+        self.assertEqual(planned['compiler-receipts'].argv[11:], ['--queue', '--fit-memory'])
         self.assertFalse(any('not run: full receipt suite' in n for n in notes))
 
     def test_explicit_receipts(self):
@@ -465,7 +483,7 @@ class Fast(unittest.TestCase):
             with self.subTest(path=path):
                 planned, _ = steps(Diff(('compiler/tests/' + path, 'compiler/src/checker/engine_moves.kova')),
                                    development=True)
-                self.assertEqual(planned['compiler-receipts'].argv[7:],
+                self.assertEqual(planned['compiler-receipts'].argv[11:],
                                  ['--queue', '--fit-memory', '--driver=' + path.split('/')[0]])
         self.assertEqual(self.receipt_drivers('compiler/tests/c_compile/recorder.c'), {'c_compile', 'link_write'})
         self.assertEqual(self.receipt_drivers('compiler/tests/lower_slice/input/list_moves.kova'),
@@ -1806,6 +1824,11 @@ for mode in ('dev', 'release'):
                 self.assertEqual(env['KOVA_SELFHOST_RUNTIME_ID'], '61' * 32)
             else:
                 self.assertLessEqual(self.runtime.items(), env.items())
+        if name == 'compiler-receipts':
+            self.assertEqual(argv[argv.index('--builder') + 1], str(self.dev))
+            self.assertNotIn('KOVA_SELFHOST_RUNTIME_BIN', env)
+            if not getattr(self, 'omit_completion', False):
+                Path(argv[argv.index('--completed') + 1]).write_text('generated\n')
         if name == 'units':
             stdout.write('Build Summary: 1/1 steps succeeded; 1/1 tests passed\n')
         if name in ('checked-heap', 'check', 'cases'):
@@ -1892,6 +1915,10 @@ class FastSelection(FastCheckout):
                 file.unlink()
                 if path == 'guide.md':
                     self.git('restore', path)
+
+    def test_receipts_require_completion_even_on_successful_exit(self):
+        self.omit_completion = True
+        self.assertIn("missing ['generated']", self.fast('--receipts', 'generated', status=1))
 
     def test_explicit_broad_checks_even_without_a_compiler_edit(self):
         self.write('guide.md')

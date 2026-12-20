@@ -409,7 +409,8 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [str(GATE), str(ROOT / 'tools')]
 from core_check import routed_sections  # noqa: E402
 from chunks import CASE_JOBS, FILTER_FORMS, case_filter, case_paths, case_rows, check_rows, diagnostic_only, select, stage_cases  # noqa: E402
-from verdicts import DIFFTEST, SUMMARY, UNITS, build as build_verdict, c_table as table_verdict, cases as case_verdict, excerpt, require, target_skips  # noqa: E402
+from verdicts import (DIFFTEST, SUMMARY, UNITS, build as build_verdict, c_table as table_verdict,  # noqa: E402
+                      cases as case_verdict, completed, excerpt, require, target_skips)
 import cread  # noqa: E402
 import verify_switch  # noqa: E402
 import native_assets  # noqa: E402
@@ -1028,12 +1029,20 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                     receipt_drivers, unaffected = selection
                     notes.extend(f'compiler-receipts/{name}: not run: unaffected' for name in unaffected)
             drivers = [f'--driver={name}' for name in receipt_drivers]
+            build_options, validate = [], None
+            if dev:
+                report = scratch / 'completed.txt'
+                build_options = ['--builder', dev, '--completed', str(report)]
+                expected = sorted(name for name in batch.receipt_inventory(ROOT / 'compiler')
+                                  if not receipt_drivers or name in receipt_drivers)
+                notes.append(f'compiler-receipts: builder={dev} recorder={binary} drivers={", ".join(expected)}')
+                validate = partial(receipt_verdict, package, report, expected)
             add('compiler-receipts', extra.get('compiler-receipts', '--only=compiler-receipts'),
                 [*([] if SHARED_HOST else DELEGATED), sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'),
                  binary, str(package),
                  str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts'),
-                 *(['--queue'] if SHARED_HOST else []), '--fit-memory', *drivers],
-                after=('compiler-build',),
+                 *build_options, *(['--queue'] if SHARED_HOST else []), '--fit-memory', *drivers],
+                after=('compiler-build',), validate=validate,
                 # Use the recording compiler's verifier policy, independently of the recorded bytes.
                 env=dict(compiler_env, KOVA_SLICE_TRACE_LINES='0' if release else '1'))
     if wants_std:
@@ -1255,6 +1264,11 @@ def rewritten(source, target):
         return [f'a development build rewrites {len(names)} committed file{"s" * (len(names) != 1)} '
                 f'(commit what `kova check {source.name}` writes): {", ".join(names)}']
     return []
+
+
+def receipt_verdict(package, report, expected, _):
+    actual = report.read_text().splitlines() if report.is_file() else []
+    return completed('receipt drivers', expected, actual) + rewritten(ROOT / 'compiler', package)
 
 
 def queued(token):

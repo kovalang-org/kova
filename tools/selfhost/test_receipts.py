@@ -73,6 +73,46 @@ class ReceiptHosts(unittest.TestCase):
         self.assertIn(recorder, next(args for label, args in calls.items() if label.startswith('recording ')))
         self.assertEqual(completed.read_text(), 'scoped\n')
 
+    def test_only_matching_recordings_complete_with_separate_executables(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        declaration = root / 'tests/scoped/receipt.toml'
+        declaration.parent.mkdir(parents=True)
+        declaration.write_text('argv = ["{fixtures}/one"]\n[record]\none = { source = "a.kova" }\n')
+        seam = root / 'record.py'
+        seam.write_text('import os, sys\nos.execl(sys.argv[1], sys.argv[1], "record", sys.argv[3])\n')
+        recorder, builder = root / 'recorder', root / 'builder'
+        recorder.write_text('''#!/bin/sh
+[ "$1" = record ] || exit 31
+echo "$VALUE" > "$2"
+''')
+        builder.write_text('''#!/bin/sh
+[ "$1" = build ] || exit 32
+[ "$VALUE" != fail ] || exit 33
+out=${2#--out-dir=}
+mkdir -p "$out"
+cat > "$out/scoped" <<'EOF'
+#!/bin/sh
+grep -qx expected "$1"
+EOF
+chmod +x "$out/scoped"
+''')
+        for executable in recorder, builder:
+            executable.chmod(0o755)
+        for value, error in [('expected', None), ('fail', 'building scoped: exit 33'),
+                             ('changed', 'scoped receipt: exit 1')]:
+            completed = root / f'{value}.txt'
+            argv = ['receipts.py', str(recorder), str(root), str(root / 'out'), str(root / value),
+                    '--builder', str(builder), '--completed', str(completed)]
+            with (self.subTest(value=value), patch.object(sys, 'argv', argv),
+                  patch.object(receipts, 'SEAM_FIXTURES', seam), patch.dict('os.environ', VALUE=value)):
+                if error:
+                    with self.assertRaisesRegex(receipts.Failure, error):
+                        receipts.main()
+                    self.assertFalse(completed.exists())
+                else:
+                    receipts.main()
+                    self.assertEqual(completed.read_text(), 'scoped\n')
+
     def test_explicit_selection_builds_only_on_the_declared_host(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         declaration = root / 'tests/scoped/receipt.toml'

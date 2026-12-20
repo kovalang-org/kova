@@ -1689,6 +1689,12 @@ def package_facts(g, lane, candidate):
     return []
 
 
+def receipt_inventory(source):
+    host = target_cases().host_target()
+    return [p.parent.name for p in source.glob('tests/*/receipt.toml')
+            if tomllib.loads(p.read_text()).get('host', host) == host]
+
+
 def compiler_package(g, candidate):
     """The staged compiler builds the package; its new compiler must reproduce the formatter."""
     lane = 'compiler-package'
@@ -1759,9 +1765,7 @@ def compiler_package(g, candidate):
         g.alarm(lane, 'tests', failures)
 
     # Keep the reference's recordings and verifier policy, but compile the drivers with the candidate.
-    host = target_cases().host_target()
-    selected = [p.parent.name for p in source.glob('tests/*/receipt.toml')
-                if tomllib.loads(p.read_text()).get('host', host) == host]
+    selected = receipt_inventory(source)
     completed = out / 'completed.txt'
     step = g.run(lane, 'receipts', [sys.executable, '-B', g.root / 'tools/selfhost/receipts.py', reference, package,
                                     g.tmp / 'drivers', g.tmp / 'fixtures', '--builder', candidate,
