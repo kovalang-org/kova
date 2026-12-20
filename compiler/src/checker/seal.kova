@@ -306,7 +306,6 @@ struct CallFlow {
 
 pub struct SealWork {
     frames: work::Work<SealFrame>,
-    c_edges: ?ForeignEdges = null,
     calls: Map<u32, CallFlow> = Map<u32, CallFlow>.new(),
     argument_modes: List<checked::Mode> = List<checked::Mode>.new(),
     // How each binding holds its value, kept between bodies.
@@ -324,6 +323,20 @@ fn SealWork.new() SealWork {
 
 pub fn (w: SealWork).peak() usize {
     return w.frames.peak()
+}
+
+// Calls in a trial can precede the first open default. Keep their journal
+// until the body succeeds, but index it only for an actual packet consumer.
+fn (w: mut SealWork)->prepare_packet(rows: EngineRows) {
+    for contract in rows.contracts {
+        w.calls->put(contract.key, contract.value)
+    }
+    for item in rows.read_views {
+        w.read_views->add(item)
+    }
+    for item in rows.writable_items {
+        w.writable_items->add(item)
+    }
 }
 
 fn (w: mut SealWork)->reset() {
@@ -832,9 +845,6 @@ fn (w: mut SealWork)->body(
     let root: checked::OccId = s->open(mut out, checked::Role.Root, null)
     for i in 0..<locals.count {
         let local: checked::Local = out.local_run(locals)[usize(i)]
-        if w.c_edges != null {
-            w.c_edges.held->add(local.type.word())
-        }
         let mode: checked::Mode
         if local.group {
             mode = checked::Mode.GroupHandle
@@ -1646,9 +1656,6 @@ fn (w: mut SealWork)->statement(
         checked::Stmt.Range => {
             // The bounds are worked out once, start first, before any pass.
             let r: checked::RangeLoop = row.range
-            if w.c_edges != null {
-                w.c_edges.held->add(r.type.word())
-            }
             w.frames->push(
                 SealFrame.Pass{
                     site: id,
@@ -1741,24 +1748,9 @@ fn (w: mut SealWork)->statement(
                 w.frames->push(SealFrame.Expr{ expr: message })
             }
         }
-        checked::Stmt.Assign => {
-            if w.c_edges != null {
-                w.c_edges.held->add(row.assign.type.word())
-                let func: ?u32 = row.assign.func
-                if func != null {
-                    w.c_edges.calls->add(func)
-                    if row.assign.type_args.count != 0 {
-                        w.c_edges.specialize = true
-                    }
-                }
-            }
-            w.frames->push(SealFrame.Assignment{ assign: row.assign })
-        }
+        checked::Stmt.Assign => w.frames->push(SealFrame.Assignment{ assign: row.assign })
         checked::Stmt.CopyRun => {
             let copy: checked::CopyRun = row.copy
-            if w.c_edges != null {
-                w.c_edges.held->add(copy.type.word())
-            }
             if copy.end != null {
                 w.frames->push(SealFrame.Expr{ expr: copy.end })
             }
@@ -2675,12 +2667,6 @@ fn (w: mut SealWork)->call(
     group: ?checked::BindingId,
 ) {
     let result: ?checked::Type = call.facts_result
-    if w.c_edges != null {
-        w.c_edges->call(call)
-        if result != null {
-            w.c_edges.held->add(result.word())
-        }
-    }
     let value: ?checked::ValueType
     if result != null {
         value = checked::ValueType{ source: result, mode: checked::Mode.Value }
@@ -2893,14 +2879,6 @@ fn (w: mut SealWork)->expression(
     original: bool,
 ) {
     let node: checked::Expr = out.expr(expr)
-    if w.c_edges != null {
-        w.c_edges.held->add(node.type.word())
-        match node.kind {
-            checked::ExprKind.Func => w.c_edges->target(node.kind.func, node.kind.type_args.count)
-            checked::ExprKind.Dyn => w.c_edges.witness = true
-            _ => {}
-        }
-    }
     var mode: checked::Mode = w.expression_mode(out, s, types, expr)
     let returned: bool = (
         node.intent.output == checked::OutputIntent.Borrow

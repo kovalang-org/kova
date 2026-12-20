@@ -579,3 +579,81 @@ test "a capability repair inserts after the last parameter including its nested 
     let h: ?EngineHeader = c.engine_current_header()
     testing::expect(h != null && h.io.start == 21 && h.ret[0] == 23 && h.first == 28)
 }
+
+test "a tree observer cannot waive another consumer's fact packet" {
+    let image = PackageImage.new(false, false)
+    let inventory = CheckInventory{ .. }
+    var request = Request{ .. }
+    testing::expect(request.body_demand(image, inventory, false, false) == BodyDemand.Packet)
+    request.observer = BodyDemand.Tree
+    testing::expect(request.body_demand(image, inventory, false, false) == BodyDemand.Tree)
+    testing::expect(request.body_demand(image, inventory, true, false) == BodyDemand.Packet)
+    testing::expect(request.body_demand(image, inventory, false, true) == BodyDemand.Packet)
+    let kept = PackageImage.new(true, false)
+    testing::expect(request.body_demand(kept, inventory, false, false) == BodyDemand.Packet)
+    request.export_facts = true
+    testing::expect(request.body_demand(image, inventory, false, false) == BodyDemand.Packet)
+}
+
+test "only a tree consumer skips the non-export packet" (io: std::Io) {
+    for tree in [false, true] {
+        var c: Engine = trial_engine()
+        c.input.export_facts = false
+        if tree {
+            c.input.demand = BodyDemand.Tree
+        }
+        c.input.result = checked::TYPE_U8
+        c.src = diag::Source.init(
+            "body.kova",
+            "fn main() u8 {\n    let x = u8(42)\n    return x\n}\n",
+        )
+        c.input.span.end = u32(c.src.text.len() - 1)
+        c.file = try parser::parse(mut c.src, mut c.diags, io)
+        var w = BodyWorkspace.new()
+        let result: BodyOutcome = try w->check_deferred(
+            mut c.out,
+            mut c.src,
+            mut c.file,
+            0,
+            mut c.input,
+            mut c.diags,
+            io,
+        )
+        match result {
+            BodyOutcome.Unparsed => panic("missing checked tree")
+            BodyOutcome.Published => {
+                let body: checked::Body = c.out.body(result.body)
+                testing::expect(!body.erred && body.fact_gap == null && body.locals.count == 1)
+                testing::expect((body.facts == null) == tree)
+                testing::expect((w.peak_seal_rows() == 0) == tree)
+            }
+        }
+    }
+}
+
+test "a discarded local mode still demands its prefix row before abort" {
+    var c: Engine = trial_engine()
+    c.input.demand = BodyDemand.Tree
+    c.input.export_facts = false
+    // Simulate an unread row whose section is missing.
+    c.input.types.prefix = Prefix{ files: StdFiles.of([]), n_types: 1, .. }
+    c.input.types.read->push(UNREAD)
+    let job: JobMark = c.input.types->begin()
+    c.input->cache_qualified(3, call_reader(checked::TYPE_U8))
+    let local = EngineLocal{
+        local: c.out.next_local(),
+        name: null,
+        type: checked::Type.of_named(0),
+        start: 0,
+        line: 1,
+        param: ParamMode.Own,
+        ..
+    }
+    testing::expect(c.input.types.damaged() == null)
+    try c->engine_append_local(local)
+    var modes = List<checked::Mode>.new()
+    let result: !BodyError = c->prepare_local_modes(mut modes)
+    testing::expect(result.error != null && modes.len() == 0)
+    c.input->abort_body_types(job)
+    testing::expect(c.input.types.damaged() == 0 && c.input.qualified.get(3) == null)
+}

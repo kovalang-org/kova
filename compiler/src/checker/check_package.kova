@@ -293,6 +293,25 @@ fn index_package_methods(
     return hashing
 }
 
+// Resolve packet consumers once, independently of which producer is selected.
+fn (request: Request).body_demand(
+    image: PackageImage,
+    inventory: CheckInventory,
+    producing: bool,
+    shared_arena: bool,
+) BodyDemand {
+    if request.export_facts || request.verify_ownership || request.emit {
+        return BodyDemand.Packet
+    }
+    if producing || request.write_prefix || image.pack_hints != null || shared_arena {
+        return BodyDemand.Packet
+    }
+    if image.keep || inventory.enabled || request.purpose != Purpose.Fast {
+        return BodyDemand.Packet
+    }
+    return request.observer
+}
+
 // Checks every admitted body, including bodies not reached by `main`. The
 // library and type store have one owner throughout. A caller publishes no
 // diagnostics if the attempt encounters an unported form or damaged image.
@@ -383,6 +402,7 @@ pub fn check_package<Observer: MarkVisitor>(
     let interfaces: CheckedInterfaces = own declared.interfaces
     var input: BodyInput = own declared.input
     var workspace: BodyWorkspace = own declared.workspace
+    input.demand = request.body_demand(image, inventory, producing, shared_arena)
     // zig: checker.zig:checkImpl
     let exports_gap: ?CheckGap = image->export_constants(units, input, request.library, mut diags)
     if exports_gap != null {
@@ -604,7 +624,7 @@ pub fn check_package<Observer: MarkVisitor>(
                 if kept != null {
                     // Recollect demands: their locations, operands and expression
                     // references must name rows of the new body arena.
-                    mono.walk->collect_job(job, image.module.bodies, kept)
+                    mono.walk->collect_job(job, image.module.bodies, kept, false)
                     image->publish(
                         units[k].src,
                         input,
@@ -641,9 +661,6 @@ pub fn check_package<Observer: MarkVisitor>(
         }
         let first_expr: u32 = image.module.bodies.expr_count()
         let first_stmt: u32 = image.module.bodies.stmt_count()
-        if c_marked {
-            workspace.seal.c_edges = ForeignEdges{ .. }
-        }
         if inventory.enabled {
             inventory.bodies_reached += 1
         }
@@ -769,23 +786,15 @@ pub fn check_package<Observer: MarkVisitor>(
             BodyOutcome.Published => {
                 errors_end = diags.items.len()
                 authority->observe(workspace, input, job)
-                // Unsealed anonymous children prevent fact publication, but their
-                // checked trees are complete for the same reach walk as sealed bodies.
-                let unsealed_children: bool = (
-                    c_marked
-                    && workspace.sealed == null
-                    && workspace.fact_gap == null
-                    && image.module.bodies.body(outcome.body).anons.count != 0
-                )
-                let walk_edges: bool = workspace.sealed != null || unsealed_children
-                if walk_edges {
-                    mono.walk.c_edges = mem::replace(mut workspace.seal.c_edges, null)
-                }
+                let body: checked::Body = image.module.bodies.body(outcome.body)
+                let scoped: bool = job.scope.len() != 0 && callee != null && !body.erred
                 mono.walk->note_c_addresses(input.types)
-                mono.walk->collect_job(job, image.module.bodies, outcome.body)
-                if walk_edges {
-                    workspace.seal.c_edges = mem::replace(mut mono.walk.c_edges, null)
-                }
+                let ordinary: ?ForeignEdges = mono.walk->collect_job(
+                    job,
+                    image.module.bodies,
+                    outcome.body,
+                    c_marked && !scoped && workspace.can_collect_edges(body, input.export_facts),
+                )
                 if (
                     callee != null
                     && callee.kind == SignatureKind.Declared
@@ -807,9 +816,8 @@ pub fn check_package<Observer: MarkVisitor>(
                     }
                 }
                 if c_marked {
-                    let body: checked::Body = image.module.bodies.body(outcome.body)
                     let edges: ?ForeignEdges
-                    if job.scope.len() != 0 && callee != null && !body.erred {
+                    if scoped && callee != null {
                         if callee.kind == SignatureKind.Declared {
                             edges = mark_edges(
                                 image.module.bodies,
@@ -820,20 +828,8 @@ pub fn check_package<Observer: MarkVisitor>(
                         } else {
                             edges = ForeignEdges{ unknown: true, .. }
                         }
-                    } else if (
-                        (body.facts != null || (unsealed_children && !body.erred))
-                        && workspace.seal.c_edges != null
-                    ) {
-                        var sealed: ForeignEdges = workspace.seal.c_edges.clone()
-                        // Without an exported packet, the kept walk precedes format publication.
-                        if !walk_edges {
-                            for t in image.module.bodies.type_run(body.formats) {
-                                sealed.formatted->push(t)
-                            }
-                        }
-                        edges = own sealed
                     } else {
-                        edges = null
+                        edges = own ordinary
                     }
                     // In check-only mode the next body reuses this store.
                     // Capture hasCall before losing its anonymous functions.
@@ -1496,17 +1492,36 @@ fn (input: mut BodyInput)->test_parameters(t: ast::Test, first: ?checked::Type) 
     }
 }
 
+// Signature poison counts as a body error. A live seal must have succeeded;
+// an unsealed anonymous child prevents a packet but not a complete reach walk.
+fn (w: BodyWorkspace).can_collect_edges(body: checked::Body, export_facts: bool) bool {
+    if body.erred || w.fact_gap != null {
+        return false
+    }
+    if w.sealed != null {
+        return body.facts != null
+    }
+    return !export_facts || body.anons.count != 0
+}
+
 fn (walk: mut WitnessReplay)->collect_job(
     job: PackageJob,
     bodies: checked::Bodies,
     id: checked::BodyId,
-) {
+    collect_c: bool,
+) ?ForeignEdges {
+    // A template sink suppresses ordinary demands. Only the separate scoped
+    // walk uses one. Formats are already published here, in their original order.
+    if collect_c {
+        walk.c_edges = ForeignEdges{ .. }
+    }
     walk.source_unit = job.unit
     if job.test_ {
         walk->add_test(bodies, id)
     } else {
         walk->add_body(usize(job.slot - walk.prefix), bodies, id, false)
     }
+    return mem::replace(mut walk.c_edges, null)
 }
 
 fn (job: PackageJob).record_usage(
