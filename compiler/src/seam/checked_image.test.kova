@@ -8,6 +8,15 @@ import kova_selfhost::image
 // and one type edit. The function row names the facts (object 0), which
 // name their template (object 1).
 fn sample(nesting: u32, anons: u32) CheckedImage!checked::FactError {
+    return try sample_with_signature(nesting, anons, checked::TYPE_U64, checked::Convention.Kova)
+}
+
+fn sample_with_signature(
+    nesting: u32,
+    anons: u32,
+    source: checked::Type,
+    convention: checked::Convention,
+) CheckedImage!checked::FactError {
     var m = checked::Module.new()
     m.image = checked::Image{
         std_link: checked::Run<checked::Text>{ .. },
@@ -36,7 +45,7 @@ fn sample(nesting: u32, anons: u32) CheckedImage!checked::FactError {
     )
     m.bodies->fact_rows()->push_value(
         checked::ValueRow{
-            source: checked::TYPE_U64,
+            source: source,
             place: checked::PlaceId{ index: 0 },
             backing: checked::Backing.Place,
             ..
@@ -55,6 +64,7 @@ fn sample(nesting: u32, anons: u32) CheckedImage!checked::FactError {
     let signature = checked::Signature{
         formals: checked::Range{ start: 0, len: 0 },
         result: checked::ValueType{ source: checked::VOID, .. },
+        convention: convention,
         ..
     }
     try m.bodies->fact_rows()->publish_template(slot, from, 1, signature)
@@ -218,6 +228,45 @@ test "anonymous bodies nested past the format's depth refuse the file" {
     let deepest: CheckedImage = try sample(0, MAX_DEPTH - 1)
     testing::expect(read_checked_image(deepest.write()).error == null)
     expect_refused((try sample(0, MAX_DEPTH)).write())
+}
+
+test "a cached body checks its template values before traversing objects" {
+    let image: CheckedImage = try sample_with_signature(
+        0,
+        0,
+        checked::Type.of_named(1),
+        checked::Convention.Kova,
+    )
+    let id: checked::BodyId = image.module.function_rows()[0].body
+    var w = Writer{ declared: 1, .. }
+    w->body(image.module, id)
+    testing::expect(w.outside && w.objects.len() == 0)
+    let codec = CheckedDump.disabled()
+    testing::expect(codec.encode_checked(image.module, id, 1) == null)
+    testing::expect(codec.encode_checked(image.module, id, 2) != null)
+}
+
+test "a cached body still rejects references discovered only in its template signature" {
+    let conventions: [_]checked::Convention = [
+        checked::Convention.Indirect{ type: checked::Type.of_named(1) },
+        checked::Convention.Foreign{ type: checked::ExportFnId{ index: 0 } },
+    ]
+    for convention in conventions {
+        let image: CheckedImage = try sample_with_signature(0, 0, checked::BOOL, convention)
+        let id: checked::BodyId = image.module.function_rows()[0].body
+        var w = Writer{ declared: 1, .. }
+        w->body(image.module, id)
+        testing::expect(!w.outside)
+        w->drain(image.module)
+        testing::expect(w.outside)
+        testing::expect(CheckedDump.disabled().encode_checked(image.module, id, 1) == null)
+    }
+}
+
+test "a cached body refuses named formatting widths even though they live in the body arena" {
+    var w = Writer{ declared: 1, .. }
+    w->maybe_spec_name(checked::SpecNameId{ index: 0 })
+    testing::expect(w.outside && w.queue.len() == 0)
 }
 
 test "a cached body rebases its objects and rolls back a damaged template" {

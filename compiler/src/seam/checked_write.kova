@@ -139,6 +139,9 @@ fn (_: CheckedDump).encode_checked(m: checked::Module, id: checked::BodyId, type
     var w = Writer{ declared: types, .. }
     var rows = Section{ .. }
     w->body(m, id)
+    if w.outside {
+        return null
+    }
     w->finish(mut rows, checker::row_kind("checked.Body"))
     w->drain(m)
     if w.outside {
@@ -252,12 +255,10 @@ fn (w: mut Writer)->drain(m: checked::Module) {
         let next: Owed = w.queue[i]
         i += 1
         w.out->clear()
-        if w.declared != null && next.kind.rank() > ObjectKind.Frame.rank() {
-            // Module-owned foreign and source rows are not body objects.
-            w.outside = true
+        w->write_object(m, next)
+        if w.outside {
             return
         }
-        w->write_object(m, next)
         w.offsets->push(u32(w.objects.len()))
         w->append_object(next.kind)
     }
@@ -356,6 +357,11 @@ fn (k: ObjectKind).rank() u64 {
 fn (w: mut Writer)->ref(k: ObjectKind, id: u32) {
     if w.prefix {
         w.references->push(w.out.len())
+    }
+    // Module-owned foreign and source rows are not body objects.
+    if w.declared != null && k.rank() > ObjectKind.Frame.rank() {
+        w.outside = true
+        return
     }
     let key: u64 = (k.rank() << 32) | u64(id)
     let seen: ?u32 = w.ids.get(key)
@@ -1159,6 +1165,18 @@ fn (w: mut Writer)->body(m: checked::Module, id: checked::BodyId) {
         w->flag(false)
     } else {
         w->flag(true)
+        // The template names the types of the body's values in one run.
+        // Check it when queuing the facts, before walking the object graph.
+        if w.declared != null {
+            let rows: checked::FactRows = m.bodies.fact_rows()
+            let template: checked::Template = rows.template(rows.facts(facts).template)
+            for value in rows.value_rows(template) {
+                if !checker::summary_type_allowed(value.source, w.declared) {
+                    w.outside = true
+                    return
+                }
+            }
+        }
         w->ref(ObjectKind.Facts, facts.index)
     }
     w->word(body.locals.count)
@@ -2116,7 +2134,8 @@ fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {
     }
     w->word(t.values.count)
     for row in f.value_rows(t) {
-        w->ty(row.source)
+        // A cached body checked this run when it queued the facts.
+        w->wide(row.source.word())
         w->byte(checked::tag_of(checked::MODES, row.mode))
         w->word(row.place.index)
         w->byte(checked::tag_of(checked::BACKINGS, row.backing))

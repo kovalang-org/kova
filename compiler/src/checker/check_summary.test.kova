@@ -17,6 +17,7 @@ fn summary_job(test_: bool) PackageJob {
 }
 
 fn summary_packet(lacks: u64) List<u8> {
+    var bounds = SummaryBounds{ types: 1, slots: 3, span: summary_job(false).span, .. }
     var w = BodyWorkspace.new()
     w.lacks = lacks
     w.called->push(1)
@@ -41,11 +42,105 @@ fn summary_packet(lacks: u64) List<u8> {
         walk,
         1,
         Set<SummaryMark>.new(),
+        mut bounds,
     )
     if packet == null {
         panic("representable summary refused")
     }
+    testing::expect(bounds.valid)
     return packet
+}
+
+// Change one reference at a time so that no other veto can mask it.
+struct SummaryRefs {
+    mark: u32 = 0,
+    called: u32 = 0,
+    reach: u32 = 0,
+    value: u32 = 0,
+    start: u32 = 4,
+    end: u32 = 120,
+    at: u32 = 119,
+    foreign: u32 = 0,
+    held: checked::Type = checked::BOOL,
+    formatted: checked::Type = checked::BOOL,
+    demand_held: checked::Type = checked::BOOL,
+    format: checked::Type = checked::BOOL,
+    call: u32 = 0,
+    result: checked::Type = checked::BOOL,
+    arg: checked::Type = checked::BOOL,
+    iface: u32 = 0,
+    impl: checked::Type = checked::BOOL,
+}
+
+fn (r: SummaryRefs).expect_valid(valid: bool) {
+    let job: PackageJob = summary_job(false)
+    var bounds = SummaryBounds{ types: 1, slots: 1, span: job.span, .. }
+    var w = BodyWorkspace.new()
+    w.called->push(r.called)
+    w.function_values->push(r.value)
+    var marks = Set<SummaryMark>.new()
+    marks->add(SummaryMark{ index: r.mark, kind: FirstUse.Written })
+    let candidate = LeastAuthority{
+        slot: 0,
+        unit: 2,
+        name: diag::Spelling.span(r.start, r.end),
+        at: r.at,
+    }
+    var edges = ForeignEdges{ .. }
+    edges.calls->add(r.foreign)
+    edges.held->add(r.held.word())
+    edges.formatted->push(r.formatted)
+    let foreign = ForeignReachBody{ edges: own edges, body: null, direct: false, erred: false }
+    var walk = WitnessReplay.new(0, 1)
+    walk.demands->push(WitnessDemand.Held{ type: r.demand_held })
+    walk.demands->push(WitnessDemand.Format{ type: r.format })
+    let args: checked::Range = walk->save_arguments([r.arg])
+    walk.demands->push(
+        WitnessDemand.Call{
+            call: WitnessCall{ slot: r.call, type_args: args, loc: null, operands: 0 },
+            value_type: r.result,
+            site: null,
+        },
+    )
+    walk.demands->push(WitnessDemand.Borrow{ iface: r.iface, impl: r.impl, site: null })
+    let packet: ?List<u8> = w.encode_summary(
+        [r.reach],
+        [candidate],
+        foreign,
+        walk,
+        0,
+        marks,
+        mut bounds,
+    )
+    if packet == null {
+        panic("missing summary for shadow decode")
+    }
+    testing::expect(bounds.valid == valid)
+    testing::expect((decode_summary(packet, job, 1, 1).error == null) == valid)
+}
+
+test "fresh summary bounds agree with decoding each emitted reference" {
+    let outside = checked::Type.of_named(1)
+    SummaryRefs{ .. }.expect_valid(true)
+    SummaryRefs{ mark: 1, .. }.expect_valid(false)
+    SummaryRefs{ called: 1, .. }.expect_valid(false)
+    SummaryRefs{ reach: 1, .. }.expect_valid(false)
+    SummaryRefs{ value: 1, .. }.expect_valid(false)
+    SummaryRefs{ start: 3, .. }.expect_valid(false)
+    SummaryRefs{ end: 4, .. }.expect_valid(false)
+    SummaryRefs{ end: 121, .. }.expect_valid(false)
+    SummaryRefs{ at: 3, .. }.expect_valid(false)
+    SummaryRefs{ at: 120, .. }.expect_valid(false)
+    SummaryRefs{ foreign: 1, .. }.expect_valid(false)
+    SummaryRefs{ held: outside, .. }.expect_valid(false)
+    SummaryRefs{ formatted: checked::ERR, .. }.expect_valid(false)
+    SummaryRefs{ demand_held: checked::BOOL.error_union(outside), .. }.expect_valid(false)
+    SummaryRefs{ format: outside.error_union(checked::Type.of_named(0)), .. }.expect_valid(false)
+    SummaryRefs{ call: 1, .. }.expect_valid(false)
+    SummaryRefs{ result: outside, .. }.expect_valid(false)
+    SummaryRefs{ arg: outside, .. }.expect_valid(false)
+    SummaryRefs{ iface: 1, .. }.expect_valid(false)
+    SummaryRefs{ impl: outside, .. }.expect_valid(false)
 }
 
 test "a summary rebinds specialization arguments and sites without keeping a body arena" {
@@ -101,8 +196,10 @@ fn summary_store(root: String, io: std::Io) {
     let cold: SummaryLookup = cache->lookup(job, probe, input, io)
     let other: SummaryLookup = cache->lookup(test_job, probe, input, io)
     testing::expect(cold.hit == null && other.key != cold.key)
-    testing::expect(cache->record(job, cold, summary_packet(4)))
-    testing::expect(cache->record(test_job, other, summary_packet(4)))
+    testing::expect(cache->record(job, cold, summary_packet(4), false))
+    testing::expect(cache.pending.len() == 0 && cache.size == 0)
+    testing::expect(cache->record(job, cold, summary_packet(4), true))
+    testing::expect(cache->record(test_job, other, summary_packet(4), true))
     testing::expect(cache.db->stats(io).written == 0)
     if input.audit == null {
         panic("missing audit")
@@ -142,9 +239,9 @@ fn summary_store(root: String, io: std::Io) {
     cache.verify = true
     let verify: SummaryLookup = cache->lookup(job, probe, input, io)
     testing::expect(verify.hit == null && verify.expected != null)
-    testing::expect(cache->record(job, verify, summary_packet(4)))
-    testing::expect(!cache->record(job, verify, summary_packet(8)))
-    testing::expect(!cache->record(job, verify, null))
+    testing::expect(cache->record(job, verify, summary_packet(4), true))
+    testing::expect(!cache->record(job, verify, summary_packet(8), false))
+    testing::expect(!cache->record(job, verify, null, true))
     testing::expect(cache.stats.verified == 1)
 }
 

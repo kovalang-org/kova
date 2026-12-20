@@ -218,6 +218,7 @@ fn (s: mut CheckSummaries)->record(
     job: PackageJob,
     lookup: SummaryLookup,
     bytes: own ?List<u8>,
+    representable: bool,
 ) bool {
     if lookup.expected != null {
         if bytes == null || lookup.expected != bytes {
@@ -228,16 +229,8 @@ fn (s: mut CheckSummaries)->record(
         bytes != null
         && bytes.len() <= store::MAX_VALUE
         && s.size + bytes.len() <= s.pending_limit()
+        && representable
     ) {
-        // A reused construction from an earlier body has no meaning in a
-        // fresh check, even if this body added no new row itself.
-        var reader = In{ .. }
-        if s.image && reader->bytes(bytes).error != null {
-            return true
-        }
-        if decode_summary(bytes[reader.at..], job, s.types, s.slots).error != null {
-            return true
-        }
         s.size += bytes.len()
         s.pending->push(
             PendingSummary{ test_: job.test_, slot: job.slot, key: lookup.key, bytes: own bytes },
@@ -321,6 +314,43 @@ fn (body: own CleanBody).replay(
     }
 }
 
+// A construction reused from an earlier body may not exist in a fresh
+// check. Check references as we write them, but apply the result only at
+// enqueue: verification still compares the complete packet.
+struct SummaryBounds {
+    types: u32,
+    slots: u32,
+    span: checked::Span,
+    valid: bool = true,
+}
+
+fn (b: mut SummaryBounds)->slot(out: mut Out, slot: u32) {
+    if slot >= b.slots {
+        b.valid = false
+    }
+    out->word(slot)
+}
+
+fn (b: mut SummaryBounds)->write_slots(out: mut Out, slots: []u32) {
+    out->word(u32(slots.len()))
+    for slot in slots {
+        b->slot(mut out, slot)
+    }
+}
+
+fn (b: mut SummaryBounds)->write_type(out: mut Out, t: checked::Type) {
+    if !summary_type_allowed(t, b.types) {
+        b.valid = false
+    }
+    out->type(t)
+}
+
+fn summary_candidate(span: checked::Span, start: u32, end: u32, at: u32) bool {
+    return (
+        start >= span.start && start < end && end <= span.end && at >= span.start && at < span.end
+    )
+}
+
 // Diagnostic specialization consumes source coordinates, never LocIds,
 // expression IDs, operand counts or references into a recycled body arena.
 fn (w: BodyWorkspace).encode_summary(
@@ -330,10 +360,14 @@ fn (w: BodyWorkspace).encode_summary(
     walk: WitnessReplay,
     first: usize,
     marks: Set<SummaryMark>,
+    bounds: mut SummaryBounds,
 ) ?List<u8> {
     var out = Out{ .. }
     out->word(u32(marks.len()))
     for m in marks.items() {
+        if m.index >= bounds.types {
+            bounds.valid = false
+        }
         out->word(m.index)
         match m.kind {
             FirstUse.Written => out.bytes->push(0)
@@ -342,13 +376,16 @@ fn (w: BodyWorkspace).encode_summary(
         }
     }
     out->wide(w.lacks)
-    out->words(w.called)
-    out->words(reach)
-    out->words(w.function_values)
+    bounds->write_slots(mut out, w.called)
+    bounds->write_slots(mut out, reach)
+    bounds->write_slots(mut out, w.function_values)
     out->word(u32(candidates.len()))
     for c in candidates {
         if !c.name.is_source_span(c.name.start, c.name.end) {
             return null
+        }
+        if !summary_candidate(bounds.span, c.name.start, c.name.end, c.at) {
+            bounds.valid = false
         }
         out->word(c.name.start)
         out->word(c.name.end)
@@ -362,18 +399,18 @@ fn (w: BodyWorkspace).encode_summary(
         }
         out->word(u32(edges.calls.len()))
         for slot in edges.calls.items() {
-            out->word(slot)
+            bounds->slot(mut out, slot)
         }
         out->flag(edges.unknown)
         out->flag(edges.specialize)
         out->flag(edges.witness)
         out->word(u32(edges.held.len()))
         for word in edges.held.items() {
-            out->wide(word)
+            bounds->write_type(mut out, checked::Type.of_word(word))
         }
         out->word(u32(edges.formatted.len()))
         for t in edges.formatted {
-            out->type(t)
+            bounds->write_type(mut out, t)
         }
     }
     out->word(u32(walk.demands.len() - first))
@@ -389,28 +426,31 @@ fn (w: BodyWorkspace).encode_summary(
             WitnessDemand.Hash => out.bytes->push(0)
             WitnessDemand.Held => {
                 out.bytes->push(1)
-                out->type(d.type)
+                bounds->write_type(mut out, d.type)
             }
             WitnessDemand.Format => {
                 out.bytes->push(2)
-                out->type(d.type)
+                bounds->write_type(mut out, d.type)
             }
             WitnessDemand.Call => {
                 out.bytes->push(3)
-                out->word(d.call.slot)
+                bounds->slot(mut out, d.call.slot)
                 out->flag(d.value_type != null)
                 if d.value_type != null {
-                    out->type(d.value_type)
+                    bounds->write_type(mut out, d.value_type)
                 }
                 out->word(d.call.type_args.len)
                 for arg in walk.arguments(d.call.type_args) {
-                    out->type(arg)
+                    bounds->write_type(mut out, arg)
                 }
             }
             WitnessDemand.Borrow => {
                 out.bytes->push(4)
+                if d.iface >= bounds.types {
+                    bounds.valid = false
+                }
                 out->word(d.iface)
-                out->type(d.impl)
+                bounds->write_type(mut out, d.impl)
             }
         }
     }
@@ -479,13 +519,7 @@ fn decode_summary(row: []u8, job: PackageJob, types: u32, slots: u32) CleanBody!
         let start: u32 = try r->word(row)
         let end: u32 = try r->word(row)
         let at: u32 = try r->word(row)
-        if (
-            start < job.span.start
-            || end <= start
-            || end > job.span.end
-            || at < job.span.start
-            || at >= job.span.end
-        ) {
+        if !summary_candidate(job.span, start, end, at) {
             return RowError.Malformed
         }
         body.candidates->push(
