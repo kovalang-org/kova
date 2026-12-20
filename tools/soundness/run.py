@@ -68,6 +68,7 @@ def run(argv):
     ap.add_argument('--slice', type=lambda v: v if v == 'next' else int(v), default='next',
                     help='zero-based slice index, or next: check all rows before packing (default)')
     ap.add_argument('--slice-size', type=int, default=1000)
+    ap.add_argument('--verify-lowered', action='store_true', help='verify lowered code in every native test')
     ap.add_argument('--verdict-only', action='store_true', help='check rows without starting the execution pass')
     ap.add_argument('--pack-size', type=int, default=24, help='maximum tests per packed package')
     ap.add_argument('--seconds', type=float, default=MAX_SECONDS, help='wall budget for an invocation (max 570)')
@@ -100,7 +101,7 @@ def run(argv):
     env.update(UBSAN_OPTIONS='halt_on_error=1', ASAN_OPTIONS='halt_on_error=1:detect_leaks=1',
                LSAN_OPTIONS='exitcode=23', TSAN_OPTIONS='halt_on_error=1:exitcode=66')
     plan = slices.make_plan(root, rows, args.slice_size, kova, args.timeout, env, stop.requested)
-    plan.update(pack_size=args.pack_size, mode=mode, pack=args.work is None)
+    plan.update(pack_size=args.pack_size, mode=mode, pack=args.work is None, verify_lowered=args.verify_lowered)
     selected = rows if args.slice == 'next' else slices.shard_rows(plan, args.slice)
     if not selected:
         ap.error(f'--slice must be next or in 0..{(len(rows) - 1) // args.slice_size}')

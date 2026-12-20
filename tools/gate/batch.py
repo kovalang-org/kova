@@ -3,7 +3,7 @@
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from functools import cache, partial
 import hashlib
@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -71,7 +72,6 @@ REMOTE_WALL_CAP = '1h'
 # In place, on the lane's own machine (a hosted runner of its target: 3 or 4 CPUs where the shared Mac gives it 7),
 # the lane is the run's whole work: a hosted job's 6 hours but for its setup, the build and the report.
 IN_PLACE_WALL_CAP = '5h'
-MATRIX_PROGRESS = re.compile(r'^(?:verdict: [1-9]\d* rows|execution: [1-9]\d* group-mode receipts);')
 
 
 @cache
@@ -432,7 +432,8 @@ class Gate:
                 env = (env or {}) | self.candidate_env
             elif self.config.get('development_groups') and self.candidate in argv:
                 raise ValueError(f'{lane}: unexpected candidate in reference command')
-            if sweep or (native and group(lane) in ('bench', 'difftest', 'native-accept')):
+            matrix_token = lane == 'matrix' and label.startswith('token-')
+            if sweep or (native and (group(lane) in ('bench', 'difftest', 'native-accept') or matrix_token)):
                 if self.candidate not in argv or '--verify-lowered' not in argv:
                     raise ValueError(f'{lane}: expected the candidate with lowered verification')
             for index, arg in enumerate(argv):
@@ -1054,7 +1055,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'difftest', 'native-accept', 'release-compile', 'tls-suites'}
+FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'difftest', 'matrix', 'native-accept', 'release-compile', 'tls-suites'}
 
 
 def development_roles(tier, only):
@@ -2143,46 +2144,128 @@ def value_fuzz(g, kova, tools, chunks, start=0):
     return not failures
 
 
-def matrix_coverage(receipts):
-    expected = json.loads((receipts / 'plan.json').read_text())['rows']
-    if not expected:
-        return ['no planned rows']
+def matrix_window(receipts, step, previous):
+    # Only committed receipts survive a window. A claim of progress on stdout
+    # must not keep a stuck runner alive or substitute for the last window.
+    counts = (0, 0)
+    path = receipts / 'packed.sqlite3'
+    if path.exists():
+        with closing(sqlite3.connect(path)) as db:
+            totals = dict(db.execute('SELECT kind, count(*) FROM receipt GROUP BY kind'))
+            counts = totals.get('check', 0), totals.get('run', 0)
+    for phase, unit, old, new in zip(('verdict', 'execution'), ('rows', 'group-mode receipts'), previous, counts):
+        lines = [line for line in step.summary if line.startswith(phase + ':')]
+        if not lines and new == old and step.rc == 75:
+            continue  # The budget can expire before this phase starts.
+        if new < old or len(lines) != 1 or not lines[0].startswith(f'{phase}: {new - old} {unit};'):
+            raise ValueError(f'{phase} progress does not match receipts ({old} -> {new})')
+    if not step.rc and counts == previous:
+        raise ValueError('empty final matrix window')
+    return counts
+
+
+def matrix_coverage(receipts, inventory, kova, verify):
+    generated = json.loads(inventory.read_text())
+    plan_path = receipts / 'plan.json'
+    plan = json.loads(plan_path.read_text())
+    if not generated or plan['rows'] != sorted(generated) or plan['inputs_sha256'] != {
+            row: entry['digest'] for row, entry in generated.items()}:
+        return ['matrix plan differs from generated rows']
+    if (plan['mode'] is not None or not plan['pack'] or plan['verify_lowered'] != verify or
+            plan['kova_sha256'] != verdicts.compiler_digest(kova)):
+        return ['wrong matrix compiler or recipe']
+    runtime = kova.resolve().with_name('kova-runtime')
+    if plan['runtime_sha256'] != {p.relative_to(runtime).as_posix(): verdicts.compiler_digest(p)
+                                  for p in runtime.rglob('*') if p.is_file()}:
+        return ['wrong matrix runtime']
+    harness = SOURCE_ROOT / 'tools/soundness'
+    if plan['harness_sha256'] != {name: verdicts.compiler_digest(harness / name)
+                                  for name in ('run.py', 'slices.py', 'driver.py', 'packs.py', 'packed.py')}:
+        return ['wrong matrix runner']
     coverage = json.loads((receipts / 'coverage.json').read_text())
-    covered = Counter(coverage['covered'])
-    missing = set(coverage['missing']) | (set(expected) - covered.keys())
-    failures = []
-    if absent := [row for row in expected if row in missing]:
-        failures.append('missing rows: ' + ', '.join(absent))
-    if duplicates := sorted(row for row, n in covered.items() if n > 1):
-        failures.append('duplicate rows: ' + ', '.join(duplicates))
-    if coverage['unexpected'] or coverage['unexpected_runs'] or covered.keys() - set(expected):
-        failures.append('unexpected rows or execution receipts in matrix coverage')
-    outcomes = {row: coverage['rows'][row]['outcome'] for row in expected if row not in missing}
-    red = {row: outcome for row, outcome in outcomes.items() if outcome not in {'pass', 'expected-reject'}}
-    if red:
-        failures.append(f'non-passing rows: {red}')
-    return failures
+    if (coverage['plan'] != verdicts.compiler_digest(plan_path) or coverage['covered'] != plan['rows'] or
+            coverage['missing'] or coverage['unexpected'] or coverage['unexpected_runs'] or
+            coverage['rows'].keys() != generated.keys()):
+        return ['incomplete, duplicate or unexpected matrix coverage']
+    modes = {'heap': '--internal-checked-heap', 'address': '--sanitize', 'thread': '--sanitize=thread'}
+    wanted = {}
+    for row, entry in generated.items():
+        result = coverage['rows'][row]
+        if result['outcome'] == 'expected-reject' and entry['expected'] in ('reject', 'either') and result['group'] is None:
+            continue
+        group = entry['group']
+        if result != {'outcome': 'pass', 'group': group} or entry['expected'] == 'reject':
+            return [f'{row}: wrong matrix outcome or execution group']
+        wanted[group] = entry['modes']
+    if coverage['groups'].keys() != wanted.keys():
+        return ['missing or unexpected matrix execution groups']
+    runs = {}
+    for group, required in wanted.items():
+        got = coverage['groups'][group]['runs']
+        if sorted(got) != sorted(required):
+            return [f'{group}: wrong matrix modes']
+        for mode, run in got.items():
+            flags = [modes[mode], '--internal-test-timeout=120']
+            if verify:
+                flags.append('--internal-verify-lowered')
+            if (run['status'] != 'pass' or run['flags'] != flags or
+                    coverage['rows'][run['representative']]['group'] != group):
+                return [f'{group}: invalid {mode} receipt']
+            runs[mode + ':' + group] = run
+    with closing(sqlite3.connect(receipts / 'packed.sqlite3')) as db:
+        if db.execute('SELECT id FROM plan').fetchall() != [(coverage['plan'],)]:
+            return ['stale matrix receipts']
+        checks = set(generated)
+        for kind, key, data in db.execute('SELECT kind, id, data FROM receipt'):
+            if kind == 'check':
+                checks.remove(key)
+                result, fields = json.loads(data)
+                row = coverage['rows'][key]
+                entry = generated[key]
+                verdict, outcome = ('accept', 'accepted') if row['group'] else ('reject', 'expected-reject')
+                if (result[:3] != [key, entry['expected'], verdict] or result[5:] != [outcome, 'ok'] or
+                        (fields[0] if fields else None) != row['group'] or
+                        (fields and fields[2] != ('thread' in entry['modes']))):
+                    return [f'{key}: wrong verdict receipt']
+            elif kind != 'run' or runs.pop(key) != json.loads(data):
+                return [f'{key}: invalid execution receipt']
+        if checks or runs:
+            return ['missing matrix receipts']
+    return []
 
 
 def matrix(g, kova, tools):
     lane = 'matrix'
-    receipts = g.artifacts / 'matrix-receipts'
+    receipts = g.artifacts / 'matrix/receipts'
     g.start(lane)
     script = tools / 'run.py'
     programs = g.tmp / lane
-    step = g.run(lane, 'generate', [sys.executable, '-B', tools / 'gen.py', programs])
+    inventory = g.artifacts / 'matrix/inventory.json'
+    verify = development_group(g.config, lane)
+    flags = ['--verify-lowered'] if verify else []
+    step = g.run(lane, 'generate', [sys.executable, '-B', tools / 'gen.py', programs, '--inventory', inventory],
+                 evidence=(inventory,))
+    counts = (0, 0)
     failures = step.errors()
     stalled = 0
     for attempt in [] if failures else count():
         step = g.run(lane, f'token-{attempt}', [sys.executable, script, programs,
                      '--receipts', receipts, '--slice', 'next',
-                     '--seconds', '560', '-j', '4', '--kova', kova], kind='cases', suite_cap=True)
+                     '--seconds', '560', '-j', '4', '--kova', kova, *flags], kind='cases', suite_cap=True)
         failures = step.errors(allowed=(0, 75))
-        if failures or step.rc == 0:
+        if failures:
+            break
+        try:
+            previous = counts
+            counts = matrix_window(receipts, step, previous)
+        except (ValueError, sqlite3.Error) as exc:
+            failures = [f'invalid matrix window: {exc}']
+            break
+        if step.rc == 0:
             break
         # Receipt counts only grow within a plan. Allow one empty window: an
         # interrupted batched check can be deferred to run alone on the next token.
-        stalled = 0 if any(MATRIX_PROGRESS.match(line) for line in step.summary) else stalled + 1
+        stalled = 0 if counts != previous else stalled + 1
         if stalled == 2:
             failures = ['no new matrix receipts in two consecutive incomplete tokens']
             break
@@ -2192,8 +2275,8 @@ def matrix(g, kova, tools):
         failures = step.errors(allowed=(0, 1))  # Exit 1 carries details in the coverage receipt.
         if not failures:
             try:
-                failures = matrix_coverage(receipts) or step.errors()
-            except (OSError, ValueError, TypeError, KeyError) as exc:
+                failures = matrix_coverage(receipts, inventory, kova, verify) or step.errors()
+            except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error) as exc:
                 failures = [f'invalid matrix coverage: {exc}']
     if failures:
         g.alarm(lane, step.label, failures)

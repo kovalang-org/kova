@@ -12,6 +12,7 @@ beside each table.
 
 import argparse
 import os
+from pathlib import Path
 import shutil
 import sys
 
@@ -302,7 +303,7 @@ def _reindent_slots(code, touch, read, expr):
 
 def write(out, pid, src, verdict, why, meta):
     d = os.path.join(out, pid)
-    os.makedirs(d, exist_ok=True)
+    os.mkdir(d)  # A duplicate ID must not overwrite another program.
     with open(os.path.join(d, "p.test.kova"), "w") as f:
         f.write(src)
     with open(os.path.join(d, "expect"), "w") as f:
@@ -312,6 +313,7 @@ def write(out, pid, src, verdict, why, meta):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
+    ap.add_argument("--inventory", type=Path, help="record the expected rows and native modes before checking")
     ap.add_argument("--matrix", default="views,moves,drops,same-call")
     ap.add_argument("--only", default="", help="only programs whose id contains this")
     ap.add_argument("--full", action="store_true", help="the whole product, not the plan's slices")
@@ -319,6 +321,10 @@ def main():
     if os.path.isdir(a.out):
         shutil.rmtree(a.out)
     os.makedirs(a.out)
+    inventory = {}
+    if a.inventory:
+        import slices
+        from packs import shape
     n = 0
     for m in a.matrix.split(","):
         mod = {"views": V, "moves": M, "drops": D, "same-call": S}[m]
@@ -326,7 +332,14 @@ def main():
             if a.only and a.only not in pid:
                 continue
             write(a.out, pid, src, verdict, why, meta)
+            if a.inventory:
+                expected = verdict.partition('[')[0]
+                key = shape(pid, expected, src.encode())
+                inventory[pid] = dict(digest=slices.row_digest(Path(a.out) / pid, lambda: False),
+                                      expected=expected, group=key.group, modes=key.modes)
             n += 1
+    if a.inventory:
+        slices.atomic_write(a.inventory, slices.json_text(inventory))
     print(f"{n} programs in {a.out}")
 
 

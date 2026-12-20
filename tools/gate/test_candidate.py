@@ -154,7 +154,7 @@ class Candidate(unittest.TestCase):
                 self.assertTrue(binary.with_name('kova-runtime').is_dir())
 
         for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity', 'compiler-package',
-                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'bench', 'native-accept', 'release-compile', 'core-acceptance'):
+                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'bench', 'matrix', 'native-accept', 'release-compile', 'core-acceptance'):
             tier = 'full' if only in batch.FULL_NATIVE else 'main'
             cfg = dict(batch.development_roles(tier, only), tier=tier, only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
@@ -248,6 +248,8 @@ class Candidate(unittest.TestCase):
             for argv in ([g.candidate], [g.prefix / 'bin/kova', '--verify-lowered']):
                 with self.assertRaisesRegex(ValueError, 'expected the candidate'):
                     g.run(lane, 'bad', argv)
+                with self.assertRaisesRegex(ValueError, 'expected the candidate'):
+                    g.run('matrix', 'token-0', argv)
             g.bootstrap['compiler_sha256'] = 'wrong'
             with self.assertRaisesRegex(ValueError, 'differs from bootstrap'):
                 g.run(lane, 'bad', [g.candidate, '--verify-lowered'])

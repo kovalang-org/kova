@@ -6,6 +6,7 @@ import io
 from pathlib import Path
 import json
 import shlex
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -696,59 +697,86 @@ class Receipts(unittest.TestCase):
         self.assertFalse(retry.check('test', ['true'], validate=lambda _: [], evidence=(evidence,)))
         self.assertTrue(retry.failed('test'))
 
-    def test_matrix_rejects_inconsistent_coverage_receipts(self):
-        receipts = self.root
-        (receipts / 'plan.json').write_text(json.dumps({'rows': ['a']}))
-        for change, error in (
-            ({'covered': []}, 'missing rows'),
-            ({'missing': ['a']}, 'missing rows'),
-            ({'covered': ['a', 'a']}, 'duplicate rows'),
-            ({'unexpected': ['stray']}, 'unexpected rows'),
-            ({'unexpected_runs': ['stray']}, 'unexpected rows'),
-            ({'covered': ['a', 'stray']}, 'unexpected rows'),
-            ({'rows': {'a': {'outcome': 'fail'}}}, 'non-passing rows'),
+    def test_whole_matrix_checks_generated_keys_modes_and_resumed_receipts(self):
+        g = self.driver()
+        g.config.update(development_groups=['matrix'])
+        kova = g.candidate
+        kova.parent.mkdir(parents=True)
+        kova.write_text(r'''#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+if sys.argv[1] == '--version':
+    print('kova')
+elif sys.argv[1] == 'check':
+    assert sys.argv[2] == '--internal-check-batch'
+    for i, path in enumerate(sys.argv[3:]):
+        assert sys.stdin.readline() == '\n'
+        codes = [] if 'spawn e->observe(text_copy)' in Path(path).read_text() else ['same-value']
+        print(json.dumps(dict(index=i, status=len(codes), codes=codes, output='')), flush=True)
+else:
+    assert sys.argv[1] == 'test' and '--internal-verify-lowered' in sys.argv
+    files = list(Path('.').rglob('*.test.kova'))
+    for f in files:
+        print(f'pass  {f} "same call"')
+    print(f'{len(files)} tests: {len(files)} passed, 0 failed')
+''')
+        kova.chmod(0o755)
+        run = g.run
+
+        def small(lane, label, argv, **kwargs):
+            if label == 'generate':
+                argv = [*argv, '--matrix', 'same-call', '--only', 'same_call_route_spawn']
+            if label.startswith('token-'):
+                self.assertIn('--verify-lowered', argv)
+                self.assertEqual(argv[argv.index('--slice') + 1], 'next')
+                self.assertEqual(kwargs, {'kind': 'cases', 'suite_cap': True})
+            if label == 'token-0':  # Stop between the two passes.
+                step = run(lane, label, [*argv, '--verdict-only'], **kwargs)
+                self.assertEqual(step.rc, 0, self.out.getvalue())
+                step.rc = 75
+                return step
+            return run(lane, label, argv, **kwargs)
+
+        serial = {}
+        with patch.object(g, 'run', side_effect=small) as commands:
+            soundness_checks(g, lambda lane: kova, serial, {'matrix'})
+            self.assertTrue(serial['matrix'](), self.out.getvalue())
+        self.assertEqual([c.args[1] for c in commands.call_args_list], ['generate', 'token-0', 'token-1', 'merge'])
+        receipts = g.artifacts / 'matrix/receipts'
+        inventory = g.artifacts / 'matrix/inventory.json'
+        plan = receipts / 'plan.json'
+        coverage = receipts / 'coverage.json'
+        def duplicate(report, field):
+            report[field][1] = report[field][0]
+
+        for path, corrupt in (
+            (plan, lambda p: duplicate(p, 'rows')),
+            (plan, lambda p: p.update(mode='heap')),
+            (coverage, lambda c: duplicate(c, 'covered')),
+            (coverage, lambda c: c.update(missing=['lost'])),
+            (coverage, lambda c: c.update(unexpected_runs=['extra'])),
+            (coverage, lambda c: next(iter(c['groups'].values()))['runs'].pop('address')),
+            (coverage, lambda c: next(iter(c['groups'].values()))['runs'].pop('thread')),
+            (coverage, lambda c: next(iter(c['groups'].values()))['runs']['heap'].update(flags=[])),
+            (coverage, lambda c: next(iter(c['rows'].values())).update(outcome='fail')),
         ):
-            with self.subTest(change=change):
-                (receipts / 'coverage.json').write_text(json.dumps({
-                    'covered': ['a'], 'missing': [], 'unexpected': [], 'unexpected_runs': [],
-                    'rows': {'a': {'outcome': 'pass'}}, **change,
-                }))
-                self.assertIn(error, matrix_coverage(receipts)[0])
-
-    def test_whole_matrix_generates_then_runs_and_checks_every_row(self):
-        for generated, outcome, ok in ((0, 'pass', True), (0, 'fail', False), (1, 'pass', False)):
-            with self.subTest(generated=generated, outcome=outcome):
-                g = self.driver()
-                receipts = g.artifacts / 'matrix-receipts'
-                programs = g.tmp / 'matrix'
-
-                def run(lane, label, argv, **kwargs):
-                    self.assertEqual(lane, 'matrix')
-                    if label == 'merge':
-                        (receipts / 'coverage.json').write_text(json.dumps({
-                            'covered': ['a', 'z'], 'missing': [], 'unexpected': [], 'unexpected_runs': [],
-                            'rows': {'a': {'outcome': 'pass'}, 'z': {'outcome': outcome}}}))
-                    elif label.startswith('token-'):
-                        receipts.mkdir(exist_ok=True)
-                        (receipts / 'plan.json').write_text(json.dumps({'rows': ['a', 'z'], 'slice_size': 1}))
-                    rc = {'generate': generated, 'token-0': 75, 'token-1': 0, 'merge': int(outcome != 'pass')}[label]
-                    return Step(lane, label, rc, 1, 1, ['verdict: 2 rows; 1.00 s wall; 1.00 s child CPU'])
-
-                serial = {}
-                with patch.object(g, 'run', side_effect=run) as commands:
-                    soundness_checks(g, lambda lane: Path('/kova'), serial, {'matrix'})
-                    self.assertEqual(list(serial), ['matrix'])
-                    self.assertEqual(serial['matrix'](), ok)
-                calls = commands.call_args_list
-                self.assertEqual(calls[0].args[2], [sys.executable, '-B', ROOT / 'tools/soundness/gen.py', programs])
-                if generated:
-                    self.assertEqual(len(calls), 1)
-                else:
-                    self.assertEqual([call.args[1] for call in calls], ['generate', 'token-0', 'token-1', 'merge'])
-                    self.assertEqual(calls[1].args[2][2:6], [programs, '--receipts', receipts, '--slice'])
-                    self.assertEqual(calls[1].args[2][6], 'next')
-                    self.assertEqual(calls[1].kwargs, {'kind': 'cases', 'suite_cap': True})
-                self.assertEqual(g.failed('matrix'), not ok)
+            before = path.read_text()
+            data = json.loads(before)
+            corrupt(data)
+            path.write_text(json.dumps(data))
+            self.assertTrue(matrix_coverage(receipts, inventory, kova, True))
+            path.write_text(before)
+        with sqlite3.connect(receipts / 'packed.sqlite3') as db:
+            key, raw = db.execute("SELECT id, data FROM receipt WHERE kind = 'check' LIMIT 1").fetchone()
+            result, fields = json.loads(raw)
+            result[2] = 'reject' if fields else 'accept'
+            update = "UPDATE receipt SET data = ? WHERE kind = 'check' AND id = ?"
+            db.execute(update, (json.dumps([result, fields]), key))
+            db.commit()
+            self.assertIn('wrong verdict receipt', matrix_coverage(receipts, inventory, kova, True)[0])
+            db.execute(update, (raw, key))
+            db.execute("DELETE FROM receipt WHERE kind = 'run'")
+        self.assertIn('missing matrix receipts', matrix_coverage(receipts, inventory, kova, True))
 
     def test_hand_probes_preserve_receipts_without_accepting_red_or_incomplete_runs(self):
         for rc, missing in ((0, 0), (1, 0), (75, None), (124, None), (0, 1)):
@@ -956,11 +984,30 @@ raise SystemExit({rc})
         ]
         steps = [Step('matrix', 'generate', 0, 1, 1, [])]
         steps += [Step('matrix', f'token-{i}', 75, 560, 1, lines) for i, lines in enumerate(summary)]
-        with patch.object(g, 'run', side_effect=steps) as commands:
+        def run(lane, label, *args, **kwargs):
+            if label == 'token-1':
+                receipts = g.artifacts / 'matrix/receipts'
+                receipts.mkdir(parents=True)
+                with sqlite3.connect(receipts / 'packed.sqlite3') as db:
+                    db.execute('CREATE TABLE receipt (kind TEXT)')
+                    db.execute("INSERT INTO receipt VALUES ('run')")
+            return next(pending)
+
+        pending = iter(steps)
+        with patch.object(g, 'run', side_effect=run) as commands:
             self.assertFalse(matrix(g, Path('/kova'), Path('/tools')))
         self.assertEqual([call.args[1] for call in commands.call_args_list], [s.label for s in steps])
         self.assertIn('no new matrix receipts in two consecutive incomplete tokens',
                       (self.root / 'matrix/failed').read_text())
+
+    def test_matrix_rejects_empty_completion_and_invented_progress(self):
+        for rc, lines in [(0, []), (0, ['verdict: 0 rows;', 'execution: 0 group-mode receipts;']),
+                          (75, ['verdict: 1 rows;'])]:
+            g = self.driver()
+            steps = [Step('matrix', 'generate', 0, 1, 1, []), Step('matrix', 'token-0', rc, 1, 1, lines)]
+            with patch.object(g, 'run', side_effect=steps):
+                self.assertFalse(matrix(g, Path('/kova'), Path('/tools')))
+            self.assertIn('invalid matrix window', (self.root / 'matrix/failed').read_text())
 
     def test_full_sweep_records_each_chunk_and_scopes_its_runtime(self):
         g = self.driver()

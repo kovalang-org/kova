@@ -186,7 +186,10 @@ class Runner:
             except slices.Stopped:
                 return None
             timeout = self.plan['timeout']
-            argv = [self.kova, 'test', *MODES[mode], f'--internal-test-timeout={timeout}', source_target(pkg).relative_to(pkg)]
+            flags = [*MODES[mode], f'--internal-test-timeout={timeout}']
+            if self.plan['verify_lowered']:
+                flags.append('--internal-verify-lowered')
+            argv = [self.kova, 'test', *flags, source_target(pkg).relative_to(pkg)]
             # Allow every child its own budget, plus time to build, reap and report.
             # The enclosing slice deadline still caps the invocation.
             result = call(argv, pkg, self.env, timeout + len(entries) * (timeout + 5), self.stop)
@@ -209,7 +212,7 @@ class Runner:
                                 zip(labels or ['standalone'], entries))
             log(self.logs, name, mapping + '\n' + out + err)
         return {run_id(mode, key.group): {'status': results[key.group], 'representative': row,
-                                         'log': name if failures else None}
+                                         'flags': flags, 'log': name if failures else None}
                 for row, key, _ in entries}
 
 

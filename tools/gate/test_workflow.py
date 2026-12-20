@@ -218,14 +218,14 @@ class Setup(unittest.TestCase):
                 zig.assert_called_once()
 
     def test_full_installs_the_seed_for_the_sweep_and_static_bundle_probes(self):
-        for only in ('', 'bench', 'core', 'core-acceptance', 'difftest', 'native-accept', 'release-compile', 'native-probes', 'facts-probes', 'cases'):
+        for only in ('', 'bench', 'core', 'core-acceptance', 'difftest', 'matrix', 'native-accept', 'release-compile', 'native-probes', 'facts-probes', 'cases'):
             with (self.subTest(only=only), patch.dict('os.environ', TIER='full', ONLY=only, SHARD='', GREEN='', USER='runner'),
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
                   patch.object(workflow, 'output') as output, patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
                   patch.object(workflow, 'fetch'), patch.object(workflow, 'install_seed') as install):
                 workflow.setup('/tools')
                 self.assertEqual(install.call_count, 0 if only == 'cases' else 1)
-                self.assertEqual(zig.called, only not in ('bench', 'core-acceptance', 'difftest', 'native-accept', 'release-compile'))
+                self.assertEqual(zig.called, only not in ('bench', 'core-acceptance', 'difftest', 'matrix', 'native-accept', 'release-compile'))
                 if not zig.called:
                     output.assert_any_call('GITHUB_OUTPUT', 'no_zig=true')
         text = (WORKFLOWS / 'tests.yml').read_text()
@@ -354,7 +354,7 @@ class Summary(unittest.TestCase):
     def test_the_artifact_keeps_the_report_and_the_logs_of_the_lanes_that_did_not_pass(self):
         with TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
             folder, out = Path(tmp) / 'sha', Path(tmp) / 'out'
-            for lane in ('cases', 'difftest', 'native-accept-dev', 'release-compile'):
+            for lane in ('cases', 'difftest', 'matrix', 'native-accept-dev', 'release-compile'):
                 (folder / 'runs/run-1' / lane).mkdir(parents=True)
                 (folder / 'runs/run-1' / lane / 'run.log').write_text(lane)
             (folder / 'verdicts.json').write_text(json.dumps(
@@ -370,7 +370,7 @@ class Summary(unittest.TestCase):
             self.assertEqual(sorted(str(p.relative_to(out)) for p in out.rglob('*') if p.is_file()),
                              ['REPORT.md', 'plan.json', 'result', 'runs/run-1/cases/run.log',
                               'runs/run-1/core-acceptance/receipts/acceptance.jsonl',
-                              'runs/run-1/native-accept-dev/run.log', 'runs/run-1/release-compile/run.log', 'verdicts.json'])
+                              'runs/run-1/matrix/run.log', 'runs/run-1/native-accept-dev/run.log', 'runs/run-1/release-compile/run.log', 'verdicts.json'])
 
     def test_no_two_jobs_of_a_run_name_their_reports_alike(self):
         sha = 'a' * 40
