@@ -1214,7 +1214,7 @@ def configure(tier, only, changed, previous, *, branch=False):
     config = dict(base=changed.base, tier=tier, branch=branch, full=full, only=only, slowest=10,
                   lanes=lanes, all_cases=wide, python=routing().python_suites(changed, full=full or wide),
                   heap_filter=[*DEFAULT_SCOPE.split(','), *routed.get('checked-heap', ())],
-                  sanitized_filter=[*DEFAULT_SCOPE.split(','), 'channels_crawler_runs',
+                  sanitized_filter=[*DEFAULT_SCOPE.split(','), 'channels_crawler',
                                     *routed.get('sanitized-runtime', ())],
                   tls_suites=tls_suites,
                   ownership_fuzz=4 if full else 1, value_fuzz_start=value_fuzz_start(datetime.date.today()))
