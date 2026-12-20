@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove the installed CRT and helper archives differ only in debug data."""
+"""Check debug removal and deterministic archive names in the installed musl bundle."""
 import struct
 import sys
 from pathlib import Path
@@ -108,12 +108,33 @@ def check_object(before, after):
     return alloc, relocs, symbols, groups, len(removed)
 
 
+def archive_headers(names):
+    # The collector removes cache directories and writes deterministic ar
+    # headers. Reconstruct the exact short names, offsets and GNU name table.
+    headers = [b"/               0           0     0     0       `\n"]
+    table = bytearray()
+    for name in names:
+        if len(name) > 15:
+            field = b"/%d" % len(table)
+            table.extend(name + b"/\n")
+        else:
+            field = name + b"/"
+        headers.append(field.ljust(16) + b"0           0     0     644     `\n")
+    if table:
+        headers.insert(1, b"//".ljust(48) + b"`\n")
+        if len(table) % 2:
+            table.extend(b"\n")
+    return headers, table or None
+
+
 def check(before, after):
-    old_index, old_objs, old_headers = objects(before)
+    old_index, old_objs, _ = objects(before)
     new_index, new_objs, new_headers = objects(after)
-    assert old_headers == new_headers, before.name
+    names = [n.rsplit(b"/", 1)[-1] for n, _ in old_objs]
+    if before.suffix == ".a":
+        assert archive_headers(names) == new_headers, before.name
     assert old_index == new_index, before.name
-    assert [n for n, _ in old_objs] == [n for n, _ in new_objs], before.name
+    assert names == [n for n, _ in new_objs], before.name
     alloc = relocs = symbols = groups = removed = 0
     for (member, old), (_, new) in zip(old_objs, new_objs):
         try:
@@ -128,6 +149,8 @@ def check(before, after):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        sys.exit("archive checks require Python assertions; disable optimization")
     if len(sys.argv) != 3:
         sys.exit(f"usage: {sys.argv[0]} <unstripped inputs dir> <installed x86_64-linux-musl dir>")
     for name in ("crt1.o", "libc.a", "libzigc.a", "libcompiler_rt.a"):

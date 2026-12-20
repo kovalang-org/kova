@@ -26,15 +26,31 @@ def check(exe, extracted):
             if len(fields) >= 8 and fields[6] == "UND" and allowed.get(fields[7]) != tuple(fields[4:6]):
                 raise SystemExit(f"{exe}: unexpected undefined symbol: {line}")
         return
-    required = {"tasks": {"kova_native_task_prepare", "kova_native_task_enqueue", "kova_os_chan_receive"},
-                "child_panic": {"kova_panic", "kova_native_task_enqueue"},
-                "floats": {"kova_math_sin"},
-                "numeric_dns": {"kova_native_os_net_listen", "getaddrinfo"},
-                "process": {"kova_native_os_env_into", "kova_native_os_process_start_ref", "posix_spawn"}}
+    task_roots = {"kova_core_group_open", "kova_native_group_close", "kova_native_task_prepare",
+                  "kova_native_task_enqueue", "kova_panic"}
+    required = {
+        "tasks": task_roots | {"kova_os_chan_new", "kova_os_chan_free", "kova_os_chan_send",
+                               "kova_os_chan_sent", "kova_os_chan_receive", "kova_os_chan_received"},
+        "child_panic": task_roots,
+        "floats": {"kova_math_sin"},
+        "numeric_dns": {"kova_native_os_net_listen", "kova_os_net_port", "kova_os_net_drop", "getaddrinfo"},
+        "process": {"kova_native_os_env_into", "kova_native_os_process_start_ref", "kova_os_process_output",
+                    "kova_os_child_drop", "posix_spawn"},
+    }
+    # An inline definition in the private header must not satisfy an assembly
+    # alias, even if another runtime entry keeps the real definition alive.
+    roots = {"kova_start"} | required.get(scenario, set())
+    obj = subprocess.check_output(["readelf", "-Ws", exe.with_name("standin.o")], text=True,
+                                  env={**os.environ, "LC_ALL": "C"})
+    imports = {fields[7] for line in obj.splitlines()
+               if len(fields := line.split()) >= 8 and fields[4] == "GLOBAL" and fields[6] == "UND"}
+    missing = {root for root in roots if root.startswith("kova_")} - imports
+    if missing:
+        raise SystemExit(f"{exe}: stand-in did not import {sorted(missing)}")
     defined = {fields[7] for line in elf.splitlines()
                if len(fields := line.split()) >= 8 and fields[0].rstrip(":").isdigit()
                and fields[6].isdigit()}
-    missing = ({"kova_start"} | required.get(scenario, set())) - defined
+    missing = roots - defined
     if missing:
         raise SystemExit(f"{exe}: stand-in did not reach {sorted(missing)}")
     result = subprocess.run([exe.resolve()], capture_output=True, timeout=20,

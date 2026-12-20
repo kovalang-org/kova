@@ -3,17 +3,18 @@
 
 Keep the six dev extraction logs as described in the static-runtime README.
 Then run from the repository root:
-  python3 tests/probes/static-runtime/inventory.py zig-out/bin/kova-runtime <six .extract.tsv paths>
+  python3 tests/probes/static-runtime/inventory.py <kova-runtime> <six .extract.tsv paths>
+Append --compare <six previous paths> to require the same members per link.
 The input counts are over the *union* of their extracted members before GC;
 stand-in C objects are excluded, but the directly linked CRT is included.
 """
+import argparse
 from collections import Counter, defaultdict
 import csv
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 
 ENV = {**os.environ, "LC_ALL": "C"}
 
@@ -31,8 +32,11 @@ def symbols(path, *options):
 
 def symbol_inventory(support):
     hosted = set()
+    # The host linker can add optional profiling and transaction hooks.
+    hooks = {"__gmon_start__", "_ITM_registerTMCloneTable", "_ITM_deregisterTMCloneTable"}
     for path in support.rglob("*.so"):
-        hosted.update(name for name, _ in symbols(path, "-D", "-u"))
+        hosted.update(name for name, bind in symbols(path, "-D", "-u")
+                      if not (bind == "w" and name in hooks))
     pure = support / "x86_64-linux-musl"
     std_c = pure / "libkova-std.a"
     inputs = [std_c, *(pure / name for name in ("libkova-heap.a", "libc.a", "libzigc.a", "libcompiler_rt.a"))]
@@ -88,20 +92,47 @@ def show(title, counts):
     print(title + ": " + ", ".join(f"{key}={counts[key]}" for key in sorted(counts)))
 
 
-def input_inventory(logs):
-    wanted = defaultdict(set)
+def extraction_maps(logs):
+    maps = {}
     for log in logs:
         with open(log, newline="") as f:
-            extracted = {row["extracted"] for row in csv.DictReader(f, delimiter="\t")}
+            members = {row["extracted"] for row in csv.DictReader(f, delimiter="\t")}
+        if not members:
+            raise SystemExit(f"empty extraction map: {log}")
+        maps[Path(log).name] = members
+    expected = {f"{name}.extract.tsv" for name in ("exit42", "tasks", "child_panic", "floats", "numeric_dns", "process")}
+    if maps.keys() != expected:
+        raise SystemExit(f"expected six dev extraction maps; difference: {sorted(expected ^ maps.keys())}")
+    return maps
+
+
+def input_inventory(bundle, logs, compare):
+    maps = extraction_maps(logs)
+    previous = extraction_maps(compare) if compare else None
+    wanted = defaultdict(set)
+    for log in logs:
+        name = Path(log).name
+        extracted = maps[name]
+        if previous:
+            # Installs may move. Keep archive and member together, before GC.
+            old = {Path(key).name for key in previous[name]}
+            new = {Path(key).name for key in extracted}
+            if old != new:
+                raise SystemExit(f"{name}: extra {sorted(new - old)}, missing {sorted(old - new)}")
         counts = Counter(Path(s.rsplit("(", 1)[0]).name for s in extracted)
-        show(f"{Path(log).name} ({len(extracted)} extracted)", counts)
+        if not counts["libkova-runtime-dev.a"] or not counts["libc.a"]:
+            raise SystemExit(f"{name}: missing dev runtime or libc")
+        show(f"{name} ({len(extracted)} extracted)", counts)
         exe = log.removesuffix(".extract.tsv")
         tls = [line.strip() for line in command("readelf", "-lW", exe).splitlines()
                if line.lstrip().startswith("TLS ")]
         print("  " + " ".join(tls))
         for key in extracted:
-            wanted[key.split("(", 1)[0]].add(key)
-    crt = str(Path(next(path for path in wanted if path.endswith("/libc.a"))).with_name("crt1.o"))
+            archive = key.rsplit("(", 1)[0]
+            if Path(archive).parent.resolve() != bundle:
+                raise SystemExit(f"{name}: archive outside {bundle}: {archive}")
+            wanted[archive].add(key)
+    crt = str(bundle / "crt1.o")
     wanted[crt].add(crt)
     all_sections, alloc_sections, all_relocs, alloc_relocs = (Counter() for _ in range(4))
     for path, keys in sorted(wanted.items()):
@@ -133,5 +164,10 @@ def input_inventory(logs):
 
 
 if __name__ == "__main__":
-    symbol_inventory(Path(sys.argv[1]))
-    input_inventory(sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("support", type=Path)
+    parser.add_argument("logs", nargs=6)
+    parser.add_argument("--compare", nargs=6)
+    args = parser.parse_args()
+    symbol_inventory(args.support)
+    input_inventory((args.support / "x86_64-linux-musl").resolve(), args.logs, args.compare)

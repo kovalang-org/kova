@@ -423,7 +423,8 @@ class InventoryTests(unittest.TestCase):
     def test_static_only(self):
         root = Path(__file__).resolve().parent
         probes = run.discover(root, None, static_only=True)
-        self.assertTrue(probes)
+        self.assertEqual(len(probes), 6)
+        self.assertFalse(run.required_tools(probes, {}))
         self.assertEqual(probes, run.discover(root, 'static-runtime'))
         self.assertEqual(probes, run.discover(root, 'static', static_only=True))
         with self.assertRaisesRegex(ValueError, 'no native probes match'):
