@@ -374,11 +374,9 @@ class Fast(unittest.TestCase):
             with self.subTest(path=path):
                 receipts = steps(Diff((path,)))[0]['compiler-receipts']
                 self.assertEqual(receipts.after, ('compiler-build',))
-                # Recorded and built by the shared ReleaseFast compiler, reserving the pool's slots together, from the copy of
-                # compiler/ that compiler-build built.
-                self.assertEqual(receipts.argv[:6], [t.HEAVY, 'receipts', '--', sys.executable, '-B',
-                                                     str(t.ROOT / 'tools/selfhost/receipts.py')])
-                self.assertEqual(receipts.argv[6:8], [str(t.RELEASE_PREFIX / 'bin/kova'), package])
+                # Only workers queue; the pool never holds a slot.
+                self.assertEqual(receipts.argv[:5], [sys.executable, '-B', str(t.ROOT / 'tools/selfhost/receipts.py'),
+                                                     str(t.RELEASE_PREFIX / 'bin/kova'), package])
                 self.assert_reader(receipts)
                 self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '0')
         for path in ('compiler/cmd/kova_format/main.kova', 'compiler/PORTING.md',
@@ -389,16 +387,16 @@ class Fast(unittest.TestCase):
                      t.FIXTURE_SCHEMA, 'lib/std/std.kova', 'build.zig'):
             with self.subTest(path=path):
                 receipts = steps(Diff((path,)))[0]['compiler-receipts']
-                self.assertEqual(receipts.argv[10:], ['--fit-memory'])  # no --driver selectors
+                self.assertEqual(receipts.argv[7:], ['--queue', '--fit-memory'])  # no --driver selectors
         changed = Diff(('compiler/src/checker/expr.kova', 'src/format.zig'))
         for only in (None, 'compiler-receipts'):
             receipts = steps(changed, only=only)[0]['compiler-receipts']
-            self.assertEqual(receipts.argv[6], str(t.ROOT / 'zig-out/bin/kova'))
-            self.assertEqual(receipts.argv[10:], ['--fit-memory'])
+            self.assertEqual(receipts.argv[3], str(t.ROOT / 'zig-out/bin/kova'))
+            self.assertEqual(receipts.argv[7:], ['--queue', '--fit-memory'])
             self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '1')
         planned, notes = steps(Diff(('compiler/src/checker/expr.kova',)), only='compiler-receipts')
         self.assertEqual(set(planned), {'release-build', 'compiler-build', 'compiler-receipts'})
-        self.assertEqual(planned['compiler-receipts'].argv[10:], ['--fit-memory'])
+        self.assertEqual(planned['compiler-receipts'].argv[7:], ['--queue', '--fit-memory'])
         self.assertEqual(notes, [])
         named, _ = steps(Diff(()), only='compiler-receipts', receipt_drivers=('body_slice', 'c_checking'))
         self.assertEqual(set(named), set(planned))

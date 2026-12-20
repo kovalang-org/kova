@@ -54,6 +54,7 @@ receipt argv into `compiler/tests/<driver>/receipt.toml` and drop the other thre
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import glob
+import json
 import os
 from pathlib import Path
 import re
@@ -82,12 +83,12 @@ def memory_jobs(meminfo=Path('/proc/meminfo')):
     return max(1, min(JOBS, int(match[1]) // (4 * 512 * 1024))) if match else JOBS
 
 
-def run(argv, label, *, stack=None, env=None):
+def run(argv, label, *, stack=None, env=None, data=None):
     def small_stack():
         resource.setrlimit(resource.RLIMIT_STACK, (stack, resource.getrlimit(resource.RLIMIT_STACK)[1]))
 
     result = subprocess.run([str(a) for a in argv], capture_output=True, preexec_fn=small_stack if stack else None,
-                            env=env)
+                            env=env, input=data)
     if result.returncode:
         raise Failure(f'{label}: exit {result.returncode}\n' + (result.stdout + result.stderr).decode(errors='replace'))
     return result.stdout.decode(errors='replace')
@@ -152,6 +153,7 @@ def main():
     parser.add_argument('--builder', type=Path, help='build drivers with this compiler instead of KOVA')
     parser.add_argument('--completed', type=Path, help='write one name per successful driver execution')
     parser.add_argument('--driver', action='append', help='select this receipt driver (repeatable)')
+    parser.add_argument('--queue', action='store_true', help='queue each active worker for a shared candidate slot')
     parser.add_argument('--fit-memory', action='store_true', help='reduce concurrency when memory is scarce')
     parser.add_argument('--build-only', action='store_true', help='build drivers without recording or comparing fixtures')
     args = parser.parse_args()
@@ -174,21 +176,26 @@ def main():
             continue
         drivers.append(driver)
 
-    def generate(driver):
-        if 'generate' in driver.spec:
-            run([driver.fill(a) for a in driver.spec['generate']], f'{driver.name} inputs')
+    queue = [ROOT / 'tools/heavy.sh', 'candidate', '--'] if args.queue else []
 
     builder_env = cread.tool_env(os.environ)
 
     def build(driver):
-        # The driver executable is only run, never compared: its link may use the tool linker.
-        # Recordings and receipts keep the caller's environment.
-        run([args.builder or kova, 'build', f'--out-dir={args.out / driver.name}', driver.names['dir']], f'building {driver.name}',
-            env=builder_env)
+        # Each build releases its own slot, even if other drivers are still running.
+        run([*queue, args.builder or kova, 'build', f'--out-dir={args.out / driver.name}', driver.names['dir']],
+            f'building {driver.name}', env=builder_env)
 
-    def record(key, into):
-        source, flags = key
-        run([sys.executable, '-B', SEAM_FIXTURES, *flags, kova, source, into], f'recording {source} {" ".join(flags)}')
+    def short_commands(commands):
+        # Hundreds of tiny recordings: queue once per busy worker, not once per
+        # fixture. The serial comparisons also share one slot, not the whole pool.
+        if queue and commands:
+            return run([*queue, sys.executable, '-B', __file__, '--worker'], 'receipt worker',
+                       data=json.dumps(commands, default=str).encode())
+        return run_commands(commands)
+
+    def submit(commands):
+        width = min(jobs, len(commands)) if queue else len(commands)
+        return [pool.submit(short_commands, commands[i::width]) for i in range(width)]
 
     jobs = memory_jobs() if args.fit_memory else JOBS
     if args.build_only:
@@ -199,7 +206,9 @@ def main():
         if not args.build_only:
             recorded = scratch / 'recorded'
             recorded.mkdir(parents=True)
-            for future in [pool.submit(generate, d) for d in drivers]:
+            inputs = [([d.fill(a) for a in d.spec['generate']], f'{d.name} inputs', None)
+                      for d in drivers if 'generate' in d.spec]
+            for future in submit(inputs):
                 future.result()
             # Each distinct program and flags once, linked into the fixtures of every driver that declares it.
             for driver in drivers:
@@ -208,23 +217,29 @@ def main():
                     key = (source.resolve(), flags)
                     shared.setdefault(key, recorded / str(len(shared)))
                     (driver.names['fixtures'] / name).symlink_to(shared[key])
-        for future in [pool.submit(build, d) for d in drivers] + [pool.submit(record, *r) for r in shared.items()]:
+        recordings = [([sys.executable, '-B', SEAM_FIXTURES, *flags, kova, source, into],
+                       f'recording {source} {" ".join(flags)}', None) for (source, flags), into in shared.items()]
+        for future in [pool.submit(build, d) for d in drivers] + submit(recordings):
             future.result()
 
     if args.build_only:
         return
-    completed = []
-    for driver in drivers:
-        stack = driver.spec.get('stack_kib')
-        print(run([args.out / driver.name / driver.name, *driver.argv()], f'{driver.name} receipt',
-                  stack=stack and stack * 1024), end='')
-        completed.append(driver.name)
+    comparisons = [([args.out / d.name / d.name, *d.argv()], f'{d.name} receipt', d.spec.get('stack_kib'))
+                   for d in drivers]
+    print(short_commands(comparisons), end='')
     if args.completed:
-        args.completed.write_text(''.join(f'{name}\n' for name in completed))
+        args.completed.write_text(''.join(f'{d.name}\n' for d in drivers))
+
+
+def run_commands(commands):
+    return ''.join(run(argv, label, stack=stack and stack * 1024) for argv, label, stack in commands)
 
 
 if __name__ == '__main__':
     try:
-        main()
+        if sys.argv[1:] == ['--worker']:
+            print(run_commands(json.load(sys.stdin)), end='')
+        else:
+            main()
     except Failure as failure:
         sys.exit(f'receipts: {failure}')

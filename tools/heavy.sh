@@ -12,9 +12,9 @@
 #   cases         whole-tree case sweeps (including dev check), case chunks, census and soundness
 #                 (3 FIFO tokens shared with the legacy corpus class; up to 3 case workers per token)
 #   build         optimised kova builds (2 FIFO tokens, separate from cases)
-#   candidate     development builds of the compiler and its drivers (5 FIFO tokens)
+#   candidate     development builds of the compiler and its drivers (5 tokens, FIFO by default)
+#                 KOVA_LANDING=1 gets priority; any earlier candidate yields at most once.
 #                 Budget for the linker too: a driver build alone can reach 1.8 GiB.
-#   receipts      reserve four candidate slots together for receipts.py's four workers
 #   test          Debug builds, unit tests and scoped runs (unlimited unless held by --hold-tests)
 #   measure       short benchmark timing on CPU 5 alongside cases/build/candidate (1 token, 10 min wall cap)
 #   measure-quiet exclusive timing session on CPU 5 (2 h wall cap after admission)
@@ -34,19 +34,15 @@
 set -eu
 
 usage() {
-    echo 'usage: heavy.sh {cases|build|candidate|receipts|test|measure} -- command [args...] | heavy.sh measure-quiet [--hold-tests] -- command [args...] | heavy.sh status' >&2
+    echo 'usage: heavy.sh {cases|build|candidate|test|measure} -- command [args...] | heavy.sh measure-quiet [--hold-tests] -- command [args...] | heavy.sh status' >&2
     exit 2
 }
 
 class=${1-}
-slots=1
-receipt_slots=4
 case $class in
     cases|corpus) class=cases; limit=3 ;;
     build) limit=2 ;;
-    candidate|receipts)
-        if [[ $class == receipts ]]; then slots=$receipt_slots; fi
-        class=candidate; limit=5 ;;
+    candidate) limit=5 ;;
     measure|measure-quiet) limit=1 ;;
     test|status) ;;
     *) usage ;;
@@ -103,7 +99,8 @@ drain_timeout() {
 # The next scan reaps any ticket whose flock is gone.
 queue() {
     local mine= warned= listing= file ticket kind pid state last held blocked yielded
-    local uptime deadline remaining
+    local uptime deadline remaining priority=0 barrier marker
+    if [[ $class == candidate && ${KOVA_LANDING-} == 1 ]]; then priority=1; fi
     local LC_ALL=C ticket_kind=$class
     local -a overtake
     # Old waiters recognize only the on-disk name "measure" as a barrier.
@@ -128,7 +125,7 @@ queue() {
         else
             flock 9
         fi
-        last=0 held=0 blocked=0 yielded=0 overtake=()
+        last=0 held=0 blocked=0 yielded=0 barrier=0 overtake=()
         if [[ $class == measure && -n $mine && -s $dir/$mine.$ticket_kind.$$.waiting ]]; then
             yielded=1
         fi
@@ -150,9 +147,27 @@ queue() {
                 listing+="$state $kind pid=$pid"$'\n'
             elif [[ $state == holding && $kind == "$class" ]]; then
                 if [[ $kind == candidate && -s $file ]]; then
-                    held=$((held + receipt_slots))
+                    held=$((held + 4))
                 else
                     held=$((held + 1))
+                fi
+            elif [[ $class == candidate && $kind == candidate ]]; then
+                # Only unmarked waiters can yield. A priority waiter, a waiter
+                # already passed once, or an old pool reservation ends the run.
+                # Older callers rename waiting tickets unchanged and count any nonempty
+                # candidate holder as four slots. Keep marks outside their numeric glob.
+                marker=$dir/mark-${file##*/}
+                if [[ -z $mine || $ticket < $mine ]]; then
+                    if (( priority )) && [[ ! -s $file && ! -e $marker ]]; then
+                        overtake+=("$marker")
+                    else
+                        blocked=1
+                    fi
+                elif (( !barrier )) && [[ -s $file || -e $marker ]]; then
+                    # From our own ticket onward, yield only to the first
+                    # marked waiter, and never across a quiet request.
+                    barrier=1
+                    if [[ $ticket != "$mine" && -e $marker && $(<"$marker") == priority ]]; then blocked=1; fi
                 fi
             elif [[ $state == waiting && $class == measure-quiet && $kind == measure ]]; then
                 # A quiet admission can overtake an older shared waiter only once.
@@ -164,18 +179,23 @@ queue() {
                     fi
                 fi
             elif [[ $kind == "$class" || $kind == measure-quiet || $class == measure-quiet ]]; then
+                if [[ $kind == measure-quiet ]]; then barrier=1; fi
                 if [[ $state == holding || -z $mine || $ticket < $mine ||
                       ( $class == measure && $kind == measure-quiet && $yielded == 0 ) ]]; then
                     blocked=1
                 fi
             fi
         done
+        # Older callers can admit or reap a marked waiter without removing its mark.
+        for marker in "$dir"/mark-*.candidate.*.waiting; do
+            [[ -e $dir/${marker##*/mark-} ]] || rm -- "$marker"
+        done
         if [[ $class == status ]]; then
             exec 9>&-
             printf '%s' "$listing"
             exit 0
         fi
-        if (( held + slots > limit )); then blocked=1; fi
+        if (( held >= limit )); then blocked=1; fi
         if (( hold_tests && !blocked )); then
             read -r uptime _ </proc/uptime
             (( ${uptime%.*} < deadline )) || drain_timeout
@@ -187,12 +207,10 @@ queue() {
             printf -v mine '%016d' "$((10#$last + 1))"
             exec 8>"$dir/$mine.$ticket_kind.$$.waiting"
             flock 8
-            # One FIFO position and one lifetime for the pool. Keep the candidate
-            # ticket name so older checkouts still see the holder and waiter.
-            if (( slots > 1 )); then echo receipts >&8; fi
+            if (( priority && blocked )); then echo priority >"$dir/mark-$mine.$ticket_kind.$$.waiting"; fi
         fi
         if (( !blocked )); then
-            # Record the yield on each ticket inode before admission, under the mutex.
+            # Record each yield before admission, under the mutex.
             # If this process dies here, favour the waiting shared work.
             for file in "${overtake[@]}"; do
                 printf 'yielded\n' >"$file"
