@@ -790,6 +790,83 @@ def apply_receipts(kova, work, env):
             assert data == b'receipt unported: zig:checker/declarations.zig:checkBody\n'
 
 
+def body_cache_probes(kova, work, env):
+    work.mkdir()
+    source = work / 'probe.kova'
+    # A restored local can name an array type still unread in the installed prefix.
+    program = b'''fn main() {
+    var xs: [2]u32 = [1, 2]
+    xs[1] = 5
+    xs[0] += xs[1]
+    if xs[0] != 6 {
+        panic("bad sum")
+    }
+}
+'''
+    options = dict(env, KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_CACHE_STATS='1')
+    options.pop('KOVA_INTERNAL_CHECKED_BODIES', None)
+
+    def invoke(command, mode, state):
+        source.write_bytes(program)
+        settings = dict(options, XDG_CACHE_HOME=str(work / f'{command}-{mode}'))
+        dump = work / f'{command}-{state}.tsv'
+        if mode == 'on':
+            settings['KOVA_INTERNAL_CHECKED_BODIES'] = str(dump)
+        args = [kova, command]
+        if command == 'build':
+            args.append('--out-dir=out')
+        result = subprocess.run([*args, source.name], cwd=work, env=settings, capture_output=True, timeout=30)
+        hits = int(state == 'warm')
+        stats = f'check summaries: probes 1 skipped {hits} verified 0 written {1 - hits}\n'
+        if command == 'build':
+            stats += f'native fragments: probes 1 early {hits} verified 0 written {1 - hits}\n'
+        assert result.returncode == 0 and result.stderr == stats.encode(), result
+        assert dump.exists() == (mode == 'on'), dump
+        product = None
+        if command == 'build':
+            product = (work / 'out/probe').read_bytes()
+            shutil.rmtree(work / 'out')
+        return result.stdout, result.stderr, source.read_bytes(), product
+
+    key = 'lane 0 root:probe.kova[0,125) function ordinary'
+    for command in ('build', 'check'):
+        for state in ('cold', 'warm'):
+            plain = invoke(command, 'off', state)
+            observed = invoke(command, 'on', state)
+            assert plain == observed, (command, state)
+            receipt = (work / f'{command}-{state}.tsv').read_bytes()
+            if command == 'check' and state == 'warm':
+                # A diagnostic hit has no tree or resolution digest. Don't invent a walk.
+                assert receipt == b'receipt unported: zig:checker/check_cache.zig:Cache.lookup\n'
+                continue
+            lanes, bodies, events, cache = read_all(receipt)
+            assert [describe(k) for k in bodies] == [key], bodies
+            row, = bodies.values()
+            expected = [['-', 'world', 'store']]
+            if state == 'cold':
+                expected += [[key, 'lookup', 'miss'], [key, 'contain:check', 'inside']]
+                if command == 'build':
+                    assert row[0] == 'specialized' and '-' not in row, row
+                    cold = row[1:]
+                    digest = events[0, 1][-1]
+                    snapshot = lanes[0][5]
+                else:
+                    # Check omits sealed facts and their occurrences, not the tree or edits.
+                    assert row[0] == 'checked' and row[1] != '-', row
+                    assert row[2:] == [cold[1], '-', cold[3], '-', cold[5]], row
+                visits = [[key, 'types_published', 'published', '-'], [key, 'resolve', 'walked', digest]]
+                if command == 'build':
+                    visits.append([key, 'publish', 'published', '-'])
+            else:
+                expected.append([key, 'lookup', 'hit'])
+                assert row == ['replayed', *cold], row
+                visits = [[key, 'resolve', 'cached', digest], [key, 'replay', 'reconstructed', '-']]
+            assert lanes[0][5] == snapshot, lanes
+            assert list(lanes) == [0] and lanes[0][-8:] == ['1', '1', '0', '0', '0', '0', str(len(visits)), '0'], lanes
+            assert list(events.values()) == visits, events
+            assert list(cache.values()) == expected, cache
+
+
 def checked_bodies(kova, work, env):
     source = work / 'receipt.kova'
     source.write_text('''fn answer() u32 {
@@ -1110,6 +1187,7 @@ def main(kova, work, llvm_oracle, recorder):
     c_summary_history(kova, work / 'c-summary', env)
     candidate_receipts(kova, work / 'precheck', env)
     apply_receipts(kova, work, env)
+    body_cache_probes(kova, work / 'body-cache-probes', env)
     for check, directory in recordings:
         check(recorder, directory, env)
     print(f'{roles} passed', flush=True)

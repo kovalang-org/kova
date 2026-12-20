@@ -462,6 +462,9 @@ fn (l: ReceiptLane).write(rows: mut String, i: usize, mode: String, retry: bool)
     for seq, event in l.events {
         rows->append("event\t${i}\t${seq}\t${event}\n")
     }
+    if l.cache_events.len() != 0 {
+        rows->append("world\t${i}\tstore\n")
+    }
     for seq, event in l.cache_events {
         rows->append("cache\t${i}\t${seq}\t${event}\n")
     }
@@ -477,6 +480,7 @@ fn (l: mut ReceiptLane)->record_tree(
     file: String,
     typed: []checker::TypedEntry,
     fast: bool,
+    replayed: bool,
 ) {
     let hash: String = l.edit_digest(edits, warnings, file, typed)
     // The errors pass either has no Typed or shares the first pass's
@@ -487,17 +491,23 @@ fn (l: mut ReceiptLane)->record_tree(
     } else {
         retry = null
     }
+    let status: String
+    if replayed {
+        status = "replayed"
+    } else {
+        status = "checked"
+        l->observe(key, "types_published", "published", null)
+    }
     l.rows->put(
         key.clone(),
         ReceiptRow{
-            status: "checked",
+            status: own status,
             data: data.fields.clone(),
             edits: own hash,
             emitted: own emitted,
             retry_edits: own retry,
         },
     )
-    l->observe(key, "types_published", "published", null)
 }
 
 pub struct CheckedDump implements checker::MarkVisitor {
@@ -608,13 +618,10 @@ pub fn (d: mut CheckedDump)->declarations(
     diags: []diag::Diagnostic,
     io: std::Io,
 ) ?String {
-    if d.world != null {
-        // A diagnostic check cannot use summaries after declaration errors.
-        // Don't ask the optional key builder to walk a recovery table.
-        let optional: bool = d.audit.summaries && !d.audit.explicit
-        if optional && diags.len() != 0 {
-            return null
-        }
+    // Declaration errors disallow summaries, not receipt inventory. Skip
+    // the optional key builder but still seed the lane for recovery.
+    let optional: bool = d.audit.summaries && !d.audit.explicit
+    if d.world != null && (!optional || diags.len() == 0) {
         let reason: ?String = d.audit.begin(
             d.world,
             request,
@@ -700,7 +707,8 @@ pub fn (d: mut CheckedDump)->publish_body(
     input: mut checker::BodyInput,
     templates: mut checker::StdTemplates,
     b: checked::Bodies,
-    outcome: checker::BodyOutcome,
+    outcome: ?checker::BodyOutcome,
+    route: checker::SummaryRoute,
     edits: []diag::Diagnostic,
     warnings: []diag::Diagnostic,
     calls: []u32,
@@ -710,6 +718,12 @@ pub fn (d: mut CheckedDump)->publish_body(
     exported: bool,
     io: std::Io,
 ) {
+    if outcome == null {
+        if d.dest != null && d.gap == null {
+            d->unported("zig:checker/check_cache.zig:Cache.lookup")
+        }
+        return
+    }
     if d.census != null {
         match outcome {
             checker::BodyOutcome.Published => {
@@ -766,11 +780,18 @@ pub fn (d: mut CheckedDump)->publish_body(
             }
         }
     }
+    let key: String = d.lane.keys[i].clone()
+    match route {
+        checker::SummaryRoute.None => {}
+        checker::SummaryRoute.Miss => d.lane.cache_events->push("${key}\tlookup\tmiss")
+        checker::SummaryRoute.Verify => d.lane.cache_events->push("${key}\tlookup\tverify")
+        checker::SummaryRoute.Hit => d.lane.cache_events->push("${key}\tlookup\thit")
+    }
     if reads != null {
         for decision in reads.decisions {
             d->note_containment(i, decision)
         }
-    } else if d.observed.contain {
+    } else if d.observed.contain && route != checker::SummaryRoute.Hit {
         d->note_containment(i, "not-sampled")
     }
     let startup: ?checked::Type = input.startup_format()
@@ -778,10 +799,16 @@ pub fn (d: mut CheckedDump)->publish_body(
         d.held_instances->add(i)
     }
     var edges = List<u32>.from(calls)
-    let key: String = d.lane.keys[i].clone()
     match outcome {
         checker::BodyOutcome.Published => {
             let body: checked::Body = b.body(outcome.body)
+            if route == checker::SummaryRoute.Hit {
+                // As for installed bodies, local types can name lazy prefix
+                // rows that no source expression demanded in this invocation.
+                for v in b.local_run(body.locals) {
+                    input.types->demand_type(v.type)
+                }
+            }
             let data: ?BodyPayload = d.lane.payload(
                 mut input.types,
                 b,
@@ -852,6 +879,7 @@ pub fn (d: mut CheckedDump)->publish_body(
                 unit.src.name,
                 typed,
                 d.rows == "",
+                route == checker::SummaryRoute.Hit,
             )
             // zig: checker/generics.zig:Mono.visitDeclared
             // A template is checked, but only its concrete instances are visited.
@@ -932,7 +960,14 @@ fn (d: mut CheckedDump)->finish(i: usize, specialized: bool, reached: bool) {
         }
         d.lane->enqueue(d.instances, calls, mut pending)
     }
-    d.lane->observe(key, "resolve", "walked", hash)
+    let recorded: ?ReceiptRow = d.lane.rows.get(key)
+    let replayed: bool = recorded != null && recorded.status == "replayed"
+    if replayed {
+        d.lane->observe(key, "resolve", "cached", hash)
+        d.lane->observe(key, "replay", "reconstructed", null)
+    } else {
+        d.lane->observe(key, "resolve", "walked", hash)
+    }
     if specialized {
         var row: ?ReceiptRow = d.lane.rows->remove(key)
         if row != null {
@@ -946,11 +981,15 @@ fn (d: mut CheckedDump)->finish(i: usize, specialized: bool, reached: bool) {
                     }
                     row.emitted = own projection.fields
                 }
-                row.status = "specialized"
+                if !replayed {
+                    row.status = "specialized"
+                }
             }
             d.lane.rows->put(key.clone(), own row)
         }
-        d.lane->observe(key, "publish", "published", null)
+        if !replayed {
+            d.lane->observe(key, "publish", "published", null)
+        }
     }
     d.lane->drain(d.instances, mut pending)
 }
@@ -1145,8 +1184,15 @@ pub fn (d: mut CheckedDump)->write_checked_bodies(
     if d.gap == null {
         d.gap = recovery_gap(diags)
     }
-    // Development checks may replay summaries instead of walking the bodies.
-    if d.gap == null && summaries && !errors && d.lane.keys.len() != 0 && cache_enabled(io) {
+    // Only the body store reports lookup routes through publish_body.
+    if (
+        d.gap == null
+        && summaries
+        && !d.audit.summaries
+        && !errors
+        && d.lane.keys.len() != 0
+        && cache_enabled(io)
+    ) {
         d->unported("zig:checker/check_cache.zig:Cache.lookup")
     }
     let specialized: bool = d.emit && !errors
