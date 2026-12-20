@@ -64,6 +64,59 @@ test "not selected" {}
     return tested
 
 
+def first_written_type(kova, work, env):
+    # Removing the first spelling of C gives the unchanged later body a new
+    # type-table write. Only main may still replay after the equal-width edit.
+    original = '''struct C {
+    value: u64,
+}
+
+struct D {
+    value: u64,
+}
+
+fn first() u64 {
+    let side: C = C{ value: 1 }
+    return side.value
+}
+
+fn later() u64 {
+    let side: C = C{ value: 3 }
+    return side.value
+}
+
+pub fn main() {
+    if first() + later() != 4 {
+        panic("wrong sum")
+    }
+}
+'''
+    edited = original.replace('side: C = C', 'side: D = D', 1)
+    for action in ('check', 'build'):
+        root = work / f'first-written-{action}'
+        command = [kova, action, '.']
+        if action == 'build':
+            command.append('--out-dir=out')
+
+        def run(text, skipped=0, verified=0, cache='1'):
+            (root / 'src').mkdir(parents=True)
+            (root / 'kova.toml').write_text('name = "tiny"\nversion = "0.1.0"\n')
+            source = root / 'src/main.kova'
+            source.write_text(text)
+            settings = dict(env, KOVA_CACHE=cache, KOVA_CACHE_VERIFY=str(int(verified > 0)),
+                            XDG_CACHE_HOME=str(work / f'marks-{action}'), KOVA_INTERNAL_CACHE_STATS='1')
+            result = subprocess.run(command, cwd=root, env=settings, capture_output=True, timeout=30)
+            assert result.returncode == 0 and source.read_text() == text, result
+            assert f' skipped {skipped} verified {verified} '.encode() in result.stderr, result
+            errors = re.sub(rb'^(?:check summaries|native fragments): .*\n', b'', result.stderr, flags=re.M)
+            product = (root / 'out/tiny').read_bytes() if action == 'build' else None
+            shutil.rmtree(root)
+            return result.stdout, errors, product
+
+        assert run(original) == run(original, skipped=2)
+        assert run(edited, cache='0') == run(edited, verified=1) == run(edited, skipped=1)
+
+
 def test_selection(kova, work, env):
     source = package(work / 'selection', 'test "first" {\n    panic("outside selection")\n}\n')
     for name, contents in {
@@ -587,6 +640,7 @@ def main(kova, work, llvm_oracle, recorder):
                     '--seeds=0..0', '--output', work / 'difftest'], check=True, env=env, timeout=60)
     tested = core(core_check.Compilers(kova, llvm_oracle), work)
     test_selection(kova, work, env)
+    first_written_type(kova, work, env)
     assert build_output_flags(kova) == ('--out-dir=.',), 'build output flag missing from CLI help'
     benchmark('lox', kova, work / 'bench')
     subprocess.run(['bash', ROOT / 'tests/probes/checked-heap/probe.sh', kova, '', '', '--smoke'],

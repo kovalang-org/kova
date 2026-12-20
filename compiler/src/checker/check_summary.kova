@@ -32,6 +32,55 @@ fn (types: TypeStore).unchanged_job() bool {
     )
 }
 
+// A clean journal can mean an earlier body already did the work. Record
+// just the marks tested, not unrelated marks on the same row or the body
+// that set them. Even a speculative test must find the mark already set:
+// otherwise the next check could take a different path through that test.
+struct SummaryMark implements std::Equality, std::Hash {
+    index: u32,
+    kind: FirstUse,
+}
+
+enum FirstUse implements std::Equality, std::Hash {
+    Written,
+    Held,
+    Thread,
+}
+
+fn (input: mut BodyInput)->require_mark(i: u32, kind: FirstUse) {
+    if input.summary_marks != null && i >= input.types.frozen_len() {
+        input.summary_marks->add(SummaryMark{ index: i, kind: kind })
+    }
+}
+
+fn marks_present(marks: Set<SummaryMark>, types: TypeStore) bool {
+    for m in marks.items() {
+        if m.index < types.frozen_len() || m.index >= types.len() {
+            return false
+        }
+        let row: TypeRow = types.row(m.index)
+        match m.kind {
+            FirstUse.Written => {
+                if row.seen == null || !row.seen.written {
+                    return false
+                }
+            }
+            FirstUse.Held => {
+                match row.held {
+                    HeldState.Known => {}
+                    _ => return false
+                }
+            }
+            FirstUse.Thread => {
+                if row.thread == ThreadState.Unknown {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
 struct PendingSummary {
     test_: bool,
     slot: u32,
@@ -107,14 +156,18 @@ struct SummaryLookup {
     image: String = "",
 }
 
-fn (s: mut CheckSummaries)->lookup(job: PackageJob, probe: store::Key) SummaryLookup {
+fn (s: mut CheckSummaries)->lookup(
+    job: PackageJob,
+    probe: store::Key,
+    input: BodyInput,
+) SummaryLookup {
     let domain: String
     if s.image {
         domain = "checked body"
     } else {
         domain = "diagnostic body"
     }
-    var key = store::BodyKeyBuilder.new(s.root, domain, "1")
+    var key = store::BodyKeyBuilder.new(s.root, domain, "2")
     key->add(probe)
     key->add(u64.to_little_endian(job.read_subject()))
     key->add(u32.to_little_endian(job.span.start))
@@ -140,7 +193,7 @@ fn (s: mut CheckSummaries)->lookup(job: PackageJob, probe: store::Key) SummaryLo
         }
     }
     let body: CleanBody!RowError = decode_summary(bytes[reader.at..], job, s.types, s.slots)
-    if body.error == null {
+    if body.error == null && marks_present(body.marks, input.types) {
         if s.verify {
             result.expected = List<u8>.from(bytes)
         } else {
@@ -210,6 +263,7 @@ fn (s: mut CheckSummaries)->publish(
 }
 
 struct CleanBody {
+    marks: Set<SummaryMark>,
     lacks: u64,
     called: List<u32>,
     reach: List<u32>,
@@ -273,8 +327,18 @@ fn (w: BodyWorkspace).encode_summary(
     foreign: ?ForeignReachBody,
     walk: WitnessReplay,
     first: usize,
+    marks: Set<SummaryMark>,
 ) ?List<u8> {
     var out = Out{ .. }
+    out->word(u32(marks.len()))
+    for m in marks.items() {
+        out->word(m.index)
+        match m.kind {
+            FirstUse.Written => out.bytes->push(0)
+            FirstUse.Held => out.bytes->push(1)
+            FirstUse.Thread => out.bytes->push(2)
+        }
+    }
     out->wide(w.lacks)
     out->words(w.called)
     out->words(reach)
@@ -386,7 +450,23 @@ pub fn summary_type_allowed(t: checked::Type, types: u32) bool {
 // the package. In particular, no body-local type may escape by position.
 fn decode_summary(row: []u8, job: PackageJob, types: u32, slots: u32) CleanBody!RowError {
     var r = In{ .. }
+    var marks = Set<SummaryMark>.new()
+    for _ in 0..<try r->count(row) {
+        let i: u32 = try r->word(row)
+        if i >= types {
+            return RowError.Malformed
+        }
+        let kind: FirstUse
+        match try r->byte(row) {
+            0 => kind = FirstUse.Written
+            1 => kind = FirstUse.Held
+            2 => kind = FirstUse.Thread
+            _ => return RowError.Malformed
+        }
+        marks->add(SummaryMark{ index: i, kind: kind })
+    }
     var body = CleanBody{
+        marks: own marks,
         lacks: try r->wide(row),
         called: try r->summary_slots(row, slots),
         reach: try r->summary_slots(row, slots),
