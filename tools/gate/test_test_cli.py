@@ -261,6 +261,7 @@ class Fast(unittest.TestCase):
         unrelated, _ = steps(Diff(('design/memory.md',)))
         self.assertTrue({'release-build', 'compiler-build', 'selfhost-units', 'selfhost'}.isdisjoint(unrelated))
 
+    @patch.dict(os.environ, KOVA_TOOL_LINKER_DIR='')
     def test_focused_builds_ignore_unselected_cli_and_case_routes(self):
         diff = Diff(('compiler/src/seam/body_receipt.kova', 'compiler/src/seam/body_receipt.test.kova',
                      'tools/cli_smoke.py'))
@@ -270,9 +271,11 @@ class Fast(unittest.TestCase):
         self.assertEqual(planned['compiler-tests'].argv[-2:], ['test', str(t.COMPILER_SCRATCH / 'compiler')])
         self.assertIn(str(t.COMPILER_SCRATCH / 'compiler-out/kova_format'), planned['selfhost'].argv)
         self.assertEqual(steps(diff, only='core', development=True)[0], {})
-        with patch.object(t.shutil, 'which', side_effect=AssertionError('unexpected tool lookup')):
+        with (patch.object(sys, 'platform', 'linux'),
+              patch.object(shutil, 'which', return_value='/bin/ld.lld') as which):
             probes = Diff((*diff.paths, 'tests/probes/static-io/probe.sh'))
             self.assertNotIn('build', steps(probes, only='selfhost', development=True)[0])
+            which.assert_called_once_with('ld.lld', path=os.environ.get('PATH'))
         cli, _ = steps(diff, only='cli-smoke', development=True)
         self.assertIn('install', cli['build'].argv)
         self.assertIn('--recorder', cli['cli-smoke'].argv)
