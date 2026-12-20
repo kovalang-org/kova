@@ -57,6 +57,25 @@ class Candidate(unittest.TestCase):
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             self.assertEqual(g.compilers['release-build'], [f'compiler: zig-release kova sha256={digest} version=kova release'])
 
+    def test_native_probes_identify_only_the_measured_zig_compiler(self):
+        with (TemporaryDirectory() as tmp, patch.object(batch.target_cases(), 'DELEGATED', []),
+              patch.dict(os.environ, KOVA_PROBE_ZIG_SHA256='ambient')):
+            g = batch.Gate(Path(tmp), {}, 'commit')
+            reference = g.prefix / 'bin/kova'
+            executable(reference, 'release', 0)
+            executable(reference.with_name('kova-threads'), 'threads', 0)
+            executable(g.candidate, 'candidate', 0)
+            digest = hashlib.sha256(reference.read_bytes()).hexdigest()
+            check = 'import os, sys; assert os.environ.get("KOVA_PROBE_ZIG_SHA256", "") == sys.argv[2]'
+            for lane, label, compiler, expected in (
+                    ('native-probes', 'run', reference, digest),
+                    ('facts-probes', 'native', reference, digest),
+                    ('facts-probes', 'probes', reference, ''),
+                    ('native-probes', 'run', g.candidate, '')):
+                with self.subTest(lane=lane, label=label, compiler=compiler):
+                    step = g.run(lane, label, [sys.executable, '-c', check, compiler, expected])
+                    self.assertEqual(step.rc, 0)
+
     def test_missing_or_changed_candidate_cannot_pass(self):
         with TemporaryDirectory() as tmp:
             g = batch.Gate(Path(tmp), {'compiler': 'external'}, 'commit')

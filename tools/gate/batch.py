@@ -262,7 +262,8 @@ class Gate:
         self.rank = lane_rank(config)
         self.sha = sha
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in {'CC', 'KOVA_HEAVY_DIR', 'KOVA_PROBE_RELEASE'} and not k.startswith('KOVA_INTERNAL_')}
+                    if k not in {'CC', 'KOVA_HEAVY_DIR', 'KOVA_PROBE_RELEASE', 'KOVA_PROBE_ZIG_SHA256'}
+                    and not k.startswith('KOVA_INTERNAL_')}
         self.env.update(TMPDIR=str(self.tmp), PYTHONDONTWRITEBYTECODE='1', LC_ALL='C',
                         NO_COLOR='1', GOMAXPROCS='2', GOFLAGS='-p=2')
         self.verdicts = {}
@@ -446,6 +447,10 @@ class Gate:
                     self.record_compiler(lane, arg)
                     if lane in THREADED and (lane != 'facts-probes' or label == 'native'):
                         self.record_compiler(lane, self.prefix / 'bin/kova-threads')
+                        # Only the frozen reference lacks Kova's linked compiler ID.
+                        # Match its measured bytes even when facts_check copies it.
+                        if self.compiler_roles[arg].startswith('zig-'):
+                            env = dict(env or {}, KOVA_PROBE_ZIG_SHA256=self.identities[arg][0])
             for runner in (self.prefix / 'bin/cases', PYTHON_RUNNER):
                 if runner in argv:
                     self.record_compiler(lane, runner)
