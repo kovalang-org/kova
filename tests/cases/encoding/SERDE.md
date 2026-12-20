@@ -4,10 +4,10 @@ Keep these packages separate so native test entries and program runs do not shar
 
 | Case | Coverage |
 | --- | --- |
-| `serde_json` | Exact wire text and typed JSON round trips |
+| `serde_json` | Exact wire text, typed JSON round trips, and JSON writer counts |
 | `serde_json_refusals` | Faults, paths, and JSON depth |
 | `serde_json_value` | JSON values, ownership, and value round trips |
-| `serde_json_formats` | Written witnesses, write faults and depth, and writer count programs |
+| `serde_json_formats` | Written witnesses, write faults and depth, and MessagePack writer counts |
 | `serde_json_formats_embedded` | Embedded reads, errors, and reader depth |
 | `serde_json_formats_values` | Optional and built-in fields across formats |
 | `serde_json_msgpack` | MessagePack forms, numbers, and round trips |
