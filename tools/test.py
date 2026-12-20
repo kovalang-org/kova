@@ -923,8 +923,9 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         modules = test_modules(changed.paths) if only is None else None
         if package_tests and modules != []:
             flags = ['--no-cache'] if cold else []
-            argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), dev or binary, str(package),
-                     *modules, *flags] if modules else [dev or binary, 'test', *flags, str(package)])
+            # The reference compiler on other hosts only accepts one path.
+            argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), dev, str(package),
+                     *modules, *flags] if dev and modules else [dev or binary, 'test', *flags, str(package)])
             add('compiler-tests', extra.get('compiler-tests', '--only=compiler-tests'), [*candidate, *argv],
                 after=('compiler-build',), env=tool_env, validate=lambda _: rewritten(ROOT / 'compiler', package))
         if compare:

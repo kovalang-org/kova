@@ -61,18 +61,19 @@ class Selection(unittest.TestCase):
             listing.return_value.returncode = 0
             listing.return_value.stdout = ''.join(root) + leaves
             self.assertEqual(routing.run_tests('kova', package, ['src'], True), 1)
-            run.assert_called_once_with(['kova', 'test', '--no-cache', package])
+            run.assert_called_once_with(['kova', 'test', '--no-cache',
+                                         *(package / f'src/{name}.test.kova' for name in 'abcd')])
             run.reset_mock()
             run.return_value = 0
             listing.return_value.stdout = ''.join(root[:3]) + leaves
             modules = ['src', 'src/a']
             self.assertEqual(routing.run_tests('kova', package, modules, False), 0)
-            self.assertEqual([call.args[0][-1] for call in run.call_args_list],
-                             [package / path for path in ('src/a', 'src/a.test.kova', 'src/b.test.kova', 'src/c.test.kova')])
+            targets = ('src/a', 'src/a.test.kova', 'src/b.test.kova', 'src/c.test.kova')
+            run.assert_called_once_with(['kova', 'test', *(package / path for path in targets)])
             run.reset_mock()
             modules = [f'src/{name}' for name in 'abcd']
             self.assertEqual(routing.run_tests('kova', package, modules, False), 0)
-            self.assertEqual([call.args[0][-1] for call in run.call_args_list], [package / m for m in modules])
+            run.assert_called_once_with(['kova', 'test', *(package / m for m in modules)])
 
     def test_deletion_rename_mixed_or_unknown_inputs_widen_receipt_selection(self):
         for extra in ('compiler/src/old/name.kova', 'compiler/src/generated.inc', 'tools/helper.py'):

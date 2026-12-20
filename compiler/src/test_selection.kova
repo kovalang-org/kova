@@ -27,13 +27,31 @@ fn (s: TestScope).includes(file: String) bool {
     }
 }
 
-struct TestFilter {
+struct TestPath {
+    input: String,
     scope: TestScope,
-    name: ?String,
 }
 
-fn (f: TestFilter).names(name: String) bool {
-    return f.name == null || f.name == name
+struct TestFilter {
+    paths: List<TestPath>,
+    names: Set<String>,
+}
+
+fn (f: TestFilter).narrowed() bool {
+    return f.names.len() != 0 || f.paths.len() > 1 || !f.paths[0].scope.whole_package()
+}
+
+fn (f: TestFilter).includes(file: String) bool {
+    for path in f.paths {
+        if path.scope.includes(file) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (f: TestFilter).matches(name: String) bool {
+    return f.names.len() == 0 || f.names.contains(name)
 }
 
 struct TestDiscovery {
@@ -47,7 +65,6 @@ struct TestDiscovery {
 // zig: driver/test_selection.zig:discover
 fn (chosen: CommandTarget).discover_tests(
     filter: TestFilter,
-    input: String,
     list: bool,
     io: std::Io,
 ) TestDiscovery!std::IoError {
@@ -56,7 +73,7 @@ fn (chosen: CommandTarget).discover_tests(
     }
     var files = List<package::File>.new()
     for f in chosen.local.files {
-        if target::is_test(f.path) && filter.scope.includes(f.path) {
+        if target::is_test(f.path) && filter.includes(f.path) {
             files->push(f.clone())
         }
     }
@@ -64,14 +81,18 @@ fn (chosen: CommandTarget).discover_tests(
         return a.path < b.path
     })
     var found = TestDiscovery{ .. }
-    var near = checker::Nearest.of(filter.name.clone() ?? "")
+    var matched_paths = Set<String>.new()
+    var available = Set<String>.new()
     for f in files {
         let text: String = try package::read_file(package::join(chosen.dir, f.read), io)
+        let before: usize = found.selected
         for name in test_labels(text) {
             found.total += 1
-            if !filter.names(name) {
-                near->add(name, name)
-                continue
+            if filter.names.len() != 0 {
+                available->add(name.clone())
+                if !filter.matches(name) {
+                    continue
+                }
             }
             found.selected += 1
             if !list {
@@ -86,28 +107,38 @@ fn (chosen: CommandTarget).discover_tests(
                 )
             }
         }
-    }
-    match filter.scope {
-        TestScope.All => {
-            if filter.name == null {
-                return found
+        if found.selected != before {
+            for path in filter.paths {
+                if path.scope.includes(f.path) {
+                    matched_paths->add(path.input.clone())
+                }
             }
         }
-        _ => {}
+    }
+    if !filter.narrowed() {
+        return found
     }
     if chosen.catalog_error != null {
         found.error_text = chosen.catalog_error.clone()
         return found
     }
-    if found.selected == 0 {
-        var message = "error: no tests selected in `${input}`"
-        if filter.name != null {
-            message->append(" with name ${test_shell_word(filter.name, true)}")
+    for name in filter.names.items() {
+        if available.contains(name) {
+            continue
+        }
+        var message = "error: no tests selected in `${filter.paths[0].input}`"
+        if filter.paths.len() > 1 {
+            message = "error: no tests selected in the given paths"
+        }
+        message->append(" with name ${test_shell_word(name, true)}")
+        var near = checker::Nearest.of(name)
+        for label in available.items() {
+            near->add(label, label)
         }
         let fix: ?String = near.fix()
         if fix != null {
             message->append("; ${fix}\n")
-        } else if filter.name != null && found.total != 0 {
+        } else if found.total != 0 {
             message->append("; use `kova test --list` to see test names\n")
         } else {
             message->append(
@@ -115,6 +146,13 @@ fn (chosen: CommandTarget).discover_tests(
             )
         }
         found.error_text = own message
+        return found
+    }
+    for path in filter.paths {
+        if !matched_paths.contains(path.input) {
+            found.error_text = "error: no tests selected in `${path.input}`; select a path with tests or use `kova test --list` at the package root\n"
+            return found
+        }
     }
     return found
 }
@@ -197,13 +235,13 @@ fn project_tests(units: mut List<checker::Unit>, selection: CheckedTestSelection
             u.file.imports->clear()
             continue
         }
-        let in_scope: bool = filter.scope.includes(u.src.name)
+        let in_scope: bool = filter.includes(u.src.name)
         var i: usize = 0
         for i < u.file.decls.len() {
             let decl: ast::Decl = u.file.decls[i]
             match decl {
                 ast::Decl.Test => {
-                    if !in_scope || !filter.names(decl.value.name) {
+                    if !in_scope || !filter.matches(decl.value.name) {
                         u.file.decls->remove_at(i)
                         continue
                     }

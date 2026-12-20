@@ -131,15 +131,7 @@ def run_tests(kova, package, modules, cold):
     if not edited or edited - {file.parent for file in files}:
         return subprocess.call([*command, package])
     targets = test_targets(files, edited)
-    # `kova test` accepts one path. A module with unaffected descendants
-    # needs a build per test file; four root builds already cost more than
-    # the whole package. Don't count cheap, independent directory selectors.
-    if sum(target.suffix == '.kova' for target in targets) >= 4:
-        return subprocess.call([*command, package])
-    for target in targets:
-        if rc := subprocess.call([*command, package / target]):
-            return rc
-    return 0
+    return subprocess.call([*command, *(package / target for target in targets)])
 
 
 def receipt_paths(package):

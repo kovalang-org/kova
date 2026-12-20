@@ -33,7 +33,8 @@ struct TestOptions {
     fragments: bool,
     fresh: bool,
     list: bool = false,
-    name: ?String = null,
+    names: Set<String>,
+    paths: List<String>,
     internals: List<String> = List<String>.new(),
     sanitizer: core::Sanitizer = core::Sanitizer.None,
 }
@@ -59,6 +60,9 @@ fn test_command(
     }
     parsed.configure_audit(mut hashes, io)
     let run: TestRun = parsed.test_run
+    if parsed.test_paths.len() == 0 {
+        parsed.test_paths->push(".")
+    }
     let opts = TestOptions{
         here: parsed.here,
         fixes: parsed.fix_reports(),
@@ -74,11 +78,12 @@ fn test_command(
         || parsed.sanitizer != core::Sanitizer.None
         || parsed.internals.len() != 0,
         list: parsed.list_tests,
-        name: own parsed.test_name,
+        names: own parsed.test_names,
+        paths: own parsed.test_paths,
         internals: own parsed.internals,
         sanitizer: parsed.sanitizer,
     }
-    let input: String = own parsed.path ?? "."
+    let input: String = opts.paths[0]
     var pins = package::Pins.new()
     let result: u8!std::IoError = test_selected(
         exe,
@@ -101,6 +106,33 @@ fn admitted_test_import(name: String) bool {
     return name == "std::testing" || name.starts_with("std::testing::")
 }
 
+// Combining src/ with one program must not read unrelated programs in cmd/.
+fn test_programs(choices: []package::Programs) package::Programs {
+    var names = List<String>.new()
+    var only_programs = true
+    var group = false
+    for choice in choices {
+        only_programs = only_programs && choice.focused()
+        match choice {
+            package::Programs.One => {
+                if !names.contains(choice.name) {
+                    names->push(choice.name.clone())
+                }
+            }
+            package::Programs.All, package::Programs.Group => group = true
+            _ => {}
+        }
+    }
+    if group {
+        if only_programs {
+            return package::Programs.Group
+        }
+        return package::Programs.All
+    }
+    names->sort()
+    return package::Programs.Selected{ names: own names, only_programs: only_programs }
+}
+
 fn test_selected(
     exe: String,
     input: String,
@@ -117,10 +149,48 @@ fn test_selected(
     } else {
         stdlib = null
     }
-    let resolved: ?ResolvedTarget = try resolve_target(input, "test", io)
-    if resolved == null {
+    let first: ?ResolvedTarget = try resolve_target(input, "test", io)
+    if first == null {
         seam::empty_checked_bodies(io)
         return 1
+    }
+    var resolved: ResolvedTarget = own first
+    var choices = List<package::Programs>.from([resolved.programs.clone()])
+    var filter = TestFilter{ paths: List<TestPath>.new(), names: opts.names.clone() }
+    filter.paths->push(TestPath{ input: input.clone(), scope: resolved.test_scope.clone() })
+    for path in opts.paths[1..] {
+        let next: ?ResolvedTarget!std::IoError = resolve_target(path, "test", io)
+        if next.error != null {
+            return report_package_error("test", path, opts.release, next.error, io)
+        }
+        if next == null {
+            seam::empty_checked_bodies(io)
+            return 1
+        }
+        if (
+            next.root != resolved.root
+            || next.stem != resolved.stem
+            || (
+                next.root == null
+                && try fs::realpath(next.dir, io) != try fs::realpath(resolved.dir, io)
+            )
+        ) {
+            stderr::print(
+                "error: `${path}` and `${input}` are not in the same package; run `kova test` separately for each package\n",
+                io,
+            )
+            return 1
+        }
+        choices->push(next.programs.clone())
+        if next.layout_scope == null {
+            resolved.layout_scope = null
+        } else {
+            resolved.extra_scopes->push(next.layout_scope.clone())
+        }
+        filter.paths->push(TestPath{ input: path.clone(), scope: next.test_scope.clone() })
+    }
+    if choices.len() > 1 {
+        resolved.programs = test_programs(choices)
     }
     let selected: TargetSelection = try resolved.select_sources("test", io)
     let chosen: CommandTarget
@@ -143,24 +213,16 @@ fn test_selected(
     if chosen.banner != null {
         stderr::print(chosen.banner, io)
     }
-    var narrowed: bool = opts.name != null
-    match chosen.test_scope {
-        TestScope.All => {}
-        _ => narrowed = true
-    }
-    let filter = TestFilter{ scope: chosen.test_scope.clone(), name: opts.name.clone() }
     let discovery: ?TestDiscovery
-    if narrowed || opts.list {
-        let found: TestDiscovery = try chosen.discover_tests(filter, input, opts.list, io)
-        if opts.list && found.listing != "" {
-            try stdout::print(found.listing, io)
-        }
+    if filter.narrowed() || opts.list {
+        let found: TestDiscovery = try chosen.discover_tests(filter, opts.list, io)
         if found.error_text != null {
             seam::empty_checked_bodies(io)
             stderr::print(found.error_text, io)
             return 1
         }
         if opts.list {
+            try stdout::print(found.listing, io)
             seam::empty_checked_bodies(io)
             return 0
         }
@@ -961,7 +1023,11 @@ fn (totals: TestTotals).finish(
     if opts.fragments {
         stderr::print("native selected test: ${totals.emitted} emitted fragments\n", io)
     }
-    totals.summary(mut report, input, discovery)
+    var scope: String = input.clone()
+    for path in opts.paths[1..] {
+        scope->append(", ${path}")
+    }
+    totals.summary(mut report, scope, discovery)
     try stdout::print(report, io)
     if totals.passes != totals.count {
         return 1

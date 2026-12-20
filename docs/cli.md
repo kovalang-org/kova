@@ -30,7 +30,7 @@ One binary makes packages, formats, checks, tests, runs, builds and prints docs.
 kova init  [--name=NAME] [dir]         make a package in place
 kova add   <git-url|dep>[@version] | <path>    add or inspect a dependency
 kova check [flags] [path]             format and check; generates no code
-kova test  [flags] [path]             select, list or run tests
+kova test  [flags] [path…]            select, list or run tests
 kova run   [flags] [path] [-- args…]   check, build temporarily, then run the program
 kova build [flags] [path] [--out-dir=DIR]  check, then write a program or C library
 kova doc   [flags] [name]             read language guides and API docs

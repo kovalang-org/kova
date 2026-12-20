@@ -320,12 +320,10 @@ class Fast(unittest.TestCase):
         package = str(t.COMPILER_SCRATCH / 'compiler')
         self.assertEqual(build.argv[-1], package)
         self.assertEqual(steps(changed, scratch=Path('/elsewhere'))[0]['compiler-build'].argv, build.argv)
-        self.assertEqual(tests.argv[:6], [t.HEAVY, 'candidate', '--', sys.executable, '-B',
-                                          str(t.ROOT / 'tools/selfhost/routing.py')])
-        self.assertEqual(tests.argv[6:8], [str(t.RELEASE_PREFIX / 'bin/kova'), package])
-        self.assertIn('src/mir', tests.argv[8:])
+        reference = [t.HEAVY, 'candidate', '--', str(t.RELEASE_PREFIX / 'bin/kova'), 'test']
+        self.assertEqual(tests.argv, [*reference, package])
         cold = steps(changed, cold=True)[0]['compiler-tests']
-        self.assertEqual(cold.argv, [*tests.argv, '--no-cache'])
+        self.assertEqual(cold.argv, [*reference, '--no-cache', package])
 
     def test_the_formatter_comparison_runs_for_what_the_formatter_reads(self):
         for path in ('compiler/src/lexer/lexer.kova', 'compiler/src/parser/expr.kova', 'compiler/src/ast/ast.kova',
@@ -459,7 +457,7 @@ class Fast(unittest.TestCase):
                 self.assertNotIn('release-build', planned)
                 self.assertIn(t.VERIFY, planned['build'].argv)
                 self.assertEqual(planned['compiler-build'].after, ('build',))
-                self.assertEqual(planned['compiler-tests'].argv[6], str(t.ROOT / 'zig-out/bin/kova'))
+                self.assertEqual(planned['compiler-tests'].argv[3], str(t.ROOT / 'zig-out/bin/kova'))
 
     def test_mirror_copies_the_tree_and_keeps_its_outputs(self):
         with TemporaryDirectory() as tmp:

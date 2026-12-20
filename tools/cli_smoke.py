@@ -64,6 +64,46 @@ test "not selected" {}
     return tested
 
 
+def test_selection(kova, work, env):
+    source = package(work / 'selection', 'test "first" {\n    panic("outside selection")\n}\n')
+    for name, contents in {
+        'src/a/one.test.kova': 'test "first" {}\n\ntest "broken" {\n    panic("selected failure")\n}\n',
+        'src/b/two.test.kova': 'test "second" {}\n\ntest "first" {}\n',
+        # An unrelated program with no main must not enter a focused catalog.
+        'cmd/unfinished/main.test.kova': 'test "first" {}\n',
+        'cmd/tool/main.kova': 'fn main() {}\n',
+        'cmd/tool/main.test.kova': 'test "first" {}\n',
+    }.items():
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_text(contents)
+
+    def invoke(*args, code=0):
+        p = subprocess.run([kova, 'test', *args], cwd=source, env=env, capture_output=True, text=True, timeout=30)
+        assert p.returncode == code, p
+        return p
+
+    env = dict(env, KOVA_TEST_FRESH='0', KOVA_CACHE='1')
+    paths = ['src/b', 'src/a/one.test.kova', 'src/a', 'src/b']
+    names = ['--name=second', '--name=first', '--name=first']
+    expected = [('src/a/one.test.kova', 'first'), ('src/b/two.test.kova', 'second'), ('src/b/two.test.kova', 'first')]
+    assert invoke('--list', *paths, *names).stdout == ''.join(f'{file}: {name}\n' for file, name in expected)
+    counts, rows = test_report(invoke(*names, *paths).stdout)
+    assert counts.eligible == 4 and [(row.file, row.name) for row in rows] == expected, (counts, rows)
+    _, reused = test_report(invoke('cmd/tool', 'src/a', '--name=first').stdout)
+    assert {row.file: row.status for row in reused} == {
+        'src/a/one.test.kova': 'cached', 'cmd/tool/main.test.kova': 'pass'}, reused
+    failure = invoke('--no-cache', *paths, '--name=broken', '--name=second', code=1)
+    _, rows = test_report(failure.stdout)
+    assert [(row.status, row.file, row.name) for row in rows] == [
+        ('FAIL', 'src/a/one.test.kova', 'broken'), ('pass', 'src/b/two.test.kova', 'second')], failure
+    assert invoke('cmd/tool', 'src/a', '--list', '--name=first').stdout == (
+        'cmd/tool/main.test.kova: first\nsrc/a/one.test.kova: first\n')
+    for args, hint in [([*paths, *names, '--name=missing'], 'missing'), (['src/a', 'src/b', '--name=second'], 'src/a'),
+                       (['src/a', 'src/missing'], 'src/missing'), (['src/a', '../fixture'], 'same package')]:
+        p = invoke('--list', *args, code=1)
+        assert not p.stdout and hint in p.stderr, p
+
+
 def soundness(kova, work, env, tested):
     # Reuse the live scoped failure to exercise the verdict readers, plus a real rejected check.
     sys.path.insert(0, str(ROOT / 'tools/soundness'))
@@ -546,6 +586,7 @@ def main(kova, work, llvm_oracle, recorder):
     subprocess.run([sys.executable, '-B', ROOT / 'tools/difftest.py', kova,
                     '--seeds=0..0', '--output', work / 'difftest'], check=True, env=env, timeout=60)
     tested = core(core_check.Compilers(kova, llvm_oracle), work)
+    test_selection(kova, work, env)
     assert build_output_flags(kova) == ('--out-dir=.',), 'build output flag missing from CLI help'
     benchmark('lox', kova, work / 'bench')
     subprocess.run(['bash', ROOT / 'tests/probes/checked-heap/probe.sh', kova, '', '', '--smoke'],
