@@ -82,7 +82,9 @@ test "writable twins reuse the resolved shape and mark only returned calls" (io:
     testing::expect(c.rows.returned.len() == 1)
     let call: ast::ExprRef = c.rows.returned[0]
     testing::expect(c.file.arena.expr(call).start == u32(c.src.text.last_index_of("b.get") ?? 0))
-    testing::expect(try c->engine_chosen(call, 7) == 8)
+    let returned: EngineChosen = try c->engine_chosen(call, 7)
+    testing::expect(returned.slot == 8 && returned.decl.pair == 7 && returned.decl.arrow())
+    testing::expect(c.rows.arrowed.len() == 0)
     let v: checked::ExprId = c->engine_new(
         checked::TYPE_U8,
         checked::ExprKind.Call{ call: checked::Call{ func: 7, args: checked::ExprRun{ .. }, .. } },
@@ -130,17 +132,26 @@ test "twin selection audits both slots and marks only a selected non-iterator tw
     keys.bodies->push(BodyProbe{ key: probe, .. })
     c.input->install_audit(own keys, ReadSampling{ .. }, false, false)
     c->watch_phase(false, 0, "check")
-    testing::expect(try c->engine_chosen(e, 0) == 0 && c.rows.arrowed.len() == 0)
+    let single: EngineChosen = try c->engine_chosen(e, 0)
+    testing::expect(single.slot == 0 && !single.decl.callee.twin)
+    testing::expect(c.rows.arrowed.len() == 0)
     c->end_phase(false)
     c.input.sigs[0].pair = 1
     c.input.sigs[1].pair = 0
     c.input.sigs[1].callee.iterator_ = true
     c->watch_phase(false, 0, "check")
-    testing::expect(try c->engine_chosen(e, 1) == 1 && c.rows.arrowed.len() == 0)
+    let iter: EngineChosen = try c->engine_chosen(e, 1)
+    testing::expect(iter.slot == 1 && iter.decl.callee.iterator_)
+    testing::expect(c.rows.arrowed.len() == 0)
     c->end_phase(false)
     c.input.sigs[1].callee.iterator_ = false
     c->watch_phase(false, 0, "check")
-    testing::expect(try c->engine_chosen(e, 0) == 1 && c.rows.arrowed.contains(e))
+    let trial: EngineSnapshot = c->snapshot()
+    let changed: EngineChosen = try c->engine_chosen(e, 0)
+    testing::expect(c.rows.arrowed.contains(e))
+    try c->rollback(trial)
+    testing::expect(c.rows.arrowed.len() == 0)
+    testing::expect(changed.slot == 1 && changed.decl.pair == 0 && changed.decl.arrow())
     c->end_phase(false)
     if c.input.audit == null {
         panic("missing audit")
@@ -157,10 +168,15 @@ test "twin selection audits both slots and marks only a selected non-iterator tw
     c.input.types = TypeStore.new(own prefix)
     c.input.written = DeclarationRuns{ start: 3, end: 3, .. }
     c.input.sigs->clear()
-    c.rows.arrowed->clear()
-    testing::expect(try c->engine_chosen(e, 1) == 1 && c.rows.arrowed.contains(e))
-    let missing: u32!BodyError = c->engine_chosen(e, 0)
-    testing::expect(missing.error != null)
+    let failed: EngineSnapshot = c->snapshot()
+    let missing: EngineChosen!BodyError = c->engine_chosen(e, 0)
+    testing::expect(missing.error != null && c.rows.arrowed.len() == 0)
+    try c->rollback(failed)
+    let retry: EngineSnapshot = c->snapshot()
+    let installed: EngineChosen = try c->engine_chosen(e, 1)
+    c->commit_trial(retry)
+    testing::expect(installed.slot == 1 && installed.decl.callee.twin && installed.decl.arrow())
+    testing::expect(c.rows.arrowed.contains(e))
 }
 
 test "a yielded item follows the outer binding of a shadowed collection" (io: std::Io) {
