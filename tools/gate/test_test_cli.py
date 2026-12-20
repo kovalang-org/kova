@@ -288,7 +288,7 @@ class Fast(unittest.TestCase):
         self.assertEqual(planned['compiler-tests'].argv[8:], ['src/checker'])
         self.assertIn('cases', planned)
         self.assertIn('check', planned)
-        for shared in ('compiler/c.h', 'compiler/kova.toml'):
+        for shared in ('compiler/c.h', 'compiler/kova.toml', 'compiler/new.inc'):
             tests = steps(Diff((path, shared)), development=True)[0]['compiler-tests']
             self.assertEqual(tests.argv[-2], 'test')
         self.assertNotIn('compiler-tests', steps(Diff(('compiler/tests/body_slice/src/main.kova',)))[0])

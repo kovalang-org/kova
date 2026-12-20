@@ -94,13 +94,15 @@ def test_modules(paths):
     """Edited modules, or None for inputs shared by the whole package."""
     modules = set()
     for path in paths:
-        if path in ('compiler/kova.toml', 'compiler/c.h'):
-            return None
         if path.startswith(('compiler/src/', 'compiler/cmd/')):
             relative = Path(path).relative_to('compiler')
             if 'testdata' in relative.parts:
                 relative = Path(*relative.parts[:relative.parts.index('testdata') + 1])
             modules.add(relative.parent.as_posix())
+        elif (path.startswith('compiler/') and not path.endswith('.md')
+              and not path.startswith(('compiler/tests/', 'compiler/pilots/'))):
+            # The manifest, shared header or an unfamiliar package input.
+            return None
     return sorted(modules)
 
 
@@ -126,9 +128,15 @@ def run_tests(kova, package, modules, cold):
         raise ValueError('empty compiler test listing')
     edited = set(map(Path, modules))
     # A new, moved or deleted module may have no tests of its own.
-    if edited - {file.parent for file in files}:
+    if not edited or edited - {file.parent for file in files}:
         return subprocess.call([*command, package])
-    for target in test_targets(files, edited):
+    targets = test_targets(files, edited)
+    # `kova test` accepts one path. A module with unaffected descendants
+    # needs a build per test file; four root builds already cost more than
+    # the whole package. Don't count cheap, independent directory selectors.
+    if sum(target.suffix == '.kova' for target in targets) >= 4:
+        return subprocess.call([*command, package])
+    for target in targets:
         if rc := subprocess.call([*command, package / target]):
             return rc
     return 0

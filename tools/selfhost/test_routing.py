@@ -38,7 +38,7 @@ class Selection(unittest.TestCase):
         with patch('routing.subprocess.run') as listing, patch('routing.subprocess.call', return_value=0) as run:
             listing.return_value.returncode = 0
             listing.return_value.stdout = 'src/shared/a.test.kova: example\n'
-            for modules in (['src/new'], ['src/input'], ['src/old', 'src/shared']):
+            for modules in ([], ['src/new'], ['src/input'], ['src/old', 'src/shared']):
                 with self.subTest(modules=modules):
                     self.assertEqual(routing.run_tests('kova', package, modules, False), 0)
                     run.assert_called_once_with(['kova', 'test', package])
@@ -52,6 +52,27 @@ class Selection(unittest.TestCase):
             listing.return_value.returncode = 1
             self.assertEqual(routing.run_tests('kova', package, ['src/shared'], False), 1)
             self.assertEqual(run.call_count, 1)
+
+    def test_many_file_selectors_run_once_and_propagate_failure(self):
+        package = self.root / 'compiler'
+        root = [f'src/{name}.test.kova: example\n' for name in 'abcd']
+        leaves = ''.join(f'src/{name}/own.test.kova: example\n' for name in 'abcd')
+        with patch('routing.subprocess.run') as listing, patch('routing.subprocess.call', return_value=1) as run:
+            listing.return_value.returncode = 0
+            listing.return_value.stdout = ''.join(root) + leaves
+            self.assertEqual(routing.run_tests('kova', package, ['src'], True), 1)
+            run.assert_called_once_with(['kova', 'test', '--no-cache', package])
+            run.reset_mock()
+            run.return_value = 0
+            listing.return_value.stdout = ''.join(root[:3]) + leaves
+            modules = ['src', 'src/a']
+            self.assertEqual(routing.run_tests('kova', package, modules, False), 0)
+            self.assertEqual([call.args[0][-1] for call in run.call_args_list],
+                             [package / path for path in ('src/a', 'src/a.test.kova', 'src/b.test.kova', 'src/c.test.kova')])
+            run.reset_mock()
+            modules = [f'src/{name}' for name in 'abcd']
+            self.assertEqual(routing.run_tests('kova', package, modules, False), 0)
+            self.assertEqual([call.args[0][-1] for call in run.call_args_list], [package / m for m in modules])
 
     def test_deletion_rename_mixed_or_unknown_inputs_widen_receipt_selection(self):
         for extra in ('compiler/src/old/name.kova', 'compiler/src/generated.inc', 'tools/helper.py'):
