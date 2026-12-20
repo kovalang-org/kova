@@ -77,11 +77,25 @@ An unimplemented command must be left out of `--candidate-commands` (default: al
 
 For a thin checker that takes its bootstrap std as external inputs, set `KOVA_SELFHOST_STD_SOURCE` to the matching std source directory and `KOVA_SELFHOST_STD_PREFIX` to the reference install's std prefix image. The runner resolves both paths before staging and passes them only to the candidate. Use `--candidate-commands=check` and leave the installed sidecars lane off for an executable that does not yet ship std sidecars.
 
-On x86-64 Linux, `main` checks `cases-ratchet.tsv` in the [compiler-package lane](../gate/README.md#compiler-package-on-x86-64-linux). It compares the rebuilt package compiler against the Zig reference. Add a row by copying the case, command, fixture and occurrence columns of an equal no-sidecar check action. The comparison selects just those cases but preserves their preceding actions and edits. The same step checks for crashes and malformed refusals in every candidate check action. When available, inventory mode runs across all cases to find crashes beyond the first refusal; otherwise, the step reuses the plain checks it already ran for parity. Diagnostics and named refusals can pass the no-crash check, but not an equality row.
+On x86-64 Linux, `main` checks `cases-ratchet.tsv` in the [compiler-package lane](../gate/README.md#compiler-package-on-x86-64-linux). It compares the rebuilt package compiler against the Zig reference. Keep rows in fixture order and update the reviewed baseline with any new check. The comparison selects just those cases but preserves their preceding actions and edits. The same step checks for crashes and malformed refusals in every candidate check action. A separate inventory runs across all cases to find crashes beyond the first refusal. Diagnostics and named refusals can pass the no-crash check, but not an equality row.
 
 One warm check has two reviewed receipts: `memory/dev_array_init_stack`, `check`, `format check`, occurrence **2**. Zig [replays a summary](dev_array_init_stack.zig.tsv). Kova [checks the body again](dev_array_init_stack.kova.tsv): the filled array creates a type in the body, and `unchanged_job()` deliberately excludes such bodies from summary reuse because replay would not restore the new type. Both compilers must produce their full recorded checked rows, including the lane, body and resolution events. A missing dump, refusal, change on either side or even Kova starting to replay the summary fails. The first check still compares directly. The candidate needs its verified runtime identity (`KOVA_SELFHOST_RUNTIME_ID`) for ordinary cache probes.
 
 Use `fast --only command-ratchet` to run it directly. For a manual parity comparison with a different install, set `KOVA_COMMAND_CANDIDATE` and, if it implements fewer than four commands, `KOVA_COMMAND_CANDIDATE_COMMANDS`.
+
+To qualify a replacement on Linux x86-64, set `KOVA_COMMAND_QUALIFY` on `python3 tools/test.py fast --only command-ratchet` or `python3 tools/test.py main --only compiler-package`. Each qualification gets a fresh receipt. Leave it unset for the existing comparison. The candidate is automatic, the sidecars absent, and no qualification reads or fills the reference cache.
+
+| Value | Expected checks and default-test decisions | Candidate checks and separate all-case inventory |
+| --- | --- | --- |
+| `live-python` | Cold reference with the original runner | Python |
+| `baseline-runner` | [Reviewed checks](check_baseline/README.md) | Original runner |
+| `baseline-python` | Reviewed checks | Python |
+
+For hosted comparisons, dispatch `tests.yml` at one fixed revision with `tier=main`, `only=compiler-package`, `at=<commit>` and `qualify` set to `default` or one of the three values above. All four validate baseline integrity. Only the baseline modes use its expectations or default-test decisions.
+
+Require matching seed, bootstrap generations, rebuilt package compiler and runtime hashes across runs. For the Zig reference and case runner, compare the source revision, pinned Zig version, platform and build command. Keep their executable hashes for provenance within each run, not as a cross-run equality test: both ReleaseFast binaries include the temporary checkout path in debug information, and the default Zig target uses the host CPU.
+
+The last mode needs neither the reference compiler nor its runner for the command comparison. Other package checks still use the reference. Compare `commands.tsv` from each compiler-package artifact in order, selecting the keys in `cases-ratchet.tsv` from the original scoreboard. Check the inventory counts and individual skip reasons in `commands.log`. Qualification checks the ordered check arguments and occurrences for every eligible fixture; only target exclusions from `needs.txt` count as skips.
 
 ## Inventory thin-check refusals
 

@@ -127,6 +127,7 @@ class NativeBuild(unittest.TestCase):
                 output.write_bytes(b'KOVARIX\x03' + bytes.fromhex(stamp))
         elif cwd == self.root:  # current runtime, not the seed runtime
             self.assertNotIn('KOVA_TOOL_LINKER_DIR', options['env'])
+            self.assertNotIn('KOVA_COMMAND_QUALIFY', options['env'])
             prefix = args[args.index('--into') + 1]
             self.reference_assets(prefix)
             (prefix / 'bin/kova').write_text('reference')
@@ -611,6 +612,7 @@ class NativeBuild(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, error):
                 self.request(name, threaded=True)
 
+    @patch.dict(os.environ, KOVA_COMMAND_QUALIFY='live-python')
     def test_unsharded_and_persistent_installs_keep_native_assets_beside_the_selected_compiler(self):
         self.darwin_bundle()
         with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN):

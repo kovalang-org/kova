@@ -112,6 +112,23 @@ class Verdicts(unittest.TestCase):
                     [line.replace('tests=4', 'tests=0') for line in release]):
             self.assertTrue(verdicts.prefix_diff(bad, rows, [], 'release', False))
 
+    def test_qualification_requires_all_individual_check_verdicts(self):
+        with TemporaryDirectory() as tmp:
+            report = Path(tmp) / 'commands.tsv'
+            header = 'sidecars\tcase\tcommand\tfixture\toccurrence\tverdict\tstream\tdetail\tstreams_equal\n'
+            keys = [('a/b', 'check', 'format check', i) for i in (1, 2)]
+            first = 'absent\ta/b\tcheck\tformat check\t1\tequal\t\t\tTrue\n'
+            second = 'absent\ta/b\tcheck\tformat check\t2\tunported\trows\tmissing\tTrue\n'
+            self.assertTrue(verdicts.qualified_checks(report, keys))
+            report.write_text(header + first + second)
+            self.assertEqual(verdicts.qualified_checks(report, keys), [])
+            report.write_text(header + second + first)
+            for scoreboard in (False, True):
+                self.assertTrue(verdicts.qualified_checks(report, keys, scoreboard=scoreboard))
+            for bad in ('', first, second.replace('rows', 'bytes'), second.replace('True', 'False')):
+                report.write_text(header + first + bad)
+                self.assertTrue(verdicts.qualified_checks(report, keys))
+
     def test_missing_duplicate_and_red_summary(self):
         self.assertIsNotNone(verdicts.build(['install success']))
         self.assertIsNotNone(verdicts.build(['Build Summary: 4/4 steps succeeded'], units=True))

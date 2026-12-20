@@ -769,6 +769,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                          '--only compiler-receipts runs the routed drivers here')
     wants_ratchet = only == 'command-ratchet'
     auto_candidate = wants_ratchet and not os.environ.get('KOVA_COMMAND_CANDIDATE')
+    qualification = command_qualification() if wants_ratchet else None
+    if qualification and not (auto_candidate and dev and X86_LINUX):
+        raise ValueError('KOVA_COMMAND_QUALIFY requires the Linux x86-64 development compiler and automatic candidate')
+    needs_pair = wants_ratchet and qualification != 'baseline-python'
 
     def selected(name):
         return only == name or (only is None and name in extra)
@@ -913,7 +917,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     compare = selected('selfhost')
     package_tests = only == 'compiler-tests' or (only in (None, 'selfhost') and 'compiler-tests' in extra)
     kova_steps = package_tests or compare or receipts or auto_candidate
-    reference = kova_steps and (not dev or receipts or auto_candidate)
+    reference = kova_steps and (not dev or receipts or needs_pair)
     release = reference and not any(shared_build.is_input(path) for path in changed.paths)
     c_table = selected('c-table-parity')
     seam = selected('seam-fixtures')
@@ -946,7 +950,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     # Only selected actions consume the plain install. ReleaseFast has its own
     # compiler and runner; an explicit ratchet candidate still needs both here.
     health = only is None and 'build' in extra
-    runner = (health or (wants_ratchet and not release) or zig_check or
+    runner = (health or (needs_pair and not release) or zig_check or
               (not python_check and (ordinary_cases or scoped_paths or targets)))
     host_compiler = not dev and (c_table or wants_fuzz or selected('api') or wants_std)
     install = (runner or host_compiler or (reference and not release) or core_sections or wants_cli or seam
@@ -1014,8 +1018,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         if auto_candidate:
             assets = Path(dev).with_name('kova-runtime') if dev else prefix / 'bin/kova-runtime'
             add('command-ratchet', f'{command_count} equal checks and check crash coverage',
-                [*ratchet_argv, binary, dev or str(output / 'kova'), '--runner', str(prefix / 'bin/cases'),
-                 '--candidate-commands=check', '--ratchet', '--no-crash', '--scratch', str(scratch)],
+                [*ratchet_argv, *check_arguments(binary, dev or str(output / 'kova'), qualification, scratch)],
                 after=('compiler-build',), env={
                     'KOVA_SELFHOST_STD_SOURCE': str(ROOT / 'lib/std'),
                     'KOVA_SELFHOST_STD_PREFIX': str(assets / 'std-prefix.image'),
@@ -1246,6 +1249,22 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             compiler_mode, mode_reason = fast_compiler(modules, case_count)
         notes.append(f'{compiler_mode} compiler: {mode_reason}')
     return routes, steps, notes, compiler_mode
+
+
+def command_qualification():
+    qualification = os.environ.get('KOVA_COMMAND_QUALIFY')
+    if qualification not in (None, 'live-python', 'baseline-runner', 'baseline-python'):
+        raise ValueError(f'unknown KOVA_COMMAND_QUALIFY: {qualification}')
+    return qualification
+
+
+def check_arguments(reference, candidate, qualification, scratch):
+    args = [reference, candidate] if qualification in (None, 'live-python') else [candidate]
+    if qualification != 'baseline-python':
+        args.extend(['--runner', str(Path(reference).with_name('cases'))])
+    if qualification:
+        args.append(f'--qualify={qualification}')
+    return [*args, '--candidate-commands=check', '--ratchet', '--no-crash', '--scratch', str(scratch)]
 
 
 def package_environment(root, prefix):
@@ -1924,6 +1943,9 @@ def run_lock(root, holder, *, wait):
 
 def integrated(args):
     tier, only = args.command, args.only
+    qualification = command_qualification()
+    if qualification and (tier != 'main' or only != 'compiler-package'):
+        raise ValueError('KOVA_COMMAND_QUALIFY requires main --only compiler-package')
     if only == 'compiler-package' and args.candidate:
         raise ValueError('compiler-package requires the development bootstrap')
     candidate_lane = tier == 'main' and args.candidate and only in batch.CANDIDATE_LANES
@@ -1975,6 +1997,9 @@ def integrated(args):
         if not candidate.is_file() or not os.access(candidate, os.X_OK):
             raise ValueError(f'not an executable: {candidate}')
         suffix += '-candidate-' + uuid.uuid4().hex
+    if qualification:
+        # Neither a saved package pass nor a previous qualification proves this substitution.
+        suffix += f'-{qualification}-{uuid.uuid4().hex}'
     directory = root / tier / (sha + suffix)
     ref = f'refs/kova-test/{tier}-green'
     report = directory / 'REPORT.md'
@@ -2000,6 +2025,8 @@ def integrated(args):
             previous = root / tier / base / 'ordinary-cases.jsonl'
             changed = changes(base, worktree=False, end=sha)
             config = batch.configure(tier, only, changed, previous, branch=bool(args.branch))
+            if qualification:
+                config['command_qualification'] = qualification
             if shard:
                 config['shard'] = shard
             if roles:

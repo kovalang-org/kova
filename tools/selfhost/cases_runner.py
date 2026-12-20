@@ -20,6 +20,7 @@ import oracle
 import reference_cache
 from routing import command_ratchet
 
+X86_LINUX = sys.platform == 'linux' and os.uname().machine == 'x86_64'
 COMMANDS = ('check', 'build', 'run', 'test')
 VERDICTS = ('equal', 'unported', 'differs', 'reference-only skip')
 # Inventories of the files an action leaves: its workspace, private $TMPDIR and build directory.
@@ -371,6 +372,10 @@ def check_health(fields, inventory=None):
 
 
 def check_receipts(paths, receipt, inventory=None):
+    if X86_LINUX:
+        from check_qualification import validate
+        count, _ = validate(paths, receipt, inventory=bool(inventory))
+        return count, []
     statuses, skips, _ = json.loads((receipt / 'summary.json').read_text())
     if statuses.keys() != {p.name for p in paths}:
         raise ValueError('check report does not cover its selected cases')
@@ -395,7 +400,7 @@ def check_receipts(paths, receipt, inventory=None):
 
 
 def inventory_reader():
-    if Path(__file__).with_name('check_inventory.py').is_file():
+    if X86_LINUX or Path(__file__).with_name('check_inventory.py').is_file():
         from check_inventory import refusal_records
         return refusal_records
     return None
@@ -418,21 +423,31 @@ def record(side):
     side.exe = shutil.copy2(reference_cache.RECORDER, side.runtime / 'record')
 
 
-def sweep(args, paths, health_paths=None):
-    started = time.monotonic()
-    rows, failures = [], []
-    checks = 0
+def bootstrap_inputs():
     # Only the candidate uses these explicit bootstrap inputs. The reference
     # discovers std and the runtime from its own install.
     candidate_inputs = {key: str(Path(os.environ[key]).resolve(strict=True)) for key in BOOTSTRAP_PATHS if key in os.environ}
     if BOOTSTRAP_ID in os.environ:
         candidate_inputs[BOOTSTRAP_ID] = os.environ[BOOTSTRAP_ID]
+    return candidate_inputs
+
+
+def sweep(args, paths, health_paths=None):
+    started = time.monotonic()
+    rows, failures = [], []
+    checks = 0
+    candidate_inputs = bootstrap_inputs()
     os.umask(0o022)
     for path in health_paths if health_paths is not None else paths:
         oracle.require_local_links(path)
     with reference_cache.lease(args.reference_cache), tempfile.TemporaryDirectory(
             prefix='kova-command-', dir=args.scratch) as work:
         base = Path(work).resolve()
+        if health_paths is not None and X86_LINUX:
+            # Check the same pinned inputs in every mode. The live comparison
+            # still takes all expected results and decisions from its reference.
+            import check_baseline
+            check_baseline.load(base)
         runner = base / 'cases'
         shutil.copy2(args.runner.resolve(strict=True), runner)
         for sidecars in oracle.std_lanes(args.sidecars) if paths else ():
@@ -446,6 +461,8 @@ def sweep(args, paths, health_paths=None):
             (reference.parent / 'kova-runtime/commit').unlink(missing_ok=True)
             exe = root / 'active/bin/kova'
             cached_reference(args, paths, lane, sidecars, root, runner, reference, exe)
+            if health_paths is not None and X86_LINUX:
+                check_receipts(paths, root / 'receipts-0')
             if reference.parent.exists():
                 shutil.rmtree(reference.parent)
 
@@ -528,7 +545,9 @@ def case_paths(pattern):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('reference', type=Path, nargs='?')
-    parser.add_argument('candidate', type=Path, nargs='?', default=os.environ.get('KOVA_COMMAND_CANDIDATE'))
+    parser.add_argument('candidate', type=Path, nargs='?')
+    parser.add_argument('--qualify', choices=('live-python', 'baseline-runner', 'baseline-python'),
+                        help='cold check comparison; baseline modes take only the candidate positional path')
     parser.add_argument('--runner', type=Path, default=oracle.ROOT / 'zig-out/bin/cases')
     parser.add_argument('--candidate-commands', default=os.environ.get('KOVA_COMMAND_CANDIDATE_COMMANDS', ','.join(COMMANDS)),
                         help='comma-separated implemented commands')
@@ -545,20 +564,32 @@ def main():
     parser.add_argument('--delegated', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     ratchet = command_ratchet(oracle.ROOT) if args.ratchet else set()
-    if args.ratchet and not ratchet and not args.no_crash:
+    if args.ratchet and not ratchet and not args.no_crash and not args.qualify:
         print('command ratchet: empty')
         return 0
     if args.ratchet and (args.filter or args.cases or args.sidecars != 'absent'):
         parser.error('--ratchet uses exactly its listed cases and no std sidecars')
     if args.no_crash and (not args.ratchet or args.candidate_commands != 'check'):
         parser.error('--no-crash requires --ratchet and --candidate-commands=check')
-    if not args.reference or not args.candidate:
+    if args.qualify:
+        if (not args.no_crash or not ratchet or any(key[1] != 'check' for key in ratchet)
+                or not X86_LINUX):
+            parser.error('--qualify requires the Linux x86-64 check-only ratchet and --no-crash')
+        if args.qualify != 'live-python':
+            if args.candidate:
+                parser.error('baseline modes take only the candidate path')
+            args.candidate, args.reference = args.reference, None
+    elif not args.candidate and os.environ.get('KOVA_COMMAND_CANDIDATE'):
+        args.candidate = Path(os.environ['KOVA_COMMAND_CANDIDATE'])
+    if not args.candidate or (not args.reference and args.qualify in (None, 'live-python')):
         parser.error('reference and candidate compiler paths required (candidate may be set by KOVA_COMMAND_CANDIDATE)')
     if args.output and args.output.suffix != '.md':
         parser.error('--output must end in .md')
     if set(args.candidate_commands.split(',')) - set(COMMANDS):
         parser.error('--candidate-commands must list check, build, run or test')
-    args.reference, args.candidate = [p.resolve(strict=True) for p in (args.reference, args.candidate)]
+    if args.reference:
+        args.reference = args.reference.resolve(strict=True)
+    args.candidate = args.candidate.resolve(strict=True)
     args.reference_cache = args.reference_cache.absolute()
     paths = case_paths(args.filter)
     health_paths = paths if args.no_crash else None
@@ -581,7 +612,11 @@ def main():
         from shared_host import SHARED_HOST
         if prefix := oracle.queue('cases', SHARED_HOST):
             return subprocess.call([*prefix, sys.executable, '-B', __file__, *sys.argv[1:], '--delegated'])
-    rows, failures, elapsed = sweep(args, paths, health_paths)
+    if args.qualify:
+        from check_qualification import qualify
+        rows, failures, elapsed = qualify(args, paths, health_paths, ratchet)
+    else:
+        rows, failures, elapsed = sweep(args, paths, health_paths)
     if args.output or not args.ratchet:
         write_reports(args.output or Path('cases-scoreboard.md'), rows, elapsed)
     totals = Counter(row[5] for row in rows)

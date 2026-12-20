@@ -324,6 +324,17 @@ class Fast(unittest.TestCase):
         with patch.object(t, 'command_ratchet', return_value=set()), self.assertRaisesRegex(ValueError, 'empty'):
             steps(diff, only='command-ratchet')
 
+    def test_independent_command_comparison_has_no_reference_build(self):
+        diff = Diff(('tools/selfhost/check_qualification.py',))
+        with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE='', KOVA_COMMAND_QUALIFY='baseline-python'):
+            planned, _ = steps(diff, only='command-ratchet', development=True)
+            self.assertEqual(set(planned), {'compiler-build', 'command-ratchet'})
+            argv = planned['command-ratchet'].argv
+            self.assertIn('--qualify=baseline-python', argv)
+            self.assertNotIn('--runner', argv)
+            with patch.dict(t.os.environ, KOVA_COMMAND_QUALIFY='typo'), self.assertRaisesRegex(ValueError, 'unknown'):
+                steps(diff, only='command-ratchet', development=True)
+
     def test_checker_keeps_focused_tests_and_routed_cases(self):
         path = 'compiler/src/checker/engine_moves.kova'
         planned, _ = steps(Diff((path, 'tests/cases/programs/hello/src/main.kova')), development=True)
@@ -2980,6 +2991,21 @@ class IntegratedRun(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'requires the development bootstrap'):
                 t.main([*args, '--candidate', sys.executable])
             engine.assert_called_once()
+
+    def test_command_qualification_never_borrows_or_publishes_a_package_pass(self):
+        self.outcomes = ['pass', 'pass', 'FAIL']
+        args = ['main', '--only', 'compiler-package']
+        with patch.object(t.batch, 'execute', side_effect=self.run_engine) as engine:
+            self.assertEqual(t.main(args), 0)
+            with patch.dict(t.os.environ, KOVA_COMMAND_QUALIFY='baseline-python'):
+                with self.assertRaisesRegex(ValueError, 'only compiler-package'):
+                    t.main(['main'])
+                self.assertEqual(t.main(args), 0)
+                self.assertEqual(t.main(args), 1)
+                self.assertEqual(engine.call_args.args[1]['command_qualification'], 'baseline-python')
+            self.assertEqual(t.main(args), 0)
+            self.assertEqual(len({call.args[0] for call in engine.call_args_list}), 3)
+            self.git.assert_not_called()
 
     def test_external_compiler_never_uses_or_publishes_saved_passes(self):
         self.outcomes = ['pass', 'pass', 'FAIL']

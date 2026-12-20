@@ -481,7 +481,7 @@ class CompilerPackage(unittest.TestCase):
                 report = '{"counts": {}, ' + report[1:]
             source.write_text(report)
 
-    def exercise(self, fault):
+    def exercise(self, fault, qualification=None):
         root = Path(self.enterContext(TemporaryDirectory()))
         lane = 'compiler-package'
         g = batch.Gate(root, dict(base='base', compiler='development', only=lane), 'commit')
@@ -496,7 +496,12 @@ class CompilerPackage(unittest.TestCase):
         g.reference = root / 'reference'
         reference = g.reference / 'bin/kova'
         executable(reference, 'reference', 1)
-        executable(reference.with_name('cases'), 'runner', 1)
+        g.env.pop('KOVA_COMMAND_QUALIFY', None)
+        if qualification:
+            g.config['command_qualification'] = qualification
+            g.env['KOVA_COMMAND_QUALIFY'] = qualification
+        if qualification != 'baseline-python':
+            executable(reference.with_name('cases'), 'runner', 1)
         g.env.update(KOVA_SELFHOST_RUNTIME_BIN=str(root / 'native/bin'), KOVA_SELFHOST_RUNTIME_ID='runtime',
                      KOVA_SELFHOST_STD_SOURCE='source', KOVA_SELFHOST_STD_PREFIX='prefix', FAULT=fault)
         if fault == 'same-install':
@@ -575,10 +580,22 @@ if [ "$FAULT" = empty ]; then : > "$out/kova_format"; fi
         smoke.with_name('cases_runner.py').write_text("""
 import os, sys
 from pathlib import Path
-assert sys.argv[1].endswith('/reference/bin/kova')
-assert sys.argv[2].endswith('/compiler-package/build/kova')
-assert sys.argv[3:8] == ['--runner', str(Path(sys.argv[1]).with_name('cases')),
-                        '--candidate-commands=check', '--ratchet', '--no-crash']
+mode = os.getenv('KOVA_COMMAND_QUALIFY')
+args = sys.argv[1:]
+if mode in (None, 'live-python'):
+    assert args.pop(0).endswith('/reference/bin/kova')
+assert args.pop(0).endswith('/compiler-package/build/kova')
+if mode != 'baseline-python':
+    assert args.pop(0) == '--runner' and args.pop(0).endswith('/reference/bin/cases')
+if mode:
+    assert args.pop(0) == f'--qualify={mode}'
+assert args[:3] == ['--candidate-commands=check', '--ratchet', '--no-crash']
+assert args[-2] == '--output' and args[-1].endswith('/commands.md')
+with Path(args[-1]).with_suffix('.tsv').open('w') as report:
+    print('sidecars', 'case', 'command', 'fixture', 'occurrence', 'verdict', 'stream', 'detail', 'streams_equal',
+          sep='\\t', file=report)
+    for i in range(777):
+        print('absent', 'subject/example', 'check', 'probe', i+1, 'equal', '', '', True, sep='\\t', file=report)
 assert os.getenv('KOVA_SELFHOST_STD_SOURCE') == 'source' and os.getenv('KOVA_SELFHOST_STD_PREFIX') == 'prefix'
 assert 'KOVA_SELFHOST_RUNTIME_BIN' not in os.environ and os.environ['KOVA_SELFHOST_RUNTIME_ID'] == 'runtime'
 fault = os.environ['FAULT']
@@ -623,6 +640,14 @@ if fault != 'no-report':
         self.assertEqual(ok, not fault)
         g.verify_compilers()
         return g
+
+    def test_command_substitutions_leave_other_package_reference_users_alone(self):
+        for mode in ('live-python', 'baseline-runner', 'baseline-python'):
+            with self.subTest(mode=mode):
+                g = self.exercise('', mode)
+                roles = [line.split()[1] for line in g.compilers['compiler-package']]
+                self.assertEqual('cases' in roles, mode != 'baseline-python')
+                self.assertIn('zig-reference', roles)
 
     def test_package_cannot_use_the_candidate_install_as_its_reference(self):
         with self.assertRaisesRegex(ValueError, 'separate installs'):

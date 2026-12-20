@@ -6,7 +6,7 @@ and KOVA_SELFHOST_STD_PREFIX. Run through tools/heavy.sh cases on a shared host.
 """
 
 import argparse
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from collections import Counter, defaultdict
 import csv
 from hashlib import sha256
@@ -21,7 +21,7 @@ import tempfile
 import time
 from typing import NamedTuple
 
-from cases_runner import BOOTSTRAP_STD, actions, case_paths
+from cases_runner import BOOTSTRAP_STD, REFUSAL, actions, case_paths, check_health
 import oracle
 
 MARKER = b'kova-inventory\t'
@@ -58,6 +58,21 @@ def refusal_records(fields):
     elif fields['exit'] == b'3' and not any(kind == 'gap' for kind, _, _ in records):
         raise ValueError('status 3 without an inventory gap')
     return Inventory(records, ended, reached)
+
+
+def completed(fields):
+    """Qualification requires a complete inventory, not a best-effort gap list."""
+    result = refusal_records(fields)
+    end = MARKER + b'end\t\t' + b64encode(fields['exit']) + b'\n'
+    if not result.ended or result.reached is None or not fields['stderr'].endswith(end):
+        raise ValueError('check did not finish its inventory')
+    # In inventory mode a gap replaces the ordinary exit-3 refusal line.
+    if any(kind == 'gap' for kind, _, _ in result.records):
+        if fields['exit'] != b'3' or fields['stdout'] or REFUSAL.search(fields['stderr']):
+            raise ValueError('partial or inconsistent inventory refusal')
+    elif problem := check_health(fields):
+        raise ValueError(problem)
+    return result
 
 
 def suggested_lane(reason):

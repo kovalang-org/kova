@@ -134,16 +134,17 @@ def check_rows(step, expected, trace, reference):
             expected = runner.warm_array_pin('kova')
     allow_gap = not reference and not warm
     if allow_gap and not path.exists():
-        return
+        return 'unported', 'rows', 'candidate lacks checked-body dump'
     data = path.read_bytes()
     if allow_gap and runner.missing_rows(data):
-        return
+        return 'unported', 'rows', data.decode().rstrip()
     if delta := difference(expected, runner.checked_rows(data)):
         raise ValueError(f'rows: {delta}')
+    return 'equal', '', ''
 
 
 def validate(case, required, trace, bindings, expectations, *, setup, sidecars, reference=False,
-             lane_root=None, windows=None):
+             lane_root=None, windows=None, inventory_reader=None):
     """Check a completed trace. Reference vectors include prerequisite results;
     candidates owe only the resulting state at those steps, not stream parity.
     Health-only cases need no result vectors. windows are reference, observed.
@@ -161,13 +162,16 @@ def validate(case, required, trace, bindings, expectations, *, setup, sidecars, 
     expected_keys = [step.key[3:] for step in steps if step.obligation != 'health']
     if [(e.label, e.occurrence) for e in expectations] != expected_keys:
         raise ValueError(f'expected ordered vectors for {expected_keys}')
-    check_entries(trace, {'complete', 'run-eligible'}, str.isdecimal)
+    metadata = {'complete', 'run-eligible'}
+    if trace.is_symlink():  # A cached reference links to the published trace.
+        metadata.add('cache.json')
+    check_entries(trace, metadata, str.isdecimal)
     actions = runner.actions(trace, lane_root, checks_only=True)
     keys = [step.key[2:] for step in steps]
     if list(actions) != keys:
         raise ValueError(f'{case}: ordered checks: expected {keys}, got {list(actions)}')
     original = dict(inventory(case, 'workspace')) if required else {}
-    failures = []
+    failures, rows = [], []
     for index, (step, action) in enumerate(zip(steps, actions.values(), strict=True)):
         try:
             check_entries(action.trace, {'argv', 'label', 'exit', 'stdout', 'stderr', 'bodies.tsv'},
@@ -179,7 +183,7 @@ def validate(case, required, trace, bindings, expectations, *, setup, sidecars, 
                 raise ValueError('nonliteral fixture label')
             if step.argv != action.argv:
                 raise ValueError(f'argv: expected {step.argv}, got {action.argv}')
-            if problem := action.skip or runner.check_health(action.fields):
+            if problem := action.skip or runner.check_health(action.fields, inventory_reader):
                 raise ValueError(problem)
             if step.obligation == 'health':
                 continue
@@ -194,8 +198,11 @@ def validate(case, required, trace, bindings, expectations, *, setup, sidecars, 
             if key:
                 raise ValueError(f'{key}: {delta}')
             if reference or step.obligation == 'equal':
-                check_rows(step, expected.rows, action.trace, reference)
+                verdict = check_rows(step, expected.rows, action.trace, reference)
+                if step.obligation == 'equal':
+                    rows.append((*step.key, *verdict, True))
         except (ValueError, OSError) as error:
             failures.append(f'{step.key}: {error}')
     if failures:
         raise ValueError('\n'.join(failures))
+    return len(actions), rows

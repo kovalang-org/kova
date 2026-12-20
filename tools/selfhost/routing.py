@@ -252,7 +252,7 @@ def receipt_selection(root, paths):
 def command_ratchet(root):
     """Read the case/command/fixture/occurrence keys that must stay equal in the command comparison."""
     path = root / 'tools/selfhost/cases-ratchet.tsv'
-    entries = set()
+    entries = {}
     for line in path.read_text(encoding='utf-8').splitlines():
         if not line or line.startswith('#'):
             continue
@@ -260,8 +260,8 @@ def command_ratchet(root):
         key = (case, command, label, int(occurrence))
         if key in entries or not case or command not in ('check', 'build', 'run', 'test') or not label or key[-1] < 1:
             raise ValueError(f'invalid or duplicate command ratchet row: {line!r}')
-        entries.add(key)
-    return entries
+        entries[key] = None
+    return entries.keys()  # Membership and the reviewed fixture order.
 
 
 if __name__ == '__main__':

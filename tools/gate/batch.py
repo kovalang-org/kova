@@ -1841,18 +1841,21 @@ def package_commands(g, lane, reference, rebuilt):
     # Use bootstrap's ReleaseFast pair, not the snapshot lanes' ReleaseSafe install.
     # Keep the verified runtime identity for candidate summary probes, as in
     # fast. The reference uses its own install, never the candidate's runtime.
-    runner = reference.with_name('cases')
-    g.record_compiler(lane, runner)
+    qualification = g.config.get('command_qualification')
+    argv = routing().check_arguments(reference, rebuilt, qualification, g.tmp)
+    if qualification != 'baseline-python':
+        g.record_compiler(lane, reference.with_name('cases'))
+    report = g.artifacts / lane / 'commands.md'
     step = g.run(lane, 'commands', [
         'env', '-u', 'KOVA_SELFHOST_RUNTIME_BIN',
         f'KOVA_SELFHOST_STD_SOURCE={g.env.get("KOVA_SELFHOST_STD_SOURCE", g.root / "lib/std")}',
-        sys.executable, '-B', g.root / 'tools/selfhost/cases_runner.py', reference, rebuilt, '--runner', runner,
-        '--candidate-commands=check', '--ratchet', '--no-crash', '--scratch', g.tmp,
-    ], kind='cases', suite_cap=True, cpus=3)
+        sys.executable, '-B', g.root / 'tools/selfhost/cases_runner.py', *argv, '--output', report,
+    ], kind='cases', suite_cap=True, cpus=3, evidence=(report, report.with_suffix('.tsv')))
     keys = routing().command_ratchet(g.root)
     cases = case_paths(g.root)
     skips = verdicts.target_skips(step.summary)
     errors = step.errors()
+    errors += verdicts.qualified_checks(report.with_suffix('.tsv'), keys, scoreboard=not qualification)
     if len(keys) < 777 or any(key[1] != 'check' for key in keys):
         errors.append('expected at least 777 check keys')
     for prefix, pattern in (

@@ -182,8 +182,8 @@ def reference_build(*, portable=False):
 
 
 def zig_environment(env):
-    # Do not pass native link settings to Zig or include them in its shared install key.
-    return {k: v for k, v in env.items() if k != 'KOVA_TOOL_LINKER_DIR'}
+    # Neither the native linker nor the command comparison selects a different Zig install.
+    return {k: v for k, v in env.items() if k not in ('KOVA_TOOL_LINKER_DIR', 'KOVA_COMMAND_QUALIFY')}
 
 
 def assets(binary):

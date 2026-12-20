@@ -11,10 +11,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cases_runner import (Action, actions, case_rows, check_health, classify, compare_cases, inventory_reader, main,
-                          ratchet_failures, sweep, write_reports)
+from cases_runner import (Action, actions, case_rows, check_health, check_receipts, classify, compare_cases,
+                          inventory_reader, main, ratchet_failures, sweep, write_reports)
 import check_baseline as frozen
 import check_contract as contract
+import check_qualification as qualification
 import check_vectors as vectors
 import oracle
 import reference_cache
@@ -515,6 +516,10 @@ class CasesRunner(unittest.TestCase):
                 command_ratchet(root)
 
 
+BODIES = b'kova-inventory\tbodies\t\tMA==\n'
+INVENTORY_OK = BODIES + b'kova-inventory\tend\t\tMA==\n'
+
+
 class CheckContract(unittest.TestCase):
     def prepare(self, name='modules/dev_unused_imports'):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -643,6 +648,111 @@ class CheckContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'ordered checks'):
             self.validate()
 
+    def test_cached_reference_still_owes_unratcheted_checks(self):
+        self.prepare('expressions/vector_in_interpolation')
+        receipt = self.trace.parent
+        (receipt / 'summary.json').write_text(json.dumps([{self.case.name: 'pass'}, {}, [0, 0]]))
+        cached = self.trace.rename(receipt / 'cached')
+        (cached / 'cache.json').write_text('["/cold", [0, 0]]')
+        self.trace.symlink_to(cached)
+        with patch('cases_runner.X86_LINUX', True):
+            self.assertEqual(check_receipts([self.case], receipt), (2, []))
+            (cached / '0/exit').write_bytes(b'SIGSEGV')
+            with self.assertRaisesRegex(ValueError, 'crashed'):
+                check_receipts([self.case], receipt)
+            shutil.rmtree(cached / '0')
+            (cached / '1').rename(cached / '0')
+            (cached / 'complete').write_text('1')
+            with self.assertRaisesRegex(ValueError, 'ordered checks'):
+                check_receipts([self.case], receipt)
+
+    def test_inventory_checks_every_occurrence_and_justifies_skips(self):
+        self.prepare('expressions/vector_in_interpolation')
+        receipt = self.trace.parent
+        skipped = self.case.with_name('other_host')
+        skipped.mkdir()
+        (skipped / 'needs.txt').write_text('targets: macos-arm64\n')
+        reason = 'the build is for `linux-x86_64`, not `macos-arm64`, which its `needs.txt` names; expected.txt kept'
+        paths = [self.case, skipped]
+        statuses = {self.case.name: 'pass', skipped.name: 'not-run'}
+        summary = receipt / 'summary.json'
+        summary.write_text(json.dumps([statuses, {skipped.name: reason}, [0, 0]]))
+        for index in ('0', '1'):
+            (self.trace / index / 'stderr').write_bytes(INVENTORY_OK)
+
+        def validate():
+            qualification.validate(paths, receipt, inventory=True)
+
+        with patch('builtins.print'):
+            validate()
+            first, second = self.trace / '0', self.trace / '1'
+            first.rename(receipt / 'saved')
+            second.rename(first)
+            (self.trace / 'complete').write_text('1')
+            with self.assertRaisesRegex(ValueError, 'ordered checks'):
+                validate()
+            (receipt / 'saved').rename(second)
+            (self.trace / 'complete').write_text('2')
+            with self.assertRaisesRegex(ValueError, 'ordered checks'):
+                validate()
+        summary.write_text(json.dumps([statuses, {skipped.name: reason.replace('macos', 'linux')}, [0, 0]]))
+        with self.assertRaisesRegex(ValueError, 'wrong skips'):
+            validate()
+
+    def test_inventory_cannot_hide_crash_or_partial_refusal(self):
+        gap = b'kova-inventory\tgap\tc2l0ZQ==\tZ2Fw\n'
+        end = BODIES + b'kova-inventory\tend\t\tMw==\n'
+        fields = {'exit': b'3', 'stdout': b'', 'stderr': gap + end}
+        reader = qualification.check_inventory.completed
+        self.assertFalse(check_health(fields, reader))
+        for change in ({'exit': b'SIGABRT'}, {'stdout': b'partial'}, {'stderr': gap}, {'stderr': end},
+                       {'stderr': b'panic: broken\n' + gap + end}, {'stderr': gap + end + end},
+                       {'stderr': gap + end.rstrip()}, {'stderr': gap + end + b'partial\n'},
+                       {'stderr': gap + end.removeprefix(BODIES)}, {'stderr': b'unported: partial\n' + gap + end}):
+            self.assertTrue(check_health(fields | change, reader), change)
+
+    def test_baseline_capture_uses_only_decisions_and_candidate_for_both_passes(self):
+        self.prepare('expressions/vector_in_interpolation')
+        name = 'expressions/vector_in_interpolation'
+        root = self.trace.parent
+        candidate = root / 'kova'
+        candidate.touch()
+        args = SimpleNamespace(candidate=candidate, scratch=root, qualify='baseline-python', jobs=1)
+        frozen_case = frozen.load(root)[name]
+        all_paths = [self.case, shutil.copytree(self.case, self.case.with_name('unratcheted'))]
+        visits = []
+
+        def observer(paths, jobs, *, candidate_inputs, reference=None, inventory=False):
+            self.assertEqual(paths, all_paths if inventory else [self.case])
+            if inventory:
+                self.assertIsNone(reference)
+            else:
+                self.assertEqual((reference / self.case.name / 'run-eligible').read_bytes(), b'1')
+
+            def capture(side, _):
+                visits.append(inventory)
+                self.assertEqual(side.exe.name, 'kova')
+                receipt = side.runtime / 'receipts'
+                receipt.mkdir()
+                for path in paths:
+                    trace = shutil.copytree(self.trace, receipt / path.name)
+                    if inventory:
+                        for index in ('0', '1'):
+                            (trace / index / 'stderr').write_bytes(INVENTORY_OK)
+                (receipt / 'summary.json').write_text(json.dumps([{p.name: 'pass' for p in paths}, {}, [0, 0]]))
+            return capture
+
+        with (patch.object(oracle, 'CASES', self.case.parents[1]), patch.object(frozen, 'load', return_value={name: frozen_case}),
+              patch.object(oracle, 'check_observer', observer), patch.object(reference_cache, 'lease', side_effect=AssertionError)):
+            rows, failures, _ = qualification.qualify(args, [self.case], all_paths, self.keys)
+            self.assertEqual(visits, [False, True])
+            self.assertEqual(failures, [])
+            self.assertEqual([row[1:6] for row in rows], [(name, 'check', 'format probe', 1, 'equal')])
+            with patch.object(frozen, 'load', side_effect=ValueError('corrupt baseline')), self.assertRaisesRegex(
+                    ValueError, 'corrupt baseline'):
+                qualification.qualify(args, [self.case], all_paths, self.keys)
+            self.assertEqual(visits, [False, True])
+
     def test_stale_inputs(self):
         self.prepare()
         with self.assertRaisesRegex(ValueError, 'sidecars'):
@@ -722,6 +832,20 @@ class CheckBaseline(unittest.TestCase):
         for bad in (rows[:-1], rows + rows[:1], rows[::-1]):
             with self.assertRaises(ValueError):
                 read(bad)
+
+    def test_corrupt_index_blocks_all_four_comparisons_before_capture(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(frozen, 'DATA', Path(tmp)):
+            runner = Path(tmp) / 'cases'
+            runner.touch()
+            (Path(tmp) / 'checks.tsv').write_text('corrupt')
+            case = oracle.CASES / 'expressions/vector_in_interpolation'
+            args = SimpleNamespace(scratch=tmp, runner=runner, reference_cache=Path(tmp) / 'cache')
+            with patch('builtins.print'), patch('cases_runner.X86_LINUX', True):
+                with self.assertRaisesRegex(ValueError, 'baseline index'):
+                    sweep(args, [case], [case])
+                for args.qualify in ('live-python', 'baseline-runner', 'baseline-python'):
+                    with self.subTest(mode=args.qualify), self.assertRaisesRegex(ValueError, 'baseline index'):
+                        qualification.qualify(args, [case], [case], set())
 
     def test_rejects_corrupt_evidence_and_edited_file(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(frozen, 'DATA', Path(tmp)):

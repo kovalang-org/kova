@@ -1,6 +1,7 @@
 """Parse the producer's verdict, not just the exit status or a line prefix."""
 
 from collections import Counter
+import csv
 import hashlib
 import json
 import re
@@ -13,6 +14,26 @@ def completed(label, expected, actual):
         return [f'no {label} selected']
     if want != got:
         return [f'{label}: missing {list((want - got).elements())[:5]}, extra {list((got - want).elements())[:5]}']
+    return []
+
+
+def qualified_checks(report, keys, *, scoreboard=False):
+    """Require the individual parity results, not just the totals in the log."""
+    actual = []
+    try:
+        with report.open(newline='', encoding='utf-8') as file:
+            for row in csv.DictReader(file, delimiter='\t', strict=True):
+                key = row['case'], row['command'], row['fixture'], int(row['occurrence'])
+                if scoreboard and key not in keys:
+                    continue
+                if (row['sidecars'] != 'absent' or row['streams_equal'] != 'True'
+                        or (row['verdict'], row['stream']) not in (('equal', ''), ('unported', 'rows'))):
+                    return [f'failed qualified check: {key}']
+                actual.append(key)
+    except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
+        return [f'invalid check report: {error}']
+    if actual != list(keys):
+        return completed('qualified checks', keys, actual) or ['qualified checks out of order']
     return []
 
 
