@@ -425,11 +425,11 @@ fn (s: Selector).in_frame_cache(
     frame: FrameValues,
 ) bool {
     let where: Addressed = s.address_of(m, g, ty, ptr, null)
-    let slot: ?SlotId = where.mem.slot
-    if slot == null {
+    let address: ?FrameAddress = where.mem.frame_address()
+    if address == null {
         return false
     }
-    return frame.lookup(where.mem) != null || g.slot_rows()[usize(slot.index)].temporary_flag
+    return frame.lookup(address) != null || g.slot_rows()[usize(address.slot.index)].temporary_flag
 }
 
 // The ALU operation at `user` load `k` is the first operand of, or either
@@ -577,27 +577,19 @@ fn bounds_count(g: core::Graph, p: core::Payloads, block: BlockId, k: usize, v: 
 
 // The frame-value cache.
 
+fn (m: Memory).frame_address() ?FrameAddress {
+    let slot: ?SlotId = m.slot
+    if slot == null {
+        return null
+    }
+    return FrameAddress{ slot: slot, offset: m.offset, width: lane_bytes(m.ty) }
+}
+
 fn FrameValues.new() FrameValues {
-    let blank = FrameEntry{ memory: Memory{ ty: Lane.Bool, .. }, value: ValueId{ index: 0 } }
+    let blank = FrameAddress{ slot: SlotId{ index: 0 }, offset: 0, width: 0 }
     return FrameValues{
-        recent: [
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-            blank,
-        ],
+        recent: [16]FrameEntry.filled(FrameEntry{ address: blank, value: ValueId{ index: 0 } }),
+        buckets: [16]u16.filled(0),
         ..
     }
 }
@@ -607,28 +599,33 @@ fn (f: mut FrameValues)->clear() {
     f.next = 0
 }
 
-fn (f: FrameValues).has(i: usize) bool {
-    return (f.occupied & (1 << u16(i))) != 0
+// Each ring position stays in its slot bucket until overwritten. Filtering
+// by occupied makes invalidation (including a full clear) independent of it.
+fn (f: FrameValues).candidates(slot: SlotId) u16 {
+    return f.buckets[usize(slot.index & 15)] & f.occupied
 }
 
 fn (f: mut FrameValues)->forget(slot: SlotId) {
-    for i in 0..<16 {
-        if f.has(i) && f.recent[i].memory.slot == slot {
+    var bits: u16 = f.candidates(slot)
+    for bits != 0 {
+        let i = usize(low_bit(u64(bits)))
+        bits &= bits - 1
+        if f.recent[i].address.slot == slot {
             f.occupied &= ~(1 << u16(i))
         }
     }
 }
 
-fn (f: mut FrameValues)->store(dest: Memory, value: ValueId) {
-    for i in 0..<16 {
-        if !f.has(i) {
-            continue
-        }
-        let e: FrameEntry = f.recent[i]
+fn (f: mut FrameValues)->store(dest: FrameAddress, value: ValueId) {
+    var bits: u16 = f.candidates(dest.slot)
+    for bits != 0 {
+        let i = usize(low_bit(u64(bits)))
+        bits &= bits - 1
+        let a: FrameAddress = f.recent[i].address
         if (
-            e.memory.slot == dest.slot
-            && i64(e.memory.offset) < i64(dest.offset) + i64(lane_bytes(dest.ty))
-            && i64(dest.offset) < i64(e.memory.offset) + i64(lane_bytes(e.memory.ty))
+            a.slot == dest.slot
+            && i64(a.offset) < i64(dest.offset) + i64(dest.width)
+            && i64(dest.offset) < i64(a.offset) + i64(a.width)
         ) {
             f.occupied &= ~(1 << u16(i))
         }
@@ -636,24 +633,24 @@ fn (f: mut FrameValues)->store(dest: Memory, value: ValueId) {
     f->remember(dest, value)
 }
 
-fn (f: mut FrameValues)->remember(memory: Memory, value: ValueId) {
-    f.recent[usize(f.next)] = FrameEntry{ memory: memory, value: value }
-    f.occupied |= 1 << u16(f.next)
+fn (f: mut FrameValues)->remember(address: FrameAddress, value: ValueId) {
+    let i = usize(f.next)
+    let bit: u16 = 1 << u16(f.next)
+    let old: SlotId = f.recent[i].address.slot
+    f.buckets[usize(old.index & 15)] &= ~bit
+    f.recent[i] = FrameEntry{ address: address, value: value }
+    f.buckets[usize(address.slot.index & 15)] |= bit
+    f.occupied |= bit
     f.next = (f.next + 1) & 15
 }
 
-fn (f: FrameValues).lookup(address: Memory) ?ValueId {
-    for i in 0..<16 {
-        if !f.has(i) {
-            continue
-        }
-        let e: FrameEntry = f.recent[i]
-        if (
-            address.slot == e.memory.slot
-            && address.offset == e.memory.offset
-            && lane_bytes(address.ty) == lane_bytes(e.memory.ty)
-        ) {
-            return e.value
+fn (f: FrameValues).lookup(address: FrameAddress) ?ValueId {
+    var bits: u16 = f.candidates(address.slot)
+    for bits != 0 {
+        let i = usize(low_bit(u64(bits)))
+        bits &= bits - 1
+        if f.recent[i].address == address {
+            return f.recent[i].value
         }
     }
     return null
@@ -980,20 +977,21 @@ fn (s: mut Selector)->select_memory(
         index = where.index
     }
     if g.sanitizer == core::Sanitizer.None {
+        let address: ?FrameAddress = addr.frame_address()
         if value != null {
-            if addr.slot != null {
-                frame->store(addr, value)
+            if address != null {
+                frame->store(address, value)
             } else {
                 frame->clear()
             }
-        } else if addr.slot != null {
-            let known: ?ValueId = frame.lookup(addr)
+        } else if address != null {
+            let known: ?ValueId = frame.lookup(address)
             let d: ?Operand = dst
             if known != null {
                 s->convert_copy(mut m, ty, known, d)
                 return
             }
-            frame->remember(addr, (d ?? no_operand()).value)
+            frame->remember(address, (d ?? no_operand()).value)
         }
     }
     var uses: [3]Operand = [no_operand(), no_operand(), no_operand()]
