@@ -94,14 +94,15 @@ class DarwinChild:
         stack.callback(self.queue.close)
         event = select.kevent(child.pid, filter=select.KQ_FILTER_PROC, fflags=select.KQ_NOTE_EXIT,
                               flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT)
-        # Registration can lose to exit. Poll *after* registering, before any
-        # other wait; once reaped, never signal the now reusable PID.
         try:
             self.queue.control([event], 0, 0)
         except ProcessLookupError:
-            if child.poll() is None:
-                raise
-        self.exited = child.poll() is not None
+            # An exiting child can disappear from EVFILT_PROC before its
+            # status is waitable. No exit event will arrive; reap it here.
+            child.wait()
+            self.exited = True
+        else:
+            self.exited = child.poll() is not None
         self.pending = None
 
     def ready(self, streams, timeout=None):
@@ -325,10 +326,17 @@ def symbols(path, option):
     if code:
         raise ValueError(f'nm failed: {err!r}')
     names = [line.split()[-1] for line in out.splitlines() if len(line.split()) >= 2]
+    if sys.platform == 'darwin':
+        names = [name.removeprefix(b'_') for name in names]
     return sorted(name for name in names if not re.match(rb'__(?:start_|stop_|.*san_)', name))
 
 
 def host(case, cwd, flag):
+    text = host_output(case, cwd, flag)
+    return text.replace(b'.dylib', b'.so') if sys.platform == 'darwin' else text
+
+
+def host_output(case, cwd, flag):
     thread = flag == '--sanitize=thread'
     dest = case.work / (case.name + ('-library-thread' if thread else '-library'))
     dest.mkdir()
@@ -351,7 +359,8 @@ def host(case, cwd, flag):
     archive = dest / f'lib{header.stem}.a'
     if not thread:
         static = symbols(archive, '-g')
-        dynamic = symbols(archive.with_suffix('.so'), '-D')
+        dynamic = (symbols(archive.with_suffix('.dylib'), '-g') if sys.platform == 'darwin'
+                   else symbols(archive.with_suffix('.so'), '-D'))
         declarations = [line.partition(b'/*')[0].rstrip() for line in text.splitlines()]
         functions = sorted(re.split(rb'[ *]', line.partition(b'(')[0].rstrip())[-1] for line in declarations
                            if line.endswith(b');') and not line.startswith(b'//'))

@@ -14,7 +14,7 @@ lanes do; tools/gate/workflow.py's archive-setup prepares the runner):
 
 - x86-64 Linux: the Python runner's ordinary pass of every case, judged as `main`'s case lanes judge it: each
   case passes, or doesn't run because its `needs.txt` names other targets.
-- arm64: run the first pass of the platform's target lane with Python on Linux and a Zig runner on macOS
+- arm64: run the first pass of the platform's target lane with Python
   (tools/target_cases.py's NATIVE), judged against its ratchet; new passes are noted, not failed.
 
 Then it prints the pass's wall and CPU time. `--filter` runs only the cases whose name contains one of its words.
@@ -54,10 +54,11 @@ def run(argv, *, env=None):
     return child.returncode, lines
 
 
-def identity(archive, kova):
+def identity(archive, kova, platform):
+    library = 'libkova-runtime-dev-threads.dylib' if platform == 'macos-arm64' else 'libkova-runtime-dev.so'
     runtime = kova.with_name('kova-runtime')
-    if not kova.is_file() or not os.access(kova, os.X_OK) or not (runtime / 'libkova-runtime-dev.so').is_file():
-        raise ValueError('expected executable kova and adjacent Linux kova-runtime')
+    if not kova.is_file() or not os.access(kova, os.X_OK) or not (runtime / library).is_file():
+        raise ValueError(f'expected executable kova and adjacent kova-runtime/{library}')
     tree = hashlib.sha256()
     for path in (kova.parent, kova, runtime, *sorted(runtime.rglob('*'))):
         if path.is_symlink():
@@ -78,31 +79,29 @@ def unpack(archive, scratch, platform):
     return scratch / top / 'kova'
 
 
-def log_runner(runner, identity):
-    platform = target_cases.host_target()
-    revision = os.environ.get('GITHUB_SHA', 'local')
-    print(f'release cases: {platform} revision={revision} runner={runner} {identity}', flush=True)
-
-
-def linux(archive, kova, scratch, paths, jobs, report, case_pass):
+def check(archive, kova, scratch, paths, jobs, report, platform):
     import check_cases
 
-    before = identity(archive, kova)
-    log_runner('python', before)
+    before = identity(archive, kova, platform)
+    revision = os.environ.get('GITHUB_SHA', 'local')
+    print(f'release cases: {platform} revision={revision} runner=python {before}', flush=True)
     # Stage only the selected cases. Judge against the original files, not the worker's copies.
     cases = scratch / 'cases'
     chunks.stage_cases(paths, cases, paths)
     env = {k: v for k, v in os.environ.items() if k != 'KOVA' and not k.startswith('KOVA_')}
-    flags = case_pass.flags if case_pass else ('--mode=ordinary',)
+    native = target_cases.NATIVE.get(platform)
+    case_pass = native.passes[0] if native else None
+    flags = case_pass.flags if case_pass and case_pass.flags else ('--mode=ordinary',)
     status, lines = run([*target_cases.DELEGATED, sys.executable, chunks.PYTHON_RUNNER, kova, cases,
                          *flags, f'--jobs={jobs}', f'--report={report}'], env=env)
-    problems = check_cases.validate(report, paths, lines, mode='written-static' if case_pass else 'ordinary',
-                                    target=case_pass.ratchet if case_pass else None)
-    if status not in ((0, 1, 125) if case_pass else (0,)):
+    mode = 'written-static' if '--mode=written-static' in flags else 'ordinary'
+    ratchet = case_pass.ratchet if case_pass else None
+    problems = check_cases.validate(report, paths, lines, mode=mode, target=ratchet)
+    if status not in ((0, 1, 125) if ratchet else (0,)):
         problems.append(f'the case runner exited {status}')
-    if identity(archive, kova) != before:
+    if identity(archive, kova, platform) != before:
         problems.append('archive, compiler or runtime changed during cases')
-    if not problems and case_pass and target_cases.check(case_pass.ratchet, report, new_ok=True, scope=paths):
+    if not problems and ratchet and target_cases.check(ratchet, report, new_ok=True, scope=paths):
         problems.append('native target ratchet failed')
     return problems
 
@@ -117,10 +116,8 @@ def main():
     if args.report and os.path.lexists(args.report):
         p.error(f'--report: {args.report} already exists')
     platform = target_cases.host_target()
-    native = target_cases.NATIVE.get(platform)
-    if native is None and platform != 'linux-x86_64':
+    if platform not in target_cases.NATIVE and platform != 'linux-x86_64':
         p.error(f'no case pass for {platform}')
-    case_pass = native.passes[0] if native else None
     paths = chunks.case_paths(ROOT)
     names = set(paths)
     if args.filter:
@@ -131,54 +128,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix='kova-release-cases-') as scratch:
         scratch = Path(scratch)
         report = args.report.absolute() if args.report else scratch / 'report.jsonl'
-        if platform == 'macos-arm64':
-            log_runner('zig', f'archive sha256={verdicts.compiler_digest(args.archive)}')
-            subprocess.run(['tar', 'xzf', args.archive.resolve(), '-C', scratch], check=True)
-            kova = next(scratch.glob('kova-*/kova'), None)
-            if kova is None:
-                print(f'FAIL: {args.archive} holds no kova-<platform>/kova')
-                return 1
-            subprocess.run(['zig', 'build', 'cases-runner', '--prefix', scratch / 'runner', '--summary', 'line'],
-                           cwd=ROOT, check=True)
-        else:
-            try:
-                kova = unpack(args.archive, scratch, platform)
-            except (OSError, ValueError, tarfile.TarError) as exc:
-                print(f'FAIL: {exc}')
-                return 1
         start, cpu = time.monotonic(), children_cpu()
-        if platform == 'macos-arm64':
-            status, lines = run([*target_cases.DELEGATED, scratch / 'runner/bin/cases', kova, target_cases.CASES,
-                                 *case_pass.flags,
-                                 *([f'--filter={",".join(args.filter)}'] if args.filter else []),
-                                 f'--jobs={args.jobs}', f'--report={report}'])
-            # As the target lane: a failed (1) or declined (125) case is the ratchet's to judge, anything else the
-            # runner's.
-            failed = int(status not in (0, 1, 125) or not report.is_file())
-            if failed:
-                print(f'FAIL: the case runner exited {status}' + ('' if report.is_file() else ', with no report'))
-            if report.is_file():
-                # A failed final flush can exit 1 like a failed case. Even a whole-row prefix
-                # could hide a new failure beyond the ratchet.
-                try:
-                    if not report.read_bytes().endswith(b'\n'):
-                        raise ValueError('empty or truncated case report')
-                    chunks.case_rows(report, names)
-                except (OSError, ValueError) as exc:
-                    print(f'FAIL: {exc}')
-                    failed = 1
-                else:
-                    failed |= target_cases.check(case_pass.ratchet, report, new_ok=True,
-                                                 scope=names if args.filter else None)
-        else:
-            try:
-                selected = {name: paths[name] for name in names}
-                problems = linux(args.archive, kova, scratch, selected, args.jobs, report, case_pass)
-            except (OSError, ValueError) as exc:
-                problems = [str(exc)]
-            for line in problems:
-                print(f'FAIL {line}')
-            failed = bool(problems)
+        try:
+            kova = unpack(args.archive, scratch, platform)
+            selected = {name: paths[name] for name in names}
+            problems = check(args.archive, kova, scratch, selected, args.jobs, report, platform)
+        except (OSError, ValueError, tarfile.TarError) as exc:
+            problems = [str(exc)]
+        for line in problems:
+            print(f'FAIL {line}')
+        failed = bool(problems)
         wall, cpu = time.monotonic() - start, children_cpu() - cpu
     print(f'release cases: {platform}: {len(names)} cases, {"FAIL" if failed else "pass"}; '
           f'{wall:.0f} s wall, {cpu:.0f} s CPU, {args.jobs} jobs')

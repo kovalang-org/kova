@@ -55,12 +55,28 @@ int main(int argc, char **argv) {
             _exit(0);
         }
         while (kill(pid, 0) == 0) usleep(1000);
+    } else if (!strcmp(argv[1], "reaped-abort")) {
+        pid_t pid = child();
+        if (pid == 0) abort();
+        int status;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
     } else if (!strcmp(argv[1], "re-exec")) {
         burn((void *)&short_cpu);
         execl(argv[0], argv[0], "worker", NULL);
         abort();
     } else if (!strcmp(argv[1], "threads")) {
         all_threads(short_cpu);
+    } else if (!strcmp(argv[1], "fanout")) {
+        // No process alone should reach the per-process CPU limit.
+        for (int i = 0; i < 4; ++i) {
+            if (child() == 0) {
+                int64_t duration = INT64_C(30000000000);
+                burn(&duration);
+                _exit(0);
+            }
+        }
+        for (int i = 0; i < 4; ++i) assert(wait(NULL) > 0);
     } else if (!strcmp(argv[1], "cpu-limit")) {
         all_threads(INT64_C(600000000000));
     } else if (!strcmp(argv[1], "detached") || !strcmp(argv[1], "hold") || !strcmp(argv[1], "crash")) {

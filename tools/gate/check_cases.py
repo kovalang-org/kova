@@ -145,7 +145,7 @@ def action_key(action):
     if 'variant' in action and not isinstance(action['variant'], str):
         raise ValueError(f'{kind}: invalid variant')
     if 'fix_rechecks' in action and (kind not in ('test_default', 'test_variant')
-                                     or not case_watch.within_budget(action['fix_rechecks'])):
+                                     or not case_watch.within_budget(action['fix_rechecks'], fix=True)):
         raise ValueError(f'{kind}: invalid fix timing')
     if not case_watch.within_budget(action['cost']):
         raise ValueError(f'{kind}: invalid action timing')
@@ -185,11 +185,11 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
         if not paths or not report.read_bytes().endswith(b'\n'):
             return ['empty selection or truncated case report']
         rows = chunks.case_rows(report, paths)
-        route = '' if mode == 'ordinary' else mode
+        route = '' if mode == 'ordinary' else target or mode
         skips = verdicts.target_skips(lines)
         # Only the target ratchet can decide whether a decline or failure is a regression.
         failed = sum(row['status'] == 'fail' for row in rows.values()) if target else len(retry)
-        failures = verdicts.cases(lines, target or route, len(paths), failed)
+        failures = verdicts.cases(lines, route, len(paths), failed)
         if not target and not retry:
             failures += chunks.check_rows(rows, route, skips)
         targets = set()
@@ -220,7 +220,10 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
             if mode == 'release-compile' and (row.get('first_blocker') or any('fix_rechecks' in a for a in actions)):
                 failures.append(f'{name}: unexpected blocker or fixes in release sweep')
             expected = check_actions(cache) if mode == 'check' else run_cases.expected_actions(case, mode)
-            if (row['status'] != ('not-run' if skipped else 'pass')
+            # A native ordinary verdict belongs to the ratchet, but even a known
+            # failure must account for the entire action plan.
+            statuses = ('pass', 'fail', 'decline') if target and mode == 'ordinary' else ('pass',)
+            if (row['status'] not in (('not-run',) if skipped else statuses)
                     or [action_key(a) for a in actions] != ([] if skipped else list(expected))):
                 failures.append(f'{name}: wrong {mode} actions or status')
             elif verify_lowered and not all(verified_flags(name, mode, a) for a in actions):

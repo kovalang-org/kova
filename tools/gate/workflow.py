@@ -4,7 +4,7 @@ around tools/test.py, which plans, runs and judges it.
 
   tools/gate/workflow.py setup DIR      the host's packages (and on Linux its user manager); Zig and Go in DIR when needed;
                                         on another branch, its commit as main (in a GitHub Actions job only)
-  tools/gate/workflow.py archive-setup DIR   host tools for archive cases (Zig only on macOS)
+  tools/gate/workflow.py archive-setup DIR   host tools for archive cases (no Zig or seed)
   tools/gate/workflow.py seed FILE      verify and install a previously downloaded native bootstrap seed
   tools/gate/workflow.py zig DIR        Zig alone, as setup installs it (the release workflow's build)
   tools/gate/workflow.py report OUT     the job summary, and the artifact's files in OUT
@@ -193,17 +193,17 @@ def setup(directory, *, archive=False):
         output('GITHUB_ENV', f'XDG_RUNTIME_DIR=/run/user/{uid}')
         output('GITHUB_ENV', f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus')
 
+    directory = Path(directory)
+    if archive:
+        return install_go(directory)
     from preflight import WORKER_EXTRA, needs_zig, shard_needs_zig
 
-    directory = Path(directory)
-    if archive and host_target() in ('linux-x86_64', 'linux-arm64'):
-        return install_go(directory)
     if only == 'runtime-conformance':  # C tools only, on every machine.
         output('GITHUB_OUTPUT', 'no_zig=true')
         return 0
     shard = os.environ.get('SHARD')
     target = host_target()
-    if not archive and target in ('linux-arm64', 'macos-arm64') and (not only or only == target):
+    if target in ('linux-arm64', 'macos-arm64') and (not only or only == target):
         install_seed()
     elif target == 'linux-x86_64' and (not shard or shard == 'bootstrap'):
         from batch import development_roles

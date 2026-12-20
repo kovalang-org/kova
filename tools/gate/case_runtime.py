@@ -1,13 +1,20 @@
-"""Runtime choices for the Linux x86-64 test and run passes."""
+"""Runtime choices for the test and run passes."""
+
+from pathlib import Path
+import sys
 
 from case_files import HOST
+from case_program import plain
 
 HEAP = '--internal-checked-heap'
 SANITIZE = '--sanitize'
 
 
-def leaves(mode, kind, flags):
+def leaves(mode, kind, flags, args=()):
     """Only the heap census repeats actions that explicitly choose its runtime."""
+    if (mode == 'ordinary' and sys.platform == 'darwin' and kind == 'run'
+            and [plain(word) for word in args[-2:]] == ['>', '/dev/full'] and not Path('/dev/full').exists()):
+        return True
     if mode == 'ordinary':
         return False
     if kind in ('build', 'check'):

@@ -1,4 +1,4 @@
-"""Linux execution and snapshot comparison for the focused case runner."""
+"""Native execution and snapshot comparison for the focused case runner."""
 
 from contextlib import contextmanager
 from functools import cached_property
@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import resource
 import shutil
+import sys
 import time
 
 import case_cache
@@ -94,7 +95,7 @@ def expected_actions(case, mode, *, snapshot_dir=None):
             yield kind if kind in ('build', 'check') else 'test_variant', line
     if case_files.default_section(snapshot_dir or case, mode).rpartition(b'\n')[2] == b'exit: 0':
         for line in lines(case / 'runs.txt'):
-            if not leaves(mode, 'run', program.run_args(line)[0]):
+            if not leaves(mode, 'run', *program.run_args(line)):
                 yield 'run', line
         if mode == 'ordinary':
             for flag in hosts(case):
@@ -315,15 +316,21 @@ class Case:
 
     def run(self, update=False):
         path, reason, wanted = case_files.snapshot_file(self.case, self.mode)
+        if sys.platform == 'darwin' and (self.case / 'io-note.txt').is_file():
+            # A threads-only host never announces a choice of I/O backend.
+            wanted = snapshot.without_io_notes(wanted)
         updates = {} if update else None
         ordinary = self.mode == 'ordinary'
         if not ordinary:
             wanted = snapshot.runtime_snapshot(wanted)
-        remaining = iter(()) if ordinary else iter(snapshot.sections(wanted))
+        remaining = None
 
-        def retained(kind, line, flags):
-            if not leaves(self.mode, kind, flags):
+        def retained(kind, line, flags, args=()):
+            nonlocal remaining
+            if not leaves(self.mode, kind, flags, args):
                 return False
+            if remaining is None:
+                remaining = iter(snapshot.sections(snapshot.runtime_snapshot(wanted)))
             # Consume each excluded occurrence once, in fixture order. The final
             # comparison still checks its position relative to executed actions.
             label = 'run' if kind == 'run' else 'test'
@@ -331,6 +338,8 @@ class Case:
             for section in remaining:
                 if section.startswith(header):
                     actual.extend(section)
+                    if ordinary:
+                        print(f'{self.name}: host lacks /dev/full; kept snapshot of {line}', file=sys.stderr)
                     return True
             raise ValueError(f'missing snapshot section: {line}')
 
@@ -356,7 +365,7 @@ class Case:
         if code == 0:
             for line in self.run_lines():
                 flags, args = program.run_args(line)
-                if retained('run', line, flags):
+                if retained('run', line, flags, args):
                     continue
                 with self.action('run', line):
                     actual.extend(f'\nrun: {line}\n'.encode() + program.program(self, self.cwd, line, flags, args))

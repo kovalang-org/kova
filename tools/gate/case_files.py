@@ -1,14 +1,17 @@
-"""Linux case targets, prerequisites and local fixture dependencies."""
+"""Native case targets, prerequisites and local fixture dependencies."""
 
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import subprocess
+import sys
 
 
-HOST = 'linux-arm64' if platform.machine() in ('arm64', 'aarch64') else 'linux-x86_64'
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from target_cases import host_target  # noqa: E402
+
+HOST = host_target()
 TARGETS = {f'{system}-{arch}' for system in ('linux', 'macos', 'windows') for arch in ('x86_64', 'arm64')}
 
 
@@ -77,7 +80,7 @@ def missing(case, tmp, cc, target=HOST):
                 return reason
         elif line.startswith('cpu:'):
             flags = next((s.split(':')[1].split() for s in Path('/proc/cpuinfo').read_text().splitlines()
-                          if s.startswith('flags')), [])
+                          if s.startswith('flags')), []) if sys.platform.startswith('linux') else []
             for feature in line[4:].split():
                 if feature not in flags:
                     return f'the CPU lacks `{feature}`'
@@ -105,7 +108,7 @@ def environment(case, tmp, cc):
                GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_ALLOW_PROTOCOL='file',
                KOVA_TEST_FRESH='1', KOVA_INTERNAL_TEST_NOTICE_SECONDS='0')
 
-    def run(*args):
+    def run(*args, env=env):
         subprocess.run(args, env=env, check=True, stdout=subprocess.DEVNULL)
 
     libs = tmp / 'libs' / case.name
@@ -116,7 +119,10 @@ def environment(case, tmp, cc):
             if source.is_symlink() or not source.is_file():
                 continue
             run(*cc, '-c', '-o', objects / source.with_suffix('.o').name, source)
-        run(shutil.which('ar') or 'llvm-ar', 'rcsD', libs / f'lib{lib.name}.a', *sorted(objects.glob('*.o')))
+        # Apple ar takes deterministic timestamps from the environment, not -D.
+        flags = 'rcs' if sys.platform == 'darwin' else 'rcsD'
+        run(shutil.which('ar') or 'llvm-ar', flags, libs / f'lib{lib.name}.a', *sorted(objects.glob('*.o')),
+            env=dict(env, ZERO_AR_DATE='1'))
     if libs.exists():
         env['LIBRARY_PATH'] = str(libs) + (':' + env['LIBRARY_PATH'] if 'LIBRARY_PATH' in env else '')
 
@@ -143,7 +149,7 @@ def snapshot_file(case, mode='ordinary'):
     """Return the selected file, its preserved prefix and the comparison bytes."""
     base = case / 'expected.txt'
     text = base.read_bytes()
-    overrides = ['expected-epoll.txt']
+    overrides = ['expected-macos.txt' if sys.platform == 'darwin' else 'expected-epoll.txt']
     if mode == 'sanitized-runtime':
         overrides.insert(0, 'expected-sanitized-runtime.txt')
     for name in overrides:

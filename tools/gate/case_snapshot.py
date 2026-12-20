@@ -49,6 +49,13 @@ def matches(wanted, actual):
 ERROR = re.compile(rb'^[^ \n]+:\d+:\d+: error\[', re.M)
 
 
+def without_io_notes(text):
+    # Both diagnostics and quoted program stderr can contain several notes.
+    text = re.sub(rb'^(?P<quote>\| |)note\[threaded-io\]: [^\n]*\n?(?:(?P=quote)  [^\n]*\n?){0,9}',
+                  b'', text, flags=re.M)
+    return re.sub(rb'^stderr:\n(?!\| )', b'', text, flags=re.M)
+
+
 def check_kind(name, output):
     if name.startswith(('dev_', 'fmt_')):
         return

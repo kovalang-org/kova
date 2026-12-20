@@ -24,14 +24,18 @@ def row(name):
     return {'case': name, 'class': 'eligible', 'status': 'pass', 'timing': dict(COST, actions=actions)}
 
 
-class Linux(unittest.TestCase):
+class Archive(unittest.TestCase):
     platform = 'linux-x86_64'
     flags = ['--mode=ordinary']
+    library = 'libkova-runtime-dev.so'
 
     def setUp(self):
+        import case_files
+
+        self.enterContext(patch.object(case_files, 'HOST', self.platform))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.top = root / f'kova-{self.platform}'
-        self.runtime = self.top / 'kova-runtime/libkova-runtime-dev.so'
+        self.runtime = self.top / 'kova-runtime' / self.library
         self.runtime.parent.mkdir(parents=True)
         self.runtime.write_bytes(b'runtime')
         self.kova = self.top / 'kova'
@@ -83,7 +87,7 @@ class Linux(unittest.TestCase):
             return cases.main()
 
 
-class Ordinary(Linux):
+class Ordinary(Archive):
     def test_keep_original_report_even_on_failure(self):
         self.assertEqual(self.judge(), 0)
         self.assertFalse(self.report.exists())
@@ -110,45 +114,6 @@ class Ordinary(Linux):
             self.assertEqual(error.exception.code, 2)
             run.assert_not_called()
         self.assertEqual(output.read_bytes(), b'old')
-
-    def test_native_reports_survive_cleanup_without_overriding_the_ratchet(self):
-        def setup(argv, **kwargs):
-            if argv[0] == 'tar':
-                top = argv[-1] / f'kova-{platform}'
-                top.mkdir()
-                (top / 'kova').touch()
-
-        def runner(argv):
-            self.assertEqual(argv[-1], f'--report={output}')
-            if data is not None:
-                output.write_bytes(data)
-            return status, []
-
-        self.archive.write_bytes(b'archive')
-        output = self.archive.with_name('native.jsonl')
-        sys.argv.extend(['--report', str(output)])
-        self.enterContext(patch.object(cases.subprocess, 'run', setup))
-        self.enterContext(patch.object(cases, 'run', runner))
-        self.enterContext(patch.object(cases.target_cases, 'corpus', return_value={'alpha', 'beta'}))
-        ratchet = cases.target_cases.Ratchet({'alpha'})
-        self.enterContext(patch.object(cases.target_cases, 'read_ratchet', return_value=ratchet))
-        self.enterContext(patch.dict('os.environ', GITHUB_SHA='revision123'))
-        prefix = b'{"case":"alpha", "status":"pass"}\n'
-        good = prefix + b'{"case":"beta", "status":"not-run"}\n'
-        platform = 'macos-arm64'
-        with patch.object(cases.target_cases, 'host_target', return_value=platform):
-            for status, data, expected in ((0, good, 0), (1, good, 0), (125, good, 0), (-9, good, 1),
-                                           (1, prefix, 1), (1, good[:-1], 1), (0, good[:-3], 1),
-                                           (0, good.replace(b'pass', b'fail'), 1), (0, None, 1)):
-                with self.subTest(platform=platform, status=status, data=data):
-                    self.assertEqual(cases.main(), expected, self.log.getvalue())
-                    if data is None:
-                        self.assertFalse(output.exists())
-                    else:
-                        self.assertEqual(output.read_bytes(), data)
-                        output.unlink()
-            self.assertIn(f'{platform} revision=revision123 runner=zig', self.log.getvalue())
-            self.assertIn(cases.verdicts.compiler_digest(self.archive), self.log.getvalue())
 
     def test_only_the_archive_compiler_and_its_runtime(self):
         self.assertEqual(self.judge(), 0, self.log.getvalue())
@@ -189,16 +154,64 @@ class Ordinary(Linux):
         self.assertEqual(self.judge(), 1)
 
 
-class Native(Linux):
+class Mac(Archive):
+    platform = 'macos-arm64'
+    library = 'libkova-runtime-dev-threads.dylib'
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(cases.target_cases, 'DELEGATED', []))
+        self.enterContext(patch.object(cases.target_cases, 'corpus', return_value={'alpha', 'beta', 'ignored'}))
+        self.ratchet = cases.target_cases.Ratchet({'alpha', 'ignored'})
+        self.enterContext(patch.object(cases.target_cases, 'read_ratchet', return_value=self.ratchet))
+
+    def test_ordinary_report_and_native_ratchet(self):
+        output = self.archive.with_name('native.jsonl')
+        sys.argv.extend(['--report', str(output)])
+        for status in (0, 1, 125, -9):
+            self.assertEqual(self.judge(status=status), int(status == -9), self.log.getvalue())
+            self.assertEqual(output.read_bytes(), self.data)
+            output.unlink()
+        self.assertIn('runner=python archive sha256=', self.log.getvalue())
+        self.assertNotIn('beta', self.ratchet.passing)
+        self.rows[1].update(status='decline', first_blocker='not supported')
+        self.assertEqual(self.judge(status=125), 0, self.log.getvalue())
+        output.unlink()
+        self.ratchet.passing.add('beta')
+        self.assertEqual(self.judge(status=125), 1)
+        self.assertEqual(output.read_bytes(), self.data)
+
+    def test_only_known_failures_are_allowed(self):
+        self.rows[1]['status'] = 'fail'
+        self.lines = ['cases: 2 cases, 1 failed']
+        self.assertEqual(self.judge(status=1), 1)
+        self.ratchet.failing['beta'] = 'known failure'
+        self.assertEqual(self.judge(status=1), 0, self.log.getvalue())
+
+    def test_exact_actions_and_identity_before_ratchet(self):
+        with patch.object(cases.target_cases, 'check') as check:
+            self.assertEqual(self.judge(replace=self.runtime), 1)
+            self.assertEqual(self.judge(truncate=True), 1)
+            self.assertEqual(self.judge(absent=True), 1)
+            self.rows[1]['timing']['actions'].reverse()
+            self.assertEqual(self.judge(), 1)
+            self.rows[1]['status'] = 'fail'
+            self.lines = ['cases: 2 cases, 1 failed']
+            self.rows[1]['timing']['actions'].pop()
+            self.assertEqual(self.judge(status=1), 1)
+            self.rows.pop()
+            self.assertEqual(self.judge(), 1)
+            check.assert_not_called()
+
+
+class Native(Archive):
     platform = 'linux-arm64'
     flags = ['--mode=written-static', '--target=linux-arm64']
 
     def setUp(self):
         super().setUp()
-        import case_files
         import written_cases
 
-        self.enterContext(patch.object(case_files, 'HOST', self.platform))
         self.enterContext(patch.object(cases.target_cases, 'corpus', return_value={'alpha', 'beta', 'ignored'}))
         self.ratchet = cases.target_cases.Ratchet({'ignored'}, qemu={'alpha': 'requires native execution'})
         self.enterContext(patch.object(cases.target_cases, 'read_ratchet', return_value=self.ratchet))

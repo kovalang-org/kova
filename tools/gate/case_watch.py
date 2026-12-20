@@ -130,9 +130,15 @@ def dispatch_order(jobs, cases):
     return sorted(order, key=builds, reverse=True) if jobs > 1 else order
 
 
-def within_budget(cost):
-    return all(type(cost[key]) is int and 0 <= cost[key] < limit
-               for key, limit in (('cpu_us', CPU_US), ('wall_us', WALL_US)))
+def within_budget(cost, *, fix=False):
+    wall, cpu = cost['wall_us'], cost['cpu_us']
+    if type(wall) is not int or not 0 <= wall < WALL_US:
+        return False
+    # The compiler measures in-process fix CPU only on Linux. Keep its
+    # explicit null on Darwin; action and coalition CPU are still required.
+    if fix and sys.platform == 'darwin' and cpu is None:
+        return True
+    return type(cpu) is int and 0 <= cpu < CPU_US
 
 
 def read_result(path):

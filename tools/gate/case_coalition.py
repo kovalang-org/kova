@@ -1,4 +1,4 @@
-"""Darwin resource coalitions. Enumeration finds signal targets, never proves emptiness."""
+"""Darwin resource coalitions. Enumeration can find survivors, never prove emptiness."""
 
 import ctypes as c
 from functools import cache

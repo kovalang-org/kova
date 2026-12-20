@@ -4,6 +4,7 @@ import io
 import json
 import shutil
 import signal
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import case_cache
+import case_files
 import case_program as program
 import case_snapshot as snapshot
 import case_watch
@@ -21,12 +23,75 @@ import run_cases
 
 class RunCases(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.case = self.root / 'example'
         self.case.mkdir()
         (self.case / 'main.kova').touch()
         self.expected = self.case / 'expected.txt'
+        self.override = self.case / ('expected-macos.txt' if sys.platform == 'darwin' else 'expected-epoll.txt')
         self.expected.write_bytes(b'1 test: 1 passed, 0 failed\nexit: 0\n')
+
+    @patch('sys.platform', 'darwin')
+    def test_mac_snapshot_retains_only_the_unavailable_redirect(self):
+        override = self.case / 'expected-macos.txt'
+        (self.case / 'expected-epoll.txt').write_text('# epoll\nexit: 1\n')
+        self.assertEqual(case_files.snapshot(self.case), self.expected.read_bytes())
+        override.write_bytes(b'#  \n')
+        with self.assertRaisesRegex(ValueError, 'needs a # reason'):
+            case_files.snapshot(self.case)
+        note = b'note[threaded-io]: reason\n  location\n'
+        (self.case / 'io-note.txt').touch()
+        (self.case / 'runs.txt').write_text('main > /dev/full\nmain\n')
+        wanted = (note + self.expected.read_bytes() + b'\nrun: main > /dev/full\nexit: 1\n'
+                  b'\nrun: main\nstderr:\n| note[threaded-io]: reason\n|   location\nexit: 0\n')
+        override.write_bytes(b'# platform\n' + wanted)
+        self.assertEqual(case_files.snapshot_file(self.case), (override, b'# platform\n', wanted))
+        exists = Path.exists
+        with (patch.object(Path, 'exists', lambda path: str(path) != '/dev/full' and exists(path)),
+              patch.object(program, 'command', side_effect=[(0, b'1 test: 1 passed, 0 failed\n', b''),
+                                                          (0, b'', b''), (0, b'', b'')])):
+            actions = []
+            (self.root / 'work').mkdir()
+            with patch('sys.stderr', new_callable=io.StringIO) as log:
+                run_cases.Case('kova', self.case, self.root / 'work', {'TMPDIR': str(self.root)}, actions).run()
+            self.assertIn('host lacks /dev/full', log.getvalue())
+            expected = [('test_default', None), ('run', 'main'), ('format', None)]
+            self.assertEqual(list(run_cases.expected_actions(self.case, 'ordinary')), expected)
+            self.assertEqual([check_cases.action_key(a) for a in actions], expected)
+
+    def test_fixture_archive(self):
+        lib = self.case / 'libs' / 'demo'
+        lib.mkdir(parents=True)
+        (lib / 'demo.c').write_text('int answer(void) { return 42; }\n')
+        case_files.environment(self.case, self.root, ['cc'])
+        archive = self.root / 'libs' / self.case.name / 'libdemo.a'
+        self.assertIn(b'demo.o', subprocess.check_output(['ar', 't', archive]).splitlines())
+
+    def test_mach_symbols_strip_exactly_one_underscore(self):
+        with (patch('sys.platform', 'darwin'), patch.object(program, 'command', return_value=(
+                0, b'lib.a(member.o):\n00 T _hello\n00 T __other\n00 T ___asan_init\n', b''))):
+            self.assertEqual(program.symbols('lib.a', '-g'), [b'_other', b'hello'])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O library and Apple nm')
+    def test_mac_library_products_symbols_and_host(self):
+        job = run_cases.Case('kova', self.case, self.root, {'TMPDIR': str(self.root)}, [])
+        (self.case / 'host.c').write_text('#include "demo.h"\nint main(void) { return answer() != 42; }\n')
+        source = self.root / 'demo.c'
+        source.write_text('int answer(void) { return 42; }\n')
+        obj = self.root / 'demo.o'
+
+        def build(dest, *args, **kwargs):
+            subprocess.run(['clang', '-c', source, '-o', obj], check=True)
+            subprocess.run(['ar', 'rcs', dest / 'libdemo.a', obj], check=True)
+            subprocess.run(['clang', '-dynamiclib', obj, '-o', dest / 'libdemo.dylib'], check=True)
+            (dest / 'demo.h').write_text('// Link libdemo.a with -lm, or libdemo.dylib\nint answer(void);\n')
+            return 0, b'', b''
+
+        with patch.object(job, 'build', build):
+            shown = program.host(job, self.case, '--sanitize')
+        self.assertIn(b'library: demo.h libdemo.a libdemo.so\n', shown)
+        self.assertNotIn(b'.dylib', shown)
+        self.assertIn(b'symbols: answer\nhost:\nexit: 0\n', shown)
 
     def test_parallel_priority_counts_variants_and_runs(self):
         cases = [self.case, self.root / 'second', self.root / 'third']
@@ -139,7 +204,7 @@ class RunCases(unittest.TestCase):
         (self.case / 'tests.txt').write_text('build\n--sanitize\n')
         (self.case / 'internals.txt').write_text('std::tls\n')
         (self.case / 'runs.txt').write_text('# ignored\nmain\nmain again\n')
-        (self.case / 'expected-epoll.txt').write_text('# override\n1 error\nexit: 1\n')
+        self.override.write_text('# override\n1 error\nexit: 1\n')
         self.expected.write_bytes(self.expected.read_bytes() + b'\nrun: main\nexit: 0\n')
         row, argv = self.sweep((0, b'1 test: 1 passed, 0 failed\n', b''), (0, b'', b''))
         self.assertEqual(argv, [['kova', 'test', '--release', '--internals=std::tls', 'main.kova'],
@@ -218,7 +283,7 @@ class RunCases(unittest.TestCase):
 
     def test_release_excludes_development_and_checks_prerequisites(self):
         needs = self.case / 'needs.txt'
-        needs.write_text('targets: macos-arm64\n')
+        needs.write_text('targets: windows-arm64\n')
         self.assertEqual(self.sweep()[0]['status'], 'not-run')
         needs.unlink()
         self.case = self.case.rename(self.root / 'dev_example')
@@ -275,6 +340,7 @@ esac
         with self.assertRaisesRegex(ValueError, 'missing snapshot section'):
             run_cases.Case(compiler, self.case, self.root / 'bad', env, [], mode).run()
 
+    @patch('case_runtime.HOST', 'linux-x86_64')
     def test_sanitized_runtime_uses_only_the_program_warmup_and_its_own_snapshot(self):
         mode = 'sanitized-runtime'
         (self.case / 'host.c').touch()
@@ -282,7 +348,7 @@ esac
         (self.case / 'tests.txt').write_text('heap dev\n--sanitize=thread\n--target=linux-arm64\n--target=linux-x86_64\n')
         (self.case / 'runs.txt').write_text('--sanitize main\n--internal-checked-heap main\nmain\n')
         self.assertEqual(case_cache.warmups([self.case], mode), {(False, '--sanitize')})
-        (self.case / 'expected-epoll.txt').write_bytes(b'# epoll\nexit: 1\n')
+        self.override.write_bytes(b'# platform\nexit: 1\n')
         override = self.case / 'expected-sanitized-runtime.txt'
         override.write_bytes(b'# sanitized\n' + self.expected.read_bytes() + (
             b'\ntest: heap dev\nexit: 0\n\ntest: --sanitize=thread\nexit: 0\n'
@@ -339,7 +405,7 @@ done
 
     def test_update_publishes_only_the_checked_snapshot_and_separate_docs(self):
         reason = b'#  why this differs  \r\n'
-        override = self.case / 'expected-epoll.txt'
+        override = self.override
         override.write_bytes(reason + b'stale')
         self.expected.write_bytes(b'')
         (self.case / 'docs.txt').write_text('example\n')
@@ -428,6 +494,15 @@ esac
         work.mkdir()
         with self.assertRaisesRegex(ValueError, 'wrong'):
             run_cases.Case(compiler, self.case, work, case.env, []).run()
+
+    def test_exit_during_darwin_watch_registration(self):
+        # The PID is gone from kqueue before waitpid(WNOHANG) has a status.
+        with (patch('sys.platform', 'darwin'), patch.object(program, 'select') as select,
+              patch.object(subprocess.Popen, 'poll', return_value=None)):
+            select.kqueue.return_value.control.side_effect = ProcessLookupError()
+            script = 'import sys; print("last"); sys.exit(7)'
+            result = program.command([sys.executable, '-c', script], self.root, None)
+        self.assertEqual(result, (7, b'last\n', b''))
 
     def test_both_streams_are_pipes_and_drain_together(self):
         script = """import os, stat, sys

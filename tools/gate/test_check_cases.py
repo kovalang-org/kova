@@ -114,6 +114,36 @@ class CheckCases(unittest.TestCase):
         self.assertEqual((row['status'], [action['kind'] for action in actions], message), ('pass', ['check'], ''))
         self.assertIs(execute(build, self.case / 'main.kova'), True)
 
+    def test_only_darwin_fix_cpu_can_be_null(self):
+        fix = self.cost | {'cpu_us': None}
+        action = dict(kind='test_default', cost=self.cost, fix_rechecks=fix)
+        with patch('sys.platform', 'darwin'):
+            self.assertEqual(check_cases.action_key(action), ('test_default', None))
+            self.assertFalse(case_watch.within_budget(fix))
+            with self.assertRaisesRegex(ValueError, 'invalid action timing'):
+                check_cases.action_key(action | {'cost': fix})
+            for bad in (fix | {'wall_us': -1}, fix | {'wall_us': case_watch.WALL_US}, fix | {'cpu_us': False}):
+                with self.assertRaisesRegex(ValueError, 'invalid fix timing'):
+                    check_cases.action_key(action | {'fix_rechecks': bad})
+            with self.assertRaises(KeyError):
+                check_cases.action_key(action | {'fix_rechecks': {'wall_us': 1}})
+        with patch('sys.platform', 'linux'), self.assertRaisesRegex(ValueError, 'invalid fix timing'):
+            check_cases.action_key(action)
+
+    def test_reaped_crash_tasks_must_retire_without_live_descendants(self):
+        with (patch('case_coalition.coalition', return_value=7), patch('case_coalition.usage') as sample,
+              patch('case_coalition.members', return_value=[8]) as members, patch('time.sleep')):
+            # Even after 15s the case budget, not a second timer, governs retirement.
+            sample.side_effect = [(6, 5), (2, 6), (1, 7)]
+            with patch('time.monotonic', side_effect=[0, 16]), patch('sys.stderr', new_callable=io.StringIO) as log:
+                self.assertEqual(case_darwin.remaining_tasks(8, 'panic'), 1)
+                self.assertIn('settled after 16.000s', log.getvalue())
+            members.side_effect = [[8], [8, 9]]
+            sample.side_effect = [(3, 5), (2, 6), (1, 7)]
+            with patch('sys.stderr', new_callable=io.StringIO) as log:
+                self.assertEqual(case_darwin.remaining_tasks(8, 'panic'), 2)
+                self.assertIn('2 tasks, leader 8, members [8, 9]', log.getvalue())
+
     def test_watchdog_requires_a_complete_meter(self):
         for cost in (None, {}, {'cpu_us': 0}, self.cost | {'extra': 1}, self.cost | {'wall_us': True},
                      self.cost | {'cpu_us': -1}, self.cost | {'cpu_us': '0'}, self.cost | {'wall_us': 300_000_000}):
@@ -185,14 +215,28 @@ class CheckCases(unittest.TestCase):
         self.lines = ['check cases: 2 cases, 0 failed']
         self.assertTrue(self.verdict(self.row))
 
+    def test_mac_prerequisites_do_not_probe_linux_cpu_flags(self):
+        needs = self.case / 'needs.txt'
+
+        def missing(text):
+            needs.write_text(text)
+            return case_files.missing(self.case, self.root, ['cc'], 'macos-arm64')
+
+        with patch('sys.platform', 'darwin'):
+            self.assertEqual(missing('targets: linux-arm64'), 'the build is for `macos-arm64`, not `linux-arm64`')
+            self.assertEqual(missing('targets: macos-arm64\ncpu: sse2 avx'), 'the CPU lacks `sse2`')
+            self.assertEqual(missing('tools: absent-kova-tool'), 'there is no `absent-kova-tool` on the PATH')
+            self.assertEqual(missing('absent-kova-header.h'), 'the C compiler finds no `absent-kova-header.h`')
+            self.assertIsNone(missing('targets: linux-arm64 macos-arm64\ntools: cc\nstddef.h'))
+
     def test_not_run_must_be_justified(self):
         row = self.row | {'status': 'not-run', 'timing': self.cost | {'actions': []}}
         self.assertTrue(self.verdict(row))
-        self.lines += ['skip example: the build is for `linux-x86_64`, not `macos-arm64`, '
+        self.lines += ['skip example: the build is for `linux-x86_64`, not `windows-arm64`, '
                        'which its `needs.txt` names; expected.txt kept',
                        'cases: 1 case(s) skipped for missing prerequisites, named above']
         self.assertTrue(self.verdict(row))
-        (self.case / 'needs.txt').write_text('targets: macos-arm64\n')
+        (self.case / 'needs.txt').write_text('targets: windows-arm64\n')
         self.assertFalse(self.verdict(row))
         self.assertTrue(self.verdict(self.row))
         self.lines = self.lines[:1]
@@ -209,7 +253,7 @@ class CheckCases(unittest.TestCase):
         self.assertTrue(check_cases.matches(*want, 0, b'', b''))
         self.assertFalse(check_cases.matches(*want, 1, b'1 error\n', b''))
         self.assertFalse(check_cases.matches(*want, 0, b'', b'unexpected'))
-        override = self.case / 'expected-epoll.txt'
+        override = self.case / ('expected-macos.txt' if sys.platform == 'darwin' else 'expected-epoll.txt')
         override.write_bytes(b'# different\nerror[c-link]\nerror[type]\n2 errors\nexit: 1\n')
         self.assertFalse(check_cases.matches(*check_cases.expected(self.case), 0, b'', b''))
         override.write_bytes(b'no reason\nexit: 0\n')

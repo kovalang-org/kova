@@ -23,11 +23,15 @@ HANGS = {'setup': 'setup', 'comparison': 'doc: comparison', 'tty': 'run: tty & t
          'tsan_test': 'test_variant: --sanitize=thread', 'stdin': 'setup'}
 
 
-def stage(d):
+def compile_fixtures(d):
     fixture = Path(__file__).with_name('case_containment.c')
     for name, flags in (('fixture', []), ('asan', ['-fsanitize=address,undefined']), ('tsan', ['-fsanitize=thread'])):
         subprocess.run(['clang', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread', *flags,
                         fixture, '-o', d / name], check=True)
+
+
+def stage(d):
+    compile_fixtures(d)
     for name in HANGS:
         case = d / name
         case.mkdir()

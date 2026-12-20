@@ -3,7 +3,7 @@
 The coordinator owns the scratch directory and the write end of the liveness
 pipe. The supervisor publishes identity before admitting work, and a receipt
 only after removing the job. A parked leader keeps the kernel counters alive
-and records the number of tasks left at worker exit, not at the next poll.
+and checks for live descendants at worker exit, not at the next poll.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -68,6 +68,28 @@ def worker(root):
     put(root / 'result', run(Path(request['case']), root / 'work'))
 
 
+def remaining_tasks(parked, case):
+    # Crash reporting can retain reaped Mach tasks without live PIDs. Only
+    # the kernel count proves retirement; the supervisor's CPU and wall
+    # limits still apply until we publish exit. A slow report isn't a PID.
+    group = kernel.coalition(parked)
+    start = time.monotonic()
+    while True:
+        active, _ = kernel.usage(group)
+        if active <= 1:
+            elapsed = time.monotonic() - start
+            if elapsed >= 15:
+                print(f'{case}: coalition {group} settled after {elapsed:.3f}s', file=sys.stderr)
+            return active
+        members = kernel.members(group)
+        if members != [parked]:
+            # Capture the deciding scan: a survivor may exit before the dump.
+            print(f'coalition {group} after {time.monotonic() - start:.3f}s: '
+                  f'{active} tasks, leader {parked}, members {members}', file=sys.stderr)
+            return active
+        time.sleep(.05)
+
+
 def leader(root):
     # launchd owns this process. Keep it parked even if the worker crashes:
     # otherwise the kernel may retire the accounting before the last sample.
@@ -78,8 +100,7 @@ def leader(root):
     child = subprocess.Popen([*PYTHON, 'worker', root], env=request['env'], cwd=request['cwd'])
     put(root / 'pids', [os.getpid(), child.pid])
     status = child.wait()
-    active, _ = kernel.usage(kernel.coalition(os.getpid()))
-    put(root / 'exit', [status, active])
+    put(root / 'exit', [status, remaining_tasks(os.getpid(), Path(request["case"]).name) if not status else None])
     signal.pause()
 
 
