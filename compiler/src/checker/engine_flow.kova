@@ -672,30 +672,38 @@ pub fn (c: mut Engine)->engine_c_places(
     t: checked::Type,
     names: checked::Run<checked::Text>,
 ) checked::Run<checked::Text>!BodyError {
+    // Most paths already have their final spelling. Only build another run
+    // when a C field expands to its backing place.
     var fields = List<checked::Text>.new()
+    var copied: usize = 0
     var at: checked::Type = t
-    for j in 0..<names.count {
-        let name: checked::Text = c.out.text_run(names)[usize(j)]
+    for j in 0..<usize(names.count) {
+        let name: checked::Text = c.out.text_run(names)[j]
         if String.over(c.out.text(name)) == "[]" {
-            fields->push(name)
             at = try c->engine_alignment_indexed(at.base()) ?? checked::ERR
             continue
         }
         let s: ?u32 = at.base().named_index()
         if s == null {
-            fields->push(name)
             at = checked::ERR
             continue
         }
+        try c->engine_table_type_at(s)
+        // A later macro can shadow a real field. Scan each suffix through
+        // a view, reborrowing only after a match.
         var k: ?usize = null
-        for n in 0..<(try c->engine_table_type_at(s)).fields.len() {
-            if c.input.types.row(s).fields[n].name != String.over(c.out.text(name)) {
-                continue
+        var next: usize = 0
+        for {
+            let row: TypeRow = c.input.types.row(s)
+            let found: ?u32 = engine_record_field(row.fields[next..], String.over(c.out.text(name)))
+            if found == null {
+                break
             }
-            let ref: ?ObjectRef = c.input.types.row(s).fields[n].c
+            let n: usize = next + usize(found)
+            next = n + 1
             if k == null {
                 k = n
-            } else if ref != null {
+            } else if row.fields[n].c != null {
                 let x: ?EngineCfieldKey = try c->record_field_place(s, n)
                 if x == null {
                     return c->unported("zig:c_structs.zig:recordType")
@@ -706,23 +714,30 @@ pub fn (c: mut Engine)->engine_c_places(
             }
         }
         if k == null {
-            fields->push(name)
             at = checked::ERR
             continue
         }
-        let ref: ?ObjectRef = c.input.types.row(s).fields[k].c
-        if ref != null || c.input.types.row(s).c_record != null {
+        let current: TypeRow = c.input.types.row(s)
+        if current.fields[k].c != null || current.c_record != null {
             let x: ?EngineCfieldKey = try c->record_field_place(s, k)
             if x == null {
                 return c->unported("zig:c_structs.zig:recordType")
             }
+            for part in c.out.text_run(names)[copied..<j] {
+                fields->push(part)
+            }
             for part in x.place {
                 fields->push(c.out->intern(part))
             }
-        } else {
-            fields->push(name)
+            copied = j + 1
         }
         at = c.input.types.row(s).fields[k].type
+    }
+    if copied == 0 {
+        return names
+    }
+    for part in c.out.text_run(names)[copied..] {
+        fields->push(part)
     }
     return c.out->add_text_run(fields)
 }
