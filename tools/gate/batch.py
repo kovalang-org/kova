@@ -803,7 +803,8 @@ def timed_lane_order(receipts):
 
 # The self-checking programs: `main` runs these seeds; `full` runs chunks of five minutes from a seed
 # that moves each day (the plan records it, so a resume and a replay start there too).
-VALUE_FUZZ_SEEDS = '0..999'
+VALUE_FUZZ_COUNT = 1000
+VALUE_FUZZ_SEEDS = f'0..{VALUE_FUZZ_COUNT - 1}'
 VALUE_FUZZ_CHUNKS = 2
 VALUE_FUZZ_DAY = 100_000  # seeds a day: far more than the chunks reach
 VALUE_FUZZ_STRIDE = VALUE_FUZZ_DAY // VALUE_FUZZ_CHUNKS  # seeds between chunks, which run side by side
@@ -2021,8 +2022,10 @@ def value_fuzz(g, kova, tools, chunks, start=0):
                                    '--out', g.artifacts / lane / label], kind='cases', suite_cap=True)
         # Exit 2: programs declined for reasons the decline set records; their counts are summary lines.
         failures = step.errors(allowed=(0, 2)) + [v for v in [
-            verdicts.require(step.summary, verdicts.VALUE_FUZZ, lambda m: int(m[1]) == seed),
-            verdicts.require(step.summary, next_seed, lambda m: int(m[1]) > seed)] if v]
+            verdicts.require(step.summary, verdicts.VALUE_FUZZ, lambda m: int(m[1]) == seed and (
+                chunks or (int(m[2]), int(m[3])) == (VALUE_FUZZ_COUNT - 1, VALUE_FUZZ_COUNT))),
+            verdicts.require(step.summary, next_seed,
+                             lambda m: int(m[1]) > seed if chunks else int(m[1]) == VALUE_FUZZ_COUNT)] if v]
         if failures:
             g.alarm(lane, label, failures)
         return [f'{label}: {failure}' for failure in failures] if chunks else failures

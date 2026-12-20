@@ -45,7 +45,8 @@ def shard_needs_zig(shard):
 
 
 # These single lanes need no Zig install or reference compiler.
-NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity'}
+NATIVE_ONLY = {'cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity',
+               'check-docs', 'ownership-fuzz', 'value-fuzz'}
 
 
 def native_only(config):

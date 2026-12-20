@@ -598,6 +598,44 @@ raise SystemExit({rc})
                 if rc:
                     self.assertEqual((artifacts / 'logs/probe.out').read_text(), 'probe output')
 
+    def failed_single_lane(self, lane, steps):
+        directory = Path(self.enterContext(TemporaryDirectory(dir=self.root)))
+        cfg = dict(tier='main', base='base', lanes={lane: []}, compiler='development', only=lane,
+                   ownership_fuzz=1, tls_suites=False)
+        g = Gate(directory, cfg, 'commit')
+        g.tools = {}
+        with (patch.object(target_cases(), 'host_target', return_value='linux-x86_64'),
+              patch('batch.Support.at', return_value=Support(False, False)), patch('batch.dispatch', sequential),
+              patch.object(g, 'run', side_effect=steps) as run):
+            batch(g)
+        self.assertTrue(g.failed(lane))
+        self.assertEqual(run.call_count, len(steps))
+        return g.tmp / 'candidate/bin/kova', [call.args[2] for call in run.call_args_list]
+
+    def test_standalone_docs_checks_integration_and_blocks_with_the_candidate(self):
+        steps = [Step('check-docs', 'integration', 0, 1, 1, []),
+                 Step('check-docs', 'run', 0, 1, 1, ['check_docs: 3 files, 5 blocks checked, 1 failed'])]
+        candidate, commands = self.failed_single_lane('check-docs', steps)
+        self.assertEqual(commands, [[sys.executable, ROOT / 'tools' / script, candidate]
+                                    for script in ('check_docs_integration.py', 'check_docs.py')])
+
+    def test_single_fuzz_lanes_require_progress_and_complete_seed_coverage(self):
+        declines = 'declines: 1 programs: 1 declined as recorded, 0 not; 1 CPU-s, 1 s wall'
+        short = ('value-fuzz: generator abc, seeds 0..1: 2 programs, 2 passed, 0 declined (known), '
+                 '0 findings, 0 slips; 1 CPU-s, 1 s wall')
+        stalled = 'fuzz: generator abc, seeds 0..0: 1 programs, 1 accepted (pass 1), 0 findings; 1 CPU-s, 1 s wall'
+        for lane, summaries in (('ownership-fuzz', [[stalled, 'fuzz: the next run starts at --start 0']]),
+                                ('value-fuzz', [[]]),
+                                ('value-fuzz', [[declines], [short, 'value-fuzz: the next run starts at --start 2']])):
+            with self.subTest(lane=lane, summaries=summaries):
+                steps = [Step(lane, 'run', 0, 1, 1, lines) for lines in summaries]
+                candidate, commands = self.failed_single_lane(lane, steps)
+                for argv in commands:
+                    self.assertEqual(argv[argv.index('--kova') + 1], candidate)
+                if len(commands) == 2:
+                    seeds = commands[1]
+                    self.assertEqual(seeds[seeds.index('--seeds') + 1], '0..999')
+
     def test_ownership_fuzz_blocks_on_findings_not_declines(self):
         verdict = ('fuzz: generator abc, seeds 0..9: 10 programs, 4 accepted (pass 2, unsupported 2), '
                    '{findings} findings; 9 CPU-s, 300 s wall')

@@ -70,6 +70,13 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'compiler changed'):
                 g.verify_compilers()
 
+    def test_docs_and_fuzz_reject_a_reference_compiler_before_launch(self):
+        for lane in ('check-docs', 'ownership-fuzz', 'value-fuzz'):
+            with self.subTest(lane=lane), TemporaryDirectory() as tmp:
+                g = batch.Gate(Path(tmp), dict(tier='main', compiler='development', only=lane), 'commit')
+                with self.assertRaisesRegex(ValueError, 'expected the candidate'):
+                    g.run(lane, 'run', [g.prefix / 'bin/kova', 'check'])
+
     def test_single_development_lanes_dispatch_without_reference_installs(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         (root / 'expected.txt').touch()
@@ -99,9 +106,10 @@ class Candidate(unittest.TestCase):
                 self.assertEqual({p.name for p in binary.parent.iterdir()}, {'kova', 'kova-runtime'})
                 self.assertTrue(binary.with_name('kova-runtime').is_dir())
 
-        for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity', 'compiler-package'):
+        for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity', 'compiler-package',
+                     'check-docs', 'ownership-fuzz', 'value-fuzz'):
             cfg = dict(tier='main', only=only, compiler='development', builder={'archive': 'seed'},
-                       base='base', lanes={}, all_cases=True, heap_filter=[])
+                       base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
             files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.ORDINARY, 'kova-check') else []
             with (self.subTest(only=only), redirect_stdout(io.StringIO()), patch('batch.headline'),
                   patch('batch.verify_switch.bootstrap', bootstrap), patch.object(batch.Gate, 'preflight'),
