@@ -325,7 +325,7 @@ fn (c: mut Engine)->engine_restated(
             }
             let inner: TypeRow = try c->engine_stored_type_at(nested)
             for x in inner.fields {
-                if x.c != null && (x.c.id & (MACRO_FIELD | 1)) == 1 {
+                if !x.declared_c_field() {
                     continue
                 }
                 fields->push(
@@ -692,6 +692,12 @@ pub fn (c: mut Engine)->engine_type_call(e: ast::ExprRef) ?EngineMethod!BodyErro
     return EngineMethod.Value{ expr: c->engine_new(t, zero) }
 }
 
+// Neither anonymous containers nor cached macro expansions are named members.
+fn (field: Field).declared_c_field() bool {
+    let ref: ?ObjectRef = field.c
+    return ref == null || (ref.id & (MACRO_FIELD | 1)) == 0
+}
+
 // zig: c_structs.zig:field
 pub fn (c: mut Engine)->engine_field(
     s: u32,
@@ -707,25 +713,24 @@ pub fn (c: mut Engine)->engine_field(
         return c->unported("zig:c_structs.zig:recordType")
     }
     let spelling: String = r.spelling.clone()
-    let h: ?ForeignHeader = c.input.c
-    if h != null && h.number == r.header {
-        let slot: ?u32 = h.macros.get(word)
-        if slot != null {
-            let mac: c_table::Macro = h.table.macros()[usize(slot)].value
-            if !mac.function_like {
-                if mac.path.len() > 0 {
-                    return try c->engine_macro_field(s, object, name, slot)
-                }
-                let text: String = engine_one_space(h.text(mac.at.text))
-                let fix: String = c.engine_accessor_fix(spelling, object, word, "T", write)
-                c->engine_report(
-                    name.start,
-                    "c-macro",
-                    "`${word}` is a macro of `c.h`, `${text}`, and after `.` a macro is a field's name only where its text is names joined by `.`",
-                    own fix,
-                )
-                return null
+    // The record carries its header even when this file doesn't bind `c`.
+    let h: ForeignHeader = c.engine_abi_header(r.header)
+    let slot: ?u32 = h.macros.get(word)
+    if slot != null {
+        let mac: c_table::Macro = h.table.macros()[usize(slot)].value
+        if !mac.function_like {
+            if mac.path.len() > 0 {
+                return try c->engine_macro_field(s, object, name, h.number, slot)
             }
+            let text: String = engine_one_space(h.text(mac.at.text))
+            let fix: String = c.engine_accessor_fix(spelling, object, word, "T", write)
+            c->engine_report(
+                name.start,
+                "c-macro",
+                "`${word}` is a macro of `c.h`, `${text}`, and after `.` a macro is a field's name only where its text is names joined by `.`",
+                own fix,
+            )
+            return null
         }
     }
     let info: TypeRow = try c->engine_table_type_at(s)
@@ -734,8 +739,7 @@ pub fn (c: mut Engine)->engine_field(
     // promoted fields carry a C place descriptor.
     let field: ?u32 = c.engine_types_field(s, word)
     if field != null {
-        let ref: ?ObjectRef = info.fields[usize(field)].c
-        if ref == null || (ref.id & (MACRO_FIELD | 1)) != 1 {
+        if info.fields[usize(field)].declared_c_field() {
             return field
         }
     }
@@ -780,8 +784,7 @@ pub fn (c: mut Engine)->engine_field(
     var list = ""
     var shown: usize = 0
     for i in 0..<count {
-        let ref: ?ObjectRef = c.input.types.row(s).fields[i].c
-        if ref == null || (ref.id & (MACRO_FIELD | 1)) != 1 {
+        if c.input.types.row(s).fields[i].declared_c_field() {
             let n: String = c.input.types.row(s).fields[i].name
             near->add(n, "${x}.${n}")
             shown += 1
@@ -789,8 +792,7 @@ pub fn (c: mut Engine)->engine_field(
     }
     var k: usize = 0
     for i in 0..<count {
-        let ref: ?ObjectRef = c.input.types.row(s).fields[i].c
-        if ref == null || (ref.id & (MACRO_FIELD | 1)) != 1 {
+        if c.input.types.row(s).fields[i].declared_c_field() {
             if k != 0 {
                 if k + 1 == shown {
                     list->append(" and ")
@@ -846,13 +848,11 @@ fn (c: mut Engine)->engine_held_member_inner(s: u32, name: String) ?EngineHeldMe
         return null
     }
     let slot: u32 = data.record
-    let header: ?ForeignHeader = c.input.c
-    if header == null || header.number != data.header {
-        return c->unported("zig:c_structs.zig:recordType")
-    }
+    let number: u32 = data.header
+    let header: ForeignHeader = c.engine_abi_header(number)
     let count: usize = header.table.records()[usize(slot)].value.fields.len()
     for k in 0..<count {
-        let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+        let h: ForeignHeader = c.engine_abi_header(number)
         let f: c_table::Field = h.table.records()[usize(slot)].value.fields[k]
         if k + 1 == count && f.size == 0 {
             match h.table.type_at(f.type_) {
@@ -978,10 +978,10 @@ pub fn (c: mut Engine)->engine_macro_field(
     s: u32,
     object: ast::ExprRef,
     name: ast::Name,
+    number: u32,
     slot: u32,
 ) ?u32!BodyError {
-    let header: ForeignHeader = ForeignHeader.bound(c.input.c)
-    let number: u32 = header.number
+    let header: ForeignHeader = c.engine_abi_header(number)
     let text: String = engine_one_space(
         header.text(header.table.macros()[usize(slot)].value.at.text),
     )
@@ -993,7 +993,7 @@ pub fn (c: mut Engine)->engine_macro_field(
         }
     }
     var expansion = EngineFieldExpansion{ .. }
-    c->engine_expand(slot, mut expansion)
+    c->engine_expand(number, slot, mut expansion)
     var cur: u32 = s
     var place = List<String>.new()
     var offset: u64 = 0
@@ -1014,7 +1014,7 @@ pub fn (c: mut Engine)->engine_macro_field(
             return null
         }
         let k: ?u32 = c.engine_types_field(cur, n)
-        if k == null {
+        if k == null || !info.fields[usize(k)].declared_c_field() {
             let named: String = try c->engine_type_named_text(cur)
             let what: String
             if try c->engine_held_member(cur, n) != null {
@@ -1080,7 +1080,7 @@ pub fn (c: mut Engine)->engine_macro_field(
     if r == null || r.record == null {
         return c->unported("zig:c_structs.zig:recordType")
     }
-    let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let h: ForeignHeader = c.engine_abi_header(number)
     let c_type: ?c_table::Span = h.table.records()[usize(r.record)].value.c_type
     let holder: String
     if c_type == null {
@@ -1102,6 +1102,7 @@ struct EngineFieldExpansion {
 }
 
 struct EngineFieldMacro {
+    number: u32,
     slot: u32,
 }
 
@@ -1110,33 +1111,33 @@ export fn engine_expand_continue(
     key: EngineFieldMacro,
     expansion: mut EngineFieldExpansion,
 ) {
-    c->engine_expand(key.slot, mut expansion)
+    c->engine_expand(key.number, key.slot, mut expansion)
 }
 
 #c(blocks)
 // zig: c_structs.zig:expand
-fn (c: mut Engine)->engine_expand(slot: u32, expansion: mut EngineFieldExpansion) {
+fn (c: mut Engine)->engine_expand(number: u32, slot: u32, expansion: mut EngineFieldExpansion) {
     if host::stack_low() {
-        let key = EngineFieldMacro{ slot: slot }
+        let key = EngineFieldMacro{ number: number, slot: slot }
         let err: i32 = c::kova_host_fresh_stack(engine_expand_continue, mut c, key, mut expansion)
         if err != 0 {
             panic("could not start a thread for a deeply nested check: ${err}")
         }
         return
     }
-    let header: ForeignHeader = ForeignHeader.bound(c.input.c)
+    let header: ForeignHeader = c.engine_abi_header(number)
     let entry: c_table::Named<c_table::Macro> = header.table.macros()[usize(slot)]
     expansion.hide->push(header.text(entry.name))
     let count: usize = entry.value.path.len()
     for j in 0..<count {
-        let h: ForeignHeader = ForeignHeader.bound(c.input.c)
+        let h: ForeignHeader = c.engine_abi_header(number)
         let n: String = h.text(h.table.macros()[usize(slot)].value.path[j])
         if !expansion.hide.contains(n) {
             let k: ?u32 = h.macros.get(n)
             if k != null {
                 let m: c_table::Macro = h.table.macros()[usize(k)].value
                 if !m.function_like && m.path.len() > 0 {
-                    c->engine_expand(k, mut expansion)
+                    c->engine_expand(number, k, mut expansion)
                     continue
                 }
             }

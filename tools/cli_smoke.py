@@ -211,8 +211,8 @@ fn first(p: c::Pair) i32 {
     return p.z
 }
 
-fn second(p: c::Pair) i32 {
-    return p.z
+fn second(q: c::Pair) i32 {
+    return q.z
 }
 
 #c(never_blocks)
@@ -224,13 +224,17 @@ fn main() {
 '''
     options = dict(env, KOVA_CACHE='1', KOVA_INTERNAL_CACHE_STATS='1')
 
+    def run(field, settings):
+        (work / 'src/main.kova').write_text(source.replace('p.z', f'p.{field}'))
+        result = subprocess.run([kova, 'check', work], env=settings, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, (field, result)
+        return result
+
     def check(field, hits, verified):
         for verify in (False, True):
-            (work / 'src/main.kova').write_text(source.replace('p.z', f'p.{field}', 1))
-            result = subprocess.run([kova, 'check', work], env=dict(options, KOVA_CACHE_VERIFY=str(int(verify))),
-                                    capture_output=True, text=True, timeout=30)
+            result = run(field, dict(options, KOVA_CACHE_VERIFY=str(int(verify))))
             expected = f'skipped 0 verified {verified}' if verify else f'skipped {hits} verified 0'
-            assert result.returncode == 0 and expected in result.stderr, (field, verify, result)
+            assert expected in result.stderr, (field, verify, result)
 
     (work / 'c.h').write_text(header)
     check('z', 0, 1)
@@ -240,8 +244,8 @@ fn main() {
     (work / 'c.h').write_text(header.replace('z x', 'z y'))
     check('z', 0, 1)
 
-    # A file without import c can still read an installed macro through
-    # a helper. Only second has a key that includes the installation.
+    # A returned record carries its header into a file without import c.
+    # Only second has a key that includes the installation.
     (work / 'src/reader.kova').write_text('fn read() i32 {\n    return make().z\n}\n')
     source = source.replace('fn main()', '''fn make() c::Pair {
     return c::pair()
@@ -251,6 +255,19 @@ fn main() {
 fn main()''').replace(' < 0', ' + read() < 0')
     check('z', 0, 1)
     check('z', 1, 1)
+
+    # Let read install z itself, first by removing the earlier uses and
+    # then by checking read before the importing file.
+    def cross_file(field, readers):
+        run(field, dict(env, KOVA_CACHE='0'))
+        check(field, 0, readers)
+        check(field, readers, readers)
+
+    source = source.replace('q.z', 'q.y')
+    cross_file('z', 1)
+    cross_file('y', 2)
+    (work / 'src/reader.kova').rename(work / 'src/early.kova')
+    cross_file('z', 2)
 
 
 def dump_cache_controls(kova, work, env):
