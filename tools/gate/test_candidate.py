@@ -205,6 +205,7 @@ if [ -n "${KOVA_INTERNAL_FACTS_CENSUS:-}" ]; then
     case "$0" in */candidate/bin/kova) ;; *) exit 2 ;; esac
     case "$1:$3" in check:*/dev_facts_cleanup_agreement/main.kova|build:*/dev_facts_task_list/main.kova) ;; *) exit 2 ;; esac
     [ "$2" = --no-cache ]
+    if [ "$1" = build ]; then [ "${KOVA_INTERNAL_NO_STD_PACK:-}" = 1 ]; fi
     if [ "$FAULT" = facts-refuse ]; then exit 3; fi
     if [ "$FAULT:$1" = facts-missing:build ]; then exit 0; fi
     cp "$3" "$KOVA_INTERNAL_FACTS_CENSUS/report.json"
