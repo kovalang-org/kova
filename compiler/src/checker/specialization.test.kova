@@ -97,3 +97,255 @@ test "specialized callback values distinguish blocking and relay targets and pro
     testing::expect(c.diags.items.len() == 2)
     testing::expect(c.diags.items[0].unreached == null && c.diags.items[1].unreached == null)
 }
+
+fn (c: mut Engine)->generic_slot(param: checked::Type, name: String, owner: ?u32) {
+    let slot = u32(c.input.sigs.len())
+    var row: SignatureRow = dispatch_row(slot, 0, name, SignatureKind.Declared, slot)
+    row.callee.owner = owner
+    row.callee.access.src = c.input.source_ref
+    row.callee.type_params->push(param)
+    c.input.sigs->push(own row)
+}
+
+test "growth blocks even argument demand, while a live call promotes the diagnostic instance" {
+    var c: Engine = trial_engine()
+    let src: SourceRef = c.input.source_ref
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, .. },
+    )
+    let leaf: checked::Type = c.input.types->append(TypeRow{ name: "Leaf", src: src, .. })
+    c->generic_slot(param, "grow", null)
+    c->generic_slot(param, "keep", null)
+    var blame = Blame{ src: src, at: 0, name: "grow", kind: BlameKind.Function, reached: false, .. }
+    try c->engine_report_growth(blame)
+    var m = CheckMono{ walk: WitnessReplay.new(0, 2), reached: false, every: true, .. }
+    var templates = NoTemplates{ .. }
+    try m->call_via(mut c, 0, [leaf], null, null)
+    testing::expect(m.unseen.len() == 0 && m.walk.instances.len() == 0 && m.walk.pending.len() == 0)
+    try m->call_via(mut c, 1, [leaf], null, null)
+    try m->drain(mut c, mut templates)
+    testing::expect(
+        m.walk.instances.len() == 1 && !m.walk.instances[0].reached && m.walk.held.len() == 0,
+    )
+    m.reached = true
+    try m->call_via(mut c, 1, [leaf], null, null)
+    try m->call_via(mut c, 1, [leaf], null, null)
+    testing::expect(
+        m.walk.pending.len() == 1 && m.walk.pending[0] == 0 && m.walk.instances[0].reached,
+    )
+    try m->call_via(mut c, 0, [leaf], null, null)
+    testing::expect(m.walk.instances.len() == 2 && m.paths[0].slot == 1 && m.paths[1].slot == 0)
+    try m->drain(mut c, mut templates)
+    blame.reached = true
+    try c->engine_report_growth(blame)
+    try m->call_via(mut c, 0, [param], null, null)
+    testing::expect(
+        m.walk.instances.len() == 2 && m.walk.pending.len() == 0 && m.walk.held.len() == 1,
+    )
+}
+
+test "held operations drain in type and method order without following raw pointees" {
+    var c: Engine = trial_engine()
+    let src: SourceRef = c.input.source_ref
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: src, param: true, open: true, .. },
+    )
+    let tags: u8 = (
+        std_bit(EQ_TAG)
+        | std_bit(ORD_TAG)
+        | std_bit(HASH_TAG)
+        | std_bit(CLONE_TAG)
+        | std_bit(FORMAT_TAG)
+    )
+    let decl: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Box",
+            src: src,
+            generic: 1,
+            args: List<checked::Type>.from([param]),
+            open: true,
+            std_ifaces: tags,
+            drops: true,
+            ..
+        },
+    )
+    let job: JobMark = c.input.types->begin()
+    var boxes = List<checked::Type>.new()
+    for t in [checked::TYPE_U8, checked::TYPE_U16, checked::TYPE_U32] {
+        boxes->push(
+            c.input.types->append(
+                TypeRow{
+                    name: "Box",
+                    src: src,
+                    generic: 1,
+                    args: List<checked::Type>.from([t]),
+                    drops: true,
+                    ..
+                },
+            ),
+        )
+    }
+    let ptr: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Pointer",
+            src: src,
+            args: List<checked::Type>.from([boxes[2]]),
+            pointer: true,
+            ..
+        },
+    )
+    let root: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Root",
+            src: src,
+            args: List<checked::Type>.from([ptr, boxes[0], boxes[0]]),
+            ..
+        },
+    )
+    // Declaration order deliberately differs from method selection order.
+    for name in ["clone", "hash", "format", "cleanup", "lt", "eq"] {
+        c->generic_slot(param, name, 1)
+    }
+    for i, op in [ast::Operator.Lt, ast::Operator.Eq] {
+        var f: Callee = c.input.sigs[4 + i].callee.clone()
+        for name in ["a", "b"] {
+            f.types.params->push(
+                ParamType{
+                    name: name.clone(),
+                    type: decl,
+                    writable: false,
+                    owned: false,
+                    start: 0,
+                },
+            )
+        }
+        c.input.operators->push(
+            DeclaredOperator{ op: op, name: f.short.clone(), callee: own f, .. },
+        )
+    }
+    // Two identical signatures. Only compare is called by equality.
+    c->generic_slot(param, "compare", null)
+    c->generic_slot(param, "other", null)
+    var dead: SignatureRow = dispatch_row(8, 0, "unused", SignatureKind.Declared, 8)
+    dead.callee.owner = null
+    dead.callee.types.ret = boxes[1]
+    c.input.sigs->push(own dead)
+    var m = CheckMono{ walk: WitnessReplay.new(0, 9), every: true, .. }
+    let args: checked::Range = m.walk->save_arguments([param.optional()])
+    m.walk.demands->push(
+        WitnessDemand.Call{
+            call: WitnessCall{ slot: 6, type_args: args, loc: null, operands: 0 },
+            value_type: null,
+            site: null,
+        },
+    )
+    m.walk.rows[5].demands = checked::Range{ start: 0, len: 1 }
+    m.walk.demands->push(WitnessDemand.Format{ type: boxes[1] })
+    m.walk.rows[8].demands = checked::Range{ start: 1, len: 1 }
+    m->use_type(root)
+    m->add_format(boxes[0])
+    m->add_format(boxes[0])
+    var templates = NoTemplates{ .. }
+    try m->specialize(mut c, Set<u32>.new(), mut templates)
+    testing::expect(m.walk.drained())
+    testing::expect(
+        m.walk.held.len() == 4
+        && m.walk.held.contains(5)
+        && m.walk.held.contains(6)
+        && !m.walk.held.contains(4),
+    )
+    testing::expect(
+        m.walk.formats.len() == 2 && m.walk.formats[0] == boxes[0] && m.walk.formats[1] == boxes[1],
+    )
+    // Each phase drains format first, then equality (and its immediate
+    // nested compare<T?>), ordering, hash, cleanup and clone.
+    let slots: [_]u32 = [2, 5, 6, 4, 1, 3, 0]
+    let routes: [_]?BlameRoute = [
+        BlameRoute.Format,
+        BlameRoute.Eq,
+        null,
+        BlameRoute.Ord,
+        BlameRoute.Hash,
+        BlameRoute.Drop,
+        BlameRoute.Clone,
+    ]
+    testing::expect(m.paths.len() == 14 && m.walk.instances.len() == 14)
+    for phase, arg in [checked::TYPE_U8, checked::TYPE_U16] {
+        for j, slot in slots {
+            let i: usize = phase * slots.len() + j
+            let x: WitnessInstance = m.walk.instances[i]
+            testing::expect(
+                x.reached == (phase == 0)
+                && x.signature == usize(slot)
+                && m.paths[i].slot == slot
+                && m.paths[i].via == routes[j],
+            )
+            let t: checked::Type
+            if slot == 6 {
+                testing::expect(m.paths[i].parent == u32(i - 1))
+                t = arg.optional()
+            } else {
+                t = arg
+            }
+            let actual: []checked::Type = m.walk.arguments(x.type_args)
+            testing::expect(actual.len() == 1 && actual[0] == t)
+        }
+    }
+    testing::expect(c.out.body_count() == 0 && c.diags.items.len() == 0)
+    c.input.types->abort(job)
+    testing::expect(c.input.types.len() == 2)
+}
+
+test "validation drains in reverse demand order without publishing the concrete body" {
+    var c: Engine = trial_engine()
+    let param: checked::Type = c.input.types->append(
+        TypeRow{ name: "T", src: c.input.source_ref, param: true, open: true, .. },
+    )
+    c->generic_slot(param, "show", null)
+    let stmts: checked::Run<checked::Stmt> = c.out->add_stmts([])
+    let locals: checked::Run<checked::Local> = c.out->add_locals([
+        checked::Local{ name: checked::EMPTY_TEXT, type: param, .. },
+    ])
+    let facts: checked::FactsId = c.seal->body(
+        mut c.out,
+        stmts,
+        locals,
+        0,
+        null,
+        null,
+        checked::ResultPlace.None,
+        false,
+        [checked::Mode.Value],
+        c.input.types,
+        checked::FactKey{ ordinal: 0, .. },
+    )
+    let formats: checked::Run<checked::Type> = c.out->add_types([param.optional()])
+    let template: checked::BodyId = c.out->add_body(
+        checked::Body{ facts: facts, locals: locals, stmts: stmts, formats: formats, .. },
+    )
+    var m = CheckMono{ walk: WitnessReplay.new(0, 1), every: false, .. }
+    m.walk->add_body(0, c.out, template, true)
+    try m->call_via(mut c, 0, [checked::TYPE_U8], null, null)
+    try m->call_via(mut c, 0, [checked::TYPE_U16], null, null)
+    var templates = NoTemplates{ .. }
+    try m->drain(mut c, mut templates)
+    testing::expect(m.walk.drained() && m.walk.instances.len() == 2 && c.out.body_count() == 1)
+    testing::expect(
+        m.walk.formats.len() == 2
+        && m.walk.formats[0] == checked::TYPE_U16.optional()
+        && m.walk.formats[1] == checked::TYPE_U8.optional(),
+    )
+    let args: []checked::Type = m.walk.arguments(m.walk.instances[1].type_args)
+    var copy = InstanceCopy.new([param], args, Map<u64, u32>.new(), Map<u32, u32>.new())
+    let made: checked::BodyId = try copy->publish(mut c.input.types, mut c.out, template, 2)
+    let body: checked::Body = c.out.body(made)
+    testing::expect(
+        c.out.body_count() == 2 && c.out.local_run(body.locals)[0].type == checked::TYPE_U16,
+    )
+    testing::expect(c.out.type_run(body.formats)[0] == checked::TYPE_U16.optional())
+    testing::expect(
+        c.out.local_run(locals)[0].type == param && c.out.type_run(formats)[0] == param.optional(),
+    )
+    let concrete: ?checked::FactsId = body.facts
+    testing::expect(concrete != null && c.out.fact_rows().facts(concrete).key.instance == 2)
+}

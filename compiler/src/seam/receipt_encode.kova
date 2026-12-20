@@ -21,6 +21,9 @@ enum ResolutionStep {
         args: List<checked::Type>,
     },
     Indirect,
+    Deferred {
+        end: usize,
+    },
     Replay {
         run: ResolutionRun,
     },
@@ -42,7 +45,6 @@ struct ReceiptEncode {
     active_stmts: Set<u32> = Set<u32>.new(),
     parent: usize = 0,
     complete: bool = true,
-    indexed_store: bool = false,
     direct: List<u32> = List<u32>.new(),
     instance: bool = false,
     held_instance: bool = false,
@@ -587,7 +589,7 @@ fn (e: mut ReceiptEncode)->binary(
             checked::ExprKind.Ref => {
                 receipt_bytes(mut node, "ref")
                 receipt_integer(mut node, k.local)
-                e->path_steps(l, types, b, mut node, k.path, false)
+                e->path_steps(l, types, b, mut node, k.path)
                 receipt_flag(mut node, k.copied)
             }
             checked::ExprKind.TypeConstant => {
@@ -855,8 +857,19 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 receipt_integer(mut h, a.local)
                 let op: ?ast::BinOp = a.op
                 let rhs_first: bool = op == null || a.bind != null
-                e->path_steps(l, types, b, mut h, a.path, rhs_first)
-                e->type_ref(l, types, mut h, a.type, !rhs_first)
+                // zig: checked.zig:walk.Walk.assignment
+                // Hash the destination in field order, but leave its resolution
+                // run in place for shared expressions and replay it after bind.
+                let before: usize = e.steps.len()
+                if rhs_first {
+                    e.steps->push(ResolutionStep.Deferred{ end: 0 })
+                }
+                e->path_steps(l, types, b, mut h, a.path)
+                e->type_ref(l, types, mut h, a.type, true)
+                let after: usize = e.steps.len()
+                if rhs_first {
+                    e.steps[before] = ResolutionStep.Deferred{ end: after }
+                }
                 receipt_flag(mut h, op != null)
                 if op != null {
                     receipt_bytes(mut h, OP_NAMES[usize(checked::tag_of(checked::BIN_OPS, op))])
@@ -869,7 +882,11 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 receipt_count(mut h, usize(a.type_args.count))
                 e->maybe_expr(l, types, b, mut h, a.bind)
                 if rhs_first {
-                    e.steps->push(ResolutionStep.Substitute{ type: a.type })
+                    e.steps->push(
+                        ResolutionStep.Replay{
+                            run: ResolutionRun{ start: before + 1, end: after },
+                        },
+                    )
                 }
             }
             checked::Stmt.Yield => {
@@ -1083,7 +1100,6 @@ fn (e: mut ReceiptEncode)->statement_rows(
 }
 
 struct BodyPayload {
-    indexed_store: bool,
     direct: List<u32>,
     instance: bool,
     held_instance: bool,
@@ -1173,6 +1189,10 @@ fn (l: ReceiptLane).payload(
                     }
                 }
                 ResolutionStep.Indirect => receipt_bytes(mut resolution, "indirect")
+                ResolutionStep.Deferred => {
+                    pending->push(ResolutionRun{ start: step.end, end: run.end })
+                    break
+                }
                 ResolutionStep.Replay => {
                     pending->push(ResolutionRun{ start: i + 1, end: run.end })
                     pending->push(step.run)
@@ -1204,7 +1224,6 @@ fn (l: ReceiptLane).payload(
     }
     e->finish_graph(mut nodes)
     return BodyPayload{
-        indexed_store: e.indexed_store,
         direct: own e.direct,
         instance: e.instance,
         held_instance: e.held_instance,
@@ -1449,7 +1468,6 @@ fn (e: mut ReceiptEncode)->path_steps(
     b: checked::Bodies,
     h: mut store::Blake3,
     path: checked::Run<checked::PathStep>,
-    rhs_first: bool,
 ) {
     receipt_count(mut h, usize(path.count))
     for part in b.step_run(path) {
@@ -1466,11 +1484,6 @@ fn (e: mut ReceiptEncode)->path_steps(
             checked::PathStep.Payload => receipt_bytes(mut h, "payload")
             checked::PathStep.ErrorOf => receipt_bytes(mut h, "error_of")
             checked::PathStep.Item => {
-                // The payload visits the path first. Resolution of a plain
-                // store visits the RHS before any index expressions.
-                if rhs_first {
-                    e.indexed_store = true
-                }
                 receipt_bytes(mut h, "index")
                 e->index_value(l, types, b, mut h, part.at)
             }

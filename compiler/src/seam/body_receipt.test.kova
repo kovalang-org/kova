@@ -448,21 +448,8 @@ fn expect_graph(
     for _ in 0..<19 {
         receipt_count(mut facts, 0)
     }
-    var sorted: List<String> = hashes.clone()
-    sorted->sort()
-    receipt_count(mut nodes, sorted.len())
-    for hash in sorted {
-        let raw: List<u8>!std::DecodeError = hex::decode(hash)
-        if raw.error != null {
-            panic("bad example digest")
-        }
-        nodes->update(raw)
-    }
     var edges = store::Blake3.new()
-    for i, link in links {
-        receipt_count(mut edges, parents[i])
-        receipt_count(mut edges, link)
-    }
+    example_graph(mut nodes, mut edges, hashes, parents, links)
     var resolution = store::Blake3.new()
     for name in resolved {
         if name == "direct" {
@@ -475,16 +462,6 @@ fn expect_graph(
         }
     }
     receipt_bytes(mut resolution, "body")
-    for link in links {
-        var lower = Set<String>.new()
-        for hash in sorted {
-            if hash == hashes[link] {
-                break
-            }
-            lower->add(hash.clone())
-        }
-        receipt_count(mut edges, lower.len())
-    }
     let fields = "${receipt_digest(types)}\t${receipt_digest(nodes)}\t${receipt_digest(occurrences)}\t${receipt_digest(edges)}\t${receipt_digest(facts)}"
     var lane = ReceiptLane{ snapshot: store::Blake3.new(), .. }
     lane->record_tree("example", actual, [], [], null, "", [], false)
@@ -1196,4 +1173,127 @@ test "yield refuses a dangling origin on its value" {
     )
     let row = checked::Stmt.Yield{ value: value, loc: example_loc(1) }
     testing::expect(example_body(mut b, example_lane(), [row]) == null)
+}
+
+fn example_graph(
+    nodes: mut store::Blake3,
+    edges: mut store::Blake3,
+    hashes: []String,
+    parents: []usize,
+    links: []usize,
+) {
+    var sorted: List<String> = hashes.clone()
+    sorted->sort()
+    receipt_count(mut nodes, sorted.len())
+    for hash in sorted {
+        let raw: List<u8>!std::DecodeError = hex::decode(hash)
+        if raw.error != null {
+            panic("bad example digest")
+        }
+        nodes->update(raw)
+    }
+
+    for i, link in links {
+        receipt_count(mut edges, parents[i])
+        receipt_count(mut edges, link)
+    }
+    for link in links {
+        var lower = Set<String>.new()
+        for hash in sorted {
+            if hash == hashes[link] {
+                break
+            }
+            lower->add(hash.clone())
+        }
+        receipt_count(mut edges, lower.len())
+    }
+}
+
+test "plain indexed store resolves the value first; compound store reads the path first" {
+    let l = ReceiptLane{ snapshot: store::Blake3.new(), .. }
+    var types = checker::TypeStore.new(null)
+    var b = checked::Bodies.new()
+    let loc = checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. }
+    let subscript: checked::ExprId = example_local(mut b, 1, checked::USIZE)
+    let value: checked::ExprId = example_local(mut b, 2, checked::TYPE_U8)
+    let bind: checked::ExprId = example_local(mut b, 3, checked::TYPE_U16)
+    let path: checked::Run<checked::PathStep> = b->add_steps([
+        checked::PathStep.Item{
+            at: checked::Index{ index: subscript, of: checked::IndexOf.Array, loc: loc },
+        },
+    ])
+    var a = checked::Assign{
+        local: 0,
+        path: path,
+        type: checked::TYPE_U8,
+        op: null,
+        value: value,
+        loc: loc,
+        ..
+    }
+    a.bind = bind
+    let simple = checked::Stmt.Assign{ assign: a }
+    a.bind = null
+    a.op = ast::BinOp.Add
+    let stmts: checked::Run<checked::Stmt> = b->add_stmts([
+        simple,
+        checked::Stmt.Assign{ assign: a },
+    ])
+    let body = checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: stmts, .. }
+    let data: ?BodyPayload = l.payload(mut types, b, body, false, [], [])
+    if data == null {
+        panic("expected indexed stores")
+    }
+    // Resolution visits shared expressions twice. The two destinations
+    // follow their indices, not the statements' value fields.
+    var h = store::Blake3.new()
+    for t in ["B2:u8", "B3:u16", "B5:usize", "B2:u8", "B5:usize", "B2:u8", "B2:u8"] {
+        receipt_substitute(mut h, t)
+    }
+    receipt_bytes(mut h, "body")
+    testing::expect(data.resolution == receipt_digest(h))
+
+    var names = store::Blake3.new()
+    for name in ["B5:usize", "B2:u8", "B2:u8", "B3:u16", "B2:u8"] {
+        receipt_bytes(mut names, name)
+    }
+    var nodes = store::Blake3.new()
+    receipt_count(mut nodes, 0)
+    receipt_count(mut nodes, 0)
+    nodes->update([0, 0, 0])
+    receipt_count(mut nodes, 0)
+    receipt_count(mut nodes, 2)
+    for compound in [false, true] {
+        receipt_bytes(mut nodes, "assign")
+        receipt_integer(mut nodes, 0)
+        receipt_count(mut nodes, 1)
+        for tag in ["index", "expr", "array"] {
+            receipt_bytes(mut nodes, tag)
+        }
+        example_site(mut nodes, 1)
+        receipt_bytes(mut nodes, "type")
+        receipt_flag(mut nodes, compound)
+        if compound {
+            receipt_bytes(mut nodes, "add")
+        }
+        receipt_bytes(mut nodes, "expr")
+        example_site(mut nodes, 1)
+        receipt_count(mut nodes, 0)
+        receipt_flag(mut nodes, !compound)
+        if !compound {
+            receipt_bytes(mut nodes, "expr")
+        }
+    }
+    var hashes = List<String>.new()
+    for local in 1..<4 {
+        var leaf: store::Blake3 = example_node("local")
+        receipt_integer(mut leaf, u32(local))
+        hashes->push(default_intent(mut leaf))
+    }
+    var edges = store::Blake3.new()
+    example_graph(mut nodes, mut edges, hashes, [0, 0, 0, 0, 0], [0, 1, 2, 0, 1])
+    testing::expect(
+        data.fields
+        == "${receipt_digest(names)}\t${receipt_digest(nodes)}\t-\t${receipt_digest(edges)}\t-",
+    )
 }
