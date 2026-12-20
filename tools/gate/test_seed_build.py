@@ -1,6 +1,7 @@
 """Exercise the seed route and its publication protocol without real compilers."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -76,12 +77,13 @@ class NativeBuild(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         (self.root / 'compiler').mkdir()
+        (self.root / 'compiler/kova.toml').write_text('name = "example"')
         for name in ('lib/std/main.kova', 'lib/runtime/object.c', 'docs/guide.md'):
             path = self.root / name
             path.parent.mkdir(parents=True)
             path.write_text('original')
         (self.root / 'vendor').symlink_to(verify_switch.ROOT / 'vendor')
-        self.input = self.root / 'compiler/vendor/kstash/src/kstash.kova'
+        self.input = self.root / 'compiler/vendor/local/src/local.kova'
         self.input.parent.mkdir(parents=True)
         self.input.write_text('original')
         self.builder = self.root / 'builder'
@@ -195,6 +197,55 @@ class NativeBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'source mismatch'):
             verify_switch.verify_snapshot(assets, snapshot, original, verify_switch.binding(assets, original))
 
+    def git_dependency(self):
+        cache = self.root / 'user-cache'
+        self.enterContext(patch.dict(os.environ, XDG_CACHE_HOME=str(cache)))
+        manifest = self.root / 'compiler/kova.toml'
+        manifest.write_bytes((verify_switch.ROOT / 'compiler/kova.toml').read_bytes())
+        entry = cache / seed.KSTASH_ENTRY
+        entry.mkdir(parents=True)
+        source = entry / 'kova.toml'
+        source.write_bytes(b'original')
+        tree = hashlib.sha256(b'kova.toml\0' + hashlib.sha256(source.read_bytes()).digest()).hexdigest()
+        self.enterContext(patch.object(seed, 'KSTASH_TREE', tree))
+        return source
+
+    def test_git_dependency_is_required_even_on_a_shared_hit(self):
+        source = self.git_dependency()
+        self.request('cold')
+        self.request('hit')
+        self.assertEqual(self.drivers, ['builder'])
+        source.write_bytes(b'tampered')
+        with self.assertRaisesRegex(ValueError, 'wrong SHA-256 for cached kstash'):
+            self.request('changed')
+        source.parent.rename(self.root / 'removed')
+        with self.assertRaisesRegex(ValueError, 'missing offline compiler dependency'):
+            self.request('missing')
+        manifest = self.root / 'compiler/kova.toml'
+        manifest.write_text(manifest.read_text().replace(seed.KSTASH['hash'], 'b3:' + '0' * 64))
+        with self.assertRaisesRegex(ValueError, 'unexpected compiler Git dependency or hash'):
+            self.request('wrong-hash')
+        self.assertEqual(self.drivers, ['builder'])
+
+    def test_git_dependency_is_private_to_each_generation_and_transferred(self):
+        source = self.git_dependency()
+        consumer, _ = self.transfer()
+        caches = {seed.cache_home(env) for env in self.build_envs}
+        self.assertEqual(len(caches), 3)
+        for env in self.build_envs:
+            self.assertEqual(env['GIT_ALLOW_PROTOCOL'], 'none')
+        source.unlink()
+        for cache in caches | {consumer / 'cache'}:
+            seed.verify_dependency(cache / seed.KSTASH_ENTRY)
+        g = batch.Gate(self.root, {'shard': 'package'}, 'commit')
+        g.root = self.root
+        with patch.object(verify_switch, 'verify_reference'):
+            g.import_worker(consumer)
+            self.assertEqual(seed.cache_home(g.env), consumer / 'cache')
+            (consumer / 'cache' / seed.KSTASH_ENTRY / 'extra').touch()
+            with self.assertRaisesRegex(ValueError, 'wrong SHA-256'):
+                g.import_worker(consumer)
+
     def test_index_writer_hashes_and_stages_declared_dependencies(self):
         runtime = native_assets.runtime
         self.enterContext(chdir(self.root))
@@ -205,8 +256,8 @@ class NativeBuild(unittest.TestCase):
         self.enterContext(patch.object(runtime, 'verify_indexes'))
         Path('compiler/src').mkdir()
         Path('compiler/c.h').touch()
-        Path('compiler/kova.toml').write_text('[deps]\nkstash = { path = "vendor/kstash" }')
-        Path('compiler/vendor/kstash/kova.toml').write_text('[deps]\nother = { path = "../other" }')
+        Path('compiler/kova.toml').write_text('[deps]\nlocal = { path = "vendor/local" }')
+        Path('compiler/vendor/local/kova.toml').write_text('[deps]\nother = { path = "../other" }')
         other = Path('compiler/vendor/other')
         other.mkdir()
         (other / 'kova.toml').write_text('name = "other"')

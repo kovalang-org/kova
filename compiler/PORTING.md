@@ -4,6 +4,8 @@ The lexer, syntax tree, parser, document printer and formatter mirror the Zig fr
 
 From the repository root on x86-64 Linux, verify the [host C reader](../vendor/cread/VENDOR.md) before building. For arm64 Linux or macOS use the local reader in `zig-out/include` and `zig-out/lib` instead.
 
+The compiler, its test drivers and pilots resolve [kstash](../vendor/kstash/VENDOR.md) through the normal Kova dependency cache. For [offline builds](../tools/gate/README.md#compiler-git-dependency), provision it first and set `GIT_ALLOW_PROTOCOL=none`.
+
 With a [development compiler](../tools/gate/README.md#development-compiler) and its runtime and standard library environment already set, build the compiler command without Zig:
 
 ```sh

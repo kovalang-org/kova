@@ -217,7 +217,7 @@ class Routing(unittest.TestCase):
                 self.assertLessEqual(t.gate_lanes(zig).keys(), t.gate_lanes(kova).keys())
                 old = {route.why for route, _ in t.matches(zig)} - {'compiler source', 'seam fixture schema'}
                 self.assertLessEqual(old, {route.why for route, _ in t.matches(kova)})
-        for path in ('compiler/src/new/generated.inc', 'compiler/vendor/kstash/c.h', 'compiler/vendor/kstash/kova.toml'):
+        for path in ('compiler/src/new/generated.inc', 'compiler/vendor/local/c.h', 'compiler/vendor/local/kova.toml'):
             self.assertIn('value-fuzz', t.gate_lanes(Diff((path,))))
         for path in ('compiler/src/abi/new.kova', 'compiler/src/core/c_entries.kova'):
             self.assertLessEqual({'c-hosts', 'c-calls', 'scalar'}, set(t.routed_sections((path,))))
@@ -2411,6 +2411,7 @@ class GateSummary(unittest.TestCase):
                   patch.dict('os.environ', KOVA_SELFHOST_CHECKER='', RUNNER_TEMP=tmp),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
                 (root / 'compiler').mkdir()
+                (root / 'compiler/kova.toml').write_text('name = "compiler"')
                 for name in ('lib/std/main.kova', 'lib/runtime/object.c', 'docs/guide.md'):
                     path = root / name
                     path.parent.mkdir(parents=True)

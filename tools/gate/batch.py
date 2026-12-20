@@ -35,6 +35,7 @@ from preflight import (EVERY_MACHINE, TIME, TIMEOUT, WORKER_EXTRA, check_tool_ca
                        required_tools, shard_needs_zig)
 import verdicts
 import verify_switch
+from bootstrap import seed
 import facts_check
 from verdicts import SUMMARY
 
@@ -288,6 +289,9 @@ class Gate:
         elif extra == 'fixtures':
             (bootstrap.parent / 'fixtures').rename(self.prefix)
             verify_switch.verify_pair(self.prefix, self.sha, 'fixture')
+        if self.config['shard'] in ('package', 'probes'):
+            self.env['XDG_CACHE_HOME'] = str(bootstrap / 'cache')
+            seed.compiler_deps(self.root, self.env, stage=False)
         return verify_switch.import_install(self.root, bootstrap, self.sha)
 
     def stage_compiler(self, source):

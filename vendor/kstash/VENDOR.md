@@ -1,12 +1,8 @@
 # kstash
 
-The Kova compiler imports [kstash](https://github.com/kovalang-org/kstash) as a [path dependency](../../compiler/kova.toml). [compiler/vendor/kstash](../../compiler/vendor/kstash/) contains the unmodified library sources, manifest, C support header and [Apache-2.0 licence](../../compiler/vendor/kstash/LICENSE) from [7019c32](https://github.com/kovalang-org/kstash/tree/7019c32c7de32b8b8c9ba74b8819ff9bdff48de7). The package lives inside `compiler/` so isolated builds include it, but outside `compiler/src/` so its modules belong only to kstash. It shares the compiler's runtime. The store format is unchanged.
+The compiler imports [kstash v0.1.0](https://github.com/kovalang-org/kstash/tree/v0.1.0) as a [Git dependency](../../compiler/kova.toml). Kova fetches the tagged package, checks its BLAKE3 hash and compiles it with the compiler's runtime. The dependency cache excludes the [licence](LICENSE), so this directory keeps it for distribution.
 
-To refresh, replace the directory with this subset of the new commit:
-
-```sh
-git -C "$KSTASH_CHECKOUT" archive "$COMMIT" LICENSE c.h kova.toml src ':(exclude)*.test.kova' | tar -xC compiler/vendor/kstash
-```
+For an offline build, [provision the dependency](../../tools/gate/README.md#compiler-git-dependency) before disconnecting. To update it, use `kova add` in `compiler/` and update the bootstrap pins in [seed.py](../../tools/bootstrap/seed.py) from the verified cache entry: the manifest line, entry name and SHA-256 over each sorted relative path, a zero byte and the raw SHA-256 of its contents. Check the licence at the new tag too.
 
 ## Frozen archives
 

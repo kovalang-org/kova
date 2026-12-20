@@ -82,6 +82,7 @@ def candidate(root, out, build, deps, compiler_mode, pin):
     # Link the current C reader, not the historical kit used for seed reproduction.
     env.pop('LIBRARY_PATH')
     env.update(deps)
+    seed.compiler_deps(root, env)
     metadata = inputs(root, builder, compiler_mode, pin)
     seed.require(sources(out / 'compiler') == metadata['compiler'], 'compiler inputs changed while copying')
     key = baseline.digest(metadata)

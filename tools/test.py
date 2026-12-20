@@ -1243,6 +1243,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
 
 def package_environment(root, prefix):
     compiler_env = cread.compiler_env(root, host_target(), prefix, os.environ)
+    if X86_LINUX:  # The bootstrap already verified the entry. Don't repair it mid-run.
+        compiler_env['GIT_ALLOW_PROTOCOL'] = 'none'
     return compiler_env, cread.tool_env(compiler_env)
 
 

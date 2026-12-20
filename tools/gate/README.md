@@ -18,7 +18,7 @@ Run these from the repository root; don't wrap them in `heavy.sh`. Use `--dry-ru
 
 ### Development compiler
 
-On x86-64 Linux, local `fast` and `main` use the [pinned Kova seed](#relocatable-development-seed-linux-x86-64) to build `compiler/cmd/kova` once (A). They test A, never the seed. `fast` does this only for checks that need it. `main` also builds B with A and C with B from the same sources and requires B and C to match byte for byte. B and C have separate caches except for native, unsanitized `std` C objects. Each hit verifies the driver and flags, the observed inputs and the object bytes. Assembly and per-module joins run in both builds. A can differ from B after a code generation change. Missing or mismatched seeds stop the run. There is no fallback.
+On x86-64 Linux, local `fast` and `main` use the [pinned Kova seed](#relocatable-development-seed-linux-x86-64) to build `compiler/cmd/kova` once (A). They test A, never the seed. `fast` does this only for checks that need it. `main` also builds B with A and C with B from the same sources and requires B and C to match byte for byte. B and C have separate caches except for native, unsanitized `std` C objects. Each hit verifies the driver and flags, the observed inputs and the object bytes. Assembly and per-module joins run in both builds. A can differ from B after a code generation change. Before building, [provision the compiler Git dependency](#compiler-git-dependency). Missing or mismatched seeds or dependencies stop the run. There is no fallback.
 
 The per-user compiler store shares A, not a test verdict. Its key covers the build mode, builder manifest, compiler sources including new files and path dependencies, vendored C reader, host, system C tools and linker (`KOVA_TOOL_LINKER_DIR/ld` or `/usr/bin/ld.lld`). One writer builds on a private copy, rejects rewrites, checks the inputs again and publishes atomically. Each caller gets its own executable and the **current** runtime and std assets. On Linux x86-64, `fast` builds A’s local assets without Zig. For `check`, `check_cases.py` runs A on staged cases under a per-case cgroup watchdog. It compares the diagnostic count before fix reports, not the full text or the result of applying edits. The ordinary pass tests those. On Linux x86-64, `fast` runs ordinary `cases`, `checked-heap` and `sanitized-runtime` through the same Python coordinator and watchdog, validating the ordered actions against the fixtures and the default snapshot exit. Both runtime passes leave C hosts, checks, builds, docs, formatting and actions that choose their own runtime to the ordinary pass, except that the heap pass repeats explicit heap actions. The sanitizer pass warms the shared C program objects outside the case budgets and adds `--sanitize` only for the host target. The host `written-static` pass builds and launches each eligible program, replays build diagnostics and counts native musl and system glibc links separately. For `linux-arm64`, the Python runner also repeats tests whose snapshots show execution and runs the target programs under qemu. It checks the action list and counts before applying the target ratchet. `fast --only cases --filter =NAME -Dupdate=true` uses the ordinary runner and updates only explicitly selected cases. Start a new case with an empty `expected.txt`. The runner copies back only the applicable snapshot and any separate `expected-docs.txt` after the case passes its rules, action checks and watchdog. Review the diff. The scheduled `kova-check` lane still needs the Zig runner. The automatic arm64 pass uses the same local assets as the host passes. Explicit Linux targets use the same kits. Cases and probes that link a macOS program use the same executable hard-linked beside a separate runtime with three extra Darwin C archives. The Kova index writer generates both Darwin indexes. The receipt identifies both sets of assets. The threaded and C table fixtures, command and receipt recorders, LLVM comparisons and the difftest driver still use Zig. The receipts distinguish the seed and manifest, compiler build mode and digest and source snapshot, runtime assets and runner. `main` keeps the rebuild digests in `REPORT.md` and `verdicts.json`. A reference `full` run cannot reuse candidate results.
 
@@ -60,6 +60,25 @@ python3 -I -S tools/bootstrap/seed.py run "$seed" "$pin" --version && ln -sT "$s
 ```
 
 The launcher checks the manifest digest and every file before executing the compiler. Keep the target directory intact. The pin is the SHA-256 of `manifest.json`, not of `bin/kova`. A new capture may record different proof paths and is not a substitute for this manifest.
+
+#### Compiler Git dependency
+
+With either verified seed installed, set `pin` to its manifest SHA-256 as above. Run once with Git and network access:
+
+```sh
+entry=$(python3 -I -S tools/bootstrap/seed.py deps "$HOME/.local/share/kova/seeds/$pin" "$pin") || exit 1
+```
+
+This uses the seed's normal resolver for the [kstash pin](../../compiler/kova.toml). It prints the verified package directory under `${XDG_CACHE_HOME:-$HOME/.cache}/kova/deps`. A damaged entry fails verification; remove that entry before provisioning again. Isolated builds copy only that package into each fresh cache and disable Git transport. The launcher checks the tree's SHA-256 even on a shared compiler hit; Kova checks the manifest's BLAKE3 hash on resolution. Hosted setup provisions once and transfers the entry with the bootstrap install for the package and probe workers. The `static-bundle` probe rebuilds the compiler with different C flags in its own cache, so the x86-64 Linux `full` workflow also provisions the dependency before running `native-probes` or `facts-probes`.
+
+Source archives, including `capture-release`'s `source.tar`, contain the manifest, not a second copy of the package. For an offline rebuild, transfer the directory printed above alongside the seed and source archive. Copy it under the same basename into `${XDG_CACHE_HOME:-$HOME/.cache}/kova/deps/` on the build host. From the extracted source root, with `pin` set as above, build the compiler offline:
+
+```sh
+out=$(mktemp -d)
+python3 -I -S tools/bootstrap/seed.py run "$HOME/.local/share/kova/seeds/$pin" "$pin" build --no-cache --out-dir="$out" compiler/cmd/kova
+```
+
+This produces a compiler executable, not a new runtime or standard library install. Only `deps` may fetch; `run` disables Git transport. For direct builds, use the [C reader settings](../../compiler/PORTING.md) and `GIT_ALLOW_PROTOCOL=none` to forbid fetching.
 
 #### Original development seed for rollback
 

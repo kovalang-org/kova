@@ -114,7 +114,25 @@ class Setup(unittest.TestCase):
                 workflow.install_seed(archive)
             self.assertFalse((Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN).exists())
 
-    def test_bootstrap_installs_only_the_seed(self):
+    def test_only_online_setup_provisions_the_compiler_dependency(self):
+        import seed_build
+
+        def unpack(url, pin, dest):
+            dest.mkdir()
+            return True
+
+        for archive in (None, 'seed.tar.gz'):
+            with (self.subTest(archive=archive), TemporaryDirectory() as tmp, patch.dict('os.environ', HOME=tmp),
+                  patch.object(workflow, 'fetch', unpack), patch.object(seed_build.seed, 'verify',
+                  return_value={'source': seed_build.PUBLIC_SOURCE}), patch('subprocess.run') as run):
+                workflow.install_seed(archive)
+                if archive:
+                    run.assert_not_called()
+                else:
+                    dest = Path(tmp) / '.local/share/kova/seeds' / seed_build.PUBLIC_PIN
+                    self.assertEqual(run.call_args.args[0][-3:], ['deps', dest, seed_build.PUBLIC_PIN])
+
+    def test_bootstrap_installs_the_seed_without_zig(self):
         with (patch.dict('os.environ', TIER='main', SHARD='bootstrap', GREEN='', ONLY='', USER='runner'),
               patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
               patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
@@ -162,6 +180,12 @@ class Setup(unittest.TestCase):
                 workflow.setup('/tools')
                 install.assert_called_once_with()
                 zig.assert_called_once()
+
+            for only in ('native-probes', 'facts-probes'):
+                with self.subTest(only=only), patch.dict('os.environ', TIER='full', ONLY=only):
+                    install.reset_mock()
+                    workflow.setup('/tools')
+                    install.assert_called_once_with()
 
     def test_a_run_of_a_lane_no_job_runs_fails_every_job_before_it_installs_anything(self):
         with (patch.dict('os.environ', {'ONLY': 'linux-arm64-16k'}), patch('subprocess.run') as run,

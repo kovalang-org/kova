@@ -145,6 +145,11 @@ class Candidate(unittest.TestCase):
                 package.assert_called_once_with(g, binary)
             else:
                 verify.assert_not_called()
+            if shard in ('package', 'probes'):
+                deps.assert_called_once_with(g.root, g.env, stage=False)
+                self.assertEqual(g.env['XDG_CACHE_HOME'], str(bootstrap / 'cache'))
+            else:
+                deps.assert_not_called()
 
         for shard in ('package', 'checks', 'probes', 'suites', *batch.CASE_SHARDS):
             with self.subTest(shard=shard), TemporaryDirectory() as tmp:
@@ -169,6 +174,7 @@ class Candidate(unittest.TestCase):
                 with (patch.dict(os.environ, RUNNER_TEMP=tmp), redirect_stdout(io.StringIO()), patch('batch.headline'),
                       patch('batch.verify_switch.import_install', return_value=imported) as load,
                       patch('batch.verify_switch.verify_reference') as verify, patch('preflight.shutil.which', which),
+                      patch('batch.seed.compiler_deps') as deps,
                       patch('batch.check_tool_capabilities'), patch('batch.Support.at', return_value=batch.Support(True, True)),
                       patch('batch.case_paths', return_value={'hello': root}), patch('batch.git', side_effect=[*files, 'commit', '']),
                       patch('batch.compiler_package', return_value=True) as package,

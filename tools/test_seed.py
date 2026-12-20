@@ -75,6 +75,29 @@ class Seed(unittest.TestCase):
         self.assertEqual(env['PATH'], f'{self.work}:/usr/bin')
         self.assertEqual((self.work / 'ld').readlink(), Path('/usr/bin/ld.lld'))
 
+    def test_run_is_offline_even_outside_the_source_root(self):
+        source = self.work / 'source'
+        # TMPDIR can be inside a checkout. Expose only the fixture's compiler manifest.
+        is_file = Path.is_file
+
+        def fixture_file(path):
+            if path.match('compiler/kova.toml'):
+                return path == source / 'compiler/kova.toml'
+            return is_file(path)
+
+        self.enterContext(patch.object(Path, 'is_file', fixture_file))
+        for cwd in (self.work, source / 'compiler/cmd/kova'):
+            with (self.subTest(cwd=cwd), patch('sys.argv', ['seed.py', 'run', str(self.root), self.pin, 'doc', '.']),
+                  patch.object(Path, 'cwd', return_value=cwd), patch('subprocess.call') as call,
+                  patch.object(seed, 'compiler_deps') as stage):
+                seed.main()
+                env = call.call_args.kwargs['env']
+                self.assertEqual(env['GIT_ALLOW_PROTOCOL'], 'none')
+                if cwd == self.work:
+                    stage.assert_not_called()
+                else:
+                    stage.assert_called_once_with(source, env)
+
     def test_system_linker_when_lld_is_absent(self):
         manifest = self.root / 'manifest.json'
         data = json.loads(manifest.read_text())

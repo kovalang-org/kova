@@ -157,6 +157,9 @@ def install_seed(archive=None):
             raise SystemExit('wrong bootstrap seed source')
         staged.rename(dest)
     print(f'bootstrap seed: {dest}')
+    if not archive:  # Hosted setup only. Installing a local archive must stay offline.
+        subprocess.run([sys.executable, '-I', '-S', ROOT / 'tools/bootstrap/seed.py', 'deps',
+                        dest, builder.PUBLIC_PIN], check=True)
 
 
 def setup(directory, *, archive=False):
@@ -198,6 +201,10 @@ def setup(directory, *, archive=False):
             install_seed()
             if not shard and only in NATIVE_ONLY:
                 return 0
+    elif host_target() == 'linux-x86_64' and os.environ.get('TIER') == 'full' and (
+            not only or only in ('native-probes', 'facts-probes')):
+        # The static bundle probe rebuilds the compiler even on the reference tier.
+        install_seed()
     if extra := WORKER_EXTRA.get(shard):
         output('GITHUB_OUTPUT', f'extra={extra}')
     if not shard_needs_zig(shard):

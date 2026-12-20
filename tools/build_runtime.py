@@ -13,6 +13,8 @@ import tarfile
 import tempfile
 import tomllib
 
+from bootstrap import seed
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = 'x86_64-linux-musl'
 ARM = 'aarch64-linux-musl'
@@ -66,6 +68,8 @@ def writer_inputs():
         package = pending.pop()
         manifest = tomllib.loads((package / 'kova.toml').read_text())
         for dep in manifest.get('deps', {}).values():
+            if 'git' in dep:  # The staged manifest pins the cache entry by content.
+                continue
             path = Path(os.path.normpath(package / dep['path']))
             if not path.is_relative_to(root):
                 raise ValueError(f'compiler dependency outside {root}: {path}')
@@ -222,8 +226,10 @@ def write_index(work, kova, stage, stamp, *, full=False):
     command = work / 'compiler/cmd/runtime_index'
     command.mkdir(parents=True)
     shutil.copyfile(WRITER, command / 'main.kova')
+    env = os.environ.copy()
+    seed.compiler_deps(work, env, stage=False)
     subprocess.run([kova, 'build', f'--out-dir={work}', 'compiler/cmd/runtime_index'],
-                   cwd=work, check=True, stdout=sys.stderr)
+                   cwd=work, env=env, check=True, stdout=sys.stderr)
 
     subprocess.run([work / 'runtime_index', stage, stamp, 'full' if full else 'dev'], check=True)
     verify_indexes(stage, stamp, full)

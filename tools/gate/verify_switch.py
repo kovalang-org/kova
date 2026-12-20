@@ -23,6 +23,7 @@ import build_darwin  # noqa: E402
 import cread  # noqa: E402
 import native_assets  # noqa: E402
 from remote_run import NotRun  # noqa: E402
+from bootstrap import seed  # noqa: E402
 import seed_build  # noqa: E402
 import shared_build  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
@@ -248,7 +249,7 @@ def cross_install(root, linux, target, darwin):
         if path.suffix in ('.o', '.a') and shared_build.sealed(source / name):
             shared_build.seal(path)
 
-    mac = seed_build.seed.RUNTIMES['arm64']
+    mac = seed.RUNTIMES['arm64']
     require(not (target / mac).exists(), 'unexpected Darwin assets in Linux install')
     build_darwin.install(root, target / mac, *darwin)
     stamp = record[:32].hex()
@@ -269,6 +270,8 @@ def export_install(out, dest, sha):
     (out / 'rebuild/bin/kova').rename(dest / 'dev/bin/kova')
     (out / 'builder.txt').rename(dest / 'builder.txt')
     (out / 'reference').rename(dest / 'linux')
+    # Only the pinned entry, never the builder's other caches.
+    seed.compiler_deps(out, {'XDG_CACHE_HOME': str(dest / 'cache')})
     (dest / 'linux.sha256').write_text(seed_build.sources(dest / 'linux'))
     (dest / 'source').write_text(sha)
 
@@ -369,6 +372,7 @@ def bootstrap(root, out, source, *, mode, compare=False, cross=False, reference=
             # configuration, but separate scratch and all non-std caches.
             env = dict(env, HOME=str(out / 'home'), TMPDIR=str(work), XDG_CACHE_HOME=str(work / 'cache'),
                        KOVA_INTERNAL_BOOTSTRAP_STD_C=str(out / 'std-c'))
+            seed.compiler_deps(root, env)
         with (out / (name + '.log')).open('w') as log:
             # Queue as the caller, then enter the isolated build environment.
             isolate = []
