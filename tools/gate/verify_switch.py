@@ -257,15 +257,18 @@ def export_install(out, dest, sha):
     (dest / 'source').write_text(sha)
 
 
-def import_install(root, dest, sha):
-    require((dest / 'source').read_text() == sha, 'wrong bootstrap commit')
-    binary, reference = dest / 'dev/bin/kova', dest.parent / 'zig-reference'
+def verify_reference(root, reference, sha):
     require((reference / 'source').read_text() == sha, 'wrong reference commit')
-    builder = (dest / 'builder.txt').read_text().strip()
-    require(builder.endswith(' C=' + digest(binary)), 'wrong development compiler')
     assets = reference / 'bin/kova-runtime'
     inputs = std_inputs(root)
     verify_snapshot(assets, assets / 'snapshot', inputs, binding(assets, inputs))
+
+
+def import_install(root, dest, sha):
+    require((dest / 'source').read_text() == sha, 'wrong bootstrap commit')
+    binary = dest / 'dev/bin/kova'
+    builder = (dest / 'builder.txt').read_text().strip()
+    require(builder.endswith(' C=' + digest(binary)), 'wrong development compiler')
     require(seed_build.sources(dest / 'linux') == (dest / 'linux.sha256').read_text(), 'Linux runtime mismatch')
     return binary, cross_install(root, dest / 'linux', dest / 'dev', native_assets.darwin(root, dest))
 

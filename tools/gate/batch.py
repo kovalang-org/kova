@@ -275,6 +275,15 @@ class Gate:
         self.slots, self.builds = Slots(self.commands), Slots(self.build_slots)
         self.needs = {}  # lane → the lanes it waited for, for the critical path
 
+    def import_worker(self, bootstrap):
+        if self.config['shard'] not in CASE_SHARDS:
+            self.reference = bootstrap.parent / 'zig-reference'
+            verify_switch.verify_reference(self.root, self.reference, self.sha)
+            (bootstrap.parent / 'fixtures').rename(self.prefix)
+            if (self.prefix / 'source').read_text() != self.sha:
+                raise ValueError('wrong fixture commit')
+        return verify_switch.import_install(self.root, bootstrap, self.sha)
+
     def stage_compiler(self, source):
         # Probes and C table parity locate their fixtures relative to the real
         # executable. Keep the supplied install intact and pin its bytes once.
@@ -287,7 +296,8 @@ class Gate:
         with target.open('rb') as binary:
             if binary.read(4) != b'\x7fELF':
                 raise ValueError(f'--candidate needs the compiler binary, not a script: {source}')
-        link_reference_tools(target, self.prefix)
+        if self.config.get('shard') not in CASE_SHARDS:
+            link_reference_tools(target, self.prefix)
         runtime = source.with_name('kova-runtime')
         if runtime.exists():
             target.with_name('kova-runtime').symlink_to(runtime)
@@ -2101,11 +2111,7 @@ def execute(directory, config, changed, sha, lock_fd=None, *, verbose=False):
             try:
                 if shard and shard != 'bootstrap':
                     bootstrap = installs / 'bootstrap'
-                    g.reference = installs / 'zig-reference'
-                    binary, env = verify_switch.import_install(ROOT, bootstrap, sha)
-                    (installs / 'fixtures').rename(g.prefix)
-                    if (g.prefix / 'source').read_text() != sha:
-                        raise ValueError('wrong fixture commit')
+                    binary, env = g.import_worker(bootstrap)
                 else:
                     mode = 'hosted' if 'archive' in config['builder'] else 'main'
                     binary, env = verify_switch.bootstrap(ROOT, bootstrap, sha, mode=mode, cross=not shard)

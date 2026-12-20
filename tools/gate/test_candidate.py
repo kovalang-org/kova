@@ -62,6 +62,19 @@ class Candidate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'compiler changed'):
                 g.verify_compilers()
 
+    def test_case_workers_stage_only_the_development_compiler_and_runtime(self):
+        for shard in batch.CASE_SHARDS:
+            with self.subTest(shard=shard), TemporaryDirectory() as tmp:
+                g = batch.Gate(Path(tmp), dict(tier='main', compiler='development', shard=shard), 'commit')
+                source = Path(tmp) / 'kova'
+                source.write_bytes(b'\x7fELF')
+                runtime = source.with_name('kova-runtime')
+                runtime.mkdir()
+                g.stage_compiler(source)
+                binary = batch.compiler(g, g.prefix)
+                self.assertEqual(set(binary.parent.iterdir()), {binary, binary.with_name('kova-runtime')})
+                self.assertTrue(binary.with_name('kova-runtime').samefile(runtime))
+
     def test_main_case_inventory_and_chunks_do_not_use_the_reference(self):
         for config in ({'shard': 'cases-1'}, {}, {'compiler': 'external', 'only': 'cases'}):
             with (self.subTest(config=config), TemporaryDirectory() as tmp,

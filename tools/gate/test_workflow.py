@@ -159,6 +159,17 @@ class Matrix(unittest.TestCase):
         self.assertEqual(self.started(''), list(RUNNERS))  # no `only`, by dispatch or release.yml's call
         self.assertLessEqual({runner for _, runners in terms for runner in runners}, set(names))
 
+    def test_case_workers_fetch_and_unpack_only_bootstrap_beside_darwin(self):
+        text = (WORKFLOWS / 'tests.yml').read_text()
+        self.assertIn("pattern: install-${{ startsWith(env.SHARD, 'cases-') && 'bootstrap' || '*' }}", text)
+        unpack = text.split('if [[ "$GITHUB_JOB" == workers ]]; then', 1)[1].split('unset SPLIT', 1)[0]
+        for shard in set(batch.SHARDS) - set(batch.PREPARE_SHARDS):
+            script = 'tar() { echo "$3"; }\nif true; then' + unpack
+            result = subprocess.run(['bash', '-ec', script], env=dict(SHARD=shard, RUNNER_TEMP='/inputs'),
+                                    capture_output=True, text=True, check=True)
+            installs = ('bootstrap',) if shard in batch.CASE_SHARDS else batch.PREPARE_SHARDS
+            self.assertEqual(result.stdout.splitlines(), [f'/inputs/{name}.tar.zst' for name in installs])
+
     def test_queue_and_shards(self):
         text = (WORKFLOWS / 'tests.yml').read_text()
         self.assertEqual(re.findall(r'^ *concurrency:', text, re.M), ['concurrency:'])
@@ -166,7 +177,6 @@ class Matrix(unittest.TestCase):
         self.assertIn('cancel-in-progress: false', text)
         parts = re.findall(r'^ +shard: \[([^\]]+)\]', text, re.M)
         self.assertEqual(parts[0].split(', '), list(batch.PREPARE_SHARDS))
-        self.assertIn(f"for name in {' '.join(batch.PREPARE_SHARDS)}; do", text)
         self.assertCountEqual(', '.join(parts).split(', '), batch.SHARDS)
         self.assertIn('needs: [prepare, darwin]', text)
         self.assertIn('DARWIN_MANIFEST: ${{ needs.darwin.outputs.manifest }}', text)

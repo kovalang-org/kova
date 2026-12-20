@@ -9,6 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import batch
 import verify_switch
 import build_darwin
 import native_assets
@@ -357,22 +358,55 @@ class NativeBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing Darwin'):
             build_darwin.install(self.root, self.root / 'other', bundle, expected)
 
-    def test_transfer_uses_bootstrap_assets_and_native_darwin_archives(self):
+    def transfer(self):
         self.darwin_bundle()
-        producer, consumer = self.root / 'producer', self.root / 'consumer'
+        producer, consumer = self.root / 'producer', self.root / 'bootstrap'
         with patch.object(seed_build, 'PUBLIC_PIN', seed_build.PIN):
             _, original = self.request('producer', 'hosted')
+        verify_switch.export_install(producer, consumer, 'commit')
+        return consumer, original
+
+    def test_package_requires_the_matching_reference_and_fixtures(self):
+        consumer, _ = self.transfer()
+        g = batch.Gate(self.root, {'shard': 'package'}, 'commit')
+        g.root = self.root
         reference = self.root / 'zig-reference'
         self.reference_assets(reference)
         verify_switch.bind_std(reference / seed.ASSETS, verify_switch.std_inputs(self.root), portable=True)
-        verify_switch.export_install(producer, consumer, 'commit')
-        with self.assertRaisesRegex(ValueError, 'bootstrap commit'):
-            verify_switch.import_install(self.root, consumer, 'older')
         source = reference / 'source'
         source.write_text('older')
         with self.assertRaisesRegex(ValueError, 'reference commit'):
-            verify_switch.import_install(self.root, consumer, 'commit')
+            g.import_worker(consumer)
         source.write_text('commit')
+        (self.root / 'fixtures').mkdir()
+        (self.root / 'fixtures/source').write_text('older')
+        with self.assertRaisesRegex(ValueError, 'fixture commit'):
+            g.import_worker(consumer)
+
+    def test_case_worker_rejects_wrong_darwin_manifest(self):
+        consumer, _ = self.transfer()
+        with patch.dict(os.environ, DARWIN_MANIFEST='wrong'), self.assertRaisesRegex(ValueError, 'manifest SHA'):
+            verify_switch.import_install(self.root, consumer, 'commit')
+
+    def test_transfer_uses_bootstrap_assets_and_native_darwin_archives(self):
+        consumer, original = self.transfer()
+        with self.assertRaisesRegex(ValueError, 'bootstrap commit'):
+            verify_switch.import_install(self.root, consumer, 'older')
+        std = self.root / 'lib/std/main.kova'
+        std.write_text('changed')
+        with self.assertRaisesRegex(ValueError, 'installed std source mismatch'):
+            verify_switch.import_install(self.root, consumer, 'commit')
+        std.write_text('original')
+        # A consistent transfer checksum alone does not bind the std to this build.
+        record = consumer / 'linux' / seed.ASSETS / 'std.inputs'
+        saved = record.read_bytes()
+        checksum = consumer / 'linux.sha256'
+        record.write_bytes(bytes(64))
+        checksum.write_text(seed_build.sources(consumer / 'linux'))
+        with self.assertRaisesRegex(ValueError, 'std binding mismatch'):
+            verify_switch.import_install(self.root, consumer, 'commit')
+        record.write_bytes(saved)
+        checksum.write_text(seed_build.sources(consumer / 'linux'))
         archive = consumer / 'linux' / seed.MUSL / 'libkova-std.a'
         archive.write_bytes(b'foreign')
         with self.assertRaisesRegex(ValueError, 'runtime mismatch'):
@@ -380,7 +414,9 @@ class NativeBuild(unittest.TestCase):
         archive.unlink()
 
         with patch.object(verify_switch, 'run', wraps=self.run_command) as run:
-            moved, env = verify_switch.import_install(self.root, consumer, 'commit')
+            g = batch.Gate(self.root, {'shard': 'cases-1'}, 'commit')
+            g.root = self.root
+            moved, env = g.import_worker(consumer)
         mac = consumer / 'dev' / seed.RUNTIMES['arm64']
         self.assertEqual((mac / 'libkova-std.a').read_text(), 'native libkova-std.a')
         self.assertEqual(run.call_args.args[1], consumer / 'linux/runtime_index')
