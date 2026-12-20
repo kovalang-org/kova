@@ -1832,8 +1832,11 @@ UNIT_TEST_FILES = (
     'src/abi/relocation.test.kova',
     'src/abi/relocation_vectors.test.kova',
     'src/abi/x86_encode.test.kova',
+    'src/image/vectors.test.kova',
+    'src/image/wire.test.kova',
     'src/link/load.test.kova',
     'src/parser/format.test.kova',
+    'src/store/blake3.test.kova',
 )
 
 

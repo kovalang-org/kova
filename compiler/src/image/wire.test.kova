@@ -1,3 +1,4 @@
+import c
 import std::hex
 import std::testing
 import std
@@ -11,13 +12,21 @@ fn vector_bytes(vector: String) List<u8> {
     return bytes
 }
 
+fn limited_fragment(p: Packet<Image>, limit: usize) List<u8>!WireError {
+    var out = Writer{ limit: limit, .. }
+    try out->fragment(p.data, p.rows, p.rows.fragments()[0])
+    return try (own out).finish()
+}
+
 fn check_fragment(id: u32, vector: String) !WireError {
     let bytes: List<u8> = vector_bytes(vector)
     let p: Packet<Image> = try decode_fragment(bytes.clone())
     testing::expect(p.rows.fragments().len() == 1)
     p.rows.expect_fragment(p.data, 0, id)
     testing::expect(try encode_fragment(p, 0) == bytes)
+    testing::expect(try limited_fragment(p, bytes.len()) == bytes)
     for cut in 0..<bytes.len() {
+        testing::expect(limited_fragment(p, cut).error == WireError.TooLarge)
         testing::expect(decode_fragment(List<u8>.from(bytes[..<cut])).error == WireError.BadWire)
     }
     var trailing: List<u8> = bytes.clone()
@@ -106,6 +115,7 @@ fn (im: Image).expect_fragment(data: []u8, index: usize, id: u32) {
         Linkage.Exported => exported.definition.name.expect_name(data, "C", "entry")
         _ => panic("expected exported symbol")
     }
+    testing::expect(symbols[2].storage == Storage.ThreadLocal)
     let global: Linkage = symbols[2].linkage
     match global {
         Linkage.Global => {
@@ -226,6 +236,11 @@ fn check_request(id: u32, vector: String) !WireError {
         argv[21] = 0
         testing::expect(decode_request(own argv).error == WireError.BadWire)
     }
+    if id == 2 {
+        var bad: List<u8> = bytes.clone()
+        bad[19] = 0xff  // capability after parent and guard
+        testing::expect(decode_request(own bad).error == WireError.BadWire)
+    }
     if id == 3 {
         var bad: List<u8> = bytes.clone()
         bad[24] = 3  // first test root's fragment index
@@ -269,9 +284,11 @@ fn (launch: Test).expect_launch(data: []u8, id: u32) {
     }
 }
 
+#c(never_blocks)
 fn check_forked(id: u32, vector: String) !WireError {
     let bytes: List<u8> = vector_bytes(vector)
     let p: Packet<ForkedTest> = try decode_forked_test(bytes.clone())
+    testing::expect(bytes.len() + 4 <= c::kova_hosted_forked_capacity())
     let roots: [3]u32 = [3, 1, 0]
     testing::expect(p.rows.root == roots[usize(id)])
     p.rows.launch.expect_launch(p.data, id)
@@ -348,4 +365,34 @@ test "wire row budgets are cumulative on read and write" {
     try w->records(1, SOCKET_ROW)
     testing::expect(w->records(1, SOCKET_ROW).error == WireError.TooLarge)
     testing::expect(w.bytes.len() == 4)
+}
+
+test "a TLS import requires the hash of the exact spelling" {
+    // No sections, one imported symbol, no fixups. Scope and spelling are
+    // length-prefixed, but only the spelling includes a terminating NUL.
+    let bytes: List<u8> = vector_bytes(
+        "00000000010000000000000001030700000072756e74696d650c0000006b6f76615f63616c6c65720028c65a82ceedebc6",
+    )
+    let p: Packet<Image> = try decode_fragment(bytes.clone())
+    let symbol: Symbol = p.rows.symbols(p.rows.fragments()[0])[0]
+    testing::expect(symbol.storage == Storage.ThreadLocal)
+    match symbol.linkage {
+        Linkage.Imported => symbol.linkage.name.expect_name(p.data, "runtime", "kova_caller")
+        _ => panic("expected imported symbol")
+    }
+    testing::expect(try encode_fragment(p, 0) == bytes)
+    // Change a letter without breaking termination, then the hash alone.
+    let offsets: [2]usize = [29, 41]
+    for at in offsets {
+        var bad: List<u8> = bytes.clone()
+        bad[at] ^= 1
+        testing::expect(decode_fragment(own bad).error == WireError.BadWire)
+    }
+}
+
+test "a count wider than the wire cannot append a truncated field" {
+    var w = Writer{ .. }
+    try w->put_count(0xffff_ffff)
+    testing::expect(w->put_count(0x1_0000_0000).error == WireError.TooLarge)
+    testing::expect(w.bytes == vector_bytes("ffffffff"))
 }

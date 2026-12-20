@@ -828,8 +828,11 @@ if fault != 'no-report':
         self.assertIn('src/abi/relocation.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/abi/relocation_vectors.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/abi/x86_encode.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/image/vectors.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/image/wire.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/link/load.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/parser/format.test.kova', batch.UNIT_TEST_FILES)
+        self.assertIn('src/store/blake3.test.kova', batch.UNIT_TEST_FILES)
         g = self.exercise('')
         lane = 'compiler-package'
         self.assertEqual([line.split()[1] for line in g.compilers[lane]], ['candidate', 'package', 'zig-reference'])
