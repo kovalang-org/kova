@@ -125,3 +125,65 @@ test "layout reads follow appended image rows and the plan's prefix index" {
     testing::expect(rows[0].index == 5 && rows[0].count == 2)
     testing::expect(rows[1].index == 6 && rows[1].count == 2)
 }
+
+test "bound homes replay the view and stored reads in each scope" {
+    var m: checked::Module = callable_image()
+    let a: checked::Type = add_callable_array(mut m, checked::TYPE_U32)
+    let b: checked::Type = add_callable_array(mut m, checked::TYPE_U8)
+    var t = Types.new()
+    t.plan->realize_extents(m)
+    m->observe_image()
+    var log = checked::ReadBatch.new()
+    log->begin_reads(m, 0, checked::ImagePhase.Plan)
+    let view = checked::ValueType{ source: b, mode: checked::Mode.ReadView }
+    testing::expect(try t.plan.value_layout(m, mut log, view) == ValueLayout.Address)
+    testing::expect(
+        try t.plan.value_layout(m, mut log, checked::ValueType{ source: a, .. }) != null,
+    )
+    log->end_reads(m)
+    log->begin_reads(m, 0, checked::ImagePhase.Lower)
+    testing::expect(t->extent(m, mut log, a) == Extent{ size: 8, alignment: 4 })
+    testing::expect(t->layout(m, mut log, b, view.mode) == Layout.Address{ stored: b })
+    testing::expect(t->layout(m, mut log, a, checked::Mode.Copy) != null)
+    log->end_reads(m)
+    let reads: checked::ImageReads = m.take_reads()
+    let planned: []checked::ImageRead = reads.scopes[0].rows
+    let lowered: []checked::ImageRead = reads.scopes[1].rows
+    testing::expect(planned.len() == 2 && lowered.len() == 2)
+    testing::expect(planned[0].index == 1 && planned[0].count == 2)
+    testing::expect(planned[1].index == 0 && planned[1].count == 1)
+    testing::expect(lowered[0].index == 0 && lowered[0].count == 3)
+    testing::expect(lowered[1].index == 1 && lowered[1].count == 2)
+}
+
+test "a failed scan cannot lend its layout to the next image's slot" {
+    var log = checked::ReadBatch.new()
+    var t = Types.new()
+    var first: checked::Module = callable_image()
+    let ty: checked::Type = add_callable_array(mut first, checked::TYPE_U32)
+    testing::expect(t.plan->begin_scan(first, PlanSettings{ summaries: true, .. }).error != null)
+    testing::expect(
+        t->layout(first, mut log, ty, checked::Mode.ReadView) == Layout.Address{ stored: ty },
+    )
+
+    var next: checked::Module = callable_image()
+    let fields: checked::Run<checked::Field> = next->add_fields([
+        checked::Field{ name: checked::EMPTY_TEXT, type: checked::TYPE_U8, .. },
+    ])
+    next->add_type(
+        checked::TypeDecl{
+            name: checked::EMPTY_TEXT,
+            fields: fields,
+            variants: null,
+            copies_view: true,
+            ..
+        },
+    )
+    try t.plan->begin_scan(next, PlanSettings{ .. })
+    let home = Layout.Object{ extent: Extent{ size: 1, alignment: 1 } }
+    testing::expect(t->layout(next, mut log, ty, checked::Mode.ReadView) == home)
+    testing::expect(t->layout(next, mut log, ty, checked::Mode.Copy) == home)
+    testing::expect(
+        t->layout(next, mut log, ty, checked::Mode.WritePlaceLeaf) == Layout.Address{ stored: ty },
+    )
+}

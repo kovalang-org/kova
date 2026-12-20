@@ -35,14 +35,80 @@ enum ExtentFrame {
     },
 }
 
-// The realised named types, by index.
+// A dense image slot, shared by planning and the bodies lowered with it.
+struct LayoutId {
+    at: usize,
+}
+
+struct LayoutRow {
+    known: ?Realized = null,
+    copies_view: bool,
+}
+
 struct Extents {
-    known: Map<u32, Realized> = Map<u32, Realized>.new(),
+    first: u32 = 0,
+    local: List<LayoutRow> = List<LayoutRow>.new(),
+    // Installed declarations and on-demand standalone queries are sparse.
+    sparse: Map<u32, Realized> = Map<u32, Realized>.new(),
     open: work::Work<ExtentFrame>,
 }
 
+fn (e: Extents).layout_id(index: u32) ?LayoutId {
+    if index >= e.first {
+        let at = usize(index - e.first)
+        if at < e.local.len() {
+            return LayoutId{ at: at }
+        }
+    }
+    return null
+}
+
+// Only a non-generic record, array or enum can finish with an extent.
+// Its slot therefore binds both the stored home and the view decision.
+struct BoundObject {
+    extent: Extent,
+    copies_view: bool,
+}
+
+fn (e: Extents).object(id: ?LayoutId) ?BoundObject {
+    if id == null {
+        return null
+    }
+    let known: ?Realized = e.local[id.at].known
+    if known != null {
+        match known {
+            Realized.Extent => {
+                return BoundObject{
+                    extent: Extent{ size: u32(known.size), alignment: u32(known.alignment) },
+                    copies_view: e.local[id.at].copies_view,
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn (e: Extents).get(index: u32) ?Realized {
+    let id: ?LayoutId = e.layout_id(index)
+    if id != null {
+        return e.local[id.at].known
+    }
+    return e.sparse.get(index)
+}
+
+fn (e: mut Extents)->put(index: u32, state: Realized) {
+    let id: ?LayoutId = e.layout_id(index)
+    if id != null {
+        e.local[id.at].known = state
+    } else {
+        e.sparse->put(index, state)
+    }
+}
+
 fn (p: mut Plan)->reset_extents() {
-    p.extents.known->clear()
+    p.extents.local->clear()
+    p.extents.sparse->clear()
     p.extents.open->reset(EXTENT_FRAME_BYTES, EXTENT_KEEP_BYTES)
 }
 
@@ -52,6 +118,11 @@ fn (p: mut Plan)->realize_extents(m: checked::Module) {
     let image: ?checked::Image = m.image
     if image == null {
         return
+    }
+    p.extents.first = image.prefix_types
+    p.extents.local->reserve(m.type_rows().len())
+    for row in m.type_rows() {
+        p.extents.local->push(LayoutRow{ copies_view: row.copies_view, .. })
     }
     for k in 0..<m.type_rows().len() {
         p->realize(m, mut log, image.prefix_types + u32(k))
@@ -64,21 +135,18 @@ fn (p: mut Plan)->realize_extents(m: checked::Module) {
 // Realise named type `first`, and before it each named type its fields
 // hold by value.
 fn (p: mut Plan)->realize(m: checked::Module, log: mut checked::ReadBatch, first: u32) {
-    if p.extents.known.get(first) != null {
-        return
-    }
     p.extents.open->push(ExtentFrame.Visit{ index: first })
     for p.extents.open.len() != 0 {
         let frame: ExtentFrame = p.extents.open->pop(0)
         match frame {
             ExtentFrame.Visit => p->visit_extent(m, mut log, frame.index)
             ExtentFrame.Finish => {
-                let state: ?Realized = p.extents.known.get(frame.index)
+                let state: ?Realized = p.extents.get(frame.index)
                 if state != null {
                     match state {
                         Realized.Active => {
                             let extent: Realized = p.named_extent(m, mut log, frame.index)
-                            p.extents.known->put(frame.index, extent)
+                            p.extents->put(frame.index, extent)
                         }
                         _ => {}
                     }
@@ -89,12 +157,12 @@ fn (p: mut Plan)->realize(m: checked::Module, log: mut checked::ReadBatch, first
 }
 
 fn (p: mut Plan)->visit_extent(m: checked::Module, log: mut checked::ReadBatch, index: u32) {
-    let state: ?Realized = p.extents.known.get(index)
+    let state: ?Realized = p.extents.get(index)
     if state != null {
         match state {
             Realized.Active => {
                 // A type that holds itself by value has no extent.
-                p.extents.known->put(index, Realized.None)
+                p.extents->put(index, Realized.None)
             }
             _ => {}
         }
@@ -102,10 +170,10 @@ fn (p: mut Plan)->visit_extent(m: checked::Module, log: mut checked::ReadBatch, 
     }
     let decl: checked::TypeDecl!PlanFault = p.type_row(m, mut log, index)
     if decl.error != null || decl.generic || !object_decl(decl) {
-        p.extents.known->put(index, Realized.Unported)
+        p.extents->put(index, Realized.Unported)
         return
     }
-    p.extents.known->put(index, Realized.Active)
+    p.extents->put(index, Realized.Active)
     p.extents.open->push(ExtentFrame.Finish{ index: index })
     let variants: ?checked::Run<checked::Variant> = decl.variants
     if variants == null {
