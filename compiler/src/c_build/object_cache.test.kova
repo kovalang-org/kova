@@ -4,6 +4,7 @@ import std::testing
 import std::time
 import kova_selfhost::c_table
 import kova_selfhost::core
+import kova_selfhost::host
 import kova_selfhost::store
 
 const OBJECT_STEM: String = "000102030405060708090a0b0c0d0e0f"
@@ -184,6 +185,12 @@ test "C object caching allows link search paths but not arbitrary driver options
     testing::expect(!cacheable_command(["gcc", "-L/reader", "-save-temps"]))
     testing::expect(!cacheable_command(["clang", "@options"]))
     testing::expect(!cacheable_command(["wrapper", "cc"]))
+    testing::expect(cacheable_command(["clang", "-DKOVA_LIMIT=128"]))
+    testing::expect(!cacheable_command(["wrapper", "-DKOVA_LIMIT=128"]))
+    testing::expect(!cacheable_command(["clang", "-DKOVA_LIMIT=128", "-save-temps"]))
+    testing::expect(!cacheable_command(["clang", "-DKOVA_LIMIT=__TIME__"]))
+    testing::expect(!cacheable_command(["clang", "-DKOVA_LIMIT(x)=128"]))
+    testing::expect(!cacheable_command(["clang", "-DOTHER=128"]))
 }
 
 test "C driver overrides bypass caching before projecting the environment" {
@@ -274,6 +281,12 @@ fn publication_fixture(root: String, io: std::Io) !std::IoError {
             != object_key(two, words, primary.digest, false, io),
         )
     }
+    var defined = List<String>.from([words[0].clone(), "-DKOVA_LIMIT=128"])
+    defined->append(words[1..].clone())
+    let small: ?String = object_key(env, defined, primary.digest, false, io)
+    testing::expect(small != null && small != key)
+    defined[1] = "-DKOVA_LIMIT=256"
+    testing::expect(object_key(env, defined, primary.digest, false, io) != small)
     var runtime: List<String> = words.clone()
     runtime[1] = "-DKOVA_INTERNAL_IO_AUTO=1"
     testing::expect(object_key(env, runtime, primary.digest, false, io) != key)
@@ -329,4 +342,39 @@ test "C object cache reuses only the same flags and header searches" (io: std::I
     if status.error != null {
         panic("${status.error}")
     }
+}
+
+test "only an unused C define permits a lookup under the default command" (io: std::Io) {
+    let clang = "/usr/bin/clang"
+    if !host::include_trace_supported() || !trusted_driver(clang, io) {
+        return
+    }
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    let source = SourceJob{ dir: root.clone(), path: "support.c", in_std: true, .. }
+    let plain: List<String> = source.words([clang.clone()])
+    let words: List<String> = source.words([clang.clone(), "-DKOVA_LIMIT=128"])
+    let env: List<String> = driver_env(["PATH=/usr/bin"])
+    try cache_write(dir, "support.c", "#include \"support.h\"\n", io)
+    try cache_write(dir, "support.h", "int unrelated;\n", io)
+    testing::expect(unused_define(words, plain, "KOVA_LIMIT", root, env, io))
+    try cache_write(dir, "clang.cfg", "-g -fdebug-macro\n", io)
+    let configured: List<String> = source.words([
+        clang.clone(),
+        "-DKOVA_LIMIT=128",
+        "--config-user-dir=${root}",
+        "--config-system-dir=${root}",
+    ])
+    testing::expect(!unused_define(configured, plain, "KOVA_LIMIT", root, env, io))
+    for text in [
+        "#if __has_include(\"optional.h\") || defined(KOVA_LIMIT)\n#endif\n",
+        "#ifdef KOVA_LIMIT\n#endif\n",
+        "#define JOIN(a,b) a##b\nint n = JOIN(KOVA_, LIMIT);\n",
+        "#error failed preprocessing\n",
+    ] {
+        try dir.remove_file("support.h", io)
+        try cache_write(dir, "support.h", text, io)
+        testing::expect(!unused_define(words, plain, "KOVA_LIMIT", root, env, io))
+    }
+    try fs::remove_tree(root, io)
 }

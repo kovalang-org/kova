@@ -1,6 +1,7 @@
 //! Compile each C translation unit with its own cwd and preserve input-slot order.
 
 import std
+import std::ascii
 import std::fs
 import std::hex
 import std::path
@@ -150,6 +151,7 @@ pub struct Objects {
     pub dir: String,
     pub env: List<String>,
     settings: ?List<String> = null,
+    define: ?String = null,
     cache: ?fs::Dir = null,
     missed: bool = false,
     next: usize = 0,
@@ -212,8 +214,36 @@ fn compile_start(words: []String) usize {
     return at
 }
 
+// A single numeric setting for Kova's C support. Keep it in the compile
+// arguments and the object key, unlike the leading link options.
+fn support_define(cc: []String) ?String {
+    if cc.len() != 2 || !host::is_clang_driver(cc[0]) || !cc[1].starts_with("-DKOVA_") {
+        return null
+    }
+    let word: String = cc[1]
+    let eq: ?usize = word.index_of("=")
+    if eq == null || eq + 1 == word.len() {
+        return null
+    }
+    for b in word[2..<eq].bytes() {
+        if !ascii::is_letter(b) && !ascii::is_digit(b) && b != '_' {
+            return null
+        }
+    }
+    for b in word[(eq + 1)..].bytes() {
+        if !ascii::is_digit(b) {
+            return null
+        }
+    }
+    return word[2..<eq].clone()
+}
+
 fn cacheable_command(cc: []String) bool {
-    return cc.len() != 0 && virtual_cwd_driver(cc[0]) && compile_start(cc) == cc.len()
+    return (
+        cc.len() != 0
+        && virtual_cwd_driver(cc[0])
+        && (compile_start(cc) == cc.len() || support_define(cc) != null)
+    )
 }
 
 // Resolve before changing cwd and check the actual executable each time.
@@ -240,6 +270,7 @@ pub fn (batch: mut Objects)->begin_cache(flags: Flags, io: std::Io) {
         return
     }
     batch.settings = driver_env(batch.env)
+    batch.define = support_define(flags.cc)
     let root: ?String = store::cache_path("obj", io)
     if root == null || fs::mkdir(root, io).error != null {
         return
@@ -357,6 +388,31 @@ fn (batch: mut Objects)->object_one(
         if hit.error == null && hit != null {
             return CompileResult.Made{ object: own hit }
         }
+        // Never publish an alias. Each fallback must prove the define unused
+        // again and validate the ordinary record's complete include trace.
+        if (source.in_std || source.generated) && batch.define != null && env != null {
+            var plain = List<String>.from([words[0].clone()])
+            target::append_c_flags(mut plain, words[2..])
+            let record: ?String = object_key(env, plain, input.primary.digest, source.generated, io)
+            if (
+                record != null
+                && batch.cache.open_reader(record, io).error == null
+                && unused_define(words, plain, batch.define, cwd, env, io)
+            ) {
+                let reused: ?CompiledObject!std::IoError = lookup(
+                    batch.cache,
+                    batch.dir,
+                    out,
+                    cwd,
+                    source,
+                    record,
+                    io,
+                )
+                if reused.error == null && reused != null {
+                    return CompileResult.Made{ object: own reused }
+                }
+            }
+        }
         batch.missed = true
         // Clang renames a temporary next to its output. Give it a fresh directory,
         // never exempt the caller's TMPDIR or the directory containing the source.
@@ -451,46 +507,91 @@ fn (batch: Objects).compile_c(
     if (
         run.result.term == host::Term.Exited{ code: 0 }
         && run.trace.count != 0
-        && clean_preprocess(words, map_flag, own options, io)
+        && preprocess(words, map_flag, own options, null, io) != null
     ) {
         return CompileRun{ result: own run.result, trace: own run.trace }
     }
     return CompileRun{ result: own run.result, trace: null }
 }
 
+// A default Clang configuration can record even unused macros in debug
+// info or embed the command line. Require the same frontend job as the
+// bare driver, not merely identical preprocessor output. Ignore the banner
+// (including configuration filenames), but compare all jobs verbatim.
+fn clang_job(argv: []String, options: host::RunOptions, io: std::Io) ?String {
+    let run: host::RunResult!host::RunError = host::run_c_compile(argv, options, io)
+    if run.error != null || run.term != host::Term.Exited{ code: 0 } {
+        return null
+    }
+    let text = String.from(own run.stderr)
+    let start: ?usize = text.index_of("\n \"")
+    if start == null || !text[start..].contains("\"-cc1\"") {
+        return null
+    }
+    return text[start..].clone()
+}
+
+// Poison catches references even in headers, conditional directives and
+// pasted tokens. Also compare the full output, including line markers.
+fn unused_define(
+    words: []String,
+    plain: []String,
+    name: String,
+    cwd: String,
+    env: []String,
+    io: std::Io,
+) bool {
+    let map = "-ffile-prefix-map=${host::TRACE_VIRTUAL_CWD}=."
+    let options = host::RunOptions{ cwd: cwd.clone(), env: env.clone(), .. }
+    var job = List<String>.new()
+    target::append_c_flags(mut job, words)
+    job->append([map.clone(), "-pipe", "-o", "/dev/null", "-MD", "-MF", "/dev/null", "-###"])
+    let configured: ?String = clang_job(job, options, io)
+    job->push("--no-default-config")
+    if configured == null || configured != clang_job(job, options, io) {
+        return false
+    }
+    let actual: ?List<u8> = preprocess(words, map, options.clone(), name, io)
+    if actual == null || actual.len() == 0 {
+        return false
+    }
+    let baseline: ?List<u8> = preprocess(plain, map, own options, name, io)
+    return baseline != null && actual == baseline
+}
+
 // Only publish when even token-pasted uses of the clock macros are absent.
-fn clean_preprocess(
+fn preprocess(
     words: []String,
     map_flag: String,
     options: own host::RunOptions,
+    define: ?String,
     io: std::Io,
-) bool {
+) ?List<u8> {
     let opened: ?host::MemoryFile!host::SystemError = host::MemoryFile.create("kova-clock-check")
     if opened.error != null || opened == null {
-        return false
+        return null
     }
     let input: host::MemoryFile = own opened
-    if input.write_at("#pragma GCC poison __DATE__ __TIME__ __TIMESTAMP__\n", 0).error != null {
-        return false
+    let poison = "#pragma GCC poison __DATE__ __TIME__ __TIMESTAMP__ ${define.clone() ?? ""}\n"
+    if input.write_at(poison, 0).error != null {
+        return null
     }
     var probe: host::RunOptions = own options
     probe.stdin = host::Stream.Fd{ fd: input.descriptor() }
     var argv = List<String>.from([words[0].clone(), "-imacros", "/dev/stdin"])
     target::append_c_flags(mut argv, words[1..<(words.len() - 2)])
-    target::append_c_flags(
-        mut argv,
-        [
-            map_flag.clone(),
-            "-E",
-            "-w",
-            "-Wno-error",
-            "-o",
-            "/dev/null",
-            words[words.len() - 1].clone(),
-        ],
-    )
+    argv->append([map_flag.clone(), "-E", "-w", "-Wno-error"])
+    if define == null {
+        argv->append(["-o", "/dev/null"])
+    } else {
+        argv->push("--no-default-config")
+    }
+    argv->push(words[words.len() - 1].clone())
     let result: host::RunResult!host::RunError = host::run_c_compile(argv, probe, io)
-    return result.error == null && result.term == host::Term.Exited{ code: 0 }
+    if result.error != null || result.term != host::Term.Exited{ code: 0 } {
+        return null
+    }
+    return result.stdout
 }
 
 fn (source: SourceJob).working_dir(scratch: String, io: std::Io) String!std::IoError {
