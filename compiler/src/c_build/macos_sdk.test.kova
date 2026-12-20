@@ -2,6 +2,7 @@ import std
 import std::fs
 import std::path
 import std::testing
+import kova_selfhost::host
 
 fn make_dirs(p: String, io: std::Io) !std::IoError {
     if try fs::stat(p, io) != null {
@@ -77,4 +78,51 @@ test "SDKROOT or DEVELOPER_DIR set asks xcrun" (io: std::Io) {
         Inputs{ developer_dir: "/Applications/Xcode.app/Contents/Developer", .. }.selected_sdk(io)
         == Selected.Ask,
     )
+}
+
+test "an xcrun earlier on PATH overrides the default SDK" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    testing::expect(selected_on_path(["PATH=${root}"], io) == Selected.None)
+    try fs::symlink("/bin/sh", "${root}/xcrun", io)
+    testing::expect(selected_on_path(["PATH=${root}:/usr/bin"], io) == Selected.Ask)
+    try fs::remove_tree(root, io)
+}
+
+fn expect_xcrun_sdk(expected: String, env: List<String>) !host::RunError {
+    let ran: host::RunResult = try host::run(
+        ["/usr/bin/xcrun", "--show-sdk-path"],
+        host::RunOptions{ env: env, program: true, test_timeout: 20, .. },
+    )
+    testing::expect(ran.term == host::Term.Exited{ code: 0 })
+    testing::expect(String.over(ran.stdout).trim() == expected)
+}
+
+test "the default and each installed developer SDK agree with Apple xcrun" (io: std::Io) {
+    if host::runs_on_linux() {
+        return
+    }
+    let selected: Selected = selected_on_path(["PATH=/usr/bin"], io)
+    if selected == Selected.None {
+        return
+    }
+    testing::expect(selected != Selected.Ask)
+    try expect_xcrun_sdk(selected.sdk_path(), List<String>.from(["PATH=/usr/bin"]))
+    var developers = List<String>.from(["/Library/Developer/CommandLineTools"])
+    let apps: ?List<fs::DirEntry> = try fs::readdir("/Applications", io)
+    if apps != null {
+        for app in apps {
+            if app.name.starts_with("Xcode") && app.name.ends_with(".app") {
+                developers->push("/Applications/${app.name}/Contents/Developer")
+            }
+        }
+    }
+    for developer in developers {
+        let sdk: ?String = developer_sdk(developer, io)
+        if sdk != null {
+            try expect_xcrun_sdk(
+                sdk,
+                List<String>.from(["PATH=/usr/bin", "DEVELOPER_DIR=${developer}"]),
+            )
+        }
+    }
 }

@@ -460,3 +460,98 @@ test "unused C entries expire even below budget but a later write keeps one aliv
     testing::expect(!cache_exists(dir, "old.deps", io) && cache_exists(dir, "new.o", io))
     try fs::remove_tree(root, io)
 }
+
+// A test process is non-dumpable on Linux, as is a fork before exec. Stop in a fresh
+// shell instead so the observer can attach before the driver's exec.
+fn trace_driver(
+    dir: String,
+    source: String,
+    code: u8,
+    io: std::Io,
+) host::IncludeTrace!std::IoError {
+    try cache_write(try fs::Dir.open(dir, io), "driver.c", source, io)
+    let build: host::RunResult!host::RunError = host::run(
+        ["cc", "-pthread", "driver.c", "-o", "driver"],
+        host::RunOptions{ cwd: dir.clone(), .. },
+    )
+    if (
+        build.error != null || build.term != host::Term.Exited{ code: 0 } || build.stderr.len() != 0
+    ) {
+        panic("could not compile trace driver cleanly")
+    }
+    let started: host::Child!host::SystemError = host::Child.start(
+        ["/bin/sh", "-c", "kill -STOP $$; exec ./driver"],
+        host::Spawn{ cwd: dir.clone(), .. },
+    )
+    if started.error != null {
+        panic("could not launch trace driver")
+    }
+    var child: host::Child = own started
+    let trace: host::IncludeTrace = child.observe_stopped()
+    let term: host::Term!host::SystemError = child->wait()
+    testing::expect(term.error == null && term == host::Term.Exited{ code: code })
+    return trace
+}
+
+test "a traced worker joins its thread group leader and supplies the exit status" (io: std::Io) {
+    if !host::include_trace_supported() {
+        return
+    }
+    let dir: String = try fs::mkdtemp(io)
+    let source = r"""
+        #include <pthread.h>
+        #include <unistd.h>
+        static pthread_t leader;
+        static void *worker(void *unused) {
+            _exit(pthread_join(leader, 0) == 0 ? 42 : 1);
+        }
+        int main(void) {
+            pthread_t thread;
+            leader = pthread_self();
+            if (pthread_create(&thread, 0, worker, 0)) return 2;
+            pthread_exit(0);
+        }
+        """
+    let trace: host::IncludeTrace = try trace_driver(dir, source, 42, io)
+    try fs::remove_tree(dir, io)
+    // The leader exited with another task alive. Its observations aren't a complete closure.
+    testing::expect(trace.count == 0)
+}
+
+test "adding a compiler search choice invalidates an enumerated directory" (io: std::Io) {
+    if !host::include_trace_supported() {
+        return
+    }
+    let root: String = try fs::mkdtemp(io)
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    try dir.create_dir("choices", io)
+    try fs::mkdir("${root}/choices/1", io)
+    let first: fs::Dir = try fs::Dir.open("${root}/choices/1", io)
+    try cache_write(first, "choice.h", "#define VALUE 1\n", io)
+    try fs::set_mtime("${root}/choices", time::now(io) - 60s, io)
+    // Only the listing tells us that the last directory could change. Keep the driver's
+    // system calls predictable: an unknown shell or compiler call disables caching.
+    let driver = r"""
+        #include <glob.h>
+        #include <unistd.h>
+        int main(void) {
+            glob_t dirs = {0};
+            if (glob("choices/*", 0, 0, &dirs)) return 1;
+            if (chdir(dirs.gl_pathv[dirs.gl_pathc - 1])) return 2;
+            return access("choice.h", R_OK) != 0;
+        }
+        """
+    let trace: host::IncludeTrace = try trace_driver(root, driver, 0, io)
+    var closure: ?ObjectClosure = object_closure(trace, root, null, [], [])
+    if closure == null {
+        panic("missing include closure: ${trace.count} events")
+    }
+    testing::expect(
+        validate_object(root, closure.names, mut closure.observations, false) == ObjectCheck.Held,
+    )
+    try fs::mkdir("${root}/choices/2", io)
+    testing::expect(
+        validate_object(root, closure.names, mut closure.observations, false) == ObjectCheck.Stale,
+    )
+    try fs::remove_tree(root, io)
+}
