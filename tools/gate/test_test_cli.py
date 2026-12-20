@@ -2628,7 +2628,7 @@ class KovaCheck(unittest.TestCase):
     def test_fragment_cache_sweep_checks_std_body_keys_and_requires_cgroups_only_on_linux(self):
         lane = 'fragment-cache'
         scratch = self.enterContext(TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp'))
-        for platform in ('linux', 'darwin'):
+        for platform, host in [('linux', 'linux-arm64'), ('darwin', 'macos-arm64')]:
             with self.subTest(platform):
                 directory = Path(scratch) / platform
                 directory.mkdir()
@@ -2639,37 +2639,15 @@ class KovaCheck(unittest.TestCase):
                 steps.append(('run', 'check cases: 1 cases, 0 failed'))
                 (g.artifacts / lane).mkdir()
                 (g.artifacts / lane / 'cases.jsonl').write_text('{"case":"hello","class":"eligible","status":"pass"}\n')
-                with (patch('batch.sys.platform', platform), patch.object(g, 'run', side_effect=[
-                        Step(lane, label, 0, 1, 1, [line]) for label, line in steps]) as run):
-                    self.assertTrue(kova_check(g, g.prefix, {'hello'}, lane))
+                results = [Step(lane, label, 0, 1, 1, [line]) for label, line in steps]
+                if platform == 'darwin':
+                    results[0].summary.insert(0, 'fragment cache: skipped generated entries (Linux C ABI and blocking wrappers)')
+                with (patch('batch.sys.platform', platform), patch.object(target_cases(), 'host_target', return_value=host),
+                      patch.object(g, 'run', side_effect=results) as run):
+                    self.assertTrue(kova_check(g, g.prefix, {'hello': directory}, lane))
+                self.assertEqual(run.call_args.args[2][0], g.prefix / 'bin/cases')
                 self.assertEqual([call.args[1] for call in run.call_args_list], [label for label, _ in steps])
                 self.assertEqual(run.call_args.kwargs['env'].get('KOVA_INTERNAL_NO_STD_PACK'), '1')
-
-    def test_sweeps_the_scope_on_the_debug_runner_and_reads_every_row(self):
-        for statuses, verdict in [({'a': 'pass', 'b': 'not-run'}, 'pass'), ({'a': 'pass', 'b': 'fail'}, 'FAIL')]:
-            with self.subTest(statuses=statuses), TemporaryDirectory(prefix='kova-gate-tests.', dir='/var/tmp') as tmp:
-                g = Gate(Path(tmp), {}, 'commit')
-                calls = []
-
-                def run(lane, label, argv, **kwargs):
-                    calls.append((label, argv, kwargs))
-                    if label == 'containment':
-                        return Step(lane, label, 0, 1, 1, ['cases: cgroup v2 containment ready'])
-                    (g.artifacts / lane).mkdir(exist_ok=True)
-                    (g.artifacts / lane / 'cases.jsonl').write_text(''.join(
-                        json.dumps({'case': c, 'class': 'eligible', 'status': v}) + '\n' for c, v in statuses.items()))
-                    failed = list(statuses.values()).count('fail')
-                    return Step(lane, label, int(bool(failed)), 1, 1, [f'check cases: 2 cases, {failed} failed'])
-
-                with (patch('batch.sys.platform', 'linux'), patch.object(g, 'run', side_effect=run),
-                      redirect_stdout(io.StringIO())):
-                    kova_check(g, Path('/debug'), {'a', 'b'})
-                self.assertEqual(g.verdicts['kova-check'][0], verdict)
-                label, argv, kwargs = calls[1]
-                self.assertEqual(argv[:3], [Path('/debug/bin/cases'), Path('/debug/bin/kova'), g.root / 'tests/cases'])
-                self.assertEqual(argv[3:], ['--jobs=3', f'--report={g.artifacts / "kova-check/cases.jsonl"}',
-                                            '--mode=check'])
-                self.assertEqual((kwargs['kind'], kwargs['suite_cap']), ('cases', True))
 
 
 class EntryPoint(unittest.TestCase):

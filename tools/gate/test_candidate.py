@@ -4,13 +4,16 @@ from contextlib import redirect_stdout
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import batch
+import check_cases
 import chunks
 from test_test_cli import FastCheckout
 
@@ -122,6 +125,69 @@ class Candidate(unittest.TestCase):
             batch.batch(g)
         self.assertEqual(set(map(batch.group, commands)), CANDIDATE | REFERENCE)
         return commands
+
+    def test_check_lanes_without_installed_runners(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(batch.target_cases(), 'host_target', return_value='linux-x86_64'))
+        self.enterContext(patch('batch.sys.platform', 'linux'))
+        case = root / 'tests/cases/programs/hello'
+        case.mkdir(parents=True)
+        (case / 'expected.txt').write_text('exit: 0\n')
+        (case / 'main.kova').touch()
+
+        def guarded(jobs, cases, run):
+            for path in cases:
+                with TemporaryDirectory() as work:
+                    yield path, (run(path, Path(work)), dict(cpu_us=1, wall_us=2))
+
+        def invoke(argv, cwd, env):
+            self.assertEqual(argv[0], kova)
+            self.assertEqual(argv[-1], 'main.kova')
+            cache = Path(env['XDG_CACHE_HOME']) / 'kova'
+            for name in ('obj', 'std-c', 'std-prefix', 'bodies'):
+                self.assertTrue((cache / name).is_symlink())
+            if lane == 'kova-check':
+                self.assertEqual(argv[1:3], ['check', '--release'])
+                self.assertEqual(cwd, case)
+            else:
+                self.assertNotEqual(cwd, case)
+                self.assertEqual(env['KOVA_INTERNAL_CONTAIN'], '1')
+                self.assertEqual(len(argv), 3)
+                if lane == 'fragment-cache':
+                    self.assertEqual(env['KOVA_INTERNAL_NO_STD_PACK'], '1')
+                    self.assertEqual(env['KOVA_INTERNAL_RESULT_HASHES_ONLY'], '1')
+                    (cwd / env['KOVA_INTERNAL_RESULT_HASHES']).write_text('frag\thosted\tmain\tkey\nstore\t1\n')
+            calls.append((argv[1], env.get('KOVA_CACHE'), env.get('KOVA_CACHE_VERIFY')))
+            return 0, b'', b''
+
+        def step(lane, label, argv, **kwargs):
+            if label == 'store':
+                probe = 'cache-probe' if lane == 'check-cache' else 'fragment-probe'
+                self.assertEqual(argv[2:], [probe, '--kova', kova])
+                return batch.Step(lane, label, 0, 1, 1, [lane.replace('-', ' ') + ': linked'])
+            self.assertEqual(argv[:3], [sys.executable, '-B', batch.PYTHON_RUNNER])
+            if label == 'containment':
+                self.assertEqual(argv[3:], ['--check-cgroups'])
+            log = io.StringIO()
+            with (patch.object(sys, 'argv', list(map(str, argv[2:]))), redirect_stdout(log),
+                  patch.dict(os.environ, kwargs.get('env', {}), clear=True)):
+                rc = check_cases.main()
+            return batch.Step(lane, label, rc, 1, 1, log.getvalue().splitlines())
+
+        g = batch.Gate(root, {'full': True}, 'commit')
+        g.root = root
+        self.enterContext(patch.object(g, 'run', side_effect=step))
+        self.enterContext(patch('case_watch.guarded', guarded))
+        self.enterContext(patch('case_program.command', invoke))
+        for lane, commands in [('kova-check', []), ('check-cache', ['check']), ('fragment-cache', ['build', 'run', 'test'])]:
+            prefix = g.tmp / 'debug' if lane == 'kova-check' else g.prefix
+            kova = prefix / 'bin/kova'
+            executable(kova, lane, 1)
+            (g.artifacts / lane).mkdir()
+            calls = []
+            self.assertTrue(batch.kova_check(g, prefix, {'hello': case}, lane))
+            passes = [('1', '0'), ('0', '0'), ('1', '1'), ('1', '0')]
+            self.assertEqual(calls, [(cmd, *pair) for cmd in commands for pair in passes] or [('check', None, None)])
 
     def test_refusing_compiler_fails_candidate_lanes_only(self):
         with (TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()),

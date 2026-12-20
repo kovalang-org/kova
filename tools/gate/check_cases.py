@@ -8,13 +8,12 @@ from pathlib import Path
 import re
 import resource
 import shutil
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
-import time
 
 import case_cache
 import case_files
+import case_program
 import case_snapshot
 import case_watch
 import chunks
@@ -24,6 +23,8 @@ import written_cases
 
 
 BUILD_ONLY = {b'c-header', b'c-source', b'c-lib', b'c-link', b'c-left-out', b'c-disagree', b'c-name'}
+CACHE_COMMANDS = {'check-cache': ('check',), 'fragment-cache': ('build', 'run', 'test')}
+CACHE_PASSES = ('prime', 'cold', 'verify', 'reuse')
 
 
 def last_line(text):
@@ -54,7 +55,72 @@ def inputs(case):
             for p in case.rglob('*') if p.is_symlink() or p.is_file()}
 
 
-def check(kova, case, work):
+def replayed(line):
+    if line.startswith(b'store\t'):
+        return True
+    if line.startswith(b'world\texact\t'):
+        count = line.split(b'\t', 3)[-1]
+        return line.count(b'\t') == 3 and count.isdigit() and 0 < int(count) < 2**32
+    return False
+
+
+def fragments(path, require_hit):
+    lines = path.read_bytes().split(b'\n')
+    path.unlink()  # Each invocation must supply its own results, even on a diagnostic.
+    rows = [line for line in lines if line.startswith(b'frag\t')]
+    # The fourth field is a body or recipe key unless it names a pack symbol or raw name.
+    if require_hit and not any(map(replayed, lines)):
+        for row in rows:
+            fields = row.split(b'\t', 4)
+            if len(fields) >= 4 and b':' not in fields[3]:
+                raise ValueError('no keyed fragments replayed from the store')
+    return rows
+
+
+def verify_cache(job, cache):
+    # Prime one disposable copy before comparing: development may rewrite the sources.
+    cwd = job.copy
+    env = job.env.copy()
+    builds = cache == 'fragment-cache'
+    if builds:
+        env.update(KOVA_INTERNAL_RESULT_HASHES='.fragment-results', KOVA_INTERNAL_RESULT_HASHES_ONLY='1')
+    for command in CACHE_COMMANDS[cache]:
+        for phase in CACHE_PASSES:
+            env.update(KOVA_CACHE='0' if phase == 'cold' else '1', KOVA_CACHE_VERIFY='1' if phase == 'verify' else '0')
+            with job.action('build' if builds else 'check', command):
+                result = case_program.command([job.kova, command, job.target], cwd, env)
+                code, out, err = result
+                if code not in (0, 1):
+                    return f'{phase} {command}: exit {code}\n{(out + err).decode(errors="replace")}'
+                try:
+                    rows = fragments(cwd / '.fragment-results', phase == 'reuse' and code == 0) if builds else []
+                except (OSError, ValueError) as exc:
+                    return f'{phase} {command}: {exc}'
+                if phase == 'prime':
+                    continue
+                if phase == 'cold':
+                    cold, cold_rows = result, rows
+                elif result != cold:
+                    return f'{phase} {command} differs from cold: {result!r} != {cold!r}'
+                elif rows != cold_rows:
+                    return f'{phase} {command} fragments differ from cold'
+
+
+def check_snapshot(job, want, build_only):
+    before = inputs(job.cwd)
+    with job.action('check'):
+        argv = [job.kova, 'check', *([] if job.dev else ['--release']), job.target]
+        code, out, err = case_program.command(argv, job.cwd, job.env)
+    if inputs(job.cwd) != before or (job.dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
+        problem = 'check rewrote its input'
+    elif not matches(want, build_only, code, out, err):
+        problem = f'check ended with {last_line(out)!r}, exit {code}; snapshot: {want!r}'
+    else:
+        return None
+    return f'{problem}\n{(out + err).decode(errors="replace")}'
+
+
+def check(kova, case, work, shared, cache=None):
     tmp = work / 'tmp'
     tmp.mkdir()
     cc = os.environ.get('CC', '').split() or ['cc']
@@ -62,37 +128,22 @@ def check(kova, case, work):
     actions = []
     if reason := case_files.missing(case, tmp, cc):
         return row, actions, f'skip {case.name}: {reason}, which its `needs.txt` names; expected.txt kept'
-    target = case_files.target(case)
     if (case / 'internals.txt').is_file():
+        case_files.target(case)  # Only the compiler action is exempt, not the fixture layout.
         return row, actions, ''
     want, build_only = expected(case)
-    env = case_files.environment(case, tmp, cc)
-    dev = case.name.startswith('dev_')
-    if dev:
-        case = shutil.copytree(case, tmp / 'dev-copy' / case.name, symlinks=True)
-    before = inputs(case)
-    argv = [kova, 'check', *([] if dev else ['--release']), target]
-    (work / 'active').write_text('check')
-    start, cpu = time.monotonic_ns(), resource.getrusage(resource.RUSAGE_CHILDREN)
-    # Files, not pipes: a grandchild holding the streams open must not hide a worker exit.
-    with (work / 'out').open('w+b') as stdout, (work / 'err').open('w+b') as stderr:
-        code = subprocess.run(argv, cwd=case, env=env, stdout=stdout, stderr=stderr).returncode
-        end = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cost = dict(wall_us=(time.monotonic_ns() - start) // 1000,
-                    cpu_us=round(1e6 * (end.ru_utime + end.ru_stime - cpu.ru_utime - cpu.ru_stime)))
-        actions.append(dict(kind='check', cost=cost))
-        stdout.seek(0)
-        stderr.seek(0)
-        out, err = stdout.read(), stderr.read()
-    if inputs(case) != before or (dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
-        problem = 'check rewrote its input'
-    elif not matches(want, build_only, code, out, err):
-        problem = f'check ended with {last_line(out)!r}, exit {code}; snapshot: {want!r}'
-    else:
-        row['status'] = 'pass'
-        return row, actions, ''
-    row['status'] = 'fail'
-    return row, actions, f'FAIL {case.name}: {problem}\n{(out + err).decode(errors="replace")}'
+    case_cache.share_cache(case, tmp, shared)
+    job = run_cases.Case(kova, case, work, case_files.environment(case, tmp, cc), actions)
+    problem = verify_cache(job, cache) if cache else check_snapshot(job, want, build_only)
+    row['status'] = 'fail' if problem else 'pass'
+    return row, actions, f'FAIL {case.name}: {problem}' if problem else ''
+
+
+def check_actions(cache):
+    if not cache:
+        return [('check', None)]
+    kind = 'check' if cache == 'check-cache' else 'build'
+    return [(kind, command) for command in CACHE_COMMANDS[cache] for _ in CACHE_PASSES]
 
 
 def within_budget(cost):
@@ -112,7 +163,7 @@ def action_key(action):
     return kind, action.get('variant')
 
 
-def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), native_only=()):
+def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset(), native_only=(), cache=None):
     """Judge against the selection before staging, not the runner's discovery or its total."""
     try:
         if not paths or not report.read_bytes().endswith(b'\n'):
@@ -148,7 +199,7 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
             if mode == 'written-static':
                 written_cases.validate(case, row, skipped or name in native_only, [action_key(a) for a in actions], target)
                 continue
-            expected = [('check', None)] if mode == 'check' else run_cases.expected_actions(case, mode)
+            expected = check_actions(cache) if mode == 'check' else run_cases.expected_actions(case, mode)
             if (row['status'] != ('not-run' if skipped else 'pass')
                     or [action_key(a) for a in actions] != ([] if skipped else list(expected))):
                 failures.append(f'{name}: wrong {mode} actions or status')
@@ -233,8 +284,14 @@ def main():
         parser.error('--target needs written-static and KOVA_INTERNAL_RUNNER')
     if args.jobs < 1:
         parser.error('need at least one job')
-    for key in ('KOVA_CASE_TRACE', 'KOVA_INTERNAL_STD_PREFIX_DIFF', 'KOVA_INTERNAL_CHECK_CACHE',
-                'KOVA_INTERNAL_FRAGMENT_CACHE', 'KOVA_INTERNAL_STD_PACK_DIFF'):
+    cache = None
+    for lane in CACHE_COMMANDS:
+        key = 'KOVA_INTERNAL_' + lane.upper().replace('-', '_')
+        if key in os.environ:
+            if cache or args.mode != 'check' or os.environ.get('KOVA_INTERNAL_CONTAIN') != '1':
+                parser.error(f'{key} requires a separate contained check pass')
+            cache = lane
+    for key in ('KOVA_CASE_TRACE', 'KOVA_INTERNAL_STD_PREFIX_DIFF', 'KOVA_INTERNAL_STD_PACK_DIFF'):
         if key in os.environ:
             parser.error(f'{key} requests a different pass, not a focused pass')
     kova = args.kova.resolve(strict=True)
@@ -268,11 +325,11 @@ def main():
         details = []
         if args.mode != 'check':
             resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
-            shared = case_cache.warm(kova, cases, Path(scratch), args.mode)
+        shared = case_cache.warm(kova, cases, Path(scratch), args.mode)
 
         def run(case, work):
             if args.mode == 'check':
-                return check(kova, case, work)
+                return check(kova, case, work, shared, cache)
             if written:
                 return written_cases.run(kova, case, work, shared, args.target, native_only.get(case.name))
             return run_cases.execute(kova, case, work, shared, args.mode, args.update)

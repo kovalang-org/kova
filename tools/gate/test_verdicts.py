@@ -12,7 +12,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from batch import (ROOT, UNITTESTS, Gate, Step, Support, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS, VALUE_FUZZ_STRIDE, batch, matrix, matrix_coverage, ownership_fuzz, pack_cases, routing,
+from batch import (ROOT, PYTHON_RUNNER, UNITTESTS, Gate, Step, Support, OWNERSHIP_FUZZ_STRIDE, VALUE_FUZZ_SEEDS,
+                   VALUE_FUZZ_STRIDE, batch, kova_check, matrix, matrix_coverage, ownership_fuzz, pack_cases, routing,
                    soundness_checks, summary_lines, target_cases, value_fuzz)
 import verdicts
 
@@ -220,6 +221,49 @@ class Receipts(unittest.TestCase):
             batch(g)
         return check, classes, soundness
 
+    def test_check_sweep_requires_complete_actions_and_an_exact_total(self):
+        g = self.driver()
+        self.enterContext(patch.object(target_cases(), 'host_target', return_value='linux-x86_64'))
+        self.enterContext(patch('batch.sys.platform', 'linux'))
+        paths = {name: self.root / name for name in ('plain', 'internal')}
+        for path in paths.values():
+            path.mkdir()
+        (paths['internal'] / 'internals.txt').touch()
+        cost = dict(cpu_us=1, wall_us=2)
+        summary = 'check cases: 2 cases, 0 failed'
+
+        def run(lane, label, argv, **kwargs):
+            self.assertEqual(argv[:3], [sys.executable, '-B', PYTHON_RUNNER])
+            if label == 'containment':
+                self.assertEqual(argv[3:], ['--check-cgroups'])
+                return Step(lane, label, 0, 1, 1, ['cases: cgroup v2 containment ready'])
+            report, = kwargs['evidence']
+            self.assertEqual(argv[3:], [g.tmp / 'debug/bin/kova', g.root / 'tests/cases', '--jobs=3',
+                                        f'--report={report}', '--mode=check'])
+            self.assertEqual((kwargs['kind'], kwargs['suite_cap']), ('cases', True))
+            report.parent.mkdir(exist_ok=True)
+            rows = [{'case': 'plain', 'class': 'eligible', 'status': 'pass', 'timing': cost | {'actions': actions}},
+                    {'case': 'internal', 'class': 'eligible', 'status': 'not-run', 'timing': cost | {'actions': []}}]
+            report.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            return Step(lane, label, rc, 1, 1, [total])
+
+        check = [{'kind': 'check', 'cost': cost}]
+        with patch.object(g, 'run', side_effect=run):
+            for actions, total, rc, ok in [(check, summary, 0, True), ([], summary, 0, False),
+                                           (check, summary.replace('2 cases', '1 cases'), 0, False),
+                                           (check, summary, 1, False)]:
+                self.assertEqual(kova_check(g, g.tmp / 'debug', paths), ok)
+
+    def test_bad_store_stops_before_the_sweep(self):
+        g = self.driver()
+        for lane in ('check-cache', 'fragment-cache'):
+            good = lane.replace('-', ' ') + ': linked'
+            for rc, lines in [(1, [good]), (0, []), (0, [good, good])]:
+                with patch.object(g, 'run', return_value=Step(lane, 'store', rc, 1, 1, lines)) as run:
+                    self.assertFalse(kova_check(g, g.prefix, {}, lane))
+                    self.assertEqual(run.call_count, 1)
+                    self.assertEqual(run.call_args.args[1], 'store')
+
     def test_prefix_passes_run_with_and_without_the_packs_only_where_applicable(self):
         g = self.driver()
         lane = 'std-prefix-diff'
@@ -300,7 +344,7 @@ class Receipts(unittest.TestCase):
         self.assertEqual(install.kwargs['kind'], 'build')
         self.assertIsNone(install.kwargs.get('suite_cap'))
         debug = g.tmp / 'debug'
-        units = {'debug-units': ['zig', 'build', 'test-units', 'install', 'cases-runner', '--summary', 'all',
+        units = {'debug-units': ['zig', 'build', 'test-units', 'install', '--summary', 'all',
                                  '-p', debug, '-Doptimize=Debug'],
                  'std-pack-build': ['zig', 'build', 'install', 'cases-runner', '--summary', 'all',
                                     '-p', g.tmp / 'std-pack', '-Doptimize=ReleaseFast'],

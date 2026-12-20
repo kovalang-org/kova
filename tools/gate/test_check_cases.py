@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import case_files
 import check_cases
@@ -99,6 +100,55 @@ class CheckCases(unittest.TestCase):
         link.symlink_to('second')
         self.assertNotEqual(before, check_cases.inputs(self.case))
 
+    def test_internals_still_requires_a_valid_case_target(self):
+        (self.case / 'internals.txt').touch()
+        with self.assertRaisesRegex(ValueError, 'expected kova.toml'):
+            check_cases.check('kova', self.case, self.root, self.root / 'shared')
+
+    def test_check_cache_compares_both_streams_and_status_after_priming(self):
+        (self.case / 'main.kova').touch()
+        prime = (0, b'formatted', b'')
+        cold = (1, b'diagnostic', b'')
+        for bad in [(0, cold[1], b''), (1, b'changed', b''), (1, cold[1], b'warning'), (-9, b'', b'')]:
+            with (self.subTest(bad=bad), TemporaryDirectory() as work,
+                  patch('case_program.command', side_effect=[prime, cold, cold, bad])):
+                row, actions, message = check_cases.check('kova', self.case, Path(work), self.root, 'check-cache')
+                self.assertEqual(row['status'], 'fail')
+                self.assertIn('reuse check', message)
+
+    def test_fragment_cache_requires_fresh_matching_rows_and_real_replay(self):
+        (self.case / 'main.kova').touch()
+        frag = b'frag\thosted\tmain\tkey\n'
+
+        def command(argv, cwd, env):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                (cwd / 'main.kova').write_text('rewritten')
+            else:
+                self.assertEqual((cwd / 'main.kova').read_text(), 'rewritten')
+            rows = frag if fault != 'pack' else frag.replace(b'key', b'pack:main')
+            if calls == 3 and fault == 'changed':
+                rows += frag
+            if calls % 4 == 0:
+                rows += {'store': b'store\t1\n', 'exact': b'world\texact\t3\t4\n'}.get(
+                    fault, b'world\texact\t3\t0\nworld\tcarried\t0\t9\n')
+            if fault != 'missing' or calls != 2:
+                (cwd / '.fragment-results').write_bytes(rows)
+            return 0, b'', b''
+
+        for fault in ('missing', 'changed', 'miss', 'exact', 'store', 'pack'):
+            with self.subTest(fault=fault), TemporaryDirectory() as work, patch('case_program.command', command):
+                calls = 0
+                row, actions, message = check_cases.check('kova', self.case, Path(work), self.root, 'fragment-cache')
+                self.assertEqual(row['status'] == 'pass', fault in ('exact', 'store', 'pack'), message)
+                self.assertFalse((self.case / 'main.kova').read_bytes())
+                if row['status'] == 'pass':
+                    self.row['timing']['actions'] = actions[:-1]
+                    self.report.write_text(json.dumps(self.row) + '\n')
+                    self.assertTrue(check_cases.validate(self.report, {'example': self.case}, self.lines,
+                                                         cache='fragment-cache'))
+
     def test_target_and_silent_rewrite(self):
         (self.case / 'main.test.kova').touch()
         self.assertEqual(case_files.target(self.case), 'main.test.kova')
@@ -107,7 +157,7 @@ class CheckCases(unittest.TestCase):
         compiler = self.root / 'compiler'
         compiler.write_text('#!/bin/sh\necho changed > main.kova\n')
         compiler.chmod(0o700)
-        row, actions, message = check_cases.check(compiler, self.case, self.root)
+        row, actions, message = check_cases.check(compiler, self.case, self.root, self.root / 'shared')
         self.assertEqual(row['status'], 'fail')
         self.assertEqual(len(actions), 1)
         self.assertIn('rewrote', message)

@@ -855,7 +855,7 @@ def plan(cfg, support):
     release_build = (True, 'ReleaseSafe -Dverify-lowered=true kova, case runner and C table fixture')
     rows = {
         'zig-fmt': (True, 'zig fmt --check on tracked Zig files outside vendor/'),
-        'debug-units': (True, 'Debug units; installs the Debug kova and runner for kova-check'),
+        'debug-units': (True, 'Debug units; installs the Debug kova for kova-check'),
         'python-tests': (True, '; '.join(
             ['gate/ and tools/ Python unit tests, private references in every file, every lint'] +
             [f'{folder}: {"; ".join(why)}' for folder, why in python_suites(cfg).items()])),
@@ -1308,6 +1308,7 @@ def batch(g):
             raise ValueError('Zig format check failed')
 
     scope, diag, changed = set(), set(), set()
+    check_paths = {}
     if runs.intersection((*CASE_LANES, 'kova-check', 'check-cache', 'fragment-cache', 'case-classes', *STD_CASES)):
         scope = case_names(git('ls-files', '-z', '--', 'tests/cases/'))
         if not scope:
@@ -1316,6 +1317,7 @@ def batch(g):
         missing = sorted(n for n in scope if n not in paths or not (paths[n] / 'expected.txt').is_file())
         if missing:
             raise ValueError('missing expected.txt: ' + ', '.join(missing))
+        check_paths = {name: paths[name] for name in scope}
         changed = scope if cfg.get('all_cases') else changed_cases(cfg['base'], scope)
         diag = {n for n in scope if diagnostic_only(paths[n])}
 
@@ -1346,15 +1348,15 @@ def batch(g):
                        prepare=clear_install if clean_prefix else None)
 
     jobs = {
-        'debug-units': partial(zig, 'debug-units', 'test-units', 'install', 'cases-runner', into=debug, optimize='Debug',
-                               install=('kova', 'cases'), clean_prefix=True, units=True),
+        'debug-units': partial(zig, 'debug-units', 'test-units', 'install', into=debug, optimize='Debug',
+                               install=('kova',), clean_prefix=True, units=True),
         'std-pack-build': partial(zig, 'std-pack-build', 'install', 'cases-runner',
                                   into=packed, optimize='ReleaseFast', install=('kova', 'cases'), clean_prefix=True),
         'python-tests': partial(python_tests, g),
         'compiler-package': partial(compiler_package, g, kova),
-        'kova-check': partial(kova_check, g, prefix if cfg.get('reference_prefix') else debug, scope),
-        'check-cache': partial(kova_check, g, prefix, scope, 'check-cache'),
-        'fragment-cache': partial(kova_check, g, prefix, scope, 'fragment-cache'),
+        'kova-check': partial(kova_check, g, prefix if cfg.get('reference_prefix') else debug, check_paths),
+        'check-cache': partial(kova_check, g, prefix, check_paths, 'check-cache'),
+        'fragment-cache': partial(kova_check, g, prefix, check_paths, 'fragment-cache'),
         # The builds share the install folder, emptied before they start.
         'release-build': partial(zig, 'release-build', 'install', 'cases-runner', 'c-table-fixture',
                                  install=('kova', 'cases', 'c-table-fixture')),
@@ -1779,15 +1781,18 @@ def package_commands(g, lane, reference, rebuilt):
 def kova_check(g, prefix, scope, lane='kova-check'):
     """Check each case against its snapshot, or compare warm development checks with cold."""
     g.start(lane)
-    runner, kova = prefix / 'bin/cases', compiler(g, prefix)
+    python = target_cases().host_target() == 'linux-x86_64'
+    runner = [sys.executable, '-B', PYTHON_RUNNER] if python else [prefix / 'bin/cases']
+    kova = compiler(g, prefix)
     env = {}
     if lane in ('check-cache', 'fragment-cache'):
         what = lane.replace('-', ' ')
         mode = 'cache-probe' if lane == 'check-cache' else 'fragment-probe'
         probe = g.run(lane, 'store', [sys.executable, ROOT / 'tools/incremental/replay_pairs.py',
                                       mode, '--kova', kova])
-        if probe.errors() or f'{what}: linked' not in probe.summary:
-            g.finish(lane, probe.errors() or ['missing body store confirmation'])
+        error = verdicts.require(probe.summary, f'{what}: linked')
+        if probe.errors() or error:
+            g.finish(lane, probe.errors() or [error])
             return False
         env = {'KOVA_INTERNAL_' + lane.upper().replace('-', '_'): '1', 'KOVA_INTERNAL_CONTAIN': '1'}
         if lane == 'fragment-cache':
@@ -1795,22 +1800,27 @@ def kova_check(g, prefix, scope, lane='kova-check'):
             env['KOVA_INTERNAL_NO_STD_PACK'] = '1'
     failures = []
     if sys.platform == 'linux':
-        step = g.run(lane, 'containment', [runner, '--check-cgroups'])
+        step = g.run(lane, 'containment', [*runner, '--check-cgroups'])
         failures = step.errors() or ([] if 'cases: cgroup v2 containment ready' in step.summary
                                      else ['missing cgroup v2 containment confirmation'])
     if not failures:
         receipt = g.artifacts / lane / 'cases.jsonl'
-        step = g.run(lane, 'run', [runner, kova, g.root / 'tests/cases', f'--jobs={CASE_JOBS}',
+        step = g.run(lane, 'run', [*runner, kova, g.root / 'tests/cases', f'--jobs={CASE_JOBS}',
                                    f'--report={receipt}', '--mode=check'],
                      kind='cases', suite_cap=True, evidence=(receipt,), env=env)
-        rows = {}
-        try:
-            rows = case_rows(receipt, scope)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            failures.append(str(exc))
-        failed = sum(row.get('status') == 'fail' for row in rows.values())
-        failures += step.errors(allowed=(0, 1)) + check_rows(rows, 'check')
-        failures += [v for v in [verdicts.check(step.summary, len(scope), failed)] if v]
+        if python:
+            import check_cases
+            cache = None if lane == 'kova-check' else lane
+            failures += step.errors() + check_cases.validate(receipt, scope, step.summary, cache=cache)
+        else:
+            rows = {}
+            try:
+                rows = case_rows(receipt, scope)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                failures.append(str(exc))
+            failed = sum(row.get('status') == 'fail' for row in rows.values())
+            failures += step.errors(allowed=(0, 1)) + check_rows(rows, 'check')
+            failures += [v for v in [verdicts.check(step.summary, len(scope), failed)] if v]
     if failures:
         g.alarm(lane, step.label, failures)
     g.finish(lane, failures)
