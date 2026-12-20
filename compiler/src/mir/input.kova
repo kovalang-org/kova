@@ -74,8 +74,12 @@ const NO_ROW: Row = Row{
     kind: OTHER,
 }
 
+fn reuses_first_kind(kind: u8) bool {
+    return kind == REUSE || kind == DEAD_REUSE || kind == EXIT_REUSE
+}
+
 fn (i: Row).reuses_first() bool {
-    return i.kind == REUSE || i.kind == DEAD_REUSE || i.kind == EXIT_REUSE
+    return reuses_first_kind(i.kind)
 }
 
 fn (i: Row).fixed_def() u64 {
@@ -101,44 +105,39 @@ fn (i: Row).can_skip() bool {
     )
 }
 
-// `op`'s allocation kind, its `MIR2` tag (`write_mir2`), where `wide`
-// tells which constants take more than one instruction.
-fn (op: Op).alloc_kind(wide: abi::WideConstant) u8 {
-    return op.kind_for(wide, op.exit_target())
+// Decode the allocation kind (also the MIR2 tag), first-input reuse and
+// any single target together. Most rows have no control flow at all.
+struct Role {
+    kind: u8,
+    target: u32 = 0,
 }
 
-fn (op: Op).kind_for(wide: abi::WideConstant, failure: ?BlockId) u8 {
-    let reuses: bool = op.reuses_first_op()
-    if failure != null {
-        if reuses {
-            return EXIT_REUSE
-        }
-        return EXIT
-    }
+fn (op: Op).role(wide: abi::WideConstant) Role {
     match op {
         Op.Imm => {
             if wide.wide(op.bits) {
-                return WIDE_IMM
+                return Role{ kind: WIDE_IMM, .. }
             }
-            return IMM
+            return Role{ kind: IMM, .. }
         }
-        Op.Address => return ADDRESS
-        Op.Jump => return JUMP
-        Op.Branch => return BRANCH
-        Op.Switch => return MULTIWAY
-        Op.Lea, Op.LeaDisp, Op.Compare, Op.Load, Op.AluShifted => return DEAD
-        Op.Mul, Op.MulImm, Op.Alu, Op.AluImm, Op.ShiftImm, Op.Canonical => {
-            if reuses {
-                return DEAD_REUSE
-            }
-            return DEAD
+        Op.Address => return Role{ kind: ADDRESS, .. }
+        Op.Jump => return Role{ kind: JUMP, target: op.to.index }
+        Op.Branch => return Role{ kind: BRANCH, .. }
+        Op.Switch => return Role{ kind: MULTIWAY, .. }
+        Op.ExitNonzero => return Role{ kind: EXIT, target: op.failure.index }
+        Op.ExitConversion => return Role{ kind: EXIT, target: op.failure.index }
+        Op.ExitLimit => return Role{ kind: EXIT, target: op.failure.index }
+        Op.ExitByteOrder => return Role{ kind: EXIT, target: op.failure.index }
+        Op.ExitBounds => return Role{ kind: EXIT, target: op.failure.index }
+        Op.ExitSlice => return Role{ kind: EXIT, target: op.failure.index }
+        Op.ExitAlu => return Role{ kind: EXIT_REUSE, target: op.failure.index }
+        Op.ExitOverflow => return Role{ kind: EXIT, target: op.failure.index }
+        Op.Lea, Op.LeaDisp, Op.Compare, Op.Load, Op.AluShifted, Op.MulImm => {
+            return Role{ kind: DEAD, .. }
         }
-        _ => {
-            if reuses {
-                return REUSE
-            }
-            return OTHER
-        }
+        Op.Mul, Op.Alu, Op.AluImm, Op.ShiftImm, Op.Canonical => return Role{ kind: DEAD_REUSE, .. }
+        Op.AluMem, Op.ScalarSelect, Op.FloatAlu, Op.ByteSwap => return Role{ kind: REUSE, .. }
+        _ => return Role{ kind: OTHER, .. }
     }
 }
 
@@ -262,32 +261,26 @@ fn (n: mut Input)->classify_row(m: Func, wide: abi::WideConstant, at: usize) {
         fixed = NO_PREG
     }
     let op: Op = m.insts[at].op
-    var x: u32 = 0
-    let failure: ?BlockId = op.exit_target()
-    if failure != null {
-        x = failure.index
-    } else {
-        match op {
-            Op.Jump => x = op.to.index
-            Op.Branch => {
-                x = u32(n.targets.len())
-                n.targets->push(2)
-                n.targets->push(op.yes.index)
-                n.targets->push(op.no.index)
-            }
-            Op.Switch => {
-                let s: Switch = m.switches[usize(op.id)]
-                x = u32(n.targets.len())
-                n.targets->push(s.cases.count + 1)
-                for c in m.switch_cases[usize(s.cases.start)..<s.cases.end()] {
-                    n.targets->push(c.to.index)
-                }
-                n.targets->push(s.default.index)
-            }
-            _ => {}
+    let role: Role = op.role(wide)
+    var x: u32 = role.target
+    match op {
+        Op.Branch => {
+            x = u32(n.targets.len())
+            n.targets->push(2)
+            n.targets->push(op.yes.index)
+            n.targets->push(op.no.index)
         }
+        Op.Switch => {
+            let s: Switch = m.switches[usize(op.id)]
+            x = u32(n.targets.len())
+            n.targets->push(s.cases.count + 1)
+            for c in m.switch_cases[usize(s.cases.start)..<s.cases.end()] {
+                n.targets->push(c.to.index)
+            }
+            n.targets->push(s.default.index)
+        }
+        _ => {}
     }
-    let kind: u8 = op.kind_for(wide, failure)
     n.rows[at] = Row{
         clobbers: m.insts[at].clobbers,
         block: m.insts[at].block.index,
@@ -295,7 +288,7 @@ fn (n: mut Input)->classify_row(m: Func, wide: abi::WideConstant, at: usize) {
         dst: dst,
         x: x,
         fixed: fixed,
-        kind: kind,
+        kind: role.kind,
     }
 }
 
