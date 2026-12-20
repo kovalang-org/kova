@@ -8,7 +8,9 @@ from pathlib import Path
 import re
 import select
 import signal
+import struct
 import subprocess
+import sys
 import termios
 
 
@@ -77,25 +79,69 @@ def tty_steps(path):
         yield line, mode, prompt.encode(), re.sub(rb'\\(?:x[\da-fA-F]{2}|.?)', key, keys.encode())
 
 
+class DarwinChild:
+    """Observe direct exit independently of writers inherited by descendants."""
+
+    def __init__(self, stack, child):
+        self.queue = select.kqueue()
+        stack.callback(self.queue.close)
+        event = select.kevent(child.pid, filter=select.KQ_FILTER_PROC, fflags=select.KQ_NOTE_EXIT,
+                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT)
+        # Registration can lose to exit. Poll *after* registering, before any
+        # other wait; once reaped, never signal the now reusable PID.
+        try:
+            self.queue.control([event], 0, 0)
+        except ProcessLookupError:
+            if child.poll() is None:
+                raise
+        self.exited = child.poll() is not None
+        self.pending = None
+
+    def ready(self, streams, timeout=None):
+        if not self.exited:
+            reads = [select.kevent(fd, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT)
+                     for fd in streams]
+            events = self.queue.control(reads, len(reads) + 1, timeout)
+            self.exited = any(e.filter == select.KQ_FILTER_PROC for e in events)
+            if not self.exited:
+                return [streams[e.ident] for e in events]
+        # An orphan can even keep *writing*. Drain only the bytes buffered
+        # at direct exit, then let the supervisor diagnose the survivor.
+        if self.pending is None:
+            self.pending = {fd: struct.unpack('i', fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))[0] for fd in streams}
+        return [stream for fd, stream in streams.items() if self.pending[fd]]
+
+    def read(self, fd, size):
+        if not self.exited:
+            return os.read(fd, size)
+        block = os.read(fd, min(size, self.pending[fd]))
+        self.pending[fd] -= len(block)
+        return block
+
+
 def terminal(argv, cwd, env, steps):
     def controlling_terminal():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
     master, slave = os.openpty()
-    with os.fdopen(master, 'rb', buffering=0), os.fdopen(slave, 'rb', buffering=0) as side:
+    with os.fdopen(master, 'rb', buffering=0), os.fdopen(slave, 'rb', buffering=0) as side, ExitStack() as stack:
         termios.tcsetwinsize(slave, (30, 100))
         before = termios.tcgetattr(master)
         child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
                                  preexec_fn=controlling_terminal)
         side.close()
+        watch = DarwinChild(stack, child) if sys.platform == 'darwin' else None
         shown = bytearray()
         typed = start = 0
         while True:
             # A prompt can precede the terminal mode change that makes it safe to type.
-            if select.select([master], [], [], .01)[0]:
+            ready = watch.ready({master: master}, .01) if watch else select.select([master], [], [], .01)[0]
+            if watch and watch.exited and not ready:
+                break
+            if ready:
                 try:
-                    block = os.read(master, 4096)
+                    block = watch.read(master, 4096) if watch else os.read(master, 4096)
                 except OSError as exc:
                     if exc.errno != errno.EIO:
                         raise
@@ -129,22 +175,28 @@ def command(argv, cwd, env, *, stdin=subprocess.DEVNULL, stdout=None, head=None,
     out, err = bytearray(), bytearray()
     sent = lines_seen = head_end = 0
     with ExitStack() as stack:
-        pidfd = os.pidfd_open(child.pid)
-        stack.callback(os.close, pidfd)
+        watch = DarwinChild(stack, child) if sys.platform == 'darwin' else None
+        pidfd = None
+        if not watch:
+            pidfd = os.pidfd_open(child.pid)
+            stack.callback(os.close, pidfd)
         pipes = {stack.enter_context(stream) for stream in (child.stdout, child.stderr) if stream}
         if head == 0:
             pipes.remove(child.stdout)
             child.stdout.close()
         exited = False
         while pipes:
-            ready, _, _ = select.select(list(pipes) if exited else [pidfd, *pipes], [], [], 0 if exited else None)
+            if watch:
+                ready = watch.ready({stream.fileno(): stream for stream in pipes})
+            else:
+                ready, _, _ = select.select(list(pipes) if exited else [pidfd, *pipes], [], [], 0 if exited else None)
             if not ready:
                 break  # drained all pending bytes after exit
             for stream in ready:
                 if stream == pidfd:
                     exited = True
                     continue
-                block = os.read(stream.fileno(), 65536)
+                block = watch.read(stream.fileno(), 65536) if watch else os.read(stream.fileno(), 65536)
                 if not block:
                     pipes.remove(stream)
                 elif stream is child.stderr:
@@ -164,7 +216,7 @@ def command(argv, cwd, env, *, stdin=subprocess.DEVNULL, stdout=None, head=None,
                 else:
                     out.extend(block)
                     lines_seen += block.count(b'\n')
-                    while sent < min(lines_seen, len(signals)):
+                    while sent < min(lines_seen, len(signals)) and child.returncode is None:
                         sig = signals[sent]
                         sent += 1
                         try:

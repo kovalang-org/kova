@@ -1,6 +1,7 @@
 """Case runner on Linux x86-64."""
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -248,13 +249,38 @@ def publish(staged, case, actions):
             raise
 
 
+@dataclass
+class Run:
+    kova: Path
+    shared: Path
+    mode: str
+    cache: str | None
+    target: str | None
+    native_only: dict
+    update: bool
+
+    def __call__(self, case, work):
+        if self.mode == 'check':
+            return check(self.kova, case, work, self.shared, self.cache)
+        if self.mode == 'written-static':
+            return written_cases.run(self.kova, case, work, self.shared, self.target, self.native_only.get(case.name))
+        return run_cases.execute(self.kova, case, work, self.shared, self.mode, self.update)
+
+
+@dataclass
+class Probe:
+    def __call__(self, case, work):
+        return True
+
+
 def main():
-    if sys.argv[1:] == ['--check-cgroups']:
+    darwin = sys.platform == 'darwin'
+    if sys.argv[1:] == ['--check-coalitions' if darwin else '--check-cgroups']:
         # Exercise admission, accounting and cleanup under the actual delegation.
-        [(case, result)] = case_watch.guarded(1, [Path(__file__)], lambda case, work: None)
+        [(case, result)] = case_watch.guarded(1, [Path(__file__)], Probe())
         if result is None:
             return 1
-        print('cases: cgroup v2 containment ready')
+        print('cases: coalition containment ready' if darwin else 'cases: cgroup v2 containment ready')
         return 0
     if len(sys.argv) == 4 and sys.argv[1] == '-' and sys.argv[3] == '--list':
         for subject in case_files.directories(Path(sys.argv[2])):
@@ -304,7 +330,9 @@ def main():
         parser.error('no matching cases')
     names = sorted(names)
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
-    if hard == resource.RLIM_INFINITY or hard >= 8 << 20:
+    # Darwin rejects even resetting the current stack limit. The launchd
+    # worker verifies that it matches this process instead.
+    if not darwin and (hard == resource.RLIM_INFINITY or hard >= 8 << 20):
         resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, hard))
     failed = skipped = declined = 0
     with args.report.open('x', buffering=1) as report, TemporaryDirectory(prefix='kova-warm-') as scratch:
@@ -325,13 +353,7 @@ def main():
             resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
         shared = case_cache.warm(kova, cases, Path(scratch), args.mode)
 
-        def run(case, work):
-            if args.mode == 'check':
-                return check(kova, case, work, shared, cache)
-            if written:
-                return written_cases.run(kova, case, work, shared, args.target, native_only.get(case.name))
-            return run_cases.execute(kova, case, work, shared, args.mode, args.update)
-
+        run = Run(kova, shared, args.mode, cache, args.target, native_only, args.update)
         for case, result in case_watch.guarded(args.jobs, cases, run):
             if result is None:
                 row = {'case': case.name, 'status': 'fail', 'class': 'eligible'}

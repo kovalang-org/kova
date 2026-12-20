@@ -1,12 +1,17 @@
 """The focused check pass must account for every staged case and every expected action."""
 
 import json
+import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import case_cache
+import case_darwin
 import case_files
+import case_watch
 import check_cases
 
 
@@ -27,6 +32,60 @@ class CheckCases(unittest.TestCase):
         if rows:
             self.report.write_text(''.join(json.dumps(row) + '\n' for row in rows))
         return check_cases.validate(self.report, {'example': self.case}, self.lines)
+
+    def test_fresh_case_and_warmup_entries(self):
+        (self.case / 'main.kova').touch()
+        compiler = self.root / 'compiler'
+        compiler.write_text('#!/bin/sh\n[ "$1" = check ] || [ "$1" = build -a "$MARK" = warm ]\n')
+        compiler.chmod(0o700)
+        run = check_cases.Run(compiler, self.root, 'check', None, None, {}, False)
+        build = case_cache.Build(compiler, 'warm', ['--release'], 0, dict(os.environ, MARK='warm'))
+
+        def execute(entry, path):
+            if sys.platform == 'darwin':
+                [(case, (result, cost))] = case_watch.guarded(1, [path], entry)
+                self.assertEqual(case, path)
+                self.assertGreater(cost['cpu_us'], 0)
+                self.assertGreater(cost['wall_us'], 0)
+                return result
+            return entry(path, self.root)
+
+        row, actions, message = execute(run, self.case)
+        self.assertEqual((row['status'], [action['kind'] for action in actions], message), ('pass', ['check'], ''))
+        self.assertIs(execute(build, self.case / 'main.kova'), True)
+
+    def test_guard_rejects_late_charges_survivors_and_missing_results(self):
+        job = case_darwin.Job(self.root, 'test')
+        with (patch.object(job, 'start', return_value=(7, 8)), patch('case_darwin.check_parent'),
+              patch('case_coalition.coalition', return_value=7), patch('case_coalition.usage') as sample):
+            (self.root / 'exit').write_text('[0, 1]')
+            sample.side_effect = [(1, 5), (1, 10)]
+            with self.assertRaisesRegex(RuntimeError, 'CPU limit'):
+                job.watch(10, 1_000_000)
+            sample.side_effect = None
+            sample.return_value = (1, 5)
+            with self.assertRaises(FileNotFoundError):
+                job.watch(10, 1_000_000)
+            # A descendant present at reap is a failure even if already gone
+            # when the independent supervisor next samples the group.
+            (self.root / 'result').write_text('true')
+            (self.root / 'exit').write_text('[0, 2]')
+            with self.assertRaisesRegex(RuntimeError, 'surviving descendant'):
+                job.watch(10, 1_000_000)
+
+    def test_supervisor_lost_after_bootout_still_requires_empty_coalition(self):
+        job = case_darwin.Job(self.root, 'test')
+        (self.root / 'identity').write_text('[7, 8]')
+        with (patch.object(job, 'ctl') as ctl, patch('case_coalition.usage', side_effect=ProcessLookupError)):
+            ctl.return_value.returncode = 113
+            # Only recovery can accept an already destroyed coalition.
+            with self.assertRaises(ProcessLookupError):
+                job.remove()
+            job.remove(recovery=True)
+            ctl.assert_called_with('print', job.service)
+            ctl.return_value.returncode = 0
+            with self.assertRaisesRegex(RuntimeError, 'cannot verify removal'):
+                job.remove(recovery=True)
 
     def test_report_and_total_are_independent(self):
         self.assertTrue(self.verdict())  # no report

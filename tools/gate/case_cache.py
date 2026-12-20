@@ -1,5 +1,6 @@
 """Share compiler caches, not dependencies or test results. Prebuild shared std C outside case budgets."""
 
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import os
@@ -11,7 +12,7 @@ import sys
 import time
 
 import case_watch
-from case_program import lines, plain, variable, words
+from case_program import command, lines, plain, variable, words
 
 
 SHARED = ('obj', 'std-c', 'std-prefix', 'bodies')
@@ -72,6 +73,28 @@ def warmups(cases, mode):
     return wanted
 
 
+@dataclass
+class Build:
+    kova: Path
+    label: str
+    flags: list
+    index: int
+    env: dict
+
+    def __call__(self, path, work):
+        (work / 'active').write_text(self.label)
+        tmp = path.parent
+        argv = [self.kova, 'build', f'--out-dir={tmp}/out-{self.index}', *self.flags, path]
+        if sys.platform == 'darwin':
+            code, out, err = command(argv, tmp, self.env)
+        else:
+            result = subprocess.run(argv, cwd=tmp, env=self.env, capture_output=True)
+            code, out, err = result.returncode, result.stdout, result.stderr
+        if code:
+            print(f'{self.label} failed; cases compile their own: {out + err!r}', file=sys.stderr, flush=True)
+        return code == 0
+
+
 def warm(kova, cases, tmp, mode):
     shared = generation(tmp / 'shared')
     for name in SHARED:
@@ -97,15 +120,7 @@ def warm(kova, cases, tmp, mode):
             flags = ['--release'] + ([flag] if flag else [])
             label = f"shared C: build {' '.join(flags)} ({source})"
 
-            def build(path, work):
-                (work / 'active').write_text(label)
-                result = subprocess.run([kova, 'build', f'--out-dir={tmp}/out-{index}', *flags, path],
-                                        cwd=tmp, env=env, capture_output=True)
-                if result.returncode:
-                    print(f'{label} failed; cases compile their own: {result.stdout + result.stderr!r}',
-                          file=sys.stderr, flush=True)
-                return result.returncode == 0
-
+            build = Build(kova, label, flags, index, env)
             # A stuck compiler or detached child here is no less serious than in a case.
             for _, result in case_watch.guarded(1, [tmp / source], build):
                 if result is None:

@@ -3,6 +3,7 @@
 import io
 import json
 import shutil
+import signal
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -380,6 +381,16 @@ sys.stdout.buffer.write(b'one\\ntwo\\n')
         for head, output in [(None, b'one\ntwo\n'), (1, b'one\n')]:
             result = program.command([sys.executable, '-c', script], self.root, None, head=head)
             self.assertEqual(result, (0, output, b'e' * 200000))
+
+    def test_signal_after_line_and_terminal_restore(self):
+        script = 'import signal; signal.alarm(5); print("ready", flush=True); signal.pause()'
+        result = program.command([sys.executable, '-c', script], self.root, None, signals=[signal.SIGTERM])
+        self.assertEqual(result, (-signal.SIGTERM, b'ready\n', b''))
+        script = 'import signal; signal.alarm(5); print(input("ask: "))'
+        result, mode = program.terminal([sys.executable, '-c', script], self.root, None,
+                                        [('input', 'line', b'ask: ', b'yes\n')])
+        self.assertEqual(result, (0, b'ask: yes\r\nyes\r\n', b''))
+        self.assertEqual(mode, b'mode: as found\n')
 
     def test_only_stack_overflow_frame_depth_can_vary(self):
         trace = 'stderr:\n| panic: stack overflow at a:1:1\n|   in f a:1:2 × 39\n'.encode()

@@ -1,4 +1,4 @@
-"""Linux case budgets. Each watchdog outlives the coordinator if necessary to drain its case."""
+"""Case budgets. Each watchdog outlives the coordinator if necessary to drain its case."""
 
 import ctypes
 import json
@@ -130,7 +130,11 @@ def dispatch_order(jobs, cases):
 
 
 def guarded(jobs, cases, run):
-    """Fork from a single thread. Emit whole results in input order, not completion order."""
+    """Emit whole results in input order, not completion order. Linux forks from a single thread."""
+    if sys.platform == 'darwin':
+        import case_darwin
+        yield from case_darwin.guarded(jobs, cases, run, CPU_US, WALL_US)
+        return
     parent = os.pidfd_open(os.getpid())
     root = group_root()
     pending = {}
