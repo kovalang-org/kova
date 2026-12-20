@@ -706,6 +706,7 @@ if fault != 'no-report':
 
     def test_passing_artifact_identifies_the_builders_and_keeps_both_formatters(self):
         from workflow import keep
+        self.assertIn('src/abi/x86_encode.test.kova', batch.UNIT_TEST_FILES)
         self.assertIn('src/parser/format.test.kova', batch.UNIT_TEST_FILES)
         g = self.exercise('')
         lane = 'compiler-package'

@@ -1748,7 +1748,10 @@ def receipt_inventory(source):
 
 
 # Files whose declarations must be covered by both package and release tests.
-UNIT_TEST_FILES = ('src/parser/format.test.kova',)
+UNIT_TEST_FILES = (
+    'src/abi/x86_encode.test.kova',
+    'src/parser/format.test.kova',
+)
 
 
 def compiler_package(g, candidate):
