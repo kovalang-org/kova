@@ -42,6 +42,8 @@ struct ReceiptEncode {
     seen: Map<u32, usize> = Map<u32, usize>.new(),
     hashes: List<String> = List<String>.new(),
     refs: List<usize> = List<usize>.new(),
+    materialize: bool = false,
+    has_copy_run: bool = false,
     active_stmts: Set<u32> = Set<u32>.new(),
     parent: usize = 0,
     complete: bool = true,
@@ -255,11 +257,7 @@ fn (e: mut ReceiptEncode)->local(
     receipt_flag(mut h, v.own_)
     receipt_count(mut h, usize(v.parts.count))
     for path in b.path_run(v.parts) {
-        receipt_count(mut h, usize(path.count))
-        for p in b.part_run(path) {
-            optional_word(mut h, p.variant)
-            receipt_integer(mut h, p.field)
-        }
+        e->parts(mut h, b, path)
     }
     receipt_flag(mut h, v.callback)
     receipt_flag(mut h, v.group)
@@ -473,6 +471,77 @@ fn (e: mut ReceiptEncode)->slicing(
     e->maybe_expr(l, types, b, mut h, slice.end)
     receipt_flag(mut h, slice.inclusive)
     l.loc(mut h, b, slice.loc)
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->parts(
+    h: mut store::Blake3,
+    b: checked::Bodies,
+    path: checked::Run<checked::Part>,
+) {
+    if !b.has_parts(path) {
+        e.complete = false
+        return
+    }
+    let parts: []checked::Part = b.part_run(path)
+    receipt_count(mut h, parts.len())
+    for p in parts {
+        optional_word(mut h, p.variant)
+        receipt_integer(mut h, p.field)
+    }
+}
+
+// zig: checker/body_receipt.zig:Encode.value
+fn (e: mut ReceiptEncode)->foreign_args(
+    l: ReceiptLane,
+    types: checker::TypeStore,
+    b: checked::Bodies,
+    node: mut store::Blake3,
+    args: checked::Run<checked::ForeignArg>,
+) {
+    if !b.has_foreign_args(args) {
+        e.complete = false
+        return
+    }
+    receipt_count(mut node, usize(args.count))
+    for arg in b.foreign_arg_run(args) {
+        match arg {
+            checked::ForeignArg.Null => receipt_bytes(mut node, "null")
+            checked::ForeignArg.Value => {
+                receipt_bytes(mut node, "value")
+                e->expression(l, types, b, mut node, arg.value)
+            }
+            checked::ForeignArg.Pointer => {
+                receipt_bytes(mut node, "pointer")
+                e->expression(l, types, b, mut node, arg.value)
+            }
+            checked::ForeignArg.Read => {
+                receipt_bytes(mut node, "read")
+                e->expression(l, types, b, mut node, arg.value)
+            }
+            checked::ForeignArg.Borrowed => {
+                receipt_bytes(mut node, "borrowed")
+                e->expression(l, types, b, mut node, arg.value)
+            }
+            checked::ForeignArg.Context => {
+                receipt_bytes(mut node, "context")
+                e->expression(l, types, b, mut node, arg.value)
+            }
+            checked::ForeignArg.Items => {
+                receipt_bytes(mut node, "items")
+                e->expression(l, types, b, mut node, arg.value)
+            }
+            checked::ForeignArg.String => {
+                receipt_bytes(mut node, "string")
+                e->expression(l, types, b, mut node, arg.value)
+            }
+            checked::ForeignArg.Counted => {
+                receipt_bytes(mut node, "counted")
+                e->expression(l, types, b, mut node, arg.value)
+                receipt_flag(mut node, arg.by_ref)
+            }
+        }
+    }
 }
 
 struct NodeFrame {
@@ -733,48 +802,35 @@ fn (e: mut ReceiptEncode)->binary(
                 receipt_integer(mut node, k.slot)
             }
             checked::ExprKind.GroupError => receipt_bytes(mut node, "group_error")
+            checked::ExprKind.OwnItems => {
+                receipt_bytes(mut node, "own_items")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.Taken => {
+                receipt_bytes(mut node, "taken")
+                receipt_integer(mut node, k.local)
+                e->parts(mut node, b, k.path)
+                e->maybe_expr(l, types, b, mut node, k.projection)
+            }
+            checked::ExprKind.TakenFrom => {
+                receipt_bytes(mut node, "taken_from")
+                e->expression(l, types, b, mut node, k.object)
+                e->parts(mut node, b, k.path)
+            }
+            checked::ExprKind.PtrRead => {
+                receipt_bytes(mut node, "ptr_read")
+                e->expression(l, types, b, mut node, k.operand)
+            }
+            checked::ExprKind.PtrNull => receipt_bytes(mut node, "ptr_null")
+            checked::ExprKind.PtrCopyItems => {
+                receipt_bytes(mut node, "ptr_copy_items")
+                e->foreign_args(l, types, b, mut node, k.args)
+                l.loc(mut node, b, k.loc)
+            }
             checked::ExprKind.ForeignCall => {
                 receipt_bytes(mut node, "c_call")
                 receipt_bytes(mut node, b.text(k.name))
-                receipt_count(mut node, usize(k.args.count))
-                for arg in b.foreign_arg_run(k.args) {
-                    match arg {
-                        checked::ForeignArg.Null => receipt_bytes(mut node, "null")
-                        checked::ForeignArg.Value => {
-                            receipt_bytes(mut node, "value")
-                            e->expression(l, types, b, mut node, arg.value)
-                        }
-                        checked::ForeignArg.Pointer => {
-                            receipt_bytes(mut node, "pointer")
-                            e->expression(l, types, b, mut node, arg.value)
-                        }
-                        checked::ForeignArg.Read => {
-                            receipt_bytes(mut node, "read")
-                            e->expression(l, types, b, mut node, arg.value)
-                        }
-                        checked::ForeignArg.Borrowed => {
-                            receipt_bytes(mut node, "borrowed")
-                            e->expression(l, types, b, mut node, arg.value)
-                        }
-                        checked::ForeignArg.Context => {
-                            receipt_bytes(mut node, "context")
-                            e->expression(l, types, b, mut node, arg.value)
-                        }
-                        checked::ForeignArg.Items => {
-                            receipt_bytes(mut node, "items")
-                            e->expression(l, types, b, mut node, arg.value)
-                        }
-                        checked::ForeignArg.String => {
-                            receipt_bytes(mut node, "string")
-                            e->expression(l, types, b, mut node, arg.value)
-                        }
-                        checked::ForeignArg.Counted => {
-                            receipt_bytes(mut node, "counted")
-                            e->expression(l, types, b, mut node, arg.value)
-                            receipt_flag(mut node, arg.by_ref)
-                        }
-                    }
-                }
+                e->foreign_args(l, types, b, mut node, k.args)
             }
             checked::ExprKind.Call => {
                 receipt_bytes(mut node, "call")
@@ -831,6 +887,24 @@ fn (e: mut ReceiptEncode)->statements(
     e->statement_rows(l, types, b, mut h, run)
 }
 
+// Keep destination steps at their original offsets for shared nodes, but
+// schedule their first visit after the source and any binding.
+fn (e: mut ReceiptEncode)->begin_destination(source_first: bool) ?usize {
+    if !source_first {
+        return null
+    }
+    let at: usize = e.steps.len()
+    e.steps->push(ResolutionStep.Deferred{ end: 0 })
+    return at
+}
+
+fn (e: mut ReceiptEncode)->resolve_destination(at: ?usize, end: usize) {
+    if at != null {
+        e.steps[at] = ResolutionStep.Deferred{ end: end }
+        e.steps->push(ResolutionStep.Replay{ run: ResolutionRun{ start: at + 1, end: end } })
+    }
+}
+
 // A spawn's write is one statement, without the count of a statement list.
 fn (e: mut ReceiptEncode)->statement_rows(
     l: ReceiptLane,
@@ -860,16 +934,10 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 // zig: checked.zig:walk.Walk.assignment
                 // Hash the destination in field order, but leave its resolution
                 // run in place for shared expressions and replay it after bind.
-                let before: usize = e.steps.len()
-                if rhs_first {
-                    e.steps->push(ResolutionStep.Deferred{ end: 0 })
-                }
+                let before: ?usize = e->begin_destination(rhs_first)
                 e->path_steps(l, types, b, mut h, a.path)
                 e->type_ref(l, types, mut h, a.type, true)
                 let after: usize = e.steps.len()
-                if rhs_first {
-                    e.steps[before] = ResolutionStep.Deferred{ end: after }
-                }
                 receipt_flag(mut h, op != null)
                 if op != null {
                     receipt_bytes(mut h, OP_NAMES[usize(checked::tag_of(checked::BIN_OPS, op))])
@@ -881,13 +949,7 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 }
                 receipt_count(mut h, usize(a.type_args.count))
                 e->maybe_expr(l, types, b, mut h, a.bind)
-                if rhs_first {
-                    e.steps->push(
-                        ResolutionStep.Replay{
-                            run: ResolutionRun{ start: before + 1, end: after },
-                        },
-                    )
-                }
+                e->resolve_destination(before, after)
             }
             checked::Stmt.Yield => {
                 receipt_bytes(mut h, "yield")
@@ -1028,6 +1090,31 @@ fn (e: mut ReceiptEncode)->statement_rows(
                 e->statements(l, types, b, mut h, s.stmts)
                 l.maybe_loc(mut h, b, s.end)
             }
+            checked::Stmt.PtrWrite => {
+                receipt_bytes(mut h, "ptr_write")
+                e->expression(l, types, b, mut h, s.ptr)
+                e->expression(l, types, b, mut h, s.value)
+            }
+            checked::Stmt.CopyRun => {
+                receipt_bytes(mut h, "copy_run")
+                e.has_copy_run = true
+                let v: checked::CopyRun = s.copy
+                receipt_integer(mut h, v.local)
+                // Validation walks fields. A copy evaluates the source first,
+                // while graph links and first visits stay in field order.
+                let before: ?usize = e->begin_destination(e.materialize)
+                e->path_steps(l, types, b, mut h, v.path)
+                e->type_ref(l, types, mut h, v.type, true)
+                e->maybe_expr(l, types, b, mut h, v.start)
+                e->maybe_expr(l, types, b, mut h, v.end)
+                receipt_flag(mut h, v.inclusive)
+                let after: usize = e.steps.len()
+                e->expression(l, types, b, mut h, v.src)
+                e->resolve_destination(before, after)
+                receipt_bytes(mut h, b.text(v.fix))
+                l.loc(mut h, b, v.loc)
+                l.loc(mut h, b, v.at)
+            }
             checked::Stmt.Group => {
                 receipt_bytes(mut h, "group")
                 let g: checked::Group = s.group
@@ -1099,7 +1186,15 @@ fn (e: mut ReceiptEncode)->statement_rows(
     }
 }
 
+// Installed bodies carry sealed facts even when specialization only validates them.
+enum PayloadMode implements std::Equality {
+    Initial,
+    Validated,
+    Copied,
+}
+
 struct BodyPayload {
+    has_copy_run: bool,
     direct: List<u32>,
     instance: bool,
     held_instance: bool,
@@ -1113,12 +1208,17 @@ fn (l: ReceiptLane).payload(
     types: mut checker::TypeStore,
     b: checked::Bodies,
     body: checked::Body,
-    emit: bool,
+    mode: PayloadMode,
     startup: ?checked::Type,
     from: []checked::Type,
     to: []checked::Type,
 ) ?BodyPayload {
-    var e = ReceiptEncode{ types: store::Blake3.new(), edges: store::Blake3.new(), .. }
+    var e = ReceiptEncode{
+        types: store::Blake3.new(),
+        edges: store::Blake3.new(),
+        materialize: mode == PayloadMode.Copied,
+        ..
+    }
     var nodes = store::Blake3.new()
     receipt_count(mut nodes, usize(body.locals.count))
     for v in b.local_run(body.locals) {
@@ -1219,7 +1319,7 @@ fn (l: ReceiptLane).payload(
     let occ: String
     let facts: String
     let id: ?checked::FactsId = body.facts
-    if emit && id != null {
+    if mode != PayloadMode.Initial && id != null {
         let f: checked::FactRows = b.fact_rows()
         let packet: checked::Facts = f.facts(id)
         let t: checked::Template = f.template(packet.template)
@@ -1238,6 +1338,7 @@ fn (l: ReceiptLane).payload(
     }
     e->finish_graph(mut nodes)
     return BodyPayload{
+        has_copy_run: e.has_copy_run,
         direct: own e.direct,
         instance: e.instance,
         held_instance: e.held_instance,
@@ -1483,6 +1584,10 @@ fn (e: mut ReceiptEncode)->path_steps(
     h: mut store::Blake3,
     path: checked::Run<checked::PathStep>,
 ) {
+    if !b.has_steps(path) {
+        e.complete = false
+        return
+    }
     receipt_count(mut h, usize(path.count))
     for part in b.step_run(path) {
         match part {
@@ -1492,6 +1597,10 @@ fn (e: mut ReceiptEncode)->path_steps(
             }
             checked::PathStep.VariantField => {
                 receipt_bytes(mut h, "variant_field")
+                if !b.has_arm(part.arm) {
+                    e.complete = false
+                    return
+                }
                 receipt_integer(mut h, b.arm(part.arm).index)
                 receipt_integer(mut h, part.index)
             }

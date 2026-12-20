@@ -391,6 +391,15 @@ fn example_payload(b: mut checked::Bodies, root: checked::ExprId) ?BodyPayload {
 }
 
 fn example_body(b: mut checked::Bodies, lane: ReceiptLane, rows: []checked::Stmt) ?BodyPayload {
+    return example_visit(mut b, lane, rows, PayloadMode.Copied)
+}
+
+fn example_visit(
+    b: mut checked::Bodies,
+    lane: ReceiptLane,
+    rows: []checked::Stmt,
+    mode: PayloadMode,
+) ?BodyPayload {
     var types = checker::TypeStore.new(null)
     let mark: checked::FactMark = b.fact_rows().mark()
     b->fact_rows()->push_occurrence(
@@ -414,7 +423,7 @@ fn example_body(b: mut checked::Bodies, lane: ReceiptLane, rows: []checked::Stmt
         },
         checked::FactKey{ ordinal: 0, .. },
     )
-    return lane.payload(mut types, b, b.body(body), true, null, [], [])
+    return lane.payload(mut types, b, b.body(body), mode, null, [], [])
 }
 
 fn example_node(tag: String) store::Blake3 {
@@ -849,17 +858,33 @@ test "startup adds one resolution root after the written formats of a fallible m
         body.facts = null
         var source: checked::Body = body
         source.formats.count = 1
-        let initial: ?BodyPayload = lane.payload(mut input.types, b, source, false, null, [], [])
+        let initial: ?BodyPayload = lane.payload(
+            mut input.types,
+            b,
+            source,
+            PayloadMode.Initial,
+            null,
+            [],
+            [],
+        )
         let startup: ?BodyPayload = lane.payload(
             mut input.types,
             b,
             body,
-            false,
+            PayloadMode.Initial,
             input.startup_format(),
             [],
             [],
         )
-        let emitted: ?BodyPayload = lane.payload(mut input.types, b, body, true, null, [], [])
+        let emitted: ?BodyPayload = lane.payload(
+            mut input.types,
+            b,
+            body,
+            PayloadMode.Copied,
+            null,
+            [],
+            [],
+        )
         if initial == null || startup == null || emitted == null {
             panic("expected three encodable trees")
         }
@@ -1416,7 +1441,7 @@ test "plain indexed store resolves the value first; compound store reads the pat
         checked::Stmt.Assign{ assign: a },
     ])
     let body = checked::Body{ locals: checked::Run<checked::Local>{ .. }, stmts: stmts, .. }
-    let data: ?BodyPayload = l.payload(mut types, b, body, false, null, [], [])
+    let data: ?BodyPayload = l.payload(mut types, b, body, PayloadMode.Initial, null, [], [])
     if data == null {
         panic("expected indexed stores")
     }
@@ -1471,5 +1496,283 @@ test "plain indexed store resolves the value first; compound store reads the pat
     testing::expect(
         data.fields
         == "${receipt_digest(names)}\t${receipt_digest(nodes)}\t-\t${receipt_digest(edges)}\t-",
+    )
+}
+
+test "owned items and partial moves keep projection order and the selected object" {
+    var b = checked::Bodies.new()
+    let x: checked::ExprId = example_local(mut b, 1, checked::STRING)
+    let path: checked::Run<checked::Part> = b->add_parts([
+        checked::Part{ field: 3, .. },
+        checked::Part{ variant: 2, field: 4 },
+    ])
+    for i, kind in [
+        checked::ExprKind.OwnItems{ operand: x },
+        checked::ExprKind.Taken{ local: 7, path: path, projection: x },
+        checked::ExprKind.TakenFrom{ object: x, path: path },
+    ] {
+        let tags: [_]String = ["own_items", "taken", "taken_from"]
+        var h: store::Blake3 = example_node(tags[i])
+        if i != 1 {
+            receipt_bytes(mut h, "expr")
+        } else {
+            receipt_integer(mut h, 7)
+        }
+        if i != 0 {
+            receipt_count(mut h, 2)
+            h->update([0])
+            receipt_integer(mut h, 3)
+            h->update([1])
+            receipt_integer(mut h, 2)
+            receipt_integer(mut h, 4)
+        }
+        if i == 1 {
+            h->update([1])
+            receipt_bytes(mut h, "expr")
+        }
+        let id: checked::ExprId = b->add_expr(checked::Expr{ type: checked::USIZE, kind: kind, .. })
+        expect_example(
+            example_payload(mut b, id),
+            default_intent(mut h),
+            [1],
+            ["B5:usize", "B6:string"],
+            [0, 1],
+        )
+    }
+}
+
+test "pointer write visits its address before the read and replays a shared pointer" {
+    var b = checked::Bodies.new()
+    let ptr: checked::ExprId = b->add_expr(
+        checked::Expr{ type: checked::USIZE, kind: checked::ExprKind.PtrNull, .. },
+    )
+    let loaded: checked::ExprId = b->add_expr(
+        checked::Expr{ type: checked::STRING, kind: checked::ExprKind.PtrRead{ operand: ptr }, .. },
+    )
+    let row = checked::Stmt.PtrWrite{ ptr: ptr, value: loaded }
+    var nodes: store::Blake3 = example_statements()
+    receipt_bytes(mut nodes, "ptr_write")
+    receipt_bytes(mut nodes, "expr")
+    receipt_bytes(mut nodes, "expr")
+    var address: store::Blake3 = example_node("ptr_null")
+    var load: store::Blake3 = example_node("ptr_read")
+    receipt_bytes(mut load, "expr")
+    expect_graph(
+        example_body(mut b, example_lane(), [row]),
+        mut nodes,
+        [default_intent(mut address), default_intent(mut load)],
+        ["B5:usize", "B6:string"],
+        [0, 0, 2],
+        [0, 1, 0],
+        ["B5:usize", "B6:string", "B5:usize"],
+    )
+    b->set_expr(
+        loaded,
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.PtrRead{ operand: loaded },
+            ..
+        },
+    )
+    testing::expect(example_body(mut b, example_lane(), [row]) == null)
+}
+
+test "copy destination, both bounds and overlapping source have independent links" {
+    var b = checked::Bodies.new()
+    let lo: checked::ExprId = example_local(mut b, 1, checked::USIZE)
+    let hi: checked::ExprId = example_local(mut b, 2, checked::USIZE)
+    let src: checked::ExprId = example_local(mut b, 3, checked::TYPE_U32)
+    let path: checked::Run<checked::PathStep> = b->add_steps([checked::PathStep.Field{ field: 4 }])
+    let destinations: [_]u32 = [3, 5]
+    for dest in destinations {
+        let row = checked::Stmt.CopyRun{
+            copy: checked::CopyRun{
+                local: dest,
+                path: path,
+                type: checked::STRING,
+                start: lo,
+                end: hi,
+                inclusive: true,
+                src: src,
+                fix: b->intern("items"),
+                loc: example_loc(4),
+                at: example_loc(9),
+            },
+        }
+        var nodes: store::Blake3 = example_statements()
+        receipt_bytes(mut nodes, "copy_run")
+        receipt_integer(mut nodes, dest)
+        receipt_count(mut nodes, 1)
+        receipt_bytes(mut nodes, "field")
+        receipt_integer(mut nodes, 4)
+        receipt_bytes(mut nodes, "type")
+        for _ in 0..<3 {
+            nodes->update([1])
+            receipt_bytes(mut nodes, "expr")
+        }
+        receipt_bytes(mut nodes, "items")
+        example_site(mut nodes, 4)
+        example_site(mut nodes, 9)
+        let types: [_]String = ["B6:string", "B5:usize", "B5:usize", "B3:u32"]
+        let copied: ?BodyPayload = example_body(mut b, example_lane(), [row])
+        expect_graph(
+            copied,
+            mut nodes,
+            [example_leaf(1), example_leaf(2), example_leaf(3)],
+            types,
+            [0, 0, 0],
+            [0, 1, 2],
+            ["B3:u32", "B6:string", "B5:usize", "B5:usize"],
+        )
+        let validation: ?BodyPayload = example_visit(
+            mut b,
+            example_lane(),
+            [row],
+            PayloadMode.Initial,
+        )
+        var order = store::Blake3.new()
+        for name in types {
+            receipt_bytes(mut order, "substitute")
+            receipt_bytes(mut order, "type")
+            receipt_bytes(mut order, name)
+        }
+        receipt_bytes(mut order, "body")
+        testing::expect(validation != null && validation.resolution == receipt_digest(order))
+    }
+}
+
+test "foreign calls and pointer copies share arguments without losing modes" {
+    var b = checked::Bodies.new()
+    let x: checked::ExprId = example_local(mut b, 1, checked::USIZE)
+    let args: checked::Run<checked::ForeignArg> = b->add_foreign_args([
+        checked::ForeignArg.Null,
+        checked::ForeignArg.Value{ value: x },
+        checked::ForeignArg.Pointer{ value: x },
+        checked::ForeignArg.Read{ value: x },
+        checked::ForeignArg.Borrowed{ value: x },
+        checked::ForeignArg.Context{ value: x },
+        checked::ForeignArg.Items{ value: x },
+        checked::ForeignArg.String{ value: x },
+        checked::ForeignArg.Counted{ value: x, by_ref: true },
+    ])
+    for i, kind in [
+        checked::ExprKind.ForeignCall{ name: b->intern("copy"), args: args },
+        checked::ExprKind.PtrCopyItems{ args: args, loc: example_loc(5) },
+    ] {
+        let tags: [_]String = ["c_call", "ptr_copy_items"]
+        var h: store::Blake3 = example_node(tags[i])
+        if i == 0 {
+            receipt_bytes(mut h, "copy")
+        }
+        receipt_count(mut h, 9)
+        receipt_bytes(mut h, "null")
+        for mode in [
+            "value",
+            "pointer",
+            "read",
+            "borrowed",
+            "context",
+            "items",
+            "string",
+            "counted",
+        ] {
+            receipt_bytes(mut h, mode)
+            receipt_bytes(mut h, "expr")
+        }
+        h->update([1])
+        if i == 1 {
+            example_site(mut h, 5)
+        }
+        let id: checked::ExprId = b->add_expr(
+            checked::Expr{ type: checked::STRING, kind: kind, .. },
+        )
+        expect_example(
+            example_payload(mut b, id),
+            default_intent(mut h),
+            [1],
+            ["B6:string", "B5:usize"],
+            [0, 1, 1, 1, 1, 1, 1, 1, 1],
+        )
+    }
+}
+
+test "partial moves and foreign calls reject missing input columns" {
+    var b = checked::Bodies.new()
+    for kind in [
+        checked::ExprKind.Taken{
+            local: 0,
+            path: checked::Run<checked::Part>{ start: 0, count: 1 },
+            projection: null,
+        },
+        checked::ExprKind.PtrCopyItems{
+            args: checked::Run<checked::ForeignArg>{ start: 0, count: 1 },
+            loc: example_loc(5),
+        },
+    ] {
+        let id: checked::ExprId = b->add_expr(
+            checked::Expr{ type: checked::STRING, kind: kind, .. },
+        )
+        testing::expect(example_payload(mut b, id) == null)
+    }
+}
+
+test "only materialization uses the copied resolution" {
+    for specialized in [false, true] {
+        var dump = CheckedDump.disabled()
+        dump.lane.keys->push("caller")
+        dump.resolutions->put(0, "validate")
+        dump.copied_resolutions->put(0, "copy")
+        dump->finish(0, specialized, true)
+        if specialized {
+            testing::expect(dump.lane.events[0] == "caller\tresolve\twalked\tcopy")
+        } else {
+            testing::expect(dump.lane.events[0] == "caller\tresolve\twalked\tvalidate")
+        }
+    }
+}
+
+test "a validated library body keeps its facts without moving the copy source first" (io: std::Io) {
+    var m = checked::Module.new()
+    let src: checked::ExprId = example_local(mut m.bodies, 1, checked::TYPE_U32)
+    var run = checked::CopyRun{
+        local: 0,
+        path: checked::Run<checked::PathStep>{ .. },
+        type: checked::STRING,
+        start: null,
+        end: null,
+        inclusive: false,
+        src: src,
+        fix: checked::EMPTY_TEXT,
+        loc: example_loc(1),
+        at: example_loc(2),
+    }
+    let row = checked::Stmt.CopyRun{ copy: run }
+    let copied: ?BodyPayload = example_body(mut m.bodies, example_lane(), [row])
+    var f: checked::Function = receipt_function(mut m, 4)
+    f.body = checked::BodyId{ index: 0 }
+    var dump: CheckedDump = receipt_caller(4)
+    var types = checker::TypeStore.new(null)
+    dump.emit = true
+    dump.reached->add(4)
+    let visit: ?ReceiptVisit = dump->installed_visit(mut types, 4, m.bodies, f, io)
+    var order = store::Blake3.new()
+    for name in ["B6:string", "B3:u32"] {
+        receipt_bytes(mut order, "substitute")
+        receipt_bytes(mut order, "type")
+        receipt_bytes(mut order, name)
+    }
+    receipt_bytes(mut order, "body")
+    testing::expect(visit != null && copied != null && visit.fields == copied.fields)
+    testing::expect(visit != null && visit.resolution == receipt_digest(order))
+    testing::expect(visit != null && copied != null && visit.copied_resolution == copied.resolution)
+    run.path = checked::Run<checked::PathStep>{ start: 0, count: 1 }
+    testing::expect(
+        example_body(mut m.bodies, example_lane(), [checked::Stmt.CopyRun{ copy: run }]) == null,
+    )
+    run.path = m.bodies->add_steps([
+        checked::PathStep.VariantField{ arm: checked::ArmId{ index: 0 }, index: 1 },
+    ])
+    testing::expect(
+        example_body(mut m.bodies, example_lane(), [checked::Stmt.CopyRun{ copy: run }]) == null,
     )
 }
