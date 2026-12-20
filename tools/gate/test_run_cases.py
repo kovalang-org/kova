@@ -1,5 +1,6 @@
 """Case execution contracts independent of a particular compiler install."""
 
+import io
 import json
 import shutil
 import sys
@@ -64,6 +65,107 @@ class RunCases(unittest.TestCase):
         self.expected.write_bytes(b'1 error\nexit: 1\n')
         self.assertTrue(verdict(actions))
         self.assertEqual(verdict(actions[:4] + actions[7:]), [])
+
+    def sweep(self, *results):
+        work = Path(self.enterContext(TemporaryDirectory(dir=self.root)))
+        with patch.object(program, 'command', side_effect=results) as command:
+            row, actions, message = run_cases.execute('kova', self.case, work, self.root, 'release-compile')
+        row['timing'] = dict(cpu_us=1, wall_us=2, actions=actions)
+        self.assertEqual([check_cases.action_key(a) for a in actions],
+                         [('test_default' if i == 0 else 'build', None) for i in range(len(results))])
+        self.assertEqual(command.call_count, len(results), message)
+        return row, [call.args[0] for call in command.call_args_list]
+
+    def test_release_program_and_report(self):
+        (self.case / 'tests.txt').write_text('build\n--sanitize\n')
+        (self.case / 'internals.txt').write_text('std::tls\n')
+        (self.case / 'runs.txt').write_text('# ignored\nmain\nmain again\n')
+        (self.case / 'expected-epoll.txt').write_text('# override\n1 error\nexit: 1\n')
+        self.expected.write_bytes(self.expected.read_bytes() + b'\nrun: main\nexit: 0\n')
+        row, argv = self.sweep((0, b'1 test: 1 passed, 0 failed\n', b''), (0, b'', b''))
+        self.assertEqual(argv, [['kova', 'test', '--release', '--internals=std::tls', 'main.kova'],
+                                ['kova', 'build', '--out-dir=.', '--release', self.case / 'main.kova']])
+        report = self.root / 'report'
+        timing = row['timing']
+        test, build = timing['actions']
+
+        def verdict(*actions, end='\n'):
+            report.write_text(json.dumps(row | {'timing': dict(timing, actions=actions)}) + end)
+            return check_cases.validate(report, {'example': self.case},
+                                        ['release-compile cases: 1 cases, 0 failed'], 'release-compile')
+
+        self.assertEqual(verdict(test, build), [])
+        self.assertTrue(verdict(test))
+        self.assertTrue(verdict(test, build, build | {'kind': 'run'}))
+        self.assertTrue(verdict(test, build | {'cost': {}}))
+        self.assertTrue(verdict(test, build, end=''))
+        self.assertTrue(verdict(test | {'fix_rechecks': test['cost']}, build))
+
+    def test_release_build_selection(self):
+        passed = (0, b'1 test: 1 passed, 0 failed\n', b'')
+        built = (0, b'', b'')
+        base = self.expected.read_bytes()
+        runs = self.case / 'runs.txt'
+        runs.write_text('main\n')
+        self.assertEqual(case_cache.warmups([self.case], 'release-compile'), set())
+        for section, build in [(b'', True), (b'\nrun: main\n| error: invalid\nexit: 1\n', False),
+                               (b'\nrun: main\n| failed\nexit: 1\n', True)]:
+            self.expected.write_bytes(base + section)
+            self.assertEqual(self.sweep(*([passed, built] if build else [passed]))[0]['status'], 'pass')
+        runs.unlink()
+        (self.case / 'host.c').touch()
+        (self.case / 'kova.toml').touch()
+        self.assertEqual(case_cache.warmups([self.case], 'release-compile'), {(True, '')})
+        self.expected.write_bytes(base + b'\nlibrary: x\nexit: 1\n\nlibrary: y\nhost:\nexit: 0\n')
+        self.assertEqual(self.sweep(passed)[0]['status'], 'pass')
+        self.expected.write_bytes(base + b'\nlibrary: x\nhost:\nexit: 0\n')
+        row, argv = self.sweep(passed, built)
+        self.assertEqual(row['status'], 'pass')
+        self.assertEqual(argv, [['kova', 'test', '--release', '.'],
+                                ['kova', 'build', '--out-dir=.', '--release', self.case]])
+        self.assertEqual(self.sweep(passed, (1, b'', b'failure'))[0]['status'], 'fail')
+        row, _ = self.sweep(passed, (125, b'', b'native build blocked: reason\n'))
+        self.assertEqual((row['status'], row['first_blocker']), ('decline', 'native build blocked: reason'))
+
+    def test_release_default_failure_checks_summary_exit_and_stderr(self):
+        (self.case / 'runs.txt').write_text('main\n')
+        self.expected.write_bytes(b'1 error\n\nfix of x\nok\nexit: 1\n\ntest: check\nexit: 0\n')
+        for code, out, err, status in [(1, b'1 error\n', b'', 'pass'), (1, b'2 errors\n', b'', 'fail'),
+                                       (1, b'1 error\n', b'warning', 'fail'), (0, b'1 error\n', b'', 'fail'),
+                                       (-11, b'1 error\n', b'', 'fail'),
+                                       (125, b'', b':1:2: native test blocked in x: reason', 'fail'),
+                                       (125, b'', b'a:1:2: native test blocked in x: reason', 'decline')]:
+            self.assertEqual(self.sweep((code, out, err))[0]['status'], status)
+        self.expected.write_bytes(b'1 test\nexit: 125\n')
+        self.assertEqual(self.sweep((125, b'1 test\n', b''))[0]['status'], 'pass')
+        self.expected.write_bytes(b'1 error\n')
+        self.assertEqual(self.sweep()[0]['status'], 'fail')
+
+    def test_release_decline_reaches_the_report_and_exit_status(self):
+        report = self.root / 'report'
+        argv = ['check_cases.py', sys.executable, str(self.root), '--mode=release-compile', f'--report={report}']
+
+        def guarded(jobs, cases, run):
+            self.assertEqual(cases, [self.case])
+            yield self.case, (run(self.case, self.root), dict(cpu_us=1, wall_us=2))
+
+        with (patch.object(sys, 'argv', argv), patch('resource.setrlimit'), patch.object(sys, 'stdout', io.StringIO()) as log,
+              patch.object(case_watch, 'guarded', guarded), patch.object(case_cache, 'warm', return_value=self.root),
+              patch.object(program, 'command', return_value=(125, b'', b'native test blocked: reason\n'))):
+            self.assertEqual(check_cases.main(), 125)
+        self.assertIn('release-compile cases: 1 cases, 1 failed', log.getvalue().splitlines())
+        row = json.loads(report.read_text())
+        self.assertEqual((row['status'], row['first_blocker']), ('decline', 'native test blocked: reason'))
+
+    def test_release_excludes_development_and_checks_prerequisites(self):
+        needs = self.case / 'needs.txt'
+        needs.write_text('targets: macos-arm64\n')
+        self.assertEqual(self.sweep()[0]['status'], 'not-run')
+        needs.unlink()
+        self.case = self.case.rename(self.root / 'dev_example')
+        self.assertEqual(self.sweep()[0]['status'], 'not-run')
+        (self.case / 'main.kova').unlink()
+        self.assertEqual(self.sweep()[0]['status'], 'fail')
 
     def test_heap_census_ignores_rejections_and_documentation(self):
         base = b'0 tests: 0 passed, 0 failed\nexit: 0\n'

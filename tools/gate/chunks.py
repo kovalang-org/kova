@@ -111,10 +111,9 @@ def compiler(gate, prefix):
 
 
 def case_runner(gate, route=None):
-    # Only x86-64 Linux runs these lanes. main --branch also schedules the
-    # full release sweep, which has no Python mode.
+    # Only x86-64 Linux runs these lanes. main --branch also schedules the release sweep.
     tier = gate.config.get('tier', 'full' if gate.config.get('full') else 'main')
-    if tier == 'main' and route != 'release-compile':
+    if tier == 'main' or route == 'release-compile':
         return [sys.executable, '-B', PYTHON_RUNNER]
     return [gate.prefix / 'bin/cases']
 

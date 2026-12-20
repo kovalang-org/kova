@@ -197,6 +197,10 @@ class Chunks(unittest.TestCase):
                 batch(g)
             self.assertEqual(run.call_args.args[1], [Lane('release-compile', {'hello'}, 24, 'release-compile')])
             self.assertEqual([c.args[0] for c in g.check.call_args_list], ['release-build', 'case-containment'])
+            build, containment = g.check.call_args_list
+            self.assertIn('install', build.args[1])
+            self.assertNotIn('cases-runner', build.args[1])
+            self.assertIn(PYTHON_RUNNER, containment.args[1])
 
     def test_case_classes_accept_previous_inventory_rows(self):
         rows = [{'class': 'eligible'}, {'class': 'host-only', 'old': 'ignored'}]
@@ -243,14 +247,17 @@ class Chunks(unittest.TestCase):
                 self.assertEqual(retry, expected)
                 self.assertTrue(errors)
 
-    def test_main_branch_keeps_only_the_release_sweep_on_the_installed_runner(self):
+    def test_release_sweep_uses_python_on_main_branch_and_full(self):
         gate = Mock(config=dict(tier='main', full=True, branch=True), prefix=Path('release'))
         installed = [gate.prefix / 'bin/cases']
-        self.assertEqual(case_runner(gate, 'release-compile'), installed)
-        for mode in (None, 'checked-heap', 'sanitized-runtime', 'written-static'):
-            self.assertIn(PYTHON_RUNNER, case_runner(gate, mode))
-        gate.config['tier'] = 'full'
-        self.assertEqual(case_runner(gate), installed)
+        for tier in ('main', 'full'):
+            gate.config['tier'] = tier
+            self.assertIn(PYTHON_RUNNER, case_runner(gate, 'release-compile'))
+            for mode in (None, 'checked-heap', 'sanitized-runtime', 'written-static'):
+                if tier == 'main':
+                    self.assertIn(PYTHON_RUNNER, case_runner(gate, mode))
+                else:
+                    self.assertEqual(case_runner(gate, mode), installed)
 
     def test_chunk_retries_only_after_checking_its_siblings_actions(self):
         with TemporaryDirectory() as tmp:

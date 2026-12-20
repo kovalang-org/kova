@@ -27,16 +27,9 @@ CACHE_COMMANDS = {'check-cache': ('check',), 'fragment-cache': ('build', 'run', 
 CACHE_PASSES = ('prime', 'cold', 'verify', 'reuse')
 
 
-def last_line(text):
-    return text.rstrip(b'\n').rpartition(b'\n')[2]
-
-
 def expected(case):
     section = case_files.default_section(case)
-    shown, _, status = section.rpartition(b'\n')
-    if not status.startswith(b'exit: '):
-        raise ValueError('snapshot first section must end with `exit: `')
-    summary = last_line(shown.partition(b'\n\nfix of ')[0])
+    summary, _ = case_snapshot.default_result(section)
     errors = section.partition(b'\nfix of ')[0].split(b'error[')[1:]
     build_only = bool(errors) and all(b']' in e and e.partition(b']')[0] in BUILD_ONLY for e in errors)
     return summary, build_only
@@ -46,7 +39,7 @@ def matches(want, build_only, code, out, err):
     if err:
         return False
     if re.match(rb'\d+ errors?(?:,|$)', want):
-        return (code == 1 and last_line(out) == want) or (code == 0 and not out and build_only)
+        return (code == 1 and case_snapshot.last_line(out) == want) or (code == 0 and not out and build_only)
     return code == 0
 
 
@@ -114,7 +107,7 @@ def check_snapshot(job, want, build_only):
     if inputs(job.cwd) != before or (job.dev and re.search(rb'^(?:formatted|typed)  ', out, re.M)):
         problem = 'check rewrote its input'
     elif not matches(want, build_only, code, out, err):
-        problem = f'check ended with {last_line(out)!r}, exit {code}; snapshot: {want!r}'
+        problem = f'check ended with {case_snapshot.last_line(out)!r}, exit {code}; snapshot: {want!r}'
     else:
         return None
     return f'{problem}\n{(out + err).decode(errors="replace")}'
@@ -182,6 +175,8 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
                    if line.startswith('targets:')):
                 targets.add(name)
             skipped = name in targets or (mode == 'check' and (case / 'internals.txt').is_file())
+            if mode == 'release-compile' and name.startswith('dev_'):
+                skipped = True
             if not skipped and mode in ('checked-heap', 'sanitized-runtime'):
                 skipped = not case_snapshot.executable(case)
             row = rows[name]
@@ -199,6 +194,8 @@ def validate(report, paths, lines, mode='check', target=None, *, retry=frozenset
             if mode == 'written-static':
                 written_cases.validate(case, row, skipped or name in native_only, [action_key(a) for a in actions], target)
                 continue
+            if mode == 'release-compile' and (row.get('first_blocker') or any('fix_rechecks' in a for a in actions)):
+                failures.append(f'{name}: unexpected blocker or fixes in release sweep')
             expected = check_actions(cache) if mode == 'check' else run_cases.expected_actions(case, mode)
             if (row['status'] != ('not-run' if skipped else 'pass')
                     or [action_key(a) for a in actions] != ([] if skipped else list(expected))):
@@ -268,7 +265,8 @@ def main():
     parser.add_argument('kova', type=Path)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--jobs', type=int, default=1)
-    parser.add_argument('--mode', required=True, choices=['check', 'ordinary', 'checked-heap', 'sanitized-runtime', 'written-static'])
+    parser.add_argument('--mode', required=True, choices=[
+        'check', 'ordinary', 'checked-heap', 'sanitized-runtime', 'written-static', 'release-compile'])
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--filter')
     parser.add_argument('--update', action='store_true')
@@ -308,7 +306,7 @@ def main():
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
     if hard == resource.RLIM_INFINITY or hard >= 8 << 20:
         resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, hard))
-    failed = skipped = 0
+    failed = skipped = declined = 0
     with args.report.open('x', buffering=1) as report, TemporaryDirectory(prefix='kova-warm-') as scratch:
         if args.update:
             staged = Path(scratch) / 'cases'
@@ -352,6 +350,7 @@ def main():
             if message:
                 print(message, flush=True)
             skipped += message.startswith('skip ')
+            declined += args.mode == 'release-compile' and row['status'] == 'decline'
             failed += row['status'] == 'fail'
             print(json.dumps(row, separators=(',', ':')), file=report)
     if skipped:
@@ -360,10 +359,10 @@ def main():
     if args.filter and not args.update:
         scope = f'{len(names)} of {len(paths)} cases (filter: {args.filter})'
     prefix = '' if args.mode == 'ordinary' else (args.target or args.mode) + ' '
-    print(f'{prefix}cases: {scope}, {failed} failed')
+    print(f'{prefix}cases: {scope}, {failed + declined} failed')
     if written:
         print(*written_cases.summary(details, args.target), sep='\n')
-    return int(bool(failed))
+    return 125 if declined else int(bool(failed))
 
 
 if __name__ == '__main__':

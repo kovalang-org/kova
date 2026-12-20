@@ -852,7 +852,8 @@ def plan(cfg, support):
     besides the commit and the baselines they compare with: `full` reuses a lane `main` passed with an
     equal row (`lane_rows`)."""
     lanes, full = cfg['lanes'], cfg.get('full')
-    release_build = (True, 'ReleaseSafe -Dverify-lowered=true kova, case runner and C table fixture')
+    fixtures = '' if cfg.get('only') == 'release-compile' else ', case runner and C table fixture'
+    release_build = (True, 'ReleaseSafe -Dverify-lowered=true kova' + fixtures)
     rows = {
         'zig-fmt': (True, 'zig fmt --check on tracked Zig files outside vendor/'),
         'debug-units': (True, 'Debug units; installs the Debug kova for kova-check'),
@@ -940,7 +941,7 @@ def plan(cfg, support):
             ('std-pack', 'native case pass with the std packs installed'),
             ('std-pack-diff', 'every packed development fragment against source, by form and symbol'),
             ('std-prefix-diff', 'installed std declarations image vs the same rows produced without it, in both tiers, with and without packs and caching'),
-            ('release-compile', 'ordinary release compilations, chunks of 24'),
+            ('release-compile', 'Python runner: ordinary release compilations, chunks of 24'),
             ('core-acceptance', 'executed shape probes in both tiers'),
             ('core-lox', 'frozen Lox inputs on core and LLVM'),
             ('facts', 'checked-body census of the corpus and the benchmark builds'),
@@ -1347,6 +1348,9 @@ def batch(g):
                        validate=validate, cwd=ROOT, kind='test' if optimize == 'Debug' else 'build',
                        prepare=clear_install if clean_prefix else None)
 
+    sweep_only = cfg.get('only') == 'release-compile'
+    runner = case_runner(g, 'release-compile' if sweep_only else None)
+    fixtures = () if sweep_only else ('cases-runner', 'c-table-fixture')
     jobs = {
         'debug-units': partial(zig, 'debug-units', 'test-units', 'install', into=debug, optimize='Debug',
                                install=('kova',), clean_prefix=True, units=True),
@@ -1358,10 +1362,10 @@ def batch(g):
         'check-cache': partial(kova_check, g, prefix, check_paths, 'check-cache'),
         'fragment-cache': partial(kova_check, g, prefix, check_paths, 'fragment-cache'),
         # The builds share the install folder, emptied before they start.
-        'release-build': partial(zig, 'release-build', 'install', 'cases-runner', 'c-table-fixture',
-                                 install=('kova', 'cases', 'c-table-fixture')),
+        'release-build': partial(zig, 'release-build', 'install', *fixtures,
+                                 install=('kova',) if sweep_only else ('kova', 'cases', 'c-table-fixture')),
         'threaded-fixture': partial(zig, 'threaded-fixture', 'kova-threads', install=('kova-threads',)),
-        'case-containment': partial(g.check, 'case-containment', [*case_runner(g), '--check-cgroups'],
+        'case-containment': partial(g.check, 'case-containment', [*runner, '--check-cgroups'],
                                     validate=lambda lines: [None if 'cases: cgroup v2 containment ready' in lines
                                                             else 'missing cgroup v2 containment confirmation']),
     }

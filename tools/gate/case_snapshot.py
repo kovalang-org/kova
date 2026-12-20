@@ -70,6 +70,17 @@ def ran_tests(output):
     return part is not None and 0 < int(part[1]) <= int(part[2]) and int(part[1]) == int(part[3]) + int(part[4] or 0)
 
 
+def last_line(text):
+    return text.rstrip(b'\n').rpartition(b'\n')[2]
+
+
+def default_result(section):
+    shown, _, status = section.rstrip(b'\n').rpartition(b'\n')
+    if not status.startswith(b'exit: '):
+        raise ValueError('snapshot first section must end with `exit: `')
+    return last_line(shown.partition(b'\n\nfix of ')[0]), status[6:]
+
+
 def runtime_snapshot(text):
     return re.split(rb'\n(?:doc:\n|format: )', text, maxsplit=1)[0]
 

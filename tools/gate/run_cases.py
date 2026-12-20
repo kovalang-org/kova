@@ -60,9 +60,34 @@ def hosts(case):
     return flags
 
 
+def release_plan(case):
+    # This sweep uses the base snapshot, not a runtime-specific override.
+    text = snapshot.runtime_snapshot((case / 'expected.txt').read_bytes())
+    first = re.split(rb'\n(?:test: |run: |library: )', text, maxsplit=1)[0]
+    summary, status = snapshot.default_result(first)
+    if status != b'0':
+        return summary, status, False
+    sections = snapshot.sections(text)
+    library = next((s for s in sections if s.startswith(b'\nlibrary: ')), b'')
+    if (case / 'host.c').is_file() and b'\nhost:\n' in library:
+        return summary, status, True
+    # A new run without a snapshot still requires a build. Only a recorded
+    # compiler rejection rules it out, not a program that itself exits 1.
+    for line in lines(case / 'runs.txt'):
+        header = f'\nrun: {line}\n'.encode()
+        section = next((s for s in sections if s.startswith(header)), b'')
+        if not snapshot.rejected_run(section):
+            return summary, status, True
+    return summary, status, False
+
+
 def expected_actions(case, mode, *, snapshot_dir=None):
     """Independent of execution: the default snapshot exit, not the child, authorizes runs."""
     yield 'test_default', None
+    if mode == 'release-compile':
+        if release_plan(case)[2]:
+            yield 'build', None
+        return
     for line in lines(case / 'tests.txt'):
         kind, flags, _, _ = variant(line)
         if not leaves(mode, kind, flags):
@@ -81,6 +106,12 @@ def expected_actions(case, mode, *, snapshot_dir=None):
     if (case / 'docs.txt').is_file():
         yield 'doc', 'docs.txt'
     yield 'format', None
+
+
+class NativeDecline(ValueError):
+    def __init__(self, err, blocker):
+        super().__init__(err.decode(errors='replace'))
+        self.blocker = blocker.decode(errors='replace')
 
 
 class Case:
@@ -129,8 +160,10 @@ class Case:
 
     @staticmethod
     def reject_blocked(kind, code, err):
-        if code == 125 and re.search(rb'^(?:.*:\d+:\d+: )?native ' + kind.encode() + rb' blocked(?: in .+)?: .', err, re.M):
-            raise ValueError(err.decode(errors='replace'))
+        if code == 125:
+            pattern = rb'^(?:.+:\d+:\d+: )?native ' + kind.encode() + rb' blocked(?: in .+)?: .+'
+            if match := re.search(pattern, err, re.M):
+                raise NativeDecline(err, match[0])
 
     def build(self, dest, source, package, flags, release, env):
         argv = [self.kova, 'build', '--out-dir=.', *(['--release'] if release else []), *flags, source]
@@ -245,6 +278,23 @@ class Case:
             if line and not line.startswith('#'):
                 yield line
 
+    def release_compile(self):
+        summary, status, build = release_plan(self.case)
+        with self.action('test_default'):
+            code, out, err = self.test('test', [], self.env)
+        if err or code < 0 or str(code).encode() != status or snapshot.last_line(out) != summary:
+            raise ValueError(f'kova test --release (exit {code}): {out + err!r}; '
+                             f'expected {summary!r}, exit {status!r}')
+        if build:
+            with self.action('build'):
+                dest = self.work / 'release-build'
+                dest.mkdir()
+                source = (self.case / self.target).resolve(strict=True)
+                code, out, err = self.build(dest, source, source, [], True, self.env)
+                self.reject_blocked('build', code, err)
+                if code:
+                    raise ValueError(f'kova build --release (exit {code}): {out + err!r}')
+
     def run(self, update=False):
         path, reason, wanted = case_files.snapshot_file(self.case, self.mode)
         updates = {} if update else None
@@ -322,13 +372,22 @@ def execute(kova, case, work, shared, mode, update=False):
     if reason := case_files.missing(case, tmp, cc):
         return row, actions, f'skip {case.name}: {reason}, which its `needs.txt` names; expected.txt kept'
     try:
-        if mode != 'ordinary' and not snapshot.executable(case):
+        if mode == 'release-compile' and case.name.startswith('dev_'):
+            case_files.target(case)
+            return row, actions, ''
+        if mode in ('checked-heap', 'sanitized-runtime') and not snapshot.executable(case):
             return row, actions, ''
         env = case_files.environment(case, tmp, cc)
         case_cache.share_cache(case, tmp, shared)
-        Case(kova, case, work, env, actions, mode).run(update)
+        job = Case(kova, case, work, env, actions, mode)
+        if mode == 'release-compile':
+            job.release_compile()
+        else:
+            job.run(update)
     except (OSError, ValueError) as exc:
         row['status'] = 'fail'
+        if mode == 'release-compile' and isinstance(exc, NativeDecline):
+            row.update(status='decline', first_blocker=exc.blocker)
         return row, actions, f'FAIL {case.name}: {exc}'
     row['status'] = 'pass'
     return row, actions, ''

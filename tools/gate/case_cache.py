@@ -1,4 +1,4 @@
-"""Share compiler caches, not dependencies or test results. Prebuild sanitized std C outside case budgets."""
+"""Share compiler caches, not dependencies or test results. Prebuild shared std C outside case budgets."""
 
 import fcntl
 import hashlib
@@ -55,6 +55,8 @@ def share_cache(case, tmp, shared):
 
 
 def warmups(cases, mode):
+    if mode == 'release-compile':
+        return {(True, '')} if any((case / 'host.c').is_file() for case in cases) else set()
     if mode != 'ordinary':
         return {(False, '--sanitize')} if cases and mode == 'sanitized-runtime' else set()
     wanted = set()
@@ -92,11 +94,12 @@ def warm(kova, cases, tmp, mode):
             if os.fstat(stamp.fileno()).st_size:
                 continue
             source = 'library' if library else 'main.kova'
-            label = f'shared C: build --release {flag} ({source})'
+            flags = ['--release'] + ([flag] if flag else [])
+            label = f"shared C: build {' '.join(flags)} ({source})"
 
             def build(path, work):
                 (work / 'active').write_text(label)
-                result = subprocess.run([kova, 'build', f'--out-dir={tmp}/out-{index}', '--release', flag, path],
+                result = subprocess.run([kova, 'build', f'--out-dir={tmp}/out-{index}', *flags, path],
                                         cwd=tmp, env=env, capture_output=True)
                 if result.returncode:
                     print(f'{label} failed; cases compile their own: {result.stdout + result.stderr!r}',
