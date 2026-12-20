@@ -1,4 +1,5 @@
 import std
+import std::fs
 import std::hex
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -120,6 +121,194 @@ test "installed templates publish once and their distinct instances drain after 
     testing::expect(events[4] == "${second}\tresolve\twalked\tB3:u32")
     testing::expect(events[5] == "${first}\tresolve\twalked\tB6:string")
     let row: ?ReceiptRow = dump.lane.rows.get(first)
+    testing::expect(row != null && row.status == "validated" && row.data == null)
+}
+
+test "empty discovery on a retry preserves the earlier observation" (io: std::Io) {
+    let dir: String = try fs::mkdtemp(io)
+    let dest: String = "${dir}/receipt"
+    for prior in ["checked-bodies\t3\nlane\t0\n", "receipt unported: missing body\n"] {
+        try write_dump(dest, prior, fs::IfExists.Truncate, io)
+        write_empty_dump(dest, io)
+        var file = try fs::FileReader.open(dest, io)
+        testing::expect(try file->read_all(1024, io) == prior)
+    }
+    try fs::remove_tree(dir, io)
+}
+
+// The reader supplies a private body and its ordered calls. The receipt
+// must walk, encode and publish them before the reader's module goes away.
+struct ReceiptLibrary implements checker::StdTemplates {
+    loaded: List<u32> = List<u32>.new(),
+}
+
+fn (_: ReceiptLibrary).callback_entries(_: u32) []checker::PrefixEntry in _ {
+    return []
+}
+
+fn (_: ReceiptLibrary).expression(_: u32) ?checked::ExprId {
+    return null
+}
+
+fn (_: mut ReceiptLibrary)->load(
+    _: mut checked::Module,
+    _: checker::Prefix,
+    _: u32,
+) ?checked::Function {
+    panic("observation must not register callback effects")
+}
+
+fn receipt_function(m: mut checked::Module, slot: u32) checked::Function {
+    var body = checked::Body{
+        locals: checked::Run<checked::Local>{ .. },
+        stmts: checked::Run<checked::Stmt>{ .. },
+        ..
+    }
+    if slot == 9 {
+        body.foreign_call = checked::ForeignCall{ at: 10, name: null }
+    }
+    return checked::Function{
+        name: checked::EMPTY_TEXT,
+        file: checked::EMPTY_TEXT,
+        params: 0,
+        ret: null,
+        generic: slot == 6,
+        body: m.bodies->add_body(body),
+        ..
+    }
+}
+
+fn (t: mut ReceiptLibrary)->load_reached(
+    m: mut checked::Module,
+    _: checker::TypeStore,
+    slot: u32,
+    calls: mut List<u32>,
+) ?checked::Function {
+    t.loaded->push(slot)
+    if slot == 17 {
+        calls->append([17, 4, 4])
+    } else if slot != 4 && slot != 6 {
+        return null
+    }
+    return receipt_function(mut m, slot)
+}
+
+fn receipt_caller(slot: u32) CheckedDump {
+    var dump = CheckedDump{
+        first_slot: 30,
+        dest: "observed",
+        lane: ReceiptLane{ snapshot: store::Blake3.new(), .. },
+        ..
+    }
+    dump.roots->push(30)
+    dump.calls->put(30, List<u32>.from([slot]))
+    dump.lane.functions->push(0)
+    dump.lane.keys->push("caller")
+    dump.resolutions->put(0, "local")
+    for i in [u32(4), u32(6), u32(9), u32(17)] {
+        dump.origins->put(
+            i,
+            ReceiptOrigin{
+                file: LogicalFile{ package: "std", path: "a" },
+                span: checked::Span{ start: i, end: i + 1 },
+                role: "function",
+                template: i == 6,
+            },
+        )
+    }
+    return dump
+}
+
+test "installed reach publishes in demand order, resolves in slot order and marks late C calls" (
+    io: std::Io,
+) {
+    var dump: CheckedDump = receipt_caller(17)
+    var reader = ReceiptLibrary{ .. }
+    var types = checker::TypeStore.new(null)
+    var m = checked::Module.new()
+    dump->reach_bodies(m.bodies, mut reader, mut types, io)
+    testing::expect(reader.loaded.len() == 2 && reader.loaded[0] == 17 && reader.loaded[1] == 4)
+    for slot in [u32(4), u32(9)] {
+        let f: checked::Function = receipt_function(mut m, slot)
+        testing::expect(dump->visit_edges(m.bodies, mut types, f, slot, io) != null)
+    }
+    dump->instantiate(false)
+    testing::expect(dump.gap == null && dump.lane.keys.len() == 4)
+    let first = "737464\t61\t17\t18\tfunction\tordinary"
+    let second = "737464\t61\t4\t5\tfunction\tordinary"
+    let late = "737464\t61\t9\t10\tfunction\tordinary"
+    // A body without substitutions resolves just the length-prefixed word body.
+    var h = store::Blake3.new()
+    h->update([4, 0, 0, 0, 0, 0, 0, 0])
+    h->update("body")
+    let hash: String = receipt_digest(h)
+    let events: []String = dump.lane.events
+    testing::expect(events.len() == 7)
+    testing::expect(events[0] == "${first}\tpublish\tpublished\t-")
+    testing::expect(events[1] == "${second}\tpublish\tpublished\t-")
+    testing::expect(events[2] == "${second}\tresolve\twalked\t${hash}")
+    testing::expect(events[3] == "${first}\tresolve\twalked\t${hash}")
+    testing::expect(events[4] == "caller\tresolve\twalked\tlocal")
+    testing::expect(events[5] == "${late}\tpublish\tpublished\t-")
+    testing::expect(events[6] == "${late}\tresolve\twalked\t${hash}")
+    for key in [first.clone(), second.clone(), late.clone()] {
+        let row: ?ReceiptRow = dump.lane.rows.get(key)
+        testing::expect(row != null && row.status == "checked" && row.data != null)
+    }
+}
+
+test "an errors retry skips loading and an unavailable declaration refuses the observation" (
+    io: std::Io,
+) {
+    var reader = ReceiptLibrary{ .. }
+    var types = checker::TypeStore.new(null)
+    let bodies = checked::Bodies.new()
+    var retry: CheckedDump = receipt_caller(17)
+    retry.rows = "earlier fast lane"
+    retry->reach_bodies(bodies, mut reader, mut types, io)
+    retry->instantiate(false)
+    testing::expect(reader.loaded.len() == 0 && retry.gap == null)
+    testing::expect(
+        retry.lane.events.len() == 1 && retry.lane.events[0] == "caller\tresolve\twalked\tlocal",
+    )
+    var missing: CheckedDump = receipt_caller(8)
+    missing->reach_bodies(bodies, mut reader, mut types, io)
+    testing::expect(reader.loaded.len() == 1 && reader.loaded[0] == 8)
+    testing::expect(
+        missing.gap == "zig:checker.zig:Unchecked.check" && missing.lane.events.len() == 0,
+    )
+}
+
+test "an installed concrete demand reuses the reached template and drains after its caller" (
+    io: std::Io,
+) {
+    var reader = ReceiptLibrary{ .. }
+    var types = checker::TypeStore.new(null)
+    var dump: CheckedDump = receipt_caller(6)
+    let template = "737464\t61\t6\t7\tfunction\ttemplate"
+    let concrete = "737464\t61\t6\t7\tfunction\tconcrete313a42333a753332"
+    let id = "6:1:B3:u32"
+    dump.demands->put(0, List<String>.from([id.clone(), id.clone()]))
+    dump.instances->put(
+        id.clone(),
+        ReceiptInstance{
+            template: template.clone(),
+            fields: "not a second publication",
+            key: concrete.clone(),
+            calls: List<String>.new(),
+            resolution: "u32",
+        },
+    )
+    dump->reach_bodies(checked::Bodies.new(), mut reader, mut types, io)
+    dump->instantiate(false)
+    testing::expect(dump.gap == null && reader.loaded.len() == 1 && reader.loaded[0] == 6)
+    let events: []String = dump.lane.events
+    testing::expect(events.len() == 4)
+    testing::expect(events[0] == "${template}\tpublish\tpublished\t-")
+    testing::expect(events[1] == "${concrete}\tdiscover\tdiscovered\t-")
+    testing::expect(events[2] == "caller\tresolve\twalked\tlocal")
+    testing::expect(events[3] == "${concrete}\tresolve\twalked\tu32")
+    let row: ?ReceiptRow = dump.lane.rows.get(concrete)
     testing::expect(row != null && row.status == "validated" && row.data == null)
 }
 

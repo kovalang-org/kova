@@ -29,8 +29,14 @@ pub fn result_hashes_only(io: std::Io) bool {
 pub fn empty_checked_bodies(io: std::Io) {
     let dest: ?String = env::get(CHECKED_BODIES, io)
     if dest != null && path::is_absolute(dest) {
-        if write_dump(dest, "checked-bodies\t3\n", fs::IfExists.Truncate, io).error != null {}
+        write_empty_dump(dest, io)
     }
+}
+
+// Discovery can run again after an edit or for the next program. Only a
+// fresh destination can be empty: never truncate earlier lanes or a refusal.
+fn write_empty_dump(dest: String, io: std::Io) {
+    if write_dump(dest, "checked-bodies\t3\n", fs::IfExists.Fail, io).error != null {}
 }
 
 // zig: checker/body_receipt.zig:Dump.write
@@ -510,6 +516,8 @@ pub struct CheckedDump implements checker::MarkVisitor {
     main_roots: checker::MainRoots = checker::MainRoots.All,
     every: bool = false,
     roots: List<u32> = List<u32>.new(),
+    reached: Set<u32> = Set<u32>.new(),
+    installed: Map<u32, usize> = Map<u32, usize>.new(),
     calls: Map<u32, List<u32>> = Map<u32, List<u32>>.new(),
     resolutions: Map<usize, String> = Map<usize, String>.new(),
     demands: Map<usize, List<String>> = Map<usize, List<String>>.new(),
@@ -967,31 +975,41 @@ fn (d: mut CheckedDump)->unported(reason: own String) {
 }
 
 // zig: checker.zig:checkImpl.walk
-fn (d: mut CheckedDump)->reached() Set<u32> {
-    var reached = Set<u32>.new()
+fn (d: mut CheckedDump)->reach_bodies(
+    bodies: checked::Bodies,
+    templates: mut checker::StdTemplates,
+    types: mut checker::TypeStore,
+    io: std::Io,
+) {
+    if d.dest == null || d.gap != null {
+        return
+    }
     var open: List<u32> = d.roots.clone()
-    for open.len() != 0 {
-        let slot: u32 = open->pop() ?? 0
-        if reached.contains(slot) {
+    for let slot = open->pop() {
+        if d.reached.contains(slot) {
             continue
         }
-        // The fast walk loads library bodies; the errors retry only follows
-        // package edges. Concrete instances are demanded in either mode.
-        if slot < d.first_slot && d.rows == "" {
-            d->unported("zig:checker.zig:Unchecked.check")
-            return reached
+        d.reached->add(slot)
+        if slot < d.first_slot {
+            // A closed library cannot call back into the package. Only the
+            // fast walk materializes its templates; the retry uses no loader.
+            if d.rows == "" {
+                d->check_installed(bodies, mut templates, mut types, slot, mut open, io)
+                if d.gap != null {
+                    return
+                }
+            }
+            continue
         }
         if d.rejected.contains(slot) {
             d->unported("zig:checker.zig:checkImpl.walk")
-            return reached
+            return
         }
-        reached->add(slot)
         let calls: ?List<u32> = d.calls.get(slot)
         if calls != null {
             open->append(calls[0..])
         }
     }
-    return reached
 }
 
 // zig: checker/generics.zig:instantiateMode
@@ -1003,12 +1021,18 @@ fn (d: mut CheckedDump)->instantiate(specialized: bool) {
     if specialized {
         d.lane.unkeyed += d.dispatch_slots
     }
-    let reached: Set<u32> = d->reached()
-    if d.gap != null {
-        return
+    // The overlay is published in reach order, visited in signature order.
+    var slots = List<u32>.new()
+    for entry in d.installed.entries() {
+        slots->push(entry.key)
+    }
+    slots->sort()
+    for slot in slots {
+        let i: usize = d.installed.at(slot)
+        d->finish(i, specialized, true)
     }
     for j in 0..<d.lane.functions.len() {
-        if reached.contains(d.first_slot + u32(j)) {
+        if d.reached.contains(d.first_slot + u32(j)) {
             let i: usize = d.lane.functions[j]
             d->finish(i, specialized, true)
         }
@@ -1018,23 +1042,13 @@ fn (d: mut CheckedDump)->instantiate(specialized: bool) {
         d->finish(i, specialized, true)
     }
     for j in 0..<d.lane.functions.len() {
-        if !reached.contains(d.first_slot + u32(j)) {
+        if !d.reached.contains(d.first_slot + u32(j)) {
             let i: usize = d.lane.functions[j]
             d->finish(i, specialized, false)
         }
     }
     for visit in d.marked {
-        d.lane.keys->push(visit.key.clone())
-        d.lane.rows->put(
-            visit.key.clone(),
-            ReceiptRow{
-                status: "checked",
-                data: visit.fields.clone(),
-                edits: d.lane.edit_digest([], [], "", []),
-                ..
-            },
-        )
-        d.lane->observe(visit.key, "publish", "published", null)
+        d.lane->publish_loaded(visit.key, visit.fields.clone())
         d.lane->observe(visit.key, "resolve", "walked", visit.resolution)
     }
 }

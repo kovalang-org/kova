@@ -536,6 +536,140 @@ def recorder_environment(kova, work, env):
                     receipt.unlink()
 
 
+def candidate_receipts(kova, work, env):
+    work.mkdir()
+    source = work / 'main.kova'
+    source.write_text('fn main() {}\n')
+    reached = work / 'reach.kova'
+    reached.write_text('''import std::ascii
+import std::math
+
+fn main() {
+    if !ascii::is_hex_digit('5') || math::min(u32(2), u32(3)) == 0 {
+        panic("wrong result")
+    }
+}
+''')
+    late = work / 'late.kova'
+    late.write_text('''import std::ascii
+
+#c(never_blocks)
+fn hex(b: u8) bool {
+    return ascii::is_hex_digit(b)
+}
+
+fn main() {}
+''')
+    broken = package(work / 'broken', 'test "example" {}\n')
+    with (broken / 'kova.toml').open('a') as manifest:
+        manifest.write('\n[deps]\nsample = { path = "../absent" }\n')
+    header = b'checked-bodies\t3\n'
+    cache = work.parent / 'precheck-cache'
+    options = dict(env, KOVA_CACHE='1', XDG_CACHE_HOME=str(cache))
+
+    def files():
+        return {p.relative_to(work): p.read_bytes() for p in work.rglob('*') if p.is_file()}
+
+    original = files()
+
+    def observe(status, *args):
+        # Same input paths and cold cache, with no observer, a fresh file,
+        # and an unwritable destination. Include cache stats in the streams.
+        dump = work.parent / ('-'.join(args) + '.tsv')
+        missing = work.parent / 'missing' / dump.name
+        assert not dump.exists() and not missing.parent.exists()
+        results = []
+        for dest in (None, dump, missing):
+            if cache.exists():
+                shutil.rmtree(cache)
+            settings = options.copy()
+            if args[0] != 'test':
+                settings['KOVA_INTERNAL_CACHE_STATS'] = '1'
+            if dest is not None:
+                settings['KOVA_INTERNAL_CHECKED_BODIES'] = str(dest)
+            run = subprocess.run([kova, *args], cwd=work, env=settings, capture_output=True, timeout=30)
+            assert run.returncode == status and files() == original, run
+            results.append((run.stdout, run.stderr))
+        assert results[0] == results[1] == results[2], (args, results)
+        assert not missing.exists() and dump.is_file(), args
+        return dump.read_bytes()
+
+    for command in ('check', 'build', 'run', 'test'):
+        assert observe(2, command, '--unknown-option') == header
+        assert observe(1, command, 'missing.kova') == header
+        assert observe(1, command, 'broken') == header
+    for command in ('run', 'test'):
+        assert observe(2, command, '--target=macos-arm64', source.name) == header
+    assert observe(0, 'check', '--internal-format-probe', 'broken') == header
+    lanes, bodies, events = read(observe(0, 'check', '--internal-format-probe', source.name))
+    assert list(lanes) == [0] and lanes[0][:5] == ['linux-x86_64', 'fast', 'false', 'all', 'false']
+    assert lanes[0][6:] == ['1', '1', '0', '0', '0', '0', '2', '0']
+    key = (0, b'root'.hex(), b'main.kova'.hex(), '0', '12', 'function', 'ordinary')
+    assert list(bodies) == [key] and bodies[key][0] == 'checked'
+    assert [value != '-' for value in bodies[key][1:]] == [True, True, False, True, False, True]
+    label = 'lane 0 root:main.kova[0,12) function ordinary'
+    assert [event[:3] for event in events.values()] == [
+        [label, 'types_published', 'published'], [label, 'resolve', 'walked']]
+
+    installed_receipt(observe(0, 'check', '--no-cache', reached.name))
+
+    # main never calls hex. Only C mark validation can load these two
+    # declarations, after both package bodies resolve, without a retry.
+    lanes, bodies, events = read(observe(1, 'check', '--no-cache', late.name))
+    marked = (0, b'root'.hex(), b'late.kova'.hex(), '36', '92', 'function', 'ordinary')
+    main = (0, b'root'.hex(), b'late.kova'.hex(), '94', '106', 'function', 'ordinary')
+    digit = std_key('ascii', 'is_hex_digit')
+    helper = std_key('ascii', 'hex_value')
+    assert list(lanes) == [0] and lanes[0][6:] == ['4', '4', '0', '0', '0', '0', '8', '0']
+    assert list(bodies) == [marked, main, digit, helper]
+    assert all(row[0] == 'checked' for row in bodies.values())
+    assert [event[:3] for event in events.values()] == [
+        [describe(marked), 'types_published', 'published'],
+        [describe(main), 'types_published', 'published'],
+        [describe(main), 'resolve', 'walked'],
+        [describe(marked), 'resolve', 'walked'],
+        [describe(digit), 'publish', 'published'],
+        [describe(digit), 'resolve', 'walked'],
+        [describe(helper), 'publish', 'published'],
+        [describe(helper), 'resolve', 'walked']]
+
+
+def std_key(module, name, kind='ordinary'):
+    # Read the spans from the declarations, not the compiler's output.
+    path = f'{module}/{module}.kova'
+    text = (ROOT / 'lib/std' / path).read_bytes()
+    start = text.index(f'fn {name}'.encode())
+    end = text.index(b'\n}', start) + 2
+    return (0, b'std'.hex(), path.encode().hex(), str(start), str(end), 'function', kind)
+
+
+def installed_receipt(data):
+    caller = (0, b'root'.hex(), b'reach.kova'.hex(), '36', '154', 'function', 'ordinary')
+    digit = std_key('ascii', 'is_hex_digit')
+    helper = std_key('ascii', 'hex_value')
+    template = std_key('math', 'min', 'template')
+    concrete = std_key('math', 'min', 'concrete' + b'1:B3:u32'.hex())
+    lanes, bodies, events = read(data)
+    assert list(lanes) == [0] and lanes[0][6:] == ['5', '4', '1', '0', '0', '0', '9', '0']
+    assert list(bodies) == [caller, digit, helper, concrete, template]
+    assert bodies[concrete] == ['validated'] + ['-'] * 6
+    assert bodies[caller][0] == 'checked'
+    for key in (digit, helper, template):
+        assert bodies[key][0] == 'checked' and '-' not in bodies[key][1:]
+    # Calls are popped last first; the helper is reached through is_hex_digit.
+    # Ordinary slots resolve before the caller, concrete instances after it.
+    assert [event[:3] for event in events.values()] == [
+        [describe(caller), 'types_published', 'published'],
+        [describe(template), 'publish', 'published'],
+        [describe(digit), 'publish', 'published'],
+        [describe(helper), 'publish', 'published'],
+        [describe(digit), 'resolve', 'walked'],
+        [describe(helper), 'resolve', 'walked'],
+        [describe(concrete), 'discover', 'discovered'],
+        [describe(caller), 'resolve', 'walked'],
+        [describe(concrete), 'resolve', 'walked']]
+
+
 def unused_import_lanes(data):
     lanes, bodies, events, cache = read_all(data)
     assert list(lanes) == [0, 1, 2] and not cache, (lanes, cache)
@@ -927,6 +1061,7 @@ def main(kova, work, llvm_oracle, recorder):
     soundness(kova, work, env, tested)
     acceptance(kova, work)
     c_summary_history(kova, work / 'c-summary', env)
+    candidate_receipts(kova, work / 'precheck', env)
     apply_receipts(kova, work, env)
     for check, directory in recordings:
         check(recorder, directory, env)

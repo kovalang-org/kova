@@ -84,6 +84,28 @@ fn demand_ids(demands: []ReceiptDemand) List<String> {
     return ids
 }
 
+fn (d: mut CheckedDump)->installed_origin(
+    types: checker::TypeStore,
+    slot: u32,
+    io: std::Io,
+) ?ReceiptOrigin {
+    if !d.origins.contains(slot) {
+        let target: ?ReceiptTarget = d.lane.target(types, slot)
+        if target == null {
+            d->unported("zig:checker/body_receipt.zig:Encode.target")
+            return null
+        }
+        let source: ?ReceiptOrigin = target.installed_origin(io)
+        if source == null {
+            d->unported("zig:checker/body_receipt.zig:Lane.origin")
+            return null
+        }
+        d.lane.files->put("std/${source.file.path}", source.file.clone())
+        d.origins->put(slot, own source)
+    }
+    return d.origins.get(slot).clone()
+}
+
 // zig: checker/generics.zig:Mono.callVia
 fn (d: mut CheckedDump)->prepare_instances(
     i: usize,
@@ -106,23 +128,9 @@ fn (d: mut CheckedDump)->prepare_instances(
             d->unported("zig:checker/generics.zig:Mono.callVia")
             return
         }
-        if !d.origins.contains(slot) {
-            let target: ?ReceiptTarget = d.lane.target(types, slot)
-            if target == null {
-                d->unported("zig:checker/body_receipt.zig:Encode.target")
-                return
-            }
-            let source: ?ReceiptOrigin = target.installed_origin(io)
-            if source == null {
-                d->unported("zig:checker/body_receipt.zig:Lane.origin")
-                return
-            }
-            d.lane.files->put("std/${source.file.path}", source.file.clone())
-            d.origins->put(slot, own source)
-        }
-        let origin: ?ReceiptOrigin = d.origins.get(slot)
+        let origin: ?ReceiptOrigin = d->installed_origin(types, slot, io)
         if origin == null {
-            panic("a loaded template has an origin")
+            return
         }
         let decoded: ?checker::PublishedSignature!checker::RowError = prefix.template_signature(
             slot,
@@ -226,21 +234,20 @@ fn (l: mut ReceiptLane)->drain(instances: Map<String, ReceiptInstance>, pending:
 // zig: checker/generics.zig:Mono.callVia
 fn (l: mut ReceiptLane)->discover(instance: ReceiptInstance) {
     if !l.rows.contains(instance.template) {
-        l.keys->push(instance.template.clone())
-        l.rows->put(
-            instance.template.clone(),
-            ReceiptRow{
-                status: "checked",
-                data: instance.fields.clone(),
-                edits: l.edit_digest([], [], "", []),
-                ..
-            },
-        )
-        l->observe(instance.template, "publish", "published", null)
+        l->publish_loaded(instance.template, instance.fields.clone())
     }
     l.keys->push(instance.key.clone())
     l.rows->put(instance.key.clone(), ReceiptRow{ status: "validated", .. })
     l->observe(instance.key, "discover", "discovered", null)
+}
+
+fn (l: mut ReceiptLane)->publish_loaded(key: String, fields: own String) {
+    l.keys->push(key.clone())
+    l.rows->put(
+        key.clone(),
+        ReceiptRow{ status: "checked", data: own fields, edits: l.edit_digest([], [], "", []), .. },
+    )
+    l->observe(key, "publish", "published", null)
 }
 
 struct ReceiptVisit {
@@ -285,37 +292,77 @@ fn (d: mut CheckedDump)->visit_edges(
     if d.dest == null || d.gap != null || f.generic || f.pack_flags != null {
         return edges
     }
-    let target: ?ReceiptTarget = d.lane.target(types, slot)
-    if target == null {
-        d->unported("zig:checker/body_receipt.zig:Encode.target")
-        return edges
+    if !d.installed.contains(slot) {
+        let visit: ?ReceiptVisit = d->installed_visit(mut types, slot, bodies, f, io)
+        if visit != null {
+            d.marked->push(own visit)
+        }
     }
-    var origin: ?ReceiptOrigin = target.installed_origin(io)
+    return edges
+}
+
+// The image decoder uses private body IDs. Source templates, in contrast,
+// already refer to the package arena. Keep only symbolic fields after loading.
+fn (d: mut CheckedDump)->check_installed(
+    bodies: checked::Bodies,
+    templates: mut checker::StdTemplates,
+    types: mut checker::TypeStore,
+    slot: u32,
+    open: mut List<u32>,
+    io: std::Io,
+) {
+    var module = checked::Module.new()
+    let f: ?checked::Function = templates->load_reached(mut module, types, slot, mut open)
+    if f == null || f.pack_flags != null {
+        d->unported("zig:checker.zig:Unchecked.check")
+        return
+    }
+    if f.dispatch {
+        return
+    }
+    let prefix: ?checker::Prefix = types.installed()
+    let visit: ?ReceiptVisit
+    if prefix != null && prefix.from_source() {
+        visit = d->installed_visit(mut types, slot, bodies, f, io)
+    } else {
+        visit = d->installed_visit(mut types, slot, module.bodies, f, io)
+    }
+    if visit == null {
+        return
+    }
+    let i: usize = d.lane.keys.len()
+    d.lane->publish_loaded(visit.key, own visit.fields)
+    if !f.generic {
+        d.installed->put(slot, i)
+        d.resolutions->put(i, own visit.resolution)
+    }
+}
+
+fn (d: mut CheckedDump)->installed_visit(
+    types: mut checker::TypeStore,
+    slot: u32,
+    bodies: checked::Bodies,
+    f: checked::Function,
+    io: std::Io,
+) ?ReceiptVisit {
+    var origin: ?ReceiptOrigin = d->installed_origin(types, slot, io)
     if origin == null {
-        d->unported("zig:checker/body_receipt.zig:Lane.origin")
-        return edges
+        return null
     }
-    origin.template = false
-    d.lane.files->put("std/${origin.file.path}", origin.file.clone())
+    origin.template = f.generic
     let mark: checker::JobMark = types->begin()
-    let body: checked::Body = bodies.body(f.body)
-    for v in bodies.local_run(body.locals) {
-        types->demand_type(v.type)
-    }
-    let data: ?BodyPayload = d.lane.payload(mut types, bodies, body, true, [], [])
+    let data: ?BodyPayload = d.lane.instance_payload(mut types, bodies, f, [], [])
     types->abort(mark)
     if data == null {
         d->unported("zig:checker/body_receipt.zig:payload")
-    } else if data.instance || data.indexed_store || data.demands.len() != 0 {
+    } else if data.instance || data.indexed_store || data.demands.len() != 0 || data.held_instance {
         d->unported("zig:checker/generics.zig:Mono.walkBody")
     } else {
-        d.marked->push(
-            ReceiptVisit{
-                key: origin.key(null),
-                fields: own data.fields,
-                resolution: own data.resolution,
-            },
-        )
+        return ReceiptVisit{
+            key: origin.key(null),
+            fields: own data.fields,
+            resolution: own data.resolution,
+        }
     }
-    return edges
+    return null
 }
