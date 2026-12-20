@@ -65,6 +65,30 @@ test "not selected" {}
     return tested
 
 
+def measurement_layout(kova, work, env):
+    source = work / 'layout.kova'
+    source.write_text('pub fn main() u8 {\n    return 17\n}\n')
+    exe = work / 'layout'
+    clean = {k: v for k, v in env.items() if k != 'KOVA_INTERNAL_LAYOUT_SEED'}
+
+    def build(**options):
+        return subprocess.run([kova, 'build', '--out-dir=.', source], cwd=work, env=dict(clean, **options),
+                              capture_output=True, timeout=30)
+
+    build().check_returncode()
+    plain = exe.read_bytes()
+    build(KOVA_INTERNAL_LAYOUT_SEED='0').check_returncode()
+    assert exe.read_bytes() == plain
+    build(KOVA_INTERNAL_LAYOUT_SEED='1').check_returncode()
+    assert exe.read_bytes() != plain
+    assert subprocess.run([exe], cwd=work, timeout=10).returncode == 17
+    bad = build(KOVA_INTERNAL_LAYOUT_SEED='oops')
+    assert bad.returncode == 1 and bad.stderr == b'error: KOVA_INTERNAL_LAYOUT_SEED: `oops` is not a whole number\n', bad
+    source.write_text('pub export fn answer() u8 {\n    return 17\n}\n')
+    library = build(KOVA_INTERNAL_LAYOUT_SEED='oops')
+    assert library.returncode == 1 and library.stderr == bad.stderr, library
+
+
 def first_written_type(kova, work, env):
     # Removing the first spelling of C gives the unchanged later body a new
     # type-table write. Only main may still replay after the equal-width edit.
@@ -889,6 +913,7 @@ def main(kova, work, llvm_oracle, recorder):
                     '--seeds=0..0', '--output', work / 'difftest'], check=True, env=env, timeout=60)
     tested = core(core_check.Compilers(kova, llvm_oracle), work)
     test_selection(kova, work, env)
+    measurement_layout(kova, work, env)
     first_written_type(kova, work, env)
     packed_replay(kova, work / 'packed', env)
     assert build_output_flags(kova) == ('--out-dir=.',), 'build output flag missing from CLI help'

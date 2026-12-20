@@ -1,0 +1,58 @@
+//! Change code placement for measurements without changing emitted instructions.
+
+// Draw once per nonempty code section, in final fragment order. Preserve x86
+// fetch-line alignment; arm64 only needs an instruction boundary.
+pub fn pad_code(p: mut Packet<Image>, seed: u64, arm64: bool) !WireError {
+    var index: u64 = 0
+    for i in 0..<p.rows.fragments_.len() {
+        let f: Fragment = p.rows.fragments_[i]
+        var pads = List<u64>.filled(f.sections.len, 0)
+        for j in 0..<f.sections.len {
+            let at: usize = f.sections.start + j
+            let s: Section = p.rows.sections_[at]
+            if s.permissions != Permissions.Code || s.bytes.len == 0 {
+                continue
+            }
+            index += 1
+            let shift: u8
+            if arm64 {
+                shift = 2
+            } else {
+                shift = s.alignment_log
+            }
+            if shift >= 6 {
+                continue
+            }
+            let unit: u64 = 1 << u64(shift)
+            let draw: u64 = wyhash(seed, u64.to_little_endian(index)) % 64
+            let pad: u64 = draw - draw % unit
+            if pad == 0 {
+                continue
+            }
+            pads[j] = pad
+            var bytes = List<u8>.filled(usize(pad), 0)
+            bytes->append(p.bytes(s.bytes))
+            let span: Span = try p->append_bytes(bytes)
+            p.rows.sections_[at].bytes = span
+        }
+        for j in f.symbols.start..<(f.symbols.start + f.symbols.len) {
+            var sym: Symbol = p.rows.symbols_[j]
+            let range: ?Range = sym.range()
+            if range == null {
+                continue
+            }
+            let pad: u64 = pads[usize(range.section)]
+            match sym.linkage {
+                Linkage.Local => sym.linkage.range.offset += pad
+                Linkage.Global => sym.linkage.definition.range.offset += pad
+                Linkage.Exported => sym.linkage.definition.range.offset += pad
+                Linkage.Imported => continue
+            }
+            p.rows.symbols_[j] = sym
+        }
+        for j in f.fixups.start..<(f.fixups.start + f.fixups.len) {
+            let section: u32 = p.rows.fixups_[j].section
+            p.rows.fixups_[j].offset += pads[usize(section)]
+        }
+    }
+}
