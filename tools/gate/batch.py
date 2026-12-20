@@ -51,6 +51,7 @@ def driver_digest():
     sources = (SOURCE_ROOT / 'tools/gate').glob('*.py')
     for path in [SOURCE_ROOT / 'tools/test.py', SOURCE_ROOT / 'tools/facts_check.py',
                  SOURCE_ROOT / 'tools/bootstrap/seed.py', SOURCE_ROOT / 'tools/kova_output.py',
+                 SOURCE_ROOT / 'tools/core_acceptance.py',
                  *sorted(p for p in sources if not p.name.startswith('test_'))]:
         digest.update(f'{path.relative_to(SOURCE_ROOT)}\0'.encode() + path.read_bytes() + b'\0')
     return digest.hexdigest()
@@ -985,7 +986,7 @@ def plan(cfg, support):
             ('std-prefix-diff', 'installed std declarations image vs the same rows produced without it, in both tiers, with and without packs and caching'),
             ('release-compile', 'Python runner: ordinary release compilations, chunks of 24' +
              ('; development compiler with lowered verification' if development_group(cfg, 'release-compile') else '')),
-            ('core-acceptance', 'executed shape probes in both tiers'),
+            ('core-acceptance', 'executed shape probes in both tiers with lowered verification'),
             ('core-lox', 'frozen Lox inputs on core and LLVM'),
             ('facts', 'checked-body census of the corpus and the benchmark builds'),
             ('facts-probes', 'ownership and native probes'),
@@ -1036,7 +1037,7 @@ CASE_LANES = ('cases', 'sanitized-runtime', 'cases-diagnostics', 'checking-heap'
 # Single-lane diagnostics can consume installed fixtures instead of building them.
 INSTALLED_LANES = {'kova-check', 'difftest', 'core', 'c-table-parity', 'cases', 'cases-diagnostics', 'checking-heap'}
 CANDIDATE_LANES = {
-    *INSTALLED_LANES, 'check-docs', 'native-probes', 'native-accept', 'bench', 'tls-suites',
+    *INSTALLED_LANES, 'core-acceptance', 'check-docs', 'native-probes', 'native-accept', 'bench', 'tls-suites',
     'incremental', 'check-cache', 'fragment-cache', 'hand-probes', 'ownership-fuzz',
     'value-fuzz', 'matrix', *CASE_LANES, *STD_CASES,
 }
@@ -1045,7 +1046,7 @@ DEVELOPMENT_LANES = CANDIDATE_LANES | {'compiler-package'}
 
 
 # Full groups with a development subject. Core still needs the reference LLVM oracle.
-FULL_NATIVE = {'bench', 'core', 'release-compile'}
+FULL_NATIVE = {'bench', 'core', 'core-acceptance', 'release-compile'}
 
 
 def development_roles(tier, only):
@@ -1952,16 +1953,23 @@ def python_tests(g):
 
 
 def route_checks(g, kova, checks, runs):
+    acceptance = g.artifacts / 'core-acceptance/receipts'
+    subject_kova = compiler(g, g.prefix, 'core-acceptance')
+
     def scripts(lane, commands):
         g.start(lane)
         for mode, script, args, kind, jobs in commands:
             argv = [sys.executable, '-B', ROOT / 'tools' / script, *args]
             if jobs > 1:
                 argv.extend(['--jobs', str(jobs)])
-            step = g.run(lane, mode, argv, kind=kind, cpus=jobs)
+            evidence = (acceptance / 'acceptance.jsonl',) if lane == 'core-acceptance' else ()
+            step = g.run(lane, mode, argv, kind=kind, cpus=jobs, evidence=evidence)
             errors = step.errors()
             if not errors and lane == 'core' and mode == 'check':
                 errors = verdicts.core(step.summary, g.candidate, kova, g.tools['clang'])
+            if not errors and lane == 'core-acceptance':
+                import core_acceptance
+                errors = core_acceptance.validate(evidence[0], g.identities[subject_kova][0], g.root)
             if errors:
                 g.alarm(lane, mode, errors)
                 g.finish(lane, errors)
@@ -1976,7 +1984,7 @@ def route_checks(g, kova, checks, runs):
             ('lint', 'core_lint.py', [], 'test', 1),
             ('check', 'core_check.py', args, 'cases', CASE_JOBS)])
     for lane, script, args in (
-            ('core-acceptance', 'core_acceptance.py', ['--kova', kova, '--out', g.artifacts / 'core-acceptance' / 'receipts']),
+            ('core-acceptance', 'core_acceptance.py', ['--kova', subject_kova, '--out', acceptance]),
             ('core-lox', 'core_lox.py', [kova, g.tmp / 'core-lox'])):
         if lane in runs:
             checks[lane] = partial(scripts, lane, [('run', script, args, 'cases', 1)])

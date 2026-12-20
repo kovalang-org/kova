@@ -19,7 +19,7 @@ from test_test_cli import FastCheckout
 
 
 CANDIDATE = batch.CANDIDATE_LANES
-REFERENCE = {'core-acceptance', 'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value'}
+REFERENCE = {'core-lox', 'facts', 'facts-probes', 'facts-matrix', 'facts-value'}
 
 
 def executable(path, name, rc):
@@ -130,8 +130,8 @@ class Candidate(unittest.TestCase):
                 self.assertTrue(binary.with_name('kova-runtime').is_dir())
 
         for only in ('cases', 'cases-diagnostics', 'kova-check', 'difftest', 'c-table-parity', 'compiler-package',
-                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'bench', 'release-compile'):
-            tier = 'full' if only in ('bench', 'release-compile') else 'main'
+                     'check-docs', 'ownership-fuzz', 'value-fuzz', 'bench', 'release-compile', 'core-acceptance'):
+            tier = 'full' if only in batch.FULL_NATIVE else 'main'
             cfg = dict(batch.development_roles(tier, only), tier=tier, only=only, builder={'archive': 'seed'},
                        base='base', lanes={only: ['--only']}, ownership_fuzz=1, all_cases=True, heap_filter=[])
             files = ['tests/cases/programs/hello/expected.txt\0'] if only in (*batch.ORDINARY, 'kova-check', 'release-compile') else []
@@ -309,7 +309,7 @@ class Candidate(unittest.TestCase):
         return commands
 
     def test_full_groups_select_expanded_commands_without_switching_siblings(self):
-        groups = {'core', 'release-compile', 'bench', 'tls-suites', 'native-accept', 'hand-probes', 'check-cache'}
+        groups = {'core', 'core-acceptance', 'release-compile', 'bench', 'tls-suites', 'native-accept', 'hand-probes', 'check-cache'}
         with TemporaryDirectory() as tmp, patch.object(batch, 'FULL_NATIVE', groups), redirect_stdout(io.StringIO()):
             cfg = dict(batch.development_roles('full', None), tier='full', full=True, base='base',
                        lanes=batch.routing().gate_lanes(None, full=True), heap_filter=['hello'],

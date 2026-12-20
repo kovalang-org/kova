@@ -1,6 +1,7 @@
 """Run the shape probes in both tiers with independent assertions."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,6 @@ from kova_output import without_package_banner
 from source_layout import program_name, source_target
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST = ROOT / 'tools/core_acceptance.json'
 TIERS = ('dev', 'release')
 
 
@@ -20,8 +20,9 @@ def encode(key):
     return json.dumps(key, ensure_ascii=False, separators=(',', ':'), sort_keys=True)
 
 
-def inventory(filters):
-    rows = [(name, source, 'default tests') for name, source in json.loads(MANIFEST.read_text()).items()]
+def inventory(filters, root=ROOT):
+    manifest = root / 'tools/core_acceptance.json'
+    rows = [(name, source, 'default tests') for name, source in json.loads(manifest.read_text()).items()]
     rows += [
         ('try_place_read_receiver', 'native/try_place_read_receiver#main', 'written main'),
         ('try_place_read_receiver', 'native/try_place_read_receiver#asan', 'system-linked tests'),
@@ -32,6 +33,16 @@ def inventory(filters):
     return [(name, source, kind, tier) for name, source, kind in rows
             if not filters or any(s in name or s in source for s in filters.split(','))
             for tier in TIERS]
+
+
+def arguments(kind, tier):
+    args = ['build', '--out-dir=.'] if kind in ('written main', 'C host') else ['test']
+    args.append('--internal-verify-lowered')
+    if tier == 'release':
+        args.append('--release')
+    if kind != 'C host':
+        args.append('--sanitize' if kind == 'system-linked tests' else '--internal-checked-heap')
+    return args
 
 
 def launch(kova, directory, name, tier, kind):
@@ -50,7 +61,6 @@ def launch(kova, directory, name, tier, kind):
     if not source.is_dir():
         return dict(action=kind, tier=tier, verdict='unavailable_root', image=None)
     artifact = program_name(source_target(source)) if kind == 'written main' else None
-    instrumentation = ['--sanitize'] if kind == 'system-linked tests' else [] if kind == 'C host' else ['--internal-checked-heap']
     # No fixture is ever rewritten, and no pass is taken from another run's cache.
     copy = work / source.name if not artifact else work / 'src-package' / source.name
     shutil.copytree(source, copy)
@@ -59,11 +69,10 @@ def launch(kova, directory, name, tier, kind):
     env = dict(os.environ, KOVA_INTERNAL_BACKEND_REPORT=str(routes), XDG_CACHE_HOME=str(work / 'cache'))
     image = None
     launched = False
-    build = artifact or kind == 'C host'
-    command = ['build', '--out-dir=.'] if build else ['test']
+    command = arguments(kind, tier)
+    build = command[0] == 'build'
     try:
-        result = subprocess.run([str(kova), *command,
-                                 *(['--release'] if tier == 'release' else []), *instrumentation, str(source_target(copy))],
+        result = subprocess.run([str(kova), *command, str(source_target(copy))],
                                 cwd=work, env=env, capture_output=True, text=True, timeout=60)
         result.stderr = without_package_banner(result.stderr, copy, work)
         reports = list(routes.glob('*.jsonl'))
@@ -106,16 +115,21 @@ def launch(kova, directory, name, tier, kind):
                     want = snapshot.read_text().split('\n\n', 1)[0].rstrip() + '\n'
                     if result.stdout + f'exit: {result.returncode}\n' != want or result.stderr:
                         verdict = 'failed'
-        return dict(action=kind, tier=tier, verdict=verdict, image=image, status=result.returncode, launched=launched,
+        return dict(action=kind, tier=tier, verdict=verdict, image=image, command=command,
+                    status=result.returncode, launched=launched,
                     stdout=result.stdout.replace(str(work), '<work>'), stderr=result.stderr.replace(str(work), '<work>'))
     except subprocess.TimeoutExpired:
         return dict(action=kind, tier=tier, verdict='timed_out', image=image)
 
 
 def capture(kova, directory, filters, jobs):
+    with kova.open('rb') as binary:
+        digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+
     def run(spec):
         name, source, kind, tier = spec
-        return dict(probe=name, source=source, **launch(kova, directory / tier, source, tier, kind))
+        return dict(probe=name, source=source, compiler_sha256=digest,
+                    **launch(kova, directory / tier, source, tier, kind))
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         return list(pool.map(run, inventory(filters)))
@@ -128,23 +142,37 @@ def passed_roots(row):
         return []
     roots, live = image['root_keys'], image['nonempty_roots']
     link = image['link']
-    match row['action']:
-        case 'C host':
-            return ['C host'] if link == 'library' and roots and image['built'] and row['launched'] else []
-        case 'written main':
-            return roots if link in ('written', 'system') and live == [True] and image['built'] and row['launched'] else []
-        case 'default tests' | 'system-linked tests':
-            outcomes = image['root_results'] or []
-            if row['action'] == 'system-linked tests' and link != 'system':
-                return []
-            if len(outcomes) == len(roots) == len(live):
-                return [root for root, nonempty, verdict in zip(roots, live, outcomes)
-                        if nonempty and verdict in ('pass', 'expected_panic')]
-    return []
+    if (not roots or not all(roots) or len(set(roots)) != len(roots) or live != [True] * len(roots)
+            or not image['built'] or image['gaps'] or image['unresolved'] or not image['closure_complete']
+            or len(image['requested_roots']) != len(roots) or image['requested_roots'] != image['admitted_roots']):
+        return []
+    target = 'x86_64_linux_musl' if link == 'written' else 'x86_64_linux_gnu'
+    if image['target'] != target:
+        return []
+    runtime = image['runtime']
+    if row['action'] == 'system-linked tests':
+        if link != 'system' or runtime != {'sanitized': 'address'}:
+            return []
+    elif row['action'] == 'C host':
+        if link != 'library' or runtime != {'plain': {}}:
+            return []
+    elif runtime != {'checked_heap': {}}:
+        return []
+    if row['action'] in ('C host', 'written main'):
+        if image['action'] != 'build' or not row['launched'] or row['stdout'] or row['stderr']:
+            return []
+        if row['action'] == 'C host':
+            return ['C host']
+        return roots if link in ('written', 'system') and len(roots) == 1 else []
+    outcomes = image['root_results'] or []
+    if (image['action'] != 'tests' or link not in ('hosted', 'written', 'system')
+            or image['test_executions'] != live or len(outcomes) != len(roots) or not all(r in ('pass', 'expected_panic') for r in outcomes)):
+        return []
+    return roots
 
 
-def summarize(rows, filters):
-    counts, actions, expected, seen, failures = Counter(), Counter(), set(inventory(filters)), set(), []
+def summarize(rows, filters, root=ROOT):
+    counts, actions, expected, seen, failures = Counter(), Counter(), set(inventory(filters, root)), set(), []
     keys = set()
     for row in rows:
         spec = tuple(row[k] for k in ('probe', 'source', 'action', 'tier'))
@@ -164,12 +192,24 @@ def summarize(rows, filters):
                 actions[tier, image['link']] += len(roots)
                 keys.update(encode((source, kind, tier, image['target'], image['link'], image['runtime'],
                                     image['root_keys'], root)) for root in roots)
-        elif verdict != 'unavailable_tool':
+        else:
             failures.append(f'acceptance: {verdict}: {spec}')
         counts[tier, verdict] += 1
     failures += [f'acceptance: missing receipt: {spec}' for spec in sorted(expected - seen)]
     return dict(probes={' / '.join(k): n for k, n in sorted(counts.items())},
                 actions={' / '.join(k): n for k, n in sorted(actions.items())}), keys, failures
+
+
+def validate(path, digest, root=ROOT):
+    """Recheck the complete on-disk inventory even when the runner exited successfully."""
+    try:
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in rows:
+            if row['compiler_sha256'] != digest or row['command'] != arguments(row['action'], row['tier']):
+                return [f"acceptance: wrong compiler or flags: {row['source']}"]
+        return summarize(rows, None, root)[2]
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return [f'invalid acceptance receipt: {error}']
 
 
 def main():

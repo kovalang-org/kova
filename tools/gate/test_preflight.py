@@ -35,6 +35,8 @@ class Preflight(unittest.TestCase):
             sweep = dict(tier='full', development_groups=['bench', 'release-compile'], tls_suites=False)
             for only in sweep['development_groups']:
                 self.assertIn('gcc', required_tools(dict(sweep, only=only), {}))
+            tools = required_tools(dict(sweep, only='core-acceptance', development_groups=['core-acceptance']), {})
+            self.assertTrue({'cc', 'clang'} <= tools.keys())
         with patch('preflight.shutil.which', return_value='/bin/tool'):
             self.assertIn('zig', required_tools(sweep, {}))
             self.assertIn('zig', required_tools(dict(sweep, only='core', development_groups=['core']), {}))

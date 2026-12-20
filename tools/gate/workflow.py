@@ -280,6 +280,11 @@ def keep(folder, out):
         for lane in set(red) | {'compiler-package', 'release-compile'}:
             if (folder / receipts / lane).is_dir():
                 shutil.copytree(folder / receipts / lane, out / receipts / lane)
+        # Keep the shape reports without uploading every temporary build and cache.
+        shapes = Path(receipts) / 'core-acceptance/receipts/acceptance.jsonl'
+        if 'core-acceptance' not in red and (folder / shapes).is_file():
+            (out / shapes).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(folder / shapes, out / shapes)
     for name in ('REPORT.md', 'verdicts.json', 'plan.json', 'result'):
         if (folder / name).is_file():
             shutil.copy2(folder / name, out / name)
