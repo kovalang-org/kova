@@ -133,7 +133,7 @@ enum ScanFrame {
     },
     // Leave a subtree: the cursor moves past what it didn't take.
     Finish {
-        occurrence: checked::OccId,
+        occurrence: Taken,
     },
 }
 
@@ -215,17 +215,23 @@ fn (p: mut Plan)->start_scan(
     p.task_site = null
     p.loop_text->restore(null, null)
     try p->scan_cleanup(m, s)
-    for n in 0..<s.template.binding_count {
-        try p->check_value(m, s, binding_occurrence(n))
-    }
     let rows: checked::FactRows = m.bodies.fact_rows()
+    for n in 0..<s.template.binding_count {
+        let id: checked::OccId = binding_occurrence(n)
+        let binding: ?checked::Occurrence = rows.occurrence_in(s.facts, s.template, id)
+        if binding == null {
+            p->gap(s, id, GapReason.ValueFactAbsent)
+        } else {
+            try p->check_value(m, s, id, binding.value)
+        }
+    }
     var c = ScanCursor{ next: s.template.binding_count + 1, .. }
     // Capture operands occupy a prefix of the enclosing body's rows. They
     // supply bindings to the closure; they are not evaluated as statements.
     for anon in m.bodies.anon_run(s.anons) {
         for _ in 0..<anon.captures.count {
-            let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Expression)
-            try p.finish(rows, s, mut c, id)
+            let taken: Taken = try p.take(rows, s, mut c, checked::Role.Expression)
+            try p.finish(s, mut c, taken)
         }
     }
     p.work->push(ScanFrame.Stmts{ run: row.stmts, next: 0 })
@@ -674,6 +680,14 @@ struct ScanCursor {
     phase: ScanPhase = ScanPhase.Ordinary,
 }
 
+// Only these parts of a visible occurrence survive selection. The subtree
+// end stays valid while the walk visits its children, even across a closure.
+struct Taken {
+    id: checked::OccId,
+    end: u32,
+    value: ?checked::ValueId,
+}
+
 // Take the next occurrence, passing over the overlay's holes; it must be
 // a `role` row.
 fn (p: Plan).take(
@@ -681,10 +695,10 @@ fn (p: Plan).take(
     s: Scanned,
     c: mut ScanCursor,
     role: checked::Role,
-) checked::OccId!PlanFault {
+) Taken!PlanFault {
     for c.next < s.template.occurrences.count {
         let id = checked::OccId{ index: c.next }
-        let row: ?checked::Occurrence = rows.occurrence(s.facts, id)
+        let row: ?checked::Occurrence = rows.occurrence_in(s.facts, s.template, id)
         c.next += 1
         if row == null {
             continue
@@ -692,24 +706,13 @@ fn (p: Plan).take(
         if row.role != role {
             return p.bad()
         }
-        return id
+        return Taken{ id: id, end: row.end, value: row.value }
     }
     return p.bad()
 }
 
-fn (p: Plan).finish(
-    rows: checked::FactRows,
-    s: Scanned,
-    c: mut ScanCursor,
-    id: checked::OccId,
-) !PlanFault {
-    let row: ?checked::Occurrence = rows.occurrence(s.facts, id)
-    if (
-        row == null
-        || c.next < id.index
-        || c.next > row.end
-        || row.end > s.template.occurrences.count
-    ) {
+fn (p: Plan).finish(s: Scanned, c: mut ScanCursor, row: Taken) !PlanFault {
+    if c.next < row.id.index || c.next > row.end || row.end > s.template.occurrences.count {
         return p.bad()
     }
     c.next = row.end
@@ -748,11 +751,11 @@ fn (p: mut Plan)->walk(
             ScanFrame.Stmts => {
                 if frame.next < frame.run.count {
                     p.work->push(ScanFrame.Stmts{ run: frame.run, next: frame.next + 1 })
-                    let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Statement)
+                    let taken: Taken = try p.take(rows, s, mut c, checked::Role.Statement)
                     try p->statement(
                         m,
                         s,
-                        id,
+                        taken,
                         mut c,
                         checked::StmtId{ index: frame.run.start + frame.next },
                     )
@@ -760,8 +763,8 @@ fn (p: mut Plan)->walk(
             }
             ScanFrame.Expr => try p->expression(m, s, mut c, frame.expr)
             ScanFrame.Block => {
-                let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Block)
-                p.work->push(ScanFrame.Finish{ occurrence: id })
+                let taken: Taken = try p.take(rows, s, mut c, checked::Role.Block)
+                p.work->push(ScanFrame.Finish{ occurrence: taken })
                 p.work->push(ScanFrame.Stmts{ run: frame.stmts, next: 0 })
             }
             ScanFrame.Exprs => {
@@ -777,8 +780,8 @@ fn (p: mut Plan)->walk(
                     if block.value != null {
                         p->gap(s, checked::OccId{ index: c.next }, GapReason.BlockResult)
                     }
-                    let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Block)
-                    p.work->push(ScanFrame.Finish{ occurrence: id })
+                    let taken: Taken = try p.take(rows, s, mut c, checked::Role.Block)
+                    p.work->push(ScanFrame.Finish{ occurrence: taken })
                     let value: ?checked::ExprId = block.value
                     if value != null {
                         p.work->push(ScanFrame.Expr{ expr: value })
@@ -829,8 +832,8 @@ fn (p: mut Plan)->walk(
                 }
             }
             ScanFrame.Destination => {
-                let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Destination)
-                p.work->push(ScanFrame.Finish{ occurrence: id })
+                let taken: Taken = try p.take(rows, s, mut c, checked::Role.Destination)
+                p.work->push(ScanFrame.Finish{ occurrence: taken })
                 p->push_steps(m, frame.path)
                 let bind: ?checked::ExprId = frame.bind
                 if bind != null {
@@ -838,11 +841,15 @@ fn (p: mut Plan)->walk(
                 }
             }
             ScanFrame.CopyDestination => {
-                let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Destination)
+                let taken: Taken = try p.take(rows, s, mut c, checked::Role.Destination)
                 p.work->push(
-                    ScanFrame.CopyCheck{ site: frame.site, source: frame.source, destination: id },
+                    ScanFrame.CopyCheck{
+                        site: frame.site,
+                        source: frame.source,
+                        destination: taken.id,
+                    },
                 )
-                p.work->push(ScanFrame.Finish{ occurrence: id })
+                p.work->push(ScanFrame.Finish{ occurrence: taken })
                 p.work->push(ScanFrame.CopySteps{ site: frame.site, path: frame.path, next: 0 })
             }
             ScanFrame.CopySteps => {
@@ -908,7 +915,7 @@ fn (p: mut Plan)->walk(
                 p.task_site = frame.task_site
             }
             ScanFrame.TextScope => p.loop_text->restore(frame.loop, frame.call)
-            ScanFrame.Finish => try p.finish(rows, s, mut c, frame.occurrence)
+            ScanFrame.Finish => try p.finish(s, mut c, frame.occurrence)
         }
     }
 }
@@ -936,13 +943,14 @@ fn (p: mut Plan)->note_raw_pointer(m: checked::Module, s: Scanned) !PlanFault {
 fn (p: mut Plan)->statement(
     m: checked::Module,
     s: Scanned,
-    id: checked::OccId,
+    taken: Taken,
     c: mut ScanCursor,
     at: checked::StmtId,
 ) !PlanFault {
+    let id: checked::OccId = taken.id
     let b: checked::Bodies = m.bodies
     let st: checked::Stmt = b.stmt(at)
-    p.work->push(ScanFrame.Finish{ occurrence: id })
+    p.work->push(ScanFrame.Finish{ occurrence: taken })
     match st {
         checked::Stmt.PtrWrite, checked::Stmt.PtrFree, checked::Stmt.PtrCopy => {
             try p->note_raw_pointer(m, s)
@@ -1370,8 +1378,13 @@ fn (p: mut Plan)->check_boundary(
 }
 
 // Every value needs a layout.
-fn (p: mut Plan)->check_value(m: checked::Module, s: Scanned, id: checked::OccId) !PlanFault {
-    let fact: ?checked::ValueRow = m.bodies.fact_rows().value(s.facts, id)
+fn (p: mut Plan)->check_value(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    value: ?checked::ValueId,
+) !PlanFault {
+    let fact: ?checked::ValueRow = m.bodies.fact_rows().selected_value(s.facts, s.template, value)
     if fact == null {
         p->gap(s, id, GapReason.ValueFactAbsent)
         return
@@ -1396,8 +1409,8 @@ fn (p: mut Plan)->call(
     call: checked::Call,
 ) !PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
-    let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Call)
-    try p->walk_call(m, s, c, call, id)
+    let taken: Taken = try p.take(rows, s, mut c, checked::Role.Call)
+    try p->walk_call(m, s, c, call, taken)
 }
 
 fn (p: mut Plan)->walk_call(
@@ -1405,14 +1418,15 @@ fn (p: mut Plan)->walk_call(
     s: Scanned,
     c: ScanCursor,
     call: checked::Call,
-    id: checked::OccId,
+    taken: Taken,
 ) !PlanFault {
+    let id: checked::OccId = taken.id
     let rows: checked::FactRows = m.bodies.fact_rows()
     let through: ?checked::ExprId = call.through
     if call.reversed && (through != null || call.args.count != 2) {
         return p.bad()
     }
-    p.work->push(ScanFrame.Finish{ occurrence: id })
+    p.work->push(ScanFrame.Finish{ occurrence: taken })
     try p->text_call(m, call, id)
     let callee: ScanCallee
     if through == null {
@@ -1427,11 +1441,11 @@ fn (p: mut Plan)->walk_call(
         // first at run time. Resolve the prototype without scanning either.
         var after: ScanCursor = c
         for _ in 0..<call.args.count {
-            let arg: checked::OccId = try p.take(rows, s, mut after, checked::Role.Expression)
-            try p.finish(rows, s, mut after, arg)
+            let arg: Taken = try p.take(rows, s, mut after, checked::Role.Expression)
+            try p.finish(s, mut after, arg)
         }
-        let site: checked::OccId = try p.take(rows, s, mut after, checked::Role.Expression)
-        let value: ?checked::ValueRow = rows.value(s.facts, site)
+        let site: Taken = try p.take(rows, s, mut after, checked::Role.Expression)
+        let value: ?checked::ValueRow = rows.selected_value(s.facts, s.template, site.value)
         if value == null {
             return p.bad()
         }
@@ -1671,8 +1685,9 @@ fn (p: mut Plan)->expression(
     let b: checked::Bodies = m.bodies
     let rows: checked::FactRows = b.fact_rows()
     let x: checked::Expr = b.expr(at)
-    let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Expression)
-    p.work->push(ScanFrame.Finish{ occurrence: id })
+    let taken: Taken = try p.take(rows, s, mut c, checked::Role.Expression)
+    p.work->push(ScanFrame.Finish{ occurrence: taken })
+    let id: checked::OccId = taken.id
     // The returned operand, through the wrappers its boundary injects.
     let returned: bool = p.output_input == id
     if returned {
@@ -1691,7 +1706,7 @@ fn (p: mut Plan)->expression(
     let k: checked::ExprKind = x.kind
     match k {
         checked::ExprKind.Prototype => return try p->c_address(m, s.at_origin(x.origin), id, k.name)
-        _ => try p->check_value(m, s, id)
+        _ => try p->check_value(m, s, id, taken.value)
     }
     match k {
         checked::ExprKind.PtrOf,
@@ -2097,8 +2112,8 @@ fn (p: Plan).bound_place(
 ) bool!PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
     var ahead: ScanCursor = cursor
-    let first: checked::OccId = try p.take(rows, s, mut ahead, checked::Role.Expression)
-    let base: ?checked::ValueRow = rows.value(s.facts, first)
+    let first: Taken = try p.take(rows, s, mut ahead, checked::Role.Expression)
+    let base: ?checked::ValueRow = rows.selected_value(s.facts, s.template, first.value)
     if base == null {
         return false
     }
@@ -2106,9 +2121,9 @@ fn (p: Plan).bound_place(
     if try p.value_layout(m, address) != ValueLayout.Address {
         return false
     }
-    try p.finish(rows, s, mut ahead, first)
-    let tail: checked::OccId = try p.take(rows, s, mut ahead, checked::Role.Expression)
-    let result: ?checked::ValueRow = rows.value(s.facts, tail)
+    try p.finish(s, mut ahead, first)
+    let tail: Taken = try p.take(rows, s, mut ahead, checked::Role.Expression)
+    let result: ?checked::ValueRow = rows.selected_value(s.facts, s.template, tail.value)
     let forwarded: ?checked::ValueRow = rows.value(s.facts, id)
     if result == null || forwarded == null || result.source != forwarded.source {
         return false

@@ -58,3 +58,48 @@ test "a thunk's discovered owner needs its own planned cleanup" {
     testing::expect(try plan->require_drop(m, owner))
     testing::expect(plan.cold_image_gap() == null)
 }
+
+test "a scan skips holes and keeps the selected value and subtree end" {
+    var m = checked::Module.new()
+    try scan_overlay(mut m.bodies->fact_rows())
+}
+
+fn scan_overlay(rows: mut checked::FactRows) !PlanFault {
+    let from: checked::FactMark = rows.mark()
+    let root: checked::OccId = rows->open(from, checked::ROOT, checked::Role.Root, null)
+    let hidden: checked::OccId = rows->open(from, root, checked::Role.Statement, null)
+    rows->close(from, hidden)
+    let ty = checked::ValueType{ source: checked::VOID, .. }
+    let expr: checked::OccId = rows->open(from, root, checked::Role.Expression, ty)
+    let child: checked::OccId = rows->open(from, expr, checked::Role.Expression, ty)
+    rows->close(from, child)
+    rows->close(from, expr)
+    rows->close(from, root)
+    let sig = checked::Signature{ formals: checked::Range{ .. }, result: ty, .. }
+    let at: checked::FactsId = rows->seal(from, 0, sig, checked::FactKey{ ordinal: 0, .. })
+    var facts: checked::Facts = rows.facts(at)
+    facts.holes = rows->push_holes([checked::Range{ start: hidden.index, len: 1 }])
+    facts.type_edits = rows->push_type_edits([checked::TypeEdit{ value: 0, type: checked::BOOL }])
+    let s = Scanned{
+        origin: null,
+        function: 0,
+        lexical: null,
+        anons: checked::Run<checked::Anon>{ .. },
+        facts: facts,
+        facts_id: at,
+        template: rows.template(facts.template),
+        result: ty,
+    }
+    let plan = Plan.new()
+    var c = ScanCursor{ next: hidden.index, .. }
+    testing::expect(plan.take(rows, s, mut c, checked::Role.Statement).error != null)
+    c.next = hidden.index
+    let taken: Taken = try plan.take(rows, s, mut c, checked::Role.Expression)
+    testing::expect(taken.id == expr && c.next == child.index)
+    let value: ?checked::ValueRow = rows.selected_value(s.facts, s.template, taken.value)
+    testing::expect(value != null && value.source == checked::BOOL)
+    try plan.finish(s, mut c, taken)
+    testing::expect(c.next == child.index + 1)
+    c.next += 1
+    testing::expect(plan.finish(s, mut c, taken).error != null)
+}
