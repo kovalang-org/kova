@@ -70,6 +70,7 @@ struct ReleaseJob {
     producer: bool = false,
     no_splice: bool = false,
     held: bool = false,
+    observation: ?GraphBody = null,
 }
 
 fn (job: ReleaseJob).target() opt::Code {
@@ -93,6 +94,7 @@ struct ReleasePositions {
 }
 
 struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayouts {
+    recorder: ?GraphRecorder = null,
     config: core::Config = core::Config{ .. },
     report: OptReport = OptReport{ .. },
     pending: Map<opt::Code, ReleaseJob> = Map<opt::Code, ReleaseJob>.new(),
@@ -180,11 +182,17 @@ fn (d: mut ReleaseDemand)->specialise(key: opt::CopyKey, store: mut opt::Store) 
     }
     let eligible: ?List<core::ValueId> = d.eligible_code.get(key.callee)
     if d.fault != null || eligible == null || !eligible[0..].contains(key.lane) {
+        if d.recorder != null && d.fault == null {
+            d.recorder->event("copy-declined", "(${d.current.text()},${key.text()},\"ineligible\")")
+        }
         return null
     }
     let next: usize = d.copies.len()
     let ordinal: ?usize = d->claim(key)
     if ordinal == null {
+        if d.recorder != null {
+            d.recorder->event("copy-declined", "(${d.current.text()},${key.text()},\"limit\")")
+        }
         return null
     }
     let id: u32 = d.base + u32(ordinal)
@@ -197,10 +205,23 @@ fn (d: mut ReleaseDemand)->specialise(key: opt::CopyKey, store: mut opt::Store) 
         }
         var job: ReleaseJob = original.clone()
         job.row = id
+        if d.recorder != null && job.observation != null {
+            job.observation.name = graph_name(
+                core::SPECIALISE_SCOPE,
+                "${ordinal}:${job.observation.spelling}",
+            )
+            job.observation.key = "${job.key}\tspecialised:${ordinal}"
+            d.recorder->event(
+                "copy-created",
+                "(${d.current.text()},${key.text()},${id},${ordinal})",
+            )
+        }
         if job.result_home {
             d.homes->add(id)
         }
         d.pending->put(opt::Code.Entry{ id: id }, own job)
+    } else if d.recorder != null {
+        d.recorder->event("copy-reused", "(${d.current.text()},${key.text()},${id},${ordinal})")
     }
     return id
 }
@@ -232,7 +253,11 @@ fn (d: mut ReleaseDemand)->eligible(lanes: []core::ValueId) {
     }
 }
 
-fn (_: mut ReleaseDemand)->admission(_: opt::Admission) {}
+fn (d: mut ReleaseDemand)->admission(a: opt::Admission) {
+    if d.recorder != null {
+        d.recorder->event("inline-admission", "(${d.recorder.caller},${a.text()})")
+    }
+}
 
 fn (d: ReleaseDemand).array(ty: core::TypeKey) ?core::ArrayLayout {
     return d.layouts.array(ty)
@@ -252,8 +277,18 @@ fn (d: mut ReleaseDemand)->resolve(
     once: bool,
     store: mut opt::Store,
 ) ?opt::VariantId {
+    if d.recorder != null {
+        d.recorder->event("resolve", "(${d.current.text()},${callee.text()},${once})")
+    }
     d->build(callee, once, mut store)
-    return d.variants.get(callee)
+    let kept: ?opt::VariantId = d.variants.get(callee)
+    if d.recorder != null {
+        d.recorder->event(
+            "resolved",
+            "(${d.current.text()},${callee.text()},${variant_text(kept)})",
+        )
+    }
+    return kept
 }
 
 struct ReleaseAccess implements opt::AccessLookup {
@@ -334,11 +369,30 @@ fn (d: mut ReleaseDemand)->optimise(
     let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
     // Owned: a splice appends to the prototype rows it is read from.
     let results: List<core::Lane> = job.calls.shapes.result_lanes(shape).clone()
+    let previous: String
+    if d.recorder != null && job.observation != null {
+        let parts: ?core::VerifiedParts = mem::replace(mut job.observation.pre, null)
+        if parts != null {
+            d.recorder->pre(job.observation, own parts, job.graph.inst_rows().len())
+        }
+        previous = mem::replace(mut d.recorder.caller, job.observation.name.clone())
+    } else {
+        previous = ""
+    }
     let config: core::Config = d.config
     var ix = core::Index.new()
     var next = core::Graph.new()
     var indexed = false
-    if opt::pipeline_frame_fits(job.graph) {
+    let limit: ?u64 = opt::pipeline_frame_limit(job.graph)
+    if limit != null && d.recorder != null && job.observation != null {
+        d.recorder->event("optimizer-declined", "(${d.recorder.caller},${limit})")
+        for pass in core::Pass.all() {
+            if config.passes.has(pass) {
+                d.recorder->skip(job.observation, pass)
+            }
+        }
+    }
+    if limit == null {
         var promoted = false
         var spliced = false
         var forwarded = false
@@ -350,59 +404,33 @@ fn (d: mut ReleaseDemand)->optimise(
             if !config.passes.has(pass) {
                 continue
             }
-            if pass == core::Pass.PromoteAfterInline && !spliced && !forwarded {
-                continue
-            }
-            if pass == core::Pass.SimplifyAfterPromote && !promoted && !spliced && !forwarded {
-                continue
-            }
-            // Screen before indexing: a skipped pass did not examine a
-            // body, and must not make the next pass think it has an index.
+            // A skipped pass must not build an index for the next one.
+            let skip: bool
             match pass {
-                core::Pass.Specialise, core::Pass.Inline => {
-                    if !demanded {
-                        continue
-                    }
-                }
-                core::Pass.ForwardSnapshots, core::Pass.PathLeaves => {
-                    if !snapshots {
-                        continue
-                    }
-                }
-                core::Pass.Memory => {
-                    if !opt::memory_candidate(job.graph, config.memory_all) {
-                        continue
-                    }
-                }
-                core::Pass.Switches => {
-                    if !opt::switches_candidate(job.graph) {
-                        continue
-                    }
-                }
+                core::Pass.PromoteAfterInline => skip = !spliced && !forwarded
+                core::Pass.SimplifyAfterPromote => skip = !promoted && !spliced && !forwarded
+                core::Pass.Specialise, core::Pass.Inline => skip = !demanded
+                core::Pass.ForwardSnapshots, core::Pass.PathLeaves => skip = !snapshots
+                core::Pass.Memory => skip = !opt::memory_candidate(job.graph, config.memory_all)
+                core::Pass.Switches => skip = !opt::switches_candidate(job.graph)
                 core::Pass.Select => {
-                    if (
+                    skip = (
                         !indexed
                         && !opt::select_candidate(job.graph, job.payloads, config.select_reductions)
-                    ) {
-                        continue
-                    }
+                    )
                 }
-                core::Pass.CombineLoads => {
-                    if !opt::combine_candidate(job.graph, job.payloads) {
-                        continue
-                    }
-                }
-                core::Pass.HoistInvariants => {
-                    if !opt::hoist_candidate(job.graph) {
-                        continue
-                    }
-                }
+                core::Pass.CombineLoads => skip = !opt::combine_candidate(job.graph, job.payloads)
+                core::Pass.HoistInvariants => skip = !opt::hoist_candidate(job.graph)
                 core::Pass.LookupTable => {
-                    if !demanded || !opt::lookup_candidate(job.graph, shape.foreign) {
-                        continue
-                    }
+                    skip = !demanded || !opt::lookup_candidate(job.graph, shape.foreign)
                 }
-                _ => {}
+                _ => skip = false
+            }
+            if skip {
+                if d.recorder != null && job.observation != null {
+                    d.recorder->skip(job.observation, pass)
+                }
+                continue
             }
             var counts = PassCounts{ .. }
             let started: u64
@@ -449,6 +477,9 @@ fn (d: mut ReleaseDemand)->optimise(
                 mem::swap(mut job.graph, mut next)
                 indexed = false
             }
+            if d.recorder != null {
+                d.recorder->stage(job, pass.name(), edited)
+            }
         }
     }
     let unroll: bool = config.unroll && opt::unroll_candidate(job.graph, job.payloads)
@@ -468,6 +499,7 @@ fn (d: mut ReleaseDemand)->optimise(
             )
             d.accesses.rows->put(job.row, summary)
         }
+        var leading_guard = false
         if !job.no_splice {
             let kept: ?opt::VariantId = store->keep_for_call(
                 job.graph,
@@ -483,7 +515,7 @@ fn (d: mut ReleaseDemand)->optimise(
                 job.held = config.drop_spliced
                 d.variants->put(d.current, kept)
             } else if !opt::within_large(job.graph) && config.passes.has(core::Pass.Inline) {
-                let guard: ?opt::VariantId = try d.keep_guard(
+                let guard: ?opt::VariantId = try d->keep_guard(
                     mut job,
                     ix,
                     sig,
@@ -492,22 +524,55 @@ fn (d: mut ReleaseDemand)->optimise(
                     mut store,
                 )
                 if guard != null {
+                    leading_guard = true
                     d.variants->put(d.current, guard)
                 }
             }
         }
+        if d.recorder != null {
+            let kept: ?opt::VariantId = d.variants.get(d.current)
+            d.recorder->kept(store, kept)
+            let id: String = variant_text(kept)
+            let variant: String
+            if job.no_splice {
+                variant = "out-of-line"
+            } else if kept == null {
+                variant = "declined"
+            } else if leading_guard {
+                variant = "leading-guard"
+            } else {
+                variant = "whole"
+            }
+            let costs = "(${d.current.text()},${job.graph.inst_rows().len()},${ix.rpo().len()},${store.units},${d.recorder.retained_bytes},${store.once_units},${store.capped})"
+            d.recorder->event("variant", "(${d.recorder.caller},\"${variant}\",${id},${costs})")
+        }
     }
+    var unrolled = false
     if unroll {
         var work = opt::Unroll.new()
         var count: u32 = 0
         if work->run(job.graph, mut job.payloads, ix, sig.inputs, mut next, mut count) {
             mem::swap(mut job.graph, mut next)
+            unrolled = true
         }
+    }
+    if d.recorder != null {
+        if job.held {
+            d.recorder->reserve_graph(
+                job,
+                d.positions.generated + d.built.len(),
+                config.unroll,
+                unrolled,
+            )
+        } else if config.unroll {
+            d.recorder->stage(job, "unroll", unrolled)
+        }
+        d.recorder.caller = own previous
     }
 }
 
 // zig: src/core/build.zig:keepGuard
-fn (d: ReleaseDemand).keep_guard(
+fn (d: mut ReleaseDemand)->keep_guard(
     job: mut ReleaseJob,
     ix: core::Index,
     sig: core::Signature,
@@ -550,6 +615,18 @@ fn (d: ReleaseDemand).keep_guard(
     )
     if checked_guard.error != null {
         return NativeFault.Verify{ row: job.row, fault: checked_guard.error }
+    }
+    if d.recorder != null && job.observation != null {
+        d.recorder.events->push(
+            GraphObservation{
+                kind: "graph",
+                value: "leading-guard\tverified",
+                body: job.observation.key.clone(),
+                insts: guard.inst_rows().len(),
+                graph: guard.stage_part(job.payloads, job.calls),
+                ..
+            },
+        )
     }
     verified->analyse(guard, job.payloads)
     return store->keep_for_call(
@@ -872,7 +949,13 @@ fn (b: mut NativeBackend)->release_recipe(
     d.config = config
     var store = opt::Store.new(0)
     mem::swap(mut d.report, mut out.demand.report)
+    if out.demand.recorder != null {
+        mem::swap(mut d.recorder, mut out.demand.recorder)
+    }
     try d->optimise(mut work, mut store, false, false)
+    if d.recorder != null {
+        mem::swap(mut d.recorder, mut out.demand.recorder)
+    }
     mem::swap(mut d.report, mut out.demand.report)
     let shape: core::Shape = b.inputs.shapes.shape(work.id)
     let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
@@ -968,6 +1051,9 @@ fn (b: mut NativeBackend)->finish_release(plan: core::Plan, out: mut ImageBuild)
         )
     }
     out.optimise = config
+    if written.recorder != null {
+        out.demand.recorder = own written.recorder
+    }
     out.demand.report = own written.report
     out.demand.positions = written.positions
     out.demand.positions.cleanups = out.out.rows.fragments().len()
@@ -1123,6 +1209,9 @@ fn (out: mut ImageBuild)->drop_spliced(spills: mut List<String>) {
             cleanups->push(i)
         }
         out.mark_imports(fragments[i], mut live, mut queue)
+    }
+    if out.demand.recorder != null {
+        out.demand.recorder->finish_held(queue, live)
     }
     var order = List<usize>.new()
     for run in [

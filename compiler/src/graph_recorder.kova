@@ -1,0 +1,427 @@
+//! A command's graph observer owns the rows it sees. Pre-opt frames are
+//! frozen at verification, but enter the tape in demand order. Resolve can
+//! recursively build another body between a request and its answer.
+
+import std
+import std::env
+import std::fs
+import std::hex
+import std::mem
+import std::path
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::opt
+import kova_selfhost::target
+
+struct GraphBody {
+    key: String,
+    name: String,
+    spelling: String,
+    rewrite: ?GraphRewrite = null,
+    pre: ?core::VerifiedParts = null,
+}
+
+struct GraphObservation {
+    kind: String,
+    value: String,
+    body: String = "",
+    witness: u32 = 0,
+    insts: usize = 0,
+    graph: List<u8> = List<u8>.new(),
+    index: List<u8> = List<u8>.new(),
+}
+
+struct GraphRewrite {
+    translated: List<u8>,
+    insts: usize,
+    physical: List<u8>,
+}
+
+struct GraphRecorder {
+    rewrite: ?GraphRewrite = null,
+    events: List<GraphObservation> = List<GraphObservation>.new(),
+    caller: String = "",
+    operators: bool,
+    retained_bytes: usize = 0,
+    held: Map<usize, HeldGraph> = Map<usize, HeldGraph>.new(),
+}
+
+struct HeldGraph {
+    name: String,
+    unroll: ?GraphObservation = null,
+}
+
+fn (r: mut GraphRecorder)->kept(store: opt::Store, id: ?opt::VariantId) {
+    if id != null {
+        r.retained_bytes += variant_size(store.variant(id))
+    }
+}
+
+// A held graph's final stage belongs at emission, not reservation. A
+// dropped body has no emission stage, even if selection prepared one.
+fn (r: mut GraphRecorder)->reserve_graph(job: ReleaseJob, at: usize, unroll: bool, edited: bool) {
+    var held = HeldGraph{ name: r.caller.clone(), .. }
+    if unroll {
+        held.unroll = job.graph_stage("unroll", edited)
+    }
+    r.held->put(at, own held)
+    r->event("held", "(${r.caller},${at})")
+}
+
+fn (r: mut GraphRecorder)->finish_held(queue: []usize, live: []bool) {
+    for at in queue {
+        let held: ?HeldGraph = r.held->remove(at)
+        if held != null {
+            if held.unroll != null {
+                r.events->push(own held.unroll)
+            }
+            r->event("held-emitted", "(${held.name},${at})")
+        }
+    }
+    for at in 0..<live.len() {
+        let held: ?HeldGraph = r.held.get(at)
+        if held != null && !live[at] {
+            r->event("held-dropped", "(${held.name},${at})")
+        }
+    }
+}
+
+fn (r: mut GraphRecorder)->event(kind: own String, value: own String) {
+    r.events->push(GraphObservation{ kind: own kind, value: own value, .. })
+}
+
+fn graph_name(scope: []u8, spelling: []u8) String {
+    return "(${core::quoted(scope)},${core::quoted(spelling)})"
+}
+
+// Freeze both sides before scratch is reused. A demand job keeps these
+// rows alongside its pre-opt frame, including when copied for specialisation.
+fn (w: NativePipeline).observe_rewrite(
+    id: u32,
+    logical: ?u32,
+    calls: core::Prototypes,
+    recorder: mut GraphRecorder,
+) {
+    let before: core::Graph = w.lower.verified_graph()
+    let p: core::Payloads = w.lower.payload_rows()
+    let translated: List<u8>
+    let physical: List<u8>
+    if logical != null {
+        translated = before.transport_graph_part(p, w.plan, logical)
+        physical = w.physical.transport_graph_part(p, w.plan, w.plan.physical_shape(logical))
+    } else {
+        translated = before.recipe_transport_part(p, w.native.inputs.shapes, id, calls)
+        physical = w.physical.recipe_transport_part(p, w.native.inputs.shapes, id, calls)
+    }
+    recorder.rewrite = GraphRewrite{
+        translated: own translated,
+        insts: before.inst_rows().len(),
+        physical: own physical,
+    }
+}
+
+fn (r: mut GraphRecorder)->graph_body(
+    b: NativeBackend,
+    space: core::BindingSpace,
+    row: u32,
+    key: ?[]u8,
+) GraphBody {
+    let scope: []u8
+    let name: []u8
+    if row == STARTUP {
+        scope = core::WRITTEN_MAIN_SCOPE
+        name = core::WRITTEN_MAIN_NAME
+    } else {
+        let symbol: core::BindingName = b.bindings.name(space, row)
+        scope = b.bindings.text_of(symbol.scope)
+        name = b.bindings.text_of(symbol.spelling)
+    }
+    let body: String
+    if key == null || key.len() == 0 {
+        body = "-\t-\t0\t0\tgenerated\tordinary\t${hex::encode(scope)}:${hex::encode(name)}"
+    } else {
+        body = "${String.over(key)}\tbase"
+    }
+    return GraphBody{
+        key: own body,
+        name: graph_name(scope, name),
+        spelling: String.over(name).clone(),
+        rewrite: mem::replace(mut r.rewrite, null),
+        ..
+    }
+}
+
+fn (r: mut GraphRecorder)->pre(body: GraphBody, parts: own core::VerifiedParts, insts: usize) {
+    let rewrite: ?GraphRewrite = body.rewrite
+    if rewrite != null {
+        r.events->push(
+            GraphObservation{
+                kind: "graph",
+                value: "translated\tunchecked",
+                body: body.key.clone(),
+                insts: rewrite.insts,
+                graph: rewrite.translated.clone(),
+                ..
+            },
+        )
+        r.events->push(
+            GraphObservation{
+                kind: "graph",
+                value: "transport\tverified",
+                body: body.key.clone(),
+                insts: insts,
+                graph: rewrite.physical.clone(),
+                ..
+            },
+        )
+    }
+    r.events->push(
+        GraphObservation{
+            kind: "graph",
+            value: "pre-opt\tverified",
+            body: body.key.clone(),
+            insts: insts,
+            graph: own parts.graph,
+            index: own parts.index,
+            ..
+        },
+    )
+}
+
+fn (r: mut GraphRecorder)->skip(body: GraphBody, pass: core::Pass) {
+    r.events->push(
+        GraphObservation{
+            kind: "graph",
+            value: "${pass.name()}\tskipped",
+            body: body.key.clone(),
+            ..
+        },
+    )
+}
+
+fn (r: mut GraphRecorder)->stage(job: ReleaseJob, stage: String, edited: bool) {
+    r.events->push(job.graph_stage(stage, edited))
+}
+
+fn (job: ReleaseJob).graph_stage(stage: String, edited: bool) GraphObservation {
+    let body: ?GraphBody = job.observation
+    if body == null {
+        panic("missing observed graph")
+    }
+    var row = GraphObservation{
+        kind: "graph",
+        value: "${stage}\tunchanged",
+        body: body.key.clone(),
+        ..
+    }
+    if edited {
+        row.value = "${stage}\tedited"
+        row.insts = job.graph.inst_rows().len()
+        row.graph = job.graph.stage_part(job.payloads, job.calls)
+    }
+    return row
+}
+
+fn variant_text(id: ?opt::VariantId) String {
+    if id == null {
+        return "null"
+    }
+    return "${id.index}"
+}
+
+struct GraphOutput {
+    dest: String,
+    rows: ?String,
+    lane: u32 = 0,
+    text: String = "core-graphs\t1\n",
+    raw: List<u8> = List<u8>.new(),
+    ordinal: u32 = 0,
+}
+
+fn (o: mut GraphOutput)->frame(ordinal: u32, kind: u32, part: []u8, index: []u8) {
+    if o.raw.len() == 0 {
+        return
+    }
+    for n in [u32(16 + part.len() + index.len()), o.lane, ordinal, kind, u32(part.len())] {
+        o.raw->append(u32.to_little_endian(n))
+    }
+    o.raw->append(part)
+    o.raw->append(index)
+}
+
+fn graph_convention(t: target::Target) String {
+    if t.arch == target::Arch.X8664 {
+        if t.os == target::Os.Windows {
+            return "win64"
+        }
+        return "sysv"
+    }
+    if t.os == target::Os.Macos {
+        return "apple_arm64"
+    }
+    return "aapcs64"
+}
+
+fn (o: mut GraphOutput)->header(
+    m: checked::Module,
+    settings: NativeSettings,
+    command: String,
+    named: ?String,
+) {
+    let t: target::Target = settings.build_for
+    let p: core::PlanSettings = settings.plan
+    let image: ?checked::Image = m.image
+    if image == null {
+        panic("missing graph receipt image")
+    }
+    let route: String
+    if p.system_link {
+        route = "system"
+    } else if command == "run" {
+        route = "hosted"
+    } else {
+        route = "written"
+    }
+    let tier: String
+    if p.release {
+        tier = "release"
+    } else {
+        tier = "dev"
+    }
+    let sanitizer: String
+    match p.sanitizer {
+        core::Sanitizer.None => sanitizer = "none"
+        core::Sanitizer.Address => sanitizer = "address"
+        core::Sanitizer.Thread => sanitizer = "thread"
+    }
+    let config: core::Config = settings.optimise ?? core::Config.development(p.dev_operators)
+    let part: List<u8> = config.receipt_words(named)
+    let digest: String = core::tape_digest("lane", part, m)
+    o.text->append(
+        "lane\t${o.lane}\t${t.name()}\t${command}\t${route}\t${tier}\t${hex::encode(image.snapshot)}\t${graph_convention(t)}\t${p.trace}\t${p.checks}\t${sanitizer}\t${digest}\n",
+    )
+    o->frame(u32.MAX, 2, part, [])
+}
+
+fn (o: mut GraphOutput)->plan_row(m: checked::Module, row: core::PlanRow) {
+    let cut: ?std::Cut = row.text.cut("\t")
+    if cut == null {
+        panic("invalid graph tape row")
+    }
+    if row.after_plan {
+        o.text->append(
+            "${cut.before}\t${o.lane}\t${o.ordinal}\t${cut.after.trim_prefix("${o.lane}\t")}",
+        )
+    } else {
+        o.text->append(row.text)
+    }
+    let part: ?List<u8> = row.frame
+    if part != null {
+        o.text->append(core::tape_digest(cut.before, part, m))
+        if row.text.ends_with(",") {
+            o.text->append(")")
+        }
+        o->frame(o.ordinal, 2, part, [])
+    }
+    o.text->append("\n")
+    o.ordinal += 1
+}
+
+fn GraphOutput.begin(dest: String, io: std::Io) GraphOutput {
+    let rows: ?String = env::get("KOVA_INTERNAL_CORE_GRAPH_ROWS", io)
+    var o = GraphOutput{ dest: dest.clone(), rows: own rows, .. }
+    if o.rows != null && o.rows != dest {
+        o.raw->append("CGI3")
+    }
+    return o
+}
+
+fn (o: mut GraphOutput)->record(
+    r: GraphRecorder,
+    m: checked::Module,
+    plan: core::Plan,
+    settings: NativeSettings,
+    command: String,
+    io: std::Io,
+) {
+    o.ordinal = 0
+    o->header(m, settings, command, env::get("KOVA_INTERNAL_OUT_OF_LINE", io))
+    var tape = List<core::PlanRow>.new()
+    plan.tape(m, o.lane, 0, mut tape)
+    for row in tape {
+        if !row.after_plan {
+            o->plan_row(m, row)
+        }
+    }
+    var latest = Map<String, String>.new()
+    // Packed tables have no local slots event. Index the suffix by table,
+    // not by the number of events seen.
+    let witnesses: usize = usize(o.ordinal)
+    for e in r.events {
+        if e.kind == "witness-slots" {
+            // A refused plan stops at its gap, before the slots suffix.
+            if plan.gap_rows().len() == 0 {
+                o->plan_row(m, tape[witnesses + usize(e.witness)])
+            }
+            continue
+        }
+        o.text->append("${e.kind}\t${o.lane}\t${o.ordinal}\t")
+        if e.kind == "graph" {
+            let kind: u32
+            if e.index.len() != 0 {
+                kind = 0
+            } else {
+                kind = 1
+            }
+            let digest: ?String
+            if e.graph.len() != 0 {
+                digest = core::graph_digests(e.graph, e.insts, m)
+                // A guard is a separate variant, not the graph unroll sees.
+                if e.value != "leading-guard\tverified" {
+                    latest->put(e.body.clone(), digest.clone())
+                }
+            } else {
+                digest = latest.get(e.body)
+            }
+            if digest == null {
+                panic("missing graph before pass")
+            }
+            o.text->append("${e.body}\t${e.value}\t${digest}\n")
+            o->frame(o.ordinal, kind, e.graph, e.index)
+        } else {
+            o.text->append("${e.value}\n")
+        }
+        o.ordinal += 1
+    }
+    o.text->append("end-lane\t${o.lane}\t${o.ordinal}\n")
+    o.lane += 1
+}
+
+// Publish after the products. A failed observation cannot overwrite an
+// existing path or change the command result. The text names the raw rows.
+fn (o: mut GraphOutput)->publish(io: std::Io) {
+    o.text->append("end\t${o.lane}\n")
+    if publish_graph_file(o.dest, o.text, io).error != null {
+        return
+    }
+    if o.rows != null && o.raw.len() != 0 {
+        o.raw->append(u32.to_little_endian(0))
+        if publish_graph_file(o.rows, o.raw, io).error != null {}
+    }
+}
+
+fn publish_graph_file(dest: String, bytes: []u8, io: std::Io) !std::IoError {
+    let dir = try fs::Dir.open(path::dirname(dest), io)
+    let temp: String = output_nonce(io)
+    var file: fs::FileWriter = try dir.create_file(temp, io)
+    let wrote: !std::IoError = file->write(bytes, io)
+    if wrote.error != null {
+        if dir.remove_file(temp, io).error != null {}
+        return wrote.error
+    }
+    let published: !std::IoError = dir.hard_link(temp, dir, path::basename(dest), io)
+    if dir.remove_file(temp, io).error != null {}
+    if published.error != null {
+        return published.error
+    }
+}

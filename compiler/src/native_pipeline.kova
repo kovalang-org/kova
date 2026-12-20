@@ -77,6 +77,7 @@ pub struct NativeTransport {
 }
 
 pub struct NativePipeline {
+    recorder: ?GraphRecorder = null,
     replay: ?seam::NativeReplay = null,
     physical: core::Graph,
     transported: List<NativeTransport>,
@@ -298,8 +299,7 @@ pub fn (w: mut NativePipeline)->written(
     }
     for i in 0..<w.plan.closure_count() {
         if (
-            pack != null
-            && w.native->request_pack(pack, core::BindingSpace.Closures, i, mut result.pack_link)
+            pack != null && w.native->request_pack(pack, core::BindingSpace.Closures, i, mut result)
         ) {
             continue
         }
@@ -318,7 +318,7 @@ pub fn (w: mut NativePipeline)->written(
         let row: u32 = w.plan.key_base() + u32(k)
         if (
             pack != null
-            && w.native->request_pack(pack, core::BindingSpace.Private, row, mut result.pack_link)
+            && w.native->request_pack(pack, core::BindingSpace.Private, row, mut result)
         ) {
             continue
         }
@@ -339,7 +339,7 @@ pub fn (w: mut NativePipeline)->written(
                 pack,
                 core::BindingSpace.Private,
                 row,
-                mut result.pack_link,
+                mut result,
             )
             if hit != (f.pack_flags != null) {
                 return NativeFault.Refused{
@@ -482,6 +482,9 @@ fn (w: mut NativePipeline)->compile_private(
     let graph: core::Graph
     if rewritten {
         graph = w.physical
+        if out.demand.recorder != null {
+            w.observe_rewrite(id, logical, w.lower.call_prototypes(), mut out.demand.recorder)
+        }
     } else {
         graph = w.lower.verified_graph()
     }
@@ -706,12 +709,12 @@ fn (b: mut NativeBackend)->request_pack(
     pack: std_assets::Pack,
     space: core::BindingSpace,
     row: u32,
-    link: mut std_assets::PackLink,
+    out: mut ImageBuild,
 ) bool {
     let name: core::BindingName = b.bindings.name(space, row)
     let scope: []u8 = b.bindings.text_of(name.scope)
     let spelling: []u8 = b.bindings.text_of(name.spelling)
-    let hit: bool = link->request(pack, scope, spelling, image::spelling_hash(spelling))
+    let hit: bool = out->request_probe_pack(pack, scope, spelling)
     if hit && b.record_graphs {
         b.events->push(
             NativeEvent.Packed{
@@ -836,13 +839,28 @@ fn (b: mut NativeBackend)->compile(
     }
     let optimise: ?core::Config = out.optimise
     if optimise != null {
-        let saved: ReleaseJob = release_job(g, payloads, b.inputs, id, row, key)
+        var saved: ReleaseJob = release_job(g, payloads, b.inputs, id, row, key)
+        if out.demand.recorder != null {
+            saved.observation = out.demand.recorder->graph_body(b, space, row, key)
+            saved.observation.pre = g.native_verified_parts(payloads, b.inputs, id, b.index)
+        }
         if space == core::BindingSpace.Private && row < out.release_entries {
             out->queue_release(own saved)
         } else {
             try b->release_recipe(own saved, layouts, space, optimise, mut out)
         }
     } else {
+        let body: ?GraphBody
+        if out.demand.recorder != null {
+            body = out.demand.recorder->graph_body(b, space, row, key)
+            out.demand.recorder->pre(
+                body,
+                g.native_verified_parts(payloads, b.inputs, id, b.index),
+                g.inst_rows().len(),
+            )
+        } else {
+            body = null
+        }
         if out.collecting_operators {
             let kept: ?opt::VariantId = out.operator_store->keep_operator(
                 g,
@@ -856,20 +874,43 @@ fn (b: mut NativeBackend)->compile(
             if kept != null {
                 out.operators->put(row, kept)
             }
+            if out.demand.recorder != null && body != null {
+                out.demand.recorder->kept(out.operator_store, kept)
+                out.demand.recorder->event(
+                    "variant",
+                    "(${body.name},\"operator\",${variant_text(kept)},(${out.operator_store.units},${out.demand.recorder.retained_bytes}))",
+                )
+            }
             // Callers still need the verified leaf for inlining, even when
             // the pack supplies the out-of-line definition.
-            if pack != null && b->request_pack(pack, space, row, mut out.pack_link) {
+            if pack != null && b->request_pack(pack, space, row, mut out) {
                 return
             }
         } else if (
             opt::has_operator_candidate(g, payloads, shape.foreign, out.operators)
-            && opt::pipeline_frame_fits(g)
+            && opt::pipeline_frame_limit(g) == null
         ) {
             var work: ReleaseJob = release_job(g, payloads, b.inputs, id, row, key)
+            if body != null && out.demand.recorder != null {
+                out.demand.recorder.caller = body.name.clone()
+                work.observation = own body
+            }
             let edited: bool = try b->inline_operators(mut work, shape, sig, mut out)
             if edited {
                 try b->emit_verified_core(work.graph, work.payloads, id, space, row, key, mut out)
                 return
+            }
+        } else if out.demand.recorder != null && out.demand.recorder.operators && body != null {
+            if opt::has_operator_candidate(g, payloads, shape.foreign, out.operators) {
+                let limit: ?u64 = opt::pipeline_frame_limit(g)
+                out.demand.recorder->event("optimizer-declined", "(${body.name},${limit})")
+            }
+            for pass in [
+                core::Pass.Inline,
+                core::Pass.PromoteAfterInline,
+                core::Pass.SimplifyAfterPromote,
+            ] {
+                out.demand.recorder->skip(body, pass)
             }
         }
         try b->emit_verified_core(g, payloads, id, space, row, key, mut out)
@@ -903,13 +944,21 @@ fn (b: mut NativeBackend)->inline_operators(
             mut graft,
         )
     ) {
+        if out.demand.recorder != null && job.observation != null {
+            out.demand.recorder->stage(job, "inline", false)
+            out.demand.recorder->skip(job.observation, core::Pass.PromoteAfterInline)
+            out.demand.recorder->skip(job.observation, core::Pass.SimplifyAfterPromote)
+        }
         return false
     }
     mem::swap(mut job.graph, mut next)
+    if out.demand.recorder != null {
+        out.demand.recorder->stage(job, "inline", true)
+    }
     try job.index(sig.inputs, mut b.index)
     var promote = opt::Promotion.new()
     var promoted = opt::PromoteCounts{ .. }
-    if promote->run(
+    let promote_edit: bool = promote->run(
         job.graph,
         mut job.payloads,
         mut b.index,
@@ -918,13 +967,17 @@ fn (b: mut NativeBackend)->inline_operators(
         out.demand,
         mut next,
         mut promoted,
-    ) {
+    )
+    if promote_edit {
         mem::swap(mut job.graph, mut next)
         try job.index(sig.inputs, mut b.index)
     }
+    if out.demand.recorder != null {
+        out.demand.recorder->stage(job, "promote-after-inline", promote_edit)
+    }
     var simplify = opt::Simplify.new()
     var simplified = opt::Counts{ .. }
-    if simplify->run(
+    let simplify_edit: bool = simplify->run(
         job.graph,
         mut job.payloads,
         mut b.index,
@@ -933,8 +986,12 @@ fn (b: mut NativeBackend)->inline_operators(
         true,
         mut next,
         mut simplified,
-    ) {
+    )
+    if simplify_edit {
         mem::swap(mut job.graph, mut next)
+    }
+    if out.demand.recorder != null {
+        out.demand.recorder->stage(job, "simplify-after-promote", simplify_edit)
     }
     let previous: bool = b.inputs.rules.after_pass
     b.inputs.rules.after_pass = true
@@ -1103,10 +1160,7 @@ fn (w: mut NativePipeline)->compile_c_entry(
     row: u32,
     result: mut ImageBuild,
 ) !NativeFault {
-    if (
-        pack != null
-        && w.native->request_pack(pack, core::BindingSpace.Callbacks, row, mut result.pack_link)
-    ) {
+    if pack != null && w.native->request_pack(pack, core::BindingSpace.Callbacks, row, mut result) {
         return
     }
     let shape: u32

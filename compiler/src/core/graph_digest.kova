@@ -1,0 +1,549 @@
+//! The graph receipt's field hashes, from the same neutral rows written to
+//! CGI3. Integers widen to eight bytes; enums use their wire names. Sites,
+//! constants and call shapes have separate streams keyed by instruction or
+//! block position, so changing a literal need not change the operation hash.
+
+import std
+import std::hex
+import std::path
+import kova_selfhost::checked
+import kova_selfhost::store
+
+struct FieldHash {
+    bytes: List<u8> = List<u8>.new(),
+}
+
+fn (f: FieldHash).digest() String {
+    let hash: [32]u8 = store::blake3(f.bytes)
+    return hex::encode(hash[0..<16])
+}
+
+fn (f: mut FieldHash)->number(n: u64) {
+    f.bytes->append(u64.to_little_endian(n))
+}
+
+fn (f: mut FieldHash)->text(value: []u8) {
+    f->number(u64(value.len()))
+    f.bytes->append(value)
+}
+
+fn (f: mut FieldHash)->bit(value: bool) {
+    f.bytes->push(u8(value))
+}
+
+fn (r: mut Reader)->count(b: []u8, f: mut FieldHash) u32 {
+    let n: u32 = r->word(b)
+    f->number(u64(n))
+    return n
+}
+
+fn (r: mut Reader)->numbers(b: []u8, f: mut FieldHash, n: u32) {
+    for _ in 0..<n {
+        f->number(u64(r->word(b)))
+    }
+}
+
+fn (r: mut Reader)->sequence(b: []u8, f: mut FieldHash) {
+    let n: u32 = r->count(b, mut f)
+    r->numbers(b, mut f, n)
+}
+
+fn (r: mut Reader)->present(b: []u8, f: mut FieldHash) bool {
+    let yes: bool = r->flag(b)
+    f->bit(yes)
+    return yes
+}
+
+fn (r: mut Reader)->flags(b: []u8, f: mut FieldHash, n: u32) {
+    for _ in 0..<n {
+        f->bit(r->flag(b))
+    }
+}
+
+fn (r: mut Reader)->optional_number(b: []u8, f: mut FieldHash) {
+    if r->present(b, mut f) {
+        r->numbers(b, mut f, 1)
+    }
+}
+
+fn (r: mut Reader)->tag(b: []u8, f: mut FieldHash, names: []String) u32 {
+    let k: u32 = r->word(b)
+    f->text(names[usize(k)])
+    return k
+}
+
+fn (r: mut Reader)->hash_lane(b: []u8, f: mut FieldHash) {
+    let lane: Lane = r->lane(b)
+    match lane {
+        Lane.Bool => f->text("bool_")
+        Lane.Ptr => f->text("ptr")
+        Lane.F32 => f->text("f32")
+        Lane.F64 => f->text("f64")
+        Lane.Int => {
+            f->text("int")
+            f->number(u64(lane.bits))
+            f->bit(lane.signed)
+        }
+    }
+}
+
+fn (r: mut Reader)->hash_lanes(b: []u8, f: mut FieldHash) {
+    let n: u32 = r->count(b, mut f)
+    for _ in 0..<n {
+        r->hash_lane(b, mut f)
+    }
+}
+
+fn (r: mut Reader)->hash_home(b: []u8, f: mut FieldHash) {
+    if r->present(b, mut f) {
+        r->numbers(b, mut f, 2)
+        let n: u32 = r->count(b, mut f)
+        for _ in 0..<n {
+            r->numbers(b, mut f, 1)
+            r->hash_lane(b, mut f)
+        }
+    }
+}
+
+fn (r: mut Reader)->hash_record(b: []u8, f: mut FieldHash) {
+    if r->present(b, mut f) {
+        let n: u32 = r->count(b, mut f)
+        for _ in 0..<n {
+            r->numbers(b, mut f, 2)
+            r->tag(b, mut f, ["signed", "unsigned", "float", "vector", "bits", "unnamed"])
+        }
+        r->numbers(b, mut f, 2)
+        r->flags(b, mut f, 1)
+        r->optional_number(b, mut f)
+    }
+}
+
+fn (r: mut Reader)->hash_shape(b: []u8, f: mut FieldHash) {
+    r->word(b)  // byte length, not part of the shape
+    r->hash_lanes(b, mut f)
+    if r->present(b, mut f) {
+        r->hash_lane(b, mut f)
+    }
+    r->hash_lanes(b, mut f)
+    if r->present(b, mut f) {
+        r->hash_home(b, mut f)
+        let n: u32 = r->count(b, mut f)
+        for _ in 0..<n {
+            r->hash_home(b, mut f)
+        }
+    }
+    r->flags(b, mut f, 2)
+    if r->present(b, mut f) {
+        let n: u32 = r->count(b, mut f)
+        for _ in 0..<n {
+            r->hash_record(b, mut f)
+        }
+        r->hash_record(b, mut f)
+    }
+}
+
+const BUILTIN_TAGS: [44]String = [
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "isize",
+    "f32",
+    "f64",
+    "bool",
+    "string",
+    "f32x4",
+    "f32x8",
+    "f64x2",
+    "f64x4",
+    "i8x16",
+    "i8x32",
+    "u8x16",
+    "u8x32",
+    "i16x8",
+    "i16x16",
+    "u16x8",
+    "u16x16",
+    "i32x4",
+    "i32x8",
+    "u32x4",
+    "u32x8",
+    "i64x2",
+    "i64x4",
+    "u64x2",
+    "u64x4",
+    "mask8x16",
+    "mask8x32",
+    "mask16x8",
+    "mask16x16",
+    "mask32x4",
+    "mask32x8",
+    "mask64x2",
+    "mask64x4",
+    "void",
+    "err",
+]
+
+fn (f: mut FieldHash)->source_type(m: checked::Module, ty: checked::Type) {
+    if ty.is_optional() {
+        f->text("?")
+        f->source_type(m, ty.item())
+    } else if ty.is_union() {
+        f->text("!")
+        f->source_type(m, ty.union_value())
+        f->source_type(m, ty.union_error())
+    } else if ty.named_index() != null {
+        let decl: ?checked::TypeDecl = m.declaration(ty)
+        if decl == null {
+            panic("missing graph receipt type")
+        }
+        f->text("named")
+        f->text(m.text(decl.identity ?? decl.name))
+    } else {
+        f->text(BUILTIN_TAGS[usize(ty.word())])
+    }
+}
+
+fn (r: mut Reader)->hash_type(b: []u8, f: mut FieldHash, m: checked::Module) {
+    f->source_type(m, checked::Type.of_word(r->wide(b)))
+    r->tag(
+        b,
+        mut f,
+        [
+            "value",
+            "copy",
+            "read_view",
+            "write_view",
+            "read_place",
+            "write_place",
+            "read_place_leaf",
+            "write_place_leaf",
+            "write_place_success",
+            "callback",
+            "item_run",
+            "group_handle",
+        ],
+    )
+}
+
+fn (r: mut Reader)->hash_static(b: []u8, f: mut FieldHash) {
+    f->text(r->chunk(b))
+    r->numbers(b, mut f, 1)
+    let n: u32 = r->count(b, mut f)
+    for _ in 0..<n {
+        r->numbers(b, mut f, 1)
+        f->text(r->chunk(b))
+    }
+}
+
+fn (r: mut Reader)->hash_site(b: []u8, f: mut FieldHash, m: checked::Module) {
+    let file: []u8 = r->chunk(b)
+    var found = false
+    for row in m.file_rows() {
+        if m.text(row.name) == file {
+            f->text(m.text(row.package))
+            f->text(m.text(row.path))
+            found = true
+            break
+        }
+    }
+    if !found {
+        f->text("external")
+        let name = String.over(file)
+        if name.starts_with("/") {
+            f->text(path::basename(name))
+        } else {
+            f->text(file)
+        }
+    }
+    r->numbers(b, mut f, 2)
+    r->flags(b, mut f, 3)
+}
+
+const ARITHMETIC_TAGS: [12]String = [
+    "add",
+    "sub",
+    "mul",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "div",
+    "rem",
+    "shl",
+    "shr",
+    "rotl",
+    "rotr",
+]
+
+fn (r: mut Reader)->hash_bounds(b: []u8, f: mut FieldHash) {
+    r->numbers(b, mut f, 1)
+    r->optional_number(b, mut f)
+    r->optional_number(b, mut f)
+    r->numbers(b, mut f, 1)
+    r->flags(b, mut f, 1)
+}
+
+fn (r: mut Reader)->hash_predicate(b: []u8, f: mut FieldHash) {
+    match r->tag(
+        b,
+        mut f,
+        ["fits", "nonzero", "conversion", "unsigned_limit", "index", "slice", "byte_order"],
+    ) {
+        0 => {
+            r->tag(b, mut f, ARITHMETIC_TAGS)
+            r->numbers(b, mut f, 2)
+        }
+        1 => r->numbers(b, mut f, 1)
+        2 => {
+            r->numbers(b, mut f, 1)
+            r->hash_lane(b, mut f)
+        }
+        3 => {
+            r->numbers(b, mut f, 1)
+            f->number(r->wide(b))
+        }
+        5 => r->hash_bounds(b, mut f)
+        _ => r->numbers(b, mut f, 2)
+    }
+}
+
+fn (f: mut FieldHash)->position(field: String, at: u64) {
+    f->text(field)
+    f->number(at)
+}
+
+fn (r: mut Reader)->hash_term(
+    b: []u8,
+    f: mut FieldHash,
+    sites: mut FieldHash,
+    m: checked::Module,
+    at: u64,
+) {
+    match r->tag(b, mut f, ["jump", "branch", "switch_", "check", "ret", "ret_lanes", "panic"]) {
+        0 => {
+            r->numbers(b, mut f, 1)
+            r->sequence(b, mut f)
+        }
+        1 => r->numbers(b, mut f, 3)
+        2 => {
+            r->numbers(b, mut f, 1)
+            let n: u32 = r->count(b, mut f)
+            for _ in 0..<n {
+                f->number(r->wide(b))
+            }
+            r->sequence(b, mut f)
+        }
+        3 => {
+            r->hash_predicate(b, mut f)
+            r->numbers(b, mut f, 2)
+            r->flags(b, mut f, 1)
+        }
+        4 => r->optional_number(b, mut f)
+        5 => r->sequence(b, mut f)
+        _ => {
+            sites->position("blocks", at)
+            r->hash_site(b, mut sites, m)
+            match r->tag(
+                b,
+                mut f,
+                ["message", "inline_message", "dynamic", "index", "slice", "byte_order"],
+            ) {
+                0 => f->text(r->chunk(b))
+                1 => {
+                    f->text(r->chunk(b))
+                    f->text(r->chunk(b))
+                    sites->position("blocks", at)
+                    r->hash_site(b, mut sites, m)
+                }
+                2 => r->numbers(b, mut f, 1)
+                4 => r->hash_bounds(b, mut f)
+                _ => r->numbers(b, mut f, 2)
+            }
+        }
+    }
+}
+
+struct OpHashes {
+    ops: FieldHash = FieldHash{ .. },
+    sites: FieldHash = FieldHash{ .. },
+    constants: FieldHash = FieldHash{ .. },
+    abi: FieldHash = FieldHash{ .. },
+}
+
+fn (r: mut Reader)->hash_inst(b: []u8, h: mut OpHashes, m: checked::Module, at: u64) {
+    r->optional_number(b, mut h.ops)
+    let op: u32 = r->tag(
+        b,
+        mut h.ops,
+        [
+            "iconst",
+            "fconst",
+            "slot_addr",
+            "ptr_add",
+            "load",
+            "store",
+            "mem_copy",
+            "mem_fill",
+            "sym_addr",
+            "import_addr",
+            "witness_addr",
+            "outline_addr",
+            "closure_addr",
+            "entry_addr",
+            "call_indirect",
+            "pnull",
+            "select",
+            "data_addr",
+            "static_addr",
+            "lifetime",
+            "runtime_call",
+            "foreign_call",
+            "call",
+            "call_lane",
+            "convert",
+            "numeric_convert",
+            "bitcast",
+            "float_sqrt",
+            "byte_swap",
+            "arithmetic",
+            "compare",
+        ],
+    )
+    match op {
+        0, 1, 17, 18 => {
+            h.constants->position("ops", at)
+            if op == 17 {
+                h.constants->text(r->chunk(b))
+            } else if op == 18 {
+                r->hash_static(b, mut h.constants)
+            } else {
+                h.constants->number(r->wide(b))
+            }
+        }
+        3, 5, 23 => r->numbers(b, mut h.ops, 2)
+        6 => {
+            r->numbers(b, mut h.ops, 3)
+            r->flags(b, mut h.ops, 1)
+        }
+        7, 16 => r->numbers(b, mut h.ops, 3)
+        14, 21, 22 => {
+            r->numbers(b, mut h.ops, 1)
+            if op != 22 {
+                h.abi->position("ops", at)
+                r->hash_shape(b, mut h.abi)
+            }
+            r->sequence(b, mut h.ops)
+            if r->present(b, mut h.ops) {
+                h.sites->position("ops", at)
+                r->hash_site(b, mut h.sites, m)
+            }
+        }
+        15 => {}
+        19 => {
+            r->numbers(b, mut h.ops, 1)
+            r->flags(b, mut h.ops, 1)
+        }
+        20 => {
+            let row: ?std::Cut = RUNTIME_ROWS[usize(r->word(b))].cut(" ")
+            if row == null {
+                panic("missing runtime prototype")
+            }
+            h.ops->text(row.before)
+            r->sequence(b, mut h.ops)
+        }
+        25 => {
+            r->numbers(b, mut h.ops, 1)
+            r->optional_number(b, mut h.ops)
+        }
+        29 => {
+            r->tag(b, mut h.ops, ARITHMETIC_TAGS)
+            r->numbers(b, mut h.ops, 2)
+            r->optional_number(b, mut h.ops)
+            r->optional_number(b, mut h.ops)
+        }
+        30 => {
+            r->tag(b, mut h.ops, ["eq", "ne", "lt", "le", "gt", "ge"])
+            r->numbers(b, mut h.ops, 2)
+        }
+        _ => r->numbers(b, mut h.ops, 1)
+    }
+}
+
+fn (r: mut Reader)->hash_slots(b: []u8, f: mut FieldHash, m: checked::Module) {
+    let slots: u32 = r->count(b, mut f)
+    for _ in 0..<slots {
+        r->numbers(b, mut f, 2)
+        r->flags(b, mut f, 4)
+        r->hash_type(b, mut f, m)
+    }
+    let items: u32 = r->count(b, mut f)
+    for _ in 0..<items {
+        r->numbers(b, mut f, 3)
+        match r->tag(b, mut f, ["array", "descriptor", "lanes"]) {
+            0 => r->numbers(b, mut f, 1)
+            1 => r->numbers(b, mut f, 3)
+            _ => r->numbers(b, mut f, 2)
+        }
+    }
+    let homes: u32 = r->count(b, mut f)
+    for _ in 0..<homes {
+        r->numbers(b, mut f, 2)
+        r->flags(b, mut f, 3)
+    }
+    let projections: u32 = r->word(b)
+    for _ in 0..<projections {
+        r->numbers(b, mut f, 1)
+        if r->tag(b, mut f, ["field", "result_arm"]) == 0 {
+            r->numbers(b, mut f, 1)
+            r->optional_number(b, mut f)
+        } else {
+            r->tag(b, mut f, ["ok", "err"])
+        }
+    }
+}
+
+pub fn graph_digests(b: []u8, insts: usize, m: checked::Module) String {
+    var r = Reader{ at: 4 }
+    r->maybe_lane(b)
+    let results: u32 = r->word(b)
+    r.at += usize(results) * 4
+    var h = OpHashes{ .. }
+    r->hash_shape(b, mut h.abi)
+    var sites = FieldHash{ .. }
+    r->tag(b, mut sites, ["none", "address", "thread"])
+    if r->tag(b, mut sites, ["none", "linked", "stop"]) == 1 && r->present(b, mut sites) {
+        sites->text(r->chunk(b))
+    }
+    r->flags(b, mut sites, 3)
+    var lanes = FieldHash{ .. }
+    r->hash_lanes(b, mut lanes)
+    var blocks = FieldHash{ .. }
+    var block_sites = FieldHash{ .. }
+    let count: u32 = r->count(b, mut blocks)
+    for i in 0..<count {
+        r->numbers(b, mut blocks, 2)
+        if r->present(b, mut blocks) {
+            r->hash_term(b, mut blocks, mut block_sites, m, u64(insts) + u64(i))
+        }
+        r->numbers(b, mut blocks, 2)
+    }
+    let n: u32 = r->count(b, mut h.ops)
+    for i in 0..<n {
+        r->hash_inst(b, mut h, m, u64(i))
+    }
+    var slots = FieldHash{ .. }
+    r->hash_slots(b, mut slots, m)
+    let accesses: u32 = r->count(b, mut sites)
+    for _ in 0..<accesses {
+        r->numbers(b, mut sites, 1)
+        r->hash_site(b, mut sites, m)
+    }
+    sites.bytes->append(h.sites.bytes[0..])
+    sites.bytes->append(block_sites.bytes[0..])
+    return "${lanes.digest()}\t${h.ops.digest()}\t${blocks.digest()}\t${slots.digest()}\t${sites.digest()}\t${h.constants.digest()}\t${h.abi.digest()}"
+}

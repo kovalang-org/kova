@@ -70,10 +70,16 @@ fn build_command(
     return result
 }
 
+struct BuildControls {
+    refused: ?String = null,
+    graphs: ?String = null,
+}
+
 // Refuse requests for unavailable compiler features, not arbitrary program
 // variables that happen to share the prefix. The launch path independently
 // strips recorder controls and reads the hosted image placement destination.
-fn unsupported_control(entries: []String, release: bool, tests: bool) ?String {
+fn build_controls(entries: []String, release: bool, tests: bool) BuildControls {
+    var controls = BuildControls{ .. }
     for entry in entries {
         if !entry.starts_with("KOVA_INTERNAL_") {
             continue
@@ -88,8 +94,6 @@ fn unsupported_control(entries: []String, release: bool, tests: bool) ?String {
             || name == "KOVA_INTERNAL_FRAGMENT_CACHE"
             || name == "KOVA_INTERNAL_CHECKER_KERNEL"
             || name == "KOVA_INTERNAL_MIR_KERNEL"
-            || name == "KOVA_INTERNAL_CORE_GRAPH_ROWS"
-            || name == "KOVA_INTERNAL_CORE_GRAPHS"
             || name == "KOVA_INTERNAL_INSTANCE_CENSUS"
             || name == "KOVA_INTERNAL_SEAM_ALL_MIR"
             || name == "KOVA_INTERNAL_SEAM_FIXTURES"
@@ -103,15 +107,21 @@ fn unsupported_control(entries: []String, release: bool, tests: bool) ?String {
                 tests
                 && (
                     name == "KOVA_INTERNAL_CACHE_STATS"
+                    || name == "KOVA_INTERNAL_CORE_GRAPH_ROWS"
+                    || name == "KOVA_INTERNAL_CORE_GRAPHS"
                     || name == "KOVA_INTERNAL_STALE_WORLD"
                     || name == EVERY_STD_C
                 )
             )
         ) {
-            return name.clone()
+            controls.refused = name.clone()
+            break
+        }
+        if name == "KOVA_INTERNAL_CORE_GRAPHS" && controls.graphs == null {
+            controls.graphs = cut.after.clone()
         }
     }
-    return null
+    return controls
 }
 
 fn build_selected(
@@ -123,14 +133,15 @@ fn build_selected(
     pins: mut package::Pins,
     io: std::Io,
 ) u8!std::IoError {
-    let refused: ?String = unsupported_control(
+    let controls: BuildControls = build_controls(
         host::environment(),
         opts.release && opts.sanitizer == core::Sanitizer.None,
         false,
     )
-    if refused != null {
-        return print_refusal("compiler control `${refused}`", input, io)
+    if controls.refused != null {
+        return print_refusal("compiler control `${controls.refused}`", input, io)
     }
+    hashes.graphs = own controls.graphs
     let resolved: ?ResolvedTarget = try resolve_target(input, command, io)
     if resolved == null {
         return 1
@@ -266,6 +277,10 @@ fn run_programs(
         return 1
     }
     var receipt = BackendReceipt{ .. }
+    let graphs: ?String = hashes.graphs
+    if graphs != null {
+        receipt.graphs = GraphOutput.begin(graphs, io)
+    }
     if !build && primary != null {
         let ran: u8!std::IoError = primary.build_image(
             null,
@@ -278,6 +293,9 @@ fn run_programs(
             io,
         )
         receipt->finish(primary.module, io)
+        if receipt.graphs != null {
+            receipt.graphs->publish(io)
+        }
         if ran.error != null {
             return ran.error
         }
@@ -326,6 +344,9 @@ fn run_programs(
         io,
     )
     (own outputs).finish()
+    if receipt.graphs != null {
+        receipt.graphs->publish(io)
+    }
     if primary != null {
         receipt->finish(primary.module, io)
     }
@@ -397,6 +418,9 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             return unported("zig:driver/programs.zig:Build.check", io)
         }
         var child = BackendReceipt{ .. }
+        if receipt.graphs != null {
+            mem::swap(mut child.graphs, mut receipt.graphs)
+        }
         let status: u8!std::IoError = next.product.build_image(
             outputs,
             first + i,
@@ -407,6 +431,9 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             resolved.dir,
             io,
         )
+        if child.graphs != null {
+            mem::swap(mut child.graphs, mut receipt.graphs)
+        }
         child->finish(next.product.module, io)
         if status.error != null {
             return status.error
@@ -504,6 +531,7 @@ fn (out: mut ProgramCheck)->check_program(
         return try diagnosed_target(no_files(chosen.dir, mut selection), false, io)
     }
     var trial = CheckInput{
+        record_graphs: hashes.graphs != null,
         audit: hashes.audit,
         fresh: opts.fresh,
         dir: chosen.dir.clone(),
@@ -867,6 +895,9 @@ fn (p: ProgramProduct).build_image(
         ]
         pipeline.replay = hashes->begin_replay(mode, p.pack, io)
     }
+    if receipt.graphs != null {
+        pipeline.recorder = GraphRecorder{ operators: settings.plan.dev_operators, .. }
+    }
     var probe: NativeProbe!NativeFault = pipeline->probe_command(
         m,
         settings,
@@ -905,6 +936,9 @@ fn (p: ProgramProduct).build_image(
     }
     if probe.error != null {
         return print_refusal("zig:core/build.zig:fragments", "${site}: ${probe.error}", io)
+    }
+    if receipt.graphs != null && pipeline.recorder != null {
+        receipt.graphs->record(pipeline.recorder, m, pipeline.plan, settings, command, io)
     }
     probe.report.write(settings.optimise, io)
     for hole in probe.holes {

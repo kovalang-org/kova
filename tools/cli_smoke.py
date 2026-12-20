@@ -1300,6 +1300,109 @@ fn main() {
                     assert graphs == cold_graphs, 'warm fragment hits must not force source lowering'
 
 
+def graph_cache_probes(kova, work, env):
+    """Candidate stats and graph tape must report the same actual replay decisions."""
+    work.mkdir()
+    source = work / 'graph.kova'
+    source.write_text('''fn double(n: u32) u32 {
+    return n + n
+}
+
+fn main() {
+    if double(3) != 6 {
+        panic("bad sum")
+    }
+}
+''')
+    def compare_recordings(label):
+        receipt = (work / f'on-{label}.tsv').read_bytes()
+        raw = (work / f'on-{label}.cgi').read_bytes()
+        assert receipt == (work / f'repeat-{label}.tsv').read_bytes()
+        assert core_graphs.row_differences(receipt, raw, (work / f'repeat-{label}.cgi').read_bytes()) == []
+        return core_graphs.read(receipt)
+
+    results = {}
+    for mode in ('off', 'on', 'repeat'):
+        settings = dict(env, SOURCE_DATE_EPOCH='946684800', XDG_CACHE_HOME=str(work / mode),
+                        KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_CACHE_STATS='1')
+        for state, hits in (('cold', 0), ('warm', 2)):
+            if mode != 'off':
+                tsv, rows = work / f'{mode}-{state}.tsv', work / f'{mode}-{state}.cgi'
+                settings.update(KOVA_INTERNAL_CORE_GRAPHS=str(tsv), KOVA_INTERNAL_CORE_GRAPH_ROWS=str(rows))
+            result = subprocess.run([kova, 'build', '--out-dir=out', source.name], cwd=work,
+                                    env=settings, capture_output=True, timeout=30)
+            stats = (f'check summaries: probes 2 skipped {hits} verified 0 written {2 - hits}\n'
+                     f'native fragments: probes 2 early {hits} verified 0 written {2 - hits}\n')
+            assert result.returncode == 0 and result.stderr == stats.encode(), result
+            observed = result.stdout, result.stderr, source.read_bytes(), (work / 'out/graph').read_bytes()
+            shutil.rmtree(work / 'out')
+            if mode == 'off':
+                results[state] = observed
+                continue
+            assert observed == results[state], state
+            if mode != 'repeat':
+                continue
+            (_, graphs, tape, _), = compare_recordings(state)
+            assert sum(row[0] == 'fragment-hit' for row in tape) == hits, tape
+            entries = {name: digest for kind, name, digest in tape if kind == 'entry'}
+            if state == 'cold':
+                cold_entries = entries
+                assert sum(k[0] != '-' and k[-1] == 'pre-opt' for k in graphs) == 2, graphs
+                startup = {k: v for k, v in graphs.items() if k[0] == '-'}
+                assert startup, graphs
+            else:
+                assert graphs == startup, graphs
+                assert len(entries) == 2 and entries.keys() == cold_entries.keys()
+                assert all(entries[k] != cold_entries[k] for k in entries), entries
+
+    # Release demand suspends the caller, transports the receiver and
+    # instantiates the generic. Only the surviving body reaches emission.
+    source.write_text('''struct Pair {
+    x: u32,
+    y: u32,
+}
+
+fn identity<T>(value: own T) T {
+    return value
+}
+
+fn (p: Pair).sum() u32 {
+    return p.x + p.y
+}
+
+fn main() {
+    if identity(Pair{ x: 3, y: 4 }.sum()) != 7 {
+        panic("bad sum")
+    }
+}
+''')
+    settings = dict(env, SOURCE_DATE_EPOCH='946684800')
+    for mode in ('off', 'on', 'repeat', 'collision'):
+        if mode in ('on', 'repeat'):
+            tsv, rows = work / f'{mode}-release.tsv', work / f'{mode}-release.cgi'
+            settings.update(KOVA_INTERNAL_CORE_GRAPHS=str(tsv), KOVA_INTERNAL_CORE_GRAPH_ROWS=str(rows))
+        elif mode == 'collision':
+            settings.update(KOVA_INTERNAL_CORE_GRAPHS=str(source), KOVA_INTERNAL_CORE_GRAPH_ROWS=str(work / 'unused'))
+        result = subprocess.run([kova, 'build', '--release', '--no-cache', '--out-dir=out', source.name],
+                                cwd=work, env=settings, capture_output=True, timeout=30)
+        assert result.returncode == 0, result
+        observed = result.stdout, result.stderr, source.read_bytes(), (work / 'out/graph').read_bytes()
+        shutil.rmtree(work / 'out')
+        if mode == 'off':
+            baseline = observed
+        else:
+            assert observed == baseline, 'recording changed the release build'
+    assert not (work / 'unused').exists(), 'published rows without the corresponding tape'
+    (_, graphs, tape, _), = compare_recordings('release')
+    assert any(k[5].startswith('concrete') and k[-1] == 'pre-opt' for k in graphs), graphs
+    for stage, status in [('translated', 'unchecked'), ('transport', 'verified')]:
+        assert [v[-1] for k, v in graphs.items() if k[-1] == stage] == [status, status], graphs
+    assert sum(k[-1] == 'inline' and v[-1] == 'edited' for k, v in graphs.items()) == 1, graphs
+    assert [kind for kind, _, _ in tape if kind.startswith('held-')] == [
+        'held-emitted', 'held-dropped', 'held-dropped'], tape
+    assert sum(kind == 'inline-admission' and '"admitted"' in row for kind, _, row in tape) == 2, tape
+
+
 def main(kova, work, llvm_oracle, recorder):
     # Only these internal receipts still need the reference compiler.
     recordings = ((checked_bodies, work), (dump_cache_controls, work), (dump_test_cache, work),
@@ -1332,6 +1435,7 @@ def main(kova, work, llvm_oracle, recorder):
     candidate_receipts(kova, work / 'precheck', env)
     apply_receipts(kova, work, env)
     body_cache_probes(kova, work / 'body-cache-probes', env)
+    graph_cache_probes(kova, work / 'graph-cache-probes', env)
     written_test_environment(kova, work / 'written-env', env)
     for check, directory in recordings:
         check(recorder, directory, env)

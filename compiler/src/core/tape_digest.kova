@@ -1,0 +1,155 @@
+//! Value frames use the graph encoder's scalar and shape spelling too.
+
+import kova_selfhost::checked
+
+pub fn (c: Config).receipt_words(named: ?String) List<u8> {
+    var w = Writer{ .. }
+    w->word(u32(c.passes.bits))
+    let s: SimplifyParts = c.simplify
+    for bit in [
+        c.dev_operators,
+        c.literal_switches,
+        s.fold,
+        s.hash_seed,
+        s.reuse,
+        s.branches,
+        s.bounds,
+        s.places,
+        s.branch_bools,
+        s.known_joins,
+        s.forward,
+        s.join,
+        s.dead,
+        c.select_reductions,
+        c.select_branch_bools,
+        c.lane_loads,
+        c.recursive_large,
+        c.called_once,
+        c.owner_result_home,
+        c.optional_result_home,
+        c.narrow_result_place,
+        c.tagged_return_home,
+        c.drop_spliced,
+        c.memory_all,
+        c.transport,
+        c.loop_text,
+        c.unroll,
+        c.report,
+    ] {
+        w->flag(bit)
+    }
+    w->flag(named != null)
+    if named != null {
+        w->chunk(named)
+    }
+    return w.bytes
+}
+
+fn (r: mut Reader)->hash_task(b: []u8, f: mut FieldHash, m: checked::Module) {
+    let args: u32 = r->count(b, mut f)
+    for _ in 0..<args {
+        r->tag(b, mut f, ["binding", "operand"])
+        r->numbers(b, mut f, 1)
+        r->tag(b, mut f, ["iterator", "lexical", "worker", "callee", "saved_operand"])
+        r->numbers(b, mut f, 1)
+        r->hash_type(b, mut f, m)
+        r->tag(b, mut f, ["snapshot", "share_cell", "forward", "take", "narrow"])
+        let bits: u32 = r->word(b)
+        for i in 0..<4 {
+            f->bit((bits & (u32(1) << u32(i))) != 0)
+        }
+        f->number(0)
+        r->tag(b, mut f, ["direct", "retained_by_task", "passed_to_worker"])
+        r->hash_type(b, mut f, m)
+        r->hash_type(b, mut f, m)
+        r->numbers(b, mut f, 1)
+        match r->tag(
+            b,
+            mut f,
+            ["value", "list", "array", "forward", "retained", "item", "receiver"],
+        ) {
+            1 => r->numbers(b, mut f, 3)
+            2 => r->numbers(b, mut f, 1)
+            4 => r->tag(b, mut f, ["address", "run", "read"])
+            5, 6 => {
+                r->hash_type(b, mut f, m)
+                r->numbers(b, mut f, 1)
+            }
+            _ => {}
+        }
+        r->flags(b, mut f, 2)
+    }
+    r->hash_type(b, mut f, m)
+    r->numbers(b, mut f, 1)
+    if r->present(b, mut f) {
+        r->numbers(b, mut f, 1)
+        let n: u32 = r->count(b, mut f)
+        r->numbers(b, mut f, n * 3)
+        r->sequence(b, mut f)
+    }
+    r->numbers(b, mut f, 2)
+}
+
+pub fn tape_digest(kind: String, b: []u8, m: checked::Module) String {
+    var r = Reader{ .. }
+    var f = FieldHash{ .. }
+    match kind {
+        "lane" => {
+            r->numbers(b, mut f, 1)
+            r->flags(b, mut f, 28)
+            if r->present(b, mut f) {
+                f->text(r->chunk(b))
+            }
+        }
+        "entry" => {
+            if r->present(b, mut f) {
+                r->hash_shape(b, mut f)
+            }
+            if r->present(b, mut f) {
+                match r->tag(b, mut f, ["wrapper", "run", "body"]) {
+                    0 => r->numbers(b, mut f, 2)
+                    1 => r->numbers(b, mut f, 1)
+                    _ => {}
+                }
+            }
+            r->flags(b, mut f, 4)
+            r->numbers(b, mut f, 1)
+            r->flags(b, mut f, 1)
+        }
+        "plan-constant" => {
+            r->hash_type(b, mut f, m)
+            if r->present(b, mut f) {
+                r->hash_static(b, mut f)
+            }
+        }
+        "gap" => {
+            if r->present(b, mut f) {
+                f->source_type(m, checked::Type.of_word(r->wide(b)))
+            }
+            r->flags(b, mut f, 1)
+        }
+        "key-recipe" => f->source_type(m, checked::Type.of_word(r->wide(b)))
+        "task-recipe" => r->hash_task(b, mut f, m)
+        "witness-recipe" => r->sequence(b, mut f)
+        "witness-slots" => {
+            let n: u32 = r->count(b, mut f)
+            for _ in 0..<n {
+                if r->present(b, mut f) {
+                    f->text(r->chunk(b))
+                    f->text(r->chunk(b))
+                }
+            }
+        }
+        "witness-method" => {
+            r->hash_type(b, mut f, m)
+            r->hash_shape(b, mut f)
+            f->number(r->wide(b))
+        }
+        "binding", "callback", "import" => r->hash_shape(b, mut f)
+        _ => panic("unknown graph receipt value")
+    }
+    if r.at != b.len() {
+        panic("trailing graph receipt value")
+    }
+    return f.digest()
+}

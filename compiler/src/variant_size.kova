@@ -1,0 +1,118 @@
+//! The variant tape's bytes column measures a packed 64-bit release copy,
+//! not the store's admission units or this compiler's allocator overhead.
+//! Only the recorder evaluates this layout. Sizes and alignments belong to
+//! the receipt format and never feed back into the optimiser.
+
+import kova_selfhost::abi
+import kova_selfhost::core
+import kova_selfhost::opt
+
+struct VariantSize {
+    bytes: usize = 576,
+}
+
+fn (s: mut VariantSize)->rows(count: usize, width: usize, alignment: usize) {
+    if count != 0 {
+        s.bytes = (s.bytes + alignment - 1) / alignment * alignment + count * width
+    }
+}
+
+fn (s: mut VariantSize)->shape(p: core::Prototypes, shape: core::Shape) {
+    s.bytes += 3 * usize(shape.params.count + shape.results.count)
+    if shape.transported {
+        s->rows(1, 56, 8)
+        s->rows(usize(shape.transport_homes), 40, 4)
+    }
+    let records: ?core::Run<?abi::Value> = shape.records
+    if records != null {
+        s->rows(1, 64, 8)
+        s->rows(usize(records.count), 48, 8)
+        for record in p.records[usize(records.start)..<records.end()] {
+            if record != null {
+                s->rows(usize(record.leaves.count), 8, 4)
+            }
+        }
+        if shape.record_result != null {
+            s->rows(usize(shape.record_result.leaves.count), 8, 4)
+        }
+    }
+}
+
+fn (s: mut VariantSize)->call(v: opt::Variant, id: core::CallId) {
+    let row: core::CallRow = v.p.call(id)
+    if row.prototype != null {
+        s->shape(v.shapes, v.shapes.shape(v.prototypes[usize(row.prototype)]))
+    }
+    s->rows(usize(row.args.count), 4, 4)
+    if row.site != null {
+        s.bytes += usize(v.p.site(row.site).file.count)
+    }
+}
+
+fn variant_size(v: opt::Variant) usize {
+    var s = VariantSize{ .. }
+    s.bytes += 3 * (v.params.len() + v.results.len() + v.g.lane_rows().len())
+    s->rows(v.insts(), 136, 8)
+    for inst in v.g.inst_rows() {
+        let op: core::Op = inst.op
+        match op {
+            core::Op.Call => s->call(v, op.call)
+            core::Op.ForeignCall => s->call(v, op.call)
+            core::Op.CallIndirect => s->call(v, op.call)
+            core::Op.RuntimeCall => s->call(v, op.call)
+            core::Op.DataAddr => s.bytes += usize(op.bytes.count)
+            core::Op.StaticAddr => {
+                let data: core::StaticRow = v.p.static_data(op.data)
+                s.bytes += usize(data.bytes.count)
+                s->rows(usize(data.texts.count), 24, 8)
+                for text in v.p.static_texts(data.texts) {
+                    s.bytes += usize(text.bytes.count)
+                }
+            }
+            _ => {}
+        }
+    }
+    s->rows(v.g.block_rows().len(), 96, 8)
+    for block in v.g.block_rows() {
+        let term: ?core::Term = block.term
+        match term {
+            core::Term.Jump => s->rows(usize(term.args.count), 4, 4)
+            core::Term.RetLanes => s->rows(usize(term.values.count), 4, 4)
+            core::Term.Switch => {
+                s->rows(usize(term.keys.count), 8, 8)
+                s->rows(usize(term.targets.count), 4, 4)
+            }
+            core::Term.Panic => {
+                let row: core::PanicRow = v.p.panic_payload(term.payload)
+                s.bytes += usize(v.p.site(row.site).file.count)
+                let reason: core::PanicReason = row.reason
+                match reason {
+                    core::PanicReason.Message => s.bytes += usize(reason.text.count)
+                    core::PanicReason.InlineMessage => {
+                        s->rows(1, 64, 8)
+                        s.bytes += usize(reason.text.count) + usize(reason.name.count)
+                        s.bytes += usize(v.p.site(reason.caller).file.count)
+                    }
+                    _ => {}
+                }
+            }
+            null, _ => {}
+        }
+    }
+    s->rows(v.g.slot_rows().len(), 32, 8)
+    s->rows(v.g.item_rows().len(), 28, 4)
+    s->rows(v.g.home_rows().len(), 12, 4)
+    s->rows(v.order.len(), 4, 4)
+    s->rows(v.arrays.len(), 12, 4)
+    s->rows(
+        v.early_items.len() + v.activation_homes.len() + v.end_homes.len() + v.homes.len(),
+        4,
+        4,
+    )
+    s->rows(v.tests.len(), 48, 8)
+    for decision in v.tests {
+        s->rows(usize(decision.keys.count), 8, 8)
+        s->rows(usize(decision.arms.count), 4, 4)
+    }
+    return s.bytes
+}
